@@ -2,11 +2,11 @@
 //! on loopback.
 
 use super::{
-    swap::{provider_desk, wallet, Res, KEY, PAYMENT_HASH, QID},
+    swap::{provider_desk, swap_queue, wallet, Res, KEY, PAYMENT_HASH, QID},
     wallet::run,
     TestResult,
 };
-use crate::{NativeWallet, SwapQuoteAnswer, SwapQuoteRequest, WalletError};
+use crate::{NativeWallet, SwapQuote, SwapQuoteAnswer, SwapQuoteRequest, WalletError};
 use pubky_dispatch_client::app::App;
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_core::enc::{b64, hash, pubky_id, unb64};
@@ -33,6 +33,8 @@ struct Answer {
     refusal: Option<Value>,
     /// Another invite code than its own.
     invite: Option<String>,
+    /// No invite code, as for an owner its lists admit, and the frame spelled in its own way.
+    admitted: bool,
     /// The hash it names as the RFQ's.
     refs: Option<[u8; 32]>,
     /// Signed for another identity.
@@ -52,7 +54,7 @@ struct Provider {
     answer: Arc<Mutex<Answer>>,
     /// The frames its endpoint got.
     asked: Arc<Mutex<Vec<Vec<u8>>>>,
-    _desk: App,
+    desk: App,
 }
 
 fn read_request(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
@@ -92,7 +94,7 @@ fn quote(now_ms: u64) -> Value {
         "service_fee_sat": "150", "onchain_fee_sat": "558", "total_sat": "20708",
         "fee_rate_sat_vb": 2, "htlc_timeout_blocks": 144, "required_confirmations": 1,
         "fund_within_secs": 600, "lock_profiles": ["p2wsh"],
-        "valid_until": now_ms / 1000 + 600})
+        "valid_until": now_ms / 1000 + 300})
 }
 
 fn over(mut value: Value, change: &Value) -> Value {
@@ -100,6 +102,12 @@ fn over(mut value: Value, change: &Value) -> Value {
         value[member] = new.clone();
     }
     value
+}
+
+/// `frame` with other whitespace than this library writes.
+fn own_spelling(frame: &[u8]) -> Vec<u8> {
+    let frame: Value = serde_json::from_slice(frame).unwrap();
+    serde_json::to_vec_pretty(&frame).unwrap()
 }
 
 /// The provider's answer to the RFQ in `frame`, which it checks as Section 4.2 says.
@@ -141,7 +149,12 @@ fn answered(
     let body = body.as_object().cloned().unwrap();
     let message = Message::new(kind, from, owner, now_ms, refs, body).unwrap();
     let recipient = answer.recipient.unwrap_or(owner);
-    let frame = sign_frame(keys, cert, &recipient, &message.to_json().unwrap(), invite).unwrap();
+    let invite = invite.filter(|_| !answer.admitted);
+    let mut frame =
+        sign_frame(keys, cert, &recipient, &message.to_json().unwrap(), invite).unwrap();
+    if answer.admitted {
+        frame = own_spelling(&frame);
+    }
     http("200 OK", &frame)
 }
 
@@ -157,7 +170,7 @@ impl Provider {
             answer: Arc::default(),
             asked: Arc::default(),
             identity,
-            _desk: desk,
+            desk,
         };
         let (public, keys, cert) = (
             provider.public(),
@@ -264,6 +277,16 @@ async fn failure(
     Ok(code(&error).ok_or_else(|| format!("{error:?}"))?.to_owned())
 }
 
+/// The commit body and the swap record a host makes of `quote`.
+fn commit_on(provider: &Provider, quote: &SwapQuote) -> (String, String) {
+    let commit = json!({"quote_id": QID, "lock_profile": "p2wsh",
+        "payment_hash": PAYMENT_HASH, "owner_ref": "test", "claim_pubkey": KEY});
+    let record = json!({"v": 1, "provider": provider.id(), "dir": "reverse",
+        "quote_id": QID, "quote": quote.frame, "quote_checked_at": quote.checked_at,
+        "owner_ref": "test"});
+    (commit.to_string(), record.to_string())
+}
+
 /// The wallet asks the provider its record names, and the quote it returns commits as it is.
 #[test]
 fn test_swap_quote_answered_over_https_commits() {
@@ -272,7 +295,7 @@ fn test_swap_quote_answered_over_https_commits() {
         let provider = Provider::start(world, owner).await?;
 
         let offers = wallet.clone().swap_offers(provider.id()).await?;
-        assert!(offers.confirmed);
+        assert!(offers.confirmed && !offers.incomplete);
         assert_eq!(offers.offers.len(), 1);
         assert_eq!(offers.offers[0].app_id, provider.cert.app_id());
         let offer: Value = serde_json::from_str(&offers.offers[0].offer)?;
@@ -292,18 +315,9 @@ fn test_swap_quote_answered_over_https_commits() {
         let frame: FrameDoc = serde_json::from_slice(&unb64(&quoted.frame)?)?;
         assert_eq!(frame.invite, None);
 
-        let commit = json!({"quote_id": QID, "lock_profile": "p2wsh",
-            "payment_hash": PAYMENT_HASH, "owner_ref": "test", "claim_pubkey": KEY});
-        let record = json!({"v": 1, "provider": provider.id(), "dir": "reverse",
-            "quote_id": QID, "quote": quoted.frame, "quote_checked_at": quoted.checked_at,
-            "owner_ref": "test"});
+        let (commit, record) = commit_on(&provider, &quoted);
         wallet
-            .swap_commit(
-                provider.id(),
-                commit.to_string(),
-                record.to_string(),
-                quoted.invite_code,
-            )
+            .swap_commit(provider.id(), commit, record, quoted.invite_code)
             .await?;
         assert_eq!(wallet.swap_records().await?.records.len(), 1);
         Ok(())
@@ -406,6 +420,14 @@ fn test_swap_quote_answer_failing_a_check_is_refused() {
             // Another amount than asked for, expired, and too few blocks to claim in.
             quoting(json!({"amount_sat": "20001", "total_sat": "20709"})),
             quoting(json!({"valid_until": now_s})),
+            // Longer than a quote lasts, and no time to fund in.
+            quoting(json!({"valid_until": now_s + 301})),
+            quoting(json!({"fund_within_secs": 0})),
+            // A refusal whose code isn't text.
+            Answer {
+                refusal: Some(json!({"code": {"busy": null}, "reason": "Later"})),
+                ..Default::default()
+            },
             quoting(json!({"htlc_timeout_blocks": 71})),
             quoting(json!({"htlc_timeout_blocks": 100, "required_confirmations": 59})),
             quoting(json!({"required_confirmations": 0})),
@@ -628,6 +650,116 @@ fn test_swap_offers_skip_a_certificate_without_its_permissions() {
         let offers = wallet.clone().swap_offers(provider.id()).await?.offers;
         let apps: Vec<_> = offers.into_iter().map(|offer| offer.app_id).collect();
         assert_eq!(apps, [listed]);
+        Ok(())
+    });
+}
+
+/// A quote without an invite code is kept in the bytes it came in, which the provider returns
+/// it in later.
+#[test]
+fn test_swap_quote_keeps_the_frame_as_it_came() {
+    run(Backend::Scripted, async |world: &World| {
+        let (wallet, owner) = wallet(world, "asker", true).await?;
+        let provider = Provider::start(world, owner).await?;
+        provider.answers(Answer {
+            admitted: true,
+            ..Default::default()
+        });
+        let answer = wallet.clone().swap_quote(provider.id(), reverse()).await?;
+        let SwapQuoteAnswer::Quoted { quote } = answer else {
+            return Err("refused".into());
+        };
+        assert_eq!(quote.invite_code, None);
+        let frame = unb64(&quote.frame)?;
+        assert_eq!(frame, own_spelling(&frame));
+        Ok(())
+    });
+}
+
+/// A provider that doesn't know the wallet admits its commit by the quote's invite code.
+#[test]
+fn test_swap_quote_invite_code_admits_the_first_commit() {
+    run(Backend::Scripted, async |world: &World| {
+        let (_, known) = wallet(world, "known", true).await?;
+        let mut provider = Provider::start(world, known).await?;
+        let (wallet, _) = wallet(world, "asker", true).await?;
+        let expires_at = world.now_ms() + 300_000;
+        let code = provider.desk.register_invite_code(expires_at, 1).await?;
+        provider.answers(Answer {
+            invite: Some(code.code.clone()),
+            ..Default::default()
+        });
+        let answer = wallet.clone().swap_quote(provider.id(), reverse()).await?;
+        let SwapQuoteAnswer::Quoted { quote } = answer else {
+            return Err("refused".into());
+        };
+        assert_eq!(quote.invite_code.as_ref(), Some(&code.code));
+        let (commit, record) = commit_on(&provider, &quote);
+        wallet
+            .swap_commit(provider.id(), commit, record, quote.invite_code)
+            .await?;
+        wallet.flush().await?;
+        assert!(swap_queue(&wallet).await?.1.is_empty());
+        Ok(())
+    });
+}
+
+/// While the provider's Dispatch is slow to confirm its apps, the wallet takes other calls.
+#[test]
+fn test_swap_quote_of_a_slow_provider_holds_up_no_other_call() {
+    run(Backend::Scripted, async |world: &World| {
+        let (wallet, owner) = wallet(world, "asker", true).await?;
+        let provider = Provider::start(world, owner).await?;
+        world.hold_back("GET", &format!("/v1/{}/identity", provider.id()));
+        let asking = tokio::spawn(wallet.clone().swap_quote(provider.id(), reverse()));
+        while world.held_back_now() == 0 {
+            tokio::task::yield_now().await;
+        }
+        assert!(wallet.swap_records().await?.records.is_empty());
+        assert_eq!(provider.times_asked(), 0);
+        world.let_go();
+        assert!(matches!(asking.await??, SwapQuoteAnswer::Quoted { .. }));
+        Ok(())
+    });
+}
+
+/// A provider never read before whose Homeserver doesn't answer can be asked again.
+#[test]
+fn test_swap_quote_of_an_unread_provider_can_be_asked_again() {
+    run(Backend::Scripted, async |world: &World| {
+        let (wallet, owner) = wallet(world, "asker", true).await?;
+        let provider = Provider::start(world, owner).await?;
+        world.files().set_down(true);
+        let code = failure(&wallet, &provider, reverse()).await?;
+        assert_eq!(code, "swap_quote_unanswered");
+        world.files().set_down(false);
+        wallet.clone().swap_quote(provider.id(), reverse()).await?;
+        Ok(())
+    });
+}
+
+/// Where one app of the provider doesn't answer, the next that offers the swap is asked.
+#[test]
+fn test_swap_quote_asks_the_next_app_of_the_provider() {
+    run(Backend::Scripted, async |world: &World| {
+        let (wallet, owner) = wallet(world, "asker", true).await?;
+        let mut provider = Provider::start(world, owner).await?;
+        let (keys, cert) = unlisted(world, &provider)?;
+        list(world, &provider, &cert)?;
+        // The app listed first names an endpoint nobody listens on; the second one answers.
+        let nobody = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+        let away = json!({"quote": {"https": format!("http://{nobody}/swap/v1/quote")}});
+        provider.publish(world, &away)?;
+        let first = (provider.keys.clone(), provider.cert.clone());
+        (provider.keys, provider.cert) = (keys, cert);
+        provider.publish(world, &json!({}))?;
+        assert_eq!(
+            wallet.clone().swap_offers(provider.id()).await?.offers[0].app_id,
+            first.1.app_id()
+        );
+        let answer = wallet.clone().swap_quote(provider.id(), reverse()).await?;
+        assert!(matches!(answer, SwapQuoteAnswer::Quoted { .. }));
+        assert_eq!(provider.times_asked(), 1);
         Ok(())
     });
 }

@@ -1706,7 +1706,7 @@ fn small_retention() -> pubky_dispatch::limits::Limits {
 }
 
 /// The swap messages of `wallet` that a restore still holds, and those queued, each in order.
-async fn swap_queue(wallet: &NativeWallet) -> Res<(Vec<String>, Vec<String>)> {
+pub(super) async fn swap_queue(wallet: &NativeWallet) -> Res<(Vec<String>, Vec<String>)> {
     Ok(wallet
         .with_wallet(|app| {
             Box::pin(async move {

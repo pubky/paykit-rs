@@ -1243,13 +1243,13 @@ A request the recipient's Dispatch refused because the sender isn't admitted yet
 
 A wallet enrolled with `swap` asks a provider for a quote over HTTPS, outside the Dispatch (`specs/swap/spec.md` Sections 3 and 4). It needs only the provider's public key: the wallet reads the provider's quote endpoint from its public app record and never takes a URL from the host.
 
-1. `swapOffers` reads what a provider offers: its edges with their limits and indicative prices. Use it to choose whom to ask. It tells the provider nothing.
-2. `swapQuote` with the identifiers to pay from and receive on, and the amount: the lockup's on a reverse swap, before your claim fee, and the invoice's on a submarine one. Ask several providers at once if you like: a slow one holds up no other call, and each has 30 seconds. Each provider asked learns the wallet's identity and the amount, so ask when the user wants a swap, not in the background.
-3. `Quoted` is a quote that passed the checks: signature, certificate and standing, that it answers this request, and the bounds on its timeout and confirmations. Judge its price yourself. `Refused` is the provider's own no: act on `code`, never on `reason`.
+1. `swapOffers` reads what a provider offers: its edges with their limits and indicative prices. Use it to choose whom to ask, and ignore an edge that is malformed or that you don't know. With `incomplete` true one of the provider's app records couldn't be read, so an offer may be missing. It tells the provider nothing.
+2. `swapQuote` with the identifiers to pay from and receive on, and the amount: the lockup's on a reverse swap, before your claim fee, and the invoice's on a submarine one. Ask several providers at once if you like: the wallet takes other calls while it waits for a provider's app records, Dispatch and quote. Only the first read of a provider's `identity.json` from its Homeserver, repeated at most every 10 minutes unless a check fails, holds them up. An app of the provider has 30 seconds, then the next one that offers the swap is asked. Cancelling the call ends the request, but the provider may have got it. Each provider asked learns the wallet's identity and the amount, so ask when the user wants a swap, not in the background.
+3. `Quoted` is a quote that passed the checks: signature, certificate and standing, that it answers this request, that it lasts at most 5 minutes, and the bounds on its timeout and confirmations. Judge its price yourself. `Refused` is the provider's own no: act on `code`, never on `reason`.
 4. With `confirmed` false, only the provider's Homeserver vouched for its app: ask the user to confirm before you commit, or leave the quote.
 5. `swapCommit` before the quote's `valid_until`, with `frame` and `checkedAt` as the record's `quote` and `quote_checked_at`, and `inviteCode` as its invite code. The code is a bearer secret: don't log it.
 
-A quote reserves nothing and is kept nowhere, so one you don't use needs no call.
+A quote reserves nothing and the wallet keeps none, so one you don't use needs no call. The provider keeps its own copy.
 
 ### Paying with a swap
 

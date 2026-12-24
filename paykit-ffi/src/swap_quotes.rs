@@ -8,27 +8,36 @@ use crate::relay::RelayClient;
 use crate::swap::{other_identity, reconciling, refuse_blocked, runs_swap};
 use crate::{NativeWallet, WalletError};
 use paykit_sdk::Paykit;
-use pubky_dispatch_client::app::{DispatchCopy, HomeserverCopy, Initiator, MayAct, PeerIdentity};
+use pubky_dispatch_client::app::{
+    AppError, DispatchAnswer, DispatchCopy, HomeserverCopy, HomeserverReader, IdentityLookup,
+    Initiator, MayAct, PeerIdentity, Refusal as AppRefusal,
+};
 use pubky_dispatch_client::approval::InboxHttp;
+use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_core::enc::{b64, hash};
 use pubky_dispatch_core::ident::invite_code_hash;
 use pubky_dispatch_core::json::parse_json;
 use pubky_dispatch_core::message::{Message, Sender};
 use pubky_dispatch_core::net::{check_url, UrlUse};
-use pubky_dispatch_core::records::{app_record_path, AppRecord, IdentityDoc};
+use pubky_dispatch_core::records::{app_record_path, AppRecord, IdentityDoc, IDENTITY_PATH};
 use pubky_dispatch_core::sig::SignedDoc;
 use pubky_dispatch_core::time::rfc3339;
 use reqwest::{header::CONTENT_TYPE, Method, StatusCode, Url};
 use serde_json::{Map, Value};
+use std::collections::{hash_map::Entry, HashMap};
 use std::{sync::Arc, time::Duration};
 use swap_protocol::client::check_certificate;
 use swap_protocol::frame::{authenticate_frame, FrameDoc, Reader, FRAME_KIND, FRAME_LABEL};
 use swap_protocol::kinds::{self, Dir, Kind, Quote, Refusal, Rfq, Sats};
 use swap_protocol::PROTOCOL;
+use tokio::task::JoinHandle;
 
 /// How long a provider has to answer an RFQ. It is told so in `respond_by`, and the request
 /// ends then.
 const ANSWER_LIMIT: Duration = Duration::from_secs(30);
+
+/// The longest a quote lasts, in seconds (`specs/swap/spec.md` Section 7.1 step 1).
+const QUOTE_LIFETIME_S: u64 = 300;
 
 /// The most bytes a quote frame takes (`specs/swap/spec.md` Section 4.2 step 0).
 const MAX_FRAME: usize = swap_protocol::frame::MAX_FRAME;
@@ -48,7 +57,8 @@ pub struct SwapOffer {
     /// The provider app that published it.
     pub app_id: Vec<u8>,
     /// Its `protocols.swap` member as JSON (`specs/swap/spec.md` Section 3): `edges`, with
-    /// their limits and indicative prices, `network` and `features`. Prices here bind nothing.
+    /// their limits and indicative prices, `network` and `features`, as the provider wrote it:
+    /// ignore an edge that is malformed or that you don't know. Prices here bind nothing.
     pub offer: String,
 }
 
@@ -58,6 +68,8 @@ pub struct SwapOffers {
     /// One per current app of the provider that takes quote requests over HTTPS, in the order
     /// of its `identity.json`. Empty when none does.
     pub offers: Vec<SwapOffer>,
+    /// Whether the record of another of its apps couldn't be read, so an offer may be missing.
+    pub incomplete: bool,
     /// Whether the provider's Dispatch confirmed its apps; see [`SwapQuote::confirmed`].
     pub confirmed: bool,
 }
@@ -206,7 +218,9 @@ fn current(doc: &IdentityDoc, app_id: &[u8; 16], cert: &[u8; 32]) -> Result<(), 
 /// The record at `app_id`'s path on `provider`'s Homeserver, if it may be used at `now`: it
 /// verifies for the provider, names the app of its path, comes from a current certificate that
 /// provides swaps and holds the permissions that takes (Section 2), and is within its lifetime
-/// (Dispatch spec 4.2, 4.3; Dispatch wire 3.2).
+/// (Dispatch spec 4.2, 4.3; Dispatch wire 3.2). No earlier record is kept to compare it with,
+/// so a Homeserver can serve an older one while that is live. It then names an endpoint or edges
+/// the provider withdrew, but can't make up a quote, which the provider signs itself.
 fn usable(
     provider: &[u8; 32],
     app_id: &[u8; 16],
@@ -248,17 +262,10 @@ fn confirmed(identity: &PeerIdentity) -> bool {
     matches!(identity.dispatch_copy, DispatchCopy::Read)
 }
 
-/// The provider's `identity.json`, read at most 10 minutes ago (Section 4.2 step 6), or now with
-/// `refresh`. One that is older and can't be read again judges nobody: it may still list an app
-/// the provider removed.
-async fn identity_of(
-    app: &mut Paykit,
-    provider: &[u8; 32],
-    refresh: bool,
-) -> Result<PeerIdentity, WalletError> {
-    let identity = app.app_mut().identity_of(provider, refresh).await?;
-    match identity.may_act(now_ms(app), Initiator::User, 0) {
-        MayAct::Now | MayAct::IfUserConfirms => Ok(identity),
+/// Refuse a copy that is more than 10 minutes old by now, or whose lookup didn't end.
+fn fresh(identity: &PeerIdentity, clock: &dyn Clock) -> Result<(), WalletError> {
+    match identity.may_act(clock.now_ms(), Initiator::User, 0) {
+        MayAct::Now | MayAct::IfUserConfirms => Ok(()),
         _ => Err(unanswered()),
     }
 }
@@ -295,12 +302,18 @@ async fn ask(client: &RelayClient, url: Url, frame: Vec<u8>) -> Result<Vec<u8>, 
     }
     let mut answer = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| unanswered())? {
-        if answer.len() + chunk.len() > MAX_FRAME {
+        if answer.len().saturating_add(chunk.len()) > MAX_FRAME {
             return Err(unusable());
         }
         answer.extend_from_slice(&chunk);
     }
     Ok(answer)
+}
+
+/// What reads a provider's documents beside the wallet's worker.
+struct Reads {
+    homeserver: Arc<dyn HomeserverReader>,
+    clock: Arc<dyn Clock>,
 }
 
 /// What a provider's app records offer, as read on one `identity.json`.
@@ -313,20 +326,83 @@ struct Found {
 
 /// The signed RFQ, and what checking its answer needs.
 struct Asked {
+    clock: Arc<dyn Clock>,
     frame: Vec<u8>,
     hash: [u8; 32],
     own: [u8; 32],
 }
 
 impl NativeWallet {
-    /// The offers `provider` publishes that are `wanted`, and whether its Dispatch confirmed its
-    /// apps. With none, the `identity.json` held is read again before the answer stands.
+    /// The first half of a lookup of the provider's `identity.json`, with what the rest
+    /// of it reads by: the copy held while it is under 10 minutes old, unless `refresh`, or the Homeserver's, with
+    /// the Dispatch's half to run beside the wallet's worker.
+    async fn begin_lookup(
+        &self,
+        provider: [u8; 32],
+        refresh: bool,
+    ) -> Result<(IdentityLookup, Reads), WalletError> {
+        let (lookup, reads) = self
+            .with_wallet(move |app| {
+                Box::pin(async move {
+                    let lookup = app
+                        .app_mut()
+                        .begin_identity_lookup(&provider, refresh)
+                        .await;
+                    let reads = Reads {
+                        homeserver: app.app().homeserver_reader(),
+                        clock: app.app().clock(),
+                    };
+                    Ok((lookup, reads))
+                })
+            })
+            .await?;
+        match lookup {
+            Ok(lookup) => Ok((lookup, reads)),
+            // Either nothing is held and nothing could be read, or the client refuses the
+            // identity for good, as one seen equivocating. Only the first is no answer.
+            Err(refused @ AppError::Refused(AppRefusal::NotNow(_))) => {
+                let read = reads.homeserver.get(provider, IDENTITY_PATH.into()).await;
+                Err(match read {
+                    Ok(Some(_)) => refused.into(),
+                    Ok(None) | Err(_) => unanswered(),
+                })
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Take the Dispatch's half of a lookup, which `dispatch` runs, or `identity` as it is
+    /// without one. The copy is then at most 10 minutes old (Section 4.2 step 6): one that is
+    /// older and couldn't be read again judges nobody, since it may still list an app the
+    /// provider removed.
+    async fn end_lookup(
+        &self,
+        identity: PeerIdentity,
+        dispatch: Option<JoinHandle<DispatchAnswer>>,
+        clock: &dyn Clock,
+    ) -> Result<PeerIdentity, WalletError> {
+        let identity = match dispatch {
+            None => identity,
+            Some(dispatch) => {
+                let answer = dispatch.await.map_err(|_| unanswered())?;
+                self.with_wallet(move |app| {
+                    Box::pin(async move { Ok(app.app_mut().finish_identity_lookup(answer).await?) })
+                })
+                .await?
+            }
+        };
+        fresh(&identity, clock)?;
+        Ok(identity)
+    }
+
+    /// The offers `provider` publishes that are `wanted`. With none, the `identity.json` held is
+    /// read again before the answer stands.
     async fn offers_of(
         &self,
         provider: [u8; 32],
         client: &RelayClient,
         wanted: impl Fn(&Offered) -> bool,
-    ) -> Result<(Vec<Offered>, bool), WalletError> {
+    ) -> Result<Found, WalletError> {
         let mut found = self.read_offers(provider, client, false).await?;
         found.offers.retain(&wanted);
         if found.offers.is_empty() && held(&found.identity) {
@@ -337,36 +413,45 @@ impl NativeWallet {
         if found.offers.is_empty() && found.unread {
             return Err(unanswered());
         }
-        Ok((found.offers, confirmed(&found.identity)))
+        Ok(found)
     }
 
-    /// Read the records on the runtime beside the wallet's worker, so a slow Homeserver holds up
-    /// no other call.
+    /// Read the records beside the wallet's worker, and beside the Dispatch's half of the lookup
+    /// (Dispatch spec 4.3, "No added latency"). They are judged once all is read, by the clock
+    /// then.
     async fn read_offers(
         &self,
         provider: [u8; 32],
         client: &RelayClient,
         refresh: bool,
     ) -> Result<Found, WalletError> {
-        let (identity, homeserver, now) = self
-            .with_wallet(move |app| {
-                Box::pin(async move {
-                    let identity = identity_of(app, &provider, refresh).await?;
-                    Ok((identity, app.app().homeserver_reader(), now_ms(app)))
-                })
-            })
-            .await?;
+        let (lookup, Reads { homeserver, clock }) = self.begin_lookup(provider, refresh).await?;
+        let dispatch = lookup.dispatch.map(tokio::spawn);
+        let mut read = HashMap::new();
+        for listed in &lookup.identity.doc.body().apps {
+            let path = app_record_path(&listed.app_id);
+            read.insert(listed.app_id, homeserver.get(provider, path).await);
+        }
+        let identity = self.end_lookup(lookup.identity, dispatch, &*clock).await?;
+        // The Dispatch's copy may be newer, and list another app.
+        for listed in &identity.doc.body().apps {
+            if let Entry::Vacant(entry) = read.entry(listed.app_id) {
+                let path = app_record_path(&listed.app_id);
+                entry.insert(homeserver.get(provider, path).await);
+            }
+        }
+        fresh(&identity, &*clock)?;
+        let now = clock.now_ms();
         let mut offers = Vec::new();
         let mut unread = false;
         for listed in &identity.doc.body().apps {
-            let path = app_record_path(&listed.app_id);
-            match homeserver.get(provider, path).await {
-                Ok(Some(bytes)) => offers.extend(
-                    usable(&provider, &listed.app_id, &bytes, &identity.doc, now)
+            match read.get(&listed.app_id) {
+                Some(Ok(Some(bytes))) => offers.extend(
+                    usable(&provider, &listed.app_id, bytes, &identity.doc, now)
                         .and_then(|record| Offered::read(&record, client)),
                 ),
-                Ok(None) => {}
-                Err(_) => unread = true,
+                Some(Ok(None)) => {}
+                Some(Err(_)) | None => unread = true,
             }
         }
         Ok(Found {
@@ -405,6 +490,7 @@ impl NativeWallet {
                     invite: None,
                 };
                 Ok(Asked {
+                    clock: app.clock(),
                     frame: serde_json::to_vec(&frame)
                         .map_err(|_| WalletError::invalid("request"))?,
                     hash: hash(&json),
@@ -416,70 +502,89 @@ impl NativeWallet {
     }
 
     /// Check `answer` as Section 4.2 says, then the quote against `rfq` and the bounds of
-    /// Section 5.
+    /// Section 5. What depends on the time is judged once nothing is left to read.
     async fn check_answer(
         &self,
         provider: [u8; 32],
-        rfq: Rfq,
-        asked: Asked,
+        rfq: &Rfq,
+        asked: &Asked,
         answer: Vec<u8>,
     ) -> Result<SwapQuoteAnswer, WalletError> {
-        self.with_wallet(move |app| {
-            Box::pin(async move {
-                let now = now_ms(app);
-                let reader = Reader::Owner {
-                    provider,
-                    rfq: asked.hash,
-                };
-                let frame =
-                    authenticate_frame(&answer, &asked.own, reader, now).map_err(|_| unusable())?;
-                let stands = |identity: &PeerIdentity| {
-                    let app_id = &frame.message().from.app_id;
-                    current(&identity.doc, app_id, &frame.cert().hash())
-                };
-                let mut identity = identity_of(app, &provider, false).await?;
-                if stands(&identity).is_err() && held(&identity) {
-                    identity = identity_of(app, &provider, true).await?;
-                }
-                let standing = stands(&identity);
-                let checked = frame.admit(standing).map_err(|_| unusable())?;
-                let body = Value::Object(checked.message.body.clone());
-                if checked.kind == Kind::Refusal {
-                    let refusal: Refusal =
-                        serde_json::from_value(body.clone()).map_err(|_| unusable())?;
-                    return Ok(SwapQuoteAnswer::Refused {
-                        code: body["code"].as_str().unwrap_or_default().to_owned(),
-                        reason: refusal.reason,
-                    });
-                }
-                let quote: Quote = serde_json::from_value(body.clone()).map_err(|_| unusable())?;
-                if quote.check_answers(&rfq).is_err()
-                    || quote.check_bounds().is_err()
-                    || !leaves_time(&quote)
-                    || quote.valid_until <= now / 1000
-                {
-                    return Err(unusable());
-                }
+        let clock = &*asked.clock;
+        let reader = Reader::Owner {
+            provider,
+            rfq: asked.hash,
+        };
+        let frame = authenticate_frame(&answer, &asked.own, reader, clock.now_ms())
+            .map_err(|_| unusable())?;
+        let stands = |identity: &PeerIdentity| {
+            let app_id = &frame.message().from.app_id;
+            current(&identity.doc, app_id, &frame.cert().hash())
+        };
+        let mut identity = self.identity_of(provider, false).await?;
+        if stands(&identity).is_err() && held(&identity) {
+            identity = self.identity_of(provider, true).await?;
+        }
+        let now = clock.now_ms();
+        if frame.cert().expired_at(now) {
+            return Err(unusable());
+        }
+        let standing = stands(&identity);
+        let checked = frame.admit(standing).map_err(|_| unusable())?;
+        let body = Value::Object(checked.message.body.clone());
+        if checked.kind == Kind::Refusal {
+            let refusal: Refusal = serde_json::from_value(body.clone()).map_err(|_| unusable())?;
+            // The type also reads a code that isn't a string.
+            let code = body.get("code").and_then(Value::as_str);
+            return Ok(SwapQuoteAnswer::Refused {
+                code: code.ok_or_else(unusable)?.to_owned(),
+                reason: refusal.reason,
+            });
+        }
+        let quote: Quote = serde_json::from_value(body.clone()).map_err(|_| unusable())?;
+        let now_s = now / 1000;
+        if quote.check_answers(rfq).is_err()
+            || quote.check_bounds().is_err()
+            || !leaves_time(&quote)
+            || quote.valid_until <= now_s
+            || quote.valid_until > now_s.saturating_add(QUOTE_LIFETIME_S)
+            // Nothing can be funded within no time.
+            || quote.fund_within_secs == 0
+        {
+            return Err(unusable());
+        }
+        // The record keeps the frame as it came, which `swap.list` returns it as, but for its
+        // bearer code (Section 6, "Kept messages"), which is outside the signed message.
+        let frame = match &checked.invite {
+            None => answer,
+            Some(code) => {
                 // A malformed code redeems nothing, and the commit would refuse it.
-                if let Some(code) = &checked.invite {
-                    invite_code_hash(code).map_err(|_| unusable())?;
-                }
-                // The record keeps the frame without its bearer code (Section 6, "Kept
-                // messages"), which is outside the signed message.
+                invite_code_hash(code).map_err(|_| unusable())?;
                 let mut frame: FrameDoc = parse_json(&answer).map_err(|_| unusable())?;
                 frame.invite = None;
-                Ok(SwapQuoteAnswer::Quoted {
-                    quote: SwapQuote {
-                        frame: b64(&serde_json::to_vec(&frame).map_err(|_| unusable())?),
-                        body: body.to_string(),
-                        checked_at: rfc3339(now),
-                        invite_code: checked.invite,
-                        confirmed: confirmed(&identity),
-                    },
-                })
-            })
+                serde_json::to_vec(&frame).map_err(|_| unusable())?
+            }
+        };
+        Ok(SwapQuoteAnswer::Quoted {
+            quote: SwapQuote {
+                frame: b64(&frame),
+                body: body.to_string(),
+                checked_at: rfc3339(now),
+                invite_code: checked.invite,
+                confirmed: confirmed(&identity),
+            },
         })
-        .await
+    }
+
+    /// The provider's `identity.json`, at most 10 minutes old, or read now with `refresh`.
+    async fn identity_of(
+        &self,
+        provider: [u8; 32],
+        refresh: bool,
+    ) -> Result<PeerIdentity, WalletError> {
+        let (lookup, Reads { clock, .. }) = self.begin_lookup(provider, refresh).await?;
+        let dispatch = lookup.dispatch.map(tokio::spawn);
+        self.end_lookup(lookup.identity, dispatch, &*clock).await
     }
 
     /// Refuse a quote request the wallet couldn't commit on, and name the provider's identity.
@@ -509,19 +614,21 @@ impl NativeWallet {
     /// `RetryLater` (`swap_quote_unanswered`) when it found no offer and a record, or a current
     /// `identity.json`, couldn't be read.
     pub async fn swap_offers(self: Arc<Self>, provider: String) -> Result<SwapOffers, WalletError> {
-        crate::runtime::run(move || async move {
+        crate::runtime::run_while_waited(move || async move {
             let provider = self.may_ask(provider).await?;
             let client = RelayClient::new(self.relays)?;
-            let (offers, confirmed) = self.offers_of(provider, &client, |_| true).await?;
+            let found = self.offers_of(provider, &client, |_| true).await?;
             Ok(SwapOffers {
-                offers: offers
+                incomplete: found.unread,
+                confirmed: confirmed(&found.identity),
+                offers: found
+                    .offers
                     .into_iter()
                     .map(|offered| SwapOffer {
                         app_id: offered.app_id.to_vec(),
                         offer: offered.json,
                     })
                     .collect(),
-                confirmed,
             })
         })
         .await
@@ -534,8 +641,12 @@ impl NativeWallet {
     /// identity, the amount and the direction. Nothing is reserved, kept or owed on either
     /// side.
     ///
-    /// Several providers can be asked at once; one that is slow holds up no other call. Each
-    /// has 30 seconds to answer.
+    /// Several providers can be asked at once: the wallet takes other calls while it waits for a
+    /// provider's quote, its app records and its Dispatch. Only the read of a provider's
+    /// `identity.json` from its Homeserver holds them up, at most once in 10 minutes unless a
+    /// check fails. An app of the provider has 30 seconds to answer, then the next one that offers
+    /// the swap is asked. A caller that stops waiting ends the request, though the provider may
+    /// have got it.
     ///
     /// Refused as invalid input for a request that isn't a swap edge; with `swap_not_offered`
     /// when no app of the provider offers it over HTTPS; with `RetryLater`
@@ -547,7 +658,7 @@ impl NativeWallet {
         provider: String,
         request: SwapQuoteRequest,
     ) -> Result<SwapQuoteAnswer, WalletError> {
-        crate::runtime::run(move || async move {
+        crate::runtime::run_while_waited(move || async move {
             let rfq = Rfq {
                 dir: if request.from == kinds::LIGHTNING {
                     Dir::Reverse
@@ -563,14 +674,18 @@ impl NativeWallet {
             let provider = self.may_ask(provider).await?;
             let client = RelayClient::new(self.relays)?;
             let takes = |offered: &Offered| offered.takes(&rfq);
-            let (offers, _) = self.offers_of(provider, &client, takes).await?;
-            let offered = offers
-                .into_iter()
-                .next()
-                .ok_or_else(|| own_failure(SWAP_NOT_OFFERED))?;
-            let asked = self.sign_rfq(provider, rfq.clone()).await?;
-            let answer = ask(&client, offered.url, asked.frame.clone()).await?;
-            self.check_answer(provider, rfq, asked, answer).await
+            let found = self.offers_of(provider, &client, takes).await?;
+            let mut answer = Err(own_failure(SWAP_NOT_OFFERED));
+            for offered in found.offers {
+                let asked = self.sign_rfq(provider, rfq.clone()).await?;
+                answer = ask(&client, offered.url, asked.frame.clone()).await;
+                // Another of its apps may answer where this one doesn't.
+                match answer {
+                    Err(WalletError::RetryLater { .. }) => {}
+                    answer => return self.check_answer(provider, &rfq, &asked, answer?).await,
+                }
+            }
+            answer.and(Err(unanswered()))
         })
         .await
     }
