@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use paykit_lib::collections::Collection;
 use paykit_lib::periods::{AnchoredRule, PeriodRef, Recurrence, Unit};
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
@@ -22,6 +23,7 @@ use super::{
     shown_generation,
 };
 use crate::common::{request_from, store, FinishRestore, World};
+use crate::not_here::moved_some;
 use crate::period_payments::{
     by_policy, by_user, february, january, march, monthly, subscribed_to,
 };
@@ -617,6 +619,32 @@ async fn test_billing_periods_confirmed_after_a_loss_wait_for_their_allowance() 
         .await
         .unwrap();
     assert!(matches!(by_hand, PayOutcome::Paid { .. }), "{by_hand:?}");
+    assert_eq!(executions(&w), 2);
+}
+
+#[tokio::test]
+async fn test_billing_periods_after_a_loss_go_by_their_own_date_where_records_were_moved() {
+    // The subscription is from before the loss and its request is more than 30 days old, in an
+    // account whose finished records were moved. Confirmed after the loss, it is paid
+    // automatically for a later period, which isn't old itself (Paykit spec 6.1, "Here
+    // counts" and "Not here").
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let (request, _) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
+    w.clock.advance_ms(60_000);
+    declare_loss(&w);
+    follow_loss(&mut wallet).await;
+    let paid = pay_over_the_doubt(&mut wallet, &request, january(), PayOptions::default()).await;
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+    moved_some(&mut wallet, Collection::PayerHistory).await;
+    into(&w, march());
+    wallet.receive(None).await.unwrap();
+    let automatic = by_policy(&mut wallet, &request, march()).await;
+    assert!(
+        matches!(automatic, Ok(PayOutcome::Paid { .. })),
+        "{automatic:?}"
+    );
     assert_eq!(executions(&w), 2);
 }
 

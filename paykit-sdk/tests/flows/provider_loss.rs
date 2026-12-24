@@ -1903,7 +1903,7 @@ async fn sale_status(shop: &Paykit, record: &[u8; 32]) -> paykit_sdk::PayeeStatu
 }
 
 /// Every payment the method carried out, repeats included.
-fn executions(w: &World) -> u64 {
+pub(crate) fn executions(w: &World) -> u64 {
     w.rail.all_executions().values().sum()
 }
 
