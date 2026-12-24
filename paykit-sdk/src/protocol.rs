@@ -62,7 +62,7 @@ use crate::pay::ListAsk;
 use crate::rail::Rail;
 use crate::receive::{self, Fail, QueuedAnswer};
 use crate::records::KeptMessage;
-use crate::requests::UnansweredCancellation;
+use crate::requests::OwnCancellation;
 use crate::state::{self, key, StateKey};
 
 /// The reason this app's client keeps for a later `block_floor` write it refused because it
@@ -1417,9 +1417,9 @@ pub(crate) fn restore_paykit_layer(
             | StateKey::Flagged
             | StateKey::StoredNote { .. }
             | StateKey::Taken(_) => continue,
-            // The client omits its kept batches on restore: no batch of the later write is
-            // kept by the restored app.
-            StateKey::HeldWrite { .. } => continue,
+            // The client omits its kept batches on restore: no batch of the later write, or of
+            // the user's cancellation, is kept by the restored app.
+            StateKey::HeldWrite { .. } | StateKey::CancellationBatch(_) => continue,
             // Only the original installation holds this duty. A restore reconciles its
             // shared end through the outgoing delivery notices.
             StateKey::OwedEnd(_) => continue,
@@ -1695,11 +1695,10 @@ pub(crate) fn restore_paykit_layer(
                 writes.push(LocalWrite::Put { key, value });
                 continue;
             }
-            // The client omits its kept batches on restore: the app judges the cancellation by
-            // the request record, once listed ([`crate::Paykit::finish_cancellations`]).
-            StateKey::UnansweredCancellation(_) => {
-                state::restored::<UnansweredCancellation>(&key, &value, &binder)
-                    .map_err(|_| unread())?;
+            // The restored app judges the cancellation by the request record, once listed
+            // ([`crate::Paykit::finish_cancellations`]).
+            StateKey::OwnCancellation(_) => {
+                state::restored::<OwnCancellation>(&key, &value, &binder).map_err(|_| unread())?;
                 writes.push(LocalWrite::Put { key, value });
                 continue;
             }
@@ -2576,7 +2575,7 @@ pub(crate) fn restore_paykit_layer(
 ///
 /// - every stop it keeps: a payee's cancellation not yet placed in its request record
 ///   (Paykit spec 8.1), a counterparty's Allowance end not yet placed in its record
-///   (Paykit spec 8.3) and its own cancellation of a subscription whose batch got no answer
+///   (Paykit spec 8.3) and its user's cancellation of a subscription, not recorded yet
 ///   (Paykit spec 8.2);
 /// - every Allowance it removed from its consent list, which stays removed for good (the
 ///   consent list, Paykit spec 8.3);
@@ -2607,14 +2606,14 @@ fn keep_installation_stops(
             .iter()
             .any(|w| matches!(w, LocalWrite::Put { key, .. } if key.as_slice() == at))
     };
-    let cancellations = key::UNANSWERED_CANCELLATIONS;
+    let cancellations = key::OWN_CANCELLATIONS;
     for prefix in [key::KEPT_CANCELLATIONS, key::ALLOWANCE_ENDS, cancellations] {
         for (at, value) in restoring
             .previous_local_scan(prefix.as_bytes())
             .map_err(|_| "the installation's kept stops cannot be read")?
         {
             if prefix == cancellations {
-                state::restored::<UnansweredCancellation>(&at, &value, binder).map(drop)
+                state::restored::<OwnCancellation>(&at, &value, binder).map(drop)
             } else {
                 state::restored::<KeptMessage>(&at, &value, binder).map(drop)
             }
@@ -5329,30 +5328,28 @@ mod receive_tests {
         )
     }
 
-    /// The payer's own cancellation of bob's request `[4; 32]` left without an answer binds to
-    /// the record of that request alone, and only whole.
+    /// The user's cancellation of bob's request `[4; 32]`, not recorded yet, binds to the
+    /// record of that request alone, and only whole.
     #[test]
-    fn test_protocol_restore_binds_an_unanswered_cancellation_to_its_record() {
+    fn test_protocol_restore_binds_the_users_cancellation_to_its_record() {
         let alice = Party::new("alice", "wallet", &["paykit_pay", "paykit_contacts"]);
         let bob = Party::new("bob", "shop", &["paykit_request", "paykit_settlements"]);
-        let left = UnansweredCancellation {
+        let left = OwnCancellation {
             payee: bob.id(),
             request_hash: [4; 32],
             reason: Some("too many bills".into()),
-            batch: [7; 16],
         };
         let value = state::encode(&left).unwrap();
         let target = ActivityTarget::payer(natural_key::request_record(&bob.id(), &[4; 32]));
         let record = fake_key(&alice, &target.record_target());
-        let at = key::unanswered_cancellation(&record);
-        let restores = |at: &str, value: &[u8]| {
-            restores::<UnansweredCancellation>(&alice, at.as_bytes(), value)
-        };
+        let at = key::own_cancellation(&record);
+        let restores =
+            |at: &str, value: &[u8]| restores::<OwnCancellation>(&alice, at.as_bytes(), value);
         assert!(restores(&at, &value));
-        assert!(!restores(&key::unanswered_cancellation(&[9; 32]), &value));
+        assert!(!restores(&key::own_cancellation(&[9; 32]), &value));
         assert!(!restores(&key::owed_end(&record), &value));
         let mut partial: serde_json::Value = serde_json::from_slice(&value).unwrap();
-        partial["d"].as_object_mut().unwrap().remove("batch");
+        partial["d"].as_object_mut().unwrap().remove("request_hash");
         assert!(!restores(&at, &serde_json::to_vec(&partial).unwrap()));
     }
 

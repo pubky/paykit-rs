@@ -840,7 +840,7 @@ today:
   `Refusal::HeldAfterRestore` and paid with the user's confirmation;
 - an Allowance not resumed after the restore, refused with
   `HeldForUserReason::AllowanceNotResumedAfterRestore` (Resuming an Allowance
-  after a restore).
+  after a restore or a provider loss).
 A missing receipt or an unavailable provider can leave the outcome unresolved.
 Read `Paykit::notices()` after the first receive and on subsequent loads. A
 `PossiblyDelivered` notice identifies an outgoing message whose recipient may
@@ -975,17 +975,12 @@ installed wallet still has that proof and its later ledger, reconciliation
 counts the outstanding reservations. Show the existing consent prompt if the
 restored Allowance requires confirmation.
 
-After a provider loss, an Allowance the user confirmed before the loss pays
-nothing automatically. A user who wants automatic payments again ends that
-Allowance and creates a new one with the counterparty. It also asks with
-`AllowanceConfirmationNeeded`: confirming is recorded and writes its grant again,
-but in this version automatic payments under it don't resume, since its usage needs
-a repair this version doesn't make. They answer `HeldForUser` with
-`AllowanceNotResumed` (code `allowance_not_resumed`); don't
-offer confirming as the way to resume, and don't ask the user to confirm again.
-When the regrant's reply is lost, calling `confirm_allowance_executor` again lands
-the kept regrant, and `resume_allowance_executor` then answers `AllowanceNotResumed`
-too: stop retrying, since no wait clears it.
+After a provider loss, an Allowance granted before the loss pays nothing
+automatically until its user confirms a resume, as after a restore: its view shows
+`resume_needed`, and a payment and the executor's grant both answer `HeldForUser`
+with `AllowanceNotResumedAfterRestore`. One confirmation resumes it for requests
+that come after the loss (After a provider loss, in Resuming an Allowance after a
+restore or a provider loss).
 A one-time request created before the block floor rewritten after the loss is
 paid only by hand, under an Allowance or not (Paykit spec 8.1, 8.3).
 
@@ -1192,7 +1187,10 @@ tell that nothing was paid (Paykit spec 7.1).
 
 When the call fails and the error's `kept_batch()` names a batch, don't call it again: this
 wallet starts no payment of the subscription any more, and `receive` or `resume_payments`
-finishes the cancellation, with nothing to ask the user. Until it is recorded, the
+finishes the cancellation, with nothing to ask the user. The same holds when the app ends
+during the call, or the store can't tell whether it kept the cancellation: read the
+request again, and while it shows `RequestStatus::Cancelled`, the cancellation goes on by
+itself. After any other error the call changed nothing. Until it is recorded, the
 subscription shows `RequestStatus::Cancelled` with no `stopped_by`, and another of the
 user's wallets may still pay it. Show that state as being cancelled, not as done, until
 `stopped_by` is set. A `PaykitError::Conflict` means that the user's other wallets kept
@@ -1567,7 +1565,7 @@ Paykit's local state carries a schema version, 8 in this release. State of anoth
 
 A store failure while the restore reads the installation comes as that store failure (a `Storage` failure in the wallet bindings), and the same restore may be retried. Neither answer tells state of another version from damaged state.
 
-### Resuming an Allowance after a restore
+### Resuming an Allowance after a restore or a provider loss
 
 A restored app that executes an Allowance pays nothing automatically under it until it can account for every attempt since the backup. Where the payment method keeps a complete history that survives the restore, the restored state holds no earlier resume confirmation, and the ledger's continuation since the backup can be verified, that history answers and nothing is asked. Otherwise the user confirms a resume, with a complete history too (Paykit spec 8.3, Resuming on confirmation). The Allowance's view shows `resume_needed` from local state, and a payment under it is refused with `HeldForUserReason::AllowanceNotResumedAfterRestore`.
 
@@ -1581,6 +1579,28 @@ Call `allowance_resume(record)`. It reads the own `identity.json`, the Allowance
 In the wallet bindings, `allowanceResume(record)` answers `AllowanceResume.Offered` with an `offer` (its `usage`, `confirmsAllowance` and an opaque `token`) or `AllowanceResume.NotOffered` with a `ResumeUnavailable` reason. Pass `offer.token` unchanged to `confirmAllowanceResume(token, true)` once the user confirms; it answers `ResumeOutcome.Resumed` or `ResumeOutcome.Changed` with what stands now. `AllowanceView.resumeNeeded` is the view's flag.
 
 Every later restore asks again; attempts counted spent before stay spent. After the resume, another installation of the same App ID can still write: an attempt it makes stays reserved until it is `done`. If it moves the ledger on by more than one write before this app reads it, the payment is refused with `AllowanceNotResumedAfterRestore` again and a new resume is offered. This release offers a resume only while the Allowance record is the exact write the backup kept: any later write of it answers `GrantChanged`.
+
+#### After a provider loss
+
+An app that executes an Allowance keeps its own record of what it paid when the identity's provider is lost, so it can go on. The calls are the same: `resume_needed` is set, `allowance_resume` offers the figures, and `confirm_allowance_resume` takes the user's one confirmation, which covers a `missed` item or an unclean restore too (`confirms_allowance`). What differs:
+
+- `offer.usage` counts everything this app's own state shows: the ledger it accepted last, each ledger write it prepared whose result it never learned, and each attempt in its journal. What the new provider holds only adds. An attempt still open at the loss is counted spent, for good, and the ledger lists it as paid from then on. Its request isn't shown as paid for that.
+- The confirmation writes: the app's grant and that ledger, together. If the answer is lost, call `confirm_allowance_resume` again with the same offer: it answers `Resumed` once the first one is known to have applied, and nothing is written twice. One that reaches the service only later, after a minute, a period's end or the Allowance's expiry, is refused: `Changed` then has the figures to show again, or says why none are.
+- `AllowanceExecutionHeld` from `allowance_resume` means that the record or its ledger can't be written over yet. Where `divergent_records` lists one of them, show it and confirm it first. Where it stays after further reads, as with an Allowance record another app of the identity brought that this one never held, the user ends the Allowance and sets up a new one.
+- Automatic payment goes on for requests that come after the loss. One from before it stays with the user. So does a Billing Period of a subscription accepted before it, until the user goes on with that subscription by paying one of its periods by hand (Possible payment before a provider loss).
+- Say in the prompt that a payment another copy of this app made shortly before the loss may not be in the figures. New payments stay within the limits.
+- Only the payment method's own lookups answer afterwards, never the wallet's complete history: a method that keeps no lasting history gets `NoLastingLookups`.
+
+`NotOffered` is final here with these reasons:
+
+- `ProviderLoss`: this copy can't tell what was spent, since it was restored and not resumed before the loss, or another copy of the app was resumed after it.
+- `GrantChanged`: the record holds another grant or write than the one this copy's figures are of, as when another copy was resumed after an earlier loss.
+- `NoExecutorState`: this app holds no state of its own to go on from.
+- `NoLastingLookups`: as above.
+
+`resume_needed` is then false, and a payment and `resume_allowance_executor` still answer `AllowanceNotResumedAfterRestore`, which no retry clears: show the reason, and offer the user to end the Allowance and set up a new one.
+
+An Allowance accepted before the loss but never granted here has nothing to resume. `resume_needed` is false, and a payment and `resume_allowance_executor` answer `Refusal::NotAutomatic`, which no retry clears either: the user ends it and sets up a new one, or pays by hand.
 
 ### Possible payment before a provider loss
 
@@ -1815,7 +1835,7 @@ The method declares `payment_time_tolerance_ms` with its declaration. The payee 
 | `Refusal::Cancelled` | Show that the request has already been cancelled. |
 | `Refusal::AllowanceEnded` | Show the stop and close actions on this Allowance. It is final: a scheduler stops paying under it and does not retry. |
 | `Refusal::AllowanceConflicted` | Show the conflict and close actions on this Allowance. It is final: a scheduler stops paying under it and does not retry. |
-| `Refusal::AllowanceConfirmationNeeded` | Automatic payment under the named Allowance waits for the user, after a missed item, or a restore until it is judged clean or the user confirms. The Allowance's `confirmation_needed` shows the same. Show the counterparty, terms and executor. In Rust, confirm with the refusal's `hold` or the displayed view's `hold`. A binding host gets only the `record` in the refusal. Read `allowance(record)` for the view to show, then pass that view's `hold` to `confirm_allowance_executor(hold, true)` once the user confirms. If that call answers `NotNow`, keep the confirmation with that `hold` and call it again later. If it answers `AllowanceConfirmationNeeded` again, a newer restore, missed item or provider loss has set another hold: show the Allowance again and ask the user again. After a provider loss it also names an Allowance the user confirmed before the loss: confirming writes its grant again, but automatic payments under it don't resume in this version. A Billing Period paid under it and `resume_allowance_executor` then answer `HeldForUser` with `AllowanceNotResumed` (code `allowance_not_resumed`), as confirming again can, and no retry clears it: offer the user to end the Allowance and set up a new one; it can still be paid by hand. |
+| `Refusal::AllowanceConfirmationNeeded` | Automatic payment under the named Allowance waits for the user, after a missed item, or a restore until it is judged clean or the user confirms. The Allowance's `confirmation_needed` shows the same. Show the counterparty, terms and executor. In Rust, confirm with the refusal's `hold` or the displayed view's `hold`. A binding host gets only the `record` in the refusal. Read `allowance(record)` for the view to show, then pass that view's `hold` to `confirm_allowance_executor(hold, true)` once the user confirms. If that call answers `NotNow`, keep the confirmation with that `hold` and call it again later. If it answers `AllowanceConfirmationNeeded` again, a newer restore, missed item or provider loss has set another hold: show the Allowance again and ask the user again. An Allowance granted before a provider loss answers `HeldForUser` with `AllowanceNotResumedAfterRestore` instead. |
 | `Refusal::CreditHistoryLost` | Show that credit is held because the prior credit history is unavailable. |
 | `Refusal::AlreadyPaid` | Show the existing paid state. |
 | `Refusal::BeingHandledByOtherWallet` | Show that another own wallet holds the attempt. Once that attempt is orphaned, the payment is refused `Refusal::MayBePaid` without a doubt (`may_be_paid_reconcile`) instead, and the request shows `RequestStatus::MayBePaid`. Once that attempt is reconciled as not paid, a request past its deadline is then refused `Refusal::DeadlinePassed`, after the user confirms any doubt that remains. |
@@ -1962,8 +1982,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `cancellation_order_unknown` | `HeldForUserReason::CancellationOrderUnknown` | `NeedsUser` | After a provider loss the order of this request's cancellations is unknown: show it for that request; the loss steps decide it. |
 | `publication_conflict` | `HeldForUserReason::PublicationConflict` | `NeedsUser` | Writes conflict at one publication counter for this recipient: publication to it is held while the other app's write stands, until a write of the bound publisher replaces it. Show it for that recipient. |
 | `record_unreadable` | `HeldForUserReason::RecordUnreadable` | `NeedsUser` | One held record doesn't read: show it for that request; it goes on once the record is rewritten or recovered. |
-| `allowance_not_resumed` | `HeldForUserReason::AllowanceNotResumed` | `NeedsUser` | After a provider loss this version doesn't resume automatic payments under the Allowance: offer the user to end it and set up a new one; it can still be paid by hand. |
-| `allowance_not_resumed_after_restore` | `HeldForUserReason::AllowanceNotResumedAfterRestore` | `NeedsUser` | After a restore this installation can't account for the Allowance's attempts since the backup. Read `allowance_resume(record)` (`allowanceResume` in the wallet bindings): where a resume is offered, show its figures and confirm it on the user's confirmation (Resuming an Allowance after a restore). Where it isn't, show the reason: the user ends the Allowance and sets up a new one, or pays by hand. Don't ask the user to confirm the Allowance itself. |
+| `allowance_not_resumed_after_restore` | `HeldForUserReason::AllowanceNotResumedAfterRestore` | `NeedsUser` | After a restore this installation can't account for the Allowance's attempts since the backup, or a provider loss came since the Allowance's grant. Read `allowance_resume(record)` (`allowanceResume` in the wallet bindings): where a resume is offered, show its figures and confirm it on the user's confirmation (Resuming an Allowance after a restore or a provider loss). Where it isn't, show the reason: the user ends the Allowance and sets up a new one, or pays by hand. Don't ask the user to confirm the Allowance itself. |
 | `allowance_execution_held` | `HeldForUserReason::AllowanceExecutionHeld` | `NeedsUser` | This app's execution of the Allowance is held, as the message names: take it up with `resumeAllowanceExecutor` where this app should execute it, show the Allowance record for the user to confirm, or offer payment by hand. |
 | `recovery_needed` | a `RecoveryReason` the bindings don't know | `Recovery` | Show `reason()` and follow the recovery steps. |
 | `already_accepted` | `Refusal::AlreadyAccepted` | `NotSent` | The one-time request or the Allowance proposal is accepted already: offer to cancel the request or to end the Allowance. |

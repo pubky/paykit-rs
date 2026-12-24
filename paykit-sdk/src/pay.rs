@@ -2943,9 +2943,11 @@ impl Paykit {
     /// [`Refusal::ScopeMissing`] stops it
     /// until the signer renews this app's certificate with the scope;
     /// [`Refusal::AllowanceConfirmationNeeded`] waits for the
-    /// user ([`Paykit::confirm_allowance_executor`]); [`Refusal::NotNow`] waits for a later
-    /// read or answer, such as an unblock of the counterparty, except after a provider loss
-    /// once the user confirmed again, which this version doesn't lift (its reason says so).
+    /// user ([`Paykit::confirm_allowance_executor`]);
+    /// [`crate::HeldForUserReason::AllowanceNotResumedAfterRestore`] waits for the user to
+    /// confirm a resume, or to end the Allowance where none is offered
+    /// ([`Paykit::allowance_resume`]); [`Refusal::NotNow`] waits for a later read or answer,
+    /// such as an unblock of the counterparty.
     pub async fn pay_under_allowance(
         &mut self,
         request: &RequestRef,
@@ -7109,7 +7111,7 @@ impl Paykit {
                 let key = self
                     .app
                     .record_key(&list_target(&list.payee, &list.app_id))?;
-                conditions.push(Condition::RecordVersion { key, version });
+                conditions.push(self.list_condition(key, &list, version).await?);
                 entry.destination.single_use.then_some(list)
             }
             None => None,

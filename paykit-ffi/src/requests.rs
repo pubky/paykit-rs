@@ -530,7 +530,9 @@ impl NativeWallet {
     /// as a status, and ask the user nothing: a payment already handed to the method goes on
     /// to its outcome, and its proof counts. When the call fails with a kept batch, don't
     /// call it again: the subscription shows `Cancelled`, this app starts no payment of it,
-    /// and `receive` or `resume_payments` finishes the cancellation.
+    /// and `receive` or `resume_payments` finishes the cancellation. The same holds when the
+    /// app ends during the call, or the store can't tell whether it kept the cancellation,
+    /// and the subscription then shows `Cancelled`.
     pub async fn cancel_request(
         &self,
         id: RequestId,

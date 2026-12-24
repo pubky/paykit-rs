@@ -33,7 +33,7 @@ use pubky_dispatch_client::app::{
     claim_conflict, AppError, Delivery, FeedPosition, KeptBatchStatus, KeptReason, OpBatch,
     OutgoingMessage, RecordContent, RecordRead, UndeliverableReason,
 };
-use pubky_dispatch_client::error::ClientError;
+use pubky_dispatch_client::error::{ClientError, StoreError};
 use pubky_dispatch_core::claims::{ClaimStatus, Outcome};
 use pubky_dispatch_core::enc::serde_b64;
 use pubky_dispatch_core::http::ErrorCode;
@@ -52,7 +52,9 @@ use crate::publish::offers::OfferNamed;
 use crate::rail::ProofCheck;
 use crate::receipts::{displayed_receipt, received_receipt, ReceiptDetails, ReceivedReceipt};
 use crate::receive::KEPT_MESSAGE_MS;
-use crate::records::{compare_received, conflict, first_received, KeptMessage, ReceivedAt};
+use crate::records::{
+    compare_received, conflict, first_received, KeptMessage, ReceivedAt, WrittenWith,
+};
 use crate::settlements::{SettlementCredit, SettlementWrite};
 use crate::state::{key, Tx};
 
@@ -92,19 +94,19 @@ impl RequestRef {
     }
 }
 
-/// This app's cancellation of a subscription whose batch got no answer (`uc/<record key>`):
-/// the batch may still be refused, and the request stays cancelled for the user all the same
-/// ([`Paykit::finish_cancellations`]; Paykit spec 8.2, "Ending").
+/// The user's cancellation of a subscription, not recorded yet (`uc/<record key>`): written
+/// before the batch that records it is submitted, and gone in the commit that applies it.
+/// Whatever cuts the call off or becomes of its batch, the request stays cancelled for the
+/// user ([`Paykit::finish_cancellations`]; Paykit spec 8.2, "Ending"). The batch's ID, while
+/// the client keeps one, is beside it ([`key::cancellation_batch`]).
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct UnansweredCancellation {
+pub(crate) struct OwnCancellation {
     #[serde(with = "serde_b64")]
     pub(crate) payee: [u8; 32],
     #[serde(with = "serde_b64")]
     pub(crate) request_hash: [u8; 32],
     pub(crate) reason: Option<String>,
-    #[serde(with = "serde_b64")]
-    pub(crate) batch: [u8; 16],
 }
 
 /// A request to send (Paykit wire 4.5): one-time, or recurring with a
@@ -2317,9 +2319,10 @@ impl Paykit {
                     signed,
                     &target,
                     Role::Cancellation,
-                    Vec::new(),
-                    &[],
-                    tx.into_writes(),
+                    WrittenWith {
+                        local: tx.into_writes(),
+                        ..WrittenWith::default()
+                    },
                 )
             })
             .await
@@ -2485,9 +2488,9 @@ impl Paykit {
     }
 
     /// Whether this app keeps a payee's cancellation that stops the request record at
-    /// `target`, the kept-copy stop (Paykit spec 8.1), or its own of a subscription whose
-    /// batch got no answer ([`Paykit::own_cancellation_kept`]): read by every path that makes
-    /// a new attempt on the request, so a stop not yet placed in the record still refuses it,
+    /// `target`, the kept-copy stop (Paykit spec 8.1), or its user's of a subscription,
+    /// not recorded yet ([`Paykit::own_cancellation_kept`]): read by every path that makes a
+    /// new attempt on the request, so a stop not yet placed in the record still refuses it,
     /// and before a repeat. A Billing Period's automatic handoff reads the two apart
     /// ([`Paykit::automatic_period_condition`]): only the payee's may cross a first one.
     pub(crate) async fn kept_stop(&self, target: &ActivityTarget) -> Result<bool> {
@@ -2495,39 +2498,59 @@ impl Paykit {
             || self.kept_stop_message(target).await?.is_some())
     }
 
-    /// Whether this app keeps its own cancellation of the subscription whose request record
-    /// is at `target`, from a batch that got no answer until the record shows the request
+    /// Whether this app keeps its user's cancellation of the subscription whose request record
+    /// is at `target`, from before its batch is submitted until the record shows the request
     /// ended (Paykit spec 8.2, "Ending").
     pub(crate) async fn own_cancellation_kept(&self, target: &ActivityTarget) -> Result<bool> {
-        self.local_holds(&key::unanswered_cancellation(&self.activity_key(target)?))
+        self.local_holds(&key::own_cancellation(&self.activity_key(target)?))
             .await
     }
 
-    /// Finish this app's own cancellations of subscriptions whose batch got no answer (Paykit
-    /// spec 8.2, "Ending"), after each receive and at a resume. While the client keeps the
-    /// batch, or the app doesn't hold the request record, the cancellation waits. Then the
-    /// record decides, whatever became of the batch: a request still running is cancelled
-    /// again, with nothing told to the user. One that fails now stays for the next run. Only
-    /// a request found cancelled or rejected ends it, and until then it refuses every new
+    /// The ID of the batch of the user's cancellation at `record_key` the client keeps now,
+    /// from the marker beside it ([`crate::records::id_kept_at`]). The client removes the
+    /// marker only with a batch that applies, so one whose batch ended any other way goes
+    /// here: the next batch needs its key free.
+    async fn cancellation_batch(&mut self, record_key: &[u8; 32]) -> Result<Option<[u8; 16]>> {
+        let marker = key::cancellation_batch(record_key);
+        let Some(id) = self.local_get::<[u8; 16]>(&marker).await? else {
+            return Ok(None);
+        };
+        if matches!(
+            self.app.kept_batch(id).await?,
+            Some(KeptBatchStatus::Kept { .. })
+        ) {
+            return Ok(Some(id));
+        }
+        self.local_delete(&marker).await?;
+        Ok(None)
+    }
+
+    /// Finish the user's cancellations of subscriptions not recorded yet (Paykit spec 8.2,
+    /// "Ending"), after each receive and at a resume: the call was cut off, before its batch
+    /// was kept or after, or the batch got no answer. While the client keeps the batch, or
+    /// the app doesn't hold the request record, the cancellation waits. Then the record
+    /// decides, whatever became of the batch: a request still running is cancelled again,
+    /// with nothing told to the user. One that fails now stays for the next run. Only a
+    /// request found cancelled or rejected ends it, and until then it refuses every new
     /// attempt ([`Paykit::kept_stop`]).
     async fn finish_cancellations(&mut self) -> Result<()> {
-        let prefix = key::UNANSWERED_CANCELLATIONS;
-        for (rest, left) in self.local_scan::<UnansweredCancellation>(prefix).await? {
+        for (_, own) in self
+            .local_scan::<OwnCancellation>(key::OWN_CANCELLATIONS)
+            .await?
+        {
             let request = RequestRef {
-                payee: left.payee,
-                request_hash: left.request_hash,
+                payee: own.payee,
+                request_hash: own.request_hash,
             };
-            let batch = self.app.kept_batch(left.batch).await?;
-            if matches!(batch, Some(KeptBatchStatus::Kept { .. }))
-                || !self.held_as_recurring(&request.record()).await?
+            let target = request.record();
+            let record_key = self.activity_key(&target)?;
+            if self.cancellation_batch(&record_key).await?.is_some()
+                || !self.held_as_recurring(&target).await?
             {
                 continue;
             }
-            match on_heap(|| self.cancel_recorded(&request, left.reason)).await {
-                Ok(_) | Err(PaykitError::Refused(Refusal::Cancelled | Refusal::Rejected)) => {
-                    self.local_delete(&format!("{prefix}{rest}")).await?;
-                }
-                Err(error) => crate::pay::unless_stop(error)?,
+            if let Err(error) = on_heap(|| self.cancel_recorded(&request, own.reason)).await {
+                crate::pay::unless_stop(error)?;
             }
         }
         Ok(())
@@ -2571,7 +2594,7 @@ impl Paykit {
         Ok(copies)
     }
 
-    /// Finish this app's own cancellations left without an answer
+    /// Finish the user's cancellations not recorded yet
     /// ([`Paykit::finish_cancellations`]), then place every kept cancellation of a payee
     /// whose request record this app holds, each as a later write of its own with the kept
     /// copy dropped (Paykit spec 8.1). Run after each receive and at a resume; a payee's is
@@ -2832,10 +2855,9 @@ impl Paykit {
             .await?;
         // A cancellation kept for the request and not placed yet is a cancellation all the
         // same (Paykit spec 8.1), a subscription's included (Paykit spec 8.2), read with a
-        // restore's check; so is the payer's own of a subscription whose batch got no
-        // answer. A subscription that has ended is a view of the time (Paykit spec 8.2), so
-        // a stop, the restore's hold and the deny list override it as they do an open
-        // request's status.
+        // restore's check; so is the user's own of a subscription, not recorded yet. A
+        // subscription that has ended is a view of the time (Paykit spec 8.2), so a stop, the
+        // restore's hold and the deny list override it as they do an open request's status.
         let live = |status: &RequestStatus| {
             matches!(
                 status,
@@ -3376,10 +3398,17 @@ impl Paykit {
     /// ([`crate::PeriodView::may_be_paid`]). An attempt of this app's own that still waits
     /// before its handoff is written `failed` (Paykit spec 8.1, "Messages that cross"). When
     /// the record or a claim the cancellation is conditioned on changed meanwhile, both are
-    /// read and it is tried again, 3 times in all. When it gets no answer, the error names
-    /// the batch kept ([`PaykitError::kept_batch`]) and the call isn't made again: the
-    /// request shows [`RequestStatus::Cancelled`], no payment of it starts from this app, and
-    /// [`Paykit::receive`] and [`Paykit::resume_payments`] finish the cancellation.
+    /// read and it is tried again, 3 times in all.
+    ///
+    /// This app keeps the user's cancellation of a subscription from before its batch goes
+    /// until it is recorded. When the batch gets no answer, the error names it
+    /// ([`PaykitError::kept_batch`]) and the call isn't made again: the request shows
+    /// [`RequestStatus::Cancelled`], no payment of it starts from this app, and
+    /// [`Paykit::receive`] and [`Paykit::resume_payments`] finish the cancellation. The same
+    /// holds when the call is cut off or the app ends before it returns, also before the
+    /// batch went, since the user asked to cancel, and when the store fails and can't tell
+    /// whether it kept the batch: the request's view then shows which. After any other error
+    /// the call changed nothing: an earlier call's cancellation still to be finished stays so.
     ///
     /// # Errors
     ///
@@ -3401,17 +3430,28 @@ impl Paykit {
         on_heap(|| self.cancel_recorded(request, reason)).await
     }
 
-    /// [`Paykit::cancel_request`], once the records are known. A subscription's cancellation
-    /// whose batch gets no answer is kept ([`UnansweredCancellation`]), to be finished later.
+    /// [`Paykit::cancel_request`], once the records are known. What an error leaves of the
+    /// user's cancellation of a subscription ([`OwnCancellation`], which
+    /// [`Paykit::answer_request`] writes before its batch):
+    ///
+    /// - the batch is kept, or the store can't tell: all of it, to be finished later;
+    /// - the request is cancelled or rejected already: nothing;
+    /// - any other, after which nothing of the call can apply: what the call found, so none
+    ///   of its own, and an earlier call's still to be finished.
     async fn cancel_recorded(
         &mut self,
         request: &RequestRef,
         reason: Option<String>,
     ) -> Result<String> {
         let target = request.record();
+        let record_key = self.activity_key(&target)?;
+        let own = key::own_cancellation(&record_key);
+        let found = self.local_holds(&own).await?;
         let mut tries = 0;
-        let answered = loop {
+        let error = loop {
             tries += 1;
+            // An earlier call's, which the client sends again before this one's.
+            let earlier = self.cancellation_batch(&record_key).await?.is_some();
             // The answer's future goes on the heap, as `receive`'s does: it nests deep.
             let answered = on_heap(|| {
                 self.answer_request(
@@ -3423,31 +3463,51 @@ impl Paykit {
                 )
             })
             .await;
+            let error = match answered {
+                Ok((msg_id, _)) => {
+                    // The cancellation is recorded: whatever this meets isn't the call's
+                    // error, and a resume writes what it leaves.
+                    let _ = on_heap(|| self.end_attempts_before_handoff(request)).await;
+                    return Ok(msg_id);
+                }
+                Err(error) => error,
+            };
+            if matches!(
+                error,
+                PaykitError::Refused(Refusal::Cancelled | Refusal::Rejected)
+            ) {
+                // The request has ended: nothing is left to finish.
+                let mut tx = Tx::default();
+                tx.delete(&own)
+                    .delete(&key::cancellation_batch(&record_key));
+                self.local_commit(tx).await?;
+                return Err(error);
+            }
+            // The marker tells of a batch the error doesn't name, an earlier call's; read
+            // last, since it goes with a batch refused for good.
+            if error.kept_batch().is_some()
+                || matches!(
+                    error,
+                    PaykitError::Client(AppError::Store(StoreError::Unknown))
+                )
+                || self.cancellation_batch(&record_key).await?.is_some()
+            {
+                return Err(error);
+            }
             // The record, read again by then, or a dropped period's claim changed meanwhile:
             // a subscription is cancelled whatever they hold now (Paykit spec 8.2, "Ending").
-            let again = matches!(answered, Err(PaykitError::Conflict(_)))
+            // An earlier call's batch that ended refused within this try blocked this one's.
+            let again = (earlier || matches!(error, PaykitError::Conflict(_)))
                 && tries < WRITE_TRIES
                 && self.held_as_recurring(&target).await?;
             if !again {
-                break answered;
+                break error;
             }
         };
-        let kept = answered.as_ref().err().and_then(PaykitError::kept_batch);
-        if let (Some(batch), true) = (kept, self.held_as_recurring(&target).await?) {
-            let left = UnansweredCancellation {
-                payee: request.payee,
-                request_hash: request.request_hash,
-                reason,
-                batch,
-            };
-            let at = key::unanswered_cancellation(&self.activity_key(&target)?);
-            self.local_put(&at, &left).await?;
+        if !found && self.local_holds(&own).await? {
+            self.local_delete(&own).await?;
         }
-        let msg_id = answered?.0;
-        // The cancellation is recorded: whatever this meets isn't the call's error, and a
-        // resume writes what it leaves.
-        let _ = on_heap(|| self.end_attempts_before_handoff(request)).await;
-        Ok(msg_id)
+        Err(error)
     }
 
     /// Whether the request record the app holds at `target` shows a recurring request.
@@ -3587,7 +3647,7 @@ impl Paykit {
         let recurring = body.is_recurring();
         let label = body.label.clone();
         let acceptance_end = body.acceptance_end();
-        // This app's own cancellation left without an answer doesn't refuse its next try.
+        // The user's own cancellation, not recorded yet, doesn't refuse its next try.
         let stopped = match answer {
             Answer::Cancel => self.kept_stop_message(&target).await?.is_some(),
             Answer::Accept | Answer::Reject => self.kept_stop(&target).await?,
@@ -3661,6 +3721,12 @@ impl Paykit {
                 refuse_on_claim(&read.view)?;
             }
         }
+        // The user's cancellation of a subscription, kept from before its batch.
+        let cancels = (recurring && answer == Answer::Cancel).then(|| OwnCancellation {
+            payee: request.payee,
+            request_hash: request.request_hash,
+            reason: reason.clone(),
+        });
         let (kind, role, body) = match answer {
             Answer::Accept => (
                 Kind::PaymentRequestAcceptance,
@@ -3736,9 +3802,17 @@ impl Paykit {
         // conditioned on that claim, and leaves the others listed: none refuses it (Paykit
         // spec 8.2, "Ending"; Paykit wire 5.3).
         let mut finished = Vec::new();
-        let conditions = if recurring && answer == Answer::Cancel {
+        let mut id_kept_at = None;
+        let conditions = if let Some(own) = cancels {
+            // Kept before the batch goes, and gone in the commit that applies it, so nothing
+            // that cuts this call off loses it ([`Paykit::finish_cancellations`]).
+            let record_key = self.activity_key(&target)?;
+            let at = key::own_cancellation(&record_key);
+            tx.delete(&at);
+            id_kept_at = Some(key::cancellation_batch(&record_key));
             let (periods, claims) = self.finished_periods(&record, request).await?;
             finished = periods;
+            self.local_put(&at, &own).await?;
             claims
         } else if recurring {
             acceptance_end
@@ -3770,33 +3844,21 @@ impl Paykit {
                     conditions,
                 )
                 .await?;
-            self.queue_activity_write(signed, &target, Some(write), tx.into_writes())
+            self.queue_activity_write(signed, &target, Some(write), tx.into_writes(), None)
                 .await
-        } else if held {
-            on_heap(|| {
-                self.record_held(
-                    signed,
-                    &target,
-                    role,
-                    conditions,
-                    &finished,
-                    tx.into_writes(),
-                    request.request_hash,
-                )
-            })
-            .await
         } else {
-            on_heap(|| {
-                self.send_with_record(
-                    signed,
-                    &target,
-                    role,
-                    conditions,
-                    &finished,
-                    tx.into_writes(),
-                )
-            })
-            .await
+            let with = WrittenWith {
+                conditions,
+                finished,
+                local: tx.into_writes(),
+                id_kept_at,
+            };
+            if held {
+                on_heap(|| self.record_held(signed, &target, role, with, request.request_hash))
+                    .await
+            } else {
+                on_heap(|| self.send_with_record(signed, &target, role, with)).await
+            }
         };
         match written {
             Ok(_) => {}

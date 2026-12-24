@@ -195,10 +195,7 @@ pub(crate) fn held_write(stored: &StoredMessage) -> String {
 /// `batch`, the later write of `stored`, with the client saving the ID of the batch it keeps
 /// of it ([`held_write`]) and removing it when the batch applies.
 pub(crate) fn holding(batch: OpBatch, stored: &StoredMessage) -> OpBatch {
-    let marker = held_write(stored).into_bytes();
-    batch
-        .keep_id_at(marker.clone())
-        .local(pubky_dispatch_client::app::LocalWrite::Delete { key: marker })
+    crate::records::id_kept_at(batch, held_write(stored))
 }
 
 /// What a proof's opening marker (`ob/`) says ([`Paykit::opening_batch_id`]).
