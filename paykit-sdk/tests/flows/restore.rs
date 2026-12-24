@@ -6919,6 +6919,7 @@ async fn test_restore_in_place_takes_no_claim_failure_the_receipt_cleared() {
     let (mut wallet, mut shop, attempt_id, _open, with_proof) =
         claim_failure_after_the_backup(&w, Arc::clone(&storage)).await;
     let resumed = wallet.resume_payments().await.unwrap();
+    wallet.flush().await.unwrap();
     assert!(
         resumed.iter().any(
             |o| matches!(o, PayOutcome::Paid { attempt_id: paid, proof_msg_id: Some(_), .. } if *paid == attempt_id)

@@ -29,6 +29,8 @@ use std::{
 };
 use tokio::{sync::Semaphore, task::JoinHandle};
 
+mod resume;
+
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 /// Homeservers of which those of `silent` answer nothing until the test lets them.
