@@ -752,14 +752,14 @@ impl Paykit {
         self.method_answers.lock().as_mut().map(f)
     }
 
-    /// Whether the method confirms the payment of `one`'s proof (`Rail::verify`), asked
+    /// Whether the method confirms the payment of the proof `stored` (`Rail::verify`), asked
     /// once per receive.
-    async fn confirms(
+    pub(crate) async fn confirms(
         &self,
-        one: &Waiting,
+        stored: &StoredMessage,
         check: ProofCheck,
     ) -> std::result::Result<bool, crate::rail::RailError> {
-        let hash = one.stored.hash();
+        let hash = stored.hash();
         if let Some(Some(known)) = self.with_answers(|a| a.confirmed.get(&hash).copied()) {
             return Ok(known);
         }
@@ -893,7 +893,7 @@ impl Paykit {
         let Some(check) = one.check(self.identity(), &offered) else {
             return Ok(Some(ProofWait::NotConfirmed));
         };
-        match self.confirms(one, check.clone()).await {
+        match self.confirms(&one.stored, check.clone()).await {
             Ok(true) => {}
             Ok(false) => return Ok(Some(ProofWait::NotConfirmed)),
             Err(_) => return Ok(Some(ProofWait::MethodUnavailable)),
