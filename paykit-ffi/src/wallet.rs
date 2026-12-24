@@ -201,7 +201,7 @@ impl NativeWallet {
     /// Wait for the try of the message `sent`, to the contact named beside it if one is due.
     async fn sent<T: Sent>(&self, (mut sent, to): (T, Option<[u8; 32]>)) -> Result<T, WalletError> {
         if let Some(to) = to {
-            self.senders.finish(&to).await;
+            self.senders.finish(to).await;
             let (msg_id, delivery) = sent.message();
             // It is queued, whatever this read says: an error here would have the host send it
             // twice.

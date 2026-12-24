@@ -1912,6 +1912,15 @@ pub async fn restore_with_unknown_cursor(app: &mut Paykit) {
     );
 }
 
+/// `app`'s view of `request` read by itself, which is its entry in the list, field by field.
+pub async fn as_listed(app: &Paykit, request: &RequestRef) -> paykit_sdk::RequestView {
+    let view = app.request(request).await.unwrap();
+    let listed = app.requests().await.unwrap();
+    let listed: Vec<_> = listed.iter().filter(|v| v.request == *request).collect();
+    assert_eq!(listed, [&view]);
+    view
+}
+
 /// The current hold of a readable request, as shown to the user.
 pub async fn held(app: &Paykit, request: &paykit_sdk::RequestRef) -> paykit_sdk::HeldRequest {
     app.request(request)
