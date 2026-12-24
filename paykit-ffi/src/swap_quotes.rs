@@ -8,7 +8,7 @@ use crate::relay::RelayClient;
 use crate::swap::{other_identity, reconciling, refuse_blocked, runs_swap};
 use crate::{NativeWallet, WalletError};
 use paykit_sdk::Paykit;
-use pubky_dispatch_client::app::{DispatchCopy, PeerIdentity};
+use pubky_dispatch_client::app::{DispatchCopy, HomeserverCopy, Initiator, MayAct, PeerIdentity};
 use pubky_dispatch_client::approval::InboxHttp;
 use pubky_dispatch_core::enc::{b64, hash};
 use pubky_dispatch_core::ident::invite_code_hash;
@@ -21,6 +21,7 @@ use pubky_dispatch_core::time::rfc3339;
 use reqwest::{header::CONTENT_TYPE, Method, StatusCode, Url};
 use serde_json::{Map, Value};
 use std::{sync::Arc, time::Duration};
+use swap_protocol::client::check_certificate;
 use swap_protocol::frame::{authenticate_frame, FrameDoc, Reader, FRAME_KIND, FRAME_LABEL};
 use swap_protocol::kinds::{self, Dir, Kind, Quote, Refusal, Rfq, Sats};
 use swap_protocol::PROTOCOL;
@@ -204,7 +205,8 @@ fn current(doc: &IdentityDoc, app_id: &[u8; 16], cert: &[u8; 32]) -> Result<(), 
 
 /// The record at `app_id`'s path on `provider`'s Homeserver, if it may be used at `now`: it
 /// verifies for the provider, names the app of its path, comes from a current certificate that
-/// provides swaps, and is within its lifetime (Dispatch spec 4.2, 4.3; Dispatch wire 3.2).
+/// provides swaps and holds the permissions that takes (Section 2), and is within its lifetime
+/// (Dispatch spec 4.2, 4.3; Dispatch wire 3.2).
 fn usable(
     provider: &[u8; 32],
     app_id: &[u8; 16],
@@ -219,6 +221,7 @@ fn usable(
         && current(doc, app_id, &cert.hash()).is_ok()
         && !cert.expired_at(now)
         && cert.holds_scope("swap_provide")
+        && check_certificate(cert).is_ok()
         && !record.is_ahead(now)
         && now < record.trusted_until(doc.record_max_age_ms() / 1000);
     live.then_some(record)
@@ -243,6 +246,27 @@ fn now_ms(app: &Paykit) -> u64 {
 
 fn confirmed(identity: &PeerIdentity) -> bool {
     matches!(identity.dispatch_copy, DispatchCopy::Read)
+}
+
+/// The provider's `identity.json`, read at most 10 minutes ago (Section 4.2 step 6), or now with
+/// `refresh`. One that is older and can't be read again judges nobody: it may still list an app
+/// the provider removed.
+async fn identity_of(
+    app: &mut Paykit,
+    provider: &[u8; 32],
+    refresh: bool,
+) -> Result<PeerIdentity, WalletError> {
+    let identity = app.app_mut().identity_of(provider, refresh).await?;
+    match identity.may_act(now_ms(app), Initiator::User, 0) {
+        MayAct::Now | MayAct::IfUserConfirms => Ok(identity),
+        _ => Err(unanswered()),
+    }
+}
+
+/// Whether `identity` wasn't read at this lookup, so that a check it fails is made again on a
+/// fresh read (Dispatch spec 4.3).
+fn held(identity: &PeerIdentity) -> bool {
+    identity.homeserver == HomeserverCopy::Held
 }
 
 fn unanswered() -> WalletError {
@@ -279,6 +303,14 @@ async fn ask(client: &RelayClient, url: Url, frame: Vec<u8>) -> Result<Vec<u8>, 
     Ok(answer)
 }
 
+/// What a provider's app records offer, as read on one `identity.json`.
+struct Found {
+    offers: Vec<Offered>,
+    /// Whether the Homeserver didn't answer for one of them.
+    unread: bool,
+    identity: PeerIdentity,
+}
+
 /// The signed RFQ, and what checking its answer needs.
 struct Asked {
     frame: Vec<u8>,
@@ -287,17 +319,39 @@ struct Asked {
 }
 
 impl NativeWallet {
-    /// The offers `provider` publishes, read on the runtime beside the wallet's worker, so a
-    /// slow Homeserver holds up no other call.
+    /// The offers `provider` publishes that are `wanted`, and whether its Dispatch confirmed its
+    /// apps. With none, the `identity.json` held is read again before the answer stands.
     async fn offers_of(
         &self,
         provider: [u8; 32],
         client: &RelayClient,
+        wanted: impl Fn(&Offered) -> bool,
     ) -> Result<(Vec<Offered>, bool), WalletError> {
+        let mut found = self.read_offers(provider, client, false).await?;
+        found.offers.retain(&wanted);
+        if found.offers.is_empty() && held(&found.identity) {
+            found = self.read_offers(provider, client, true).await?;
+            found.offers.retain(&wanted);
+        }
+        // With none, one that couldn't be read may be it.
+        if found.offers.is_empty() && found.unread {
+            return Err(unanswered());
+        }
+        Ok((found.offers, confirmed(&found.identity)))
+    }
+
+    /// Read the records on the runtime beside the wallet's worker, so a slow Homeserver holds up
+    /// no other call.
+    async fn read_offers(
+        &self,
+        provider: [u8; 32],
+        client: &RelayClient,
+        refresh: bool,
+    ) -> Result<Found, WalletError> {
         let (identity, homeserver, now) = self
             .with_wallet(move |app| {
                 Box::pin(async move {
-                    let identity = app.app_mut().identity_of(&provider, false).await?;
+                    let identity = identity_of(app, &provider, refresh).await?;
                     Ok((identity, app.app().homeserver_reader(), now_ms(app)))
                 })
             })
@@ -305,10 +359,8 @@ impl NativeWallet {
         let mut offers = Vec::new();
         let mut unread = false;
         for listed in &identity.doc.body().apps {
-            match homeserver
-                .get(provider, app_record_path(&listed.app_id))
-                .await
-            {
+            let path = app_record_path(&listed.app_id);
+            match homeserver.get(provider, path).await {
                 Ok(Some(bytes)) => offers.extend(
                     usable(&provider, &listed.app_id, &bytes, &identity.doc, now)
                         .and_then(|record| Offered::read(&record, client)),
@@ -317,11 +369,11 @@ impl NativeWallet {
                 Err(_) => unread = true,
             }
         }
-        // With no offer read, one that couldn't be read may be there.
-        if offers.is_empty() && unread {
-            return Err(unanswered());
-        }
-        Ok((offers, confirmed(&identity)))
+        Ok(Found {
+            offers,
+            unread,
+            identity,
+        })
     }
 
     /// Sign `rfq` for `provider` into a frame (Section 4.1).
@@ -381,14 +433,15 @@ impl NativeWallet {
                 };
                 let frame =
                     authenticate_frame(&answer, &asked.own, reader, now).map_err(|_| unusable())?;
-                // Read again unless the copy is under 10 minutes old, which the exchange is not
-                // to outlast.
-                let identity = app.app_mut().identity_of(&provider, false).await?;
-                let standing = current(
-                    &identity.doc,
-                    &frame.message().from.app_id,
-                    &frame.cert().hash(),
-                );
+                let stands = |identity: &PeerIdentity| {
+                    let app_id = &frame.message().from.app_id;
+                    current(&identity.doc, app_id, &frame.cert().hash())
+                };
+                let mut identity = identity_of(app, &provider, false).await?;
+                if stands(&identity).is_err() && held(&identity) {
+                    identity = identity_of(app, &provider, true).await?;
+                }
+                let standing = stands(&identity);
                 let checked = frame.admit(standing).map_err(|_| unusable())?;
                 let body = Value::Object(checked.message.body.clone());
                 if checked.kind == Kind::Refusal {
@@ -453,12 +506,13 @@ impl NativeWallet {
     /// Section 3), to pick whom to ask. It tells the provider nothing: only its Homeserver and
     /// its Dispatch are read, as for any public app record (Dispatch spec 4.3).
     ///
-    /// `RetryLater` (`swap_quote_unanswered`) when none of its records could be read.
+    /// `RetryLater` (`swap_quote_unanswered`) when it found no offer and a record, or a current
+    /// `identity.json`, couldn't be read.
     pub async fn swap_offers(self: Arc<Self>, provider: String) -> Result<SwapOffers, WalletError> {
         crate::runtime::run(move || async move {
             let provider = self.may_ask(provider).await?;
             let client = RelayClient::new(self.relays)?;
-            let (offers, confirmed) = self.offers_of(provider, &client).await?;
+            let (offers, confirmed) = self.offers_of(provider, &client, |_| true).await?;
             Ok(SwapOffers {
                 offers: offers
                     .into_iter()
@@ -508,10 +562,11 @@ impl NativeWallet {
             rfq.check().map_err(|_| WalletError::invalid("request"))?;
             let provider = self.may_ask(provider).await?;
             let client = RelayClient::new(self.relays)?;
-            let (offers, _) = self.offers_of(provider, &client).await?;
+            let takes = |offered: &Offered| offered.takes(&rfq);
+            let (offers, _) = self.offers_of(provider, &client, takes).await?;
             let offered = offers
                 .into_iter()
-                .find(|offered| offered.takes(&rfq))
+                .next()
                 .ok_or_else(|| own_failure(SWAP_NOT_OFFERED))?;
             let asked = self.sign_rfq(provider, rfq.clone()).await?;
             let answer = ask(&client, offered.url, asked.frame.clone()).await?;

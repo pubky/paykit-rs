@@ -12,8 +12,8 @@ use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_core::enc::{b64, hash, pubky_id, unb64};
 use pubky_dispatch_core::keys::AppKeys;
 use pubky_dispatch_core::message::{Message, Sender};
-use pubky_dispatch_core::records::AppRecordBody;
 use pubky_dispatch_core::records::{app_record_path, AppCert, AppCertBody, AppRecord};
+use pubky_dispatch_core::records::{AppRecordBody, IdentityDoc, ListedApp};
 use pubky_dispatch_harness::{Backend, World};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -195,6 +195,8 @@ impl Provider {
             "edges": [
                 {"from": "btc-lightning-bolt11", "to": "btc-regtest-p2wpkh",
                     "min": "10000", "max": "50000"},
+                {"from": "btc-regtest-p2wpkh", "to": "btc-lightning-bolt11",
+                    "min": "10000", "max": "50000"},
                 {"from": "btc-lightning-bolt11", "to": 7}],
             "features": ["p2wsh"]});
         over(offer, change)
@@ -328,6 +330,23 @@ fn test_swap_quote_refused_by_the_provider() {
         );
         Ok(())
     });
+}
+
+/// Lists `cert` in the provider's `identity.json` too, as its signer would.
+fn list(world: &World, provider: &Provider, cert: &AppCert) -> TestResult {
+    let doc = world
+        .files()
+        .identity_doc(&provider.public())
+        .ok_or("no identity.json")?;
+    let mut body = doc.body().clone();
+    body.version += 1;
+    body.apps.push(ListedApp {
+        app_id: cert.app_id(),
+        cert: cert.hash(),
+    });
+    let later = IdentityDoc::sign(provider.identity.key(), body)?;
+    world.files().publish(&later)?;
+    Ok(())
 }
 
 /// A certificate of the provider's for an app its `identity.json` doesn't list.
@@ -502,6 +521,113 @@ fn test_swap_quote_refuses_a_request_it_cannot_make() {
         let (plain, _) = wallet(world, "plain", false).await?;
         assert!(plain.swap_quote(provider.id(), reverse()).await.is_err());
         assert_eq!(provider.times_asked(), 0);
+        Ok(())
+    });
+}
+
+/// The other direction, down to the last timeout that leaves the 102 blocks after the lockup's
+/// confirmations.
+#[test]
+fn test_swap_quote_submarine_leaves_the_blocks_it_needs() {
+    run(Backend::Scripted, async |world: &World| {
+        let (wallet, owner) = wallet(world, "asker", true).await?;
+        let provider = Provider::start(world, owner).await?;
+        let request = SwapQuoteRequest {
+            from: "btc-regtest-p2wpkh".into(),
+            to: "btc-lightning-bolt11".into(),
+            amount_sat: AMOUNT_SAT,
+        };
+        let quoting = |blocks: u64| Answer {
+            quote: json!({"dir": "submarine", "from": request.from, "to": request.to,
+                "required_confirmations": 2, "htlc_timeout_blocks": blocks}),
+            ..Default::default()
+        };
+        provider.answers(quoting(104));
+        let answer = wallet
+            .clone()
+            .swap_quote(provider.id(), request.clone())
+            .await?;
+        assert!(matches!(answer, SwapQuoteAnswer::Quoted { .. }));
+        provider.answers(quoting(103));
+        let code = failure(&wallet, &provider, request.clone()).await?;
+        assert_eq!(code, "swap_quote_invalid");
+        // Its on-chain side is on the provider's network.
+        provider.publish(world, &json!({"network": "bitcoin"}))?;
+        let code = failure(&wallet, &provider, request).await?;
+        assert_eq!(code, "swap_not_offered");
+        Ok(())
+    });
+}
+
+/// With the provider's Dispatch away, the quote says that only its Homeserver vouches for it.
+/// With both away, an `identity.json` over 10 minutes old vouches for nobody.
+#[test]
+fn test_swap_quote_judges_only_on_a_fresh_identity() {
+    run(Backend::Scripted, async |world: &World| {
+        let (wallet, owner) = wallet(world, "asker", true).await?;
+        let provider = Provider::start(world, owner).await?;
+        let lookup = format!("/v1/{}/identity", provider.id());
+        world.unreachable("GET", &lookup);
+        assert!(!wallet.clone().swap_offers(provider.id()).await?.confirmed);
+        let answer = wallet.clone().swap_quote(provider.id(), reverse()).await?;
+        let SwapQuoteAnswer::Quoted { quote } = answer else {
+            return Err("refused".into());
+        };
+        assert!(!quote.confirmed);
+
+        // A record that can't be read may be the one that offers the swap.
+        let asked = provider.times_asked();
+        world.files().set_down(true);
+        let code = failure(&wallet, &provider, reverse()).await?;
+        assert_eq!(code, "swap_quote_unanswered");
+        world.advance_ms(11 * 60 * 1_000);
+        world.unreachable("GET", &lookup);
+        let code = failure(&wallet, &provider, reverse()).await?;
+        assert_eq!(code, "swap_quote_unanswered");
+        assert_eq!(provider.times_asked(), asked);
+        Ok(())
+    });
+}
+
+/// An app listed after the wallet last read `identity.json` counts at once: a check that fails
+/// on the copy held is made again on a fresh one.
+#[test]
+fn test_swap_quote_reads_the_identity_again_after_a_failed_check() {
+    run(Backend::Scripted, async |world: &World| {
+        let (wallet, owner) = wallet(world, "asker", true).await?;
+        let provider = Provider::start(world, owner).await?;
+        wallet.clone().swap_offers(provider.id()).await?;
+        let (keys, cert) = unlisted(world, &provider)?;
+        list(world, &provider, &cert)?;
+        provider.answers(Answer {
+            signer: Some((keys, cert)),
+            ..Default::default()
+        });
+        let answer = wallet.clone().swap_quote(provider.id(), reverse()).await?;
+        assert!(matches!(answer, SwapQuoteAnswer::Quoted { .. }));
+        Ok(())
+    });
+}
+
+/// A listed app whose certificate lacks a permission that providing swaps takes offers nothing.
+#[test]
+fn test_swap_offers_skip_a_certificate_without_its_permissions() {
+    run(Backend::Scripted, async |world: &World| {
+        let (wallet, owner) = wallet(world, "asker", true).await?;
+        let mut provider = Provider::start(world, owner).await?;
+        let (keys, full) = unlisted(world, &provider)?;
+        let mut body = full.body().clone();
+        body.permissions
+            .retain(|permission| permission != "reply.add");
+        assert_ne!(body.permissions, full.body().permissions);
+        let cert = AppCert::issue(provider.identity.key(), body)?;
+        list(world, &provider, &cert)?;
+        let listed = provider.cert.app_id();
+        (provider.keys, provider.cert) = (keys, cert);
+        provider.publish(world, &json!({}))?;
+        let offers = wallet.clone().swap_offers(provider.id()).await?.offers;
+        let apps: Vec<_> = offers.into_iter().map(|offer| offer.app_id).collect();
+        assert_eq!(apps, [listed]);
         Ok(())
     });
 }
