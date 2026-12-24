@@ -50,6 +50,7 @@
 //! | `rl` | the newest provider loss this app recorded, by the generation recovered at: written with `pl`, never lowered, and kept from the installation over an in-place restore; one no `pl` covers leaves history unverified (`loss.rs`, Paykit spec 6, 7.3) | |
 //! | `ps/<obligation>` | the payments of this obligation seen made by a strong source (`ObligationPaidSeen`), each with its facts' strong sighting written in the same commit: every one the Allowance inventory sees, a signed `done` included; one the method's history shows paid that this installation didn't journal, or a reconciliation finds; and one whose proof is learned while its claim shows the attempt `failed` (an own attempt the claim shows `unknown`, learned paid, names nothing: its journal entry holds the proof); the obligation is paid; pruned from the claim's deadline plus 30 days, kept for good without one; an in-place restore keeps every attempt either copy names | |
 //! | `pn/<obligation>` | the user states this obligation was not paid before the kept loss; a newer loss clears these statements | |
+//! | `pn/s/<obligation>` | the user confirmed the subscription after the kept loss, by paying one of its Billing Periods over the loss's doubt; named by the obligation its request would have without a period; a newer loss clears it with the statements (`loss.rs`, Paykit spec 7.3) | |
 //! | `mh` | the hold a `missed` item set on the open requests, bounded by a time: the item's last acceptance time, or, for an item whose end isn't known, a service time verified after the read that handed it (`hold.rs`) | |
 //! | `mu` | set by a `missed` item whose end isn't known: every open request is held, as after a restore, until a read that completes bounds the hold by the service time verified then, into `mh`, and clears it (`hold.rs`) | |
 //! | `ml` | set by a `missed` item: the shared records aren't listed by Paykit since, so a record's absence means nothing yet; cleared by Paykit's next listing (`hold.rs`); never restored | |
@@ -116,6 +117,7 @@
 
 use paykit_lib::bodies::ResendRequest;
 use paykit_lib::derive::natural_key;
+use paykit_lib::records::{ActivityRecord, ActivitySide};
 use paykit_lib::scopes::verify_certificate;
 use paykit_lib::{AttemptId, Body};
 
@@ -280,7 +282,9 @@ impl Paykit {
     /// What binds a value read here to its key: this app's identity, and its naming key's
     /// derivations through the Dispatch client.
     pub(crate) fn binding<R>(&self, read: impl FnOnce(&Binder<'_>) -> R) -> R {
-        read(&Binder::for_app(&self.app))
+        let mut binder = Binder::for_app(&self.app);
+        binder.verified = Some(&self.certificates);
+        read(&binder)
     }
 
     /// Refuse a store holding Paykit state of another version ([`other_version_held`]), as
@@ -601,6 +605,8 @@ pub(crate) struct Binder<'a> {
     app_id: Option<[u8; 16]>,
     cert: Option<&'a AppCert>,
     keys: Option<&'a dyn KeyDerivation>,
+    /// The certificates the handle verified, for a read through one ([`Paykit::binding`]).
+    verified: Option<&'a std::sync::Mutex<crate::records::Certificates>>,
 }
 
 impl<'a> Binder<'a> {
@@ -631,6 +637,7 @@ impl<'a> Binder<'a> {
             app_id: Some(cert.app_id()),
             cert: Some(cert),
             keys: Some(keys),
+            verified: None,
         }
     }
 
@@ -641,6 +648,7 @@ impl<'a> Binder<'a> {
             app_id: None,
             cert: None,
             keys: None,
+            verified: None,
         }
     }
 
@@ -661,6 +669,18 @@ impl<'a> Binder<'a> {
 
     fn keys(&self) -> Result<&'a dyn KeyDerivation> {
         self.keys.ok_or_else(PaykitError::corrupt)
+    }
+
+    /// The `payee_activity` value `value`, read and checked in full, its certificates through
+    /// those the handle verified where the binding is a handle's.
+    pub(crate) fn payee_activity(&self, value: &[u8]) -> Result<ActivityRecord> {
+        let (own, side) = (&self.own, ActivitySide::Payee);
+        Ok(match (self.verified, self.cert) {
+            (Some(verified), Some(cert)) => {
+                crate::records::read_through(verified, cert, value, own, side)?
+            }
+            _ => ActivityRecord::read(value, own, side)?,
+        })
     }
 
     /// The opaque collection ID of `name`, as the Dispatch client derives it (Dispatch wire 1.5).
@@ -1128,6 +1148,7 @@ impl Stored for bool {
             | StateKey::ExecutionApproval { .. }
             | StateKey::RestoreApproval(_)
             | StateKey::NotPaidBeforeLoss(_)
+            | StateKey::SubscriptionConfirmed(_)
             | StateKey::FloorOpened(_)
             | StateKey::FloorHeld(_)
             | StateKey::LeftOut { .. }
@@ -2325,10 +2346,17 @@ impl Stored for crate::settlement_marks::ObservedMark {
 impl sealed::Sealed for crate::deletions::ReceiptEvidence {}
 impl Stored for crate::deletions::ReceiptEvidence {
     fn bind(&self, key: &str, _: &StateKey, binder: &Binder<'_>) -> Result<()> {
-        if key != self.key() {
-            return corrupt();
-        }
-        self.check(&binder.own, |target| binder.record_key(target))
+        self.checked(key, binder).map(|_| ())
+    }
+}
+
+impl sealed::Sealed for crate::deletions::RetainedEntry {}
+/// A retained receipt with the signed roles its check read, so none is read twice.
+impl BoundRead for crate::deletions::RetainedEntry {
+    fn read_at(key: &str, _: &StateKey, bytes: &[u8], binder: &Binder<'_>) -> Result<Self> {
+        let evidence = crate::deletions::ReceiptEvidence::read_bytes(bytes, binder)?;
+        let activity = evidence.checked(key, binder)?;
+        Ok(Self { evidence, activity })
     }
 }
 
@@ -3323,6 +3351,12 @@ pub(crate) mod key {
         format!("{NOT_PAID_BEFORE_LOSS}{}", b64(obligation))
     }
 
+    /// Under [`NOT_PAID_BEFORE_LOSS`], so a newer loss clears it with the statements, and a key
+    /// of its own, so no statement about an obligation is one about a subscription.
+    pub(crate) fn subscription_confirmed(subscription: &[u8; 32]) -> String {
+        format!("{NOT_PAID_BEFORE_LOSS}s/{}", b64(subscription))
+    }
+
     pub(crate) fn settled_obligation(obligation: &[u8; 32]) -> String {
         format!("{SETTLED_OBLIGATION}{}", b64(obligation))
     }
@@ -3424,6 +3458,8 @@ pub(crate) enum StateKey {
     LossBoundary,
     /// `pn/<obligation>`: not paid before the kept loss.
     NotPaidBeforeLoss([u8; 32]),
+    /// `pn/s/<obligation>`: the subscription confirmed after the kept loss.
+    SubscriptionConfirmed([u8; 32]),
     SettledObligation([u8; 32]),
     /// `ps/<obligation>`: the payments of an obligation seen made.
     ObligationPaidSeen([u8; 32]),
@@ -3917,7 +3953,10 @@ impl StateKey {
                             },
                         }
                     }
-                    "pn" => Self::NotPaidBeforeLoss(b64_32(rest)?),
+                    "pn" => match rest.strip_prefix("s/") {
+                        Some(subscription) => Self::SubscriptionConfirmed(b64_32(subscription)?),
+                        None => Self::NotPaidBeforeLoss(b64_32(rest)?),
+                    },
                     "so" => Self::SettledObligation(b64_32(rest)?),
                     "ps" => Self::ObligationPaidSeen(b64_32(rest)?),
                     "fo" => Self::FloorOpened(b64_32(rest)?),
@@ -4375,9 +4414,13 @@ mod tests {
         assert!(!reads::<LossBoundary>(key::LOSS_BOUNDARY, loss(2, 9, 5)));
         assert!(!reads::<LossBoundary>(key::LOSS_BOUNDARY, loss(0, 5, 9)));
         assert!(!reads::<LossBoundary>(key::MISSED_HOLD, loss(2, 5, 9)));
-        let statement = key::not_paid_before_loss(&[2; 32]);
-        assert!(reads::<bool>(&statement, serde_json::json!(true)));
-        assert!(!reads::<bool>(&statement, serde_json::json!(false)));
+        for statement in [
+            key::not_paid_before_loss(&[2; 32]),
+            key::subscription_confirmed(&[2; 32]),
+        ] {
+            assert!(reads::<bool>(&statement, serde_json::json!(true)));
+            assert!(!reads::<bool>(&statement, serde_json::json!(false)));
+        }
     }
 
     #[test]
@@ -5260,6 +5303,10 @@ mod tests {
             (
                 key::not_paid_before_loss(&pubky),
                 StateKey::NotPaidBeforeLoss(pubky),
+            ),
+            (
+                key::subscription_confirmed(&pubky),
+                StateKey::SubscriptionConfirmed(pubky),
             ),
             (
                 key::settled_obligation(&pubky),

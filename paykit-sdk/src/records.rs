@@ -31,6 +31,7 @@ use pubky_dispatch_core::enc::{serde_b64, serde_b64_vec};
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::message::{Message, MessagePlaintext, VerifiedSender};
 use pubky_dispatch_core::ops::{Condition, OpKind, RecordVersion};
+use pubky_dispatch_core::records::AppCert;
 use pubky_dispatch_core::sig::SignedDoc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -423,11 +424,40 @@ fn usable_activity(held: Option<SharedRecord>) -> Result<Option<SharedRecord>> {
 }
 
 /// The handle's verified certificates, with the own certificate they were verified under:
-/// the memo is emptied when the handle takes another (`Paykit::certificates`).
+/// the memo is emptied when the handle takes another ([`read_through`]).
 #[derive(Debug, Default)]
 pub(crate) struct Certificates {
     own: Option<[u8; 32]>,
     memo: CertificateMemo,
+    /// How many activity values were read through it ([`Paykit::activity_reads`]).
+    #[cfg(feature = "test-support")]
+    reads: u64,
+}
+
+/// `value` read as an activity record `identity` holds on `side`, every check in full but
+/// the certificates', which go through `certs` ([`CertificateMemo`]), emptied first when
+/// `own`, the app's own certificate, isn't the one it was filled under: the handle took a
+/// renewal since.
+pub(crate) fn read_through(
+    certs: &std::sync::Mutex<Certificates>,
+    own: &AppCert,
+    value: &[u8],
+    identity: &[u8; 32],
+    side: ActivitySide,
+) -> paykit_lib::Result<ActivityRecord> {
+    let mut certs = certs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let own = own.hash();
+    if certs.own != Some(own) {
+        certs.memo.clear();
+        certs.own = Some(own);
+    }
+    #[cfg(feature = "test-support")]
+    {
+        certs.reads = certs.reads.saturating_add(1);
+    }
+    ActivityRecord::read_with(value, identity, side, &mut certs.memo)
 }
 
 impl Paykit {
@@ -479,29 +509,10 @@ impl Paykit {
         self.activity_binds
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let own = self.identity();
-        let record = {
-            let mut certs = self.certificates();
-            ActivityRecord::read_with(value, &own, side, &mut certs.memo).ok()?
-        };
+        let record = read_through(&self.certificates, self.app.cert(), value, &own, side).ok()?;
         bind_read(record, &own, side, label, &held.key, |t| {
             self.app.record_key(t).ok()
         })
-    }
-
-    /// The handle's memo of verified certificates ([`CertificateMemo`]), emptied first
-    /// when the app's own certificate isn't the one it was filled under: the handle took a
-    /// renewal since.
-    fn certificates(&self) -> std::sync::MutexGuard<'_, Certificates> {
-        let mut certs = self
-            .certificates
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let own = self.app.cert().hash();
-        if certs.own != Some(own) {
-            certs.memo.clear();
-            certs.own = Some(own);
-        }
-        certs
     }
 
     /// How many certificates this handle verified in full ([`CertificateMemo::verifications`]).
@@ -513,6 +524,17 @@ impl Paykit {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .memo
             .verifications()
+    }
+
+    /// How many activity values this handle read and checked since it was built: the records
+    /// it bound ([`Paykit::activity_binds`]) and the receipts it retained. For tests that
+    /// guard how often a credit reads one.
+    #[cfg(feature = "test-support")]
+    pub fn activity_reads(&self) -> u64 {
+        self.certificates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reads
     }
 
     /// The activity record at `target`, read from the Dispatch when the app holds none.

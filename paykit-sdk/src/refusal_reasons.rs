@@ -165,26 +165,19 @@ pub enum HeldForUserReason {
     /// wire 5.3). The text names the record.
     #[error("{0}")]
     RecordUnreadable(&'static str),
-    /// After a provider loss this version doesn't resume automatic payments under the
-    /// Allowance, whose usage needs a repair it doesn't make: the user ends it and sets up a
-    /// new one (Paykit spec 8.3, "After provider loss").
-    #[error(
-        "after a provider loss this version doesn't resume automatic payments under the \
-         Allowance, whose usage needs a repair it doesn't make: the user ends it and sets up a \
-         new one"
-    )]
-    AllowanceNotResumed,
     /// After a restore this installation can't establish the Allowance's usage on its own:
     /// the wallet supplies no complete payment history, or the ledger moved on by more than
-    /// one write since the backup and this version makes no repair. Where
-    /// [`crate::Paykit::allowance_resume`] offers it, the user confirms the usage shown and
-    /// automatic payment resumes ([`crate::Paykit::confirm_allowance_resume`]); the user can
-    /// always end the Allowance and set up a new one, or pay by hand (Paykit spec 8.3,
-    /// "Resuming the same executor", "Resuming on confirmation").
+    /// one write since the backup and this version makes no repair. Or a provider loss came
+    /// since the Allowance's grant. Where [`crate::Paykit::allowance_resume`] offers it, the
+    /// user confirms the usage shown and automatic payment resumes
+    /// ([`crate::Paykit::confirm_allowance_resume`]); where it offers none, the user ends the
+    /// Allowance and sets up a new one, which stays possible always, or pays by hand (Paykit
+    /// spec 8.3, "Resuming the same executor", "Resuming on confirmation", "After provider
+    /// loss").
     #[error(
-        "after a restore this installation can't establish the Allowance's usage on its own: \
-         the user confirms a resume where one is offered, or ends it and sets up a new one, or \
-         pays by hand"
+        "after a restore or a provider loss this installation can't establish the Allowance's \
+         usage on its own: the user confirms a resume where one is offered, or ends it and \
+         sets up a new one, or pays by hand"
     )]
     AllowanceNotResumedAfterRestore,
     /// This app's execution of the Allowance is held until the user or the host acts, as the

@@ -604,11 +604,9 @@ pub enum HeldForUserKind {
     PublicationConflict,
     /// A held record doesn't read; it is rewritten or recovered.
     RecordUnreadable,
-    /// After a provider loss this version doesn't resume automatic payments under the
-    /// Allowance: the user ends it and sets up a new one.
-    AllowanceNotResumed,
-    /// After a restore this installation can't establish the Allowance's ledger history: the
-    /// user ends it and sets up a new one, or pays by hand.
+    /// After a restore or a provider loss this installation can't establish the Allowance's
+    /// usage on its own: the user confirms a resume where one is offered, or ends it and sets
+    /// up a new one, or pays by hand.
     AllowanceNotResumedAfterRestore,
     /// This app's execution of the Allowance is held until the user or the host acts, as the
     /// message names.
@@ -701,7 +699,6 @@ impl From<&paykit_sdk::HeldForUserReason> for HeldForUserKind {
             R::CancellationOrderUnknown => Self::CancellationOrderUnknown,
             R::PublicationConflict(_) => Self::PublicationConflict,
             R::RecordUnreadable(_) => Self::RecordUnreadable,
-            R::AllowanceNotResumed => Self::AllowanceNotResumed,
             R::AllowanceNotResumedAfterRestore => Self::AllowanceNotResumedAfterRestore,
             R::AllowanceExecutionHeld(_) => Self::AllowanceExecutionHeld,
             R::AttemptCheck(_) => Self::AttemptCheck,

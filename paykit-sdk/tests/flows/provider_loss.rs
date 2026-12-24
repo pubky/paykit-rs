@@ -3,6 +3,7 @@
 //! and her apps follow the loss there.
 
 mod alarm_end;
+mod billing_periods;
 mod floor_rewrite;
 mod held_list;
 mod notice;

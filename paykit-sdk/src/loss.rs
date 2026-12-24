@@ -15,9 +15,10 @@
 //! client's view of that loss counts instead, with no statement of the user's. A recorded
 //! loss (`p/rl`) no kept or followed boundary covers leaves history unverified.
 //!
-//! An uncertain one-time request stays in doubt, whichever own app attempted it or may have, this
-//! app included, until its claim at the new service shows it SETTLED or the user states that
-//! it wasn't paid before the loss ([`Paykit::confirm_not_paid_before_loss`]):
+//! An uncertain one-time request or Billing Period stays in doubt, whichever own app attempted
+//! it or may have, this app included, until its claim at the new service shows it SETTLED or,
+//! for a one-time request, the user states that it wasn't paid before the loss
+//! ([`Paykit::confirm_not_paid_before_loss`]):
 //!
 //! - a payment by hand is refused [`crate::Refusal::MayBePaid`], its doubt showing
 //!   [`crate::PaymentDoubt::before_loss`], and goes ahead only once the user has seen it and
@@ -25,10 +26,16 @@
 //!   that fails leaves the doubt as it was;
 //! - no automatic payment is made on it, with no confirmation passing it, and a resume never
 //!   repeats a handoff made before the loss;
-//! - the request's status reads [`crate::RequestStatus::MayBePaid`].
+//! - the request's status reads [`crate::RequestStatus::MayBePaid`], a period's view
+//!   [`crate::PeriodView::may_be_paid`].
 //!
-//! A period of an earlier subscription stays held while its payment history is incomplete,
-//! even if the user confirms paying it early or previously stated it was unpaid.
+//! Each Billing Period is an obligation of its own, and confirming to pay a period early
+//! doesn't confirm its doubt. The first period the user pays over that doubt confirms the
+//! subscription after that loss ([`Paykit::subscription_confirmed`]): a later period, one
+//! that starts at or after the end of the window, is then in no doubt from the loss, for an
+//! automatic payment too. An earlier one keeps its doubt, whatever was confirmed. The
+//! confirmation is kept beside the statements, so a newer loss drops it with them, and under a
+//! key of its own, so no statement confirms a subscription.
 //! An obligation the app can't place before or after the loss, such as one whose request it
 //! can't date, is in doubt.
 //!
@@ -182,6 +189,13 @@ impl LossBoundary {
     /// another, its residual window ending no earlier than its declaration.
     pub(crate) fn valid(&self) -> bool {
         self.generation > 0 && self.uncertain_until_ms >= self.declared_at_ms
+    }
+
+    /// Whether `period` starts at or after the end of the residual window, so that only a
+    /// payment by hand before its start could have paid it at the lost service (Paykit spec
+    /// 7.3, Going on with a subscription). None does while the declaration time isn't known.
+    pub(crate) fn before_period(&self, period: &PeriodRef) -> bool {
+        self.declared_at_ms != 0 && period.starts_at >= self.uncertain_until_ms
     }
 
     /// A request could have been paid if it was accepted before the residual window
@@ -746,14 +760,14 @@ impl Paykit {
     /// or of its Billing Period named by `period`, in doubt (Paykit spec 7.3), its claim at
     /// the new service not SETTLED, which the caller judges first: the loss that decides now,
     /// when it makes the obligation uncertain ([`LossBoundary::uncertain`]) and the user
-    /// hasn't stated a one-time request wasn't paid before it. An unresolved Billing Period
-    /// remains held even after user confirmation. `request` is `None` for one the app holds
-    /// no copy of, which it can't place.
+    /// hasn't stated a one-time request wasn't paid before it, or confirmed the subscription
+    /// after it, which counts for its later periods only ([`LossBoundary::before_period`]).
+    /// `request` is `None` for one the app holds no copy of, which it can't place.
     ///
-    /// The statement counts only for `by` the user: an automatic payment, and a resume's
-    /// repeat, the repeat of an attempt the user started included, are judged without it,
-    /// since nothing a user states or consents to releases an automatic payment or a repeat
-    /// (Paykit spec 7.3, Consent to one attempt).
+    /// The statement about a one-time request counts only for `by` the user: an automatic
+    /// payment, and a resume's repeat, the repeat of an attempt the user started included, are
+    /// judged without it (Paykit spec 7.3, Consent to one attempt). The confirmation of a
+    /// subscription counts for them too (Paykit spec 7.3, Going on with a subscription).
     pub(crate) async fn loss_doubt(
         &self,
         obligation: &[u8; 32],
@@ -761,7 +775,6 @@ impl Paykit {
         period: Option<PeriodRef>,
         by: pubky_dispatch_client::app::Initiator,
     ) -> Result<LossDoubt> {
-        let statements = by == pubky_dispatch_client::app::Initiator::User;
         match self.loss_state().await? {
             LossState::None => Ok(LossDoubt::None),
             LossState::Unverified { real, .. } => Ok(LossDoubt::Unverified {
@@ -771,15 +784,17 @@ impl Paykit {
                 if !loss.boundary.uncertain(request) {
                     return Ok(LossDoubt::None);
                 }
-                if statements
-                    && period.is_none()
-                    && loss.statements_count
-                    && self
-                        .local_get::<bool>(&key::not_paid_before_loss(obligation))
-                        .await?
-                        .is_some()
-                {
-                    return Ok(LossDoubt::None);
+                let answer = match period {
+                    None => (by == pubky_dispatch_client::app::Initiator::User)
+                        .then(|| key::not_paid_before_loss(obligation)),
+                    Some(period) => request
+                        .filter(|_| loss.boundary.before_period(&period))
+                        .map(|request| self.subscription_key(&request.sender(), &request.hash())),
+                };
+                if let Some(answer) = answer.filter(|_| loss.statements_count) {
+                    if self.local_get::<bool>(&answer).await?.is_some() {
+                        return Ok(LossDoubt::None);
+                    }
                 }
                 Ok(LossDoubt::Boundary(loss.boundary))
             }
@@ -805,17 +820,16 @@ impl Paykit {
             .is_doubtful())
     }
 
-    /// Recheck the signed subscription of a journaled payment before reserving or
-    /// handing off its exact Billing Period (Paykit spec 7.3, 8.2).
+    /// Whether a provider loss holds a journaled automatic payment of a Billing Period: the
+    /// signed subscription is checked again before its exact period is reserved or handed
+    /// off (Paykit spec 7.3, 8.2).
     pub(crate) async fn period_recovery_held(&self, entry: &JournalEntry) -> Result<bool> {
         let Some(period) = entry.period()? else {
             return Ok(false);
         };
-        let loss = match self.loss_state().await? {
-            LossState::None => return Ok(false),
-            LossState::Unverified { .. } => return Ok(true),
-            LossState::Decisive(loss) => loss,
-        };
+        if matches!(self.loss_state().await?, LossState::None) {
+            return Ok(false);
+        }
         let request = entry.request.as_ref().ok_or_else(PaykitError::corrupt)?;
         let stored = request.stored(&self.identity())?;
         let paykit_lib::Body::PaymentRequest(body) = stored.body() else {
@@ -829,7 +843,33 @@ impl Paykit {
         {
             return Err(PaykitError::corrupt());
         }
-        Ok(loss.boundary.uncertain(Some(&stored)))
+        Ok(self
+            .loss_doubt(
+                &entry.obligation,
+                Some(&stored),
+                Some(period),
+                pubky_dispatch_client::app::Initiator::Automatic,
+            )
+            .await?
+            .is_doubtful())
+    }
+
+    /// The write that keeps the user's confirmation of the subscription `entry` pays a period
+    /// of (Paykit spec 7.3, Going on with a subscription), for the batch of an attempt the
+    /// user made over a provider loss's doubt: applied with it, so an attempt never applied
+    /// confirms nothing. It counts for the loss kept, and the next one kept drops it with the
+    /// other statements ([`writes_over`]).
+    pub(crate) fn subscription_confirmed(&self, entry: &JournalEntry) -> Result<LocalWrite> {
+        let request = entry.request_hash()?.ok_or_else(PaykitError::corrupt)?;
+        state::local_put(&self.subscription_key(&entry.payee, &request), &true)
+    }
+
+    /// Where the confirmation of the subscription `payee` requested in `request_hash` is kept.
+    /// No statement of the user's is ([`Paykit::confirm_not_paid_before_loss`]), whatever
+    /// obligation it names: a Billing Period that starts at the Unix epoch has the obligation
+    /// the key is named by.
+    fn subscription_key(&self, payee: &[u8; 32], request_hash: &[u8; 32]) -> String {
+        key::subscription_confirmed(&self.obligation(payee, request_hash, 0))
     }
 
     /// Whether `entry`'s handoff was made before a provider loss the app follows or followed:
@@ -867,7 +907,8 @@ impl Paykit {
     /// that comes once another loss decides, a newer one kept or one followed before its
     /// window is kept, is refused
     /// and writes nothing, so it never ends the doubt of a loss the user wasn't shown.
-    /// A Billing Period of an earlier subscription stays held pending its payment history.
+    /// It counts for no Billing Period: the user pays one over the doubt instead, which
+    /// confirms the subscription's later ones.
     ///
     /// # Errors
     ///
@@ -957,6 +998,24 @@ mod tests {
             declared_at_ms: DECLARED,
             uncertain_until_ms: UNTIL,
         }
+    }
+
+    #[test]
+    fn test_loss_before_period_takes_only_a_period_started_after_a_known_window() {
+        let starting = |starts_at| PeriodRef {
+            starts_at,
+            ends_at: starts_at + 1_000,
+        };
+        assert!(boundary().before_period(&starting(UNTIL)));
+        assert!(!boundary().before_period(&starting(UNTIL - 1)));
+        assert!(!boundary().before_period(&starting(DECLARED)));
+        // No window decides while the declaration time isn't known.
+        let undated = LossBoundary {
+            declared_at_ms: 0,
+            uncertain_until_ms: 0,
+            ..boundary()
+        };
+        assert!(!undated.before_period(&starting(UNTIL)));
     }
 
     /// A request from bob to alice, signed as created at `created_at_ms` and stored as

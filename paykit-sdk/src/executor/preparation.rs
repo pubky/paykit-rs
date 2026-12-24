@@ -133,6 +133,45 @@ pub(super) struct AppliedProposals {
 }
 
 impl Paykit {
+    /// The ledger of every write this app prepared for the Allowance at `record` that may have
+    /// applied: each one submitted that wasn't definitively refused, and wasn't dropped before
+    /// any of it was sent (Paykit spec 8.3, After provider loss, Figures); with whether it was
+    /// prepared on the ledger `accepted` last.
+    pub(super) async fn undecided_ledgers(
+        &self,
+        record: &[u8; 32],
+        accepted: &AcceptedLedger,
+    ) -> Result<Vec<(Ledger, bool)>> {
+        let prefix = format!("{}{}/", key::LEDGER_PROPOSALS, b64(record));
+        let markers: std::collections::HashMap<_, _> = self
+            .local_scan::<state::LedgerBatchIds>(&key::ledger_batches(record))
+            .await?
+            .into_iter()
+            .collect();
+        let mut undecided = Vec::new();
+        for (digest, proposal) in self.local_scan::<LedgerProposal>(&prefix).await? {
+            // One without a batch was never handed to the client.
+            for id in markers.get(&digest).cloned().into_iter().flatten() {
+                if !matches!(
+                    self.app.kept_batch(id).await?,
+                    Some(KeptBatchStatus::Dropped {
+                        reason: KeptBatchDrop::Refused { .. } | KeptBatchDrop::Unsent,
+                        ..
+                    })
+                ) {
+                    let ledger = Ledger::from_json(&proposal.result)?;
+                    let target = ledger_target(&ledger.counterparty, &ledger.allowance_id);
+                    let on_accepted =
+                        AppliedRecord::established(&self.app, &target, &proposal.before)
+                            .is_some_and(|base| base.revision == accepted.application.revision);
+                    undecided.push((ledger, on_accepted));
+                    break;
+                }
+            }
+        }
+        Ok(undecided)
+    }
+
     /// Only a native definitive refusal in uninterrupted history, or the original
     /// verified applied operation, resolves a submitted preparation (Paykit spec 8.3).
     /// The preparations named in `resolved` are taken as resolved already: a resume read

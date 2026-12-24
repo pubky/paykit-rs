@@ -145,7 +145,8 @@ impl CompactionRead<'_> {
             || [&before, &after].iter().any(|w| {
                 w.cert.app_id() != app.app_id()
                     || !w.cert.holds_scope("paykit_allowance_execute")
-                    || !w.op.body().conditions.contains(&self.grant)
+                    || !(w.op.body().conditions.contains(&self.grant)
+                        || w.in_batch_of(&self.accepted.grant))
             })
             || check_successor(terms, &newer, after.at_ms, self.ledger, self.current.at_ms).is_err()
             || newer.count <= held.count
