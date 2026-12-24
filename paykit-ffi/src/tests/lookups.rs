@@ -562,7 +562,13 @@ async fn provider_request_keeps_its_turn(world: &World) -> TestResult {
     assert!(!flushing.is_finished());
     homes.gate.close();
     soon(flushing).await??;
-    assert_eq!(tries(&wallet, sent.msg_id).await?, 1);
+    // It went to the provider's Dispatch, which doesn't admit the wallet.
+    let delivery = wallet.message_delivery(sent.msg_id).await?;
+    let refused = matches!(
+        delivery,
+        Some(MessageDelivery::WaitingForAdmission { tries: 1, .. })
+    );
+    assert!(refused, "{delivery:?}");
     wallet.shutdown().await?;
     Ok(())
 }
