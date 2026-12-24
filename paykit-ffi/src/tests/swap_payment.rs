@@ -917,19 +917,62 @@ fn test_swap_payment_of_a_disputed_record_is_never_funded_nor_ended_by_it() {
         ));
         assert!(waits(buyer.fail(&attempt).await), "the user ends it");
         assert!(buyer.payment(&attempt).await?.commit_pending);
-        // A contract recovered after that word needs evidence of its own.
+        // Nor does `final_at`, which may stand for a refund or a payment.
+        buyer
+            .put(|record| record["final_at"] = json!("2027-01-18T12:00:00.000Z"))
+            .await?;
+        assert!(waits(buyer.fail(&attempt).await), "final isn't unfunded");
         buyer
             .put(|record| {
-                record["user_resolved"] = json!(true);
-                record["recovered"] = json!(true);
+                record.as_object_mut().map(|r| r.remove("final_at"));
             })
             .await?;
-        assert!(waits(buyer.fail(&attempt).await), "it was recovered");
-        buyer
-            .put(|record| record["recovered"] = json!(false))
+        let resolved = buyer
+            .write(|record| record["user_resolved"] = json!(true))
             .await?;
+        assert!(matches!(resolved, SwapWrite::Written { .. }));
         assert_eq!(ended(buyer.fail(&attempt).await)?, ("unfunded", "failed"));
         buyer.assert_never_paid(&attempt).await
+    });
+}
+
+/// Nor does the user's word on a disputed record whose contract was recovered: the record doesn't
+/// tell whether the word was given on that contract.
+#[test]
+fn test_swap_payment_of_a_disputed_recovered_contract_stays_open() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.open().await?;
+        let commit = buyer.commit(&attempt).await?;
+        buyer
+            .put(|record| {
+                record["disputed"] = json!(true);
+                record["uploaded"] = json!(true);
+            })
+            .await?;
+        let contract = buyer.contract(world, &commit).await?;
+        for change in [
+            json!({"contract": contract, "recovered": true}),
+            json!({"user_resolved": true}),
+        ] {
+            let written = buyer
+                .write(|record| {
+                    for (member, value) in change.as_object().into_iter().flatten() {
+                        record[member] = value.clone();
+                    }
+                })
+                .await?;
+            assert!(matches!(written, SwapWrite::Written { .. }), "{written:?}");
+        }
+        world.advance_ms(VALID_MS + FUND_MS);
+        assert!(needs_user(buyer.fail(&attempt).await, "swap_resolved"));
+        assert!(needs_user(
+            buyer.fund(world, &attempt).await,
+            "swap_not_fundable"
+        ));
+        assert!(!buyer.read().await?.unfunded);
+        assert!(buyer.payment(&attempt).await?.commit_pending);
+        Ok(())
     });
 }
 

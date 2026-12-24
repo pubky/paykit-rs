@@ -352,7 +352,7 @@ impl NativeWallet {
                 if record.contract.is_none() {
                     return Err(later("the swap's record holds no contract yet"));
                 }
-                if awaits_the_user(record) {
+                if dispute_left_open(record).is_some() {
                     return Err(own_failure(SWAP_NOT_FUNDABLE));
                 }
                 if read.unfunded() {
@@ -476,10 +476,10 @@ impl NativeWallet {
     /// funded, or its record awaits its recovery after a provider loss or holds conflicting
     /// copies, which any newer write to it settles, also once the attempt ended. A `disputed`
     /// record's funding deadline is no proof either: its attempt waits until the user resolves
-    /// the swap (`user_resolved`), or until the record is final (`final_at`) where its contract
-    /// was recovered.
+    /// the swap (`user_resolved`).
     ///
-    /// `NeedsUser` with `swap_resolved` for a swap with no contract that the user resolved,
+    /// `NeedsUser` with `swap_resolved` for a swap that the user resolved whose record holds no
+    /// contract, or is disputed and holds a recovered one: the attempt stays open,
     /// and with `swap_record_unreadable` for a record this version can't read,
     /// which needs an update of the app. An attempt handed off, or one a restore brought back,
     /// is refused.
@@ -1064,32 +1064,43 @@ async fn fail(
     })
 }
 
-/// Whether only evidence of payment, a confirmed spend of the lockup or the user's word ends the
-/// attempt of `record`: a disputed one, whose funding deadline ends nothing (routing Section 4.2
-/// items 5 and 6). A contract recovered after the user's word ends only on evidence of its own,
-/// which the record then shows as final (swap spec Section 6, Several devices).
-fn awaits_the_user(record: &SwapRecord) -> bool {
-    let resolved = record.user_resolved && record.recovered != Some(true);
-    disputed(record) && record.final_at.is_none() && !resolved
+/// Why the attempt of a disputed `record` can't end as unfunded, if it can't: its funding deadline
+/// and `final_at` say nothing of what was funded, so only the user's word counts here (routing
+/// Section 4.2 items 5 and 6). On a recovered contract the word may be older than the contract,
+/// which needs evidence of its own then (swap spec Section 6, Several devices), and the record
+/// doesn't tell which came first.
+fn dispute_left_open(record: &SwapRecord) -> Option<WalletError> {
+    if !disputed(record) {
+        None
+    } else if !record.user_resolved {
+        Some(later(AWAITS_THE_USER))
+    } else if record.recovered == Some(true) {
+        Some(own_failure(SWAP_RESOLVED))
+    } else {
+        None
+    }
 }
 
 /// Stop before funding the swap of `read`, whose record holds its contract: `unfunded` is recorded
-/// first, so a restored wallet reads it, then the attempt fails. `RetryLater` on a disputed
-/// record, also one that the write itself found disputed, until the user resolves the swap.
+/// first, so a restored wallet reads it, then the attempt fails. Refused on a dispute left open
+/// ([`dispute_left_open`]), also one that only the write found.
 async fn stop(
     app: &mut Paykit,
     attempt: &AttemptId,
     read: &ReadSwap,
     reason: &str,
 ) -> Result<SwapFunding, WalletError> {
-    if awaits_the_user(&read.record) {
-        return Err(later(AWAITS_THE_USER));
+    if let Some(open) = dispute_left_open(&read.record) {
+        return Err(open);
     }
-    match record_unfunded(app, read).await? {
-        Err(member) => Ok(SwapFunding::Conflict { member }),
-        Ok(Some(written)) if awaits_the_user(&written) => Err(later(AWAITS_THE_USER)),
-        Ok(_) => fail(app, attempt, reason).await,
+    let written = match record_unfunded(app, read).await? {
+        Err(member) => return Ok(SwapFunding::Conflict { member }),
+        Ok(written) => written,
+    };
+    if let Some(open) = written.as_ref().and_then(dispute_left_open) {
+        return Err(open);
     }
+    fail(app, attempt, reason).await
 }
 
 /// The answer for an attempt that ended with nothing started, its swap recorded unfunded when
