@@ -909,10 +909,156 @@ fn test_swap_payment_of_a_disputed_record_is_never_funded_nor_ended_by_it() {
         ));
         buyer.put(|record| record["unfunded"] = json!(true)).await?;
         assert!(waits(buyer.fail(&attempt).await), "it may still be funded");
+        // Nor does its funding deadline: only the user's word ends it.
         world.advance_ms(FUND_MS);
+        assert!(needs_user(
+            buyer.fund(world, &attempt).await,
+            "swap_not_fundable"
+        ));
+        assert!(waits(buyer.fail(&attempt).await), "the user ends it");
+        assert!(buyer.payment(&attempt).await?.commit_pending);
+        // Nor does `final_at`, which may stand for a refund or a payment.
+        buyer
+            .put(|record| record["final_at"] = json!("2027-01-18T12:00:00.000Z"))
+            .await?;
+        assert!(waits(buyer.fail(&attempt).await), "final isn't unfunded");
+        buyer
+            .put(|record| {
+                record.as_object_mut().map(|r| r.remove("final_at"));
+            })
+            .await?;
+        let resolved = buyer
+            .write(|record| record["user_resolved"] = json!(true))
+            .await?;
+        assert!(matches!(resolved, SwapWrite::Written { .. }));
         assert_eq!(ended(buyer.fail(&attempt).await)?, ("unfunded", "failed"));
         buyer.assert_never_paid(&attempt).await
     });
+}
+
+/// Nor does the user's word on a disputed record that shows the swap was funded, or that doesn't
+/// say whether its contract was recovered.
+#[test]
+fn test_swap_payment_of_a_disputed_funded_swap_stays_open() {
+    let shown = [
+        (Dir::Submarine, json!({"preimage": "11".repeat(32)})),
+        (
+            Dir::Reverse,
+            json!({"observed": {"claim_txid": "22".repeat(32)}}),
+        ),
+        (Dir::Reverse, json!({"recovered": null})),
+    ];
+    for (dir, shown) in shown {
+        run(Backend::Scripted, async move |world: &World| {
+            let buyer = buyer(world, dir).await?;
+            let attempt = buyer.contracted(world).await?;
+            buyer
+                .put(|record| {
+                    record["disputed"] = json!(true);
+                    record["user_resolved"] = json!(true);
+                    for (member, value) in shown.as_object().into_iter().flatten() {
+                        match value {
+                            Value::Null => {
+                                record.as_object_mut().map(|r| r.remove(member));
+                            }
+                            value => record[member] = value.clone(),
+                        }
+                    }
+                })
+                .await?;
+            world.advance_ms(FUND_MS);
+            assert!(needs_user(buyer.fail(&attempt).await, "swap_resolved"));
+            assert!(needs_user(
+                buyer.fund(world, &attempt).await,
+                "swap_not_fundable"
+            ));
+            assert!(!buyer.read().await?.unfunded);
+            assert!(buyer.payment(&attempt).await?.commit_pending);
+            Ok(())
+        });
+    }
+}
+
+/// Nor does the user's word on a disputed record whose contract was recovered: the record doesn't
+/// tell whether the word was given on that contract.
+#[test]
+fn test_swap_payment_of_a_disputed_recovered_contract_stays_open() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.open().await?;
+        let commit = buyer.commit(&attempt).await?;
+        buyer
+            .put(|record| {
+                record["disputed"] = json!(true);
+                record["uploaded"] = json!(true);
+            })
+            .await?;
+        let contract = buyer.contract(world, &commit).await?;
+        for change in [
+            json!({"contract": contract, "recovered": true}),
+            json!({"user_resolved": true}),
+        ] {
+            let written = buyer
+                .write(|record| {
+                    for (member, value) in change.as_object().into_iter().flatten() {
+                        record[member] = value.clone();
+                    }
+                })
+                .await?;
+            assert!(matches!(written, SwapWrite::Written { .. }), "{written:?}");
+        }
+        world.advance_ms(VALID_MS + FUND_MS);
+        assert!(needs_user(buyer.fail(&attempt).await, "swap_resolved"));
+        assert!(needs_user(
+            buyer.fund(world, &attempt).await,
+            "swap_not_fundable"
+        ));
+        assert!(!buyer.read().await?.unfunded);
+        assert!(buyer.payment(&attempt).await?.commit_pending);
+        Ok(())
+    });
+}
+
+/// So it does where another device's write marks the record while the call writes it.
+#[test]
+fn test_swap_payment_waits_where_its_record_is_disputed_meanwhile() {
+    for funding in [false, true] {
+        run(Backend::Scripted, async move |world: &World| {
+            let buyer = buyer(world, Dir::Reverse).await?;
+            let attempt = buyer.contracted(world).await?;
+            let scopes = WalletScopes {
+                pay: true,
+                swap: true,
+                ..Default::default()
+            };
+            let (other, _) = swap::wallet_with(world, "buyer", scopes, false).await?;
+            world.advance_ms(VALID_MS + FUND_MS);
+            world.hold_back_next("POST", "/ops");
+            let meanwhile = async {
+                while world.held_back_now() < 1 {
+                    tokio::task::yield_now().await;
+                }
+                let put = swap::put_past_rules(&other, buyer.provider, |record| {
+                    record["disputed"] = json!(true);
+                    record["uploaded"] = json!(true);
+                });
+                let put = put.await;
+                world.let_go();
+                put
+            };
+            if funding {
+                let (funded, put) = tokio::join!(buyer.fund(world, &attempt), meanwhile);
+                put?;
+                assert!(needs_user(funded, "swap_not_fundable"));
+            } else {
+                let (failed, put) = tokio::join!(buyer.fail(&attempt), meanwhile);
+                put?;
+                assert!(waits(failed), "the user ends it");
+            }
+            assert!(buyer.payment(&attempt).await?.commit_pending);
+            Ok(())
+        });
+    }
 }
 
 /// Nor does its refusal, or its quote's end with no contract.
@@ -2425,6 +2571,11 @@ fn test_swap_outcome_without_a_contract() {
             earlier_funding_ruled_out: true,
             ..none.clone()
         };
+        let spent = |spend| SwapFacts {
+            spend: Some(spend),
+            ..none.clone()
+        };
+        let (refunded, paid_other) = (spent(SwapSpend::Refunded), spent(SwapSpend::PaidOther));
         let resolved = json!({"user_resolved": true, "uploaded": true});
         let disputed = json!({"disputed": true, "uploaded": true});
         for (read, change, facts, answer) in [
@@ -2446,6 +2597,10 @@ fn test_swap_outcome_without_a_contract() {
             (&forked, resolved.clone(), &none, Unavailable),
             (&forked, resolved.clone(), &ruled_out, Failed),
             (&expired, json!({"uploaded": true}), &none, Unavailable),
+            // The chain shows the end of a lockup whose contract the loss cut.
+            (&expired, json!({"uploaded": true}), &refunded, Failed),
+            (&expired, json!({"uploaded": true}), &paid_other, Failed),
+            (&upload(&expired), resolved.clone(), &paid_other, Failed),
             // Nor does a disputed record, whose dropped copies may name another attempt too.
             (&expired, disputed.clone(), &none, Unavailable),
             (
