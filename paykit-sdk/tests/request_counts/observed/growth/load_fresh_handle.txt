@@ -12,7 +12,7 @@ axis: records
   history: records held: another seller sends the wallet and the shop each the items in requests, which they receive and leave open
   requests: 0 at N, 0 at 8N
   rounds: 0 at N, 0 at 8N
-  store calls: 100 at N, 128 at 8N
+  store calls: 101 at N, 129 at 8N
   entries read or scanned: 82 at N, 152 at 8N
   store bytes scanned: 26108 at N, 32114 at 8N
   reads by key family (calls; entries; bytes):
@@ -58,6 +58,7 @@ axis: records
     p/paykit/kc/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/kw/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/lc: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 828 at N, 828 at 8N
+    p/paykit/mh: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/ml: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/nl: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/nt/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -100,7 +101,7 @@ axis: messages
   history: messages sent in the last 30 days: another seller sends the wallet and the shop each the items in requests, which they receive and reject
   requests: 0 at N, 0 at 8N
   rounds: 0 at N, 0 at 8N
-  store calls: 100 at N, 128 at 8N
+  store calls: 101 at N, 129 at 8N
   entries read or scanned: 88 at N, 200 at 8N
   store bytes scanned: 28156 at N, 48498 at 8N
   reads by key family (calls; entries; bytes):
@@ -146,6 +147,7 @@ axis: messages
     p/paykit/kc/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/kw/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/lc: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 828 at N, 828 at 8N
+    p/paykit/mh: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/ml: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/nl: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/nt/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -188,7 +190,7 @@ axis: journal
   history: payment journal entries: the wallet and the shop each pay the items in requests of another seller
   requests: 0 at N, 0 at 8N
   rounds: 0 at N, 0 at 8N
-  store calls: 100 at N, 128 at 8N
+  store calls: 101 at N, 129 at 8N
   entries read or scanned: 104 at N, 263 at 8N
   store bytes scanned: 47522 at N, 197891 at 8N
   reads by key family (calls; entries; bytes):
@@ -234,6 +236,7 @@ axis: journal
     p/paykit/kc/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/kw/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/lc: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 828 at N, 828 at 8N
+    p/paykit/mh: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/ml: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/nl: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/nt/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N

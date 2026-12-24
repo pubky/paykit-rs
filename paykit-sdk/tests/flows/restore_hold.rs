@@ -1387,6 +1387,51 @@ async fn test_restore_hold_held_cursor_gap_and_a_bounded_item_hold_to_the_later_
     assert_eq!(status_of(&w, &wallet, &between).await, RequestStatus::Held);
 }
 
+/// Two `missed` items, the later one ending two hours before the first, handed in one read or
+/// each in a read of its own after a reload: the hold keeps the first item's bound (Paykit
+/// spec 7.2, "What a `missed` item loses"). A request created and accepted between the two
+/// ends, whose cancellation may be among the entries the first item tells of, is held.
+async fn assert_bound_not_lowered(one_read: bool) {
+    let w = World::new();
+    let target = store();
+    let mut wallet = w.wallet_on("wallet", Arc::clone(&target)).await;
+    let _shop = w.shop().await;
+    let now = w.clock.now_ms();
+    w.alice
+        .dispatch()
+        .push_missed(1, now - 2 * HOUR_MS, now - HOUR_MS);
+    if !one_read {
+        wallet.receive(None).await.unwrap();
+        assert_eq!(missed_hold(&wallet).await, (Some(now - HOUR_MS), false));
+        let id = wallet.app_id();
+        drop(wallet);
+        wallet = w
+            .load_on_clock(&w.alice, target, id, Arc::clone(&w.clock))
+            .await;
+    }
+    w.alice
+        .dispatch()
+        .push_missed(1, now - 4 * HOUR_MS, now - 3 * HOUR_MS);
+    wallet.receive(None).await.unwrap();
+    assert_eq!(missed_hold(&wallet).await, (Some(now - HOUR_MS), false));
+    w.clock.set_ms(now - 2 * HOUR_MS);
+    let between = signed_request(&w, "order-1");
+    w.deliver(&w.bob, "shop", &w.alice, &[wallet.app_id()], &between);
+    w.clock.set_ms(now);
+    wallet.receive(None).await.unwrap();
+    assert_eq!(status_of(&w, &wallet, &between).await, RequestStatus::Held);
+}
+
+#[tokio::test]
+async fn test_restore_hold_missed_item_bound_not_lowered_by_a_later_item_in_one_read() {
+    assert_bound_not_lowered(true).await;
+}
+
+#[tokio::test]
+async fn test_restore_hold_missed_item_bound_not_lowered_by_a_later_item_after_a_reload() {
+    assert_bound_not_lowered(false).await;
+}
+
 #[tokio::test]
 async fn test_restore_hold_missed_end_not_known_holds_every_open_request_until_bounded() {
     // The hold of an earlier item bounded at the start of time, and the end of a later one

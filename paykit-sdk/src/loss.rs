@@ -498,6 +498,10 @@ pub(crate) struct Continuity {
     /// step later in the same read knows what the client has just judged. Each read starts
     /// with none.
     pub(crate) floor_verdict: Option<FloorVerdict>,
+    /// The bound the hold of the `missed` items has (`mh`, `crate::hold`), 0 without one: a
+    /// later item never lowers it (Paykit spec 7.2, What a `missed` item loses), and the step
+    /// that passes the item can't read what the app keeps.
+    pub(crate) missed_bound_ms: u64,
 }
 
 /// The outcome of a regression check of the block floor (Paykit wire 5.6, Seen floor and
