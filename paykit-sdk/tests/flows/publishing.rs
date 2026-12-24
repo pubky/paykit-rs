@@ -1561,10 +1561,10 @@ pub(crate) async fn send_list_request(
         ))
         .await
         .unwrap();
-    let delivery = wallet.flush_message_in_delivery(&id).await.unwrap();
+    let delivery = wallet.retry_delivery(&id).await.unwrap();
     assert!(matches!(
         delivery,
-        Some(pubky_dispatch_client::app::Delivery::Accepted { .. })
+        Some(paykit_sdk::MessageDelivery::Accepted { .. })
     ));
     id
 }
