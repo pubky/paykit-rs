@@ -5,6 +5,12 @@ extension AcceptOptions: CustomStringConvertible, CustomDebugStringConvertible, 
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
 
+extension AccountLoss: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "AccountLoss(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
 extension AllowList: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "AllowList(<redacted>)" }
     public var debugDescription: String { description }
@@ -607,6 +613,12 @@ extension SwapRecords: CustomStringConvertible, CustomDebugStringConvertible, Cu
 
 extension SwapSent: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "SwapSent(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
+extension TakenLabel: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "TakenLabel(<redacted>)" }
     public var debugDescription: String { description }
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }

@@ -765,8 +765,8 @@ impl Paykit {
         };
         // What the confirmation keeps, checked as every later read checks it.
         let mut kept_checkpoint = checkpoint.clone();
-        // Resuming the same executor no longer applies once a confirmation is kept: every
-        // read decides on the confirmation from then on.
+        // The confirmation reconciles the ledger anew: the read below takes every entry, and
+        // only that read ending well lets later ones skip settled entries.
         kept_checkpoint.same_executor = false;
         if current.revision != opening.ledger.revision {
             kept_checkpoint.later = Some(kept);
@@ -860,9 +860,13 @@ impl Paykit {
                 if super::spend::outside_window(&terms, at).is_some() {
                     return no(Why::Inactive);
                 }
-                let unkept = established
-                    .map(|checked| checked.unkept)
-                    .unwrap_or_default();
+                let unkept = match established {
+                    Some(checked) => {
+                        kept_checkpoint.same_executor = checked.same_executor;
+                        checked.unkept
+                    }
+                    None => Default::default(),
+                };
                 (at, true, unkept)
             }
             None => (at, settled, Default::default()),

@@ -81,14 +81,15 @@ pub(crate) fn needs_care(store: &Arc<dyn StateStore>, app_id: &[u8; 16], record:
     store.commit(batch).unwrap();
 }
 
-/// Change the row the client of `app` keeps of `record` on `store` to one that needs care.
+/// Change the row the client of the app `app_id` keeps of `record` on `store` to one that
+/// needs care.
 pub(crate) fn edit_held(
     store: &Arc<dyn StateStore>,
-    app: &Paykit,
+    app_id: &[u8; 16],
     record: &[u8; 32],
     edit: impl FnOnce(&mut serde_json::Value),
 ) {
-    let ns = pubky_dispatch_client::store::client_namespace(&app.app_id());
+    let ns = pubky_dispatch_client::store::client_namespace(app_id);
     let key = format!("rec/{}", pubky_dispatch_core::enc::b64(record)).into_bytes();
     let held = store.get(&ns, &key).unwrap().expect("the record is held");
     let mut row: serde_json::Value = serde_json::from_slice(&held).unwrap();
@@ -98,7 +99,7 @@ pub(crate) fn edit_held(
         .put(&ns, key, serde_json::to_vec(&row).unwrap())
         .unwrap();
     store.commit(batch).unwrap();
-    needs_care(store, &app.app_id(), record);
+    needs_care(store, app_id, record);
 }
 
 /// Confirm `record` as the app shows it now ([`Paykit::divergent_records`]), as a host does
@@ -816,7 +817,7 @@ async fn test_divergent_credit_held_by_another_payers_record_only_while_it_doesn
         let paid = sale(&shop, &first).await.record;
         let other = sale(&shop, &carols).await.record;
         set_divergent(&base, &shop, &other, true);
-        edit_held(&base, &shop, &other, |row| match held {
+        edit_held(&base, &shop.app_id(), &other, |row| match held {
             Held::Reads => {}
             Held::DifferentWrite => {
                 let mut applied = row["applied"].clone();

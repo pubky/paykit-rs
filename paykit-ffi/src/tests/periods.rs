@@ -1,6 +1,7 @@
 //! Recurring requests, period pricing and Allowance funding (Paykit spec 8.2, 8.3).
 
 use super::{
+    finish_sends,
     method::Account,
     refusal::categorized,
     signer,
@@ -149,7 +150,13 @@ impl Wallets {
         ))
         .await?;
         issuer.claim_delivered(&approval.request).await?;
-        let seller = NativeWallet::opened(shop_app, payer.rail(), world.transport(), None)?;
+        let seller = NativeWallet::opened(
+            shop_app,
+            payer.rail(),
+            world.transport(),
+            crate::relay::Relays::Loopback,
+            None,
+        )?;
         receive(&seller).await?;
         let buyer = world.identity("buyer")?.public();
         seller.allow_connect(buyer.into()).await?;
@@ -166,6 +173,13 @@ impl Wallets {
             buyer,
             schedule,
         })
+    }
+
+    /// `reader`, one of the two wallets, reads what the other sent.
+    pub(super) async fn read(&self, reader: &NativeWallet) -> TestResult {
+        finish_sends(&self.payer).await?;
+        finish_sends(&self.seller).await?;
+        receive(reader).await
     }
 
     pub(super) fn first(&self) -> TestResult<BillingPeriod> {
@@ -204,7 +218,7 @@ impl Wallets {
                 Box::pin(async move { Ok(app.send_request(buyer, draft).await?) })
             })
             .await?;
-        receive(&self.payer).await?;
+        self.read(&self.payer).await?;
         Ok(sent.request.ok_or("missing signed request")?.into())
     }
 
@@ -231,7 +245,7 @@ impl Wallets {
                 })
             })
             .await?;
-        receive(&self.payer).await?;
+        self.read(&self.payer).await?;
         let key = self
             .payer
             .lend(async |app| app.allowances().await)
@@ -253,7 +267,7 @@ impl Wallets {
     }
 
     async fn sale(&self, id: &RequestId) -> TestResult<paykit_sdk::PayeeActivity> {
-        receive(&self.seller).await?;
+        self.read(&self.seller).await?;
         self.seller
             .lend(async |app| app.payee_activity().await)
             .await??
@@ -403,14 +417,14 @@ async fn manual_period(world: &World) -> TestResult {
     )?;
     assert_eq!(w.account.count(), 0);
 
-    receive(&w.seller).await?;
+    w.read(&w.seller).await?;
     let message = w
         .seller
         .send_period_details(sale.into(), details(period.clone()))
         .await?;
     check_uuid_v4(&message.msg_id)?;
     assert!(matches!(message.delivery, MessageDelivery::Accepted { .. }));
-    receive(payer).await?;
+    w.read(payer).await?;
     let accepted = w.request(&id).await?;
     assert!(matches!(
         accepted.status,
@@ -469,11 +483,33 @@ async fn manual_period(world: &World) -> TestResult {
         "needs_user",
         "destination_changed",
     )?;
-    let attempt = paid(
-        payer
-            .pay_period(id.clone(), period.clone(), named("7"))
-            .await?,
-    )?;
+    // The method takes its time: the period shows that this wallet is paying it.
+    let slow = |slow: bool| {
+        w.account.throw_after_charge.store(slow, Ordering::SeqCst);
+        w.account.lookup_pending.store(slow, Ordering::SeqCst);
+    };
+    slow(true);
+    let result = payer
+        .pay_period(id.clone(), period.clone(), named("7"))
+        .await?;
+    let PaymentOutcome::Pending { attempt_id, .. } = decision(result)? else {
+        return Err("expected a payment in progress".into());
+    };
+    let paying = w.request(&id).await?;
+    let [view] = paying.periods.as_slice() else {
+        return Err("expected one period being paid".into());
+    };
+    assert!(view.being_paid_here && view.may_be_paid && !view.paid);
+    slow(false);
+    let resumed = payer.resume_payments().await?;
+    let [PaymentOutcome::Paid {
+        attempt_id: attempt,
+        proof_message_id: Some(_),
+    }] = resumed.as_slice()
+    else {
+        return Err("expected the period paid".into());
+    };
+    assert_eq!(*attempt, attempt_id);
     let sale = w.sale(&id).await?;
     let [occurrence] = sale.periods.as_slice() else {
         return Err("expected one payee period".into());
@@ -489,15 +525,16 @@ async fn manual_period(world: &World) -> TestResult {
     assert_eq!(*w.account.checked_parties.lock().unwrap(), parties);
     let checked_for = *w.account.checked_for.lock().unwrap();
     assert_eq!(checked_for, Some(crate::PaidFor::BillingPeriod));
-    receive(payer).await?;
+    w.read(payer).await?;
     let confirmed = w.request(&id).await?;
     let [view] = confirmed.periods.as_slice() else {
         return Err("missing paid period".into());
     };
     assert!(view.paid && view.credited);
+    assert!(!view.may_be_paid && !view.being_paid_here);
     let held = view.receipt.as_ref().ok_or("missing payer receipt")?;
     assert_eq!(held.message_id, receipt);
-    assert_eq!(held.attempt_id, attempt);
+    assert_eq!(held.attempt_id, attempt_id);
     assert_eq!(held.request_hash.as_ref(), Some(&id.request_hash));
     assert_eq!(
         held.period.as_ref().map(|p| (p.starts_at, p.ends_at)),
@@ -603,7 +640,7 @@ async fn automatic_price(world: &World) -> TestResult {
         value: "0.0001".into(),
     }]);
     let message = w.seller.send_period_details(record.into(), price).await?;
-    receive(payer).await?;
+    w.read(payer).await?;
     let request = w.request(&id).await?;
     let [occurrence] = request.periods.as_slice() else {
         return Err("missing priced period".into());
@@ -801,7 +838,7 @@ fn test_period_payments_validate_bounds_and_require_lookup() {
 async fn running_pay(world: &World) -> TestResult {
     let w = Box::pin(Wallets::open_with(world, false, Account::open_held)).await?;
     let id = w.send_request("btc", false).await?;
-    receive(&w.payer).await?;
+    w.read(&w.payer).await?;
     // The host's `pay` is entered and keeps running after the wallet stops waiting for it.
     {
         let mut paying = Box::pin(w.payer.pay_request(id, PaymentOptions::default()));
@@ -1119,7 +1156,7 @@ async fn listed_request_terms(world: &World) -> TestResult {
             )
             .await?;
         let hash = sent.request.ok_or("missing signed request")?.request_hash;
-        receive(&w.payer).await?;
+        w.read(&w.payer).await?;
         let created_at_ms = world.now_ms();
         let paid_to = |destination: &crate::RequestDestination| {
             matches!(destination, crate::RequestDestination::Endpoints { endpoints }
@@ -1208,10 +1245,10 @@ async fn listed_stop_reason(world: &World) -> TestResult {
                     w.seller
                         .cancel_sent_request(record.into(), reason.clone())
                         .await?;
-                    receive(&w.payer).await?;
+                    w.read(&w.payer).await?;
                 } else {
                     w.payer.cancel_request(id.clone(), reason.clone()).await?;
-                    receive(&w.seller).await?;
+                    w.read(&w.seller).await?;
                 }
                 let shown = if recurring {
                     let mut views = w.payer.recurring_requests().await?.entries;
@@ -1295,8 +1332,8 @@ async fn listed_crossing_cancellation(world: &World) -> TestResult {
         w.seller
             .cancel_sent_request(record.into(), Some("sold out".into()))
             .await?;
-        receive(&w.payer).await?;
-        receive(&w.seller).await?;
+        w.read(&w.payer).await?;
+        w.read(&w.seller).await?;
 
         if recurring {
             let view = w.request(&id).await?;

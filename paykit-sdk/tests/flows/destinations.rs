@@ -2,12 +2,14 @@
 
 use std::sync::Arc;
 
-use paykit_sdk::{PayOptions, Refusal, RequestStatus};
+use paykit_lib::bodies::RequestDestination;
+use paykit_sdk::{EndpointSource, PaidFor, PayOptions, Refusal, RequestStatus, UnrequestedPayment};
 use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_core::records::RemovedApp;
 
-use crate::common::{draft, endpoint, list_version, request_from, World, HOUR_MS};
+use crate::common::{btc, draft, endpoint, list_version, request_from, World, HOUR_MS};
+use crate::request_destination::{lightning_list, public, publish_endpoints, LIGHTNING};
 
 #[tokio::test]
 async fn test_destinations_from_a_revoked_app_refused() {
@@ -939,6 +941,48 @@ fn handed(w: &World) -> Vec<Vec<String>> {
                 .collect()
         })
         .collect()
+}
+
+/// Where the endpoints the method's last choice was handed come from, and what they are to be
+/// paid for.
+pub(crate) fn handed_for(w: &World) -> Vec<(EndpointSource, PaidFor)> {
+    let (candidates, _) = w.rail.selections().pop().unwrap();
+    candidates.iter().map(|c| (c.source, c.paid_for)).collect()
+}
+
+#[tokio::test]
+async fn test_destinations_method_told_where_an_endpoint_comes_from_and_what_it_pays() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let version = list_version(1, 1);
+    lightning_list(&w, &mut shop, &[wallet.app_id()], version, "lno1list").await;
+    publish_endpoints(&w, &[(LIGHTNING, "lno1public")]);
+    let own = draft("1", w.clock.now_ms());
+    let mut any = own.clone();
+    any.destination = RequestDestination::Any;
+    for (request, options, source) in [
+        (own, PayOptions::default(), EndpointSource::Request),
+        (
+            any.clone(),
+            PayOptions::default(),
+            EndpointSource::PrivatePaymentList,
+        ),
+        (any, public(), EndpointSource::Public),
+    ] {
+        let request = request_from(&mut shop, w.alice_id(), request).await;
+        wallet.receive(None).await.unwrap();
+        wallet.pay_request(&request, options).await.outcome.unwrap();
+        assert_eq!(handed_for(&w), [(source, PaidFor::Request)]);
+    }
+    for (options, source) in [
+        (PayOptions::default(), EndpointSource::PrivatePaymentList),
+        (public(), EndpointSource::Public),
+    ] {
+        let payment = UnrequestedPayment::new(w.bob_id(), btc("1")).with_options(options);
+        wallet.pay_without_request(payment).await.outcome.unwrap();
+        assert_eq!(handed_for(&w), [(source, PaidFor::Unrequested)]);
+    }
 }
 
 #[tokio::test]

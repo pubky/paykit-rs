@@ -17,6 +17,7 @@ use pubky_dispatch_core::claims::ClaimStatus;
 use crate::allowance_executor::ForgetfulStore;
 use crate::common::{draft, request_from, store, World};
 use crate::finish_reconcile::{finish_after_refusals, restore_on};
+use crate::hold_confirmation::reload;
 use crate::local_state::held_json;
 use crate::period_payments::{
     by_policy, by_user, january, monthly, natural_target, pays_february, period_natural,
@@ -88,7 +89,14 @@ impl Asked {
         }
         let mut periods = view.periods.iter();
         match periods.find(|period| period.billing_period == january()) {
-            Some(period) if period.paid => RequestStatus::Paid,
+            Some(period) if period.being_paid_here => {
+                assert!(period.may_be_paid && !period.paid, "{period:?}");
+                RequestStatus::BeingPaidHere
+            }
+            Some(period) if period.paid => {
+                assert!(!period.may_be_paid, "{period:?}");
+                RequestStatus::Paid
+            }
             Some(period) if period.may_be_paid => RequestStatus::MayBePaid,
             _ => RequestStatus::Open,
         }
@@ -263,21 +271,42 @@ async fn test_status_after_restore_payment_in_doubt_not_listed_paid() {
 async fn test_status_payment_outcome_to_write_still_being_paid_here() {
     // On the installation that made it, a payment whose outcome isn't written yet is still its
     // payment in progress: the next resume writes the outcome.
-    let w = World::new();
-    let (mut wallet, request, first) = handed_off(&w, Asked::Once, store()).await;
-    w.rail.settle(&first, true);
-    w.router.remove(w.alice.origin());
-    wallet.resume_payments().await.unwrap();
-    w.router.add_dispatch(w.alice.origin(), w.alice.dispatch());
-    assert_eq!(
-        Asked::Once.listed(&wallet, &request).await,
-        RequestStatus::BeingPaidHere
-    );
-    wallet.resume_payments().await.unwrap();
-    assert_eq!(
-        Asked::Once.listed(&wallet, &request).await,
-        RequestStatus::Paid
-    );
+    for asked in BOTH {
+        let w = World::new();
+        let (mut wallet, request, first) = handed_off(&w, asked, store()).await;
+        w.rail.settle(&first, true);
+        w.router.remove(w.alice.origin());
+        wallet.resume_payments().await.unwrap();
+        w.router.add_dispatch(w.alice.origin(), w.alice.dispatch());
+        assert_eq!(
+            asked.listed(&wallet, &request).await,
+            RequestStatus::BeingPaidHere
+        );
+        wallet.resume_payments().await.unwrap();
+        assert_eq!(asked.listed(&wallet, &request).await, RequestStatus::Paid);
+    }
+}
+
+#[tokio::test]
+async fn test_status_running_payment_being_paid_here_until_it_is_paid() {
+    // A slow payment is this app's payment in progress, not a doubt: before the method says
+    // anything of it, once the app was closed and opened again, and while the method shows it
+    // running.
+    for asked in [Asked::Once, Asked::Period, Asked::PeriodByPolicy] {
+        let w = World::new();
+        let storage: Arc<dyn StateStore> = store();
+        let (wallet, request, first) = handed_off(&w, asked, Arc::clone(&storage)).await;
+        let being_paid = RequestStatus::BeingPaidHere;
+        assert_eq!(asked.listed(&wallet, &request).await, being_paid);
+        let mut wallet = reload(&w, wallet, storage).await;
+        assert_eq!(asked.listed(&wallet, &request).await, being_paid);
+        let running = wallet.resume_payments().await.unwrap().remove(0);
+        assert!(matches!(running, PayOutcome::Pending { .. }), "{running:?}");
+        assert_eq!(asked.listed(&wallet, &request).await, being_paid);
+        w.rail.settle(&first, true);
+        wallet.resume_payments().await.unwrap();
+        assert_eq!(asked.listed(&wallet, &request).await, RequestStatus::Paid);
+    }
 }
 
 /// The payer's record of the one-time `request`.

@@ -2,7 +2,9 @@
 //! what another copy of the app replaced or withdrew, and without one list keeping another
 //! from its turn (Paykit spec 8.4, 8.4.1; Paykit wire 4.13, Renewal).
 
-use crate::common::{endpoint, inject_raw_value, share_keys, store, World, BOB_ORIGIN, HOUR_MS};
+use crate::common::{
+    endpoint, inject_raw_value, receive_and_send, share_keys, store, World, BOB_ORIGIN, HOUR_MS,
+};
 use crate::publishing::{
     ask_shop, give_up_withdrawal, lists_signed_to, offered, pays, published, request_list,
     reusable, target, version, HALF_LIFETIME_MS, RENEWALS_PER_RECEIVE,
@@ -124,7 +126,7 @@ async fn ended_by_another_copy(ended: Ended, asked: Asked, read: bool, deleted: 
     .await
     .unwrap();
     // A restored copy owes the payer a withdrawal; its host may then set a list.
-    other.receive(None).await.unwrap();
+    receive_and_send(&mut other).await;
     share_keys(&mut shop, &other).await;
     let mut left = None;
     if matches!(ended, Ended::Replaced | Ended::ReplacedThenMoved) {
@@ -134,9 +136,9 @@ async fn ended_by_another_copy(ended: Ended, asked: Asked, read: bool, deleted: 
             .unwrap();
         left = Some("lno1new".to_owned());
     }
-    assert!(lists_signed_to(&other, &payer).await.last().unwrap().2);
+    assert!(!lists_signed_to(&other, &payer).await.is_empty());
     if read {
-        shop.receive(None).await.unwrap();
+        receive_and_send(&mut shop).await;
     }
     if matches!(
         ended,
@@ -160,10 +162,10 @@ async fn ended_by_another_copy(ended: Ended, asked: Asked, read: bool, deleted: 
         request_list(&mut buyer, &mut shop, publisher, asked.held()).await;
     }
     for _ in 0..3 {
-        shop.receive(None).await.unwrap();
+        receive_and_send(&mut shop).await;
         assert_eq!(
             lists_signed_to(&shop, &payer).await,
-            [(version(1), vec!["lno1old".to_owned()], true)],
+            [(version(1), vec!["lno1old".to_owned()])],
             "{case}"
         );
     }
@@ -171,7 +173,7 @@ async fn ended_by_another_copy(ended: Ended, asked: Asked, read: bool, deleted: 
     assert_eq!(paid(&w, &mut buyer).await, left, "{case}");
     // Nor once every bound on its answers has passed: a version named is remembered longest.
     w.clock.advance_ms(2 * PRIVATE_LIST_MAX_AGE_MS);
-    shop.receive(None).await.unwrap();
+    receive_and_send(&mut shop).await;
     let signed = lists_signed_to(&shop, &payer).await;
     assert!(signed.iter().all(|(v, ..)| *v == version(1)), "{case}");
 }
@@ -233,7 +235,7 @@ async fn replaced_by_another_copy(
     )
     .await
     .unwrap();
-    other.receive(None).await.unwrap();
+    receive_and_send(&mut other).await;
     share_keys(shop, &other).await;
     other
         .publish_list_to(payer, offered("lno1new"))
@@ -256,16 +258,16 @@ async fn test_list_request_is_answered_only_by_the_copy_that_published_last() {
     let backup = shop.backup().await.unwrap();
     let mut other = replaced_by_another_copy(&w, &mut shop, &backup, payer).await;
     ask_shop(&w, &shop, None);
-    shop.receive(None).await.unwrap();
-    other.receive(None).await.unwrap();
-    shop.receive(None).await.unwrap();
+    receive_and_send(&mut shop).await;
+    receive_and_send(&mut other).await;
+    receive_and_send(&mut shop).await;
     assert_eq!(
         lists_signed_to(&shop, &payer).await,
-        [(version(1), vec!["lno1old".to_owned()], true)]
+        [(version(1), vec!["lno1old".to_owned()])]
     );
     assert_eq!(
         lists_signed_to(&other, &payer).await.pop().unwrap(),
-        (version(4), vec!["lno1new".to_owned()], true)
+        (version(4), vec!["lno1new".to_owned()])
     );
     buyer.receive(None).await.unwrap();
     assert_eq!(paid(&w, &mut buyer).await.as_deref(), Some("lno1new"));
@@ -287,15 +289,15 @@ async fn test_list_request_held_past_the_daily_bound_is_left_to_the_copy_that_pu
     // Four requests naming the newest version each get a newer one: the daily bound.
     for counter in 1..=4 {
         ask_shop(&w, &shop, Some(version(counter)));
-        shop.receive(None).await.unwrap();
+        receive_and_send(&mut shop).await;
     }
     ask_shop(&w, &shop, None);
-    shop.receive(None).await.unwrap();
+    receive_and_send(&mut shop).await;
     let signed = published(&shop, &buyer).await;
     assert_eq!(signed.last().unwrap().version, version(5));
     replaced_by_another_copy(&w, &mut shop, &backup, payer).await;
     let key = shop.app().record_key(&target(&shop, &payer, 1)).unwrap();
-    shop.receive(None).await.unwrap();
+    receive_and_send(&mut shop).await;
     for (later, reads) in [(HOUR_MS, 0), (24 * HOUR_MS, 1), (HOUR_MS, 0)] {
         w.clock.advance_ms(later);
         assert_eq!(counter_reads(&w, &mut shop, &key).await, reads, "{later}");
@@ -362,9 +364,9 @@ async fn test_list_answer_whose_result_was_lost_still_counts_as_the_shops_own() 
     );
     ask_shop(&w, &shop, None);
     for _ in 0..3 {
-        shop.receive(None).await.unwrap();
+        receive_and_send(&mut shop).await;
     }
-    let offer = |counter| (version(counter), vec!["lno1offer".to_owned()], true);
+    let offer = |counter| (version(counter), vec!["lno1offer".to_owned()]);
     assert_eq!(
         lists_signed_to(&shop, &payer).await,
         [offer(1), offer(2), offer(3)]
@@ -457,14 +459,14 @@ async fn continued_after(moves: u64, asked: Asked) {
     // After several moves the first receive can still owe the listing that shows every
     // generation between.
     for _ in 0..3 {
-        shop.receive(None).await.unwrap();
+        receive_and_send(&mut shop).await;
     }
     let newest = ListVersion::new(1 + moves, 1).unwrap();
     assert_eq!(
         lists_signed_to(&shop, &payer).await,
         [
-            (version(1), vec!["lno1offer".to_owned()], true),
-            (newest, vec!["lno1offer".to_owned()], true),
+            (version(1), vec!["lno1offer".to_owned()]),
+            (newest, vec!["lno1offer".to_owned()]),
         ],
         "{case}"
     );
@@ -508,14 +510,14 @@ async fn withdrawn_after_a_move(asked: Asked, expired: bool) {
             request_list(&mut buyer, &mut shop, publisher, asked.held()).await;
         }
     }
-    shop.receive(None).await.unwrap();
+    receive_and_send(&mut shop).await;
     assert_eq!(give_up_withdrawal(&mut shop, payer).await.counter, 2);
     w.clock.advance_ms(if expired {
         PRIVATE_LIST_MAX_AGE_MS + HOUR_MS
     } else {
         HOUR_MS
     });
-    shop.receive(None).await.unwrap();
+    receive_and_send(&mut shop).await;
     let key = shop.app().record_key(&target(&shop, &payer, 2)).unwrap();
     let writes = service
         .applied()
@@ -752,8 +754,8 @@ async fn test_list_renewals_pass_over_counters_with_no_version_left() {
         inject_raw_value(&w.bob, "shop", &mut shop, &at, &taken.to_json().unwrap()).await;
         shop.receive(None).await.unwrap();
         shop.publish_list_to(to, offered("lno1new")).await.unwrap();
-        let (version, _, accepted) = lists_signed_to(&shop, &to).await.pop().unwrap();
-        assert_eq!((version.counter(), accepted), (MAX_INT, true));
+        let (version, _) = lists_signed_to(&shop, &to).await.pop().unwrap();
+        assert_eq!(version.counter(), MAX_INT);
         last.push(key);
     }
     let healthy = shared_with_new_contact(&w, &mut shop, "healthy", 1).await;
@@ -785,13 +787,13 @@ async fn test_list_renewal_goes_before_an_unchanged_repeat() {
     w.clock.advance_ms(PRIVATE_LIST_MAX_AGE_MS + 24 * HOUR_MS);
     ask_shop(&w, &shop, Some(version(1)));
     for _ in 0..2 {
-        shop.receive(None).await.unwrap();
+        receive_and_send(&mut shop).await;
         let newest = published(&shop, &wallet).await.pop().unwrap();
         assert_eq!((newest.version, newest.repeats), (version(3), 0));
     }
     // The newer version answered the request: nothing goes again for it.
     w.clock.advance_ms(2 * HOUR_MS);
-    shop.receive(None).await.unwrap();
+    receive_and_send(&mut shop).await;
     let newest = published(&shop, &wallet).await.pop().unwrap();
     assert_eq!((newest.version, newest.repeats), (version(3), 0));
     wallet.receive(None).await.unwrap();
@@ -819,7 +821,7 @@ async fn test_list_is_renewed_after_a_repeat_whose_sent_copy_is_gone() {
     shop.flush().await.unwrap();
     assert!(published(&shop, &wallet).await.is_empty());
     for _ in 0..3 {
-        shop.receive(None).await.unwrap();
+        receive_and_send(&mut shop).await;
         let renewed = published(&shop, &wallet).await;
         assert_eq!(renewed.len(), 1);
         assert_eq!((renewed[0].version, renewed[0].repeats), (version(3), 0));
@@ -881,7 +883,7 @@ async fn test_list_withdrawal_goes_past_its_own_expiry() {
     shop.flush().await.unwrap();
     assert_eq!(
         lists_signed_to(&shop, &payer).await.pop().unwrap(),
-        (version(2), Vec::new(), true)
+        (version(2), Vec::new())
     );
 }
 
