@@ -37,7 +37,7 @@ pub(crate) fn reserved_with_shared(payload: &str) -> Endpoints {
 /// The payloads of each list `shop` signed to `to`, by version.
 async fn payloads_signed_to(shop: &Paykit, to: &[u8; 32]) -> Vec<Vec<String>> {
     let lists = lists_signed_to(shop, to).await;
-    lists.into_iter().map(|(_, payloads, _)| payloads).collect()
+    lists.into_iter().map(|(_, payloads)| payloads).collect()
 }
 
 fn one(payload: &str) -> Vec<String> {
@@ -274,7 +274,7 @@ async fn test_single_use_list_is_withdrawn_and_an_undelivered_withdrawal_goes_ag
     receive_and_send(&mut shop).await;
     assert_eq!(
         lists_signed_to(&shop, &payer).await.last(),
-        Some(&(version(3), Vec::new(), true))
+        Some(&(version(3), Vec::new()))
     );
     buyer.receive(None).await.unwrap();
     assert!(!pays(&w, &mut buyer).await);
@@ -476,7 +476,7 @@ async fn test_single_use_list_is_withdrawn_not_signed_again_after_a_restore_from
     // Neither set comes back: the payer gets an empty list until the host sets a new one.
     assert_eq!(
         lists_signed_to(&restored, &payer).await,
-        [(version(3), Vec::new(), true)]
+        [(version(3), Vec::new())]
     );
     buyer.receive(None).await.unwrap();
     assert!(!pays(&w, &mut buyer).await);
