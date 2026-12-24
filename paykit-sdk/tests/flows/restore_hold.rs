@@ -1433,6 +1433,44 @@ async fn test_restore_hold_missed_item_bound_not_lowered_by_a_later_item_after_a
 }
 
 #[tokio::test]
+async fn test_restore_hold_missed_item_bound_not_lowered_after_an_unknown_end_was_bounded() {
+    // A gap with no end, bounded at its receive by the service time verified then, and a
+    // `missed` item of a later read on the same handle that ends three hours earlier: the
+    // hold keeps the bound the receive set (Paykit spec 7.2, "What a `missed` item loses").
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let _shop = w.shop().await;
+    wallet.receive(None).await.unwrap();
+    let position = wallet.app().cursor().seq;
+    let now = w.clock.now_ms();
+    // Four actual feed positions exist before another instance advances its cursor. Their
+    // items end hours before the read, so only the bound the receive sets reaches it.
+    let mut ahead = position;
+    for _ in 0..4 {
+        ahead = w
+            .alice
+            .dispatch()
+            .push_missed(1, now - 5 * HOUR_MS, now - 4 * HOUR_MS);
+    }
+    w.alice.dispatch().set_held_cursor(&wallet.app_id(), ahead);
+    wallet.receive(None).await.unwrap();
+    let verified = wallet.app().highest_service_time().unwrap();
+    assert!(verified >= now, "{verified} {now}");
+    assert_eq!(missed_hold(&wallet).await, (Some(verified), false));
+    w.alice
+        .dispatch()
+        .push_missed(1, now - 4 * HOUR_MS, now - 3 * HOUR_MS);
+    wallet.receive(None).await.unwrap();
+    assert_eq!(missed_hold(&wallet).await, (Some(verified), false));
+    w.clock.set_ms(now - HOUR_MS);
+    let between = signed_request(&w, "order-1");
+    w.deliver(&w.bob, "shop", &w.alice, &[wallet.app_id()], &between);
+    w.clock.set_ms(now);
+    wallet.receive(None).await.unwrap();
+    assert_eq!(status_of(&w, &wallet, &between).await, RequestStatus::Held);
+}
+
+#[tokio::test]
 async fn test_restore_hold_missed_end_not_known_holds_every_open_request_until_bounded() {
     // The hold of an earlier item bounded at the start of time, and the end of a later one
     // not known, as a crash right after the commit that passed it leaves them: bob's open
