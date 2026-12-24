@@ -13,7 +13,9 @@ use pubky_dispatch_client::store::{
 use pubky_dispatch_core::enc::b64;
 
 use super::*;
-use crate::divergent::{confirm_refused, edit_held, set_divergent, shop_on, shown_for_a_credit};
+use crate::divergent::{
+    confirm_refused, edit_held, kept_at_the_shop, set_divergent, shop_on, shown_for_a_credit,
+};
 use crate::periods::{
     january, payee_period_at, payee_request_at, signed_period_payment, subscribed, writes_value,
 };
@@ -258,6 +260,36 @@ async fn test_credit_once_period_receipt_taken_before_its_request_holds_its_sett
 }
 
 #[tokio::test]
+async fn test_credit_once_period_receipt_counts_where_either_record_is_only_held() {
+    // The shop keeps nothing of a record whose version nothing proves, but reads it. The
+    // receipt of a Billing Period refuses a second request paid in the settlement all the
+    // same where that is the request record, or the period record.
+    for of_request in [true, false] {
+        let w = World::new();
+        let base = store();
+        let mut shop = shop_on(&w, Arc::clone(&base)).await;
+        let mut wallet = w.wallet("wallet").await;
+        let period = paid_period(&w, &mut shop, &mut wallet, SETTLEMENT).await;
+        let sale = shop.payee_activity().await.unwrap()[0].record;
+        credited_without_a_mark(&w.bob, &mut shop, &period).await;
+        let (_, second) = paid_request(&w, &mut shop, &mut wallet, SECOND_ON, SETTLEMENT).await;
+        let (record, kept) = if of_request {
+            (sale, &["rq/"][..])
+        } else {
+            (period, &["rc/", "rcs/", "rcr/"][..])
+        };
+        edit_held(&base, &shop, &record, |row| {
+            row["authenticated"] = false.into();
+        });
+        for prefix in kept {
+            let [(key, _)] = rows(&shop, prefix).await.try_into().unwrap();
+            lose(&mut shop, key).await;
+        }
+        refused_as_credited_elsewhere(&mut shop, &second).await;
+    }
+}
+
+#[tokio::test]
 async fn test_credit_once_period_receipt_counts_once_its_request_record_is_lost() {
     // The shop credits a Billing Period with no mark. Its request record then no longer
     // opens, or is gone, from the Dispatch too, and the shop is restored in place from a
@@ -373,6 +405,48 @@ async fn test_credit_once_record_seen_divergent_holds_the_next_credit_of_its_pay
 }
 
 #[tokio::test]
+async fn test_credit_once_short_list_missing_an_entry_refuses_every_credit() {
+    // A list says how many it holds. The till lists a receipt the method named no settlement
+    // for, and lost that entry: the store is corrupt, and nothing is credited past it.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let (_, first) = paid_request(&w, &mut shop, &mut wallet, FIRST_ON, SETTLEMENT).await;
+    let (_, second) = paid_request(&w, &mut shop, &mut wallet, SECOND_ON, OTHER).await;
+    credited_without_a_mark(&w.bob, &mut shop, &first).await;
+    cant_name_first(&w, true);
+    let mut till = w.join(&w.bob, "till", selling()).await;
+    till.receive(None).await.unwrap();
+    assert!(till.verify_payment(&second).await.unwrap().is_some());
+    let [(entry, _)] = rows(&till, "rcu/").await.try_into().unwrap();
+    lose(&mut till, entry).await;
+    let refused = till.verify_payment(&second).await;
+    assert!(
+        matches!(
+            refused,
+            Err(PaykitError::Client(AppError::Store(StoreError::Corrupt)))
+        ),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_credit_once_messages_kept_over_a_record_hold_the_next_credit_of_its_payer() {
+    // The shop kept a payer's messages over a sale seen divergent, and stopped before it
+    // marked the sale, which a later write shows whole. The payer's next credit waits until
+    // the messages are written.
+    let w = World::new();
+    let (base, mut shop, mut wallet, _, record) = kept_at_the_shop(&w).await;
+    let (_, second) = paid_request(&w, &mut shop, &mut wallet, SECOND_ON, OTHER).await;
+    set_divergent(&base, &shop, &record, false);
+    lose(&mut shop, format!("dv/{}", b64(&record)).into_bytes()).await;
+    let refused = shop.confirm_payment(&second).await.unwrap_err();
+    assert!(shown_for_a_credit(&refused), "{refused:?}");
+    shop.receive(None).await.unwrap();
+    assert!(shop.confirm_payment(&second).await.unwrap().is_some());
+}
+
+#[tokio::test]
 async fn test_credit_once_receipt_named_late_is_found_and_asked_about_no_more() {
     // The till's method couldn't name the settlement of a receipt when the till took it, and
     // its record names none either, which alone holds no other credit. The till asks again at
@@ -461,6 +535,16 @@ async fn test_credit_once_settlement_once_named_stays_with_the_receipt() {
         let mut till = restored(&w, &device, &known).await;
         assert!(rows(&till, "rcu").await.is_empty());
         refused_as_credited_elsewhere(&mut till, &second).await;
+        // No listing shows the record again: the restore says whether the method is to be asked.
+        drop(till);
+        w.bob.dispatch().drop_record(&first).unwrap();
+        let mut till = restored(&w, &device, &unnamed).await;
+        assert!(rows(&till, "rcu").await.is_empty());
+        refused_as_credited_elsewhere(&mut till, &second).await;
+        drop(till);
+        silent(false);
+        let mut till = restored(&w, &store(), &unnamed).await;
+        refused_as_credited_elsewhere(&mut till, &second).await;
     }
 }
 
@@ -505,6 +589,98 @@ async fn test_credit_once_lookup_row_without_its_receipt_refuses_the_credit() {
             "{refused:?}"
         );
     }
+    assert!(shop.confirm_payment(&other).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn test_credit_once_damaged_lookup_row_refuses_the_credit() {
+    // A look-up row that isn't of the settlement or the record its key names, that holds a
+    // receipt twice, in part or not at all, or that names another record's receipt is a
+    // corrupt store: nothing it may hold back is credited.
+    let w = World::new();
+    let base = store();
+    let mut shop = shop_on(&w, Arc::clone(&base)).await;
+    let mut wallet = w.wallet("wallet").await;
+    let (_, first) = paid_request(&w, &mut shop, &mut wallet, SECOND_ON, SETTLEMENT).await;
+    let (_, second) = paid_request(&w, &mut shop, &mut wallet, SECOND_ON, SETTLEMENT).await;
+    let (_, other) = paid_request(&w, &mut shop, &mut wallet, SECOND_ON, OTHER).await;
+    credited_without_a_mark(&w.bob, &mut shop, &first).await;
+    let [settlement] = rows(&shop, "rcs/").await.try_into().unwrap();
+    let [record] = rows(&shop, "rcr/").await.try_into().unwrap();
+    let of_other = format!("rcr/{}", b64(&other)).into_bytes();
+    let read = |row: &[u8]| serde_json::from_slice::<serde_json::Value>(row).unwrap();
+    let hash = read(&settlement.1)["d"]["receipts"].clone();
+    let hash = pubky_dispatch_core::enc::unb64(hash.as_str().unwrap()).unwrap();
+    // The row damaged, its key, the members changed, and the sale that then can't be judged.
+    let cases = [
+        (
+            "another settlement",
+            &settlement,
+            &settlement.0,
+            "of",
+            named(&w, OTHER),
+            second,
+        ),
+        (
+            "a receipt twice",
+            &settlement,
+            &settlement.0,
+            "receipts",
+            hash.repeat(2),
+            second,
+        ),
+        (
+            "a part",
+            &settlement,
+            &settlement.0,
+            "receipts",
+            hash[1..].to_vec(),
+            second,
+        ),
+        (
+            "no receipt",
+            &settlement,
+            &settlement.0,
+            "receipts",
+            Vec::new(),
+            second,
+        ),
+        (
+            "another record's",
+            &record,
+            &of_other,
+            "of",
+            other.to_vec(),
+            other,
+        ),
+    ];
+    for (name, (_, good), key, member, value, sale) in cases {
+        let mut row = read(good);
+        row["d"][member] = b64(&value).into();
+        let put = |key: &Vec<u8>, value: Vec<u8>| LocalWrite::Put {
+            key: key.clone(),
+            value,
+        };
+        let damaged = [put(key, serde_json::to_vec(&row).unwrap())];
+        shop.app_mut()
+            .protocol_commit("paykit", &damaged)
+            .await
+            .unwrap();
+        let refused = shop.verify_payment(&sale).await;
+        assert!(
+            matches!(
+                refused,
+                Err(PaykitError::Client(AppError::Store(StoreError::Corrupt)))
+            ),
+            "{name}: {refused:?}"
+        );
+        shop.app_mut()
+            .protocol_commit("paykit", &[put(&settlement.0, settlement.1.clone())])
+            .await
+            .unwrap();
+        lose(&mut shop, of_other.clone()).await;
+    }
+    refused_as_credited_elsewhere(&mut shop, &second).await;
     assert!(shop.confirm_payment(&other).await.unwrap().is_some());
 }
 

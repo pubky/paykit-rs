@@ -350,7 +350,8 @@ async fn test_credit_once_credited_by_another_own_app_shows_its_receipt_once_the
 async fn test_credit_once_credited_by_another_own_app_with_its_receipt_gone_says_so() {
     // The settlement's mark names the request the shop credited, but its record is gone from
     // the Dispatch, shows no receipt, or was written over by one no app takes. The till
-    // credits it nothing more, and says that the credit is there and its receipt isn't.
+    // credits it nothing more, and says that the credit is there and its receipt isn't. Once
+    // the shop's receipt is back, the till shows it.
     enum Now {
         Gone,
         NoReceipt,
@@ -366,6 +367,7 @@ async fn test_credit_once_credited_by_another_own_app_with_its_receipt_gone_says
         till.receive(None).await.unwrap();
         let without = serde_json::to_vec(&value_of(&till, &record).await).unwrap();
         assert!(shop.confirm_payment(&record).await.unwrap().is_some());
+        let with = serde_json::to_vec(&value_of(&shop, &record).await).unwrap();
         let target = activity_target(&request, Collection::PayeeActivity);
         match now {
             Now::Gone => w.bob.dispatch().drop_record(&record).unwrap(),
@@ -387,6 +389,14 @@ async fn test_credit_once_credited_by_another_own_app_with_its_receipt_gone_says
             ),
             "{refused:?}"
         );
+        // What a Dispatch dropped without a loss comes back at another one only.
+        if matches!(now, Now::Gone) {
+            continue;
+        }
+        inject_raw_value(&w.bob, "shop", &mut shop, &target, &with).await;
+        till.receive(None).await.unwrap();
+        assert!(till.verify_payment(&record).await.unwrap().is_some());
+        assert_eq!(credited(&till).await, vec![record]);
     }
 }
 
@@ -953,7 +963,7 @@ async fn test_credit_once_damaged_retained_receipt_refuses_the_credits_of_its_se
         ),
         ("a label", |_, row| row["d"]["label"] = "till".into(), false),
         (
-            "a request it has no use for",
+            "a member it does not know",
             |_, row| row["d"]["parent"] = row["d"]["value"].clone(),
             true,
         ),

@@ -1143,7 +1143,7 @@ async fn test_divergent_kept_value_that_doesnt_read_holds_the_new_message() {
 /// The payee's kept messages over its divergent record: the shop's record of a request
 /// alice pays, with the client's flag set before her acceptance and proof come. Returns the
 /// shop's store, the shop, alice's wallet, the request and the record.
-async fn kept_at_the_shop(
+pub(crate) async fn kept_at_the_shop(
     w: &World,
 ) -> (Arc<dyn StateStore>, Paykit, Paykit, RequestRef, [u8; 32]) {
     let base = store();
