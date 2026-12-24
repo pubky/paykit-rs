@@ -344,7 +344,9 @@ async fn test_not_here_own_payment_found_paid_without_its_claim_stays_kept() {
     assert!(claim.is_none(), "{claim:?}");
     for _ in 0..2 {
         wallet.resume_payments().await.unwrap();
-        let payment = wallet.payments().await.unwrap().remove(0);
+        let mut payments = wallet.payments().await.unwrap();
+        assert_eq!(payments.len(), 1, "{payments:?}");
+        let payment = payments.remove(0);
         assert_eq!(payment.stage, Stage::Finished);
         assert!(payment.paid_by_method);
     }
@@ -611,12 +613,24 @@ async fn test_not_here_payee_credits_by_hand_only_the_payers_own_valid_proof() {
     prove(&w.alice, Some([7; 32]));
     shop.receive(None).await.unwrap();
     assert_eq!(periods_and_kept(&shop).await, (0, 2));
-    // Of several the first one counts.
-    let first = prove(&w.alice, None);
-    for _ in 0..5 {
+    // Of several the first one to arrive counts. Message IDs are random, so these are signed
+    // first and delivered from the greatest ID down: an order by ID picks the last to arrive.
+    let mut proofs: Vec<(String, MessagePlaintext)> = (0..6)
+        .map(|_| {
+            let refs = vec![request.request_hash];
+            let kind = "paykit.payment_proof";
+            let proof = w.sign_as(&w.alice, "wallet", &w.bob, kind, refs, body.clone());
+            let opaque = paykit_lib::kinds::OPAQUE_MEMBERS;
+            let message = pubky_dispatch_core::message::Message::parse(proof.json(), opaque);
+            (message.unwrap().msg_id, proof)
+        })
+        .collect();
+    proofs.sort_by(|(a, _), (b, _)| b.cmp(a));
+    for (_, proof) in &proofs {
         w.clock.advance_ms(1);
-        prove(&w.alice, None);
+        w.deliver(&w.alice, "wallet", &w.bob, &[shop_id], proof);
     }
+    let first = proofs[0].0.clone();
     shop.receive(None).await.unwrap();
     assert_eq!(periods_and_kept(&shop).await, (1, 8));
     let record = shop.payee_activity().await.unwrap()[0].periods[0].record;

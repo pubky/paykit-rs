@@ -289,11 +289,11 @@ async fn test_over_a_delete_subscription_puts_each_period_in_doubt() {
         let over = moved_doubt(&paid);
         assert_eq!(executions(&w), 0);
         let paid = by_user(&mut wallet, &request, january(), over).await;
-        assert!(is_paid(&paid), "{deadline_ahead} {period_here}: {paid:?}");
-        assert_eq!(executions(&w), 1);
         // The payment writes the request's record back, for payment by hand only.
         assert!(!held(&wallet, &target).await.deleted);
         assert!(request_record(&w, &wallet, &request).await.manual_only);
+        assert!(is_paid(&paid), "{deadline_ahead} {period_here}: {paid:?}");
+        assert_eq!(executions(&w), 1);
     }
 }
 
@@ -694,6 +694,11 @@ async fn test_over_a_delete_request_an_app_never_held_opens_for_payment_by_hand(
     for _ in 0..3 {
         tablet.receive(None).await.unwrap();
     }
+    let opened = tablet.request(&request).await;
+    assert!(
+        opened.is_ok(),
+        "the request is not opened again: {opened:?}"
+    );
     let shown = as_listed(&tablet, &request).await;
     assert!(shown.manual_only);
     assert!(request_record(&w, &tablet, &request).await.manual_only);
