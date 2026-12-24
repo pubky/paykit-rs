@@ -51,8 +51,10 @@ any valid `PaymentEndpointIdentifier` the host's payment method supports.
 
 The `settling_proofs` column and Section 7.4 are **informative** until
 individual proof profiles and `paykit-features/1` are specified under
-`specs/v0.2/`; until then, Paykit defines no proof format and no settlement ID
-(Paykit wire 1.5).
+`specs/v0.2/`. The Paykit specification defines no proof format and no settlement
+ID of its own (Paykit wire 1.5): each payment method's document does, today
+[Bitcoin payment proofs](bitcoin-payment-proofs.md) and
+[USDT payment proofs](usdt-payment-proofs.md).
 
 ## 2. Conformance
 
@@ -265,7 +267,10 @@ Notes on version 1 entries:
 Paykit v0.2 core wire validation treats `paykit.payment_proof`'s `proof` object
 as opaque and defines no proof format and no settlement ID on the wire (Paykit
 wire 1.5 and 4.10); verification and settlement-ID extraction remain the
-payment method's (`Rail::verify` and `Rail::settlement_id`). This subsection is
+payment method's (`Rail::verify` and `Rail::settlement_id`). For Bitcoin and USDT
+the settlement ID is the one defined in
+[Bitcoin payment proofs](bitcoin-payment-proofs.md) and
+[USDT payment proofs](usdt-payment-proofs.md#the-settlement-id). This subsection is
 informative until the individual rail proof profiles, `routed-fill-v1`, and
 `paykit-features/1` are specified under `specs/v0.2/`.
 
@@ -413,8 +418,7 @@ conforming identifiers under this specification either.
   names, recovery-style invoices). Public Payment Lists are visible to any
   party that knows the payee's public key; authors MUST consider this when
   deciding which Payment Endpoints to publish publicly versus exchange privately. See
-  the Private Payment List sections of the [README](../README.md) and
-  [paykit-lib README](../paykit-lib/README.md).
+  Section 8.4 of the [Paykit specification](v0.2/spec.md#84-paying-without-a-request).
 - Byte-for-byte comparison (Section 4, rule 4) is a security property as
   well as a correctness one: case-insensitive or normalising matchers can
   cause a payer to treat two distinct identifiers as equivalent and select

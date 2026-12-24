@@ -704,7 +704,7 @@ impl Paykit {
             .await?
             .into_iter()
             .find(|sent| sent.msg_id == issue.id && sent.plaintext.hash() == issue.hash)
-            .and_then(|sent| sent.accepted_at_ms);
+            .map(|sent| sent.accepted_at_ms);
         if let Some(first) = accepted {
             if recipient
                 .answers
