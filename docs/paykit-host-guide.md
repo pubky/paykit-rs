@@ -1639,7 +1639,14 @@ In a wallet that swaps, take the open swaps from `swapRecords()`, which still an
 
 After a provider loss, the removed wallet's store can hold the only copy of a swap. Keep that store until every swap in it is final. The removed wallet starts no claim and no refund, so the money in such a swap waits for the new wallet, which needs its record first (`specs/swap/spec.md` Section 9.2). Rebuild it as soon as the new wallet has read its records: a reverse swap has to be claimed before its timeout.
 
-Take each record from the old store's `swapRecords()`. Where the new wallet's `swapReadRecord` answers none, write it there with `swapWriteRecord`, with no `read`, changed as follows:
+Take each record from the old store's `swapRecords()`, and compare it with what the new wallet's `swapReadRecord` answers. Write it there with `swapWriteRecord`, with no `read`, changed as below, where the new wallet:
+
+- has no record of the swap;
+- has one with no contract, while the old store's holds the contract;
+- has one that lacks a txid in `observed` or the `preimage` the old store's holds;
+- has one that isn't `disputed`, while the old store reads its own as `divergent` or `disputed`.
+
+The write adds what the new wallet's record lacks and keeps what it holds. Change the old store's record first:
 
 - **It holds a contract**, so money may be locked: set `recovered` to `true`, and on a reverse swap `funding_started` to `false`; the call refuses it otherwise. Keep everything else, `observed` and the Paykit attempt above all. The new wallet then goes on with the swap as with any it reads: it claims a reverse swap before its timeout, and refunds a submarine swap that was never paid after it. The payment stays `Pending` until the chain, the preimage or the user shows its end, unless the record already says that nothing was funded.
 - **It holds no contract:** set `disputed` to `true`. Without that it would read as a swap nobody funded, and its payment as failed once the quote expires. Another device may have held a contract, so ask the provider with `swapRequestStatus`, and if one comes, write it with `recovered: true`. Only a record that holds a refusal which verifies as the provider's shows its end: write that one unchanged.

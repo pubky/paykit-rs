@@ -684,6 +684,9 @@ pub(crate) async fn write_record(
     // another device wrote meanwhile takes the mark too.
     let rebuilds = read.is_none();
     let rebuilds_disputed = rebuilds && disputed(&mine);
+    // Its contract is the recovery that a record with none waits for, and comes with all the
+    // other store holds.
+    let rebuilds_contract = rebuilds && mine.contract.is_some() && mine.recovered == Some(true);
     let mut last = None;
     for _ in 0..WRITE_ROUNDS {
         let held = fresh(app, &target).await?;
@@ -714,7 +717,10 @@ pub(crate) async fn write_record(
         };
         let marked = settles || stored.as_ref().is_some_and(disputed);
         // The host can't claim an upload, which would lift the fences of a live record.
-        mine.uploaded = over_upload || stored.as_ref().is_some_and(|stored| stored.uploaded);
+        mine.uploaded = over_upload
+            || stored
+                .as_ref()
+                .is_some_and(|s| s.uploaded || rebuilds_contract && !s.holds_contract());
         // A timeout pair the upload carries is no longer final, the swap may have
         // been funded or claimed after all: the merge applies that, keeping the
         // stored messages.
@@ -791,9 +797,10 @@ pub(crate) async fn write_record(
                 };
             }
             mark_disputed(&mut mine, marked, Some(stored));
-            // Rebuilt as disputed, nothing it holds is taken as evidence before its recovery.
+            // Rebuilt as disputed, nothing it holds is taken as evidence before its recovery;
+            // rebuilt with its contract, it is that recovery.
             let awaited = awaits_recovery(stored, &mine, over_upload);
-            if let Some(member) = awaited.filter(|_| !rebuilds_disputed) {
+            if let Some(member) = awaited.filter(|_| !(rebuilds_disputed || rebuilds_contract)) {
                 return Ok(SwapWrite::AwaitsRecovery { member });
             }
         } else {

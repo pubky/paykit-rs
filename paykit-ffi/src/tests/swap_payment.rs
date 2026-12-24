@@ -1858,6 +1858,103 @@ fn test_swap_write_record_rebuilt_contract_stands_as_another_device_uploaded_it(
     });
 }
 
+/// A contract rebuilt from another store comes with all that store holds, also where the record
+/// there has none and waits for its recovery.
+#[test]
+fn test_swap_write_record_rebuilt_contract_fills_a_record_with_none() {
+    for dir in [Dir::Reverse, Dir::Submarine] {
+        run(Backend::Scripted, async move |world: &World| {
+            let buyer = buyer(world, dir).await?;
+            buyer.contracted(world).await?;
+            let held = serde_json::to_value(buyer.read().await?)?;
+            let bare = with(
+                held.clone(),
+                json!({"contract": null, "recovered": null, "swap_id": null, "lockup": null,
+                    "paykit": null}),
+            );
+            let end = "2026-12-18T12:00:00.000Z";
+            let mut seen = json!({"recovered": true, "final_at": end,
+                "state": "in_transit", "detail": "lockup_pending", "state_at": end,
+                "observed": {"funding_txid": TXID}});
+            match dir {
+                Dir::Reverse => {
+                    seen["observed"]["claim_txid"] = json!(TXID);
+                    seen["failed_back"] = json!(true);
+                }
+                Dir::Submarine => seen["preimage"] = json!("22".repeat(32)),
+            }
+            let mine = with(held, seen);
+            world.advance_ms(VALID_MS + FUND_MS);
+            for mark in [
+                json!({"uploaded": true}),
+                json!({"uploaded": true, "disputed": true}),
+                json!({"user_resolved": true, "final_at": end}),
+            ] {
+                let stored = with(bare.clone(), mark.clone());
+                buyer.put(|record| *record = stored).await?;
+                let written = buyer.wallet.swap_write_record(None, mine.to_string());
+                let written = written.await?;
+                assert!(
+                    matches!(written, SwapWrite::Written { .. }),
+                    "{mark}: {written:?}"
+                );
+                let kept = serde_json::to_value(buyer.read().await?)?;
+                for member in [
+                    "contract",
+                    "recovered",
+                    "state",
+                    "detail",
+                    "state_at",
+                    "observed",
+                    "preimage",
+                    "failed_back",
+                    "paykit",
+                ] {
+                    assert_eq!(kept[member], mine[member], "{mark}: {member}");
+                }
+                assert_eq!(kept["uploaded"], json!(true), "{mark}");
+                assert_eq!(kept["disputed"], mark["disputed"], "{mark}");
+                assert!(kept["final_at"].is_null(), "{mark}");
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Another device compacts the swap while its attempt is failed: the attempt still ends, and the
+/// compacted record stays as it is.
+#[test]
+fn test_swap_payment_fails_where_its_swap_is_compacted_meanwhile() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.contracted(world).await?;
+        let scopes = WalletScopes {
+            pay: true,
+            swap: true,
+            ..Default::default()
+        };
+        let (other, _) = swap::wallet_with(world, "buyer", scopes, false).await?;
+        let compact = compacted_from(&serde_json::to_value(buyer.read().await?)?)?;
+        world.advance_ms(VALID_MS + FUND_MS);
+        world.hold_back_next("POST", "/ops");
+        let meanwhile = async {
+            while world.held_back_now() < 1 {
+                tokio::task::yield_now().await;
+            }
+            let stored = compact.clone();
+            let put = swap::put_past_rules(&other, buyer.provider, |record| *record = stored);
+            let put = put.await;
+            world.let_go();
+            put
+        };
+        let (failed, put) = tokio::join!(buyer.fail(&attempt), meanwhile);
+        put?;
+        assert_eq!(ended(failed)?, ("unfunded", "failed"));
+        assert_eq!(serde_json::to_value(buyer.read().await?)?, compact);
+        buyer.assert_never_paid(&attempt).await
+    });
+}
+
 /// A compacted copy rebuilt with no `read` replaces what another device wrote meanwhile, as it
 /// is, and then takes a lockup seen late.
 #[test]
@@ -1866,18 +1963,7 @@ fn test_swap_write_record_rebuilt_compacted_replaces_what_another_device_wrote()
         let buyer = buyer(world, Dir::Submarine).await?;
         buyer.contracted(world).await?;
         let held = serde_json::to_value(buyer.read().await?)?;
-        let hashed = |text: &Value| -> Res<Value> {
-            let bytes = unb64(text.as_str().ok_or("no text")?)?;
-            Ok(json!(b64(&hash(&bytes))))
-        };
-        let mut compact = with(held.clone(), compacted_with(true, PAYMENT_HASH));
-        compact["compacted"]["quote"] = hashed(&held["quote"])?;
-        compact["compacted"]["commit"] = hashed(&held["commit"]["msg"])?;
-        compact["compacted"]["contract"] = hashed(&held["contract"]["msg"])?;
-        for member in ["quote", "commit", "contract"] {
-            compact[member] = Value::Null;
-        }
-        compact["final_at"] = json!("2026-12-18T12:00:00.000Z");
+        let mut compact = compacted_from(&held)?;
         for uploaded in [false, true] {
             compact["uploaded"] = json!(uploaded);
             for change in [json!({"uploaded": true}), json!({"disputed": true})] {
@@ -2132,6 +2218,20 @@ fn compacted_with(contract: bool, payment_hash: &str) -> Value {
         "compacted": {"quote": "x", "commit": "x", "contract": contract.then_some("x"),
             "refusal": null, "valid_until": 1, "amount_sat": "20000",
             "payment_hash": payment_hash, "provider_pubkey": null, "lock": null}})
+}
+
+/// The compacted copy of `held`, a record with its contract.
+fn compacted_from(held: &Value) -> Res<Value> {
+    let hashed = |text: &Value| -> Res<Value> {
+        let bytes = unb64(text.as_str().ok_or("no text")?)?;
+        Ok(json!(b64(&hash(&bytes))))
+    };
+    let mut compact = with(held.clone(), compacted_with(true, PAYMENT_HASH));
+    compact["compacted"]["quote"] = hashed(&held["quote"])?;
+    compact["compacted"]["commit"] = hashed(&held["commit"]["msg"])?;
+    compact["compacted"]["contract"] = hashed(&held["contract"]["msg"])?;
+    compact["final_at"] = json!("2026-12-18T12:00:00.000Z");
+    Ok(compact)
 }
 
 fn with(mut base: Value, more: Value) -> Value {

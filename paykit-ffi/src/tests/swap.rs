@@ -59,7 +59,7 @@ async fn wallet(world: &World, name: &str, swap: bool) -> Res<(Arc<NativeWallet>
 
 /// An app of `name` enrolled with `scopes`; `first` adds the identity's Dispatch, which a
 /// second app of the identity shares.
-async fn wallet_with(
+pub(super) async fn wallet_with(
     world: &World,
     name: &str,
     scopes: WalletScopes,
@@ -1014,7 +1014,7 @@ async fn laptop_of(
 }
 
 /// Puts the record `wallet` reads now with `change`, past the swap rules.
-async fn put_past_rules(
+pub(super) async fn put_past_rules(
     wallet: &NativeWallet,
     provider: [u8; 32],
     change: impl FnOnce(&mut Value),

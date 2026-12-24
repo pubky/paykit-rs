@@ -1135,7 +1135,7 @@ async fn record_unfunded(app: &mut Paykit, read: &ReadSwap) -> Result<Option<Str
     let record = &read.record;
     let mut mine = record.clone();
     mine.unfunded = true;
-    match write_record(app, Some(record.clone()), mine, true).await? {
+    match write_record(app, Some(record.clone()), mine, false).await? {
         SwapWrite::Written { .. } => Ok(None),
         SwapWrite::Conflict { member } => Ok(Some(member)),
         SwapWrite::FenceClosed | SwapWrite::AwaitsRecovery { .. } => Err(later(AWAITS_RECOVERY)),
