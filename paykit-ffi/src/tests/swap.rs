@@ -2799,6 +2799,8 @@ fn test_swap_flush_tries_a_providers_failing_grant_once() {
             ..Default::default()
         };
         let (wallet, _) = wallet_with(world, "asker", scopes, true).await?;
+        // With no cursor move left, a flush writes nothing but the grants.
+        wallet.flush().await?;
         let provider = world.identity("provider")?.public();
         let mut sent = Vec::new();
         for quote in [QID, QID2, QID3] {

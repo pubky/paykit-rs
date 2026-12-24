@@ -2861,7 +2861,7 @@ impl Protocol for PaykitProtocol {
         restored
     }
 
-    /// Whether the message may go now ([`PaykitProtocol::goes_now`]).
+    /// Whether the message may go now (`PaykitProtocol::goes_now`).
     fn may_send(
         &self,
         delivery: &pubky_dispatch_client::app::DeliveryView<'_>,

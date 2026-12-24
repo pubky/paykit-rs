@@ -173,6 +173,29 @@ async fn test_sends_lookups_that_fail_at_once_end() {
     }
 }
 
+/// A step that the wallet itself can't make, here for a failing store, puts its messages off to
+/// the next flush: a host that asks right away what there is to do makes it only once.
+#[tokio::test]
+async fn test_sends_step_that_fails_waits_for_the_next_flush() {
+    let w = World::new();
+    let store = Arc::new(FaultStore::new(store(), StoreFault::None));
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = contacts_shop(&w, store.clone()).await;
+    shop.send_apart(true);
+    let sent = queue(&w, &mut shop, wallet.identity(), "1").await;
+    let work = due(&shop);
+    // The step has a later service time to keep than the call.
+    w.clock.advance_ms(1_000);
+    let another = nobody(&w, "another");
+    shop.app_mut().allow_connect(&another).await.unwrap();
+    store.fail_put_once(b"p/paykit/sv");
+    assert!(shop.peer_step(&work, None).await.is_err());
+    assert!(shop.work_due().is_empty());
+    shop.flush().await.unwrap();
+    shop.send_now().await.unwrap();
+    assert_eq!(received(&mut wallet).await, [sent]);
+}
+
 /// A task that is cancelled or panics while the contact's Homeserver is asked: what it was to
 /// send is due again, and a flush takes it up as it takes up any other.
 #[tokio::test]
