@@ -42,6 +42,8 @@ internal suspend fun checkLists(fixture: CheckoutFixture, wallet: NativeWallet) 
                     val shown = refusal.kind() as RefusalKind.ListDeliveryUnknown
                     check(shown.recipient.contentEquals(payer) && !shown.withdrawal)
                     seller.sendListAgain(refusal)
+                    // The list is queued, and a flush sends it.
+                    while (seller.flush()) Unit
                     shown.msgId
                 }
             }

@@ -10,8 +10,8 @@ use super::{
 };
 use crate::{
     fixed, wallet::settle, NativeWallet, PaymentDecision, PaymentOptions, PaymentResult,
-    PeriodPriceChoice, PrivateListEndpoint, PushPlatform, WalletError, WalletHost, WalletPushRelay,
-    WalletScopes,
+    PeriodPriceChoice, PrivateListEndpoint, PushPlatform, RequestId, WalletError, WalletHost,
+    WalletPushRelay, WalletScopes,
 };
 use pubky_dispatch_client::{
     app::{AppError, HomeserverReader, Refusal},
@@ -293,6 +293,17 @@ async fn reads_what_it_holds(wallet: &NativeWallet, peer: [u8; 32]) {
         identity(),
     ];
     assert!(wallet.swap_held().await.is_ok_and(|held| held.is_empty()));
+    // Read as in any app: a request the wallet doesn't hold isn't found.
+    let unknown = RequestId {
+        payee: peer.into(),
+        request_hash: vec![7; 32],
+    };
+    let not_found = |error: Option<WalletError>| {
+        let failure = error.and_then(categorized);
+        assert!(failure.is_some_and(|(_, failure)| failure.code() == "not_found"));
+    };
+    not_found(wallet.request(unknown.clone()).await.err());
+    not_found(wallet.recurring_request(unknown).await.err());
 }
 
 async fn acts_no_more(world: &World) -> TestResult {
@@ -426,6 +437,7 @@ async fn payment_answers_removed(world: &World, payment: Payment) -> TestResult 
             }];
             let buyer = w.payer.identity().await?;
             w.seller.publish_list_to(buyer, list).await?;
+            while w.seller.flush().await? {}
             Box::pin(receive(&w.payer)).await?;
         }
         Payment::Request | Payment::UnderAllowance => {}

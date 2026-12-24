@@ -4,7 +4,9 @@
 
 mod alarm_end;
 mod billing_periods;
+mod credit;
 mod floor_rewrite;
+mod gone_claims;
 mod held_list;
 mod notice;
 

@@ -48,13 +48,13 @@ fn cant_name_first(w: &World, cant: bool) {
     w.rail.settlement_not_now_on(FIRST_ON, cant);
 }
 
-fn selling() -> paykit_sdk::RequestedScopes {
+pub(crate) fn selling() -> paykit_sdk::RequestedScopes {
     AppScopes::new().request().build().unwrap()
 }
 
 /// `shop` sends `payer` a request of 1 BTC on the endpoint `on`; `payer` pays it in
 /// `settlement`, and the shop takes the proof. Returns the request and the shop's record.
-async fn paid_request(
+pub(crate) async fn paid_request(
     w: &World,
     shop: &mut Paykit,
     payer: &mut Paykit,
@@ -204,7 +204,7 @@ async fn value_of(shop: &Paykit, record: &[u8; 32]) -> serde_json::Value {
     serde_json::from_slice(held.content.value().unwrap()).unwrap()
 }
 
-fn payee_target(collection: Collection, natural: &[u8]) -> RecordTarget {
+pub(crate) fn payee_target(collection: Collection, natural: &[u8]) -> RecordTarget {
     RecordTarget::new(
         DispatchCollection::new(collection.name(), collection.fixed_policy()),
         natural,
@@ -238,7 +238,7 @@ fn bucket_out_of_reach(w: &World, shop: &Paykit, settlement: [u8; 32]) {
 }
 
 /// Every confirmation a user can give of a credit.
-fn all_confirmed() -> ReceiptDetails {
+pub(crate) fn all_confirmed() -> ReceiptDetails {
     ReceiptDetails::new()
         .with_maybe_credited_confirmed(UserConfirmed::new())
         .with_unmarked_credit_confirmed(UserConfirmed::new())
@@ -403,13 +403,16 @@ fn bucket_of(marks: u8) -> Vec<u8> {
 
 /// A transport that keeps the first answer to a read at `path`, and gives it again for the
 /// next such read once `overtaken` is set, signed for it: an answer the write the app has
-/// read since overtook on its way (Dispatch spec 10.3).
+/// read since overtook on its way (Dispatch spec 10.3). While `rolled_back` is set it gives it
+/// for every such read, as a service gone back to that state; where that is a claim, the list
+/// of claims shows it so too.
 pub(crate) struct EarlierAnswer {
     inner: Arc<dyn Transport>,
     service_secret: [u8; 32],
     pub(crate) path: Mutex<Option<String>>,
     kept: Mutex<Option<Response>>,
     pub(crate) overtaken: AtomicBool,
+    pub(crate) rolled_back: AtomicBool,
 }
 
 impl EarlierAnswer {
@@ -422,6 +425,7 @@ impl EarlierAnswer {
             path: Mutex::new(None),
             kept: Mutex::new(None),
             overtaken: AtomicBool::new(false),
+            rolled_back: AtomicBool::new(false),
         })
     }
 }
@@ -432,15 +436,33 @@ impl Transport for EarlierAnswer {
             let path = self.path.lock().unwrap().clone();
             let read = path.is_some_and(|path| request.path_and_query.contains(&path));
             let mut response = self.inner.send(request.clone()).await?;
-            if !read || response.status != 200 {
+            if response.status != 200 {
                 return Ok(response);
             }
             let mut kept = self.kept.lock().unwrap();
+            let listed = request.method == "GET" && request.path_and_query.ends_with("/claims");
+            if listed && self.rolled_back.load(Ordering::SeqCst) {
+                let earlier: serde_json::Value =
+                    serde_json::from_slice(&kept.as_ref().unwrap().body).unwrap();
+                let earlier = &earlier["claim"];
+                let mut page: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+                for claim in page["claims"].as_array_mut().unwrap() {
+                    if claim["claim_key"] == earlier["claim_key"] {
+                        *claim = earlier.clone();
+                    }
+                }
+                response.body = serde_json::to_vec(&page).unwrap();
+                sign_again(self.service_secret, &request, &mut response);
+            }
+            if !read {
+                return Ok(response);
+            }
             let Some(earlier) = kept.as_ref() else {
                 *kept = Some(response.clone());
                 return Ok(response);
             };
-            if self.overtaken.swap(false, Ordering::SeqCst) {
+            let overtaken = self.overtaken.swap(false, Ordering::SeqCst);
+            if overtaken || self.rolled_back.load(Ordering::SeqCst) {
                 response.body = earlier.body.clone();
                 let head = earlier.header(header::HEAD).unwrap().to_owned();
                 let shown = response

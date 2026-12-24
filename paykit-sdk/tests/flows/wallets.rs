@@ -42,7 +42,7 @@ async fn test_wallets_race_and_exactly_one_pays() {
     assert_eq!(refused.refusal(), Some(&Refusal::BeingHandledByOtherWallet));
     phone.receive(None).await.unwrap();
     assert_eq!(
-        phone.request(&request).await.unwrap().status,
+        crate::common::as_listed(&phone, &request).await.status,
         RequestStatus::BeingHandledByOtherWallet
     );
 
@@ -51,7 +51,7 @@ async fn test_wallets_race_and_exactly_one_pays() {
     wallet.resume_payments().await.unwrap();
     phone.receive(None).await.unwrap();
     assert_eq!(
-        phone.request(&request).await.unwrap().status,
+        crate::common::as_listed(&phone, &request).await.status,
         RequestStatus::Paid
     );
     let refused = phone
@@ -174,7 +174,7 @@ async fn test_wallets_payment_past_the_deadline_shows_the_others_orphaned_attemp
     // The orphaned attempt is shown before the deadline: the request may be paid, not
     // expired.
     assert_eq!(
-        wallet.request(&request).await.unwrap().status,
+        crate::common::as_listed(&wallet, &request).await.status,
         RequestStatus::MayBePaid
     );
     let refused = wallet
@@ -297,7 +297,8 @@ async fn attempt_answered_past_the_deadline(crossing: Crossing) -> paykit_sdk::P
                         Outcome::Open
                     },
                     opened_at: now,
-                    orphan_after: 86_400,
+                    // Longer than the wait before the answer: only `orphaned` says so here.
+                    orphan_after: 7 * 86_400,
                     orphaned,
                     possibly_duplicate: false,
                     duplicate: false,
@@ -791,7 +792,7 @@ async fn the_phone_hangs_for(
 
 /// A second on, Alice's signer removes `app` from her `identity.json`, distrusted from
 /// then; another second passes.
-fn remove_from_alice(w: &World, app: [u8; 16]) {
+pub(crate) fn remove_from_alice(w: &World, app: [u8; 16]) {
     w.clock.advance_ms(1000);
     let now = w.clock.now_ms();
     w.alice

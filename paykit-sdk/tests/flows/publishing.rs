@@ -1,6 +1,6 @@
 //! A merchant updates the reusable endpoint it shares with a chosen contact.
 
-use crate::common::{btc, endpoint, World};
+use crate::common::{btc, endpoint, receive_and_send, World};
 use paykit_lib::bodies::ListEndpoint;
 use paykit_lib::derive::natural_key;
 use paykit_lib::records::ListPublicationRecord;
@@ -268,7 +268,7 @@ async fn test_publication_restore_lists_former_and_current_recipients() {
     let withdrawal = target(&restored, &w.alice_id(), 2);
     let withdrawal_key = restored.app().record_key(&withdrawal).unwrap();
     assert!(changed.record(&withdrawal_key).is_none());
-    restored.receive(None).await.unwrap();
+    receive_and_send(&mut restored).await;
     let known = restored
         .app()
         .records_of("paykit.private_list_publications")
@@ -331,7 +331,7 @@ async fn test_publication_restore_lists_former_and_current_recipients() {
     )
     .await
     .unwrap();
-    restored.receive(None).await.unwrap();
+    receive_and_send(&mut restored).await;
     let read = restored
         .app_mut()
         .read_record_fresh(&withdrawal)
@@ -1451,8 +1451,8 @@ async fn test_publication_restored_while_labelled_discovers_a_former_recipient_w
         cert
     };
     let authorized = renew(&app, &plain);
-    app.receive(None).await.unwrap();
-    app.receive(None).await.unwrap();
+    receive_and_send(&mut app).await;
+    receive_and_send(&mut app).await;
     assert_eq!(app.app().cert().hash(), authorized.hash());
     let counter = target(&app, &w.bob_id(), 1);
     let key = app.app().record_key(&counter).unwrap();
@@ -1466,7 +1466,7 @@ async fn test_publication_restored_while_labelled_discovers_a_former_recipient_w
         Some(Delivery::Queued { .. })
     ));
     let limited = renew(&app, &labelled);
-    app.receive(None).await.unwrap();
+    receive_and_send(&mut app).await;
     assert_eq!(app.app().cert().hash(), limited.hash());
     buyer.app_mut().invite(&w.alice_id()).await.unwrap();
     let queued = app.app().queued_messages("paykit").await.unwrap();
@@ -1495,11 +1495,11 @@ async fn test_publication_restored_while_labelled_discovers_a_former_recipient_w
     )
     .await
     .unwrap();
-    restored.receive(None).await.unwrap();
+    receive_and_send(&mut restored).await;
     assert_eq!(restored.app().cert().hash(), limited.hash());
     assert_eq!(w.record_writes(&w.alice, &key), 1);
     let authorized = renew(&restored, &plain);
-    let grant = restored.receive(None).await.unwrap();
+    let grant = receive_and_send(&mut restored).await;
     assert_eq!(restored.app().cert().hash(), authorized.hash());
     let epoch = restored.app().own_identity().body().data_epoch;
     if restored.app().scope_key(epoch, "paykit_request").is_none() {
@@ -1512,7 +1512,7 @@ async fn test_publication_restored_while_labelled_discovers_a_former_recipient_w
             .unwrap()
             .is_empty());
         w.clock.advance_ms(1_000);
-        restored.receive(None).await.unwrap();
+        receive_and_send(&mut restored).await;
     }
     assert_eq!(w.record_writes(&w.alice, &key), 2);
     let record = restored.app().shared_record(&key).await.unwrap().unwrap();
@@ -1536,10 +1536,10 @@ pub(crate) async fn request_list(
     held_version: Option<paykit_lib::ListVersion>,
 ) {
     let id = send_list_request(wallet, shop, app_id, held_version).await;
-    assert!(shop.receive(None).await.unwrap().applied.contains(&id));
+    assert!(receive_and_send(shop).await.applied.contains(&id));
 }
 
-async fn send_list_request(
+pub(crate) async fn send_list_request(
     wallet: &mut Paykit,
     shop: &Paykit,
     app_id: impl Into<Option<[u8; 16]>>,
@@ -1579,7 +1579,32 @@ pub(crate) struct Published {
     withdrawn: bool,
 }
 
+/// That the newest list signed to `to`, unless a hold keeps it, had a try: a look at the lists
+/// sent would miss one a receive only queued.
+async fn assert_lists_tried(shop: &Paykit, to: &[u8; 32]) {
+    use pubky_dispatch_client::app::Delivery;
+    let at = format!("lres/{}", pubky_dispatch_core::enc::b64(to));
+    let app = shop.app();
+    let Some(newest) = app.protocol_get("paykit", at.as_bytes()).await.unwrap() else {
+        return;
+    };
+    let newest: serde_json::Value = serde_json::from_slice(&newest).unwrap();
+    let newest = newest["d"]["id"].as_str().unwrap();
+    for queued in app.queued_messages("paykit").await.unwrap() {
+        let held = queued.held || queued.restore_held || queued.counterparty_held;
+        if queued.msg_id != newest || held || queued.resend {
+            continue;
+        }
+        let delivery = app.delivery(newest).await.unwrap();
+        assert!(
+            !matches!(delivery, Some(Delivery::Queued { tries: 0, .. })),
+            "a list is queued and no flush tried it"
+        );
+    }
+}
+
 pub(crate) async fn published(shop: &Paykit, wallet: &Paykit) -> Vec<Published> {
+    assert_lists_tried(shop, &wallet.identity()).await;
     let mut issues = Vec::new();
     for sent in shop
         .app()
@@ -1658,7 +1683,7 @@ async fn check_request_intake(standing: RequestStanding, restored: bool) {
             .unwrap();
         lists
     };
-    shop.receive(None).await.unwrap();
+    receive_and_send(&mut shop).await;
     let before = shop.app().protocol_scan("paykit", b"lrec/").await.unwrap();
     let sent = published(&shop, &wallet).await;
     assert_eq!(before.len(), usize::from(!restored));
@@ -1670,7 +1695,7 @@ async fn check_request_intake(standing: RequestStanding, restored: bool) {
         RequestStanding::Flagged => lists.flag(&sender),
         RequestStanding::Unknown => lists.lists_unknown(true),
     }
-    let received = shop.receive(None).await.unwrap();
+    let received = receive_and_send(&mut shop).await;
     assert_eq!(
         shop.app().protocol_scan("paykit", b"lrec/").await.unwrap(),
         before
@@ -1686,7 +1711,7 @@ async fn check_request_intake(standing: RequestStanding, restored: bool) {
     );
     if unknown {
         lists.lists_unknown(false);
-        assert!(shop.receive(None).await.unwrap().applied.contains(&id));
+        assert!(receive_and_send(&mut shop).await.applied.contains(&id));
         let issues = published(&shop, &wallet).await;
         assert_eq!(issues.len(), sent.len() + 1);
         assert_eq!(issues.last().unwrap().withdrawn, restored);
@@ -1837,11 +1862,11 @@ async fn test_publication_answers_only_its_chosen_contact_and_resends_the_same_l
     assert_eq!(published(&shop, &wallet).await, held);
     let midnight = (first_answer_at / day + 1) * day;
     w.clock.advance_ms(midnight - shop.app().clock().now_ms());
-    shop.receive(None).await.unwrap();
+    receive_and_send(&mut shop).await;
     assert_eq!(published(&shop, &wallet).await, held);
     w.clock
         .advance_ms(first_answer_at + day - shop.app().clock().now_ms());
-    shop.receive(None).await.unwrap();
+    receive_and_send(&mut shop).await;
     assert_eq!(published(&shop, &wallet).await.len(), 6);
     request_list(&mut wallet, &mut shop, publisher, None).await;
     assert_eq!(published(&shop, &wallet).await.len(), 6);
@@ -1851,7 +1876,7 @@ async fn test_publication_answers_only_its_chosen_contact_and_resends_the_same_l
     let changed = published(&shop, &wallet).await;
     assert_eq!(changed.len(), 7);
     w.clock.advance_ms(2 * 3_600_000);
-    shop.receive(None).await.unwrap();
+    receive_and_send(&mut shop).await;
     assert_eq!(published(&shop, &wallet).await, changed);
     shop.withdraw_list_from(wallet.identity()).await.unwrap();
     let withdrawal = published(&shop, &wallet).await;
@@ -1917,7 +1942,7 @@ async fn test_publication_request_for_an_unchanged_offer_uses_the_active_generat
                 [first, next]
             );
             assert!(!sent[1].withdrawn);
-            shop.receive(None).await.unwrap();
+            receive_and_send(&mut shop).await;
             assert_eq!(published(&shop, &wallet).await, sent);
         }
     }
@@ -2005,7 +2030,7 @@ async fn test_publication_retains_a_named_request_after_another_installation_pub
     .unwrap();
     for (later, writes) in [(DAY, 3), (HALF_LIFETIME_MS - DAY + 1, 4), (1, 4)] {
         w.clock.advance_ms(later);
-        shop.receive(None).await.unwrap();
+        receive_and_send(&mut shop).await;
         assert_eq!(w.record_writes(&w.bob, &key), writes);
     }
     let newest = published(&shop, &wallet).await.pop().unwrap();
@@ -2144,7 +2169,7 @@ async fn repeat_across_generations(second_installation_withdraws: bool) {
         )
         .await
         .unwrap();
-        restored.receive(None).await.unwrap();
+        receive_and_send(&mut restored).await;
         crate::common::share_keys(&mut shop, &restored).await;
         let RecordRead::Fresh(record) = restored
             .app_mut()
@@ -2179,7 +2204,7 @@ async fn repeat_across_generations(second_installation_withdraws: bool) {
     w.clock.advance_ms(3_600_000);
     request_list(&mut wallet, &mut shop, publisher, Some(first)).await;
     // A missing current inventory asks the next receive to list the collection.
-    shop.receive(None).await.unwrap();
+    receive_and_send(&mut shop).await;
     if !second_installation_withdraws {
         expected[1].repeats += 1;
     }
@@ -2247,8 +2272,8 @@ async fn test_publication_waits_for_an_unknown_counter_key_before_repeating_an_o
     rotate(&middle, 2);
     store_bundle_at(&w.alice, &middle, other.app_id(), other.app().cert(), 1);
     shop.app_mut().refresh_identity().await.unwrap();
-    other.receive(None).await.unwrap();
-    other.receive(None).await.unwrap();
+    receive_and_send(&mut other).await;
+    receive_and_send(&mut other).await;
     other.app_mut().invite(&recipient).await.unwrap();
     other
         .publish_list_to(recipient, offered("lno1other"))
@@ -2277,7 +2302,7 @@ async fn test_publication_waits_for_an_unknown_counter_key_before_repeating_an_o
     );
     let mut observed = None;
     for _ in 0..3 {
-        let read = shop.receive(None).await.unwrap();
+        let read = receive_and_send(&mut shop).await;
         observed = shop
             .app_mut()
             .current_collection(&family, &read.report)
@@ -2296,13 +2321,13 @@ async fn test_publication_waits_for_an_unknown_counter_key_before_repeating_an_o
     assert!(shop.app().scope_key(3, "paykit_request").is_some());
     w.clock.advance_ms(HOUR_MS);
     request_list(&mut wallet, &mut shop, publisher, Some(first)).await;
-    shop.receive(None).await.unwrap();
+    receive_and_send(&mut shop).await;
     assert_eq!(published(&shop, &wallet).await, expected);
 
     // The missing key identifies the counter as another app's publication.
     store_bundle_at(&w.alice, &latest, publisher, shop.app().cert(), 1);
     for _ in 0..3 {
-        shop.receive(None).await.unwrap();
+        receive_and_send(&mut shop).await;
     }
     expected[1].repeats += 1;
     assert_eq!(published(&shop, &wallet).await, expected);
@@ -2369,7 +2394,7 @@ async fn test_publication_restored_answers_use_the_retained_request_and_current_
             shop.app_mut().refresh_identity().await.unwrap();
             shop.app_mut().follow_provider().await.unwrap();
         }
-        shop.receive(None).await.unwrap();
+        receive_and_send(&mut shop).await;
         let withdrawals = published(&shop, &wallet).await;
         assert!(withdrawals.last().unwrap().withdrawn);
         request_list(&mut wallet, &mut shop, app, Some(old)).await;
@@ -2450,7 +2475,7 @@ async fn test_publication_replaces_an_undelivered_withdrawal_only_when_due() {
         .await
         .unwrap());
     shop.app_mut().release_queued(&payer).await.unwrap();
-    let report = shop.receive(None).await.unwrap();
+    let report = receive_and_send(&mut shop).await;
     assert!(report.report.events.iter().any(|event| matches!(event,
         AppEvent::MessageUndelivered { msg_id, resend: false, .. } if msg_id == &empty.msg_id)));
     drop(shop);
@@ -2464,10 +2489,10 @@ async fn test_publication_replaces_an_undelivered_withdrawal_only_when_due() {
     .await
     .unwrap();
     w.clock.advance_ms(HOUR_MS - 1);
-    shop.receive(None).await.unwrap();
+    receive_and_send(&mut shop).await;
     assert_eq!(w.record_writes(&w.bob, &key), 2);
     w.clock.advance_ms(1);
-    shop.receive(None).await.unwrap();
+    receive_and_send(&mut shop).await;
     let held = shop.app().shared_record(&key).await.unwrap().unwrap();
     let replacement = ListPublicationRecord::read(held.content.value().unwrap()).unwrap();
     assert_eq!(
@@ -2491,7 +2516,7 @@ async fn test_publication_replaces_an_undelivered_withdrawal_only_when_due() {
         Some(paykit_sdk::Refusal::NoDestination(_))
     ));
     w.clock.advance_ms(24 * HOUR_MS);
-    shop.receive(None).await.unwrap();
+    receive_and_send(&mut shop).await;
     assert_eq!(w.record_writes(&w.bob, &key), 3);
 }
 
@@ -2546,7 +2571,7 @@ async fn test_publication_reselecting_one_contact_retires_only_its_withdrawal_re
         assert_eq!(published(&shop, payer).await[0].version.counter(), 1);
         assert_eq!(give_up_withdrawal(&mut shop, id).await.counter, 2);
     }
-    shop.receive(None).await.unwrap();
+    receive_and_send(&mut shop).await;
     w.clock.advance_ms(HOUR_MS / 2);
     shop.publish_list_to(alice.identity(), offered("lno1current"))
         .await
@@ -2568,7 +2593,7 @@ async fn test_publication_reselecting_one_contact_retires_only_its_withdrawal_re
     assert_eq!(before_retry[0].version, ListVersion::new(1, 1).unwrap());
     assert!(!before_retry[0].withdrawn);
     w.clock.advance_ms(HOUR_MS / 2);
-    shop.receive(None).await.unwrap();
+    receive_and_send(&mut shop).await;
     assert_eq!(published(&shop, &alice).await, reselected);
     let left = published(&shop, &carol).await;
     assert_eq!(left.len(), 2);
@@ -2587,10 +2612,10 @@ async fn test_publication_reselecting_one_contact_retires_only_its_withdrawal_re
     let second = give_up_withdrawal(&mut shop, alice.identity()).await;
     assert_eq!(second.counter, 4);
     w.clock.advance_ms(HOUR_MS - 1);
-    shop.receive(None).await.unwrap();
+    receive_and_send(&mut shop).await;
     assert_eq!(published(&shop, &alice).await, reselected);
     w.clock.advance_ms(1);
-    shop.receive(None).await.unwrap();
+    receive_and_send(&mut shop).await;
     let latest = published(&shop, &alice).await;
     assert_eq!(latest.last().unwrap().version.counter(), 5);
     assert!(latest.last().unwrap().withdrawn);
@@ -2627,7 +2652,7 @@ async fn test_publication_retry_waits_when_a_restored_publisher_already_withdrew
         .await
         .unwrap();
     let empty = give_up_withdrawal(&mut shop, payer).await;
-    shop.receive(None).await.unwrap();
+    receive_and_send(&mut shop).await;
     let saved = shop.backup().await.unwrap();
     let mut restored = Paykit::restore(
         w.env(&w.bob, store()),
@@ -2638,7 +2663,7 @@ async fn test_publication_retry_waits_when_a_restored_publisher_already_withdrew
     )
     .await
     .unwrap();
-    restored.receive(None).await.unwrap();
+    receive_and_send(&mut restored).await;
     let key = shop
         .app()
         .record_key(&target(&shop, &payer, empty.generation))
@@ -2678,7 +2703,7 @@ async fn test_publication_retry_after_a_move_requires_the_original_application()
         .await
         .unwrap();
     let original = give_up_withdrawal(&mut shop, payer).await;
-    shop.receive(None).await.unwrap();
+    receive_and_send(&mut shop).await;
 
     let next = w.bob.dispatch().change_key_into([74; 32]);
     w.router.add_dispatch(BOB_ORIGIN, &next);
@@ -2709,7 +2734,7 @@ async fn test_publication_retry_after_a_move_requires_the_original_application()
         deleted: false,
     };
     w.clock.advance_ms(HOUR_MS);
-    shop.receive(None).await.unwrap();
+    receive_and_send(&mut shop).await;
     let lists = published(&shop, &buyer).await;
     let sent = lists.last().unwrap();
     assert_eq!(sent.version, paykit_lib::ListVersion::new(2, 1).unwrap());
@@ -2743,7 +2768,7 @@ async fn retry_after_two_moves(restored_withdraws: bool) {
         .await
         .unwrap();
     assert_eq!(give_up_withdrawal(&mut shop, payer).await.counter, 2);
-    shop.receive(None).await.unwrap();
+    receive_and_send(&mut shop).await;
     let saved = shop.backup().await.unwrap();
 
     let mut service = w.bob.dispatch().clone();
@@ -2770,7 +2795,7 @@ async fn retry_after_two_moves(restored_withdraws: bool) {
             )
             .await
             .unwrap();
-            restored.receive(None).await.unwrap();
+            receive_and_send(&mut restored).await;
             crate::common::share_keys(&mut shop, &restored).await;
             let issues = published(&restored, &buyer).await;
             let newer = issues.last().unwrap();
@@ -2780,8 +2805,8 @@ async fn retry_after_two_moves(restored_withdraws: bool) {
         service = next;
     }
     w.clock.advance_ms(HOUR_MS);
-    shop.receive(None).await.unwrap();
-    shop.receive(None).await.unwrap();
+    receive_and_send(&mut shop).await;
+    receive_and_send(&mut shop).await;
     let current = target(&shop, &payer, 3);
     let read = shop.app_mut().read_record_fresh(&current).await.unwrap();
     let delivered = published(&shop, &buyer).await;
@@ -4301,7 +4326,7 @@ async fn test_publication_unknown_list_of_a_changed_set_asks_for_no_confirmation
     let payer = buyer.identity();
     let mut shop = contacts_shop(&w, crate::common::store()).await;
     shop.app_mut().invite(&payer).await.unwrap();
-    shop.receive(None).await.unwrap();
+    receive_and_send(&mut shop).await;
     w.alice
         .dispatch()
         .fail_next(pubky_dispatch_client::testing::Fault::Unanswered {
@@ -4326,7 +4351,7 @@ async fn test_publication_unknown_list_of_a_changed_set_asks_for_no_confirmation
         .withdraw_message("paykit", &issue.msg_id)
         .await
         .unwrap());
-    shop.receive(None).await.unwrap();
+    receive_and_send(&mut shop).await;
     assert!(list_notices(&shop).await.is_empty());
     // With the first set back, its delivery is the current one's, and is shown.
     let shown = unknown_shown(
@@ -4354,7 +4379,7 @@ async fn test_publication_unknown_list_of_a_changed_set_asks_for_no_confirmation
         .await
         .unwrap_err();
     shop.unblock(&payer).await.unwrap();
-    shop.receive(None).await.unwrap();
+    receive_and_send(&mut shop).await;
     assert_eq!(w.record_writes(&w.bob, &key), 2);
     buyer.receive(None).await.unwrap();
     assert!(pays(&w, &mut buyer).await);
@@ -4562,6 +4587,7 @@ pub(crate) async fn lists_signed_to(
     shop: &Paykit,
     to: &[u8; 32],
 ) -> Vec<(paykit_lib::ListVersion, Vec<String>, bool)> {
+    assert_lists_tried(shop, to).await;
     let mut lists = Vec::new();
     for sent in shop.app().sent_to(to, 0, u64::MAX).await.unwrap() {
         if sent.kind != paykit_lib::Kind::PrivatePaymentList.as_str() {
@@ -4729,7 +4755,7 @@ async fn test_publication_keeps_each_recipients_endpoints_after_reload() {
     }
     assert_eq!(w.record_writes(&w.bob, &alice_key), 1);
     ask_shop(&w, &shop, None);
-    shop.receive(None).await.unwrap();
+    receive_and_send(&mut shop).await;
     assert_eq!(
         lists_signed_to(&shop, &alice).await,
         [
@@ -4860,7 +4886,7 @@ async fn test_publication_restore_owes_each_recipient_its_withdrawal_until_its_o
     )
     .await
     .unwrap();
-    restored.receive(None).await.unwrap();
+    receive_and_send(&mut restored).await;
     let alice_key = restored
         .app()
         .record_key(&target(&restored, &alice, 1))
@@ -4902,7 +4928,7 @@ async fn test_publication_restore_owes_each_recipient_its_withdrawal_until_its_o
         Vec::new(),
         body,
     );
-    restored.receive(None).await.unwrap();
+    receive_and_send(&mut restored).await;
     assert_eq!(w.record_writes(&w.bob, &carol_key), 1);
     assert_eq!(
         lists_signed_to(&restored, &carol).await,
@@ -4936,7 +4962,7 @@ async fn test_publication_renews_an_unchanged_list_past_half_its_lifetime() {
     assert_eq!(lists_signed_to(&shop, &payer).await.len(), 1);
     // Renewed once, with the same endpoints, whatever the number of receives after it.
     for _ in 0..3 {
-        shop.receive(None).await.unwrap();
+        receive_and_send(&mut shop).await;
         assert_eq!(
             lists_signed_to(&shop, &payer).await,
             [
@@ -4988,7 +5014,7 @@ async fn test_publication_renewal_waits_while_the_counterparty_is_blocked() {
     let payer = buyer.identity();
     let mut shop = contacts_shop(&w, crate::common::store()).await;
     shop.app_mut().invite(&payer).await.unwrap();
-    shop.receive(None).await.unwrap();
+    receive_and_send(&mut shop).await;
     shop.publish_list_to(payer, offered("lno1first"))
         .await
         .unwrap();
@@ -4997,11 +5023,11 @@ async fn test_publication_renewal_waits_while_the_counterparty_is_blocked() {
     // Blocked past the list's expiry: the renewal is still owed.
     for _ in 0..3 {
         w.clock.advance_ms(HALF_LIFETIME_MS + 1);
-        shop.receive(None).await.unwrap();
+        receive_and_send(&mut shop).await;
         assert_eq!(w.record_writes(&w.bob, &key), 1);
     }
     shop.unblock(&payer).await.unwrap();
-    shop.receive(None).await.unwrap();
+    receive_and_send(&mut shop).await;
     assert_eq!(w.record_writes(&w.bob, &key), 2);
     buyer.receive(None).await.unwrap();
     assert!(pays(&w, &mut buyer).await);
@@ -5086,9 +5112,9 @@ async fn test_publication_only_the_installation_of_the_newest_list_renews_it() {
     w.clock.advance_ms(HALF_LIFETIME_MS + 1);
     // The first installation's list was replaced by the second's: renewing it would put
     // its older endpoints back.
-    shop.receive(None).await.unwrap();
+    receive_and_send(&mut shop).await;
     assert_eq!(w.record_writes(&w.bob, &key), 2);
-    second.receive(None).await.unwrap();
+    receive_and_send(&mut second).await;
     assert_eq!(w.record_writes(&w.bob, &key), 3);
     assert_eq!(
         lists_signed_to(&second, &payer).await.pop().unwrap(),

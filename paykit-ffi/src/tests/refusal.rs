@@ -414,7 +414,8 @@ fn test_wallet_errors_unknown_service_code_is_never_read_as_nothing_paid() {
         let (found, bare) = categorized(error.clone().into()).unwrap();
         assert_eq!((found, bare.code.as_str()), (case, code), "{status}");
         assert_eq!(bare.service_code().as_deref(), Some("a_later_code"));
-        assert_eq!(bare.retry_after_ms(), Some(3_000));
+        let wait = (case == "retry_later").then_some(3_000);
+        assert_eq!(bare.retry_after_ms(), wait, "{status}");
         assert!(!bare.context().contains("a_later_code"), "{status}");
         // Behind a kept batch, such as an attempt's, it may have applied, whatever the status.
         let kept = AppError::Kept {

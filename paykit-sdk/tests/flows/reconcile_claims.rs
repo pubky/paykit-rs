@@ -511,6 +511,23 @@ async fn test_reconcile_claims_requests_dont_grow_with_the_records() {
     }
 }
 
+/// The doubt `app` keeps of the payment `running` ([`left_running`]), kept of `attempt` on
+/// `claim` too, which no payer record names. Returns its key.
+async fn doubt_beside(
+    app: &mut Paykit,
+    running: &AttemptId,
+    attempt: &AttemptId,
+    claim: &[u8; 32],
+) -> String {
+    let mut facts = held_json(app, &format!("jf/{}", running.to_text())).await;
+    assert!(!facts["d"]["running_seen"].is_null());
+    facts["d"]["attempt_id"] = serde_json::json!(attempt.to_text());
+    facts["d"]["running_seen"]["obligation"] = serde_json::json!(b64(claim));
+    let slot = format!("jf/{}", attempt.to_text());
+    put(app, &slot, &facts).await;
+    slot
+}
+
 #[tokio::test]
 async fn test_reconcile_claims_a_doubt_outside_the_records_ends_with_its_claim() {
     // The doubt a running payment left, on a claim no payer record names. It ends once that
@@ -521,12 +538,9 @@ async fn test_reconcile_claims_a_doubt_outside_the_records_ends_with_its_claim()
         let phone = phone(&w).await;
         let (mut app, _) = restored_before_an_attempt(&w, 1).await;
         app.reconcile().await.unwrap();
-        let (attempt, _) = w.rail.all_pay_calls().pop_first().unwrap();
-        let slot = format!("jf/{}", attempt.to_text());
-        let claim = [0x5a; 32];
-        let mut facts = held_json(&app, &slot).await;
-        facts["d"]["running_seen"]["obligation"] = serde_json::json!(b64(&claim));
-        put(&mut app, &slot, &facts).await;
+        let (running, _) = w.rail.all_pay_calls().pop_first().unwrap();
+        let (attempt, claim) = (AttemptId::from_bytes([0x5b; 16]), [0x5a; 32]);
+        let slot = doubt_beside(&mut app, &running, &attempt, &claim).await;
         let deadline = w.clock.now_ms() + 30 * DAY_MS;
         let opened = ClaimOp::attempt(claim, 0, attempt.to_bytes(), 60, Some(deadline));
         let at: Arc<ScriptedDispatch> = Arc::clone(w.alice.dispatch());
@@ -569,12 +583,9 @@ async fn test_reconcile_claims_a_doubt_stays_where_the_list_didnt_reach_its_clai
     let claim = [0x5a; 32];
     let open = claim_of(&app, &requests[OWN_OPEN]);
     let read = app.app_mut().read_claim(&open).await.unwrap().unwrap();
-    let attempt = read.view.attempts[0].attempt_id;
-    let slot = format!("jf/{}", AttemptId::from_bytes(attempt).to_text());
-    let mut facts = held_json(&app, &slot).await;
-    assert!(!facts["d"]["running_seen"].is_null());
-    facts["d"]["running_seen"]["obligation"] = serde_json::json!(b64(&claim));
-    put(&mut app, &slot, &facts).await;
+    let running = AttemptId::from_bytes(read.view.attempts[0].attempt_id);
+    let attempt = [0x5b; 16];
+    let slot = doubt_beside(&mut app, &running, &AttemptId::from_bytes(attempt), &claim).await;
     let deadline = w.clock.now_ms() + 30 * DAY_MS;
     let opened = ClaimOp::attempt(claim, 0, attempt, 60, Some(deadline));
     let phone = w.alice.identity().app_keys("phone");

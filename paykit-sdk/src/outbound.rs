@@ -125,7 +125,10 @@ impl Paykit {
                 .len()
                 .div_ceil(pubky_dispatch_client::app::LISTING_PAGES_PER_READ as usize);
             for _ in 0..reads {
-                let summary = Box::pin(self.receive(None)).await?;
+                // A batch this read keeps isn't the call's own.
+                let summary = Box::pin(self.receive(None))
+                    .await
+                    .map_err(crate::error::PaykitError::of_an_earlier_step)?;
                 let more = summary.report.more && !summary.report.stopped;
                 // The receive took any summary kept before and holds it in this one.
                 self.remember_read(summary);
@@ -151,6 +154,9 @@ impl Paykit {
         msg_id: &str,
     ) -> std::result::Result<Option<Delivery>, AppError> {
         self.require_first_read()?;
+        if self.senders.apart {
+            return self.send_later(msg_id).await;
+        }
         let _delivery = self.delivery_operation();
         self.service_time_for_delivery().await?;
         Box::pin(self.app.flush_message(msg_id)).await
@@ -168,7 +174,27 @@ impl Paykit {
         Box::pin(self.give_up_expired_held()).await?;
         let _delivery = self.delivery_operation();
         self.service_time_for_delivery().await?;
-        Ok(Box::pin(self.app.flush_outbox()).await?)
+        if !self.senders.apart {
+            return Ok(Box::pin(self.app.flush_outbox()).await?);
+        }
+        let busy = self.sending_apart_to();
+        let report = Box::pin(self.app.flush_outbox_apart(&busy)).await?;
+        for owed in &report.apart {
+            self.note_to_send(owed.clone());
+        }
+        Ok(report)
+    }
+
+    /// Send the batches kept from earlier calls to the own Dispatch, and try no message, so
+    /// the caller waits for no counterparty. The steps before a flush run as there
+    /// ([`Paykit::send_outbox`]): what the carried lists owe is recorded, and what a restore
+    /// holds past its deadline is given up. A batch that can't be sent now stays kept.
+    pub(crate) async fn send_kept_batches(&mut self) -> Result<()> {
+        self.require_first_read()?;
+        Box::pin(self.carried_lists_owed()).await?;
+        Box::pin(self.give_up_expired_held()).await?;
+        Box::pin(self.note_service_time()).await?;
+        Ok(Box::pin(self.app.send_kept_batches()).await?)
     }
 
     /// Before the client delivers, keep the highest verified service time as `sv` and make
@@ -203,12 +229,16 @@ impl Paykit {
         submitted
     }
 
-    pub(crate) async fn send_again(
-        &mut self,
-        msg_id: &str,
-    ) -> std::result::Result<Delivery, AppError> {
+    /// Send the message `msg_id` again (Dispatch spec 11), or queue it to be sent apart.
+    pub(crate) async fn send_again(&mut self, msg_id: &str) -> std::result::Result<(), AppError> {
         self.require_first_read()?;
-        Box::pin(self.app.resend(msg_id)).await
+        if self.senders.apart {
+            self.app.queue_again(msg_id).await?;
+            self.send_later(msg_id).await?;
+        } else {
+            Box::pin(self.app.resend(msg_id)).await?;
+        }
+        Ok(())
     }
 
     pub(crate) async fn deny_at_dispatch(

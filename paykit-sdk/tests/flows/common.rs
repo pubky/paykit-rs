@@ -381,6 +381,14 @@ pub async fn receive_message(wallet: &mut Paykit, msg_id: &str) {
     panic!("the accepted message {msg_id} did not reach its wallet");
 }
 
+/// One turn of a host's loop: a receive, then flushes until each queued message had its try,
+/// which send the Private Payment Lists the receive queued. Returns the receive's summary.
+pub async fn receive_and_send(app: &mut Paykit) -> paykit_sdk::ReceiveSummary {
+    let summary = app.receive(None).await.unwrap();
+    while app.flush().await.unwrap() {}
+    summary
+}
+
 pub const HOUR_MS: u64 = 3_600_000;
 
 /// Where alice's Dispatch is.
@@ -1881,6 +1889,15 @@ pub async fn restore_with_unknown_cursor(app: &mut Paykit) {
         app.app().restore_held_cursor(),
         Some(pubky_dispatch_client::app::HeldCursor::Unknown)
     );
+}
+
+/// `app`'s view of `request` read by itself, which is its entry in the list, field by field.
+pub async fn as_listed(app: &Paykit, request: &RequestRef) -> paykit_sdk::RequestView {
+    let view = app.request(request).await.unwrap();
+    let listed = app.requests().await.unwrap();
+    let listed: Vec<_> = listed.iter().filter(|v| v.request == *request).collect();
+    assert_eq!(listed, [&view]);
+    view
 }
 
 /// The current hold of a readable request, as shown to the user.

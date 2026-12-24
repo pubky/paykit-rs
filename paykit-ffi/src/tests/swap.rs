@@ -18,7 +18,7 @@ use crate::{
     WalletEnrollment, WalletError, WalletEventData, WalletHost, WalletScopes,
 };
 use pubky_dispatch_client::app::{
-    App, AppConfig, AppError, LocalWrite, MissedEntries, OpBatch, Outcome, Protocol,
+    App, AppConfig, AppError, ClaimOp, LocalWrite, MissedEntries, OpBatch, Outcome, Protocol,
     ReceiveContext, ReceivedMessage, RecordTarget, Refusal, ReplyGrantOnRelease, ResendNeeded,
     SharedRecord, StoreFailure,
 };
@@ -26,6 +26,7 @@ use pubky_dispatch_client::store::{Fault, FaultStore, MemoryStore, StoreHandle};
 use pubky_dispatch_client::testing::Seeds;
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport, TransportError};
 use pubky_dispatch_core::admission::PeerReason;
+use pubky_dispatch_core::claims::{Basis, ClaimStatus, RECONCILIATION_MS};
 use pubky_dispatch_core::enc::{b64, pubky_id, unb64};
 use pubky_dispatch_core::http::header;
 use pubky_dispatch_core::message::{Message, Sender};
@@ -2059,6 +2060,11 @@ fn funded(record: &mut Value) {
     record["funding_started"] = json!(true);
 }
 
+fn failed_back(record: &mut Value) {
+    funded(record);
+    record["failed_back"] = json!(true);
+}
+
 /// A contract whose time to fund passed with no funding started.
 fn never_funded(record: &mut Value) {
     contract(record);
@@ -2074,6 +2080,125 @@ fn finished(record: &mut Value) {
 fn test_swap_finish_grants_again_only_for_a_swap_that_needs_the_provider() {
     run(Backend::Scripted, async |world: &World| {
         assert_eq!(settled_request(world, funded).await?, (true, true));
+        Ok(())
+    });
+}
+
+/// A swap whose record `change` edits, and its claim, which the phone attempts and the restored
+/// wallet reads, with the attempt open or, when `settled`, recorded done. The Dispatch then
+/// deletes the claim, and the phone starts it anew with an attempt that fails. Returns whether a
+/// request the wallet makes then, while it still reconciles, has the provider's grant written.
+async fn granted_on_a_claim_started_anew(
+    world: &World,
+    change: fn(&mut Value),
+    settled: bool,
+) -> Res<bool> {
+    let scopes = || WalletScopes {
+        pay: true,
+        swap: true,
+        manage_contacts: true,
+        ..Default::default()
+    };
+    let (wallet, owner) = wallet_with(world, "driver", scopes(), true).await?;
+    let (phone, _) = wallet_with(world, "driver", scopes(), false).await?;
+    let provider = world.identity("provider")?.public();
+    let first = record(&wallet, provider, owner, world.now_ms()).await?;
+    wallet
+        .swap_commit(pubky_id(&provider), commit_body(), first, None)
+        .await?;
+    let read = wallet
+        .swap_read_record(pubky_id(&provider), QID.into())
+        .await?
+        .ok_or("no record")?
+        .json;
+    let mut mine: Value = serde_json::from_str(&read)?;
+    change(&mut mine);
+    wallet
+        .swap_write_record(Some(read), mine.to_string())
+        .await?;
+    let app_id = wallet.app_id().await?;
+    let backup = wallet.backup().await?;
+    prune(&wallet, provider).await?;
+    wallet.shutdown().await?;
+    let dir = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(dir.path(), world.clock().clone()));
+    let restored_host = host(world, dir.path(), account);
+    let restored = restored_host.restore(app_id, backup).await?;
+    restored.receive().await?;
+
+    let input = collection::claim_input(&provider, &uuid_bytes(QID).ok_or("a quote ID")?);
+    let pinned = world.now_ms() + 60 * 60 * 1_000;
+    let write = |op: ClaimOp| OpBatch::new().op(op.kind());
+    let key = phone
+        .lend(async |app| -> Res<[u8; 32]> {
+            let key = app.app().blind(&input);
+            let app = app.app_mut();
+            app.submit_batch(write(ClaimOp::attempt(key, 0, [1; 16], 300, Some(pinned))))
+                .await?;
+            if settled {
+                let done = ClaimOp::done(key, 1, [1; 16], Basis::Owner, Some([2; 32]))?;
+                app.submit_batch(write(done)).await?;
+            }
+            Ok(key)
+        })
+        .await??;
+    let seen = restored
+        .lend(async |app| app.app_mut().read_claim(&key).await)
+        .await??;
+    assert_eq!(
+        seen.ok_or("no claim")?.view.status,
+        if settled {
+            ClaimStatus::Settled
+        } else {
+            ClaimStatus::Attempting
+        }
+    );
+    phone
+        .lend(async |app| -> TestResult {
+            if !settled {
+                let done = ClaimOp::done(key, 1, [1; 16], Basis::Owner, Some([2; 32]))?;
+                app.app_mut().submit_batch(write(done)).await?;
+            }
+            world.advance_ms(60 * 60 * 1_000 + RECONCILIATION_MS + 1_000);
+            assert!(app.app_mut().read_claim(&key).await?.is_none());
+            for op in [
+                ClaimOp::attempt(key, 0, [3; 16], 300, None),
+                ClaimOp::failed(key, 1, [3; 16]),
+            ] {
+                app.app_mut().submit_batch(write(op)).await?;
+            }
+            Ok(())
+        })
+        .await??;
+
+    let sent = restored
+        .swap_request_status(pubky_id(&provider), QID.into())
+        .await?;
+    restored.flush().await?;
+    assert!(!waits(&restored, &sent.msg_id).await?);
+    let granted = reply_granted(&restored, provider).await?;
+    restored.shutdown().await?;
+    phone.shutdown().await?;
+    Ok(granted)
+}
+
+#[test]
+fn test_swap_claim_started_anew_keeps_the_doubt_of_the_attempt_before_it() {
+    // The payment failed back, but the attempt the wallet last saw open may have broadcast a
+    // claim, whatever the claim started anew shows: the swap still needs its provider (Section
+    // 6, `failed_back`, "Record before revealing"; Dispatch spec 12.6).
+    run(Backend::Scripted, async |world: &World| {
+        assert!(granted_on_a_claim_started_anew(world, failed_back, false).await?);
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_claim_started_anew_keeps_the_spend_seen_confirmed_before_it() {
+    // The wallet saw the lockup's spend confirmed: the swap needs its provider no more,
+    // whatever the claim started anew shows (Section 6, "One driver").
+    run(Backend::Scripted, async |world: &World| {
+        assert!(!granted_on_a_claim_started_anew(world, funded, true).await?);
         Ok(())
     });
 }
@@ -2310,7 +2435,7 @@ fn test_swap_request_waits_while_the_client_owes_an_upload() {
                         reason: PeerReason::Reply,
                     });
                     let refused = app.app_mut().submit_batch(batch).await;
-                    crate::swap_requests::send_requests(app).await?;
+                    crate::swap_requests::send_requests(app, |_| true).await?;
                     Ok(refused)
                 })
             })
@@ -2688,18 +2813,34 @@ fn test_swap_request_left_unheld_is_held_before_a_finish() {
 }
 
 /// One request's grant doesn't fit the store, then the store fails as another is held again: the
-/// flush returns the first error.
+/// flush returns the first error, and a third provider, which has to be looked up, still gets its
+/// turn.
 #[test]
 fn test_swap_flush_returns_its_first_error() {
     run(Backend::Scripted, async |world: &World| {
         let root = tempfile::tempdir()?;
-        let providers = ["provider", "other-provider"];
+        let providers = ["provider", "other-provider", "third-provider"];
         let (wallet, sent) =
             asking_on_a_failing_store(world, root.path(), &providers, |store, _| {
                 store.refuse_puts_as_too_large_once(b"opq/");
                 store.fail_put_once(b"outheld/");
             })
             .await?;
+        // Two providers are looked up already, so the flush sends to both in one turn.
+        for provider in &providers[..2] {
+            signer::serving(world, provider).await?;
+            let provider = world.identity(provider)?.public();
+            let turn = wallet.with_wallet(move |app| {
+                Box::pin(async move {
+                    let app = app.app_mut();
+                    let lookup = app.recipient_lookup(&provider).await?;
+                    let copy = lookup.expect("never looked up").read().await;
+                    let _held = app.take_recipient(copy).await?;
+                    Ok(())
+                })
+            });
+            turn.await?;
+        }
         let error = wallet.flush().await.expect_err("both failed");
         let WalletError::Storage { failure } = error else {
             return Err(error.into());
@@ -2710,6 +2851,7 @@ fn test_swap_flush_returns_its_first_error() {
         );
         assert!(waits(&wallet, &sent[0]).await?);
         assert_eq!(tries(&wallet, &sent[1]).await?, 1);
+        assert_eq!(tries(&wallet, &sent[2]).await?, 1);
         wallet.shutdown().await?;
         Ok(())
     });
@@ -2723,10 +2865,13 @@ fn test_swap_flush_stops_at_its_time_budget_and_goes_on_next_time() {
         let (wallet, _) = wallet(world, "asker", true).await?;
         let mut sent = Vec::new();
         for provider in ["provider", "other-provider", "third-provider"] {
+            signer::serving(world, provider).await?;
             let provider = pubky_id(&world.identity(provider)?.public());
             sent.push(wallet.swap_request_status(provider, QID.into()).await?);
             world.advance_ms(1_000);
         }
+        // Each provider is looked up and tried once: from now on they share a flush's budget.
+        wallet.flush().await?;
         let clock = world.clock().clone();
         world.distort(move |request, _| {
             if request.method == "POST" && request.url().contains("/ops") {
@@ -2739,8 +2884,8 @@ fn test_swap_flush_stops_at_its_time_budget_and_goes_on_next_time() {
             for sent in &sent {
                 all.push(tries(&wallet, &sent.msg_id).await?);
             }
-            assert_eq!(all.iter().sum::<u64>(), tried, "{all:?}");
-            assert!(all.iter().all(|n| *n <= tried.div_ceil(3)), "{all:?}");
+            assert_eq!(all.iter().sum::<u64>(), 3 + tried, "{all:?}");
+            assert!(all.iter().all(|n| *n <= 1 + tried.div_ceil(3)), "{all:?}");
         }
         Ok(())
     });
@@ -2903,7 +3048,7 @@ fn test_swap_restored_request_half_settled_is_settled_again() {
                         swap.release_restore_hold(PROTOCOL, id, ReplyGrantOnRelease::Withheld)
                             .await?;
                     }
-                    crate::swap_requests::send_requests(app).await
+                    crate::swap_requests::send_requests(app, |_| true).await
                 })
             })
             .await?;

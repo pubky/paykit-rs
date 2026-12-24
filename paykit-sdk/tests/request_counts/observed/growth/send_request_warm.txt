@@ -12,7 +12,7 @@ axis: records
   history: records held: another seller sends the wallet and the shop each the items in requests, which they receive and leave open
   requests: 2 at N, 2 at 8N
   rounds: 2 at N, 2 at 8N
-  store calls: 134 at N, 134 at 8N
+  store calls: 135 at N, 135 at 8N
   entries read or scanned: 51 at N, 51 at 8N
   store bytes scanned: 904 at N, 904 at 8N
   reads by key family (calls; entries; bytes):
@@ -32,6 +32,7 @@ axis: records
     outgone/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     outheld/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     outhold/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    outnext: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     outrheld/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/bf: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/bk/: 6 at N, 6 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -56,7 +57,7 @@ axis: messages
   history: messages sent in the last 30 days: another seller sends the wallet and the shop each the items in requests, which they receive and reject
   requests: 2 at N, 2 at 8N
   rounds: 2 at N, 2 at 8N
-  store calls: 134 at N, 134 at 8N
+  store calls: 135 at N, 135 at 8N
   entries read or scanned: 51 at N, 51 at 8N
   store bytes scanned: 904 at N, 904 at 8N
   reads by key family (calls; entries; bytes):
@@ -76,6 +77,7 @@ axis: messages
     outgone/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     outheld/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     outhold/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    outnext: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     outrheld/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/bf: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/bk/: 6 at N, 6 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -100,7 +102,7 @@ axis: journal
   history: payment journal entries: the wallet and the shop each pay the items in requests of another seller
   requests: 2 at N, 2 at 8N
   rounds: 2 at N, 2 at 8N
-  store calls: 134 at N, 134 at 8N
+  store calls: 135 at N, 135 at 8N
   entries read or scanned: 51 at N, 51 at 8N
   store bytes scanned: 904 at N, 904 at 8N
   reads by key family (calls; entries; bytes):
@@ -120,6 +122,7 @@ axis: journal
     outgone/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     outheld/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     outhold/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    outnext: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     outrheld/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/bf: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/bk/: 6 at N, 6 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N

@@ -118,7 +118,7 @@ fn backup_sequence(encoded: &serde_json::Value) -> serde_json::Value {
 }
 
 /// Alice's wallet holding `paykit_pay` and `paykit_manage_contacts`, on `store`, inviting bob.
-async fn contacts_wallet(w: &World, store: Arc<dyn StateStore>) -> Paykit {
+pub(crate) async fn contacts_wallet(w: &World, store: Arc<dyn StateStore>) -> Paykit {
     contacts_wallet_with(w, store, PaykitConfig::default()).await
 }
 
@@ -334,7 +334,7 @@ async fn test_blocked_return_own_unblock_unanswered_asks_nothing() {
             });
     }
     let error = wallet.unblock(&w.bob_id()).await.unwrap_err();
-    assert!(error.kept_batch().is_some());
+    assert!(floor_waits(&wallet, &error).await);
     w.clock.advance_ms(11 * MINUTE_MS);
     let _ = wallet.receive(None).await;
     // No ask queued, delivered or not: the unfinished raise didn't write the unblock.
@@ -1955,7 +1955,7 @@ async fn test_blocked_return_open_request_the_floor_holds_shows_manual_only_whil
     assert!(view.manual_only);
     assert!(!held_for_the_user(&wallet).await);
     wallet.block(&w.carol_id()).await.unwrap();
-    let view = wallet.request(&carols).await.unwrap();
+    let view = crate::common::as_listed(&wallet, &carols).await;
     assert_eq!(view.status, paykit_sdk::RequestStatus::Blocked);
     assert!(view.manual_only, "{view:?}");
 }
@@ -1973,6 +1973,25 @@ async fn shared_floor(app: &Paykit) -> Option<u64> {
                 .ok()
                 .map(|record| record.floor_ms)
         })
+}
+
+/// Whether the client of `app` keeps an own write of the floor, by its marker (`fb`).
+async fn floor_batch_kept(app: &Paykit) -> bool {
+    let kept = app.app().protocol_get("paykit", b"fb").await;
+    kept.unwrap().is_some()
+}
+
+/// Whether `error` says that the floor can't be read while `app` keeps an own write of it,
+/// and names no batch as the call's own.
+async fn floor_waits(app: &Paykit, error: &paykit_sdk::PaykitError) -> bool {
+    floor_batch_kept(app).await
+        && error.kept_batch().is_none()
+        && matches!(
+            error.refusal(),
+            Some(paykit_sdk::Refusal::NotNow(
+                paykit_sdk::NotNowReason::FloorUnreadable
+            ))
+        )
 }
 
 /// The pending unblocks `app` holds (`bf`).
@@ -2107,14 +2126,17 @@ async fn test_blocked_return_observed_unblock_and_a_later_own_block_survive_a_lo
     contacts.unblock(&w.bob_id()).await.unwrap();
     w.clock.advance_ms(paykit_sdk::LISTS_REFRESH_MS);
     let expected = w.clock.now_ms() + pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
-    w.alice
-        .dispatch()
-        .fail_next(pubky_dispatch_client::testing::Fault::Unanswered {
-            path: "/ops".into(),
-            after: 0,
-        });
-    let result = payer.receive(None).await;
-    assert!(result.unwrap_err().kept_batch().is_some());
+    // The raise, and sending it again in the same receive.
+    for _ in 0..2 {
+        w.alice
+            .dispatch()
+            .fail_next(pubky_dispatch_client::testing::Fault::Unanswered {
+                path: "/ops".into(),
+                after: 0,
+            });
+    }
+    payer.receive(None).await.unwrap();
+    assert!(floor_batch_kept(&payer).await);
     assert!(asked(&payer, &w.bob_id()).await.is_empty());
 
     payer.block(&w.carol_id()).await.unwrap();
@@ -2218,7 +2240,7 @@ async fn test_blocked_return_own_unblock_waits_for_applied_evidence_after_a_lost
         .unwrap()
         .deny
         .contains(&w.bob_id()));
-    assert!(result.unwrap_err().kept_batch().is_some());
+    assert!(floor_waits(&wallet, &result.unwrap_err()).await);
     drop(wallet);
     let mut wallet = w
         .load_on_clock(&w.alice, base, app_id, Arc::clone(&w.clock))
@@ -4954,13 +4976,16 @@ async fn test_blocked_return_in_place_restore_keeps_installation_pending_unblock
         )
         .await;
     contacts.unblock(&w.bob_id()).await.unwrap();
-    w.alice
-        .dispatch()
-        .fail_next(pubky_dispatch_client::testing::Fault::Error {
-            path: "/ops".into(),
-            code: pubky_dispatch_core::http::ErrorCode::Unavailable,
-            current: serde_json::Value::Null,
-        });
+    // For the raise, and for sending it again in the same receive.
+    for _ in 0..2 {
+        w.alice
+            .dispatch()
+            .fail_next(pubky_dispatch_client::testing::Fault::Error {
+                path: "/ops".into(),
+                code: pubky_dispatch_core::http::ErrorCode::Unavailable,
+                current: serde_json::Value::Null,
+            });
+    }
     w.clock.advance_ms(11 * MINUTE_MS);
     let _ = wallet.receive(None).await;
     assert!(unblock_raise_owed(&wallet).await);
@@ -5187,13 +5212,16 @@ async fn test_blocked_return_fresh_restore_preserves_backup_unblock_cutoff_with_
         )
         .await;
     contacts.unblock(&w.bob_id()).await.unwrap();
-    w.alice
-        .dispatch()
-        .fail_next(pubky_dispatch_client::testing::Fault::Error {
-            path: "/ops".into(),
-            code: pubky_dispatch_core::http::ErrorCode::Unavailable,
-            current: serde_json::Value::Null,
-        });
+    // For the raise, and for sending it again in the same receive.
+    for _ in 0..2 {
+        w.alice
+            .dispatch()
+            .fail_next(pubky_dispatch_client::testing::Fault::Error {
+                path: "/ops".into(),
+                code: pubky_dispatch_core::http::ErrorCode::Unavailable,
+                current: serde_json::Value::Null,
+            });
+    }
     w.clock.advance_ms(11 * MINUTE_MS);
     let _ = wallet.receive(None).await;
     assert!(unblock_raise_owed(&wallet).await);
@@ -5249,13 +5277,16 @@ async fn test_blocked_return_rebackup_preserves_unblock_cutoff_with_lagging_cloc
         )
         .await;
     contacts.unblock(&w.bob_id()).await.unwrap();
-    w.alice
-        .dispatch()
-        .fail_next(pubky_dispatch_client::testing::Fault::Error {
-            path: "/ops".into(),
-            code: pubky_dispatch_core::http::ErrorCode::Unavailable,
-            current: serde_json::Value::Null,
-        });
+    // For the raise, and for sending it again in the same receive.
+    for _ in 0..2 {
+        w.alice
+            .dispatch()
+            .fail_next(pubky_dispatch_client::testing::Fault::Error {
+                path: "/ops".into(),
+                code: pubky_dispatch_core::http::ErrorCode::Unavailable,
+                current: serde_json::Value::Null,
+            });
+    }
     w.clock.advance_ms(11 * MINUTE_MS);
     let _ = wallet.receive(None).await;
     assert!(unblock_raise_owed(&wallet).await);
@@ -5368,13 +5399,16 @@ async fn test_blocked_return_restore_preserves_unblock_cutoff_with_a_lagging_clo
         )
         .await;
     contacts.unblock(&w.bob_id()).await.unwrap();
-    w.alice
-        .dispatch()
-        .fail_next(pubky_dispatch_client::testing::Fault::Error {
-            path: "/ops".into(),
-            code: pubky_dispatch_core::http::ErrorCode::Unavailable,
-            current: serde_json::Value::Null,
-        });
+    // For the raise, and for sending it again in the same receive.
+    for _ in 0..2 {
+        w.alice
+            .dispatch()
+            .fail_next(pubky_dispatch_client::testing::Fault::Error {
+                path: "/ops".into(),
+                code: pubky_dispatch_core::http::ErrorCode::Unavailable,
+                current: serde_json::Value::Null,
+            });
+    }
     w.clock.advance_ms(11 * MINUTE_MS);
     let _ = wallet.receive(None).await;
     assert!(unblock_raise_owed(&wallet).await);
@@ -5408,7 +5442,17 @@ async fn test_blocked_return_restore_preserves_unblock_cutoff_with_a_lagging_clo
     restored.receive(None).await.unwrap();
     assert!(!unblock_raise_owed(&restored).await);
     assert_eq!(shared_floor(&restored).await, Some(cutoff));
-    assert!(restored.request(&delayed).await.unwrap().manual_only);
+    let shown = restored.request(&delayed).await.unwrap();
+    assert!(shown.manual_only);
+    // The installation read more than its backup holds: the user confirms the restore's hold.
+    restored
+        .confirm_possibly_cancelled(
+            &delayed,
+            &shown.held.unwrap(),
+            pubky_dispatch_client::app::UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
     automatic_floor_held(&w, &mut restored, &delayed).await;
 }
 
@@ -6080,8 +6124,9 @@ async fn test_blocked_return_floor_read_that_fails_at_the_repeat_holds_it() {
 }
 
 #[tokio::test]
-async fn test_blocked_return_floor_write_kept_by_the_client_names_its_batch() {
-    // A dropped-message window closes only after the unanswered raise has applied.
+async fn test_blocked_return_floor_write_kept_by_the_client_isnt_the_unblocks_batch() {
+    // A dropped-message window closes only after the unanswered raise has applied. The user
+    // has to unblock again, so the raise's batch isn't named as the call's.
     let w = World::new();
     let mut wallet = contacts_wallet(&w, store()).await;
     let mut shop = w.shop().await;
@@ -6093,8 +6138,7 @@ async fn test_blocked_return_floor_write_kept_by_the_client_names_its_batch() {
             after: 0,
         });
     let error = wallet.unblock(&w.bob_id()).await.unwrap_err();
-    assert!(error.kept_batch().is_some(), "{error}");
-    assert!(error.refusal().is_none(), "{error}");
+    assert!(floor_waits(&wallet, &error).await, "{error}");
     assert!(asked(&wallet, &w.bob_id()).await.is_empty());
     wallet.receive(None).await.unwrap();
     assert!(asked(&wallet, &w.bob_id()).await.is_empty());
@@ -6122,12 +6166,8 @@ async fn test_blocked_return_floor_write_kept_at_unblock_is_asked_once_after_suc
             path: "/ops".into(),
             after: 0,
         });
-    assert!(wallet
-        .unblock(&w.bob_id())
-        .await
-        .unwrap_err()
-        .kept_batch()
-        .is_some());
+    let error = wallet.unblock(&w.bob_id()).await.unwrap_err();
+    assert!(floor_waits(&wallet, &error).await);
     let marks = wallet.app().protocol_scan("paykit", b"bd/").await.unwrap();
     let mark: serde_json::Value = serde_json::from_slice(&marks[0].1).unwrap();
     assert!(mark["d"]["queued"].is_null(), "{mark}");
@@ -8432,16 +8472,9 @@ async fn test_blocked_return_restore_after_a_lost_rewrite_answer_keeps_the_waiti
                 path: "/ops".into(),
             });
         let unblocked = wallet.unblock(&w.carol_id()).await;
-        let lost = unblocked
-            .as_ref()
-            .err()
-            .and_then(paykit_sdk::PaykitError::kept_batch);
-        let kept = match lost {
-            Some(batch) => matches!(
-                wallet.app().kept_batch(batch).await.unwrap(),
-                Some(pubky_dispatch_client::app::KeptBatchStatus::Kept { .. })
-            ),
-            None => false,
+        let kept = match &unblocked {
+            Ok(()) => false,
+            Err(error) => floor_waits(&wallet, error).await,
         };
         let held_before = wallet
             .app()
