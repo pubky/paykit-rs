@@ -90,15 +90,16 @@ impl WalletHost {
     ///
     /// After a failure, call this again with the same `signer_id` and `loss`, or again with
     /// none: it finishes a start that had begun, and begins no second one. It begins another only
-    /// where the first can't end: the Dispatch refused it for good, no longer answers it under
-    /// the key it was made for, went back to an earlier version, or lost the account again. With
-    /// no `loss`, an account that a start gave is lost again only once the notice for it is
-    /// permanent. Called again after it returned, it changes nothing. `WalletError::RetryLater` means that
-    /// the Dispatch or the Homeserver gave no usable answer for now, as in an outage, or that
-    /// every copy of `identity.json` is older than the loss: each call then gets one generation
-    /// further. `WalletError::UpdateRequired` means that a newer version of the signer wrote
-    /// this device's records or the signer's backup: nothing changes, and the updated app goes
-    /// on.
+    /// where the first can't end: the Dispatch refused it for good and took no later one, no
+    /// longer answers it under the key it was made for, went back to an earlier version, or lost
+    /// the account again. With no `loss`, an account that a start gave is lost again only once
+    /// the notice for it is permanent. Called again after it returned, it changes nothing.
+    ///
+    /// `WalletError::RetryLater` means that the Dispatch or the Homeserver gave no usable answer
+    /// for now, as in an outage, or that every copy of `identity.json` is older than the loss:
+    /// each call then gets one generation further. `WalletError::UpdateRequired` means that a
+    /// newer version of the signer wrote this device's records or the signer's backup: nothing
+    /// changes, and the updated app goes on.
     ///
     /// Save the returned signer ID as after a restore. Then the wallet calls
     /// `NativeWallet::receive` and `NativeWallet::finish_reconciliation`, as after every provider
@@ -578,7 +579,13 @@ impl StartAgain {
             let _ = finished.signer.close().await;
             // The next call finds the start here, and goes on with it.
             let waits = map_signer_error(Refusal::FlowInProgress.into());
-            return if needed { Ok(None) } else { Err(waits) };
+            if !needed {
+                return Err(waits);
+            }
+            // The signer returns a start the Dispatch refused for good as it is, without asking
+            // whether a later one was taken meanwhile.
+            self.not_served(held, survey, lost, false, waits).await?;
+            return Ok(None);
         }
         let mut cut_off = finished.cut_off;
         cut_off.extend(unfound(survey));
@@ -668,14 +675,33 @@ impl StartAgain {
         if !ends {
             return Err(error);
         }
+        self.not_served(held, survey, lost, true, error).await
+    }
+
+    /// Ask the Dispatch whether another start may leave the one that wasn't finished behind:
+    /// `error` where it serves the account past the loss, or can't for now. Every other start
+    /// after an unfinished one is made on this answer. With `taken`, the Dispatch can have taken
+    /// the unfinished one and lost it again. Otherwise a notice for its generation is about a
+    /// start made elsewhere, which a loss from before it doesn't cover.
+    async fn not_served(
+        &self,
+        held: &Held,
+        survey: &KeyRecoverySurvey,
+        lost: Option<Lost>,
+        taken: bool,
+        error: WalletError,
+    ) -> Result<(), WalletError> {
         let another = match self.ask(held, survey).await? {
             Told::Serves((generation, _)) => !past_the_loss(lost, survey, generation),
+            Told::Notice {
+                permanent: true, ..
+            } => true,
             // With no loss known, the start these records hold covers what it left behind only.
             // The Dispatch can have taken it since, and its operator may still bring that back.
-            Told::Notice {
-                generation,
-                permanent,
-            } => permanent || lost.is_some() || left_behind(survey, generation),
+            Told::Notice { generation, .. } => {
+                let covers = taken || !past_the_loss(lost, survey, generation);
+                left_behind(survey, generation) || (lost.is_some() && covers)
+            }
             Told::Nothing { .. } => true,
         };
         if another {

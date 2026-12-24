@@ -1003,6 +1003,66 @@ fn test_start_account_again_keeps_a_start_that_may_come_back() {
     run(Backend::Service, keeps_a_start_that_may_come_back);
 }
 
+/// The Dispatch refused the start this device's records hold, for good, and took a later one,
+/// from another phone or from this device before older records were put back. Whether it serves
+/// that one or is out for a while, no other start is made over it, with a loss from before it or
+/// with none. The signer can't take over from such records yet, so the call says to try again.
+async fn never_over_a_later_start(world: &World) -> TestResult {
+    let names = ["asked", "told", "records put back", "out", "out, told"];
+    for (case, id) in names.into_iter().zip(identities(world, names).await?) {
+        let (mut own, wallet, saved) = joined(world, &id).await?;
+        wallet.shutdown().await?;
+        lose(world, &id, true).await?;
+        let direct = own.host.clone();
+        own.through(|inner| Answers {
+            inner,
+            key: its_key(),
+            says: |request: &Request| {
+                let refused = (400, refusal("bad_request", json!(null)));
+                (request.method == "PUT").then_some(refused)
+            },
+        });
+        let refused = own.start_again(&saved, FIRST).await;
+        assert_eq!(code(&refused).as_deref(), Some("dispatch_bad_request"));
+        own.host = direct;
+        let older = own.device_backup()?;
+        let mut kept = None;
+        if case == "records put back" {
+            own.start_again(&saved, FIRST).await?;
+            kept = Some(saved);
+        } else {
+            let phone = Installation::new(world, &id)?;
+            phone.start_again(&saved, FIRST).await?;
+        }
+        let held = at_dispatch(world, &id).await?;
+        let files = published(world, &id).await?;
+        let out = case.starts_with("out");
+        if out {
+            Box::pin(world.set_account_missing(ORIGIN, &id, true)).await?;
+        }
+        let enrollments = world.enrollments_sent();
+        for _ in 0..2 {
+            let told = case.ends_with("told").then(|| loss(FIRST));
+            let waits = older.start(kept.as_deref(), ORIGIN, told).await;
+            assert_eq!(world.enrollments_sent(), enrollments, "{case}: {waits:?}");
+            let again = matches!(waits, Err(WalletError::RetryLater { .. }));
+            assert!(again, "{case}: {waits:?}");
+        }
+        if out {
+            Box::pin(world.set_account_missing(ORIGIN, &id, false)).await?;
+        }
+        assert_eq!(at_dispatch(world, &id).await?.hash(), held.hash(), "{case}");
+        assert!(published(world, &id).await? == files, "{case}");
+    }
+    Ok(())
+}
+
+#[test]
+fn test_start_account_again_never_over_a_later_start() {
+    run(Backend::Scripted, never_over_a_later_start);
+    run(Backend::Service, never_over_a_later_start);
+}
+
 /// The start was enrolled for the mark the Dispatch kept, which is lost before the enrollment
 /// arrives. The Dispatch refuses it from then on, so another one is made.
 async fn past_an_enrollment_for_a_mark_that_is_gone(world: &World) -> TestResult {
