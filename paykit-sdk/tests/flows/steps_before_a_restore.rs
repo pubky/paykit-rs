@@ -345,10 +345,20 @@ async fn test_restore_after_every_step_of_a_period_running_first() {
 }
 
 #[tokio::test]
+async fn test_restore_after_every_step_of_an_automatic_period_paid_at_once() {
+    every_step(Asked::PeriodByPolicy, false).await;
+}
+
+#[tokio::test]
+async fn test_restore_after_every_step_of_an_automatic_period_running_first() {
+    every_step(Asked::PeriodByPolicy, true).await;
+}
+
+#[tokio::test]
 async fn test_restore_of_a_payment_over_and_acknowledged_is_paid_from_the_first_read() {
     // The backup holds the payment as it stays: the entry finished with the proof, the claim's
     // settled mark, the outcome the host acknowledged. Nothing is left to resume.
-    for asked in [Asked::Once, Asked::Period] {
+    for asked in [Asked::Once, Asked::Period, Asked::PeriodByPolicy] {
         let paid = paid(
             Case {
                 asked,

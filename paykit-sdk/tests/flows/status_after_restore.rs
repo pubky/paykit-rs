@@ -691,10 +691,11 @@ async fn test_status_running_doubt_of_an_attempt_no_entry_holds() {
 
 #[tokio::test]
 async fn test_status_period_in_doubt_shown_though_no_record_listed_it() {
-    // The backup holds an attempt whose batch never reached the Dispatch, so no record lists
-    // its period and no claim shows it. The method shows its payment running, and the user
-    // ends it as failed: only the finished journal entry names the period in doubt (Paykit
-    // spec 7.2, "What a restore loses").
+    // The backup holds an automatic payment whose batch never reached the Dispatch, so no
+    // record lists its period and no claim shows it. The method shows it running. The user
+    // can't say that the period was paid without its proof (Paykit spec 7.2), and ends the
+    // payment as failed: only the finished journal entry then names the period in doubt
+    // (Paykit spec 7.2, "What a restore loses").
     let w = World::new();
     let asked = Asked::PeriodByPolicy;
     let mut wallet = w.wallet("wallet").await;
@@ -709,18 +710,34 @@ async fn test_status_period_in_doubt_shown_though_no_record_listed_it() {
     let _ = asked
         .pay(&mut wallet, &request, PayOptions::default())
         .await;
-    let first = wallet.payments().await.unwrap()[0].attempt_id;
+    let payment = wallet.payments().await.unwrap().remove(0);
     let backup = wallet.backup().await.unwrap();
     drop(wallet);
-    w.rail.report_lookup_pending(&first);
+    w.rail.report_lookup_pending(&payment.attempt_id);
 
     let mut wallet = restore_on(&w, &backup, store()).await;
     finish_after_refusals(&w, &mut wallet).await;
-    crate::paid_after_failure::user_resolved_failed(&mut wallet, first).await;
+    let said = wallet
+        .resolve_attempt(
+            &payment.obligation,
+            payment.attempt_id,
+            paykit_sdk::Resolution::Done,
+            UserConfirmed::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(said.refusal(), Some(Refusal::RecordHeld(_))),
+        "{said:?}"
+    );
+    let listed = asked.listed(&wallet, &request).await;
+    assert_eq!(listed, RequestStatus::MayBePaid);
+
+    crate::paid_after_failure::user_resolved_failed(&mut wallet, payment.attempt_id).await;
     let record = request_record(&w, &wallet, &request).await;
     assert!(record.attempted_periods.is_empty(), "{record:?}");
     let shown = agreed(asked, &mut wallet, &request).await.unwrap();
-    assert_eq!(shown.pending_at_method, [first]);
+    assert_eq!(shown.pending_at_method, [payment.attempt_id]);
 }
 
 #[tokio::test]
@@ -784,7 +801,7 @@ async fn test_status_finished_payment_of_a_lost_claim_paid() {
     // it isn't made again, also where the method had shown it running before (Paykit spec 7.1,
     // No new attempt once paid).
     use crate::provider_loss::{declare_loss, follow_loss, kept_loss};
-    for asked in BOTH {
+    for asked in [Asked::Once, Asked::Period, Asked::PeriodByPolicy] {
         for (claim_held, running_first) in [(true, true), (false, false), (false, true)] {
             let w = World::new();
             let storage = Arc::new(ForgetfulStore::default());
@@ -825,4 +842,20 @@ async fn test_status_finished_payment_of_a_lost_claim_paid() {
             assert_eq!(w.rail.all_executions().len(), 1, "{asked:?}");
         }
     }
+}
+
+#[tokio::test]
+async fn test_status_facts_of_another_obligation_are_a_corrupt_store() {
+    // What is kept beside an attempt is of its journal entry's obligation. The list refuses
+    // a store where it names another, rather than show that one paid or in doubt.
+    let w = World::new();
+    let (mut wallet, _, first) = handed_off(&w, Asked::Once, store()).await;
+    wallet.resume_payments().await.unwrap();
+    let key = format!("jf/{}", first.to_text());
+    let mut facts = held_json(&wallet, &key).await;
+    let another = pubky_dispatch_core::enc::b64(&[7; 32]);
+    facts["d"]["running_seen"]["obligation"] = another.into();
+    crate::local_state::put(&mut wallet, &key, &facts).await;
+    let refused = wallet.requests().await.unwrap_err();
+    assert!(crate::common::is_corrupt(&refused), "{refused:?}");
 }

@@ -3034,6 +3034,14 @@ impl Paykit {
         let mut running = Vec::new();
         let journaled = journal.iter().map(|(entry, facts)| (Some(entry), facts));
         for (entry, facts) in journaled.chain(loose.iter().map(|facts| (None, facts))) {
+            // What is kept beside an entry is of its obligation: another there is a corrupt
+            // store, never that one's payment.
+            let of_seen = facts.paid_seen.map(|seen| seen.obligation);
+            let of_running = facts.running_seen.map(|seen| seen.obligation);
+            let mut kept = of_seen.into_iter().chain(of_running);
+            if entry.is_some_and(|e| kept.any(|obligation| obligation != e.obligation)) {
+                return Err(PaykitError::corrupt());
+            }
             paid.extend(entry.filter(|e| e.shows_paid()).map(|e| e.obligation));
             let seen = facts.paid_seen.filter(|seen| seen.source.is_strong());
             paid.extend(seen.map(|seen| seen.obligation));

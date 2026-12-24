@@ -650,8 +650,8 @@ pub(crate) struct AttemptFacts {
     /// The method showed this app's payment still running, or made on a record that
     /// couldn't vouch for it after a restore, before any word that it failed: a doubt only
     /// the method's history, showing the handoff failed, ends (Paykit spec 7.2, 7.3), which
-    /// is kept beside it ([`RunningSeen::settled`]). It names the claim of the attempt's
-    /// obligation.
+    /// is kept beside it ([`RunningSeen::settled`]), or the method's proof
+    /// ([`AttemptFacts::running_doubt`]). It names the claim of the attempt's obligation.
     ///
     /// Who reads it, each through the verdict ([`crate::Paykit`]'s `verdict`), and only for
     /// an attempt this app made:
@@ -721,14 +721,15 @@ impl AttemptFacts {
 
     /// Keep what the method's history showed of this attempt's payment on `obligation`: the
     /// doubt of one it showed running (`running`), or that a doubt kept is settled, as it then
-    /// showed the handoff failed ([`AttemptFacts::running_seen`]). No doubt is kept beside a
-    /// proof. A doubt kept on another obligation is a corrupt store, as two copies of it are
-    /// ([`AttemptFacts::merged`]).
+    /// showed the handoff failed ([`AttemptFacts::running_seen`]). Beside a proof nothing
+    /// changes: the payment was made. A doubt kept on another obligation is a corrupt store,
+    /// as two copies of it are ([`AttemptFacts::merged`]).
     pub(crate) fn see_running(&mut self, obligation: &[u8; 32], running: bool) -> Result<()> {
         match &mut self.running_seen {
             Some(seen) if seen.obligation != *obligation => return Err(PaykitError::corrupt()),
+            _ if self.proof.is_some() => {}
             Some(seen) => seen.settled = !running,
-            None if running && self.proof.is_none() => {
+            None if running => {
                 self.running_seen = Some(RunningSeen {
                     obligation: *obligation,
                     settled: false,
@@ -741,10 +742,10 @@ impl AttemptFacts {
 
     /// The obligation these facts leave in doubt: the method showed the payment running, and
     /// its history hasn't settled that since ([`AttemptFacts::running_seen`]). An attempt with
-    /// a settled doubt is judged as one never seen running.
+    /// a settled doubt is judged as one never seen running, and one with a proof was made.
     pub(crate) fn running_doubt(&self) -> Option<[u8; 32]> {
         let seen = self.running_seen.filter(|seen| !seen.settled)?;
-        Some(seen.obligation)
+        self.proof.is_none().then_some(seen.obligation)
     }
 
     /// Whether these facts outlive their journal entry: they hold a strong sighting of the
@@ -2978,16 +2979,37 @@ pub(crate) mod tests {
         assert_eq!(proved.running_seen, None);
     }
 
+    /// A doubt kept before the method's proof came is none any more, and nothing the history
+    /// shows after it changes what is kept.
+    #[test]
+    fn test_journal_facts_running_seen_ends_with_the_proof() {
+        for settled in [false, true] {
+            let mut facts = AttemptFacts::of(&paykit_lib::AttemptId::from_bytes([7; 16]));
+            facts.see_running(&[3; 32], true).unwrap();
+            facts.see_running(&[3; 32], !settled).unwrap();
+            facts.proof = Some(serde_json::Map::new());
+            let kept = facts.clone();
+            for running in [true, false] {
+                facts.see_running(&[3; 32], running).unwrap();
+                assert_eq!(facts, kept);
+                assert_eq!(facts.running_doubt(), None);
+            }
+        }
+    }
+
     /// The doubt kept is of one obligation: what the history shows of another is a corrupt
     /// store, and leaves the doubt as it is.
     #[test]
     fn test_journal_facts_running_seen_of_another_obligation_refused() {
-        let mut facts = AttemptFacts::of(&paykit_lib::AttemptId::from_bytes([7; 16]));
-        facts.see_running(&[3; 32], true).unwrap();
-        let kept = facts.clone();
-        for running in [true, false] {
-            facts.see_running(&[4; 32], running).unwrap_err();
-            assert_eq!(facts, kept);
+        for proof in [None, Some(serde_json::Map::new())] {
+            let mut facts = AttemptFacts::of(&paykit_lib::AttemptId::from_bytes([7; 16]));
+            facts.see_running(&[3; 32], true).unwrap();
+            facts.proof = proof;
+            let kept = facts.clone();
+            for running in [true, false] {
+                facts.see_running(&[4; 32], running).unwrap_err();
+                assert_eq!(facts, kept);
+            }
         }
     }
 
