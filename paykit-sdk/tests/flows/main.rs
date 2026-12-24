@@ -30,6 +30,7 @@ mod handoff_reads;
 mod held_back;
 mod held_request;
 mod hold_confirmation;
+mod journal_checks;
 mod labels;
 mod list_after_failure;
 mod list_delivery;

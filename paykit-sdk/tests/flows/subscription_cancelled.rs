@@ -30,6 +30,7 @@ use pubky_dispatch_client::error::StoreError;
 use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
 use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_core::claims::{Basis, ClaimStatus, ClaimView, Outcome};
+use pubky_dispatch_core::enc::pubky_id;
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ops::Condition;
 
@@ -1629,6 +1630,49 @@ async fn test_subscription_cancellation_made_again_by_the_user_while_its_batch_s
     s.is_cancelled(&s.wallet).await;
     assert_eq!(request_puts(&s.w, &s.wallet, &s.request).len(), writes + 1);
     s.shop_is_told(false).await;
+}
+
+#[tokio::test]
+async fn test_subscription_cancellation_made_again_waits_for_no_stranger() {
+    // Carol's request waits unread and no Homeserver answers when the user cancels again. The
+    // first batch applies, is refused over the phone's write, or gets no answer once more:
+    // the call ends as it does without her, asks for nothing of hers and leaves her request to
+    // the next receive.
+    for (phone_writes, answered) in [(false, true), (true, true), (false, false)] {
+        let mut s = subscribed().await;
+        let carol = s.w.carol_id();
+        s.wallet.app_mut().invite(&carol).await.unwrap();
+        let scopes = AppScopes::new().request().build().unwrap();
+        let mut stranger = s.w.join(&s.w.carol, "shop", scopes).await;
+        s.cancels_with_no_answer().await;
+        let batch = batch_of(&s.wallet).await;
+        let now = s.w.clock.now_ms();
+        let waiting = request_from(&mut stranger, s.w.alice_id(), draft("1", now)).await;
+        if phone_writes {
+            s.phone_writes().await;
+        }
+        if !answered {
+            s.unreachable();
+        }
+        let asked = s.w.homeserver.identity_reads(&carol);
+        s.reads.after_read(&pubky_id(&carol), || ());
+        s.w.homeserver.set_down(true);
+        let again = s.wallet.cancel_request(&s.request, None).await.unwrap_err();
+        s.w.homeserver.set_down(false);
+        assert_eq!(s.w.homeserver.identity_reads(&carol), asked);
+        assert!(!s.reads.fired());
+        assert!(s.wallet.request(&waiting).await.is_err());
+        if answered {
+            assert_eq!(refusal(&again), Refusal::Cancelled);
+            s.is_cancelled(&s.wallet).await;
+        } else {
+            assert_eq!(again.kept_batch(), batch, "{again:?}");
+            assert_eq!(batch_of(&s.wallet).await, batch);
+        }
+        s.wallet.receive(None).await.unwrap();
+        s.is_cancelled(&s.wallet).await;
+        s.wallet.request(&waiting).await.unwrap();
+    }
 }
 
 #[tokio::test]
