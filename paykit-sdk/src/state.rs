@@ -296,14 +296,21 @@ impl Paykit {
     /// earlier build wrote would otherwise be used in part, with old values read later, mid
     /// flow, or misread where a member this build added reads as its default.
     ///
+    /// Every way in refuses first and writes after, so a store's records are all of one
+    /// version and one of them tells it: the `ct` record, there from the first entry of
+    /// Paykit's this app takes and never deleted. Before that all of the state is read,
+    /// which is little.
+    ///
     /// # Errors
     ///
     /// A corrupt store for state of another version; a store failure.
     pub(crate) async fn refuse_other_version(&self) -> Result<()> {
-        let held = self
-            .app
-            .protocol_scan(crate::protocol::BACKUP_NAME, b"")
-            .await?;
+        let ct = key::CURSOR_TIME.as_bytes();
+        let name = crate::protocol::BACKUP_NAME;
+        let held = match self.app.protocol_get(name, ct).await? {
+            Some(value) => vec![(ct.to_vec(), value)],
+            None => self.app.protocol_scan(name, b"").await?,
+        };
         if other_version_held(
             held.iter()
                 .map(|(key, value)| (key.as_slice(), value.as_slice())),
