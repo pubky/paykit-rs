@@ -122,6 +122,7 @@ use std::sync::{Mutex, PoisonError};
 
 use paykit_lib::bodies::ResendRequest;
 use paykit_lib::derive::natural_key;
+use paykit_lib::periods::PeriodRef;
 use paykit_lib::records::{ActivityRecord, ActivitySide};
 use paykit_lib::scopes::verify_certificate;
 use paykit_lib::{AllowanceId, AttemptId, Body};
@@ -152,6 +153,7 @@ use crate::paykit::Paykit;
 use crate::protocol::{MissedItemMark, QueuedAsk};
 use crate::receive::{Fail, QueuedAnswer};
 use crate::records::{list_target, KeptMessage};
+use crate::requests::RequestRef;
 use crate::stored::{BoundNote, StoredNote};
 
 /// The schema version of Paykit's local records: 8. A record of another version, such as
@@ -2156,13 +2158,13 @@ impl ListedEntry {
         &self.facts
     }
 
-    /// The Billing Period the entry pays, by its payee, its request's hash and its start in
-    /// Unix seconds: `None` for a payment of no period.
-    pub(crate) fn billing_period(&self) -> Result<Option<([u8; 32], [u8; 32], u64)>> {
-        let (request, period) = (self.entry.request_hash()?, self.entry.period()?);
-        Ok(request
-            .zip(period)
-            .map(|(hash, period)| (self.entry.payee, hash, period.start_secs())))
+    /// The Billing Period the entry pays, with its request: `None` for a payment of no period.
+    pub(crate) fn billing_period(&self) -> Result<Option<(RequestRef, PeriodRef)>> {
+        let request = self.entry.request_hash()?.map(|request_hash| RequestRef {
+            payee: self.entry.payee,
+            request_hash,
+        });
+        Ok(request.zip(self.entry.period()?))
     }
 
     /// How the entry stands, for what a resume does and returns.

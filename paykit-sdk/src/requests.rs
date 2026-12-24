@@ -3131,8 +3131,9 @@ impl Paykit {
         }
         let mut periods = std::collections::HashMap::<_, Vec<u64>>::new();
         for entry in &journal {
-            if let Some((payee, hash, start)) = entry.billing_period()? {
-                periods.entry((payee, hash)).or_default().push(start);
+            if let Some((request, period)) = entry.billing_period()? {
+                let starts = periods.entry((request.payee, request.request_hash));
+                starts.or_default().push(period.start_secs());
             }
         }
         let mut running = Vec::new();
