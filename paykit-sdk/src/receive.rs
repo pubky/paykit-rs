@@ -2467,8 +2467,11 @@ pub(crate) enum ClaimReadAfter {
 
 /// What `error`, a failed read of a receipt's claim at a stored receipt's later write, comes
 /// to, by the rule of the first read ([`claim_read_refused_for_good`]): a Dispatch that doesn't
-/// answer, a wallet-wide stop and a failure that isn't the Dispatch's answer are the error.
+/// answer, a wallet-wide stop and a failure that isn't the Dispatch's answer are the error. A
+/// refusal with a code the client doesn't know says nothing of the claim (Dispatch wire 7.6),
+/// so it is never one for good: the claim is read again.
 pub(crate) fn claim_read_after(error: &pubky_dispatch_client::app::AppError) -> ClaimReadAfter {
+    use pubky_dispatch_client::{app::AppError, error::ClientError};
     if crate::pay::dispatch_unavailable(error)
         || crate::pay::stops_resume(&crate::error::PaykitError::Client(error.clone()))
     {
@@ -2482,7 +2485,10 @@ pub(crate) fn claim_read_after(error: &pubky_dispatch_client::app::AppError) -> 
                 ClaimReadAfter::ReadAgain
             }
         }
-        None => ClaimReadAfter::Error,
+        None => match error.unkept() {
+            AppError::Dispatch(ClientError::UnknownCode { .. }) => ClaimReadAfter::ReadAgain,
+            _ => ClaimReadAfter::Error,
+        },
     }
 }
 
@@ -5704,9 +5710,30 @@ mod tests {
                     current: serde_json::Value::Null,
                     known_version: None,
                     retry_after: None,
+                    head_present: false,
                 },
             );
             assert_eq!(super::claim_read_after(&answer), later, "{code:?}");
+        }
+        // A code the client doesn't know says nothing of the claim (Dispatch wire 7.6): never
+        // refused for good, whatever its status. One like `503` is no answer now.
+        for (status, later) in [
+            (400, After::ReadAgain),
+            (403, After::ReadAgain),
+            (404, After::ReadAgain),
+            (409, After::ReadAgain),
+            (429, After::ReadAgain),
+            (408, After::Error),
+            (503, After::Error),
+        ] {
+            let answer = pubky_dispatch_client::app::AppError::Dispatch(
+                pubky_dispatch_client::error::ClientError::UnknownCode {
+                    status,
+                    code: "a_later_code".into(),
+                    retry_after: None,
+                },
+            );
+            assert_eq!(super::claim_read_after(&answer), later, "{status}");
         }
         // A failure that isn't the Dispatch's answer decides nothing.
         assert_eq!(

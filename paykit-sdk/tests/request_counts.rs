@@ -31,10 +31,10 @@
 //! services and the Dispatch service on PostgreSQL, as the journeys do, and a failure names
 //! its backend. The service backend needs `PUBKY_DISPATCH_TEST_DATABASE_URL`. Without it the
 //! service run is skipped, as in the other service tests, unless `PUBKY_DISPATCH_REQUIRE_DB`
-//! is set, which CI sets; with it, a database that can't be reached fails the test. Three
+//! is set, which CI sets; with it, a database that can't be reached fails the test. Four
 //! counts are the scripted backend's only: the growth with history (`growth.rs`), the
-//! growth with earlier Allowance payments (`allowance_growth.rs`) and the idle window (see
-//! "Outside the count").
+//! growth with earlier Allowance payments (`allowance_growth.rs`), the read of one request
+//! (`one_request_growth.rs`) and the idle window (see "Outside the count").
 //!
 //! # Rounds and the virtual clock
 //!
@@ -161,7 +161,9 @@
 //! `request_counts/allowance_growth.rs` pays six requests one after another under one
 //! Allowance and checks that from the second on, each costs the same requests, rounds and
 //! claim reads before money moves, whatever was paid under it before (Paykit spec 8.3, 14);
-//! it writes no file.
+//! it writes no file. `request_counts/one_request_growth.rs` reads one one-time request with
+//! 2 and with 16 requests held, checks that the store calls and the entries they read are the
+//! same, and writes no file either.
 //!
 //! # The other journeys
 //!
@@ -209,6 +211,8 @@ mod lab;
 mod names;
 #[path = "request_counts/observed.rs"]
 mod observed;
+#[path = "request_counts/one_request_growth.rs"]
+mod one_request_growth;
 #[path = "request_counts/report.rs"]
 mod report;
 #[path = "request_counts/scenarios.rs"]

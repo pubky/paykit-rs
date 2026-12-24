@@ -988,6 +988,19 @@ impl<'a> Installation<'a> {
             .await
     }
 
+    /// Approve a new app that never joins, and return its App ID.
+    async fn approve_unjoined(&self, number: u8) -> TestResult<[u8; 16]> {
+        let before = at_dispatch(self.world, self.id).await?;
+        self.approve(&self.ask(number).await?).await?;
+        let after = at_dispatch(self.world, self.id).await?;
+        let new = after
+            .body()
+            .apps
+            .iter()
+            .find(|app| before.listed_cert(&app.app_id).is_none());
+        Ok(new.ok_or("the approval listed no new app")?.app_id)
+    }
+
     /// Approve `asked` and install the wallet it asked for.
     async fn join(&self, asked: Asked) -> TestResult<Arc<NativeWallet>> {
         let approved = self.approve(&asked).await?;
@@ -1603,53 +1616,59 @@ async fn self_enrollment_missing_or_old_records(world: &World) -> TestResult {
     Ok(())
 }
 
-/// A wallet whose signer backup is gone restores with the identity key alone. Where nothing
-/// holds an app's certificate any more, here its own earlier app's, the answer names the app,
-/// once: it has to connect again (Dispatch spec 12.8).
+/// A wallet whose signer backup is gone restores with the identity key alone. An app that
+/// joined stays connected, since the service still shows its certificate. Where nothing holds
+/// one any more, here an approved app's that never joined, the answer names the app, once: it
+/// has to connect again (Dispatch spec 12.8).
 async fn self_enrollment_restore_with_the_key_alone(world: &World) -> TestResult {
     let id = world.identity("no-backup")?;
     world.add_dispatch(ORIGIN, &[&id]).await?;
     let first = Installation::new(world, &id)?;
     let wallet = first.join(first.ask(1).await?).await?;
-    let app_id: [u8; 16] = wallet.app_id().await?.try_into().unwrap();
+    let joined: [u8; 16] = wallet.app_id().await?.try_into().unwrap();
     wallet.shutdown().await?;
-    let saved = at_dispatch(world, &id).await?.body().signer;
-    // An app that doesn't publish its record: only the signer and its backup hold its
-    // certificate.
+    // An app that doesn't publish its record: beside the signer and its backup, only the
+    // service holds its certificate.
     assert!(world
         .files()
-        .file(id.public(), &app_record_path(&app_id))
+        .file(id.public(), &app_record_path(&joined))
         .is_none());
+    let unjoined = first.approve_unjoined(2).await?;
+    let saved = at_dispatch(world, &id).await?.body().signer;
     let backup = SIGNER_BACKUP_PATH.to_owned();
     HomeserverWriter::delete(world.files().as_ref(), id.public(), backup).await?;
 
     let fresh = Installation::new(world, &id)?;
     let restored = fresh.restored(&saved).await?;
     assert_ne!(restored.signer_id, saved);
-    assert_eq!(restored.cut_off, [app_id]);
+    assert_eq!(restored.cut_off, [unjoined]);
     assert!(!restored.records_replaced);
     let listed = at_dispatch(world, &id).await?;
-    assert!(listed.listed_cert(&app_id).is_none());
+    assert!(listed.listed_cert(&joined).is_some());
+    assert!(listed.listed_cert(&unjoined).is_none());
     let again = fresh.restored(&saved).await?;
     assert_eq!(again.signer_id, restored.signer_id);
     assert!(again.cut_off.is_empty());
-    let wallet = fresh.join(fresh.ask(2).await?).await?;
-    let app_id: [u8; 16] = wallet.app_id().await?.try_into().unwrap();
-    wallet.shutdown().await?;
+    fresh.join(fresh.ask(3).await?).await?.shutdown().await?;
 
     // The same where this device's own records are damaged too, and it can't note yet that the
     // answer said so: the answer still names the app, which no later one does.
+    let unjoined = fresh.approve_unjoined(4).await?;
     fresh.damage()?;
     let backup = SIGNER_BACKUP_PATH.to_owned();
     HomeserverWriter::delete(world.files().as_ref(), id.public(), backup).await?;
     DeviceStore::keep_records_replaced(fresh.root.path(), true);
     let told = fresh.restored(&again.signer_id).await?;
     assert!(told.records_replaced);
-    assert_eq!(told.cut_off, [app_id]);
+    assert_eq!(told.cut_off, [unjoined]);
     DeviceStore::keep_records_replaced(fresh.root.path(), false);
     let later = fresh.restored(&told.signer_id).await?;
     assert!(later.records_replaced && later.cut_off.is_empty());
-    fresh.join(fresh.ask(3).await?).await?.shutdown().await?;
+    assert!(at_dispatch(world, &id)
+        .await?
+        .listed_cert(&joined)
+        .is_some());
+    fresh.join(fresh.ask(5).await?).await?.shutdown().await?;
     Ok(())
 }
 

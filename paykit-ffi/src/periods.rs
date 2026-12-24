@@ -96,9 +96,9 @@ pub struct RecurringRequest {
     /// doesn't say.
     pub per_period_endpoints: bool,
     /// The period records the payer holds, in period order. Each period is paid at the
-    /// request's amount (Paykit spec 8.2, Paykit wire 5.3). A period with no record yet is
-    /// listed only while it may be paid (`may_be_paid`); otherwise get it from
-    /// [`billing_period_at`] with this request's `recurrence`.
+    /// request's amount (Paykit spec 8.2, Paykit wire 5.3). A period with no record the
+    /// app can read is listed only while it is or may be paid (`paid`, `may_be_paid`);
+    /// otherwise get it from [`billing_period_at`] with this request's `recurrence`.
     pub periods: Vec<PeriodView>,
 }
 
@@ -427,6 +427,27 @@ impl NativeWallet {
                         })
                         .collect::<Result<_, WalletError>>()?,
                 })
+            })
+        })
+        .await
+    }
+
+    /// One recurring request with its period records, as `recurring_requests` shows it. It
+    /// reads the payer's records to find the periods, so it costs about what the list does.
+    ///
+    /// # Errors
+    ///
+    /// `not_found` for a request the wallet doesn't hold or can't open or bind, and for a
+    /// one-time one, which `request` reads.
+    pub async fn recurring_request(&self, id: RequestId) -> Result<RecurringRequest, WalletError> {
+        let id = id.try_into()?;
+        self.read_wallet(move |app| {
+            Box::pin(async move {
+                let request = app.request(&id).await?;
+                let Some(rule) = request.recurrence else {
+                    return Err(paykit_sdk::PaykitError::from(Refusal::NotFound).into());
+                };
+                RecurringRequest::from_view(request, rule)
             })
         })
         .await
