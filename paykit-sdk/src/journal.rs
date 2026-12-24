@@ -1829,10 +1829,10 @@ impl JournalEntry {
     /// Whether this entry alone shows its obligation paid, whatever the claim shows (Paykit spec
     /// 7.1, No new attempt once paid; 7.2, "What a restore loses"): the user said that a
     /// restored handoff no claim shows was paid, or the entry holds the method's proof. Its
-    /// outcome may have settled no claim, as one written after a provider loss, so the entry
-    /// counts by itself once finished, and a restored one also while its outcome is still to
-    /// be written. One of this installation whose outcome is still to be written is its
-    /// payment in progress.
+    /// outcome may have settled no claim, as after a provider loss where this app held none to
+    /// take to the new service, so the entry counts by itself once finished, and a restored
+    /// one also while its outcome is still to be written. One of this installation whose
+    /// outcome is still to be written is its payment in progress.
     pub(crate) fn shows_paid(&self) -> bool {
         self.user_paid || self.rail_proof.is_some() && (self.restored || !self.open())
     }
