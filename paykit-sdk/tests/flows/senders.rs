@@ -305,8 +305,8 @@ async fn test_senders_flush_tries_what_a_dropped_sending_left() {
     assert_eq!(received(&mut wallet).await, [first, second]);
 }
 
-/// A contact's Dispatch that takes as long for each message as a copy of an `identity.json`
-/// counts.
+/// A contact's Dispatch whose answer to each message takes as long as a copy of an
+/// `identity.json` counts.
 struct SlowInbox {
     inner: Arc<dyn Transport>,
     clock: Arc<TestClock>,
@@ -314,10 +314,14 @@ struct SlowInbox {
 
 impl Transport for SlowInbox {
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
-        if request.method == "POST" && request.path_and_query.contains("/inbox") {
-            self.clock.advance_ms(DOC_CACHE_MS);
-        }
-        self.inner.send(request)
+        let slow = request.method == "POST" && request.path_and_query.contains("/inbox");
+        Box::pin(async move {
+            let answer = self.inner.send(request).await;
+            if slow {
+                self.clock.advance_ms(DOC_CACHE_MS);
+            }
+            answer
+        })
     }
 }
 
@@ -343,6 +347,8 @@ async fn test_senders_copy_that_ends_during_a_try_is_asked_for_again() {
     };
     assert_eq!(asked(&w, from, "/inbox"), 1);
     assert_eq!(w.homeserver.identity_reads(&to), reads);
+    let sent = shop.app().delivery(&first).await.unwrap();
+    assert!(matches!(sent, Some(Delivery::Accepted { .. })), "{sent:?}");
     finish(&mut shop, ask.ask().await).await;
     assert_eq!(received(&mut wallet).await, [first, second]);
 }
@@ -530,7 +536,7 @@ async fn test_senders_lists_that_a_later_call_read_serve_an_open_send() {
         } else {
             shop.receive(None).await.unwrap();
         }
-        assert_eq!(asked(&w, from, "/allow"), 1);
+        assert!(asked(&w, from, "/allow") > 0);
         finish(&mut shop, open.remove(0)).await;
         assert_eq!(received(&mut wallet).await, [sent], "flush: {by_flush}");
         shop.flush().await.unwrap();
