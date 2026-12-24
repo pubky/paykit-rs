@@ -354,8 +354,7 @@ async fn test_request_counts_growth_with_history_matches_observed() -> TestResul
 }
 
 #[tokio::test]
-async fn test_request_counts_restored_allowance_reads_payer_history_once_per_reconciliation(
-) -> TestResult {
+async fn test_request_counts_restored_allowance_reads_settled_payer_history_once() -> TestResult {
     on_scripted_backend(restored_allowance_payer_history).await
 }
 
@@ -643,10 +642,12 @@ async fn allowance_payer_history(lab: &Lab, kept: bool) -> TestResult {
         (&second.1, second.2, second.3),
         "independent reconciliations disagreed"
     );
+    // The first reconciliation follows the ledger from the backup, so it reads the settled
+    // entry's payer record once. The later ones are like any other executor's.
     assert_eq!(
         (first.0, second.0),
-        (1, 1),
-        "each reconciliation must freshly read the payer record exactly once"
+        (1, 0),
+        "only the first reconciliation after a restore reads the settled payer record"
     );
     Ok(())
 }
@@ -1068,8 +1069,8 @@ fn judge(subject: &Subject, axis: Axis, pair: &Pair, gaps: &[GrowthGap]) -> Resu
         None if !grows => Ok(()),
         None => Err(format!(
             "{at}: an action on a single record does more store work as unrelated history \
-             grows: {measured}. Fix the code that reads the history: GROWTH_GAPS \
-             (request_counts/growth.rs) changes only when a growth closes."
+             grows: {measured}. Fix the code that reads the history: no growth \
+             is added to GROWTH_GAPS (request_counts/growth.rs)."
         )),
         Some(_) if !grows => Err(format!(
             "{at}: the growth stopped: the store calls and entries are the same at N and at \
@@ -1093,8 +1094,9 @@ fn judge(subject: &Subject, axis: Axis, pair: &Pair, gaps: &[GrowthGap]) -> Resu
                 .map_or_else(String::new, |issue| format!(", tracked in {issue}"));
             Err(format!(
                 "{at}: the growth changed: {measured}, against the {recorded} its entry \
-                 records ({}{tracked}). Worse: fix the code that reads the history. Better: \
-                 update the entry in GROWTH_GAPS in the same pull request.",
+                 records ({}{tracked}). If N and 8N are further apart now, fix the code \
+                 that reads the history. Otherwise update the entry in GROWTH_GAPS in the same \
+                 pull request.",
                 gap.reason
             ))
         }

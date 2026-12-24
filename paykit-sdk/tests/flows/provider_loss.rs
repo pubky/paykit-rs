@@ -300,6 +300,72 @@ async fn competing_activity_writes(
     CompetingWrites { records, applied }
 }
 
+/// Alice's app `seller`, called `name`, credits `record` by hand, but the write never reaches
+/// her Dispatch, which is then lost. The seller uploads the signed write to the next one with
+/// nothing that proves its version.
+pub(crate) async fn receipt_recovered_without_a_proof(
+    w: &World,
+    seller: &mut Paykit,
+    name: &str,
+    record: &[u8; 32],
+) {
+    use pubky_dispatch_client::client::answers::{RecoveryUpload, UploadedOp};
+    use pubky_dispatch_client::client::{Credentials, DispatchClient};
+    use pubky_dispatch_client::testing::Fault;
+    use pubky_dispatch_core::ops::{Entry, OpKind, OpsRequest, SignedOp};
+    w.alice.dispatch().fail_next(Fault::Unreachable {
+        path: "/ops".into(),
+        after: 0,
+    });
+    let credit = crate::credit_once::all_confirmed();
+    seller
+        .confirm_payment_with(record, credit)
+        .await
+        .unwrap_err();
+    let missed = w.alice.dispatch().unreached_bodies().pop().unwrap();
+    let cert = seller.app().cert().clone();
+    let op = OpsRequest::parse(&missed)
+        .unwrap()
+        .entries
+        .into_iter()
+        .find_map(|entry| {
+            let Entry::Signed(op) = entry else {
+                return None;
+            };
+            let verified = SignedOp::verify_with_cert(&op, &cert, &w.alice_id()).unwrap();
+            matches!(&verified.body().kind, OpKind::RecordPut(write) if write.key == *record)
+                .then_some(op)
+        })
+        .unwrap();
+    let lost = seller.app().own_identity().signed().clone();
+    let next = declare_loss_of(w, ALICE_ORIGIN, NEXT_SECRET);
+    seller.app_mut().refresh_identity().await.unwrap();
+    seller.app_mut().follow_provider().await.unwrap();
+    let client = DispatchClient::new(
+        DISPATCH_ORIGIN,
+        w.alice_id(),
+        Credentials::App {
+            identity: w.alice_id(),
+            keys: w.alice.identity().app_keys(name),
+            cert: cert.clone(),
+        },
+        Some(next.service_key()),
+        w.router.clone(),
+        w.clock.clone(),
+    )
+    .unwrap();
+    let upload = RecoveryUpload {
+        lost_identity: Some(lost),
+        records: vec![UploadedOp {
+            op,
+            cert: cert.signed().clone(),
+            proof: None,
+        }],
+        ..Default::default()
+    };
+    client.recovery_upload(&upload, true).await.unwrap();
+}
+
 async fn recover_competing_writes(
     w: &World,
     wallet: &mut Paykit,
