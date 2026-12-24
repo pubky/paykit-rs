@@ -271,27 +271,28 @@ impl Paykit {
         }
         let mut left = self.still_to_try(&to).await?;
         self.senders.keep_time(self.protocol.delivery.carried());
-        let mut step = SendStep::Done;
-        if !left.is_empty() {
-            if let Some(lookup) = self.app.recipient_lookup(&to).await? {
-                step = SendStep::Ask(SendAsk { sending, lookup });
-            } else {
-                let later = left.split_off(left.len().min(OUTBOX_TRIES_PER_FLUSH));
-                for (msg_id, _) in left {
-                    Box::pin(self.app.flush_message(&msg_id)).await?;
-                    let owed = self.app.outbox_delivery(&msg_id).await?;
-                    if owed.is_some_and(|owed| owed.unreached) {
-                        self.senders.unreached.insert(to);
-                    } else {
-                        self.senders.unreached.remove(&to);
-                    }
-                }
-                left = later;
-                if !left.is_empty() {
-                    step = SendStep::Again(sending);
-                }
+        let mut tried = 0;
+        let step = loop {
+            let Some((msg_id, _)) = left.get(tried) else {
+                break SendStep::Done;
+            };
+            if tried == OUTBOX_TRIES_PER_FLUSH {
+                break SendStep::Again(sending);
             }
-        }
+            // Before each: the copy held of the contact can end during the try before.
+            if let Some(lookup) = self.app.recipient_lookup(&to).await? {
+                break SendStep::Ask(SendAsk { sending, lookup });
+            }
+            Box::pin(self.app.flush_message(msg_id)).await?;
+            let owed = self.app.outbox_delivery(msg_id).await?;
+            if owed.is_some_and(|owed| owed.unreached) {
+                self.senders.unreached.insert(to);
+            } else {
+                self.senders.unreached.remove(&to);
+            }
+            tried += 1;
+        };
+        left.drain(..tried);
         if let Some(noted) = self.senders.noted.get_mut(&to) {
             noted.messages = left;
         }

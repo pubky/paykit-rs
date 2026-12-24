@@ -2,15 +2,16 @@
 //! messages go in turns of their own, and only the contact's own Homeserver holds them up
 //! (Dispatch spec 11).
 
-use crate::common::{draft, over_hold, request_from, store, World, HOUR_MS};
+use crate::common::{draft, over_hold, request_from, store, World, ALICE_ORIGIN, HOUR_MS};
 use crate::publishing::contacts_shop;
 use paykit_sdk::{
     AppScopes, MessageDelivery, PayOutcome, Paykit, PaykitConfig, RequestRef, ResendSelection,
     SendAsk, SendStep, Sending,
 };
 use pubky_dispatch_client::app::{AppEvent, Delivery, DOC_CACHE_MS};
-use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_client::clock::{Clock, TestClock};
 use pubky_dispatch_client::testing::Fault;
+use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport, TransportError};
 use pubky_dispatch_core::http::ErrorCode;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -301,6 +302,48 @@ async fn test_senders_flush_tries_what_a_dropped_sending_left() {
     assert!(!shop.flush().await.unwrap());
     assert_eq!(asked(&w, from, "/inbox"), 1);
     assert!(shop.take_sendings().is_empty());
+    assert_eq!(received(&mut wallet).await, [first, second]);
+}
+
+/// A contact's Dispatch that takes as long for each message as a copy of an `identity.json`
+/// counts.
+struct SlowInbox {
+    inner: Arc<dyn Transport>,
+    clock: Arc<TestClock>,
+}
+
+impl Transport for SlowInbox {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        if request.method == "POST" && request.path_and_query.contains("/inbox") {
+            self.clock.advance_ms(DOC_CACHE_MS);
+        }
+        self.inner.send(request)
+    }
+}
+
+/// The copy held of the contact ends while its first message goes: the second one asks for it
+/// again, without the wallet.
+#[tokio::test]
+async fn test_senders_copy_that_ends_during_a_try_is_asked_for_again() {
+    let w = World::new();
+    let (mut shop, mut wallet) = apart(&w).await;
+    let to = wallet.identity();
+    let first = queue(&w, &mut shop, to, "1").await;
+    let second = queue(&w, &mut shop, to, "2").await;
+    let slow = SlowInbox {
+        inner: w.alice.dispatch().transport(),
+        clock: Arc::clone(&w.clock),
+    };
+    w.router.add(ALICE_ORIGIN, Arc::new(slow));
+    let next = asking(&mut shop).await.ask().await;
+    let (from, reads) = (w.router.log().len(), w.homeserver.identity_reads(&to));
+    let step = shop.send_step(next).await.unwrap();
+    let SendStep::Ask(ask) = step else {
+        panic!("the contact is looked up again: {step:?}");
+    };
+    assert_eq!(asked(&w, from, "/inbox"), 1);
+    assert_eq!(w.homeserver.identity_reads(&to), reads);
+    finish(&mut shop, ask.ask().await).await;
     assert_eq!(received(&mut wallet).await, [first, second]);
 }
 
