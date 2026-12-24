@@ -40,15 +40,19 @@ After a provider loss the publisher waits for its own recovery upload before res
 
 ### Extension prefix
 
-An extension scope prefix starts with `paykit-`. Reject a prefix that lacks the hyphen (wire 3.1, 4.3 and A14).
+An extension scope prefix starts with `paykit-`. The signer refuses an app request naming a prefix that lacks the hyphen, and no extension kind has one; in a certificate such a scope is ignored and grants nothing (wire 3.1, 4.3 and A14).
 
 ### One app for a selling label
 
-While the newest `identity.json` lists app A with a certificate naming `paykit_request:shop1`, the signer refuses that label to another app B, and names the label and A (Section 3.1; Dispatch wire 3.9 step 7). Required cases: B's request at its review; B's request reviewed before A was approved, at its approval; and a renewal of B without a request that adds the label. A renews with the label. Once the newest `identity.json` no longer lists A, or lists a certificate without the label for it, B's request passes. Two apps may both hold plain `paykit_request`. A reader accepts two certificates that name the same label.
+While the newest `identity.json` lists app A with a certificate naming `paykit_request:shop1`, the signer refuses that label to another app B, and names the scope and A (Section 3.1; Dispatch wire 3.9 step 7). Required cases: B's request at its review; B's request reviewed before A was approved, at its approval; and a renewal of B without a request that adds the label. A renews with the label. Once the newest `identity.json` no longer lists A, or lists a certificate without the label for it, B's request passes. Two apps may both hold plain `paykit_request`. A reader accepts two certificates that name the same label.
+
+### Another app's certificate
+
+A reader takes a message, stored copy, record, grant or destination under a certificate with an unknown scope, an extra or missing permission, a missing required scope that the use doesn't name, a malformed extension scope or `paykit_prune` when it holds every scope the use names, and refuses each when one of those is missing: an extension message, an Allowance proposal, acceptance or rejection, or a `resend_request` from a sender without `paykit_contacts` is refused, and a `payment_request` from one is taken. An app refuses its own certificate only for a missing required scope or permission (Sections 3.1 and 3.2, wire 3.1).
 
 ### Mixed protocol certificate
 
-A certificate holding another protocol's scopes beside Paykit's (Section 3.2, wire 3.1 "Several protocols"): its `permissions` hold every permission Paykit's scopes need and may hold more, Paykit's rules and bounds count only Paykit's scopes, and those scopes alone authorize Paykit's kinds (`documents.json` `multi_protocol_certificates`, `messages.json` `multi_protocol_senders`).
+A certificate holding another protocol's scopes beside Paykit's (Section 3.2, wire 3.1 "Several protocols"): the app whose certificate it is requires every permission Paykit's scopes need there, Paykit's rules and bounds count only Paykit's scopes, and those scopes alone authorize Paykit's kinds (`documents.json` `multi_protocol_certificates`, `messages.json` `multi_protocol_senders`).
 
 ### Recovery ask sender
 
@@ -256,7 +260,7 @@ The service refuses deletion of a permanent Allowance and its ledger. An app tha
 
 ### Records never deleted
 
-A v0.2 verifier refuses a certificate naming `paykit_prune`, and the signer refuses an app request naming it (`documents.json` `certificate_rejections`). The wallet never sends a delete of a `payer_activity`, `payee_activity` (plain and labelled) or `payment_lists` record, and the service refuses one under the delete scope these policies name (Pubky Dispatch spec, Section 10.3). The policy hashes of these four policies cover `delete_scope: "paykit_prune"` (`identifiers.json` `policies`). On reading a delete of such a record, if a current-service transition proof or verified stub proves a delete by a writer whose certificates in force do not grant the required write scope and `paykit_prune` (and the reader holds all such certificates), the reader raises the rollback alarm; otherwise, including when a certificate holding `paykit_prune` signed the delete or when the delete is unproved, the reader refuses the delete under Paykit's rule without raising the rollback alarm, keeps its held copy (or holds the key unreadable if it holds none, paying, accepting, crediting and consuming nothing on it), and follows the refused write's version (Pubky Dispatch spec, Sections 8.2 and 10.3). When the service shows a held live record of one of these collections absent without a delete, if a declared provider loss covers the generation in which the app last saw it live, it reads as missing history; otherwise the app keeps its held copy and holds the key under missing history (Sections 3.1 and 6, No deletes in v0.2, A delete is never taken and A record that disappears; wire 3.1, 5 and 5.1).
+The signer refuses an app request naming `paykit_prune`, and a reader ignores it in a certificate. The wallet never sends a delete of a `payer_activity`, `payee_activity` (plain and labelled) or `payment_lists` record, and the service refuses one under the delete scope these policies name (Pubky Dispatch spec, Section 10.3). The policy hashes of these four policies cover `delete_scope: "paykit_prune"` (`identifiers.json` `policies`). On reading a delete of such a record, if a current-service transition proof or verified stub proves a delete by a writer whose certificates in force do not grant the required write scope and `paykit_prune` (and the reader holds all such certificates), the reader raises the rollback alarm; otherwise, including when a certificate holding `paykit_prune` signed the delete or when the delete is unproved, the reader refuses the delete under Paykit's rule without raising the rollback alarm, keeps its held copy (or holds the key unreadable if it holds none, paying, accepting, crediting and consuming nothing on it), and follows the refused write's version (Pubky Dispatch spec, Sections 8.2 and 10.3). When the service shows a held live record of one of these collections absent without a delete, if a declared provider loss covers the generation in which the app last saw it live, it reads as missing history; otherwise the app keeps its held copy and holds the key under missing history (Sections 3.1 and 6, No deletes in v0.2, A delete is never taken and A record that disappears; wire 3.1, 5 and 5.1).
 
 ### First creation and missing history
 
@@ -794,7 +798,7 @@ Applies to Sections 2 and 3.2.
 
 Applies to Section 7.2, The restored certificate.
 
-- *Setup:* identity A with app P holding `paykit_pay` and `paykit_contacts`; its certificate passes Paykit's rules. P takes a layered backup K0. A's signer then renews P's certificate with one Dispatch permission that P's Paykit scopes don't derive, which the Dispatch takes and Paykit refuses, and lists it in `identity.json`.
+- *Setup:* identity A with app P holding `paykit_pay` and `paykit_contacts`; its certificate passes Paykit's rules. P takes a layered backup K0. A's signer then renews P's certificate without `reply.add`, which the Dispatch takes and P refuses as its own, and lists it in `identity.json`.
 - *Steps:* (a) A backup K1 carrying the refused certificate, made by hand since P takes no backup under a certificate it refuses, is restored. (b) P is restored from K0, then reads its feed, and a counterparty sends it a `payment_request`.
 - *Expected:* (a) The restore is refused and writes nothing. (b) The restore succeeds; the first read takes the renewed certificate; P then sends nothing, pays nothing and holds the request unprocessed. Once A renews the certificate again with one that passes, P processes the request.
 

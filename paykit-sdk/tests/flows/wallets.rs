@@ -42,7 +42,7 @@ async fn test_wallets_race_and_exactly_one_pays() {
     assert_eq!(refused.refusal(), Some(&Refusal::BeingHandledByOtherWallet));
     phone.receive(None).await.unwrap();
     assert_eq!(
-        phone.request(&request).await.unwrap().status,
+        crate::common::as_listed(&phone, &request).await.status,
         RequestStatus::BeingHandledByOtherWallet
     );
 
@@ -51,7 +51,7 @@ async fn test_wallets_race_and_exactly_one_pays() {
     wallet.resume_payments().await.unwrap();
     phone.receive(None).await.unwrap();
     assert_eq!(
-        phone.request(&request).await.unwrap().status,
+        crate::common::as_listed(&phone, &request).await.status,
         RequestStatus::Paid
     );
     let refused = phone
@@ -174,7 +174,7 @@ async fn test_wallets_payment_past_the_deadline_shows_the_others_orphaned_attemp
     // The orphaned attempt is shown before the deadline: the request may be paid, not
     // expired.
     assert_eq!(
-        wallet.request(&request).await.unwrap().status,
+        crate::common::as_listed(&wallet, &request).await.status,
         RequestStatus::MayBePaid
     );
     let refused = wallet

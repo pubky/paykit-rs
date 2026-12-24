@@ -1620,7 +1620,7 @@ async fn restored_period_is_shown(paid_by_phone: bool) {
     assert!(reported(&report, attempt), "{report:?}");
     let listed = app.requests().await.unwrap();
     assert_eq!(listed.len(), 1);
-    for view in [&listed[0], &app.request(&request).await.unwrap()] {
+    for view in [&listed[0], &crate::common::as_listed(&app, &request).await] {
         let [period] = view.periods.as_slice() else {
             panic!("{paid_by_phone}: {:?}", view.periods);
         };

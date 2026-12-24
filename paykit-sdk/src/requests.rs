@@ -369,6 +369,9 @@ impl MessageDelivery {
                 (Some(since_ms), Some(UndeliverableReason::NotCurrent)) => {
                     Self::CertificateNotCurrent { since_ms, tries }
                 }
+                // A refusal with a code the client doesn't know (`UnknownCode`) names no wait:
+                // the message stays queued for a time, `last_error` naming the code and its
+                // status (Dispatch wire 7.6).
                 _ => Self::Queued { tries, last_error },
             },
             Delivery::Accepted { accepted_at_ms, .. } => Self::Accepted { accepted_at_ms },
@@ -2765,7 +2768,8 @@ impl Paykit {
         })
     }
 
-    /// One request, as [`Paykit::requests`] shows it.
+    /// One request, as [`Paykit::requests`] shows it. A one-time request is read without the
+    /// payer's other request records; a recurring one reads them all to find its periods.
     ///
     /// # Errors
     ///
@@ -2790,11 +2794,17 @@ impl Paykit {
                 .find(|view| view.request == *request)
                 .ok_or_else(|| Refusal::NotFound.into());
         };
-        let periods = self
-            .periods_of(Collection::PayerActivity)
-            .await?
-            .remove(&key)
-            .unwrap_or_default();
+        // Only a recurring request has Billing Periods (Paykit wire 4.4): a one-time request is
+        // shown without reading the payer's other records. A period record's key is a hash of
+        // its request and start, so a recurring request's are found only among all of them.
+        let periods = if request_of(&record).is_some_and(|(_, body)| body.is_recurring()) {
+            self.periods_of(Collection::PayerActivity)
+                .await?
+                .remove(&key)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         self.request_view(
             key,
             &record,
@@ -4082,6 +4092,7 @@ pub(crate) fn read_failure(reason: &KeptReason) -> Option<PaykitError> {
                 current: serde_json::Value::Null,
                 known_version: None,
                 retry_after: None,
+                head_present: false,
             },
         ))),
         _ => None,
@@ -4302,6 +4313,18 @@ mod tests {
         );
         assert_eq!(
             MessageDelivery::of(queued(None, None)),
+            MessageDelivery::Queued {
+                tries: 2,
+                last_error: Some("403".into())
+            }
+        );
+    }
+
+    #[test]
+    fn test_message_delivery_refused_with_an_unknown_code_stays_queued() {
+        // The last failure's text names the code and its status (Dispatch wire 7.6).
+        assert_eq!(
+            MessageDelivery::of(queued(Some(7), Some(UndeliverableReason::UnknownCode))),
             MessageDelivery::Queued {
                 tries: 2,
                 last_error: Some("403".into())
