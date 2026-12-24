@@ -437,6 +437,29 @@ impl LossDoubt {
     }
 }
 
+/// The Private Payment Lists from before a provider loss (Paykit spec 6, A list from before a
+/// provider loss): whoever brought a list's record to the new service, another own app may
+/// have used the list, or read a newer one, at the lost service.
+pub(crate) enum ListsBeforeLoss {
+    /// The app knows of no loss.
+    None,
+    /// Every list: the app doesn't know the window of the newest loss it knows of.
+    Every,
+    /// Every list dated before the end of this loss's window.
+    Before(LossBoundary),
+}
+
+impl ListsBeforeLoss {
+    /// Whether `list` is one of them.
+    pub(crate) fn contains(&self, list: &StoredMessage) -> bool {
+        match self {
+            Self::None => false,
+            Self::Every => true,
+            Self::Before(loss) => loss.uncertain(Some(list)),
+        }
+    }
+}
+
 /// Why a statement about `loss` doesn't count against `state`, the loss/continuity state that
 /// decides the doubt now, or `None` when it counts (Paykit spec 7.3): another loss decides;
 /// the loss is followed but its step hasn't run, which the step clears; continuity or the
@@ -754,6 +777,22 @@ impl Paykit {
             self.local_get::<u64>(key::LOSS_RECORDED).await?,
             self.app.own_identity().body().recovery_from,
         ))
+    }
+
+    /// The Private Payment Lists from before the newest provider loss this app knows of. An
+    /// unproved stretch of the chain alone makes none one of them: their records are the
+    /// service's current ones. Every loss is named by the newest own `identity.json` or
+    /// recorded, so an app that knows of none makes one read of its own store.
+    pub(crate) async fn lists_before_loss(&self) -> Result<ListsBeforeLoss> {
+        let recorded = self.local_get::<u64>(key::LOSS_RECORDED).await?;
+        let lost = self.app.own_identity().body().recovery_from;
+        let Some(start) = first_generation_after(None, recorded, lost) else {
+            return Ok(ListsBeforeLoss::None);
+        };
+        Ok(match self.settlement_loss().await? {
+            Some(loss) if loss.generation >= start => ListsBeforeLoss::Before(loss),
+            _ => ListsBeforeLoss::Every,
+        })
     }
 
     /// Whether a provider loss or unverified continuity hold leaves `obligation`, of `request`

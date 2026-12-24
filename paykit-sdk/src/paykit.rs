@@ -2683,6 +2683,7 @@ mod tests {
         assert_send(&wallet.spam_count(&key));
         assert_send(&wallet.send_request(key, draft));
         assert_send(&wallet.message_delivery(""));
+        assert_send(&wallet.retry_delivery(""));
         assert_send(&wallet.payee_activity());
         assert_send(&wallet.verify_payment(&key));
         assert_send(&wallet.confirm_payment(&key));
