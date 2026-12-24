@@ -23,12 +23,12 @@ thiserror = "2"
 
 # The Pubky Dispatch crates, as git dependencies pinned to one commit of pubky/pubky-dispatch.
 # Moving the pin is its own change, which says what changed in the crates Paykit uses.
-pubky-dispatch-core = { git = "https://github.com/pubky/pubky-dispatch", rev = "d9e7870889db74706776dce1aa6ead9a7ba4b13f" }
-pubky-dispatch-client = { git = "https://github.com/pubky/pubky-dispatch", rev = "d9e7870889db74706776dce1aa6ead9a7ba4b13f", default-features = false }
-pubky-dispatch-signer = { git = "https://github.com/pubky/pubky-dispatch", rev = "d9e7870889db74706776dce1aa6ead9a7ba4b13f" }
-pubky-dispatch-harness = { git = "https://github.com/pubky/pubky-dispatch", rev = "d9e7870889db74706776dce1aa6ead9a7ba4b13f" }
+pubky-dispatch-core = { git = "https://github.com/pubky/pubky-dispatch", rev = "83bf913474875a3a0e6f6ba5bfae793d3b57ab78" }
+pubky-dispatch-client = { git = "https://github.com/pubky/pubky-dispatch", rev = "83bf913474875a3a0e6f6ba5bfae793d3b57ab78", default-features = false }
+pubky-dispatch-signer = { git = "https://github.com/pubky/pubky-dispatch", rev = "83bf913474875a3a0e6f6ba5bfae793d3b57ab78" }
+pubky-dispatch-harness = { git = "https://github.com/pubky/pubky-dispatch", rev = "83bf913474875a3a0e6f6ba5bfae793d3b57ab78" }
 # The service, for tests only: the limits a test Dispatch runs with.
-pubky-dispatch = { git = "https://github.com/pubky/pubky-dispatch", rev = "d9e7870889db74706776dce1aa6ead9a7ba4b13f" }
+pubky-dispatch = { git = "https://github.com/pubky/pubky-dispatch", rev = "83bf913474875a3a0e6f6ba5bfae793d3b57ab78" }
 # The `swap` protocol, a sibling of Paykit on the Dispatch (`specs/swap/spec.md`), pinned to a
 # commit on the main branch of coreyphillips/pubky-swap. That commit pins an earlier Dispatch
 # revision; the patch below gives it the one above, so there is one copy of the Dispatch crates.
@@ -38,11 +38,11 @@ swap-protocol = { git = "https://github.com/coreyphillips/pubky-swap", rev = "cb
 # included. A patch must name another address than the one it replaces. Remove this once
 # `swap-protocol` is pinned to a commit with the same Dispatch revision.
 [patch."https://github.com/pubky/pubky-dispatch"]
-pubky-dispatch-core = { git = "https://www.github.com/pubky/pubky-dispatch", rev = "d9e7870889db74706776dce1aa6ead9a7ba4b13f" }
-pubky-dispatch-client = { git = "https://www.github.com/pubky/pubky-dispatch", rev = "d9e7870889db74706776dce1aa6ead9a7ba4b13f" }
-pubky-dispatch-signer = { git = "https://www.github.com/pubky/pubky-dispatch", rev = "d9e7870889db74706776dce1aa6ead9a7ba4b13f" }
-pubky-dispatch-harness = { git = "https://www.github.com/pubky/pubky-dispatch", rev = "d9e7870889db74706776dce1aa6ead9a7ba4b13f" }
-pubky-dispatch = { git = "https://www.github.com/pubky/pubky-dispatch", rev = "d9e7870889db74706776dce1aa6ead9a7ba4b13f" }
+pubky-dispatch-core = { git = "https://www.github.com/pubky/pubky-dispatch", rev = "83bf913474875a3a0e6f6ba5bfae793d3b57ab78" }
+pubky-dispatch-client = { git = "https://www.github.com/pubky/pubky-dispatch", rev = "83bf913474875a3a0e6f6ba5bfae793d3b57ab78" }
+pubky-dispatch-signer = { git = "https://www.github.com/pubky/pubky-dispatch", rev = "83bf913474875a3a0e6f6ba5bfae793d3b57ab78" }
+pubky-dispatch-harness = { git = "https://www.github.com/pubky/pubky-dispatch", rev = "83bf913474875a3a0e6f6ba5bfae793d3b57ab78" }
+pubky-dispatch = { git = "https://www.github.com/pubky/pubky-dispatch", rev = "83bf913474875a3a0e6f6ba5bfae793d3b57ab78" }
 
 [patch.crates-io]
 rustls-platform-verifier-android = { path = "vendor/rustls-platform-verifier-android" }
