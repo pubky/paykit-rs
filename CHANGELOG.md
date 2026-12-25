@@ -70,7 +70,8 @@ Ninth published build of Paykit v0.2, for integration work. It is not the launch
   list, the request record and the block floor, or a Billing Period's two
   records) once, not four times, and makes no request to the payer's Dispatch
   between the start of the payment and the call of the payment method (Paykit
-  spec 14, "Payment checks"). A block, a cancellation, a rejection, the end of
+  spec 14, "Payment checks"). Only a block floor answered from before the deny
+  list's answer is read a second time. A block, a cancellation, a rejection, the end of
   an Allowance or a raise of the block floor that another own app writes after
   that read is too late for that payment. An automatic payment of a Billing
   Period to a payee that another own app has just blocked returns `Pending`, not
@@ -101,8 +102,10 @@ Ninth published build of Paykit v0.2, for integration work. It is not the launch
   `receive` in between (Paykit spec 7.2).
 - `pay_request`, `resume_payments`, `payments` and `requests` (`requests` and
   `recurringRequests` in the bindings) no longer verify the signatures of every
-  earlier payment on each call. A damaged signature in the entry of one payment
-  now stops only what is done about that payment, and `payments`.
+  earlier payment on each call. A damaged signature in the entry of a payment
+  that is over now stops only what is done about that payment, and `payments`.
+  In the entry of a payment still open it stops `requests` and
+  `resume_payments` too, for every payment.
 - `requests`, `allowances` and `resume_payments` read what they keep about stops
   and notices once per call, not once per record. `cancel_request` now returns a
   corrupt store that it meets while it finishes an earlier cancellation. The
@@ -113,7 +116,9 @@ Ninth published build of Paykit v0.2, for integration work. It is not the launch
   a kept receipt is kept and not asked again, so the settlement ID of a known
   payment must never change (Paykit spec 8.1).
 - A damaged receipt stops credits of its own settlement and record only, not
-  every credit.
+  every credit. The exception is a receipt whose settlement the payment method
+  hasn't named yet: each credit reads all of those, so a damaged one stops every
+  credit.
 - Breaking: `Refusal::CreditHistoryLost`, its code `credit_history_lost` and
   `RefusalKind::CreditHistoryLost` are removed.
 - A payer's list record keeps the used single-use endpoints of the newest list
@@ -140,10 +145,13 @@ Ninth published build of Paykit v0.2, for integration work. It is not the launch
   7.3).
 - A preview, a payment, `payeePublicEndpoints` and `proposeAllowance` ask the
   payee's servers while the wallet is free, so a payee that can't be reached
-  delays only the call for that payee. A call that is cancelled while it still
-  asks has written nothing and paid nothing.
+  delays only the call for that payee. In Rust, a `PayeeTurn` given up while it
+  still asks has paid nothing. In the bindings a stopped wait doesn't show how far
+  the call came, and a cancelled Swift task doesn't stop it at all: read
+  `payments` before paying again.
 - Breaking: `flush` returns nothing. It returns once every message queued
-  before the call was tried and every send and look-up under way has ended. Call
+  before the call was tried and every send under way has ended, with the look-ups
+  that received messages wait for. A payment's own look-up can go on after it. Call
   it once, not in a loop. It also tells the user's Dispatch how far the wallet
   has read, when a read had left that for later (Dispatch spec 8.2).
 - Breaking for Rust hosts: `Paykit::send_apart`, `take_sendings`, `sending_to`,
@@ -285,8 +293,8 @@ Ninth published build of Paykit v0.2, for integration work. It is not the launch
 - New in the bindings: `swap_offers` reads what a swap provider offers, and `swap_quote` asks
   it for a quote over HTTPS and returns only one that passes the checks (swap spec Sections 3
   to 5). Nothing that existed changes.
-- `swap_fail_payment` answers `swap_resolved` also for a `disputed` reverse swap whose record
-  shows its lockup, since the provider may have been paid.
+- `swap_fail_payment` answers `swap_resolved` also for a `disputed` reverse swap that the user
+  resolved and whose record shows its lockup, since the provider may have been paid.
 
 ## [0.2.0-rc8] - 2026-12-24
 
