@@ -4,12 +4,13 @@
 //!    the amount paid, which the payer computes before paying ([`crate::conversion`]): the
 //!    request's amount, or, to an endpoint a rate of the request's conversion terms prices,
 //!    the exact amount authorized for the payment ([`PricedPayment`]). An automatic
-//!    rate-priced payment requires an eligible own-policy period. Then, before any write, the own `identity.json` (read again, and confirmed within
-//!    the last 60 s) and the payee's; the payment is journaled; then the `attempt` is
-//!    written on the obligation's claim, conditioned on the version of the request record
-//!    the app read and carrying the request's deadline. A payment without a request writes
-//!    its `payer_activity` record in the same batch, and a single-use endpoint its
-//!    `payment_lists` mark. The client checks the attempt's proof: only a verified answer
+//!    rate-priced payment requires an eligible own-policy period. The claim and the own
+//!    `identity.json` are read at the same time, and the claim is judged first; before any
+//!    write the own `identity.json` is confirmed within the last 60 s, and the payee's is
+//!    checked. The payment is journaled; then the `attempt` is written on the obligation's
+//!    claim, conditioned on the version of the request record the app read and carrying the
+//!    request's deadline. A payment without a request writes its `payer_activity` record in
+//!    the same batch, and a single-use endpoint its `payment_lists` mark. The client checks the attempt's proof: only a verified answer
 //!    showing this app's own open attempt lets money move.
 //! 2. **Check, then pay.** The own `identity.json` is still confirmed, the destination checked
 //!    ([`crate::destination`]), the method's transfer still the amount paid, and the rates a
@@ -53,9 +54,9 @@ use paykit_lib::{
 };
 use pubky_dispatch_client::app::{
     claim_conflict, AppError, ClaimAttempt, ClaimEvidence, ClaimOp, ClaimRead, DispatchAnswer,
-    DispatchCopy, Initiator, KeptBatch, KeptBatchStatus, LocalWrite, ObligationDeadline, OpBatch,
-    PeerIdentity, RecordContent, Refusal as ClientRefusal, SignedMessage, UserConfirmed,
-    REVALIDATION_MS,
+    DispatchCopy, IdentityRefresh, Initiator, KeptBatch, KeptBatchStatus, LocalWrite,
+    ObligationDeadline, OpBatch, PeerIdentity, RecordContent, Refusal as ClientRefusal,
+    SignedMessage, UserConfirmed, REVALIDATION_MS,
 };
 use pubky_dispatch_client::transport::BoxFuture;
 use pubky_dispatch_core::chain::TransitionProof;
@@ -1493,6 +1494,24 @@ pub(crate) fn unless_stop(error: impl Into<PaykitError>) -> Result<()> {
         return Err(error);
     }
     Ok(())
+}
+
+/// Whether a read of the own `identity.json` confirmed the copy held. `Missing`, `Older` and
+/// `Unavailable` confirm nothing. An error is more than an unreadable Homeserver: a copy that
+/// doesn't verify, a store that fails, or an alarm, such as the own identity.json equivocating
+/// (Dispatch wire 3.3); a wallet-wide stop is returned as it is ([`unless_stop`]), and any
+/// other failure refuses (Paykit spec 4).
+fn own_identity_confirms(
+    refreshed: std::result::Result<IdentityRefresh, AppError>,
+) -> Result<std::result::Result<bool, Refusal>> {
+    match refreshed {
+        Ok(read) => Ok(Ok(read.confirmed_at().is_some())),
+        Err(error) => {
+            let why = format!("Paykit spec 4: the own identity.json can't be read again: {error}");
+            unless_stop(error)?;
+            Ok(Err(Refusal::IdentityUnavailable(why)))
+        }
+    }
 }
 
 /// What a payment call answers when it fails with `error` after it called the payment method:
@@ -4275,6 +4294,8 @@ impl Paykit {
             )?;
             return on_heap(|| self.pay_public_offline(entry, carrier, &options)).await;
         }
+        // The other plans read it beside the claim they judge ([`Paykit::payable_claim`]).
+        self.own_identity_confirmed(true).await??;
         on_heap(|| {
             self.execute_with_commit(
                 Plan {
@@ -5187,6 +5208,13 @@ impl Paykit {
     /// refused an automatic payment `by` whatever was confirmed. Its callers have already
     /// refused an obligation seen paid ([`Paykit::obligation_seen_paid`]), before any warning.
     ///
+    /// The own `identity.json` is read at the same time (Paykit spec 4, 14;
+    /// [`Paykit::claim_and_own_identity`]) and judged after the claim: a payment made, or one
+    /// in doubt, is told so whatever the Homeserver answers. Then a copy not confirmed in the
+    /// last 60 s, or one that shows this app removed, refuses the payment here, and the call
+    /// asks for it no second time. A quote ([`PayOptions::quote_only`]) opens no attempt and
+    /// reads the claim alone.
+    ///
     /// With the claim, the earlier attempts of the doubt found here that the user confirmed,
     /// for the attempt opened over it ([`JournalEntry::staged_doubt_confirmed`]): none where
     /// the claim is in no doubt, whatever doubt `options` still carry from another call.
@@ -5211,7 +5239,13 @@ impl Paykit {
             .local_get::<crate::state::SettledObligation>(&key::settled_obligation(obligation))
             .await?;
         let before_evidence = self.app.claim_evidence(obligation).await?;
-        let view = self.app.read_claim(obligation).await?.map(|read| read.view);
+        let (read, own_identity) = if options.quote_only {
+            (self.app.read_claim(obligation).await?, None)
+        } else {
+            let (read, refreshed) = self.claim_and_own_identity(obligation).await?;
+            (read, Some(refreshed))
+        };
+        let view = read.map(|read| read.view);
         if let Some(view) = &view {
             if view.status == ClaimStatus::Settled {
                 let fresh_evidence = self.app.claim_evidence(obligation).await?;
@@ -5286,6 +5320,13 @@ impl Paykit {
                 MethodHistory::Ask,
             )
             .await?;
+        if let Some(refreshed) = own_identity {
+            own_identity_confirms(refreshed)??;
+            self.own_identity_confirmed_lately()?;
+            // The copy just read may show this app removed: nothing more is asked for a payment
+            // it can't make.
+            self.refresh_own()?;
+        }
         Ok((view, doubtful))
     }
 
@@ -7340,9 +7381,6 @@ impl Paykit {
         // The carrier is journaled with the entry, for the checks before any repeat.
         entry.keep_carrier(&carrier);
         entry.selected_period_details(&self.identity())?;
-        // The own identity.json, read again and confirmed, before any write: no attempt
-        // without a copy revalidated in the last 60 s (Paykit spec 4, Dispatch spec 12.6).
-        self.own_identity_confirmed(true).await??;
         let identity = self
             .payee_checks_before_write(&mut entry, &carrier, by, unconfirmed)
             .await?;
@@ -7414,6 +7452,13 @@ impl Paykit {
                 }
             }
         }
+        // No attempt without an own identity.json revalidated in the last 60 s (Paykit spec 4,
+        // Dispatch spec 12.6). The plan read it beside the claim, so it is read again only once
+        // that is 60 s ago. After the reads above and before any write: what follows builds
+        // the batch from this app's own store.
+        self.own_identity_confirmed(false).await??;
+        // Either read may have shown this app removed, or renewed its certificate.
+        self.refresh_own()?;
         if let Some(under) = &allowance {
             conditions.push(under.grant());
         }
@@ -7956,12 +8001,17 @@ impl Paykit {
         }
         // Freshness is judged on the clock after the read, never on a time read before it: a
         // slow read that fails can't stretch the 60 s (Paykit spec 4).
+        Ok(self.own_identity_confirmed_lately())
+    }
+
+    /// Refused where the own `identity.json` isn't fresh now ([`Self::own_identity_fresh`]).
+    fn own_identity_confirmed_lately(&self) -> std::result::Result<(), Refusal> {
         if self.own_identity_fresh() {
-            return Ok(Ok(()));
+            return Ok(());
         }
-        Ok(Err(Refusal::IdentityUnavailable(
+        Err(Refusal::IdentityUnavailable(
             "Paykit spec 4: the own identity.json wasn't confirmed in the last 60 s".into(),
-        )))
+        ))
     }
 
     /// The own `identity.json` read afresh now, and confirmed by this read: unlike
@@ -7981,27 +8031,11 @@ impl Paykit {
         }
     }
 
-    /// The own `identity.json` read again once: whether this read confirmed the copy held.
-    /// `Missing`, `Older` and `Unavailable` confirm nothing. An error is more: a copy that
-    /// doesn't verify, a store that fails, or an alarm, such as the own identity.json
-    /// equivocating (Dispatch wire 3.3); a wallet-wide stop is returned as it is
-    /// ([`unless_stop`]), and any other failure refuses (Paykit spec 4).
+    /// The own `identity.json` read again once, as [`own_identity_confirms`] judges it.
     async fn read_own_identity(&mut self) -> Result<std::result::Result<bool, Refusal>> {
         // The refresh notes a renewal it takes into the own record, and tells the continuity
-        // copy of a loss it names ([`Paykit::refresh_own_identity`]). An error is more than an
-        // unreadable Homeserver: a copy that doesn't verify, a store that fails, or an alarm,
-        // such as the own identity.json equivocating (Dispatch wire 3.3); a wallet-wide stop
-        // is returned as it is ([`unless_stop`]), and any other failure refuses.
-        let refreshed = self.refresh_own_identity().await;
-        match refreshed {
-            Ok(read) => Ok(Ok(read.confirmed_at().is_some())),
-            Err(error) => {
-                let why =
-                    format!("Paykit spec 4: the own identity.json can't be read again: {error}");
-                unless_stop(error)?;
-                Ok(Err(Refusal::IdentityUnavailable(why)))
-            }
-        }
+        // copy of a loss it names ([`Paykit::refresh_own_identity`]).
+        own_identity_confirms(self.refresh_own_identity().await)
     }
 
     /// Whether the own `identity.json` was confirmed less than [`REVALIDATION_MS`] before the

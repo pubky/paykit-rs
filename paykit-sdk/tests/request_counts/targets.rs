@@ -98,9 +98,6 @@ pub struct Row {
     pub target: Target,
 }
 
-/// The issue that tracks the extra requests of a warm payment.
-const PAY_PATH_ISSUE: &str = "pubky/paykit-rs#773";
-
 /// The ceiling of a send to a peer whose directory is cached ([`SEND_REQUEST_WARM`]).
 const WARM_SEND: Cost = Cost {
     requests: 2,
@@ -111,17 +108,6 @@ const WARM_SEND: Cost = Cost {
 const WARM_PAY: Cost = Cost {
     requests: 3,
     rounds: 2,
-};
-
-/// What a warm payment costs today until money can move, and why.
-const WARM_PAY_GAP: KnownGap = KnownGap {
-    measured: Cost {
-        requests: 3,
-        rounds: 3,
-    },
-    reason: "the own `identity.json` read takes a round of its own instead of running beside \
-             the claim read",
-    tracking: Some(PAY_PATH_ISSUE),
 };
 
 /// "Send a message other than a newly constructed Private Payment List | 1 round trip: the
@@ -261,7 +247,7 @@ const PAY_REQUEST_WARM: Row = Row {
     target: Target::Ceiling {
         upto: Upto::MoneyCanMove,
         ceiling: WARM_PAY,
-        known_gap: Some(WARM_PAY_GAP),
+        known_gap: None,
     },
 };
 
@@ -281,11 +267,11 @@ const PAY_REQUEST_FIRST_PAYEE: Row = Row {
         known_gap: Some(KnownGap {
             measured: Cost {
                 requests: 5,
-                rounds: 4,
+                rounds: 3,
             },
-            reason: "beyond the warm payment's extra round, the seller's `identity.json` read \
-                     and the seller's Dispatch's copy of it (`GET identity`) come before the \
-                     `attempt`, one round after the other",
+            reason: "the seller's `identity.json` is read in a round of its own before the \
+                     `attempt`, and its Dispatch's copy (`GET identity`) is asked for beside \
+                     the `attempt`",
             tracking: None,
         }),
     },
@@ -308,11 +294,11 @@ const PAY_REQUEST_STALE_PAYEE: Row = Row {
         known_gap: Some(KnownGap {
             measured: Cost {
                 requests: 6,
-                rounds: 5,
+                rounds: 4,
             },
-            reason: "beyond the warm payment's extra round, the deny list read (`GET allow`) \
-                     and the seller's `identity.json` reads from its Homeserver and its \
-                     Dispatch each take a round of their own before the `attempt`",
+            reason: "the seller's `identity.json` is read in a round of its own before the \
+                     `attempt`, and its Dispatch's copy (`GET identity`) is asked for beside \
+                     the `attempt`",
             tracking: None,
         }),
     },
@@ -477,11 +463,11 @@ const PAY_REQUEST_STALE_PEER_IDENTITY: Row = Row {
         known_gap: Some(KnownGap {
             measured: Cost {
                 requests: 5,
-                rounds: 4,
+                rounds: 3,
             },
-            reason: "beyond the warm payment's extra round, the seller's `identity.json` read \
-                     and the seller's Dispatch's copy of it (`GET identity`) come before the \
-                     `attempt`, one round after the other",
+            reason: "the seller's `identity.json` is read in a round of its own before the \
+                     `attempt`, and its Dispatch's copy (`GET identity`) is asked for beside \
+                     the `attempt`",
             tracking: None,
         }),
     },
@@ -489,8 +475,7 @@ const PAY_REQUEST_STALE_PEER_IDENTITY: Row = Row {
 
 /// The warm payment's target ("Pay a request", Paykit spec 14), plus "read the deny list
 /// from the payer's Dispatch when its copy is missing or too old under Section 8.1" (Paykit
-/// spec 14, Payment checks), counted as a round of its own: 4 requests in 3 rounds. The extra
-/// round beyond that is the warm payment's.
+/// spec 14, Payment checks), counted as a round of its own: 4 requests in 3 rounds.
 const PAY_REQUEST_STALE_LISTS: Row = Row {
     action: "pay_request_stale_lists",
     cite: "Paykit spec 14, Pay a request and Payment checks",
@@ -500,14 +485,7 @@ const PAY_REQUEST_STALE_LISTS: Row = Row {
             requests: 4,
             rounds: 3,
         },
-        known_gap: Some(KnownGap {
-            measured: Cost {
-                requests: 4,
-                rounds: 4,
-            },
-            reason: WARM_PAY_GAP.reason,
-            tracking: Some(PAY_PATH_ISSUE),
-        }),
+        known_gap: None,
     },
 };
 
@@ -521,7 +499,7 @@ const PAY_REQUEST_AFTER_KEY_ROTATION: Row = Row {
     target: Target::Ceiling {
         upto: Upto::MoneyCanMove,
         ceiling: WARM_PAY,
-        known_gap: Some(WARM_PAY_GAP),
+        known_gap: None,
     },
 };
 

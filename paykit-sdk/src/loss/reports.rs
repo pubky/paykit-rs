@@ -4,7 +4,9 @@ use paykit_lib::{
     recovery::RecoveryCommitments,
     scopes::{certificate_in_force_at_write, verify_certificate, RECOVERY},
 };
-use pubky_dispatch_client::app::{RecordApplication, RecordTarget};
+use pubky_dispatch_client::app::{
+    AppError, ClaimRead, IdentityRefresh, RecordApplication, RecordTarget,
+};
 use pubky_dispatch_core::{enc::lp, records::IdentityDoc, shared::ApplicationRef};
 
 use super::{LossBoundary, Paykit, Refusal, Result};
@@ -68,20 +70,42 @@ impl RecoveryReport {
 }
 
 impl Paykit {
-    /// Read the own `identity.json` again (`App::refresh_identity`), the one way this app does
-    /// outside the client's reads: a renewal it takes is noted, and the loss it names is told
-    /// to the continuity copy before anything judges a write with it.
+    /// Read the own `identity.json` again (`App::refresh_identity`), with
+    /// [`Paykit::claim_and_own_identity`] the one way this app does outside the client's reads
+    /// ([`Paykit::note_own_identity`]).
     pub(crate) async fn refresh_own_identity(
         &mut self,
-    ) -> std::result::Result<
-        pubky_dispatch_client::app::IdentityRefresh,
-        pubky_dispatch_client::app::AppError,
-    > {
+    ) -> std::result::Result<IdentityRefresh, AppError> {
         let refreshed = self.app.refresh_identity().await;
-        self.keep_removal_known();
-        self.note_own_record_write(&refreshed);
-        self.sync_continuity();
+        self.note_own_identity(&refreshed);
         refreshed
+    }
+
+    /// The claim at `claim_key` and the own `identity.json`, read at the same time before an
+    /// attempt (`App::read_claim_and_identity`; Paykit spec 4, 14). The claim's answer is taken
+    /// first, and a claim that can't be read is the error, whatever the Homeserver answers. The
+    /// caller judges the claim before the result of the other read.
+    pub(crate) async fn claim_and_own_identity(
+        &mut self,
+        claim_key: &[u8; 32],
+    ) -> std::result::Result<
+        (
+            Option<ClaimRead>,
+            std::result::Result<IdentityRefresh, AppError>,
+        ),
+        AppError,
+    > {
+        let (claim, refreshed) = self.app.read_claim_and_identity(claim_key).await?;
+        self.note_own_identity(&refreshed);
+        Ok((claim, refreshed))
+    }
+
+    /// After a read of the own `identity.json`: a removal or a renewal it took is noted, and
+    /// the loss it names is told to the continuity copy before anything judges a write with it.
+    fn note_own_identity(&mut self, refreshed: &std::result::Result<IdentityRefresh, AppError>) {
+        self.keep_removal_known();
+        self.note_own_record_write(refreshed);
+        self.sync_continuity();
     }
 
     async fn original_report(
