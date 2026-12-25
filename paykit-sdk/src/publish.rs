@@ -1624,12 +1624,13 @@ impl Paykit {
     }
 
     /// Settle the recipient's earlier publications, or refuse while the client still keeps
-    /// the batch of one. One whose batch it no longer keeps, with its application unknown, is
-    /// judged by its counter ([`Paykit::version_at_counter`]): its version is returned while
-    /// the counter names it, and the original is kept until a newer version applies.
+    /// the batch of one, whatever became of the others. One whose batch it no longer keeps,
+    /// with its application unknown, is judged by its counter
+    /// ([`Paykit::version_at_counter`]): its version is returned while the counter names it,
+    /// and the original is kept until a newer version applies.
     async fn resolve_publications(&mut self, recipient: &[u8; 32]) -> Result<Option<ListVersion>> {
         let mut waits = false;
-        let mut unsent = None;
+        let mut undecided = Vec::new();
         for (original, ids) in self.publication_batches(recipient).await? {
             let (mut kept, mut applied) = (false, false);
             for id in ids {
@@ -1641,28 +1642,34 @@ impl Paykit {
             }
             if kept {
                 waits = true;
-                continue;
+            } else if applied {
+                self.local_delete(&original.key()).await?;
+            } else {
+                undecided.push(original);
             }
-            if !applied {
-                let version = self.version_at_counter(&original).await?;
-                if version.is_some() {
-                    unsent = version;
-                    continue;
-                }
-            }
-            self.local_delete(&original.key()).await?;
         }
         if waits {
             return Err(unresolved().into());
+        }
+        let mut unsent = None;
+        for original in undecided {
+            let version = self.version_at_counter(&original).await?;
+            if version.is_some() {
+                unsent = version;
+            } else {
+                self.local_delete(&original.key()).await?;
+            }
         }
         Ok(unsent)
     }
 
     /// The version of `original` while the counter of its generation, read now, names it;
     /// `None` once it names another message or the service holds none. A counter of the
-    /// current generation that can't be verified withholds publication; one of an earlier
-    /// generation withholds nothing, since every list of the current one is above it (Paykit
-    /// spec 8.4.1, "A batch the client no longer keeps").
+    /// current generation that can't be verified withholds publication. For one of an earlier
+    /// generation it is `None` too, whatever is wrong with it, since every list of the current
+    /// one is above the original; only a read that failed, of the service or of this app's
+    /// store, is an error there (Paykit spec 8.4.1, "A batch the client no longer keeps"). That
+    /// lets no renewal or answer go: [`Paykit::repeated_base`] judges those.
     async fn version_at_counter(
         &mut self,
         original: &PublicationKey,
@@ -1689,9 +1696,7 @@ impl Paykit {
                 .filter(|current| current.message_hash == original.hash)
                 .map(|current| Ok(ListVersion::new(current.generation, current.counter)?))
                 .transpose(),
-            Err(error) if earlier && matches!(error.refusal(), Some(Refusal::HeldForUser(_))) => {
-                Ok(None)
-            }
+            Err(error) if earlier && !matches!(error, crate::PaykitError::Client(_)) => Ok(None),
             Err(error) => Err(error),
         }
     }

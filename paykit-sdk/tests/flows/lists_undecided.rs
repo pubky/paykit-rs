@@ -6,13 +6,16 @@ use crate::common::{
     first_client_read, inject_raw_value, receive_and_send, share_keys, store, ReadHook, World,
     HOUR_MS,
 };
-use crate::list_renewals::{follow, moved};
+use crate::list_renewals::{break_counter, follow, moved};
 use crate::publishing::{
     give_up_withdrawal, lists_signed_to, offered, pays, target, version, Endpoints,
     HALF_LIFETIME_MS,
 };
 use paykit_lib::ListVersion;
-use paykit_sdk::{AppScopes, HeldForUserReason, Paykit, PaykitBackup, PaykitConfig, Refusal};
+use paykit_sdk::{
+    AppScopes, HeldForUserReason, NotNowReason, Paykit, PaykitBackup, PaykitConfig, PaykitError,
+    Refusal,
+};
 use pubky_dispatch_client::app::{KeptBatchDrop, KeptBatchStatus};
 use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_client::transport::Transport;
@@ -461,6 +464,69 @@ async fn test_undecided_list_waits_only_for_a_counter_of_the_current_generation(
     let first = ListVersion::new(2, 1).unwrap();
     assert_eq!(f.sent().await, [(first, vec!["lno1first".to_owned()])]);
     assert!(undecided(&f.shop).await.is_empty());
+}
+
+/// The shop's own app wrote a counter that doesn't read, or one that names another message at
+/// the version the payer holds. Nothing goes in that generation, and what the host chose goes
+/// in the next one.
+#[tokio::test]
+async fn test_undecided_choice_goes_past_a_broken_counter_of_an_earlier_generation() {
+    for conflicting in [true, false] {
+        for withdrawn in [true, false] {
+            let mut f = Fixture::renewal_unanswered(false).await;
+            f.outlast_the_batch().await;
+            break_counter(&f.w, &mut f.shop, &f.payer, conflicting).await;
+            let refused = if withdrawn {
+                f.shop.withdraw_list_from(f.payer).await
+            } else {
+                let changed = offered("lno1changed");
+                f.shop.publish_list_to(f.payer, changed).await
+            };
+            let refused = refused.unwrap_err();
+            assert!(matches!(refused, PaykitError::Lib(_)), "{refused:?}");
+            assert_eq!(undecided(&f.shop).await.len(), 1);
+            assert!(f.sent().await.is_empty());
+
+            let service = Arc::clone(f.w.bob.dispatch());
+            moved(&f.w, &service, 2);
+            follow(&mut f.shop).await;
+            f.receives(2).await;
+            let payloads = (!withdrawn).then(|| "lno1changed".to_owned());
+            let first = ListVersion::new(2, 1).unwrap();
+            assert_eq!(
+                f.sent().await,
+                [(first, payloads.into_iter().collect())],
+                "conflicting {conflicting}"
+            );
+            assert!(undecided(&f.shop).await.is_empty());
+        }
+    }
+}
+
+/// The version in place of the original got no answer either, and the client still keeps its
+/// batch. That batch is waited for, whatever the counter would tell of the original.
+#[tokio::test]
+async fn test_undecided_original_beside_a_batch_still_kept_waits_for_it() {
+    let mut f = Fixture::renewal_unanswered(true).await;
+    f.outlast_the_batch().await;
+    f.lose_next(false);
+    f.shop.receive(None).await.unwrap();
+    assert_eq!(undecided(&f.shop).await.len(), 2);
+    break_counter(&f.w, &mut f.shop, &f.payer, false).await;
+    f.lose_next(false);
+    let refused = f
+        .shop
+        .publish_list_to(f.payer, offered("lno1changed"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            refused.refusal(),
+            Some(Refusal::NotNow(NotNowReason::EarlierWriteUnresolved(_)))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(undecided(&f.shop).await.len(), 2);
 }
 
 /// After a move the original's counter still names it. The renewal goes in its place only
