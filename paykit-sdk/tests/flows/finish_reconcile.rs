@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use paykit_lib::AttemptId;
-use paykit_sdk::rail::Behaviour;
+use paykit_sdk::rail::{Behaviour, RailOutcome};
 use paykit_sdk::{
     AppScopes, PayOptions, PayOutcome, Paykit, PaykitBackup, PaykitConfig, Rail, ReconcileFinish,
     ReconcileReport, Refusal, RequestStatus, Resolution,
@@ -693,6 +693,130 @@ async fn test_finish_reconcile_running_payment_after_the_backup_ends_at_a_later_
             assert_eq!(sale.attempt_id, None);
         }
         assert_eq!(w.rail.all_pay_calls().len(), 1);
+    }
+}
+
+/// How the call of a handoff ends that still ran when the restore ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CallEnds {
+    Paid,
+    Failed,
+    Refused,
+}
+
+#[tokio::test]
+async fn test_finish_reconcile_running_call_holds_only_itself_until_its_answer() {
+    // The method's call for a payment still runs while the wallet is restored, from a backup
+    // taken before the payment or after it, and the method's history doesn't hold it yet. The
+    // restore ends, every report lists that payment as one that may be paid, and another
+    // request is paid meanwhile. The call's own answer then ends it once, at the next resume
+    // and with no other reconcile, also where the history doesn't survive a restore (Paykit
+    // spec 7.2, 7.3).
+    for case in LeftOpen::ALL {
+        // The method says that the call runs, or that the payment is pending too.
+        for pending_told in [false, true] {
+            for ends in [CallEnds::Paid, CallEnds::Failed, CallEnds::Refused] {
+                Box::pin(call_outlives_a_restore(case, pending_told, ends)).await;
+            }
+        }
+    }
+}
+
+async fn call_outlives_a_restore(case: LeftOpen, pending_told: bool, ends: CallEnds) {
+    let named = format!("{case:?}, {pending_told}, {ends:?}");
+    let w = case.world();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let now = w.clock.now_ms();
+    let request = request_from(&mut shop, w.alice_id(), draft("1", now)).await;
+    let other = request_from(&mut shop, w.alice_id(), draft("2", now)).await;
+    wallet.receive(None).await.unwrap();
+    let before = wallet.backup().await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let open = wallet.pay_request(&request, PayOptions::default()).await;
+    let attempt = pending(open.outcome);
+    let after = wallet.backup().await.unwrap();
+    drop(wallet);
+    w.rail.settle(&attempt, true);
+    let made = w.rail.payment(attempt).await.unwrap().unwrap();
+    w.rail.forget_history(&attempt);
+    w.rail.set_handoff_running(&attempt, true);
+    if pending_told {
+        w.rail.keep_handoff_answer(&attempt, RailOutcome::Pending);
+    }
+
+    let backup = if case.journaled { after } else { before };
+    let mut app = restore_on(&w, &backup, store()).await;
+    app.receive(None).await.unwrap();
+    let report = finished(&mut app).await;
+    assert!(reported(&report, attempt), "{named}: {report:?}");
+    let paid = app.pay_request(&other, PayOptions::default()).await.outcome;
+    assert!(
+        matches!(paid, Ok(PayOutcome::Paid { .. })),
+        "{named}: {paid:?}"
+    );
+    let ended = |outcomes: &[PayOutcome]| {
+        let of_attempt = outcomes.iter().filter(|o| o.attempt_id() == attempt);
+        of_attempt
+            .filter(|o| !matches!(o, PayOutcome::Pending { .. } | PayOutcome::Uncertain { .. }))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    for _ in 0..2 {
+        let resumed = app.resume_payments().await.unwrap();
+        assert!(ended(&resumed).is_empty(), "{named}: {resumed:?}");
+        let again = app.pay_request(&request, PayOptions::default()).await;
+        assert!(again.outcome.is_err(), "{named}: {again:?}");
+        let report = app.reconcile().await.unwrap();
+        assert!(reported(&report, attempt), "{named}: {report:?}");
+    }
+
+    w.rail.set_handoff_running(&attempt, false);
+    match ends {
+        CallEnds::Paid => w.rail.keep_handoff_answer(&attempt, made),
+        CallEnds::Failed => w.rail.keep_handoff_answer(&attempt, RailOutcome::Failed),
+        CallEnds::Refused => w.rail.keep_handoff_refusal(&attempt),
+    }
+    let resumed = app.resume_payments().await.unwrap();
+    let paid = ends == CallEnds::Paid;
+    assert!(
+        matches!(
+            (ended(&resumed).as_slice(), paid),
+            ([PayOutcome::Paid { .. }], true) | ([PayOutcome::Failed { .. }], false)
+        ),
+        "{named}: {resumed:?}"
+    );
+    let told = app.payment_outcomes().await.unwrap();
+    assert_eq!(ended(&told).len(), 1, "{named}: {told:?}");
+    for outcome in &told {
+        app.acknowledge_payment_outcome(outcome).await.unwrap();
+    }
+    let resumed = app.resume_payments().await.unwrap();
+    assert!(ended(&resumed).is_empty(), "{named}: {resumed:?}");
+    let report = app.reconcile().await.unwrap();
+    assert!(report.doubtful.is_empty(), "{named}: {report:?}");
+    assert_eq!(w.rail.pay_calls(&attempt), 1, "{named}");
+    assert_eq!(w.rail.all_pay_calls().len(), 2, "{named}");
+
+    app.flush().await.unwrap();
+    shop.receive(None).await.unwrap();
+    let sales = shop.payee_activity().await.unwrap();
+    let sale = sales
+        .iter()
+        .find(|sale| sale.request_hash == Some(request.request_hash))
+        .unwrap();
+    assert_eq!(sale.attempt_id, paid.then_some(attempt), "{named}");
+    let status = app.request(&request).await.unwrap().status;
+    if paid {
+        assert_eq!(status, RequestStatus::Paid, "{named}");
+    } else {
+        // Nothing was paid, so the request can be paid.
+        assert_eq!(status, RequestStatus::Open, "{named}");
+        let again = app.pay_request(&request, PayOptions::default()).await;
+        assert!(
+            matches!(again.outcome, Ok(PayOutcome::Paid { .. })),
+            "{named}: {again:?}"
+        );
     }
 }
 

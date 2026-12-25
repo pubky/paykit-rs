@@ -535,9 +535,12 @@ impl Paykit {
                             (Verdict::NoWord, true)
                         }
                     };
-                    // Whether a later answer of the method can finish the attempt.
+                    // Whether a later answer of the method can finish the attempt: its
+                    // history's, where that vouches for it, or its own to the handoff, while
+                    // the call still runs or has answered since.
                     let ask_later = (unanswered || matches!(verdict, Verdict::Running))
-                        && history_vouches(&declaration, restored);
+                        && (history_vouches(&declaration, restored)
+                            || matches!(self.own_answer(id, me), (true, _) | (_, Some(_))));
                     match verdict {
                         Verdict::Paid(RailPaid {
                             proof, paid_at_ms, ..
