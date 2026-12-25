@@ -652,7 +652,8 @@ async fn test_credit_once_mark_of_a_later_kind_is_credited_elsewhere_and_kept() 
 /// A transport that keeps the first answer to a read at `path`, and gives it again for the
 /// next such read once `overtaken` is set, signed for it: an answer the write the app has
 /// read since overtook on its way (Dispatch spec 10.3). While `rolled_back` is set it gives it
-/// for every such read, as a service gone back to that state.
+/// for every such read, as a service gone back to that state; where that is a claim, the list
+/// of claims shows it so too.
 pub(crate) struct EarlierAnswer {
     inner: Arc<dyn Transport>,
     service_secret: [u8; 32],
@@ -683,10 +684,27 @@ impl Transport for EarlierAnswer {
             let path = self.path.lock().unwrap().clone();
             let read = path.is_some_and(|path| request.path_and_query.contains(&path));
             let mut response = self.inner.send(request.clone()).await?;
-            if !read || response.status != 200 {
+            if response.status != 200 {
                 return Ok(response);
             }
             let mut kept = self.kept.lock().unwrap();
+            let listed = request.method == "GET" && request.path_and_query.ends_with("/claims");
+            if listed && self.rolled_back.load(Ordering::SeqCst) {
+                let earlier: serde_json::Value =
+                    serde_json::from_slice(&kept.as_ref().unwrap().body).unwrap();
+                let earlier = &earlier["claim"];
+                let mut page: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+                for claim in page["claims"].as_array_mut().unwrap() {
+                    if claim["claim_key"] == earlier["claim_key"] {
+                        *claim = earlier.clone();
+                    }
+                }
+                response.body = serde_json::to_vec(&page).unwrap();
+                sign_again(self.service_secret, &request, &mut response);
+            }
+            if !read {
+                return Ok(response);
+            }
             let Some(earlier) = kept.as_ref() else {
                 *kept = Some(response.clone());
                 return Ok(response);

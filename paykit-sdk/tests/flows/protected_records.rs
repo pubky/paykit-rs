@@ -174,7 +174,7 @@ impl Transport for StripProofTransport {
 
 /// Another own app, holding `target`'s write scope and none of this version's rules, submits a
 /// proved delete (`record.put` with sealed empty plaintext) of it at its current version.
-async fn inject_proved_delete(
+pub(crate) async fn inject_proved_delete(
     signer: &TestSigner,
     reader: &Paykit,
     target: &RecordTarget,
