@@ -1454,6 +1454,10 @@ impl Paykit {
         };
         let target = ActivityTarget::payer(natural);
         let key = self.activity_key(&target)?;
+        // A write of `paid` would end a divergence only this read shows (Paykit spec 6).
+        if self.lost_a_provider() {
+            on_heap(|| self.read_before_write(&target)).await?;
+        }
         if self
             .activity_write_base(&key)
             .await?
@@ -1516,6 +1520,9 @@ impl Paykit {
             // The `done` is conditioned on the parent request's record too: paused after a
             // view showed it divergent, it waits for the user's confirmation of that record
             // as well (Paykit spec 6).
+            if self.lost_a_provider() {
+                on_heap(|| self.read_before_write(&parent)).await?;
+            }
             Box::pin(self.refuse_while_paused(&[parent_key])).await?;
             let base = self.activity_write_base(&parent_key).await?;
             let request = self.read_activity(&parent, base.as_ref());

@@ -86,8 +86,7 @@ use crate::rail::{
 };
 use crate::records::{bind_list, list_target, KeptMessage};
 use crate::requests::{
-    cancelled, payment_ended, read_failure, rejected, request_of, unreadable_request, Fresh,
-    RequestRef,
+    cancelled, payment_ended, rejected, request_of, unreadable_request, Fresh, RequestRef,
 };
 use crate::state::{self, key};
 
@@ -11666,15 +11665,15 @@ impl Paykit {
         by: Initiator,
     ) -> Result<()> {
         let target = list_target(&list.payee, &list.app_id);
-        let read = on_heap(|| self.app.read_record_fresh(&target)).await;
+        let read = on_heap(|| self.app.read_record_fresh(&target)).await?;
         let records = [key];
         on_heap(|| self.refuse_payment_over(&records, by)).await?;
-        match read? {
+        match read {
             RecordRead::Fresh(_) if self.holds_list_as_read(&key, list, version).await? => {
                 return Ok(())
             }
             RecordRead::Kept { reason, .. } => {
-                if let Some(error) = read_failure(&reason) {
+                if let Some(error) = crate::requests::unread(&reason) {
                     return Err(error);
                 }
             }
