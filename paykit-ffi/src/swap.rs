@@ -33,6 +33,9 @@ use swap_protocol::PROTOCOL;
 /// How many times a record write rebuilds on a newer version before it gives up.
 const WRITE_ROUNDS: usize = 8;
 
+/// Seconds a block takes on average.
+const BLOCK_S: u64 = 600;
+
 /// A swap message these bindings queued.
 #[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
 pub struct SwapSent {
@@ -1420,7 +1423,13 @@ pub(crate) fn quote_of(frame: &str) -> Option<Chained<Quote>> {
     }
     let quote = Chained::<Quote>::parse(&unb64(&doc.message).ok()?).ok()?;
     quote.body.check_bounds().ok()?;
-    Some(quote)
+    funding_time_bounded(&quote.body).then_some(quote)
+}
+
+/// Whether the quote's `fund_within_secs` is within its bounds: nothing is funded within no
+/// time, nor once the contract has timed out (Section 5, Bounds of `fund_within_secs`).
+pub(crate) fn funding_time_bounded(quote: &Quote) -> bool {
+    (1..=quote.htlc_timeout_blocks.saturating_mul(BLOCK_S)).contains(&quote.fund_within_secs)
 }
 
 /// The app's own message, kept as the swap's record keeps it before it is sent.

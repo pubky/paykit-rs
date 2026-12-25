@@ -7,7 +7,7 @@ use super::{
     TestResult,
 };
 use crate::{NativeWallet, SwapQuote, SwapQuoteAnswer, SwapQuoteRequest, WalletError};
-use pubky_dispatch_client::app::App;
+use pubky_dispatch_client::app::{App, DOC_CACHE_MS};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_core::enc::{b64, hash, pubky_id, unb64};
 use pubky_dispatch_core::keys::AppKeys;
@@ -718,6 +718,8 @@ fn test_swap_offers_need_only_the_scope_that_provides_swaps() {
         });
         let later = IdentityDoc::sign(provider.identity.key(), body)?;
         world.files().publish(&later)?;
+        // The wallet reads the later `identity.json` once its copy is old.
+        world.advance_ms(DOC_CACHE_MS);
         provider.cert = buyer;
         provider.publish(world, &json!({}))?;
         assert_eq!(offering(&wallet, &provider).await?, [listed]);

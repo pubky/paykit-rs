@@ -8,7 +8,7 @@ use crate::error::{
     SWAP_QUOTE_UNANSWERED,
 };
 use crate::relay::RelayClient;
-use crate::swap::{other_identity, reconciling, refuse_blocked, runs_swap};
+use crate::swap::{funding_time_bounded, other_identity, reconciling, refuse_blocked, runs_swap};
 use crate::{NativeWallet, WalletError};
 use paykit_sdk::{Paykit, PaykitError, Refusal as PaykitRefusal, IDENTITY_GRACE_MS};
 use pubky_dispatch_client::app::{
@@ -42,9 +42,6 @@ const ANSWER_LIMIT: Duration = Duration::from_secs(30);
 /// The longest a quote lasts, in seconds (`specs/swap/spec.md` Section 7.1 step 1), from the
 /// provider's signed `created_at`: `valid_until` is a time of the provider's clock.
 const QUOTE_LIFETIME_S: u64 = 300;
-
-/// Seconds a block takes on average.
-const BLOCK_S: u64 = 600;
 
 /// The most bytes a quote frame takes (`specs/swap/spec.md` Section 4.2 step 0).
 const MAX_FRAME: usize = swap_protocol::frame::MAX_FRAME;
@@ -696,9 +693,7 @@ impl NativeWallet {
             || quote.valid_until <= now_s
             || created_at.abs_diff(now) > CLOCK_TOLERANCE_MS
             || quote.valid_until > (created_at / 1000).saturating_add(QUOTE_LIFETIME_S)
-            // Nothing can be funded within no time, nor once the contract has timed out.
-            || !(1..=quote.htlc_timeout_blocks.saturating_mul(BLOCK_S))
-                .contains(&quote.fund_within_secs)
+            || !funding_time_bounded(&quote)
         {
             return Err(unusable());
         }
