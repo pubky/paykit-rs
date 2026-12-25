@@ -66,7 +66,7 @@ impl Held {
             .find(|sent| sent.msg_id == id)
             .unwrap();
         let signed: Value = serde_json::from_slice(sent.plaintext.json()).unwrap();
-        let report = self.app.app_mut().receive(None).await.unwrap();
+        let report = self.app.app_mut().receive_and_look_up(None).await.unwrap();
         let seq = report
             .events
             .iter()

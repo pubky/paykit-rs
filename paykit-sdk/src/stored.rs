@@ -2978,7 +2978,7 @@ pub(crate) mod tests {
         // Kept, then sent again by the client's next read, past the rate limit, and applied.
         w.hold_write(&mut wallet, &stored).await;
         w.clock.advance_ms(11 * 60_000);
-        wallet.app_mut().receive(None).await.unwrap();
+        wallet.app_mut().receive_and_look_up(None).await.unwrap();
         assert_eq!(
             Box::pin(wallet.give_up_stored(&note_key, &noted, &stored))
                 .await
@@ -3093,7 +3093,9 @@ pub(crate) mod tests {
             .dispatch()
             .send_plaintext(bob, shop.app.cert(), signed.plaintext(), &[wallet.app_id()])
             .unwrap();
-        let report = Box::pin(wallet.app_mut().receive(None)).await.unwrap();
+        let report = Box::pin(wallet.app_mut().receive_and_look_up(None))
+            .await
+            .unwrap();
         wallet.local_delete(&notice).await.unwrap();
         let parked = wallet.app_mut().parked_entries().await.unwrap();
         let id = parked.iter().find(|p| p.seq == seq).unwrap().stored_id;

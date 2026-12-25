@@ -411,7 +411,7 @@ async fn revocation_with_the_wallet_open(world: &World) -> TestResult {
             failure: StorageError::InUse
         })
     ));
-    own.wallet.receive().await?;
+    own.wallet.receive_and_look_up().await?;
     let apps = own.host.apps(own.secret()).await?;
     let listed = apps.iter().find(|app| app.app_id == app_id).unwrap();
     assert_eq!(listed.standing, AppStandingView::Listed);
@@ -457,7 +457,7 @@ async fn revocation_with_the_wallet_open(world: &World) -> TestResult {
 
     // The wallet is still listed, and still works.
     assert_eq!(own.standing(&own_app).await?, Some(AppStandingView::Listed));
-    own.wallet.receive().await?;
+    own.wallet.receive_and_look_up().await?;
     Ok(())
 }
 

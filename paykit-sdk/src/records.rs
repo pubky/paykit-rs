@@ -39,6 +39,7 @@ use serde_json::{Map, Value};
 use crate::activity::{self, ActivityTarget, Role, SideTag};
 use crate::error::{PaykitError, Refusal, Result};
 use crate::paykit::Paykit;
+use crate::state::key;
 
 /// The pending write prepared from an inbox proposal while its signed withdrawal was already held.
 #[derive(Clone, Serialize, Deserialize)]
@@ -673,6 +674,24 @@ impl Paykit {
         Ok(out)
     }
 
+    /// Whether the app holds a list of `payee`'s: in its record, or held or kept over it. The
+    /// choice of a list then judges it against the payee's `identity.json` (Paykit spec 8.4).
+    pub(crate) async fn holds_a_list_of(&self, payee: &[u8; 32]) -> Result<bool> {
+        if !self.lists_read_of(payee).await?.is_empty()
+            || !self.lists_kept_over(payee).await?.is_empty()
+        {
+            return Ok(true);
+        }
+        let own = self.identity();
+        let held = self
+            .local_scan_readable::<KeptMessage>(key::HELD_LISTS)
+            .await?;
+        Ok(held
+            .iter()
+            .filter_map(|(_, kept)| kept.stored(&own).ok())
+            .any(|stored| stored.sender() == *payee))
+    }
+
     /// The condition on the `payment_lists` record at `key` that its current write is still
     /// the one `list` was read from, at `version` ([`Paykit::lists_read_of`]).
     ///
@@ -1156,6 +1175,8 @@ mod list_condition_tests {
     fn test_list_condition_names_only_the_write_the_list_was_read_from() {
         let version = RecordVersion::new(1, 2);
         let held = SharedRecord {
+            may_be_deleted: false,
+            deleted: false,
             key: [4; 32],
             collection: Collection::PaymentLists.name().into(),
             policy: Collection::PaymentLists.fixed_policy(),

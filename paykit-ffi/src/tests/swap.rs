@@ -6,7 +6,7 @@ use super::{
     reconcile::{finish, finish_with_swap},
     signer,
     storage::DeviceStore,
-    wallet::{enrolled_wallet, host, run},
+    wallet::{enrolled_wallet, host, load_app, run},
     TestResult,
 };
 use std::error::Error;
@@ -14,9 +14,11 @@ use std::error::Error;
 /// A result whose error is any error.
 pub(super) type Res<T> = Result<T, Box<dyn Error>>;
 use crate::{
+    swap_requests::{providers, Pass},
     AccountEvent, NativeWallet, ReconciliationFinish, SwapHeldKind, SwapRole, SwapWrite,
     WalletEnrollment, WalletError, WalletEventData, WalletHost, WalletScopes,
 };
+use paykit_sdk::Paykit;
 use pubky_dispatch_client::app::{
     App, AppConfig, AppError, ClaimOp, LocalWrite, MissedEntries, OpBatch, Outcome, Protocol,
     ReceiveContext, ReceivedMessage, RecordTarget, Refusal, ReplyGrantOnRelease, ResendNeeded,
@@ -132,7 +134,7 @@ async fn wallet_on(
         .accept_approval(reference.clone(), approved.identity, approved.claim)
         .await?;
     let wallet = wallet_host.complete_enrollment(reference).await?;
-    wallet.receive().await?;
+    wallet.receive_and_look_up().await?;
     // The store lives as long as the test's world.
     std::mem::forget(root);
     Ok((wallet, id.public()))
@@ -733,6 +735,18 @@ fn refused_blocked<T>(result: &Result<T, WalletError>) -> bool {
     matches!(result, Err(WalletError::NeedsUser { failure }) if failure.code() == "counterparty_blocked")
 }
 
+/// Give each provider its turn as a flush does, with the wallet held.
+async fn send_requests(app: &mut Paykit) -> Result<(), WalletError> {
+    for provider in providers(app).await? {
+        let mut pass = Pass::new(provider);
+        while pass.send_next(app).await?.is_some() {
+            app.send_now().await?;
+        }
+        pass.end()?;
+    }
+    Ok(())
+}
+
 /// How often the queued message `msg_id` was sent, none delivered.
 async fn tries(wallet: &NativeWallet, msg_id: &str) -> Res<u64> {
     use crate::MessageDelivery::{CertificateNotCurrent, Queued, WaitingForAdmission};
@@ -876,7 +890,7 @@ async fn lost_after_asking(
 /// Runs the wallet's receive loop until its records are uploaded.
 async fn upload(wallet: &NativeWallet) {
     for _ in 0..8 {
-        let _ = Box::pin(wallet.receive()).await;
+        let _ = Box::pin(wallet.receive_and_look_up()).await;
     }
 }
 
@@ -945,7 +959,7 @@ async fn write_before_upload(world: &World) -> TestResult {
     ));
     // Its upload fails once: the wallet reads at the new Dispatch with its own copy.
     world.unreachable("POST", "/recovery/upload");
-    let _ = Box::pin(wallet.receive()).await;
+    let _ = Box::pin(wallet.receive_and_look_up()).await;
     let written = write_change(&wallet, provider, in_transit).await?;
     assert!(written.uploaded);
     Ok(())
@@ -1019,7 +1033,7 @@ async fn laptop_of(
         .await?;
     let laptop = Box::pin(host(world, root.path(), account).complete_enrollment(reference)).await?;
     signer.claim_delivered(&approved.request).await?;
-    laptop.receive().await?;
+    laptop.receive_and_look_up().await?;
     std::mem::forget(root);
     Ok(laptop)
 }
@@ -1069,7 +1083,7 @@ async fn conflicting_copies(world: &World, end: End) -> TestResult {
     let owner = world.identity("buyer")?;
     let provider = world.identity("provider")?.public();
     let laptop = Box::pin(laptop_of(world, &mut signer)).await?;
-    wallet.receive().await?;
+    wallet.receive_and_look_up().await?;
     let record = record(&wallet, provider, owner.public(), world.now_ms()).await?;
     wallet
         .swap_commit(pubky_id(&provider), commit_body(), record, None)
@@ -1097,7 +1111,7 @@ async fn conflicting_copies(world: &World, end: End) -> TestResult {
         }
     })
     .await?;
-    laptop.receive().await?;
+    laptop.receive_and_look_up().await?;
     let read = || laptop.swap_read_record(pubky_id(&provider), QID.into());
     assert!(!read().await?.ok_or("no record")?.divergent);
     put_past_rules(&wallet, provider, |record| {
@@ -1787,7 +1801,7 @@ async fn restored_swap_wallet(
     for n in 1..=if gap { 6u8 } else { 0 } {
         let peer = world.identity(&format!("peer{n}"))?.public();
         phone.keep_peer(peer.into()).await?;
-        phone.receive().await?;
+        phone.receive_and_look_up().await?;
         world.advance_ms(1_000);
     }
     if gap {
@@ -1795,7 +1809,7 @@ async fn restored_swap_wallet(
         phone
             .keep_peer(world.identity("peer7")?.public().into())
             .await?;
-        phone.receive().await?;
+        phone.receive_and_look_up().await?;
     }
     // The wallet, idle since its last read, queues a swap commit and two requests and is
     // backed up: the backup's position lies behind the checkpoint, and nothing it holds is
@@ -1826,7 +1840,7 @@ async fn restored_swap_wallet(
     let restored_host = host(world, dir.path(), account);
     let restored = restored_host.restore(app_id, backup).await?;
     for _ in 0..4 {
-        restored.receive().await?;
+        restored.receive_and_look_up().await?;
         let behind = restored
             .with_wallet(|app| Box::pin(async move { Ok(app.app().chain_gap()) }))
             .await?;
@@ -1882,7 +1896,7 @@ async fn failing_store(
             let store = Arc::new(FaultStore::new(env.store.store().clone(), Fault::None));
             *slot.lock().unwrap() = Some(Arc::clone(&store));
             env.store = StoreHandle::new(store);
-            Ok(host.load_app(env, id).await?)
+            Ok(load_app(host, env, id).await?)
         })
         .await?;
     let store = slot
@@ -1961,7 +1975,7 @@ async fn finishes_across_a_reopen(world: &World, swap_first: bool) -> TestResult
     let reopened = restored_host.load(app_id).await?;
     assert!(reopened.restore_state().await?.reconciling);
     if !swap_first {
-        reopened.receive().await?;
+        reopened.receive_and_look_up().await?;
         assert!(matches!(
             reopened.finish_swap_reconciliation().await?,
             ReconciliationFinish::Done { .. }
@@ -2067,7 +2081,7 @@ fn test_swap_finishes_end_an_unverified_continuity() {
         ) {
             reads += 1;
             assert!(reads < 8, "Paykit's finish never ended its part");
-            restored.receive().await?;
+            restored.receive_and_look_up().await?;
         }
         assert!(restored.restore_state().await?.reconciling);
         assert!(matches!(
@@ -2281,7 +2295,7 @@ async fn settled_after(world: &World, change: fn(&mut Value), case: Case) -> Res
     restored_host.transport = before.clone();
     let restored_host = Arc::new(restored_host);
     let restored = restored_host.restore(app_id, backup).await?;
-    restored.receive().await?;
+    restored.receive_and_look_up().await?;
     assert!(swap_queue(&restored).await?.0.contains(&sent.msg_id));
     if case.blocked {
         restored.block(provider.into()).await?;
@@ -2614,7 +2628,7 @@ fn test_swap_wallet_stopped_with_a_queued_commit_still_loads() {
         ));
         // The signer declared the loss, so the read follows it and the alarm ends (Dispatch
         // spec 10.1), with the commit still queued until the records are uploaded.
-        stopped.receive().await?;
+        stopped.receive_and_look_up().await?;
         assert!(stopped.restore_state().await?.alarm.is_none());
         assert_eq!(swap_queue(&stopped).await?.1.len(), 1);
         stopped.shutdown().await?;
@@ -2637,7 +2651,7 @@ fn test_swap_wallet_paused_with_a_queued_commit_still_loads() {
         };
         let enrolled = enrolled_wallet(world, root.path(), account, scopes, None);
         let (wallet_host, wallet, app_id, _signer) = Box::pin(enrolled).await?;
-        wallet.receive().await?;
+        wallet.receive_and_look_up().await?;
         let backup = wallet.backup().await?;
         let provider = world.identity("provider")?.public();
         let commit = wallet
@@ -2656,8 +2670,8 @@ fn test_swap_wallet_paused_with_a_queued_commit_still_loads() {
         let copy = host(world, other.path(), account)
             .restore(app_id.clone(), backup)
             .await?;
-        while copy.receive().await?.more {}
-        assert!(wallet.receive().await?.stopped);
+        while copy.receive_and_look_up().await?.more {}
+        assert!(wallet.receive_and_look_up().await?.stopped);
         wallet.shutdown().await?;
 
         let paused = wallet_host.load(app_id).await?;
@@ -2694,7 +2708,7 @@ fn test_swap_request_waits_while_the_client_owes_an_upload() {
             lost_after_asking(world, Some(contract), true).await?;
         let request = request.ok_or("no request")?;
         world.unreachable("POST", "/recovery/upload");
-        let _ = Box::pin(wallet.receive()).await;
+        let _ = Box::pin(wallet.receive_and_look_up()).await;
         let refused = wallet
             .with_wallet(move |app| {
                 Box::pin(async move {
@@ -2703,7 +2717,7 @@ fn test_swap_request_waits_while_the_client_owes_an_upload() {
                         reason: PeerReason::Reply,
                     });
                     let refused = app.app_mut().submit_batch(batch).await;
-                    crate::swap_requests::send_requests(app, |_| true).await?;
+                    send_requests(app).await?;
                     Ok(refused)
                 })
             })
@@ -2924,6 +2938,14 @@ pub(super) async fn provider_desk(
     Ok(desk)
 }
 
+/// Whether the batch `request` carries adds a peer to the allow list.
+fn adds_peer(request: &Request) -> bool {
+    let batch: Value = serde_json::from_slice(&request.body).unwrap_or_default();
+    let ops = batch["ops"].as_array().into_iter().flatten();
+    let mut bodies = ops.filter_map(|op| unb64(op["body"].as_str()?).ok());
+    bodies.any(|body| String::from_utf8_lossy(&body).contains("allow.put"))
+}
+
 /// A provider that takes its messages gets every request waiting for it in one flush, each
 /// after a grant of its own.
 #[test]
@@ -2941,7 +2963,8 @@ fn test_swap_flush_delivers_all_requests_of_a_provider() {
         let grants = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = grants.clone();
         world.distort(move |request, _| {
-            if request.method == "POST" && request.url().contains("/ops") {
+            // The flush may move the cursor in a batch of its own.
+            if request.url().contains("/ops") && adds_peer(request) {
                 counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
         });
@@ -3116,11 +3139,10 @@ fn test_swap_request_left_unheld_is_held_before_a_finish() {
     });
 }
 
-/// One request's grant doesn't fit the store, then the store fails as another is held again: the
-/// flush returns the first error, and a third provider, which has to be looked up, still gets its
-/// turn.
+/// One request's grant doesn't fit the store, and the store fails as another is held again: the
+/// flush returns an error, and every other provider still gets its turn.
 #[test]
-fn test_swap_flush_returns_its_first_error() {
+fn test_swap_flush_that_fails_gives_every_provider_its_turn() {
     run(Backend::Scripted, async |world: &World| {
         let root = tempfile::tempdir()?;
         let providers = ["provider", "other-provider", "third-provider"];
@@ -3130,40 +3152,22 @@ fn test_swap_flush_returns_its_first_error() {
                 store.fail_put_once(b"outheld/");
             })
             .await?;
-        // Two providers are looked up already, so the flush sends to both in one turn.
-        for provider in &providers[..2] {
-            let provider = world.identity(provider)?.public();
-            let turn = wallet.with_wallet(move |app| {
-                Box::pin(async move {
-                    let app = app.app_mut();
-                    let lookup = app.recipient_lookup(&provider).await?;
-                    let copy = lookup.expect("never looked up").read().await;
-                    let _held = app.take_recipient(copy).await?;
-                    Ok(())
-                })
-            });
-            turn.await?;
-        }
         let error = wallet.flush().await.expect_err("both failed");
-        let WalletError::Storage { failure } = error else {
-            return Err(error.into());
-        };
-        assert!(
-            matches!(failure, crate::StorageError::TooLarge { .. }),
-            "{failure:?}"
-        );
-        assert!(waits(&wallet, &sent[0]).await?);
-        assert_eq!(tries(&wallet, &sent[1]).await?, 1);
-        assert_eq!(tries(&wallet, &sent[2]).await?, 1);
+        assert!(matches!(error, WalletError::Storage { .. }), "{error:?}");
+        let mut tried = Vec::new();
+        for sent in &sent {
+            tried.push(tries(&wallet, sent).await?);
+        }
+        tried.sort_unstable();
+        assert_eq!(tried, [0, 1, 1]);
         wallet.shutdown().await?;
         Ok(())
     });
 }
 
-/// Each grant takes longer than a call's time budget: a flush tries one request, and each next
-/// one goes on with the least tried.
+/// Each grant takes long: every flush still tries each request once.
 #[test]
-fn test_swap_flush_stops_at_its_time_budget_and_goes_on_next_time() {
+fn test_swap_flush_tries_each_request_however_long_the_grants_take() {
     run(Backend::Scripted, async |world: &World| {
         let (wallet, _) = wallet(world, "asker", true).await?;
         let mut sent = Vec::new();
@@ -3171,24 +3175,18 @@ fn test_swap_flush_stops_at_its_time_budget_and_goes_on_next_time() {
             signer::serving(world, provider).await?;
             let provider = pubky_id(&world.identity(provider)?.public());
             sent.push(wallet.swap_request_status(provider, QID.into()).await?);
-            world.advance_ms(1_000);
         }
-        // Each provider is looked up and tried once: from now on they share a flush's budget.
-        wallet.flush().await?;
         let clock = world.clock().clone();
         world.distort(move |request, _| {
             if request.method == "POST" && request.url().contains("/ops") {
                 clock.advance_ms(21_000);
             }
         });
-        for tried in 1..=4 {
+        for flushes in 1..=2 {
             wallet.flush().await?;
-            let mut all = Vec::new();
             for sent in &sent {
-                all.push(tries(&wallet, &sent.msg_id).await?);
+                assert_eq!(tries(&wallet, &sent.msg_id).await?, flushes);
             }
-            assert_eq!(all.iter().sum::<u64>(), 3 + tried, "{all:?}");
-            assert!(all.iter().all(|n| *n <= 1 + tried.div_ceil(3)), "{all:?}");
         }
         Ok(())
     });
@@ -3227,6 +3225,8 @@ fn test_swap_flush_tries_a_providers_failing_grant_once() {
             ..Default::default()
         };
         let (wallet, _) = wallet_with(world, "asker", scopes, true).await?;
+        // With no cursor move left, a flush writes nothing but the grants.
+        wallet.flush().await?;
         let provider = world.identity("provider")?.public();
         let mut sent = Vec::new();
         for quote in [QID, QID2, QID3] {
@@ -3351,7 +3351,7 @@ fn test_swap_restored_request_half_settled_is_settled_again() {
                         swap.release_restore_hold(PROTOCOL, id, ReplyGrantOnRelease::Withheld)
                             .await?;
                     }
-                    crate::swap_requests::send_requests(app, |_| true).await
+                    send_requests(app).await
                 })
             })
             .await?;

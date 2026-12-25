@@ -14,19 +14,19 @@ totals
   requests: 6
   requests by callee: own-dispatch 3, peer-dispatch 2, own-homeserver 1, peer-homeserver 0
   requests still open at the end: 0
-  virtual time: 480 ms
-  rounds: 6
+  virtual time: 400 ms
+  rounds: 5
   wire bytes: up 19742, down 6314
-  store calls: get 265, scan 27, commit 26, commit_if 0, acquire 0
-  store bytes: read 279273, scanned 9248, written 219501
+  store calls: get 233, scan 25, commit 24, commit_if 0, acquire 0
+  store bytes: read 280148, scanned 9248, written 219827
   timers armed: none
   rail calls: select_endpoints, transfer, transfer, transfer, pay
 
 marks
   start: 0 ms, rounds 0, requests 0
-  money_can_move: 240 ms, rounds 3, requests 3
-  user_sees_result: 240 ms, rounds 3, requests 3
-  background_done: 480 ms, rounds 6, requests 6
+  money_can_move: 160 ms, rounds 2, requests 3
+  user_sees_result: 160 ms, rounds 2, requests 3
+  background_done: 400 ms, rounds 5, requests 6
 
 store bytes scanned by key family
   chain/: 0
@@ -39,16 +39,16 @@ store bytes scanned by key family
 calls in order
   0 ms | mark start
   round 1, 0 ms | wallet -> own-dispatch GET /v1/{payer}/claims/{id1} [get_claim] -> 404, up 0, down 53
+  round 1, 0 ms | wallet -> own-homeserver GET /{payer}/pub/pubky-dispatch/v1/identity.json -> found, up 0, down 805
   80 ms | rail select_endpoints
   80 ms | rail transfer
-  round 2, 80 ms | wallet -> own-homeserver GET /{payer}/pub/pubky-dispatch/v1/identity.json -> found, up 0, down 805
-  round 3, 160 ms | wallet -> own-dispatch POST /v1/{payer}/ops [ops] -> 200, up 5307, down 2634
-  240 ms | rail transfer
-  240 ms | rail transfer
-  240 ms | mark money_can_move
-  240 ms | rail pay
-  240 ms | mark user_sees_result
-  round 4, 240 ms | wallet -> peer-dispatch POST /v1/{seller}/inbox?apps_version [append] -> 200, up 1024, down 118
-  round 5, 320 ms | wallet -> own-dispatch POST /v1/{payer}/ops [ops] -> 200, up 12387, down 2586
-  round 6, 400 ms | wallet -> peer-dispatch POST /v1/{seller}/inbox?apps_version [append] -> 200, up 1024, down 118
-  480 ms | mark background_done
+  round 2, 80 ms | wallet -> own-dispatch POST /v1/{payer}/ops [ops] -> 200, up 5307, down 2634
+  160 ms | rail transfer
+  160 ms | rail transfer
+  160 ms | mark money_can_move
+  160 ms | rail pay
+  160 ms | mark user_sees_result
+  round 3, 160 ms | wallet -> peer-dispatch POST /v1/{seller}/inbox?apps_version [append] -> 200, up 1024, down 118
+  round 4, 240 ms | wallet -> own-dispatch POST /v1/{payer}/ops [ops] -> 200, up 12387, down 2586
+  round 5, 320 ms | wallet -> peer-dispatch POST /v1/{seller}/inbox?apps_version [append] -> 200, up 1024, down 118
+  400 ms | mark background_done

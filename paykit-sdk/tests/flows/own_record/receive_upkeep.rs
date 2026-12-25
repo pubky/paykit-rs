@@ -309,7 +309,7 @@ async fn test_own_record_missing_copy_on_shared_keys_told_until_written_back() {
     w.alice.next_doc(|body| body.data_epoch += 1).unwrap();
     let now = w.clock.now_ms();
     w.alice.dispatch().push_missed(1, now - 1_000, now);
-    second.app_mut().receive(None).await.unwrap();
+    second.app_mut().receive_and_look_up(None).await.unwrap();
     w.homeserver.remove(alice, &path);
     w.clock
         .advance_ms(pubky_dispatch_client::app::PUBLISHED_CHECK_MS + 1);

@@ -216,7 +216,7 @@ async fn restored_pushing_wallet(
 async fn delivery_events(wallet: &NativeWallet) -> TestResult<Vec<DeliveryEvent>> {
     let mut events = Vec::new();
     for _ in 0..8 {
-        let report = wallet.receive().await?;
+        let report = wallet.receive_and_look_up().await?;
         events.extend(report.events.into_iter().filter_map(|e| match e.data {
             WalletEventData::Delivery { event } => Some(event),
             _ => None,

@@ -144,7 +144,7 @@ async fn test_extensions_payer_receives_while_the_unblock_floor_cannot_be_checke
 
     // Isolate delivery from the SDK's after-read work on the same floor.
     lists.pending_unblocks_unreadable(true);
-    payer.app_mut().receive(None).await.unwrap();
+    payer.app_mut().receive_and_look_up(None).await.unwrap();
     let kept = payer.extension_messages().await.unwrap();
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].msg_id, id);
@@ -367,7 +367,7 @@ async fn test_extensions_wait_for_room_to_report_an_eviction() {
         .send_extension(w.bob_id(), &offer(), Vec::new(), body(1000))
         .await
         .unwrap();
-    let read = shop.app_mut().receive(None).await.unwrap();
+    let read = shop.app_mut().receive_and_look_up(None).await.unwrap();
     assert!(read.events.iter().any(|e| matches!(
         e,
         AppEvent::Parked {

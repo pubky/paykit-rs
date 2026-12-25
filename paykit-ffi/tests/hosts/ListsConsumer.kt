@@ -43,13 +43,14 @@ internal suspend fun checkLists(fixture: CheckoutFixture, wallet: NativeWallet) 
                     check(shown.recipient.contentEquals(payer) && !shown.withdrawal)
                     seller.sendListAgain(refusal)
                     // The list is queued, and a flush sends it.
-                    while (seller.flush()) Unit
+                    seller.flush()
                     shown.msgId
                 }
             }
         }
         val received = mutableListOf<String>()
-        // A list can wait for a record listing even after the last feed page.
+        // A list can wait for a record listing, or for its sender's look-up, even after the last
+        // feed page. A flush ends once the look-ups did.
         for (read in 1..8) {
             val report = wallet.receive()
             for (event in report.events) {
@@ -59,6 +60,7 @@ internal suspend fun checkLists(fixture: CheckoutFixture, wallet: NativeWallet) 
                 }
             }
             if (received.size >= 2) break
+            if (report.sendersAwaited > 0u) wallet.flush()
         }
         check(received.size == 2 && received.first() == original && received.last() != original)
         seller.shutdown()

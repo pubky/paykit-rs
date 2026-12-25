@@ -88,6 +88,9 @@ pub(crate) enum Planned {
     Pay(Box<Plan>),
     /// The destinations it can be made to, for a preview: no payment state was written.
     Shown(Vec<ShownDestination>),
+    /// Nothing yet: the user's payment is planned anew once a waiting message of the payee is
+    /// judged ([`Paykit::judge_before_payment`]).
+    JudgeFirst(crate::payees::Judging),
 }
 
 /// The destination a payment names: the one its user was shown (Paykit spec 8.4, "The payload
@@ -504,7 +507,7 @@ impl Paykit {
         .await?;
         match planned {
             Planned::Shown(shown) => Ok(shown),
-            Planned::Pay(_) => Err(PaykitError::corrupt()),
+            Planned::Pay(_) | Planned::JudgeFirst(_) => Err(PaykitError::corrupt()),
         }
     }
 
@@ -569,7 +572,7 @@ impl Paykit {
         .await?;
         match planned {
             Planned::Shown(shown) => Ok(shown),
-            Planned::Pay(_) => Err(PaykitError::corrupt()),
+            Planned::Pay(_) | Planned::JudgeFirst(_) => Err(PaykitError::corrupt()),
         }
     }
 
