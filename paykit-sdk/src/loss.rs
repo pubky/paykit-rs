@@ -597,14 +597,15 @@ pub(crate) fn continuous_history_for_list_in_cx(
 }
 
 /// Whether what is dated `date_ms` is from before the end of the residual window of the newest
-/// provider loss (Paykit spec 7.3). `known` is the newest whose window the app knows, and `start`
-/// the first generation after every loss it knows of ([`first_generation_after`]): with a loss
-/// whose window it doesn't know, every date is. An unproved stretch of the chain is no loss.
+/// provider loss, the clock tolerance included ([`LossBoundary::occurrence_uncertain`]; Paykit
+/// spec 6, "Continuous history", and 7.3). `known` is the newest whose window the app knows, and
+/// `start` the first generation after every loss it knows of ([`first_generation_after`]): with a
+/// loss whose window it doesn't know, every date is. An unproved stretch of the chain is no loss.
 fn before_a_loss(known: Option<&LossBoundary>, start: Option<u64>, date_ms: u64) -> bool {
     start.is_some_and(|start| {
         known
-            .filter(|loss| loss.generation >= start && loss.declared_at_ms != 0)
-            .is_none_or(|loss| date_ms < loss.uncertain_until_ms)
+            .filter(|loss| loss.generation >= start)
+            .is_none_or(|loss| loss.occurrence_uncertain(Some(date_ms)))
     })
 }
 
@@ -1041,17 +1042,19 @@ mod tests {
 
     #[test]
     fn test_loss_dates_before_it_until_its_window_ends() {
+        // The dates are signed by a clock that may be off by the tolerance.
+        const PAST: u64 = UNTIL + CLOCK_TOLERANCE_MS;
         let loss = boundary();
         let started = Some(loss.generation);
         for (known, start, date, before) in [
             // No loss, also while a stretch of the chain is unproved.
             (None, None, 0, false),
             (Some(&loss), started, 0, true),
-            (Some(&loss), started, UNTIL - 1, true),
-            (Some(&loss), started, UNTIL, false),
+            (Some(&loss), started, PAST - 1, true),
+            (Some(&loss), started, PAST, false),
             // One whose window isn't known: any date may be from before it.
-            (None, started, UNTIL, true),
-            (Some(&loss), Some(loss.generation + 1), UNTIL, true),
+            (None, started, PAST, true),
+            (Some(&loss), Some(loss.generation + 1), PAST, true),
         ] {
             assert_eq!(
                 before_a_loss(known, start, date),
@@ -1063,7 +1066,7 @@ mod tests {
             declared_at_ms: 0,
             ..loss
         };
-        assert!(before_a_loss(Some(&undated), started, UNTIL));
+        assert!(before_a_loss(Some(&undated), started, PAST));
     }
 
     #[test]

@@ -2272,8 +2272,9 @@ impl Paykit {
     /// for an identity that has lost a provider ([`Paykit::lost_a_provider`]): the write ends a
     /// divergence at the Dispatch, and no condition of its batch finds one, so one this read is
     /// the first to show waits for the user ([`Paykit::refuse_credit_while_paused`]; Paykit spec
-    /// 6, Divergent records). A record this app holds none of, or can't open, or that is
-    /// credited already, is left to [`Paykit::verified`]: no receipt goes over it.
+    /// 6, Divergent records). So does one over a delete, where a credit by hand writes the record
+    /// back. A record this app holds none of, or can't open, or that is credited already, is
+    /// left to [`Paykit::verified`]: no receipt goes over it.
     ///
     /// # Errors
     ///
@@ -2285,10 +2286,19 @@ impl Paykit {
         if crate::hold::awaits_key(&held.content) {
             return Ok(());
         }
-        let (target, bound) = self.bound_payee_record(&held)?;
-        if bound.receipt.is_some() {
-            return Ok(());
-        }
+        let target = if held.content == RecordContent::Deleted {
+            // A delete doesn't say of what: the proof its user credits by hand does.
+            match on_heap(|| self.credit_by_hand(record)).await? {
+                Some(one) => one.target,
+                None => return Ok(()),
+            }
+        } else {
+            let (target, bound) = self.bound_payee_record(&held)?;
+            if bound.receipt.is_some() {
+                return Ok(());
+            }
+            target
+        };
         self.read_before_write(&target).await
     }
 

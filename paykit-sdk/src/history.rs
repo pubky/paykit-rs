@@ -36,7 +36,8 @@ use crate::hold::RecordSide;
 use crate::journal::JournalEntry;
 use crate::paykit::Paykit;
 use crate::receive::{
-    awaits_named_details, holds_activity, kept_request_target, period_or_request, Fail,
+    awaits_named_details, holds_activity, holds_record, kept_request_target, period_or_request,
+    Fail,
 };
 use crate::records::KeptMessage;
 use crate::state::key;
@@ -502,7 +503,9 @@ impl Paykit {
                 Some(_) => continue,
                 None => {
                     let at = target.record_target();
-                    if holds_activity(held.as_ref())
+                    // One with another upload is here too: the credit waits for its user to
+                    // confirm that (`refuse_credit_while_paused`).
+                    if holds_record(held.as_ref().map(|held| &held.content))
                         || !self
                             .may_be_moved(&at, proof, signed.request.as_ref())
                             .await?
