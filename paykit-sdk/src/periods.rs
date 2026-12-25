@@ -54,7 +54,8 @@ use crate::receipts::{period_request_target, received_receipt, ReceivedReceipt};
 use crate::records::{conflict, KeptMessage, WrittenWith};
 use crate::requests::{
     accepted, cancelled, expiry_deadline, payment_ended, payment_history_lost, read_failure,
-    refuse_blocked_acceptance, rejected, request_of, MessageDelivery, RequestRef, SentMessage,
+    refuse_blocked_acceptance, rejected, request_of, says_nothing_now, MessageDelivery, RequestRef,
+    SentMessage,
 };
 
 /// How many times a payee's write of period details is built again after its record changed
@@ -941,14 +942,16 @@ impl Paykit {
             match self.app.read_record_fresh(&into.record_target()).await? {
                 RecordRead::Fresh(_)
                 | RecordRead::Kept {
-                    reason:
-                        KeptReason::NotFound | KeptReason::Older(_) | KeptReason::Overtaken { .. },
+                    reason: KeptReason::NotFound | KeptReason::Older(_),
                     ..
                 } => {}
                 RecordRead::Kept {
-                    reason: reason @ (KeptReason::Unreachable(_) | KeptReason::Inconclusive),
+                    reason:
+                        reason @ (KeptReason::Unreachable(_)
+                        | KeptReason::Inconclusive
+                        | KeptReason::Overtaken { .. }),
                     ..
-                } => return Err(read_failure(&reason).unwrap_or_else(period_record_unread)),
+                } => return Err(says_nothing_now(&reason)),
                 _ => return Err(period_record_unread()),
             }
             let held = self.app.shared_record(&self.activity_key(&into)?).await?;

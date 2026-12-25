@@ -2209,13 +2209,24 @@ impl Paykit {
         if bound.receipt.is_some() {
             return Ok(());
         }
-        let read = self.app.read_record_fresh(&target.record_target()).await?;
-        if let RecordRead::Kept { reason, .. } = &read {
-            if let Some(error) = read_failure(reason) {
-                return Err(error);
-            }
+        self.read_before_write(&target).await
+    }
+
+    /// Read the record at `target` again before a write the user asked for goes over it, so
+    /// the pause check that follows meets a divergence only the read shows (Paykit spec 6,
+    /// Divergent records). A record the Dispatch doesn't hold, as one no app has uploaded since
+    /// a loss, has none.
+    ///
+    /// # Errors
+    ///
+    /// A read that says nothing of the record now ([`unread`]).
+    async fn read_before_write(&mut self, target: &ActivityTarget) -> Result<()> {
+        match self.app.read_record_fresh(&target.record_target()).await? {
+            RecordRead::Fresh(_) => Ok(()),
+            RecordRead::Kept { reason, .. } => unread(&reason).map_or(Ok(()), Err),
+            // A read a later client names.
+            _ => Err(says_nothing_now(&KeptReason::Inconclusive)),
         }
-        Ok(())
     }
 
     async fn confirm_payment_with_inner(
@@ -4188,29 +4199,6 @@ impl Paykit {
         answered
     }
 
-    /// Read the recurring request's record at `target` again before an acceptance judged on
-    /// `record` is written over it.
-    ///
-    /// # Errors
-    ///
-    /// [`Refusal::NotNow`] for a copy older than the one read: the request stays bound to its
-    /// signed hash, and the call made again starts from the fresh copy (Paykit spec 8.1). A
-    /// read that fails, or a record that doesn't read.
-    async fn read_before_acceptance(
-        &mut self,
-        target: &ActivityTarget,
-        record: &ActivityRecord,
-    ) -> Result<()> {
-        let fresh = on_heap(|| self.current_period_activity(target, None)).await?;
-        if !matches!(fresh, Some(ref current) if current.to_json()? == record.to_json()?) {
-            return Err(Refusal::NotNow(crate::NotNowReason::ReadAgain(
-                "the subscription changed since it was read: answer the current one",
-            ))
-            .into());
-        }
-        Ok(())
-    }
-
     /// Record the answer in the request record and queue its message, in one batch: the ID of
     /// the message, with its delivery unless it is held.
     async fn record_answer(
@@ -4245,6 +4233,18 @@ impl Paykit {
             self.refresh_lists_when_due().await?;
             (false, self.delivery_held(&request.payee).await?)
         };
+        // After a provider loss only a read shows the request's record divergent, and an
+        // acceptance by hand would write over that: it is read first, and judged as read. One
+        // under an Allowance reads it below, in every case.
+        let read = if answer == Answer::Accept && allowance.is_none() && self.lost_a_provider() {
+            self.read_before_write(&ActivityTarget::payer(natural_key::request_record(
+                &request.payee,
+                &request.request_hash,
+            )))
+            .await
+        } else {
+            Ok(())
+        };
         let (target, mut record) = on_heap(|| self.payer_request(request)).await?;
         let (_, body) = request_of(&record).ok_or(Refusal::NotFound)?;
         let recurring = body.is_recurring();
@@ -4264,14 +4264,7 @@ impl Paykit {
             let record_key = self.activity_key(&target)?;
             // An acceptance by hand of a request whose record is paused as divergent, or whose
             // kept messages wait, waits for the user's confirmation: the payee may have
-            // cancelled it (Paykit spec 6). Refused naming the record, nothing recorded. After a
-            // provider loss only a read shows it divergent, and the acceptance would write over
-            // that: it is read first. One under an Allowance reads it below, in every case.
-            let read = if allowance.is_none() && self.lost_a_provider() {
-                self.read_before_acceptance(&target, &record).await
-            } else {
-                Ok(())
-            };
+            // cancelled it (Paykit spec 6). Refused naming the record, nothing recorded.
             Box::pin(self.refuse_while_paused(&[record_key])).await?;
             read?;
             end_hold = self
@@ -4292,9 +4285,17 @@ impl Paykit {
             return Err(self.expired_answer(&target, answer, None).await?);
         }
         let funding = if let Some(key) = allowance {
-            self.read_before_acceptance(&target, &record).await?;
+            let fresh = on_heap(|| self.current_period_activity(&target, None)).await?;
             let request_key = self.activity_key(&target)?;
             let held = self.app.shared_record(&request_key).await?;
+            // A copy older than the fresh one: the request stays bound to its signed hash, and
+            // the call made again starts from the fresh copy, so it waits (Paykit spec 8.1).
+            if !matches!(fresh, Some(ref current) if current.to_json()? == record.to_json()?) {
+                return Err(Refusal::NotNow(crate::NotNowReason::ReadAgain(
+                    "the subscription changed since it was read: answer the current one",
+                ))
+                .into());
+            }
             // A held write not authenticated, or one nothing dates, lasts until a write the
             // app takes replaces it: automatic acceptance only, so the user may accept by hand.
             if !held.is_some_and(|r| r.authenticated && !r.doubtful) {
@@ -4693,6 +4694,17 @@ pub(crate) fn says_nothing_now(reason: &KeptReason) -> PaykitError {
     read_failure(reason).unwrap_or_else(|| {
         Refusal::DispatchUnavailable("its answer says nothing of the record now".into()).into()
     })
+}
+
+/// The error of a read that says nothing of the record now ([`says_nothing_now`]): it failed,
+/// its answer was overtaken by the write the app holds (Dispatch spec 10.3), or its reason is
+/// one a later client names. `None` where the Dispatch shows a write the app doesn't take, or
+/// no record.
+pub(crate) fn unread(reason: &KeptReason) -> Option<PaykitError> {
+    match reason {
+        KeptReason::Refused | KeptReason::Older(_) | KeptReason::NotFound => None,
+        _ => Some(says_nothing_now(reason)),
+    }
 }
 
 /// The refusal of a request record that doesn't read as the request it should hold.
