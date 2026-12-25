@@ -1488,6 +1488,7 @@ pub(crate) fn restore_paykit_layer(
             // restore's listing, which comes before any request is judged, observes every
             // record again (`open_requests.rs`).
             StateKey::OpenRequest { .. }
+            | StateKey::PaidSender(_)
             | StateKey::AllowerOf(_)
             | StateKey::PeriodRecorded { .. } => continue,
             // A stored request left out stays left out across a backup taken before its
