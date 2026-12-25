@@ -22,6 +22,7 @@ use super::{
 };
 use crate::allowance_executor::ForgetfulStore;
 use crate::common::{draft, over_hold, request_from, store, World, HOUR_MS};
+use crate::offline_public::uncertain_with_no_claim;
 
 /// Alice's wallet hands off its payment of a request, which the method leaves pending, and
 /// keeps no evidence of the claim. Her phone read that claim. The provider is lost, and the
@@ -405,11 +406,16 @@ async fn test_unclaimed_attempt_closed_as_paid_leaves_the_other_ones_outcome_to_
 }
 
 /// The phone settled the claim, and its service deleted it in its own time before the wallet
-/// ran again. No loss took it, so the user can't close the attempt on the wallet, whether it
-/// was made with no loss or after one.
+/// ran again. No loss took it, so no app can bring it back: the user closes the attempt on the
+/// wallet too, whether it was made with no loss or after one.
 #[tokio::test]
-async fn test_unclaimed_attempt_no_loss_took_the_claim_of_is_not_the_users_to_close() {
-    for after_a_loss in [false, true] {
+async fn test_unclaimed_attempt_no_loss_took_the_claim_of_is_the_users_to_close() {
+    for (after_a_loss, resolution) in [
+        (false, Resolution::Done),
+        (false, Resolution::Failed),
+        (true, Resolution::Done),
+        (true, Resolution::Failed),
+    ] {
         let w = World::new();
         method_cannot_tell(&w);
         let mut wallet = w.wallet("wallet").await;
@@ -437,15 +443,35 @@ async fn test_unclaimed_attempt_no_loss_took_the_claim_of_is_not_the_users_to_cl
         settled.unwrap();
         w.clock.set_ms(deadline + RECONCILIATION_MS + HOUR_MS);
         assert!(no_claim(&mut wallet, &obligation).await, "{after_a_loss}");
-        for resolution in [Resolution::Done, Resolution::Failed] {
-            let refused = resolve(&mut wallet, &obligation, attempt, resolution).await;
-            assert_eq!(
-                refused.unwrap_err().refusal(),
-                Some(&Refusal::NotFound),
-                "{after_a_loss}, {resolution:?}"
-            );
-        }
-        assert_eq!(stage_of(&wallet, &attempt).await, Stage::Paying);
+        let resolved = resolve(&mut wallet, &obligation, attempt, resolution).await;
+        assert!(
+            resolved.is_ok(),
+            "{after_a_loss}, {resolution:?}: {resolved:?}"
+        );
+        assert_eq!(stage_of(&wallet, &attempt).await, Stage::Finished);
+        assert_eq!(executions(&w), 1);
+    }
+}
+
+/// A payment made offline and never recorded had no claim at the lost service that another app
+/// could bring: the user closes it within the loss's window too.
+#[tokio::test]
+async fn test_unclaimed_attempt_made_offline_is_closed_within_the_window() {
+    for resolution in [Resolution::Done, Resolution::Failed] {
+        let (w, mut wallet, entry) = uncertain_with_no_claim().await;
+        w.clock.advance_ms(60_000);
+        declare_loss(&w);
+        follow_loss(&mut wallet).await;
+        assert!(told_uncertain(&mut wallet, entry.attempt_id).await);
+        assert!(w.clock.now_ms() < kept_loss(&wallet).await.uncertain_until_ms());
+        let resolved = resolve(&mut wallet, &entry.obligation, entry.attempt_id, resolution).await;
+        assert!(resolved.is_ok(), "{resolution:?}: {resolved:?}");
+        assert_eq!(
+            stage_of(&wallet, &entry.attempt_id).await,
+            Stage::Finished,
+            "{resolution:?}"
+        );
+        assert_eq!(executions(&w), 1);
     }
 }
 

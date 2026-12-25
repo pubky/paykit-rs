@@ -510,14 +510,6 @@ fn statement_refused(state: LossState, loss: &LossBoundary) -> Option<Refusal> {
     }
 }
 
-/// The generation of the service `entry`'s attempt was written at, by the proof the entry
-/// holds; `None` for an entry with none, or one that doesn't read.
-fn attempt_generation(entry: &JournalEntry) -> Option<u64> {
-    let signed = entry.attempt_proof.as_ref()?;
-    let proof = TransitionProof::peek(signed).ok()?;
-    Some(proof.envelope().generation)
-}
-
 /// Continuity snapshot of the Dispatch client's in-memory state, mirrored onto
 /// [`crate::PaykitProtocol`] so receive-step intake can check history continuity
 /// (Paykit spec 6, "Continuous history" and "Missing history").
@@ -929,33 +921,29 @@ impl Paykit {
             LossState::Unverified { .. } => return Ok(true),
             LossState::Decisive(loss) => loss,
         };
-        Ok(
-            attempt_generation(entry)
-                .is_none_or(|generation| generation < loss.boundary.generation),
-        )
+        let generation = entry
+            .attempt_proof
+            .as_ref()
+            .and_then(|signed| TransitionProof::peek(signed).ok())
+            .map(|proof| proof.envelope().generation);
+        Ok(generation.is_none_or(|generation| generation < loss.boundary.generation))
     }
 
-    /// Refuses the user's resolution of `entry`, a handoff of this installation no claim
-    /// shows, unless a provider loss took its claim (Paykit spec 7.2, "What a payment method
-    /// declares"; 7.3): the attempt was written before the newest loss the app keeps. The
-    /// residual window is over too, since until then another own app may still bring the claim
-    /// to the new service (Dispatch spec 12.6), and the boundary is kept only once this app
-    /// brought what it holds.
+    /// Refuses the user's resolution of `entry`, a handoff of this installation no claim shows,
+    /// while another own app may still bring its claim to the service after a provider loss
+    /// (Paykit spec 7.3; Dispatch spec 12.6): the claim shows how it ended, or takes the
+    /// resolution. The residual window is over only at a loss the app keeps, which it does once
+    /// it brought what it holds itself. A payment made offline and never recorded has no claim.
     ///
     /// # Errors
     ///
-    /// [`Refusal::NotFound`] where no loss took the claim: the attempt is resolved on it, as long
-    /// as its service keeps it. [`Refusal::NotNow`] for one a loss took, until the loss's
-    /// window is over or while the app's history isn't verified.
-    pub(crate) async fn refuse_unless_claim_lost(&self, entry: &JournalEntry) -> Result<()> {
-        let state = self.loss_state().await?;
-        let before_loss = state.real_boundary().is_some_and(|loss| {
-            attempt_generation(entry).is_some_and(|generation| generation < loss.generation)
-        });
-        if !before_loss {
-            return Err(Refusal::NotFound.into());
+    /// [`Refusal::NotNow`] for an attempt from before a provider loss, until the loss's window
+    /// is over or while the app's history isn't verified.
+    pub(crate) async fn refuse_while_claim_may_come(&self, entry: &JournalEntry) -> Result<()> {
+        if entry.awaits_first_recording() || !self.handed_off_before_loss(entry).await? {
+            return Ok(());
         }
-        match state {
+        match self.loss_state().await? {
             LossState::Decisive(Decisive {
                 boundary,
                 statements_count: true,

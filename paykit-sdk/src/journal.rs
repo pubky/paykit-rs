@@ -475,10 +475,11 @@ pub(crate) struct JournalEntry {
     /// "What a payment method declares").
     pub(crate) failed_on_claim: bool,
     /// No payment started for this attempt (Paykit spec 7.2): this app wrote `failed` on the
-    /// claim while it was still before the payment method's call, or the method refused its
-    /// first call, which says nothing was and nothing will be submitted. Set in the journal
-    /// copy the failed outcome's own batch carries, so the entry holds it however that batch
-    /// came to apply, and on the `RailFailed` entry a refusal leaves.
+    /// claim while it was still before the payment method's call, the user resolved it there
+    /// as `failed` or `unknown`, or the method refused its first call, which says nothing was
+    /// and nothing will be submitted. Set in the journal copy the outcome's own batch carries,
+    /// so the entry holds it however that batch came to apply, and on the `RailFailed` entry a
+    /// refusal leaves.
     pub(crate) failed_before_call: bool,
     /// How the user resolved this attempt ([`crate::Resolution`]), on its claim or, for a
     /// handoff no claim shows, off it (Paykit spec 7.3). Set in the journal copy the
@@ -1030,8 +1031,8 @@ pub(crate) struct EntryMembers {
 /// 2. The method's failure only at `RailFailed` or `Finished`, never beside its proof: the
 ///    recheck clears it before it journals a proof.
 /// 3. "No payment started" ([`JournalEntry::failed_before_call`]) only at `RailFailed`, as a
-///    refused first call leaves it, or `Finished`, as this app's own `failed` before the
-///    method's call does; never with a proof or the method's failure.
+///    refused first call leaves it, or `Finished`, as this app's own `failed` or the user's
+///    resolution before the method's call does; never with a proof or the method's failure.
 /// 4. A failure on the claim only beside a proof; a record held only beside a proof, at
 ///    `RailPaid`, where the outcome waits for it.
 /// 5. The user's resolution, on the claim ([`JournalEntry::user_resolved`]) or off it
@@ -1899,6 +1900,31 @@ impl JournalEntry {
             && !self.failed_by_method
     }
 
+    /// Whether this is an offline payment whose recording at the Dispatch still waits for the
+    /// method's proof of it, and that this app is known never to have submitted (Paykit spec
+    /// 8.4, Late recording): then nothing else may create its payer record meanwhile, as one
+    /// found there stops the recording. A restore can hide a recording submitted since the
+    /// backup, unless the installation went on uninterrupted ([`OfflineRecording`]).
+    pub(crate) fn awaits_first_recording(&self) -> bool {
+        match self.offline {
+            Some(OfflineRecording::AwaitingRecording) => !self.restored,
+            Some(OfflineRecording::AwaitingRecordingUninterrupted) => true,
+            Some(OfflineRecording::Applied) | None => false,
+        }
+    }
+
+    /// Whether this app knows that no payment started for this attempt: it stands before its
+    /// handoff or was given up there, or it ended with none ([`JournalEntry::no_payment_started`]).
+    /// A restored entry before its handoff doesn't tell: the installation the backup is of may
+    /// have handed it off since ([`handed_off`]).
+    pub(crate) fn never_started(&self) -> bool {
+        let before_handoff = matches!(
+            self.stage,
+            Stage::Recorded | Stage::Attempted | Stage::Abandoned
+        );
+        before_handoff && !self.restored || self.no_payment_started()
+    }
+
     /// The request's acceptance is this entry's to send and place: owed, queued or not yet
     /// (Paykit spec 7.2 step 2). Placing a released one again is a no-op.
     pub(crate) fn may_place_acceptance(&self) -> Result<bool> {
@@ -2327,7 +2353,6 @@ pub(crate) mod tests {
         );
         // The user's `done` off the claim stays beside a proof laid over it.
         let mut paid_off_claim = an_entry(Stage::Finished);
-        paid_off_claim.restored = true;
         paid_off_claim.user_paid = true;
         paid_off_claim.user_resolved = Some(UserResolution::Done);
         assert!(paid_off_claim.with_facts(Some(&paid)).unwrap().user_paid);

@@ -251,12 +251,7 @@ impl Paykit {
             entry.step = None;
             return Ok(true);
         }
-        let restored_without_history = entry.restored
-            && !matches!(
-                entry.offline,
-                Some(OfflineRecording::AwaitingRecordingUninterrupted)
-            );
-        if restored_without_history || claim.is_some() || self.app.reconcile_mode() {
+        if !entry.awaits_first_recording() || claim.is_some() || self.app.reconcile_mode() {
             return Ok(false);
         }
         if let Some(id) = self.local_get::<[u8; 16]>(&marker).await? {
