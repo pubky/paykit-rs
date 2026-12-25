@@ -54,7 +54,7 @@ use paykit_lib::{
 };
 use pubky_dispatch_client::app::{
     claim_conflict, AppError, ClaimAttempt, ClaimEvidence, ClaimLookup, ClaimOp, ClaimRead,
-    DispatchAnswer, DispatchCopy, IdentityRefresh, Initiator, KeptBatch, KeptBatchDrop,
+    Delivery, DispatchAnswer, DispatchCopy, IdentityRefresh, Initiator, KeptBatch, KeptBatchDrop,
     KeptBatchStatus, LocalWrite, ObligationDeadline, OpBatch, PeerIdentity, RecordContent,
     RecordRead, Refusal as ClientRefusal, SignedMessage, UserConfirmed, REVALIDATION_MS,
 };
@@ -2955,9 +2955,10 @@ pub(crate) fn own_deadline(deadline: Option<u64>) -> ObligationDeadline {
     }
 }
 
-/// A `private_payment_list_request` asked of a payee's app (`lq/<payee>[/<app>]`, Paykit
-/// spec 8.4): whom it asked, the version it named, and when. The payee and app repeat the
-/// key's, so a restore binds the value to its key.
+/// The last `private_payment_list_request` asked of a payee's app (`lq/<payee>[/<app>]`,
+/// Paykit spec 8.4): whom it asked, the version it named, its `msg_id`, by which the outbox
+/// tells whether it went and when, and when it was asked, by the device clock. The payee and
+/// app repeat the key's, so a restore binds the value to its key.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ListAsk {
@@ -2967,6 +2968,7 @@ pub(crate) struct ListAsk {
     pub(crate) app_id: Option<[u8; 16]>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub(crate) held_version: Option<ListVersion>,
+    pub(crate) msg_id: String,
     pub(crate) asked_at_ms: u64,
 }
 
@@ -4307,6 +4309,20 @@ impl Paykit {
         // The proof carries the amount: any number of leading zeros goes here, for the reason
         // [`Paykit::unrequested_destination`] bounds the asset.
         payment.amount.value = Decimal::from_scaled(payment.amount.value.scaled());
+        // Lives as long as the payment, which then doesn't look the payee up twice.
+        let mut _judging = None;
+        // The payee's newer list, or their withdrawal of it, may wait to be judged. Nothing
+        // that waits changes what a public endpoint is paid (Paykit spec 8.1, "Messages not
+        // judged yet").
+        if matches!(payment.options.mode, PaymentMode::Private) {
+            self.payment_gates(Reads::Writing, Initiator::User).await?;
+            while let Some(judging) =
+                on_heap(|| self.judges_first(&payment.payee, false, None, &payment.options)).await?
+            {
+                _judging = Some(judging);
+                on_heap(|| self.judge_before_payment()).await?;
+            }
+        }
         let mut options = payment.options;
         let Chosen {
             destination,
@@ -7322,11 +7338,10 @@ impl Paykit {
     /// app of the payee's with no list held that counts, naming the pair `installed` holds of
     /// it if any, or one request naming no app when none is held. An app in `paused`, whose
     /// record is paused, is never asked, and while one is, no request names no app (Paykit
-    /// spec 8.4, wire 4.14). A request already asked of the same app at the same held version is
-    /// outstanding, and not asked again, until a day has passed: the payee can't be forced to
-    /// answer, and a request it dropped is asked once more after that, so a payer waits at
-    /// most a day for one more chance. The request is queued before its mark is kept: a crash
-    /// between the two asks again, rather than never.
+    /// spec 8.4, wire 4.14). No app is asked while a request to it is outstanding
+    /// ([`Paykit::list_ask_outstanding`]). A request is queued with its mark in one commit.
+    /// After a provider loss it stays queued until a list can count as from after the loss
+    /// ([`crate::loss::list_request_waits`]).
     // Each list held, installed, other and paused is a separate input the asks are judged
     // on; bundling them would hide which one a caller leaves out.
     #[allow(clippy::too_many_arguments)]
@@ -7357,19 +7372,13 @@ impl Paykit {
                 .chain(others.iter().map(|app| (Some(*app), held_of(*app))))
                 .collect(),
         };
-        let now = self.now();
         let mut due = Vec::with_capacity(asks.len());
         for (app_id, held_version) in asks {
             let mark = key::list_ask(payee, app_id.as_ref());
             // Read bound to its key: a mark naming another payee or app than its key is a
             // corrupt store (`state::Stored`).
             if let Some(asked) = self.local_get::<ListAsk>(&mark).await? {
-                // A mark ahead of the clock (restored, or the clock set back) is due, as a
-                // lists read is: it never holds the next request back for longer than a day.
-                if asked.held_version == held_version
-                    && asked.asked_at_ms <= now
-                    && now - asked.asked_at_ms < DAY_MS
-                {
+                if self.list_ask_outstanding(&asked, held_version).await? {
                     continue;
                 }
             }
@@ -7408,20 +7417,20 @@ impl Paykit {
                     None,
                 )?,
             )?;
-            let msg_id = self
-                .app
-                .queue_signed_with(crate::protocol::BACKUP_NAME, signed, &[kept])
-                .await?;
-            self.local_put(
+            let asked = state::local_put(
                 &mark,
                 &ListAsk {
                     payee: *payee,
                     app_id,
                     held_version,
-                    asked_at_ms: now,
+                    msg_id: signed.msg_id().to_owned(),
+                    asked_at_ms: self.now(),
                 },
-            )
-            .await?;
+            )?;
+            let msg_id = self
+                .app
+                .queue_signed_with(crate::protocol::BACKUP_NAME, signed, &[kept, asked])
+                .await?;
             // Queued, the request goes at the next flush if this one fails: the refusal still
             // tells the user the app waits for the payee.
             if let Err(error) = self.send_message(&msg_id).await {
@@ -7429,6 +7438,38 @@ impl Paykit {
             }
         }
         Ok(())
+    }
+
+    /// Whether the request `asked` tells of is outstanding, so its app isn't asked again, now
+    /// naming `held_version` (Paykit spec 8.4, "No usable list"). While it is queued it is,
+    /// whichever version it names. After that it is until a day has passed since it was asked,
+    /// for the version it named: the payee can't be forced to answer, and may have dropped it.
+    /// One that went before a provider loss isn't: its answer may have been lost with the
+    /// service.
+    ///
+    /// The day is the device clock's at both ends. What went before the loss is told by the
+    /// time the payee's service accepted it at, which may be behind the own service's by the
+    /// clock tolerance. A request the outbox doesn't know, as after a restore, goes by when it
+    /// was asked: a wrong device clock then costs one more request, or the rest of the day.
+    async fn list_ask_outstanding(
+        &self,
+        asked: &ListAsk,
+        held_version: Option<ListVersion>,
+    ) -> Result<bool> {
+        let went_ms = match self.app.delivery(&asked.msg_id).await? {
+            Some(Delivery::Queued { .. } | Delivery::Kept { .. }) => return Ok(true),
+            Some(Delivery::Accepted { accepted_at_ms }) => accepted_at_ms,
+            _ => asked.asked_at_ms,
+        };
+        let after_loss = self
+            .lists_asked_from_ms()
+            .await?
+            .is_some_and(|from_ms| went_ms.saturating_add(CLOCK_TOLERANCE_MS) >= from_ms);
+        // A mark ahead of the clock (restored, or the clock set back) is due, as a lists read
+        // is: it never holds the next request back for longer than a day.
+        let since_ms = self.now().checked_sub(asked.asked_at_ms);
+        let today = since_ms.is_some_and(|since_ms| since_ms < DAY_MS);
+        Ok(after_loss && asked.held_version == held_version && today)
     }
 
     /// The transfer check (Paykit spec 7.2 step 1): the method transfers exactly the amount
@@ -8120,12 +8161,40 @@ impl Paykit {
     ///
     /// While the own `identity.json` can't be confirmed, or the method doesn't answer, no
     /// record is read and the attempt goes on waiting, for the next call or resume to end.
+    ///
+    /// Before that view, a payment of a request or a Billing Period the user started judges
+    /// what waits of the payee's, which may be their cancellation (Paykit spec 8.1, "Messages
+    /// not judged yet").
     pub(crate) async fn end_wait(&mut self, mut entry: JournalEntry) -> Result<PayOutcome> {
         let attempt_id = entry.attempt()?;
         let by = entry.started_by();
         self.app
             .may_attempt(by == Initiator::Automatic)
             .map_err(may_not_attempt)?;
+        // Lives until the pay gate has judged the payee, which then doesn't look them up twice.
+        let mut judging = None;
+        if entry.user_started && entry.request_hash.is_some() {
+            let carrier = entry.kept_carrier(&self.identity())?;
+            let confirmed = entry
+                .staged_identity_confirmed()?
+                .map(|version| Confirmation::of(UserConfirmed::new(), version));
+            while let Some(judged) =
+                on_heap(|| self.judges_before_handoff(&entry.payee, &carrier, confirmed)).await?
+            {
+                judging = Some(judged);
+                on_heap(|| self.judge_before_payment()).await?;
+            }
+            if judging.is_some() {
+                // What the read applied may have ended this attempt.
+                entry = self
+                    .journal_entry(&attempt_id)
+                    .await?
+                    .ok_or(Refusal::NotFound)?;
+                if let Some(answer) = staged_answer(&entry)? {
+                    return Ok(answer);
+                }
+            }
+        }
         let read_wall_ms = self.now();
         let read_instant = web_time::Instant::now();
         let Some(claim_read) = self.read_claim(&entry.obligation).await? else {
@@ -8217,6 +8286,7 @@ impl Paykit {
                     }
                 }
             };
+        drop(judging);
         match on_heap(|| self.method_answers_wait(&entry, &claim, earlier)).await? {
             Some(WaitStop::Ended(refusal)) => {
                 return on_heap(|| self.fail_attempt(&mut entry, refusal)).await
@@ -14834,6 +14904,7 @@ mod tests {
             payee: [3; 32],
             app_id: None,
             held_version: None,
+            msg_id: "123e4567-e89b-42d3-a456-426614174000".into(),
             asked_at_ms: 7,
         })
         .unwrap()
@@ -14878,6 +14949,7 @@ mod tests {
                 payee: [3; 32],
                 app_id,
                 held_version,
+                msg_id: "123e4567-e89b-42d3-a456-426614174000".into(),
                 asked_at_ms: 7,
             };
             let bytes = serde_json::to_vec(&value).unwrap();
@@ -14886,6 +14958,7 @@ mod tests {
             for (member, duplicate) in [
                 ("app_id", "null"),
                 ("held_version", "null"),
+                ("msg_id", "\"\""),
                 ("asked_at_ms", "7"),
             ] {
                 let twice = raw.replacen("{", &format!("{{\"{member}\":{duplicate},"), 1);
@@ -14895,13 +14968,14 @@ mod tests {
         for (member, bad) in [
             ("app_id", serde_json::json!("not-an-array")),
             ("held_version", serde_json::json!(-1)),
+            ("msg_id", serde_json::Value::Null),
             ("asked_at_ms", serde_json::Value::Null),
         ] {
             let mut value = discovery_ask();
             value[member] = bad;
             assert!(serde_json::from_value::<ListAsk>(value).is_err());
         }
-        for member in ["payee", "asked_at_ms"] {
+        for member in ["payee", "msg_id", "asked_at_ms"] {
             let mut value = discovery_ask();
             value.as_object_mut().unwrap().remove(member).unwrap();
             assert!(serde_json::from_value::<ListAsk>(value).is_err());
