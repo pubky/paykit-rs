@@ -78,6 +78,10 @@ pub struct PriorPaymentDoubt {
     /// Whether the record of this payment, or of its recurring request, may have been moved to
     /// the user's Homeserver with a payment in it.
     pub may_be_moved: bool,
+    /// This has no deadline and is old enough that the Dispatch may have deleted an earlier
+    /// claim of it: another of the user's apps may have settled it as paid without a proof,
+    /// and nothing would show it any more.
+    pub claim_deleted_by_age: bool,
 }
 /// The SDK refusal, including the exact quote, restored obligation or other evidence for review.
 #[derive(uniffi::Enum)]
@@ -348,6 +352,7 @@ impl PaymentRefusal {
                         .map(|loss| ProviderLossBoundary::for_payment(d.obligation, loss)),
                     unverified_history: d.unverified_history,
                     may_be_moved: d.may_be_moved,
+                    claim_deleted_by_age: d.claim_deleted_by_age,
                 }),
             },
             Refusal::LossChanged { decisive } => D::LossChanged {
