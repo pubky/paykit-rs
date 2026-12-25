@@ -1298,14 +1298,16 @@ project_event_families! {
             /// How many of the app's new deny entries don't fit.
             over: u64,
         },
-        /// Retained evidence was uploaded.
+        /// The provider answered a request of the evidence upload. After a provider loss large
+        /// evidence takes several requests, each with its own event.
         EvidenceUploaded {
             /// The heads the service counted.
             heads: u64,
             /// The proofs the service kept or checked.
             proofs: u64,
         },
-        /// The provider refused uploaded evidence.
+        /// The provider refused a request of the upload, or the evidence of one record or claim
+        /// alone was too large to send. The rest still goes.
         EvidenceRefused {
             /// The error code of the refusal.
             code: String,

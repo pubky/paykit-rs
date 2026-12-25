@@ -178,14 +178,14 @@ async fn test_waiting_proofs_unconfirmed_proof_given_up_after_30_days() {
         .any(|n| n.kind == NoticeKind::MessageGivenUp));
 }
 
-/// Refuse bob's next `n` writes for the storage quota: the client keeps each batch.
-fn over_quota(w: &World, n: usize) {
+/// Refuse bob's next `n` writes for their timestamp: the client keeps each batch to send again.
+fn keep_batches(w: &World, n: usize) {
     for _ in 0..n {
         w.bob
             .dispatch()
             .fail_next(pubky_dispatch_client::testing::Fault::Error {
                 path: "/ops".into(),
-                code: pubky_dispatch_core::http::ErrorCode::QuotaExceeded,
+                code: pubky_dispatch_core::http::ErrorCode::StaleTimestamp,
                 current: serde_json::Value::Null,
             });
     }
@@ -215,7 +215,7 @@ pub(crate) type WaitingProofOf = (paykit_lib::AttemptId, paykit_sdk::WaitingProo
 
 #[tokio::test]
 async fn test_waiting_proofs_kept_receipt_batch_marks_the_proof_it_opens_with() {
-    // The credit that opens the record is kept for the quota, delivering its receipt or
+    // The credit that opens the record is kept unanswered, delivering its receipt or
     // not. The kept batch is marked with the exact proof it opens the record with, which the
     // give-up at the proof's 30 days reads (`held_give_up`), as for a kept write of the proof
     // itself: the proof shows the opening pending.
@@ -224,7 +224,7 @@ async fn test_waiting_proofs_kept_receipt_batch_marks_the_proof_it_opens_with() 
         let mut wallet = w.wallet("wallet").await;
         let mut shop = w.shop().await;
         let (_, alice) = alice_may_open(&w, &mut wallet, &mut shop).await;
-        over_quota(&w, 1);
+        keep_batches(&w, 1);
         let details = if store_only {
             paykit_sdk::ReceiptDetails::new().store_only()
         } else {
@@ -261,12 +261,12 @@ async fn test_waiting_proofs_kept_opening_exempts_only_its_own_proof_from_the_bo
         .await;
     let mut shop = w.shop().await;
     let (attempt, alice) = alice_may_open(&w, &mut wallet, &mut shop).await;
-    over_quota(&w, 1);
+    keep_batches(&w, 1);
     assert!(shop.confirm_payment(&alice.record).await.is_err());
     for _ in 0..=paykit_sdk::MAX_KEPT_REPLIES_PER_SENDER {
         copied_by_carol(&w, &shop, attempt).await;
     }
-    over_quota(&w, 20);
+    keep_batches(&w, 20);
     shop.receive(None).await.unwrap();
     let kept = crate::stored::kept(&shop, "pr/").await;
     // Alice's proof, outside the bounds, and carol's 64.
@@ -833,14 +833,14 @@ async fn test_waiting_proofs_sender_blocked_opens_once_unblocked() {
 
 #[tokio::test]
 async fn test_waiting_proofs_dropped_opening_batch_leaves_the_proof_to_open_again() {
-    // The credit that opens the record is kept for the quota, then refused for good: the
+    // The credit that opens the record is kept to go again, then refused for good: the
     // client drops it. Its marker goes, the proof is judged again, and
     // the next receive opens the record for alice.
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
     let (_, alice) = alice_may_open(&w, &mut wallet, &mut shop).await;
-    over_quota(&w, 1);
+    keep_batches(&w, 1);
     assert!(shop.confirm_payment(&alice.record).await.is_err());
     w.bob
         .dispatch()
@@ -997,7 +997,7 @@ async fn test_waiting_proofs_kept_only_on_an_endpoint_that_states_the_payer() {
 #[tokio::test]
 async fn test_waiting_proofs_kept_update_of_an_open_record_counts_in_the_bounds() {
     // Alice sent her proof twice. The first opens the record; the second's later write to it
-    // is kept for the quota. That write updates an open record, so the second proof counts
+    // is kept to go again. That write updates an open record, so the second proof counts
     // in the bounds: with 64 more of alice's, no more than 64 of hers are kept.
     let w = World::new();
     w.rail.set_paid_by_unanswered(w.alice_id(), true);
@@ -1011,13 +1011,13 @@ async fn test_waiting_proofs_kept_update_of_an_open_record_counts_in_the_bounds(
     let first = waiting.iter().find(|p| p.msg_id != second).unwrap().clone();
     w.rail.set_paid_by_unanswered(first.sender, false);
     assert!(shop.verify_payment(&first.record).await.unwrap().is_some());
-    over_quota(&w, 1);
+    keep_batches(&w, 1);
     shop.receive(None).await.unwrap();
     assert_eq!(crate::stored::kept(&shop, "hw/").await.len(), 1);
     for n in 0..paykit_sdk::MAX_KEPT_REPLIES_PER_SENDER {
         unconfirmed_proof(&w, &shop, &w.alice, &format!("later-{n}"));
     }
-    over_quota(&w, 20);
+    keep_batches(&w, 20);
     shop.receive(None).await.unwrap();
     assert!(
         crate::stored::kept(&shop, "pr/").await.len() <= paykit_sdk::MAX_KEPT_REPLIES_PER_SENDER
@@ -1140,16 +1140,16 @@ async fn opening_dropped_beside_64(w: &World, shop: &mut Paykit) -> paykit_sdk::
 }
 
 /// [`opening_dropped_beside_64`] before the method stops confirming: alice's batch is kept,
-/// 65 of hers wait, and faults for the quota are still queued at bob's Dispatch.
+/// 65 of hers wait, and faults are still queued at bob's Dispatch.
 async fn opening_kept_beside_64(w: &World, shop: &mut Paykit) -> WaitingProofOf {
     let mut wallet = w.wallet("wallet").await;
     let (attempt, alice) = alice_may_open(w, &mut wallet, shop).await;
-    over_quota(w, 1);
+    keep_batches(w, 1);
     assert!(shop.confirm_payment(&alice.record).await.is_err());
     for n in 0..paykit_sdk::MAX_KEPT_REPLIES_PER_SENDER {
         unconfirmed_proof(w, shop, &w.alice, &format!("later-{n}"));
     }
-    over_quota(w, 20);
+    keep_batches(w, 20);
     shop.receive(None).await.unwrap();
     assert_eq!(
         waiting_from(shop, w.alice_id()).await,
@@ -1441,7 +1441,7 @@ async fn test_waiting_proofs_unnamed_proof_judged_whatever_a_lookup_answers() {
 
 #[tokio::test]
 async fn test_waiting_proofs_unnamed_proof_counted_beside_a_kept_opening() {
-    // Alice's opening batch is kept for the quota, so her proof is outside the bounds. With
+    // Alice's opening batch is kept to go again, so her proof is outside the bounds. With
     // 63 more of her proofs kept and one kept with no record yet while the method can't say,
     // she holds 64 in the bounds: nothing is dropped (Paykit spec 8.1, "Replies before their
     // record"; 8.4, "Opened once verified").
@@ -1449,12 +1449,12 @@ async fn test_waiting_proofs_unnamed_proof_counted_beside_a_kept_opening() {
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
     let (_, alice) = alice_may_open(&w, &mut wallet, &mut shop).await;
-    over_quota(&w, 1);
+    keep_batches(&w, 1);
     assert!(shop.confirm_payment(&alice.record).await.is_err());
     for n in 0..paykit_sdk::MAX_KEPT_REPLIES_PER_SENDER - 1 {
         made_up_proof(&w, &shop, n);
     }
-    over_quota(&w, 40);
+    keep_batches(&w, 40);
     shop.receive(None).await.unwrap();
     assert_eq!(
         crate::stored::kept(&shop, "pr/").await.len(),
@@ -1462,7 +1462,7 @@ async fn test_waiting_proofs_unnamed_proof_counted_beside_a_kept_opening() {
     );
     w.rail.settlement_not_now(true);
     made_up_proof(&w, &shop, paykit_sdk::MAX_KEPT_REPLIES_PER_SENDER);
-    over_quota(&w, 40);
+    keep_batches(&w, 40);
     shop.receive(None).await.unwrap();
     assert!(crate::stored::kept(&shop, "ob/").await.len() == 1);
     assert_eq!(unnamed(&shop).await, 1);
@@ -2610,13 +2610,13 @@ async fn test_waiting_proofs_unreadable_opening_marker_of_a_kept_batch_holds() {
     shop.receive(None).await.unwrap();
     let alice = shop.waiting_proofs().await.unwrap().remove(0);
     w.rail.set_paid_by_unanswered(alice.sender, false);
-    over_quota(&w, 1);
+    keep_batches(&w, 1);
     assert!(shop.confirm_payment(&alice.record).await.is_err());
     let markers = crate::stored::kept(&shop, "ob/").await;
     assert_eq!(markers.len(), 1);
     let at = String::from_utf8(markers[0].clone()).unwrap();
     damage(&mut shop, &at).await;
-    over_quota(&w, 20);
+    keep_batches(&w, 20);
     shop.receive(None).await.unwrap();
     assert_eq!(crate::stored::kept(&shop, "ob/").await.len(), 1);
     let batches = crate::stored::kept(&shop, "ri/").await;
@@ -2909,20 +2909,20 @@ async fn test_waiting_proofs_unnamed_proof_counted_once_the_kept_opening_is_drop
         .join(&w.bob, "other", AppScopes::new().request().build().unwrap())
         .await;
     let (attempt, alice) = alice_may_open(&w, &mut wallet, &mut shop).await;
-    over_quota(&w, 1);
+    keep_batches(&w, 1);
     assert!(shop.confirm_payment(&alice.record).await.is_err());
     for n in 0..paykit_sdk::MAX_KEPT_REPLIES_PER_SENDER - 1 {
         made_up_proof(&w, &shop, n);
     }
-    over_quota(&w, 40);
+    keep_batches(&w, 40);
     shop.receive(None).await.unwrap();
     w.rail.settlement_not_now(true);
     made_up_proof(&w, &shop, paykit_sdk::MAX_KEPT_REPLIES_PER_SENDER);
-    over_quota(&w, 40);
+    keep_batches(&w, 40);
     shop.receive(None).await.unwrap();
     assert_eq!(crate::stored::kept(&shop, "ob/").await.len(), 1);
     assert_eq!(unnamed(&shop).await, 1);
-    // Let bob's other app take the faults still queued for the quota.
+    // Let bob's other app take the faults still queued.
     let before = w.bob.dispatch().applied().len();
     let _ = other
         .send_request(
@@ -4413,11 +4413,11 @@ async fn test_waiting_proofs_sender_who_did_not_pay_goes_whatever_holds_the_open
         let mut left = Vec::new();
         match case {
             "opening pending" => {
-                over_quota(&w, 1);
+                keep_batches(&w, 1);
                 assert!(shop.confirm_payment(&waiting.1.record).await.is_err());
                 w.rail.state_payer(&waiting.0, w.alice_id());
                 copied_by_carol(&w, &shop, waiting.0).await;
-                over_quota(&w, 20);
+                keep_batches(&w, 20);
                 left.push(waiting.1.msg_id.clone());
             }
             "sender blocked" => {
@@ -4487,9 +4487,9 @@ async fn test_waiting_proofs_undeclared_payer_asks_nothing_while_the_opening_is_
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
     let (attempt, alice) = alice_may_open(&w, &mut wallet, &mut shop).await;
-    over_quota(&w, 1);
+    keep_batches(&w, 1);
     assert!(shop.confirm_payment(&alice.record).await.is_err());
-    over_quota(&w, 20);
+    keep_batches(&w, 20);
     w.rail.declare_no_payer(true);
     let asked = || (w.rail.proof_checks().len(), w.rail.paid_by_asked(&attempt));
     let before = asked();
@@ -4508,9 +4508,9 @@ async fn test_waiting_proofs_kept_opening_asks_the_method_nothing() {
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
     let (attempt, alice) = alice_may_open(&w, &mut wallet, &mut shop).await;
-    over_quota(&w, 1);
+    keep_batches(&w, 1);
     assert!(shop.confirm_payment(&alice.record).await.is_err());
-    over_quota(&w, 20);
+    keep_batches(&w, 20);
     let asked = || (w.rail.proof_checks().len(), w.rail.paid_by_asked(&attempt));
     let before = asked();
     shop.receive(None).await.unwrap();
@@ -4608,7 +4608,7 @@ async fn test_waiting_proofs_proof_from_a_gone_record_shows_its_kept_opening() {
     let mut shop = w.shop().await;
     let (attempt, alice) = alice_may_open(&w, &mut wallet, &mut shop).await;
     kept_over_its_record(&mut shop, &alice.msg_id, &settlement_of(&w, attempt).await).await;
-    over_quota(&w, 20);
+    keep_batches(&w, 20);
     shop.receive(None).await.unwrap();
     assert!(shop.payee_activity().await.unwrap().is_empty());
     let waiting = shop.waiting_proofs().await.unwrap();
@@ -4651,11 +4651,11 @@ async fn test_waiting_proofs_kept_opening_from_a_gone_record_holds_its_settlemen
     let mut shop = w.shop().await;
     let (attempt, alice) = alice_may_open(&w, &mut wallet, &mut shop).await;
     kept_over_its_record(&mut shop, &alice.msg_id, &settlement_of(&w, attempt).await).await;
-    over_quota(&w, 1);
+    keep_batches(&w, 1);
     shop.receive(None).await.unwrap();
     assert!(shop.payee_activity().await.unwrap().is_empty());
     copy_on_endpoint(&w, &shop, attempt, &w.alice, "btc-onchain").await;
-    over_quota(&w, 1);
+    keep_batches(&w, 1);
     shop.receive(None).await.unwrap();
     let sales = shop.payee_activity().await.unwrap();
     assert!(sales.iter().all(|s| s.record == alice.record), "{sales:?}");
@@ -4790,13 +4790,13 @@ async fn test_waiting_proofs_proof_with_its_write_kept_stays_over_a_gone_record(
     copy_with_msg_id(&w, &shop, attempt, &w.alice, later).await;
     shop.receive(None).await.unwrap();
     crate::divergent::confirm(&mut shop, &record).await.unwrap();
-    over_quota(&w, 1);
+    keep_batches(&w, 1);
     shop.receive(None).await.unwrap();
     assert_eq!(kept_copies(&shop, later).await, ["dw/"]);
     assert_eq!(crate::stored::kept(&shop, "hw/").await.len(), 1);
 
     without_its_record(&base, &shop, &record);
-    over_quota(&w, 20);
+    keep_batches(&w, 20);
     shop.receive(None).await.unwrap();
     assert_eq!(kept_copies(&shop, later).await, ["dw/"]);
     drain_ops_faults(&w, &mut other).await;

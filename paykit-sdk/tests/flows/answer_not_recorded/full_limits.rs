@@ -1,0 +1,290 @@
+//! The user's answer a full limit of the Dispatch refused: it is kept, stops every automatic
+//! payment, and is recorded and sent by itself once there is room, unless an attempt was made
+//! on the request since (Paykit spec 8.1, "An answer not recorded yet").
+
+use paykit_lib::records::ActivityRecord;
+use paykit_sdk::PayeeStatus;
+
+use super::*;
+
+impl Setup {
+    /// The Dispatch refuses the batch after the next ones scripted with `code`.
+    fn refuses(&self, code: ErrorCode) {
+        let current = match code {
+            ErrorCode::QuotaExceeded => serde_json::json!({ "limit": "storage" }),
+            _ => serde_json::Value::Null,
+        };
+        self.w.alice.dispatch().fail_next(Fault::Error {
+            path: "/ops".into(),
+            code,
+            current,
+        });
+    }
+
+    /// The user answers `stop`, and a full limit refuses it.
+    async fn refused_full(&mut self, stop: Stop) {
+        self.refuses(ErrorCode::QuotaExceeded);
+        let error = stop.send(self).await.unwrap_err();
+        assert_eq!(error.code(), Some(ErrorCode::QuotaExceeded), "{error:?}");
+        assert!(error.kept_batch().is_none(), "{error:?}");
+    }
+
+    /// The operation batches sent to alice's Dispatch so far.
+    fn batches(&self) -> usize {
+        let ops = format!("POST {} ", self.w.alice.origin());
+        let log = self.w.router.log();
+        log.iter()
+            .filter(|line| line.starts_with(&ops) && line.ends_with("/ops"))
+            .count()
+    }
+
+    async fn record(&self) -> ActivityRecord {
+        request_record(&self.w, &self.wallet, &self.request).await
+    }
+
+    /// The answer `stop` is recorded, nothing of it is kept, and the payee has it.
+    async fn is_recorded(&mut self, stop: Stop, case: &str) {
+        let view = self.wallet.request(&self.request).await.unwrap();
+        assert_eq!(view.status, stop.status(), "{case}");
+        assert_eq!(self.kept_answers().await, 0, "{case}");
+        assert_eq!(self.markers().await, 0, "{case}");
+        assert!(self.pay_automatically().await.is_err(), "{case}");
+        assert!(self.w.rail.all_pay_calls().is_empty(), "{case}");
+        Box::pin(self.shop.receive(None)).await.unwrap();
+        let sold = &self.shop.payee_activity().await.unwrap()[0];
+        assert_eq!(sold.status, stop.payee_status(), "{case}");
+        let again = self.batches();
+        self.receive().await;
+        assert_eq!(self.batches(), again, "{case}: it was written again");
+    }
+
+    /// How many IDs of batches of the user's answers the wallet keeps.
+    async fn markers(&self) -> usize {
+        let kept = self.wallet.app().protocol_scan("paykit", b"eb/").await;
+        kept.unwrap().len()
+    }
+}
+
+impl Stop {
+    fn payee_status(self) -> PayeeStatus {
+        match self {
+            Self::Rejection => PayeeStatus::Rejected,
+            Self::Cancellation => PayeeStatus::Cancelled,
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_answer_refused_for_a_full_limit_is_recorded_once_there_is_room() {
+    // Refused in its own call, or once a batch kept without an answer goes again. While the
+    // limit stays full, each receive tries it once.
+    for stop in Stop::BOTH {
+        for kept_first in [false, true] {
+            for reload in [false, true] {
+                let case = format!("{stop:?}, kept first: {kept_first}, reload: {reload}");
+                let mut s = Setup::new().await;
+                if kept_first {
+                    stop.kept(&mut s).await;
+                    s.refuses(ErrorCode::QuotaExceeded);
+                    s.refuses(ErrorCode::QuotaExceeded);
+                    s.receive().await;
+                } else {
+                    s.refused_full(stop).await;
+                }
+                if reload {
+                    s = s.reload().await;
+                }
+                s.only_by_hand(&case).await;
+                let sent = s.batches();
+                s.refuses(ErrorCode::QuotaExceeded);
+                s.receive().await;
+                assert_eq!(s.batches(), sent + 1, "{case}");
+                s.only_by_hand(&case).await;
+                s.receive().await;
+                s.is_recorded(stop, &case).await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_answer_whose_refusal_was_taken_before_the_app_ended_is_recorded() {
+    // The kept batch is refused, and the app ends before it notes that the answer is to be
+    // written again: the answer still stops the payment, and the next receive finds the
+    // refusal.
+    for stop in Stop::BOTH {
+        let case = format!("{stop:?}");
+        let mut s = Setup::new().await;
+        stop.kept(&mut s).await;
+        s.refuses(ErrorCode::QuotaExceeded);
+        s.wallet.flush().await.unwrap();
+        s = s.reload().await;
+        s.only_by_hand(&case).await;
+        s.receive().await;
+        s.is_recorded(stop, &case).await;
+    }
+}
+
+#[tokio::test]
+async fn test_answer_refused_for_a_full_limit_goes_at_a_resume_and_from_a_backup() {
+    for restore in [None, Some(false), Some(true)] {
+        let case = format!("restored in place: {restore:?}");
+        let mut s = Setup::new().await;
+        s.refused_full(Stop::Rejection).await;
+        match restore {
+            Some(in_place) => {
+                let backup = s.wallet.backup().await.unwrap();
+                s = s.restore(in_place, &backup).await;
+                assert_eq!(s.kept_answers().await, 1, "{case}");
+                s.receive().await;
+            }
+            None => drop(Box::pin(s.wallet.resume_payments()).await.unwrap()),
+        }
+        s.is_recorded(Stop::Rejection, &case).await;
+    }
+}
+
+#[tokio::test]
+async fn test_answer_refused_for_a_full_limit_goes_over_a_record_that_changed() {
+    // Another own app writes the record as the answer goes again: it is read and written once
+    // more.
+    for stop in Stop::BOTH {
+        let case = format!("{stop:?}");
+        let mut s = Setup::new().await;
+        s.refused_full(stop).await;
+        s.refuses(ErrorCode::Conflict);
+        s.receive().await;
+        s.only_by_hand(&case).await;
+        s.receive().await;
+        s.is_recorded(stop, &case).await;
+    }
+}
+
+/// Who attempts a payment after the user's answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Attempt {
+    /// The user, on the app that keeps the answer.
+    ByHandHere,
+    /// The user, on another own app.
+    ByHandElsewhere,
+    /// Another own app under the Allowance, which can't know of the answer yet.
+    AutomaticElsewhere,
+}
+
+#[tokio::test]
+async fn test_answer_refused_for_a_full_limit_is_not_recorded_over_a_later_attempt() {
+    // The attempt fails: the earlier answer isn't recorded by itself, and a new one is. One
+    // by hand leaves the request to the user on every own app, so it settles the answer.
+    // After an automatic one the answer stays as a stop.
+    for stop in Stop::BOTH {
+        for attempt in [
+            Attempt::ByHandHere,
+            Attempt::ByHandElsewhere,
+            Attempt::AutomaticElsewhere,
+        ] {
+            let case = format!("{stop:?}, {attempt:?}");
+            let automatic = attempt == Attempt::AutomaticElsewhere;
+            let mut s = Setup::new().await;
+            if automatic {
+                // The executor is the other app here.
+                std::mem::swap(&mut s.wallet, &mut s.phone);
+            }
+            s.refused_full(stop).await;
+            s.w.rail.next(Behaviour::Hang);
+            let payer = match attempt {
+                Attempt::ByHandHere => &mut s.wallet,
+                _ => &mut s.phone,
+            };
+            let paid = if automatic {
+                Box::pin(payer.pay_under_allowance(&s.request, &s.allowance)).await
+            } else {
+                Box::pin(payer.pay_request(&s.request, PayOptions::default())).await
+            };
+            let paid = paid.outcome.unwrap();
+            s.w.rail.settle(&paid.attempt_id(), false);
+            Box::pin(payer.resume_payments()).await.unwrap();
+            for _ in 0..2 {
+                s.receive().await;
+                let record = s.record().await;
+                assert!(record.cancellation.is_none(), "{case}");
+                let response = record.response.as_ref().map(|r| r.message().kind.clone());
+                assert_ne!(
+                    response.as_deref(),
+                    Some("paykit.payment_request_rejection"),
+                    "{case}"
+                );
+                assert_eq!(record.manual_only, !automatic, "{case}");
+                assert_eq!(s.kept_answers().await, usize::from(automatic), "{case}");
+                assert!(s.pay_automatically().await.is_err(), "{case}");
+            }
+            let sent = s.batches();
+            s.receive().await;
+            assert_eq!(s.batches(), sent, "{case}: it is still written again");
+            Stop::Cancellation.send(&mut s).await.unwrap();
+            assert_eq!(s.kept_answers().await, 0, "{case}");
+            assert!(s.record().await.cancellation.is_some(), "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_answer_refused_for_a_full_limit_is_a_stop_alone_after_a_provider_loss() {
+    // The claim's step can't tell any more whether an attempt was made since: the user answers
+    // again.
+    let mut s = Setup::new().await;
+    s.refused_full(Stop::Rejection).await;
+    declare_loss(&s.w);
+    follow_loss(&mut s.wallet).await;
+    follow_loss(&mut s.phone).await;
+    for _ in 0..2 {
+        s.receive().await;
+        assert!(s.record().await.response.is_none());
+        assert_eq!(s.kept_answers().await, 1);
+        assert!(s.pay_automatically().await.is_err());
+    }
+    Stop::Rejection.send(&mut s).await.unwrap();
+    assert_eq!(s.kept_answers().await, 0);
+    assert!(s.record().await.response.is_some());
+    assert!(s.w.rail.all_pay_calls().is_empty());
+}
+
+#[tokio::test]
+async fn test_later_answer_takes_the_place_of_one_refused_for_a_full_limit() {
+    // One a full limit refuses too takes its place. One refused otherwise in its call keeps
+    // nothing, and leaves the earlier one to be recorded.
+    for (code, recorded) in [
+        (ErrorCode::QuotaExceeded, Stop::Cancellation),
+        (ErrorCode::Conflict, Stop::Rejection),
+    ] {
+        let case = format!("{code}");
+        let mut s = Setup::new().await;
+        s.refused_full(Stop::Rejection).await;
+        s.refuses(code);
+        let error = Stop::Cancellation.send(&mut s).await.unwrap_err();
+        assert!(error.kept_batch().is_none(), "{case}: {error:?}");
+        s.only_by_hand(&case).await;
+        s.receive().await;
+        s.is_recorded(recorded, &case).await;
+    }
+}
+
+#[tokio::test]
+async fn test_rejection_of_a_subscription_refused_for_a_full_limit() {
+    // It is recorded once there is room, unless the user accepts the subscription after all.
+    for accepts in [false, true] {
+        let mut s = Setup::with(true).await;
+        s.refused_full(Stop::Rejection).await;
+        let error = s.accept_automatically().await.unwrap_err();
+        assert!(left_to_the_user(&error), "{error:?}");
+        if accepts {
+            Box::pin(s.wallet.accept_subscription(&s.request))
+                .await
+                .unwrap();
+        }
+        s.receive().await;
+        assert_eq!(s.kept_answers().await, 0, "accepts: {accepts}");
+        let view = s.wallet.request(&s.request).await.unwrap();
+        let rejected = view.status == RequestStatus::Rejected;
+        assert_eq!(rejected, !accepts, "{view:?}");
+    }
+}
