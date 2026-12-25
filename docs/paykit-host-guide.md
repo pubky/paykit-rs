@@ -1296,10 +1296,14 @@ cancellation or `allowance_end` is stored locally because it couldn't be process
 the SDK keeps its stop, and while a stored message of theirs can't be read. The call answers
 `NotNowReason::ReadAgain` (`read_again`, `RetryLater` in the bindings) and opens no attempt.
 Ask the user nothing: call `receive`, then make the payment again. What the user starts isn't
-held back. A payment for a request or a Billing Period first judges what its own look-up of
-the payee allows, and is refused as `Cancelled` if that shows their cancellation. The next
-`receive` reports what it read. Any other payment and an acceptance go on as if nothing
-waited. `resume_payments` likewise repeats no payment to them meanwhile, also none the user
+held back. A payment for a request or a Billing Period, or one without a request from the
+payee's Private Payment List, first judges what its own look-up of the payee allows. It is
+refused as `Cancelled` if that shows their cancellation, and goes by a newer list or a
+withdrawal it shows: a destination of the older list that the user chose is refused, so show
+the new one. `fund_staged_attempt` judges the same way before it hands off an attempt the user
+started on a request or a Billing Period, and a cancellation has the attempt written `failed`.
+The next `receive` reports what was read. A payment to a public endpoint and an acceptance go
+on as if nothing waited. `resume_payments` likewise repeats no payment to them meanwhile, also none the user
 started, and reports it `Uncertain`. Payments to others go on.
 
 ### Cancelling a subscription
