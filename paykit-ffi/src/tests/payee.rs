@@ -1,12 +1,12 @@
 //! The payee's requests and receipts through the bindings (Paykit spec 6, 8.1, 9).
 
 use super::{
-    finish_sends,
+    delivered, finish_sends,
     method::{Account, PayerQuestion},
     refusal::categorized,
     signer,
     wallet::{enrolled_payer, enrolled_wallet, run},
-    TestResult,
+    TestResult, QUEUED,
 };
 use crate::{
     Amount, ConversionRate, ListEndpoint, MessageDelivery, NativeWallet, PaidFor, PayeeRequest,
@@ -429,8 +429,12 @@ async fn requests_and_receipts(world: &World) -> TestResult {
         )
         .await?;
     check_uuid_v4(&sent.msg_id)?;
-    assert!(
-        matches!(sent.delivery, MessageDelivery::Accepted { accepted_at_ms } if accepted_at_ms == world.now_ms())
+    assert_eq!(sent.delivery, QUEUED);
+    assert_eq!(
+        wallet.message_delivery_after_try(sent.msg_id).await?,
+        Some(MessageDelivery::Accepted {
+            accepted_at_ms: world.now_ms()
+        })
     );
     let request: RequestRef = sent.request.ok_or("missing signed request")?.try_into()?;
     assert_eq!(wallet.identity().await?, request.payee);
@@ -606,6 +610,7 @@ async fn cancellations(world: &World) -> TestResult {
     while wallet.receive_and_look_up().await?.more {}
     wallet.allow_connect(peer.into()).await?;
     let sent = wallet.send_request(peer.into(), draft()).await?;
+    delivered(&wallet, sent.msg_id).await?;
     let request: RequestRef = sent.request.ok_or("missing request")?.try_into()?;
     let record = activity(&wallet, &request).await?.record;
     let cancellation = wallet
@@ -646,7 +651,7 @@ async fn cancellations(world: &World) -> TestResult {
     let rule = AnchoredRule::new(start, 1, Unit::Day)?;
     let period = rule.period(0)?.into();
     let terms = Recurrence::new(rule, start, None)?;
-    let recurring: RequestRef = wallet
+    let sent = wallet
         .send_request(
             peer.into(),
             RequestDraft {
@@ -654,7 +659,9 @@ async fn cancellations(world: &World) -> TestResult {
                 ..draft()
             },
         )
-        .await?
+        .await?;
+    delivered(&wallet, sent.msg_id).await?;
+    let recurring: RequestRef = sent
         .request
         .ok_or("missing recurring request")?
         .try_into()?;

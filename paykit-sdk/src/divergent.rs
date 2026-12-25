@@ -2337,9 +2337,7 @@ impl Paykit {
     /// shown, is no longer held, or shows divergent now and was shown not to: the host shows
     /// it again. [`Refusal::NotFound`] when the record has no mark and its current view
     /// doesn't show it divergent, even if it was shown divergent. A waiting report then
-    /// pauses the record at its next check.
-    /// [`Refusal::CertificateRefused`] while the app's certificate fails Paykit's checks; a
-    /// store failure, or a mark that doesn't read.
+    /// pauses the record at its next check. A store failure, or a mark that doesn't read.
     pub async fn confirm_divergent(
         &mut self,
         shown: &DivergentRecord,

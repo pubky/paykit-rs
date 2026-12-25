@@ -1353,37 +1353,6 @@ async fn withhold_pay_key(w: &World, wallet: &mut Paykit) {
     assert!(wallet.app().scope_key(epoch, "paykit_pay").is_none());
 }
 
-// paykit.rs gives up expired messages after a read under a refused certificate.
-#[tokio::test]
-async fn test_restore_held_expiry_runs_when_the_receive_returns_early() {
-    let w = World::new();
-    let (mut wallet, _, stop, past) = Box::pin(rejection_before_dispatch_deadline(&w)).await;
-    let me = wallet.app_id();
-    let old = wallet.app().cert().clone();
-    let scopes = crate::certificate::refused(AppScopes::new().pay().build().unwrap());
-    let refused = crate::certificate::renew(&w, me, &scopes, 1_000);
-    Box::pin(wallet.app_mut().receive_and_look_up(None))
-        .await
-        .unwrap();
-    crate::certificate::list(&w, me, &old, &refused);
-    wallet.app_mut().refresh_identity().await.unwrap();
-    assert_eq!(wallet.app().cert().hash(), refused.hash());
-    w.clock.set_ms(past);
-    // The client deadline still allows the copy and the last verified time is before expiry.
-    wallet.app_mut().flush_message(&stop).await.unwrap();
-    assert!(held(&wallet, &stop).await);
-    assert!(wallet.app().highest_service_time().unwrap() < past - crate::common::HOUR_MS);
-    let read = Box::pin(wallet.receive(None)).await.unwrap();
-    assert!(matches!(
-        read.certificate_refused,
-        Some(Refusal::CertificateRefused(_))
-    ));
-    assert!(!read.report.stopped);
-    assert_eq!(wallet.app().highest_service_time(), Some(past));
-    assert!(!held(&wallet, &stop).await);
-    unknown(&mut wallet, &stop).await;
-}
-
 // outbound.rs gives up an expired held copy when flush reads the lists at the new service time.
 #[tokio::test]
 async fn test_restore_held_flush_gives_up_past_thirty_days() {
