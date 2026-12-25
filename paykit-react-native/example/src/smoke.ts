@@ -18,11 +18,9 @@ import {
   MethodError,
   PathAccessKind,
   PaymentDecision_Tags,
-  PaymentOptions,
   PaymentOutcome_Tags,
   WalletEnrollment,
   WalletError,
-  WalletError_Tags,
   WalletScopes,
   enrolledTestCheckout,
   testCallbackAnswers,
@@ -31,9 +29,20 @@ import {
   type GrantApprover,
   type NativeWalletInterface,
   type PaymentMethod,
-  type WalletFailureInterface,
+  type WalletStore,
 } from '@synonymdev/react-native-paykit';
 
+import {
+  check,
+  checkEnrollmentRefusals,
+  checkPlainValues,
+  checkRecoveryEvents,
+  checkStoreAndHandles,
+  checkWalletValues,
+  failureOf,
+  filled,
+  payAsShown,
+} from './conversions';
 import {
   CheckoutMethod,
   ascii,
@@ -47,7 +56,7 @@ import {
   ThrowingMethod,
   ThrowingStore,
 } from './mocks/throwingHost';
-import { InMemoryWalletStore } from './mocks/walletStore';
+import { InMemoryWalletStore, UnreadableStore } from './mocks/walletStore';
 
 export type StepStatus = 'pending' | 'running' | 'pass' | 'fail';
 
@@ -70,31 +79,6 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
       clearTimeout(timer);
     }
   });
-}
-
-function check(condition: boolean, failure: string): asserts condition {
-  if (!condition) {
-    throw new Error(failure);
-  }
-}
-
-function filled(length: number, byte: number): ArrayBuffer {
-  return new Uint8Array(length).fill(byte).buffer;
-}
-
-/** The failure behind a categorized wallet error, as Kotlin's `categorized`. */
-function failureOf(error: WalletError): WalletFailureInterface | undefined {
-  switch (error.tag) {
-    case WalletError_Tags.NeedsUser:
-    case WalletError_Tags.RetryLater:
-    case WalletError_Tags.OutcomeUnknown:
-    case WalletError_Tags.NotSent:
-    case WalletError_Tags.Permanent:
-    case WalletError_Tags.Recovery:
-      return error.inner.failure;
-    default:
-      return undefined;
-  }
 }
 
 /** A short, secret-free description of a failure. */
@@ -121,20 +105,14 @@ async function finishReceive(wallet: NativeWalletInterface): Promise<void> {
 }
 
 /**
- * The Kotlin on-device test: enroll through the test checkout, install the
- * wallet, receive, pay the shop's request, read its receipt and shut down.
+ * Enroll a payer through the test checkout, ready to be completed under
+ * `reference`. Returns its App ID.
  */
-async function stepCheckout(): Promise<string> {
-  const store = new InMemoryWalletStore();
-  const method = new CheckoutMethod();
-  const fixture = await enrolledTestCheckout(
-    store,
-    method,
-    testDeclaration,
-    testEndpoints
-  );
-  method.clock = () => fixture.nowMs();
-  const reference = filled(16, 23);
+async function approveEnrollment(
+  fixture: Awaited<ReturnType<typeof enrolledTestCheckout>>,
+  store: WalletStore,
+  reference: ArrayBuffer
+): Promise<ArrayBuffer> {
   const secret = filled(32, 9);
   const owner = new WalletEnrollment(store);
   const scopes = WalletScopes.create({ pay: true });
@@ -152,23 +130,32 @@ async function stepCheckout(): Promise<string> {
     fixture.identity(),
     await fixture.approve(request.signedRequest, secret)
   );
+  return info.appId;
+}
+
+/**
+ * The Kotlin on-device test: enroll through the test checkout, install the
+ * wallet, receive, pay the shop's request, read its receipt and shut down.
+ */
+async function stepCheckout(): Promise<string> {
+  const store = new InMemoryWalletStore();
+  const method = new CheckoutMethod();
+  const fixture = await enrolledTestCheckout(
+    store,
+    method,
+    testDeclaration,
+    testEndpoints
+  );
+  method.clock = () => fixture.nowMs();
+  const reference = filled(16, 23);
+  await approveEnrollment(fixture, store, reference);
 
   const wallet = await fixture.host().completeEnrollment(reference);
   await finishReceive(wallet);
   await wallet.allowConnect(fixture.payee());
   const sent = await fixture.sendCheckout();
   await finishReceive(wallet);
-  const result = await wallet.payRequest(
-    sent,
-    PaymentOptions.create({
-      endpoint: undefined,
-      listApp: undefined,
-      publicEndpointsConfirmed: false,
-      unconfirmedIdentityConfirmed: false,
-      confirmedRefusals: [],
-    })
-  );
-  const { decision } = result;
+  const { decision } = await payAsShown(wallet, sent);
   check(
     decision.tag === PaymentDecision_Tags.Outcome &&
       decision.inner.outcome.tag === PaymentOutcome_Tags.Paid,
@@ -483,6 +470,34 @@ async function stepRedaction(): Promise<string> {
   return 'records describe themselves redacted, fields read by name';
 }
 
+/**
+ * The values conversions.ts checks, on the plain calls, a store and one
+ * enrolled wallet.
+ */
+async function stepConversions(): Promise<string> {
+  await checkPlainValues();
+  const store = new UnreadableStore();
+  await checkEnrollmentRefusals(new WalletEnrollment(store));
+  const fixture = await enrolledTestCheckout(
+    store,
+    new CheckoutMethod(),
+    testDeclaration,
+    testEndpoints
+  );
+  const reference = filled(16, 53);
+  const appId = await approveEnrollment(fixture, store, reference);
+  const host = fixture.host();
+  const wallet = await host.completeEnrollment(reference);
+  await finishReceive(wallet);
+  await checkWalletValues(wallet, fixture.payee());
+  await checkRecoveryEvents(wallet, (missing) =>
+    fixture.setAccountMissing(missing)
+  );
+  await checkStoreAndHandles(host, store, appId, wallet, fixture.payee());
+  await fixture.finish();
+  return 'errors, optional values, bytes, times and objects crossed intact';
+}
+
 type Step = {
   name: string;
   title: string;
@@ -522,6 +537,12 @@ export const STEPS = [
     name: 'redaction',
     title: 'Wallet data is redacted',
     run: stepRedaction,
+  },
+  {
+    name: 'conversions',
+    title: 'Values cross between JavaScript and Rust',
+    run: stepConversions,
+    timeoutMs: 180_000,
   },
 ] as const satisfies ReadonlyArray<Step>;
 

@@ -899,8 +899,8 @@ fn first_kept_stop(
 
 /// The values a list read of the requests shares across its records, each read once when
 /// first needed: the hold's own values, the copy of the deny list, the block floor with the
-/// raise owed, and what this app keeps of its own payments. Nothing is written between the
-/// reads, as the list reads take `&self`.
+/// raise owed, what this app keeps of its own payments, and the cancellations it keeps.
+/// Nothing is written between the reads, as the list reads take `&self`.
 #[derive(Default)]
 pub(crate) struct ListReads {
     hold: crate::hold::HoldReads,
@@ -910,6 +910,16 @@ pub(crate) struct ListReads {
     /// without it, one request's is read by its key.
     answers_not_recorded: Option<std::collections::HashSet<[u8; 32]>>,
     payments: Option<OwnPayments>,
+    /// Given by a list of every request; one request alone is looked up by itself.
+    stops: Option<KeptStops>,
+}
+
+/// The cancellations this app keeps that no record shows yet, for [`ListReads`].
+struct KeptStops {
+    /// The payees' ([`Paykit::kept_stop_copies`]).
+    payees: crate::state::ByRecord<KeptMessage>,
+    /// The user's own of subscriptions ([`Paykit::own_cancellation_kept`]).
+    own: crate::state::ByRecord<OwnCancellation>,
 }
 
 /// What this app keeps of its payments, for [`ListReads`].
@@ -2885,13 +2895,62 @@ impl Paykit {
     ) -> Result<Option<StoredMessage>> {
         // No kept copy stops nothing, whatever the record holds: it is read only for copies.
         let copies = self.kept_stop_copies(target).await?;
+        self.stop_among(target, copies.into_values().collect())
+            .await
+    }
+
+    /// Of `copies`, every one kept for the request record at `target`, the one that stops it
+    /// ([`Paykit::kept_stop_message`]).
+    async fn stop_among(
+        &self,
+        target: &ActivityTarget,
+        copies: Vec<(ReceivedAt, StoredMessage)>,
+    ) -> Result<Option<StoredMessage>> {
         if copies.is_empty() {
             return Ok(None);
         }
         let record = self.held_activity(target).await?;
-        first_kept_stop(copies.into_values(), record.as_ref(), |a, b| {
+        first_kept_stop(copies.into_iter(), record.as_ref(), |a, b| {
             self.app.received_order(a, b)
         })
+    }
+
+    /// Every cancellation kept as a stop, read once for a list of the requests.
+    async fn kept_stops(&self) -> Result<KeptStops> {
+        Ok(KeptStops {
+            payees: self.local_by_record(key::KEPT_CANCELLATIONS).await?,
+            own: self.local_by_record(key::OWN_CANCELLATIONS).await?,
+        })
+    }
+
+    /// [`Paykit::kept_stop_message`], from `stops` where a list read them.
+    async fn kept_stop_message_with(
+        &self,
+        stops: Option<&KeptStops>,
+        target: &ActivityTarget,
+    ) -> Result<Option<StoredMessage>> {
+        let Some(stops) = stops else {
+            return self.kept_stop_message(target).await;
+        };
+        let own = self.identity();
+        let copies = stops.payees.of(&self.activity_key(target)?)?;
+        let copies = copies
+            .into_iter()
+            .map(|kept| Ok((kept.received_at()?, kept.stored(&own)?)))
+            .collect::<Result<_>>()?;
+        self.stop_among(target, copies).await
+    }
+
+    /// [`Paykit::own_cancellation_kept`], from `stops` where a list read them.
+    async fn own_cancellation_kept_with(
+        &self,
+        stops: Option<&KeptStops>,
+        target: &ActivityTarget,
+    ) -> Result<bool> {
+        match stops {
+            Some(stops) => Ok(!stops.own.of(&self.activity_key(target)?)?.is_empty()),
+            None => self.own_cancellation_kept(target).await,
+        }
     }
 
     /// Every cancellation kept as a stop of the request record at `target`, by its key, each
@@ -3037,6 +3096,7 @@ impl Paykit {
                 .map(|(held, record)| (held.key, None, record.clone())),
         )?;
         let mut reads = ListReads {
+            stops: Some(self.kept_stops().await?),
             answers_not_recorded: Some(self.answers_not_recorded().await?),
             ..ListReads::default()
         };
@@ -3200,12 +3260,15 @@ impl Paykit {
         let kept_stop = if cancelled(record) {
             None
         } else {
-            self.kept_stop_message(&target).await?
+            self.kept_stop_message_with(reads.stops.as_ref(), &target)
+                .await?
         };
         if live(&status) && kept_stop.is_some()
             || request.is_recurring()
                 && (live(&status) || status == RequestStatus::Expired)
-                && self.own_cancellation_kept(&target).await?
+                && self
+                    .own_cancellation_kept_with(reads.stops.as_ref(), &target)
+                    .await?
         {
             status = RequestStatus::Cancelled;
         }
@@ -3859,12 +3922,14 @@ impl Paykit {
     /// call's, the batches kept go again, and one refused is judged on the request record read
     /// again ([`Paykit::finish_cancellations`]), so no second batch is made beside it. It asks
     /// the own Dispatch only, but for the delivery of a cancellation made again to its payee.
-    /// Whatever else it meets isn't the call's error: the request record decides.
+    /// Whatever else it meets isn't the call's error, but for a wallet-wide stop
+    /// ([`crate::pay::stops_resume`]): the request record decides.
     ///
     /// # Errors
     ///
     /// The error of a kept batch ([`PaykitError::kept_batch`]) while one still waits, the
-    /// earlier cancellation as it was; as [`Paykit::records_known`]; a store failure.
+    /// earlier cancellation as it was; as [`Paykit::records_known`]; a wallet-wide stop, a
+    /// store failure or a corrupt store included.
     async fn finish_earlier_cancellation(&mut self, request: &RequestRef) -> Result<()> {
         let target = request.record();
         let record_key = self.activity_key(&target)?;
@@ -3873,20 +3938,28 @@ impl Paykit {
         }
         let mut met = on_heap(|| self.send_kept_batches()).await;
         if self.cancellation_batch(&record_key).await?.is_none() {
-            // Applied, it took the user's cancellation with it.
-            let at = key::own_cancellation(&record_key);
-            if self.local_holds(&at).await? {
-                self.refresh_own()?;
-                self.records_known().await?;
-                // The copy held is the one the batch was refused over. Should this read fail,
-                // the next batch is refused over it too, or kept.
-                let _ = on_heap(|| self.fresh_request(&target)).await;
-                met = self.finish_cancellations(Some(request)).await;
+            if let Err(error) = met {
+                crate::pay::unless_stop(error.of_an_earlier_step())?;
             }
+            // Applied, it took the user's cancellation with it.
+            if !self
+                .local_holds(&key::own_cancellation(&record_key))
+                .await?
+            {
+                return Ok(());
+            }
+            self.refresh_own()?;
+            self.records_known().await?;
+            // The copy held is the one the batch was refused over. Should this read fail,
+            // the next batch is refused over it too, or kept.
+            if let Err(error) = on_heap(|| self.fresh_request(&target)).await {
+                crate::pay::unless_stop(error)?;
+            }
+            met = self.finish_cancellations(Some(request)).await;
         }
         let error = met.err().map(PaykitError::of_an_earlier_step);
         let Some(batch_id) = self.cancellation_batch(&record_key).await? else {
-            return Ok(());
+            return error.map_or(Ok(()), crate::pay::unless_stop);
         };
         let error = match error {
             Some(PaykitError::Client(error)) => error,

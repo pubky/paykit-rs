@@ -1,16 +1,159 @@
 //! How often a list read binds a record: once per record it lists. Each bind checks every
 //! stored message the record holds (Paykit wire 5.3), so a list that bound a record again
-//! for its periods, its kept stops or its pause would cost a multiple of that.
+//! for its periods, its kept stops or its pause would cost a multiple of that. And how often
+//! it reads the store: the stops it keeps once per list, whatever the number of records, and
+//! at a resume the notices once for the payments that are over.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use paykit_sdk::{
     AppScopes, PayOptions, PayOutcome, Paykit, PaykitConfig, ReceiptsOf, RequestStatus,
 };
 use pubky_dispatch_client::clock::Clock;
-use pubky_dispatch_client::store::StateStore;
+use pubky_dispatch_client::error::StoreError;
+use pubky_dispatch_client::store::{
+    AcquireOutcome, CommitOutcome, KeyValue, MemoryStore, StateStore, StoreOwner, Write, WriteBatch,
+};
 
 use crate::common::{draft, request_from, store, World};
+
+/// A store that notes the key or the prefix of every read.
+#[derive(Default)]
+pub(crate) struct ReadStore {
+    inner: MemoryStore,
+    reads: Mutex<Vec<String>>,
+    /// A value of Paykit's to keep, by its key, with the next write that finishes a payment.
+    with_finished: Mutex<Option<(String, Vec<u8>)>>,
+}
+
+impl ReadStore {
+    /// The reads since the last call.
+    pub(crate) fn take(&self) -> Vec<String> {
+        std::mem::take(&mut self.reads.lock().unwrap())
+    }
+
+    /// Keep `value` at `key` of Paykit's state with the next write that finishes a payment.
+    pub(crate) fn keep_with_finished(&self, key: String, value: Vec<u8>) {
+        *self.with_finished.lock().unwrap() = Some((key, value));
+    }
+
+    /// Whether the value given last is kept.
+    pub(crate) fn kept_with_finished(&self) -> bool {
+        self.with_finished.lock().unwrap().is_none()
+    }
+
+    /// `batch`, with the value to keep if it finishes a payment.
+    fn with_kept(&self, mut batch: WriteBatch) -> WriteBatch {
+        let finished = br#""stage":"finished""#;
+        let ns = batch.writes().iter().find_map(|write| match write {
+            Write::Put { ns, key, value }
+                if key.starts_with(b"p/paykit/j/")
+                    && value.windows(finished.len()).any(|part| part == finished) =>
+            {
+                Some(ns.clone())
+            }
+            _ => None,
+        });
+        if let Some(ns) = ns {
+            if let Some((key, value)) = self.with_finished.lock().unwrap().take() {
+                batch.put(&ns, format!("p/paykit/{key}"), value).unwrap();
+            }
+        }
+        batch
+    }
+
+    fn note(&self, key: &[u8]) {
+        let key = String::from_utf8_lossy(key).into_owned();
+        self.reads.lock().unwrap().push(key);
+    }
+}
+
+impl StateStore for ReadStore {
+    fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        self.note(key);
+        self.inner.get(ns, key)
+    }
+
+    fn scan(
+        &self,
+        ns: &str,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: u32,
+    ) -> Result<Vec<KeyValue>, StoreError> {
+        self.note(prefix);
+        self.inner.scan(ns, prefix, after, limit)
+    }
+
+    fn commit(&self, batch: WriteBatch) -> Result<(), StoreError> {
+        self.inner.commit(self.with_kept(batch))
+    }
+
+    fn acquire(&self, ns: &str, owner: StoreOwner) -> Result<AcquireOutcome, StoreError> {
+        self.inner.acquire(ns, owner)
+    }
+
+    fn commit_if(
+        &self,
+        ns: &str,
+        owner: StoreOwner,
+        batch: WriteBatch,
+    ) -> Result<CommitOutcome, StoreError> {
+        self.inner.commit_if(ns, owner, self.with_kept(batch))
+    }
+}
+
+/// How many of `reads` are of Paykit's keys of `family`.
+pub(crate) fn of_family(reads: &[String], family: &str) -> usize {
+    let family = format!("p/paykit/{family}/");
+    reads.iter().filter(|key| key.starts_with(&family)).count()
+}
+
+#[tokio::test]
+async fn test_list_reads_look_the_kept_stops_up_once_per_list() {
+    let w = World::new();
+    let reads = Arc::new(ReadStore::default());
+    let mut wallet = w.wallet_on("wallet", reads.clone()).await;
+    let mut shop = w.shop().await;
+    let mut looked = Vec::new();
+    for more in [10, 70] {
+        for _ in 0..more {
+            request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+        }
+        wallet.receive(None).await.unwrap();
+        reads.take();
+        let shown = wallet.requests().await.unwrap().len();
+        let read = reads.take();
+        looked.push((shown, ["kc", "uc"].map(|family| of_family(&read, family))));
+    }
+    assert_eq!(looked, [(10, [1, 1]), (80, [1, 1])]);
+}
+
+#[tokio::test]
+async fn test_list_reads_resume_looks_the_notices_up_once_for_finished_payments() {
+    let w = World::new();
+    let reads = Arc::new(ReadStore::default());
+    let mut wallet = w.wallet_on("wallet", reads.clone()).await;
+    let mut shop = w.shop().await;
+    let mut looked = Vec::new();
+    for more in [10, 70] {
+        for _ in 0..more {
+            let request = draft("1", w.clock.now_ms());
+            let request = request_from(&mut shop, w.alice_id(), request).await;
+            wallet.receive(None).await.unwrap();
+            let paid = wallet.pay_request(&request, PayOptions::default()).await;
+            let paid = paid.outcome.unwrap();
+            assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+        }
+        wallet.resume_payments().await.unwrap();
+        reads.take();
+        wallet.resume_payments().await.unwrap();
+        let read = reads.take();
+        let finished = wallet.payments().await.unwrap().len();
+        looked.push((finished, of_family(&read, "nt")));
+    }
+    assert_eq!(looked, [(10, 1), (80, 1)]);
+}
 
 /// Alice's wallet on `store` with five requests from bob's shop, three paid and receipted
 /// and two open. Its records hold two certificates: the shop's, on its requests and
