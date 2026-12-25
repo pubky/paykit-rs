@@ -1368,6 +1368,39 @@ async fn test_stored_refused_note_given_up_past_its_window() {
     assert!(wallet.app_mut().parked_entries().await.unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn test_stored_request_counts_as_waiting_until_recorded_or_given_up() {
+    // Before a new Allowance for bob the host asks whether anything of his waits: his stored
+    // request does while its record write is still to come, and no longer once it is written,
+    // nor once it is given up, although its entry then stays stored.
+    for given_up in [false, true] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        let bob = w.bob_id();
+        let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+        refuse_writes(&w.alice, 2);
+        wallet.receive(None).await.unwrap();
+        assert!(wallet.has_unjudged_message_from(&bob).await.unwrap());
+        if given_up {
+            w.clock.advance_ms(paykit_sdk::KEPT_MESSAGE_MS);
+            wallet.app_mut().receive_and_look_up(None).await.unwrap();
+            assert!(wallet.has_unjudged_message_from(&bob).await.unwrap());
+            refuse_writes(&w.alice, 1);
+        }
+        wallet.receive(None).await.unwrap();
+        let stored = wallet.app_mut().parked_entries().await.unwrap();
+        assert_eq!(stored.len(), usize::from(given_up));
+        let notices = wallet.notices().await.unwrap();
+        assert_eq!(notices.len(), usize::from(given_up), "{notices:?}");
+        for notice in &notices {
+            assert_eq!(notice.kind, paykit_sdk::NoticeKind::MessageGivenUp);
+            assert_eq!(notice.request_hash, Some(request.request_hash));
+        }
+        assert!(!wallet.has_unjudged_message_from(&bob).await.unwrap());
+    }
+}
+
 /// The wallet's verified receipt for bob's request, stored with its note (`se/`) after its
 /// intake and first later write were refused, then `past` after its acceptance with the
 /// client's own read made: the next later write of it is the next batch at alice's dispatch.

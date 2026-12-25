@@ -477,7 +477,7 @@ impl Paykit {
         options: &PayOptions,
     ) -> Result<Option<Judging>> {
         let earlier = self.judged(payee);
-        if earlier == Judged::AfterLookUp || !self.has_unjudged_message_from(payee).await? {
+        if earlier == Judged::AfterLookUp || !self.has_message_holding_payments(payee).await? {
             return Ok(None);
         }
         let mark = match self

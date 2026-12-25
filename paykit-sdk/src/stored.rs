@@ -507,6 +507,55 @@ impl Paykit {
         Ok(false)
     }
 
+    /// Whether the client stores a Payment Request of `counterparty` that this app still means
+    /// to write into its record, whatever it is stored for: once written, an Allowance can pay
+    /// it. One given up stays stored until its notice is acknowledged and is never written
+    /// ([`Paykit::note_stored`]), and one whose note is placed, or that the limit left out, has
+    /// no write to come.
+    pub(crate) async fn stores_request_to_record(
+        &mut self,
+        counterparty: &[u8; 32],
+    ) -> Result<bool> {
+        let own = self.identity();
+        for summary in self.app.parked_entries().await? {
+            if !summary.readable {
+                continue;
+            }
+            let Some(entry) = self.app.parked_entry(summary.stored_id).await? else {
+                continue;
+            };
+            if entry.sender != *counterparty {
+                continue;
+            }
+            // One that fails the message's own checks is dropped by them, never applied.
+            let Some(stored) = parked_message(&entry, &own) else {
+                continue;
+            };
+            if !matches!(stored.body(), Body::PaymentRequest(_))
+                || self.place_of(&stored).await?.is_none()
+            {
+                continue;
+            }
+            let msg_id = &stored.message().msg_id;
+            let given_up = self
+                .kept_notice(&key::message_notice(counterparty, msg_id))
+                .await?
+                .is_some_and(|notice| notice.keeps_processed());
+            let left_out = self
+                .local_get::<bool>(&key::left_out(counterparty, msg_id))
+                .await?
+                .is_some();
+            let placed = self
+                .stored_note(&key::stored_note(counterparty, msg_id))
+                .await?
+                .is_some_and(|note| note.placed);
+            if !given_up && !left_out && !placed {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether what `stop`, a payee's cancellation or a counterparty's `allowance_end`, names is
     /// stopped already as every payment reads it: by the record this app holds, or by a stop it
     /// keeps for the record (Paykit spec 8.1, 8.3). True as well for a cancellation that stops

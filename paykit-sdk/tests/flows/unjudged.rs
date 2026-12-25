@@ -937,6 +937,8 @@ async fn test_unjudged_stop_kept_while_stored_holds_only_what_it_stops() {
 async fn test_unjudged_stored_message_holds_by_its_kind_not_by_what_it_is_stored_for() {
     // With its sender checked, bob's stored cancellation holds back his payments whatever it
     // is stored for, and his stored request, such as one that waits for room, holds nothing.
+    // The host's question before a new Allowance counts both: once recorded, the request
+    // would be paid under it.
     let reasons = [
         json!("AwaitingAdmission"),
         json!("Quota"),
@@ -967,6 +969,10 @@ async fn test_unjudged_stored_message_holds_by_its_kind_not_by_what_it_is_stored
             s = s
                 .reload_changed(|entry| entry["reason"] = reason.clone())
                 .await;
+            for (contact, waits) in [(s.w.bob_id(), true), (s.w.carol_id(), false)] {
+                let counted = s.wallet.has_unjudged_message_from(&contact).await.unwrap();
+                assert_eq!(counted, waits, "{reason}");
+            }
             let outcome = s.under_allowance(request).await;
             if cancels {
                 let error = outcome.unwrap_err();
