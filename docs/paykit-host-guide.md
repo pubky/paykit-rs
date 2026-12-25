@@ -717,6 +717,10 @@ before the restore counts: each request it covers and each Allowance on the cons
 list waits until the user lets it go on again, also after a clean restore (Paykit
 spec 7.2).
 
+A receipt that installation sent with no answer yet may have been delivered or not.
+The restored app sends none by itself and tells the host once, with
+`NoticeKind::PossiblyDelivered`.
+
 Every restore, in place or into a new store, installs the seen marks the backup
 carries in place of the store's own (Dispatch spec 12.4 "Seen marks"). When some
 were left out, the restore reports `AppEvent::SeenMarksIncomplete` once for each

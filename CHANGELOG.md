@@ -38,6 +38,12 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   confirmation (Paykit spec 6). Before, they were gone.
 - `ReconcileReport::doubtful` lists each open payment a restore left in doubt also
   where the payment method declares that its history survives a restore.
+- `Paykit::restore` no longer refuses a backup in place that holds an offline
+  payment's recording as sent with no answer, where that recording was applied
+  since and the user marked the payment made (Paykit spec 7.2, 8.4).
+- A backup restored in place tells the host of a receipt the installation sent
+  after it whose answer was lost, as one that may have been delivered
+  (`NoticeKind::PossiblyDelivered`). Before, nothing told of it (Paykit spec 7.2).
 
 ## [0.2.0-rc9] - 2026-12-25
 

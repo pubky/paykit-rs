@@ -1043,9 +1043,11 @@ pub(crate) fn restore_paykit_layer(
         compactions.insert(key, receipt);
     }
     let mut open = std::collections::BTreeSet::new();
-    let mut recordings = std::collections::BTreeSet::new();
+    let mut recordings = std::collections::BTreeMap::new();
     let mut receipt_batches = std::collections::BTreeMap::new();
     let mut awaiting_recording = std::collections::BTreeSet::new();
+    // The attempts whose entry is the installation's copy in place of the backup's.
+    let mut kept_here = std::collections::BTreeSet::new();
     let mut journaled = std::collections::BTreeSet::new();
     let mut acknowledged = Vec::new();
     let mut writes = crate::reply_asks::restore(restoring, &binder, &state)?;
@@ -1543,8 +1545,7 @@ pub(crate) fn restore_paykit_layer(
             }
             StateKey::OfflineBatch(attempt) => {
                 state::restored::<[u8; 16]>(&key, &value, &binder).map_err(|_| unread())?;
-                recordings.insert(attempt);
-                writes.push(LocalWrite::Put { key, value });
+                recordings.insert(attempt, LocalWrite::Put { key, value });
                 continue;
             }
             StateKey::ReceiptBatch {
@@ -1557,15 +1558,11 @@ pub(crate) fn restore_paykit_layer(
                     .map_err(|_| unread())?;
                 // The original batch may have finished after this snapshot.
                 let imported = key::receipt_batch(&record, &hash, &msg_id, true).into_bytes();
-                if let Some(previous) = receipt_batches.insert(imported.clone(), value.clone()) {
-                    if previous != value {
-                        return Err(unread());
-                    }
-                } else {
-                    writes.push(LocalWrite::Put {
-                        key: imported,
-                        value,
-                    });
+                if receipt_batches
+                    .insert(imported, value.clone())
+                    .is_some_and(|previous| previous != value)
+                {
+                    return Err(unread());
                 }
                 continue;
             }
@@ -2152,6 +2149,7 @@ pub(crate) fn restore_paykit_layer(
                     .map_err(|_| disagree())?;
                 ended_here = !kept.payment_in_progress();
                 if kept.stands_over(&backup) {
+                    kept_here.insert(attempt);
                     (kept, None)
                 } else {
                     (backup, Some(copy))
@@ -2452,9 +2450,22 @@ pub(crate) fn restore_paykit_layer(
         let value = state::encode(&outcome).map_err(|_| "a payment outcome cannot be written")?;
         writes.push(LocalWrite::Put { key, value });
     }
-    if !recordings.is_subset(&awaiting_recording) {
-        return Err("an offline recording has no matching payment journal entry".into());
+    // The marker of a recording sent goes with an entry that still awaits it. The
+    // installation's copy of an entry, where it stands over the backup's, may have it applied
+    // since, and then there is none.
+    for (attempt, marker) in recordings {
+        if awaiting_recording.contains(&attempt) {
+            writes.push(marker);
+        } else if !kept_here.contains(&attempt) {
+            return Err("an offline recording has no matching payment journal entry".into());
+        }
     }
+    receipt_batches.extend(installed_receipt_batches(restoring, &binder)?);
+    writes.extend(
+        receipt_batches
+            .into_iter()
+            .map(|(key, value)| LocalWrite::Put { key, value }),
+    );
     if acknowledged
         .iter()
         .any(|attempt| !journaled.contains(attempt))
@@ -2563,6 +2574,40 @@ pub(crate) fn restore_paykit_layer(
     writes.push(state::local_put(key::LIST_DISCOVERY, &true).map_err(|e| e.to_string())?);
     keep_installation_stops(restoring, &binder, &mut writes)?;
     Ok(writes)
+}
+
+/// The markers of the receipts the installation a restore in place replaces sent in a batch,
+/// each under the key and with the meaning the backup's own come back with. That batch goes
+/// with the installation, so its receipt may have been delivered or not, which the host is
+/// told (Paykit spec 7.2, "What a restore loses";
+/// [`crate::Paykit::note_imported_receipt_batches`]). A marker is later than the backup's of
+/// the same receipt: a batch only learns that it applied.
+fn installed_receipt_batches(
+    restoring: &Restoring<'_, '_>,
+    binder: &state::Binder<'_>,
+) -> Result<std::collections::BTreeMap<Vec<u8>, Vec<u8>>, String> {
+    let mut batches = std::collections::BTreeMap::new();
+    for prefix in [key::IMPORTED_RECEIPT_BATCHES, key::RECEIPT_BATCHES] {
+        for (at, value) in restoring
+            .previous_local_scan(prefix.as_bytes())
+            .map_err(|_| "the installation's receipt batches cannot be read")?
+        {
+            let Some(StateKey::ReceiptBatch {
+                record,
+                hash,
+                msg_id,
+                ..
+            }) = StateKey::parse(&at)
+            else {
+                return Err("the installation holds an invalid receipt batch key".into());
+            };
+            state::restored::<crate::receipt_delivery::ReceiptBatch>(&at, &value, binder)
+                .map_err(|_| "the installation holds a receipt batch that doesn't verify")?;
+            let imported = key::receipt_batch(&record, &hash, &msg_id, true);
+            batches.insert(imported.into_bytes(), value);
+        }
+    }
+    Ok(batches)
 }
 
 /// The installation's protective state, which an older backup restored in place can

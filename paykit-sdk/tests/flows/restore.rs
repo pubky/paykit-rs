@@ -5202,6 +5202,76 @@ async fn test_restore_fresh_store_keeps_an_issued_receipt_without_assuming_deliv
 }
 
 #[tokio::test]
+async fn test_restore_in_place_tells_of_a_receipt_whose_answer_was_lost() {
+    // The shop credits a payment after its backup, and the answer to the batch with the
+    // receipt is lost. The backup restored in place knows of no receipt, and the kept batch
+    // goes with the installation: the host is told once that the receipt may have been
+    // delivered, as where the backup holds the batch, and nothing sends it by itself
+    // (Paykit spec 7.2).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let storage = store();
+    let mut shop = w
+        .join_with(
+            &w.bob,
+            "shop",
+            AppScopes::new().request().build().unwrap(),
+            PaykitConfig::default(),
+            Arc::clone(&storage),
+        )
+        .await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    shop.receive(None).await.unwrap();
+    let record = shop.payee_activity().await.unwrap()[0].record;
+    let backup = shop.backup().await.unwrap();
+    w.bob
+        .dispatch()
+        .fail_next(pubky_dispatch_client::testing::Fault::LoseAnswer {
+            path: "/ops".into(),
+        });
+    let kept = shop
+        .confirm_payment(&record)
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    let queued = shop.app().queued_messages("paykit").await.unwrap();
+    let receipt = queued.iter().find(|m| m.kept_batch == Some(kept)).unwrap();
+    drop(shop);
+    let mut shop = Paykit::restore(
+        w.env(&w.bob, storage),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        shop.receive(None).await.unwrap();
+        shop.flush().await.unwrap();
+    }
+    let notices = shop.notices().await.unwrap();
+    let told: Vec<_> = notices
+        .iter()
+        .filter(|notice| notice.msg_id.as_deref() == Some(receipt.msg_id.as_str()))
+        .collect();
+    let [notice] = told.as_slice() else {
+        panic!("expected one notice about the receipt: {notices:?}");
+    };
+    assert_eq!(notice.kind, paykit_sdk::NoticeKind::PossiblyDelivered);
+    assert_eq!(notice.message_hash, Some(receipt.hash));
+    wallet.receive(None).await.unwrap();
+    assert!(wallet.request(&request).await.unwrap().receipt.is_none());
+}
+
+#[tokio::test]
 async fn test_an_unanswered_receipt_keeps_its_batch_id_when_saving_the_application_fails() {
     use pubky_dispatch_client::store::{Fault, FaultStore};
 

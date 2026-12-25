@@ -764,6 +764,88 @@ async fn test_offline_public_payment_with_a_recording_marker_takes_no_uninterrup
     in_place_restore_after_a_submitted_recording(false).await;
 }
 
+#[tokio::test]
+async fn test_offline_public_queued_recording_since_settled_by_the_user_restores_in_place() {
+    // The backup holds the recording of an offline payment as sent with no answer. Since
+    // then it was applied, and the user marked the payment made while no claim showed it, as
+    // after a provider loss. Restored in place, the installation's copy stands, so the
+    // backup's recording has nothing left to record: its marker goes, and nothing is recorded
+    // or paid again (Paykit spec 7.2, 8.4).
+    use paykit_sdk::{Paykit, Rail};
+    use pubky_dispatch_client::app::LocalWrite;
+    use pubky_dispatch_client::testing::Fault;
+    use std::sync::Arc;
+    let world = World::new();
+    let storage = store();
+    let mut wallet = world
+        .wallet_with("wallet", Arc::clone(&storage), PaykitConfig::default())
+        .await;
+    let _shop = shop_with_endpoint(&world).await;
+    wallet.receive(None).await.unwrap();
+    world.router.remove(world.alice.origin());
+    let id = wallet
+        .pay_without_request(payment(&world))
+        .await
+        .outcome
+        .unwrap()
+        .attempt_id();
+    world
+        .router
+        .add_dispatch(world.alice.origin(), world.alice.dispatch());
+    for _ in 0..2 {
+        world.alice.dispatch().fail_next(Fault::LoseAnswer {
+            path: "/ops".into(),
+        });
+    }
+    wallet.resume_payments().await.unwrap();
+    let marker = format!("off/{}", id.to_text()).into_bytes();
+    let at = format!("j/{}", id.to_text()).into_bytes();
+    let held =
+        async |app: &Paykit, key: &[u8]| app.app().protocol_get("paykit", key).await.unwrap();
+    assert!(held(&wallet, &marker).await.is_some());
+    let backup = wallet.backup().await.unwrap();
+    wallet.resume_payments().await.unwrap();
+    assert!(held(&wallet, &marker).await.is_none());
+    let mut entry: serde_json::Value =
+        serde_json::from_slice(&held(&wallet, &at).await.unwrap()).unwrap();
+    assert_eq!(entry["d"]["offline"], "Applied");
+    entry["d"]["restored"] = true.into();
+    entry["d"]["user_paid"] = true.into();
+    wallet
+        .app_mut()
+        .protocol_commit(
+            "paykit",
+            &[LocalWrite::Put {
+                key: at.clone(),
+                value: serde_json::to_vec(&entry).unwrap(),
+            }],
+        )
+        .await
+        .unwrap();
+    drop(wallet);
+    let mut restored = Paykit::restore(
+        world.env(&world.alice, storage),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&world.rail) as Arc<dyn Rail>,
+        world.timer(),
+    )
+    .await
+    .unwrap();
+    assert!(held(&restored, &marker).await.is_none());
+    let kept: serde_json::Value =
+        serde_json::from_slice(&held(&restored, &at).await.unwrap()).unwrap();
+    assert_eq!(kept["d"]["offline"], "Applied");
+    assert_eq!(kept["d"]["user_paid"], true);
+    restored.receive(None).await.unwrap();
+    restored.reconcile().await.unwrap();
+    restored.finish_restore().await.unwrap();
+    restored.resume_payments().await.unwrap();
+    assert_eq!(restored.payments().await.unwrap()[0].stage, Stage::Finished);
+    assert_eq!(world.rail.executions(&id), 1);
+    assert_eq!(world.rail.pay_calls(&id), 1);
+}
+
 /// An offline public payment is in a backup as awaiting its recording; then the
 /// installation submits that recording, its answer arriving where `answered` (the
 /// installation's entry `Applied`), or never, leaving the installation's recording marker
