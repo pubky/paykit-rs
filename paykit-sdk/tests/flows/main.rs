@@ -38,6 +38,7 @@ mod list_delivery;
 mod list_offers;
 mod list_reads;
 mod list_renewals;
+mod lists_never_sent;
 mod lists_waiting;
 mod local_state;
 mod local_version;

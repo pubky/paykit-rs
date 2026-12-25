@@ -6,8 +6,8 @@ use crate::common::{
     endpoint, inject_raw_value, receive_and_send, share_keys, store, World, BOB_ORIGIN, HOUR_MS,
 };
 use crate::publishing::{
-    ask_shop, give_up_withdrawal, lists_signed_to, offered, pays, published, request_list,
-    reusable, target, version, HALF_LIFETIME_MS, RENEWALS_PER_RECEIVE,
+    ask_shop, give_up_withdrawal, lists_signed_to, offered, pays, proof_naming, published,
+    request_list, reusable, target, unknown_list, version, HALF_LIFETIME_MS, RENEWALS_PER_RECEIVE,
 };
 use paykit_lib::bodies::{ListEndpoint, PRIVATE_LIST_MAX_AGE_MS};
 use paykit_lib::records::ListPublicationRecord;
@@ -18,6 +18,7 @@ use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::error::TransportError;
 use pubky_dispatch_client::testing::{Fault, Router, ScriptedDispatch};
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport};
+use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::json::MAX_INT;
 use pubky_dispatch_core::ops::{Condition, OpKind};
 use pubky_dispatch_core::records::Inbox;
@@ -768,6 +769,217 @@ async fn test_list_renewals_pass_over_counters_with_no_version_left() {
     assert_eq!(w.record_writes(&w.bob, &healthy), 2);
     for key in last {
         assert_eq!(w.record_writes(&w.bob, &key), 3);
+    }
+}
+
+#[tokio::test]
+async fn test_list_answer_replaces_a_given_up_list_once_for_an_older_version() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Ended {
+        /// No try of it was made.
+        Undelivered,
+        /// A try got no answer.
+        Unknown,
+        /// A try got no answer, and a proof shows later that it arrived.
+        Proved,
+    }
+    for ended in [Ended::Undelivered, Ended::Unknown, Ended::Proved] {
+        let w = World::new();
+        let mut buyer = w.wallet("wallet").await;
+        let payer = buyer.identity();
+        let mut shop = w.shop().await;
+        let publisher = shop.app_id();
+        shop.app_mut().invite(&payer).await.unwrap();
+        shop.publish_list_to(payer, offered("lno1first"))
+            .await
+            .unwrap();
+        // The older version was answered once, by one that arrived.
+        request_list(&mut buyer, &mut shop, publisher, Some(version(1))).await;
+        assert_eq!(published(&shop, &buyer).await.len(), 2);
+
+        if ended == Ended::Undelivered {
+            shop.app_mut().hold_queued(&payer).await.unwrap();
+            shop.publish_list_to(payer, offered("lno1changed"))
+                .await
+                .unwrap();
+            let list = shop
+                .app()
+                .queued_messages("paykit")
+                .await
+                .unwrap()
+                .remove(0);
+            assert!(shop
+                .app_mut()
+                .withdraw_message("paykit", &list.msg_id)
+                .await
+                .unwrap());
+            shop.app_mut().release_queued(&payer).await.unwrap();
+        } else {
+            unknown_list(&w, &mut shop, payer, async |shop| {
+                shop.publish_list_to(payer, offered("lno1changed"))
+                    .await
+                    .unwrap();
+            })
+            .await;
+        }
+        shop.receive(None).await.unwrap();
+        if ended == Ended::Proved {
+            proof_naming(&w, publisher, Some(version(3)), "t1");
+            shop.receive(None).await.unwrap();
+        }
+        let (answer, key) = unknown_list(&w, &mut shop, payer, async |shop| {
+            ask_shop(&w, shop, Some(version(1)));
+            receive_and_send(shop).await;
+        })
+        .await;
+        assert_eq!(answer.counter, 4, "{ended:?}");
+        // That answer is given up too: the payer's word brings no further one.
+        for elapsed in [HOUR_MS, 24 * HOUR_MS] {
+            w.clock.advance_ms(elapsed);
+            ask_shop(&w, &shop, Some(version(1)));
+            receive_and_send(&mut shop).await;
+            assert_eq!(w.record_writes(&w.bob, &key), 4, "{ended:?}");
+        }
+        // The app's own next list goes.
+        shop.publish_list_to(payer, offered("lno1next"))
+            .await
+            .unwrap();
+        assert_eq!(w.record_writes(&w.bob, &key), 5, "{ended:?}");
+    }
+}
+
+/// The newest version arrived, but the client sends it no more: the requests that wait for it
+/// to go again get a newer version.
+#[tokio::test]
+async fn test_list_answer_replaces_a_list_the_client_sends_no_more() {
+    for refused in [true, false] {
+        let w = World::new();
+        let mut buyer = w.wallet("wallet").await;
+        let payer = buyer.identity();
+        let mut shop = w.shop().await;
+        let publisher = shop.app_id();
+        shop.app_mut().invite(&payer).await.unwrap();
+        for offer in ["lno1first", "lno1second"] {
+            shop.publish_list_to(payer, offered(offer)).await.unwrap();
+        }
+        let sent = published(&shop, &buyer).await;
+        let key = shop.app().record_key(&target(&shop, &payer, 1)).unwrap();
+        if refused {
+            // The payer's Dispatch refuses the repeat for good.
+            w.alice.dispatch().fail_next(Fault::Error {
+                path: "/inbox".into(),
+                code: ErrorCode::BadRequest,
+                current: serde_json::Value::Null,
+            });
+            request_list(&mut buyer, &mut shop, publisher, Some(version(1))).await;
+        } else {
+            // The app gave up a repeat of its own, so the client makes no other.
+            shop.app_mut().hold_queued(&payer).await.unwrap();
+            shop.app_mut().resend(&sent[1].id).await.unwrap();
+            assert!(shop
+                .app_mut()
+                .withdraw_message("paykit", &sent[1].id)
+                .await
+                .unwrap());
+            shop.app_mut().release_queued(&payer).await.unwrap();
+        }
+        w.clock.advance_ms(HOUR_MS);
+        request_list(&mut buyer, &mut shop, publisher, Some(version(1))).await;
+        receive_and_send(&mut shop).await;
+        let answered = published(&shop, &buyer).await;
+        assert_eq!(answered.len(), 3, "refused {refused}: {answered:?}");
+        assert_eq!(answered[2].version, version(3));
+        assert!(!answered[2].withdrawn);
+        // Once: a later receive has nothing more to answer.
+        w.clock.advance_ms(HOUR_MS);
+        receive_and_send(&mut shop).await;
+        assert_eq!(w.record_writes(&w.bob, &key), 3);
+    }
+}
+
+/// The version before the newest went again, and the newest was given up before it left the app.
+/// What is known of that repeat says nothing of the newest: it stays undelivered, so it is
+/// renewed without the user (Paykit spec 8.4, "Publishing"; 9).
+#[tokio::test]
+async fn test_list_given_up_unsent_after_a_repeat_stays_undelivered() {
+    for single_use in [false, true] {
+        let w = World::new();
+        let mut buyer = w.wallet("wallet").await;
+        let payer = buyer.identity();
+        let mut shop = w.shop().await;
+        let publisher = shop.app_id();
+        shop.app_mut().invite(&payer).await.unwrap();
+        for offer in ["lno1first", "lno1second"] {
+            shop.publish_list_to(payer, offered(offer)).await.unwrap();
+        }
+        w.clock.advance_ms(HOUR_MS);
+        request_list(&mut buyer, &mut shop, publisher, Some(version(1))).await;
+        assert_eq!(published(&shop, &buyer).await[1].repeats, 1);
+
+        shop.app_mut().hold_queued(&payer).await.unwrap();
+        let mut set = offered("lno1second");
+        if single_use {
+            set = offered("lno1once");
+            set.values_mut()
+                .for_each(|endpoint| endpoint.single_use = true);
+            shop.publish_list_to(payer, set.clone()).await.unwrap();
+        } else {
+            // The payer names the second version as used, and its word brings the third.
+            ask_shop(&w, &shop, Some(version(2)));
+            shop.receive(None).await.unwrap();
+        }
+        let queued = shop.app().queued_messages("paykit").await.unwrap();
+        let [newest] = queued.as_slice() else {
+            panic!("expected the third version alone: {queued:?}")
+        };
+        assert!(shop
+            .app_mut()
+            .withdraw_message("paykit", &newest.msg_id)
+            .await
+            .unwrap());
+        shop.app_mut().release_queued(&payer).await.unwrap();
+        for _ in 0..2 {
+            ask_shop(&w, &shop, Some(version(1)));
+            receive_and_send(&mut shop).await;
+            assert_eq!(delivery_of(&shop, payer).await, "undelivered");
+        }
+        shop.publish_list_to(payer, set).await.unwrap();
+        w.clock.advance_ms(HALF_LIFETIME_MS + 1);
+        receive_and_send(&mut shop).await;
+        let key = shop.app().record_key(&target(&shop, &payer, 1)).unwrap();
+        let signed = if single_use { 3 } else { 4 };
+        assert_eq!(w.record_writes(&w.bob, &key), signed);
+    }
+}
+
+/// What `shop` keeps of the delivery of the version it signed last for `payer`.
+async fn delivery_of(shop: &Paykit, payer: [u8; 32]) -> String {
+    let key = format!("lres/{}", pubky_dispatch_core::enc::b64(&payer));
+    let held = shop.app().protocol_scan("paykit", key.as_bytes()).await;
+    let [(_, value)] = <[_; 1]>::try_from(held.unwrap()).unwrap();
+    let held: serde_json::Value = serde_json::from_slice(&value).unwrap();
+    held["d"]["delivery"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn test_list_answer_repeats_an_available_list_without_issuing_another() {
+    let w = World::new();
+    let mut buyer = w.wallet("wallet").await;
+    let payer = buyer.identity();
+    let mut shop = w.shop().await;
+    let publisher = shop.app_id();
+    shop.app_mut().invite(&payer).await.unwrap();
+    for offer in ["lno1first", "lno1second"] {
+        shop.publish_list_to(payer, offered(offer)).await.unwrap();
+    }
+    let mut expected = published(&shop, &buyer).await;
+    let key = shop.app().record_key(&target(&shop, &payer, 1)).unwrap();
+    for (elapsed, repeats) in [(1, 1), (HOUR_MS - 1, 1), (1, 2)] {
+        w.clock.advance_ms(elapsed);
+        request_list(&mut buyer, &mut shop, publisher, Some(version(1))).await;
+        expected.last_mut().unwrap().repeats = repeats;
+        assert_eq!(published(&shop, &buyer).await, expected);
+        assert_eq!(w.record_writes(&w.bob, &key), 2);
     }
 }
 
