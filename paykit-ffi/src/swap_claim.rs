@@ -157,6 +157,10 @@ impl NativeWallet {
     ///
     /// Refused with `RetryLater` while the record can't be read and trusted, holds no lockup, or
     /// the wallet's own `identity.json` can't be confirmed, and while the wallet reconciles.
+    /// Without `user_confirmed` the attempt is an automatic one, so the call is refused as well,
+    /// also for a claim held already, while the device clock is off the service's by more than
+    /// the tolerance (Dispatch spec 10.1). The claim stays held: call again once the clock is
+    /// right.
     pub async fn swap_take_claim(
         &self,
         provider: String,
