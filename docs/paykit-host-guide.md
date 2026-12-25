@@ -1016,6 +1016,15 @@ messages already read. The wait ends once the counterparty's servers answer and 
 judged the message. While they can't be reached, the wallet drops a message whose sender it
 couldn't check 21 days after it was accepted.
 
+The answer also counts a stored request of theirs that the wallet still means to record, whatever
+it waits for. It ends once the request is recorded or given up. A missing scope key ends the wait
+at the latest 21 days after the request was accepted. After a refused write it is about 30 days,
+longer while the wallet's records aren't listed yet or a write without an answer may still land. A
+request the wallet can't process yet, as when its storage fails, its block list isn't read or its
+own certificate is refused, waits until that is over. So hold back only the Allowances of a
+counterparty with the answer `true`. A `receive` that reports `scope_keys_awaited`, a refused
+certificate or a deferred message is no reason to hold back the Allowances of others.
+
 A wallet with `paykit_allowance` can read another app’s pending record on its
 account. `PendingAllowanceRecord::read` and `bind` check the signed parties,
 proposal and physical key (Paykit wire 5.4). An unreadable or flagged value
@@ -1227,7 +1236,7 @@ read or believed: show no amount then, not zero. It is for display;
 | `AllowanceStatus::Proposed` | The proposal awaits an answer. |
 | `AllowanceStatus::Accepted` | A stored acceptance is visible. Payments funded by this Allowance require its executor. |
 | `AllowanceStatus::Rejected` | The recipient rejected the proposal. |
-| `AllowanceStatus::Ended` | Show that the Allowance stopped or was withdrawn. |
+| `AllowanceStatus::Ended` | Show that the Allowance stopped or was withdrawn. While `end_not_recorded` is set, show that it is being ended: the user's end isn't recorded yet. This wallet pays nothing under it; another of the user's wallets that executes it may still pay until then. This wallet records the end by itself at a later `receive` or `resume_payments`, also after `end_allowance` failed. Ask the user nothing. |
 | `AllowanceStatus::Conflicted` | Show that the competing proposals or replies prevent further use. |
 | `AllowanceStatus::AwaitingConflictCheck` | The wallet retained possible conflict evidence after placement expired. Keep this Allowance on hold while the wallet checks its record. The check may never settle: the user can end an accepted Allowance meanwhile with `end_allowance`. |
 
@@ -2146,7 +2155,7 @@ The method declares `payment_time_tolerance_ms` with its declaration. The payee 
 | `Refusal::PaymentTimeOutside` | The payment method verified the payment, but at a time the request doesn't allow: before the request less the method's declared tolerance, or past its payment deadline or its destination's or rates' validity. Nothing is credited or receipted, and nothing is recorded: the request stays `ProofReceived`, and `verify_payment` or `confirm_payment` refuses the same way again. Show the funds as received and the request as unpaid, for the user to settle with the payer. |
 | `Refusal::SettlementBucketFull` | A wallet shows the payment as received but unconfirmed and asks nothing. Only a shop operator should authorize a receipt without a mark through `ReceiptDetails::with_unmarked_credit_confirmed`. |
 | `Refusal::Subscribed` | Show that the recurring request is already accepted. |
-| `Refusal::AlreadyAccepted` | Nothing was recorded or sent. The one-time request or the Allowance proposal is accepted already, by this app or another own app: offer to cancel the request (`cancel_request`) or to end the Allowance (`end_allowance`). |
+| `Refusal::AlreadyAccepted` | No answer was recorded or sent. A rejection may still have set `manual_only`, where an automatic payment of the request was waiting: nothing automatic follows then. The one-time request or the Allowance proposal is accepted already, by this app or another own app: offer to cancel the request (`cancel_request`) or to end the Allowance (`end_allowance`). |
 | `Refusal::NotSubscribed` | Wait until the payer accepts the recurring request. From `period_destination_preview`: what the period is paid to, or its rate, comes only after the user accepts. |
 | `Refusal::ManualOnly` | Not this automatic payer's to pay. An occurrence marked to be paid by hand only: no wallet's policy and no Allowance's executor pays it; leave it for the user. From `pay_period_automatically`, a Billing Period funded under an Allowance: leave it for that Allowance's executor (`pay_period_under_allowance`). From `pay_period_under_allowance`, a Billing Period funded under no Allowance: leave it for the wallet's own policy or the user. |
 | `Refusal::NotAutomatic` | Show why this payment can't be made automatically: the window or dated subscription, or, under an Allowance, a request outside its terms, a lifetime limit used up with nothing reserved that could come back, or an Allowance that expired after the payment was reserved and before its first handoff. An Allowance set up before a provider loss and never granted here gets its own reason: it can't be granted now, so the user ends it and sets up a new one. An obligation with an earlier attempt that isn't settled, and that a confirmed resume counted spent or that may be another installation's, is held from automatic payment too. After a restore or a missed item, a request that may be an old one sent again gets its own reason too, for its payment and for a recurring request's acceptance under an Allowance (`manual_only` on the request, [Restoring a backup](#restoring-a-backup)). It is final for automatic payment, except that the attempt that may be another installation's stops holding it once the executor's own payment method says that attempt failed; the user may still pay or accept by hand. |
@@ -2282,7 +2291,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `allowance_not_resumed_after_restore` | `HeldForUserReason::AllowanceNotResumedAfterRestore` | `NeedsUser` | After a restore this installation can't account for the Allowance's attempts since the backup, or a provider loss came since the Allowance's grant. Read `allowance_resume(record)` (`allowanceResume` in the wallet bindings): where a resume is offered, show its figures and confirm it on the user's confirmation (Resuming an Allowance after a restore or a provider loss). Where it isn't, show the reason: the user ends the Allowance and sets up a new one, or pays by hand. Don't ask the user to confirm the Allowance itself. |
 | `allowance_execution_held` | `HeldForUserReason::AllowanceExecutionHeld` | `NeedsUser` | This app's execution of the Allowance is held, as the message names: take it up with `resumeAllowanceExecutor` where this app should execute it, show the Allowance record for the user to confirm, or offer payment by hand. |
 | `recovery_needed` | a `RecoveryReason` the bindings don't know | `Recovery` | Show `reason()` and follow the recovery steps. |
-| `already_accepted` | `Refusal::AlreadyAccepted` | `NotSent` | The one-time request or the Allowance proposal is accepted already: offer to cancel the request or to end the Allowance. |
+| `already_accepted` | `Refusal::AlreadyAccepted` | `NotSent` | The one-time request or the Allowance proposal is accepted already: offer to cancel the request or to end the Allowance. After a rejection, read the request again: `manual_only` may be set. |
 | `usage` | `Refusal::Usage` | `NotSent` | Provisional. A value given breaks a Paykit rule: fix the call. |
 | `message_too_large` | `Refusal::MessageTooLarge` | `NotSent` | The message would be over the 16 KiB its recipient takes: shorten what the call was given, such as a request's metadata, endpoints or rates, a reason, a receipt's metadata, or the asset of a payment without a request. |
 | `not_automatic` | `Refusal::NotAutomatic` | `Permanent` | Provisional. Not paid or accepted automatically: the user can still pay or accept it by hand. |
