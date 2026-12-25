@@ -5927,44 +5927,31 @@ async fn test_blocked_flush_reports_a_store_failure_raising_the_floor() {
 }
 
 #[tokio::test]
-async fn test_blocked_list_waits_under_a_renewal_paykit_refuses() {
+async fn test_blocked_changes_need_the_manage_contacts_scope() {
+    // The wallet's certificate holds `lists.manage`, as beside another protocol's scope, and no
+    // `paykit_manage_contacts`: the permission alone changes no list in Paykit (Paykit spec
+    // 3.1, 3.2).
     let w = World::new();
-    let mut shop = w.shop().await;
-    shop.app_mut().invite(&w.alice_id()).await.unwrap();
-    let _wallet = w.wallet("wallet").await;
-    shop.app_mut().hold_queued(&w.alice_id()).await.unwrap();
-    shop.publish_list_to(w.alice_id(), crate::publishing::offered("lno1first"))
-        .await
-        .unwrap();
-    let list = verdicts(&shop)
-        .await
-        .into_iter()
-        .find(|(kind, ..)| kind == "paykit.private_payment_list")
-        .unwrap()
-        .1;
-    assert_eq!(verdict(&shop, &list).await, Some(true));
-    // Renewed without a permission its scopes need, which its app refuses: the list
-    // doesn't go (Paykit spec 3.1 to 3.3, 7.2).
-    let scopes = AppScopes::new().request().build().unwrap();
-    let app_id = shop.app_id();
-    let old = shop.app().cert().clone();
-    let refused = crate::certificate::renew_for(
-        &w,
-        &w.bob,
-        "shop",
-        app_id,
-        &crate::certificate::refused(scopes.clone()),
-        1_000,
-    );
-    crate::certificate::list_for(&w.bob, app_id, &old, &refused);
-    shop.receive(None).await.unwrap();
-    assert!(shop.certificate_refused().is_some());
-    assert_eq!(verdict(&shop, &list).await, Some(false));
-    // Renewed again with one that passes, it goes.
-    let passing = crate::certificate::renew_for(&w, &w.bob, "shop", app_id, &scopes, 2_000);
-    crate::certificate::list_for(&w.bob, app_id, &refused, &passing);
-    shop.receive(None).await.unwrap();
-    assert_eq!(verdict(&shop, &list).await, Some(true));
+    let mut scopes = AppScopes::new().pay().build().unwrap();
+    scopes.permissions = pubky_dispatch_core::scopes::Permission::ALL.to_vec();
+    let mut wallet = w.join(&w.alice, "wallet", scopes).await;
+    wallet.receive(None).await.unwrap();
+    let tip = w.alice.dispatch().tip_seq();
+    for refused in [
+        wallet.block(&w.bob_id()).await,
+        wallet.unblock(&w.bob_id()).await,
+    ] {
+        assert!(
+            matches!(
+                &refused,
+                Err(paykit_sdk::PaykitError::Refused(Refusal::ScopeMissing(scope)))
+                    if scope == "paykit_manage_contacts"
+            ),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(w.alice.dispatch().tip_seq(), tip);
+    assert!(wallet.blocked_counterparties().await.unwrap().is_empty());
 }
 
 /// Renew `signer`'s app `name`, `app`, to `scopes`, `after_ms` from now, and take it, then

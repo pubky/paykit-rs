@@ -98,10 +98,6 @@ pub struct WalletReceiveReport {
     pub resends: u64,
     /// A recovery ask waits because its sender certificate lacks `paykit_contacts`.
     pub resend_refused: Option<Arc<PaymentRefusal>>,
-    /// The app's certificate fails Paykit's checks, as `Paykit::certificate_refused` gives it:
-    /// the read went on, holding Paykit's entries unprocessed, and none of the Paykit steps after
-    /// it ran.
-    pub certificate_refused: Option<Arc<PaymentRefusal>>,
     /// The wallet's required listing under a new certificate or after a missed feed is
     /// incomplete.
     pub records_unlisted: Option<String>,
@@ -282,7 +278,6 @@ fn receive_report(
         },
         resends: s.resends,
         resend_refused: s.resend_refused.map(|r| Arc::new(PaymentRefusal(r))),
-        certificate_refused: s.certificate_refused.map(|r| Arc::new(PaymentRefusal(r))),
         records_unlisted: s.records_unlisted,
         scope_keys_awaited: s.scope_keys_awaited,
         key_epochs_awaited: s.key_epochs_awaited,

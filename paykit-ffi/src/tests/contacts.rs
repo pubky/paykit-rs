@@ -3,6 +3,7 @@
 
 use super::{
     method::Account,
+    refusal::categorized,
     storage::DeviceStore,
     wallet::{enrolled_wallet, host, run},
     TestResult,
@@ -142,23 +143,20 @@ async fn contacts_require_manage_scope(world: &World) -> TestResult {
     let peer = world.identity("scoped-peer")?.public();
     // Reading the allow list succeeds with `paykit_contacts`.
     assert!(pay_only.allow_list().await?.peers.is_empty());
-    // Managing contacts fails with `NotSent` (`client_usage`) without `paykit_manage_contacts`.
-    assert!(matches!(
+    // Without `paykit_manage_contacts` every change asks for the scope (Paykit spec 3.1).
+    for refused in [
         pay_only.keep_peer(peer.into()).await,
-        Err(WalletError::NotSent { .. })
-    ));
-    assert!(matches!(
         pay_only.remove_kept_peer(peer.into()).await,
-        Err(WalletError::NotSent { .. })
-    ));
-    assert!(matches!(
         pay_only.remove_reply(peer.into()).await,
-        Err(WalletError::NotSent { .. })
-    ));
-    assert!(matches!(
         pay_only.block(peer.into()).await,
-        Err(WalletError::NotSent { .. })
-    ));
+        pay_only.unblock(peer.into()).await,
+    ] {
+        let (category, failure) = refused.err().and_then(categorized).ok_or("not refused")?;
+        assert_eq!(
+            (category, failure.code().as_str()),
+            ("needs_user", "scope_missing")
+        );
+    }
     pay_only.shutdown().await?;
     Ok(())
 }

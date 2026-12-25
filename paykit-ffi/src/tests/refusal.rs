@@ -653,7 +653,6 @@ fn every_refusal_kind() -> Vec<RefusalKind> {
         RefusalKind::Usage,
         RefusalKind::MessageTooLarge,
         RefusalKind::RecordHeld,
-        RefusalKind::CertificateRefused,
         RefusalKind::DispatchUnavailable,
         RefusalKind::Unknown,
     ];
@@ -718,7 +717,6 @@ fn every_refusal_kind() -> Vec<RefusalKind> {
             | K::Usage
             | K::MessageTooLarge
             | K::RecordHeld
-            | K::CertificateRefused
             | K::DispatchUnavailable
             | K::Unknown => {}
         }
@@ -1310,7 +1308,6 @@ fn test_wallet_errors_context_carries_no_outside_text() {
         // The SDK builds these from what the Dispatch or the network said.
         PaykitError::Refused(Refusal::DispatchUnavailable(text())),
         PaykitError::Refused(Refusal::IdentityUnavailable(text())),
-        PaykitError::Refused(Refusal::CertificateRefused(text())),
         PaykitError::Refused(Refusal::AttemptFailed(Box::new(Refusal::HeldForUser(
             paykit_sdk::HeldForUserReason::DispatchClient(text()),
         )))),
