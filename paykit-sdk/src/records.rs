@@ -1466,7 +1466,7 @@ mod own_message_tests {
         let request = body(text("requests.rs"), "send_request_inner");
         assert!(request.contains("self.own_copy(&signed)"));
         assert!(request.contains(".queue(signed)"));
-        let answer = body(text("requests.rs"), "answer_request");
+        let answer = body(text("requests.rs"), "record_answer");
         assert!(answer.contains("self.own_copy(&signed)"));
         assert!(answer.contains("self.queue_activity_write(signed, &target, Some(write),"));
         let receipt = body(text("requests.rs"), "confirm_payment_with_inner");
