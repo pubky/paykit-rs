@@ -517,6 +517,7 @@ fn every_refusal_kind() -> Vec<RefusalKind> {
                 early_pin: false,
                 before_loss: None,
                 unverified_history: false,
+                may_be_moved: false,
                 claim_deleted_by_age: false,
             }),
         },

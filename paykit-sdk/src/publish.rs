@@ -2026,7 +2026,6 @@ mod tests {
 
     fn record(publication: &ListPublicationRecord, writer: [u8; 16]) -> SharedRecord {
         SharedRecord {
-            may_be_deleted: false,
             deleted: false,
             key: [4; 32],
             collection: COLLECTION.into(),
@@ -2045,6 +2044,7 @@ mod tests {
             doubtful: false,
             flagged: false,
             not_taken: false,
+            may_be_deleted: false,
             different_write_at_held_version: false,
             divergent: false,
         }
