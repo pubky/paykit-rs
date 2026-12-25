@@ -7701,8 +7701,9 @@ impl Paykit {
     /// request record, or the payment's own record, are read again and every check before a
     /// handoff is made anew. An attempt that can no longer end in a handoff, such as one
     /// whose request was cancelled or rejected, whose payment deadline has passed, whose
-    /// Allowance has ended, or that no longer fits before its orphan age, is written `failed`
-    /// and refused as [`Refusal::AttemptFailed`]; nothing is paid and no acceptance is sent.
+    /// Private Payment List the payee withdrew since, whose Allowance has ended, or that no
+    /// longer fits before its orphan age, is written `failed` and refused as
+    /// [`Refusal::AttemptFailed`]; nothing is paid and no acceptance is sent.
     /// A request held after a restore or a `missed` item since the attempt is refused as
     /// [`Refusal::HeldAfterRestore`], the attempt left waiting, until the user confirms it
     /// ([`Paykit::confirm_possibly_cancelled`]).
@@ -11053,7 +11054,9 @@ impl Paykit {
     /// (`crate::floor`, whatever the record holds: another app may have opened it before it
     /// held the floor): the request is paid only by hand, and a repeat is an automatic
     /// payment (Paykit spec 8.1, 8.3), so the attempt stays open and the user's payment
-    /// method's history or a receipt settles it. A payment without a request has nothing a payee cancels.
+    /// method's history or a receipt settles it. A payment without a request has nothing a
+    /// payee cancels, but any payment to a Private Payment List is withheld once the payee
+    /// withdrew that list ([`Paykit::list_withdrawn`]).
     async fn repeat_withheld(&mut self, entry: &JournalEntry) -> Result<bool> {
         // The obligation is known paid: nothing is repeated before money moves again.
         if self.obligation_known_paid(entry).await? {
@@ -11062,6 +11065,9 @@ impl Paykit {
         // An earlier-generation handoff is never repeated after a provider loss
         // (Paykit spec 7.3).
         if self.handed_off_before_loss(entry).await? {
+            return Ok(true);
+        }
+        if self.list_withdrawn(entry).await? {
             return Ok(true);
         }
         // A repeat is an automatic payment, whoever started the attempt: none while a message
@@ -11674,7 +11680,8 @@ impl Paykit {
     /// ([`Paykit::obligation_known_paid`]), the claim shows another attempt `done` or an
     /// earlier attempt's payment-method history answers it paid (Paykit spec 7.1), the
     /// method's longest time no longer fits before the attempt's orphan age, its payment
-    /// deadline has passed by the device clock or the highest service time verified, its
+    /// deadline has passed by the device clock or the highest service time verified, the
+    /// payee withdrew the Private Payment List it pays ([`Paykit::list_withdrawn`]), its
     /// Allowance has ended or expired, an automatic Billing Period's automatic window has
     /// passed, or the request record or the payment's own record, read again, holds a
     /// payment, a rejection, a cancellation or, for an attempt the user did not start,
@@ -11806,6 +11813,11 @@ impl Paykit {
         ) {
             return ended(Refusal::Destination(why));
         }
+        if self.list_withdrawn(entry).await? {
+            return ended(Refusal::Destination(
+                "Paykit spec 8.4: the payee withdrew its Private Payment List".into(),
+            ));
+        }
         if allowance_expired(entry, now, self.service_time()) {
             return ended(Refusal::NotAutomatic(
                 "the Allowance expired before handoff".into(),
@@ -11844,6 +11856,36 @@ impl Paykit {
             ));
         }
         Ok(None)
+    }
+
+    /// Whether this app holds a withdrawal of the Private Payment List `entry` pays: an empty
+    /// newer list of the same payee app, in its `payment_lists` record or held aside
+    /// ([`Paykit::held_lists`]). It stops payments to endpoints the payee no longer wants paid
+    /// (Paykit spec 7.2, 8.4). A newer list with other endpoints stops none already started:
+    /// renewals and answers offer new payloads too. One kept over a divergent record needs no
+    /// look here: that record's pause withholds the payment. Judged with no request.
+    async fn list_withdrawn(&self, entry: &JournalEntry) -> Result<bool> {
+        let paid = &entry.destination;
+        let Some(version) = paid.list_version else {
+            return Ok(false);
+        };
+        let withdraws = |list: &StoredMessage| {
+            list.sender() == entry.payee
+                && list.message().from.app_id == paid.app_id
+                && matches!(list.body(), Body::PrivatePaymentList(list)
+                    if list.version > version && list.payment_endpoints.is_empty())
+        };
+        let installed = self.lists_of(&entry.payee).await?;
+        if installed.iter().any(|record| withdraws(&record.list)) {
+            return Ok(true);
+        }
+        let own = self.identity();
+        let held = self
+            .local_scan_readable::<KeptMessage>(key::HELD_LISTS)
+            .await?;
+        Ok(held
+            .iter()
+            .any(|(_, kept)| kept.stored(&own).is_ok_and(|list| withdraws(&list))))
     }
 
     /// Whether `target` is `entry`'s request record and this app keeps a cancellation of the
