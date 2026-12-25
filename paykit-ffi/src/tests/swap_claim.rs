@@ -303,6 +303,32 @@ fn test_swap_claim_is_not_held_by_a_removed_app() {
 }
 
 #[test]
+fn test_swap_claim_waits_until_the_app_followed_a_move() {
+    run(Backend::Scripted, async |world: &World| {
+        let (wallet, _, _, mut signer) = enrolled(world).await?;
+        let confirm = async || {
+            let confirmed = wallet
+                .wallet
+                .lend(async |app| app.confirm_own_identity().await)
+                .await?;
+            Res::Ok(confirmed)
+        };
+        confirm().await??;
+        lose_provider(world, &mut signer).await?;
+        world.advance_ms(61_000);
+        // Asked again, the copy already read names the new generation: it is refused as well.
+        for _ in 0..2 {
+            let error = confirm().await?.unwrap_err();
+            assert!(
+                matches!(error.refusal(), Some(paykit_sdk::Refusal::NotCurrent(_))),
+                "{error:?}"
+            );
+        }
+        Ok(())
+    });
+}
+
+#[test]
 fn test_swap_claim_is_not_taken_once_the_payment_failed_back() {
     run(Backend::Scripted, async |world: &World| {
         let [wallet, _] = devices(world).await?;

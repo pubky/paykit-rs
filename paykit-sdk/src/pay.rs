@@ -8145,20 +8145,21 @@ impl Paykit {
     /// # Errors
     ///
     /// [`Refusal::IdentityUnavailable`] when it can't be confirmed now; [`Refusal::AppRemoved`]
-    /// when it removes this app; [`Refusal::NotCurrent`] when the read shows the identity moved
-    /// to another generation, which a [`Paykit::receive`] follows first; the alarm a copy
-    /// raises; a store failure.
+    /// when it removes this app; [`Refusal::NotCurrent`] when the identity moved to another
+    /// generation or closed the certificate this app holds, either of which a
+    /// [`Paykit::receive`] follows first; the alarm a copy raises; a store failure.
     pub async fn confirm_own_identity(&mut self) -> Result<()> {
-        let generation = self.app.own_identity().generation();
         self.own_identity_confirmed(false).await??;
         self.refresh_own()?;
-        if self.app.own_identity().generation() != generation {
-            return Err(Refusal::NotCurrent(
-                "Dispatch spec 12.5: the identity moved to another generation".into(),
-            )
-            .into());
-        }
-        Ok(())
+        let doc = self.app.own_identity();
+        let why = if doc.generation() != self.app.cursor().generation {
+            "Dispatch spec 12.5: the identity moved to another generation"
+        } else if !doc.current_now(&self.app_id(), &self.app.cert().hash()) {
+            "Dispatch spec 3.2: the app's certificate is closed"
+        } else {
+            return Ok(());
+        };
+        Err(Refusal::NotCurrent(why.into()).into())
     }
 
     /// The own `identity.json` revalidated in the last [`REVALIDATION_MS`] (Paykit spec 4,
