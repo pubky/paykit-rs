@@ -2,6 +2,7 @@
 //! asks a provider's servers.
 
 use super::*;
+use crate::runtime::in_callback;
 use crate::tests::{
     host_calls::first_poll,
     swap::{provider_desk, NoListing, QID, QID2, QID3},
@@ -88,6 +89,17 @@ fn test_lookups_swap_requests_of_flushes_at_once_go_in_turn() {
     run(Backend::Service, requests_go_in_turn);
 }
 
+/// How often `request`, which wasn't delivered, was tried.
+async fn tries(wallet: &NativeWallet, request: String) -> TestResult<u64> {
+    match wallet.message_delivery(request).await? {
+        Some(
+            MessageDelivery::Queued { tries, .. }
+            | MessageDelivery::WaitingForAdmission { tries, .. },
+        ) => Ok(tries),
+        delivery => Err(format!("not queued: {delivery:?}").into()),
+    }
+}
+
 /// A provider that refuses the requests gets one for the first flush, and one for the two that
 /// came while it was under way: the first of those not tried yet.
 async fn refused_requests_are_tried_once(world: &World) -> TestResult {
@@ -100,13 +112,7 @@ async fn refused_requests_are_tried_once(world: &World) -> TestResult {
     let requests = Box::pin(sent_by_three_flushes(world, &wallet, &homes, provider)).await?;
     let mut tried = Vec::new();
     for request in requests {
-        tried.push(match wallet.message_delivery(request).await? {
-            Some(
-                MessageDelivery::Queued { tries, .. }
-                | MessageDelivery::WaitingForAdmission { tries, .. },
-            ) => tries,
-            delivery => return Err(format!("not queued: {delivery:?}").into()),
-        });
+        tried.push(tries(&wallet, request).await?);
     }
     assert_eq!(tried, [1, 1, 0]);
     wallet.shutdown().await?;
@@ -116,6 +122,38 @@ async fn refused_requests_are_tried_once(world: &World) -> TestResult {
 #[test]
 fn test_lookups_refused_swap_requests_are_tried_once_by_flushes_at_once() {
     run(Backend::Scripted, refused_requests_are_tried_once);
+}
+
+/// A flush that comes while the only request is on its way tries it again after a provider that
+/// didn't take it.
+async fn a_request_on_its_way_waits_for_the_next(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let (wallet, homes, ..) = Box::pin(opened(world, root.path(), account)).await?;
+    serving(world, "provider").await?;
+    let provider = world.identity("provider")?.public();
+    homes.silence(world, provider);
+    let request = wallet.swap_request_status(pubky_id(&provider), QID.into());
+    let request = soon(request).await?.msg_id;
+
+    let first = flush(&wallet);
+    homes.asked(1).await;
+    let mut second = Box::pin(wallet.flush());
+    assert!(!ended(&mut second).await);
+    // The turn after the second flush's.
+    assert!(soon(wallet.payments()).await?.is_empty());
+    assert!(!first.is_finished());
+    homes.gate.close();
+    soon(first).await??;
+    soon(second).await?;
+    assert_eq!(tries(&wallet, request).await?, 2);
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_lookups_flush_tries_the_swap_request_on_its_way_again() {
+    run(Backend::Scripted, a_request_on_its_way_waits_for_the_next);
 }
 
 /// Flushes that come between two turns of a pass share the one pass after it, as those before
@@ -246,7 +284,8 @@ where
     }
     homes.silence(world, provider.public());
 
-    let mut call = Box::pin(ask(wallet.clone(), pubky_id(&provider.public())));
+    let provider = pubky_id(&provider.public());
+    let mut call = Box::pin(ask(wallet.clone(), provider.clone()));
     assert!(first_poll(call.as_mut()).is_pending());
     homes.asked(1).await;
     homes.gate.add_permits(1);
@@ -263,6 +302,12 @@ where
     .await;
     homes.asked(2).await;
     assert!(matches!(soon(call).await, Err(WalletError::Closed)));
+    // Inside a synchronous host callback it is refused as such, also once the wallet is closed.
+    let reentrant = in_callback(|| first_poll(ask(wallet.clone(), provider)));
+    assert!(matches!(
+        reentrant,
+        Poll::Ready(Err(WalletError::Reentrant))
+    ));
     Ok(())
 }
 
