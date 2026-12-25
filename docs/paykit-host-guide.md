@@ -1997,8 +1997,9 @@ lists the backup left out) and `AppEvent::ListsDiffer` (Dispatch spec 12.5, 12.6
 Use the app-wide `App::ack_events` only after the
 other responsible protocols have handled their duties too.
 
-No app of this version deletes an activity record or a Private Payment List, so the
-wallet never writes a deleted one back (Paykit spec 6). A
+The wallet deletes no activity record and no Private Payment List (Paykit spec 6). It
+writes one that is deleted again only for a request that comes again, a newer list, or
+what its user does by hand (Paykit spec 6.1). A
 payee's wallet also keeps its own copy of each receipt it issued or verified:
 `Paykit::retained_payee_receipts` lists them for the payment history. A payer's
 wallet lists the receipts it received with `Paykit::receipts(ReceiptsOf::All)`
