@@ -9182,7 +9182,16 @@ public protocol WalletStore: AnyObject, Sendable {
     func get(namespace: String, key: Data) throws  -> Data?
     
     /**
-     * Read at most the requested number of matching keys in ascending byte order.
+     * Read at most the requested number of keys that start with the prefix, in ascending
+     * byte order, only those after `after` when it is given.
+     *
+     * A call must cost by what it returns, not by what the store holds: Paykit searches by
+     * prefix several times in most calls, and the store grows with every payment. In a SQL
+     * store, compare the key column itself with a range, on an index over the namespace and
+     * the key: at least the prefix, and below the next prefix, which is the prefix with its
+     * last byte below 0xFF raised by one and any bytes after it dropped. With no such byte
+     * there is no upper bound. Never compare a function of the key, such as `substr` or
+     * `hex`: the database then reads every key of the namespace.
      */
     func scan(namespace: String, prefix: Data, after: Data?, limit: UInt32) throws  -> [StoreEntry]
     
@@ -9276,7 +9285,16 @@ open func get(namespace: String, key: Data)throws  -> Data?  {
 }
     
     /**
-     * Read at most the requested number of matching keys in ascending byte order.
+     * Read at most the requested number of keys that start with the prefix, in ascending
+     * byte order, only those after `after` when it is given.
+     *
+     * A call must cost by what it returns, not by what the store holds: Paykit searches by
+     * prefix several times in most calls, and the store grows with every payment. In a SQL
+     * store, compare the key column itself with a range, on an index over the namespace and
+     * the key: at least the prefix, and below the next prefix, which is the prefix with its
+     * last byte below 0xFF raised by one and any bytes after it dropped. With no such byte
+     * there is no upper bound. Never compare a function of the key, such as `substr` or
+     * `hex`: the database then reads every key of the namespace.
      */
 open func scan(namespace: String, prefix: Data, after: Data?, limit: UInt32)throws  -> [StoreEntry]  {
     return try  FfiConverterSequenceTypeStoreEntry.lift(try rustCallWithError(FfiConverterTypeStorageError_lift) {
