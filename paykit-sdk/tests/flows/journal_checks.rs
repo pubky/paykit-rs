@@ -3,28 +3,152 @@
 //! pays the claim it names. So a payment never verifies the earlier payments again, and no
 //! entry that could be of its obligation is passed over. The list of the payments verifies an
 //! entry's signatures once for the bytes it shows, the list of the requests only those of a
-//! payment still open, and a resume only where it does something about the payment.
+//! payment still open, and a resume only where it does something about the payment. The
+//! signed app record of a payment to a public endpoint is verified as the messages are.
 
 use paykit_lib::AttemptId;
 use paykit_sdk::rail::Behaviour;
-use paykit_sdk::{PayOptions, PayOutcome, Paykit, RequestRef, RequestStatus};
+use paykit_sdk::{PayOptions, PayOutcome, Paykit, PaykitConfig, RequestRef, RequestStatus};
 use pubky_dispatch_client::app::LocalWrite;
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_core::claims::RECONCILIATION_MS;
 use pubky_dispatch_core::enc::{b64, unb64};
-use pubky_dispatch_core::records::DAY_MS;
+use pubky_dispatch_core::records::{AppRecordBody, DAY_MS};
 use serde_json::Value;
 
-use crate::common::{draft, request_from, World};
+use crate::common::{draft, request_from, store, World};
 use crate::local_state::{corrupt, held, held_json, journal, put};
 use crate::period_payments::{
     by_user, february, january, monthly, pays_february, period_key, period_record, restored,
     subscribed_to,
 };
+use crate::public::{public_to_bob, publish, tip_jar};
 
 /// The signatures an entry of a request paid keeps: those of the certificates of its request
 /// and of its destination's carrier.
 const SIGNATURES: [&str; 2] = ["/d/request/cert/sig", "/d/carrier/cert/sig"];
+
+/// The signature an entry of a payment to a public endpoint keeps: that of the app record its
+/// destination comes from.
+const RECORD_SIGNATURE: &str = "/d/carrier_record/sig";
+
+/// Alice's wallet, and bob's shop with a public endpoint and no private one. The wallet holds
+/// a request of the shop's, whose list reads what the wallet keeps of its payments.
+async fn public(w: &World) -> (Paykit, Paykit) {
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    publish(w, tip_jar(), Some(w.clock.now_ms() + 60 * DAY_MS));
+    requests(w, &mut wallet, &mut shop, 1).await;
+    (wallet, shop)
+}
+
+async fn pay_public(w: &World, wallet: &mut Paykit) -> PayOutcome {
+    let paid = wallet.pay_without_request(public_to_bob(w)).await;
+    paid.outcome.unwrap()
+}
+
+#[tokio::test]
+async fn test_journal_checks_lists_verify_no_app_record_of_a_payment_that_is_over() {
+    // The entry is looked at by the list of the requests, a resume and another payment, which
+    // goes on. What shows the payment, and what deletes its entry, verifies the record.
+    let w = World::new();
+    let (mut wallet, _shop) = public(&w).await;
+    let over = pay_public(&w, &mut wallet).await;
+    assert!(matches!(over, PayOutcome::Paid { .. }), "{over:?}");
+    let key = journal(&over.attempt_id());
+    let entry = held_json(&wallet, &key).await;
+    let shown = wallet.requests().await.unwrap();
+    let resumed = wallet.resume_payments().await.unwrap();
+    let start = wallet.journal_checks();
+    put(&mut wallet, &key, &forged(&entry, RECORD_SIGNATURE)).await;
+    assert_eq!(wallet.requests().await.unwrap(), shown);
+    assert_eq!(wallet.resume_payments().await.unwrap(), resumed);
+    assert_eq!(wallet.journal_checks(), start);
+    let another = pay_public(&w, &mut wallet).await;
+    assert!(matches!(another, PayOutcome::Paid { .. }), "{another:?}");
+    let error = wallet.payments().await.unwrap_err();
+    assert!(corrupt(&error), "{error:?}");
+    w.clock.advance_ms(DAY_MS + RECONCILIATION_MS + 1_000);
+    wallet.receive(None).await.unwrap();
+    assert_resume_stopped(&w, &mut wallet, "pruning").await;
+    put(&mut wallet, &key, &entry).await;
+    wallet.resume_payments().await.unwrap();
+    assert!(held(&wallet, &key).await.is_none());
+}
+
+#[tokio::test]
+async fn test_journal_checks_app_record_that_isnt_the_payees_is_a_corrupt_store() {
+    // Read, not verified: a record that doesn't read, or that is another identity's, is a
+    // corrupt store for the lists and a resume, also of a payment that is over.
+    let w = World::new();
+    let (mut wallet, _shop) = public(&w).await;
+    let over = pay_public(&w, &mut wallet).await;
+    let key = journal(&over.attempt_id());
+    let entry = held_json(&wallet, &key).await;
+    let kept = entry.pointer("/d/carrier_record/body").unwrap();
+    let body = unb64(kept.as_str().unwrap()).unwrap();
+    let mut others: AppRecordBody = serde_json::from_slice(&body).unwrap();
+    others.identity = w.carol_id();
+    let others = serde_json::to_vec(&others).unwrap();
+    assert_ne!(others, body);
+    for (body, why) in [
+        (others, "another identity's"),
+        (body[1..].to_vec(), "unreadable"),
+    ] {
+        let mut damaged = entry.clone();
+        *damaged.pointer_mut("/d/carrier_record/body").unwrap() = Value::from(b64(&body));
+        put(&mut wallet, &key, &damaged).await;
+        let error = wallet.requests().await.unwrap_err();
+        assert!(corrupt(&error), "{why}: {error:?}");
+        assert_resume_stopped(&w, &mut wallet, why).await;
+        let error = wallet.payments().await.unwrap_err();
+        assert!(corrupt(&error), "{why}: {error:?}");
+    }
+    put(&mut wallet, &key, &entry).await;
+    wallet.requests().await.unwrap();
+    wallet.resume_payments().await.unwrap();
+    assert_eq!(wallet.payments().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn test_journal_checks_app_record_of_an_open_payment_verified_before_it_is_used() {
+    // The list of the requests, a resume, before it asks the method or pays again, and a
+    // restore each refuse an open payment whose record doesn't verify.
+    let w = World::new();
+    let (mut wallet, _shop) = public(&w).await;
+    w.rail.next(Behaviour::Hang);
+    let pending = pay_public(&w, &mut wallet).await;
+    assert!(matches!(pending, PayOutcome::Pending { .. }), "{pending:?}");
+    let attempt = pending.attempt_id();
+    let key = journal(&attempt);
+    let entry = held_json(&wallet, &key).await;
+    let asked = w.rail.lookups_asked(&attempt);
+    put(&mut wallet, &key, &forged(&entry, RECORD_SIGNATURE)).await;
+    let error = wallet.requests().await.unwrap_err();
+    assert!(corrupt(&error), "{error:?}");
+    assert_resume_stopped(&w, &mut wallet, "a repeat").await;
+    assert_eq!(w.rail.lookups_asked(&attempt), asked);
+    // The backup itself, or the restore from it, refuses the entry.
+    if let Ok(backup) = wallet.backup().await {
+        let restored = Paykit::restore(
+            w.env(&w.alice, store()),
+            PaykitConfig::default(),
+            &backup,
+            std::sync::Arc::clone(&w.rail) as std::sync::Arc<dyn paykit_sdk::Rail>,
+            w.timer(),
+        )
+        .await;
+        assert!(restored.is_err());
+    }
+    put(&mut wallet, &key, &entry).await;
+    w.rail.settle(&attempt, true);
+    let resumed = wallet.resume_payments().await.unwrap();
+    assert!(
+        resumed.iter().any(|told| paid(told, attempt)),
+        "{resumed:?}"
+    );
+}
 
 /// `count` requests of bob's, received by alice's wallet.
 async fn requests(
