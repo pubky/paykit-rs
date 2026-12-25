@@ -138,7 +138,7 @@ async fn test_allowance_receive_leaves_attempts_the_copies_answer_for_unread() {
 
 /// `app` settles `attempt` of `obligation`, which the claim shows failed, on the payee's word
 /// (Dispatch spec 10.2 row 3).
-async fn settles(app: &mut Paykit, obligation: [u8; 32], attempt: AttemptId) {
+pub(crate) async fn settles(app: &mut Paykit, obligation: [u8; 32], attempt: AttemptId) {
     let claim = app.app_mut().read_claim(&obligation).await;
     let view = claim.unwrap().unwrap().view;
     let shown = view.attempt(&attempt.to_bytes()).unwrap().outcome;

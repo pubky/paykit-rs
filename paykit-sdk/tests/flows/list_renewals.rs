@@ -7,7 +7,8 @@ use crate::common::{
 };
 use crate::publishing::{
     ask_shop, give_up_withdrawal, lists_signed_to, offered, pays, proof_naming, published,
-    request_list, reusable, target, unknown_list, version, HALF_LIFETIME_MS, RENEWALS_PER_RECEIVE,
+    request_list, reusable, send_list_request, target, two_recipients, unknown_list, version,
+    HALF_LIFETIME_MS, RENEWALS_PER_RECEIVE,
 };
 use paykit_lib::bodies::{ListEndpoint, PRIVATE_LIST_MAX_AGE_MS};
 use paykit_lib::records::ListPublicationRecord;
@@ -46,6 +47,20 @@ pub(crate) fn moved(
 pub(crate) async fn follow(shop: &mut Paykit) {
     shop.app_mut().refresh_identity().await.unwrap();
     shop.app_mut().follow_provider().await.unwrap();
+}
+
+/// The shop's own app writes the counter of `to` in the first generation with another message
+/// at its version, or with a value that doesn't read.
+pub(crate) async fn break_counter(w: &World, shop: &mut Paykit, to: &[u8; 32], conflicting: bool) {
+    let at = target(shop, to, 1);
+    let mut value = serde_json::json!({});
+    if conflicting {
+        let held = shop.app_mut().read_record(&at).await.unwrap().unwrap();
+        value = serde_json::from_slice(held.content.value().unwrap()).unwrap();
+        value["msg_id"] = "123e4567-e89b-42d3-a456-426614174000".into();
+    }
+    let value = serde_json::to_vec(&value).unwrap();
+    inject_raw_value(&w.bob, "shop", shop, &at, &value).await;
 }
 
 /// The payload `buyer` pays now without a request, from the list it holds, if it can pay.
@@ -550,6 +565,68 @@ async fn test_list_goes_on_in_the_new_generation_after_the_account_moves() {
     }
 }
 
+/// A shop that shares a list with alice and one with carol, and moved since. Alice's counter
+/// of the first generation doesn't verify any more ([`break_counter`]).
+async fn moved_beside_a_broken_counter(w: &World, conflicting: bool) -> (Paykit, [Paykit; 2]) {
+    let (mut shop, alice, carol) = two_recipients(w, store()).await;
+    break_counter(w, &mut shop, &w.alice_id(), conflicting).await;
+    moved(w, w.bob.dispatch(), 2);
+    follow(&mut shop).await;
+    (shop, [alice, carol])
+}
+
+/// Another copy of the shop may have withdrawn alice's list where its counter doesn't verify,
+/// so neither a renewal nor an answer goes to her. Carol's list goes in the same receive.
+#[tokio::test]
+async fn test_list_repeat_after_a_move_waits_beside_an_earlier_counter_that_does_not_verify() {
+    for conflicting in [true, false] {
+        for asked in [Asked::Renewal, Asked::Request] {
+            let w = World::new();
+            let (mut shop, wallets) = moved_beside_a_broken_counter(&w, conflicting).await;
+            if matches!(asked, Asked::Renewal) {
+                w.clock.advance_ms(HALF_LIFETIME_MS + 1);
+            } else {
+                for mut wallet in wallets {
+                    send_list_request(&mut wallet, &shop, shop.app_id(), asked.held()).await;
+                }
+            }
+            let case = format!("{asked:?}, conflicting {conflicting}");
+            let of = |payload: &str| vec![payload.to_owned()];
+            let next = ListVersion::new(2, 1).unwrap();
+            for _ in 0..3 {
+                receive_and_send(&mut shop).await;
+                let to_alice = lists_signed_to(&shop, &w.alice_id()).await;
+                assert_eq!(to_alice, [(version(1), of("lno1alice"))], "{case}");
+                let to_carol = lists_signed_to(&shop, &w.carol_id()).await;
+                let both = [(version(1), of("lno1carol")), (next, of("lno1carol"))];
+                assert_eq!(to_carol, both, "{case}");
+            }
+        }
+    }
+}
+
+/// A list the host sets goes past that counter, and is renewed by the counter of the new
+/// generation.
+#[tokio::test]
+async fn test_list_set_after_a_move_goes_past_an_earlier_counter_that_does_not_verify() {
+    for conflicting in [true, false] {
+        let w = World::new();
+        let (mut shop, _wallets) = moved_beside_a_broken_counter(&w, conflicting).await;
+        shop.publish_list_to(w.alice_id(), offered("lno1new"))
+            .await
+            .unwrap();
+        w.clock.advance_ms(HALF_LIFETIME_MS + 1);
+        receive_and_send(&mut shop).await;
+        let signed = lists_signed_to(&shop, &w.alice_id()).await;
+        let new = |counter| {
+            let version = ListVersion::new(2, counter).unwrap();
+            (version, vec!["lno1new".to_owned()])
+        };
+        let first = (version(1), vec!["lno1alice".to_owned()]);
+        assert_eq!(signed, [first, new(1), new(2)], "conflicting {conflicting}");
+    }
+}
+
 /// A transport that can't reach the records whose keys it is given.
 struct UnreachableRecords {
     inner: Arc<Router>,
@@ -848,10 +925,11 @@ async fn test_list_answer_replaces_a_given_up_list_once_for_an_older_version() {
     }
 }
 
-/// The newest version arrived, but the client sends it no more: the requests that wait for it
-/// to go again get a newer version.
+/// The newest version arrived, and sending it again failed for good. It counts as accepted all
+/// the same, so a request naming an older version brings no newer one, while a request naming
+/// the newest does (Paykit spec 8.4, "Answering a list request"; 9).
 #[tokio::test]
-async fn test_list_answer_replaces_a_list_the_client_sends_no_more() {
+async fn test_list_answer_replaces_no_accepted_list_after_a_failed_repeat() {
     for refused in [true, false] {
         let w = World::new();
         let mut buyer = w.wallet("wallet").await;
@@ -883,17 +961,55 @@ async fn test_list_answer_replaces_a_list_the_client_sends_no_more() {
                 .unwrap());
             shop.app_mut().release_queued(&payer).await.unwrap();
         }
-        w.clock.advance_ms(HOUR_MS);
-        request_list(&mut buyer, &mut shop, publisher, Some(version(1))).await;
+        for _ in 0..2 {
+            w.clock.advance_ms(HOUR_MS);
+            request_list(&mut buyer, &mut shop, publisher, Some(version(1))).await;
+            receive_and_send(&mut shop).await;
+            assert_eq!(w.record_writes(&w.bob, &key), 2, "refused {refused}");
+        }
+        request_list(&mut buyer, &mut shop, publisher, Some(version(2))).await;
         receive_and_send(&mut shop).await;
         let answered = published(&shop, &buyer).await;
         assert_eq!(answered.len(), 3, "refused {refused}: {answered:?}");
         assert_eq!(answered[2].version, version(3));
-        assert!(!answered[2].withdrawn);
-        // Once: a later receive has nothing more to answer.
-        w.clock.advance_ms(HOUR_MS);
+    }
+}
+
+/// A backup misses the repeats sent after it. So the restored app sends no list again in its
+/// first hour (Paykit spec 8.4, "Answering a list request").
+#[tokio::test]
+async fn test_list_answer_repeats_nothing_in_the_hour_after_a_restore() {
+    let w = World::new();
+    let mut buyer = w.wallet("wallet").await;
+    let payer = buyer.identity();
+    let mut shop = w.shop().await;
+    let publisher = shop.app_id();
+    shop.app_mut().invite(&payer).await.unwrap();
+    shop.publish_list_to(payer, offered("lno1first"))
+        .await
+        .unwrap();
+    let backup = shop.backup().await.unwrap();
+    drop(shop);
+    let mut shop = Paykit::restore(
+        w.env(&w.bob, store()),
+        PaykitConfig::default(),
+        &backup,
+        w.rail.clone(),
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    for _ in 0..2 {
         receive_and_send(&mut shop).await;
-        assert_eq!(w.record_writes(&w.bob, &key), 3);
+    }
+    shop.publish_list_to(payer, offered("lno1again"))
+        .await
+        .unwrap();
+    for (elapsed, repeats) in [(1, 0), (HOUR_MS, 1)] {
+        w.clock.advance_ms(elapsed);
+        request_list(&mut buyer, &mut shop, publisher, Some(version(1))).await;
+        let newest = published(&shop, &buyer).await.pop().unwrap();
+        assert_eq!((newest.version, newest.repeats), (version(3), repeats));
     }
 }
 
@@ -1150,4 +1266,30 @@ async fn test_list_expired_by_the_service_time_is_not_sent_again() {
         shop.app_mut().resend(&id).await.unwrap();
         assert_eq!(published(&shop, &buyer).await[0].repeats, 1);
     }
+}
+
+#[tokio::test]
+async fn test_list_renewals_refuse_an_unresolved_publication_key_that_names_none() {
+    // The key of a list whose fate isn't known lost its end. Read as the counterparty's
+    // alone, it would hold no batch, and the list would go out as if none were unresolved
+    // (Paykit spec 8.4.1).
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let payer = w.alice_id();
+    shop.app_mut().invite(&payer).await.unwrap();
+    shop.publish_list_to(payer, offered("lno1offer"))
+        .await
+        .unwrap();
+    shop.receive(None).await.unwrap();
+    let cut = format!("lp/{}", pubky_dispatch_core::enc::b64(&payer));
+    let put = pubky_dispatch_client::app::LocalWrite::Put {
+        key: cut.into_bytes(),
+        value: vec![7; 16],
+    };
+    shop.app_mut()
+        .protocol_commit("paykit", &[put])
+        .await
+        .unwrap();
+    let error = shop.receive(None).await.unwrap_err();
+    assert!(crate::local_state::corrupt(&error), "{error:?}");
 }

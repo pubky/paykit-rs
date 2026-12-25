@@ -2335,6 +2335,129 @@ async fn test_resume_running_then_silent_history_makes_no_repeat() {
     assert_eq!(outcome, pubky_dispatch_core::claims::Outcome::Open);
 }
 
+/// How the method comes to say nothing of a handoff it carried out.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Silent {
+    /// It keeps no history.
+    NoHistory,
+    /// Its history's retention is over.
+    HistoryOver,
+    /// Its history showed the payment running and lists it no more.
+    NoLongerListed,
+}
+
+/// A payment of a request whose answer was lost, by a method `silent` about it since, which
+/// can't be asked to pay again: uncertain at every resume of the wallet that made it. The
+/// user then resolves it from another of their wallets, as `resolution` says.
+async fn uncertain_and_resolved_from_the_phone(
+    silent: Silent,
+    resolution: Resolution,
+) -> (World, Paykit, RequestRef, AttemptId) {
+    let w = World::new();
+    let declared = paykit_sdk::RailDeclaration::new(
+        paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+        paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+    );
+    w.rail.set_declaration(match silent {
+        Silent::NoHistory => declared,
+        Silent::HistoryOver => declared
+            .with_history(true)
+            .with_history_retention_ms(crate::common::HOUR_MS),
+        Silent::NoLongerListed => declared.with_history(true),
+    });
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(match silent {
+        Silent::NoLongerListed => Behaviour::Hang,
+        _ => Behaviour::LoseAnswer,
+    });
+    let attempt = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+        .attempt_id();
+    if silent == Silent::NoLongerListed {
+        let running = wallet.resume_payments().await.unwrap();
+        assert!(
+            matches!(running.as_slice(), [PayOutcome::Pending { .. }]),
+            "{running:?}"
+        );
+    }
+    w.rail.forget_history(&attempt);
+    // Past the attempt's orphan window another own app may resolve it (Dispatch wire 6.8).
+    w.clock.advance_ms(4_201 * 1_000);
+    still_uncertain(&mut wallet, attempt, silent).await;
+
+    let mut phone = w.wallet("phone").await;
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    phone
+        .resolve_attempt(
+            &obligation,
+            attempt,
+            resolution,
+            pubky_dispatch_client::app::UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+    (w, wallet, request, attempt)
+}
+
+/// A resume of `wallet` leaves `attempt` uncertain and open.
+async fn still_uncertain(wallet: &mut Paykit, attempt: AttemptId, silent: Silent) {
+    let resumed = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(resumed.as_slice(), [PayOutcome::Uncertain { attempt_id, .. }] if *attempt_id == attempt),
+        "{silent:?}: {resumed:?}"
+    );
+    assert_eq!(stage(wallet, &attempt).await, Stage::Paying, "{silent:?}");
+}
+
+/// The claim shows the payment made, by the user's word in another wallet, and the method has
+/// nothing more to say of it: the wallet that made it ends it by the claim, and pays nothing
+/// again (Paykit spec 7.2, 7.3).
+#[tokio::test]
+async fn test_resume_uncertain_payment_ends_once_settled_from_another_wallet() {
+    for silent in [
+        Silent::NoHistory,
+        Silent::HistoryOver,
+        Silent::NoLongerListed,
+    ] {
+        let (w, mut wallet, request, attempt) =
+            uncertain_and_resolved_from_the_phone(silent, Resolution::Done).await;
+        wallet.receive(None).await.unwrap();
+        let resumed = wallet.resume_payments().await.unwrap();
+        assert!(
+            matches!(resumed.as_slice(), [PayOutcome::Resolved { attempt_id, .. }] if *attempt_id == attempt),
+            "{silent:?}: {resumed:?}"
+        );
+        assert_eq!(
+            stage(&wallet, &attempt).await,
+            Stage::Finished,
+            "{silent:?}"
+        );
+        let again = wallet.pay_request(&request, PayOptions::default()).await;
+        let again = again.outcome.unwrap_err();
+        assert_eq!(again.refusal(), Some(&Refusal::AlreadyPaid), "{again:?}");
+        assert_eq!(w.rail.all_pay_calls().len(), 1, "{silent:?}");
+        assert_eq!(w.rail.pay_calls(&attempt), 1, "{silent:?}");
+    }
+}
+
+/// The user leaves it `unknown` from another wallet, which settles nothing: the payment stays
+/// uncertain where it was made (Paykit spec 7.3).
+#[tokio::test]
+async fn test_resume_uncertain_payment_stays_so_while_the_claim_shows_it_unknown() {
+    for silent in [Silent::NoHistory, Silent::NoLongerListed] {
+        let (w, mut wallet, _request, attempt) =
+            uncertain_and_resolved_from_the_phone(silent, Resolution::Unknown).await;
+        still_uncertain(&mut wallet, attempt, silent).await;
+        assert_eq!(w.rail.pay_calls(&attempt), 1, "{silent:?}");
+    }
+}
+
 #[tokio::test]
 async fn test_resume_restored_unknown_with_kept_failed_and_paid_history_not_written_failed() {
     restored_unknown_with_kept_failed(true).await;
@@ -3776,7 +3899,12 @@ async fn test_resume_keeps_the_message_a_proof_was_sent_under() {
         facts["d"]["attempt_id"],
         serde_json::json!(attempt_id.to_text())
     );
-    // The copy from while it was in flight, written back as a kept batch would.
+    // The copy from while it was in flight, written back with its row as a kept batch would.
+    let entry: serde_json::Value = serde_json::from_slice(&older).unwrap();
+    let obligation = entry["d"]["obligation"].as_str().unwrap();
+    let row_key = format!("jo/{obligation}/{}", attempt_id.to_text());
+    let open = crate::local_state::versioned(&wallet, serde_json::json!("open")).await;
+    crate::local_state::put(&mut wallet, &row_key, &open).await;
     wallet
         .app_mut()
         .protocol_commit(

@@ -5,6 +5,7 @@
 // The helpers set up fixed test state, where a failure is a test failure.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod aged_claims;
 mod allowance_executor;
 mod allowances;
 mod answer_not_recorded;
@@ -32,6 +33,7 @@ mod held_back;
 mod held_request;
 mod hold_confirmation;
 mod journal_checks;
+mod journal_rows;
 mod labels;
 mod list_after_failure;
 mod list_delivery;
@@ -39,6 +41,7 @@ mod list_offers;
 mod list_reads;
 mod list_renewals;
 mod lists_never_sent;
+mod lists_undecided;
 mod lists_waiting;
 mod local_state;
 mod local_version;
@@ -77,6 +80,7 @@ mod recovery_reports;
 mod recovery_state;
 mod recurring;
 mod removed_app;
+mod repeat_reads;
 mod replies;
 mod request_destination;
 mod resend;

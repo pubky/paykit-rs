@@ -9,8 +9,9 @@ use paykit_lib::periods::{AnchoredRule, PeriodRef, Recurrence, Unit};
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
     CommitOutcome, ExecutorDecision, ExecutorPayOptions, PayOutcome, Paykit, PaykitError, Rail,
-    Refusal, RequestRef, RequestStatus,
+    Refusal, RequestRef, RequestStatus, Resolution,
 };
+use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore};
 use pubky_dispatch_client::testing::Fault;
@@ -166,6 +167,50 @@ async fn test_executor_cancellation_releases_its_own_attempt_before_its_handoff(
     Box::pin(f.payer.cancel_request(&f.request, None))
         .await
         .unwrap();
+    assert_eq!(f.outcome().await, Outcome::Failed);
+    assert_eq!(f.usage().await, (0, 0, "0".to_owned()));
+    assert!(f.world.rail.all_pay_calls().is_empty());
+}
+
+#[tokio::test]
+async fn test_executor_waiting_period_marked_paid_by_its_user_spends_nothing() {
+    // The period's payment waits for its go-ahead: no money moved, so its user can't mark it
+    // paid here. The Allowance counts it as reserved, and its `failed` releases it (Paykit spec
+    // 7.2 step 1, 8.3).
+    let mut f = Box::pin(funded()).await;
+    let waiting = Box::pin(f.payer.pay_period_under_allowance_staged(
+        &f.request,
+        &f.period,
+        |_ctx| async { ExecutorDecision::Allow(ExecutorPayOptions::default()) },
+        |_staged| async { CommitOutcome::Pending },
+    ))
+    .await
+    .outcome
+    .unwrap();
+    let attempt = waiting.attempt_id();
+    let obligation = f.payer.payments().await.unwrap()[0].obligation;
+    let refused = Box::pin(f.payer.resolve_attempt(
+        &obligation,
+        attempt,
+        Resolution::Done,
+        UserConfirmed::new(),
+    ))
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(refused.refusal(), Some(Refusal::Usage(_))),
+        "{refused:?}"
+    );
+    assert_eq!(f.outcome().await, Outcome::Open);
+    assert_eq!(f.usage().await, (1, 0, "5".to_owned()));
+    Box::pin(f.payer.resolve_attempt(
+        &obligation,
+        attempt,
+        Resolution::Failed,
+        UserConfirmed::new(),
+    ))
+    .await
+    .unwrap();
     assert_eq!(f.outcome().await, Outcome::Failed);
     assert_eq!(f.usage().await, (0, 0, "0".to_owned()));
     assert!(f.world.rail.all_pay_calls().is_empty());

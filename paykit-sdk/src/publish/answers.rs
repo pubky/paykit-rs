@@ -114,7 +114,7 @@ pub(super) enum Reply {
 #[derive(Clone, Copy)]
 struct Newest {
     version: ListVersion,
-    /// It expired, or the client gave it up: it never goes again.
+    /// It expired, or the client gave up its first delivery: it never goes again.
     spent: bool,
     /// A newer version may go now.
     replaceable: bool,
@@ -137,7 +137,7 @@ impl Newest {
 }
 
 impl ListReservation {
-    fn version(&self) -> Result<ListVersion> {
+    pub(super) fn version(&self) -> Result<ListVersion> {
         Ok(ListVersion::new(self.generation, self.counter)?)
     }
 
@@ -218,11 +218,6 @@ impl Answers {
     /// Whether a repeat of the list was begun and isn't known to have ended.
     pub(super) fn owes_repeat(&self) -> bool {
         self.repeat.is_some()
-    }
-
-    /// Forget the repeat begun, and return whether there was one.
-    pub(super) fn forget_repeat(&mut self) -> bool {
-        self.repeat.take().is_some()
     }
 
     /// Drop the requests held and the proofs kept for them.
@@ -781,22 +776,29 @@ impl Paykit {
     pub(super) async fn repeat_list(
         &mut self,
         recipient: &mut ListRecipient,
-        issue: &mut ListReservation,
+        issue: &ListReservation,
         report: Option<&ReceiveReport>,
     ) -> Result<()> {
         self.refuse_while_sends_held(&recipient.recipient).await?;
         match self.app.delivery(&issue.id).await? {
             Some(Delivery::Accepted { .. }) => {}
-            // It dropped its copy of the list, or a repeat of it was refused for good.
-            None | Some(Delivery::Failed { .. }) => {
-                return self.end_repeats(recipient, issue).await
-            }
             Some(_) => return Ok(()),
+            // The client dropped its copy of the accepted list, so nothing sends it again: no
+            // repeat is owed any more, neither one begun nor one a request held asks for.
+            None => {
+                let now = self.service_time().ok_or_else(counter_unavailable)?;
+                let newest = recipient.answers.newest(issue, now)?;
+                recipient.answers.repeat = None;
+                recipient.answers.take_repeat_hints(newest);
+                return self
+                    .local_put(&key::list_recipient(&recipient.recipient), recipient)
+                    .await;
+            }
         }
         self.own_identity_confirmed(false).await??;
         let generation = self.app.own_identity().generation();
         if self
-            .repeated_base(issue, generation, report)
+            .repeated_base(&issue.recipient, issue.version()?, generation, report)
             .await?
             .is_none()
         {
@@ -815,7 +817,6 @@ impl Paykit {
             .find(|sent| sent.msg_id == issue.id && sent.plaintext.hash() == issue.hash)
             .and_then(|sent| sent.resent_at_ms.last().copied());
         let at = key::list_recipient(&recipient.recipient);
-        let asked = recipient.answers.hints.clone();
         let due = recipient
             .answers
             .prepare_repeat(issue, now, latest, last_repeat)?;
@@ -833,28 +834,12 @@ impl Paykit {
         match self.send_again(&issue.id).await {
             Ok(_) => {}
             Err(AppError::Refused(Refusal::WontDeliver(WontDeliver::GivenUp))) => {
-                recipient.answers.hints = asked;
-                self.end_repeats(recipient, issue).await?;
+                recipient.answers.repeat = None;
+                self.local_put(&at, recipient).await?;
             }
             Err(error) => return Err(error.into()),
         }
         Ok(())
-    }
-
-    /// The client sends `issue`, which arrived, no more. That is kept with it as an unknown
-    /// delivery is, so a later receive judges the requests held as after any version given up
-    /// (Paykit spec 8.4, "Answering a list request").
-    async fn end_repeats(
-        &mut self,
-        recipient: &mut ListRecipient,
-        issue: &mut ListReservation,
-    ) -> Result<()> {
-        recipient.answers.repeat = None;
-        issue.delivery = FirstDelivery::Unknown;
-        let mut tx = Tx::default();
-        tx.put(&key::list_recipient(&recipient.recipient), &*recipient)?
-            .put(&key::list_reservation(&recipient.recipient), &*issue)?;
-        self.local_commit(tx).await
     }
 }
 

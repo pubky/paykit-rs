@@ -55,8 +55,6 @@ impl Payable {
 /// What the client reported about a list's first delivery (Pubky Dispatch spec 11).
 /// `Undelivered` proves the recipient never got it. `Unknown` means it may have: no
 /// replacement follows without the user's confirmation (Paykit spec 8.4, 9).
-/// A list that arrived, which is kept apart, is `Unknown` once the client sends it no more
-/// ([`Paykit::repeat_list`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum FirstDelivery {
@@ -131,23 +129,24 @@ impl ListReservation {
 }
 
 impl Paykit {
-    /// What a version that repeats what `prior` offered or withdrew is built on: the record
-    /// of `prior`'s own generation, read now and still naming exactly it, with the condition
-    /// that the batch applies only while it does. After a move the version is the first of
-    /// `generation`, and goes only when no generation after `prior`'s holds one. `None` when
-    /// the app reserved a newer version since: another copy of it replaced or withdrew the
-    /// list, its counter doesn't tell which, and a version built here could put back what
-    /// that copy ended (Paykit spec 8.4.1).
+    /// What a version that repeats what this copy of the app offered or withdrew is built on:
+    /// the record of the generation of `newest`, this copy's newest version, read now and still
+    /// naming exactly it, with the condition that the batch applies only while it does. After a
+    /// move the version is the first of `generation`, and goes only when no generation after
+    /// `newest`'s holds one. `None` when the app reserved a newer version since: another copy
+    /// of it replaced or withdrew the list, its counter doesn't tell which, and a version built
+    /// here could put back what that copy ended (Paykit spec 8.4.1).
     pub(super) async fn repeated_base(
         &mut self,
-        prior: &ListReservation,
+        recipient: &[u8; 32],
+        newest: ListVersion,
         generation: u64,
         report: Option<&ReceiveReport>,
     ) -> Result<Option<(u64, UnknownMembers, Vec<Condition>)>> {
-        if generation < prior.generation {
+        if generation < newest.generation() {
             return Err(counter_unavailable().into());
         }
-        let target = target(&self.app_id(), &prior.recipient, prior.generation);
+        let target = target(&self.app_id(), recipient, newest.generation());
         let Some(RecordApplication {
             record: held,
             application,
@@ -156,13 +155,13 @@ impl Paykit {
         else {
             return Err(counter_unavailable().into());
         };
-        // Its generation is `prior`'s, which its key names, and at `prior`'s counter it is
-        // `prior`'s own message.
+        // Its generation is `newest`'s, which its key names, and at `newest`'s counter it is
+        // `newest`'s own message: the app's history holds another one there as a conflict.
         let current = self.publication_at(&held).await?;
-        if current.counter > prior.counter {
+        if current.counter > newest.counter() {
             return Ok(None);
         }
-        if current.counter < prior.counter {
+        if current.counter < newest.counter() {
             return Err(counter_unavailable().into());
         }
         let conditions = vec![Condition::RecordCurrent {
@@ -170,10 +169,13 @@ impl Paykit {
             revision: application,
             deleted: false,
         }];
-        if generation == prior.generation {
+        if generation == newest.generation() {
             return Ok(Some((current.counter, current.unknown, conditions)));
         }
-        if self.newer_list_reserved(prior, generation, report).await? {
+        if self
+            .newer_list_reserved(recipient, newest.generation(), generation, report)
+            .await?
+        {
             return Ok(None);
         }
         Ok(Some((0, UnknownMembers::default(), conditions)))
