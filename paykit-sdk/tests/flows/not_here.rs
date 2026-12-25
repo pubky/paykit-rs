@@ -9,6 +9,7 @@ use paykit_lib::bodies::PaymentDeadline;
 use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
 use paykit_lib::history::MOVED_AFTER_MS;
+use paykit_lib::periods::PeriodRef;
 use paykit_lib::records::{ActivityRecord, ActivitySide};
 use paykit_sdk::{
     AppScopes, PayOptions, PayOutcome, Paykit, PaykitError, Refusal, RequestDraft, RequestRef,

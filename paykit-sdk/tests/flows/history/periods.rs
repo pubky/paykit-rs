@@ -3,7 +3,9 @@
 
 use std::sync::Arc;
 
+use paykit_lib::derive::natural_key;
 use paykit_lib::periods::PeriodRef;
+use paykit_lib::records::{ActivityRecord, ActivitySide};
 use paykit_lib::AttemptId;
 use paykit_sdk::{HistoryWork, PayOptions, PayOutcome, Paykit, Refusal, RequestRef};
 use pubky_dispatch_client::app::HistoryHomeserver;
@@ -18,7 +20,7 @@ use super::payee::{credits, credits_no_more};
 use super::payer::renew_shop;
 use super::{
     a_month_on, day_0, doubt, idle, idle_at, payments, read, wallet_at, works, Folder, NoFolder,
-    Sent,
+    Sent, MONTH_MS,
 };
 use crate::common::{FinishRestore, World};
 use crate::credit_once::selling;
