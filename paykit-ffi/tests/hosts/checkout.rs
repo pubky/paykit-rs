@@ -589,9 +589,9 @@ impl CheckoutFixture {
                 crate::WalletStoreSession::open(self.host.store.clone(), namespace).await?;
             let owner = session.ownership.clone();
             let key = format!("rcdiv/{}", pubky_dispatch_core::enc::b64(&record));
-            let result = session
-                .put(key.as_bytes(), br#"{"v":3,"d":null}"#.to_vec())
-                .await;
+            let version = pubky_dispatch_client::app::SCHEMA_VERSION;
+            let row = serde_json::json!({ "v": version, "d": null }).to_string();
+            let result = session.put(key.as_bytes(), row.into_bytes()).await;
             drop(session);
             owner.finish().await?;
             Ok(result?)
