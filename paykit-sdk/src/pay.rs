@@ -5037,7 +5037,7 @@ impl Paykit {
         let entries = self.journal_for_obligation(obligation).await?;
         let mut restored = Vec::new();
         for entry in &entries {
-            // The user said a restored handoff no claim showed was paid, or the entry holds
+            // The user said a handoff no claim showed was paid, or the entry holds
             // the method's proof: its obligation is paid, as a `done` on its claim would show
             // (Paykit spec 7.1, 7.2, 8.4).
             if entry.shows_paid() {
@@ -10610,7 +10610,7 @@ impl Paykit {
     /// Four of those have no bound of their own: a payment made after `failed` was written
     /// waits for its receipt for as long as no receipt comes, a handoff the method
     /// reported failed is asked about for as long as the method's history keeps it, without
-    /// end for a method whose history is kept for good, a restored handoff the user
+    /// end for a method whose history is kept for good, a handoff the user
     /// resolved as paid with no claim to settle, whose obligation has no deadline, is the
     /// only thing that stops it being paid again, and an attempt that ended unpaid under an
     /// Allowance may stay in its ledger as not `done` for good (Paykit spec 7.2, 8.3, 8.4).
@@ -12014,7 +12014,7 @@ impl Paykit {
     }
 
     /// Whether `entry`'s obligation is known paid without reading the claim: the user said
-    /// an earlier restored handoff of it was paid, another attempt of it holds the method's
+    /// an earlier handoff of it was paid, another attempt of it holds the method's
     /// proof in the journal, or the record of an obligation seen paid names it, whichever
     /// installation made it (Paykit spec 7.1, No new attempt once paid; 7.2, "no second
     /// execution"). The proof counts where only the journal holds it, such as a Billing

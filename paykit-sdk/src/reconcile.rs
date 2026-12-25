@@ -1035,9 +1035,10 @@ impl Paykit {
     /// # Errors
     ///
     /// [`Refusal::NotFound`] for a claim without the attempt, unless it is this app's own
-    /// restored handoff still open, which no claim shows, as after a provider loss: the
-    /// user's `done` or `failed` then finishes its journal entry, `done` with the record's
-    /// update, and writes no claim entry (Paykit spec 7.2, 8.4), while `unknown` is refused;
+    /// handoff still open, which no claim shows, as for a payment made offline or after a
+    /// provider loss: the user's `done` or `failed` then finishes its journal entry, `done`
+    /// with the record's update, and writes no claim entry (Paykit spec 7.2, 8.4), while
+    /// `unknown` is refused;
     /// [`Refusal::AlreadyPaid`] for
     /// `failed` or `unknown` on an own attempt the method reported paid, and for `failed` on
     /// any attempt this installation saw paid; [`Refusal::RecordHeld`] for a
@@ -1167,16 +1168,16 @@ impl Paykit {
                 };
                 (basis, Some(op))
             }
-            // No claim shows the attempt, as after a provider loss or once the claim is gone
-            // past its window: an own restored handoff still open stays "potentially paid",
-            // and only a receipt or the user can resolve it (Paykit spec 7.2, 8.4). The user's
-            // `done` or `failed` finishes its journal entry, `done` with the record's update,
-            // and writes no claim entry, there being none to write on.
+            // No claim shows the attempt, as for a payment made offline, after a provider loss
+            // or once the claim is gone past its window: an own handoff still open stays
+            // "potentially paid", and only a receipt or the user can resolve it (Paykit spec
+            // 7.2, 8.4). The user's `done` or `failed` finishes its journal entry, `done` with
+            // the record's update, and writes no claim entry, there being none to write on. A
+            // payment the method reported made waits for a resume, which records it with its
+            // proof, unless a restore left it in doubt.
             None if resolution != Resolution::Unknown
                 && entry.as_ref().is_some_and(|e| {
-                    e.restored
-                        && e.open()
-                        && (e.may_have_handed_off() || e.stage == Stage::RailPaid)
+                    e.may_have_handed_off() || e.restored && e.stage == Stage::RailPaid
                 }) =>
             {
                 (Basis::Owner, None)
