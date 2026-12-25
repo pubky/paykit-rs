@@ -12,11 +12,12 @@ use crate::records::KeptMessage;
 use crate::state::{self, key, Binder};
 use paykit_lib::{collections::Collection, records::StoredMessage, Body};
 use pubky_dispatch_client::app::{
-    DeliveryView, FeedPosition, LocalWrite, ReceiveContext, SharedRecord,
+    DeliveryView, FeedPosition, KeptReason, LocalWrite, ReceiveContext, RecordRead, SharedRecord,
 };
 use serde::{Deserialize, Serialize};
 
-/// One authenticated representative per physical record. A different input that
+/// A message that may still establish a conflict, checked against the record once that can
+/// be read. One authenticated representative per physical record. A different input that
 /// cannot be retained beside it keeps the record held even if the representative
 /// later proves harmless. A pending hold belongs only to its observed lifetime.
 #[derive(Clone, Serialize, Deserialize)]
@@ -28,9 +29,40 @@ pub(crate) struct ConflictEvidence {
     /// Two distinct originals were observed at the selected pending version.
     /// This proves a local discard is permitted even when the record holds our representative.
     pending_pair: bool,
+    /// The end of the proposal, as this app saw it while it kept the message as the
+    /// proposal's stop. The message belongs to that lifetime alone (Paykit spec 8.3.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ended: Option<SeenVersion>,
 }
 
 impl ConflictEvidence {
+    /// What an Allowance's record is checked against once its proposal is over: `message`,
+    /// kept as the proposal's stop until then, beside evidence already `kept` there. `ended`
+    /// is the proposal's end, `None` where the Allowance opened and the app didn't see it.
+    /// Of two lifetimes only the later one's message stays.
+    pub(super) fn past_proposal(
+        message: &KeptMessage,
+        ended: Option<SeenVersion>,
+        kept: Option<Self>,
+        own: &[u8; 32],
+    ) -> Result<Self> {
+        let next = Self {
+            message: message.clone(),
+            pending: None,
+            additional: false,
+            pending_pair: false,
+            ended,
+        };
+        Ok(match kept {
+            Some(mut kept) if kept.ended.is_none() => {
+                kept.merge(&next, own)?;
+                kept
+            }
+            Some(kept) if ended.is_some() && kept.ended >= ended => kept,
+            _ => next,
+        })
+    }
+
     /// The message held as evidence, read for the recipient `own`.
     pub(crate) fn message(&self, own: &[u8; 32]) -> Result<StoredMessage> {
         self.message.stored(own)
@@ -46,6 +78,9 @@ impl ConflictEvidence {
         let message = self.message.stored(binder.identity())?;
         self.message.received_at()?;
         if (self.pending_pair && (self.pending.is_none() || !self.additional))
+            || self
+                .ended
+                .is_some_and(|end| self.pending.is_some() || end.record_version().is_none())
             || self.message.pending_create.is_some()
             || self.message.ended_acceptance.is_some()
         {
@@ -79,6 +114,15 @@ impl ConflictEvidence {
         if self.pending.is_some() != other.pending.is_some() {
             return Err(PaykitError::corrupt());
         }
+        if let (Some(end), Some(later)) = (self.ended, other.ended) {
+            if later > end {
+                *self = other.clone();
+            }
+            if later != end {
+                return Ok(());
+            }
+        }
+        self.ended = self.ended.and(other.ended);
         let distinct = self.message.stored(own)?.hash() != other.message.stored(own)?.hash();
         self.additional |= other.additional || self.pending != other.pending || distinct;
         if self.pending.is_some() && self.pending == other.pending {
@@ -106,6 +150,7 @@ impl ConflictEvidence {
             pending,
             additional: false,
             pending_pair: false,
+            ended: None,
         };
         let mut writes = Vec::new();
         if let Some(mut held) = existing {
@@ -188,10 +233,15 @@ impl Paykit {
             &bound.counterparty,
             &bound.allowance_id,
         );
+        let pending = self.app.record_key(&pending)?;
+        // A message kept beside the proposal, over an Allowance already here, is one its
+        // record wasn't checked against yet.
         Ok(self.unresolved_allowance(record).await?
+            || self.unresolved_allowance(&pending).await?
             || self
-                .unresolved_allowance(&self.app.record_key(&pending)?)
-                .await?)
+                .local_get::<super::PendingConflict>(&key::pending_conflict(&pending))
+                .await?
+                .is_some())
     }
 
     /// Transfer custody before the kept or stored entry is released.
@@ -244,7 +294,15 @@ impl Paykit {
             };
             let target = allowance_record_target(family, &peer, id);
             let record = self.app.record_key(&target)?;
-            let Some(held) = self.app.shared_record(&record).await? else {
+            let mut held = self.app.shared_record(&record).await?;
+            if let (None, Some(end)) = (&held, evidence.ended) {
+                if self.discarded_at(end, &target, &record).await? {
+                    self.local_delete(&at).await?;
+                    continue;
+                }
+                held = self.app.shared_record(&record).await?;
+            }
+            let Some(held) = held else {
                 continue;
             };
             if !replies::qualified_at(&held, &target, &record) {
@@ -263,6 +321,16 @@ impl Paykit {
                 continue;
             };
             if bound.conflicted.is_none() && conflicts(&bound, &message) {
+                if let Some(end) = evidence.ended {
+                    match self.proposed_again(end, &peer, id).await? {
+                        Some(false) => (),
+                        Some(true) => {
+                            self.local_delete(&at).await?;
+                            continue;
+                        }
+                        None => continue,
+                    }
+                }
                 let release = LocalWrite::Delete {
                     key: at.into_bytes(),
                 };
@@ -280,6 +348,55 @@ impl Paykit {
             self.local_delete(&at).await?;
         }
         Ok(())
+    }
+
+    /// Whether the proposal that ended at `end` was discarded. One batch ends a proposal and
+    /// opens its Allowance, so it was where the service, as of that end or later, holds no
+    /// record `target`. An absence after a provider loss says nothing of it.
+    async fn discarded_at(
+        &mut self,
+        end: SeenVersion,
+        target: &pubky_dispatch_client::app::RecordTarget,
+        record: &[u8; 32],
+    ) -> Result<bool> {
+        let end = end.record_version();
+        let (read, head) = self.app.read_record_fresh_with_head(target).await?;
+        Ok(
+            super::delivery::current(target, record, &read, false) == Some(None)
+                && head.is_some_and(|at| at.generation == end.generation && at.seq >= end.version),
+        )
+    }
+
+    /// Whether a later lifetime of the proposal followed the one that ended at `end`: the
+    /// Allowance opened from that one then, which the message kept from the first says
+    /// nothing about. `None` where the proposal's record can't be read now.
+    async fn proposed_again(
+        &mut self,
+        end: SeenVersion,
+        peer: &[u8; 32],
+        id: &paykit_lib::AllowanceId,
+    ) -> Result<Option<bool>> {
+        let end = end.record_version();
+        let target = allowance_record_target(Collection::AllowanceProposals, peer, id);
+        let key = self.app.record_key(&target)?;
+        let last = match self.app.read_record_fresh(&target).await? {
+            RecordRead::Fresh(last) => Some(last),
+            // Forgotten by the service: the copy kept here shows the last write seen.
+            RecordRead::Kept {
+                reason: KeptReason::NotFound,
+                record,
+            } => record,
+            _ => return Ok(None),
+        };
+        let Some(last) = last else {
+            return Ok(Some(false));
+        };
+        if !replies::qualified_at(&last, &target, &key) {
+            return Ok(None);
+        }
+        Ok(Some(
+            last.version.generation == end.generation && last.version > end,
+        ))
     }
 
     /// A retained input alone cannot authorize deleting an unrelated live proposal.

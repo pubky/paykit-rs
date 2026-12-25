@@ -3439,9 +3439,7 @@ impl Protocol for PaykitProtocol {
         if observation.record.collection == Collection::PayerActivity.name()
             || observation.record.collection == Collection::Allowances.name()
         {
-            let mut writes = crate::open_requests::observe(observation, context)?;
-            writes.extend(crate::allowances::opened_despite(observation, context)?);
-            return Ok(writes);
+            return crate::open_requests::observe(observation, context);
         }
         if observation.record.collection == Collection::PayeeActivity.name() {
             let read = crate::records::observed_payee(observation.record, &context.identity());

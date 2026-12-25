@@ -76,8 +76,7 @@ pub(crate) use original::{restore_originals, OriginalAllowance, OriginalAllowanc
 pub(crate) use pending::PreparedPendingReply;
 pub(crate) use replies::holds_delivery as pending_conflict_holds_delivery;
 pub(crate) use replies::{
-    lifetime_ended, observe_reopened, opened_despite, restore_conflicts, PendingConflict,
-    PendingRetirement,
+    lifetime_ended, observe_reopened, restore_conflicts, PendingConflict, PendingRetirement,
 };
 mod application;
 mod delivery;
@@ -121,9 +120,11 @@ pub enum AllowanceStatus {
     /// answered under it, for good (Paykit spec 8.3, "Conflicted"); the record holds the
     /// second message in `conflicted`, or this app keeps it as the stop, not yet there.
     Conflicted,
-    /// Ordinary placement expired while the record could still establish a conflict. Nothing
-    /// is paid automatically meanwhile, and the check may never settle; an accepted Allowance
-    /// can still be ended (Paykit spec 8.3, "Conflicted").
+    /// A message this app kept may contradict the Allowance: its ordinary placement expired
+    /// while the record could still establish a conflict, or the proposal ended before the app
+    /// could read the Allowance's record. Nothing is paid automatically meanwhile, and the
+    /// check may never settle; an accepted Allowance can still be ended (Paykit spec 8.3,
+    /// "Conflicted"; 8.3.1, "Two replies").
     AwaitingConflictCheck,
 }
 
