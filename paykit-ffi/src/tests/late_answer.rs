@@ -11,7 +11,7 @@ use crate::{
     flights::{AppId, Flights, Waited},
     wallet::{journaled, settle},
     ConfirmedResolution, MethodError, MethodOutcome, NativeWallet, PaymentDecision, PaymentOptions,
-    PaymentOutcome, PaymentStage, RuntimeTimer,
+    PaymentOutcome, PaymentStage, RuntimeTimer, WalletError,
 };
 use paykit_lib::{
     Asset, AttemptId, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
@@ -816,18 +816,15 @@ fn test_late_answer_paid_stands_over_a_history_read_before_it() {
     }
 }
 
-/// The history no longer reaches back to the payment, so a resume asks `pay` again, and the
-/// held `pay` answers, paid, while that resume reads the claim: the repeat is answered with
-/// the kept `Paid`, not by a second `pay`. The store then refuses the write of its proof. The
-/// answer stays, and once the store takes writes the journal records that proof and time and
-/// the answer goes (Paykit spec 7.1, No new attempt once paid; 7.2).
-async fn late_paid_to_a_repeat_the_store_refuses(world: &World) -> TestResult {
+/// The held `pay` answers, paid, while a resume reads the history, which holds nothing: the
+/// resume is answered with the kept `Paid`, not by a second `pay`. The store then refuses the
+/// write of its proof. The answer stays, and once the store takes writes the journal records
+/// that proof and time and the answer goes (Paykit spec 7.1, No new attempt once paid; 7.2).
+async fn late_paid_to_a_resume_the_store_refuses(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
-    let mut account = Account::open_held(root.path(), world.clock().clone());
-    account.history_retention_ms = Some(60_000);
-    let account = Arc::new(account);
+    let account = Arc::new(Account::open_held(root.path(), world.clock().clone()));
     account.lookup_silent.store(true, Ordering::SeqCst);
-    let marker = "late-answer-to-a-repeat";
+    let marker = "late-answer-to-a-resume";
     *account.proof_members.lock().unwrap() = format!(r#","note":"{marker}""#);
     let paid_at = world.now_ms();
     *account.paid_at_ms.lock().unwrap() = Some(paid_at);
@@ -837,29 +834,14 @@ async fn late_paid_to_a_repeat_the_store_refuses(world: &World) -> TestResult {
     let request = Box::pin(requested(world, &wallet, draft()?)).await?;
     let attempt = Box::pin(pay_held(&wallet, &request)).await?;
 
-    // The call outlives its in-flight window and the history's retention.
+    // The call outlives its in-flight window, so the resume asks the history.
     Flights::process().set_in_flight(&attempt, false);
-    world.advance_ms(61_000);
+    *account.answers_in_lookup.lock().unwrap() = Some(None);
     DeviceStore::refuse_values_with(root.path(), Some(marker));
-    world.hold_back("GET", "/claims/");
-    // Bounded: a resume that fails before it reads the claim ends the test.
-    let answered = async {
-        tokio::time::timeout(Duration::from_secs(60), async {
-            while world.held_back_now() == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            account.park.store(false, Ordering::SeqCst);
-            account.finish.notify_one();
-            while !keeps_paid(&attempt) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the claim was read and the late answer kept");
-        world.let_go();
-    };
-    let (resumed, ()) = tokio::join!(Box::pin(wallet.resume_payments()), answered);
-    assert!(resumed.is_err());
+    let resumed = Box::pin(wallet.resume_payments()).await;
+    assert!(account.answers_in_lookup.lock().unwrap().is_none());
+    // Only the write of the kept proof is refused, so the resume was answered with it.
+    assert!(matches!(resumed, Err(WalletError::Storage { .. })));
     assert_eq!(account.calls.load(Ordering::SeqCst), 1);
     assert!(keeps_paid(&attempt), "the late answer was dropped");
     assert!(!wallet.payments().await?[0].paid_by_method);
@@ -881,9 +863,9 @@ async fn late_paid_to_a_repeat_the_store_refuses(world: &World) -> TestResult {
 }
 
 #[test]
-fn test_late_answer_paid_to_a_repeat_stays_until_the_store_takes_it() {
-    run(Backend::Scripted, late_paid_to_a_repeat_the_store_refuses);
-    run(Backend::Service, late_paid_to_a_repeat_the_store_refuses);
+fn test_late_answer_paid_to_a_resume_stays_until_the_store_takes_it() {
+    run(Backend::Scripted, late_paid_to_a_resume_the_store_refuses);
+    run(Backend::Service, late_paid_to_a_resume_the_store_refuses);
 }
 
 /// The user signs out while a late answer is kept: it goes with the wallet.

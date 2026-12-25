@@ -71,8 +71,6 @@ pub(super) struct Account {
     pub fail_pay: AtomicBool,
     /// The verified time every `Paid` answer carries.
     pub paid_at_ms: std::sync::Mutex<Option<u64>>,
-    /// How long the account's history is declared to reach back; unbounded without.
-    pub history_retention_ms: Option<u64>,
     /// The next lookup lets the parked `pay` answer, waits until that late answer is kept, and
     /// answers this: what the history held before the answer.
     pub answers_in_lookup: std::sync::Mutex<Option<Option<MethodOutcome>>>,
@@ -138,7 +136,6 @@ impl Account {
             freeze: AtomicBool::new(false),
             fail_pay: AtomicBool::new(false),
             paid_at_ms: std::sync::Mutex::new(None),
-            history_retention_ms: None,
             answers_in_lookup: std::sync::Mutex::new(None),
             entered: Notify::new(),
             finish: Notify::new(),
@@ -225,7 +222,6 @@ impl Account {
     pub fn rail(self: &Arc<Self>) -> HostRail {
         let declaration = MethodDeclaration {
             history_survives_restore: self.history_survives_restore,
-            history_retention_ms: self.history_retention_ms,
             ..Self::declaration(true)
         };
         HostRail::new(

@@ -414,11 +414,13 @@ pub trait PaymentMethod: Send + Sync {
     /// Which to choose: with a history supplied, an Allowance can go on after a restore even
     /// where the method's own lookups expire, and without asking the user where the history
     /// explains everything since the backup and no resume was confirmed before. But it then
-    /// counts for every automatic payment, and in this version a failed or still pending payment
-    /// the user made by hand in it holds automatic payment. A host whose method's own lookups
-    /// last, for every installation that uses the App ID, can do without one: after each restore
-    /// the user confirms a resume, and again if another installation moves the ledger on by more
-    /// than one write before this app reads it.
+    /// counts for every automatic payment, except under an Allowance resumed after a provider
+    /// loss, where only the method's own lookups answer (Paykit spec 8.3, After provider loss).
+    /// In this version a failed or still pending payment the user made by hand in it holds
+    /// automatic payment. A host whose method's own lookups last, for every installation that
+    /// uses the App ID, can do without one: after each restore the user confirms a resume, and
+    /// again if another installation moves the ledger on by more than one write before this app
+    /// reads it.
     ///
     /// While it is null, an executor can still pay automatically by asking `payment` about each
     /// attempt of its Allowance ledger that isn't `done`, where null means that an attempt this
