@@ -871,16 +871,40 @@ async fn test_host_calls_history_older_than_a_kept_paid_is_no_answer() {
     assert_eq!(read(PAYER, failed()).await.unwrap().unwrap().len(), 1);
 }
 
-/// The same where the `pay` answers while the history is read: what is kept is looked at once
-/// the history is in.
-#[tokio::test(start_paused = true)]
-async fn test_host_calls_history_read_while_the_pay_answers_paid_is_no_answer() {
-    let attempt = AttemptId::from_bytes([35; 16]);
+/// How far a `pay` that answers `Paid`, after its wallet stopped waiting, gets while another
+/// wallet of the payer asks the host.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Meanwhile {
+    /// It answers, and the answer is kept.
+    Answers,
+    /// It answers, and its wallet records that, or leaves: nothing is kept any more.
+    AnswersAndIsRecorded,
+    /// It had answered before, and its wallet records that, or leaves.
+    IsRecorded,
+}
+
+const MEANWHILE: [Meanwhile; 3] = [
+    Meanwhile::Answers,
+    Meanwhile::AnswersAndIsRecorded,
+    Meanwhile::IsRecorded,
+];
+
+/// What `read` makes of a host that lists `attempt` as `listed`, from before its `pay` answered,
+/// or lacks it.
+async fn read_beside<T>(
+    meanwhile: Meanwhile,
+    attempt: AttemptId,
+    listed: Option<MethodOutcome>,
+    read: impl AsyncFnOnce(&HostRail) -> T,
+) -> T {
     let host = Arc::new(Scripted {
+        lookup: std::sync::Mutex::new(listed.clone()),
+        history: std::sync::Mutex::new(Some(
+            listed.map(|as_is| (attempt, as_is)).into_iter().collect(),
+        )),
         gate: Some(Gate::closed()),
         ..Default::default()
     });
-    *host.history.lock().unwrap() = Some(vec![(attempt, MethodOutcome::Failed)]);
     let gate = host.gate.as_ref().unwrap();
     let rail = HostRail::new(host.clone(), declared(true), Vec::new()).with_own_flights();
     let (answered, pay) = tokio::sync::oneshot::channel::<MethodOutcome>();
@@ -889,21 +913,83 @@ async fn test_host_calls_history_read_while_the_pay_answers_paid_is_no_answer() 
             reason: "gone".into(),
         })
     };
-    let limit = std::time::Duration::from_secs(1);
+    let (id, limit) = (attempt.to_text(), std::time::Duration::from_secs(1));
     let flights = rail.flights();
-    within(flights.handoff(attempt.to_text(), Some(WALLET), PAYER, pay, limit)).await;
-    let answers = async {
+    within(flights.handoff(id.clone(), Some(WALLET), PAYER, pay, limit)).await;
+    flights.set_in_flight(&id, false);
+    let mut answer = Some(async {
+        assert!(answered.send(paid_answer(&id)).is_ok());
+        while flights.running(&id) {
+            tokio::task::yield_now().await;
+        }
+        assert!(flights.kept_paid(&id));
+    });
+    if meanwhile == Meanwhile::IsRecorded {
+        answer.take().unwrap().await;
+    }
+    let goes_on = async {
         while gate.started() == 0 {
             tokio::task::yield_now().await;
         }
-        assert!(answered.send(paid_answer(&attempt.to_text())).is_ok());
-        while flights.running(&attempt.to_text()) {
-            tokio::task::yield_now().await;
+        if let Some(answer) = answer {
+            answer.await;
+        }
+        if meanwhile != Meanwhile::Answers {
+            flights.recorded(&id);
         }
         gate.go.add_permits(1);
     };
-    let (history, ()) = tokio::join!(within(rail.allowance_history(PAYER)), answers);
-    assert!(matches!(history, Err(RailError::Unavailable(_))));
+    tokio::join!(within(read(&rail)), goes_on).0
+}
+
+/// The `pay` answers `Paid`, or its wallet records that answer, while another wallet asks the
+/// host about the payment: a lookup that knows nothing of it, or says it failed, is older than
+/// that answer and is none, also with nothing kept once it is in. `Pending` counts (Paykit spec
+/// 7.2).
+#[tokio::test(start_paused = true)]
+async fn test_host_calls_lookup_older_than_the_answer_is_no_answer() {
+    let attempt = AttemptId::from_bytes([36; 16]);
+    for meanwhile in MEANWHILE {
+        let read = async |listed| {
+            read_beside(meanwhile, attempt, listed, async |rail: &HostRail| {
+                rail.payment(attempt).await
+            })
+            .await
+        };
+        for older in [None, Some(MethodOutcome::Failed)] {
+            let answer = read(older).await;
+            assert!(
+                matches!(answer, Err(RailError::Unavailable(_))),
+                "{meanwhile:?}: {answer:?}"
+            );
+        }
+        let pending = read(Some(MethodOutcome::Pending)).await;
+        assert_eq!(pending.unwrap(), Some(paykit_sdk::RailOutcome::Pending));
+    }
+}
+
+/// The same for the account's history, which could free what the payment took of an Allowance
+/// (Paykit spec 8.3).
+#[tokio::test(start_paused = true)]
+async fn test_host_calls_history_older_than_the_answer_is_no_answer() {
+    let attempt = AttemptId::from_bytes([35; 16]);
+    for meanwhile in MEANWHILE {
+        let read = async |listed| {
+            read_beside(meanwhile, attempt, listed, async |rail: &HostRail| {
+                rail.allowance_history(PAYER).await
+            })
+            .await
+        };
+        for older in [None, Some(MethodOutcome::Failed)] {
+            let answer = read(older).await;
+            assert!(
+                matches!(answer, Err(RailError::Unavailable(_))),
+                "{meanwhile:?}: {answer:?}"
+            );
+        }
+        let pending = read(Some(MethodOutcome::Pending)).await;
+        assert_eq!(pending.unwrap().unwrap().len(), 1, "{meanwhile:?}");
+    }
 }
 
 /// A payment reported failed may still complete: a kept `Failed` is the method's answer to the

@@ -24,9 +24,12 @@
 //! know, keeps that attempt open until the process ends. An account history that lacks an
 //! attempt a `Paid` is kept for, or shows it failed, decides nothing either. That history covers
 //! every wallet of the payer, so the calls and kept answers it is held against are found by the
-//! payer, whichever app made them. Everything here is in memory: a kept answer, with its proof,
-//! stays until a wallet of that app records it or the user signs out, and the entry of a `pay`
-//! that never answers until the process ends. After a restart the host's lookup alone answers.
+//! payer, whichever app made them. Those there were when the host was asked count too, for a
+//! lookup as for that history: by the time the host answers, a wallet may have recorded a `Paid`
+//! that the host's word is older than. Everything here is in memory: a kept answer, with its
+//! proof, stays until a wallet of that app records it or the user signs out, and the entry of a
+//! `pay` that never answers until the process ends. After a restart the host's lookup alone
+//! answers.
 use crate::{MethodError, MethodOutcome};
 use std::{
     collections::HashMap,
