@@ -1726,11 +1726,16 @@ impl Paykit {
         if revision.is_none() && predecessors == Payable::NeverSent && !choice.await_repeat_time {
             return Ok(None);
         }
-        if choice.await_repeat_time {
-            // A repeat after the backup advances no permanent counter. This covering read
-            // supplies the upper bound on the missing hour independently of fresh issues.
-            choice.answers.bound_repeat(now);
-            choice.await_repeat_time = false;
+        // The version before this one goes again no more, and what is known of its repeat
+        // says nothing of this one.
+        let repeated = choice.answers.forget_repeat();
+        if choice.await_repeat_time || repeated {
+            if choice.await_repeat_time {
+                // A repeat after the backup advances no permanent counter. This covering read
+                // supplies the upper bound on the missing hour independently of fresh issues.
+                choice.answers.bound_repeat(now);
+                choice.await_repeat_time = false;
+            }
             self.local_put(&key::list_recipient(&recipient), choice)
                 .await?;
         }

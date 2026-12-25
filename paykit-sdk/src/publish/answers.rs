@@ -220,6 +220,11 @@ impl Answers {
         self.repeat.is_some()
     }
 
+    /// Forget the repeat begun, and return whether there was one.
+    pub(super) fn forget_repeat(&mut self) -> bool {
+        self.repeat.take().is_some()
+    }
+
     /// Drop the requests held and the proofs kept for them.
     pub(super) fn clear_requests(&mut self) {
         self.hints.clear();

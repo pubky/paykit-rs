@@ -6,6 +6,7 @@ use super::{
 use crate::error::Result;
 use crate::notices::{KeptNotice, NoticeKind};
 use crate::protocol::BACKUP_NAME;
+use crate::restore_held::HeldPass;
 use crate::send_holds::first_delivery_end;
 use crate::state::{key, StateKey, Tx};
 use crate::Paykit;
@@ -183,7 +184,15 @@ impl Paykit {
     /// "Withdrawing a list"). `newest` is the version signed last. What the client reports of
     /// them is kept with it at once, since the recipient's counter may not be readable until
     /// later. The host withdrew the list, so it is told of none of them.
+    ///
+    /// A list a restore carried isn't taken back: the restore ends it, and the host is told
+    /// (Paykit spec 7.2). Its first pass ends every list that isn't current, held or not, so
+    /// none is taken back until that pass is done.
     pub(super) async fn take_back_lists(&mut self, newest: &mut ListReservation) -> Result<()> {
+        let pass = self.local_get::<HeldPass>(key::HELD_MESSAGES_OWED).await?;
+        if pass == Some(HeldPass::CarriedLists) {
+            return Ok(());
+        }
         let mut taken = BTreeSet::new();
         for queued in self.app.queued_messages(BACKUP_NAME).await? {
             if queued.to == newest.recipient
