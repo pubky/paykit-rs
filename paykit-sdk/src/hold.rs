@@ -1991,7 +1991,7 @@ impl Paykit {
             return Ok(());
         }
         let mut counterparties = std::collections::BTreeSet::new();
-        for view in self.requests().await? {
+        for view in self.held_requests().await? {
             let open = !matches!(
                 view.status,
                 RequestStatus::Paid

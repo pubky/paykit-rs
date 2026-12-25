@@ -1,0 +1,707 @@
+//! What an app shows of a payment stays as it was when its record moves: every list, status,
+//! receipt and detail, on both sides (Paykit spec 6.1, "A move changes nothing that an app
+//! shows").
+
+use std::sync::Arc;
+
+use paykit_lib::bodies::PaymentDeadline;
+use paykit_lib::derive::natural_key;
+use paykit_lib::{AttemptId, Label, PaymentEndpointPayload, PaymentReference};
+use paykit_sdk::rail::Behaviour;
+use paykit_sdk::{
+    ActivityList, PayOptions, PayOutcome, PayeeActivity, PayeeStatus, Paykit, PaykitConfig,
+    PaymentView, Rail, ReceiptsOf, ReceivedReceipt, Refusal, RequestDestination, RequestDraft,
+    RequestRef, RequestStatus, RequestView, UnrequestedPayment,
+};
+use pubky_dispatch_client::app::RecordContent;
+use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_client::store::{Fault, FaultStore, StateStore};
+use pubky_dispatch_core::records::DAY_MS;
+use serde_json::{json, Value};
+
+use super::format::{Kind, Side};
+use super::mover::{Mover, MOVES_AFTER_MS};
+use super::payee::{comes_to, credits, shown, Sale};
+use super::payer::{renew_shop, restored};
+use super::periods::{moves, proof_of, record};
+use super::{by_hand, by_hand_over, day_0, idle, idle_at, read, Folder, NoFolder, Sent, MONTH_MS};
+use crate::allowance_executor::first_grant;
+use crate::common::{
+    asked, btc, draft, endpoint, finish_listing, list_version, request_from,
+    restore_with_unknown_cursor, store, FailingRecordReads, World,
+};
+use crate::credit_once::selling;
+use crate::hold_confirmation::reload;
+use crate::period_payments::{by_policy, january, monthly, period_natural, subscribed_to};
+use crate::periods::period_proof_for_attempt;
+
+const ON: &str = "btc-lightning-bolt11";
+const REUSABLE: &str = "btc-lightning-bolt12";
+
+/// What the lists of an app show, and its details of some requests.
+struct Shown {
+    requests: ActivityList<RequestView>,
+    payee_activity: ActivityList<PayeeActivity>,
+    receipts: Vec<ReceivedReceipt>,
+    payments: Vec<PaymentView>,
+    /// The payee's own receipts, each by its record and its hash.
+    own_receipts: Vec<([u8; 32], [u8; 32])>,
+    details: Vec<Option<RequestView>>,
+}
+
+async fn all(app: &Paykit, requests: &[RequestRef]) -> Shown {
+    let own = app.retained_payee_receipts().await.unwrap();
+    let mut details = Vec::new();
+    for request in requests {
+        details.push(app.request(request).await.ok());
+    }
+    Shown {
+        requests: app.requests().await.unwrap(),
+        payee_activity: app.payee_activity().await.unwrap(),
+        receipts: app.receipts(ReceiptsOf::All).await.unwrap(),
+        payments: app.payments().await.unwrap(),
+        own_receipts: own.iter().map(|r| (r.record, r.receipt.hash())).collect(),
+        details,
+    }
+}
+
+/// The names of the members in which `$a` and `$b` differ, of those named.
+macro_rules! differing {
+    ($a:expr, $b:expr; $($member:ident)*) => {{
+        let (a, b) = ($a, $b);
+        let members = [$((stringify!($member), a.$member != b.$member)),*];
+        let names = members.into_iter().filter(|(_, differs)| *differs);
+        names.map(|(name, _)| name).collect::<Vec<_>>().join(", ")
+    }};
+}
+
+/// The first entry of a list that `now` shows in another way than `before`, or in another place:
+/// `list`, its place and the members `differs` names, and never a value.
+fn entry<T: PartialEq>(
+    list: &str,
+    before: &[T],
+    now: &[T],
+    differs: impl Fn(&T, &T) -> String,
+) -> Option<String> {
+    let entries = || before.iter().zip(now).enumerate();
+    if let Some((at, (a, b))) = entries().find(|(_, (a, b))| a != b) {
+        return Some(format!("{list}, entry {at}: {}", differs(a, b)));
+    }
+    let (had, has) = (before.len(), now.len());
+    (had != has).then(|| format!("{list}: {had} entries before, {has} now"))
+}
+
+fn of_a_request(a: &RequestView, b: &RequestView) -> String {
+    differing!(a, b; request record amount payment_reference label proposal_expires_at_ms
+        created_at_ms recurring recurrence destination per_period_endpoints
+        acceptance_created_at_ms stop_reason stopped_by payment_deadline
+        accepted_endpoint_identifiers conversion metadata status held divergent receipt allowance
+        manual_only periods)
+}
+
+/// Where `now` shows anything else than `before`, if it does.
+fn difference(before: &Shown, now: &Shown) -> Option<String> {
+    let counts = |of: &Shown| {
+        let (requests, activity) = (&of.requests, &of.payee_activity);
+        let left_out = (requests.left_out, activity.left_out);
+        (left_out, (requests.not_loaded, activity.not_loaded))
+    };
+    let (had, has) = (counts(before), counts(now));
+    let counted = (had != has).then(|| format!("left out and not loaded: {had:?}, now {has:?}"));
+    entry("requests", &before.requests, &now.requests, of_a_request)
+        .or_else(|| {
+            let (before, now) = (&before.payee_activity, &now.payee_activity);
+            entry("payee_activity", before, now, |a, b| {
+                differing!(a, b; record payer request_hash payment_reference destination amount
+                    label attempt_id status divergent recurring recurrence per_period_endpoints
+                    created_at_ms acceptance_created_at_ms stop_reason stopped_by
+                    proposal_expires_at_ms payment_deadline accepted_endpoint_identifiers
+                    conversion metadata periods)
+            })
+        })
+        .or_else(|| {
+            entry("receipts", &before.receipts, &now.receipts, |a, b| {
+                differing!(a, b; record payee request_hash billing_period attempt_id msg_id
+                    accepted_at_ms metadata payment_reference)
+            })
+        })
+        .or_else(|| {
+            entry("payments", &before.payments, &now.payments, |a, b| {
+                differing!(a, b; attempt_id obligation payee request_hash billing_period allowance
+                    amount endpoint_id stage commit_pending restored paid_by_method never_started
+                    record_held paid receipt)
+            })
+        })
+        .or_else(|| {
+            let (before, now) = (&before.own_receipts, &now.own_receipts);
+            entry("own receipts", before, now, |_, _| "record or hash".into())
+        })
+        .or_else(|| {
+            entry("details", &before.details, &now.details, |a, b| {
+                let both = a.as_ref().zip(b.as_ref());
+                both.map_or("not found".into(), |(a, b)| of_a_request(a, b))
+            })
+        })
+        .or(counted)
+}
+
+/// `shop` asks alice for a payment with `reference` and `metadata` until tomorrow, `wallet` pays
+/// it, and the shop takes the proof.
+async fn ordered(
+    w: &World,
+    shop: &mut Paykit,
+    wallet: &mut Paykit,
+    (reference, metadata, settlement): (&str, Value, [u8; 32]),
+) -> RequestRef {
+    let payload = PaymentEndpointPayload::new("lnbc1invoice").unwrap();
+    let destination = RequestDestination::Endpoints([(endpoint(ON), payload)].into());
+    let reference = PaymentReference::new(reference).unwrap();
+    let draft = RequestDraft::new(btc("1"), reference, destination)
+        .with_metadata(metadata.as_object().unwrap().clone())
+        .with_proposal_expires_at_ms(w.clock.now_ms() + DAY_MS);
+    let request = request_from(shop, w.alice_id(), draft).await;
+    read(wallet).await;
+    w.rail.next(Behaviour::InSettlement(settlement));
+    let paid = wallet.pay_request(&request, PayOptions::default()).await;
+    assert!(matches!(paid.outcome, Ok(PayOutcome::Paid { .. })));
+    read(shop).await;
+    request
+}
+
+/// Two paid requests, a payment without a request and a paid Billing Period move, on the payer's
+/// side and on the payee's. The app that has read the deletes, the same one once it let its copies
+/// go and opened again, and each of them while the Homeserver doesn't answer show what they showed
+/// before. An app on a new device, and one restored from the newest backup, say how much is missing,
+/// show none of it as unpaid, and show it all once they were idle. The restored till has its
+/// receipts at once.
+#[tokio::test]
+async fn test_history_shown_payments_stay_as_they_were() {
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut till = w.join(&w.bob, "till", selling()).await;
+    let kept = store();
+    let mut wallet = w.wallet_on("wallet", Arc::clone(&kept)).await;
+    let mut phone = w.wallet("phone").await;
+    let (monthly, _) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
+    let paid = by_policy(&mut wallet, &monthly, january()).await;
+    assert!(matches!(paid, Ok(PayOutcome::Paid { .. })), "{paid:?}");
+    let over_ms = w.clock.now_ms() + DAY_MS;
+    // Of the same length, and each with metadata of its own.
+    let first = ("order-1", json!({ "table": "4" }), [0x61; 32]);
+    let once = ordered(&w, &mut shop, &mut wallet, first).await;
+    let second = ("order-2", json!({ "table": "7" }), [0x62; 32]);
+    let again = ordered(&w, &mut shop, &mut wallet, second).await;
+    let apps = [wallet.app_id(), phone.app_id()];
+    w.list_to_alice(&mut shop, &apps, list_version(1, 1)).await;
+    read(&mut wallet).await;
+    let gift = UnrequestedPayment::new(w.bob_id(), btc("0.0015"))
+        .with_options(PayOptions::default().with_endpoint(endpoint(REUSABLE)));
+    let gift = wallet.pay_without_request(gift).await.outcome.unwrap();
+    read(&mut shop).await;
+
+    let payer = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
+    let payee = Mover::join(&w, &w.bob, "mover", Side::Payee(None), &shop);
+    let of_gift = natural_key::payer_payment_record(&w.alice_id(), &gift.attempt_id());
+    let of =
+        |request: &RequestRef| natural_key::request_record(&request.payee, &request.request_hash);
+    let of_january = period_natural(&monthly, january());
+    let mut paid = [
+        (payer.key(&of(&once)), over_ms),
+        (payer.key(&of(&again)), over_ms),
+        (payer.key(&of_gift), 0),
+        record(&payer, &monthly, january()),
+    ];
+    let subscription = payee.key(&of(&monthly));
+    let mut credited = Vec::new();
+    for sale in shop.payee_activity().await.unwrap().iter() {
+        if sale.record != subscription {
+            credited.push((sale.record, over_ms));
+        }
+    }
+    assert_eq!(credited.len(), 3);
+    // The first to move is one that the lists have before another.
+    for listed in [&mut paid[..2], &mut credited[..]] {
+        listed.sort_by_key(|(record, _)| pubky_dispatch_core::enc::b64(record));
+    }
+    credited.push((payee.key(&of_january), january().ends_at));
+    for (record, _) in &credited {
+        credits(&mut shop, record).await;
+    }
+
+    // The receipts come now, so that no later write dates the payer's records.
+    for app in [&mut wallet, &mut phone, &mut shop, &mut till] {
+        read(app).await;
+    }
+    w.clock.set_ms(january().ends_at + MOVES_AFTER_MS);
+    let requests = [once, again, monthly];
+    let mut before = Vec::new();
+    for app in [&mut wallet, &mut phone, &mut shop, &mut till] {
+        read(app).await;
+        before.push(all(app, &requests).await);
+    }
+    for mover in [&payer, &payee] {
+        mover.note(&of(&monthly), &[january()]);
+    }
+    // The first records to move. Until an app has read which they are, some may be missing.
+    payer.run(&paid[..1]);
+    payee.run(&credited[..1]);
+    for (n, app) in [&mut wallet, &mut phone, &mut shop, &mut till]
+        .into_iter()
+        .enumerate()
+    {
+        read(app).await;
+        let mut now = all(app, &requests).await;
+        assert!(now.requests.not_loaded + now.payee_activity.not_loaded <= 1);
+        now.requests.not_loaded = 0;
+        now.payee_activity.not_loaded = 0;
+        let changed = difference(&before[n], &now);
+        assert!(changed.is_none(), "app {n}: {}", changed.unwrap());
+        idle(&w, app).await;
+        let changed = difference(&before[n], &all(app, &requests).await);
+        assert!(changed.is_none(), "app {n}: {}", changed.unwrap());
+    }
+    payer.run(&paid[1..]);
+    payee.run(&credited[1..]);
+    let away = NoFolder::of(&w);
+    away.says(Folder::Away);
+    for round in ["copies over the deletes", "files not read", "copies gone"] {
+        let apps = [&mut wallet, &mut phone, &mut shop, &mut till];
+        for (n, app) in apps.into_iter().enumerate() {
+            read(app).await;
+            match round {
+                "files not read" => idle_at(&*away, app).await,
+                "copies gone" => {
+                    idle(&w, app).await;
+                    for (record, _) in paid.iter().chain(&credited) {
+                        let held = app.app().shared_record(record).await.unwrap();
+                        assert!(held.is_none(), "{round}, app {n}");
+                    }
+                }
+                _ => {}
+            }
+            if round == "copies over the deletes" {
+                let records = if n < 2 { &paid[1..] } else { &credited[1..] };
+                for (record, _) in records {
+                    let held = app.app().shared_record(record).await.unwrap().unwrap();
+                    assert!(held.deleted && held.content.value().is_some(), "app {n}");
+                }
+            }
+            let changed = difference(&before[n], &all(app, &requests).await);
+            assert!(changed.is_none(), "{round}, app {n}: {}", changed.unwrap());
+        }
+    }
+    let mut wallet = reload(&w, wallet, kept).await;
+    let changed = difference(&before[0], &all(&wallet, &requests).await);
+    assert!(changed.is_none(), "opened again: {}", changed.unwrap());
+
+    let backups = [
+        (&w.alice, wallet.backup().await.unwrap()),
+        (&w.bob, shop.backup().await.unwrap()),
+    ];
+    let mut later = vec![
+        (0, "a new wallet", w.wallet("later").await),
+        (2, "a new till", w.join(&w.bob, "later", selling()).await),
+    ];
+    for (n, (signer, backup)) in [0, 2].into_iter().zip(&backups) {
+        later.push((n, "a restored app", restored(&w, signer, backup).await));
+    }
+    for (n, which, mut app) in later {
+        read(&mut app).await;
+        let now = all(&app, &requests).await;
+        let (requested, sold) = (&now.requests, &now.payee_activity);
+        assert_eq!((requested.left_out, sold.left_out), (0, 0), "{which}");
+        assert!(requested.not_loaded + sold.not_loaded > 0, "{which}");
+        assert!(
+            requested.iter().all(|one| one.request == monthly),
+            "{which}"
+        );
+        assert!(sold.iter().all(|one| one.record == subscription), "{which}");
+        let is_restored = which == "a restored app";
+        if is_restored {
+            assert!(now.own_receipts == before[n].own_receipts, "{n}");
+        }
+        idle(&w, &mut app).await;
+        let mut now = all(&app, &requests).await;
+        // The payments made are those of the app that made them, and of its backup.
+        if is_restored {
+            for (now, before) in now.payments.iter_mut().zip(&before[n].payments) {
+                now.restored = before.restored;
+            }
+        } else {
+            assert!(now.payments.is_empty(), "{which}");
+            now.payments.clone_from(&before[n].payments);
+        }
+        let changed = difference(&before[n], &now);
+        assert!(changed.is_none(), "{which}: {}", changed.unwrap());
+    }
+}
+
+/// An app paid a request under an Allowance, so not by hand, and shows it so too while it has read
+/// that the record moved and the Homeserver doesn't answer.
+#[tokio::test]
+async fn test_history_shown_payment_of_an_allowance_stays_as_it_was() {
+    let (w, mut wallet, mut shop, allowance) = Box::pin(first_grant()).await;
+    let sent = draft("1", w.clock.now_ms());
+    let request = request_from(&mut shop, wallet.identity(), sent).await;
+    read(&mut wallet).await;
+    let paid = Box::pin(wallet.pay_under_allowance(&request, &allowance)).await;
+    assert!(matches!(paid.outcome, Ok(PayOutcome::Paid { .. })));
+    let mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
+    let natural = natural_key::request_record(&request.payee, &request.request_hash);
+    let record = mover.key(&natural);
+    w.clock.advance_ms(MONTH_MS);
+    read(&mut wallet).await;
+    let before = all(&wallet, &[request]).await;
+    assert!(!before.requests.iter().any(|one| one.manual_only));
+    let away = NoFolder::of(&w);
+    away.says(Folder::Away);
+    mover.run(&[(record, 0)]);
+    read(&mut wallet).await;
+    let held = wallet.app().shared_record(&record).await.unwrap().unwrap();
+    assert!(held.deleted && held.content.value().is_some());
+    let mut now = all(&wallet, &[request]).await;
+    // The first record to move: the app doesn't know yet which others did.
+    now.requests.not_loaded = 0;
+    let changed = difference(&before, &now);
+    assert!(changed.is_none(), "{}", changed.unwrap());
+}
+
+/// A paid request comes again after its record moved, and opens a new record without the payment.
+/// It is shown paid all the same, as before.
+#[tokio::test]
+async fn test_history_shown_paid_request_stays_paid_when_it_comes_again() {
+    let (w, _shop, mut wallet) = day_0().await;
+    let sent = Sent::new(&w, "paid", None);
+    sent.comes_to(&w, &mut wallet).await;
+    by_hand(&w, &mut wallet, &sent.request).await.unwrap();
+    let mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
+    w.clock.advance_ms(MONTH_MS);
+    read(&mut wallet).await;
+    let before = all(&wallet, &[sent.request]).await;
+    let record = sent.payer_record(&mover);
+    mover.run(&[record]);
+    idle(&w, &mut wallet).await;
+    sent.comes_to(&w, &mut wallet).await;
+    assert!(mover.holds(&record.0));
+    assert!(!mover.has_proof(&record.0));
+    let changed = difference(&before, &all(&wallet, &[sent.request]).await);
+    assert!(changed.is_none(), "{}", changed.unwrap());
+}
+
+/// A wallet has read the file of a payment. The request comes again more than a year on, when the
+/// service has forgotten the claim too, and the Homeserver doesn't answer: what the device keeps of
+/// the file has the proof, so nobody pays it again.
+#[tokio::test]
+async fn test_history_payment_the_device_shows_is_not_made_again() {
+    let (w, _shop, mut wallet) = day_0().await;
+    let sent = Sent::new(&w, "paid", None);
+    sent.comes_to(&w, &mut wallet).await;
+    by_hand(&w, &mut wallet, &sent.request).await.unwrap();
+    let mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
+    w.clock.advance_ms(MONTH_MS);
+    mover.run(&[sent.payer_record(&mover)]);
+    w.clock.advance_ms(400 * DAY_MS);
+    renew_shop(&w);
+    let kept = store();
+    let mut later = w.wallet_on("later", Arc::clone(&kept)).await;
+    idle(&w, &mut later).await;
+    let mut later = reload(&w, later, kept).await;
+    let away = NoFolder::of(&w);
+    away.says(Folder::Away);
+    sent.comes_to(&w, &mut later).await;
+    let options = PayOptions::default();
+    let again = by_hand_over(&*away, &mut later, &sent.request, options).await;
+    assert_eq!(again, Err(Refusal::AlreadyPaid));
+}
+
+/// The payer's proof and one of a second payment come after the record of a credited payment moved.
+/// The payment is shown credited as before, not as one to credit by hand.
+#[tokio::test]
+async fn test_history_shown_credited_payment_stays_credited_with_a_late_proof() {
+    let (w, mut shop, _wallet) = day_0().await;
+    let mover = Mover::join(&w, &w.bob, "mover", Side::Payee(None), &shop);
+    let sale = Sale::new(&w, &mut shop).await;
+    let record = sale.record(&mover);
+    let proofs = [sale.paid(&w, &shop, 1).await, sale.paid(&w, &shop, 2).await];
+    comes_to(&w, &mut shop, &proofs[0]).await;
+    credits(&mut shop, &record.0).await;
+    w.clock.advance_ms(MONTH_MS);
+    read(&mut shop).await;
+    let before = all(&shop, &[]).await;
+    assert_eq!(shown(&shop).await[&record.0], PayeeStatus::Receipted);
+    mover.run(&[record]);
+    idle(&w, &mut shop).await;
+    for proof in &proofs {
+        comes_to(&w, &mut shop, proof).await;
+        let changed = difference(&before, &all(&shop, &[]).await);
+        assert!(changed.is_none(), "{}", changed.unwrap());
+    }
+}
+
+/// So is a Billing Period, whose request the shop still has, also before the shop has looked the
+/// late proof up, and where the request's record doesn't note the period.
+#[tokio::test]
+async fn test_history_shown_credited_period_stays_credited_with_a_late_proof() {
+    for is_noted in [true, false] {
+        credited_period_stays(is_noted).await;
+    }
+}
+
+async fn credited_period_stays(is_noted: bool) {
+    let (w, mut shop, mut wallet) = day_0().await;
+    let (request, sale) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
+    let mover = Mover::join(&w, &w.bob, "mover", Side::Payee(None), &shop);
+    let proof = proof_of(&w, &mut shop, &request, &sale, january()).await;
+    comes_to(&w, &mut shop, &proof).await;
+    let moving = record(&mover, &request, january());
+    credits(&mut shop, &moving.0).await;
+    w.clock.set_ms(january().ends_at + MOVES_AFTER_MS);
+    read(&mut shop).await;
+    let before = all(&shop, &[]).await;
+    assert!(before.payee_activity[0].periods[0].credited);
+    if is_noted {
+        moves(&mover, &request, january());
+    } else {
+        mover.run(&[moving]);
+    }
+    idle(&w, &mut shop).await;
+    let attempt = AttemptId::from_bytes([9; 16]);
+    let body = period_proof_for_attempt(&w, shop.app_id(), january(), attempt).await;
+    let refs = vec![request.request_hash];
+    let kind = "paykit.payment_proof";
+    let late = w.sign_as(&w.alice, "wallet", &w.bob, kind, refs, body);
+    for proof in [&proof, &late] {
+        w.deliver(&w.alice, "wallet", &w.bob, &[shop.app_id()], proof);
+        read(&mut shop).await;
+        let changed = difference(&before, &all(&shop, &[]).await);
+        assert!(changed.is_none(), "{}", changed.unwrap());
+        idle(&w, &mut shop).await;
+        let changed = difference(&before, &all(&shop, &[]).await);
+        assert!(changed.is_none(), "once idle: {}", changed.unwrap());
+    }
+}
+
+/// An app that was off while payments were made and moved reads their deletes alone. It counts each
+/// as a payment to load, and as none that it can't show. That is what a delete is which no index
+/// explains.
+#[tokio::test]
+async fn test_history_shown_lists_count_the_deletes_of_moved_payments() {
+    let (w, _shop, mut wallet) = day_0().await;
+    let fault = Arc::new(FaultStore::new(store(), Fault::None));
+    let on = Arc::clone(&fault) as Arc<dyn StateStore>;
+    let mut phone = w.wallet_on("phone", on).await;
+    read(&mut phone).await;
+    let mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
+    let mut records = Vec::new();
+    for reference in ["first", "second", "deleted"] {
+        let sent = Sent::new(&w, reference, None);
+        sent.comes_to(&w, &mut wallet).await;
+        by_hand(&w, &mut wallet, &sent.request).await.unwrap();
+        records.push(sent.payer_record(&mover));
+    }
+    w.clock.advance_ms(MONTH_MS);
+    mover.run(&records[..2]);
+    let (deleted, _) = records[2];
+    let version = mover.version(&deleted);
+    mover.delete_if(&deleted, version, Vec::new()).unwrap();
+    for file in mover.files_of(&mover.root().unwrap(), &records[0].0) {
+        mover.lose(Kind::Records, &file);
+    }
+    idle(&w, &mut phone).await;
+    for (record, _) in &records {
+        let held = phone.app().shared_record(record).await.unwrap().unwrap();
+        assert_eq!(held.content, RecordContent::Deleted);
+    }
+    let requests = phone.requests().await.unwrap();
+    assert!(requests.is_empty());
+    assert_eq!((requests.left_out, requests.not_loaded), (1, 2));
+
+    // After a failed save nobody can say which of them moved, and the list still shows.
+    let open = Sent::new(&w, "open", None);
+    open.comes_to(&w, &mut phone).await;
+    fault.fail_put_once(b"");
+    assert!(phone.reject_request(&open.request, None).await.is_err());
+    let requests = phone.requests().await.unwrap();
+    assert_eq!((requests.len(), requests.left_out), (1, 3));
+}
+
+/// An app that has none of the moved records says that some are missing, and shows none of them as
+/// unpaid. A file that can't be read leaves it so.
+#[tokio::test]
+async fn test_history_shown_lists_count_what_the_device_hasnt() {
+    let (w, _shop, mut wallet) = day_0().await;
+    let sent = Sent::new(&w, "paid", None);
+    sent.comes_to(&w, &mut wallet).await;
+    by_hand(&w, &mut wallet, &sent.request).await.unwrap();
+    assert_eq!(wallet.requests().await.unwrap().not_loaded, 0);
+    let mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
+    w.clock.advance_ms(MONTH_MS);
+    let record = sent.payer_record(&mover);
+    mover.run(&[record]);
+    let file = mover.files_of(&mover.root().unwrap(), &record.0)[0];
+    mover.lose(Kind::Records, &file);
+    let mut later = w.wallet("later").await;
+    read(&mut later).await;
+    // Before it has read the index, and after.
+    for _ in 0..2 {
+        let requests = later.requests().await.unwrap();
+        assert!(requests.is_empty());
+        assert_eq!((requests.left_out, requests.not_loaded), (0, 1));
+        idle(&w, &mut later).await;
+    }
+    idle(&w, &mut wallet).await;
+    let shown = wallet.requests().await.unwrap();
+    assert_eq!(shown.first().unwrap().status, RequestStatus::Paid);
+    assert_eq!((shown.left_out, shown.not_loaded), (0, 0));
+}
+
+/// A shop's server sells under its label, and the record of the sale moves. An app of the same
+/// identity that wasn't open meanwhile, and one that joins only then, never held it. Both say that
+/// one is missing until they were idle, and show it then as an app that saw the sale does. So does
+/// one that saw only the request: until then it leaves out its copy, which has no payment.
+#[tokio::test]
+async fn test_history_shown_labelled_payment_reaches_an_app_that_never_held_it() {
+    let (w, mut open, mut wallet) = day_0().await;
+    let mut closed = w.join(&w.bob, "closed", selling()).await;
+    read(&mut closed).await;
+    let mut asked_only = w.join(&w.bob, "asked only", selling()).await;
+    let mut server = w.labelled_shop("server", "shop1").await;
+    let (now_ms, reference) = (w.clock.now_ms(), PaymentReference::new("order-1").unwrap());
+    let payload = PaymentEndpointPayload::new("lnbc1invoice").unwrap();
+    let destination = RequestDestination::Endpoints([(endpoint(ON), payload)].into());
+    let due_ms = now_ms + DAY_MS;
+    let draft = RequestDraft::new(btc("1"), reference.clone(), destination.clone())
+        .with_payment_deadline_ms(due_ms);
+    let request = request_from(&mut server, w.alice_id(), draft).await;
+    read(&mut asked_only).await;
+    read(&mut wallet).await;
+    let paid = wallet.pay_request(&request, PayOptions::default()).await;
+    assert!(matches!(paid.outcome, Ok(PayOutcome::Paid { .. })));
+    read(&mut server).await;
+    let record = server.payee_activity().await.unwrap()[0].record;
+    credits(&mut server, &record).await;
+    read(&mut open).await;
+    w.clock.set_ms(due_ms + MOVES_AFTER_MS);
+    read(&mut open).await;
+    let before = all(&open, &[]).await;
+
+    let side = Side::Payee(Some(Label::parse("shop1").unwrap()));
+    let mover = Mover::join(&w, &w.bob, "mover", side, &server);
+    mover.run(&[(record, due_ms)]);
+    let later = w.join(&w.bob, "later", selling()).await;
+    for (which, mut app, left_out) in [
+        ("closed", closed, 0),
+        ("later", later, 0),
+        ("asked only", asked_only, 1),
+    ] {
+        read(&mut app).await;
+        let held = app.app().shared_record(&record).await.unwrap();
+        let has_a_copy = held.is_some_and(|held| held.content.value().is_some());
+        assert_eq!(has_a_copy, left_out == 1, "{which}");
+        let activity = app.payee_activity().await.unwrap();
+        assert!(activity.is_empty(), "{which}");
+        let counts = (activity.left_out, activity.not_loaded);
+        assert_eq!(counts, (left_out, 1), "{which}");
+        idle(&w, &mut app).await;
+        let now = all(&app, &[]).await;
+        let changed = difference(&before, &now);
+        assert!(changed.is_none(), "{which}: {}", changed.unwrap());
+        let sale = &now.payee_activity[0];
+        assert_eq!(sale.payer, w.alice_id());
+        assert_eq!(sale.request_hash, Some(request.request_hash));
+        assert_eq!(sale.destination.as_ref(), Some(&destination));
+        assert_eq!(sale.amount, Some(btc("1")));
+        assert_eq!(sale.label.as_deref(), Some("shop1"));
+        assert_eq!(sale.payment_reference.as_ref(), Some(&reference));
+        assert_eq!(sale.created_at_ms, Some(now_ms));
+        assert_eq!(sale.payment_deadline, Some(PaymentDeadline::At(due_ms)));
+        assert!(matches!(sale.status, PayeeStatus::Receipted));
+    }
+}
+
+/// A file has a request that nobody paid, as an app of a later version may move one. Nobody can say
+/// from it that the request is unpaid, so it is counted, and not shown.
+#[tokio::test]
+async fn test_history_shown_lists_count_an_unpaid_request_of_a_file() {
+    let (w, _shop, mut wallet) = day_0().await;
+    let sent = Sent::new(&w, "unpaid", None);
+    sent.comes_to(&w, &mut wallet).await;
+    let mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
+    w.clock.advance_ms(MONTH_MS);
+    let record = sent.payer_record(&mover);
+    mover.run(&[record]);
+    idle(&w, &mut wallet).await;
+    assert!(wallet
+        .app()
+        .shared_record(&record.0)
+        .await
+        .unwrap()
+        .is_none());
+    let requests = wallet.requests().await.unwrap();
+    assert!(requests.is_empty());
+    assert_eq!((requests.left_out, requests.not_loaded), (0, 1));
+    let one = wallet.request(&sent.request).await;
+    assert_eq!(one.unwrap_err().refusal(), Some(&Refusal::NotFound));
+}
+
+/// After a `missed` item, and after a restore, the wallet asks for the messages of its open
+/// requests again. None of the payments that moved is among those, so it reads none of them.
+#[tokio::test]
+async fn test_history_shown_payments_are_not_read_to_ask_again() {
+    for restores in [false, true] {
+        let w = World::new();
+        let mut shop = w.shop().await;
+        let kept = Arc::new(FailingRecordReads::default());
+        let mut wallet = w.wallet("wallet").await;
+        // With a list for her, bob's Dispatch takes alice's messages.
+        w.list_to_alice(&mut shop, &[wallet.app_id()], list_version(1, 1))
+            .await;
+        let sent = Sent::new(&w, "paid", None);
+        sent.comes_to(&w, &mut wallet).await;
+        by_hand(&w, &mut wallet, &sent.request).await.unwrap();
+        let mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
+        w.clock.advance_ms(MONTH_MS);
+        mover.run(&[sent.payer_record(&mover)]);
+        // Only an app whose certificate is current asks, and is asked.
+        renew_shop(&w);
+        let mut wallet = w.wallet_on("later", Arc::clone(&kept) as _).await;
+        read(&mut wallet).await;
+        idle(&w, &mut wallet).await;
+        let own = Sent::new(&w, "own", None);
+        own.comes_to(&w, &mut wallet).await;
+        by_hand(&w, &mut wallet, &own.request).await.unwrap();
+        let open = Sent::new(&w, "open", None);
+        open.comes_to(&w, &mut wallet).await;
+        assert_eq!(wallet.requests().await.unwrap().len(), 3);
+        assert!(asked(&wallet, &w.bob_id()).await.is_empty());
+
+        kept.fail_filed(true);
+        assert!(wallet.requests().await.is_err());
+        if restores {
+            // The restore itself reads each row of the moved records that stays on the device.
+            kept.fail_filed(false);
+            let backup = wallet.backup().await.unwrap();
+            drop(wallet);
+            let env = w.env(&w.alice, Arc::clone(&kept) as _);
+            let rail = Arc::clone(&w.rail) as Arc<dyn Rail>;
+            let config = PaykitConfig::default();
+            wallet = Paykit::restore(env, config, &backup, rail, w.timer())
+                .await
+                .unwrap();
+            kept.fail_filed(true);
+            restore_with_unknown_cursor(&mut wallet).await;
+            read(&mut wallet).await;
+            wallet.reconcile().await.unwrap();
+        } else {
+            let now = w.clock.now_ms();
+            w.alice.dispatch().push_missed(1, now - 1_000, now);
+            finish_listing(&mut wallet).await;
+        }
+        read(&mut wallet).await;
+        let asks = asked(&wallet, &w.bob_id()).await;
+        assert!(!asks.is_empty(), "restores: {restores}");
+        assert!(wallet.requests().await.is_err());
+        kept.fail_filed(false);
+        assert_eq!(wallet.requests().await.unwrap().len(), 3);
+    }
+}

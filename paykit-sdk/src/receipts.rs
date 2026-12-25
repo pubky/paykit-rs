@@ -342,17 +342,26 @@ impl Paykit {
     /// Not now while the shared records aren't listed since a restore; a store failure.
     pub async fn receipts(&self, of: ReceiptsOf) -> Result<Vec<ReceivedReceipt>> {
         self.refuse_while_unlisted().await?;
-        let mut out = Vec::new();
+        let mut filed = self.filed_records(ActivitySide::Payer).await?;
+        let mut shown = Vec::new();
         for held in self
             .app
             .records_of(Collection::PayerActivity.name())
             .await?
         {
-            let Some(record) = self.bind_held(&held, ActivitySide::Payer, None) else {
-                continue;
-            };
+            let record = self.bind_shown(&held, ActivitySide::Payer, None);
+            shown.extend(
+                filed
+                    .shown(&held.key, record)
+                    .map(|record| (held.key, record)),
+            );
+        }
+        shown.extend(filed.rest().map(|one| (one.key, one.record)));
+        shown.sort_by_cached_key(|(key, _)| pubky_dispatch_core::enc::b64(key));
+        let mut out = Vec::new();
+        for (key, record) in shown {
             if let Some(receipt) = self
-                .received_receipt_of(held.key, &record)
+                .received_receipt_of(key, &record)
                 .await?
                 .filter(|r| of.takes(r))
             {

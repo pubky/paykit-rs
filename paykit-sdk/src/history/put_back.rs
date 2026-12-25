@@ -8,7 +8,7 @@
 //! A proof of a Billing Period goes by the note in its request's record first (Paykit spec 6.1,
 //! "Paid periods"): one noted is credited ([`Paykit::take_proof_of_noted`]), whatever a file has.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use paykit_lib::bodies::Body;
 use paykit_lib::records::{ActivityRecord, ActivitySide, OccurrenceKind, StoredMessage};
@@ -245,6 +245,25 @@ impl Paykit {
             Some(proof) if record.receipt.is_none() => self.credited_by_mark(proof, target).await,
             _ => Ok(false),
         }
+    }
+
+    /// The keys of the copies over a delete among `held`, the payee's records, that are credited
+    /// all the same ([`Paykit::credited_after`]).
+    pub(crate) async fn credited_copies(
+        &self,
+        held: &[SharedRecord],
+    ) -> Result<BTreeSet<[u8; 32]>> {
+        let mut credited = BTreeSet::new();
+        for copy in held.iter().filter(|held| is_over_a_delete(held)) {
+            // One that doesn't bind shows nothing, and isn't acted on (Paykit wire 5.3).
+            let Ok((target, record)) = self.bound_payee_record(copy) else {
+                continue;
+            };
+            if self.credited_after(&target, &record).await? {
+                credited.insert(copy.key);
+            }
+        }
+        Ok(credited)
     }
 
     /// Tell the user where the late `message` is the proof of another payment than the one that

@@ -27,7 +27,7 @@ use crate::error::{PaykitError, Refusal, Result};
 use crate::marks::QueuedRequest;
 use crate::paykit::Paykit;
 use crate::protocol::{body_label, MissedItemMark, QueuedAsk};
-use crate::state::{key, Tx};
+use crate::state::{self, key, Tx};
 
 /// What became of the request signed for an ask ([`Paykit::queued_ask`]).
 enum QueuedAskState {
@@ -407,6 +407,8 @@ impl Paykit {
     /// - each counterparty of an Allowance not ended, rejected or conflicted, whose end may
     ///   be among the deleted entries (Paykit spec 8.3).
     ///
+    /// No payment that moved to the user's Homeserver is open, so none of those is read.
+    ///
     /// Called once the copy is listed: the copy it reads must not lack records.
     pub(crate) async fn missed_counterparties(
         &self,
@@ -414,7 +416,7 @@ impl Paykit {
         use crate::journal::Stage;
         use crate::requests::{PayeeStatus, RequestStatus};
         let mut counterparties = std::collections::BTreeSet::new();
-        for view in self.requests().await? {
+        for view in self.held_requests().await? {
             if !matches!(
                 view.status,
                 RequestStatus::Paid
@@ -425,7 +427,7 @@ impl Paykit {
                 counterparties.insert(view.request.payee);
             }
         }
-        for activity in self.payee_activity().await? {
+        for activity in self.held_payee_activity().await? {
             if !matches!(
                 activity.status,
                 PayeeStatus::Rejected | PayeeStatus::Cancelled | PayeeStatus::Receipted
@@ -433,9 +435,9 @@ impl Paykit {
                 counterparties.insert(activity.payer);
             }
         }
-        for payment in self.payments().await? {
-            if !matches!(payment.stage, Stage::Finished | Stage::Abandoned) {
-                counterparties.insert(payment.payee);
+        for state::ShownPayment { view, .. } in self.shown_journal().await? {
+            if !matches!(view.stage, Stage::Finished | Stage::Abandoned) {
+                counterparties.insert(view.payee);
             }
         }
         counterparties.extend(self.open_allowance_counterparties().await?);

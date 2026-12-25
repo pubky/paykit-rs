@@ -796,31 +796,38 @@ impl Paykit {
             Collection::PayeeActivity => ActivitySide::Payee,
             _ => ActivitySide::Payer,
         };
+        let mut filed = self.filed_records(side).await?;
         let mut bound = Vec::new();
         for held in self.app.records_of(collection.name()).await? {
             let Some(label) = collection.policy_label(&held.policy) else {
                 continue;
             };
-            if let Some(record) = self.bind_held(&held, side, label.as_ref()) {
+            let record = self.bind_shown(&held, side, label.as_ref());
+            if let Some(record) = filed.shown(&held.key, record) {
                 bound.push((held.key, label, record));
             }
         }
-        self.group_periods(bound)
+        bound.extend(filed.rest().map(|one| (one.key, one.label, one.record)));
+        self.group_periods(
+            bound
+                .iter()
+                .map(|(key, label, record)| (*key, label.as_ref(), record)),
+        )
     }
 
     /// The period records among `bound`, records each bound at its key under the label its
     /// policy gives it, by the request record they belong to ([`Paykit::periods_of`]).
-    pub(crate) fn group_periods(
+    pub(crate) fn group_periods<'a>(
         &self,
-        bound: impl IntoIterator<Item = ([u8; 32], Option<paykit_lib::Label>, ActivityRecord)>,
+        bound: impl Iterator<Item = ([u8; 32], Option<&'a paykit_lib::Label>, &'a ActivityRecord)>,
     ) -> Result<PeriodsByRequest> {
         let own = self.identity();
         let mut out = PeriodsByRequest::new();
         for (key, label, record) in bound {
-            if let Some(parent) = period_request_target(&record, &own, label.as_ref()) {
+            if let Some(parent) = period_request_target(record, &own, label) {
                 out.entry(self.activity_key(&parent)?)
                     .or_default()
-                    .push((key, record));
+                    .push((key, record.clone()));
             }
         }
         Ok(out)

@@ -386,6 +386,12 @@ pub struct PayeeActivityList {
     /// a request. A record held under a policy that isn't Paykit's doesn't count, nor does a
     /// write the wallet didn't take and keeps no record of.
     pub left_out: u64,
+    /// How many payments whose records moved to the user's Homeserver this device hasn't loaded
+    /// from there yet, as after a restore (Paykit spec 6.1). `update_history` loads them, and the
+    /// entries show them from then on. It is for display only: nothing waits for it, and it may
+    /// never be zero again, as with a file that can't be read. No request that is still open is
+    /// among them.
+    pub not_loaded: u64,
 }
 
 /// A count of records as the bindings carry it.
@@ -847,6 +853,7 @@ impl NativeWallet {
                 let activity = app.payee_activity().await?;
                 Ok(PayeeActivityList {
                     left_out: count(activity.left_out),
+                    not_loaded: count(activity.not_loaded),
                     entries: activity
                         .into_iter()
                         .map(TryInto::try_into)

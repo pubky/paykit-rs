@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use paykit_lib::records::{ActivityRecord, ActivitySide};
-use paykit_sdk::{HistoryWork, PayOptions, Refusal};
+use paykit_sdk::{HistoryWork, PayOptions, Refusal, RequestStatus};
 use pubky_dispatch_client::clock::Clock;
 
 use super::format::{Kind, Name, Side};
@@ -172,6 +172,8 @@ async fn test_history_file_joins_no_record_under_a_refused_write() {
             works(&*w.homeserver, &mut later, work).await;
         }
         assert_eq!(version() == before, is_refused);
+        let shown = later.request(&sent.request).await.unwrap();
+        assert_eq!(shown.status, RequestStatus::Paid);
         assert_eq!(payments(&w), 1);
     }
 }

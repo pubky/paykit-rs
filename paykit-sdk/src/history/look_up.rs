@@ -110,8 +110,10 @@ enum Answer {
 
 impl HistoryWork {
     /// The work for a time the app is idle, such as after a [`Paykit::receive`] with nothing
-    /// left to read: it keeps the index on the device current and reads the files the app needs.
-    /// With no history record at the Dispatch, and no provider lost, it has no step.
+    /// left to read: it keeps the index on the device current, and reads the files the device has
+    /// nothing of, the latest first, so that the lists show the payments in them, and those that a
+    /// late message or a credit needs. With no history record at the Dispatch, and no provider
+    /// lost, it has no step.
     pub fn idle() -> Self {
         Self::about(About::Idle)
     }
@@ -168,7 +170,8 @@ impl Paykit {
     async fn next_step(&mut self, work: &mut HistoryWork) -> Result<Option<HistoryStep>> {
         if matches!(work.stage, Stage::Begin) {
             work.stage = match &work.about {
-                About::Idle => Stage::Index(Box::new(HistoryRun::reading())),
+                // It moves nothing yet. This run also reads the files the lists show.
+                About::Idle => Stage::Index(Box::new(HistoryRun::moving(Vec::new()))),
                 about => {
                     let records = self.look_ups(about).await?;
                     match records.is_empty() {
