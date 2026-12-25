@@ -88,6 +88,14 @@ pub(crate) enum Waited {
     AlreadyRunning,
 }
 
+/// What this process knows of one attempt's `pay`.
+pub(crate) struct Standing {
+    /// It hasn't returned yet, however long it has been running.
+    pub(crate) running: bool,
+    /// It answered `Paid` late, and the answer is still kept.
+    pub(crate) paid: bool,
+}
+
 impl Late {
     fn paid(&self) -> bool {
         matches!(self.outcome, MethodOutcome::Paid { .. })
@@ -189,9 +197,14 @@ impl Flights {
             .is_some_and(|running| Instant::now() < running.stale_at)
     }
 
-    /// Whether this attempt's `pay` hasn't returned yet, however long it has been running.
-    pub(crate) fn running(&self, attempt: &str) -> bool {
-        self.state().running.contains_key(attempt)
+    /// Where this attempt's `pay` stands, read under one lock: an answer that comes meanwhile
+    /// shows as the one or the other, never as neither.
+    pub(crate) fn standing(&self, attempt: &str) -> Standing {
+        let state = self.state();
+        Standing {
+            paid: state.late.get(attempt).is_some_and(Late::paid),
+            running: state.running.contains_key(attempt),
+        }
     }
 
     /// Set whether this attempt's running `pay` still counts as in flight, so a test decides
@@ -205,11 +218,6 @@ impl Flights {
                 Instant::now()
             };
         }
-    }
-
-    /// Whether a late `pay` answered `Paid` for this attempt and the answer is still kept.
-    pub(crate) fn kept_paid(&self, attempt: &str) -> bool {
-        self.state().late.get(attempt).is_some_and(Late::paid)
     }
 
     /// The attempts of `payer`, by whichever app, that its account history has to list, and not
@@ -392,5 +400,38 @@ mod tests {
             },
         );
         assert!(flights.own_late("a", &mine).is_none());
+    }
+
+    /// An answer that comes while the attempt is looked at is never missed.
+    #[test]
+    fn test_flights_standing_shows_an_answer_that_comes_meanwhile() {
+        let flights = Flights::default();
+        for attempt in (0..200).map(|n| n.to_string()) {
+            let running = Running {
+                app: Some([1; 16]),
+                payer: [3; 32],
+                stale_at: Instant::now() + Duration::from_secs(60),
+                waiting: None,
+            };
+            flights.state().running.insert(attempt.clone(), running);
+            let call = Answering {
+                flights: flights.clone(),
+                attempt: attempt.clone(),
+                done: false,
+            };
+            let paid = MethodOutcome::Paid {
+                proof_json: b"{}".to_vec(),
+                paid_at_ms: None,
+            };
+            let answering = std::thread::spawn(move || call.finish(Ok(paid)));
+            loop {
+                let Standing { running, paid } = flights.standing(&attempt);
+                assert!(running != paid, "neither, or both");
+                if paid {
+                    break;
+                }
+            }
+            answering.join().unwrap();
+        }
     }
 }
