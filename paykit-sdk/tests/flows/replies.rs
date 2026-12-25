@@ -2935,7 +2935,7 @@ pub(super) fn loss_notice(
     )
 }
 
-fn retired_windows(
+pub(super) fn retired_windows(
     sender: &[u8; 32],
     times: std::ops::RangeInclusive<u64>,
 ) -> (Vec<u8>, serde_json::Value) {

@@ -1879,9 +1879,9 @@ impl Paykit {
     /// each of those has handled the event too. The SDK itself acknowledges for Paykit each
     /// event it took, one by one ([`App::ack_event_with`]); the rest wait for the host, such
     /// as `AppEvent::ListsUnverified`, which the host shows the user, and none of them holds
-    /// back an event the SDK took. An entry dropped unverified
-    /// (`AppEvent::StoredEntryDropped`) counts in its sender's mark, which asks that sender
-    /// to send it again (`marks.rs`).
+    /// back an event the SDK took. An entry the client dropped while it waited
+    /// (`AppEvent::StoredEntryDropped`), unverified, for a key or for admission, counts in its
+    /// sender's mark, which asks that sender to send it again (`marks.rs`).
     ///
     /// An outgoing method may make the restore's first read before preparing its effects,
     /// and the first edit of the app's own record after a load reads the feed to its end

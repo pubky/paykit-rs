@@ -3999,6 +3999,10 @@ mod admission {
                 "custody must not create a later-write note"
             );
             assert!(kept(&wallet, "dt/").await.is_empty());
+            assert!(
+                kept(&wallet, "pd/").await.is_empty(),
+                "a message still waiting counts as no loss"
+            );
             assert!(wallet
                 .app_mut()
                 .unacknowledged_events_for("paykit")
@@ -4050,24 +4054,32 @@ mod admission {
             .unwrap()
             .is_none());
         assert_eq!(storage.scan(&ns, b"proc/", None, 100).unwrap(), processed);
+        // The drop counts in its sender's mark of dropped replies, which asks for the message
+        // again, and the report is acknowledged (Paykit spec 8.1, "Waiting for admission").
+        assert!(kept(&wallet, "pd/").await.is_empty());
+        assert!(asked(&wallet, &w.bob_id()).await.is_empty());
         wallet.receive(None).await.unwrap();
+        assert_eq!(mark_senders(&wallet, "pd/").await, [w.bob_id()]);
+        assert_eq!(
+            asked(&wallet, &w.bob_id()).await,
+            [(Some(accepted_at), None)]
+        );
         assert!(
             kept(&wallet, "ud/").await.is_empty(),
             "an admission drop is not an unverified sender loss"
         );
         assert!(kept(&wallet, "kw/").await.is_empty());
         assert!(kept(&wallet, "se/").await.is_empty());
-        assert!(kept(&wallet, "dt/").await.is_empty());
+        assert_eq!(storage.scan(&ns, b"proc/", None, 100).unwrap(), processed);
         assert!(wallet
             .app_mut()
             .unacknowledged_events_for("paykit")
             .await
             .unwrap()
-            .iter()
-            .any(|event| event.id() == Some(drop_id)));
+            .is_empty());
 
-        // A later supported duty is taken once, but cannot acknowledge past the earlier
-        // admission drop. The request and the refused effect are both genuine producers.
+        // A later duty is taken once too. The request and the refused effect are both genuine
+        // producers.
         let later = request_from(&mut shop, w.alice_id(), draft("3", w.clock.now_ms())).await;
         refuse_writes(&w.alice, 1);
         wallet.app_mut().receive_and_look_up(None).await.unwrap();
@@ -4124,9 +4136,8 @@ mod admission {
             marks.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>(),
             expected_marks
         );
-        // The SDK acknowledges the stored entry's events it took, one by one, past the
-        // admission drop left to the host: the entry's placed note goes with them, and the
-        // successful write is never repeated.
+        // The SDK acknowledges the stored entry's events it took, one by one: the entry's
+        // placed note goes with them, and the successful write is never repeated.
         let _ = later_msg_id;
         assert!(wallet
             .app()
@@ -4155,9 +4166,7 @@ mod admission {
                 .unacknowledged_events_for("paykit")
                 .await
                 .unwrap();
-            assert!(duties.iter().any(|event| event.id() == Some(drop_id)));
-            assert!(duties.iter().all(|event| event.id() != Some(refused_id)));
-            assert!(duties.iter().all(|event| event.id() != Some(parked_id)));
+            assert!(duties.is_empty(), "{duties:?}");
             assert!(wallet
                 .app()
                 .protocol_scan("paykit", b"dt/")
@@ -4181,5 +4190,94 @@ mod admission {
             );
             assert!(wallet.request(&request).await.is_err());
         }
+
+        // The sender answers the ask, and the copy sent again, which an app that admits it
+        // reads, applies as one never received.
+        assert_eq!(shop.receive(None).await.unwrap().resends, 1);
+        let read = wallet.receive(None).await.unwrap();
+        assert!(read.applied.contains(&sent.msg_id), "{read:?}");
+        assert_eq!(
+            wallet.request(&request).await.unwrap().status,
+            RequestStatus::Open
+        );
+    }
+
+    #[tokio::test]
+    async fn test_stored_admission_drop_waits_for_room_among_the_losses_kept() {
+        use crate::replies::{keep_loss_fixture, loss_notice, retired_windows};
+        use pubky_dispatch_client::app::WaitingReason;
+
+        let w = World::new();
+        let storage = store();
+        let mut wallet = w.wallet_on("wallet", Arc::clone(&storage)).await;
+        let mut shop = w.shop().await;
+        let sent = shop
+            .send_request(w.alice_id(), draft("1", w.clock.now_ms()))
+            .await
+            .unwrap();
+        keep_waiting(
+            &w,
+            &mut wallet,
+            storage,
+            &sent.msg_id,
+            Arc::new(AtomicUsize::new(0)),
+        )
+        .await;
+        let at = w.clock.now_ms();
+        wallet.app_mut().receive_and_look_up(None).await.unwrap();
+        w.clock
+            .set_ms(at + pubky_dispatch_client::app::MAX_UNVERIFIED_AGE_MS + DAY_MS);
+        wallet.app_mut().receive_and_look_up(None).await.unwrap();
+        wallet.app_mut().receive_and_look_up(None).await.unwrap();
+        // Every mark is held, and so is every loss the host is still to be told.
+        let first = at - 1000;
+        let marks = seed_marks(&mut wallet, "pd/", paykit_sdk::MAX_DROPPED_MARKS, first).await;
+        let peer = w.carol_id();
+        let mut losses = (1..=63)
+            .map(|n| loss_notice(&peer, n, n))
+            .collect::<Vec<_>>();
+        losses.push(retired_windows(&peer, 64..=64));
+        keep_loss_fixture(&mut wallet, losses).await;
+
+        // The drop's mark would drop the earliest one, whose loss has no room: neither is
+        // lost, and the report stays (Paykit spec 8.1, "Waiting for admission").
+        wallet.receive(None).await.unwrap();
+        let senders = mark_senders(&wallet, "pd/").await;
+        assert!(senders.contains(&marks[0]) && !senders.contains(&w.bob_id()));
+        let duties = wallet
+            .app_mut()
+            .unacknowledged_events_for("paykit")
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                duties.as_slice(),
+                [AppEvent::StoredEntryDropped {
+                    waiting: WaitingReason::Admission,
+                    ..
+                }]
+            ),
+            "{duties:?}"
+        );
+
+        // Room made, the next receive counts the drop and acknowledges its report.
+        let shown = wallet.notices().await.unwrap();
+        let ready = shown.iter().find(|n| n.lost_from_ms == Some(64)).unwrap();
+        wallet.acknowledge_notice(&ready.id).await.unwrap();
+        wallet.receive(None).await.unwrap();
+        let senders = mark_senders(&wallet, "pd/").await;
+        assert!(senders.contains(&w.bob_id()) && !senders.contains(&marks[0]));
+        assert!(wallet
+            .app_mut()
+            .unacknowledged_events_for("paykit")
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(wallet
+            .notices()
+            .await
+            .unwrap()
+            .iter()
+            .any(|n| n.counterparty == Some(marks[0]) && n.lost_from_ms == Some(first)));
     }
 }

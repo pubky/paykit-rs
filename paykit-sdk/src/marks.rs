@@ -8,8 +8,10 @@
 //!   payer's replies at a payee app, and receipts and period details at a payer app. The
 //!   app asks the sender to re-send from the mark's earliest acceptance time as soon as
 //!   sending is allowed, including while the record is missing. A payee's cancellation
-//!   dropped for the bound on stops counts in the same mark. The step that drops a kept
-//!   reply forgets its processed pair so that a re-sent copy can be taken again.
+//!   dropped for the bound on stops counts in the same mark, and so does a message the
+//!   client dropped while it waited for admission (`stored.rs`; Paykit spec 8.1, "Waiting for
+//!   admission"). The step that drops a kept reply forgets its processed pair so that a
+//!   re-sent copy can be taken again; a message waiting for admission has none.
 //! - **Entries dropped unverified** (`ud/<sender>`, `stored.rs`). The app asks that sender
 //!   at once to re-send what its inbox accepted from the mark's earliest time to its latest
 //!   (`accepted_from` and `accepted_until`).

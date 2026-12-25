@@ -35,8 +35,12 @@
 //!   processed, so its effect isn't applied twice (`PaykitProtocol`'s receive step).
 //! - **A released entry that ran as a duplicate** (`ReleasedDuplicate`): its note goes.
 //! - **An input awaiting protocol admission:** its informational parked notice creates no
-//!   later-write note. Its unsupported admission-drop duty stays owed; custody alone does
-//!   not authorize a later record write (Dispatch spec 8.2).
+//!   later-write note: custody alone does not authorize a later record write (Dispatch spec
+//!   8.2). One the client drops there (`StoredEntryDropped` with its
+//!   `WaitingReason::Admission`) counts in its sender's mark of dropped replies
+//!   (`pd/<sender>`, `marks.rs`), which asks that sender to send it again, and changes
+//!   nothing else: no processed pair, copy or effect of the message goes with it (Paykit spec
+//!   8.1, "Waiting for admission").
 //! - **An entry dropped unverified** (`StoredEntryDropped`): it counts in its sender's mark
 //!   of entries dropped unverified (`ud/<sender>`, `marks.rs`), and the sender is asked at
 //!   once to send again what its inbox accepted from the mark's earliest time to its latest,
@@ -72,7 +76,7 @@ use paykit_lib::derive::natural_key;
 use paykit_lib::records::{ActivityRecord, StoredMessage};
 use paykit_lib::{Body, Kind};
 use pubky_dispatch_client::app::{
-    AppError, AppEvent, OpBatch, ParkReason, RecordContent, Refusal as ClientRefusal,
+    AppError, AppEvent, LocalWrite, OpBatch, ParkReason, RecordContent, Refusal as ClientRefusal,
 };
 use pubky_dispatch_core::enc::serde_b64;
 use pubky_dispatch_core::scopes::Permission;
@@ -723,7 +727,8 @@ impl Paykit {
 
     /// Keep what a duty event about a stored entry says, with its mark `mark`, in one
     /// commit (module docs). Whether it was taken: `false` for an event of another kind, or
-    /// one whose message can't be kept, which stays for the host.
+    /// one whose message can't be kept, which stays for the host, or whose drop can't be
+    /// counted yet, which stays for a later receive.
     async fn take_stored_event(&mut self, event: &AppEvent, mark: &str) -> Result<bool> {
         let mut tx = Tx::default();
         let mut shown = true;
@@ -776,6 +781,22 @@ impl Paykit {
                     .await?;
                 true
             }
+            // A copy dropped while it waited for admission counts with the replies dropped
+            // for the bounds, whose sender is asked to send them again. While the loss that
+            // the bound on marks makes of it can't be kept, the event stays to be taken at a
+            // later receive (Paykit spec 8.1, "Waiting for admission"; 9).
+            AppEvent::StoredEntryDropped {
+                sender,
+                accepted_at_ms,
+                waiting: pubky_dispatch_client::app::WaitingReason::Admission,
+                ..
+            } => match self.count_dropped_reply(*sender, *accepted_at_ms).await? {
+                Some(writes) => {
+                    tx.extend(writes);
+                    true
+                }
+                None => false,
+            },
             // A record a view showed divergent pauses (`divergent.rs`): its mark is its own
             // commit, before this event's, and taking the event again changes nothing.
             AppEvent::RecordDivergent {
@@ -1966,25 +1987,9 @@ impl Paykit {
             else {
                 return Ok(());
             };
-            let marks = self
-                .local_scan::<crate::marks::DropMark>(crate::marks::MarkFamily::Replies.prefix())
-                .await?
-                .into_iter()
-                .map(|(_, mark)| mark)
-                .collect();
-            let (mut writes, retired) =
-                crate::receive::drop_marks(marks, [(gone.sender, (gone.at.0, gone.at.0))])
-                    .map_err(|_| PaykitError::corrupt())?;
-            let Some(retiring) = crate::reply_asks::retire_outside_receive(
-                self.local_scan(key::REPLY_ASKS).await?,
-                self.local_scan(key::NOTICES).await?,
-                &retired,
-                self.service_time().unwrap_or(0),
-            )?
-            else {
+            let Some(mut writes) = self.count_dropped_reply(gone.sender, gone.at.0).await? else {
                 return Ok(());
             };
-            writes.extend(retiring);
             writes.push(crate::receive::evicted_reply_write(gone));
             match self
                 .app
@@ -2003,6 +2008,39 @@ impl Paykit {
                 Err(error) => return Err(error.into()),
             }
         }
+    }
+
+    /// The writes that count a message of `sender`, accepted at `at` and dropped outside a
+    /// receive step, in its mark of dropped replies, as a receive step counts one
+    /// ([`crate::receive::drop_marks`]), with what tells the host of a window the bound on
+    /// marks retires for it. `None` while that window's loss wouldn't fit beside those kept:
+    /// the drop waits (Paykit spec 8.1, "Replies before their record"; 9).
+    async fn count_dropped_reply(
+        &self,
+        sender: [u8; 32],
+        at: u64,
+    ) -> Result<Option<Vec<LocalWrite>>> {
+        let marks = self
+            .local_scan::<crate::marks::DropMark>(crate::marks::MarkFamily::Replies.prefix())
+            .await?
+            .into_iter()
+            .map(|(_, mark)| mark)
+            .collect();
+        let (mut writes, retired) = crate::receive::drop_marks(marks, [(sender, (at, at))])
+            .map_err(|_| PaykitError::corrupt())?;
+        if retired.is_empty() {
+            return Ok(Some(writes));
+        }
+        let retiring = crate::reply_asks::retire_outside_receive(
+            self.local_scan(key::REPLY_ASKS).await?,
+            self.local_scan(key::NOTICES).await?,
+            &retired,
+            self.service_time().unwrap_or(0),
+        )?;
+        Ok(retiring.map(|retiring| {
+            writes.extend(retiring);
+            writes
+        }))
     }
 
     /// Whether `reply`, kept for `record`, is the proof that opens it now, outside the bounds
