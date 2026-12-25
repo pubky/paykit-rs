@@ -15,14 +15,101 @@ use paykit_sdk::{
 };
 use pubky_dispatch_client::app::RecordTarget;
 use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_client::store::StateStore;
 use serde_json::json;
 
-use crate::certificate::Recording;
 use crate::common::{draft, endpoint, request_from, World};
 use crate::outcome_record::payer_record;
 use crate::periods::{january, monthly, payee_period_at, payee_request_at};
 
 const DAY_MS: u64 = 86_400_000;
+
+/// A store that records the key of every write it commits.
+#[derive(Default)]
+struct Recording {
+    inner: pubky_dispatch_client::store::MemoryStore,
+    keys: std::sync::Mutex<Vec<String>>,
+}
+
+impl StateStore for Recording {
+    fn get(
+        &self,
+        ns: &str,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, pubky_dispatch_client::error::StoreError> {
+        self.inner.get(ns, key)
+    }
+
+    fn scan(
+        &self,
+        ns: &str,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: u32,
+    ) -> Result<Vec<pubky_dispatch_client::store::KeyValue>, pubky_dispatch_client::error::StoreError>
+    {
+        self.inner.scan(ns, prefix, after, limit)
+    }
+
+    fn commit(
+        &self,
+        batch: pubky_dispatch_client::store::WriteBatch,
+    ) -> Result<(), pubky_dispatch_client::error::StoreError> {
+        self.commit_with(batch, |batch| {
+            self.inner
+                .commit(batch)
+                .map(|()| pubky_dispatch_client::store::CommitOutcome::Applied)
+        })
+        .map(|_| ())
+    }
+
+    fn acquire(
+        &self,
+        ns: &str,
+        owner: pubky_dispatch_client::store::StoreOwner,
+    ) -> Result<
+        pubky_dispatch_client::store::AcquireOutcome,
+        pubky_dispatch_client::error::StoreError,
+    > {
+        self.inner.acquire(ns, owner)
+    }
+
+    fn commit_if(
+        &self,
+        ns: &str,
+        owner: pubky_dispatch_client::store::StoreOwner,
+        batch: pubky_dispatch_client::store::WriteBatch,
+    ) -> Result<pubky_dispatch_client::store::CommitOutcome, pubky_dispatch_client::error::StoreError>
+    {
+        self.commit_with(batch, |batch| self.inner.commit_if(ns, owner, batch))
+    }
+}
+
+impl Recording {
+    fn commit_with(
+        &self,
+        batch: pubky_dispatch_client::store::WriteBatch,
+        apply: impl FnOnce(
+            pubky_dispatch_client::store::WriteBatch,
+        ) -> Result<
+            pubky_dispatch_client::store::CommitOutcome,
+            pubky_dispatch_client::error::StoreError,
+        >,
+    ) -> Result<pubky_dispatch_client::store::CommitOutcome, pubky_dispatch_client::error::StoreError>
+    {
+        let mut keys = self.keys.lock().unwrap();
+        for write in batch.writes() {
+            let key = match write {
+                pubky_dispatch_client::store::Write::Put { key, .. }
+                | pubky_dispatch_client::store::Write::Delete { key, .. } => key,
+                pubky_dispatch_client::store::Write::DeletePrefix { prefix, .. } => prefix,
+            };
+            keys.push(String::from_utf8_lossy(key).into_owned());
+        }
+        drop(keys);
+        apply(batch)
+    }
+}
 
 /// An app, with the store that records what it writes.
 struct App {

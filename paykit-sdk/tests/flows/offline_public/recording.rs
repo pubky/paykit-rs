@@ -455,3 +455,104 @@ async fn test_offline_public_own_identity_at_last_read_before_handoff() {
         offline_on_last_read(Some((last, delta))).await;
     }
 }
+
+/// Alice's wallet paying a public endpoint with her Dispatch away, on a device clock that
+/// reads `left_ms` before the first instant at which no handoff goes under its certificate,
+/// but for `change`. Returns the outcome, the clock's reads until the handoff and the wallet.
+async fn offline_before_certificate_expiry(
+    world: &World,
+    left_ms: u64,
+    change: Option<(usize, i64)>,
+) -> (
+    paykit_sdk::Result<paykit_sdk::PayOutcome>,
+    usize,
+    paykit_sdk::Paykit,
+) {
+    use paykit_sdk::{Paykit, PaykitConfig};
+    use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
+
+    let saved = crate::common::store();
+    let joined = world.wallet_on("wallet", saved.clone()).await;
+    let app_id = joined.app_id();
+    // The service time a handoff goes at is taken as the device clock plus the tolerance,
+    // and the certificate must last the tolerance past it.
+    let refused_from = joined.app().cert().expires_at() - 2 * CLOCK_TOLERANCE_MS;
+    drop(joined);
+    world
+        .clock
+        .advance_ms(refused_from - left_ms - world.clock.now_ms());
+    // The shop is approved now, so its own certificate and its record last.
+    let _shop = super::shop_with_endpoint(world).await;
+    let clock = Arc::new(HandoffClock {
+        now: refused_from - left_ms,
+        rail: world.rail.clone(),
+        change,
+        reads: std::sync::Mutex::new(None),
+    });
+    let mut env = world.env(&world.alice, saved);
+    env.clock = clock.clone();
+    let mut wallet = Paykit::load(
+        env,
+        PaykitConfig::default(),
+        app_id,
+        world.rail.clone(),
+        world.timer(),
+    )
+    .await
+    .unwrap();
+    wallet.receive(None).await.unwrap();
+    world.router.remove(world.alice.origin());
+    *clock.reads.lock().unwrap() = Some(0);
+    let outcome = wallet
+        .pay_without_request(super::payment(world))
+        .await
+        .outcome;
+    let reads = clock.reads.lock().unwrap().take().unwrap();
+    (outcome, reads, wallet)
+}
+
+fn certificate_expires(outcome: &paykit_sdk::Result<paykit_sdk::PayOutcome>) -> bool {
+    matches!(
+        outcome.as_ref().map_err(paykit_sdk::PaykitError::refusal),
+        Err(Some(paykit_sdk::Refusal::HeldForUser(
+            paykit_sdk::HeldForUserReason::AttemptCheck(why)
+        ))) if why.contains("certificate expires")
+    )
+}
+
+#[tokio::test]
+async fn test_offline_public_expired_own_certificate_starts_no_payment() {
+    // The payee takes no proof signed under an expired certificate and the own Dispatch
+    // records no payment under it, so nothing is journaled or paid (Paykit spec 7.2 step 1,
+    // "Handoff window"; 8.4).
+    let world = World::new();
+    let (outcome, _, wallet) = offline_before_certificate_expiry(&world, 0, None).await;
+    assert!(certificate_expires(&outcome), "{outcome:?}");
+    assert!(wallet.payments().await.unwrap().is_empty());
+    assert!(world.rail.all_executions().is_empty());
+}
+
+#[tokio::test]
+async fn test_offline_public_own_certificate_is_judged_again_at_the_handoff() {
+    // Within its time at every check, the payment goes. Expired only by the clock's last
+    // sample, after the payment was journaled, it is ended and nothing is handed off.
+    let world = World::new();
+    let (outcome, last, _) = offline_before_certificate_expiry(&world, 1_000, None).await;
+    assert!(
+        matches!(
+            outcome,
+            Ok(paykit_sdk::PayOutcome::PaidOutcomeUnwritten { .. })
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(world.rail.all_executions().len(), 1);
+
+    let world = World::new();
+    let (outcome, _, wallet) =
+        offline_before_certificate_expiry(&world, 1_000, Some((last, 1_000))).await;
+    assert!(certificate_expires(&outcome), "{outcome:?}");
+    let payments = wallet.payments().await.unwrap();
+    assert_eq!(payments.len(), 1);
+    assert_eq!(payments[0].stage, paykit_sdk::Stage::Abandoned);
+    assert!(world.rail.all_executions().is_empty());
+}

@@ -782,10 +782,12 @@ impl WalletHost {
 /// Paykit and the `swap` protocol beside it, the set of an app enrolled with `swap`
 /// (`specs/swap/spec.md` Section 2).
 pub(crate) fn with_swap(paykit: Arc<PaykitProtocol>) -> Result<ProtocolSet, AppError> {
-    ProtocolSet::new(vec![
-        paykit as Arc<dyn Protocol>,
-        Arc::new(swap_protocol::SwapProtocol::owner(paykit_permissions)),
-    ])
+    ProtocolSet::new(vec![paykit as Arc<dyn Protocol>, Arc::new(wallet_swap())])
+}
+
+/// The `swap` protocol as a wallet runs it (`specs/swap/spec.md` Section 2).
+pub(crate) fn wallet_swap() -> swap_protocol::SwapProtocol {
+    swap_protocol::SwapProtocol::owner(paykit_permissions)
 }
 
 /// The Dispatch permissions Paykit's `scopes` need, for the swap protocol's check that a
