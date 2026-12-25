@@ -902,8 +902,8 @@ impl Paykit {
     /// counterparties): seen divergent and not confirmed since, or with messages kept over
     /// it still to be written, it waits. Once its user confirmed it, the view the user
     /// confirmed is decided on, divergent or not.
-    pub(crate) async fn held_record_paused(&self, key: &[u8; 32]) -> Result<bool> {
-        let pause = self.pause_seen(key).await?;
+    pub(crate) async fn held_record_paused(&mut self, key: &[u8; 32]) -> Result<bool> {
+        let pause = self.pause_at(key).await?;
         Ok(pause.paused || pause.writes_waiting)
     }
 
