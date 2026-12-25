@@ -822,9 +822,10 @@ then answers:
   one-time request's row shows its doubt (`RequestStatus::MayBePaid`), and a
   Billing Period's view its own (`PeriodView::may_be_paid`, set for a payment
   still being made too, with `PeriodView::being_paid_here` where this app makes
-  it). An unrequested payment's is in the report. `Paykit::reconcile` lists the
-  ones in doubt again, after the end too. The finish decides, acknowledges or
-  clears nothing of them. A restore whose first read gave no verdict counts as not clean, and
+  it). The user can say that a period was paid also when the wallet that paid it
+  is gone. An unrequested payment's is in the report. `Paykit::reconcile` lists
+  the ones in doubt again, after the end too. The finish decides, acknowledges
+  or clears nothing of them. A restore whose first read gave no verdict counts as not clean, and
   its re-send requests are queued, once. Reconcile mode ends once every protocol
   has ended its part: the finish never ends another protocol's part.
 - `Later`: only this app's own next receives are missing: the restore's first

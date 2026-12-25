@@ -12,7 +12,7 @@ use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
 use paykit_lib::periods::{AnchoredRule, PeriodRef, Recurrence, Unit};
 use paykit_lib::records::{ActivityRecord, ActivitySide, StoredMessage};
-use paykit_lib::{Body, PaymentEndpointPayload, PaymentReference};
+use paykit_lib::{AttemptId, Body, PaymentEndpointPayload, PaymentReference};
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
     PayOptions, PayOutcome, PayeeStatus, Paykit, PaykitBackup, PaykitConfig, PaykitError,
@@ -1145,24 +1145,28 @@ async fn test_period_payments_hand_batch_kept_unanswered_is_no_payment() {
     );
 }
 
-#[tokio::test]
-async fn test_period_payments_done_by_hand_requires_the_attempts_proof() {
-    check_period_resolution(false).await;
+/// How the wallet that is gone paid january, by which its record differs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PaidBefore {
+    /// By hand: the record holds the mark alone.
+    ByHand,
+    /// By hand, with period details of the payee's: the record holds a message.
+    WithDetails,
+    /// Automatically: the record holds nothing.
+    ByPolicy,
 }
 
-#[tokio::test]
-async fn test_period_payments_signed_details_do_not_establish_a_paid_attempt() {
-    check_period_resolution(true).await;
-}
-
-async fn check_period_resolution(with_details: bool) {
+/// The wallet pays january, its outcome not learned, and past the attempt's orphan window the
+/// phone has read all of it.
+async fn paid_and_not_recorded(
+    before: PaidBefore,
+) -> (World, Paykit, Paykit, RequestRef, AttemptId, [u8; 32]) {
     let w = World::new();
     let mut shop = w.shop().await;
     let mut wallet = w.wallet("wallet").await;
-    let phone_store = store();
-    let mut phone = w.wallet_on("phone", Arc::clone(&phone_store)).await;
+    let mut phone = w.wallet("phone").await;
     let (request, sale) = subscribed(&w, &mut shop, &mut wallet).await;
-    if with_details {
+    if before == PaidBefore::WithDetails {
         shop.send_period_details(
             &sale,
             crate::periods::january_details(w.clock.now_ms() + DAY_MS),
@@ -1172,35 +1176,96 @@ async fn check_period_resolution(with_details: bool) {
         wallet.receive(None).await.unwrap();
     }
     w.rail.next(Behaviour::Hang);
-    let attempt = by_user(&mut wallet, &request, january(), PayOptions::default())
-        .await
-        .unwrap()
-        .attempt_id();
+    let paid = match before {
+        PaidBefore::ByPolicy => by_policy(&mut wallet, &request, january()).await,
+        _ => by_user(&mut wallet, &request, january(), PayOptions::default()).await,
+    };
+    let attempt = paid.unwrap().attempt_id();
     let obligation = period_obligation(&wallet, january()).await;
-    let natural = period_natural(&request, january());
     w.clock.advance_ms(4201 * 1000);
     phone.receive(None).await.unwrap();
-    let phone_id = phone.app_id();
-    drop(phone);
-    let mut phone = w
-        .load_on_clock(&w.alice, phone_store, phone_id, Arc::clone(&w.clock))
-        .await;
-    let before = period_record(&w, &phone, &request, january())
-        .await
-        .unwrap();
-    assert!(before.manual_only && !before.shows_paid());
-    assert_eq!(before.stored().is_empty(), !with_details);
-    let writes = puts(&w, &phone, &natural).len();
-    let old_step = phone
-        .app_mut()
-        .read_claim(&obligation)
-        .await
-        .unwrap()
-        .unwrap()
-        .view
-        .step;
-    for resolver in [&mut wallet, &mut phone] {
-        let error = resolver
+    (w, wallet, phone, request, attempt, obligation)
+}
+
+#[tokio::test]
+async fn test_period_payments_users_done_settles_an_attempt_without_its_proof() {
+    // The wallet that paid january is gone before it recorded how the payment ended, or can't
+    // tell. The user says that it was made, on the phone or on that wallet: its claim is
+    // settled, and nothing pays january again. The record, which no proof reached, shows no
+    // more than it may (Paykit spec 7.3; wire 5.3).
+    for before in [
+        PaidBefore::ByHand,
+        PaidBefore::WithDetails,
+        PaidBefore::ByPolicy,
+    ] {
+        for gone in [true, false] {
+            Box::pin(done_without_a_proof(before, gone)).await;
+        }
+    }
+}
+
+async fn done_without_a_proof(before: PaidBefore, gone: bool) {
+    let case = format!("{before:?}, gone: {gone}");
+    let (w, wallet, phone, request, attempt, obligation) = paid_and_not_recorded(before).await;
+    let mut app = if gone { phone } else { wallet };
+    let mut record = period_record(&w, &app, &request, january()).await.unwrap();
+    assert_eq!(record.manual_only, before != PaidBefore::ByPolicy, "{case}");
+    assert_eq!(
+        record.stored().is_empty(),
+        before != PaidBefore::WithDetails,
+        "{case}"
+    );
+    app.resolve_attempt(
+        &obligation,
+        attempt,
+        paykit_sdk::Resolution::Done,
+        UserConfirmed::new(),
+    )
+    .await
+    .unwrap();
+    let claim = app.app_mut().read_claim(&obligation).await.unwrap();
+    assert_eq!(claim.unwrap().view.status, ClaimStatus::Settled, "{case}");
+    let after = period_record(&w, &app, &request, january()).await.unwrap();
+    if before == PaidBefore::WithDetails {
+        record.status = Some("paid".into());
+    }
+    assert_eq!(
+        after.to_json().unwrap(),
+        record.to_json().unwrap(),
+        "{case}"
+    );
+
+    let shown = app.request(&request).await.unwrap().periods;
+    assert_eq!(shown.len(), 1, "{case}: {shown:?}");
+    assert!(shown[0].paid && !shown[0].may_be_paid, "{case}: {shown:?}");
+    let by_policy = by_policy(&mut app, &request, january()).await;
+    let marked = before != PaidBefore::ByPolicy;
+    let expected = if marked {
+        Refusal::ManualOnly
+    } else {
+        Refusal::AlreadyPaid
+    };
+    assert_eq!(refusal(&by_policy.unwrap_err()), expected, "{case}");
+    let by_hand = by_user(&mut app, &request, january(), PayOptions::default()).await;
+    let by_hand = refusal(&by_hand.unwrap_err());
+    assert_eq!(by_hand, Refusal::AlreadyPaid, "{case}");
+    assert_eq!(w.rail.all_pay_calls().len(), 1, "{case}");
+}
+
+#[tokio::test]
+async fn test_period_payments_users_done_over_another_apps_write_reads_again() {
+    // Another own app writes january's record after the phone read it: the user's `done`,
+    // conditioned on the record held, reads it again and goes (Paykit spec 7.2 step 3).
+    for before in [PaidBefore::ByHand, PaidBefore::ByPolicy] {
+        let (w, mut wallet, mut phone, request, attempt, obligation) =
+            Box::pin(paid_and_not_recorded(before)).await;
+        let mut record = ActivityRecord::new(ActivitySide::Payer, request.payee);
+        record.request_hash = Some(request.request_hash);
+        record.billing_period = Some(january());
+        record.manual_only = true;
+        wallet.receive(None).await.unwrap();
+        write_payer_record(&mut wallet, &period_natural(&request, january()), &record).await;
+        phone
             .resolve_attempt(
                 &obligation,
                 attempt,
@@ -1208,79 +1273,91 @@ async fn check_period_resolution(with_details: bool) {
                 UserConfirmed::new(),
             )
             .await
-            .unwrap_err();
-        assert!(
-            matches!(error.refusal(), Some(Refusal::RecordHeld(_))),
-            "{error:?}"
-        );
-        let claim = resolver
-            .app_mut()
-            .read_claim(&obligation)
-            .await
-            .unwrap()
             .unwrap();
-        assert_eq!(claim.view.step, old_step);
-        assert_eq!(claim.view.status, ClaimStatus::Attempting);
+        let claim = phone.app_mut().read_claim(&obligation).await.unwrap();
+        assert_eq!(claim.unwrap().view.status, ClaimStatus::Settled);
+        let held = period_record(&w, &phone, &request, january()).await;
+        assert!(held.unwrap().manual_only, "{before:?}");
     }
-    assert_eq!(puts(&w, &phone, &natural).len(), writes);
-    assert_eq!(
-        period_record(&w, &phone, &request, january())
-            .await
-            .unwrap()
-            .to_json()
-            .unwrap(),
-        before.to_json().unwrap()
-    );
-    assert_eq!(w.rail.all_executions().values().sum::<u64>(), 1);
+}
 
-    // The original method subsequently confirms that very attempt. Its completion
-    // leaves signed evidence available to another wallet after the no-deadline claim expires.
-    w.rail.settle(&attempt, true);
-    let resumed = wallet.resume_payments().await.unwrap();
-    assert!(
-        matches!(resumed.as_slice(), [PayOutcome::Paid { .. }]),
-        "{resumed:?}"
-    );
-    let paid = period_record(&w, &wallet, &request, january())
-        .await
-        .unwrap();
-    assert_eq!(proof_of(&paid).1.attempt_id, attempt);
-    w.clock.advance_ms(401 * DAY_MS);
-    let mut later = w.wallet("later-wallet").await;
-    later.receive(None).await.unwrap();
-    assert!(later
-        .app_mut()
-        .read_claim(&obligation)
-        .await
-        .unwrap()
-        .is_none());
-    assert_eq!(
-        proof_of(
-            &period_record(&w, &later, &request, january())
-                .await
-                .unwrap()
+#[tokio::test]
+async fn test_period_payments_users_done_refused_for_a_period_the_request_lacks() {
+    // January's record names a period that isn't one of its request's: the user's `done` is
+    // refused, and nothing is written (Paykit spec 8.2; wire 5.3).
+    let (w, _wallet, mut phone, request, attempt, obligation) =
+        Box::pin(paid_and_not_recorded(PaidBefore::ByHand)).await;
+    let mut other = january();
+    other.ends_at += 1000;
+    let mut record = ActivityRecord::new(ActivitySide::Payer, request.payee);
+    record.request_hash = Some(request.request_hash);
+    record.billing_period = Some(other);
+    record.manual_only = true;
+    let natural = period_natural(&request, january());
+    write_payer_record(&mut phone, &natural, &record).await;
+    let writes = puts(&w, &phone, &natural).len();
+    let error = phone
+        .resolve_attempt(
+            &obligation,
+            attempt,
+            paykit_sdk::Resolution::Done,
+            UserConfirmed::new(),
         )
-        .1
-        .attempt_id,
-        attempt
-    );
-    let refused = by_user(&mut later, &request, january(), PayOptions::default())
         .await
         .unwrap_err();
     assert!(
-        matches!(refused.refusal(), Some(Refusal::AlreadyPaid)),
-        "{refused:?}"
+        matches!(error.refusal(), Some(Refusal::RecordHeld(_))),
+        "{error:?}"
     );
-    assert_eq!(w.rail.all_executions().values().sum::<u64>(), 1);
+    let claim = phone.app_mut().read_claim(&obligation).await.unwrap();
+    assert_eq!(claim.unwrap().view.status, ClaimStatus::Attempting);
+    assert_eq!(puts(&w, &phone, &natural).len(), writes);
+}
+
+#[tokio::test]
+async fn test_period_payments_proof_found_after_the_users_done_outlives_the_claim() {
+    // The wallet comes back after the user's `done` on the phone, and its method confirms that
+    // very payment: its proof joins january's record all the same, for a wallet that joins
+    // once the claim, with no deadline, is gone (Paykit spec 7.2, 8.2).
+    for before in [PaidBefore::ByHand, PaidBefore::WithDetails] {
+        let (w, mut wallet, mut phone, request, attempt, obligation) =
+            Box::pin(paid_and_not_recorded(before)).await;
+        phone
+            .resolve_attempt(
+                &obligation,
+                attempt,
+                paykit_sdk::Resolution::Done,
+                UserConfirmed::new(),
+            )
+            .await
+            .unwrap();
+        w.rail.settle(&attempt, true);
+        let resumed = wallet.resume_payments().await.unwrap();
+        assert!(
+            matches!(resumed.as_slice(), [PayOutcome::Paid { .. }]),
+            "{resumed:?}"
+        );
+        let paid = period_record(&w, &wallet, &request, january()).await;
+        assert_eq!(proof_of(&paid.unwrap()).1.attempt_id, attempt);
+        w.clock.advance_ms(401 * DAY_MS);
+        let mut later = w.wallet("later-wallet").await;
+        later.receive(None).await.unwrap();
+        let claim = later.app_mut().read_claim(&obligation).await.unwrap();
+        assert!(claim.is_none());
+        let held = period_record(&w, &later, &request, january()).await;
+        assert_eq!(proof_of(&held.unwrap()).1.attempt_id, attempt);
+        let refused = by_user(&mut later, &request, january(), PayOptions::default()).await;
+        assert_eq!(refusal(&refused.unwrap_err()), Refusal::AlreadyPaid);
+        assert_eq!(w.rail.all_executions().values().sum::<u64>(), 1);
+    }
 }
 
 #[tokio::test]
 async fn test_period_payments_failure_over_a_weak_sighting_resolves_the_period() {
     // A period's attempt whose payment only a claim read without a signature once showed
-    // made, and which the method then reports failed. Its `done` needs the attempt's signed
-    // proof, which nothing holds (Paykit spec 8.2), so only a `failed` can resolve it: the
-    // weak sighting doesn't stand against it (Paykit spec 7.2, "Failed means definitively
-    // not paid"), and the period can be paid again.
+    // made, and which the method then reports failed. The weak sighting doesn't stand against
+    // the user's `failed` (Paykit spec 7.2, "Failed means definitively not paid"), and the
+    // period can be paid again.
     let w = World::new();
     let mut shop = w.shop().await;
     let mut wallet = w.wallet("wallet").await;
@@ -1300,19 +1377,6 @@ async fn test_period_payments_failure_over_a_weak_sighting_resolves_the_period()
     )
     .await;
     w.rail.settle(&attempt, false);
-    let done = wallet
-        .resolve_attempt(
-            &obligation,
-            attempt,
-            paykit_sdk::Resolution::Done,
-            UserConfirmed::new(),
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(done.refusal(), Some(Refusal::RecordHeld(_))),
-        "{done:?}"
-    );
     wallet
         .resolve_attempt(
             &obligation,
@@ -1360,19 +1424,6 @@ async fn test_period_payments_restore_an_orphan_then_confirm_the_owners_paid_pro
     w.clock.advance_ms(4201 * 1000);
     let mut phone = restored(&w, &pending).await;
     phone.reconcile().await.unwrap();
-    let error = phone
-        .resolve_attempt(
-            &obligation,
-            attempt,
-            paykit_sdk::Resolution::Done,
-            UserConfirmed::new(),
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(error.refusal(), Some(Refusal::RecordHeld(_))),
-        "{error:?}"
-    );
     let open = phone
         .app_mut()
         .read_claim(&obligation)

@@ -1019,8 +1019,10 @@ impl Paykit {
     /// - otherwise the record gets the journaled acceptance, if any, and `status` `paid`,
     ///   built on the version held; an absent or deleted record is rebuilt from the journal
     ///   entry, and one that doesn't read, with no copy this app trusts, holds;
-    /// - for a Billing Period the shared record must carry the signed proof of this
-    ///   attempt. The claim expires, and a period's status does not establish payment;
+    /// - a Billing Period's record that holds no message takes no `status` (Paykit wire 5.3):
+    ///   it stays as it is, and `done` is conditioned on that. Until the proof reaches the
+    ///   record, only the settled claim shows the period paid. `done` goes only for a period
+    ///   of the signed request this app holds;
     /// - a record this app can't find or rebuild holds too ([`Refusal::RecordHeld`]).
     ///
     /// A Billing Period's `done` is also conditioned on its request record, which the payer's
@@ -1263,10 +1265,8 @@ impl Paykit {
         let deadline = entry
             .as_ref()
             .map_or(ObligationDeadline::NotKnown, |e| own_deadline(e.deadline));
-        let record_write = match &done_target {
-            Some(target) => {
-                Some(on_heap(|| self.done_record(target, &attempt, entry.as_ref())).await?)
-            }
+        let record_update = match &done_target {
+            Some(target) => Some(on_heap(|| self.done_record(target, entry.as_ref())).await?),
             None => None,
         };
         let on_claim = op.is_some();
@@ -1276,8 +1276,10 @@ impl Paykit {
                 .op(op.kind())
                 .obligation_deadline(*obligation, deadline);
         }
-        if let Some(write) = record_write {
-            batch = batch.entry(write);
+        match record_update {
+            Some((conditions, Some(write))) => batch = batch.entry((conditions, write)),
+            Some((conditions, None)) => batch = conditions.into_iter().fold(batch, OpBatch::when),
+            None => {}
         }
         // An Allowance ledger's outcome goes only beside the claim entry it records: a
         // ledger successor with no claim entry in its batch can't be verified again (Paykit
@@ -1455,14 +1457,14 @@ impl Paykit {
     /// with the journaled acceptance placed and `status` `paid`, built on the version held, so
     /// `done` and the update are applied together or not at all. An absent or deleted record
     /// is rebuilt from `entry`; one that doesn't read, with no copy this app trusts, or one
-    /// that can't be rebuilt, holds. A Billing Period also needs its signed proof:
-    /// the period's status and its manual-only mark cannot show payment after claim expiry.
+    /// that can't be rebuilt, holds. A Billing Period's record that holds no message takes no
+    /// `status` (Paykit wire 5.3): no write then, only the condition that it stays as held. A
+    /// period needs its signed request, which has to name it.
     async fn done_record(
         &mut self,
         target: &ActivityTarget,
-        attempt: &AttemptId,
         entry: Option<&JournalEntry>,
-    ) -> Result<(Vec<Condition>, OpKind)> {
+    ) -> Result<(Vec<Condition>, Option<OpKind>)> {
         let held =
             |why: &str| -> crate::error::PaykitError { Refusal::RecordHeld(why.into()).into() };
         let key = self.activity_key(target)?;
@@ -1502,22 +1504,26 @@ impl Paykit {
             Box::pin(self.refuse_while_paused(&[parent_key])).await?;
             let base = self.activity_write_base(&parent_key).await?;
             let request = self.read_activity(&parent, base.as_ref());
-            let proof = record.proof.as_ref().map(|stored| stored.body());
-            if !matches!(proof, Some(Body::PaymentProof(proof)) if &proof.attempt_id == attempt)
-                || !request.as_ref().is_some_and(|request| {
-                    crate::periods::request_for_payment(request, &record, &binding).is_some()
-                })
-            {
-                return Err(held("the Billing Period needs this attempt's proof and its signed request to record payment"));
+            if !request.as_ref().is_some_and(|request| {
+                crate::periods::request_for_payment(request, &record, &binding).is_some()
+            }) {
+                return Err(held(
+                    "the Billing Period isn't one of a signed request this app holds",
+                ));
             }
             conditions.push(self.app.record_condition(&parent_key).await?);
+            if record.stored().is_empty() {
+                conditions.push(self.app.record_condition(&key).await?);
+                return Ok((conditions, None));
+            }
         }
         record.status = Some("paid".into());
         let value = record.to_json()?;
-        Ok(self
+        let (conditions, write) = self
             .app
             .record_op(&target.record_target(), Some(&value), conditions)
-            .await?)
+            .await?;
+        Ok((conditions, Some(write)))
     }
 
     /// Paykit's own steps before its part of reconcile mode ends (Dispatch spec 12.4 step
