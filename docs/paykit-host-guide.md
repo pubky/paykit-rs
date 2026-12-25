@@ -1101,6 +1101,16 @@ over that doubt. The hold ends once the claim settles or a payer record holds
 the attempt's proof, and the payment is then refused as paid, as it is when
 this app's payment method shows that attempt paid.
 
+The Dispatch deletes a claim without a deadline 400 days after its last entry.
+A payment the user marked paid without a proof shows nowhere after that. So an
+old request without a deadline, or an old Billing Period of a subscription
+without one, that a wallet had started to pay and no proof shows paid, is
+refused with `Refusal::MayBePaid`, its doubt saying so (`claim_deleted_by_age`,
+`claimDeletedByAge` in the bindings; Paykit spec 7.2). Its row shows
+`RequestStatus::MayBePaid`, a period's `PeriodView::may_be_paid`. Show the user
+that it is old and may already have been paid. No automatic payment goes; the
+user can pay by hand over that doubt, each time anew.
+
 To pay an eligible one-time request, call `Paykit::pay_under_allowance`
 with the same permanent Allowance handle. The wallet reserves the transfer
 amount under the grant before calling the payment method. A refused limit, or

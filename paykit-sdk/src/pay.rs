@@ -632,6 +632,11 @@ pub struct PaymentDoubt {
     /// loss (Paykit spec 6, "Missing history"; Paykit spec 7.3). No automatic payment runs;
     /// a user can still confirm paying by hand over this doubt.
     pub unverified_history: bool,
+    /// The obligation has no deadline, its payer record holds no proof, and an earlier claim
+    /// of it may have been deleted by its age: a user can settle a claim without a proof, and
+    /// nothing shows that payment once the claim is gone (Paykit spec 7.2, A claim deleted by
+    /// age). No automatic payment runs; a user can still confirm paying by hand over it.
+    pub claim_deleted_by_age: bool,
 }
 
 impl PaymentDoubt {
@@ -648,7 +653,46 @@ impl PaymentDoubt {
             || self.early_pin
             || self.before_loss.is_some()
             || self.unverified_history
+            || self.claim_deleted_by_age
     }
+}
+
+/// Whether an earlier claim of an obligation may have been deleted by its age, so that a
+/// payment on it settled without a proof shows nowhere (Paykit spec 7.2, A claim deleted by
+/// age): the obligation of `request`, or of its Billing Period `period`, whose attempts carry
+/// `deadline` and whose payer record is `record`. `view` is its claim as answered, and
+/// `service_time` the highest one verified.
+///
+/// The Dispatch deletes a claim without a deadline no sooner than [`MAX_CLAIM_AGE_MS`] after
+/// its last entry, so there is none to miss until that long after the first attempt could have
+/// been made: at the request's time, or for a period at its start if that is later, as only a
+/// payment by hand goes before the start, and marks the period's record. The record of a
+/// one-time request shows by its marks whether an attempt was ever made. A claim whose every
+/// attempt was opened at that time or later may be a new one.
+pub(crate) fn claim_deleted_by_age(
+    record: Option<&ActivityRecord>,
+    request: &StoredMessage,
+    period: Option<PeriodRef>,
+    deadline: Option<u64>,
+    view: Option<&ClaimView>,
+    service_time: Option<u64>,
+) -> bool {
+    let (Some(record), Some(now), None) = (record, service_time, deadline) else {
+        return false;
+    };
+    if record.shows_paid() {
+        return false;
+    }
+    let created = request.message().created_at_ms;
+    let requested = request.accepted_at().map_or(created, |at| at.min(created));
+    let first_attempt = match period {
+        Some(period) if !record.manual_only => period.starts_at.max(requested),
+        None if !record.manual_only && record.allowance_id.is_none() => return false,
+        _ => requested,
+    };
+    let deletable = first_attempt.saturating_add(MAX_CLAIM_AGE_MS);
+    now >= deletable
+        && view.is_none_or(|view| view.attempts.iter().all(|a| a.opened_at >= deletable))
 }
 
 /// What a destination would transfer, as a payment shows it to the user before paying it on
@@ -3337,6 +3381,7 @@ impl Paykit {
     pub(crate) async fn claim_reading(
         &mut self,
         obligation: &[u8; 32],
+        record: Option<&ActivityRecord>,
         request: &StoredMessage,
         period: Option<PeriodRef>,
         deadline: Option<u64>,
@@ -3347,13 +3392,16 @@ impl Paykit {
     ) -> Result<(Option<ClaimView>, Vec<AttemptId>)> {
         if reads == Reads::Writing {
             return self
-                .payable_claim(obligation, request, period, deadline, earlier, options, by)
+                .payable_claim(
+                    obligation, record, request, period, deadline, earlier, options, by,
+                )
                 .await;
         }
         let view = self.claim_as_kept(obligation).await?;
         let doubtful = self
             .refuse_doubtful(
                 obligation,
+                record,
                 request,
                 period,
                 deadline,
@@ -3508,6 +3556,7 @@ impl Paykit {
         let (claim, doubt_confirmed) = self
             .claim_reading(
                 &obligation,
+                Some(&record),
                 &stored,
                 None,
                 deadline,
@@ -5397,6 +5446,7 @@ impl Paykit {
     pub(crate) async fn payable_claim(
         &mut self,
         obligation: &[u8; 32],
+        record: Option<&ActivityRecord>,
         request: &StoredMessage,
         period: Option<PeriodRef>,
         deadline: Option<u64>,
@@ -5453,6 +5503,7 @@ impl Paykit {
         let doubtful = self
             .refuse_doubtful(
                 obligation,
+                record,
                 request,
                 period,
                 deadline,
@@ -5476,8 +5527,9 @@ impl Paykit {
     /// Refused while the claim `view` leaves the payment in doubt and the user hasn't
     /// confirmed exactly that doubt (Paykit spec 7.1, 7.3; [`Paykit::payable_claim`]): an open
     /// attempt under a pinned deadline other than this app's, which no confirmation passes;
-    /// else the doubt of `earlier`, the claim's and a provider loss's for `request`, or its
-    /// Billing Period named by `period`; one a provider loss leaves in doubt is refused an
+    /// else the doubt of `earlier`, the claim's, a provider loss's for `request` or its Billing
+    /// Period named by `period`, and that of an earlier claim deleted by age, which the payer's
+    /// `record` of it decides ([`claim_deleted_by_age`]). A payment in doubt is refused an
     /// automatic payment `by` whatever was confirmed. With [`MethodHistory::Ask`], the
     /// payment method is asked about earlier failed or `unknown` attempts, as a payment asks;
     /// with [`MethodHistory::AsKept`], as a preview judges it, it is asked nothing: another
@@ -5492,6 +5544,7 @@ impl Paykit {
     pub(crate) async fn refuse_doubtful(
         &mut self,
         obligation: &[u8; 32],
+        record: Option<&ActivityRecord>,
         request: &StoredMessage,
         period: Option<PeriodRef>,
         deadline: Option<u64>,
@@ -5560,6 +5613,14 @@ impl Paykit {
             early_pin: kept.early_pin,
             before_loss,
             unverified_history,
+            claim_deleted_by_age: claim_deleted_by_age(
+                record,
+                request,
+                period,
+                deadline,
+                view,
+                self.service_time(),
+            ),
         };
         // No automatic payment of a doubtful claim, whatever the options carry: only a user
         // pays over a doubt (Paykit spec 7.1, No automatic payment of doubtful claims).
@@ -5577,6 +5638,8 @@ impl Paykit {
                 "Paykit spec 7.1: a failed attempt's payment-method history remains doubtful"
             } else if !doubt.other_app_failed.is_empty() {
                 "Paykit spec 7.1: another own app's failed attempt has no answer here"
+            } else if doubt.claim_deleted_by_age {
+                "Paykit spec 7.2: an earlier claim may have been deleted by its age"
             } else {
                 "Paykit spec 7.1: a doubtful claim"
             };
@@ -13092,6 +13155,55 @@ mod tests {
         assert!(!doubt.doubtful());
         doubt.other_app_failed = vec![AttemptId::from_bytes([1; 16])];
         assert!(doubt.doubtful());
+    }
+
+    #[test]
+    fn test_claim_deleted_by_age_counts_from_the_first_attempt_there_could_be() {
+        // On a request the earlier of its date and its acceptance, whichever clock was ahead.
+        // On a Billing Period whose record isn't marked for payments by hand its start, if
+        // later (Paykit spec 7.2, A claim deleted by age).
+        use crate::testkit::{Party, NOW};
+        use paykit_lib::periods::{AnchoredRule, Recurrence, Unit};
+        const YEAR_MS: u64 = 365 * 24 * 60 * 60 * 1_000;
+        let alice = Party::new("alice", "wallet", &["paykit_pay", "paykit_contacts"]);
+        let bob = Party::new("bob", "shop", &["paykit_request", "paykit_contacts"]);
+        let now = NOW / 1_000 * 1_000;
+        let period = |starts_at| {
+            let rule = AnchoredRule::new(starts_at, 1, Unit::Month).unwrap();
+            let schedule = Recurrence::new(rule, starts_at, None).unwrap();
+            PeriodRef::from(schedule.periods(1).unwrap()[0])
+        };
+        let (earlier, later) = (Some(period(now - YEAR_MS)), Some(period(now + YEAR_MS)));
+        for (created, accepted, period, by_hand, first) in [
+            (now, Some(now + 5), None, true, now),
+            (now + YEAR_MS, Some(now), None, true, now),
+            (now, None, None, true, now),
+            (now, Some(now), later, false, now + YEAR_MS),
+            (now, Some(now), later, true, now),
+            (now, Some(now), earlier, false, now),
+        ] {
+            let case = format!("{created} {accepted:?} {period:?} {by_hand}");
+            let body = serde_json::json!({
+                "amount": { "asset": "btc", "value": "1" },
+                "payment_reference": "order-1",
+                "proposal_expires_at": null,
+            });
+            let body = body.as_object().cloned().unwrap();
+            let kind = "paykit.payment_request";
+            let request = bob.message_accepted(&alice, kind, body, created, accepted);
+            let side = paykit_lib::records::ActivitySide::Payer;
+            let mut record = crate::activity::empty(side, bob.id());
+            record.manual_only = by_hand;
+            let aged = |deadline, at| {
+                claim_deleted_by_age(Some(&record), &request, period, deadline, None, at)
+            };
+            let age = first + MAX_CLAIM_AGE_MS;
+            assert!(!aged(None, Some(age - 1)), "{case}");
+            assert!(aged(None, Some(age)), "{case}");
+            // One with a deadline is pinned to it, and without a verified time nothing is old.
+            assert!(!aged(Some(now + YEAR_MS), Some(age)), "{case}");
+            assert!(!aged(None, None), "{case}");
+        }
     }
 
     /// Every state the journal can hold for an entry, as a resume's result reads it: a stage
