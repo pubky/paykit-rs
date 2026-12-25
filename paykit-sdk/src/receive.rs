@@ -1872,6 +1872,25 @@ fn keeps_stored_of(
     Ok(false)
 }
 
+/// Whether `stored`, the payer's message about the request whose payee record is `bound`,
+/// shows that the payer may not have this app's cancellation of it: the acceptance of a
+/// recurring request, or the proof of one of its Billing Periods, whose next ones it would
+/// pay too. A one-time request's come with its one payment, which leaves nothing to stop.
+/// Only the app that signed the cancellation knows its delivery, so it alone sends it again
+/// ([`crate::Paykit::send_cancellations_again`]; Paykit spec 8.1, "Messages that cross").
+fn shows_cancellation_missed(
+    cx: &ReceiveContext<'_>,
+    bound: &paykit_lib::records::ActivityRecord,
+    stored: &StoredMessage,
+) -> bool {
+    matches!(
+        stored.body(),
+        Body::PaymentRequestAcceptance(_) | Body::PaymentProof(_)
+    ) && bound.cancellation.as_ref().is_some_and(|cancellation| {
+        crate::hold::own_signed(cancellation, &cx.identity(), &cx.app_id())
+    }) && crate::requests::request_of(bound).is_some_and(|(_, sent)| sent.recurrence.is_some())
+}
+
 /// A payer's acceptance, rejection, cancellation or proof, at the payee (Paykit spec 3.4,
 /// 6, 8.4). Returns whether it is about a record of this app's: a request it holds, or a
 /// payment without a request.
@@ -1943,6 +1962,11 @@ fn payer_reply(
                 return Err(Fail::Drop(
                     "Paykit spec 8.1: a reply from someone other than the request's payer".into(),
                 ));
+            }
+            if shows_cancellation_missed(cx, &bound, stored) {
+                let again =
+                    key::cancellation_again(&cx.record_key(&request_target.record_target())?);
+                keep_local(cx, local(&again, &true)?);
             }
             // A request can be paid from this app's list too (Paykit spec 8.4). As for a
             // payment without a request, only a sender admitted now gives evidence.

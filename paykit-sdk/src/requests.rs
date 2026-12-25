@@ -31,7 +31,7 @@ use paykit_lib::{
 };
 use pubky_dispatch_client::app::{
     claim_conflict, AppError, Delivery, FeedPosition, KeptBatchStatus, KeptReason, OpBatch,
-    OutgoingMessage, RecordContent, RecordRead, UndeliverableReason,
+    OutgoingMessage, RecordContent, RecordRead, SignedMessage, UndeliverableReason,
 };
 use pubky_dispatch_client::error::{ClientError, StoreError};
 use pubky_dispatch_core::claims::{ClaimStatus, Outcome};
@@ -2539,6 +2539,10 @@ impl Paykit {
     /// `msg_id` this returns is only recorded, and [`Paykit::message_delivery`] answers
     /// `None` for both.
     ///
+    /// The payer of a subscription may never get the cancellation, as one who has the payee
+    /// blocked until this app gives it up. When that payer accepts or pays after all, the
+    /// [`Paykit::receive`] that brings the message sends the cancellation again.
+    ///
     /// # Errors
     ///
     /// [`Refusal::NotFound`]; [`Refusal::Cancelled`] if it was already; the client's errors.
@@ -2576,24 +2580,8 @@ impl Paykit {
                 label: None,
             }
             .to_body()?;
-            let signed = self.sign_for_sale(
-                &target,
-                bound.counterparty,
-                Kind::PaymentRequestCancellation,
-                vec![request_hash],
-                body,
-            )?;
-            // The side it is sent from goes with it, for the label rule of senders (Paykit
-            // spec 3.4).
-            let mut tx = Tx::default();
-            tx.put(
-                &key::side(signed.msg_id()),
-                &KeptSide {
-                    msg_id: signed.msg_id().to_owned(),
-                    side: SideTag::Payee,
-                    label: target.label().map(|label| label.as_str().to_owned()),
-                },
-            )?;
+            let (signed, tx) =
+                self.sign_payee_cancellation(&target, bound.counterparty, request_hash, body)?;
             match on_heap(|| {
                 self.send_with_record(
                     signed,
@@ -2629,6 +2617,111 @@ impl Paykit {
             self.delivered(&msg_id).await;
         }
         Ok(msg_id)
+    }
+
+    /// Sign the payee's cancellation of the request `request_hash`, whose record is at
+    /// `target`, with the write its delivery needs beside it: the side it is sent from, for
+    /// the label rule of senders (Paykit spec 3.4).
+    fn sign_payee_cancellation(
+        &self,
+        target: &ActivityTarget,
+        payer: [u8; 32],
+        request_hash: [u8; 32],
+        body: Map<String, Value>,
+    ) -> Result<(SignedMessage, Tx)> {
+        let signed = self.sign_for_sale(
+            target,
+            payer,
+            Kind::PaymentRequestCancellation,
+            vec![request_hash],
+            body,
+        )?;
+        let mut tx = Tx::default();
+        tx.put(
+            &key::side(signed.msg_id()),
+            &KeptSide {
+                msg_id: signed.msg_id().to_owned(),
+                side: SideTag::Payee,
+                label: target.label().map(|label| label.as_str().to_owned()),
+            },
+        )?;
+        Ok((signed, tx))
+    }
+
+    /// Send the cancellations again whose payer still accepts or pays, as the receive step
+    /// marked them (`cg/`), when the client keeps no copy of the one recorded: it gave it up,
+    /// as after 30 days in which the payer had the payee blocked, or it was accepted longer ago
+    /// than that. One refused for good goes again too. Otherwise a subscription would go on
+    /// once the payer unblocks the payee, who can't cancel it a second time (Paykit spec 8.1,
+    /// "Messages that cross").
+    ///
+    /// - A message given up is never queued again (Paykit spec 9), so this signs a new
+    ///   cancellation, with the same reason. The payer can't act on it twice: a request is
+    ///   cancelled or it isn't. The record keeps the first.
+    /// - One still queued goes by itself: the payer's message makes the client try it again.
+    ///   One the payer's inbox accepted in the last 30 days is there to be read, and the payer
+    ///   asks for what it lost (Paykit spec 9).
+    /// - Each mark goes in the commit that queues its cancellation, so a message of the payer's
+    ///   sends at most one. A record that doesn't open now, or whose sale this app's scopes no
+    ///   longer cover, sends none: the payer's next message marks it again.
+    ///
+    /// # Errors
+    ///
+    /// The client's errors. A failed try leaves the cancellation for the next flush.
+    pub(crate) async fn send_cancellations_again(&mut self) -> Result<()> {
+        for (rest, _) in self.local_scan::<bool>(key::CANCELLATIONS_AGAIN).await? {
+            let record = pubky_dispatch_core::enc::unb64_array::<32>(&rest)
+                .map_err(|_| PaykitError::corrupt())?;
+            let mark = key::cancellation_again(&record);
+            let Some((signed, mut tx)) = self.cancellation_anew(&record).await? else {
+                self.local_delete(&mark).await?;
+                continue;
+            };
+            tx.delete(&mark);
+            let msg_id = self
+                .app
+                .queue_signed_with(crate::protocol::BACKUP_NAME, signed, &tx.into_writes())
+                .await?;
+            self.delivered(&msg_id).await;
+        }
+        Ok(())
+    }
+
+    /// The cancellation this app recorded in the payee's record at `record`, signed anew, when
+    /// it is to go again ([`Paykit::send_cancellations_again`]).
+    async fn cancellation_anew(&self, record: &[u8; 32]) -> Result<Option<(SignedMessage, Tx)>> {
+        let Some(held) = self.app.shared_record(record).await? else {
+            return Ok(None);
+        };
+        let (target, bound) = match self.bound_payee_record(&held) {
+            Ok(bound) => bound,
+            Err(PaykitError::Refused(Refusal::NotFound) | PaykitError::Lib(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let own = |stored: &&StoredMessage| {
+            crate::hold::own_signed(stored, &self.identity(), &self.app_id())
+        };
+        let Some(cancellation) = bound.cancellation.as_ref().filter(own) else {
+            return Ok(None);
+        };
+        let Some((request, _)) = request_of(&bound) else {
+            return Ok(None);
+        };
+        let message = cancellation.message();
+        match self.app.delivery(&message.msg_id).await? {
+            None | Some(Delivery::Failed { .. }) => {}
+            Some(_) => return Ok(None),
+        }
+        match self.sign_payee_cancellation(
+            &target,
+            bound.counterparty,
+            request.hash(),
+            message.body.clone(),
+        ) {
+            Ok(signed) => Ok(Some(signed)),
+            Err(PaykitError::Refused(Refusal::Label(_))) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     // ---------------------------------------------------------------------------------

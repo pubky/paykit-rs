@@ -25,6 +25,11 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   bindings): the payer sent a proof of a second payment for a one-time request or a Billing
   Period whose record holds one already. It is told once per record, and nothing is credited
   by it (Paykit spec 6).
+- A payee's cancellation of a subscription goes again when the payer didn't get it. A payer who
+  had the payee blocked could refuse it for 30 days, until the payee's app gave it up. After an
+  unblock the subscription then went on, and the payee couldn't cancel it a second time. Now
+  the payer's next acceptance or proof of a Billing Period makes the app that cancelled send
+  the cancellation again (Paykit spec 8.1).
 
 ## [0.2.0-rc8] - 2026-12-24
 
