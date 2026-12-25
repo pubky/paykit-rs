@@ -2219,7 +2219,7 @@ impl Paykit {
     /// # Errors
     ///
     /// A read that says nothing of the record now ([`unread`]).
-    async fn read_before_write(&mut self, target: &ActivityTarget) -> Result<()> {
+    pub(crate) async fn read_before_write(&mut self, target: &ActivityTarget) -> Result<()> {
         match self.app.read_record_fresh(&target.record_target()).await? {
             RecordRead::Fresh(_) => Ok(()),
             RecordRead::Kept { reason, .. } => unread(&reason).map_or(Ok(()), Err),
@@ -2803,8 +2803,10 @@ impl Paykit {
         if kept.is_empty() || self.side_unlisted(crate::hold::RecordSide::Payer).await? {
             return Ok(());
         }
+        // Only held copies are read here. No Dispatch read can add a report between answers.
+        let mut reports = crate::divergent::WaitingReports::default();
         for (rest, answer) in kept {
-            if self.answer_settled(&answer.request()).await? {
+            if self.answer_settled(&answer.request(), &mut reports).await? {
                 self.local_delete(&format!("{}{rest}", key::ANSWERS_NOT_RECORDED))
                     .await?;
             }
@@ -2819,7 +2821,11 @@ impl Paykit {
     /// it was seen so, settles none either way: its upload may hold the request still open
     /// (Paykit spec 6). After a provider loss another own app may still upload a record that is
     /// only absent: a delete alone shows it gone then.
-    async fn answer_settled(&mut self, request: &RequestRef) -> Result<bool> {
+    async fn answer_settled(
+        &mut self,
+        request: &RequestRef,
+        reports: &mut crate::divergent::WaitingReports,
+    ) -> Result<bool> {
         let target = request.record();
         let lost = self.lost_a_provider();
         let settled = match self.request_as_read(&target).await? {
@@ -2839,7 +2845,7 @@ impl Paykit {
             return Ok(false);
         }
         let key = self.activity_key(&target)?;
-        Ok(!self.pause_at(&key).await?.blocks_automatic())
+        Ok(!reports.pause_at(self, &key).await?.blocks_automatic())
     }
 
     /// Whether the payer's records hold `request` no more: this app's copy, which lacks none
@@ -4248,15 +4254,13 @@ impl Paykit {
         // After a provider loss only a read shows the request's record divergent, and an
         // acceptance by hand would write over that: it is read first, and judged as read. One
         // under an Allowance reads it below, in every case.
-        let read = if answer == Answer::Accept && allowance.is_none() && self.lost_a_provider() {
+        if answer == Answer::Accept && allowance.is_none() && self.lost_a_provider() {
             self.read_before_write(&ActivityTarget::payer(natural_key::request_record(
                 &request.payee,
                 &request.request_hash,
             )))
-            .await
-        } else {
-            Ok(())
-        };
+            .await?;
+        }
         let (target, mut record) = on_heap(|| self.payer_request(request)).await?;
         let (_, body) = request_of(&record).ok_or(Refusal::NotFound)?;
         let recurring = body.is_recurring();
@@ -4278,7 +4282,6 @@ impl Paykit {
             // kept messages wait, waits for the user's confirmation: the payee may have
             // cancelled it (Paykit spec 6). Refused naming the record, nothing recorded.
             Box::pin(self.refuse_while_paused(&[record_key])).await?;
-            read?;
             end_hold = self
                 .pass_hold(
                     &record_key,
