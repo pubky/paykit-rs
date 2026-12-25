@@ -105,8 +105,8 @@ impl ReceiptDetails {
     /// Permit receipt-only credit, after showing the user the risk of a second
     /// credit, only when the bucket is full or the Dispatch refuses the bucket's
     /// write for the value limit (`413 too_large`). It never makes a credit by hand
-    /// after a quota refusal (`429 quota_exceeded`): that batch stays kept with its
-    /// receipt and mark and is sent again once room frees (Paykit wire 5.7).
+    /// after a quota refusal (`429 quota_exceeded`): that credit waits for room, and a
+    /// later call decides it again with its mark (Paykit wire 5.7).
     #[must_use]
     pub fn with_unmarked_credit_confirmed(mut self, confirmed: UserConfirmed) -> Self {
         self.unmarked_credit_confirmed = Some(confirmed);

@@ -542,6 +542,11 @@ impl NativeWallet {
     /// `rejected`, `cancelled` or `already_paid` once the request is so, with
     /// `payment_in_progress` while a payment of it is being made, and with
     /// `may_be_paid_reconcile` while one's outcome is unknown.
+    ///
+    /// When a limit of the Dispatch is full (`serviceCode` `quota_exceeded`), the rejection is
+    /// kept, the request shows `manualOnly`, and `receive` or `resumePayments` records and sends
+    /// it once there is room, unless a payment of the request was attempted since or the
+    /// identity lost its provider.
     pub async fn reject_request(
         &self,
         id: RequestId,
@@ -566,7 +571,8 @@ impl NativeWallet {
     /// or its outcome is unknown, and no payment of a period starts after it (Paykit spec 8.2,
     /// "Ending"). Show each period whose `may_be_paid` is set as one that may still be paid,
     /// as a status, and ask the user nothing: a payment already handed to the method goes on
-    /// to its outcome, and its proof counts. When the call fails with a kept batch, don't
+    /// to its outcome, and its proof counts. When the call fails with a kept batch, or for a
+    /// full limit of the Dispatch (`serviceCode` `quota_exceeded`), don't
     /// call it again: the subscription shows `Cancelled`, this app starts no payment of it,
     /// and `receive` or `resume_payments` finishes the cancellation. The same holds when the
     /// app ends during the call, or the store can't tell whether it kept the cancellation,
