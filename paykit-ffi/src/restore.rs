@@ -210,11 +210,14 @@ impl NativeWallet {
     /// phone, took over from this one (Dispatch spec 3.6). It sends no request, so a host asks
     /// right after `WalletHost::load`, and shows what it answers as a status, not a question.
     ///
-    /// While it stands this wallet pays nothing, sends nothing and takes no backup: each call
-    /// that would is refused with the code `paused` ([`WalletError::Recovery`]), and nothing it
-    /// holds is lost. Lists such as `requests` and `payments` still answer what it held.
-    /// `requests`, `allowances`, `receipts` and `payee_activity` are refused with `paused` too in
-    /// a wallet that paused before it had listed its shared records once.
+    /// While paused, the wallet refuses calls that pay, send or take a backup with the code
+    /// `paused` (`WalletError::Recovery`). Nothing it holds is lost. Lists such as `payments`
+    /// still show what it held.
+    ///
+    /// If the wallet paused before it first listed its shared records, or before it listed
+    /// them again after a restore or a change of certificate, it may lack some records.
+    /// It then also refuses `requests`, `request`, `recurring_requests`, `recurring_request`,
+    /// `allowances`, `allowance`, `request_receipts` and `payee_activity` with `paused`.
     ///
     /// Only the user ends it, by going on with this phone: the host then calls
     /// `WalletHost::restore` with this app's ID and its newest backup, on the same store. The
