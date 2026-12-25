@@ -2481,6 +2481,24 @@ struct WaitRecords {
     held: Option<Refusal>,
 }
 
+/// Refuse a payment without a request of an `amount` its proof may not fit. The proof carries
+/// the amount and is recorded once the money has moved, when one over the size limit can't be
+/// written (Paykit wire 4.1, 4.10). So an asset longer than any Payment Endpoint Identifier, of
+/// which an asset is a segment, is refused first (Paykit wire 1.2, 1.4).
+fn fits_the_proof(amount: &PaymentAmount) -> Result<()> {
+    if amount.asset.as_str().len() > MAX_ENDPOINT_IDENTIFIER_LEN {
+        return Err(Refusal::MessageTooLarge {
+            kind: Kind::PaymentProof.as_str().to_owned(),
+            rule: format!(
+                "Paykit wire 4.1: a payment without a request names an asset of at most \
+                 {MAX_ENDPOINT_IDENTIFIER_LEN} bytes, so that its proof can be written"
+            ),
+        }
+        .into());
+    }
+    Ok(())
+}
+
 /// The records a waiting attempt of `entry` goes by: its request's, then the payment's own.
 fn wait_targets(entry: &JournalEntry) -> Result<Vec<ActivityTarget>> {
     let own = entry.natural_key.clone();
@@ -4083,20 +4101,7 @@ impl Paykit {
         reads: Reads,
         public_failures: &mut Vec<PublicAppFailure>,
     ) -> Result<Found> {
-        // The payment's proof carries its amount and is recorded once the money has moved,
-        // when a proof over the size limit can't be written (Paykit wire 4.1, 4.10). So an
-        // asset longer than any Payment Endpoint Identifier, of which an asset is a segment,
-        // is refused first (Paykit wire 1.2, 1.4).
-        if amount.asset.as_str().len() > MAX_ENDPOINT_IDENTIFIER_LEN {
-            return Err(Refusal::MessageTooLarge {
-                kind: Kind::PaymentProof.as_str().to_owned(),
-                rule: format!(
-                    "Paykit wire 4.1: a payment without a request names an asset of at most \
-                     {MAX_ENDPOINT_IDENTIFIER_LEN} bytes, so that its proof can be written"
-                ),
-            }
-            .into());
-        }
+        fits_the_proof(amount)?;
         options.previewing = reads == Reads::Only;
         self.payment_gates(reads, Initiator::User).await?;
         let shown_amount = Named::take(options, false)?;
@@ -4196,13 +4201,6 @@ impl Paykit {
         };
         let own = self.identity();
         let natural = natural_key::payer_payment_record(&own, &attempt_id);
-        let mut record = activity::empty(ActivitySide::Payer, payment.payee);
-        record.attempt_id = Some(attempt_id);
-        record.unrequested = Some(crate::receive::unrequested_of(
-            &destination,
-            &payment.amount,
-        )?);
-        record.status = Some("paying".into());
         let entry = JournalEntry {
             user_started: true,
             allowance: None,
@@ -4255,6 +4253,8 @@ impl Paykit {
             user_resolved: None,
             billing_period: None,
         };
+        // A transfer the user confirmed can name another asset than the one asked.
+        fits_the_proof(&entry.stated_amount()?)?;
         if deadline.is_none() {
             crate::paykit::check_orphan_window_override(
                 options.orphan_after_s,
@@ -4263,6 +4263,7 @@ impl Paykit {
             )?;
             return on_heap(|| self.pay_public_offline(entry, carrier, &options)).await;
         }
+        let record = self.rebuilt_record(&entry)?;
         on_heap(|| {
             self.execute_with_commit(
                 Plan {
@@ -9274,7 +9275,15 @@ impl Paykit {
                         return Ok(OutcomeRecord::Held);
                     }
                 }
-                changed |= activity::place(&mut record, Role::Proof, proof);
+                if activity::place(&mut record, Role::Proof, proof) {
+                    changed = true;
+                    // The record of a payment without a request states what its proof does,
+                    // whatever it stated until now: with another amount it is no valid
+                    // record (Paykit wire 4.10, 5.3).
+                    if record.unrequested.is_some() {
+                        record.unrequested = self.rebuilt_record(entry)?.unrequested;
+                    }
+                }
             }
             if entry.billing_period.is_some() {
                 // The claim can expire. The payer must then be able to bind the
@@ -9346,7 +9355,8 @@ impl Paykit {
     /// The payer's activity record of `entry`'s payment, rebuilt from the journal without
     /// its acceptance and proof, which the outcome places: the request kept with the entry,
     /// a Billing Period's request and period, or a payment without a request's own members
-    /// (Paykit wire 5.3). A payment of a request that keeps no request is a corrupt store
+    /// (Paykit wire 5.3), with which that payment's record is also first written, with its
+    /// `attempt`. A payment of a request that keeps no request is a corrupt store
     /// ([`JournalEntry::check`] refuses it).
     pub(crate) fn rebuilt_record(&self, entry: &JournalEntry) -> Result<ActivityRecord> {
         let own = self.identity();
@@ -9378,7 +9388,7 @@ impl Paykit {
                 record.attempt_id = Some(entry.attempt()?);
                 record.unrequested = Some(crate::receive::unrequested_of(
                     &entry.destination,
-                    &entry.amount.amount()?,
+                    &entry.stated_amount()?,
                 )?);
                 record.status = Some("paying".into());
             }
@@ -9431,7 +9441,7 @@ impl Paykit {
             list_version: entry.destination.list_version,
             amount: request_hash
                 .is_none()
-                .then(|| entry.amount.amount())
+                .then(|| entry.stated_amount())
                 .transpose()?,
             allowance_id: entry
                 .allowance

@@ -79,6 +79,109 @@ async fn test_unrequested_payment_paid_proven_and_receipted() {
     assert_eq!(shop.payee_activity().await.unwrap().len(), 2);
 }
 
+/// The transfer a refusal of `wallet`'s payment of `value` to bob's Lightning endpoint shows.
+async fn transfer_shown(w: &World, wallet: &mut Paykit, value: &str) -> paykit_sdk::TransferQuote {
+    let refused = wallet
+        .pay_without_request(to_bob(w, value, "btc-lightning-bolt12"))
+        .await
+        .outcome
+        .unwrap_err();
+    let Some(Refusal::Transfer { quote, .. }) = refused.refusal() else {
+        panic!("{refused:?}");
+    };
+    (**quote).clone()
+}
+
+/// The amounts `app`'s one payment without a request states: its record's, and its stored
+/// proof's.
+async fn stated_amounts(app: &Paykit) -> (serde_json::Value, serde_json::Value) {
+    let records = app.app().records_of("paykit.payer_activity").await.unwrap();
+    let [record] = records.as_slice() else {
+        panic!("one payment");
+    };
+    let value: serde_json::Value = serde_json::from_slice(record.content.value().unwrap()).unwrap();
+    let proof =
+        pubky_dispatch_core::enc::unb64(value["proof"]["plaintext"]["json"].as_str().unwrap());
+    let proof: serde_json::Value = serde_json::from_slice(&proof.unwrap()).unwrap();
+    (
+        value["unrequested"]["amount"].clone(),
+        proof["body"]["amount"].clone(),
+    )
+}
+
+#[tokio::test]
+async fn test_unrequested_confirmed_transfer_is_the_amount_proven_and_receipted() {
+    // The user enters 0.001 btc, bob's endpoint fixes 0.0012, and the user confirms that
+    // transfer. The payment's record and its proof state the 0.0012 that moved, so bob's
+    // method confirms the payment and its receipt comes back, also when the method's answer
+    // was lost and its history showed the payment later (Paykit wire 4.10, 5.3).
+    for answered in [true, false] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        let fixed = lightning("lno1fixed?amount=0.0012");
+        w.list_to_alice_with(&mut shop, &[wallet.app_id()], list_version(1, 1), fixed)
+            .await;
+        wallet.receive(None).await.unwrap();
+        let quote = transfer_shown(&w, &mut wallet, "0.001").await;
+        assert_eq!(quote.amount, btc("0.001"));
+        assert_eq!(quote.transfer.amount, Some(btc("0.0012")));
+        if !answered {
+            w.rail.next(paykit_sdk::rail::Behaviour::LoseAnswer);
+        }
+        let mut confirmed = to_bob(&w, "0.001", "btc-lightning-bolt12");
+        confirmed.options = confirmed.options.with_transfer_confirmed(quote);
+        let outcome = wallet.pay_without_request(confirmed).await.outcome.unwrap();
+        if !answered {
+            assert!(matches!(outcome, PayOutcome::Pending { .. }), "{outcome:?}");
+            wallet.resume_payments().await.unwrap();
+        }
+        let paid = wallet.payments().await.unwrap().remove(0);
+        assert_eq!(paid.stage, paykit_sdk::Stage::Finished);
+        assert_eq!(paid.amount, btc("0.001"));
+        assert_eq!(paid.paid, Some(btc("0.0012")));
+        assert_eq!(w.rail.paid_amount(&paid.attempt_id), paid.paid);
+        let stated = serde_json::json!({ "value": "0.0012", "asset": "btc" });
+        assert_eq!(
+            stated_amounts(&wallet).await,
+            (stated.clone(), stated),
+            "answered: {answered}"
+        );
+
+        wallet.flush().await.unwrap();
+        shop.receive(None).await.unwrap();
+        shop.receive(None).await.unwrap();
+        let sale = shop.payee_activity().await.unwrap()[0].clone();
+        assert_eq!(sale.amount, Some(btc("0.0012")));
+        assert!(shop.confirm_payment(&sale.record).await.unwrap().is_some());
+        wallet.receive(None).await.unwrap();
+        assert!(wallet.payments().await.unwrap()[0].receipt.is_some());
+    }
+}
+
+#[tokio::test]
+async fn test_unrequested_transfer_of_unknown_amount_states_the_amount_asked() {
+    // The method can't tell what bob's endpoint transfers, and the user pays it anyway: the
+    // record and the proof state the amount the method was asked for (Paykit spec 7.2 step 1,
+    // wire 4.10).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let unknown = lightning("lno1fixed?amount=unknown");
+    w.list_to_alice_with(&mut shop, &[wallet.app_id()], list_version(1, 1), unknown)
+        .await;
+    wallet.receive(None).await.unwrap();
+    let quote = transfer_shown(&w, &mut wallet, "0.001").await;
+    assert_eq!(quote.transfer.amount, None);
+    let mut confirmed = to_bob(&w, "0.001", "btc-lightning-bolt12");
+    confirmed.options = confirmed.options.with_transfer_confirmed(quote);
+    let outcome = wallet.pay_without_request(confirmed).await.outcome.unwrap();
+    assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
+    assert_eq!(wallet.payments().await.unwrap()[0].paid, None);
+    let stated = serde_json::json!({ "value": "0.001", "asset": "btc" });
+    assert_eq!(stated_amounts(&wallet).await, (stated.clone(), stated));
+}
+
 #[tokio::test]
 async fn test_unrequested_single_use_endpoint_used_once() {
     let w = World::new();

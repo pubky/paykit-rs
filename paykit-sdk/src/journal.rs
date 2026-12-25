@@ -1300,6 +1300,20 @@ impl JournalEntry {
             .map(Option::flatten)
     }
 
+    /// The amount the record and the proof of a payment without a request state (Paykit wire
+    /// 4.10, 5.3): what the method transfers, so the payee's own method can confirm it. Where
+    /// the user confirmed another transfer than the amount asked, it is that one; where the
+    /// method couldn't tell what it would transfer, the amount asked. In the normalized
+    /// spelling, whatever the method's.
+    pub(crate) fn stated_amount(&self) -> Result<PaymentAmount> {
+        let mut stated = match self.paid_amount()? {
+            Some(paid) => paid,
+            None => self.amount.amount()?,
+        };
+        stated.value = Decimal::from_scaled(stated.value.scaled());
+        Ok(stated)
+    }
+
     /// The signed rates carried by this period's selected details (Paykit wire 4.9).
     /// Verify the occurrence, its payee, and the rate for the exact paid endpoint.
     pub(crate) fn selected_rate_details(&self, own: &[u8; 32]) -> Result<Option<StoredMessage>> {
