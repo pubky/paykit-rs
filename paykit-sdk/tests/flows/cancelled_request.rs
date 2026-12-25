@@ -10,7 +10,7 @@ use paykit_sdk::{
     MessageDelivery, PayOptions, PayOutcome, PayeeStatus, Paykit, PaykitConfig, Refusal,
     RequestDraft, RequestRef, RequestStatus, SentRequest,
 };
-use pubky_dispatch_client::app::{AppEvent, OpBatch, UNDELIVERABLE_TRY_SPACING_MS};
+use pubky_dispatch_client::app::{AppEvent, UNDELIVERABLE_TRY_SPACING_MS};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::StateStore;
 use pubky_dispatch_client::testing::Fault;
@@ -22,6 +22,7 @@ use crate::common::{
     draft, inject_raw_value, refuse_writes, request_from, store, FailingRecordReads, FinishRestore,
     World, ALICE_ORIGIN, HOUR_MS,
 };
+use crate::outcome_record::NoSeenMarks;
 use crate::period_payments::{by_policy, february, january, march, monthly, periods, requested};
 use crate::periods::{payee_request_at, period_proof};
 use crate::stored::kept;
@@ -838,7 +839,8 @@ async fn test_cancelled_request_goes_again_for_a_proof_placed_later() {
     for unread in [false, true] {
         let w = World::new();
         let mut wallet = blocking_wallet(&w).await;
-        let mut shop = w.shop().await;
+        let seen = Arc::new(NoSeenMarks::default());
+        let mut shop = seller(&w, "shop", Arc::clone(&seen) as Arc<dyn StateStore>).await;
         let mut till = seller(&w, "till", store()).await;
         let (request, sale) = lost_cancellation(&w, &mut shop, &mut wallet).await;
         till.receive(None).await.unwrap();
@@ -846,6 +848,8 @@ async fn test_cancelled_request_goes_again_for_a_proof_placed_later() {
         let value = held.content.value().unwrap().to_vec();
         let target = payee_request_at(&request);
         if unread {
+            // The shop has no mark of a value it read, so it holds the one that doesn't read.
+            seen.armed.store(true, std::sync::atomic::Ordering::SeqCst);
             inject_raw_value(&w.bob, "till", &mut till, &target, b"{}").await;
         }
         paid_unread(&w, &shop, &request, january()).await;
@@ -928,37 +932,6 @@ async fn test_cancelled_request_owed_again_waits_for_a_sealed_records_key() {
         shop.receive(None).await.unwrap();
     }
     assert_eq!((from_bob(&w), to_go_again(&shop).await), (before + 1, 0));
-}
-
-#[tokio::test]
-async fn test_cancelled_request_owed_again_waits_until_its_record_reads() {
-    // The shop's record of the request doesn't read when the lost cancellation is to go
-    // again. It goes once the record reads, and never once the record is deleted.
-    for deleted in [false, true] {
-        let w = World::new();
-        let mut wallet = blocking_wallet(&w).await;
-        let mut till = seller(&w, "till", store()).await;
-        let (mut shop, request, sale) = owing_again(&w, &mut wallet).await;
-        till.receive(None).await.unwrap();
-        let held = till.app().shared_record(&sale).await.unwrap().unwrap();
-        let value = held.content.value().unwrap().to_vec();
-        let target = payee_request_at(&request);
-        let before = from_bob(&w);
-        inject_raw_value(&w.bob, "till", &mut till, &target, b"{}").await;
-        shop.receive(None).await.unwrap();
-        assert_eq!((from_bob(&w), to_go_again(&shop).await), (before, 1));
-        till.receive(None).await.unwrap();
-        if deleted {
-            let gone = till.app_mut().record_op(&target, None, Vec::new());
-            let gone = OpBatch::for_protocol("paykit").entry(gone.await.unwrap());
-            till.app_mut().submit_batch(gone).await.unwrap();
-        } else {
-            inject_raw_value(&w.bob, "till", &mut till, &target, &value).await;
-        }
-        shop.receive(None).await.unwrap();
-        let sent = from_bob(&w) - before;
-        assert_eq!((sent, to_go_again(&shop).await), (usize::from(!deleted), 0));
-    }
 }
 
 #[tokio::test]

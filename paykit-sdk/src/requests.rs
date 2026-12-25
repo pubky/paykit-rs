@@ -2686,8 +2686,7 @@ impl Paykit {
     ///   no further one goes, however often the payer pays, until that one is gone too.
     /// - The row changes in the commit that queues the cancellation, so a message of the
     ///   payer's sends at most one. It waits until the record is held and reads, as after a
-    ///   restore. A record deleted, or whose sale this app's scopes no longer cover, sends
-    ///   none.
+    ///   restore. A record this app's scopes no longer cover sends none.
     ///
     /// # Errors
     ///
@@ -2716,12 +2715,7 @@ impl Paykit {
             };
             let anew = match self.bound_payee_record(&held) {
                 Ok((target, bound)) => self.cancellation_anew(&target, &bound).await?,
-                Err(PaykitError::Refused(Refusal::NotFound) | PaykitError::Lib(_)) => {
-                    if held.content != RecordContent::Deleted {
-                        continue;
-                    }
-                    None
-                }
+                Err(PaykitError::Refused(Refusal::NotFound) | PaykitError::Lib(_)) => continue,
                 Err(error) => return Err(error),
             };
             let Some((signed, mut tx)) = anew else {
