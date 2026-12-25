@@ -769,12 +769,13 @@ pub struct FailingRecordReads {
     failing_record_listing: std::sync::atomic::AtomicBool,
     /// A read of this key fails once, after the given number of reads of it pass.
     failing_get: std::sync::Mutex<Option<(Vec<u8>, u32)>>,
-    /// How many scans of the payment journal were started.
+    /// How many scans of the payment journal, or of one obligation's part of it, were started.
     journal_scans: std::sync::atomic::AtomicUsize,
 }
 
 impl FailingRecordReads {
-    /// How many scans of the payment journal were started so far, one read in pages as one.
+    /// How many scans of the payment journal, whole or for one obligation, were started so far,
+    /// one read in pages as one.
     pub fn journal_scans(&self) -> usize {
         self.journal_scans.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -918,7 +919,10 @@ impl StateStore for FailingRecordReads {
         limit: u32,
     ) -> Result<Vec<pubky_dispatch_client::store::KeyValue>, pubky_dispatch_client::error::StoreError>
     {
-        if prefix == b"p/paykit/j/" && after.is_none() {
+        // The whole journal, or the rows of one obligation's entries.
+        let of_journal = prefix == b"p/paykit/j/"
+            || prefix.starts_with(b"p/paykit/jo/") && prefix != b"p/paykit/jo/";
+        if of_journal && after.is_none() {
             self.journal_scans
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
