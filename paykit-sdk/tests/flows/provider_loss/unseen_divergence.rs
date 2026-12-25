@@ -7,8 +7,8 @@
 use std::sync::Arc;
 
 use paykit_lib::periods::PeriodRef;
-use paykit_sdk::{CommitOutcome, PayOptions, PayOutcome, Paykit, RequestRef};
-use pubky_dispatch_client::app::RecordTarget;
+use paykit_sdk::{CommitOutcome, PayOptions, PayOutcome, Paykit, PaykitError, Refusal, RequestRef};
+use pubky_dispatch_client::app::{RecordTarget, UserConfirmed};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::StateStore;
 use pubky_dispatch_client::testing::{Fault, ScriptedDispatch};
@@ -157,8 +157,12 @@ impl AfterLoss {
 
     /// An upload conflicts with `record` at the service, and its version stays as it is.
     fn upload_conflicts(&self, record: [u8; 32]) {
+        self.another_upload_conflicts(record, 7);
+    }
+
+    fn another_upload_conflicts(&self, record: [u8; 32], upload: u8) {
         self.service
-            .make_divergent([0x5a; 16], record, [7; 32])
+            .make_divergent([0x5a; 16], record, [upload; 32])
             .unwrap();
     }
 
@@ -281,10 +285,7 @@ async fn asks_again_about_a_later_one(period: bool) {
     confirm(&mut after.wallet, &record).await.unwrap();
     after.wallet.receive(None).await.unwrap();
     set_divergent(&after.disk, &after.wallet, &record, false);
-    after
-        .service
-        .make_divergent([0x5a; 16], record, [8; 32])
-        .unwrap();
+    after.another_upload_conflicts(record, 8);
     let refused = after.pay(By::User).await.expect_err("a later divergence");
     assert_eq!(refused_records(&refused), vec![(record, true, true)]);
     assert_eq!(after.made().await.0, calls);
@@ -411,6 +412,56 @@ async fn test_unseen_divergence_confirmed_for_a_request_asks_again_about_a_later
 #[tokio::test]
 async fn test_unseen_divergence_confirmed_for_a_billing_period_asks_again_about_a_later_one() {
     Box::pin(asks_again_about_a_later_one(true)).await;
+}
+
+#[tokio::test]
+async fn test_unseen_divergence_confirmed_from_the_list_asks_nothing_more() {
+    // Another read shows the record divergent, and the host lists it before any payment has
+    // paused it: the user confirms it there, and neither a payment nor a receive asks again.
+    let mut after = Box::pin(AfterLoss::one_time()).await;
+    let record = after.written_over()[0];
+    after.upload_conflicts(record);
+    after.another_read(0).await;
+    confirm(&mut after.wallet, &record).await.unwrap();
+    let paid = after.pay(By::User).await;
+    assert!(matches!(paid, Ok(PayOutcome::Paid { .. })), "{paid:?}");
+    assert_eq!(after.made().await.0, 1);
+    after.wallet.receive(None).await.unwrap();
+    assert!(!shown_paused(&after.wallet, &record).await);
+}
+
+#[tokio::test]
+async fn test_unseen_divergence_since_the_record_was_shown_refuses_its_confirmation() {
+    // The user is shown a record whose divergence a newer write has ended. Another upload then
+    // conflicts with that same write: the user hasn't seen that one, so the confirmation is
+    // refused, and one of the record as shown again lets the payment go.
+    let mut after = Box::pin(AfterLoss::one_time()).await;
+    let record = after.written_over()[0];
+    after.upload_conflicts(record);
+    after.another_read(0).await;
+    after.written_again(0).await;
+    let refused = after.pay(By::User).await.expect_err("divergent before");
+    let Some(Refusal::Divergent { records }) = refused.refusal() else {
+        panic!("{refused:?}")
+    };
+    let shown = records[0].clone();
+    assert!(shown.paused && !shown.divergent, "{shown:?}");
+    after.another_upload_conflicts(record, 8);
+    after.another_read(0).await;
+    let confirmed = after
+        .wallet
+        .confirm_divergent(&shown, UserConfirmed::new())
+        .await;
+    assert!(
+        matches!(confirmed, Err(PaykitError::Conflict(_))),
+        "{confirmed:?}"
+    );
+    let refused = after.pay(By::User).await.expect_err("not confirmed");
+    assert_eq!(refused_records(&refused), vec![(record, true, true)]);
+    assert_eq!(after.made().await.0, 0);
+    confirm(&mut after.wallet, &record).await.unwrap();
+    let paid = after.pay(By::User).await;
+    assert!(matches!(paid, Ok(PayOutcome::Paid { .. })), "{paid:?}");
 }
 
 #[tokio::test]
