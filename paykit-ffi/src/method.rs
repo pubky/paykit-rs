@@ -679,11 +679,20 @@ impl Rail for HostRail {
             // the method's answer to the handoff, given only by `handoff_answer`, and is no
             // word of its history (Paykit spec 7.2).
             let method = self.method.clone();
-            let lookup = async move { method.payment(attempt).await };
-            bounded(self.lookup_limit, lookup)
-                .await?
-                .map(MethodOutcome::into_rail)
-                .transpose()
+            let asked = attempt.clone();
+            let lookup = async move { method.payment(asked).await };
+            let listed = bounded(self.lookup_limit, lookup).await?;
+            // The `pay` can answer `Paid` while its history is read, which is then older than
+            // that answer: it isn't passed on, so the payment isn't taken for one never made.
+            // `handoff_answer` gives the kept `Paid` to the next step (Paykit spec 7.2).
+            if !matches!(listed, Some(MethodOutcome::Paid { .. }))
+                && self.flights.kept_paid(&attempt)
+            {
+                return Err(RailError::Unavailable(
+                    "the host's pay answered while its history was read".into(),
+                ));
+            }
+            listed.map(MethodOutcome::into_rail).transpose()
         })
     }
 

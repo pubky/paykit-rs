@@ -695,6 +695,58 @@ fn test_late_answer_failed_recorded_only_once_the_attempt_is_over() {
     run(Backend::Scripted, late_failed_by_stage);
 }
 
+/// The held `pay` answers, paid, while a resume reads the history, which still holds `listed`
+/// from before that answer. The older read doesn't fail the payment: the same resume journals
+/// the kept proof (Paykit spec 7.1, No new attempt once paid; 7.2).
+async fn late_paid_while_the_history_is_read(
+    world: &World,
+    listed: Option<MethodOutcome>,
+) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open_held(root.path(), world.clock().clone()));
+    account.lookup_silent.store(true, Ordering::SeqCst);
+    let (_host, wallet, id, _signer) =
+        Box::pin(enrolled_payer(world, root.path(), account.clone())).await?;
+    let app: AppId = crate::fixed(id, "app id")?;
+    let request = Box::pin(requested(world, &wallet, draft()?)).await?;
+    let attempt = Box::pin(pay_held(&wallet, &request)).await?;
+
+    // The call outlives its in-flight window, so a resume asks the history.
+    Flights::process().set_in_flight(&attempt, false);
+    *account.answers_in_lookup.lock().unwrap() = Some(listed);
+    let outcomes = Box::pin(wallet.resume_payments()).await?;
+    assert!(account.answers_in_lookup.lock().unwrap().is_none());
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [PaymentOutcome::Paid { attempt_id, .. }] if *attempt_id == attempt
+        ),
+        "the resume didn't report the payment made"
+    );
+    for failed in [r#""method_failed":true"#, r#""outcome":"failed""#] {
+        assert!(DeviceStore::values_with(root.path(), failed).is_empty());
+    }
+    recorded_once(&wallet, &app, &account, &attempt).await?;
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+async fn late_paid_over_nothing_listed(world: &World) -> TestResult {
+    late_paid_while_the_history_is_read(world, None).await
+}
+
+async fn late_paid_over_a_failure_listed(world: &World) -> TestResult {
+    late_paid_while_the_history_is_read(world, Some(MethodOutcome::Failed)).await
+}
+
+#[test]
+fn test_late_answer_paid_stands_over_a_history_read_before_it() {
+    for backend in [Backend::Scripted, Backend::Service] {
+        run(backend, late_paid_over_nothing_listed);
+        run(backend, late_paid_over_a_failure_listed);
+    }
+}
+
 /// The history no longer reaches back to the payment, so a resume asks `pay` again, and the
 /// held `pay` answers, paid, while that resume reads the claim: the repeat is answered with
 /// the kept `Paid`, not by a second `pay`. The store then refuses the write of its proof. The
