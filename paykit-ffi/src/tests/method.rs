@@ -64,8 +64,16 @@ pub(super) struct Account {
     /// `pay` waits for `finish` before it answers. Set from the start on an account opened
     /// with [`Account::open_held`].
     pub park: AtomicBool,
+    /// `pay` waits for `finish` before it records or charges anything, as one the system froze
+    /// with the app.
+    pub freeze: AtomicBool,
     /// `pay` charges nothing and answers that the payment failed, definitively.
     pub fail_pay: AtomicBool,
+    /// The verified time every `Paid` answer carries.
+    pub paid_at_ms: std::sync::Mutex<Option<u64>>,
+    /// The next lookup lets the parked `pay` answer, waits until that late answer is kept, and
+    /// answers this: what the history held before the answer.
+    pub answers_in_lookup: std::sync::Mutex<Option<Option<MethodOutcome>>>,
     /// Notified once `pay` has recorded the payment. A test that races it against the payment
     /// call lists it first in a `biased` select, so a stored notification wins when both are
     /// ready, as when the test task gets no time until the wallet's wait has passed.
@@ -125,7 +133,10 @@ impl Account {
             lookup_pending: AtomicBool::new(false),
             lookup_silent: AtomicBool::new(false),
             park: AtomicBool::new(false),
+            freeze: AtomicBool::new(false),
             fail_pay: AtomicBool::new(false),
+            paid_at_ms: std::sync::Mutex::new(None),
+            answers_in_lookup: std::sync::Mutex::new(None),
             entered: Notify::new(),
             finish: Notify::new(),
             proof_members: std::sync::Mutex::new(String::new()),
@@ -263,7 +274,7 @@ impl Account {
         let members = self.proof_members.lock().unwrap().clone();
         MethodOutcome::Paid {
             proof_json: format!(r#"{{"payment":"{id}"{members}}}"#).into_bytes(),
-            paid_at_ms: None,
+            paid_at_ms: *self.paid_at_ms.lock().unwrap(),
         }
     }
 }
@@ -309,6 +320,9 @@ impl PaymentMethod for Account {
         self.calls.fetch_add(1, Ordering::SeqCst);
         *self.last_context.lock().unwrap() = (p.user_started, p.allowance_record_key);
         *self.paid_parties.lock().unwrap() = Some((p.payer, p.payee));
+        if self.freeze.load(Ordering::SeqCst) {
+            self.finish.notified().await;
+        }
         if self.fail_pay.load(Ordering::SeqCst) {
             self.entered.notify_one();
             if self.park.load(Ordering::SeqCst) {
@@ -342,6 +356,20 @@ impl PaymentMethod for Account {
     }
     async fn payment(&self, id: String) -> Result<Option<MethodOutcome>, MethodError> {
         self.lookups.fetch_add(1, Ordering::SeqCst);
+        let before_the_answer = self.answers_in_lookup.lock().unwrap().take();
+        if let Some(listed) = before_the_answer {
+            self.park.store(false, Ordering::SeqCst);
+            self.finish.notify_one();
+            for _ in 0..1000 {
+                if crate::flights::Flights::process().late(&id).is_some() {
+                    return Ok(listed);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            return Err(MethodError::Unknown {
+                reason: "the held payment never answered".into(),
+            });
+        }
         if self.lookup_pending.load(Ordering::SeqCst) {
             return Ok(Some(MethodOutcome::Pending));
         }
