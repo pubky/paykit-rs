@@ -525,7 +525,8 @@ pub(crate) fn past_replay_window(created_at_ms: u64, now_ms: u64) -> bool {
 /// message as told. `told` is set in the commit that takes the report, or that raises the
 /// notice of a held answer the client won't queue, and restored with the entry, so a
 /// report taken again, after a restore in place included, tells the host nothing twice
-/// (Paykit spec 8.1).
+/// (Paykit spec 8.1). The `resend_request` to a newly added contact is `told` when it is
+/// queued ([`QueuedStop::is_contact_ask`]).
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct QueuedStop {
@@ -732,6 +733,25 @@ impl QueuedStop {
         let stop = Self::signed(signed, HeldKind::ResendRequest, None, None)?;
         tx.put(&key::queued_stop(&stop.msg_id), &stop)?;
         Ok(())
+    }
+
+    /// Put in `tx` the entry of `signed`, the `resend_request` to a newly added contact, in the
+    /// commit that queues it: `told` from the start, as the host is never told of its end
+    /// (Paykit spec 9, "A newly added contact").
+    pub(crate) fn put_contact_ask(
+        tx: &mut Tx,
+        signed: &pubky_dispatch_client::app::SignedMessage,
+    ) -> Result<()> {
+        let mut stop = Self::signed(signed, HeldKind::ResendRequest, None, None)?;
+        stop.told = true;
+        tx.put(&key::queued_stop(&stop.msg_id), &stop)?;
+        Ok(())
+    }
+
+    /// Whether this is the `resend_request` to a newly added contact: any other is `told` only
+    /// once it was given up.
+    pub(crate) fn is_contact_ask(&self) -> bool {
+        self.held == HeldKind::ResendRequest && self.told && self.given_up.is_none()
     }
 
     /// The entry of `answer`, a held answer given up with no copy ever queued: its hash and
@@ -1036,6 +1056,7 @@ impl Paykit {
         }
         let mut expired = Vec::new();
         let mut ended = Vec::new();
+        let mut asks = Vec::new();
         for (_, stop) in kept {
             let at = key::queued_stop(&stop.msg_id);
             let cancelled = stop
@@ -1059,7 +1080,7 @@ impl Paykit {
                 // One given up keeps its entry while a report of its end isn't
                 // acknowledged, which is taken, or taken again after a restore, as it was
                 // decided.
-                if stop.given_up.is_some() || cancelled {
+                if stop.given_up.is_some() || cancelled || stop.is_contact_ask() {
                     if reported.is_none() {
                         reported = Some(self.reported_ends().await?);
                     }
@@ -1103,6 +1124,13 @@ impl Paykit {
                 ended.push(stop);
                 continue;
             }
+            // One an earlier load queued, or this one couldn't withdraw, never goes.
+            if stop.is_contact_ask() {
+                if !self.contact_ask_goes(&stop.msg_id) {
+                    asks.push(stop);
+                }
+                continue;
+            }
             // A copy a restore holds is the restore's to end (`restore_held.rs`), on verified
             // service time: this step judges on the device clock when none is verified, so
             // it could end a held stop early, with none of the restore's notices.
@@ -1119,6 +1147,9 @@ impl Paykit {
         self.local_commit(gone).await?;
         for stop in ended {
             self.end_cancelled(&stop).await?;
+        }
+        for ask in asks {
+            self.withdraw_contact_ask(&ask.msg_id).await?;
         }
         for mut stop in expired {
             let at = key::queued_stop(&stop.msg_id);
@@ -1233,10 +1264,10 @@ impl Paykit {
         Ok(())
     }
 
-    /// Whether `event` is the end of a delivery given up with its request, which the host is
-    /// never told of (Paykit spec 8.1, "Cancelled before delivery"). One the host was told of
-    /// before the cancellation isn't.
-    pub(crate) async fn ended_by_cancellation(&self, event: &AppEvent) -> Result<bool> {
+    /// Whether `event` is the end of a delivery the host is never told of: one given up with its
+    /// request (Paykit spec 8.1, "Cancelled before delivery"), unless the host was told of it
+    /// before the cancellation, or an ask to a newly added contact (Paykit spec 9).
+    pub(crate) async fn ends_untold(&self, event: &AppEvent) -> Result<bool> {
         let Some((msg_id, _)) = first_delivery_end(event) else {
             return Ok(false);
         };
@@ -1244,13 +1275,15 @@ impl Paykit {
             .local_get::<QueuedStop>(&key::queued_stop(msg_id))
             .await?
         {
+            Some(stop) if stop.is_contact_ask() => Ok(true),
             Some(stop) if !stop.told => self.given_up_with_request(&stop).await,
             _ => Ok(false),
         }
     }
 
     /// The events of `events` the host is shown: all but the ends of deliveries a
-    /// cancellation gave up ([`Paykit::ended_by_cancellation`]), as taken, or as they will be.
+    /// cancellation gave up and of asks to new contacts ([`Paykit::ends_untold`]), as taken,
+    /// or as they will be.
     pub(crate) async fn shown_events(&self, events: Vec<AppEvent>) -> Result<Vec<AppEvent>> {
         let mut shown = Vec::with_capacity(events.len());
         for event in events {
@@ -1259,7 +1292,7 @@ impl Paykit {
                     // Also once Paykit acknowledged it, when it has no owner any more.
                     Some(show) => show,
                     None if self.app.event_is_for(&event, crate::protocol::BACKUP_NAME) => {
-                        !self.ended_by_cancellation(&event).await?
+                        !self.ends_untold(&event).await?
                     }
                     None => true,
                 },

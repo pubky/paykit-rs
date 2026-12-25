@@ -808,7 +808,7 @@ impl Paykit {
             {
                 true
             }
-            _ if self.ended_by_cancellation(event).await? => {
+            _ if self.ends_untold(event).await? => {
                 shown = false;
                 true
             }

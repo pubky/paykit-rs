@@ -197,18 +197,15 @@ impl NativeWallet {
             .await
     }
 
-    /// Explicitly keep `peer` on the allow list (`allow.put` with reason `kept`, requires
-    /// `paykit_manage_contacts` / `lists.manage`; Dispatch spec 7). A restored wallet completes
-    /// its required first read before writing (Dispatch spec 12.4).
+    /// Add `peer` as a contact: explicitly keep it on the allow list (`allow.put` with reason
+    /// `kept`, requires `paykit_manage_contacts` / `lists.manage`; Dispatch spec 7). The wallet
+    /// then asks a contact that wasn't admitted before once, in the background, to send what was
+    /// refused; the call neither waits for that nor fails because of it (Paykit spec 9). A
+    /// restored wallet completes its required first read before writing (Dispatch spec 12.4).
     pub async fn keep_peer(&self, peer: Vec<u8>) -> Result<(), WalletError> {
         let identity = fixed(peer, "peer identity")?;
-        self.with_wallet(move |app| {
-            Box::pin(async move {
-                app.read_first_after_restore().await?;
-                Ok(app.app_mut().keep_peer(&identity).await?)
-            })
-        })
-        .await
+        self.with_wallet(move |app| Box::pin(async move { Ok(app.keep_peer(&identity).await?) }))
+            .await
     }
 
     /// Remove the explicit `kept` admission reason for `peer` (`allow.delete` with reason

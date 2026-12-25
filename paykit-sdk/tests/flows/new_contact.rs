@@ -1,0 +1,464 @@
+//! The `resend_request` to a contact the user just added (Paykit spec 9, "A newly added
+//! contact"): it goes once the own Dispatch applied the addition, is tried once, and neither
+//! holds anything up nor shows.
+
+use crate::certificate::{list_for, refused, renew_for};
+use crate::common::{asked as windows, draft, store, World, ALICE_ORIGIN, BOB_ORIGIN};
+use crate::publishing::contacts_shop;
+use crate::sends::{asked, due, finish, nobody, queue, received};
+use paykit_sdk::{
+    AppScopes, MessageDelivery, Paykit, PaykitBackup, PaykitConfig, LISTS_REFRESH_MS,
+};
+use pubky_dispatch_client::app::AppEvent;
+use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_client::testing::Fault;
+use pubky_dispatch_core::http::ErrorCode;
+use std::sync::Arc;
+
+/// Alice's app, which asks for payments and pays; bob's Dispatch admits nothing of hers yet.
+async fn seller(w: &World) -> Paykit {
+    let scopes = AppScopes::new().pay().request().manage_contacts();
+    w.join(&w.alice, "seller", scopes.build().unwrap()).await
+}
+
+/// Bob's app, which manages his contacts, and alice's, which keeps bob, so that an ask of his
+/// is admitted.
+async fn both(w: &World) -> (Paykit, Paykit) {
+    let mut seller = seller(w).await;
+    seller.app_mut().keep_peer(&w.bob_id()).await.unwrap();
+    (contacts_shop(w, store()).await, seller)
+}
+
+/// The kinds of what `app` still has queued to anyone.
+async fn queued(app: &Paykit) -> Vec<String> {
+    let queued = app.app().queued_messages("paykit").await.unwrap();
+    queued.into_iter().map(|message| message.kind).collect()
+}
+
+/// Whether `events` tell of a message given up.
+fn given_up(events: &[AppEvent]) -> bool {
+    events.iter().any(|event| {
+        matches!(
+            event,
+            AppEvent::MessageUndelivered { .. } | AppEvent::DeliveryUnknown { .. }
+        )
+    })
+}
+
+/// Nothing of an ask is left at `app`: not queued, not told, and not sent by a later pass.
+async fn assert_gone(w: &World, app: &mut Paykit) {
+    assert_eq!(queued(app).await, [""; 0]);
+    let from = w.router.log().len();
+    let read = app.receive(None).await.unwrap().report;
+    assert!(!given_up(&read.events), "{:?}", read.events);
+    app.flush().await.unwrap();
+    assert!(!given_up(&app.unacknowledged_events().await.unwrap()));
+    assert!(app.notices().await.unwrap().is_empty());
+    assert_eq!(asked(w, from, ALICE_ORIGIN), 0);
+}
+
+/// A request alice sends bob is refused, and bob adds her six minutes later, through the call
+/// that asks her if `asks`. Returns the request, and what of it bob's app has after the next pass of
+/// hers. `added`: alice added bob before she sent it.
+async fn request_refused_before(added: bool, asks: bool) -> (String, Vec<String>) {
+    let w = World::new();
+    let mut seller = seller(&w).await;
+    if added {
+        seller.keep_peer(&w.bob_id()).await.unwrap();
+    }
+    let scopes = AppScopes::new().pay().manage_contacts();
+    let mut wallet = w.join(&w.bob, "wallet", scopes.build().unwrap()).await;
+    let request = draft("1", w.clock.now_ms());
+    let sent = seller.send_request(w.bob_id(), request).await.unwrap();
+    let waits = matches!(sent.delivery, MessageDelivery::WaitingForAdmission { .. });
+    assert!(waits, "{:?}", sent.delivery);
+    // A pass more than five minutes later tries it, and the next is due in an hour.
+    w.clock.advance_ms(6 * 60_000);
+    seller.flush().await.unwrap();
+    if asks {
+        wallet.keep_peer(&w.alice_id()).await.unwrap();
+    } else {
+        // The client's own call asks nobody.
+        wallet.app_mut().keep_peer(&w.alice_id()).await.unwrap();
+    }
+    seller.receive(None).await.unwrap();
+    seller.flush().await.unwrap();
+    (sent.msg_id, received(&mut wallet).await)
+}
+
+/// Two who add each other one after the other: what the first sent before the second added them
+/// arrives with the next pass of the first one's app, though its retry would wait longer.
+#[tokio::test]
+async fn test_new_contact_request_refused_before_arrives() {
+    let (_, arrived) = request_refused_before(true, false).await;
+    assert!(arrived.is_empty());
+    let (sent, arrived) = request_refused_before(true, true).await;
+    assert_eq!(arrived, [sent]);
+}
+
+/// The same when the first never added the second: the reply grant of the request admits the ask.
+#[tokio::test]
+#[ignore = "the pinned client writes no reply grant when the recipient's directory refuses it"]
+async fn test_new_contact_request_of_one_who_added_nobody_arrives() {
+    let (_, arrived) = request_refused_before(false, false).await;
+    assert!(arrived.is_empty());
+    let (sent, arrived) = request_refused_before(false, true).await;
+    assert_eq!(arrived, [sent]);
+}
+
+/// Somebody the own Dispatch admits already, kept or by the reply grant of a message, had
+/// nothing refused: adding them is the one request to the own Dispatch, and no ask goes.
+#[tokio::test]
+async fn test_new_contact_admitted_before_is_not_asked() {
+    for kept in [true, false] {
+        let w = World::new();
+        let (mut shop, _seller) = both(&w).await;
+        if kept {
+            shop.app_mut().keep_peer(&w.alice_id()).await.unwrap();
+        } else {
+            let request = draft("1", w.clock.now_ms());
+            shop.send_request(w.alice_id(), request).await.unwrap();
+        }
+        assert!(shop.app().admits(&w.alice_id()).await.unwrap());
+        for _ in 0..2 {
+            let from = w.router.log().len();
+            shop.keep_peer(&w.alice_id()).await.unwrap();
+            assert_eq!(queued(&shop).await, [""; 0]);
+            assert_eq!(w.router.log().len(), from + 1, "kept: {kept}");
+        }
+        // Nor when the answer comes late.
+        w.bob.dispatch().fail_next(Fault::LoseAnswer {
+            path: "/ops".into(),
+        });
+        shop.keep_peer(&w.alice_id()).await.unwrap_err();
+        shop.receive(None).await.unwrap();
+        shop.flush().await.unwrap();
+        assert!(windows(&shop, &w.alice_id()).await.is_empty());
+    }
+}
+
+/// An addition whose answer was lost, and which another call learned was applied, is still
+/// followed by its ask when the host adds the contact again.
+#[tokio::test]
+async fn test_new_contact_added_again_after_a_lost_answer_is_asked_once() {
+    let w = World::new();
+    let (mut shop, _seller) = both(&w).await;
+    w.bob.dispatch().fail_next(Fault::LoseAnswer {
+        path: "/ops".into(),
+    });
+    shop.keep_peer(&w.alice_id()).await.unwrap_err();
+    // The client's own read, after which Paykit has no turn of its own.
+    shop.app_mut().receive(None).await.unwrap();
+    assert!(shop.app().admits(&w.alice_id()).await.unwrap());
+    assert!(windows(&shop, &w.alice_id()).await.is_empty());
+    for _ in 0..2 {
+        shop.keep_peer(&w.alice_id()).await.unwrap();
+        assert_eq!(windows(&shop, &w.alice_id()).await.len(), 1);
+    }
+    assert_eq!(queued(&shop).await, [""; 0]);
+}
+
+/// The ask names the service time of the answer to the addition, twice.
+#[tokio::test]
+async fn test_new_contact_ask_names_the_time_of_the_addition() {
+    let w = World::new();
+    let (mut shop, _seller) = both(&w).await;
+    shop.keep_peer(&w.alice_id()).await.unwrap();
+    let at = shop.app().highest_service_time();
+    assert!(at.is_some());
+    assert_eq!(windows(&shop, &w.alice_id()).await, [(at, at)]);
+    assert_eq!(queued(&shop).await, [""; 0]);
+}
+
+/// An addition without an answer sends no ask, whether it didn't reach the own Dispatch or only
+/// its answer was lost. The call that learns it was applied sends it, with the time it learned
+/// that, in the same load only.
+#[tokio::test]
+async fn test_new_contact_ask_waits_for_the_answer_to_the_addition() {
+    for (applied, reload) in [(false, false), (false, true), (true, false), (true, true)] {
+        let w = World::new();
+        let mut seller = seller(&w).await;
+        seller.app_mut().keep_peer(&w.bob_id()).await.unwrap();
+        let kept = store();
+        let mut shop = contacts_shop(&w, Arc::clone(&kept)).await;
+        if applied {
+            w.bob.dispatch().fail_next(Fault::LoseAnswer {
+                path: "/ops".into(),
+            });
+        } else {
+            w.router.remove(BOB_ORIGIN);
+        }
+        shop.keep_peer(&w.alice_id()).await.unwrap_err();
+        assert!(windows(&shop, &w.alice_id()).await.is_empty());
+        assert_eq!(queued(&shop).await, [""; 0]);
+        if reload {
+            let app_id = shop.app_id();
+            drop(shop);
+            let clock = Arc::clone(&w.clock);
+            shop = w.load_on_clock(&w.bob, kept, app_id, clock).await;
+        }
+        w.router.add_dispatch(BOB_ORIGIN, w.bob.dispatch());
+        w.clock.advance_ms(1_000);
+        shop.receive(None).await.unwrap();
+        shop.flush().await.unwrap();
+        assert!(shop.app().admits(&w.alice_id()).await.unwrap());
+        let at = Some(w.clock.now_ms());
+        let asks = windows(&shop, &w.alice_id()).await;
+        let expected = if reload { vec![] } else { vec![(at, at)] };
+        assert_eq!(asks, expected, "applied: {applied}, reload: {reload}");
+        assert_eq!(queued(&shop).await, [""; 0]);
+    }
+}
+
+/// A contact whose servers don't answer, or whose Dispatch refuses the ask, is added all the
+/// same. It is asked once, and nothing is told, kept or tried again.
+#[tokio::test]
+async fn test_new_contact_ask_is_tried_once() {
+    let refusal = |code| Fault::Error {
+        path: "/inbox".into(),
+        code,
+        current: serde_json::Value::Null,
+    };
+    for fault in [
+        Fault::Unanswered {
+            path: "/inbox".into(),
+            after: 0,
+        },
+        refusal(ErrorCode::NotAdmitted),
+        refusal(ErrorCode::Unavailable),
+        refusal(ErrorCode::PermissionMissing),
+    ] {
+        let w = World::new();
+        let (mut shop, _seller) = both(&w).await;
+        w.alice.dispatch().fail_next(fault);
+        let from = w.router.log().len();
+        shop.keep_peer(&w.alice_id()).await.unwrap();
+        assert_eq!(asked(&w, from, "/inbox"), 1);
+        assert_gone(&w, &mut shop).await;
+    }
+}
+
+/// A contact that can't be found costs one look-up.
+#[tokio::test]
+async fn test_new_contact_without_a_server_is_looked_up_once() {
+    let w = World::new();
+    let mut shop = contacts_shop(&w, store()).await;
+    let away = nobody(&w, "away");
+    shop.keep_peer(&away).await.unwrap();
+    assert!(shop.app().admits(&away).await.unwrap());
+    assert_eq!(w.homeserver.identity_reads(&away), 1);
+    assert_gone(&w, &mut shop).await;
+    assert_eq!(w.homeserver.identity_reads(&away), 1);
+}
+
+/// An app that is closed before the ask went sends none, and neither does one restored from a
+/// backup made before it went. Both drop it.
+#[tokio::test]
+async fn test_new_contact_ask_does_not_outlive_its_load() {
+    for restored in [false, true] {
+        let w = World::new();
+        let _seller = both(&w).await;
+        let kept = store();
+        let scopes = AppScopes::new().request().manage_contacts();
+        let scopes = scopes.build().unwrap();
+        let config = PaykitConfig::default();
+        let mut shop = w
+            .join_with(&w.bob, "second", scopes, config, Arc::clone(&kept))
+            .await;
+        shop.send_apart(true);
+        shop.keep_peer(&w.alice_id()).await.unwrap();
+        assert_eq!(queued(&shop).await, ["paykit.resend_request"]);
+        let backup = Box::pin(shop.backup()).await.unwrap();
+        let app_id = shop.app_id();
+        drop(shop);
+        let mut shop = if restored {
+            restore(&w, &backup).await
+        } else {
+            let clock = Arc::clone(&w.clock);
+            w.load_on_clock(&w.bob, kept, app_id, clock).await
+        };
+        shop.flush().await.unwrap();
+        assert!(windows(&shop, &w.alice_id()).await.is_empty());
+        for _ in 0..3 {
+            let read = shop.receive(None).await.unwrap().report;
+            assert!(!given_up(&read.events), "{:?}", read.events);
+        }
+        assert_gone(&w, &mut shop).await;
+        assert!(windows(&shop, &w.alice_id()).await.is_empty());
+    }
+}
+
+async fn restore(w: &World, backup: &PaykitBackup) -> Paykit {
+    let env = w.env(&w.bob, store());
+    let config = PaykitConfig::default();
+    let app = Paykit::restore(env, config, backup, w.rail.clone(), w.timer());
+    app.await.unwrap()
+}
+
+/// A contact another own app added is not asked by this one.
+#[tokio::test]
+async fn test_new_contact_of_another_own_app_is_not_asked() {
+    let w = World::new();
+    let (mut shop, _seller) = both(&w).await;
+    let scopes = AppScopes::new().manage_contacts().build().unwrap();
+    let mut other = w.join(&w.bob, "other", scopes).await;
+    other.keep_peer(&w.alice_id()).await.unwrap();
+    assert_eq!(windows(&other, &w.alice_id()).await.len(), 1);
+    shop.receive(None).await.unwrap();
+    shop.flush().await.unwrap();
+    assert!(shop.app().admits(&w.alice_id()).await.unwrap());
+    assert!(windows(&shop, &w.alice_id()).await.is_empty());
+}
+
+/// A contact the user blocked is kept as a peer and not asked, now or after the unblock.
+#[tokio::test]
+async fn test_new_contact_that_is_blocked_is_not_asked() {
+    let w = World::new();
+    let (mut shop, _seller) = both(&w).await;
+    shop.send_apart(true);
+    shop.block(&w.alice_id()).await.unwrap();
+    shop.keep_peer(&w.alice_id()).await.unwrap();
+    assert_eq!(queued(&shop).await, [""; 0]);
+    shop.unblock(&w.alice_id()).await.unwrap();
+    shop.flush().await.unwrap();
+    shop.send_now().await.unwrap();
+    assert!(windows(&shop, &w.alice_id()).await.is_empty());
+}
+
+/// What the user sends to the contact goes before the ask, which goes after it.
+#[tokio::test]
+async fn test_new_contact_ask_goes_after_the_users_message() {
+    let w = World::new();
+    let (mut shop, mut seller) = both(&w).await;
+    shop.send_apart(true);
+    shop.keep_peer(&w.alice_id()).await.unwrap();
+    let request = queue(&w, &mut shop, w.alice_id(), "1").await;
+    let work = due(&shop);
+    finish(&mut shop, &work, None).await;
+    while let Some(work) = shop.work_due().into_iter().next() {
+        finish(&mut shop, &work, None).await;
+    }
+    assert_eq!(queued(&shop).await, [""; 0]);
+    let read = seller.receive(None).await.unwrap().report;
+    let order: Vec<_> = read
+        .events
+        .into_iter()
+        .filter_map(|event| match event {
+            AppEvent::MessageReceived { msg_id, .. } => Some(msg_id == request),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(order, [true, false]);
+}
+
+/// Contacts whose servers don't answer, more than are asked at once, leave a place for a
+/// message to somebody else, and all of them end.
+#[tokio::test]
+async fn test_new_contacts_added_at_once_hold_up_no_other() {
+    let w = World::new();
+    let (mut shop, mut seller) = both(&w).await;
+    shop.send_apart(true);
+    w.alice.dispatch().fail_next(Fault::Error {
+        path: "/inbox".into(),
+        code: ErrorCode::Unavailable,
+        current: serde_json::Value::Null,
+    });
+    let request = queue(&w, &mut shop, w.alice_id(), "1").await;
+    shop.send_now().await.unwrap();
+    let away: Vec<_> = (0..40).map(|n| nobody(&w, &format!("away{n}"))).collect();
+    let mut open = Vec::new();
+    for contact in &away {
+        shop.keep_peer(contact).await.unwrap();
+        for work in shop.work_due() {
+            let ask = shop.peer_step(&work, None).await.unwrap();
+            open.extend(ask.map(|ask| (work, ask)));
+        }
+    }
+    // The flush's new try of the request needs a free place while the asks wait for answers.
+    assert!(!open.is_empty());
+    shop.flush().await.unwrap();
+    loop {
+        let ready = shop.work_due();
+        if ready.is_empty() {
+            break;
+        }
+        for work in ready {
+            if work.contact() == w.alice_id() {
+                finish(&mut shop, &work, None).await;
+            } else {
+                let ask = shop.peer_step(&work, None).await.unwrap();
+                open.extend(ask.map(|ask| (work, ask)));
+            }
+        }
+    }
+    assert_eq!(received(&mut seller).await, [request]);
+
+    while let Some((work, ask)) = open.pop() {
+        finish(&mut shop, &work, Some(ask.ask().await)).await;
+        for work in shop.work_due() {
+            let ask = shop.peer_step(&work, None).await.unwrap();
+            open.extend(ask.map(|ask| (work, ask)));
+        }
+    }
+    assert_eq!(queued(&shop).await, [""; 0]);
+    for contact in &away {
+        assert_eq!(w.homeserver.identity_reads(contact), 1);
+    }
+}
+
+/// A contact with an earlier recovery request of unknown outcome is not asked again (Paykit
+/// spec 9): what that request asks for may still come.
+#[tokio::test]
+async fn test_new_contact_with_an_unresolved_recovery_request_is_not_asked() {
+    use pubky_dispatch_client::app::LocalWrite;
+    let w = World::new();
+    let (mut shop, _seller) = both(&w).await;
+    let window = serde_json::json!({
+        "v": 8,
+        "d": { "unidentified_from": w.clock.now_ms() - 1_000, "originals": [], "retired": [] },
+    });
+    let write = LocalWrite::Put {
+        key: format!("ra/{}", pubky_dispatch_core::enc::b64(&w.alice_id())).into_bytes(),
+        value: serde_json::to_vec(&window).unwrap(),
+    };
+    let writes = [write];
+    let commit = shop.app_mut().protocol_commit("paykit", &writes);
+    commit.await.unwrap();
+    shop.send_apart(true);
+    shop.keep_peer(&w.alice_id()).await.unwrap();
+    assert!(shop.app().admits(&w.alice_id()).await.unwrap());
+    assert_eq!(queued(&shop).await, [""; 0]);
+}
+
+/// Under a certificate Paykit refuses, the contact is added and no ask is signed (Paykit wire
+/// 3.1).
+#[tokio::test]
+async fn test_new_contact_under_a_refused_certificate_is_not_asked() {
+    let w = World::new();
+    let (mut shop, _seller) = both(&w).await;
+    let (app_id, old) = (shop.app_id(), shop.app().cert().clone());
+    // Without `reply.add`, the last one: the Dispatch still takes the addition.
+    let scopes = AppScopes::new().request().manage_contacts();
+    let scopes = refused(scopes.build().unwrap());
+    let renewed = renew_for(&w, &w.bob, "shop", app_id, &scopes, 1_000);
+    shop.receive(None).await.unwrap();
+    list_for(&w.bob, app_id, &old, &renewed);
+    shop.receive(None).await.unwrap();
+    assert!(shop.certificate_refused().is_some());
+    shop.send_apart(true);
+    shop.keep_peer(&w.alice_id()).await.unwrap();
+    assert!(shop.app().admits(&w.alice_id()).await.unwrap());
+    assert_eq!(queued(&shop).await, [""; 0]);
+}
+
+/// With a copy of the lists that is old, they are read once more, and the ask goes.
+#[tokio::test]
+async fn test_new_contact_is_asked_with_an_old_copy_of_the_lists() {
+    let w = World::new();
+    let (mut shop, _seller) = both(&w).await;
+    w.clock.advance_ms(LISTS_REFRESH_MS);
+    let from = w.router.log().len();
+    shop.keep_peer(&w.alice_id()).await.unwrap();
+    assert_eq!(asked(&w, from, "/allow"), 1);
+    assert_eq!(windows(&shop, &w.alice_id()).await.len(), 1);
+}

@@ -27,6 +27,8 @@ pub(crate) struct Sends {
     told: Option<u64>,
     /// A flush wants the cursor move the reads deferred to go once nothing is left to send.
     pub(crate) moves_cursor: bool,
+    /// The asks to newly added contacts (Paykit spec 9).
+    pub(crate) contact_asks: crate::contact_asks::ContactAsks,
     /// Whether a call sends what it noted before it returns ([`send_before_return`]).
     #[cfg(feature = "test-support")]
     before_return: bool,
@@ -154,6 +156,7 @@ impl Paykit {
             // A wallet that can't go on would try the same over and over.
             self.app.put_off(work);
         }
+        self.settle_contact_asks().await;
         self.forget_time_once_sent();
         if step.is_ok() {
             self.move_cursor().await?;

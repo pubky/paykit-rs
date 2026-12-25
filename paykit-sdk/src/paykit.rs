@@ -1938,7 +1938,7 @@ impl Paykit {
     /// The duty events kept and not acknowledged yet, as [`App::unacknowledged_events`] lists
     /// and hands them over, without those a receive leaves out of its report: the ends of
     /// deliveries the cancellation of their request gave up (Paykit spec 8.1, "Cancelled
-    /// before delivery").
+    /// before delivery"), and of asks to newly added contacts (Paykit spec 9).
     ///
     /// # Errors
     ///
@@ -2512,6 +2512,7 @@ impl Paykit {
         on_heap(|| self.end_confirmed_marks()).await?;
         let divergent = on_heap(|| self.newly_paused(&paused_before)).await?;
         on_heap(|| self.tend_private_lists(Some(&report))).await?;
+        on_heap(|| self.tend_contact_asks()).await;
         Ok(ReceiveSummary {
             report,
             applied,
@@ -2575,6 +2576,7 @@ impl Paykit {
             self.remember_read(summary);
         }
         self.send_outbox().await?;
+        on_heap(|| self.tend_contact_asks()).await;
         // Flushing can settle a kept deletion. Its signed reply can leave only
         // once Paykit has verified the applied operation and its service result.
         on_heap(|| self.recover_pending_replies()).await?;

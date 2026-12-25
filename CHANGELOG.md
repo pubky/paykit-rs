@@ -12,6 +12,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   to 5). Nothing that existed changes.
 - `swap_fail_payment` answers `swap_resolved` also for a `disputed` reverse swap whose record
   shows its lockup, since the provider may have been paid.
+- `keepPeer` (`Paykit::keep_peer`) sends a contact that wasn't admitted before one message in
+  the background, so that the contact's app tries again now what was refused (Paykit spec 9).
+  A Rust host calls it instead of `app_mut().keep_peer`.
 
 ## [0.2.0-rc8] - 2026-12-24
 
