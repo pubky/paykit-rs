@@ -402,6 +402,7 @@ impl Paykit {
         // The journal, and the facts no entry holds, whose doubts this pass may retire.
         let (journal, loose) = self.journal_and_loose_facts().await?;
         let journal: Vec<JournalEntry> = journal.into_iter().map(|(entry, _)| entry).collect();
+        self.check_journal_rows(&journal).await?;
         let journaled: HashSet<[u8; 16]> = journal
             .iter()
             .filter(|e| e.open())
@@ -1365,7 +1366,7 @@ impl Paykit {
             entry.ask_method = ask;
             entry.end_unfunded();
             entry.enter_stage(Stage::Finished);
-            batch = batch.local(self.journal_write(entry)?);
+            batch = batch.locals(self.journal_write(entry)?);
         }
         let applied = self.submit(batch).await?;
         if finished_here {
@@ -1425,6 +1426,10 @@ impl Paykit {
         };
         let target = ActivityTarget::payer(natural);
         let key = self.activity_key(&target)?;
+        // A write of `paid` would end a divergence only this read shows (Paykit spec 6).
+        if self.lost_a_provider() {
+            on_heap(|| self.read_before_write(&target)).await?;
+        }
         if self
             .activity_write_base(&key)
             .await?
@@ -1487,6 +1492,9 @@ impl Paykit {
             // The `done` is conditioned on the parent request's record too: paused after a
             // view showed it divergent, it waits for the user's confirmation of that record
             // as well (Paykit spec 6).
+            if self.lost_a_provider() {
+                on_heap(|| self.read_before_write(&parent)).await?;
+            }
             Box::pin(self.refuse_while_paused(&[parent_key])).await?;
             let base = self.activity_write_base(&parent_key).await?;
             let request = self.read_activity(&parent, base.as_ref());

@@ -593,8 +593,32 @@ extension SwapLockup: CustomStringConvertible, CustomDebugStringConvertible, Cus
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
 
+extension SwapOffer: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "SwapOffer(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
+extension SwapOffers: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "SwapOffers(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
 extension SwapOpening: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "SwapOpening(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
+extension SwapQuote: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "SwapQuote(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
+extension SwapQuoteRequest: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "SwapQuoteRequest(<redacted>)" }
     public var debugDescription: String { description }
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
@@ -949,6 +973,12 @@ extension SwapFunding: CustomStringConvertible, CustomDebugStringConvertible, Cu
 
 extension SwapPayment: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "SwapPayment(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
+extension SwapQuoteAnswer: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "SwapQuoteAnswer(<redacted>)" }
     public var debugDescription: String { description }
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
