@@ -31,6 +31,7 @@ mod finish_reconcile;
 mod handoff_reads;
 mod held_back;
 mod held_request;
+mod history;
 mod hold_confirmation;
 mod journal_checks;
 mod journal_rows;

@@ -714,6 +714,7 @@ async fn scopes(world: &World) -> TestResult {
         other,
         p.payer.rail(),
         world.transport(),
+        p.payer.home.clone(),
         crate::relay::Relays::Loopback,
         None,
     )?;

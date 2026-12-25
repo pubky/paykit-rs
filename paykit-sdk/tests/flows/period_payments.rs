@@ -57,7 +57,7 @@ pub(crate) fn monthly() -> RequestDraft {
 }
 
 /// The request's first `n` Billing Periods, from the world's start.
-fn periods(n: usize) -> Vec<PeriodRef> {
+pub(crate) fn periods(n: usize) -> Vec<PeriodRef> {
     let rule = AnchoredRule::new(START_MS, 1, Unit::Month).unwrap();
     Recurrence::new(rule, START_MS, None)
         .unwrap()

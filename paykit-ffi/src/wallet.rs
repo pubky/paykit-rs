@@ -4,10 +4,12 @@ use crate::{
     fixed, runtime, MethodOutcome, PaymentDecision, PaymentResult, WalletError, WalletHost,
 };
 use paykit_sdk::{
-    AppEnv, PayeeLookUp, PayeeTurn, Paykit, PaykitError, PaykitProtocol, PaymentView, Stage,
+    AppEnv, HistoryWork, PayeeLookUp, PayeeTurn, Paykit, PaykitError, PaykitProtocol, PaymentView,
+    Stage,
 };
 use pubky_dispatch_client::app::{
-    AppError, LeaveMode, LeaveReport, Protocol, ProtocolSet, Refusal, UserConfirmed,
+    AppError, HistoryHomeserver, LeaveMode, LeaveReport, Protocol, ProtocolSet, Refusal,
+    UserConfirmed,
 };
 use pubky_dispatch_client::store::StoreHandle;
 use pubky_dispatch_client::transport::{BoxFuture, Transport};
@@ -69,6 +71,10 @@ pub struct NativeWallet {
     pub(crate) pace: Arc<Mutex<pubky_dispatch_client::app::WaitPace>>,
     /// The transport of the host this wallet was opened with.
     pub(crate) transport: Arc<dyn Transport>,
+    /// The Homeserver of that host.
+    pub(crate) home: Arc<dyn HistoryHomeserver>,
+    /// What [`NativeWallet::update_history`] goes on with.
+    pub(crate) history: std::sync::Mutex<Option<HistoryWork>>,
     /// Which addresses that host contacts for another party's URL.
     pub(crate) relays: crate::relay::Relays,
     /// The app records of swap providers read while the wallet is open: one older than those isn't
@@ -81,6 +87,7 @@ impl NativeWallet {
         app: Paykit,
         rail: Arc<crate::HostRail>,
         transport: Arc<dyn Transport>,
+        home: Arc<dyn HistoryHomeserver>,
         relays: crate::relay::Relays,
         ownership: Option<Arc<crate::LeaseOwner>>,
     ) -> Result<Arc<Self>, WalletError> {
@@ -111,6 +118,8 @@ impl NativeWallet {
             rail,
             pace: Arc::default(),
             transport,
+            home,
+            history: std::sync::Mutex::default(),
             relays,
             swap_records_seen: Default::default(),
         }))
@@ -173,13 +182,23 @@ impl NativeWallet {
             + Send
             + 'static,
     {
-        match self.with_payee(call).await {
-            Err(error) if error.is_app_removed() => Ok(PaymentResult {
-                decision: PaymentDecision::Error { error },
-                public_failures: Vec::new(),
-            }),
-            told => told,
-        }
+        removed_as_answer(self.with_payee(call).await)
+    }
+
+    /// [`Self::pay_with_wallet`] for a payment the user starts, once `work` read what the history
+    /// files hold of it ([`Self::look_up`]).
+    pub(crate) async fn pay_by_hand<F>(
+        &self,
+        work: HistoryWork,
+        call: F,
+    ) -> Result<PaymentResult, WalletError>
+    where
+        F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<PaymentResult, WalletError>>
+            + Clone
+            + Send
+            + 'static,
+    {
+        removed_as_answer(self.once_looked_up(work, call).await)
     }
 
     /// [`Self::with_wallet`] for a call that only reads or tidies what the wallet holds, and
@@ -274,6 +293,19 @@ impl NativeWallet {
         let result = call(&mut app).await;
         give_back.send(app).map_err(|_| WalletError::Closed)?;
         Ok(result)
+    }
+}
+
+/// The result of a payment, the refusal of a removed app among its answers.
+fn removed_as_answer(
+    told: Result<PaymentResult, WalletError>,
+) -> Result<PaymentResult, WalletError> {
+    match told {
+        Err(error) if error.is_app_removed() => Ok(PaymentResult {
+            decision: PaymentDecision::Error { error },
+            public_failures: Vec::new(),
+        }),
+        told => told,
     }
 }
 
@@ -713,6 +745,7 @@ impl WalletHost {
                 app,
                 self.rail.clone(),
                 self.transport.clone(),
+                self.history.clone(),
                 self.relays,
                 Some(owner),
             ),

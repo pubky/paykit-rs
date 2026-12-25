@@ -1,6 +1,6 @@
-//! After a provider loss the history record may be gone with the service: what is dated before
-//! the end of the loss's window is judged as if records of its side were moved, and what is
-//! dated later as ever (Paykit spec 6.1, "Histories").
+//! After a provider loss the history record may be gone with the service: what is old is judged
+//! as if records of its side were moved, until the app has found no history file in the folder
+//! (Paykit spec 6.1, "Histories").
 
 use std::sync::Arc;
 
@@ -19,6 +19,7 @@ use pubky_dispatch_core::records::{CLOCK_TOLERANCE_MS, DAY_MS};
 use super::{as_listed, is_paid, moved_some, one_time, pay, signed};
 use crate::common::{finish_listing, request_from, store, World};
 use crate::credit_once::selling;
+use crate::history::idle;
 use crate::over_a_delete::credited_by_hand;
 use crate::paid_after_failure::{handed_off_with, undated};
 use crate::period_payments::{by_policy, by_user, february, january, march, monthly};
@@ -104,7 +105,8 @@ async fn test_not_here_after_loss_ended_subscription_sent_again_stays_by_hand() 
 
 #[tokio::test]
 async fn test_not_here_after_loss_later_requests_are_paid_as_ever() {
-    // Dated after the loss's window, and sent again once old.
+    // Dated after the loss's window, and sent again once old. The host was idle meanwhile, and
+    // the wallet found no history at the Homeserver.
     let w = World::new();
     drop(w.wallet("phone").await);
     let mut shop = w.shop().await;
@@ -112,6 +114,7 @@ async fn test_not_here_after_loss_later_requests_are_paid_as_ever() {
     let next = declare_loss(&w);
     let mut wallet = joins(&w, &next).await;
     past_the_loss(&w, &wallet).await;
+    idle(&w, &mut wallet).await;
     let (once, request) = signed(&w, one_time(&w));
     let (monthly, subscription) = signed(&w, monthly());
     w.clock.advance_ms(MOVED_AFTER_MS);

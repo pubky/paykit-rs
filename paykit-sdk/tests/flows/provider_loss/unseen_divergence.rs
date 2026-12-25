@@ -34,6 +34,7 @@ use crate::common::{
 };
 use crate::credit_once::EarlierAnswer;
 use crate::divergent::{confirm, refused_records, set_divergent, set_divergent_for, shown_paused};
+use crate::history::idle;
 use crate::period_payments::{
     by_policy, by_user, details, february, january, monthly, natural_target, period_natural,
     requested, subscribed_to,
@@ -110,6 +111,8 @@ impl AfterLoss {
             pay_over_the_doubt(&mut wallet, &request, january(), PayOptions::default()).await;
         assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
         into(&w, february());
+        // The wallet has read that no stop of the subscription was moved before the loss.
+        idle(&w, &mut wallet).await;
         shop.app_mut()
             .identity_of(&w.alice_id(), true)
             .await

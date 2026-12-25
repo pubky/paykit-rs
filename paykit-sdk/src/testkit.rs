@@ -191,7 +191,7 @@ pub(crate) struct Dispatches {
     pub(crate) alice: pubky_dispatch_client::testing::TestSigner,
     pub(crate) bob: pubky_dispatch_client::testing::TestSigner,
     pub(crate) homeserver: std::sync::Arc<pubky_dispatch_client::testing::TestHomeserver>,
-    router: std::sync::Arc<pubky_dispatch_client::testing::Router>,
+    pub(crate) router: std::sync::Arc<pubky_dispatch_client::testing::Router>,
 }
 
 /// The host's timer, on the Dispatches' clock.

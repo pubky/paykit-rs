@@ -62,6 +62,7 @@ use crate::activity::{self, ActivityTarget, Role};
 use crate::history::{step_may_be_moved, step_receipt_may_be_moved};
 use crate::hold::RecordSide;
 use crate::journal::JournalEntry;
+use crate::loss::ListHistory;
 use crate::marks::{count_dropped, MarkFamily};
 use crate::notices::{KeptNotice, NoticeKind, SettlementSubject};
 use crate::paykit::Paykit;
@@ -264,9 +265,11 @@ pub(crate) fn effect(
                 return note_peer(cx, &sender, stored);
             }
             // Only the creation of a request record is limited (Paykit spec 8.1, "Requests
-            // not yet accepted"): never a write over a record the app holds.
-            let opens = !holds_activity(held.as_ref());
-            let here = activity_bytes(held.as_ref()).is_some();
+            // not yet accepted"): never a write over a record the app holds. One of which it
+            // keeps a copy over the delete isn't at the Dispatch: the write creates it again.
+            let again = held.as_ref().is_some_and(|held| held.deleted);
+            let opens = again || !holds_activity(held.as_ref());
+            let here = !again && activity_bytes(held.as_ref()).is_some();
             if here || admits_new_state(cx, &sender, &scopes, stored)? {
                 let record_key = cx.record_key(&target.record_target())?;
                 if opens && !crate::open_requests::step_admits(cx, stored, &record_key)? {
@@ -1303,8 +1306,17 @@ fn place_with(
     if activity::shows_duplicate_payment(target, &record, stored) {
         tell_duplicate_payment(cx, &record_target, counterparty)?;
     }
-    if !placed {
+    // One sent again that the copy over a delete has opens its record again all the same, from
+    // that copy: the copy goes once a file accounts for it, and the request with it (Paykit spec
+    // 6.1, "A request that arrives").
+    let opens_again = role == Role::Request && held.as_ref().is_some_and(|held| held.deleted);
+    if !placed && !opens_again {
         return Ok(());
+    }
+    if opens_again {
+        // The bound on open requests counts it by when it came this time (Paykit spec 8.1,
+        // "Requests not yet accepted").
+        record.request = Some(stored.clone());
     }
     if manual_only && !reads {
         record.manual_only = true;
@@ -3195,12 +3207,14 @@ fn list_effect(
         ListPlace::Disappeared => return hold_list(cx, &target, stored, true),
         // Rather than a fresh record with empty single-use marks (Paykit spec 6, "Missing
         // history").
-        ListPlace::NotHere(_)
-            if !crate::loss::continuous_history_for_list_in_cx(cx, continuity, stored)? =>
-        {
-            return hold_list(cx, &target, stored, true)
+        ListPlace::NotHere(next) => {
+            match crate::loss::history_for_list_in_cx(cx, continuity, stored)? {
+                ListHistory::Continuous => next,
+                ListHistory::Untold => return hold_list(cx, &target, stored, false),
+                ListHistory::Missing => return hold_list(cx, &target, stored, true),
+            }
         }
-        ListPlace::NotHere(next) | ListPlace::Here(next) => next,
+        ListPlace::Here(next) => next,
     };
     cx.put_record(&target, &next.to_json()?, Vec::new())?;
     Ok(())

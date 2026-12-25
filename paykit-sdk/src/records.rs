@@ -515,16 +515,27 @@ impl Paykit {
         side: ActivitySide,
         label: Option<&Label>,
     ) -> Option<ActivityRecord> {
-        let value = held.content.value()?;
+        let bound = self.bind_value(held.content.value()?, side, label, &held.key)?;
+        Some(crate::history::over_a_delete(bound, held))
+    }
+
+    /// [`Paykit::bind_held`] for a `value` that isn't a held record's, such as one in a history
+    /// file, at the record key `key`.
+    pub(crate) fn bind_value(
+        &self,
+        value: &[u8],
+        side: ActivitySide,
+        label: Option<&Label>,
+        key: &[u8; 32],
+    ) -> Option<ActivityRecord> {
         #[cfg(feature = "test-support")]
         self.activity_binds
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let own = self.identity();
         let record = read_through(&self.certificates, self.app.cert(), value, &own, side).ok()?;
-        let bound = bind_read(record, &own, side, label, &held.key, |t| {
+        bind_read(record, &own, side, label, key, |t| {
             self.app.record_key(t).ok()
-        })?;
-        Some(crate::history::over_a_delete(bound, held))
+        })
     }
 
     /// How many certificates this handle verified in full ([`CertificateMemo::verifications`]).

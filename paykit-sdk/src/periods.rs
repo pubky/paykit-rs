@@ -44,6 +44,7 @@ use crate::divergent::Pause;
 use crate::error::{PaykitError, Refusal, Result};
 use crate::executor::AllowanceReservation;
 use crate::heap::on_heap;
+use crate::history::Absent;
 use crate::journal::{JournalEntry, KeptAmount, KeptPeriod, Stage};
 use crate::pay::{
     BlockedPayment, Chosen, CommitOutcome, ExecutionMode, ExecutorAuthorizer, ExecutorContext,
@@ -964,7 +965,11 @@ impl Paykit {
                 None => {
                     let date = billing_period_date(request, &details.billing_period)?;
                     let target = into.record_target();
-                    if self.absent(&target, None, date).await?.may_be_moved() {
+                    self.read_history_again(&target, date).await?;
+                    if matches!(
+                        self.absent(&target, None, date).await?,
+                        Absent::MayBeMoved | Absent::Untold | Absent::Deleted { .. }
+                    ) {
                         return Err(period_record_moved());
                     }
                     None
@@ -1552,6 +1557,7 @@ impl Paykit {
         if held_period.as_ref().is_some_and(ActivityRecord::shows_paid) {
             return Err(Refusal::AlreadyPaid.into());
         }
+        self.refuse_by_files(&stored, Some(period))?;
         // A payment of the period's obligation seen made: paid, whatever the claim shows now
         // or whether it is still there, and read before any warning a user could confirm
         // (Paykit spec 7.1, No new attempt once paid).
@@ -1649,12 +1655,13 @@ impl Paykit {
         let [(_, parent), (_, own)] = &records;
         let own_mark = held_period.as_ref().map(|held| held.manual_only);
         let may_be_moved = self
-            .record_may_be_moved(&stored, None, parent.as_ref(), Some(record.manual_only), by)
+            .record_moved_for_payment(&stored, None, parent.as_ref(), Some(record.manual_only), by)
             .await?
             || self
-                .record_may_be_moved(&stored, Some(period), own.as_ref(), own_mark, by)
+                .record_moved_for_payment(&stored, Some(period), own.as_ref(), own_mark, by)
                 .await?;
         if automatic {
+            Box::pin(self.tell_if_over(&stored)).await?;
             let pauses = Box::pin(self.pauses_held(&records)).await?;
             if let Some(at) = pauses.into_iter().position(Pause::blocks_automatic) {
                 return Err(self.divergent_refusal(records[at].0).await?);

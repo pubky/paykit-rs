@@ -15,7 +15,8 @@ use paykit_sdk::{
 };
 use pubky_dispatch_client::app::{Collection as DispatchCollection, RecordTarget};
 use pubky_dispatch_client::clock::Clock;
-use pubky_dispatch_client::testing::START_MS;
+use pubky_dispatch_client::testing::{Fault, START_MS};
+use pubky_dispatch_core::enc::b64;
 use pubky_dispatch_core::message::MessagePlaintext;
 use pubky_dispatch_core::records::DAY_MS;
 
@@ -42,7 +43,7 @@ pub(crate) async fn moved_some(app: &mut Paykit, history: Collection) {
         DispatchCollection::new(history.name(), history.fixed_policy()),
         &natural_key::history(&app.identity()),
     );
-    let index = pubky_dispatch_core::enc::b64(&[7; 32]);
+    let index = b64(&[7; 32]);
     let value = serde_json::json!({ "v": 1, "index": index });
     Box::pin(write_record(
         app,
@@ -464,6 +465,82 @@ async fn test_not_here_later_periods_are_paid_as_ever() {
     assert!(is_paid(&paid), "{paid:?}");
 }
 
+#[tokio::test]
+async fn test_not_here_history_record_is_read_again_only_for_an_old_period() {
+    // The wallet reads the period's record ahead of its feed, so the history record may have
+    // come since the wallet last heard of it. One more read of that one tells, and a period that
+    // isn't old needs none.
+    for moved in [false, true] {
+        let w = World::new();
+        let mut phone = w.wallet("phone").await;
+        let (mut wallet, _shop, request, _) = on_day_75(&w, false, false).await;
+        if moved {
+            phone.receive(None).await.unwrap();
+            moved_some(&mut phone, Collection::PayerHistory).await;
+        }
+        for (period, old) in [(february(), false), (january(), true)] {
+            let from = w.router.log().len();
+            let mut paid = by_user(&mut wallet, &request, period, PayOptions::default()).await;
+            assert_eq!(payer_reads(&w, &wallet, from), usize::from(old), "{moved}");
+            if moved && old {
+                // Nothing has come since, so the payment over the doubt asks no more.
+                let over = moved_doubt(&paid);
+                let from = w.router.log().len();
+                paid = by_user(&mut wallet, &request, january(), over).await;
+                assert_eq!(payer_reads(&w, &wallet, from), 0);
+            }
+            assert!(is_paid(&paid), "{moved} {old}: {paid:?}");
+        }
+    }
+}
+
+/// How often `app` asked for the history record `history` of its identity since line `from` of the
+/// log.
+fn history_reads(w: &World, app: &Paykit, history: Collection, from: usize) -> usize {
+    let key = history_key(app, history);
+    let log = w.router.log().split_off(from);
+    let read = |line: &&String| line.starts_with("GET") && line.contains(&key);
+    log.iter().filter(read).count()
+}
+
+/// [`history_reads`] of the history of alice's payments.
+fn payer_reads(w: &World, wallet: &Paykit, from: usize) -> usize {
+    history_reads(w, wallet, Collection::PayerHistory, from)
+}
+
+/// The key of the history record `history` of `app`'s identity, as a request names it.
+fn history_key(app: &Paykit, history: Collection) -> String {
+    let target = RecordTarget::new(
+        DispatchCollection::new(history.name(), history.fixed_policy()),
+        &natural_key::history(&app.identity()),
+    );
+    b64(&app.app().record_key(&target).unwrap())
+}
+
+#[tokio::test]
+async fn test_not_here_old_period_stays_in_doubt_while_the_history_record_is_not_answered() {
+    // Nothing was ever moved, but the wallet can't know: its user decides, and each payment asks
+    // once.
+    let w = World::new();
+    let (mut wallet, _shop, request, _) = on_day_75(&w, false, false).await;
+    // More than the three payments below ask for.
+    for _ in 0..4 {
+        w.alice.dispatch().fail_next(Fault::Unanswered {
+            path: history_key(&wallet, Collection::PayerHistory),
+            after: 0,
+        });
+    }
+    let paid = by_policy(&mut wallet, &request, january()).await;
+    assert!(paid.is_err(), "{paid:?}");
+    let from = w.router.log().len();
+    let refused = by_user(&mut wallet, &request, january(), PayOptions::default()).await;
+    assert_eq!(payer_reads(&w, &wallet, from), 1);
+    let from = w.router.log().len();
+    let paid = by_user(&mut wallet, &request, january(), moved_doubt(&refused)).await;
+    assert_eq!(payer_reads(&w, &wallet, from), 1);
+    assert!(is_paid(&paid), "{paid:?}");
+}
+
 /// The subscriptions whose January these tests judge on day 75: whether records of the payer's
 /// were moved, whether January's deadline is still ahead, and whether it may already be paid.
 const OLD_JANUARY: [(bool, bool, bool); 3] = [
@@ -545,6 +622,7 @@ async fn test_not_here_payee_sends_no_details_for_an_old_period() {
     let w = World::new();
     let (_wallet, mut shop, _, sale) = on_day_75(&w, false, true).await;
     let until = w.clock.now_ms() + DAY_MS;
+    let from = w.router.log().len();
     let refused = shop
         .send_period_details(&sale, details(january(), "lnbc1january", until))
         .await
@@ -553,6 +631,8 @@ async fn test_not_here_payee_sends_no_details_for_an_old_period() {
         matches!(refused.refusal(), Some(Refusal::HeldForUser(_))),
         "{refused:?}"
     );
+    let payee = Collection::PayeeHistory;
+    assert_eq!(history_reads(&w, &shop, payee, from), 1);
     // A period that isn't old takes them.
     shop.send_period_details(&sale, details(february(), "lnbc1february", until))
         .await
@@ -718,6 +798,30 @@ async fn test_not_here_old_list_is_held_for_a_newer_one() {
             let shown = list_held_or_placed(&wallet, &shop).await;
             assert_eq!(shown, (held, !held), "{moved} {after_ms}");
         }
+    }
+}
+
+#[tokio::test]
+async fn test_not_here_old_list_read_after_a_listing_is_judged_once_the_feed_was_read() {
+    // The wallet lists its records before it reads the list, and can't tell then whether a
+    // history record comes further on in its feed.
+    for moved in [false, true] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        if moved {
+            moved_some(&mut wallet, Collection::PayerHistory).await;
+        }
+        let now = w.clock.now_ms();
+        w.alice.dispatch().push_missed(1, now - 1_000, now);
+        w.list_to_alice(&mut shop, &[wallet.app_id()], list_version(1, 1))
+            .await;
+        w.clock.advance_ms(MOVED_AFTER_MS);
+        for _ in 0..2 {
+            wallet.receive(None).await.unwrap();
+        }
+        let shown = list_held_or_placed(&wallet, &shop).await;
+        assert_eq!(shown, (moved, !moved), "{moved}");
     }
 }
 

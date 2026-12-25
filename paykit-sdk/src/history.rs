@@ -2,19 +2,28 @@
 //! written, or it may have been moved to the user's Homeserver.
 //!
 //! One rule for every place that would take an absent record as never written:
-//! [`Paykit::absent`], and [`step_absent`] in the receive step. It answers from the app's copy
-//! of the shared records alone, with no request and no commit. A payer's `payer_history`
-//! record, and a payee's `payee_history` record under the same label, says that records of its
-//! side were moved: while there is none, an absent record is a new one, as everywhere else
-//! (Paykit wire 5.11). After a provider loss that record may be gone with the service: for a
-//! subject dated before the end of the loss's window, none counts as one the app can't read
-//! (Paykit spec 6.1, "Histories").
+//! [`Paykit::absent`], and [`step_absent`] in the receive step. It answers from the device
+//! alone, with no request and no commit. A payer's `payer_history` record, and a payee's
+//! `payee_history` record under the same label, says that records of its side were moved: while
+//! there is none, an absent record is a new one, as everywhere else (Paykit wire 5.11). Once
+//! there is one, the index of the history files says whether they have the record, as far as
+//! the host had it read ([`HistoryWork`]). After a provider loss that record may be gone with
+//! the service, so none counts only once the app found the folder empty (Paykit spec 6.1,
+//! "Histories").
 //!
 //! The rule comes after the checks of continuous history (Paykit spec 6, "Continuous
 //! history"), which the callers make first: a delete the app hasn't read yet is theirs.
 //!
 //! A copy the app keeps over a delete ([`SharedRecord::deleted`]) is such a record too
 //! ([`over_a_delete`]).
+
+mod join;
+mod look_up;
+
+pub(crate) use look_up::Filed;
+pub use look_up::{HistoryStep, HistoryStepAnswer, HistoryWork};
+
+use std::collections::BTreeMap;
 
 use paykit_lib::bodies::Body;
 use paykit_lib::collections::Collection;
@@ -25,9 +34,10 @@ use paykit_lib::records::{ActivityRecord, ActivitySide, StoredMessage};
 use paykit_lib::scopes::{PaykitScope, ScopeName};
 use paykit_lib::Label;
 use pubky_dispatch_client::app::{
-    History, Initiator, KeptReason, ReceiveContext, RecordContent, RecordRead, RecordTarget,
-    SharedRecord,
+    History, HistoryRun, Initiator, KeptReason, Moved, ReceiveContext, RecordContent, RecordRead,
+    RecordTarget, SharedRecord,
 };
+use pubky_dispatch_client::transport::BoxFuture;
 use pubky_dispatch_core::ident::Policy;
 
 use crate::activity::{self, ActivityTarget, Role};
@@ -53,9 +63,15 @@ const UNDATED: u64 = 0;
 pub(crate) enum Absent {
     /// It was never written.
     New,
+    /// Its subject is old and records of its side were moved, but the whole current index doesn't
+    /// list it: it was never written. Nothing pays it automatically all the same.
+    NotListed,
     /// Its subject is old and records of its side were moved, so it may have been too, with a
-    /// payment in it.
+    /// payment in it: the index lists it, or the app can't tell.
     MayBeMoved,
+    /// As [`Absent::MayBeMoved`], and the app may tell later: at its feed's end, or once the
+    /// Homeserver answers.
+    Untold,
     /// The app read its delete: there was a record, whatever its date.
     Deleted {
         /// Its subject is old.
@@ -75,19 +91,24 @@ pub(crate) struct CreditByHand {
 }
 
 impl Absent {
-    /// The one rule, for the record of which the client keeps `held`. `history`: records of its
-    /// side were moved, or the app can't tell. `old`: the record's subject is old ([`old`]).
-    fn of(held: Option<&SharedRecord>, history: bool, old: bool) -> Self {
+    /// The one rule, for the record of which the client keeps `held`. `moved`: what the index on
+    /// the device says of the record, its subject being old ([`old`]); [`Moved::NoHistory`] for
+    /// any other. `old`: its subject is old.
+    fn of(held: Option<&SharedRecord>, moved: &Moved, old: bool) -> Self {
+        // A delete that was read says that there was a record, whatever the index says.
         if held.is_some_and(read_deleted) {
-            Self::Deleted { old }
-        } else if history && old {
-            Self::MayBeMoved
-        } else {
-            Self::New
+            return Self::Deleted { old };
+        }
+        match moved {
+            Moved::NoHistory => Self::New,
+            Moved::NotListed => Self::NotListed,
+            Moved::CantTell { later: true } => Self::Untold,
+            Moved::Listed(_) | Moved::CantTell { later: false } => Self::MayBeMoved,
         }
     }
 
-    /// Whether the record may be at the Homeserver, so that its place isn't an empty one.
+    /// Whether its subject is one of those whose records move: a payer never pays it
+    /// automatically, whether the index lists it or not.
     pub(crate) fn may_be_moved(self) -> bool {
         self != Self::New
     }
@@ -99,7 +120,8 @@ impl Absent {
     fn doubtful(self, by: Initiator, kept: bool) -> bool {
         match self {
             Self::New => false,
-            Self::MayBeMoved => by == Initiator::Automatic || !kept,
+            Self::NotListed => by == Initiator::Automatic,
+            Self::MayBeMoved | Self::Untold => by == Initiator::Automatic || !kept,
             Self::Deleted { .. } => true,
         }
     }
@@ -109,7 +131,10 @@ impl Absent {
     /// spec 6.1, "Not here"). A list that isn't old is newer than any in a moved record, which
     /// was moved only 30 days after its list's date and its last write (Paykit wire 5.11).
     pub(crate) fn outdates_a_list(self) -> bool {
-        matches!(self, Self::MayBeMoved | Self::Deleted { old: true })
+        matches!(
+            self,
+            Self::NotListed | Self::MayBeMoved | Self::Untold | Self::Deleted { old: true }
+        )
     }
 }
 
@@ -126,16 +151,13 @@ pub(crate) fn history_target(
     )
 }
 
-/// The history of the records of `collection` under `policy`, a history record's own included
-/// (Dispatch spec 10.4; Paykit wire 5.11): its record, and the folder of its files, which lies
-/// in the one of the role that reads it. `None` for records that never leave the Dispatch.
+/// The history of the records of `collection` under `policy` (Dispatch spec 10.4; Paykit wire
+/// 5.11): its record, and the folder of its files, which lies in the one of the role that reads
+/// it. `None` for records that never leave the Dispatch, a history record among them.
 pub(crate) fn history(own: &[u8; 32], collection: &str, policy: &Policy) -> Option<History> {
     let collection = Collection::from_name(collection)?;
     let label = collection.policy_label(policy)?;
-    let history = match collection {
-        Collection::PayerHistory | Collection::PayeeHistory => collection,
-        _ => collection.history()?,
-    };
+    let history = collection.history()?;
     let ScopeName::Paykit(role) = PaykitScope::classify(&policy.read_scope) else {
         return None;
     };
@@ -163,6 +185,13 @@ pub(crate) fn over_a_delete(mut record: ActivityRecord, held: &SharedRecord) -> 
 /// Paykit treats them alike.
 pub(crate) fn is_over_a_delete(held: &SharedRecord) -> bool {
     held.deleted || held.may_be_deleted
+}
+
+/// Whether the app may write what a history file holds into the record it holds `held` of (Paykit
+/// spec 6.1, "Joining"): only into a record at the Dispatch, never over a write there that it
+/// didn't take or doesn't know, which may hold what the app then never sees.
+fn takes_from_files(held: &SharedRecord) -> bool {
+    !is_over_a_delete(held) && !held.not_taken && !held.different_write_at_held_version
 }
 
 /// Whether the app read a delete of the record it holds `held` of: with a copy it keeps
@@ -210,9 +239,19 @@ fn history_of(own: &[u8; 32], target: &RecordTarget) -> Option<(RecordTarget, Re
     Some((history_target(own, history, label.as_ref()), side))
 }
 
+/// Whether the date of a record's subject may say what `moved`, the index's answer, doesn't:
+/// after a provider loss (`lost`), where the Homeserver refuses the app the folder. While no
+/// history record is there, a subject dated after the end of the loss's window wasn't moved: it
+/// could only have been at the new service, which then shows one (Paykit spec 6.1, "Histories").
+/// An app that left its identity gets this answer too, and the client lets it make no payment.
+fn left_to_the_date(moved: &Moved, lost: bool) -> bool {
+    lost && *moved == Moved::CantTell { later: false }
+}
+
 /// [`Paykit::absent`] in the receive step, which has no device clock: the highest service time
 /// verified, this read's included, decides alone. A record is deleted at the Dispatch only
-/// once its subject is old by that clock (Paykit wire 5.11). `recovery_from` is `identity.json`'s.
+/// once its subject is old by that clock (Paykit wire 5.11). `recovery_from` is
+/// `identity.json`'s.
 pub(crate) fn step_absent(
     cx: &ReceiveContext<'_>,
     target: &RecordTarget,
@@ -221,15 +260,27 @@ pub(crate) fn step_absent(
     recovery_from: Option<u64>,
 ) -> std::result::Result<Absent, Fail> {
     let old = old(date_ms, 0, cx.highest_service_time());
-    let history = match history_of(&cx.identity(), target) {
-        Some((record, side)) if old => {
-            cx.record(&record)?.is_some()
-                || crate::receive::side_may_lack(cx, side)?
-                || crate::loss::step_dated_before_a_loss(cx, recovery_from, date_ms)?
+    let moved = match history_of(&cx.identity(), target) {
+        Some((history, side)) if old => {
+            if crate::receive::side_may_lack(cx, side)? {
+                Moved::CantTell { later: true }
+            } else {
+                let RecordTarget { collection, .. } = target;
+                let key = cx.record_key(target)?;
+                let moved = cx.moved(&collection.name, &collection.policy, &key, date_ms)?;
+                if left_to_the_date(&moved, recovery_from.is_some())
+                    && cx.record(&history)?.is_none()
+                    && !crate::loss::step_dated_before_a_loss(cx, recovery_from, date_ms)?
+                {
+                    Moved::NoHistory
+                } else {
+                    moved
+                }
+            }
         }
-        _ => false,
+        _ => Moved::NoHistory,
     };
-    Ok(Absent::of(held, history, old))
+    Ok(Absent::of(held, &moved, old))
 }
 
 /// Whether the record `stored` goes into at `target`, which isn't at the Dispatch, may have
@@ -252,20 +303,26 @@ pub(crate) fn step_may_be_moved(
     };
     Ok(match step_absent(cx, target, held, date, recovery_from)? {
         Absent::New => false,
-        Absent::MayBeMoved => !never_moved(cx.held_cursor(), stored, seq, date),
+        Absent::NotListed | Absent::MayBeMoved | Absent::Untold => {
+            !never_moved(cx.held_cursor(), stored, seq, date)
+        }
         Absent::Deleted { .. } => true,
     })
 }
 
 /// Whether the payer's record at `target` that a receipt names, of which the client keeps
-/// `held`, may have been moved ([`step_absent`]). The receipt alone doesn't date its subject.
+/// `held`, may have been moved ([`step_absent`]), and not where the index doesn't list it: the
+/// receipt then names no payment. It alone doesn't date its subject.
 pub(crate) fn step_receipt_may_be_moved(
     cx: &ReceiveContext<'_>,
     target: &RecordTarget,
     held: Option<&SharedRecord>,
     recovery_from: Option<u64>,
 ) -> std::result::Result<bool, Fail> {
-    Ok(step_absent(cx, target, held, UNDATED, recovery_from)?.may_be_moved())
+    Ok(matches!(
+        step_absent(cx, target, held, UNDATED, recovery_from)?,
+        Absent::MayBeMoved | Absent::Untold | Absent::Deleted { .. }
+    ))
 }
 
 /// Whether the request or period details `stored`, the entry at `seq` about a subject dated
@@ -302,33 +359,99 @@ fn subject_date(stored: &StoredMessage, request: Option<&StoredMessage>) -> Resu
     }
 }
 
+/// What the history record, read again for a call of the host's, says of records by their keys. It
+/// stands for the rest of that call, however often it finds a record gone again: one written since
+/// can't have been moved, as none moves before 30 days after its last write (Paykit wire 5.11).
+#[derive(Default)]
+pub(crate) struct Told {
+    /// The call, as its delivery operation is numbered.
+    call: Option<u64>,
+    records: BTreeMap<[u8; 32], Moved>,
+    /// Whether the subscriptions with these request records may be over
+    /// ([`Paykit::subscription_may_be_over`]).
+    over: BTreeMap<[u8; 32], bool>,
+}
+
+impl Told {
+    fn of(&self, call: Option<u64>, record: &[u8; 32]) -> Option<&Moved> {
+        call.filter(|_| call == self.call)
+            .and_then(|_| self.records.get(record))
+    }
+
+    fn keep(&mut self, call: Option<u64>, record: [u8; 32], moved: Moved) {
+        self.begin(call);
+        self.records.insert(record, moved);
+    }
+
+    fn is_over(&self, call: Option<u64>, record: &[u8; 32]) -> Option<bool> {
+        call.filter(|_| call == self.call)
+            .and_then(|_| self.over.get(record).copied())
+    }
+
+    fn keep_over(&mut self, call: Option<u64>, record: [u8; 32], over: bool) {
+        self.begin(call);
+        self.over.insert(record, over);
+    }
+
+    fn begin(&mut self, call: Option<u64>) {
+        if call != self.call {
+            *self = Self {
+                call,
+                ..Self::default()
+            };
+        }
+    }
+}
+
 impl Paykit {
     /// What the record at `target`, which isn't at the Dispatch, says, its subject dated
-    /// `date_ms`, with what the client keeps of it as `held` (Paykit spec 6.1, "Not here"). A
-    /// history record counts whatever it holds, one the app can't read too, and so does a copy of
-    /// the side's records that may lack it, or a provider loss it may have gone with.
+    /// `date_ms`, with what the client keeps of it as `held` (Paykit spec 6.1, "Not here"). It
+    /// asks nobody.
     pub(crate) async fn absent(
         &self,
         target: &RecordTarget,
         held: Option<&SharedRecord>,
         date_ms: u64,
     ) -> Result<Absent> {
+        let moved = self.moved(target, date_ms).await?;
         let old = old(date_ms, self.now(), self.service_time());
-        let history = match history_of(&self.identity(), target) {
-            Some((record, side)) if old => {
-                self.names_moved(&record, date_ms).await? || self.side_unlisted(side).await?
-            }
-            _ => false,
-        };
-        Ok(Absent::of(held, history, old))
+        Ok(Absent::of(held, &moved, old))
     }
 
-    /// Whether records dated `date_ms` were moved, or may have been, by the history record at
-    /// `history`: one is there, or it may have gone with a lost service.
-    async fn names_moved(&self, history: &RecordTarget, date_ms: u64) -> Result<bool> {
-        let key = self.app.record_key(history)?;
-        Ok(self.app.shared_record(&key).await?.is_some()
-            || self.dated_before_a_loss(date_ms).await?)
+    /// What the index on the device says of the record at `target`, its subject dated `date_ms`:
+    /// [`Moved::NoHistory`] where it can't have been moved, its subject not being old. A copy of
+    /// the side's records that may lack the history record can't tell, nor can one without it
+    /// after a provider loss, until the app found the folder empty. Where the Homeserver refuses
+    /// it the folder, the date decides ([`left_to_the_date`]; Paykit spec 6.1, "Histories").
+    async fn moved(&self, target: &RecordTarget, date_ms: u64) -> Result<Moved> {
+        let Some((history, side)) = history_of(&self.identity(), target)
+            .filter(|_| old(date_ms, self.now(), self.service_time()))
+        else {
+            return Ok(Moved::NoHistory);
+        };
+        if self.side_unlisted(side).await? {
+            return Ok(Moved::CantTell { later: true });
+        }
+        let RecordTarget { collection, .. } = target;
+        let key = self.app.record_key(target)?;
+        let mut moved = self
+            .app
+            .moved(&collection.name, &collection.policy, &key, date_ms)
+            .await?;
+        if moved == (Moved::CantTell { later: true }) {
+            if let Some(told) = self.told.of(self.protocol.delivery.current(), &key) {
+                moved = told.clone();
+            }
+        }
+        if left_to_the_date(&moved, self.lost_a_provider()) {
+            let history = self.app.record_key(&history)?;
+            if self.app.shared_record(&history).await?.is_none()
+                && !self.dated_before_a_loss(date_ms).await?
+            {
+                return Ok(Moved::NoHistory);
+            }
+        }
+        Ok(moved)
     }
 
     /// Whether the payer's record of `request`, or of its Billing Period `period`, may have
@@ -372,6 +495,59 @@ impl Paykit {
         Ok(absent.doubtful(by, kept))
     }
 
+    /// [`Paykit::record_may_be_moved`] for a payment about to be made or a step of it, once the
+    /// history record is read again where that may tell ([`Paykit::read_history_again`]).
+    pub(crate) async fn record_moved_for_payment(
+        &mut self,
+        request: &StoredMessage,
+        period: Option<PeriodRef>,
+        held: Option<&SharedRecord>,
+        manual_only: Option<bool>,
+        by: Initiator,
+    ) -> Result<bool> {
+        if !self
+            .record_may_be_moved(request, period, held, manual_only, by)
+            .await?
+        {
+            return Ok(false);
+        }
+        let target = occurrence_target(request, period).record_target();
+        let date = occurrence_date(request, period)?;
+        self.read_history_again(&target, date).await?;
+        self.record_may_be_moved(request, period, held, manual_only, by)
+            .await
+    }
+
+    /// Read the history record of the record at `target`, dated `date_ms`, again, where that is
+    /// all the app lacks to say whether it was moved: a read ahead of the feed found it gone
+    /// later than the app knows the history record, so it may have moved in between (Dispatch
+    /// spec 10.4). One request to the Dispatch at most, none for a subject that isn't old, and
+    /// none to the Homeserver. A call of the host's goes by the first answer for a record to its
+    /// end ([`Told`]). A Dispatch that doesn't answer leaves it untold.
+    ///
+    /// Its future's type is erased: inside those of the steps that lead here the compiler gives
+    /// up on whether a host may send them between threads.
+    pub(crate) fn read_history_again<'a>(
+        &'a mut self,
+        target: &'a RecordTarget,
+        date_ms: u64,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            if self.moved(target, date_ms).await? != (Moved::CantTell { later: true }) {
+                return Ok(());
+            }
+            let wanted = self.to_look_up(target.clone(), date_ms)?;
+            // The client reads the record at the start of the run, where it is behind. What the
+            // run would read at the Homeserver next is the host's ([`HistoryWork`]).
+            let mut run = HistoryRun::index_of(&[wanted]);
+            self.app.next_history_task(&mut run).await?;
+            let moved = self.moved(target, date_ms).await?;
+            let key = self.app.record_key(target)?;
+            self.told.keep(self.protocol.delivery.current(), key, moved);
+            Ok(())
+        })
+    }
+
     /// Whether the record `held` at `target`, of the payment `entry` this app made, was moved, or
     /// may have been: over a delete, or with none held once records of its side were moved and
     /// its subject is old. The outcome of the payment then writes nothing into it (Paykit spec
@@ -381,7 +557,7 @@ impl Paykit {
     /// journal has none, nor has one with no `entry`, an attempt of another app or from a store
     /// lost since ([`UNDATED`]).
     pub(crate) async fn payment_record_moved(
-        &self,
+        &mut self,
         entry: Option<&JournalEntry>,
         target: &ActivityTarget,
         held: Option<&SharedRecord>,
@@ -396,34 +572,30 @@ impl Paykit {
                 occurrence_date(&kept.stored(&self.identity())?, entry.period()?)?
             }
         };
+        self.read_history_again(&target.record_target(), date)
+            .await?;
         self.side_moved(target, date).await
     }
 
-    /// Whether records dated `date_ms` of the side of `target` were moved, or may have been, in
-    /// a copy of that side that lacks none.
+    /// Whether the record at `target`, dated `date_ms`, isn't here while records of its side were
+    /// moved, or may have been, in a copy of that side that lacks none.
     async fn side_moved(&self, target: &ActivityTarget, date_ms: u64) -> Result<bool> {
-        match history_of(&self.identity(), &target.record_target()) {
-            Some((history, side)) => self.records_moved(&history, side, date_ms).await,
-            None => Ok(false),
-        }
+        let target = target.record_target();
+        let Some((_, side)) = history_of(&self.identity(), &target) else {
+            return Ok(false);
+        };
+        Ok(!self.side_unlisted(side).await?
+            && self.moved(&target, date_ms).await? != Moved::NoHistory)
     }
 
-    /// [`Paykit::side_moved`] for the payer's side, of a payment no record at hand names.
+    /// [`Paykit::side_moved`] for the payer's side, of a payment no record at hand names: the
+    /// history record is there, or may have gone with a lost service.
     pub(crate) async fn payer_records_moved(&self) -> Result<bool> {
         let history = history_target(&self.identity(), Collection::PayerHistory, None);
-        self.records_moved(&history, RecordSide::Payer, UNDATED)
-            .await
-    }
-
-    async fn records_moved(
-        &self,
-        history: &RecordTarget,
-        side: RecordSide,
-        date_ms: u64,
-    ) -> Result<bool> {
-        Ok(old(date_ms, self.now(), self.service_time())
-            && self.names_moved(history, date_ms).await?
-            && !self.side_unlisted(side).await?)
+        let history = self.app.record_key(&history)?;
+        Ok(!self.side_unlisted(RecordSide::Payer).await?
+            && (self.app.shared_record(&history).await?.is_some()
+                || self.dated_before_a_loss(UNDATED).await?))
     }
 
     /// Whether the payment without a request at `target`, a payee's record, was credited and its
@@ -678,29 +850,51 @@ mod tests {
     }
 
     #[test]
-    fn test_history_absent_is_new_without_a_history_record() {
-        // Nor does a write the app doesn't take make it one: nothing was ever moved.
-        for held in [None, Some(&under_a_write_not_taken())] {
-            for old in [true, false] {
-                assert_eq!(Absent::of(held, false, old), Absent::New);
+    fn test_history_absent_follows_the_index() {
+        for (moved, absent) in [
+            (Moved::NoHistory, Absent::New),
+            (Moved::NotListed, Absent::NotListed),
+            (Moved::Listed(vec![[1; 32]]), Absent::MayBeMoved),
+            (Moved::CantTell { later: true }, Absent::Untold),
+            (Moved::CantTell { later: false }, Absent::MayBeMoved),
+        ] {
+            // Nor does a write the app doesn't take, which is no delete, change what it says.
+            for held in [None, Some(&held_value()), Some(&under_a_write_not_taken())] {
+                for old in [true, false] {
+                    assert_eq!(Absent::of(held, &moved, old), absent);
+                }
             }
         }
     }
 
     #[test]
-    fn test_history_absent_may_be_moved_once_old() {
-        for held in [None, Some(&held_value())] {
-            assert_eq!(Absent::of(held, true, false), Absent::New);
-            assert_eq!(Absent::of(held, true, true), Absent::MayBeMoved);
+    fn test_history_date_decides_only_after_a_loss_without_the_folder() {
+        let refused = Moved::CantTell { later: false };
+        assert!(left_to_the_date(&refused, true));
+        assert!(!left_to_the_date(&refused, false));
+        for moved in [
+            Moved::NoHistory,
+            Moved::NotListed,
+            Moved::Listed(vec![[1; 32]]),
+            Moved::CantTell { later: true },
+        ] {
+            assert!(!left_to_the_date(&moved, true), "{moved:?}");
         }
     }
 
     #[test]
-    fn test_history_absent_after_a_delete_whatever_its_date() {
-        for (history, old) in [(false, false), (false, true), (true, false), (true, true)] {
-            for held in read_deletes() {
-                let absent = Absent::of(Some(&held), history, old);
-                assert_eq!(absent, Absent::Deleted { old });
+    fn test_history_absent_after_a_delete_whatever_the_index_and_its_date() {
+        for moved in [
+            Moved::NoHistory,
+            Moved::NotListed,
+            Moved::Listed(vec![[1; 32]]),
+            Moved::CantTell { later: true },
+        ] {
+            for old in [true, false] {
+                for held in read_deletes() {
+                    let absent = Absent::of(Some(&held), &moved, old);
+                    assert_eq!(absent, Absent::Deleted { old });
+                }
             }
         }
     }
@@ -719,10 +913,25 @@ mod tests {
     }
 
     #[test]
+    fn test_history_files_join_no_record_that_is_deleted_or_under_an_unknown_write() {
+        assert!(takes_from_files(&held_value()));
+        let unknown = SharedRecord {
+            different_write_at_held_version: true,
+            ..held_value()
+        };
+        for held in [unknown, under_a_write_not_taken()] {
+            assert!(!takes_from_files(&held));
+        }
+        assert!(!read_deletes().iter().skip(1).any(takes_from_files));
+    }
+
+    #[test]
     fn test_history_absent_outdates_a_list_only_once_old() {
         for (absent, outdates) in [
             (Absent::New, false),
+            (Absent::NotListed, true),
             (Absent::MayBeMoved, true),
+            (Absent::Untold, true),
             (Absent::Deleted { old: true }, true),
             (Absent::Deleted { old: false }, false),
         ] {
@@ -731,11 +940,14 @@ mod tests {
     }
 
     #[test]
-    fn test_history_absent_doubtful_by_hand_only_where_no_deadline_kept_it() {
+    fn test_history_absent_doubtful_by_hand_only_where_a_payment_may_have_moved() {
         for (absent, kept, doubtful) in [
             (Absent::New, false, false),
+            (Absent::NotListed, false, false),
             (Absent::MayBeMoved, true, false),
             (Absent::MayBeMoved, false, true),
+            (Absent::Untold, true, false),
+            (Absent::Untold, false, true),
             (Absent::Deleted { old: false }, true, true),
             (Absent::Deleted { old: true }, true, true),
         ] {
@@ -748,8 +960,10 @@ mod tests {
         let deleted = Absent::Deleted { old: false };
         for kept in [true, false] {
             assert!(!Absent::New.doubtful(Initiator::Automatic, kept));
-            assert!(Absent::MayBeMoved.doubtful(Initiator::Automatic, kept));
-            assert!(deleted.doubtful(Initiator::Automatic, kept));
+            let old = [Absent::NotListed, Absent::MayBeMoved, Absent::Untold];
+            for absent in old.into_iter().chain([deleted]) {
+                assert!(absent.doubtful(Initiator::Automatic, kept));
+            }
         }
     }
 
@@ -800,9 +1014,46 @@ mod tests {
         let mut tx = Tx::default();
         tx.put(key::RECORDS_UNLISTED, &true).unwrap();
         wallet.local_commit(tx).await.unwrap();
-        for (date, absent) in [(old, Absent::MayBeMoved), (old + 60_000, Absent::New)] {
+        for (date, absent) in [(old, Absent::Untold), (old + 60_000, Absent::New)] {
             assert_eq!(wallet.absent(&target, None, date).await.unwrap(), absent);
         }
+    }
+
+    #[tokio::test]
+    async fn test_history_record_read_again_tells_for_the_whole_call() {
+        use pubky_dispatch_client::clock::Clock;
+
+        let w = crate::testkit::Dispatches::new();
+        let scopes = crate::AppScopes::new().pay().manage_contacts();
+        let mut wallet = w.join(&w.alice, "wallet", scopes.build().unwrap()).await;
+        let request = natural_key::request_record(&[2; 32], &[3; 32]);
+        let target = ActivityTarget::payer(request).record_target();
+        let old = w.clock.now_ms() - paykit_lib::history::MOVED_AFTER_MS;
+        let call = wallet.delivery_operation();
+        for (payee, absent) in [(4, Absent::Untold), (5, Absent::New)] {
+            // A write moves the feed on: the record is found gone later than the wallet knows the
+            // history record.
+            wallet.block(&[payee; 32]).await.unwrap();
+            wallet.app.read_record_fresh(&target).await.unwrap();
+            assert_eq!(wallet.absent(&target, None, old).await.unwrap(), absent);
+            wallet.read_history_again(&target, old).await.unwrap();
+            assert_eq!(
+                wallet.absent(&target, None, old).await.unwrap(),
+                Absent::New
+            );
+            // One answer is enough for the call, and a subject that isn't old needs none.
+            let sent = w.router.log().len();
+            for date in [old, old + 60_000] {
+                wallet.app.read_record_fresh(&target).await.unwrap();
+                wallet.read_history_again(&target, date).await.unwrap();
+            }
+            assert_eq!(w.router.log().len(), sent + 2);
+        }
+        drop(call);
+        assert_eq!(
+            wallet.absent(&target, None, old).await.unwrap(),
+            Absent::Untold
+        );
     }
 
     #[tokio::test]
@@ -950,6 +1201,9 @@ mod tests {
 
     #[test]
     fn test_history_none_for_a_record_that_never_moves() {
+        for record in [Collection::PayerHistory, Collection::PayeeHistory] {
+            assert!(history(&OWN, record.name(), &record.fixed_policy()).is_none());
+        }
         assert!(history_of(&OWN, &crate::floor::floor_target(&OWN)).is_none());
         assert!(history_of(&OWN, &crate::settlement_marks::target(3)).is_none());
     }

@@ -3479,6 +3479,7 @@ impl Paykit {
         if cancelled(&record) || self.kept_stop(&target).await? {
             return Err(Refusal::Cancelled.into());
         }
+        self.refuse_by_files(&stored, None)?;
         // A payment of the obligation seen made: paid, whatever the claim shows now or whether
         // it is still there, and read before any warning a user could confirm (Paykit spec
         // 7.1, No new attempt once paid).
@@ -3554,7 +3555,7 @@ impl Paykit {
         // What the client holds as `judged` names it, for the pause and for a moved record.
         let held = self.app.shared_record(&record_key).await?;
         let may_be_moved = self
-            .record_may_be_moved(&stored, None, held.as_ref(), Some(record.manual_only), by)
+            .record_moved_for_payment(&stored, None, held.as_ref(), Some(record.manual_only), by)
             .await?;
         let pause = match &held {
             Some(held) => on_heap(|| self.pause_of(held)).await?,
@@ -11910,6 +11911,15 @@ impl Paykit {
             || WaitClaim::renewed(kind).is_some()
             || entry.billing_period.is_some()
             || self.lost_a_provider();
+        if by == Initiator::Automatic && entry.billing_period.is_some() {
+            if let Some(request) = &entry.request {
+                let request = request.stored(&self.identity())?;
+                if let Err(error) = on_heap(|| self.tell_if_over(&request)).await {
+                    unless_stop(error)?;
+                    return Ok(Some(FinalCheck::Hold));
+                }
+            }
+        }
         let mut records = self.allowance_records(entry)?;
         if reads_records {
             records.extend(self.records_that_pause(entry)?);
