@@ -63,7 +63,7 @@ use crate::history::{step_may_be_moved, step_receipt_may_be_moved};
 use crate::hold::RecordSide;
 use crate::journal::JournalEntry;
 use crate::marks::{count_dropped, MarkFamily};
-use crate::notices::{KeptNotice, NoticeKind};
+use crate::notices::{KeptNotice, NoticeKind, SettlementSubject};
 use crate::paykit::Paykit;
 use crate::protocol::writes_payee_label;
 use crate::records::{list_target, KeptMessage};
@@ -1298,6 +1298,11 @@ fn place_with(
     } else {
         activity::place(&mut record, role, stored.clone())
     };
+    // Told also when the record reflects the proof already: another own app may have placed it
+    // there first, and that app told only its own host.
+    if activity::shows_duplicate_payment(target, &record, stored) {
+        tell_duplicate_payment(cx, &record_target, counterparty)?;
+    }
     if !placed {
         return Ok(());
     }
@@ -1324,6 +1329,25 @@ fn place_with(
         }
     }
     cx.put_record(&target.record_target(), &record.to_json()?, Vec::new())?;
+    Ok(())
+}
+
+/// Tell the user, once per record, that `payer` sent a proof of a second payment for the
+/// occurrence at `target` ([`activity::shows_duplicate_payment`]).
+fn tell_duplicate_payment(
+    cx: &mut ReceiveContext<'_>,
+    target: &pubky_dispatch_client::app::RecordTarget,
+    payer: [u8; 32],
+) -> Result<(), Fail> {
+    let subject = SettlementSubject::DuplicateProof {
+        record: cx.record_key(target)?,
+    };
+    let notice = subject.key();
+    if !state::cx_holds(cx, &notice)? {
+        let at = cx.highest_service_time().unwrap_or(0);
+        let kept = KeptNotice::settlement(subject, Some(payer), at);
+        keep_local(cx, local(&notice, &kept)?);
+    }
     Ok(())
 }
 
@@ -1875,6 +1899,25 @@ fn keeps_stored_of(
     Ok(false)
 }
 
+/// Whether `stored`, the payer's message about the request whose payee record is `bound`,
+/// shows that the payer may not have this app's cancellation of it: the acceptance of a
+/// recurring request, or the proof of one of its Billing Periods, whose next ones it would
+/// pay too. A one-time request's come with its one payment, which leaves nothing to stop.
+/// Only the app that signed the cancellation knows its delivery, so it alone sends it again
+/// ([`crate::Paykit::send_cancellations_again`]; Paykit spec 8.1, "Messages that cross").
+fn shows_cancellation_missed(
+    cx: &ReceiveContext<'_>,
+    bound: &paykit_lib::records::ActivityRecord,
+    stored: &StoredMessage,
+) -> bool {
+    matches!(
+        stored.body(),
+        Body::PaymentRequestAcceptance(_) | Body::PaymentProof(_)
+    ) && bound.cancellation.as_ref().is_some_and(|cancellation| {
+        crate::hold::own_signed(cancellation, &cx.identity(), &cx.app_id())
+    }) && crate::requests::request_of(bound).is_some_and(|(_, sent)| sent.recurrence.is_some())
+}
+
 /// A payer's acceptance, rejection, cancellation or proof, at the payee (Paykit spec 3.4,
 /// 6, 8.4). Returns whether it is about a record of this app's: a request it holds, or a
 /// payment without a request.
@@ -1946,6 +1989,11 @@ fn payer_reply(
                 return Err(Fail::Drop(
                     "Paykit spec 8.1: a reply from someone other than the request's payer".into(),
                 ));
+            }
+            if shows_cancellation_missed(cx, &bound, stored) {
+                let again =
+                    key::cancellation_again(&cx.record_key(&request_target.record_target())?);
+                keep_local(cx, local(&again, &true)?);
             }
             // A request can be paid from this app's list too (Paykit spec 8.4). As for a
             // payment without a request, only a sender admitted now gives evidence.
@@ -2274,13 +2322,12 @@ fn receipt_effect(
         }
         None
     };
-    // The attempt's journal entry holds a payment without a request's deadline, and whether
-    // `failed` stands on the claim of a payment made. It is read as `Paykit::journal_entry_on`
-    // reads it: bound to its key, and to the claim the receipt settles, so an entry of the
-    // attempt on another claim parks the receipt.
+    // The journal entry of the attempt, if this app made it: it holds a payment without a
+    // request's deadline, and whether `failed` stands on the claim of a payment made. One on
+    // another claim than the receipt settles parks the receipt too: the store is corrupt.
     let obligation = receipt_obligation(cx, stored, &attempt_id);
-    let entry = receipt_entry(cx, &attempt_id)?;
-    let journaled = JournalEntry::on_claim(entry, &obligation).map_err(|_| Fail::corrupt())?;
+    let journaled = JournalEntry::on_claim(journaled(cx, &attempt_id)?, &obligation)
+        .map_err(|_| Fail::corrupt())?;
     // A receipt reaches only an app holding `paykit_pay`, which carries `claims.write`, and an
     // entry that comes under a certificate without it is held unprocessed: without it, which
     // only a certificate Paykit's checks would refuse has, the receipt is placed and settles
@@ -2418,8 +2465,8 @@ fn receipt_not_here(
     named: bool,
 ) -> Result<(), Fail> {
     let obligation = receipt_obligation(cx, stored, &attempt_id);
-    let own = receipt_entry(cx, &attempt_id)?
-        .is_some_and(|entry| is_receipt_of(stored, &entry, &obligation));
+    let own =
+        journaled(cx, &attempt_id)?.is_some_and(|entry| is_receipt_of(stored, &entry, &obligation));
     let scopes = cx.cert().scopes().to_vec();
     if !named && !own && !admits_new_state(cx, &stored.sender(), &scopes, stored)? {
         return Ok(());
@@ -2441,16 +2488,17 @@ fn receipt_obligation(
     )
 }
 
-/// The journal entry of the attempt a receipt names, if this app made it, through what the
-/// method said of it, as every read of an entry lays it over ([`JournalEntry::with_facts`]).
-/// One that doesn't read parks the receipt rather than settling the claim with no deadline, or
-/// consuming it (Dispatch spec 8.2): the store is corrupt.
-fn receipt_entry(
+/// The journal entry of `attempt` in the step, if this app made it, read as
+/// [`Paykit::journal_entry`] reads it: bound to its key, and through what the method said of
+/// it, as every read of an entry lays it over ([`JournalEntry::with_facts`]). One that doesn't
+/// read parks the receipt that names the attempt rather than settling the claim with no
+/// deadline, or consuming it (Dispatch spec 8.2): the store is corrupt.
+pub(crate) fn journaled(
     cx: &ReceiveContext<'_>,
-    attempt_id: &AttemptId,
+    attempt: &AttemptId,
 ) -> Result<Option<JournalEntry>, Fail> {
-    let facts = state::cx_get::<state::StoredFacts>(cx, &key::attempt_facts(attempt_id))?;
-    state::cx_get::<state::StoredEntry>(cx, &key::journal(attempt_id))?
+    let facts = state::cx_get::<state::StoredFacts>(cx, &key::attempt_facts(attempt))?;
+    state::cx_get::<state::StoredEntry>(cx, &key::journal(attempt))?
         .map(|entry| entry.with_facts(facts.as_ref()))
         .transpose()
         .map_err(|_| Fail::corrupt())
@@ -2804,6 +2852,9 @@ pub(crate) struct ReceiptOnRecord {
     pub(crate) waits_for_proof: bool,
     /// The record holds the proof the receipt names, so the receipt goes beside it.
     pub(crate) names_held_proof: bool,
+    /// The record holds the receipt's one-time request and another proof than the one the
+    /// receipt names: only the app that sent that proof can check the receipt.
+    pub(crate) beside_another_proof: bool,
     /// The record holds the proof the receipt names and no receipt yet: this receipt is the
     /// first of that payment.
     pub(crate) first_receipt: bool,
@@ -2849,11 +2900,15 @@ pub(crate) fn receipt_on_record(
     }
     let names_held_proof = named.is_some()
         && (requested.is_none() || receipt.billing_period.is_some() || terms.is_some());
+    let waits_for_proof =
+        requested.is_some() && receipt.billing_period.is_none() && !names_held_proof;
     Some(ReceiptOnRecord {
-        waits_for_proof: requested.is_some()
-            && receipt.billing_period.is_none()
-            && !names_held_proof,
+        waits_for_proof,
         names_held_proof,
+        beside_another_proof: waits_for_proof
+            && terms.is_some()
+            && record.proof.is_some()
+            && named.is_none(),
         first_receipt: names_held_proof && record.receipt.is_none(),
     })
 }

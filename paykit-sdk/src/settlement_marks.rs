@@ -153,7 +153,7 @@ impl BucketObservation<'_> {
 }
 
 fn notice_write(subject: SettlementSubject, at: u64) -> Result<(String, LocalWrite)> {
-    let name = format!("{}{}", key::SETTLEMENT_NOTICES, subject.path());
+    let name = subject.key();
     let put = state::local_put(&name, &KeptNotice::settlement(subject, None, at))?;
     Ok((name, put))
 }

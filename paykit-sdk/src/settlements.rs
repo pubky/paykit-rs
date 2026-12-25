@@ -61,11 +61,16 @@ pub(crate) enum SettlementCredit {
 
 /// A record accepted as the current value of a settlement bucket.
 pub(crate) fn readable(record: &SharedRecord) -> bool {
+    taken(record) && !record.divergent
+}
+
+/// A record whose content is the Dispatch's current write, whether or not its view is
+/// divergent.
+fn taken(record: &SharedRecord) -> bool {
     !record.flagged
         && !record.not_taken
         && !record.different_write_at_held_version
         && !record.doubtful
-        && !record.divergent
 }
 
 impl Paykit {
@@ -130,8 +135,14 @@ impl Paykit {
         // divergent bucket: a settlement marked anywhere is credited, whatever the user
         // confirms (Paykit spec 8.1 step 4; Paykit wire 5.7, Reading).
         let seen = self.known_marks(number, &key).await?;
+        // The version the read gave is that of the write it showed, also one this app refused:
+        // its copy names it (Dispatch spec 8.2).
         let held = match &read {
             RecordRead::Fresh(record) => Some(record),
+            RecordRead::Kept {
+                record: Some(record),
+                reason: KeptReason::Refused,
+            } if record.flagged || record.not_taken => Some(record),
             _ => None,
         };
         let current = match &read {
@@ -180,6 +191,21 @@ impl Paykit {
             let latest_application = self.latest_settlement_application(number).await?;
             if consent.permits_lost_bucket(latest_application) {
                 decision = decide(CurrentBucket::AbsentAfterLoss)?;
+            }
+        }
+        // Its user has been shown that the settlement may be credited already: over a divergent
+        // bucket the credit writes its mark into the current write, with every mark seen, and
+        // so replaces the bucket (Paykit wire 5.7, Repairing; Dispatch spec 12.6 step 3).
+        if decision == CreditDecision::NeedsUser && consent.maybe_credited {
+            if let RecordRead::Fresh(record) = &read {
+                if let Some(json) = record.content.value().filter(|_| {
+                    taken(record) && record.policy == Collection::Settlements.fixed_policy()
+                }) {
+                    decision = decide(CurrentBucket::Opened {
+                        json,
+                        key: &record.key,
+                    })?;
+                }
             }
         }
         let bucket = match decision {
@@ -408,24 +434,23 @@ fn refused_record_key(cause: &AppError) -> bool {
 /// by its version or, for one taken from a recovery upload, by its exact application. That
 /// alone names the write: the service can hold it at a lower version than the one its
 /// original proof gave this app (Paykit wire 5.7; Dispatch wire 6.3, 7.4.14), and the put
-/// builds on the service's.
+/// builds on the service's. Over a write this app refused or didn't take, whose marks it
+/// can't tell, the decision is the user's, and `current` names that write.
 pub(crate) fn bucket_conditions(
     key: [u8; 32],
     held: &SharedRecord,
     current: Condition,
 ) -> Result<Vec<Condition>> {
-    let version = held.version;
-    let expected = Condition::RecordVersion { key, version };
+    let refused = held.flagged || held.not_taken;
     match current {
-        Condition::RecordVersion { .. } if current == expected => Ok(vec![expected]),
-        Condition::RecordCurrent { key: actual, .. } if actual == key && !version.is_none() => {
-            // Over a write the app refused or didn't take, the condition names that write, not
-            // the one decided on: the version stays beside it.
-            if held.flagged || held.not_taken {
-                Ok(vec![expected, current])
-            } else {
-                Ok(vec![current])
-            }
+        Condition::RecordVersion {
+            key: actual,
+            version,
+        } if actual == key && (refused || version == held.version) => Ok(vec![current]),
+        Condition::RecordCurrent { key: actual, .. }
+            if actual == key && (refused || !held.version.is_none()) =>
+        {
+            Ok(vec![current])
         }
         _ => Err(Refusal::MaybeCredited.into()),
     }
@@ -633,16 +658,23 @@ mod tests {
                 bucket_conditions(key, &held(next), restored).unwrap(),
                 [restored]
             );
-            // The application of a write the app refused isn't the one decided on.
+            // Over a write the app refused or didn't take, the condition names that write, by
+            // its version as by its application, never the one held.
             for (flagged, not_taken) in [(true, false), (false, true)] {
                 let refused = SharedRecord {
                     flagged,
                     not_taken,
-                    ..held(next)
+                    ..held(version)
+                };
+                let shown = Condition::RecordVersion { key, version: next };
+                assert_eq!(bucket_conditions(key, &refused, shown).unwrap(), [shown]);
+                let refused = SharedRecord {
+                    version: next,
+                    ..refused
                 };
                 assert_eq!(
                     bucket_conditions(key, &refused, restored).unwrap(),
-                    [Condition::RecordVersion { key, version: next }, restored]
+                    [restored]
                 );
             }
         }
