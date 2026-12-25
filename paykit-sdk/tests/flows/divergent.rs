@@ -3803,6 +3803,58 @@ async fn test_divergent_proof_after_a_confirmation_leaves_the_kept_one_credited(
 }
 
 #[tokio::test]
+async fn test_divergent_second_payment_kept_is_told_once_it_is_written() {
+    // The proof of a payment is kept over the divergent record, and so is one of a second
+    // payment. Once the user confirms, both are written: the record keeps the first, and the
+    // shop's host is told of the second (Paykit spec 6, "One message per role").
+    let w = World::new();
+    let (_base, mut shop, wallet, request, record) = kept_at_the_shop(&w).await;
+    let sent = wallet
+        .app()
+        .sent_to(&w.bob_id(), 0, u64::MAX)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|sent| sent.kind == "paykit.payment_proof")
+        .unwrap();
+    let message = pubky_dispatch_core::message::Message::parse(
+        sent.plaintext.json(),
+        paykit_lib::kinds::OPAQUE_MEMBERS,
+    )
+    .unwrap();
+    let mut body = message.body.clone();
+    let attempt = paykit_lib::AttemptId::from_bytes([9; 16]).to_text();
+    body.insert("attempt_id".into(), attempt.into());
+    body.insert("proof".into(), serde_json::json!({ "tx": "another" }));
+    w.clock.advance_ms(1_000);
+    w.inject(
+        &w.alice,
+        "wallet",
+        &w.bob,
+        &[shop.app_id()],
+        "paykit.payment_proof",
+        vec![request.request_hash],
+        body,
+    );
+    shop.receive(None).await.unwrap();
+    assert!(!told_paid_twice(&shop, &record).await);
+    confirm(&mut shop, &record).await.unwrap();
+    shop.receive(None).await.unwrap();
+    assert_eq!(
+        in_role(&shop, &record, "proof").await,
+        Some(message.msg_id.clone())
+    );
+    assert!(told_paid_twice(&shop, &record).await);
+}
+
+/// Whether `shop`'s host is told that the occurrence of `record` was paid twice.
+async fn told_paid_twice(shop: &Paykit, record: &[u8; 32]) -> bool {
+    let subject = paykit_sdk::SettlementSubject::DuplicateProof { record: *record };
+    let notices = shop.notices().await.unwrap();
+    notices.iter().any(|n| n.settlement == Some(subject))
+}
+
+#[tokio::test]
 async fn test_divergent_later_write_waits_behind_a_kept_one_not_written_yet() {
     // The kept acceptance can't be written at the receive after the confirmation: its write
     // meets the quota. A later acceptance in that read waits behind it, kept, and the kept
