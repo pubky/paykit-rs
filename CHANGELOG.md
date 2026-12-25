@@ -23,9 +23,11 @@ Ninth published build of Paykit v0.2, for integration work. It is not the launch
   spec 8.1, "Messages not judged yet").
 - A payment the user starts, for a request or a Billing Period, first judges a
   message of the payee that waits, going by the look-up of the payee it makes
-  anyway. A cancellation among them now refuses the payment with
-  `Refusal::Cancelled` instead of being paid over. It adds no wait and no
-  prompt (Paykit spec 8.1, "Messages not judged yet").
+  anyway. A cancellation that can be judged so now refuses the payment with
+  `Refusal::Cancelled` instead of being paid over. A message that still can't be
+  judged, as when its app is new and the payee's Homeserver doesn't answer, goes
+  on waiting and doesn't stop the payment. It adds no wait and no prompt (Paykit
+  spec 8.1, "Messages not judged yet").
 - New `Paykit::has_unjudged_message_from`, also in the bindings: whether a
   message that names a contact as its sender waits to be judged. Ask it after
   `receive` and before starting an Allowance for them.
@@ -70,8 +72,8 @@ Ninth published build of Paykit v0.2, for integration work. It is not the launch
   list, the request record and the block floor, or a Billing Period's two
   records) once, not four times, and makes no request to the payer's Dispatch
   between the start of the payment and the call of the payment method (Paykit
-  spec 14, "Payment checks"). Only a block floor answered from before the deny
-  list's answer is read a second time. A block, a cancellation, a rejection, the end of
+  spec 14, "Payment checks"). Only a block floor that isn't shown to be as new as
+  the deny list's answer is read a second time. A block, a cancellation, a rejection, the end of
   an Allowance or a raise of the block floor that another own app writes after
   that read is too late for that payment. An automatic payment of a Billing
   Period to a payee that another own app has just blocked returns `Pending`, not
@@ -151,8 +153,8 @@ Ninth published build of Paykit v0.2, for integration work. It is not the launch
   `payments` before paying again.
 - Breaking: `flush` returns nothing. It returns once every message queued
   before the call was tried and every send under way has ended, with the look-ups
-  that received messages wait for. A payment's own look-up can go on after it. Call
-  it once, not in a loop. It also tells the user's Dispatch how far the wallet
+  that received messages wait for, unless those take more than 20 seconds. A
+  payment's own look-up can go on after it. Call it once, not in a loop. It also tells the user's Dispatch how far the wallet
   has read, when a read had left that for later (Dispatch spec 8.2).
 - Breaking for Rust hosts: `Paykit::send_apart`, `take_sendings`, `sending_to`,
   `send_step`, `Sending`, `SendStep` and `SendAsk` are removed. Use
@@ -230,8 +232,9 @@ Ninth published build of Paykit v0.2, for integration work. It is not the launch
   the payer's records together, up to 1,000 a request, instead of one request
   each. What it reports and writes is the same. The Dispatch service has to
   offer `GET /v1/{id}/claims` (Dispatch wire 7.4.8; Paykit spec 7.3).
-- After a provider loss, no call writes over a record that an upload made
-  divergent before the user has seen it. A payment to a single-use endpoint, an
+- After a provider loss, only a stop, such as a cancellation or a rejection, is
+  written over a record that an upload made divergent before the user has seen
+  it. A payment to a single-use endpoint, an
   acceptance by hand or a credit is refused with `Refusal::Divergent`, and the
   record stays paused until the user confirms it (Paykit spec 6, "Divergent
   records").
