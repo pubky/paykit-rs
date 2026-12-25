@@ -15,7 +15,7 @@ use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ops::{Condition, RecordVersion};
 
 use crate::activity::ActivityTarget;
-use crate::error::{PaykitError, Refusal, Result};
+use crate::error::{Refusal, Result};
 use crate::notices::SettlementSubject;
 use crate::paykit::Paykit;
 
