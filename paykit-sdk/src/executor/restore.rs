@@ -1180,6 +1180,9 @@ impl Paykit {
         let mut reads = ClaimReads::new(counted_attempts.clone());
         let mut unverified = HashMap::new();
         let mut recovered_copy = false;
+        // Whether the claim of an outcome this write recorded shows something else since: the
+        // full read below then counts it.
+        let mut claim_moved = false;
         if current.revision != accepted.application.revision {
             if restored_behind(checkpoint.restored, &current, &accepted.application, |op| {
                 op.app_id == Some(self.app_id()) && op.conditions.contains(&exact_grant)
@@ -1297,16 +1300,15 @@ impl Paykit {
                         ) => {}
                     Some(LedgerChange::Outcome(entry)) => {
                         let claim = reads.read(self, &entry.obligation, false).await?;
-                        let joined = if let Some(claim) = &claim {
-                            self.app.shared_evidence().await?.ops.iter().any(|op| {
-                                current
-                                    .applied_outcome(&self.app, op, entry, claim)
-                                    .is_some()
-                            })
-                        } else {
-                            false
-                        };
+                        let evidence = self.app.shared_evidence().await?;
+                        let joined = evidence
+                            .ops
+                            .iter()
+                            .any(|op| current.applied_outcome(&self.app, op, entry));
                         recovered_copy = !joined;
+                        claim_moved = !claim.is_some_and(|claim| {
+                            super::evidence::still_as_written(entry, &claim, self.app_id())
+                        });
                     }
                     None => recovered_copy = true,
                 }
@@ -1368,7 +1370,9 @@ impl Paykit {
             LedgerRead::Outcome { .. } => false,
             // Exactly the version the batch's answer gave this app's own write: a later one,
             // held or read, may be another installation's.
-            LedgerRead::Applied(revision) if revision == current.revision => recovered_copy,
+            LedgerRead::Applied(revision) if revision == current.revision => {
+                recovered_copy || claim_moved
+            }
             LedgerRead::Applied(_) => return Ok(None),
         };
         // The copies held never stand for a full read.

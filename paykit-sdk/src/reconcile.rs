@@ -948,22 +948,19 @@ impl Paykit {
         {
             return Ok(RebuiltEntry::Unrebuildable);
         }
-        let allowance = if let Some(id) = &obligation.record.allowance_id {
-            let Some(under) = on_heap(|| {
-                self.restored_payment_allowance(
-                    &obligation.payee,
-                    id,
-                    &obligation.claim_key,
-                    attempt,
-                )
-            })
-            .await?
-            else {
-                return Ok(RebuiltEntry::Unrebuildable);
-            };
-            Some(under)
-        } else {
-            None
+        // The record says which Allowance the request goes under, never that this attempt
+        // did: the user can pay any of its Billing Periods by hand (Paykit spec 8.3).
+        let (payee, claim) = (&obligation.payee, &obligation.claim_key);
+        let allowance = match &obligation.record.allowance_id {
+            Some(id) if !on_heap(|| self.restored_by_hand(claim, attempt)).await? => {
+                let under =
+                    on_heap(|| self.restored_payment_allowance(payee, id, claim, attempt)).await?;
+                let Some(under) = under else {
+                    return Ok(RebuiltEntry::Unrebuildable);
+                };
+                Some(under)
+            }
+            _ => None,
         };
         let mut entry = JournalEntry {
             // The claim alone cannot establish that the user started this payment.

@@ -76,7 +76,8 @@ pub(crate) use original::{restore_originals, OriginalAllowance, OriginalAllowanc
 pub(crate) use pending::PreparedPendingReply;
 pub(crate) use replies::holds_delivery as pending_conflict_holds_delivery;
 pub(crate) use replies::{
-    lifetime_ended, observe_reopened, restore_conflicts, PendingConflict, PendingRetirement,
+    lifetime_ended, observe_reopened, opened_despite, restore_conflicts, PendingConflict,
+    PendingRetirement,
 };
 mod application;
 mod delivery;
