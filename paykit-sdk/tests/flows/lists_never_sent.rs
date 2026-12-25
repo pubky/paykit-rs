@@ -4,7 +4,7 @@
 use crate::common::{receive_and_send, store, World, HOUR_MS};
 use crate::publishing::{
     ask_shop, contemporaneous_publishers, lists_signed_to, offered, pays, published, queued,
-    target, unknown_list, version, HALF_LIFETIME_MS,
+    target, two_installations, unknown_list, version, HALF_LIFETIME_MS,
 };
 use crate::stored::kept;
 use paykit_sdk::{AppScopes, Paykit, PaykitConfig};
@@ -82,7 +82,8 @@ async fn test_lists_never_sent_are_taken_back_without_a_withdrawal() {
         {
             shop.publish_list_to(payer, offered(offer)).await.unwrap();
         }
-        assert_eq!(queued(&shop).await, count);
+        // Each takes the place of the one before it.
+        assert_eq!(queued(&shop).await, 1);
         shop.withdraw_list_from(payer).await.unwrap();
         let app_id = shop.app_id();
         drop(shop);
@@ -118,9 +119,38 @@ async fn test_lists_never_sent_include_a_renewal_queued_after_its_list() {
         .unwrap();
     w.clock.advance_ms(HALF_LIFETIME_MS + 1);
     shop.receive(None).await.unwrap();
-    assert_eq!(queued(&shop).await, 2);
+    assert_eq!(queued(&shop).await, 1);
     shop.withdraw_list_from(payer).await.unwrap();
     ended_without_a_message(&w, &mut shop, &buyer, 2).await;
+}
+
+/// The answer to a newer version's batch was lost, so the version before it stayed queued
+/// beside it. A withdrawal, or the next version, takes back both.
+#[tokio::test]
+async fn test_lists_never_sent_include_two_queued_together() {
+    for third in [false, true] {
+        let w = World::new();
+        let (buyer, mut shop, _) = shop_holding_back(&w).await;
+        let payer = buyer.identity();
+        shop.publish_list_to(payer, offered("lno1first"))
+            .await
+            .unwrap();
+        w.bob.dispatch().fail_next(Fault::LoseAnswer {
+            path: "/ops".into(),
+        });
+        let lost = shop.publish_list_to(payer, offered("lno1second")).await;
+        assert!(lost.unwrap_err().kept_batch().is_some());
+        shop.receive(None).await.unwrap();
+        assert_eq!(queued(&shop).await, 2);
+        if third {
+            shop.publish_list_to(payer, offered("lno1third"))
+                .await
+                .unwrap();
+            assert_eq!(queued(&shop).await, 1);
+        }
+        shop.withdraw_list_from(payer).await.unwrap();
+        ended_without_a_message(&w, &mut shop, &buyer, 2 + usize::from(third)).await;
+    }
 }
 
 #[tokio::test]
@@ -206,8 +236,8 @@ async fn test_lists_never_sent_include_one_the_payer_says_it_holds() {
         .unwrap();
     ask_shop(&w, &shop, Some(version(1)));
     shop.receive(None).await.unwrap();
-    // The answer is queued after the list it names.
-    assert_eq!(queued(&shop).await, 2);
+    // The answer takes the place of the list it names.
+    assert_eq!(queued(&shop).await, 1);
     shop.withdraw_list_from(payer).await.unwrap();
     ended_without_a_message(&w, &mut shop, &buyer, 2).await;
 }
@@ -282,6 +312,35 @@ async fn test_lists_of_another_installation_are_withdrawn_with_an_empty_version(
     shop.withdraw_list_from(payer).await.unwrap_err();
     assert_eq!(queued(&shop).await, 0);
     assert_eq!(signed(&w, &shop, &buyer), 3);
+    shop.app_mut().release_queued(&payer).await.unwrap();
+    receive_and_send(&mut shop).await;
+    let newest = published(&shop, &buyer).await.pop().unwrap();
+    assert_eq!(newest.version, version(4));
+    assert!(newest.withdrawn);
+}
+
+/// Another installation published between two versions of this one: the counterparty may hold
+/// that list, though this one's own never left.
+#[tokio::test]
+async fn test_lists_of_another_installation_between_two_own_are_withdrawn() {
+    let w = World::new();
+    let (buyer, mut shop, mut second, _) = two_installations(&w).await;
+    let payer = buyer.identity();
+    shop.app_mut().hold_queued(&payer).await.unwrap();
+    for (own, offer) in [
+        (true, "lno1first"),
+        (false, "lno1second"),
+        (true, "lno1third"),
+    ] {
+        let publisher = if own { &mut shop } else { &mut second };
+        publisher
+            .publish_list_to(payer, offered(offer))
+            .await
+            .unwrap();
+    }
+    assert_eq!(signed(&w, &shop, &buyer), 3);
+    assert_eq!(queued(&shop).await, 1);
+    shop.withdraw_list_from(payer).await.unwrap();
     shop.app_mut().release_queued(&payer).await.unwrap();
     receive_and_send(&mut shop).await;
     let newest = published(&shop, &buyer).await.pop().unwrap();

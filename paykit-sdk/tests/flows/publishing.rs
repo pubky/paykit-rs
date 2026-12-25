@@ -1925,9 +1925,9 @@ async fn test_publication_request_for_an_unchanged_offer_uses_the_active_generat
     }
 }
 
-/// Two installations of the same publisher separately choose the payer. The second can
-/// advance the shared counter without giving its signed list to the first installation.
-pub(crate) async fn contemporaneous_publishers(
+/// Two installations of the same publisher, neither of which chose the payer yet: the payer's
+/// wallet, the publisher, its second installation and the store of the first.
+pub(crate) async fn two_installations(
     w: &World,
 ) -> (
     Paykit,
@@ -1962,13 +1962,27 @@ pub(crate) async fn contemporaneous_publishers(
     .unwrap();
     second.receive(None).await.unwrap();
     crate::common::share_keys(&mut shop, &second).await;
+    assert_eq!(shop.app_id(), second.app_id());
+    (wallet, shop, second, storage)
+}
+
+/// Two installations of the same publisher separately choose the payer. The second can
+/// advance the shared counter without giving its signed list to the first installation.
+pub(crate) async fn contemporaneous_publishers(
+    w: &World,
+) -> (
+    Paykit,
+    Paykit,
+    Paykit,
+    std::sync::Arc<dyn pubky_dispatch_client::store::StateStore>,
+) {
+    let (wallet, mut shop, mut second, storage) = two_installations(w).await;
     for (publisher, offer) in [(&mut shop, "lno1first"), (&mut second, "lno1second")] {
         publisher
             .publish_list_to(wallet.identity(), offered(offer))
             .await
             .unwrap();
     }
-    assert_eq!(shop.app_id(), second.app_id());
     assert_eq!(published(&shop, &wallet).await[0].version.counter(), 1);
     assert_eq!(published(&second, &wallet).await[0].version.counter(), 2);
     (wallet, shop, second, storage)

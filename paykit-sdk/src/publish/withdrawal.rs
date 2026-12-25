@@ -10,7 +10,7 @@ use crate::send_holds::first_delivery_end;
 use crate::state::{key, StateKey, Tx};
 use crate::Paykit;
 use paykit_lib::bodies::PRIVATE_LIST_MAX_AGE_MS;
-use paykit_lib::records::UnknownMembers;
+use paykit_lib::records::{ListPublicationRecord, UnknownMembers};
 use paykit_lib::{Kind, ListVersion};
 use pubky_dispatch_client::app::{ReceiveReport, RecordApplication};
 use pubky_dispatch_core::ops::Condition;
@@ -99,6 +99,12 @@ impl ListReservation {
         self.predecessors.union(Payable::Until(expires))
     }
 
+    /// Whether this version was signed right after `prior`, no other installation of the app
+    /// having published one between them.
+    fn follows(&self, prior: &Self) -> bool {
+        self.generation == prior.generation && self.counter.checked_sub(1) == Some(prior.counter)
+    }
+
     /// Whether less than half of this nonempty list's lifetime is left at the service time
     /// `now` (Paykit wire 4.13, Renewal), `accepted` when its recipient accepted it. One of
     /// unknown delivery is never renewed: another version waits for the user (Paykit spec
@@ -178,21 +184,38 @@ impl Paykit {
         Ok(Some((0, UnknownMembers::default(), conditions)))
     }
 
-    /// Before a withdrawal, take back each version of its recipient's list that is still
-    /// queued: only one that may have left needs an empty version after it (Paykit spec 8.4,
-    /// "Withdrawing a list"). `newest` is the version signed last. What the client reports of
-    /// them is kept with it at once, since the recipient's counter may not be readable until
-    /// later. The host withdrew the list, so it is told of none of them.
-    pub(super) async fn take_back_lists(&mut self, newest: &mut ListReservation) -> Result<()> {
+    /// Take back versions of a recipient's list that are still queued. `newest` is the version
+    /// signed last.
+    ///
+    /// Before a withdrawal, without `replaced`, all of them: only one that may have left needs
+    /// an empty version after it (Paykit spec 8.4, "Withdrawing a list"). Once `newest` took
+    /// the place of `replaced`, each older one that can't have left: it is never sent, and no
+    /// deadline would end it (Dispatch spec 11). One that may have left keeps its delivery.
+    /// What a restore holds is decided with the other messages it held (Paykit spec 7.2).
+    ///
+    /// What the client reports of them is kept with `newest` at once, since the recipient's
+    /// counter may not be readable until later. The host withdrew or replaced them, so it is
+    /// told of none.
+    pub(super) async fn take_back_lists(
+        &mut self,
+        newest: &mut ListReservation,
+        replaced: Option<&ListReservation>,
+    ) -> Result<()> {
         let mut taken = BTreeSet::new();
         for queued in self.app.queued_messages(BACKUP_NAME).await? {
-            if queued.to == newest.recipient
-                && queued.kind == Kind::PrivatePaymentList.as_str()
-                && self
-                    .app
-                    .withdraw_message(BACKUP_NAME, &queued.msg_id)
-                    .await?
+            if queued.to != newest.recipient
+                || queued.kind != Kind::PrivatePaymentList.as_str()
+                || queued.restore_held
             {
+                continue;
+            }
+            let id = &queued.msg_id;
+            let withdrawn = if replaced.is_none() {
+                self.app.withdraw_message(BACKUP_NAME, id).await?
+            } else {
+                *id != newest.id && self.app.withdraw_unsent_message(BACKUP_NAME, id).await?
+            };
+            if withdrawn {
                 taken.insert(queued.msg_id);
             }
         }
@@ -222,11 +245,31 @@ impl Paykit {
         }
         // Each version has a counter of its own, from 1 on in the first generation, whichever
         // copy of the app reserved it. A later generation's counter tells of none before it.
-        if newest.generation == 1 && newest.counter == unsent {
+        let signed = unsent.saturating_add(u64::from(replaced.is_some()));
+        if newest.generation == 1 && newest.counter == signed {
             newest.predecessors = Payable::NeverSent;
+        } else if let Some(prior) =
+            replaced.filter(|prior| taken.contains(&prior.id) && newest.follows(prior))
+        {
+            newest.predecessors = prior.predecessors;
         }
         tx.put(&key::list_reservation(&newest.recipient), newest)?;
         self.local_commit(tx).await
+    }
+
+    /// Take back what `issue`, just recorded in the place of `prior`, leaves queued of the
+    /// older versions.
+    pub(super) async fn take_back_replaced(
+        &mut self,
+        prior: &ListReservation,
+        issue: &ListPublicationRecord,
+    ) -> Result<()> {
+        let at = key::list_reservation(&issue.recipient);
+        let newest = self.local_get::<ListReservation>(&at).await?;
+        if let Some(mut newest) = newest.filter(|newest| newest.matches(issue)) {
+            self.take_back_lists(&mut newest, Some(prior)).await?;
+        }
+        Ok(())
     }
 
     pub(super) async fn retire_obsolete_withdrawal(
@@ -556,6 +599,19 @@ pub(super) mod tests {
         assert_eq!(prior.payable_after(Some(DAY)), Payable::Until(31 * DAY));
         prior.predecessors = Payable::Unknown;
         assert_eq!(prior.payable_after(Some(DAY)), Payable::Unknown);
+    }
+
+    #[test]
+    fn test_withdrawal_version_follows_the_one_signed_right_before_it() {
+        let version = |generation, counter| {
+            let mut issue = issue(Payable::NeverSent);
+            (issue.generation, issue.counter) = (generation, counter);
+            issue
+        };
+        assert!(version(2, 4).follows(&version(2, 3)));
+        for (generation, counter) in [(2, 2), (2, 4), (2, 5), (1, 3)] {
+            assert!(!version(2, 4).follows(&version(generation, counter)));
+        }
     }
 
     #[test]

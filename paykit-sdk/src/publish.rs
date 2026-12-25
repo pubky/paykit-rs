@@ -1488,7 +1488,7 @@ impl Paykit {
             // After a restore the empty version always goes, and what the backup carried is
             // decided with the other messages it did (Paykit spec 7.2).
             if recipient.withdraw && !recipient.await_repeat_time {
-                self.take_back_lists(issue).await?;
+                self.take_back_lists(issue, None).await?;
             }
             if issue.delivery == FirstDelivery::Open
                 && recipient.answers.first(issue).is_none()
@@ -1534,8 +1534,12 @@ impl Paykit {
             self.local_put(&key::list_recipient(&recipient.recipient), &recipient)
                 .await?;
         }
-        // The list is recorded and queued: a try that failed is no failure of the host's call.
-        // The next flush makes it, and the next look at the list sees its acceptance.
+        // The list is recorded and queued: what fails from here on is no failure of the host's
+        // call. The next version takes back again what stays queued of the older ones, the next
+        // flush makes the try, and the next look at the list sees its acceptance.
+        if let Some(prior) = prior.as_ref() {
+            let _ = self.take_back_replaced(prior, &issue).await;
+        }
         if by == PublishedBy::Host {
             let _ = self.try_new_list(&mut recipient, &issue).await;
         }
