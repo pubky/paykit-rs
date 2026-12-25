@@ -19,7 +19,7 @@ use paykit_lib::{
 use paykit_lib::{Label, PaymentReference};
 use paykit_sdk::rail::FakeRail;
 use paykit_sdk::{AppScopes, Paykit, PaykitConfig, RequestDraft, RequestRef, RequestedScopes};
-use pubky_dispatch_client::app::RecordTarget;
+use pubky_dispatch_client::app::{PeerIdentity, RecordTarget};
 use pubky_dispatch_client::clock::{Clock, TestClock};
 use pubky_dispatch_client::store::{MemoryStore, StateStore};
 use pubky_dispatch_client::testing::{
@@ -367,6 +367,7 @@ pub async fn enrolled_wallet(
     let timer = Arc::new(TestTimer {
         clock: world.clock().clone(),
     });
+    paykit_sdk::send_before_return();
     let mut app = Box::pin(Paykit::join(
         world.app_env(storage),
         config,
@@ -405,17 +406,14 @@ pub async fn receive_message(wallet: &mut Paykit, msg_id: &str) {
 /// `app` reads the `identity.json` of `peer` now, so its next read of the feed judges their
 /// messages by it. A read that has to look them up first goes over the feed twice.
 pub async fn look_up(app: &mut Paykit, peer: [u8; 32]) {
-    let app = app.app_mut();
-    if let Some(ask) = app.recipient_lookup(&peer).await.unwrap() {
-        let _ = app.take_recipient(ask.ask().await).await.unwrap();
-    }
+    app.app_mut().identity_of(&peer, false).await.unwrap();
 }
 
 /// One turn of a host's loop: a receive, then flushes until each queued message had its try,
 /// which send the Private Payment Lists the receive queued. Returns the receive's summary.
 pub async fn receive_and_send(app: &mut Paykit) -> paykit_sdk::ReceiveSummary {
     let summary = app.receive(None).await.unwrap();
-    while app.flush().await.unwrap() {}
+    app.flush().await.unwrap();
     summary
 }
 
@@ -463,15 +461,15 @@ pub struct World {
     pub competing: std::sync::Mutex<std::collections::BTreeMap<[u8; 32], Vec<u8>>>,
 }
 
-/// The host's timer in the tests: its sleep moves the test clock on and resolves at once.
+/// The host's timer in the tests: its sleep moves the test clock on and resolves once polled.
 pub struct TestTimer {
     pub clock: Arc<TestClock>,
 }
 
 impl paykit_sdk::Timer for TestTimer {
     fn sleep(&self, ms: u64) -> pubky_dispatch_client::transport::BoxFuture<'static, ()> {
-        self.clock.advance_ms(ms);
-        Box::pin(async {})
+        let clock = Arc::clone(&self.clock);
+        Box::pin(async move { clock.advance_ms(ms) })
     }
 }
 
@@ -607,6 +605,7 @@ impl World {
         signer: &TestSigner,
         store: Arc<dyn StateStore>,
     ) -> pubky_dispatch_client::app::AppEnv {
+        paykit_sdk::send_before_return();
         signer.env_with(store, Arc::clone(&self.router) as Arc<dyn Transport>)
     }
 
@@ -1277,6 +1276,18 @@ pub fn recorded_settlement(
     let id = paykit_sdk::rail::fake_settlement_id(&proof.proof).unwrap();
     let id = paykit_lib::SettlementId::new(id).unwrap();
     Some(paykit_lib::records::RecordedSettlement::Named(id))
+}
+
+/// The copy of `peer`'s `identity.json` once its Homeserver was read if a read is due, or
+/// with `refresh`; its Dispatch isn't asked.
+pub async fn homeserver_copy(app: &mut Paykit, peer: &[u8; 32], refresh: bool) -> PeerIdentity {
+    let app = app.app_mut();
+    let mut lookup = app.begin_identity_lookup(peer, refresh).await.unwrap();
+    if lookup.identity.is_none() {
+        let answer = lookup.ask.unwrap().ask().await;
+        lookup = app.continue_identity_lookup(answer).await.unwrap();
+    }
+    lookup.identity.unwrap()
 }
 
 /// Bob sends alice a request from `shop`; alice's `wallets` receive it. Returns the request.

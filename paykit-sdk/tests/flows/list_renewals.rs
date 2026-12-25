@@ -258,7 +258,8 @@ async fn test_list_request_is_answered_only_by_the_copy_that_published_last() {
     let backup = shop.backup().await.unwrap();
     let mut other = replaced_by_another_copy(&w, &mut shop, &backup, payer).await;
     ask_shop(&w, &shop, None);
-    receive_and_send(&mut shop).await;
+    // Both read it before either moves the cursor they share.
+    shop.receive(None).await.unwrap();
     receive_and_send(&mut other).await;
     receive_and_send(&mut shop).await;
     assert_eq!(

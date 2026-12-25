@@ -1253,7 +1253,7 @@ impl Paykit {
                 request,
             });
         }
-        // The request is recorded and queued: a try to deliver it now that fails leaves it
+        // The request is recorded and queued: whatever keeps it from being sent now leaves it
         // queued for the next flush, and the call still reports it sent, so the caller
         // doesn't send a second request.
         Ok(SentRequest {
@@ -1263,10 +1263,10 @@ impl Paykit {
         })
     }
 
-    /// Where `msg_id`, recorded and queued, is once a try to deliver it now is made: a try
-    /// that fails leaves it queued for the next flush, and the call still reports it sent,
-    /// so the caller doesn't send a second message. So does a store that can't say now how
-    /// far it got: the message is queued, and [`Paykit::message_delivery`] says it later.
+    /// Have `msg_id`, recorded and queued, sent right after the call, and answer where it is
+    /// now. One that can't be sent now stays queued for the next flush, and the call still
+    /// reports it sent, so the caller doesn't send a second message. So does a store that can't
+    /// say now how far it got: [`Paykit::message_delivery`] says it later.
     pub(crate) async fn delivered(&mut self, msg_id: &str) -> MessageDelivery {
         let delivery = match self.send_message(msg_id).await {
             Ok(Some(delivery)) => Some(delivery),
@@ -1295,10 +1295,12 @@ impl Paykit {
         Ok(self.app.delivery(msg_id).await?.map(MessageDelivery::of))
     }
 
-    /// Try the queued message `msg_id` once now, however long [`Paykit::flush`] leaves it
-    /// alone, and answer where it is then, as [`Paykit::message_delivery`] does. A message
-    /// refused as not admitted or not current is tried by every flush only for
-    /// [`pubky_dispatch_client::app::UNDELIVERABLE_QUICK_MS`], and seldom after that.
+    /// Have the queued message `msg_id` tried once now, however long [`Paykit::flush`] leaves
+    /// it alone: one refused as not admitted or not current is tried by every flush only for
+    /// [`pubky_dispatch_client::app::UNDELIVERABLE_QUICK_MS`], and seldom after that. The call
+    /// asks no contact's server: the message goes with the steps the host makes next
+    /// ([`Paykit::work_due`]). It answers where the message stood before that try, as
+    /// [`Paykit::message_delivery`] does.
     ///
     /// Call it only for a message somebody waits for, such as a request whose payment window
     /// is open. A shop's server may call it repeatedly for such a request until the buyer's
@@ -1307,21 +1309,20 @@ impl Paykit {
     /// to that contact's Dispatch. Don't call it for every queued message: the flushes try
     /// those.
     ///
-    /// It sends nothing of a message accepted or failed already, or one whose batch the
-    /// client still keeps, and answers so. A message held, such as one to a contact blocked
+    /// It is for a message's first delivery. A re-send goes only while the copy of the deny
+    /// list is fresh, and nothing reads that list for this call: with an old copy the re-send
+    /// waits for the next [`Paykit::flush`] (Paykit spec 8.1).
+    ///
+    /// Nothing is sent of a message accepted or failed already, or one whose batch the client
+    /// still keeps, and the call answers so. A message held, such as one to a contact blocked
     /// since, stays queued (Paykit spec 8.1, "Messages already queued"). `None` is as for
     /// [`Paykit::message_delivery`].
-    ///
-    /// A host that sends apart ([`Paykit::send_apart`]) gets no try from this call: it notes
-    /// the message for the contact's [`crate::Sending`] ([`Paykit::take_sendings`],
-    /// [`Paykit::sending_to`]), and answers where the message stood before that try.
     ///
     /// # Errors
     ///
     /// [`crate::Refusal::AppRemoved`] in a removed app; a certificate Paykit refuses; after a
     /// restore, the first read's failure or the Dispatch client's `NotNow` refusal while that
-    /// read can't settle yet; a store failure or an alarm. A try that doesn't deliver the
-    /// message is no error.
+    /// read can't settle yet; a store failure or an alarm.
     pub async fn retry_delivery(&mut self, msg_id: &str) -> Result<Option<MessageDelivery>> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
@@ -4515,8 +4516,8 @@ impl Paykit {
         if held {
             return Ok((msg_id, None));
         }
-        // The answer is recorded and queued: it goes whatever a try to deliver it now gives,
-        // so no failure from here on is the call's error. A rejection's or cancellation's
+        // The answer is recorded and queued: whatever keeps it from being sent now, it goes
+        // later, so no failure from here on is the call's error. A rejection's or cancellation's
         // delivery is judged on a fresh copy of the deny list, which the time spent recording
         // it may have aged (Paykit spec 8.1, "Messages already queued"); without one it waits.
         let fresh = answer == Answer::Accept || self.refresh_lists_when_due().await.is_ok();

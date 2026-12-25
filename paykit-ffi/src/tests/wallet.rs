@@ -10,9 +10,9 @@ use paykit_lib::{
     Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
     PaymentReference,
 };
-use paykit_sdk::{AppScopes, Paykit, RequestDestination, RequestDraft};
+use paykit_sdk::{AppScopes, Paykit, PaykitError, RequestDestination, RequestDraft};
 use pubky_dispatch_client::{
-    app::{HistoryHomeserver, HomeserverReader, HomeserverWriter},
+    app::{AppEnv, HistoryHomeserver, HomeserverReader, HomeserverWriter},
     store::MemoryStore,
     testing::TestIdentity,
 };
@@ -20,7 +20,7 @@ use pubky_dispatch_core::records::AuthRequest;
 use pubky_dispatch_harness::parties::Asking;
 use pubky_dispatch_harness::{Backend, World};
 use std::{collections::BTreeMap, sync::atomic::Ordering};
-use std::{error::Error, path::Path, sync::Arc};
+use std::{error::Error, path::Path, sync::Arc, time::Duration};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -227,7 +227,7 @@ impl NativeWallet {
         if first.senders_awaited == 0 {
             return Ok(first);
         }
-        self.senders.finish_all().await;
+        self.senders.finish_all(Duration::MAX).await;
         let mut report = Box::pin(self.receive()).await?;
         report.events.splice(..0, first.events);
         report.applied.splice(..0, first.applied);
@@ -374,6 +374,19 @@ pub(super) async fn joined(
     scopes: AppScopes,
     config: paykit_sdk::PaykitConfig,
 ) -> TestResult<(TestIdentity, Paykit)> {
+    let (owner, wallet, _) =
+        Box::pin(joined_with_signer(world, host, name, scopes, config)).await?;
+    Ok((owner, wallet))
+}
+
+/// As [`joined`], with the identity's signer.
+pub(super) async fn joined_with_signer(
+    world: &World,
+    host: &WalletHost,
+    name: &str,
+    scopes: AppScopes,
+    config: paykit_sdk::PaykitConfig,
+) -> TestResult<(TestIdentity, Paykit, pubky_dispatch_signer::Signer)> {
     let owner = world.identity(name)?;
     let mut signer = Box::pin(signer::serving(world, name)).await?;
     let scopes = scopes.build()?;
@@ -390,7 +403,7 @@ pub(super) async fn joined(
     ))
     .await?;
     signer.claim_delivered(&approved.request).await?;
-    Ok((owner, wallet))
+    Ok((owner, wallet, signer))
 }
 
 async fn payment(
@@ -1006,12 +1019,27 @@ async fn journey(world: &World) -> TestResult {
     assert_eq!(account.count(), 0);
     Box::pin(payment(world, root.path(), &env, reopened, &account, id)).await
 }
+
+/// The app of a wallet that a journey opens itself. It sends as every wallet does, not as the
+/// apps the journeys open beside the wallets ([`run`]).
+pub(super) async fn load_app(
+    host: &WalletHost,
+    env: AppEnv,
+    id: [u8; 16],
+) -> Result<Paykit, PaykitError> {
+    let mut app = host.load_app(env, id).await?;
+    app.send_apart(true);
+    Ok(app)
+}
+
 /// Run `journey` on a fresh `backend` world, on a thread of the journeys' stack budget
 /// ([`super::JOURNEY_STACK_BYTES`]).
 pub(super) fn run(backend: Backend, journey: impl AsyncFn(&World) -> TestResult + Send + 'static) {
     let thread = std::thread::Builder::new()
         .stack_size(super::JOURNEY_STACK_BYTES)
         .spawn(move || {
+            // The other side's app, opened here. The wallets run on their own threads.
+            paykit_sdk::send_before_return();
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()

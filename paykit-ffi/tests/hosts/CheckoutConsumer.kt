@@ -61,10 +61,17 @@ internal open class CheckoutMethod(private val ledger: File) : ReceiptReader() {
 }
 
 // Read until the feed is done and every record the app's scopes read is listed (Paykit spec 6).
+// A message whose sender is still looked up comes with the receive after that: a flush ends
+// once the look-ups did. One that failed holds this up no longer.
 internal suspend fun NativeWallet.finishReceive() {
+    var lookedUp = false
     repeat(8) {
         val report = receive()
-        if (!report.more && report.recordsUnlisted == null) return
+        if (!report.more && report.recordsUnlisted == null) {
+            if (report.sendersAwaited == 0u || lookedUp) return
+            flush()
+            lookedUp = true
+        }
     }
     error("wallet did not complete its feed")
 }
@@ -187,7 +194,7 @@ private suspend fun restoreCheckout(
                 check(wallet.paymentOutcomes().contains(paid))
                 wallet.acknowledgePaymentOutcome(paid)
                 check(wallet.paymentOutcomes().none { it == paid })
-                while (wallet.flush()) Unit
+                wallet.flush()
                 val receipt = fixture.confirmPayment(original)
                 wallet.finishReceive()
                 val paidReceipt = wallet.requestReceipts(original).single()
@@ -400,7 +407,7 @@ private fun driveCheckout(recovery: CheckoutReview, restore: String? = null) = r
                             fixture.markDivergent(enrolled.appId, old.record)
                             payer = host.load(enrolled.appId)
                         }
-                        while (payer.flush()) Unit
+                        payer.flush()
                         val receipt = fixture.confirmPayment(request)
                         payer.finishReceive()
                         shown?.let { old ->

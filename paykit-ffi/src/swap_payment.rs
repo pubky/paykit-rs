@@ -15,10 +15,10 @@ use crate::{
     fixed, Amount, BillingPeriod, NativeWallet, PaymentOptions, PaymentOutcome, PaymentResult,
     RequestId, SwapWrite, WalletError,
 };
-use paykit_lib::{AttemptId, PaymentAmount};
+use paykit_lib::{periods::PeriodRef, AttemptId, PaymentAmount};
 use paykit_sdk::{
     orphan_floor_s, CommitOutcome, HistoryWork, NotNowReason, PayOptions, PayOutcome, Paykit,
-    PaymentView, Rail, RailDeclaration, Stage, StagedAttempt, UnrequestedPayment,
+    PaymentView, Rail, RailDeclaration, RequestRef, Stage, StagedAttempt, UnrequestedPayment,
     PRE_HANDOFF_BUDGET_MS,
 };
 use pubky_dispatch_client::app::{
@@ -211,6 +211,8 @@ impl NativeWallet {
                 if app.app().reconcile_mode() {
                     return Err(reconciling());
                 }
+                let (payee, request, period, options) = payment.pays();
+                app.look_payee_up(payee, request, period, options).await?;
                 app.read_first_after_restore().await?;
                 let provider = other_identity(app, &pubky_id(&quote.from))?;
                 if quote.to != app.app().identity() {
@@ -588,13 +590,10 @@ const AWAITS_RECOVERY: &str = "the swap's record waits for its recovery";
 const AWAITS_THE_USER: &str = "the swap's record is disputed until the user resolves it";
 
 /// A [`SwapPayment`], checked against the endpoint the quote delivers to.
+#[derive(Clone)]
 enum Opening {
-    Request(paykit_sdk::RequestRef, PayOptions),
-    Period(
-        paykit_sdk::RequestRef,
-        paykit_lib::periods::PeriodRef,
-        PayOptions,
-    ),
+    Request(RequestRef, PayOptions),
+    Period(RequestRef, PeriodRef, PayOptions),
     WithoutRequest(UnrequestedPayment),
 }
 
@@ -605,6 +604,22 @@ impl Opening {
             Self::Request(request, _) => Some(HistoryWork::before(*request, None)),
             Self::Period(request, period, _) => Some(HistoryWork::before(*request, Some(*period))),
             Self::WithoutRequest(_) => None,
+        }
+    }
+
+    /// Whom it pays, for which request and period, with which options.
+    fn pays(
+        &self,
+    ) -> (
+        &[u8; 32],
+        Option<&RequestRef>,
+        Option<&PeriodRef>,
+        &PayOptions,
+    ) {
+        match self {
+            Self::Request(id, options) => (&id.payee, Some(id), None, options),
+            Self::Period(id, period, options) => (&id.payee, Some(id), Some(period), options),
+            Self::WithoutRequest(payment) => (&payment.payee, None, None, &payment.options),
         }
     }
 

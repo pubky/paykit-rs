@@ -51,59 +51,56 @@ impl NativeWallet {
     }
 }
 
-/// How one turn with the wallet went on the way to a call of the user's.
-enum Turn<T, F> {
-    /// The call was made.
-    Made(T),
-    /// This has to be read at the Homeserver first.
-    Read(HistoryWork, HistoryStep, F),
-}
-
 impl NativeWallet {
     fn history(&self) -> std::sync::MutexGuard<'_, Option<HistoryWork>> {
         self.history.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Run `call`, what the user does with a request or a Billing Period, once the history files
-    /// that may hold a payment or a stop of it were read by `work` (Paykit spec 6.1, "Not
-    /// here"). They are read without the wallet, for at most [`HOST_CALL_LIMIT`] in all: what
-    /// wasn't read by then the wallet can't tell of, and `call` judges it so. With nothing to
-    /// read, or no work, `call` runs at once in the same turn.
+    /// Run `call`, what the user does with a request or a Billing Period, once `work` read what
+    /// it is about ([`Self::look_up`]).
     pub(crate) async fn once_looked_up<T, F>(
         &self,
         work: impl Into<Option<HistoryWork>>,
-        mut call: F,
+        call: F,
     ) -> Result<T, WalletError>
     where
         T: Send + 'static,
-        F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
+        F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<T, WalletError>>
+            + Clone
+            + Send
+            + 'static,
     {
-        let Some(mut work) = work.into() else {
-            return self.with_wallet(call).await;
-        };
+        if let Some(work) = work.into() {
+            self.look_up(work).await?;
+        }
+        self.with_payee(call).await
+    }
+
+    /// Have `work` read the history files that may hold a payment or a stop of what the user is
+    /// about to act on (Paykit spec 6.1, "Not here"). They are read without the wallet, for at
+    /// most [`HOST_CALL_LIMIT`] in all: what wasn't read by then the wallet can't tell of, and
+    /// the call that follows judges it so.
+    pub(crate) async fn look_up(&self, mut work: HistoryWork) -> Result<(), WalletError> {
         let until = Instant::now() + HOST_CALL_LIMIT;
         let mut answer = None;
         loop {
             let turn = self.with_wallet(move |app| {
                 Box::pin(async move {
-                    match next_step(app, &mut work, answer).await {
-                        Some(step) => Ok(Turn::Read(work, step, call)),
-                        None => call(app).await.map(Turn::Made),
-                    }
+                    let step = next_step(app, &mut work, answer).await;
+                    Ok(step.map(|step| (work, step)))
                 })
             });
-            let step;
-            (work, step, call) = match turn.await? {
-                Turn::Made(told) => return Ok(told),
-                Turn::Read(work, step, call) => (work, step, call),
+            let Some((kept, step)) = turn.await? else {
+                return Ok(());
             };
+            work = kept;
             let home = self.home.clone();
             answer = runtime::run_while_waited(move || async move {
                 Ok(timeout_at(until, step.run(home.as_ref())).await.ok())
             })
             .await?;
             if answer.is_none() {
-                return self.with_wallet(call).await;
+                return Ok(());
             }
         }
     }

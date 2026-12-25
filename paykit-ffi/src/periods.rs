@@ -244,7 +244,7 @@ impl TryFrom<AcceptOptions> for paykit_sdk::AcceptOptions {
 }
 
 /// The price authorized by the wallet's own recurring-payment policy (Paykit spec 7.2, 8.2).
-#[derive(uniffi::Enum)]
+#[derive(Clone, uniffi::Enum)]
 pub enum PeriodPriceChoice {
     /// Pay in the requested asset at the requested amount (Paykit spec 8.2).
     RequestedAmount,
@@ -489,7 +489,8 @@ impl NativeWallet {
     ) -> Result<SentMessage, WalletError> {
         let request = id.try_into()?;
         let options = options.map(TryInto::try_into).transpose()?;
-        self.send_once_looked_up(HistoryWork::before(request, None), move |app| {
+        self.look_up(HistoryWork::before(request, None)).await?;
+        self.send_with_wallet(move |app| {
             Box::pin(async move {
                 let sent = match options {
                     Some(options) => app.accept_subscription_with(&request, options).await?,
@@ -511,7 +512,8 @@ impl NativeWallet {
     ) -> Result<SentMessage, WalletError> {
         let request = id.try_into()?;
         let allowance = fixed(allowance, "allowance")?;
-        self.send_once_looked_up(HistoryWork::before(request, None), move |app| {
+        self.look_up(HistoryWork::before(request, None)).await?;
+        self.send_with_wallet(move |app| {
             Box::pin(async move {
                 Ok(app
                     .accept_subscription_under_allowance(&request, &allowance)

@@ -26,6 +26,12 @@ use crate::common::{
     btc, draft, endpoint, list_version, request_from, store, FinishRestore, World, HOUR_MS,
 };
 
+/// The row the client writes for `value`, at the version of its store.
+pub(crate) fn client_row(value: serde_json::Value) -> Vec<u8> {
+    let version = pubky_dispatch_client::app::SCHEMA_VERSION;
+    serde_json::to_vec(&serde_json::json!({ "v": version, "d": value })).unwrap()
+}
+
 /// Set (`on`) or clear the client's flag that the latest view of `record` shows it divergent,
 /// in the namespace of `app` on `store`.
 pub fn set_divergent(store: &Arc<dyn StateStore>, app: &Paykit, record: &[u8; 32], on: bool) {
@@ -44,7 +50,7 @@ pub(crate) fn set_divergent_for(
     let mut batch = WriteBatch::new();
     if on {
         batch
-            .put(&ns, key.into_bytes(), br#"{"v":5,"d":null}"#.to_vec())
+            .put(&ns, key.into_bytes(), client_row(().into()))
             .unwrap();
         needs_care(store, app_id, record);
     } else {
@@ -79,14 +85,9 @@ pub(crate) fn needs_care(store: &Arc<dyn StateStore>, app_id: &[u8; 16], record:
             .unwrap()
     });
     let mut batch = WriteBatch::new();
-    let value = |d: serde_json::Value| serde_json::json!({ "v": 5, "d": d }).to_string();
-    batch.put(&ns, row, value(().into()).into_bytes()).unwrap();
+    batch.put(&ns, row, client_row(().into())).unwrap();
     batch
-        .put(
-            &ns,
-            list.into_bytes(),
-            value((count + 1).into()).into_bytes(),
-        )
+        .put(&ns, list.into_bytes(), client_row((count + 1).into()))
         .unwrap();
     store.commit(batch).unwrap();
 }

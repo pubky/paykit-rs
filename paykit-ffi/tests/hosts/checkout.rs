@@ -1038,9 +1038,13 @@ async fn show_divergent(
         .ok_or(StoreError::Corrupt)?;
     let list = format!("rcare/{collection}");
     let row = format!("{list}/{name}");
-    let none = br#"{"v":5,"d":null}"#;
+    let version = pubky_dispatch_client::app::SCHEMA_VERSION;
+    let none = serde_json::json!({ "v": version, "d": null }).to_string();
     session
-        .put(format!("rcdiv/{name}").as_bytes(), none.to_vec())
+        .put(
+            format!("rcdiv/{name}").as_bytes(),
+            none.clone().into_bytes(),
+        )
         .await?;
     if session.get(row.as_bytes()).await?.is_some() {
         return Ok(());
@@ -1052,8 +1056,8 @@ async fn show_divergent(
             .and_then(|count| count["d"].as_u64())
             .ok_or(StoreError::Corrupt)?,
     };
-    session.put(row.as_bytes(), none.to_vec()).await?;
-    let count = serde_json::json!({ "v": 5, "d": count + 1 });
+    session.put(row.as_bytes(), none.into_bytes()).await?;
+    let count = serde_json::json!({ "v": version, "d": count + 1 });
     session
         .put(list.as_bytes(), count.to_string().into_bytes())
         .await

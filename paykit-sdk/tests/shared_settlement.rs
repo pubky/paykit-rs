@@ -59,6 +59,7 @@ async fn setup_identity(world: &World, name: &str, origin: &str) -> TestResult<S
 
 async fn signer_on(world: &World, name: &str, origin: &str) -> TestResult<Signer> {
     let identity = world.identity(name)?;
+    paykit_sdk::send_before_return();
     let mut env = world.signer_env(&identity, Arc::new(MemoryStore::new()))?;
     env.protocols = Protocols::new(vec![Arc::new(paykit_lib::signer::PaykitProtocol)])?;
     let mut signer = Signer::create(env, world.keyring(&identity)?, origin).await?;

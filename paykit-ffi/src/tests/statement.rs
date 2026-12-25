@@ -4,7 +4,7 @@ use super::{
     method::Account,
     payee::invalid,
     refusal::categorized,
-    wallet::{enrolled_payer, run},
+    wallet::{enrolled_payer, load_app, run},
 };
 use crate::{fixed, NativeWallet, StorageError, WalletError, WalletHost};
 use pubky_dispatch_client::{
@@ -250,7 +250,7 @@ pub(super) async fn reopen_faulty(
             let store = Arc::new(FaultStore::new(env.store.store().clone(), fault));
             *slot.lock().unwrap() = Some(Arc::clone(&store));
             env.store = StoreHandle::new(store);
-            Ok(host.load_app(env, id).await?)
+            Ok(load_app(host, env, id).await?)
         })
         .await?;
     let store = slot.lock().unwrap().take().ok_or("no store was opened")?;

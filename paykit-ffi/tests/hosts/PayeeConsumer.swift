@@ -120,7 +120,7 @@ private func checkSentRequest(fixture: CheckoutFixture, wallet: NativeWallet, dr
                                     requestHashes: [id.requestHash])
     let resend = try await wallet.requestResend(counterparty: peer, selection: selection)
     precondition(UUID(uuidString: resend) != nil && resend != cancellation)
-    while try await wallet.flush() {}
+    try await wallet.flush()
     let resent = try await wallet.messageDelivery(msgId: resend)
     guard case .accepted? = resent else { preconditionFailure("resend request was not delivered") }
 

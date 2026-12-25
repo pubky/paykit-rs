@@ -3,7 +3,10 @@ use crate::senders::{Senders, Sent};
 use crate::{
     fixed, runtime, MethodOutcome, PaymentDecision, PaymentResult, WalletError, WalletHost,
 };
-use paykit_sdk::{AppEnv, HistoryWork, Paykit, PaykitError, PaykitProtocol, PaymentView, Stage};
+use paykit_sdk::{
+    AppEnv, HistoryWork, PayeeLookUp, PayeeTurn, Paykit, PaykitError, PaykitProtocol, PaymentView,
+    Stage,
+};
 use pubky_dispatch_client::app::{
     AppError, HistoryHomeserver, LeaveMode, LeaveReport, Protocol, ProtocolSet, Refusal,
     UserConfirmed,
@@ -43,10 +46,12 @@ type SeenRecords = HashMap<([u8; 32], [u8; 16]), (u64, [u8; 32])>;
 /// The wallet's worker, a task on the bindings' runtime, owns the SDK value and runs one
 /// call at a time in the order the calls arrive. A host thread only waits for the answer.
 /// A host that stops waiting (a cancelled coroutine, a dropped future) stops only its wait:
-/// the call runs to its end, and its effect is in the store for the next read.
+/// the call runs to its end, and its effect is in the store for the next read. Only a call
+/// that still waits for a payee's servers, before it wrote anything, ends there.
 ///
 /// A call queues its messages, and each contact's go on their own, so a contact that can't be
-/// reached holds up neither the call nor a message to another ([`NativeWallet::flush`]).
+/// reached holds up neither the call nor a message to another ([`NativeWallet::flush`]). A
+/// preview or a payment asks the payee's servers while the worker is free for other calls.
 #[derive(uniffi::Object)]
 pub struct NativeWallet {
     /// Fixed while the wallet is open, so read once, at the opening.
@@ -78,7 +83,7 @@ pub struct NativeWallet {
 
 impl NativeWallet {
     pub(crate) fn opened(
-        mut app: Paykit,
+        app: Paykit,
         rail: Arc<crate::HostRail>,
         transport: Arc<dyn Transport>,
         home: Arc<dyn HistoryHomeserver>,
@@ -93,7 +98,6 @@ impl NativeWallet {
         let closing = watch::Sender::new(false);
         let (senders, turns) = Senders::new(closing.subscribe());
         let work_senders = senders.clone();
-        app.send_apart();
         let (app_id, identity) = (app.app_id(), app.identity());
         runtime::spawn(async move {
             let queues = (queue, turns);
@@ -138,20 +142,50 @@ impl NativeWallet {
         self.run(call, true).await
     }
 
-    /// [`Self::with_wallet`] for a payment. The refusal of a removed app is the payment's
+    /// [`Self::with_wallet`] for a call that may need something of a payee: the call runs anew
+    /// after each time their servers were asked, which the worker doesn't wait for, and only
+    /// its last turn writes ([`Paykit::payee_turn`]).
+    pub(crate) async fn with_payee<T, F>(&self, call: F) -> Result<T, WalletError>
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<T, WalletError>>
+            + Clone
+            + Send
+            + 'static,
+    {
+        let mut look_up = PayeeLookUp::default();
+        loop {
+            let call = call.clone();
+            let turn = self.with_wallet(move |app| {
+                Box::pin(async move {
+                    match app.payee_turn(look_up, call).await {
+                        PayeeTurn::Ask(ask) => Ok(PayeeTurn::Ask(ask)),
+                        PayeeTurn::Done(told) => told.map(PayeeTurn::Done),
+                    }
+                })
+            });
+            look_up = match turn.await? {
+                PayeeTurn::Ask(ask) => self.senders.ask_payee(ask).await?,
+                PayeeTurn::Done(told) => return Ok(told),
+            };
+        }
+    }
+
+    /// [`Self::with_payee`] for a payment. The refusal of a removed app is the payment's
     /// answer, as every refusal of the SDK is, whether this call found the removal or an
     /// earlier one did.
     pub(crate) async fn pay_with_wallet<F>(&self, call: F) -> Result<PaymentResult, WalletError>
     where
         F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<PaymentResult, WalletError>>
+            + Clone
             + Send
             + 'static,
     {
-        removed_as_answer(self.with_wallet(call).await)
+        removed_as_answer(self.with_payee(call).await)
     }
 
     /// [`Self::pay_with_wallet`] for a payment the user starts, once `work` read what the history
-    /// files hold of it ([`Self::once_looked_up`]).
+    /// files hold of it ([`Self::look_up`]).
     pub(crate) async fn pay_by_hand<F>(
         &self,
         work: HistoryWork,
@@ -159,6 +193,7 @@ impl NativeWallet {
     ) -> Result<PaymentResult, WalletError>
     where
         F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<PaymentResult, WalletError>>
+            + Clone
             + Send
             + 'static,
     {
@@ -183,38 +218,33 @@ impl NativeWallet {
         T: Sent + Send + 'static,
         F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
     {
-        self.tried(self.with_wallet(with_sending(call)).await?)
-            .await
+        let senders = self.senders.clone();
+        let sent = self.with_wallet(move |app| noting_the_try(app, senders, call));
+        self.sent(sent.await?).await
     }
 
-    /// [`Self::send_with_wallet`], once the history files that `work` names were read
-    /// ([`Self::once_looked_up`]).
-    pub(crate) async fn send_once_looked_up<T, F>(
-        &self,
-        work: HistoryWork,
-        call: F,
-    ) -> Result<T, WalletError>
+    /// [`Self::send_with_wallet`] for a call that may need something of a payee.
+    pub(crate) async fn send_with_payee<T, F>(&self, call: F) -> Result<T, WalletError>
     where
         T: Sent + Send + 'static,
-        F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
+        F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<T, WalletError>>
+            + Clone
+            + Send
+            + 'static,
     {
-        let sent = self.once_looked_up(work, with_sending(call)).await?;
-        self.tried(sent).await
+        let senders = self.senders.clone();
+        let sent = self.with_payee(move |app| noting_the_try(app, senders, call));
+        self.sent(sent.await?).await
     }
 
-    /// The answer `sent` once its message, queued for `to`, was tried.
-    async fn tried<T: Sent>(
-        &self,
-        (mut sent, to): (T, Option<[u8; 32]>),
-    ) -> Result<T, WalletError> {
-        if let Some(to) = to {
-            self.senders.finish(to).await;
-            let (msg_id, delivery) = sent.message();
-            // It is queued, whatever this read says: an error here would have the host send it
-            // twice.
-            if let Ok(Some(now)) = self.message_delivery(msg_id.into()).await {
-                *delivery = now;
-            }
+    /// Wait for the try of the message `sent`.
+    async fn sent<T: Sent>(&self, (mut sent, tried): SentTry<T>) -> Result<T, WalletError> {
+        self.senders.wait_for(tried).await;
+        let (msg_id, delivery) = sent.message();
+        // It is queued, whatever this read says: an error here would have the host send it
+        // twice.
+        if let Ok(Some(now)) = self.message_delivery(msg_id.into()).await {
+            *delivery = now;
         }
         Ok(sent)
     }
@@ -261,6 +291,26 @@ fn removed_as_answer(
         }),
         told => told,
     }
+}
+
+/// What a call sent, with the end of its message's try.
+type SentTry<T> = (T, oneshot::Receiver<()>);
+
+/// What `call` sent, with the end of its message's try ([`Senders::tried`]).
+fn noting_the_try<'a, T, F>(
+    app: &'a mut Paykit,
+    senders: Senders,
+    call: F,
+) -> BoxFuture<'a, Result<SentTry<T>, WalletError>>
+where
+    T: Sent + Send + 'static,
+    F: for<'b> FnOnce(&'b mut Paykit) -> BoxFuture<'b, Result<T, WalletError>> + Send + 'static,
+{
+    Box::pin(async move {
+        let mut sent = call(app).await?;
+        let tried = senders.tried([sent.message().0.to_owned()].into());
+        Ok((sent, tried))
+    })
 }
 
 /// How far the wallet's app is with leaving the identity ([`NativeWallet::leave_dispatch`]).
@@ -367,27 +417,8 @@ pub(crate) fn journaled(answer: &MethodOutcome, entry: &PaymentView) -> bool {
     }
 }
 
-/// `call`, whose answer is about one message, with the identity that message still goes to.
-fn with_sending<T, F>(
-    call: F,
-) -> impl for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<(T, Option<[u8; 32]>), WalletError>>
-       + Send
-       + 'static
-where
-    T: Sent + Send + 'static,
-    F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
-{
-    move |app| {
-        Box::pin(async move {
-            let mut sent = call(app).await?;
-            let to = app.sending_to(sent.message().0);
-            Ok((sent, to))
-        })
-    }
-}
-
 /// `call` as a command of the worker, and its answer. The sends it leaves start before the
-/// answer goes, so a caller that waits for one finds it ([`Senders::finish`]).
+/// answer goes, so a caller that waits for one finds it ([`Senders::finish_all`]).
 pub(crate) fn job<T, F>(
     senders: Senders,
     call: F,

@@ -96,10 +96,17 @@ class CheckoutMethod: ReceiptReader, @unchecked Sendable {
 
 extension NativeWallet {
     /// Read until the feed is done and every record the app's scopes read is listed (Paykit spec 6).
+    /// A message whose sender is still looked up comes with the receive after that: a flush ends
+    /// once the look-ups did. One that failed holds this up no longer.
     func finishReceive() async throws {
+        var lookedUp = false
         for _ in 0..<8 {
             let report = try await receive()
-            if !report.more && report.recordsUnlisted == nil { return }
+            if !report.more && report.recordsUnlisted == nil {
+                if report.sendersAwaited == 0 || lookedUp { return }
+                try await flush()
+                lookedUp = true
+            }
         }
         preconditionFailure("wallet did not complete its feed")
     }
@@ -243,7 +250,7 @@ private func restoreCheckout(
         confirmed.confirmedRefusals = [confirmation]
         let decision = try await payer.payRequest(id: original, options: confirmed)
         guard case let .outcome(.paid(attempt, _)) = decision.decision else { preconditionFailure("restored wallet did not pay the confirmed request") }
-        while try await payer.flush() {}
+        try await payer.flush()
         let signed = try await fixture.confirmPayment(request: original)
         try await payer.finishReceive()
         let receipts = try await payer.requestReceipts(id: original)
@@ -566,7 +573,7 @@ private func driveCheckout(_ recovery: CheckoutReview, restore: String? = nil) a
         try await fixture.markDivergent(appId: enrolled.appId, record: shown.record)
         reopened = try await host.load(appId: enrolled.appId)
     }
-    while try await reopened.flush() {}
+    try await reopened.flush()
     let signed = try await fixture.confirmPayment(request: request)
     try await reopened.finishReceive()
     if let shown {
