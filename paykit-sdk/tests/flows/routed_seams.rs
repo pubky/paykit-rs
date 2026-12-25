@@ -2833,11 +2833,54 @@ async fn test_staged_calls_answer_resolved_after_another_app_resolved_the_attemp
 }
 
 #[tokio::test]
+async fn test_staged_attempt_not_marked_paid_by_its_own_user() {
+    // No payment started for an attempt that waits for its go-ahead, so the user can't mark it
+    // paid here: refused, with nothing written, on time or past its orphan age. It is still
+    // funded or ended as before (Paykit spec 7.2 step 1, "Waiting before the handoff").
+    for funded in [true, false] {
+        let w = World::new();
+        let (mut wallet, _shop, _request, attempt_id) =
+            waiting(&w, draft("0.35", w.clock.now_ms())).await;
+        let obligation = wallet.payments().await.unwrap()[0].obligation;
+        if !funded {
+            w.clock.advance_ms(2 * 86_400_000 + 60_000);
+        }
+        let applied = w.alice.dispatch().applied().len();
+        let done = paykit_sdk::Resolution::Done;
+        let refused = wallet
+            .resolve_attempt(&obligation, attempt_id, done, UserConfirmed::new())
+            .await
+            .unwrap_err();
+        assert!(usage_error(&refused), "{refused:?}");
+        assert_eq!(w.alice.dispatch().applied().len(), applied);
+        let entry = wallet.payments().await.unwrap().remove(0);
+        assert_eq!(entry.stage, Stage::Attempted);
+        if funded {
+            let paid = wallet.fund_staged_attempt(attempt_id).await.unwrap();
+            assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+            assert_eq!(w.rail.pay_calls(&attempt_id), 1);
+        } else {
+            let failed = paykit_sdk::Resolution::Failed;
+            wallet
+                .resolve_attempt(&obligation, attempt_id, failed, UserConfirmed::new())
+                .await
+                .unwrap();
+            // Ended with no payment started, it is no more paid than before.
+            let refused = wallet
+                .resolve_attempt(&obligation, attempt_id, done, UserConfirmed::new())
+                .await
+                .unwrap_err();
+            assert!(usage_error(&refused), "{refused:?}");
+            assert_eq!(w.rail.pay_calls(&attempt_id), 0);
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_staged_calls_answer_resolved_after_its_own_user_resolved_the_attempt() {
     for resolution in [
         paykit_sdk::Resolution::Failed,
         paykit_sdk::Resolution::Unknown,
-        paykit_sdk::Resolution::Done,
     ] {
         let w = World::new();
         let (mut wallet, _shop, _request, attempt_id) =
@@ -3094,7 +3137,6 @@ async fn test_staged_calls_answer_resolved_while_a_kept_resolution_waits() {
     for resolution in [
         paykit_sdk::Resolution::Failed,
         paykit_sdk::Resolution::Unknown,
-        paykit_sdk::Resolution::Done,
     ] {
         let w = World::new();
         let (mut wallet, _shop, _request, attempt_id) =

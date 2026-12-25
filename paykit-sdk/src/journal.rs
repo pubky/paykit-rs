@@ -1899,6 +1899,18 @@ impl JournalEntry {
             && !self.failed_by_method
     }
 
+    /// Whether this app knows that no payment started for this attempt: it stands before its
+    /// handoff or was given up there, or it ended with none ([`JournalEntry::no_payment_started`]).
+    /// A restored entry before its handoff doesn't tell: the installation the backup is of may
+    /// have handed it off since ([`handed_off`]).
+    pub(crate) fn never_started(&self) -> bool {
+        let before_handoff = matches!(
+            self.stage,
+            Stage::Recorded | Stage::Attempted | Stage::Abandoned
+        );
+        before_handoff && !self.restored || self.no_payment_started()
+    }
+
     /// The request's acceptance is this entry's to send and place: owed, queued or not yet
     /// (Paykit spec 7.2 step 2). Placing a released one again is a no-op.
     pub(crate) fn may_place_acceptance(&self) -> Result<bool> {

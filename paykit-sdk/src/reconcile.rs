@@ -1030,7 +1030,9 @@ impl Paykit {
     /// provider loss: the user's `done` or `failed` then finishes its journal entry, `done`
     /// with the record's update, and writes no claim entry (Paykit spec 7.2, 8.4), while
     /// `unknown` is refused;
-    /// [`Refusal::AlreadyPaid`] for
+    /// [`Refusal::Usage`] for `done` on an own attempt this app knows no payment started for,
+    /// such as one that still waits before its handoff: it goes on or ends `failed` (Paykit
+    /// spec 7.2); [`Refusal::AlreadyPaid`] for
     /// `failed` or `unknown` on an own attempt the method reported paid, and for `failed` on
     /// any attempt this installation saw paid; [`Refusal::RecordHeld`] for a
     /// `done` whose record can't be updated, with nothing written; [`PaykitError::Conflict`]
@@ -1201,6 +1203,18 @@ impl Paykit {
             return Err(Refusal::AlreadyPaid.into());
         }
         if resolution == Resolution::Done {
+            // A payment this app knows never started can't have been made: its attempt ends in
+            // a handoff or `failed` (Paykit spec 7.2 step 1, "Waiting before the handoff"). The
+            // user's `done` on it would show the payment made and count it under its Allowance
+            // (Paykit spec 8.3), with no money moved.
+            if basis == Basis::Owner && entry.as_ref().is_some_and(JournalEntry::never_started) {
+                return Err(Refusal::Usage(
+                    "Paykit spec 7.2: no payment started for this attempt, so it can't be \
+                     resolved as paid"
+                        .into(),
+                )
+                .into());
+            }
             // An own payment the method reported paid: its outcome, with the proof.
             if let Some(mut paid) = entry
                 .clone()
@@ -1227,8 +1241,8 @@ impl Paykit {
         // where the method's history would, so an acceptance the entry still owes goes
         // first, and the record places it (Paykit spec 7.2 step 2). One that can't be queued
         // now refuses the call with nothing written; the user tries again. The entry can't
-        // wait in `AcceptanceOwed`: that stage holds a proof. An entry known unsubmitted, or
-        // one the method reported failed, sends none.
+        // wait in `AcceptanceOwed`: that stage holds a proof. One the method reported failed
+        // sends none.
         // The record `done` goes with is found first, and a value there only waiting for its
         // scope key refuses the call before anything is released: the acceptance goes only
         // with a `done` that can be written now.
