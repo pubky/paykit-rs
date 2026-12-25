@@ -632,7 +632,7 @@ async fn record_loss(app: &mut Paykit, generation: u64) {
             "paykit",
             &[LocalWrite::Put {
                 key: b"rl".to_vec(),
-                value: format!(r#"{{"v":9,"d":{generation}}}"#).into_bytes(),
+                value: format!(r#"{{"v":10,"d":{generation}}}"#).into_bytes(),
             }],
         )
         .await
