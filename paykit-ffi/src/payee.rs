@@ -318,12 +318,13 @@ impl TryFrom<RequestDraft> for sdk::RequestDraft {
     }
 }
 
-/// The signed request and its delivery state (Paykit spec 8.1, Dispatch spec 11).
+/// The signed request, queued for delivery (Paykit spec 8.1, Dispatch spec 11).
 #[derive(uniffi::Record)]
 pub struct SentRequest {
     /// The signed request's message ID (Dispatch wire 5.1).
     pub msg_id: String,
-    /// Where delivery stands (Dispatch spec 11).
+    /// `Queued`, or `Kept` while its batch waits to be accepted. What becomes of the message,
+    /// [`NativeWallet::message_delivery_after_try`] tells (Dispatch spec 11).
     pub delivery: MessageDelivery,
     /// The request whose record is written in the batch that queues it (Paykit spec 8.1).
     pub request: Option<RequestId>,
@@ -336,12 +337,6 @@ impl From<sdk::SentRequest> for SentRequest {
             delivery: sent.delivery.into(),
             request: sent.request.map(Into::into),
         }
-    }
-}
-
-impl crate::senders::Sent for SentRequest {
-    fn message(&mut self) -> (&str, &mut MessageDelivery) {
-        (&self.msg_id, &mut self.delivery)
     }
 }
 
@@ -798,8 +793,9 @@ impl std::fmt::Debug for SignedReceipt {
 #[uniffi::export]
 impl NativeWallet {
     /// Sign a one-time or recurring request under the wallet's selling label, record and queue
-    /// it together, then deliver it to the admitting payer. Held sends create nothing. A kept
-    /// batch retries automatically (Paykit spec 8.1, 8.2, Paykit wire 4.5).
+    /// it together, and return: the delivery to the admitting payer goes on without the call.
+    /// Held sends create nothing. A kept batch retries automatically (Paykit spec 8.1, 8.2,
+    /// Paykit wire 4.5).
     ///
     /// A call that fails left no request, and none goes out later, whatever its error,
     /// `Storage` included. The one exception is the code `maybe_sent` (`OutcomeUnknown`), for a
@@ -816,7 +812,7 @@ impl NativeWallet {
     ) -> Result<SentRequest, WalletError> {
         let to = fixed(to, "to")?;
         let draft = draft.try_into()?;
-        self.send_with_wallet(move |app| {
+        self.with_wallet(move |app| {
             Box::pin(async move { Ok(app.send_request(to, draft).await?.into()) })
         })
         .await

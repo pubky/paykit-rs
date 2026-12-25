@@ -96,8 +96,12 @@ private func checkSentRequest(fixture: CheckoutFixture, wallet: NativeWallet, dr
     let sent = try await wallet.sendRequest(to: peer, draft: draft)
     guard let id = sent.request, id.payee == fixture.identity(), id.requestHash.count == 32,
           UUID(uuidString: sent.msgId) != nil else { preconditionFailure("missing signed request") }
-    let delivery = try await wallet.messageDelivery(msgId: sent.msgId)
-    precondition(delivery == sent.delivery)
+    // The call answered before the message's try, and this one waits for it.
+    precondition(sent.delivery == .queued(tries: 0, lastError: nil))
+    let delivery = try await wallet.messageDeliveryAfterTry(msgId: sent.msgId)
+    guard case .accepted? = delivery else { preconditionFailure("request was not delivered") }
+    let recorded = try await wallet.messageDelivery(msgId: sent.msgId)
+    precondition(recorded == delivery)
     let activity = try await wallet.payeeActivity().entries
     guard let row = activity.first(where: { $0.requestHash == id.requestHash }) else {
         preconditionFailure("missing payee activity")
@@ -126,9 +130,9 @@ private func checkSentRequest(fixture: CheckoutFixture, wallet: NativeWallet, dr
 
     // The shop pays a second request; the wallet verifies the proof and issues its receipt (Paykit spec 8.1).
     try await wallet.allowConnect(payee: peer)
-    guard let paid = try await wallet.sendRequest(to: peer, draft: draft).request else {
-        preconditionFailure("missing second signed request")
-    }
+    let second = try await wallet.sendRequest(to: peer, draft: draft)
+    guard let paid = second.request else { preconditionFailure("missing second signed request") }
+    _ = try await wallet.messageDeliveryAfterTry(msgId: second.msgId)
     try await fixture.payRequest(request: paid)
     try await wallet.finishReceive()
     guard let proven = try await wallet.payeeActivity().entries.first(where: { $0.requestHash == paid.requestHash }) else {
@@ -151,9 +155,9 @@ private func checkSentRequest(fixture: CheckoutFixture, wallet: NativeWallet, dr
     let start = fixture.nowMs()
     var recurringDraft = draft
     recurringDraft.recurrence = Recurrence(every: 1, unit: .day, anchor: start, startsAt: start, endsAt: nil)
-    guard let recurring = try await wallet.sendRequest(to: peer, draft: recurringDraft).request else {
-        preconditionFailure("missing recurring request")
-    }
+    let third = try await wallet.sendRequest(to: peer, draft: recurringDraft)
+    guard let recurring = third.request else { preconditionFailure("missing recurring request") }
+    _ = try await wallet.messageDeliveryAfterTry(msgId: third.msgId)
     let period = BillingPeriod(startsAt: start, endsAt: start + 86_400_000)
     try await fixture.payPeriod(request: recurring, period: period)
     try await wallet.finishReceive()

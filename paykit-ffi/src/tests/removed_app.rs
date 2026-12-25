@@ -1,6 +1,7 @@
 //! An app the identity's signer removed, as a host sees it (Dispatch spec 12.2).
 
 use super::{
+    delivered,
     method::Account,
     periods::{receive, Wallets},
     refusal::categorized,
@@ -340,6 +341,7 @@ async fn reads_what_it_holds(wallet: &NativeWallet, peer: [u8; 32]) {
         recurring_requests(),
         payee_activity(),
         message_delivery("unknown".into()),
+        message_delivery_after_try("unknown".into()),
         notices(),
         allowances(),
         held_lists(),
@@ -486,12 +488,14 @@ async fn payment_answers_removed(world: &World, payment: Payment) -> TestResult 
     let allowance = w.allowance().await?.to_vec();
     match payment {
         Payment::Period | Payment::PeriodAutomatically => {
-            w.payer.accept_subscription(recurring.clone(), None).await?;
+            w.subscribe(&recurring).await?;
         }
         Payment::PeriodUnderAllowance => {
-            w.payer
+            let accepted = w
+                .payer
                 .accept_subscription_under_allowance(recurring.clone(), allowance.clone())
                 .await?;
+            delivered(&w.payer, accepted.msg_id).await?;
         }
         Payment::WithoutRequest => {
             let list = vec![PrivateListEndpoint {
