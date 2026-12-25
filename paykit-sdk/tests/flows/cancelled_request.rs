@@ -5,6 +5,9 @@
 
 use std::sync::Arc;
 
+use paykit_lib::collections::Collection;
+use paykit_lib::derive::natural_key;
+use paykit_lib::history::MOVED_AFTER_MS;
 use paykit_lib::periods::PeriodRef;
 use paykit_sdk::{
     MessageDelivery, PayOptions, PayOutcome, PayeeStatus, Paykit, PaykitConfig, Refusal,
@@ -24,7 +27,9 @@ use crate::common::{
     World, ALICE_ORIGIN, HOUR_MS,
 };
 use crate::message_size::Recording;
+use crate::not_here::moved_some;
 use crate::outcome_record::NoSeenMarks;
+use crate::over_a_delete::moved_away;
 use crate::period_payments::{by_policy, february, january, march, monthly, periods, requested};
 use crate::periods::{payee_period_at, payee_request_at, period_proof};
 use crate::stored::kept;
@@ -1100,6 +1105,98 @@ async fn test_cancelled_request_goes_again_once_for_a_stored_reply_the_host_rele
             assert!(kept(&shop, family).await.is_empty(), "{case:?}");
         }
         assert!(shop.app_mut().parked_entries().await.unwrap().is_empty());
+    }
+}
+
+/// What alice's wallet sends about a subscription that it doesn't know is cancelled.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Late {
+    Acceptance,
+    /// The proof of January, a period old enough for its own record to have been moved.
+    Proof,
+}
+
+/// A subscription bob's `shop` cancelled while alice had him blocked, and whose record another
+/// own app then moved to the Homeserver. She accepted it before unless she does so `late`.
+async fn cancelled_and_moved(
+    w: &World,
+    shop: &mut Paykit,
+    wallet: &mut Paykit,
+    late: Late,
+) -> RequestRef {
+    let open = monthly().with_proposal_expires_at_ms(w.clock.now_ms() + 4 * MOVED_AFTER_MS);
+    let request = requested(w, shop, wallet, open).await;
+    if late == Late::Proof {
+        wallet.accept_subscription(&request).await.unwrap();
+        shop.receive(None).await.unwrap();
+    }
+    cancelled_while_blocked(w, shop, wallet).await;
+    w.clock.advance_ms(MOVED_AFTER_MS + 24 * HOUR_MS);
+    moved_some(shop, Collection::PayeeHistory).await;
+    let natural = natural_key::request_record(&request.payee, &request.request_hash);
+    moved_away(&w.bob, shop, Collection::PayeeActivity, &natural).await;
+    request
+}
+
+#[tokio::test]
+async fn test_cancelled_request_goes_again_once_from_a_copy_over_a_delete() {
+    // Alice's late acceptance or proof is kept, since the record it goes into was moved. The
+    // shop sends the lost cancellation again from its copy of that record. Her service refuses
+    // it for good, and no other goes for the same reply however often it is read; her next
+    // proof sends one, which she reads (Paykit spec 6.1, "A copy over a delete"; 8.1,
+    // "Messages that cross").
+    for late in [Late::Acceptance, Late::Proof] {
+        let w = World::new();
+        let mut wallet = blocking_wallet(&w).await;
+        let mut shop = seller(&w, "shop", store()).await;
+        let request = cancelled_and_moved(&w, &mut shop, &mut wallet, late).await;
+        match late {
+            Late::Acceptance => {
+                wallet.accept_subscription(&request).await.unwrap();
+            }
+            Late::Proof => paid_unread(&w, &shop, &request, january()).await,
+        }
+        let from = w.router.log().len();
+        refuse_messages(&w, 1);
+        for _ in 0..3 {
+            shop.receive(None).await.unwrap();
+            assert_eq!(kept(&shop, "pr/").await.len(), 1, "{late:?}");
+            let state = (sent_since(&w, from), to_go_again(&shop).await);
+            assert_eq!(state, (1, 0), "{late:?}");
+        }
+        let key = shop.app().record_key(&payee_request_at(&request)).unwrap();
+        let copy = shop.app().shared_record(&key).await.unwrap().unwrap();
+        assert!(copy.deleted, "{late:?}: {copy:?}");
+
+        let before = from_bob(&w);
+        paid_unread(&w, &shop, &request, february()).await;
+        shop.receive(None).await.unwrap();
+        assert_eq!(from_bob(&w), before + 1, "{late:?}");
+        assert_eq!(
+            status(&mut wallet, &request).await,
+            RequestStatus::Cancelled
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_cancelled_request_doesnt_go_again_without_a_copy_of_its_record() {
+    // The restored shop has no copy of the record that was moved, so it knows no cancellation
+    // of its own to send again: alice's proof is kept, and nothing goes.
+    let w = World::new();
+    let mut wallet = blocking_wallet(&w).await;
+    let mut shop = seller(&w, "shop", store()).await;
+    let request = cancelled_and_moved(&w, &mut shop, &mut wallet, Late::Proof).await;
+    let backup = shop.backup().await.unwrap();
+    drop(shop);
+    let mut shop = restored(&w, store(), &backup).await;
+    shop.receive(None).await.unwrap();
+    paid_unread(&w, &shop, &request, january()).await;
+    let from = w.router.log().len();
+    for _ in 0..3 {
+        shop.receive(None).await.unwrap();
+        assert_eq!(kept(&shop, "pr/").await.len(), 1);
+        assert_eq!((sent_since(&w, from), to_go_again(&shop).await), (0, 0));
     }
 }
 
