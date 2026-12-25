@@ -7,6 +7,11 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+- `swap_offers` and `swap_quote` take a provider's app by its `swap_provide` scope alone,
+  whatever else its certificate lists or lacks (swap spec Section 2).
+- `swap_open_payment` and `swap_commit` refuse a quote out of the bounds `swap_quote` holds
+  it to (swap spec Section 5).
+
 ## [0.2.0-rc9] - 2026-12-25
 
 Ninth published build of Paykit v0.2, for integration work. It is not the launch build.

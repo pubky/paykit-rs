@@ -760,11 +760,14 @@ async fn test_allowance_resume_counted_failure_read_once_its_claim_is_deleted() 
             .await
             .unwrap();
     }
+    // The request was attempted, and no proof shows it paid: with its claim deleted by age it
+    // may already be paid (Paykit spec 7.2, "A claim deleted by age").
     let again = Box::pin(restored.pay_under_allowance(&request, &key)).await;
     assert!(
         matches!(
             again.outcome.as_ref().map_err(|e| e.refusal()),
-            Err(Some(paykit_sdk::Refusal::NotAutomatic(_)))
+            Err(Some(paykit_sdk::Refusal::MayBePaid { doubt: Some(doubt), .. }))
+                if doubt.claim_deleted_by_age
         ),
         "{again:?}"
     );

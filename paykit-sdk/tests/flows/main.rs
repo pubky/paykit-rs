@@ -5,6 +5,7 @@
 // The helpers set up fixed test state, where a failure is a test failure.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod aged_claims;
 mod allowance_executor;
 mod allowances;
 mod answer_not_recorded;
