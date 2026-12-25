@@ -268,6 +268,16 @@ impl Payer {
         turn
     }
 
+    /// A payment to bob's public endpoint, in turns or with the wallet held.
+    async fn pays_in_public(&mut self, in_turns: bool) -> PayResult {
+        let w = Arc::clone(&self.w);
+        let paying = calling(&mut self.wallet, in_turns, |app| {
+            let payment = public_to_bob(&w);
+            Box::pin(async move { app.pay_without_request(payment).await })
+        });
+        paying.await
+    }
+
     /// What the first turn of the payment of the request asks for.
     async fn first_ask(&mut self) -> PayeeAsk {
         asking(self.turn(PayeeLookUp::default()).await)
@@ -1237,11 +1247,12 @@ async fn test_payee_turns_removed_app_takes_no_late_answer() {
     }
 }
 
-/// A look-up that nobody makes, as the host dropped its task or leaves the requests to the calls,
-/// doesn't use its grace up: the next payment asks anew, and bob's Dispatch confirms the copy.
+/// A look-up that nobody makes, as the host dropped its task, never took it or leaves the
+/// requests to the calls, doesn't use its grace up: the next payment asks anew, and bob's
+/// Dispatch confirms the copy.
 #[tokio::test]
 async fn test_payee_turns_look_up_nobody_makes_is_asked_anew() {
-    for apart in [true, false] {
+    for (apart, takes) in [(true, true), (true, false), (false, true)] {
         let mut p = if apart {
             Payer::new().await
         } else {
@@ -1249,15 +1260,84 @@ async fn test_payee_turns_look_up_nobody_makes_is_asked_anew() {
         };
         p.servers.dispatch_polls.store(24, Ordering::SeqCst);
         p.previewed().await;
-        let late = p.wallet.take_look_ups();
-        assert_eq!(late.len(), usize::from(apart));
-        for late in late {
-            assert!(late.ask().now_or_never().is_none());
+        if takes {
+            let late = p.wallet.take_look_ups();
+            assert_eq!(late.len(), usize::from(apart));
+            for late in late {
+                assert!(late.ask().now_or_never().is_none());
+            }
         }
         p.w.clock.advance_ms(IDENTITY_GRACE_MS);
         let paid = p.wallet.pay_without_request(public_to_bob(&p.w)).await;
         paid_once(&p.w, &paid.outcome);
     }
+}
+
+/// Bob's Dispatch is silent, and the host takes no look-up. The user pays, and tries again: each
+/// payment asks anew and waits its own grace out, once. The one after the Dispatch is back goes.
+#[tokio::test]
+async fn test_payee_turns_payment_tried_again_waits_for_a_look_up_of_its_own() {
+    for in_turns in [true, false] {
+        let mut p = Payer::new().await;
+        let w = Arc::clone(&p.w);
+        let permits = p.servers.dispatch_gate.available_permits();
+        p.servers.dispatch_gate.forget_permits(permits);
+        for _ in 0..2 {
+            let began = w.clock.now_ms();
+            let refused = p.pays_in_public(in_turns).await.outcome.unwrap_err();
+            assert_eq!(refused.refusal(), Some(&Refusal::IdentityUnconfirmed));
+            assert_eq!(w.clock.now_ms(), began + IDENTITY_GRACE_MS, "{in_turns}");
+        }
+        p.servers.dispatch_gate.add_permits(permits);
+        let paid = p.pays_in_public(in_turns).await;
+        paid_once(&w, &paid.outcome);
+    }
+}
+
+/// The user pays half a grace after a call left a look-up of bob's silent Dispatch. One the host
+/// made then has only the rest of its grace left, and the payment waits no longer. One nobody
+/// made yet begins with the payment, which waits the grace out once.
+#[tokio::test]
+async fn test_payee_turns_payment_waits_only_for_what_is_left_of_the_grace() {
+    for (in_turns, made) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut p = Payer::new().await;
+        let permits = p.servers.dispatch_gate.available_permits();
+        p.servers.dispatch_gate.forget_permits(permits);
+        p.previewed().await;
+        if made {
+            let late = p.wallet.take_look_ups();
+            assert_eq!(late.len(), 1);
+            for late in late {
+                assert!(late.ask().now_or_never().is_none());
+            }
+        }
+        p.w.clock.advance_ms(IDENTITY_GRACE_MS / 2);
+        let began = p.w.clock.now_ms();
+        let refused = p.pays_in_public(in_turns).await.outcome.unwrap_err();
+        assert_eq!(refused.refusal(), Some(&Refusal::IdentityUnconfirmed));
+        let left = if made {
+            IDENTITY_GRACE_MS / 2
+        } else {
+            IDENTITY_GRACE_MS
+        };
+        let waited = p.w.clock.now_ms() - began;
+        assert_eq!(waited, left, "in turns: {in_turns}, made: {made}");
+    }
+}
+
+/// A look-up of carol leaves the one of bob to the host, which takes both once the call is over.
+#[tokio::test]
+async fn test_payee_turns_look_up_of_another_payee_leaves_the_one_the_host_is_to_get() {
+    let mut p = Payer::new().await;
+    p.previewed().await;
+    p.w.clock.advance_ms(IDENTITY_GRACE_MS);
+    let carol = p.w.carol_id();
+    let options = PayOptions::default().with_mode(PaymentMode::Public(UserConfirmed::new()));
+    let looking = p.wallet.payee_turn(PayeeLookUp::default(), move |app| {
+        Box::pin(async move { app.look_payee_up(&carol, None, None, &options).await })
+    });
+    assert!(matches!(looking.await, PayeeTurn::Ask(_)));
+    assert_eq!(p.wallet.take_look_ups().len(), 1);
 }
 
 /// Bob's Dispatch answers an earlier look-up while a later one still runs: the later began under

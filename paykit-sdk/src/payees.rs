@@ -88,6 +88,8 @@ struct Running {
     began_ms: u64,
     /// Whether the host is to get it ([`Paykit::take_look_ups`]).
     due: bool,
+    /// The delivery operation of the call that last went by it.
+    used_in: Option<u64>,
     /// The mark of its [`DispatchLookUp`]s: dead once nobody makes the request any more.
     open: Weak<()>,
 }
@@ -725,9 +727,11 @@ impl Paykit {
         if let Err(refusal) = self.take_kept_lookup(payee).await? {
             return Ok(Err(refusal));
         }
-        if matches!(asked.homeserver, Homeserver::NotAsked) {
+        let call = self.protocol.delivery.current();
+        // One this call waited for in an earlier turn is still its own.
+        if matches!(asked.homeserver, Homeserver::NotAsked) && asked.waits == 0 {
             let now = self.now();
-            self.payees.let_go(now);
+            self.payees.let_go(payee, now, call);
         }
         let came = match &asked.homeserver {
             Homeserver::Came(ask) => ask.answered(),
@@ -769,7 +773,8 @@ impl Paykit {
         let mut grace_ms = None;
         if let Some(ask) = lookup.ask {
             let began_ms = identity.dispatch_lookup_ms;
-            let look_up = self.payees.keep(payee, ask, began_ms, self.sends_apart());
+            let apart = self.sends_apart();
+            let look_up = self.payees.keep(payee, ask, began_ms, apart, call);
             // The grace is the look-up's, whichever call began it: a user's call waits only
             // for what is left of it (Dispatch spec 4.3, "No added latency").
             if wanted.by == Initiator::User {
@@ -945,16 +950,19 @@ impl Paykit {
 
 impl Payees {
     /// Keep the look-up `ask` of `payee`, begun at `began_ms`, until its answer is taken. A
-    /// host that sends `apart` gets it, unless somebody makes its request.
+    /// host that sends `apart` gets it, unless somebody makes its request. The delivery
+    /// operation `call` goes by it.
     fn keep(
         &mut self,
         payee: &[u8; 32],
         ask: PeerAsk,
         began_ms: u64,
         apart: bool,
+        call: Option<u64>,
     ) -> DispatchLookUp {
         if let Some(kept) = self.running.iter_mut().find(|kept| kept.ask == ask) {
             kept.due |= apart && !kept.is_open();
+            kept.used_in = call;
             return kept.look_up();
         }
         let mut kept = Running {
@@ -962,6 +970,7 @@ impl Payees {
             ask,
             began_ms,
             due: apart,
+            used_in: call,
             open: Weak::new(),
         };
         let look_up = kept.look_up();
@@ -970,13 +979,17 @@ impl Payees {
     }
 
     /// Let go of the look-ups past their grace that have no answer and nobody to make their
-    /// request: they stand still, and one asked anew may be answered.
-    fn let_go(&mut self, now: u64) {
+    /// request, before the delivery operation `call` looks `payee` up: they stand still, and
+    /// one asked anew may be answered. One the host didn't get yet goes only once an earlier
+    /// call left it: `call` waits a grace out once, and one of another payee is still for the
+    /// host.
+    fn let_go(&mut self, payee: &[u8; 32], now: u64, call: Option<u64>) {
         self.running.retain(|kept| {
-            kept.due
-                || kept.is_open()
+            let left = kept.payee == *payee && (call.is_none() || kept.used_in != call);
+            kept.is_open()
                 || kept.ask.answered().is_some()
                 || now < kept.began_ms.saturating_add(IDENTITY_GRACE_MS)
+                || (kept.due && !left)
         });
     }
 }
