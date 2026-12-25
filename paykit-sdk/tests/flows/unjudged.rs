@@ -165,16 +165,50 @@ impl Setup {
         self.reload_storing(Some((key, entry))).await
     }
 
+    /// [`Setup::reload_changed`], the entry stored only once the wallet has read its feed to the
+    /// end since the load, so that nothing but the entry holds its automatic payments.
+    async fn reload_read_changed(self, change: impl FnOnce(&mut Value)) -> Self {
+        let (key, mut entry) = self.stored_entry();
+        change(&mut entry["d"]);
+        let mut batch = WriteBatch::new();
+        let ns = client_namespace(&self.wallet.app_id());
+        batch.delete(&ns, key.clone()).unwrap();
+        self.store.commit(batch).unwrap();
+        let mut s = self.reload().await;
+        s.receive().await;
+        s.load_storing(key, &entry).await;
+        s
+    }
+
+    /// Store `value` at `key`, and have the open wallet's client load its state from the store
+    /// again, as it does after a read of its own that failed. The wallet's own reads stand.
+    async fn load_storing(&mut self, key: Vec<u8>, value: &Value) {
+        self.store_entry(key, value);
+        self.w.alice.dispatch().fail_next(Fault::Unreachable {
+            path: "/feed".into(),
+            after: 0,
+        });
+        Box::pin(self.wallet.app_mut().receive(None))
+            .await
+            .unwrap_err();
+    }
+
+    /// Store `value` at `key` for the wallet's client.
+    fn store_entry(&self, key: Vec<u8>, value: &Value) {
+        let mut batch = WriteBatch::new();
+        let ns = client_namespace(&self.wallet.app_id());
+        let value = serde_json::to_vec(value).unwrap();
+        batch.put(&ns, key, value).unwrap();
+        self.store.commit(batch).unwrap();
+    }
+
     /// Load the wallet again from its store, `entry` stored in it.
     async fn reload_storing(self, entry: Option<(Vec<u8>, Value)>) -> Self {
+        if let Some((key, value)) = entry {
+            self.store_entry(key, &value);
+        }
         let app_id = self.wallet.app_id();
         drop(self.wallet);
-        if let Some((key, value)) = entry {
-            let mut batch = WriteBatch::new();
-            let value = serde_json::to_vec(&value).unwrap();
-            batch.put(&client_namespace(&app_id), key, value).unwrap();
-            self.store.commit(batch).unwrap();
-        }
         let clock = Arc::clone(&self.w.clock);
         let store = self.store.clone();
         let signer = &self.w.alice;
@@ -908,7 +942,7 @@ async fn test_unjudged_stored_message_that_doesnt_read_holds_only_its_sender() {
             }
             s.store_unjudged().await;
             let mut s = s
-                .reload_changed(|entry| {
+                .reload_read_changed(|entry| {
                     entry["reason"] = json!("Refused");
                     entry["plaintext"] = json!(pubky_dispatch_core::enc::b64(b"no message"));
                 })
@@ -948,7 +982,7 @@ async fn test_stored_allowance_answer_holds_only_the_allowance_it_names() {
     // One that fails its own checks doesn't tell which Allowance it names: it holds both.
     let past_expiry = s.w.clock.now_ms() + 100 * 365 * 86_400_000;
     let mut s = s
-        .reload_changed(|entry| entry["accepted_at_ms"] = json!(past_expiry))
+        .reload_read_changed(|entry| entry["accepted_at_ms"] = json!(past_expiry))
         .await;
     for allowance in [named, other] {
         let error = s.under(&allowance, &second).await.unwrap_err();
@@ -969,7 +1003,8 @@ async fn test_stored_allowance_end_holds_only_the_allowance_it_names() {
     assert!(refused_unjudged(&error), "{error:?}");
     let entry = s.stored_entry();
     s.receive().await;
-    let mut s = s.reload_storing(Some(entry)).await;
+    assert!(s.stored().await.is_empty());
+    s.load_storing(entry.0, &entry.1).await;
     assert_eq!(s.stored().await, [ParkReason::StoreRejected]);
 
     let error = s.under(&ended, &request).await.unwrap_err();

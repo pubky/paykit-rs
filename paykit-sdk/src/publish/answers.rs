@@ -1,7 +1,9 @@
 //! A publisher's replies to one chosen recipient (Paykit spec 8.4, "Answering a list request").
 
 use super::offers::{ListOffer, OfferNamed};
-use super::{counter_unavailable, FirstDelivery, ListRecipient, ListReservation, HOUR, SCOPE};
+use super::{
+    counter_unavailable, FirstDelivery, ListRecipient, ListReservation, Visit, HOUR, SCOPE,
+};
 use crate::error::{PaykitError, Result};
 use crate::rail::ProofCheck;
 use crate::receive::{keep_local, local, Fail};
@@ -783,15 +785,16 @@ impl Paykit {
         recipient: &mut ListRecipient,
         issue: &mut ListReservation,
         report: Option<&ReceiveReport>,
-    ) -> Result<()> {
+    ) -> Result<Visit> {
         self.refuse_while_sends_held(&recipient.recipient).await?;
         match self.app.delivery(&issue.id).await? {
             Some(Delivery::Accepted { .. }) => {}
             // It dropped its copy of the list, or a repeat of it was refused for good.
             None | Some(Delivery::Failed { .. }) => {
-                return self.end_repeats(recipient, issue).await
+                self.end_repeats(recipient, issue).await?;
+                return Ok(Visit::Nothing);
             }
-            Some(_) => return Ok(()),
+            Some(_) => return Ok(Visit::Nothing),
         }
         self.own_identity_confirmed(false).await??;
         let generation = self.app.own_identity().generation();
@@ -800,7 +803,8 @@ impl Paykit {
             .await?
             .is_none()
         {
-            return self.leave_requests(recipient).await;
+            self.leave_requests(recipient).await?;
+            return Ok(Visit::Asked);
         }
         // The reads above can have shown a later service time.
         let now = self.service_time().ok_or_else(counter_unavailable)?;
@@ -821,7 +825,7 @@ impl Paykit {
             .prepare_repeat(issue, now, latest, last_repeat)?;
         self.local_put(&at, recipient).await?;
         if !due {
-            return Ok(());
+            return Ok(Visit::Asked);
         }
         self.own_identity_confirmed(false).await??;
         if self.app.own_identity().generation() != generation || !self.holds(SCOPE) {
@@ -838,7 +842,7 @@ impl Paykit {
             }
             Err(error) => return Err(error.into()),
         }
-        Ok(())
+        Ok(Visit::Asked)
     }
 
     /// The client sends `issue`, which arrived, no more. That is kept with it as an unknown

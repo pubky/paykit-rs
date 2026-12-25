@@ -5504,9 +5504,6 @@ async fn test_final_check_reopened_before_paying_reads_everything_again() {
         assert_eq!(list_reads(from), 1, "{write:?}: the pass was answered");
         assert!(w.rail.all_pay_calls().is_empty());
         drop(wallet);
-        if let Some(write) = write {
-            write.run(w.bob_id(), &mut manager, &key).await;
-        }
         let mut wallet = w
             .load_with(
                 &w.alice,
@@ -5516,6 +5513,13 @@ async fn test_final_check_reopened_before_paying_reads_everything_again() {
                 day_window(),
             )
             .await;
+        // An automatic payment waits for a read of this load (Paykit spec 8.1). The other app
+        // writes after it, so only the payment's own reads can show it.
+        Box::pin(wallet.receive(None)).await.unwrap();
+        assert!(w.rail.all_pay_calls().is_empty());
+        if let Some(write) = write {
+            write.run(w.bob_id(), &mut manager, &key).await;
+        }
         let from = w.router.log().len();
         let outcome = Box::pin(wallet.fund_staged_attempt(attempt_id)).await;
         if write.is_some() {

@@ -659,6 +659,9 @@ async fn test_allowance_after_loss_divergence_first_shown_by_the_plan_stops_the_
             drop(payer);
             let loaded = w.load_on_clock(&w.alice, disk.clone(), app_id, Arc::clone(&w.clock));
             payer = Box::pin(loaded).await;
+            // An automatic payment waits for a read of this load (Paykit spec 8.1).
+            Box::pin(payer.receive(None)).await.unwrap();
+            crate::divergent::set_divergent(&disk, &payer, &record, false);
         }
         let paid = Box::pin(payer.pay_under_allowance(&request, &key)).await;
         assert_eq!(

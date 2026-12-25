@@ -1909,7 +1909,9 @@ After days away a read handles many messages, and the wallet serves one call at 
 host whose user may act meanwhile keeps one `WaitingCalls` beside the wallet, takes `add()` for
 each call that has to wait, drops the `WaitingCall` it returns once that call has the wallet,
 and reads with `Paykit::receive_until_called`. While a call waits, that read ends after the
-message in hand and says `more`: run the calls that wait, then read on at once. Don't count
+message in hand and says `more`: run the calls that wait, then read on at once. The same goes
+between two contacts whose Private Payment Lists the read publishes, answers or renews at its
+end; the other lists stay owed, and the next read goes on with them. Don't count
 the read itself. The Kotlin and Swift wallets do this by themselves in `receive`.
 
 If
