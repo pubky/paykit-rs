@@ -6,8 +6,10 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use paykit_sdk::{
-    AppScopes, PayOptions, PayeeStatus, Paykit, PaykitConfig, Rail, Refusal, RequestedScopes,
+    AppScopes, PayOptions, PayeeStatus, Paykit, PaykitConfig, Rail, ReceiptDetails, Refusal,
+    RequestedScopes,
 };
+use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::testing::ScriptedDispatch;
 use pubky_dispatch_core::message::MessagePlaintext;
@@ -470,11 +472,17 @@ async fn test_history_loss_proof_of_an_offline_app_survives_the_move() {
     idle(&w, &mut tablet).await;
     let proved = shown(&tablet).await[&record.0].clone();
     assert_eq!(proved, PayeeStatus::ProofReceived);
+    // The payment is from before the loss, which may have taken its mark: only her user credits
+    // it, having seen that it may be credited already (Paykit spec 8.1 step 4).
+    let refused = tablet.confirm_payment(&record.0).await.unwrap_err();
+    assert_eq!(refused.refusal(), Some(&Refusal::MaybeCredited));
     let mut receipts = BTreeSet::new();
     for app in [&mut tablet, &mut shop] {
         read(app).await;
         idle(&w, app).await;
-        receipts.extend(app.confirm_payment(&record.0).await.ok().flatten());
+        let seen = ReceiptDetails::new().with_maybe_credited_confirmed(UserConfirmed::new());
+        let receipt = app.confirm_payment_with(&record.0, seen).await;
+        receipts.extend(receipt.ok().flatten());
     }
     assert_eq!(receipts.len(), 1);
 }

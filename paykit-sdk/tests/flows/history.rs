@@ -101,9 +101,10 @@ impl Sent {
         read(wallet).await;
     }
 
-    /// The payer's record of it, and when it was over.
+    /// The payer's record of it, and when it was over: at the deadline of an attempt on it, the
+    /// millisecond after the last it can be paid in (Paykit wire 4.5).
     fn payer_record(&self, mover: &Mover) -> Dated {
-        let over_ms = self.until_ms.unwrap_or(self.at_ms);
+        let over_ms = self.until_ms.map_or(self.at_ms, |until| until + 1);
         (mover.key(&self.natural_key()), over_ms)
     }
 

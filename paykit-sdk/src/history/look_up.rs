@@ -256,27 +256,16 @@ impl Paykit {
     }
 
     /// Write into the record at `target`, where it is at the Dispatch, what the files read of it
-    /// hold and it lacks (Paykit spec 6.1, "Joining"). While its upload may hold what nobody has
-    /// seen, that waits until its user confirmed it (Paykit spec 6, "Divergent records").
+    /// hold and it lacks (Paykit spec 6.1, "Joining"). After a provider loss it is read again
+    /// first: another app's upload may conflict with it, which only a read shows, and a write
+    /// would end that unseen (Paykit spec 6, "Divergent records").
     async fn join_filed(&mut self, target: &ActivityTarget) -> Result<()> {
-        let key = self.activity_key(target)?;
-        let held = self.app.shared_record(&key).await?;
-        let Some(held) = held.filter(takes_from_files) else {
-            return Ok(());
-        };
-        let Some(mut record) = self.read_activity(target, Some(&held)) else {
-            return Ok(());
-        };
-        let mut took = false;
-        for filed in self.files_of(&key) {
-            took |= join(&mut record, filed);
+        let mut joined = self.joined(target).await?;
+        if joined.is_some() && self.lost_a_provider() {
+            on_heap(|| self.read_before_write(target)).await?;
+            joined = self.joined(target).await?;
         }
-        // Every own write takes the record's view first (`divergent.rs`).
-        if !took || Box::pin(self.pause_of(&held)).await?.adds_no_stop_waits() {
-            return Ok(());
-        }
-        // Messages that can't be in one record leave it as it is.
-        let Ok(value) = record.to_json() else {
+        let Some(value) = joined else {
             return Ok(());
         };
         let entry = self
@@ -287,6 +276,30 @@ impl Paykit {
         // One that isn't placed now is tried again the next time the app is idle.
         submitted(self.submit(batch).await)?;
         Ok(())
+    }
+
+    /// The value of the record at `target` with what the files read of it hold and it lacks;
+    /// `None` where it lacks nothing or the app may not write it. While its upload may hold what
+    /// nobody has seen, that is until its user confirmed it (Paykit spec 6, "Divergent records").
+    async fn joined(&mut self, target: &ActivityTarget) -> Result<Option<Vec<u8>>> {
+        let key = self.activity_key(target)?;
+        let held = self.app.shared_record(&key).await?;
+        let Some(held) = held.filter(takes_from_files) else {
+            return Ok(None);
+        };
+        let Some(mut record) = self.read_activity(target, Some(&held)) else {
+            return Ok(None);
+        };
+        let mut took = false;
+        for filed in self.files_of(&key) {
+            took |= join(&mut record, filed);
+        }
+        // Every own write takes the record's view first (`divergent.rs`).
+        if !took || Box::pin(self.pause_of(&held)).await?.adds_no_stop_waits() {
+            return Ok(None);
+        }
+        // Messages that can't be in one record leave it as it is.
+        Ok(record.to_json().ok())
     }
 
     /// The record at `key` as each file read has it.

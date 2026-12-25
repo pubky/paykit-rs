@@ -3728,7 +3728,6 @@ impl Paykit {
         // The record of a recurring request that may have been moved puts each of its periods in
         // doubt ([`Paykit::record_shown_as_moved`]); an old one-time request opened again over the
         // place of one is itself in doubt (Paykit spec 6.1, "Not here").
-        let request_held = held;
         let may_be_moved = self
             .record_shown_as_moved(stored, None, held, Some(record.manual_only), None)
             .await?;
@@ -3753,13 +3752,20 @@ impl Paykit {
                 )
             );
             if status.is_none() {
-                let held = self.app.shared_record(&period.record).await?;
-                let marked = own.map(|own| own.manual_only);
-                let by_note = crate::history::request_decides(record, request_held, held.as_ref());
-                period.may_be_paid = may_be_moved
-                    || self
-                        .record_shown_as_moved(stored, Some(named), held.as_ref(), marked, by_note)
-                        .await?;
+                let at = self.app.shared_record(&period.record).await?;
+                let at = at.as_ref();
+                let by_note = crate::history::request_decides(record, held, at);
+                period.may_be_paid = if let Some(own) = own {
+                    let marked = Some(own.manual_only);
+                    may_be_moved
+                        || self
+                            .record_shown_as_moved(stored, Some(named), at, marked, by_note)
+                            .await?
+                } else {
+                    let of_request = (held, record.manual_only);
+                    self.attempt_may_be_moved(stored, of_request, named, at, by_note)
+                        .await?
+                };
             }
         }
         periods.retain(|p| {
