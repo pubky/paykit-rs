@@ -724,9 +724,12 @@ async fn undecided_carried_list(w: &World, in_place: bool) -> (Paykit, String) {
 /// `original` among them, and the host is told of that one once.
 async fn carried_list_told(shop: &mut Paykit, original: &str, count: u32) {
     let mut read = shop.receive(None).await.unwrap();
-    while read.report.more {
-        // Alice's entries are judged only once she was asked for her `identity.json`.
+    let mut reads = 1;
+    // Alice's entries are judged only by a read that follows the one of her `identity.json`.
+    while read.report.more || shop.app().awaits_first_answers() {
         assert_eq!(read.held_messages.withdrawn, 0, "{read:?}");
+        reads += 1;
+        assert!(reads <= 5, "{read:?}");
         read = shop.receive(None).await.unwrap();
     }
     let ended = read.held_messages;
