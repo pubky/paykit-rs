@@ -245,6 +245,27 @@ impl FinishRestore for Paykit {
     }
 }
 
+/// Reconcile `app`, again while the listing of its records takes another read, as its host
+/// does. A client lists at most 4 collections at a read, and an app of all roles reads fewer
+/// than 16.
+pub async fn reconcile_listed(app: &mut Paykit) {
+    for _ in 0..4 {
+        let Err(error) = Box::pin(app.reconcile()).await else {
+            return;
+        };
+        assert!(
+            matches!(
+                error.refusal(),
+                Some(paykit_sdk::Refusal::NotNow(
+                    paykit_sdk::NotNowReason::RecordsUnlisted { .. }
+                ))
+            ),
+            "{error:?}"
+        );
+    }
+    panic!("the records were never listed");
+}
+
 /// Let `first` work on beside `second`, a copy of the same app restored from its backup: it
 /// takes `second`'s receive keys, as the devices of one app share them (Dispatch spec 3.1,
 /// 3.6), so it doesn't pause for a copy that took over. Called once `second` has read, before

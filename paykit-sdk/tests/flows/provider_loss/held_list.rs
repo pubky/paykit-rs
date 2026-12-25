@@ -96,9 +96,9 @@ const WAYS: [(&str, bool); 4] = [
     (REUSABLE, true),
 ];
 
-/// Every try to pay `request` from the list, whose record `service` holds nothing for, ends in
-/// a conflict, or waits for a newer list (`old`): the method is never called, and the record
-/// isn't created again.
+/// Every try to pay `request` from the list, whose record `service` holds nothing for, waits for
+/// a newer list, or, unless the list is `old`, ends in a conflict until the app read that the
+/// record is gone. The method is never called, and the record isn't created again.
 async fn never_paid_from(
     w: &World,
     app: &mut Paykit,
@@ -110,11 +110,7 @@ async fn never_paid_from(
     let key = app.app().record_key(&list_record(app, w).await.0).unwrap();
     for tried in 1..=3 {
         let refused = pays_request(app, request, id, automatic).await;
-        let expected = if old {
-            waits_for_list(&refused)
-        } else {
-            conflicts(&refused)
-        };
+        let expected = waits_for_list(&refused) || !old && conflicts(&refused);
         assert!(expected, "{id} {automatic} {tried}: {refused:?}");
         assert!(service.record(&key).is_none(), "{id} {automatic} {tried}");
     }

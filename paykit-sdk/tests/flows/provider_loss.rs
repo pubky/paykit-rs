@@ -8,6 +8,7 @@ mod credit;
 mod floor_rewrite;
 mod gone_claims;
 mod held_list;
+mod list_requests;
 mod notice;
 mod settled_mark;
 mod unclaimed_attempts;
@@ -1908,7 +1909,7 @@ async fn sale_status(shop: &Paykit, record: &[u8; 32]) -> paykit_sdk::PayeeStatu
 }
 
 /// Every payment the method carried out, repeats included.
-fn executions(w: &World) -> u64 {
+pub(crate) fn executions(w: &World) -> u64 {
     w.rail.all_executions().values().sum()
 }
 
@@ -2065,7 +2066,7 @@ async fn test_provider_loss_automatic_payment_of_an_obligation_from_before_is_re
 
 /// Alice's wallet restored from `backup` on a store of its own, the device the backup came
 /// from gone.
-async fn restored(w: &World, backup: &PaykitBackup) -> Paykit {
+pub(crate) async fn restored(w: &World, backup: &PaykitBackup) -> Paykit {
     Paykit::restore(
         w.env(&w.alice, store()),
         PaykitConfig::default(),

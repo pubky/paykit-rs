@@ -4444,7 +4444,7 @@ async fn test_periods_proof_from_a_flagged_payer_over_a_payee_period_record_that
 }
 
 /// After a `missed` item, the next receive's listing fails at Paykit's own listing: the
-/// client's listing right after the item, of the wallet's three collections, goes through.
+/// client's listing right after the item, of the wallet's four collections, goes through.
 fn missed_with_paykits_listing_failing(w: &World) {
     let now = w.clock.now_ms();
     w.alice.dispatch().push_missed(1, now - 1_000, now);
@@ -4452,7 +4452,7 @@ fn missed_with_paykits_listing_failing(w: &World) {
         .dispatch()
         .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
             path: "records?collection".into(),
-            after: 3,
+            after: 4,
         });
 }
 
@@ -6178,7 +6178,8 @@ async fn test_periods_period_with_a_refused_request_leaves_another_settlement_ju
     );
     shop.receive(None).await.unwrap();
     let period = shop.payee_activity().await.unwrap()[0].periods[0].record;
-    assert!(shop.confirm_payment(&period).await.unwrap().is_some());
+    let receipt = shop.confirm_payment(&period).await.unwrap();
+    assert!(receipt.is_some());
 
     seller_wallet.receive(None).await.unwrap();
     let collection = Collection::PayeeActivity;
@@ -6207,7 +6208,10 @@ async fn test_periods_period_with_a_refused_request_leaves_another_settlement_ju
         .await
         .unwrap();
     shop.receive(None).await.unwrap();
-    assert!(shop.confirm_payment(&period).await.is_err());
+    // January's payment can't be checked anew, and its credit counts still: the receipt
+    // verifies against the signed request the shop kept.
+    assert!(shop.verify_payment(&period).await.is_err());
+    assert_eq!(shop.confirm_payment(&period).await.unwrap(), receipt);
 
     let proof = PaymentProof {
         attempt_id: AttemptId::generate().unwrap(),
