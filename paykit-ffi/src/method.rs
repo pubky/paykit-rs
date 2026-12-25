@@ -355,10 +355,10 @@ pub struct MethodProof {
 /// The host's payment method. Paykit calls it from its own threads, never the main thread,
 /// and a callback never calls the wallet it serves. `pay` runs as a task of its own: Paykit
 /// waits for it at most 30 seconds, then records the payment as possibly sent, and records
-/// `pay`'s answer by itself when it comes. A lookup is waited for at most 10 seconds, and an
-/// answer that comes later is thrown away. Paykit never cancels a call: it goes on after Paykit
-/// stopped waiting, and after the wallet closed. Answer only when its request is really over,
-/// and give every request some limit of its own. A
+/// `pay`'s answer by itself when it comes. Other wallet calls go on while `pay` runs. A lookup
+/// is waited for at most 10 seconds, and an answer that comes later is thrown away. Paykit never
+/// cancels a call: it goes on after Paykit stopped waiting, and after the wallet closed. Answer
+/// only when its request is really over, and give every request some limit of its own. A
 /// timeout or unknown submission returns `Unknown`. `NotSubmitted` means no submission took
 /// place or can follow. The synchronous calls answer at local speed, with no network. The
 /// method's declaration and the endpoints it pays are given to `WalletHost`, not asked here.
@@ -640,14 +640,16 @@ impl Rail for HostRail {
                 .handoff(attempt, app, pay, self.pay_limit)
                 .await
             {
-                Waited::Answered(answer) => answer?.into_rail(),
-                // The SDK keeps the attempt open: nothing yet, possibly sent (Paykit spec 7.2).
-                Waited::StillRunning => Err(RailError::Unavailable(
-                    "payment method still paying; its answer is recorded when it comes".into(),
-                )),
+                Waited::Answered(answer) => return answer?.into_rail(),
                 // The same attempt's call is in flight at the host: pending, not a second payment.
-                Waited::AlreadyRunning => Ok(RailOutcome::Pending),
+                Waited::AlreadyRunning => return Ok(RailOutcome::Pending),
+                Waited::Called(paying) => crate::wallet::left_paying(paying),
+                Waited::StillRunning => {}
             }
+            // The SDK keeps the attempt open: nothing yet, possibly sent (Paykit spec 7.2).
+            Err(RailError::Unavailable(
+                "payment method still paying; its answer is recorded when it comes".into(),
+            ))
         })
     }
 

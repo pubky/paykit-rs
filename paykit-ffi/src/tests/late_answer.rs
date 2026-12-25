@@ -42,7 +42,7 @@ use tokio::sync::oneshot;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
-fn draft() -> TestResult<RequestDraft> {
+pub(super) fn draft() -> TestResult<RequestDraft> {
     let amount = PaymentAmount {
         asset: Asset::new("btc")?,
         value: Decimal::new("1")?,
@@ -68,7 +68,7 @@ async fn requested(
 }
 
 /// [`requested`], with the shop that sent it.
-async fn requested_by_shop(
+pub(super) async fn requested_by_shop(
     world: &World,
     wallet: &NativeWallet,
     draft: RequestDraft,
@@ -129,7 +129,7 @@ fn keeps_paid(attempt: &str) -> bool {
 }
 
 /// The proofs of `attempt` the wallet reports as sent, one for each paid outcome.
-async fn proofs(wallet: &NativeWallet, attempt: &str) -> TestResult<Vec<String>> {
+pub(super) async fn proofs(wallet: &NativeWallet, attempt: &str) -> TestResult<Vec<String>> {
     let outcomes = wallet.payment_outcomes().await?;
     Ok(outcomes
         .into_iter()

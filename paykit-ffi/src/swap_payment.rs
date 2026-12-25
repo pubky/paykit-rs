@@ -327,7 +327,7 @@ impl NativeWallet {
     ) -> Result<SwapFunding, WalletError> {
         let attempt =
             AttemptId::parse(&attempt_id).map_err(|_| WalletError::invalid("attempt_id"))?;
-        self.with_wallet(move |app| {
+        let funding = self.with_payment(move |app| {
             Box::pin(async move {
                 let link = ready(app, &attempt)
                     .await?
@@ -483,8 +483,11 @@ impl NativeWallet {
                     },
                 }
             })
+        });
+        Ok(match funding.await? {
+            (SwapFunding::Funded { .. }, Some(outcome)) => SwapFunding::Funded { outcome },
+            (funding, _) => funding,
         })
-        .await
     }
 
     /// End the wait of `attempt_id` with nothing funded, on proof read from the Dispatch

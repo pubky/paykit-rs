@@ -167,6 +167,19 @@ pub enum PaymentOutcome {
         attempt_id: String,
     },
 }
+impl PaymentOutcome {
+    /// Whether the method paid.
+    pub(crate) fn is_paid(&self) -> bool {
+        matches!(
+            self,
+            Self::Paid { .. }
+                | Self::PaidUnreported { .. }
+                | Self::PaidOutcomeUnwritten { .. }
+                | Self::RecordHeld { .. }
+                | Self::RecordDivergent { .. }
+        )
+    }
+}
 impl From<PayOutcome> for PaymentOutcome {
     fn from(o: PayOutcome) -> Self {
         let attempt_id = o.attempt_id().to_text();

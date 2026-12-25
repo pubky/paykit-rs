@@ -66,6 +66,8 @@ pub(super) struct Account {
     pub park: AtomicBool,
     /// `pay` charges nothing and answers that the payment failed, definitively.
     pub fail_pay: AtomicBool,
+    /// `pay` refuses the payment: it charges nothing, and its history doesn't hold the attempt.
+    pub refuse_pay: AtomicBool,
     /// Notified once `pay` has recorded the payment. A test that races it against the payment
     /// call lists it first in a `biased` select, so a stored notification wins when both are
     /// ready, as when the test task gets no time until the wallet's wait has passed.
@@ -80,6 +82,8 @@ pub(super) struct Account {
     /// The account's history lives only on the device, so a restore of the device may lose
     /// what it recorded after the backup ([`Account::rail`]).
     history_survives_restore: bool,
+    /// How long the account declares to keep its history, `None` for good.
+    history_retention_ms: Option<u64>,
     /// The endpoint identifier the account pays.
     pays: &'static str,
 }
@@ -126,12 +130,14 @@ impl Account {
             lookup_silent: AtomicBool::new(false),
             park: AtomicBool::new(false),
             fail_pay: AtomicBool::new(false),
+            refuse_pay: AtomicBool::new(false),
             entered: Notify::new(),
             finish: Notify::new(),
             proof_members: std::sync::Mutex::new(String::new()),
             coverage: std::sync::Mutex::new(Coverage::Complete),
             pay_limit: PAY_LIMIT,
             history_survives_restore: true,
+            history_retention_ms: None,
             pays: LIGHTNING,
         }
     }
@@ -164,6 +170,22 @@ impl Account {
             park: AtomicBool::new(true),
             pay_limit: HELD_PAY_LIMIT,
             ..Self::open(root, clock)
+        }
+    }
+    /// The same account, whose `pay` starts parked, and a wallet over it that waits `limit` for
+    /// it.
+    pub fn held_for(self, limit: Duration) -> Self {
+        Self {
+            park: AtomicBool::new(true),
+            pay_limit: limit,
+            ..self
+        }
+    }
+    /// The same account, declared with a history that keeps a payment for `retention_ms`.
+    pub fn with_history_kept_for(self, retention_ms: u64) -> Self {
+        Self {
+            history_retention_ms: Some(retention_ms),
+            ..self
         }
     }
     /// The asset, amount and payload `pay` was handed for `attempt`, if it was called for it.
@@ -211,6 +233,7 @@ impl Account {
     pub fn rail(self: &Arc<Self>) -> HostRail {
         let declaration = MethodDeclaration {
             history_survives_restore: self.history_survives_restore,
+            history_retention_ms: self.history_retention_ms,
             ..Self::declaration(true)
         };
         HostRail::new(
@@ -309,10 +332,16 @@ impl PaymentMethod for Account {
         self.calls.fetch_add(1, Ordering::SeqCst);
         *self.last_context.lock().unwrap() = (p.user_started, p.allowance_record_key);
         *self.paid_parties.lock().unwrap() = Some((p.payer, p.payee));
-        if self.fail_pay.load(Ordering::SeqCst) {
+        let refuses = self.refuse_pay.load(Ordering::SeqCst);
+        if refuses || self.fail_pay.load(Ordering::SeqCst) {
             self.entered.notify_one();
             if self.park.load(Ordering::SeqCst) {
                 self.finish.notified().await;
+            }
+            if refuses {
+                return Err(MethodError::NotSubmitted {
+                    reason: "no route".into(),
+                });
             }
             return Ok(MethodOutcome::Failed);
         }

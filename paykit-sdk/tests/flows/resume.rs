@@ -3089,6 +3089,34 @@ async fn test_resume_reports_a_method_refusal_whose_write_was_lost_as_failed() {
 }
 
 #[tokio::test]
+async fn test_payment_outcome_reads_one_attempt_also_once_acknowledged() {
+    // A host may acknowledge the outcome before the call that paid reads it (Paykit spec 7.2).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let [paid, pending] = two_in_flight(&w, &mut wallet).await;
+    w.rail.settle(&paid, true);
+    let outcomes = wallet.resume_payments().await.unwrap();
+    let recorded = outcomes
+        .iter()
+        .find(
+            |outcome| matches!(outcome, PayOutcome::Paid { attempt_id, .. } if *attempt_id == paid),
+        )
+        .expect("the payment is reported paid");
+    wallet.acknowledge_payment_outcome(recorded).await.unwrap();
+    let unread = wallet.payment_outcomes().await.unwrap();
+    assert!(!unread.contains(recorded), "{unread:?}");
+    assert_eq!(
+        wallet.payment_outcome(&paid).await.unwrap().as_ref(),
+        Some(recorded)
+    );
+    // The other one is never read as paid, and an attempt never made has no outcome.
+    let other = wallet.payment_outcome(&pending).await.unwrap();
+    assert!(!matches!(other, Some(PayOutcome::Paid { .. })), "{other:?}");
+    let unknown = AttemptId::from_bytes([9; 16]);
+    assert_eq!(wallet.payment_outcome(&unknown).await.unwrap(), None);
+}
+
+#[tokio::test]
 async fn test_resume_keeps_the_methods_proof_over_a_replayed_resolution() {
     // The user's resolution of the second payment as failed timed out and is kept, and the
     // resume's first try can't send it either. The method's history then shows both

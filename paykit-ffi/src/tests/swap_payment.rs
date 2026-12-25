@@ -2,6 +2,7 @@
 
 use super::{
     contacts::host_with_fault,
+    lookups::soon,
     method::Account,
     reconcile::{receive, shop},
     storage::DeviceStore,
@@ -473,6 +474,40 @@ fn test_swap_payment_funds_a_submarine_swap_once() {
 fn test_swap_payment_funds_a_reverse_swap_once() {
     run(Backend::Scripted, async |world: &World| {
         funds(world, Dir::Reverse).await
+    });
+}
+
+/// Fund the swap while the method takes long, `fails` once it answers, and read the wallet's
+/// payments meanwhile.
+async fn funds_beside_another_call(world: &World, fails: bool) -> TestResult {
+    let buyer = buyer(world, Dir::Reverse).await?;
+    let attempt = buyer.contracted(world).await?;
+    let account = &buyer.account;
+    account.park.store(true, Ordering::SeqCst);
+    account.fail_pay.store(fails, Ordering::SeqCst);
+    let meanwhile = async {
+        account.entered.notified().await;
+        let payment = buyer.payment(&attempt).await?;
+        assert!(matches!(payment.stage, PaymentStage::Paying));
+        account.finish.notify_one();
+        TestResult::Ok(())
+    };
+    let (funded, meanwhile) =
+        soon(async { tokio::join!(Box::pin(buyer.fund(world, &attempt)), meanwhile) }).await;
+    meanwhile?;
+    let told = if fails { "failed" } else { "paid" };
+    assert_eq!(ended(funded)?, ("funded", told));
+    assert_eq!(account.calls.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[test]
+fn test_swap_payment_holds_up_no_other_call_and_answers_its_outcome() {
+    run(Backend::Scripted, async |world: &World| {
+        funds_beside_another_call(world, false).await
+    });
+    run(Backend::Scripted, async |world: &World| {
+        funds_beside_another_call(world, true).await
     });
 }
 
