@@ -84,19 +84,20 @@ impl Paykit {
     /// The claim at `claim_key` and the own `identity.json`, read at the same time before an
     /// attempt (`App::read_claim_and_identity`; Paykit spec 4, 14). The claim's answer is taken
     /// first, and a claim that can't be read is the error, whatever the Homeserver answers. The
-    /// caller judges the claim before the result of the other read.
+    /// caller judges the claim before the result of the other read. A claim shown SETTLED keeps
+    /// its mark, as one [`Paykit::read_claim`] reads does.
     pub(crate) async fn claim_and_own_identity(
         &mut self,
         claim_key: &[u8; 32],
-    ) -> std::result::Result<
-        (
-            Option<ClaimRead>,
-            std::result::Result<IdentityRefresh, AppError>,
-        ),
-        AppError,
-    > {
+    ) -> Result<(
+        Option<ClaimRead>,
+        std::result::Result<IdentityRefresh, AppError>,
+    )> {
         let (claim, refreshed) = self.app.read_claim_and_identity(claim_key).await?;
         self.note_own_identity(&refreshed);
+        if let Some(read) = &claim {
+            self.keep_mark_of_read(claim_key, read).await?;
+        }
         Ok((claim, refreshed))
     }
 

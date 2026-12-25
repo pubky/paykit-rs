@@ -2173,10 +2173,7 @@ impl Paykit {
         let mut conditions = Vec::new();
         for listed in &record.attempted_periods {
             let claim_key = self.obligation(&request.payee, &request.request_hash, *listed);
-            let view = self
-                .read_claim_and_keep_mark(&claim_key)
-                .await?
-                .map(|read| read.view);
+            let view = self.read_claim(&claim_key).await?.map(|read| read.view);
             if let Some(step) = finished_step(view.as_ref()) {
                 finished.push(*listed);
                 conditions.push(Condition::ClaimStep { claim_key, step });

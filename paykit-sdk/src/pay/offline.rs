@@ -204,7 +204,7 @@ impl Paykit {
     ) -> Result<bool> {
         let attempt = entry.attempt()?;
         let marker = key::offline_batch(&attempt);
-        let claim = self.app.read_claim(&entry.obligation).await?;
+        let claim = self.read_claim(&entry.obligation).await?;
         let target = ActivityTarget::payer(entry.natural_key.clone());
         // A checked missing-claim answer can outlive the service's retention. A
         // previously checked view may still establish that the original attempt

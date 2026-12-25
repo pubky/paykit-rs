@@ -2083,6 +2083,7 @@ impl Paykit {
                 self.keep_settled_mark(claim_key, None).await?;
             }
         }
+        on_heap(|| self.keep_settled_marks_since_loss()).await?;
         // Taken at the generation the read ended at, which may be of a provider loss it
         // followed (Dispatch spec 12.6). Its end is looked for only where something waits for
         // it, since telling it reads the store.
