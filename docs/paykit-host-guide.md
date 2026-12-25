@@ -1414,9 +1414,9 @@ A quote reserves nothing and the wallet keeps none, so one you don't use needs n
 
 ### Records of finished payments
 
-A record of a finished payment may be moved from the Dispatch to the user's Homeserver 30 days after its date (Paykit spec 6.1). Two things of this are the host's to do.
+A later version of Paykit moves the records of finished payments from the Dispatch to the user's Homeserver, 30 days after their date at the earliest (Paykit spec 6.1). This version moves none. It reads them, so that it pays nothing twice for a user whose other app has moved some. Two things of this are the host's to do, and the first counts today: after a provider loss, automatic payments of a subscription wait for it (below).
 
-**Call `updateHistory` when the app is idle** (`NativeWallet::update_history` in the wallet bindings): in a loop while it returns true, once after the wallet was opened, and after a `receive` with nothing left to read. It keeps what the wallet knows of the moved records current. Each call reads a few files, and the wallet's other calls go on meanwhile. The host can stop at any moment, and later calls go on from there. It asks the user nothing and needs no screen: a Homeserver that doesn't answer or refuses is no error, it returns false. Where nothing was ever moved, it makes no request.
+**Call `updateHistory` when the app is idle** (`NativeWallet::update_history` in the wallet bindings): in a loop while it returns true, once after the wallet was opened, and after a `receive` with nothing left to read. It keeps what the wallet knows of the moved records current. Each call reads a few files, and the wallet's other calls go on meanwhile. The host can stop at any moment, and later calls go on from there. It asks the user nothing and needs no screen: a Homeserver that doesn't answer or refuses is no error, it returns false. While nothing was ever moved, it makes no request, but for listing Paykit's folders after a provider loss.
 
 A Rust host does the same with `HistoryWork::idle`: `Paykit::next_history_step` gives the next step, `HistoryStep::run` does it at the Homeserver without the wallet, and `Paykit::finish_history_step` takes what came of it.
 
@@ -1426,7 +1426,7 @@ A Rust host does the same with `HistoryWork::idle`: `Paykit::next_history_step` 
 - Nothing about it was moved: the call goes on as for any request. An automatic payment of a request that old is refused all the same, so its user pays it.
 - The wallet can't tell, as when the Homeserver doesn't answer or the user didn't approve Paykit's folder: a payment is refused `may_be_paid`, with the doubt to show, and a payment made with that doubt confirmed goes on. An acceptance goes on without a question.
 
-After a provider loss, a subscription that its user went on with waits with its later Billing Periods until the wallet can tell whether its record was moved before the loss, as that of a cancelled one is. So automatic payments of it need `updateHistory` too.
+**After a provider loss**, a subscription that its user went on with waits with its later Billing Periods until the wallet can tell whether its record was moved before the loss, as that of a cancelled one is. The wallet knows once it has listed the folder, also where nothing was ever moved. So automatic payments of the subscription need `updateHistory`.
 
 ### Paying with a swap
 
