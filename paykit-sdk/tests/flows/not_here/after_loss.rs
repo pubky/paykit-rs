@@ -7,9 +7,7 @@ use std::sync::Arc;
 use paykit_lib::collections::Collection;
 use paykit_lib::history::MOVED_AFTER_MS;
 use paykit_sdk::rail::Rail;
-use paykit_sdk::{
-    AppScopes, PayOptions, Paykit, PaykitConfig, PaykitError, Refusal, RequestStatus, Stage,
-};
+use paykit_sdk::{AppScopes, PayOptions, Paykit, PaykitConfig, Refusal, RequestStatus, Stage};
 use pubky_dispatch_client::app::DOC_CACHE_MS;
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::testing::ScriptedDispatch;
@@ -189,10 +187,12 @@ async fn test_not_here_after_loss_own_old_payment_found_paid_writes_no_record() 
         assert_eq!(next.record(&record).is_none(), moved);
         assert_eq!(executions(&w), 1);
         let again = pay(&mut wallet, &request, PayOptions::default()).await;
-        let refused = again.as_ref().err().and_then(PaykitError::refusal);
-        if !moved {
-            assert_eq!(refused, Some(&Refusal::AlreadyPaid));
-        }
-        assert!(!is_paid(&again), "{again:?}");
+        // Without a record the wallet has no request to pay.
+        let expected = if moved {
+            Refusal::NotFound
+        } else {
+            Refusal::AlreadyPaid
+        };
+        assert_eq!(again.unwrap_err().refusal(), Some(&expected));
     }
 }

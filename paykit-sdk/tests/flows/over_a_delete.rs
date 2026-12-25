@@ -709,6 +709,7 @@ async fn test_over_a_delete_payees_late_proof_is_credited_only_by_hand() {
         (true, true, false),
         (false, false, true),
         (true, false, true),
+        (true, true, true),
     ] {
         let w = World::new();
         let mut wallet = w.wallet("wallet").await;
@@ -736,9 +737,10 @@ async fn test_over_a_delete_payees_late_proof_is_credited_only_by_hand() {
         };
         // The copy may lack a proof written since, so it isn't shown as unpaid.
         assert_eq!(shop.payee_activity().await.unwrap().left_out, 1);
-        if request_deleted {
-            let activity = Collection::PayeeActivity;
-            moved_away_by("laptop", &w.bob, &mut shop, activity, &of_request).await;
+        if request_deleted && unopened {
+            deleted_unopened_by("laptop", &w.bob, &mut shop, side, &of_request).await;
+        } else if request_deleted {
+            moved_away_by("laptop", &w.bob, &mut shop, side, &of_request).await;
         }
         let options = PayOptions::default();
         let paid = if recurring {
@@ -767,7 +769,8 @@ async fn test_over_a_delete_payees_late_proof_is_credited_only_by_hand() {
         credited_by_hand(&mut shop, &record).await;
         shop.receive(None).await.unwrap();
         assert!(kept(&shop, "pr/").await.is_empty(), "{recurring}");
-        assert!(!held(&shop, &request_record).await.deleted);
+        let written = held(&shop, &request_record).await;
+        assert!(!over(&written) && !written.not_taken, "{written:?}");
         let shown = shop.payee_activity().await.unwrap();
         assert!(!recurring || shown[0].periods[0].credited);
         assert!(recurring || shown[0].status == PayeeStatus::Receipted);
@@ -1248,6 +1251,17 @@ async fn deleted_unopened(
     collection: Collection,
     natural: &[u8],
 ) -> RecordTarget {
+    deleted_unopened_by("mover", signer, app, collection, natural).await
+}
+
+/// [`deleted_unopened`], by the own app named `mover`, which the identity doesn't have yet.
+async fn deleted_unopened_by(
+    mover: &str,
+    signer: &TestSigner,
+    app: &mut Paykit,
+    collection: Collection,
+    natural: &[u8],
+) -> RecordTarget {
     let target = target(collection, natural);
     let before = held(app, &target).await;
     signer.next_doc(|body| body.data_epoch += 1).unwrap();
@@ -1258,7 +1272,7 @@ async fn deleted_unopened(
     let key = signer.identity().key().scope_key(epoch, read_scope);
     let own = app.identity();
     let sealed = SealedValue::seal(&key, &own, epoch, read_scope, &before.key, &[]);
-    let mover = signer.identity().app_keys("mover");
+    let mover = signer.identity().app_keys(mover);
     signer
         .register_app(&mover, &AppSpec::new(&[read_scope]))
         .unwrap();
