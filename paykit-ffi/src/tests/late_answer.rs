@@ -8,7 +8,7 @@ use super::{
     wallet::{enrolled_payer, host, run},
 };
 use crate::{
-    flights::{AppId, Flights, Waited},
+    flights::{AppId, Waited},
     wallet::{journaled, settle},
     ConfirmedResolution, MethodError, MethodOutcome, NativeWallet, PaymentDecision, PaymentOptions,
     PaymentOutcome, PaymentStage, RuntimeTimer, WalletError,
@@ -95,7 +95,7 @@ async fn pay_held(wallet: &NativeWallet, request: &RequestRef) -> TestResult<Str
     else {
         return Err("expected the payment pending past the wallet's wait".into());
     };
-    Flights::process().set_in_flight(&attempt_id, true);
+    wallet.rail().flights().set_in_flight(&attempt_id, true);
     Ok(attempt_id)
 }
 
@@ -104,7 +104,7 @@ async fn answer(account: &Account, attempt: &str) -> TestResult {
     account.park.store(false, Ordering::SeqCst);
     account.finish.notify_one();
     for _ in 0..1000 {
-        if !Flights::process().in_flight(attempt) {
+        if !account.flights.in_flight(attempt) {
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -115,16 +115,16 @@ async fn answer(account: &Account, attempt: &str) -> TestResult {
 /// Settle `wallet`'s late answers now, as its worker does. Whether it is done, with no resume to
 /// try again.
 async fn settled(wallet: &NativeWallet, app: &AppId) -> TestResult<bool> {
-    let flights = Flights::process();
+    let flights = wallet.rail().flights().clone();
     Ok(wallet
         .lend(async |sdk| settle(sdk, &flights, app).await)
         .await?)
 }
 
 /// The answer kept for `attempt` says it was paid.
-fn keeps_paid(attempt: &str) -> bool {
+fn keeps_paid(account: &Account, attempt: &str) -> bool {
     matches!(
-        Flights::process().late(attempt),
+        account.flights.late(attempt),
         Some(MethodOutcome::Paid { .. })
     )
 }
@@ -153,7 +153,7 @@ async fn recorded_once(
     attempt: &str,
 ) -> TestResult {
     assert!(settled(wallet, app).await?);
-    assert!(Flights::process().late(attempt).is_none());
+    assert!(account.flights.late(attempt).is_none());
     let sent = proofs(wallet, attempt).await?;
     assert_eq!(sent.len(), 1);
     let entries = wallet.payments().await?;
@@ -226,7 +226,10 @@ async fn late_paid_without_the_pay_scope(world: &World) -> TestResult {
 
     answer(&account, &attempt).await?;
     assert!(!settled(&wallet, &app).await?);
-    assert!(keeps_paid(&attempt), "the late answer was dropped");
+    assert!(
+        keeps_paid(&account, &attempt),
+        "the late answer was dropped"
+    );
     assert!(proofs(&wallet, &attempt).await?.is_empty());
 
     let pay = AppScopes::new().pay();
@@ -311,7 +314,7 @@ async fn late_paid_after_a_freeze(world: &World) -> TestResult {
     let app: AppId = crate::fixed(id, "app id")?;
     let request = Box::pin(requested(world, &wallet, draft()?)).await?;
     let attempt = Box::pin(pay_held(&wallet, &request)).await?;
-    Flights::process().set_in_flight(&attempt, false);
+    account.flights.set_in_flight(&attempt, false);
 
     let asked = account.lookups.load(Ordering::SeqCst);
     let resumed = Box::pin(wallet.resume_payments()).await?;
@@ -337,7 +340,7 @@ async fn late_paid_after_a_freeze(world: &World) -> TestResult {
     assert_eq!(account.count(), 0);
 
     // The app runs again.
-    Flights::process().set_in_flight(&attempt, true);
+    account.flights.set_in_flight(&attempt, true);
     answer(&account, &attempt).await?;
     recorded_once(&wallet, &app, &account, &attempt).await?;
     wallet.shutdown().await?;
@@ -472,24 +475,27 @@ async fn late_paid_while_the_payer_side_waits(world: &World) -> TestResult {
     assert!(wallet.app().scope_key(epoch, "paykit_pay").is_none());
 
     // The method's answer comes after all: it was paid.
-    let flights = Flights::process();
+    let flights = &account.flights;
     let (answered, answer) = oneshot::channel::<()>();
     let paid = account.paid(&attempt);
     let pay = async move {
         let _ = answer.await;
         Ok(paid)
     };
-    let waited = flights.handoff(attempt.clone(), Some(app), pay, Duration::ZERO);
+    let waited = flights.handoff(attempt.clone(), Some(app), [4; 32], pay, Duration::ZERO);
     assert!(matches!(waited.await, Waited::StillRunning));
     answered.send(()).map_err(|()| "the payment is gone")?;
     for _ in 0..1000 {
-        if keeps_paid(&attempt) {
+        if keeps_paid(&account, &attempt) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(!Box::pin(settle(&mut wallet, &flights, &app)).await);
-    assert!(keeps_paid(&attempt), "the late answer was dropped");
+    assert!(!Box::pin(settle(&mut wallet, flights, &app)).await);
+    assert!(
+        keeps_paid(&account, &attempt),
+        "the late answer was dropped"
+    );
     assert!(!wallet.payments().await?[0].paid_by_method);
 
     // The signer stores the keys.
@@ -507,7 +513,7 @@ async fn late_paid_while_the_payer_side_waits(world: &World) -> TestResult {
     for _ in 0..4 {
         Box::pin(wallet.receive(None)).await?;
     }
-    assert!(Box::pin(settle(&mut wallet, &flights, &app)).await);
+    assert!(Box::pin(settle(&mut wallet, flights, &app)).await);
     assert!(flights.late(&attempt).is_none());
     let payments = wallet.payments().await?;
     let [payment] = payments.as_slice() else {
@@ -549,7 +555,10 @@ async fn late_paid_once_another_copy_took_over(world: &World) -> TestResult {
 
     answer(&account, &attempt).await?;
     assert!(settled(&wallet, &app).await?, "a paused wallet tries again");
-    assert!(keeps_paid(&attempt), "the late answer was dropped");
+    assert!(
+        keeps_paid(&account, &attempt),
+        "the late answer was dropped"
+    );
     assert!(proofs(&wallet, &attempt).await?.is_empty());
     wallet.shutdown().await?;
 
@@ -618,7 +627,10 @@ async fn late_paid_without_an_entry(world: &World, at: Restored) -> TestResult {
 
     answer(&account, &attempt).await?;
     assert!(settled(&restored, &app).await?);
-    assert!(keeps_paid(&attempt), "the late answer was dropped");
+    assert!(
+        keeps_paid(&account, &attempt),
+        "the late answer was dropped"
+    );
     assert!(restored.payment_outcomes().await?.is_empty());
     if at != Restored::Read {
         let again =
@@ -633,14 +645,14 @@ async fn late_paid_without_an_entry(world: &World, at: Restored) -> TestResult {
             _ => "payment_in_progress",
         };
         assert_eq!(failure.code(), refused);
-        assert!(keeps_paid(&attempt));
+        assert!(keeps_paid(&account, &attempt));
         assert_eq!(account.calls.load(Ordering::SeqCst), 1);
     }
     reconcile(&restored).await?;
     // The wallet's worker settles after the reconciliation, before this next call.
     assert_eq!(restored.payments().await?.len(), 1);
     assert!(
-        Flights::process().late(&attempt).is_none(),
+        account.flights.late(&attempt).is_none(),
         "the recorded answer was kept"
     );
     recorded_once(&restored, &app, &account, &attempt).await?;
@@ -700,7 +712,7 @@ async fn late_paid_past_its_window(world: &World) -> TestResult {
     assert!(settled(&wallet, &app).await?);
     assert!(wallet.payments().await?.is_empty());
     assert!(
-        Flights::process().late(&attempt).is_none(),
+        account.flights.late(&attempt).is_none(),
         "the answer of a pruned payment was kept"
     );
     assert_eq!(account.calls.load(Ordering::SeqCst), 1);
@@ -767,7 +779,7 @@ async fn late_paid_while_the_history_is_read(
     let attempt = Box::pin(pay_held(&wallet, &request)).await?;
 
     // The call outlives its in-flight window, so a resume asks the history.
-    Flights::process().set_in_flight(&attempt, false);
+    account.flights.set_in_flight(&attempt, false);
     let pending = matches!(listed, Some(MethodOutcome::Pending));
     *account.answers_in_lookup.lock().unwrap() = Some(listed);
     let outcomes = Box::pin(wallet.resume_payments()).await?;
@@ -835,7 +847,7 @@ async fn late_paid_to_a_resume_the_store_refuses(world: &World) -> TestResult {
     let attempt = Box::pin(pay_held(&wallet, &request)).await?;
 
     // The call outlives its in-flight window, so the resume asks the history.
-    Flights::process().set_in_flight(&attempt, false);
+    account.flights.set_in_flight(&attempt, false);
     *account.answers_in_lookup.lock().unwrap() = Some(None);
     DeviceStore::refuse_values_with(root.path(), Some(marker));
     let resumed = Box::pin(wallet.resume_payments()).await;
@@ -843,10 +855,16 @@ async fn late_paid_to_a_resume_the_store_refuses(world: &World) -> TestResult {
     // Only the write of the kept proof is refused, so the resume was answered with it.
     assert!(matches!(resumed, Err(WalletError::Storage { .. })));
     assert_eq!(account.calls.load(Ordering::SeqCst), 1);
-    assert!(keeps_paid(&attempt), "the late answer was dropped");
+    assert!(
+        keeps_paid(&account, &attempt),
+        "the late answer was dropped"
+    );
     assert!(!wallet.payments().await?[0].paid_by_method);
     assert!(!settled(&wallet, &app).await?);
-    assert!(keeps_paid(&attempt), "the late answer was dropped");
+    assert!(
+        keeps_paid(&account, &attempt),
+        "the late answer was dropped"
+    );
 
     DeviceStore::refuse_values_with(root.path(), None);
     recorded_once(&wallet, &app, &account, &attempt).await?;
@@ -883,18 +901,18 @@ async fn leave_with_a_late_answer(world: &World) -> TestResult {
             reason: "gone".into(),
         })
     };
-    let flights = Flights::process();
-    let waited = flights.handoff(attempt.clone(), Some(app), pay, Duration::ZERO);
+    let flights = &account.flights;
+    let waited = flights.handoff(attempt.clone(), Some(app), [4; 32], pay, Duration::ZERO);
     assert!(matches!(waited.await, Waited::StillRunning));
     assert!(answered.send(account.paid(&attempt)).is_ok());
     for _ in 0..1000 {
-        if keeps_paid(&attempt) {
+        if keeps_paid(&account, &attempt) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(settled(&wallet, &app).await?);
-    assert!(keeps_paid(&attempt));
+    assert!(keeps_paid(&account, &attempt));
     wallet.leave_dispatch(5_000).await?;
     assert!(flights.late(&attempt).is_none());
     Ok(())

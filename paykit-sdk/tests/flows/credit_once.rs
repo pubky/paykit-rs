@@ -29,6 +29,7 @@ use pubky_dispatch_client::error::TransportError;
 use pubky_dispatch_client::testing::{Fault, TestSigner, START_MS};
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport};
 use pubky_dispatch_core::http::header;
+use pubky_dispatch_core::records::RemovedApp;
 
 use crate::common::{
     btc, draft, endpoint, inject_raw_value, inject_value_sealed_at, request_from, sign_again,
@@ -221,6 +222,21 @@ fn bucket_target(w: &World, shop: &Paykit, settlement: [u8; 32]) -> RecordTarget
         Collection::Settlements,
         &natural_key::settlement_bucket(settlement_bucket(&tag)),
     )
+}
+
+/// The next settlement after `settlement` whose mark goes in the same bucket.
+fn beside(w: &World, shop: &Paykit, settlement: [u8; 32]) -> [u8; 32] {
+    let naming = shop.app().naming_key();
+    let bucket = |settlement| settlement_bucket(&settlement_tag(naming, &named(w, settlement)));
+    let from = u32::from_be_bytes(settlement[28..].try_into().unwrap());
+    (1..=100_000)
+        .map(|n| {
+            let mut other = settlement;
+            other[28..].copy_from_slice(&from.wrapping_add(n).to_be_bytes());
+            other
+        })
+        .find(|other| bucket(*other) == bucket(settlement))
+        .expect("another settlement of the bucket")
 }
 
 /// The path of a read of `settlement`'s bucket at bob's Dispatch.
@@ -611,16 +627,8 @@ async fn test_credit_once_mark_of_a_later_kind_is_credited_elsewhere_and_kept() 
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
     let naming = shop.app().naming_key().clone();
-    let tag_of = |settlement| settlement_tag(&naming, &named(&w, settlement));
-    let tag = tag_of(SETTLEMENT);
-    let beside = (1..=100_000u32)
-        .map(|n| {
-            let mut settlement = [0; 32];
-            settlement[28..].copy_from_slice(&n.to_be_bytes());
-            settlement
-        })
-        .find(|other| settlement_bucket(&tag_of(*other)) == settlement_bucket(&tag))
-        .expect("another settlement of the bucket");
+    let tag = settlement_tag(&naming, &named(&w, SETTLEMENT));
+    let beside = beside(&w, &shop, SETTLEMENT);
     let later = SettlementMark {
         settlement: mark_settlement_tag(&tag),
         kind: 4,
@@ -850,7 +858,81 @@ async fn test_credit_once_doubtful_bucket_needs_the_user_once_it_is_read() {
             "{bucket:?}: {told:?}"
         );
         assert!(credited(&shop).await.is_empty(), "{bucket:?}");
+
+        // Shown that it may be credited already, the user credits it by hand, over the write
+        // the read gave: over the divergent bucket with its mark, which replaces it, and over
+        // one whose marks can't be told with the receipt alone (Paykit wire 5.7, Repairing).
+        let key = shop.app().record_key(&target).unwrap();
+        let writes = w.record_writes(&w.bob, &key);
+        let by_hand = shop.confirm_payment_with(&record, all_confirmed()).await;
+        assert!(matches!(by_hand, Ok(Some(_))), "{bucket:?}: {by_hand:?}");
+        assert_eq!(credited(&shop).await, vec![record], "{bucket:?}");
+        let replaced = matches!(bucket, Doubtful::Divergent);
+        let written = w.record_writes(&w.bob, &key) - writes;
+        assert_eq!(written, usize::from(replaced), "{bucket:?}");
+        // The settlement is credited once, whatever the user confirms, and the next one of
+        // the bucket needs its user only while the bucket is the same.
+        let (_, twice) = paid_request(&w, &mut shop, &mut wallet, SECOND_ON, SETTLEMENT).await;
+        let credit = shop.confirm_payment_with(&twice, all_confirmed()).await;
+        assert!(matches!(credit, Ok(None)), "{bucket:?}: {credit:?}");
+        let beside = beside(&w, &shop, SETTLEMENT);
+        let (_, next) = paid_request(&w, &mut shop, &mut wallet, SECOND_ON, beside).await;
+        let alone = shop.confirm_payment(&next).await;
+        if replaced {
+            assert!(matches!(alone, Ok(Some(_))), "{bucket:?}: {alone:?}");
+        } else {
+            let refused = alone.unwrap_err();
+            assert_eq!(refused.refusal(), Some(&Refusal::MaybeCredited));
+        }
     }
+}
+
+#[tokio::test]
+async fn test_credit_once_bucket_last_written_by_a_removed_app_is_credited_by_hand() {
+    // The user removes the till and distrusts it from before its last credit: every app of
+    // theirs refuses that write of the bucket from then on, and nothing replaces it. A payment
+    // of the bucket is credited once the user confirms it, over the write the read gave, and
+    // the settlements the shop knows credited stay credited once (Paykit spec 8.1 step 4;
+    // Dispatch spec 8.2, 10.3).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut till = w.join(&w.bob, "till", selling()).await;
+    let mut shop = w.shop().await;
+    till.app_mut().invite(&w.alice_id()).await.unwrap();
+    let second = beside(&w, &shop, SETTLEMENT);
+    let (_, first) = paid_request(&w, &mut shop, &mut wallet, SECOND_ON, SETTLEMENT).await;
+    assert!(shop.confirm_payment(&first).await.unwrap().is_some());
+    w.clock.advance_ms(1_000);
+    let removed = RemovedApp {
+        app_id: till.app_id(),
+        distrust_from: w.clock.now_ms(),
+    };
+    w.clock.advance_ms(1_000);
+    let (_, tills) = paid_request(&w, &mut till, &mut wallet, SECOND_ON, second).await;
+    assert!(till.confirm_payment(&tills).await.unwrap().is_some());
+    w.bob
+        .next_doc(|body| {
+            body.apps.retain(|app| app.app_id != removed.app_id);
+            body.removed.push(removed);
+        })
+        .unwrap();
+    w.clock.advance_ms(11 * 60_000);
+    let (_, same) = paid_request(&w, &mut shop, &mut wallet, SECOND_ON, SETTLEMENT).await;
+    let credit = shop.confirm_payment_with(&same, all_confirmed()).await;
+    assert!(matches!(credit, Ok(None)), "{credit:?}");
+    let third = beside(&w, &shop, second);
+    let (_, record) = paid_request(&w, &mut shop, &mut wallet, SECOND_ON, third).await;
+    for _ in 0..2 {
+        let refused = shop.confirm_payment(&record).await.unwrap_err();
+        assert_eq!(refused.refusal(), Some(&Refusal::MaybeCredited));
+        shop.receive(None).await.unwrap();
+        shop.reconcile().await.unwrap();
+    }
+    let by_hand = shop.confirm_payment_with(&record, all_confirmed()).await;
+    assert!(matches!(by_hand, Ok(Some(_))), "{by_hand:?}");
+    let (_, twice) = paid_request(&w, &mut shop, &mut wallet, SECOND_ON, third).await;
+    let credit = shop.confirm_payment_with(&twice, all_confirmed()).await;
+    assert!(matches!(credit, Ok(None)), "{credit:?}");
 }
 
 #[tokio::test]

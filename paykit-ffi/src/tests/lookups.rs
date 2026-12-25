@@ -103,6 +103,15 @@ impl Homes {
         world.advance_ms(DOC_CACHE_MS);
     }
 
+    /// As [`Self::silence`], and the Dispatch of `identity` gives out no copy of its
+    /// `identity.json` either until [`World::let_go`]. For a payee just paid: the payment leaves
+    /// a look-up there that begins at any time after it, and a copy it brings is as fresh as
+    /// one of the Homeserver (Dispatch spec 4.3), which then isn't asked.
+    fn silence_with_dispatch(&self, world: &World, identity: [u8; 32]) {
+        world.hold_back("GET", &copy_of(&identity));
+        self.silence(world, identity);
+    }
+
     /// Wait until the silent Homeservers were asked `times` in all.
     #[track_caller]
     fn asked(&self, times: usize) -> impl Future<Output = ()> + '_ {
@@ -123,6 +132,11 @@ impl Homes {
             }
         })
     }
+}
+
+/// The request of a payee's Dispatch for its copy of their `identity.json`.
+fn copy_of(payee: &[u8; 32]) -> String {
+    format!("/{}/identity", pubky_id(payee))
 }
 
 /// Await `call`, failing the test instead of hanging when it doesn't end. The failure names the
@@ -772,10 +786,11 @@ async fn payment_waits_for_no_lookup(world: &World) -> TestResult {
     account.park.store(true, Ordering::SeqCst);
     let pay_slowly = async |seller: &mut Paykit, reference: &str| {
         homes.silent.lock().unwrap().clear();
+        world.let_go();
         let request = Box::pin(requested(seller, &wallet, reference)).await?;
         let paying = tokio::spawn(pay(wallet.clone(), request));
         soon(account.entered.notified()).await;
-        homes.silence(world, seller.identity());
+        homes.silence_with_dispatch(world, seller.identity());
         account.finish.notify_one();
         TestResult::Ok(soon(paying).await?)
     };
