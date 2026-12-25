@@ -2779,7 +2779,7 @@ impl Paykit {
     /// Whether the payer's records hold `request` no more: this app's copy, which lacks none
     /// of them, doesn't hold it ([`crate::receive::holds_activity`]), and no stored message of
     /// it is still to be written.
-    async fn request_gone(&self, request: &RequestRef) -> Result<bool> {
+    pub(crate) async fn request_gone(&self, request: &RequestRef) -> Result<bool> {
         let key = self.activity_key(&request.record())?;
         let held = self.app.shared_record(&key).await?;
         Ok(!crate::receive::holds_activity(held.as_ref())
