@@ -39,6 +39,7 @@ use pubky_dispatch_core::ops::{Condition, OpKind};
 use crate::activity::{ActivityTarget, Role};
 use crate::app_records::PublicAppFailure;
 use crate::destination::Clocks;
+use crate::divergent::Pause;
 use crate::error::{PaykitError, Refusal, Result};
 use crate::executor::AllowanceReservation;
 use crate::heap::on_heap;
@@ -1598,17 +1599,15 @@ impl Paykit {
         // checks below, and one whose destination's app is no longer current, or that
         // requires an app the payee removed, is refused for that.
         if automatic {
-            for key in [record_key, period_record_key] {
-                if Box::pin(self.pause_at(&key)).await?.blocks_automatic() {
-                    return Err(self.divergent_refusal(key).await?);
-                }
+            let keys = [record_key, period_record_key];
+            let pauses = Box::pin(self.pauses_at(&keys)).await?;
+            if let Some(at) = pauses.into_iter().position(Pause::blocks_automatic) {
+                return Err(self.divergent_refusal(keys[at]).await?);
             }
         } else {
             // Both are read also past a deadline: what is seen divergent now stays paused.
-            let mut paused = false;
-            for key in [record_key, period_record_key] {
-                paused |= Box::pin(self.pause_at(&key)).await?.blocks_by_hand();
-            }
+            let pauses = Box::pin(self.pauses_at(&[record_key, period_record_key])).await?;
+            let paused = pauses.into_iter().any(Pause::blocks_by_hand);
             if paused && !late && !self.deadline_passed(deadline) {
                 Box::pin(self.refuse_unpayable_request(
                     &request.payee,

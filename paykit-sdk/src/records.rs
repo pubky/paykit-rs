@@ -713,19 +713,32 @@ impl Paykit {
         list: &PaymentListRecord,
         version: RecordVersion,
     ) -> Result<Condition> {
-        let held = self.app.shared_record(&key).await?;
-        let read = held
-            .filter(|held| builds_on_write_at(held, version))
-            .and_then(|held| PaymentListRecord::read(held.content.value()?, &self.identity()).ok());
-        if let Some(read) = read {
+        if self.holds_list_as_read(&key, list, version).await? {
             let current = self.app.record_condition(&key).await?;
             if matches!(current, Condition::RecordCurrent { key: at, deleted: false, .. } if at == key)
-                && read.to_json()? == list.to_json()?
             {
                 return Ok(current);
             }
         }
         Ok(Condition::RecordVersion { key, version })
+    }
+
+    /// Whether the app still holds `list` at `key` as it read it, at `version`, and builds on
+    /// that very write.
+    pub(crate) async fn holds_list_as_read(
+        &self,
+        key: &[u8; 32],
+        list: &PaymentListRecord,
+        version: RecordVersion,
+    ) -> Result<bool> {
+        let held = self.app.shared_record(key).await?;
+        let read = held
+            .filter(|held| builds_on_write_at(held, version))
+            .and_then(|held| PaymentListRecord::read(held.content.value()?, &self.identity()).ok());
+        Ok(match read {
+            Some(read) => read.to_json()? == list.to_json()?,
+            None => false,
+        })
     }
 
     /// Sign `body` once as a message of `kind` to `to`, keeping nothing and sending nothing
