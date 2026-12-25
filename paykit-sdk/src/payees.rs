@@ -34,7 +34,8 @@ use crate::activity::ActivityTarget;
 use crate::app_records::{PublicRead, RecordReads};
 use crate::destination::{not_taken, Confirmation, Need, IDENTITY_GRACE_MS};
 use crate::error::{PaykitError, Refusal, Result};
-use crate::pay::{PayOptions, PaymentMode};
+use crate::heap::on_heap;
+use crate::pay::{stops_resume, PayOptions, PaymentMode};
 use crate::paykit::Paykit;
 use crate::periods::needs_period_destination;
 use crate::requests::{request_of, RequestRef};
@@ -49,9 +50,23 @@ pub(crate) struct Payees {
     running: Vec<Running>,
     /// The turn of a call under way, until the call is about to write.
     turn: Option<Turn>,
+    /// What a payment that runs in no turn asked its payee before it judged a waiting message
+    /// ([`Paykit::judges_first`]), so that it doesn't ask again before it writes.
+    judging: Option<Judged>,
     /// Marks the look-ups that belong to this value.
     load: Arc<()>,
 }
+
+struct Judged {
+    /// Dead once the payment is over.
+    mark: Weak<()>,
+    payee: [u8; 32],
+    asked: Asked,
+}
+
+/// A payment that first judges a waiting message of its payee: while it lives, what was asked
+/// of the payee for that counts for the payment too, until it is about to write.
+pub(crate) struct Judging(#[allow(dead_code)] Arc<()>);
 
 struct Running {
     payee: [u8; 32],
@@ -97,6 +112,9 @@ pub struct PayeeLookUp {
     asked: BTreeMap<[u8; 32], Asked>,
     /// What the last turn lacked.
     wanted: Option<Wanted>,
+    /// Whether a turn read the feed for the payee's waiting messages
+    /// ([`Paykit::judge_before_payment`]).
+    judged: bool,
 }
 
 /// What a turn of a call came to ([`Paykit::payee_turn`]).
@@ -313,7 +331,8 @@ impl Paykit {
     ///
     /// The host starts with an empty look-up and goes on until the turn is
     /// [`PayeeTurn::Done`]. `call` runs anew in every turn, so it must be the same call each
-    /// time. No turn but the last writes anything of it. A host that calls the wallet's
+    /// time. No turn but the last writes anything of it, though one may read the feed first, as
+    /// [`Paykit::receive`] does ([`Paykit::pay_request`]). A host that calls the wallet's
     /// methods without this has the same requests made while the wallet is held.
     ///
     /// ```no_run
@@ -405,7 +424,7 @@ impl Paykit {
         {
             return Err(asked_between_turns());
         }
-        self.payees.turn = None;
+        (self.payees.turn, self.payees.judging) = (None, None);
         Ok(())
     }
 
@@ -425,6 +444,66 @@ impl Paykit {
         if self.payee_turn_open().is_none() {
             return Ok(());
         }
+        self.look_up_for_payment(payee, own_endpoints, destination, options, by)
+            .await
+    }
+
+    /// Whether a payment the user starts first has [`Paykit::judge_before_payment`] judge a
+    /// waiting message of `payee`, which may cancel what is paid (Paykit spec 8.1, "Messages
+    /// not judged yet"). The payee is then looked up here as the payment does anyway, so that
+    /// the judging can go by the answer. With nothing of theirs waiting, no request is made.
+    pub(crate) async fn judges_first(
+        &mut self,
+        payee: &[u8; 32],
+        own_endpoints: bool,
+        destination: Option<&RequestDestination>,
+        options: &PayOptions,
+    ) -> Result<Option<Judging>> {
+        if options.messages_judged || !self.has_unjudged_message_from(payee).await? {
+            return Ok(None);
+        }
+        let mark = Arc::new(());
+        self.payees.judging = Some(Judged {
+            mark: Arc::downgrade(&mark),
+            payee: *payee,
+            asked: Asked::default(),
+        });
+        self.look_up_for_payment(payee, own_endpoints, destination, options, Initiator::User)
+            .await?;
+        Ok(Some(Judging(mark)))
+    }
+
+    /// Judge what waits on the feed or in local storage, as a [`Paykit::receive`] that doesn't
+    /// wait, before a payment the user starts is planned (Paykit spec 8.1, "Messages not judged
+    /// yet"). The host gets the summary with its next receive. A read that fails holds the
+    /// payment back no more than the message did, unless it stops the wallet. A call that runs
+    /// in turns does this once.
+    pub(crate) async fn judge_before_payment(&mut self) -> Result<()> {
+        if let Some(turn) = self.payee_turn_open() {
+            if std::mem::replace(&mut turn.look_up.judged, true) {
+                return Ok(());
+            }
+        }
+        // The read is no part of the turn: nothing in it may stop to ask.
+        let (turn, judging) = (self.payees.turn.take(), self.payees.judging.take());
+        let read = on_heap(|| self.receive_inner(None)).await;
+        (self.payees.turn, self.payees.judging) = (turn, judging);
+        match read {
+            Ok(summary) => self.remember_read(summary),
+            Err(error) if stops_resume(&error) => return Err(error),
+            Err(_) => {}
+        }
+        Ok(())
+    }
+
+    async fn look_up_for_payment(
+        &mut self,
+        payee: &[u8; 32],
+        own_endpoints: bool,
+        destination: Option<&RequestDestination>,
+        options: &PayOptions,
+        by: Initiator,
+    ) -> Result<()> {
         let app = match destination {
             Some(RequestDestination::RequiredApp(app)) => Some(*app),
             _ => options.list_app,
@@ -522,17 +601,28 @@ impl Paykit {
         })
     }
 
-    /// What the call asked `payee` for in its turns; nothing for a call that runs in none.
+    /// What the call asked `payee` for in its turns, or, in none, before it judged a waiting
+    /// message of theirs; else nothing.
     pub(crate) fn take_asked(&mut self, payee: &[u8; 32]) -> Asked {
-        self.payee_turn_open()
-            .and_then(|turn| turn.look_up.asked.remove(payee))
+        if let Some(turn) = self.payee_turn_open() {
+            return turn.look_up.asked.remove(payee).unwrap_or_default();
+        }
+        self.asked_to_judge(payee)
+            .map(std::mem::take)
             .unwrap_or_default()
     }
 
     pub(crate) fn keep_asked(&mut self, payee: &[u8; 32], asked: Asked) {
         if let Some(turn) = self.payee_turn_open() {
             turn.look_up.asked.insert(*payee, asked);
+        } else if let Some(kept) = self.asked_to_judge(payee) {
+            *kept = asked;
         }
+    }
+
+    fn asked_to_judge(&mut self, payee: &[u8; 32]) -> Option<&mut Asked> {
+        let judged = self.payees.judging.as_mut()?;
+        (judged.mark.strong_count() > 0 && judged.payee == *payee).then_some(&mut judged.asked)
     }
 
     /// Look `wanted` up, on from what `asked` has: what is held, or what the payee's servers

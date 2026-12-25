@@ -970,6 +970,14 @@ sees eight already sent waits for one to close before it creates another.
 An incomplete inventory also holds creation. Concurrent wallets may both
 create while they each see fewer than eight.
 
+Before you start an Allowance for a counterparty, call `receive`, then
+`has_unjudged_message_from` with their identity. While it answers `true`, an older request of
+theirs may still wait, which the Allowance would pay once it is judged (Paykit spec 8.1). Wait,
+ask the user nothing, and ask again after a later `receive`. It asks no service and knows only
+messages already read. The wait ends once the counterparty's servers answer and a `receive`
+judged the message. While they can't be reached, the wallet drops a message whose sender it
+couldn't check 21 days after it was accepted.
+
 A wallet with `paykit_allowance` can read another app’s pending record on its
 account. `PendingAllowanceRecord::read` and `bind` check the signed parties,
 proposal and physical key (Paykit wire 5.4). An unreadable or flagged value
@@ -1242,7 +1250,10 @@ the message may be their cancellation (Paykit spec 8.1). The same holds while th
 cancellation or `allowance_end` is stored locally because it couldn't be processed yet, until
 the SDK keeps its stop, and while a stored message of theirs can't be read. The call answers
 `NotNowReason::ReadAgain` (`read_again`, `RetryLater` in the bindings) and opens no attempt.
-Ask the user nothing: call `receive`, then make the payment again. `resume_payments` likewise
+Ask the user nothing: call `receive`, then make the payment again. A payment by hand isn't held
+back: it first judges what its own look-up of the payee allows, and is refused as `Cancelled`
+if that shows their cancellation. The next `receive` reports what it read. An acceptance by
+hand goes on as if nothing waited. `resume_payments` likewise
 repeats no payment to them meanwhile, also none the user started, and reports it `Uncertain`.
 Payments to others go on, and so does a payment the user starts.
 

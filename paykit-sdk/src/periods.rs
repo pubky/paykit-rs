@@ -1410,6 +1410,7 @@ impl Paykit {
         commit: Option<StagedCommit<'_>>,
     ) -> PayResult {
         let mut public_failures = Vec::new();
+        let again = (payer == PeriodPayer::User).then(|| options.clone().after_judging());
         let plan = on_heap(|| {
             self.plan_period_payment(
                 request,
@@ -1422,9 +1423,34 @@ impl Paykit {
             )
         })
         .await;
+        // Lives as long as the payment, which then doesn't look the payee up twice.
+        let _judging;
+        let plan = match (plan, again) {
+            (Ok(Planned::JudgeFirst(judging)), Some(options)) => {
+                _judging = judging;
+                match on_heap(|| self.judge_before_payment()).await {
+                    Ok(()) => {
+                        on_heap(|| {
+                            self.plan_period_payment(
+                                request,
+                                period,
+                                payer,
+                                options,
+                                None,
+                                Reads::Writing,
+                                &mut public_failures,
+                            )
+                        })
+                        .await
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            (plan, _) => plan,
+        };
         let outcome = match plan {
             Ok(Planned::Pay(plan)) => on_heap(|| self.execute_with_commit(*plan, commit)).await,
-            Ok(Planned::Shown(_)) => Err(PaykitError::corrupt()),
+            Ok(Planned::Shown(_) | Planned::JudgeFirst(_)) => Err(PaykitError::corrupt()),
             Err(error) => Err(error),
         };
         self.finish_pay_result(outcome, public_failures).await
@@ -1539,6 +1565,18 @@ impl Paykit {
             }
         }
         if !late && !self.deadline_passed(deadline) {
+            if !automatic && first_reads == Reads::Writing {
+                let judging = Box::pin(self.judges_first(
+                    &request.payee,
+                    own_endpoints,
+                    Some(&body.destination),
+                    &options,
+                ))
+                .await?;
+                if let Some(judging) = judging {
+                    return Ok(Planned::JudgeFirst(judging));
+                }
+            }
             Box::pin(self.look_ahead_payment(
                 &request.payee,
                 own_endpoints,

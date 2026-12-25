@@ -537,11 +537,66 @@ async fn test_unjudged_message_leaves_payments_by_hand_and_ends_when_harmless() 
     assert!(s.nothing_paid().await);
     let paid = Pays::RequestByHand.pay(&mut s, &by_hand).await.unwrap();
     assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
-    assert!(s.waits().await);
-    s.receive().await;
+    // The payment by hand looked bob up, and judged what waited first.
+    assert!(!s.waits().await);
     let paid = s.under_allowance(&automatic).await.unwrap();
     assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
     assert_eq!(s.w.rail.all_executions().len(), 2);
+}
+
+/// Where bob's cancellation waits when the user pays.
+#[derive(Clone, Copy, Debug)]
+enum Waits {
+    /// On the feed, for a check of its sender.
+    OnTheFeed,
+    /// In local storage, for a check of its sender.
+    Unverified,
+    /// In local storage, its sender checked, since the store failed.
+    StoreFailed,
+}
+
+#[tokio::test]
+async fn test_unjudged_cancellation_refuses_a_payment_by_hand_that_can_judge_it() {
+    for pays in [Pays::RequestByHand, Pays::PeriodByHand] {
+        for waits in [Waits::OnTheFeed, Waits::Unverified, Waits::StoreFailed] {
+            let case = format!("{pays:?}, {waits:?}");
+            let mut s = Setup::new().await;
+            let (request, sale) = pays.request(&mut s).await;
+            s.receive().await;
+            s.cancel(&sale).await;
+            match waits {
+                Waits::OnTheFeed => s.receive_unjudged().await,
+                Waits::Unverified => s.store_unjudged().await,
+                Waits::StoreFailed => {
+                    let record = s.record_of(&request);
+                    s.store_failing(&record).await;
+                }
+            }
+            let mut s = s.reload().await;
+            let error = pays.pay(&mut s, &request).await.unwrap_err();
+            assert_eq!(error.refusal(), Some(&Refusal::Cancelled), "{case}");
+            assert!(s.nothing_paid().await, "{case}");
+            let view = s.wallet.request(&request).await.unwrap();
+            assert_eq!(view.status, RequestStatus::Cancelled, "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_unjudged_message_shows_to_the_host_of_its_sender_only() {
+    // The host asks before it starts an Allowance: no request goes for the answer.
+    let mut s = Setup::new().await;
+    let (_, sale) = s.one_time("5").await;
+    let (bob, carol) = (s.w.bob_id(), s.w.carol_id());
+    assert!(!s.wallet.has_unjudged_message_from(&bob).await.unwrap());
+    s.cancel(&sale).await;
+    s.receive_unjudged().await;
+    let from = s.w.router.log().len();
+    assert!(s.wallet.has_unjudged_message_from(&bob).await.unwrap());
+    assert!(!s.wallet.has_unjudged_message_from(&carol).await.unwrap());
+    assert_eq!(s.w.router.log().len(), from);
+    s.receive().await;
+    assert!(!s.wallet.has_unjudged_message_from(&bob).await.unwrap());
 }
 
 #[tokio::test]
