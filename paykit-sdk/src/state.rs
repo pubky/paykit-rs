@@ -490,6 +490,21 @@ impl Paykit {
         })
     }
 
+    /// Every value under `prefix`, whose keys name a record first, by that record: for a list
+    /// that looks values up for each record it shows ([`ByRecord`]).
+    ///
+    /// # Errors
+    ///
+    /// A store failure.
+    pub(crate) async fn local_by_record<T: BoundRead>(&self, prefix: &str) -> Result<ByRecord<T>> {
+        let mut held = HashMap::<_, Vec<_>>::new();
+        for (rest, value) in self.local_scan_or_damaged(prefix).await? {
+            let record = rest.split('/').next().unwrap_or_default().to_owned();
+            held.entry(record).or_default().push(value);
+        }
+        Ok(ByRecord(held))
+    }
+
     /// The counterparties with an unresolved publication batch, each named as in the rest of
     /// its other list keys (`lrec/`, `lres/`). An entry counts whether or not it reads:
     /// [`Paykit::publication_batches`] judges it.
@@ -569,6 +584,23 @@ impl Paykit {
         let mut tx = Tx::default();
         tx.delete(key);
         self.local_commit(tx).await
+    }
+}
+
+/// The values of a family keyed by record, read once for all the records of a list
+/// ([`Paykit::local_by_record`]). Each is read whole and bound to its own key; one that fails
+/// it is a corrupt store for the record its key names, as it is when that record's values are
+/// read alone, and touches no other's.
+pub(crate) struct ByRecord<T>(HashMap<String, Vec<Option<T>>>);
+
+impl<T> ByRecord<T> {
+    /// The values of `record`, in key order.
+    pub(crate) fn of(&self, record: &[u8; 32]) -> Result<Vec<&T>> {
+        let held = self.0.get(&pubky_dispatch_core::enc::b64(record));
+        held.into_iter()
+            .flatten()
+            .map(|value| value.as_ref().ok_or_else(PaykitError::corrupt))
+            .collect()
     }
 }
 
@@ -2296,11 +2328,27 @@ impl BoundRead for ListedEntry {
 /// The journal entries a handle verified to show them, each as the hash of the exact bytes
 /// that passed ([`ShownEntry`]), by attempt. No value is kept: every read takes the bytes
 /// from the store, and bytes that changed are verified again. They passed under the own
-/// certificate `own`, so none counts once the handle holds another.
+/// certificate `own`, so none counts once the handle holds another. A hash goes with its
+/// entry ([`ShownEntries::forget`]).
 #[derive(Default)]
 pub(crate) struct ShownEntries {
     own: Option<[u8; 32]>,
     verified: HashMap<AttemptId, [u8; 32]>,
+}
+
+impl ShownEntries {
+    /// How many entries a hash is kept of.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.verified.len()
+    }
+
+    /// Drop what is kept of `attempts`, whose entries left the journal.
+    pub(crate) fn forget(&mut self, attempts: &[AttemptId]) {
+        for attempt in attempts {
+            self.verified.remove(attempt);
+        }
+    }
 }
 
 /// A journal entry read to show its payment: checked in full, as every other read of an

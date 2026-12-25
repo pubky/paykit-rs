@@ -7,6 +7,25 @@ for store guarantees, approval and client outcomes. Keep app keys and backups in
 host-protected storage and serialize operations on the handle. A memory store
 cannot preserve unanswered writes or payments across a restart.
 
+A search of the store by prefix (`StateStore::scan`, `WalletStore.scan` in the bindings)
+must cost by what it returns, not by what the store holds. Paykit searches by prefix
+several times in most calls, and the store grows with every payment, so a search that goes
+over every key makes each call slower as the wallet is used. In a SQL store, index the
+namespace and the key together, and compare the key column itself with a range:
+
+```sql
+SELECT key, value FROM entries
+WHERE namespace = :namespace AND key >= :prefix AND key < :next_prefix
+ORDER BY key LIMIT :limit
+```
+
+`:next_prefix` is the prefix with its last byte below `0xFF` raised by one and any bytes
+after it dropped. Leave that condition out when the prefix has no such byte. When the call
+gives an `after` that isn't before the prefix, `key > :after` takes the place of
+`key >= :prefix`. Store keys as binary values, which compare byte by byte.
+Never compare a function of the key, such as `substr(key, 1, n) = :prefix` or `hex(key)`:
+the database can't use the index for it and reads every key of the namespace.
+
 Stored state and backups written by a build before the first release of v0.2 are
 not carried across builds: a later build may refuse them, and nothing is upgraded.
 From the first release on, every change to a stored format comes with a migration.
