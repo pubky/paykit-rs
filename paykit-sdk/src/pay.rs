@@ -1027,7 +1027,8 @@ enum ChoiceCheck {
     /// The payment is made to it only once its user confirms this rate or transfer, or
     /// accepts the subscription ([`Refusal::NotSubscribed`]).
     Asks(Refusal),
-    /// The conversion terms leave it unusable, and why.
+    /// The conversion terms leave it unusable, or the proof of a payment without a request
+    /// can't carry what it transfers, and why.
     Unusable(&'static str),
 }
 
@@ -2486,7 +2487,7 @@ struct WaitRecords {
 /// written (Paykit wire 4.1, 4.10). So an asset longer than any Payment Endpoint Identifier, of
 /// which an asset is a segment, is refused first (Paykit wire 1.2, 1.4).
 fn fits_the_proof(amount: &PaymentAmount) -> Result<()> {
-    if amount.asset.as_str().len() > MAX_ENDPOINT_IDENTIFIER_LEN {
+    if !asset_fits_the_proof(amount) {
         return Err(Refusal::MessageTooLarge {
             kind: Kind::PaymentProof.as_str().to_owned(),
             rule: format!(
@@ -2497,6 +2498,13 @@ fn fits_the_proof(amount: &PaymentAmount) -> Result<()> {
         .into());
     }
     Ok(())
+}
+
+/// The length rule of [`fits_the_proof`], also for a transfer a payment without a request would
+/// make ([`Paykit::judge_choice`]): it can name another asset than the one asked, and is the
+/// amount the proof states (Paykit wire 4.10).
+fn asset_fits_the_proof(amount: &PaymentAmount) -> bool {
+    amount.asset.as_str().len() <= MAX_ENDPOINT_IDENTIFIER_LEN
 }
 
 /// The records a waiting attempt of `entry` goes by: its request's, then the payment's own.
@@ -4253,8 +4261,6 @@ impl Paykit {
             user_resolved: None,
             billing_period: None,
         };
-        // A transfer the user confirmed can name another asset than the one asked.
-        fits_the_proof(&entry.stated_amount()?)?;
         if deadline.is_none() {
             crate::paykit::check_orphan_window_override(
                 options.orphan_after_s,
@@ -6750,8 +6756,8 @@ impl Paykit {
         if awaits_rates {
             return Err(Refusal::NotSubscribed.into());
         }
-        // Only endpoints the conversion terms leave unusable: refused for that, not for a
-        // method that pays none.
+        // Only endpoints the conversion terms or their transfer leave unusable: refused for
+        // that, not for a method that pays none.
         unusable.map_or(Ok(None), |why| {
             Err(Refusal::UnsupportedEndpoint(why.into()).into())
         })
@@ -6759,7 +6765,9 @@ impl Paykit {
 
     /// A payment's own check of one candidate the method pays, whether the payment names it,
     /// takes it in the method's order or only shows it (Paykit spec 7.2 step 1, 8.1): its
-    /// price ([`Paykit::price_choice`]), then its transfer ([`Paykit::check_transfer`]).
+    /// price ([`Paykit::price_choice`]), then its transfer ([`Paykit::check_transfer`]). A
+    /// payment without a request can't use one whose transfer its proof can't carry (Paykit
+    /// wire 4.1, 4.10), so none is shown or asked about that the payment then refuses.
     ///
     /// # Errors
     ///
@@ -6789,14 +6797,29 @@ impl Paykit {
         let transfer_confirmed = (pricing.by == Initiator::User)
             .then_some(options.transfer_confirmed.as_ref())
             .flatten();
-        match self.check_transfer(
+        let checked = self.check_transfer(
             payee,
             &choice.destination,
             &amount,
             price.as_ref(),
             by_hand,
             transfer_confirmed,
-        ) {
+        );
+        if pricing.request.is_none() {
+            let moved = match &checked {
+                Ok(bound) => bound.paid_amount(&amount)?,
+                Err(PaykitError::Refused(Refusal::Transfer { quote, .. })) => {
+                    quote.transfer.amount.clone()
+                }
+                Err(_) => None,
+            };
+            if moved.is_some_and(|moved| !asset_fits_the_proof(&moved)) {
+                return Ok(ChoiceCheck::Unusable(
+                    "Paykit wire 4.1: it transfers an asset too long for the payment's proof",
+                ));
+            }
+        }
+        match checked {
             Ok(bound) => Ok(ChoiceCheck::Pay(Pays {
                 amount,
                 price,
