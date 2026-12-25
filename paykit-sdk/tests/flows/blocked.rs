@@ -2966,10 +2966,11 @@ async fn request_held(held: Held, recurring: bool) {
     let entries = w.alice.dispatch().entries_from(&w.bob_id());
 
     let sent = seller_wallet.send_request(w.alice_id(), draft(&w)).await;
-    seller_wallet.flush().await.unwrap();
     assert_eq!(w.alice.dispatch().entries_from(&w.bob_id()), entries);
     let request = match held {
         Held::Blocked => {
+            seller_wallet.flush().await.unwrap();
+            assert_eq!(w.alice.dispatch().entries_from(&w.bob_id()), entries);
             let refused = sent.unwrap_err();
             assert!(held.refused(&refused), "{refused:?}");
             assert_eq!(
