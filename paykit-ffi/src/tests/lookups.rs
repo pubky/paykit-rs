@@ -42,6 +42,7 @@ use tokio::{
 mod payee;
 mod resume;
 mod silent;
+mod swaps;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 

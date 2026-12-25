@@ -14,7 +14,7 @@ use crate::{
 use paykit_sdk::{PayeeAsk, PayeeLookUp, Paykit};
 use pubky_dispatch_client::{app::PeerWork, transport::BoxFuture};
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     future::Future,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
@@ -48,6 +48,18 @@ struct Open {
     tasks: Vec<Task>,
     /// The messages somebody waits for, who is told once none of them is still to be tried.
     waits: Vec<(BTreeSet<String>, oneshot::Sender<()>)>,
+    /// The pass of swap requests started last for each provider.
+    passes: HashMap<[u8; 32], LastPass>,
+}
+
+/// How a pass of swap requests went, once it ended. Loses its sender when the pass ends.
+type PassEnd = watch::Receiver<Option<Result<(), WalletError>>>;
+
+/// The pass of swap requests to a provider that was started last.
+struct LastPass {
+    /// Whether it had a turn. Until then it tries what a later flush finds queued too.
+    begun: bool,
+    end: PassEnd,
 }
 
 /// A task of a wallet.
@@ -64,16 +76,19 @@ impl Task {
     }
 }
 
-/// The swap requests of one flush, a task for each provider.
-#[must_use = "its tasks go on, but their failures are told to no one"]
-pub(crate) struct SwapRequests(Vec<JoinHandle<Option<Result<(), WalletError>>>>);
+/// The swap requests of one flush, a pass for each provider.
+#[must_use = "its passes go on, but their failures are told to no one"]
+pub(crate) struct SwapRequests(Vec<PassEnd>);
 
 impl SwapRequests {
     /// Wait until every provider had its turn. Returns the first failure.
     pub(crate) async fn finish(self) -> Result<(), WalletError> {
         let mut sent = Ok(());
-        for task in self.0 {
-            let ended = task.await.ok().flatten();
+        for mut pass in self.0 {
+            let ended = match pass.wait_for(Option::is_some).await {
+                Ok(ended) => ended.clone(),
+                Err(_) => None,
+            };
             sent = sent.and(ended.unwrap_or(Err(WalletError::Closed)));
         }
         sent
@@ -163,18 +178,46 @@ impl Senders {
     }
 
     /// In a flush: send the swap requests that wait for their reply grant, those to each
-    /// provider in a task of its own.
+    /// provider in a task of its own ([`Self::pass_to`]).
     pub(crate) async fn send_swap_requests(
         &self,
         app: &mut Paykit,
     ) -> Result<SwapRequests, WalletError> {
-        let mut tasks = Vec::new();
+        let mut passes = Vec::new();
         for provider in swap_requests::providers(app).await? {
-            let senders = self.clone();
-            let sent = async move { senders.send_swap_requests_to(provider).await };
-            tasks.push(self.spawn(false, sent)?);
+            passes.push(self.pass_to(provider)?);
         }
-        Ok(SwapRequests(tasks))
+        Ok(SwapRequests(passes))
+    }
+
+    /// The pass that tries what is queued to `provider` now. One runs at a time, since each
+    /// lets a request go only once the one before was tried: a new one begins when the last has
+    /// ended. One that hasn't begun yet serves this flush too, so however many flushes come,
+    /// each waits for two passes at most. For a job of the worker, where no pass has its turn
+    /// meanwhile.
+    fn pass_to(&self, provider: [u8; 32]) -> Result<PassEnd, WalletError> {
+        let (told, end) = watch::channel(None);
+        let before = {
+            let mut open = self.open();
+            open.passes.retain(|_, last| last.end.has_changed().is_ok());
+            if let Some(last) = open.passes.get(&provider).filter(|last| !last.begun) {
+                return Ok(last.end.clone());
+            }
+            let last = LastPass {
+                begun: false,
+                end: end.clone(),
+            };
+            open.passes.insert(provider, last)
+        };
+        let senders = self.clone();
+        self.spawn(false, async move {
+            if let Some(mut before) = before {
+                let _ = before.end.wait_for(Option::is_some).await;
+            }
+            let sent = senders.send_swap_requests_to(provider).await;
+            told.send_replace(Some(sent));
+        })?;
+        Ok(end)
     }
 
     async fn send_swap_requests_to(&self, provider: [u8; 32]) -> Result<(), WalletError> {
@@ -183,6 +226,9 @@ impl Senders {
             let senders = self.clone();
             let turn = self.turn(move |app| {
                 Box::pin(async move {
+                    if let Some(last) = senders.open().passes.get_mut(&provider) {
+                        last.begun = true;
+                    }
                     app.refuse_removed()?;
                     let sent = pass.send_next(app).await?;
                     Ok((pass, sent.map(|msg_id| senders.tried([msg_id].into()))))
@@ -211,6 +257,19 @@ impl Senders {
         tokio::select! {
             _ = tried => {}
             _ = closing.wait_for(|closing| *closing) => {}
+        }
+    }
+
+    /// The answer of `work`, or `Closed` once the wallet closes, which ends it.
+    pub(crate) async fn until_closed<T>(
+        &self,
+        work: impl Future<Output = Result<T, WalletError>>,
+    ) -> Result<T, WalletError> {
+        let mut closing = self.closing.clone();
+        tokio::select! {
+            biased;
+            _ = closing.wait_for(|closing| *closing) => Err(WalletError::Closed),
+            done = work => done,
         }
     }
 

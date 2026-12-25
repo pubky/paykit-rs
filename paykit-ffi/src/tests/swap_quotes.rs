@@ -262,7 +262,7 @@ impl Provider {
     }
 }
 
-fn reverse() -> SwapQuoteRequest {
+pub(super) fn reverse() -> SwapQuoteRequest {
     SwapQuoteRequest {
         from: "btc-lightning-bolt11".into(),
         to: "btc-regtest-p2wpkh".into(),

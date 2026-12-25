@@ -760,9 +760,11 @@ impl NativeWallet {
     ///
     /// `RetryLater` (`swap_quote_unanswered`) when it found no offer and a record, or a current
     /// `identity.json`, couldn't be read. `Permanent` (`swap_provider_equivocated`) for a provider
-    /// seen signing two versions of one `identity.json`.
+    /// seen signing two versions of one `identity.json`. `Closed` once the wallet is shut down,
+    /// also while it waits for the provider's servers.
     pub async fn swap_offers(self: Arc<Self>, provider: String) -> Result<SwapOffers, WalletError> {
-        crate::runtime::run_while_waited(move || async move {
+        let senders = self.senders.clone();
+        let offers = crate::runtime::run_while_waited(move || async move {
             let provider = self.may_ask(provider).await?;
             let client = RelayClient::new(self.relays)?;
             let found = self.offers_of(provider, &client, |_| true).await?;
@@ -778,8 +780,8 @@ impl NativeWallet {
                     })
                     .collect(),
             })
-        })
-        .await
+        });
+        senders.until_closed(offers).await
     }
 
     /// Ask `provider` for a quote (`specs/swap/spec.md` Section 4). The wallet reads the
@@ -792,7 +794,8 @@ impl NativeWallet {
     /// Several providers can be asked at once: the wallet takes other calls while it waits for a
     /// provider's quote, its Homeserver and its Dispatch. An app of the provider has 30 seconds to
     /// answer, then the next one that offers the swap is asked. A caller that stops waiting ends
-    /// the request, though the provider may have got it.
+    /// the request, though the provider may have got it, and so does
+    /// [`NativeWallet::shutdown`], with [`WalletError::Closed`].
     ///
     /// Refused as invalid input for a request that isn't a swap edge or has no amount; with
     /// `swap_provider_equivocated` for a provider seen signing two versions of one
@@ -808,7 +811,8 @@ impl NativeWallet {
         provider: String,
         request: SwapQuoteRequest,
     ) -> Result<SwapQuoteAnswer, WalletError> {
-        crate::runtime::run_while_waited(move || async move {
+        let senders = self.senders.clone();
+        let quote = crate::runtime::run_while_waited(move || async move {
             let rfq = Rfq {
                 dir: if request.from == kinds::LIGHTNING {
                     Dir::Reverse
@@ -852,8 +856,8 @@ impl NativeWallet {
                 }
             }
             answer.and(Err(unanswered()))
-        })
-        .await
+        });
+        senders.until_closed(quote).await
     }
 }
 
