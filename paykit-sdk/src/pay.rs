@@ -53,8 +53,9 @@ use paykit_lib::{
 };
 use pubky_dispatch_client::app::{
     claim_conflict, AppError, ClaimAttempt, ClaimEvidence, ClaimOp, ClaimRead, DispatchCopy,
-    Initiator, KeptBatch, KeptBatchStatus, LocalWrite, ObligationDeadline, OpBatch, PeerIdentity,
-    RecordContent, Refusal as ClientRefusal, SignedMessage, UserConfirmed, REVALIDATION_MS,
+    Initiator, KeptBatch, KeptBatchDrop, KeptBatchStatus, LocalWrite, ObligationDeadline, OpBatch,
+    PeerIdentity, RecordContent, Refusal as ClientRefusal, SignedMessage, UserConfirmed,
+    REVALIDATION_MS,
 };
 use pubky_dispatch_client::transport::BoxFuture;
 use pubky_dispatch_core::chain::TransitionProof;
@@ -5052,10 +5053,8 @@ impl Paykit {
     }
 
     /// Whether an automatic attempt of `obligation` that this app opened stands before its
-    /// handoff. One only saved counts while its batch may still open it or did: the client
-    /// keeps the batch, or the claim held shows the attempt open. One refused for good, or
-    /// never sent, was never opened. A restored one may have been handed off since the backup,
-    /// so it doesn't count.
+    /// handoff. One only saved counts unless it is known over ([`Paykit::known_over`]). A
+    /// restored one may have been handed off since the backup, so it doesn't count.
     pub(crate) async fn automatic_attempt_waits(&self, obligation: &[u8; 32]) -> Result<bool> {
         for entry in self.journal_for_obligation(obligation).await? {
             if entry.restored || entry.user_started {
@@ -5063,9 +5062,7 @@ impl Paykit {
             }
             let waits = match entry.stage {
                 Stage::Attempted => true,
-                Stage::Recorded => {
-                    self.attempt_still_kept(&entry).await? || self.held_open(&entry).await?
-                }
+                Stage::Recorded => !self.known_over(&entry).await?,
                 _ => false,
             };
             if waits {
@@ -5075,14 +5072,51 @@ impl Paykit {
         Ok(false)
     }
 
-    /// Whether the claim this app holds shows `entry`'s attempt open, with no read.
-    async fn held_open(&self, entry: &JournalEntry) -> Result<bool> {
-        let attempt = entry.attempt()?.to_bytes();
+    /// Whether this app knows, with no read, that the attempt of `entry`, only saved, was never
+    /// opened or has ended: its batch was refused for good or never sent, or the claim held
+    /// shows it `failed` or `done`. A claim that shows it `unknown`, or doesn't show it, says
+    /// neither: the copy may be older than the attempt, and `unknown` is no end.
+    async fn known_over(&self, entry: &JournalEntry) -> Result<bool> {
+        let attempt = ClaimAttempt {
+            claim_key: entry.obligation,
+            attempt_id: entry.attempt()?.to_bytes(),
+        };
+        let batch = self.app.kept_attempt(attempt).await?;
+        match batch.map(|batch| batch.status) {
+            Some(KeptBatchStatus::Kept { .. }) => return Ok(false),
+            Some(KeptBatchStatus::Dropped {
+                reason: KeptBatchDrop::Refused { .. } | KeptBatchDrop::Unsent,
+                ..
+            }) => return Ok(true),
+            _ => {}
+        }
         let held = self.app.claim_evidence(&entry.obligation).await?;
         Ok(held.and_then(counted_view).is_some_and(|view| {
-            view.attempt(&attempt)
-                .is_some_and(|a| a.owner == self.app_id() && a.outcome == Outcome::Open)
+            view.attempt(&attempt.attempt_id)
+                .is_some_and(|a| matches!(a.outcome, Outcome::Failed | Outcome::Done))
         }))
+    }
+
+    /// Whether this app's journal holds an automatic attempt on `request`, of any Billing
+    /// Period, that isn't over, whatever its stage.
+    pub(crate) async fn automatic_attempt_left(&self, request: &RequestRef) -> Result<bool> {
+        let record = natural_key::request_record(&request.payee, &request.request_hash);
+        for (_, listed) in self.local_scan::<state::ListedEntry>(key::JOURNAL).await? {
+            if listed.over() {
+                continue;
+            }
+            let entry = self
+                .journal_entry_on(listed.attempt(), listed.obligation())
+                .await?
+                .ok_or_else(PaykitError::corrupt)?;
+            if entry.open()
+                && !entry.user_started
+                && entry.request_record()?.as_ref() == Some(&record)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Keep the SETTLED mark of `claim_key` (`so/`) from the evidence the client keeps of
