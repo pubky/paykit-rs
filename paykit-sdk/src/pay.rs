@@ -10152,6 +10152,8 @@ impl Paykit {
         if !payer_waits {
             on_heap(|| self.place_kept_cancellations()).await?;
         }
+        // The user's ends of Allowances not recorded yet are written again (Paykit spec 8.3).
+        on_heap(|| self.finish_users_ends()).await?;
         // The method's history before any entry, which needs no dispatch: a payment it reports
         // made is journaled with its proof before anything an entry's step meets can end the
         // resume. It comes after the kept batches, so a kept batch's journal writes are in place.
