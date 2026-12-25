@@ -14,7 +14,9 @@ use paykit_sdk::{
     MessageDelivery, PayOptions, PayOutcome, Paykit, PaykitBackup, PaykitError, Rail, Refusal,
     RequestRef, RequestStatus, Resolution, SentMessage, Stage,
 };
-use pubky_dispatch_client::app::{AppError, LocalWrite, UserConfirmed};
+use pubky_dispatch_client::app::{
+    AppError, ClaimAttempt, KeptBatchStatus, LocalWrite, UserConfirmed, KEPT_BATCH_ANSWER_MS,
+};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::StateStore;
 use pubky_dispatch_client::testing::Fault;
@@ -541,6 +543,71 @@ async fn test_answer_over_an_applied_attempt_whose_answer_was_lost_is_kept() {
         Box::pin(s.wallet.resume_payments()).await.unwrap();
         s.all_failed(&case).await;
         s.only_by_hand(&case).await;
+    }
+}
+
+#[tokio::test]
+async fn test_answer_refused_at_once_after_a_refused_attempt_keeps_nothing() {
+    // The attempt's batch gets no answer. Sent again before the answer's own, it is refused
+    // over the phone's write, and so is the answer: no attempt was ever opened.
+    for stop in Stop::BOTH {
+        let case = format!("{stop:?}");
+        let mut s = Setup::new().await;
+        s.unanswered(0);
+        let kept = s.pay_automatically().await.unwrap_err();
+        assert!(kept.kept_batch().is_some(), "{case}: {kept:?}");
+        s.phone_writes().await;
+        let error = stop.send(&mut s).await.unwrap_err();
+        assert!(error.kept_batch().is_none(), "{case}: {error:?}");
+        let payments = s.wallet.payments().await.unwrap();
+        assert!(
+            matches!(payments.as_slice(), [paid] if paid.stage == Stage::Recorded),
+            "{case}: {payments:?}"
+        );
+        assert_eq!(s.kept_answers().await, 0, "{case}");
+        s.receive().await;
+        Box::pin(s.wallet.resume_payments()).await.unwrap();
+        let paid = s.pay_automatically().await.unwrap();
+        assert!(matches!(paid, PayOutcome::Paid { .. }), "{case}: {paid:?}");
+    }
+}
+
+#[tokio::test]
+async fn test_answer_over_an_attempt_whose_dropped_batch_applied_is_kept() {
+    // The attempt's batch applied and its answer was lost. Past the time a resend can tell,
+    // the client drops it: only the claim shows the attempt open.
+    for stop in Stop::BOTH {
+        let case = format!("{stop:?}");
+        let mut s = Setup::new().await;
+        s.w.alice.dispatch().fail_next(Fault::LoseAnswer {
+            path: "/ops".into(),
+        });
+        s.pay_automatically().await.unwrap_err();
+        s.w.clock.advance_ms(KEPT_BATCH_ANSWER_MS);
+        s.receive().await;
+        let payments = s.wallet.payments().await.unwrap();
+        assert!(
+            matches!(payments.as_slice(), [paid] if paid.stage == Stage::Recorded),
+            "{case}: {payments:?}"
+        );
+        let attempt = ClaimAttempt {
+            claim_key: payments[0].obligation,
+            attempt_id: payments[0].attempt_id.to_bytes(),
+        };
+        let kept = s.wallet.app().kept_attempt(attempt).await.unwrap();
+        assert!(
+            matches!(
+                &kept,
+                Some(kept) if matches!(kept.status, KeptBatchStatus::Dropped { .. })
+            ),
+            "{case}: {kept:?}"
+        );
+        let error = stop.send(&mut s).await.unwrap_err();
+        assert_eq!(error.refusal(), Some(&Refusal::PaymentInProgress), "{case}");
+        assert_eq!(s.kept_answers().await, 1, "{case}");
+        Box::pin(s.wallet.resume_payments()).await.unwrap();
+        s.all_failed(&case).await;
+        assert!(s.wallet.request(&s.request).await.unwrap().manual_only);
     }
 }
 

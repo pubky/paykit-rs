@@ -5052,13 +5052,36 @@ impl Paykit {
     }
 
     /// Whether an automatic attempt of `obligation` that this app opened stands before its
-    /// handoff. A restored one may have been handed off since the backup, so it doesn't count.
+    /// handoff. One only saved counts while its batch may still open it or did: the client
+    /// keeps the batch, or the claim held shows the attempt open. One refused for good, or
+    /// never sent, was never opened. A restored one may have been handed off since the backup,
+    /// so it doesn't count.
     pub(crate) async fn automatic_attempt_waits(&self, obligation: &[u8; 32]) -> Result<bool> {
-        let entries = self.journal_for_obligation(obligation).await?;
-        Ok(entries.iter().any(|entry| {
-            matches!(entry.stage, Stage::Recorded | Stage::Attempted)
-                && !entry.restored
-                && !entry.user_started
+        for entry in self.journal_for_obligation(obligation).await? {
+            if entry.restored || entry.user_started {
+                continue;
+            }
+            let waits = match entry.stage {
+                Stage::Attempted => true,
+                Stage::Recorded => {
+                    self.attempt_still_kept(&entry).await? || self.held_open(&entry).await?
+                }
+                _ => false,
+            };
+            if waits {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether the claim this app holds shows `entry`'s attempt open, with no read.
+    async fn held_open(&self, entry: &JournalEntry) -> Result<bool> {
+        let attempt = entry.attempt()?.to_bytes();
+        let held = self.app.claim_evidence(&entry.obligation).await?;
+        Ok(held.and_then(counted_view).is_some_and(|view| {
+            view.attempt(&attempt)
+                .is_some_and(|a| a.owner == self.app_id() && a.outcome == Outcome::Open)
         }))
     }
 
