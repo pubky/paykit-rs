@@ -2248,8 +2248,8 @@ impl Paykit {
     /// `None` for a record with no receipt, and for a receipt that doesn't stand by itself:
     /// - it doesn't verify against the proof and the signed request
     ///   ([`Paykit::receipt_status`]);
-    /// - the record is held as divergent, as for a credit over it
-    ///   ([`crate::divergent::Pause::holds_credit`]);
+    /// - the record is held as divergent, until the user has confirmed it
+    ///   ([`crate::divergent::Pause::holds_receipt`]);
     /// - this app's method names another settlement for the proof than the record does (Paykit
     ///   wire 5.3, Settlement credited). A method that names none, or can't say now, shows
     ///   nothing against it.
@@ -2272,7 +2272,7 @@ impl Paykit {
             return Ok(None);
         }
         let unrequested = bound.binding()? == RecordBinding::Unrequested;
-        if self.pause_at(record).await?.holds_credit(unrequested) {
+        if self.pause_at(record).await?.holds_receipt(unrequested) {
             return Ok(None);
         }
         let recorded = bound.settlement.as_ref().and_then(RecordedSettlement::id);

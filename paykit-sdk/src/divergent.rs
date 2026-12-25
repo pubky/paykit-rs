@@ -567,6 +567,15 @@ impl Pause {
         self.blocks_credit() || (unrequested && self.divergent)
     }
 
+    /// Whether it holds back the answer that the record's payment is credited, by the receipt
+    /// the record holds: as [`Pause::blocks_by_hand`] says, and for a payment without a request
+    /// (`unrequested`) also while the view shows the record divergent, as
+    /// [`Pause::holds_credit`]. `credit_waits` doesn't: that confirmation is for a credit the
+    /// record's current write lacks, and this answer credits nothing.
+    pub(crate) fn holds_receipt(self, unrequested: bool) -> bool {
+        self.blocks_by_hand() || (unrequested && self.divergent)
+    }
+
     /// A write over it that adds no stop waits for the user's confirmation: while the view
     /// shows it divergent and the user hasn't confirmed it (Paykit spec 6).
     pub(crate) fn write_waits(self) -> bool {
@@ -2640,9 +2649,15 @@ mod tests {
             ..view(false, 4)
         };
         let paused = DivergentMark::paused(&sold);
+        assert!(Pause::of(Some(&paused), Some(&clear)).holds_receipt(false));
         let plain = after_confirmation(Some(&paused), Some(&sold), false).unwrap();
         let pause = Pause::of(Some(&plain), Some(&clear));
         assert!(!pause.blocks_by_hand() && pause.blocks_credit());
+        // The receipt the record holds is told from then on, one without a request only once
+        // the view has cleared too.
+        assert!(!pause.holds_receipt(false) && !pause.holds_receipt(true));
+        let over = Pause::of(Some(&plain), Some(&sold));
+        assert!(!over.holds_receipt(false) && over.holds_receipt(true));
         // The mark stays once the view clears: the credit still waits for it.
         assert!(!confirmed_mark_ends(&plain, Some(&clear)));
         // A confirmation given as for a credit counts only once a credit's refusal has
