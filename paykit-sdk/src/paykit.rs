@@ -1939,7 +1939,7 @@ impl Paykit {
         self.shown_events(events).await
     }
 
-    async fn receive_inner(&mut self, wait: Option<u32>) -> Result<ReceiveSummary> {
+    pub(crate) async fn receive_inner(&mut self, wait: Option<u32>) -> Result<ReceiveSummary> {
         self.refuse_removed()?;
         self.lists_read_this_pass = false;
         self.read_stopped = false;

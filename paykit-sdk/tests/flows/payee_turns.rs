@@ -8,10 +8,10 @@ use futures_util::FutureExt;
 use paykit_lib::bodies::RequestDestination;
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
-    AttemptId, PayOptions, PayOutcome, PayResult, PayeeAsk, PayeeLookUp, PayeeTurn, Paykit,
-    PaykitConfig, PaymentMode, PeriodPrice, Refusal, RequestRef, Timer, IDENTITY_GRACE_MS,
+    AppScopes, AttemptId, PayOptions, PayOutcome, PayResult, PayeeAsk, PayeeLookUp, PayeeTurn,
+    Paykit, PaykitConfig, PaymentMode, PeriodPrice, Refusal, RequestRef, Timer, IDENTITY_GRACE_MS,
 };
-use pubky_dispatch_client::app::{HomeserverReader, UserConfirmed, DOC_CACHE_MS};
+use pubky_dispatch_client::app::{AppEvent, HomeserverReader, UserConfirmed, DOC_CACHE_MS};
 use pubky_dispatch_client::clock::{Clock, TestClock};
 use pubky_dispatch_client::error::TransportError;
 use pubky_dispatch_client::store::{Fault, FaultStore, StateStore};
@@ -569,6 +569,221 @@ async fn test_payee_turns_make_the_requests_of_one_call() {
             paid_once(&p.w, &done(turn));
         });
         assert_eq!(turns.await, one.await, "a public endpoint, aged {aged}");
+    }
+}
+
+/// What waits at the wallet when the user pays bob's request.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Waiting {
+    Nothing,
+    /// Bob's cancellation of the request.
+    Cancellation,
+    /// Another request of bob's.
+    Request,
+    /// A request of carol's.
+    OfCarol,
+}
+
+/// What a payment by hand came to.
+struct ByHand {
+    p: Payer,
+    outcome: paykit_sdk::Result<PayOutcome>,
+    sent: Vec<String>,
+    waited_ms: u64,
+}
+
+impl Waiting {
+    /// Alice's wallet, which has read its feed with a copy of bob's `identity.json` more than
+    /// 10 minutes old: what bob or carol sent waits for a look-up of its sender. The request
+    /// names no destination of its own when `public`.
+    async fn payer(self, public: bool) -> Payer {
+        let mut p = Payer::of_request(async |w, shop, wallet| {
+            let mut asked = draft("1", w.clock.now_ms());
+            if public {
+                asked.destination = RequestDestination::Any;
+            }
+            let request = request_from(shop, w.alice_id(), asked).await;
+            wallet.receive(None).await.unwrap();
+            let other = draft("2", w.clock.now_ms());
+            match self {
+                Self::Nothing => {}
+                Self::Cancellation => {
+                    let sale = shop.payee_activity().await.unwrap()[0].record;
+                    shop.cancel_sent_request(&sale, None).await.unwrap();
+                }
+                Self::Request => {
+                    request_from(shop, w.alice_id(), other).await;
+                }
+                Self::OfCarol => {
+                    let scopes = AppScopes::new().request().build().unwrap();
+                    let mut carol = w.join(&w.carol, "carol", scopes).await;
+                    wallet.app_mut().invite(&w.carol_id()).await.unwrap();
+                    request_from(&mut carol, w.alice_id(), other).await;
+                }
+            }
+            request
+        })
+        .await;
+        p.wallet.send_apart(true);
+        let summary = p.wallet.receive(None).await.unwrap();
+        let waits = summary.report.senders_awaited > 0;
+        assert_eq!(waits, self != Self::Nothing, "{self:?}");
+        p.servers.sent();
+        p
+    }
+
+    /// The user pays `p`'s request, in turns or with the wallet held.
+    async fn paid(self, mut p: Payer, options: PayOptions, in_turns: bool) -> ByHand {
+        let (request, began) = (p.request, p.w.clock.now_ms());
+        let outcome = if in_turns {
+            let mut look_up = PayeeLookUp::default();
+            loop {
+                let options = options.clone();
+                let turn = p.wallet.payee_turn(look_up, move |app| {
+                    Box::pin(async move { app.pay_request(&request, options).await })
+                });
+                look_up = match turn.await {
+                    PayeeTurn::Ask(ask) => ask.ask().await,
+                    PayeeTurn::Done(paid) => break paid.outcome,
+                };
+            }
+        } else {
+            p.wallet.pay_request(&request, options).await.outcome
+        };
+        let waited_ms = p.w.clock.now_ms() - began;
+        let sent = p.servers.sent();
+        ByHand {
+            p,
+            outcome,
+            sent,
+            waited_ms,
+        }
+    }
+}
+
+/// The requests of `sent` that `without` doesn't have.
+fn more(sent: &[String], without: &[String]) -> Vec<String> {
+    let mut more = sent.to_vec();
+    for other in without {
+        let at = more.iter().position(|sent| sent == other);
+        more.remove(at.unwrap_or_else(|| panic!("{other} isn't in {sent:?}")));
+    }
+    more
+}
+
+/// Bob's cancellation waits for the look-up of bob that the payment makes too: it is judged
+/// first and refuses the payment, and the next receive tells of it (Paykit spec 8.1, "Messages
+/// not judged yet").
+#[tokio::test]
+async fn test_payee_turns_waiting_cancellation_refuses_the_payment() {
+    for in_turns in [true, false] {
+        let p = Waiting::Cancellation.payer(false).await;
+        let options = PayOptions::default();
+        let mut by_hand = Waiting::Cancellation.paid(p, options, in_turns).await;
+        let error = by_hand.outcome.unwrap_err();
+        assert_eq!(error.refusal(), Some(&Refusal::Cancelled), "{in_turns}");
+        by_hand.p.unpaid().await;
+        let of_bob = |sent: &&String| sent.as_str() == "bob read identity.json";
+        assert_eq!(by_hand.sent.iter().filter(of_bob).count(), 1, "{in_turns}");
+        let told = by_hand.p.wallet.receive(None).await.unwrap();
+        let cancelled = told.report.events.iter().any(|event| {
+            matches!(event, AppEvent::MessageReceived { kind, .. }
+                if kind == "paykit.payment_request_cancellation")
+        });
+        assert!(cancelled, "{in_turns}: {:?}", told.report.events);
+    }
+}
+
+/// Another request of bob's waits: the payment judges it, with one more read of the feed at
+/// most, and goes. A request of carol's changes nothing: not one request more and no wait.
+#[tokio::test]
+async fn test_payee_turns_waiting_message_costs_at_most_one_read_of_the_feed() {
+    for in_turns in [true, false] {
+        let mut paid = Vec::new();
+        for waiting in [Waiting::Nothing, Waiting::OfCarol, Waiting::Request] {
+            let p = waiting.payer(false).await;
+            let by_hand = waiting.paid(p, PayOptions::default(), in_turns).await;
+            paid_once(&by_hand.p.w, &by_hand.outcome);
+            assert_eq!(by_hand.waited_ms, 0, "{waiting:?}, {in_turns}");
+            paid.push(by_hand);
+        }
+        assert_eq!(paid[1].sent, paid[0].sent, "{in_turns}");
+        let more = more(&paid[2].sent, &paid[0].sent);
+        // The write of what it judged is the one the next receive would make.
+        let (feed, write) = (
+            format!("{ALICE_ORIGIN} GET feed"),
+            format!("{ALICE_ORIGIN} POST ops"),
+        );
+        assert!(
+            more == [write.clone()] || more == [feed, write],
+            "{in_turns}: {more:?}"
+        );
+        let bob = paid[2].p.w.bob_id();
+        let waits = paid[2].p.wallet.app_mut().has_undecided_from(&bob).await;
+        assert!(!waits.unwrap(), "{in_turns}");
+    }
+}
+
+/// The copy of bob's `identity.json` held is fresh, so the payment looks nobody up. A new app of
+/// his isn't in it, and his Homeserver doesn't answer: its message goes on waiting, and the
+/// payment goes.
+#[tokio::test]
+async fn test_payee_turns_message_that_cannot_be_judged_leaves_the_payment() {
+    for in_turns in [true, false] {
+        let mut p = Payer::holding_the_wallet().await;
+        p.previewed().await;
+        let scopes = AppScopes::new().request().build().unwrap();
+        let mut till = p.w.join(&p.w.bob, "till", scopes).await;
+        let theirs = draft("2", p.w.clock.now_ms());
+        request_from(&mut till, p.w.alice_id(), theirs).await;
+        p.servers.homeserver_fails.store(true, Ordering::SeqCst);
+        p.wallet.receive(None).await.unwrap();
+        let bob = p.w.bob_id();
+        assert!(p.wallet.has_unjudged_message_from(&bob).await.unwrap());
+        let options = PayOptions::default();
+        let mut by_hand = Waiting::Request.paid(p, options, in_turns).await;
+        paid_once(&by_hand.p.w, &by_hand.outcome);
+        let wallet = &mut by_hand.p.wallet;
+        assert!(wallet.has_unjudged_message_from(&bob).await.unwrap());
+    }
+}
+
+/// Bob's servers are silent: the payment comes to what it comes to with nothing waiting, after
+/// the same wait and the same requests to him.
+#[tokio::test]
+async fn test_payee_turns_waiting_message_of_a_silent_payee_adds_no_wait() {
+    for in_turns in [true, false] {
+        // His Homeserver fails: a copy more than 10 minutes old pays nothing.
+        let mut unread = Vec::new();
+        for waiting in [Waiting::Nothing, Waiting::Cancellation] {
+            let p = waiting.payer(false).await;
+            p.servers.homeserver_fails.store(true, Ordering::SeqCst);
+            p.servers.dispatch_fails.store(true, Ordering::SeqCst);
+            let mut by_hand = waiting.paid(p, PayOptions::default(), in_turns).await;
+            let error = by_hand.outcome.unwrap_err();
+            let unavailable = matches!(error.refusal(), Some(Refusal::IdentityUnavailable(_)));
+            assert!(unavailable, "{waiting:?}, {in_turns}: {error:?}");
+            by_hand.p.unpaid().await;
+            let of_bob = |sent: &String| sent.starts_with("bob") || sent.starts_with(BOB_ORIGIN);
+            by_hand.sent.retain(of_bob);
+            unread.push((by_hand.sent, by_hand.waited_ms));
+        }
+        assert_eq!(unread[1], unread[0], "{in_turns}");
+
+        // Only his Dispatch is silent, and the user confirms the Homeserver's copy.
+        let mut paid = Vec::new();
+        for waiting in [Waiting::Nothing, Waiting::Request] {
+            let p = waiting.payer(true).await;
+            let permits = p.servers.dispatch_gate.available_permits();
+            p.servers.dispatch_gate.forget_permits(permits);
+            let options = PayOptions::default()
+                .with_mode(PaymentMode::Public(UserConfirmed::new()))
+                .with_unconfirmed_identity_confirmed(UserConfirmed::new());
+            let by_hand = waiting.paid(p, options, in_turns).await;
+            paid_once(&by_hand.p.w, &by_hand.outcome);
+            paid.push(by_hand.waited_ms);
+        }
+        assert_eq!(paid[1], paid[0], "{in_turns}");
     }
 }
 

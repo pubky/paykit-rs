@@ -197,6 +197,8 @@ pub struct PayOptions {
     /// list only when one is due ([`Paykit::request_destination_preview`],
     /// [`Paykit::period_destination_preview`], [`Paykit::contact_destination_preview`]).
     pub(crate) previewing: bool,
+    /// The payment is planned anew after [`Paykit::judge_before_payment`].
+    pub(crate) messages_judged: bool,
     /// The destination the user was shown, taken from `expected_payload_hash` for a payment
     /// to a Private Payment List or to a request's or a period's own endpoints: selection only
     /// looks it up, asking no app for a list, and refuses it replaced before the method is
@@ -228,6 +230,14 @@ pub struct PayOptions {
 }
 
 impl PayOptions {
+    /// These options for the plan after [`Paykit::judge_before_payment`].
+    pub(crate) fn after_judging(self) -> Self {
+        Self {
+            messages_judged: true,
+            ..self
+        }
+    }
+
     /// The Payment Endpoint Identifier to pay; the first usable one when not set.
     #[must_use]
     pub fn with_endpoint(mut self, endpoint: PaymentEndpointIdentifier) -> Self {
@@ -2981,6 +2991,12 @@ impl Paykit {
     /// [`PaymentDoubt::before_loss`] (Paykit spec 7.3). The user must confirm that exact
     /// doubt or state it was not paid with [`Paykit::confirm_not_paid_before_loss`].
     ///
+    /// While a message of the payee waits to be judged ([`Paykit::has_unjudged_message_from`]),
+    /// it may be their cancellation. The call then looks the payee up first, where it does so
+    /// anyway, and reads the feed as [`Paykit::receive`] does, so a cancellation that can be
+    /// judged now refuses the payment as [`Refusal::Cancelled`] (Paykit spec 8.1, "Messages not
+    /// judged yet"). The next [`Paykit::receive`] reports what that read brought.
+    ///
     /// The call returns a [`PayResult`]: these errors are its `outcome`'s, and its
     /// `public_failures` come with them, as with any outcome.
     pub async fn pay_request(&mut self, request: &RequestRef, options: PayOptions) -> PayResult {
@@ -3205,6 +3221,7 @@ impl Paykit {
         commit: Option<StagedCommit<'_>>,
         public_failures: &mut Vec<PublicAppFailure>,
     ) -> Result<PayOutcome> {
+        let again = (by == Initiator::User).then(|| options.clone().after_judging());
         // Finish the request reads before polling the payment and its outgoing messages.
         let planned = on_heap(|| {
             self.plan_request(
@@ -3218,6 +3235,27 @@ impl Paykit {
             )
         })
         .await?;
+        // Lives as long as the payment, which then doesn't look the payee up twice.
+        let _judging;
+        let planned = match (planned, again) {
+            (Planned::JudgeFirst(judging), Some(options)) => {
+                _judging = judging;
+                on_heap(|| self.judge_before_payment()).await?;
+                on_heap(|| {
+                    self.plan_request(
+                        request,
+                        options,
+                        by,
+                        allowance,
+                        None,
+                        Reads::Writing,
+                        public_failures,
+                    )
+                })
+                .await?
+            }
+            (planned, _) => planned,
+        };
         let Planned::Pay(plan) = planned else {
             return Err(PaykitError::corrupt());
         };
@@ -3387,6 +3425,20 @@ impl Paykit {
         // that skips the pause for its deadline is refused for it.
         let late = self.payment_deadline_passed(body.payment_deadline_ms(), self.now());
         if !late && !self.deadline_passed(deadline) {
+            if by == Initiator::User && reads == Reads::Writing {
+                let judging = on_heap(|| {
+                    self.judges_first(
+                        &request.payee,
+                        own_endpoints,
+                        Some(&body.destination),
+                        &options,
+                    )
+                })
+                .await?;
+                if let Some(judging) = judging {
+                    return Ok(Planned::JudgeFirst(judging));
+                }
+            }
             on_heap(|| {
                 self.look_ahead_payment(
                     &request.payee,
@@ -12178,20 +12230,35 @@ impl Paykit {
     /// this app has judged it (Paykit spec 8.1, "Messages not judged yet"; 8.2): on its feed, for
     /// whatever reason; stored because its sender couldn't be checked, or not readable; or their
     /// cancellation or `allowance_end`, stored for whatever reason before this app keeps its
-    /// stop ([`Paykit::stores_unkept_stop`]). `None` when none waits. What the user starts never
-    /// asks.
+    /// stop ([`Paykit::stores_unkept_stop`]). `None` when none waits. A payment the user starts is
+    /// never refused for it: it judges the message first ([`Paykit::judges_first`]).
     ///
     /// Answered from this app's own state, asking no service. The refusal is temporary: it ends
     /// once the message is judged or no longer stored. A sender not verified yet may be named
     /// falsely, which delays what is automatic to the payee until then, and does no more.
     pub(crate) async fn unjudged_message(&mut self, payee: &[u8; 32]) -> Result<Option<Refusal>> {
-        let waits =
-            self.app.has_undecided_from(payee).await? || self.stores_unkept_stop(payee).await?;
+        let waits = self.has_unjudged_message_from(payee).await?;
         Ok(
             waits.then_some(Refusal::NotNow(crate::NotNowReason::ReadAgain(
                 "Paykit spec 8.1: a message from the payee waits to be judged",
             ))),
         )
+    }
+
+    /// Whether a message that names `counterparty` as its sender waits before this app has
+    /// judged it, which holds back every automatic payment to them (Paykit spec 8.1, "Messages
+    /// not judged yet"). A host asks it before it starts an Allowance for them: a request that
+    /// waits, sent before the Allowance, would be paid under it once judged.
+    ///
+    /// It asks no service and knows only the messages already read: call
+    /// [`Paykit::receive`] first.
+    ///
+    /// # Errors
+    ///
+    /// A failure of the store.
+    pub async fn has_unjudged_message_from(&mut self, counterparty: &[u8; 32]) -> Result<bool> {
+        Ok(self.app.has_undecided_from(counterparty).await?
+            || self.stores_unkept_stop(counterparty).await?)
     }
 
     /// The last checks before the payment method's call, after a first handoff's `Paying` is
