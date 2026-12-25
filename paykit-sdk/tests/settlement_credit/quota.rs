@@ -3,29 +3,110 @@
 use super::*;
 use paykit_lib::records::{ActivityRecord, ActivitySide};
 use pubky_dispatch_client::app::{Collection as DispatchCollection, RecordTarget};
+use pubky_dispatch_client::store::{
+    AcquireOutcome, CommitOutcome, Fault, FaultStore, KeyValue, StateStore, StoreOwner, Write,
+    WriteBatch,
+};
+use pubky_dispatch_client::StoreError;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 #[tokio::test]
 async fn test_settlement_credit_after_a_record_quota_refusal_keeps_one_receipt() -> TestResult {
-    quota_case(false).await
+    quota_case(NoticeStore::Works).await
 }
 
 #[tokio::test]
 async fn test_a_failed_bucket_notice_reports_the_warning_and_the_credit_waits() -> TestResult {
-    quota_case(true).await
+    quota_case(NoticeStore::FailsOnce).await
 }
 
-async fn quota_case(fail_notice: bool) -> TestResult {
+#[tokio::test]
+async fn test_a_failed_bucket_notice_is_reported_when_the_store_stays_down() -> TestResult {
+    quota_case(NoticeStore::StaysDown).await
+}
+
+/// What the wallet's store does as the bucket's notice is written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NoticeStore {
+    Works,
+    FailsOnce,
+    /// It fails that write and every later call.
+    StaysDown,
+}
+
+const BUCKET_NOTICES: &[u8] = b"p/paykit/nt/settlement/";
+
+/// A store that is down from the first write of a bucket's notice on.
+struct DownFromNotice {
+    inner: Arc<dyn StateStore>,
+    down: AtomicBool,
+}
+
+impl DownFromNotice {
+    fn up(&self) -> Result<&dyn StateStore, StoreError> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(StoreError::Unavailable);
+        }
+        Ok(self.inner.as_ref())
+    }
+
+    fn takes(&self, batch: &WriteBatch) -> Result<&dyn StateStore, StoreError> {
+        if batch
+            .writes()
+            .iter()
+            .any(|write| matches!(write, Write::Put { key, .. } if key.starts_with(BUCKET_NOTICES)))
+        {
+            self.down.store(true, Ordering::SeqCst);
+        }
+        self.up()
+    }
+}
+
+impl StateStore for DownFromNotice {
+    fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        self.up()?.get(ns, key)
+    }
+
+    fn scan(
+        &self,
+        ns: &str,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: u32,
+    ) -> Result<Vec<KeyValue>, StoreError> {
+        self.up()?.scan(ns, prefix, after, limit)
+    }
+
+    fn commit(&self, batch: WriteBatch) -> Result<(), StoreError> {
+        self.takes(&batch)?.commit(batch)
+    }
+
+    fn acquire(&self, ns: &str, owner: StoreOwner) -> Result<AcquireOutcome, StoreError> {
+        self.up()?.acquire(ns, owner)
+    }
+
+    fn commit_if(
+        &self,
+        ns: &str,
+        owner: StoreOwner,
+        batch: WriteBatch,
+    ) -> Result<CommitOutcome, StoreError> {
+        self.takes(&batch)?.commit_if(ns, owner, batch)
+    }
+}
+
+async fn quota_case(notice: NoticeStore) -> TestResult {
     let Some(world) = World::start(Backend::Service)? else {
         return Ok(());
     };
-    let result = Box::pin(confirm_after_quota(&world, fail_notice)).await;
+    let result = Box::pin(confirm_after_quota(&world, notice)).await;
     world.close().await?;
     result
 }
 
-async fn confirm_after_quota(world: &World, fail_notice: bool) -> TestResult {
-    use pubky_dispatch_client::store::{Fault, FaultStore};
+async fn confirm_after_quota(world: &World, notice: NoticeStore) -> TestResult {
+    let fail_notice = notice != NoticeStore::Works;
     // Two paid requests and a cancelled invoice occupy the merchant's three record slots.
     let origin = "https://shop.payment.test";
     let identity = world.identity("shop")?;
@@ -106,9 +187,16 @@ async fn confirm_after_quota(world: &World, fail_notice: bool) -> TestResult {
     if fail_notice {
         let app_id = wallets.labelled.app_id();
         drop(wallets.labelled);
-        let store = Arc::new(FaultStore::new(wallets.labelled_store.clone(), Fault::None));
+        let inner = wallets.labelled_store.clone();
+        let once = Arc::new(FaultStore::new(inner.clone(), Fault::None));
+        let store: Arc<dyn StateStore> = if notice == NoticeStore::FailsOnce {
+            once.clone()
+        } else {
+            let down = AtomicBool::new(false);
+            Arc::new(DownFromNotice { inner, down })
+        };
         wallets.labelled = Box::pin(Paykit::load(
-            world.app_env(store.clone()),
+            world.app_env(store),
             Default::default(),
             app_id,
             wallets.rail.clone(),
@@ -116,7 +204,7 @@ async fn confirm_after_quota(world: &World, fail_notice: bool) -> TestResult {
         ))
         .await?;
         wallets.labelled.receive(None).await?;
-        store.fail_put_once(b"p/paykit/nt/settlement/");
+        once.fail_put_once(BUCKET_NOTICES);
     }
     let start = world.trace().lines.len();
     let checks_before_quota = wallets.rail.proof_checks().len();
@@ -170,6 +258,10 @@ async fn confirm_after_quota(world: &World, fail_notice: bool) -> TestResult {
             Arc::new(TestTimer),
         ))
         .await?;
+    }
+    if notice == NoticeStore::StaysDown {
+        // What the refused batch left goes at the next receive.
+        wallets.labelled.receive(None).await?;
     }
     // Nothing of the refused credit is left.
     let labelled = wallets.labelled.app();

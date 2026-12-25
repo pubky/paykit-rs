@@ -3,9 +3,10 @@
 //! on the request since (Paykit spec 8.1, "An answer not recorded yet").
 
 use paykit_lib::records::ActivityRecord;
-use paykit_sdk::PayeeStatus;
+use paykit_sdk::{PayeeStatus, RequestedScopes};
 
 use super::*;
+use crate::certificate::{list_for, renew_for};
 
 impl Setup {
     /// The Dispatch refuses the batch after the next ones scripted with `code`.
@@ -49,6 +50,16 @@ impl Setup {
         assert!(self.record().await.manual_only);
     }
 
+    /// The wallet's certificate is renewed with `scopes`, issued `after_ms` from now.
+    async fn renewed(&mut self, scopes: &RequestedScopes, after_ms: u64) {
+        let (app_id, old) = (self.wallet.app_id(), self.wallet.app().cert().clone());
+        let (w, signer) = (&self.w, &self.w.alice);
+        let renewed = renew_for(w, signer, "wallet", app_id, scopes, after_ms);
+        Box::pin(self.wallet.receive(None)).await.unwrap();
+        list_for(signer, app_id, &old, &renewed);
+        Box::pin(self.wallet.receive(None)).await.unwrap();
+    }
+
     async fn record(&self) -> ActivityRecord {
         request_record(&self.w, &self.wallet, &self.request).await
     }
@@ -62,7 +73,9 @@ impl Setup {
         assert!(self.pay_automatically().await.is_err(), "{case}");
         assert!(self.w.rail.all_pay_calls().is_empty(), "{case}");
         Box::pin(self.shop.receive(None)).await.unwrap();
-        let sold = &self.shop.payee_activity().await.unwrap()[0];
+        let sold = self.shop.payee_activity().await.unwrap();
+        let hash = Some(self.request.request_hash);
+        let sold = sold.iter().find(|sold| sold.request_hash == hash).unwrap();
         assert_eq!(sold.status, stop.payee_status(), "{case}");
         let again = self.batches();
         self.receive().await;
@@ -178,6 +191,57 @@ async fn test_answer_whose_later_write_is_refused_otherwise_is_a_stop_alone() {
             stop.send(&mut s).await.unwrap();
             s.is_recorded(stop, &case).await;
         }
+    }
+}
+
+#[tokio::test]
+async fn test_answer_behind_an_unrelated_batch_refused_for_good_is_still_recorded() {
+    // The batch of an answer to another request is kept ahead, and its request refused as this
+    // one goes again: that says nothing of this one, which wasn't sent.
+    for stop in Stop::BOTH {
+        for by_hand_before in [false, true] {
+            let case = format!("{stop:?}, by hand before: {by_hand_before}");
+            let mut s = Setup::new().await;
+            if by_hand_before {
+                s.left_to_the_user_before().await;
+            }
+            let asked = draft("5", s.w.clock.now_ms());
+            let other = Box::pin(request_from(&mut s.shop, s.w.alice_id(), asked)).await;
+            s.receive().await;
+            s.refused_full(stop).await;
+            let first = std::mem::replace(&mut s.request, other);
+            stop.kept(&mut s).await;
+            s.request = first;
+            s.unanswered(0);
+            s.refuses(ErrorCode::BadSignature);
+            let sent = s.batches();
+            s.receive().await;
+            assert_eq!(s.batches(), sent + 2, "{case}");
+            assert_eq!(s.kept_answers().await, 2, "{case}");
+            s.receive().await;
+            s.is_recorded(stop, &case).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_answer_refused_for_a_full_limit_waits_while_the_app_may_not_pay() {
+    // A renewal leaves `paykit_pay` out, and a later one gives it back.
+    for stop in Stop::BOTH {
+        let case = format!("{stop:?}");
+        let mut s = Setup::new().await;
+        s.left_to_the_user_before().await;
+        s.refused_full(stop).await;
+        // The limit is still full at the last receive that may pay.
+        s.refuses(ErrorCode::QuotaExceeded);
+        let without = AppScopes::new().allowance().contacts();
+        s.renewed(&without.build().unwrap(), 1_000).await;
+        s.receive().await;
+        assert_eq!(s.kept_answers().await, 1, "{case}");
+        let with = AppScopes::new().allowance_execute();
+        s.renewed(&with.build().unwrap(), 2_000).await;
+        s.receive().await;
+        s.is_recorded(stop, &case).await;
     }
 }
 
