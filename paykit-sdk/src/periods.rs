@@ -2612,7 +2612,8 @@ pub(crate) mod tests {
     #[test]
     fn test_periods_proof_awaits_the_details_it_names_on_every_path() {
         // The one check of the receive step and both later writes: a proof naming details
-        // its period record doesn't hold, absent or held without them, waits for them.
+        // its period record doesn't hold, absent or held without them, waits for them. Beside
+        // a proof the record holds it isn't stored, and waits for nothing.
         let (alice, bob) = parties();
         let held = details(&bob, &alice, [7; 32], "2026-03-01T00:00:00.000Z");
         let body = paykit_lib::bodies::PaymentProof {
@@ -2633,6 +2634,7 @@ pub(crate) mod tests {
         }
         .to_body(2)
         .unwrap();
+        let first = alice.message(&bob, "paykit.payment_proof", vec![[7; 32]], body.clone());
         let proof = alice.message(
             &bob,
             "paykit.payment_proof",
@@ -2643,6 +2645,9 @@ pub(crate) mod tests {
         assert!(awaits(None, ActivitySide::Payee, &proof));
         let mut record = empty(ActivitySide::Payee, alice.id());
         assert!(awaits(Some(&record), ActivitySide::Payee, &proof));
+        let mut paid = record.clone();
+        assert!(place(&mut paid, Role::Proof, first));
+        assert!(!awaits(Some(&paid), ActivitySide::Payee, &proof));
         assert!(place(&mut record, Role::PeriodDetails, held));
         assert!(!awaits(Some(&record), ActivitySide::Payee, &proof));
     }
