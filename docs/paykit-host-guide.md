@@ -59,8 +59,9 @@ payer. The wallet keeps what each version offered until 30 days after the list's
 so a method needs no record of its own of which address or invoice went to which payer.
 Compare the payment with it. It is absent where the wallet knows none: a proof of a public
 endpoint, of a list another of the identity's apps shared, or one that arrives after those
-30 days. Then check that the payment went to one of the payee's own destinations (Paykit
-spec 7.2, 8.4).
+30 days, as can happen for a request to a required app or to any destination and for a
+payment without a request. Then check that the payment went to one of the payee's own
+endpoints for that identifier, earlier ones included (Paykit spec 7.2, 8.4).
 
 ## Open a wallet and pay a one-time request
 
@@ -71,19 +72,27 @@ Paykit layer and installs the payment journal with the client state. The
 `*_with_protocols` constructors allow other protocols on the same App ID. Keep
 the exact Paykit protocol instance supplied to the registration closure.
 
-In Kotlin and Swift, pass `WalletScopes` to `prepareEnrollment`. Choose the
-roles this app needs. A request scope covers every sale, while `requestLabels`
-limits the app to the named labels. The SDK derives required scopes and Dispatch
-permissions. Keep the same scope set and authentication request when resuming
+In Kotlin and Swift, pass the same `WalletScopes` to `beginEnrollment` and
+`prepareEnrollment`. Choose the roles this app needs. A request scope covers every
+sale, while `requestLabels` limits the app to the named labels. The SDK derives
+required scopes and Dispatch permissions. Keep the same scope set and authentication request when resuming
 a pending enrollment (Paykit spec 3.1, 3.2).
 A host that holds the identity key approves its own request with
 `approveOwnEnrollment`. The `paykit-ffi` README gives the steps.
 
+With its approval, an app asks for one private folder of the user's Homeserver for
+each of its roles, where the identity's apps keep the history of its payments (Paykit
+spec 3.4). The scopes decide which: a payer's, a payee's or a label's, and one for the
+settlement marks of every app that receives payments. The host names none of them:
+`beginEnrollment` returns them in `capabilities`, after the app's record, and in Rust
+`RequestedScopes::capabilities` does. Put that value in the sign-in link and pass it to
+`prepareEnrollment`. It is part of the one approval, so ask the user nothing more. A user
+may decline a folder in a signer that allows it, and the wallet works without it.
+
 An app that also edits or reads other files on the user's Homeserver, such as the
 user's public profile, asks for them in that same request, so the user approves
-once. Add each file or folder to the `capabilities` you pass to
-`prepareEnrollment`, after the app's record, joined by `,`: `path:rw` to read and
-write it, `path:r` to read it. A path that ends in `/` is a folder with
+once. Add each file or folder to those `capabilities`, joined by `,`: `path:rw` to
+read and write it, `path:r` to read it. A path that ends in `/` is a folder with
 everything in it. For example:
 
 - `/pub/pubky.app/profile.json:rw`
@@ -97,13 +106,14 @@ everything in it. For example:
 The sign-in link must carry the same `capabilities` as the signed request. Ask
 only for what the app uses: the user sees each path, and each one makes the link
 and its QR code longer. `prepareEnrollment` refuses a path in the Dispatch's own
-folders, one that covers another and more than 32 in all as `InvalidInput`, field
+folders, one that covers another, more than 32 in all and a value without one of
+the capabilities `beginEnrollment` returns for these scopes, as `InvalidInput`, field
 `capabilities` (Dispatch spec 3.4, Dispatch wire 3.9 step 3). A signer may let the
 user decline a path and approve the rest. So read what was granted from the
 capabilities of the Pubky session the sign-in returns, never from what the app
-asked for: a path missing there was declined. Then switch off what needs it, and
-keep the wallet. To ask again, start a new sign-in when the user next wants that
-feature.
+asked for: a path missing there was declined. Then switch off what of your app needs
+it, and keep the wallet. To ask again, start a new sign-in when the user next wants
+that feature.
 
 Pass an optional `WalletConfig` to `WalletHost` for join, load and restore.
 Each omitted setting keeps the SDK default. Use `sellingLabel` for the label on
@@ -376,6 +386,18 @@ time plus the 5-minute clock tolerance opens `manual_only`, whatever its sender,
 blocked before or not: it is paid only by hand. One created later opens without it,
 unless a higher floor or a hold covers it too, or it may be an old request sent again
 ([Restoring a backup](#restoring-a-backup)).
+
+When `reject_request`, or `cancel_request` of a one-time request, fails and the error's
+`kept_batch()` names a batch, don't call it again: the wallet sends that batch by itself.
+Until the request record shows the answer, `manual_only` is set, and this wallet neither
+pays nor accepts the request automatically. If the Dispatch refuses the batch, the request
+stays so: the user rejects or cancels it again, or pays or accepts it after all.
+
+An answer can come after the wallet's own automatic step. A payment under an Allowance that
+wasn't handed off yet, such as a staged one, ends `failed`: `Refusal::PaymentInProgress` is
+the call's error, and `manual_only` is set as above. A subscription accepted under an
+Allowance stays accepted: `Refusal::Subscribed` is the error, its Billing Periods are paid
+only by hand, and the user ends it with `cancel_request`.
 
 ## Publish a public endpoint
 
@@ -1336,10 +1358,9 @@ Write the order to the host's own store before calling `send_request`. When the 
 Once a `receive` shows a record at `PayeeStatus::ProofReceived`, call `Paykit::confirm_payment` with its `record` key to credit it, or `Paykit::verify_payment` to check it without a receipt. A recurring request is credited by Billing Period instead (Paykit spec 8.2): each period's proof goes into that period's own record, so the request's own record stays at `PayeeStatus::Accepted` after its periods are paid. Credit each `periods` entry whose `paid` is true and `credited` is false by calling `confirm_payment` or `verify_payment` with that period's own `record` key; the same refusals apply. Call them when a `receive` shows a new proof, and again when the payment method reports news of that payment, rather than on a short fixed timer. `confirm_payment` runs every check `verify_payment` runs, so each refusal listed below can come from either call. `verify_payment` writes no receipt, but it is not a pure read: it reads the settlement's bucket at the Dispatch and can raise the `NoticeKind::CreditNeedsUser` and `NoticeKind::SettlementBucketFull` notices. Either call can refuse with:
 
 - `Refusal::MaybeCredited` (code `maybe_credited`) when the wallet can't tell whether the settlement is credited already.
-- `Refusal::DispatchUnavailable` (code `dispatch_unavailable`, `RetryLater`) while the settlement's bucket can't be read for now, as with the Dispatch out of reach. Nothing is credited, whatever the operator confirmed, and no notice is raised. Keep the order open and call again once the Dispatch answers: it says nothing of whether the payment is credited.
+- `Refusal::DispatchUnavailable` (code `dispatch_unavailable`, `RetryLater`) while the settlement's bucket, or the record of a payment that another of your wallets credited, can't be read for now, as with the Dispatch out of reach. Nothing is credited, whatever the operator confirmed, and no notice is raised. Keep the order open and call again once the Dispatch answers: it says nothing of whether the payment is credited.
 - `Refusal::SettlementBucketFull` (code `settlement_bucket_full`) when the settlement's bucket can't take its mark.
-- `Refusal::CreditHistoryLost` (code `credit_history_lost`) when the record lost its credit history to a delete.
-- `Refusal::HeldForUser` with `RecordUnreadable` (code `record_unreadable`) while the record's current write wasn't accepted.
+- `Refusal::HeldForUser` with `RecordUnreadable` (code `record_unreadable`) while the record's current write wasn't accepted, or when another of your wallets credited the payment and its record shows no receipt.
 - `Refusal::PaymentTimeOutside` (code `payment_time_outside`) for a payment the method dates at a time the request doesn't allow.
 
 `confirm_payment` can refuse further, when it writes the receipt. It refuses with `Refusal::Divergent` (code `divergent`) while this record, or another payee activity record of the same payer, is held as divergent: the `Refusal::Divergent` row under "Refusals" says how to release it. For a payment without a request it returns `None` then, with nothing for the user to confirm. It refuses with `Refusal::SettlementBucketFull` when the Dispatch refuses the bucket's write for its size (`too_large`). A quota refusal of that write (`quota_exceeded`) refuses nothing for good: the batch of the receipt and its mark stays kept, and may still apply. `confirm_payment` then fails with the Dispatch's error, which names that batch in `kept_batch()`, or with `PaykitError::SettlementNoticeUnavailable` (code `settlement_warning_unsaved`) when the warning for a new bucket that has no record slot can't be saved; the `PaykitError::SettlementNoticeUnavailable` row under "Notices and errors" and the `dispatch_quota_full` and `settlement_warning_unsaved` rows under "Wallet errors" say what to show. It fails with `PaykitError::Conflict` (code `conflict`) when the record keeps changing under the write: read the current state and call again. So a time from `verify_payment` doesn't promise that `confirm_payment` will credit the record.
@@ -1780,9 +1801,9 @@ On `app_removed`:
 1. **Tell the user once.** Show it as the wallet's state, such as "Bitkit was disconnected in Ring", with one action, "Connect again". Stop the automatic calls of this wallet: `feedWait`, `receive`, `resumePayments` and `reconcile`.
 2. **Keep the wallet's store.** The calls that only read it still work, such as `payments()`, `paymentOutcomes()` and `messageDelivery`. So does `backup()`: after a restart, the first one reads the Dispatch once. Take from them what the host still shows, such as payment outcomes it hasn't shown yet. A message that is still `Queued` never goes out: show it as not sent. One that is still `Kept` never goes out again either, but may have arrived before the removal: show that its delivery is unknown.
 3. **Connect again as a new app.** Save a new random enrollment reference and have the user approve it in the signer app, as at the first enrollment. It makes new keys and a new App ID. Never open the earlier reference for this: it opens the removed app again. The new app starts with no public endpoints, shared Private Payment Lists or push registration: set them up as for a new wallet.
-4. **Read before offering a payment.** In the new wallet call `receive`, then `reconcile`, and `reconcile` again while it answers `records_unlisted`. Only then show a request as unpaid: before that, the wallet may not have read the payments of the removed app. A request the removed app paid shows `Paid`, and paying it is refused `already_paid`. An Allowance the removed app executed pays nothing automatically in the new wallet either ("When the user signs out").
+4. **Read before offering a payment.** In the new wallet call `receive` until its report has no `records_unlisted`. Only then show a request as unpaid: before that, the wallet may not have read the payments of the removed app. A request the removed app paid shows `Paid`, and paying it is refused `already_paid`. An Allowance the removed app executed pays nothing automatically in the new wallet either ("When the user signs out"). Then call `reconcile` once in the background. It reads what the Dispatch knows of every payment, which the records don't tell for one the removed app left open. No screen has to wait for it: a payment always reads that for its own request first.
 
-A payment that was still open at the removal shows `MayBePaid` in the new wallet, also after a restart, and paying it is refused `may_be_paid_reconcile`. Show that it may already be paid and ask nothing: the wallet never pays it again by itself. Only if the user opens it and chooses to pay it by hand, show once the warning that it may already be paid. On the user's yes, call `resolveConfirmedAttempt` with `Unknown` for the attempt `reconcile` listed, pay, and pass the `may_be_paid` refusal this returns back in `confirmedRefusals`, with no second question. The payment is refused `already_paid` if the payment method knows the earlier one was paid.
+A payment that was still open at the removal shows `MayBePaid` in the new wallet once `reconcile` or a try to pay it has read it, also after a restart, and paying it is refused `may_be_paid_reconcile`. Show that it may already be paid and ask nothing: the wallet never pays it again by itself. Only if the user opens it and chooses to pay it by hand, show once the warning that it may already be paid. On the user's yes, call `resolveConfirmedAttempt` with `Unknown` for the attempt `reconcile` listed, pay, and pass the `may_be_paid` refusal this returns back in `confirmedRefusals`, with no second question. The payment is refused `already_paid` if the payment method knows the earlier one was paid.
 
 In a wallet that swaps, take the open swaps from `swapRecords()`, which still answers, and stop what would start one. Keep bumping a claim or refund already broadcast, which needs only the chain. Start neither from the removed wallet: it can no longer record a claim, and it may not learn that the provider already paid a submarine swap's invoice. The new wallet, which reads the same records, claims a reverse swap before its timeout, and refunds a submarine swap that was never paid after it. Say so when offering "Connect again" with a swap open. If no claim of a reverse swap was ever broadcast, its Lightning payment fails back; once one was, the provider can keep that payment and refund itself after the timeout, so the claim has to confirm. A submarine refund has no deadline (`specs/swap/spec.md` Section 9.2).
 
@@ -1858,8 +1879,8 @@ lists the backup left out) and `AppEvent::ListsDiffer` (Dispatch spec 12.5, 12.6
 Use the app-wide `App::ack_events` only after the
 other responsible protocols have handled their duties too.
 
-No app can delete an activity record or a Private Payment List in v0.2 (Paykit
-spec 6, No deletes in v0.2), so the wallet never writes a deleted one back. A
+No app of this version deletes an activity record or a Private Payment List, so the
+wallet never writes a deleted one back (Paykit spec 6). A
 payee's wallet also keeps its own copy of each receipt it issued or verified:
 `Paykit::retained_payee_receipts` lists them for the payment history. A payer's
 wallet lists the receipts it received with `Paykit::receipts(ReceiptsOf::All)`.
@@ -1965,7 +1986,7 @@ A method reports a payment made with its proof, a JSON object the payer's app si
 
 ## The payment method's settlement ID
 
-`settlement_id` names the settlement a proof pays, for the payee's duplicate checks. Return `None` only for a proof that names no settlement: a proof of a payment without a request is then not credited, and a requested proof skips the duplicate checks and is credited only on the user's confirmation (`Refusal::MaybeCredited`). When the method can't say now, as when its own source can't be reached, implement `Rail::settlement_answer` and return `SettlementAnswer::NotNow`; the wallet bindings read a thrown `settlementId` that way. On an endpoint whose payer the method states (`Rail::states_payer`), a proof of a payment without a request is then kept as a reply before its record, under no record yet, and asked about again after each later `receive`: filed under its record once the method names its settlement, gone with no notice once it names none, and given up with `NoticeKind::MessageGivenUp` 30 days after its acceptance. Past those 30 days it is still kept while the copy of the payee's records may lack some (`records_unlisted`), and while the client keeps a batch that would write it; it is given up once neither holds. It never fails a receive, even when the method fails on it every time, and it counts and is dropped under the bounds on kept replies as any kept reply is: its sender is asked for it again. A requested proof is credited by nothing until the method answers: `verify_payment` and `confirm_payment` return `None` meanwhile, and ask the user nothing (Paykit spec 8.4, wire 1.5). The ID is 1 to 1,024 bytes: the wallet takes an empty or longer one as `NotNow`, so a method whose own names are longer returns their hash. The payee's record keeps the ID with the receipt, shared with the identity's other apps, so what the method can say later of a credited proof neither holds nor allows another credit. When the method names none for a proof the user credits by hand, the record says so, and only an app whose method does name that settlement refuses it to another occurrence.
+`settlement_id` names the settlement a proof pays, for the payee's duplicate checks. Return `None` only for a proof that names no settlement: a proof of a payment without a request is then not credited, and a requested proof skips the duplicate checks and is credited only on the user's confirmation (`Refusal::MaybeCredited`). When the method can't say now, as when its own source can't be reached, implement `Rail::settlement_answer` and return `SettlementAnswer::NotNow`; the wallet bindings read a thrown `settlementId` that way. On an endpoint whose payer the method states (`Rail::states_payer`), a proof of a payment without a request is then kept as a reply before its record, under no record yet, and asked about again after each later `receive`: filed under its record once the method names its settlement, gone with no notice once it names none, and given up with `NoticeKind::MessageGivenUp` 30 days after its acceptance. Past those 30 days it is still kept while the copy of the payee's records may lack some (`records_unlisted`), and while the client keeps a batch that would write it; it is given up once neither holds. It never fails a receive, even when the method fails on it every time, and it counts and is dropped under the bounds on kept replies as any kept reply is: its sender is asked for it again. A requested proof is credited by nothing until the method answers: `verify_payment` and `confirm_payment` return `None` meanwhile, and ask the user nothing (Paykit spec 8.4, wire 1.5). The ID is 1 to 1,024 bytes: the wallet takes an empty or longer one as `NotNow`, so a method whose own names are longer returns their hash. The ID of a known payment never changes, not with an update of the app or the method either: the wallet finds the receipts it kept by the ID the method named when it took them, so a payment that comes back under another ID reads as another payment and can be credited again (Paykit spec 13). Keep a fixed test for each kind of proof the method makes, with a known proof and the ID it must give. The payee's record keeps the ID with the receipt, shared with the identity's other apps, so what the method can say later of a credited proof neither holds nor allows another credit. When the method names none for a proof the user credits by hand, the record says so, and only an app whose method does name that settlement refuses it to another occurrence.
 
 ## The payment method's time tolerance
 
@@ -1984,7 +2005,6 @@ The method declares `payment_time_tolerance_ms` with its declaration. The payee 
 | `Refusal::AllowanceEnded` | Show the stop and close actions on this Allowance. It is final: a scheduler stops paying under it and does not retry. |
 | `Refusal::AllowanceConflicted` | Show the conflict and close actions on this Allowance. It is final: a scheduler stops paying under it and does not retry. |
 | `Refusal::AllowanceConfirmationNeeded` | Automatic payment under the named Allowance waits for the user, after a missed item, or a restore until it is judged clean or the user confirms. The Allowance's `confirmation_needed` shows the same. Show the counterparty, terms and executor. In Rust, confirm with the refusal's `hold` or the displayed view's `hold`. A binding host gets only the `record` in the refusal. Read `allowance(record)` for the view to show, then pass that view's `hold` to `confirm_allowance_executor(hold, true)` once the user confirms. If that call answers `NotNow`, keep the confirmation with that `hold` and call it again later. If it answers `AllowanceConfirmationNeeded` again, a newer restore, missed item or provider loss has set another hold: show the Allowance again and ask the user again. An Allowance granted before a provider loss answers `HeldForUser` with `AllowanceNotResumedAfterRestore` instead. |
-| `Refusal::CreditHistoryLost` | Show that credit is held because the prior credit history is unavailable. |
 | `Refusal::AlreadyPaid` | Show the existing paid state. |
 | `Refusal::BeingHandledByOtherWallet` | Show that another own wallet holds the attempt. Once that attempt is orphaned, the payment is refused `Refusal::MayBePaid` without a doubt (`may_be_paid_reconcile`) instead, and the request shows `RequestStatus::MayBePaid`. Once that attempt is reconciled as not paid, a request past its deadline is then refused `Refusal::DeadlinePassed`, after the user confirms any doubt that remains. |
 | `Refusal::MayBePaid` | Show the exact doubt. Carry it back only after the user confirms it and the SDK supplied a confirmable doubt. |
@@ -2087,7 +2107,6 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `cancelled` | `Refusal::Cancelled` | `Permanent` | Show that the request is cancelled. |
 | `allowance_ended` | `Refusal::AllowanceEnded` | `Permanent` | Show the Allowance's stop and close actions. |
 | `allowance_conflicted` | `Refusal::AllowanceConflicted` | `Permanent` | Show the conflict and the Allowance's close actions. |
-| `credit_history_lost` | `Refusal::CreditHistoryLost` | `Permanent` | Show that credit is held because the earlier credit history is lost. |
 | `already_paid` | `Refusal::AlreadyPaid` | `Permanent` | Show the paid state. |
 | `deadline_passed` | `Refusal::DeadlinePassed` | `Permanent` | Show the expired deadline. |
 | `payment_time_outside` | `Refusal::PaymentTimeOutside` | `Permanent` | Show the funds as received and the request as unpaid, to settle with the payer. |
@@ -2119,7 +2138,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `destination_changed` | `HeldForUserReason::DestinationChanged` | `NeedsUser` | A payment, of a request or without one, named the destination the user was shown (`request_destination_preview`, `period_destination_preview`, `contact_destination_preview`), and that can't be paid as shown any more: the payee replaced its list, a single-use endpoint was used, a list expired, the method would transfer another amount than the one shown, the method pays nothing the payee offers any more, or the name was never one the payee offered. No attempt, activity record or journal entry was made and nothing was paid. Preview again, show the destinations listed now and pay one only once the user approves it. |
 | `not_now` | a `NotNowReason` the bindings don't know | `RetryLater` | Call again later. |
 | `counterparty_blocked` | `HeldForUserReason::CounterpartyBlocked` | `NeedsUser` | The deny list holds the counterparty: the user unblocks it, then call again. |
-| `held_from_automatic` | `HeldForUserReason::HeldFromAutomatic` | `NeedsUser` | A block or a pause holds the request from automatic payment: the user unblocks or confirms the record, or pays it by hand. |
+| `held_from_automatic` | `HeldForUserReason::HeldFromAutomatic` | `NeedsUser` | A block or a pause holds the request from automatic payment: the user unblocks or confirms the record, or pays it by hand. So does the user's own rejection or cancellation of the request that isn't recorded: the user answers it again, accepts it, pays it or cancels it. |
 | `held_for_user` | a `HeldForUserReason` the bindings don't know | `NeedsUser` | Show `reason()` to the user. |
 | `attempt_check` | `HeldForUserReason::AttemptCheck` | `NeedsUser` | Inside `attempt_failed`: a check before money moved failed and nothing was paid. A new payment is the user's decision once the check can pass, for a certificate expiring soon after the signer renews it. |
 | `reload_required` | `HeldForUserReason::ReloadRequired` | `NeedsUser` | The host reloads the wallet before editing its record. Show nothing. |
@@ -2129,7 +2148,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `activity_base_changed` | `HeldForUserReason::ActivityBaseChanged` | `NeedsUser` | After a provider loss another write sits at this record's version: show it for that request; it goes on once the loss steps run or a write the app takes replaces it. |
 | `cancellation_order_unknown` | `HeldForUserReason::CancellationOrderUnknown` | `NeedsUser` | After a provider loss the order of this request's cancellations is unknown: show it for that request; the loss steps decide it. |
 | `publication_conflict` | `HeldForUserReason::PublicationConflict` | `NeedsUser` | Writes conflict at one publication counter for this recipient: publication to it is held while the other app's write stands, until a write of the bound publisher replaces it. Show it for that recipient. |
-| `record_unreadable` | `HeldForUserReason::RecordUnreadable` | `NeedsUser` | One held record doesn't read: show it for that request; it goes on once the record is rewritten or recovered. |
+| `record_unreadable` | `HeldForUserReason::RecordUnreadable` | `NeedsUser` | One held record doesn't read, or holds no receipt of a payment another of your wallets credited: show it for that request; it goes on once the record is rewritten or recovered. |
 | `allowance_not_resumed_after_restore` | `HeldForUserReason::AllowanceNotResumedAfterRestore` | `NeedsUser` | After a restore this installation can't account for the Allowance's attempts since the backup, or a provider loss came since the Allowance's grant. Read `allowance_resume(record)` (`allowanceResume` in the wallet bindings): where a resume is offered, show its figures and confirm it on the user's confirmation (Resuming an Allowance after a restore or a provider loss). Where it isn't, show the reason: the user ends the Allowance and sets up a new one, or pays by hand. Don't ask the user to confirm the Allowance itself. |
 | `allowance_execution_held` | `HeldForUserReason::AllowanceExecutionHeld` | `NeedsUser` | This app's execution of the Allowance is held, as the message names: take it up with `resumeAllowanceExecutor` where this app should execute it, show the Allowance record for the user to confirm, or offer payment by hand. |
 | `recovery_needed` | a `RecoveryReason` the bindings don't know | `Recovery` | Show `reason()` and follow the recovery steps. |

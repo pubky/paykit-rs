@@ -84,7 +84,8 @@ async fn restored(
     Box::pin(restored).await.unwrap()
 }
 
-/// A transport to alice's first service gone back to before every claim: it shows none.
+/// A transport to alice's first service gone back to before every claim: it shows none, by
+/// itself or in the list.
 struct NoClaims {
     router: Arc<Router>,
     service_secret: [u8; 32],
@@ -94,11 +95,18 @@ impl Transport for NoClaims {
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         Box::pin(async move {
             let mut response = self.router.send(request.clone()).await?;
-            if request.path_and_query.contains("/claims/") && response.status == 200 {
+            if !request.path_and_query.contains("/claims") || response.status != 200 {
+                return Ok(response);
+            }
+            if request.path_and_query.contains("/claims/") {
                 response.status = 404;
                 response.body = br#"{"code":"not_found","message":"none"}"#.to_vec();
-                sign_again(self.service_secret, &request, &mut response);
+            } else {
+                let mut page: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+                page["claims"] = json!([]);
+                response.body = serde_json::to_vec(&page).unwrap();
             }
+            sign_again(self.service_secret, &request, &mut response);
             Ok(response)
         })
     }

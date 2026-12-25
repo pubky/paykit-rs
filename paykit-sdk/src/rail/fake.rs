@@ -120,6 +120,8 @@ struct Inner {
     no_payer_on: Vec<String>,
     /// The endpoints on which the rail can't say now which settlement a proof names.
     not_now_on: Vec<String>,
+    /// See [`FakeRail::names_no_settlement_on`].
+    none_on: Vec<String>,
     settlement_lookups: usize,
     failing_lookup: Option<usize>,
     verify_paused: bool,
@@ -224,6 +226,28 @@ impl FakeRail {
         if not_now {
             inner.not_now_on.push(on.to_owned());
         }
+    }
+
+    /// Whether the rail names no settlement for a proof on the endpoint `on`
+    /// ([`Rail::settlement_answer`]), whatever it names on the other endpoints.
+    pub fn names_no_settlement_on(&self, on: &str, none: bool) {
+        let mut inner = self.lock();
+        inner.none_on.retain(|held| held != on);
+        if none {
+            inner.none_on.push(on.to_owned());
+        }
+    }
+
+    /// The settlement of `proof` on `on`, unless the rail names none there.
+    fn settlement_named(
+        &self,
+        on: &PaymentEndpointIdentifier,
+        proof: &Map<String, Value>,
+    ) -> Option<Vec<u8>> {
+        if self.lock().none_on.iter().any(|held| held == on.as_str()) {
+            return None;
+        }
+        fake_settlement_id(proof)
     }
 
     /// Fail, once, the settlement lookup `after` lookups from now, as a method whose source
@@ -1152,7 +1176,7 @@ impl Rail for FakeRail {
         if self.lookup_fails(on) || self.not_now_for(proof) {
             return None;
         }
-        fake_settlement_id(proof)
+        self.settlement_named(on, proof)
     }
 
     fn settlement_answer(
@@ -1163,7 +1187,7 @@ impl Rail for FakeRail {
         if self.lookup_fails(on) || self.not_now_for(proof) {
             return crate::rail::SettlementAnswer::NotNow;
         }
-        match fake_settlement_id(proof) {
+        match self.settlement_named(on, proof) {
             Some(id) => crate::rail::SettlementAnswer::Named(id),
             None => crate::rail::SettlementAnswer::NoSettlement,
         }

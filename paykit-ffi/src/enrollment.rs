@@ -6,10 +6,7 @@ use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_core::{
     enc,
     keys::AppKeys,
-    records::{
-        app_record_path, check_caps, AppRequest, AppRequestBody, Approval, ApprovalClaim,
-        AuthRequest,
-    },
+    records::{check_caps, AppRequest, AppRequestBody, Approval, ApprovalClaim, AuthRequest},
     sig::SignedDoc,
 };
 use serde::{Deserialize, Serialize};
@@ -21,8 +18,10 @@ use swap_protocol::SwapScope;
 pub struct EnrollmentInfo {
     /// The 16-byte Dispatch App ID.
     pub app_id: Vec<u8>,
-    /// The app's record, which the Homeserver capabilities always ask for: `path:rw`.
-    pub app_record_path: String,
+    /// The Homeserver capabilities the app asks for with its scopes, joined by `,`: its record
+    /// and the folder of each of its roles, each `path:rw` (Paykit spec 3.4). The sign-in link
+    /// carries them, with any further path the app needs after them.
+    pub capabilities: String,
 }
 /// The original signed app request to deliver with the authentication exchange.
 #[derive(uniffi::Record)]
@@ -125,13 +124,16 @@ impl WalletEnrollment {
 #[uniffi::export]
 impl WalletEnrollment {
     /// Store a host-generated random 16-byte reference before starting. Repeating it
-    /// returns the same installation and public path after a device or caller restart.
+    /// returns the same installation after a device or caller restart. Pass the scopes
+    /// `prepare_enrollment` gets: the capabilities to ask for follow from them.
     pub async fn begin_enrollment(
         &self,
         reference: Vec<u8>,
+        scopes: WalletScopes,
     ) -> Result<EnrollmentInfo, WalletError> {
         let this = self.clone();
         crate::runtime::run(move || async move {
+            let scopes = RequestedScopes::try_from(scopes)?;
             this.with_store(reference, async |store| {
                 let state = match EnrollmentState::read(store).await? {
                     Some(state) => state,
@@ -148,7 +150,7 @@ impl WalletEnrollment {
                 let id = state.id();
                 Ok(EnrollmentInfo {
                     app_id: id.to_vec(),
-                    app_record_path: app_record_path(&id),
+                    capabilities: scopes.capabilities(&id),
                 })
             })
             .await
@@ -158,12 +160,13 @@ impl WalletEnrollment {
     /// Sign the chosen scopes and bind them to the original Pubky authentication request
     /// (Paykit spec 3.1, 3.2, Dispatch wire 3.9). Retry with the same effective scope set.
     ///
-    /// `capabilities` are those of the authentication request, joined by `,`: the app's record
-    /// (`EnrollmentInfo::app_record_path`) as `path:rw`, and every further file or folder of
-    /// the user's Homeserver the app needs, as `path:rw` to read and write it or `path:r` to
-    /// read it. The user approves them with the app (Dispatch spec 3.4). A path in the
-    /// Dispatch's own folders, one that covers another, and more than 32 in all are
-    /// `InvalidInput`, field `capabilities` (Dispatch wire 3.9 step 3).
+    /// `capabilities` are those of the authentication request, joined by `,`:
+    /// `EnrollmentInfo::capabilities`, and every further file or folder of the user's
+    /// Homeserver the app needs, as `path:rw` to read and write it or `path:r` to read it. The
+    /// user approves them with the app (Dispatch spec 3.4). A path in the Dispatch's own
+    /// folders, one that covers another, more than 32 in all, and a value without one of
+    /// `EnrollmentInfo::capabilities` for these scopes are `InvalidInput`, field
+    /// `capabilities` (Dispatch wire 3.9 step 3, Paykit spec 3.4).
     pub async fn prepare_enrollment(
         &self,
         reference: Vec<u8>,
@@ -190,7 +193,9 @@ impl WalletEnrollment {
                     secret: fixed(auth_secret, "auth secret")?,
                 };
                 let id = keys.app_id_bytes();
-                let scopes = RequestedScopes::try_from(scopes)?.scopes;
+                let requested = RequestedScopes::try_from(scopes)?;
+                let needed = requested.capabilities(&id);
+                let scopes = requested.scopes;
                 let signed = match request {
                     Some(prior) => {
                         let req =
@@ -209,8 +214,10 @@ impl WalletEnrollment {
                         req
                     }
                     None => {
-                        check_caps(&auth.caps, &id)
-                            .map_err(|_| WalletError::invalid("capabilities"))?;
+                        let asked = |cap| auth.caps.split(',').any(|asked| asked == cap);
+                        if check_caps(&auth.caps, &id).is_err() || !needed.split(',').all(asked) {
+                            return Err(WalletError::invalid("capabilities"));
+                        }
                         let body = AppRequestBody::new(&keys, scopes, &auth);
                         let req = AppRequest::sign(&keys, body)
                             .map_err(|_| WalletError::invalid("app request"))?;

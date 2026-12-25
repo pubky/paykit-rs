@@ -52,9 +52,6 @@ pub const RECOVERY: &str = "paykit_recovery";
 pub const CONTACTS: &str = "paykit_contacts";
 /// `paykit_manage_contacts`: change the contacts and the deny list (Paykit spec 3.1).
 pub const MANAGE_CONTACTS: &str = "paykit_manage_contacts";
-/// `paykit_prune`: delete `payer_activity`, `payee_activity` and `payment_lists` records; no
-/// v0.2 signer issues it (Paykit spec 3.1, 6).
-pub const PRUNE: &str = "paykit_prune";
 /// `paykit_ext`, the name of the extension scopes `paykit_ext:<prefix>` (Paykit spec 3.1).
 pub const EXTENSION: &str = "paykit_ext";
 
@@ -227,7 +224,8 @@ pub enum ScopeName {
     Paykit(PaykitScope),
     /// A name that starts with `paykit_ext:` or `paykit_request:` but isn't a valid extension
     /// or labelled selling scope, such as `paykit_ext:paykit` or `paykit_ext:cap`, whose
-    /// prefixes don't start with `paykit-`: a certificate holding one is invalid.
+    /// prefixes don't start with `paykit-`: never issued ([`check_scopes`]), and ignored in a
+    /// certificate read ([`check_own_certificate`]).
     Malformed,
     /// A name of one of Paykit's roots ([`is_paykit_root`]) that Paykit gives no meaning, such
     /// as `paykit_pay:x`, `paykit_contacts:x`, a plain `paykit_ext`, a plain `paykit` or
@@ -354,10 +352,6 @@ pub fn check_scopes(scopes: &[String]) -> Result<()> {
     let mut extensions = 0usize;
     let mut labels = 0usize;
     for name in scopes {
-        // Paykit spec 3.1, 6: no v0.2 signer issues `paykit_prune`.
-        if name == PRUNE {
-            return invalid("Paykit spec 3.1: no v0.2 signer issues paykit_prune");
-        }
         match PaykitScope::classify(name) {
             ScopeName::Malformed => {
                 return invalid("Paykit wire 3.1: a malformed extension or labelled selling scope");
@@ -1213,7 +1207,6 @@ mod tests {
             "paykit_pay:x",
             "paykit_ext",
             "paykit_ext:cap",
-            PRUNE,
         ] {
             let mut scopes = PAYEE.to_vec();
             scopes.push(more);
@@ -1289,11 +1282,11 @@ mod tests {
 
     #[test]
     fn test_scopes_another_apps_certificate_needs_only_the_dispatchs_checks() {
-        // Missing required scopes and permissions, an extra one, a later version's scope, a
-        // malformed extension scope and `paykit_prune` (Paykit spec 3.1).
+        // Missing required scopes and permissions, an extra one, a later version's scope and a
+        // malformed extension scope (Paykit spec 3.1).
         for (scopes, permissions) in [
             (&["paykit_request"][..], &[][..]),
-            (&["paykit_request", "paykit_future", PRUNE], &EVERY),
+            (&["paykit_request", "paykit_future"], &EVERY),
             (&["paykit_ext:cap", "chat"], &[ADD]),
         ] {
             let read = cert(scopes, permissions);
@@ -1493,23 +1486,5 @@ mod tests {
         check_scopes(&scopes).unwrap();
         assert!(permissions_for(&scopes).is_empty());
         assert!(!holds_paykit_scope(&scopes));
-    }
-
-    #[test]
-    fn test_scopes_reject_paykit_prune_in_v02() {
-        // Paykit spec 3.1, 6: no v0.2 signer issues `paykit_prune` or takes a request for it,
-        // and it adds no permissions or scope keys.
-        let prune = owned(&[PRUNE]);
-        assert!(check_scopes(&prune).is_err());
-        assert!(check_requested_scopes(&prune).is_err());
-        assert!(permissions_for(&prune).is_empty());
-        assert!(keyed_scopes(&prune).is_empty());
-        assert!(!holds_paykit_scope(&prune));
-        assert!(!holds_other_protocol(&prune));
-        let with_pay = owned(&[PAY, CONTACTS, PRUNE]);
-        assert!(check_scopes(&with_pay).is_err());
-        assert!(check_requested_scopes(&with_pay).is_err());
-        let with_other = owned(&["chat", PRUNE]);
-        assert!(check_scopes(&with_other).is_err());
     }
 }

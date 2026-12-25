@@ -792,7 +792,7 @@ pub(super) async fn allowance(payer: &mut Paykit, shop: &mut Paykit) -> [u8; 32]
 
 /// The time past which `payer` holds no request in doubt for the loss and its floor holds
 /// none: the end of its window, or the floor it reads, whichever is later.
-async fn past_the_loss(w: &World, payer: &Paykit) {
+pub(super) async fn past_the_loss(w: &World, payer: &Paykit) {
     let until = added_until(payer).await;
     past_the_floor(w, shared_floor(payer).await.unwrap_or(0).max(until));
 }
