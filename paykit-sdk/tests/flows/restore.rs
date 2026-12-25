@@ -19,7 +19,7 @@ use crate::common::{
     draft, finish_listing, list_version, request_from, store, FinishRestore, World,
 };
 
-async fn restored(w: &World, backup: &paykit_sdk::PaykitBackup) -> Paykit {
+pub(crate) async fn restored(w: &World, backup: &paykit_sdk::PaykitBackup) -> Paykit {
     let mut app = Paykit::restore(
         w.env(&w.alice, store()),
         PaykitConfig::default(),
@@ -416,7 +416,7 @@ async fn test_restore_elsewhere_copy_paused_under_a_new_certificate_reads_as_pau
 }
 
 /// `store`'s state of `app_id` in a store of its own: an older database put back.
-fn put_back(entries: Vec<KeyValue>, app_id: &[u8; 16]) -> Arc<dyn StateStore> {
+pub(crate) fn put_back(entries: Vec<KeyValue>, app_id: &[u8; 16]) -> Arc<dyn StateStore> {
     let (storage, ns) = (store(), client_namespace(app_id));
     let mut batch = WriteBatch::new();
     for (key, value) in entries {
@@ -1431,7 +1431,10 @@ fn with_given_up_notice(
         "nt/{}/123e4567-e89b-42d3-a456-426614174000",
         pubky_dispatch_core::enc::b64(&w.bob_id())
     );
-    state.push((key.into_bytes(), serde_json::json!({ "v": 8, "d": notice })));
+    state.push((
+        key.into_bytes(),
+        serde_json::json!({ "v": 10, "d": notice }),
+    ));
     with_layer(good, state)
 }
 
@@ -1574,7 +1577,7 @@ async fn test_restore_acknowledged_notice_without_its_payment_refused() {
     });
     state.push((
         format!("nt/{attempt}/paid_after_failed").into_bytes(),
-        serde_json::json!({ "v": 8, "d": notice }),
+        serde_json::json!({ "v": 10, "d": notice }),
     ));
     let target = store();
     let error = refused_restore(&w, with_layer(&good, state), Arc::clone(&target)).await;
@@ -2978,7 +2981,7 @@ async fn test_restore_kept_request_that_doesnt_verify_writes_nothing() {
 
 /// `value` as Paykit's local state keeps it.
 pub(crate) fn kept(value: serde_json::Value) -> serde_json::Value {
-    serde_json::json!({ "v": 8, "d": value })
+    serde_json::json!({ "v": 10, "d": value })
 }
 
 /// The `msg_id` of the message a [`kept`] value holds.
@@ -5271,7 +5274,7 @@ async fn test_restore_own_unblock_mark_without_its_batch_refused() {
     let mut layer = layer_of(&good);
     layer.push((
         format!("bk/{}", pubky_dispatch_core::enc::b64(&w.bob_id())).into_bytes(),
-        serde_json::json!({ "v": 8, "d": { "blocked": false, "batch": null } }),
+        serde_json::json!({ "v": 10, "d": { "blocked": false, "batch": null } }),
     ));
     layer.sort_by(|a, b| a.0.cmp(&b.0));
     refused_writing_nothing(

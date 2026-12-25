@@ -796,6 +796,14 @@ pub(crate) struct KeptStops {
     pub(crate) messages: Vec<StoredMessage>,
 }
 
+/// The stops [`Paykit::allowance_stopped`] and [`Paykit::conflict_kept`] look up, read once
+/// for a list of the Allowances: the ends kept (`ae/`) and the conflicting messages (`cf/`).
+/// A payment looks its own Allowance's up by itself, never here.
+struct AllowanceStops {
+    ends: state::ByRecord<KeptMessage>,
+    conflicts: state::ByRecord<KeptMessage>,
+}
+
 /// Whether `kept` stops the Allowance at `record`, whose value this app holds as `held`
 /// (Paykit spec 8.1, "Requests not yet accepted"; 8.3). The one rule both paths answer by.
 ///
@@ -2159,6 +2167,30 @@ impl Paykit {
         Box::pin(self.allowance_stop(&key::conflict(record))).await
     }
 
+    /// [`Paykit::allowance_stopped`], from `stops` where a list read them.
+    async fn allowance_stopped_with(
+        &self,
+        stops: Option<&AllowanceStops>,
+        record: &[u8; 32],
+    ) -> Result<bool> {
+        match stops {
+            Some(stops) => Ok(!stops.ends.of(record)?.is_empty()),
+            None => Box::pin(self.allowance_stopped(record)).await,
+        }
+    }
+
+    /// [`Paykit::conflict_kept`], from `stops` where a list read them.
+    async fn conflict_kept_with(
+        &self,
+        stops: Option<&AllowanceStops>,
+        record: &[u8; 32],
+    ) -> Result<bool> {
+        match stops {
+            Some(stops) => Ok(!stops.conflicts.of(record)?.is_empty()),
+            None => Box::pin(self.conflict_kept(record)).await,
+        }
+    }
+
     /// Whether a stop is kept at `stop`, read bound to its key as a restore reads it
     /// (`state::Stored`): one that doesn't verify, isn't of its family's kinds, or names
     /// another record is a corrupt store, never no stop.
@@ -2259,6 +2291,11 @@ impl Paykit {
         execution: Option<crate::UserConfirmed>,
     ) -> Result<SentAllowance> {
         self.refresh_own()?;
+        // The payer's generation is theirs to say: looked up here first, so that a turn that
+        // stops for it has asked the user's Dispatch for nothing.
+        if role == AllowanceRole::Allowee {
+            Box::pin(self.look_ahead_anew(&to)).await?;
+        }
         let count = Box::pin(self.own_pending_count(&to)).await?;
         self.require_first_read()?;
         self.refresh_own()?;
@@ -2286,8 +2323,12 @@ impl Paykit {
         };
         let allower_generation = match role {
             AllowanceRole::Allower => self.app.own_identity().generation(),
-            AllowanceRole::Allowee => self.app.identity_of(&to, true).await?.doc.generation(),
+            AllowanceRole::Allowee => {
+                let payer = Box::pin(self.payee_identity_anew(&to)).await??;
+                payer.doc.generation()
+            }
         };
+        self.end_look_up()?;
         // The writer reads back what it writes by the recipient's rules (Paykit wire 4.15).
         let body = AllowanceProposal {
             allowance_id: allowance_id.clone(),
@@ -2907,6 +2948,11 @@ impl Paykit {
 
     async fn allowances_inner(&self) -> Result<ActivityList<AllowanceView>> {
         Box::pin(self.refuse_while_unlisted()).await?;
+        let stops = AllowanceStops {
+            ends: Box::pin(self.local_by_record(key::ALLOWANCE_ENDS)).await?,
+            conflicts: Box::pin(self.local_by_record(key::CONFLICTS)).await?,
+        };
+        let stops = Some(&stops);
         let mut out = Vec::new();
         let mut left_out = 0;
         for held in Box::pin(self.app.records_of(Collection::Allowances.name())).await? {
@@ -2916,9 +2962,9 @@ impl Paykit {
                 return Err(self.wait_unless_paused(crate::hold::value_awaits_key()));
             }
             if let Some(record) = Box::pin(self.held_allowance(&held.key)).await? {
-                out.push(Box::pin(self.allowance_view(held.key, &record)).await?);
+                out.push(Box::pin(self.allowance_view(held.key, &record, stops)).await?);
             } else if let Some(view) =
-                Box::pin(self.deleted_conflict_view(&held.key, &held.content)).await?
+                Box::pin(self.deleted_conflict_view(&held.key, &held.content, stops)).await?
             {
                 out.push(view);
             } else if held.content != RecordContent::Deleted
@@ -2927,7 +2973,7 @@ impl Paykit {
                 left_out += 1;
             }
         }
-        let pending = Box::pin(self.pending_views(None)).await?;
+        let pending = Box::pin(self.pending_views(None, stops)).await?;
         if pending.awaits_key {
             return Err(self.wait_unless_paused(crate::hold::value_awaits_key()));
         }
@@ -3004,15 +3050,15 @@ impl Paykit {
         Box::pin(self.refuse_while_unlisted()).await?;
         Box::pin(self.refuse_while_awaiting_key(record)).await?;
         if let Some(held) = Box::pin(self.held_allowance(record)).await? {
-            return Box::pin(self.allowance_view(*record, &held)).await;
+            return Box::pin(self.allowance_view(*record, &held, None)).await;
         }
         if let Some(held) = self.app.shared_record(record).await? {
             return self
-                .deleted_conflict_view(record, &held.content)
+                .deleted_conflict_view(record, &held.content, None)
                 .await?
                 .ok_or_else(|| Refusal::NotFound.into());
         }
-        let mut pending = Box::pin(self.pending_views(Some(record))).await?;
+        let mut pending = Box::pin(self.pending_views(Some(record), None)).await?;
         match pending.views.pop() {
             Some(view) => Ok(view),
             // A record no view shows may be this Allowance's.
@@ -3036,16 +3082,18 @@ impl Paykit {
         &self,
         record: &[u8; 32],
         content: &RecordContent,
+        stops: Option<&AllowanceStops>,
     ) -> Result<Option<AllowanceView>> {
         if *content != RecordContent::Deleted {
             return Ok(None);
         }
         // Read bound to its key (`state::Stored`): a message of the Allowance this record key
         // derives from.
-        let Some(kept) = self
-            .local_get::<KeptMessage>(&key::conflict(record))
-            .await?
-        else {
+        let kept = match stops {
+            Some(stops) => stops.conflicts.of(record)?.first().copied().cloned(),
+            None => self.local_get(&key::conflict(record)).await?,
+        };
+        let Some(kept) = kept else {
             return Ok(None);
         };
         let stored = kept.stored(&self.identity())?;
@@ -3092,11 +3140,12 @@ impl Paykit {
         &self,
         record: [u8; 32],
         held: &AllowanceRecord,
+        stops: Option<&AllowanceStops>,
     ) -> Result<AllowanceView> {
         let status = status(
             held,
-            Box::pin(self.allowance_stopped(&record)).await?,
-            Box::pin(self.conflict_kept(&record)).await?,
+            self.allowance_stopped_with(stops, &record).await?,
+            self.conflict_kept_with(stops, &record).await?,
         );
         let unresolved = !stopped(status) && self.unresolved_for_allowance(&record, held).await?;
         let status = shown_status(status, unresolved);
@@ -3121,7 +3170,7 @@ impl Paykit {
             .zip(self.app.own_identity().body().recovery_from)
             .is_some_and(|(confirmed, lost)| confirmed <= lost);
         view.record_write_waits = Box::pin(self.pause_seen(&record)).await?.blocks_by_hand();
-        let consent = Box::pin(self.consent_state(&record)).await?;
+        let consent = Box::pin(self.consent_state_with(stops, &record)).await?;
         view.consented = consent == ConsentState::Held;
         view.confirmation_needed = matches!(
             crate::executor::standing(self, &view, consent),
@@ -3195,7 +3244,7 @@ impl Paykit {
     /// holds a record of, one waiting for its conflict check included, for the re-sends after
     /// a restore or a `missed` item (Paykit spec 7.2).
     pub(crate) async fn open_allowance_counterparties(&self) -> Result<Vec<[u8; 32]>> {
-        let mut out: Vec<_> = Box::pin(self.pending_views(None))
+        let mut out: Vec<_> = Box::pin(self.pending_views(None, None))
             .await?
             .views
             .into_iter()
@@ -3247,12 +3296,21 @@ impl Paykit {
     /// [`Paykit::consents`], which holds it only at [`ConsentState::Held`]. The other states
     /// tell why it doesn't: one the user can lift, one a later read can, or one that is final.
     pub(crate) async fn consent_state(&self, record: &[u8; 32]) -> Result<ConsentState> {
+        self.consent_state_with(None, record).await
+    }
+
+    /// [`Paykit::consent_state`], its stops from `stops` where a list read them.
+    async fn consent_state_with(
+        &self,
+        stops: Option<&AllowanceStops>,
+        record: &[u8; 32],
+    ) -> Result<ConsentState> {
         // A stop, a kept conflict and a removal this app recorded are final, whatever the
         // record shows now or a `missed` item's mark holds.
-        if Box::pin(self.conflict_kept(record)).await? {
+        if self.conflict_kept_with(stops, record).await? {
             return Ok(ConsentState::Removed(ConsentEnd::Conflicted));
         }
-        if Box::pin(self.allowance_stopped(record)).await? {
+        if self.allowance_stopped_with(stops, record).await? {
             return Ok(ConsentState::Removed(ConsentEnd::Ended));
         }
         if let Some(ConsentEntry {
@@ -5039,7 +5097,7 @@ mod consent_state_tests {
         };
         state::restored(
             key.as_bytes(),
-            &serde_json::to_vec(&json!({"v": 8, "d": data})).unwrap(),
+            &serde_json::to_vec(&json!({"v": 10, "d": data})).unwrap(),
             &state::Binder::with_keys(party.id(), &party.cert, &keys),
         )
     }

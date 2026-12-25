@@ -61,10 +61,17 @@ internal open class CheckoutMethod(private val ledger: File) : ReceiptReader() {
 }
 
 // Read until the feed is done and every record the app's scopes read is listed (Paykit spec 6).
+// A message whose sender is still looked up comes with the receive after that: a flush ends
+// once the look-ups did. One that failed holds this up no longer.
 internal suspend fun NativeWallet.finishReceive() {
+    var lookedUp = false
     repeat(8) {
         val report = receive()
-        if (!report.more && report.recordsUnlisted == null) return
+        if (!report.more && report.recordsUnlisted == null) {
+            if (report.sendersAwaited == 0u || lookedUp) return
+            flush()
+            lookedUp = true
+        }
     }
     error("wallet did not complete its feed")
 }
@@ -280,8 +287,9 @@ private fun driveCheckout(recovery: CheckoutReview, restore: String? = null) = r
                 val reference = ByteArray(16) { 23 }
                 val secret = ByteArray(32) { 9 }
                 val enrolled = WalletEnrollment(store).use { owner ->
-                    val info = owner.beginEnrollment(reference)
-                    val original = owner.prepareEnrollment(reference, "wallet.example", ByteArray(32) { 8 }, info.appRecordPath + ":rw", secret, WalletScopes(pay = true, recovery = recovery == CheckoutReview.PROVIDER_LOSS))
+                    val scopes = WalletScopes(pay = true, recovery = recovery == CheckoutReview.PROVIDER_LOSS)
+                    val info = owner.beginEnrollment(reference, scopes)
+                    val original = owner.prepareEnrollment(reference, "wallet.example", ByteArray(32) { 8 }, info.capabilities, secret, scopes)
                     owner.acceptApproval(reference, fixture.identity(), fixture.approve(original.signedRequest, secret))
                     info
                 }
@@ -499,9 +507,10 @@ private suspend fun payThroughADyingMethod() {
         val reference = ByteArray(16) { 41 }
         val secret = ByteArray(32) { 9 }
         WalletEnrollment(store).use { owner ->
-            val info = owner.beginEnrollment(reference)
+            val scopes = WalletScopes(pay = true)
+            val info = owner.beginEnrollment(reference, scopes)
             val original = owner.prepareEnrollment(reference, "wallet.example", ByteArray(32) { 8 },
-                info.appRecordPath + ":rw", secret, WalletScopes(pay = true))
+                info.capabilities, secret, scopes)
             owner.acceptApproval(reference, checkout.identity(), checkout.approve(original.signedRequest, secret))
         }
         checkout.host().use { host ->

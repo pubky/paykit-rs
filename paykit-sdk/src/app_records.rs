@@ -9,9 +9,9 @@
 //!
 //! - it verifies as the Dispatch's app record for the payee (Dispatch wire 3.2), and its
 //!   `app_id` is the one of the path it was read from;
-//! - the app is current in the payee's `identity.json` with the certificate the record
-//!   carries, which allows `paykit_request`, and a listed certificate hasn't expired (Paykit spec
-//!   4);
+//! - the certificate the record carries allows `paykit_request`, hasn't expired, and makes the
+//!   app current now in the payee's `identity.json`: listed, or under a renewal still open
+//!   (Paykit spec 4; Dispatch wire 3.8, checks 3 and 5);
 //! - its Paykit member reads ([`PaykitMember::read`], Paykit wire 3.2);
 //! - it is within its lifetime: before the earlier of any finite `expires_at` and its `updated_at`
 //!   plus the identity's `record_max_age`, and its `updated_at` isn't ahead of the payer's
@@ -58,14 +58,14 @@
 use paykit_lib::app_record::PaykitMember;
 use paykit_lib::{PaymentEndpointIdentifier, PaymentEndpointPayload};
 use std::ops::Range;
-use std::sync::Arc;
 
-use pubky_dispatch_client::app::{DispatchCopy, Initiator, PeerIdentity, UserConfirmed};
+use pubky_dispatch_client::app::{
+    DispatchCopy, Initiator, PeerAnswer, PeerIdentity, UserConfirmed,
+};
 use pubky_dispatch_client::error::TransportError;
-use pubky_dispatch_client::transport::BoxFuture;
 use pubky_dispatch_core::enc::zbase32_encode;
 use pubky_dispatch_core::records::{
-    app_record_path, AppRecord, IdentityDoc, RecordOrder, RecordView, CLOCK_TOLERANCE_MS,
+    AppRecord, IdentityDoc, RecordOrder, RecordView, CLOCK_TOLERANCE_MS,
 };
 use pubky_dispatch_core::sig::SignedDoc;
 use serde::{Deserialize, Serialize};
@@ -76,6 +76,7 @@ use crate::destination::{
 };
 use crate::error::{PaykitError, Refusal, Result};
 use crate::journal::Destination;
+use crate::payees::{Asked, Records, Wanted};
 use crate::paykit::Paykit;
 use crate::state::{key, Tx};
 use paykit_lib::records::DestinationSource;
@@ -297,6 +298,7 @@ type AppRecordResult = std::result::Result<Option<Vec<u8>>, TransportError>;
 
 /// Times of the original document and lookup, and the earliest and latest device
 /// samples taken at either end of a GET. A pending lookup may finish on either path.
+#[derive(Clone)]
 pub(crate) struct PublicRead {
     doc_hash: [u8; 32],
     lookup: Option<Range<u64>>,
@@ -306,12 +308,64 @@ pub(crate) struct PublicRead {
     offered: Vec<[u8; 32]>,
 }
 
-struct RecordReads {
-    observed: PublicRead,
+/// The records of a payee's apps as its Homeserver served them, unchecked, all read at the
+/// same time under one copy of the payee's `identity.json`.
+#[derive(Clone)]
+pub(crate) struct RecordReads {
+    pub(crate) of: Records,
+    pub(crate) observed: PublicRead,
     records: Vec<([u8; 16], AppRecordResult)>,
 }
 
+impl RecordReads {
+    /// The answers to the reads of the records of `apps`, in their order. A clock correction
+    /// during one read cannot qualify bytes read outside the original identity's window: they
+    /// count only if every read fits it.
+    pub(crate) fn new(
+        of: Records,
+        mut observed: PublicRead,
+        apps: Vec<[u8; 16]>,
+        answers: &[PeerAnswer],
+    ) -> Self {
+        let files = answers.iter().filter_map(PeerAnswer::file);
+        let times = files
+            .clone()
+            .flat_map(|file| [file.began_ms, file.ended_ms]);
+        observed.samples = times.clone().min().zip(times.max());
+        let records = apps.into_iter().zip(files.map(|file| file.bytes.clone()));
+        Self {
+            of,
+            observed,
+            records: records.collect(),
+        }
+    }
+
+    /// Those of `of` alone.
+    pub(crate) fn only(&self, of: Records) -> Self {
+        let mut reads = self.clone();
+        reads.records.retain(|(app, _)| of.cover(Records::Of(*app)));
+        reads
+    }
+}
+
 impl PublicRead {
+    /// A read that is to begin under `identity`.
+    pub(crate) fn under(identity: &PeerIdentity) -> Self {
+        Self {
+            doc_hash: identity.doc.hash(),
+            lookup: public_read_window(identity),
+            homeserver: homeserver_window(identity),
+            samples: None,
+            offered: Vec::new(),
+        }
+    }
+
+    /// Whether a read begun now could count.
+    pub(crate) fn open(&self, now: u64) -> bool {
+        let mut windows = [&self.lookup, &self.homeserver].into_iter().flatten();
+        windows.any(|window| window.contains(&now))
+    }
+
     pub(crate) fn qualifies(&self, record: &AppRecord, identity: &PeerIdentity, now: u64) -> bool {
         self.current(identity, now)
             && record
@@ -656,81 +710,43 @@ impl Paykit {
         by: Initiator,
         confirmed: Option<Confirmation>,
         failures: &mut Vec<PublicAppFailure>,
-        mut bind: Option<&mut ReadBind<'_>>,
+        bind: Option<&mut ReadBind<'_>>,
     ) -> Result<std::result::Result<(PeerIdentity, Vec<UsableRecord>), Refusal>> {
-        // The current apps' records are read from the Homeserver beside the payee's Dispatch
-        // lookup, from the copy of identity.json taken first (Paykit spec 4, 14).
-        let homeserver = Arc::clone(&self.homeserver);
-        let clock = Arc::clone(&self.clock);
-        let owner = *payee;
-        let read_records = |identity: &PeerIdentity| -> BoxFuture<'static, RecordReads> {
-            let doc_hash = identity.doc.hash();
-            let lookup = public_read_window(identity);
-            let homeserver_observation = homeserver_window(identity);
-            let apps: Vec<_> = identity
-                .doc
-                .body()
-                .apps
-                .iter()
-                .map(|a| a.app_id)
-                .filter(|id| app.is_none_or(|a| a == *id))
-                .collect();
-            let homeserver = Arc::clone(&homeserver);
-            let clock = Arc::clone(&clock);
-            Box::pin(async move {
-                // A clock correction during one GET cannot qualify bytes read outside
-                // the original identity's window. Keep the pass only if every read fits.
-                let mut samples = None::<(u64, u64)>;
-                let mut out = Vec::with_capacity(apps.len());
-                for app_id in apps {
-                    let started = clock.now_ms();
-                    let bytes = homeserver.get(owner, app_record_path(&app_id)).await;
-                    let ended = clock.now_ms();
-                    let (min, max) = samples.unwrap_or((started, started));
-                    samples = Some((min.min(started).min(ended), max.max(started).max(ended)));
-                    out.push((app_id, bytes));
-                }
-                RecordReads {
-                    observed: PublicRead {
-                        doc_hash,
-                        lookup,
-                        homeserver: homeserver_observation,
-                        samples,
-                        offered: Vec::new(),
-                    },
-                    records: out,
-                }
-            })
+        let wanted = Wanted {
+            payee: *payee,
+            need: Need::DispatchCopy,
+            by,
+            records: Records::of(app),
         };
-        let (identity, reads) = self
-            .payee_identity_with(payee, Need::DispatchCopy, by, confirmed, |identity| {
-                Some(read_records(identity))
-            })
-            .await?;
-        let mut identity = match identity {
-            Ok(identity) => identity,
-            Err(refusal) => return Ok(Err(refusal)),
-        };
-        // The first reads belong to that signed document while fresh. A later copy can
-        // close a renewal even when it still lists the same App ID and certificate.
-        let mut first_reads = reads.filter(|reads| reads.observed.current(&identity, self.now()));
-        const MAX_REFRESHES: usize = 3;
-        let mut refreshes = 0;
+        let mut asked = self.take_asked(payee);
+        let read =
+            Box::pin(self.public_records_on(&wanted, confirmed, failures, bind, &mut asked)).await;
+        self.keep_asked(payee, asked);
+        read
+    }
+
+    /// [`Paykit::public_records`], on from what the call `asked` for so far. Each pass discarded
+    /// takes a new read, of which a look-up makes no more than `crate::payees` says.
+    async fn public_records_on(
+        &mut self,
+        wanted: &Wanted,
+        confirmed: Option<Confirmation>,
+        failures: &mut Vec<PublicAppFailure>,
+        mut bind: Option<&mut ReadBind<'_>>,
+        asked: &mut Asked,
+    ) -> Result<std::result::Result<(PeerIdentity, Vec<UsableRecord>), Refusal>> {
+        let (payee, by) = (&wanted.payee, wanted.by);
         loop {
-            let fetched = match first_reads.take() {
-                Some(records) => records,
-                None => read_records(&identity).await,
-            };
-            if let Some(answered) = match self.take_kept_lookup(payee).await? {
-                Ok(answered) => answered,
+            // The current apps' records are read from the Homeserver beside the payee's
+            // Dispatch lookup, from the copy of identity.json taken first (Paykit spec 4, 14).
+            let found = self.payee_identity_on(wanted, confirmed, asked).await?;
+            let (mut identity, fetched) = match found {
+                Ok(found) => found,
                 Err(refusal) => return Ok(Err(refusal)),
-            } {
-                identity = answered;
-            }
+            };
             let now = self.now();
-            if fetched.observed.current(&identity, now)
-                && payee_copy_usable(now, &identity, Need::DispatchCopy, by, confirmed)
-            {
+            let fetched = fetched.filter(|fetched| fetched.observed.current(&identity, now));
+            if let Some(fetched) = fetched {
                 let start = failures.len();
                 let mut writes = Vec::new();
                 // Nothing returns between the judging and the write below: every exit of the
@@ -832,21 +848,13 @@ impl Paykit {
                 }
                 restored?;
                 failures.truncate(start);
-            }
-            if refreshes == MAX_REFRESHES {
+                asked.discard_records();
+            } else if !asked.repeat(by) {
                 return Ok(Err(Refusal::IdentityUnavailable(
                     "Dispatch spec 4.3: the payee's identity expired during its app record reads"
                         .into(),
                 )));
             }
-            refreshes += 1;
-            identity = match self
-                .payee_identity(payee, Need::DispatchCopy, by, confirmed)
-                .await?
-            {
-                Ok(identity) => identity,
-                Err(refusal) => return Ok(Err(refusal)),
-            };
         }
     }
 
@@ -1093,7 +1101,7 @@ impl Paykit {
         }
         bind.entry.check_bound(|input| self.app.blind(input))?;
         let mut tx = Tx::default();
-        tx.put(&key::journal(&bind.entry.attempt()?), &*bind.entry)?;
+        tx.journal(bind.entry)?;
         self.local_commit(tx).await
     }
 
@@ -1136,7 +1144,7 @@ impl Paykit {
         if let (Some(bind), Some((used, doc, now))) = (bind, used) {
             if bind.tighten(used, doc, now) && bind.journaled {
                 bind.entry.check_bound(|input| self.app.blind(input))?;
-                tx.put(&key::journal(&bind.entry.attempt()?), &*bind.entry)?;
+                tx.journal(bind.entry)?;
             }
         }
         self.local_commit(tx).await

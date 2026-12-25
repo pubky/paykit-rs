@@ -18,11 +18,9 @@ import {
   MethodError,
   PathAccessKind,
   PaymentDecision_Tags,
-  PaymentOptions,
   PaymentOutcome_Tags,
   WalletEnrollment,
   WalletError,
-  WalletError_Tags,
   WalletScopes,
   enrolledTestCheckout,
   testCallbackAnswers,
@@ -31,9 +29,20 @@ import {
   type GrantApprover,
   type NativeWalletInterface,
   type PaymentMethod,
-  type WalletFailureInterface,
+  type WalletStore,
 } from '@synonymdev/react-native-paykit';
 
+import {
+  check,
+  checkEnrollmentRefusals,
+  checkPlainValues,
+  checkRecoveryEvents,
+  checkStoreAndHandles,
+  checkWalletValues,
+  failureOf,
+  filled,
+  payAsShown,
+} from './conversions';
 import {
   CheckoutMethod,
   ascii,
@@ -47,7 +56,7 @@ import {
   ThrowingMethod,
   ThrowingStore,
 } from './mocks/throwingHost';
-import { InMemoryWalletStore } from './mocks/walletStore';
+import { InMemoryWalletStore, UnreadableStore } from './mocks/walletStore';
 
 export type StepStatus = 'pending' | 'running' | 'pass' | 'fail';
 
@@ -72,31 +81,6 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   });
 }
 
-function check(condition: boolean, failure: string): asserts condition {
-  if (!condition) {
-    throw new Error(failure);
-  }
-}
-
-function filled(length: number, byte: number): ArrayBuffer {
-  return new Uint8Array(length).fill(byte).buffer;
-}
-
-/** The failure behind a categorized wallet error, as Kotlin's `categorized`. */
-function failureOf(error: WalletError): WalletFailureInterface | undefined {
-  switch (error.tag) {
-    case WalletError_Tags.NeedsUser:
-    case WalletError_Tags.RetryLater:
-    case WalletError_Tags.OutcomeUnknown:
-    case WalletError_Tags.NotSent:
-    case WalletError_Tags.Permanent:
-    case WalletError_Tags.Recovery:
-      return error.inner.failure;
-    default:
-      return undefined;
-  }
-}
-
 /** A short, secret-free description of a failure. */
 function describeError(error: unknown): string {
   if (WalletError.instanceOf(error)) {
@@ -109,15 +93,53 @@ function describeError(error: unknown): string {
   return 'unknown error';
 }
 
-/** Read until the feed is done and every record is listed (Paykit spec 6). */
+/**
+ * Read until the feed is done and every record is listed (Paykit spec 6). A
+ * message whose sender is still looked up comes with the receive after that: a
+ * flush ends once the look-ups did. One that failed holds this up no longer.
+ */
 async function finishReceive(wallet: NativeWalletInterface): Promise<void> {
+  let lookedUp = false;
   for (let round = 0; round < 8; round++) {
     const report = await wallet.receive();
     if (!report.more && report.recordsUnlisted === undefined) {
-      return;
+      if (report.sendersAwaited === 0 || lookedUp) {
+        return;
+      }
+      await wallet.flush();
+      lookedUp = true;
     }
   }
   throw new Error('wallet did not complete its feed');
+}
+
+/**
+ * Enroll a payer through the test checkout, ready to be completed under
+ * `reference`. Returns its App ID.
+ */
+async function approveEnrollment(
+  fixture: Awaited<ReturnType<typeof enrolledTestCheckout>>,
+  store: WalletStore,
+  reference: ArrayBuffer
+): Promise<ArrayBuffer> {
+  const secret = filled(32, 9);
+  const owner = new WalletEnrollment(store);
+  const scopes = WalletScopes.create({ pay: true });
+  const info = await owner.beginEnrollment(reference, scopes);
+  const request = await owner.prepareEnrollment(
+    reference,
+    'wallet.example',
+    filled(32, 8),
+    info.capabilities,
+    secret,
+    scopes
+  );
+  await owner.acceptApproval(
+    reference,
+    fixture.identity(),
+    await fixture.approve(request.signedRequest, secret)
+  );
+  return info.appId;
 }
 
 /**
@@ -135,39 +157,14 @@ async function stepCheckout(): Promise<string> {
   );
   method.clock = () => fixture.nowMs();
   const reference = filled(16, 23);
-  const secret = filled(32, 9);
-  const owner = new WalletEnrollment(store);
-  const info = await owner.beginEnrollment(reference);
-  const request = await owner.prepareEnrollment(
-    reference,
-    'wallet.example',
-    filled(32, 8),
-    `${info.appRecordPath}:rw`,
-    secret,
-    WalletScopes.create({ pay: true })
-  );
-  await owner.acceptApproval(
-    reference,
-    fixture.identity(),
-    await fixture.approve(request.signedRequest, secret)
-  );
+  await approveEnrollment(fixture, store, reference);
 
   const wallet = await fixture.host().completeEnrollment(reference);
   await finishReceive(wallet);
   await wallet.allowConnect(fixture.payee());
   const sent = await fixture.sendCheckout();
   await finishReceive(wallet);
-  const result = await wallet.payRequest(
-    sent,
-    PaymentOptions.create({
-      endpoint: undefined,
-      listApp: undefined,
-      publicEndpointsConfirmed: false,
-      unconfirmedIdentityConfirmed: false,
-      confirmedRefusals: [],
-    })
-  );
-  const { decision } = result;
+  const { decision } = await payAsShown(wallet, sent);
   check(
     decision.tag === PaymentDecision_Tags.Outcome &&
       decision.inner.outcome.tag === PaymentOutcome_Tags.Paid,
@@ -175,9 +172,7 @@ async function stepCheckout(): Promise<string> {
   );
   const { attemptId } = decision.inner.outcome.inner;
   // The payment answers before its proof is sent.
-  while (await wallet.flush()) {
-    // The pass has messages left.
-  }
+  await wallet.flush();
   const receipt = await fixture.confirmPayment(sent);
   await finishReceive(wallet);
   const receipts = await wallet.requestReceipts(sent);
@@ -229,9 +224,10 @@ async function stepApproveApp(): Promise<string> {
   const clientKey = filled(32, 8);
   const signIn = filled(32, 9);
   const owner = new WalletEnrollment(store);
-  const info = await owner.beginEnrollment(reference);
+  const scopes = WalletScopes.create({ pay: true });
+  const info = await owner.beginEnrollment(reference, scopes);
   const capabilities = [
-    `${info.appRecordPath}:rw`,
+    info.capabilities,
     '/pub/pubky.app/files/:rw',
     '/priv/social/v1/_migrated.json:r',
   ].join(',');
@@ -241,7 +237,7 @@ async function stepApproveApp(): Promise<string> {
     clientKey,
     capabilities,
     signIn,
-    WalletScopes.create({ pay: true })
+    scopes
   );
   const own = await host.approveOwnEnrollment(
     identity,
@@ -481,6 +477,34 @@ async function stepRedaction(): Promise<string> {
   return 'records describe themselves redacted, fields read by name';
 }
 
+/**
+ * The values conversions.ts checks, on the plain calls, a store and one
+ * enrolled wallet.
+ */
+async function stepConversions(): Promise<string> {
+  await checkPlainValues();
+  const store = new UnreadableStore();
+  await checkEnrollmentRefusals(new WalletEnrollment(store));
+  const fixture = await enrolledTestCheckout(
+    store,
+    new CheckoutMethod(),
+    testDeclaration,
+    testEndpoints
+  );
+  const reference = filled(16, 53);
+  const appId = await approveEnrollment(fixture, store, reference);
+  const host = fixture.host();
+  const wallet = await host.completeEnrollment(reference);
+  await finishReceive(wallet);
+  await checkWalletValues(wallet, fixture.payee());
+  await checkRecoveryEvents(wallet, (missing) =>
+    fixture.setAccountMissing(missing)
+  );
+  await checkStoreAndHandles(host, store, appId, wallet, fixture.payee());
+  await fixture.finish();
+  return 'errors, optional values, bytes, times and objects crossed intact';
+}
+
 type Step = {
   name: string;
   title: string;
@@ -520,6 +544,12 @@ export const STEPS = [
     name: 'redaction',
     title: 'Wallet data is redacted',
     run: stepRedaction,
+  },
+  {
+    name: 'conversions',
+    title: 'Values cross between JavaScript and Rust',
+    run: stepConversions,
+    timeoutMs: 180_000,
   },
 ] as const satisfies ReadonlyArray<Step>;
 

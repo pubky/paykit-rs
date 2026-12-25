@@ -78,9 +78,10 @@ pub struct WalletReceiveReport {
     pub sequence: u64,
     /// Whether processing stopped at an input that still needs attention.
     pub stopped: bool,
-    /// Whether more feed or inventory work remains, also where the receive ended for a call that
-    /// waited: receive again at once. Until a receive says neither this nor `stopped`, no
-    /// automatic payment goes out (`read_again`), since a cancellation may still lie unread.
+    /// Whether more feed or inventory work remains, or Private Payment Lists still to publish,
+    /// also where the receive ended for a call that waited: receive again at once. While it says
+    /// this or `stopped`, a cancellation may still lie unread, and an automatic payment then
+    /// answers `read_again`.
     pub more: bool,
     /// The authenticated status of the restored cursor, when being reconciled.
     pub held_cursor: Option<CursorStatus>,
@@ -208,7 +209,8 @@ impl NativeWallet {
     /// While another call of this wallet waits, it ends after the message in hand, so that call
     /// waits for one message and not for all that came while the wallet was away. The report then
     /// says `more`, and the next `receive` goes on from there: nothing is lost, reordered or
-    /// handled twice, and each one handles at least one message more.
+    /// handled twice, and each one handles at least one message more. The call goes in the same
+    /// way between two contacts whose Private Payment Lists the receive brings up to date.
     ///
     /// It waits for no contact's Homeserver: a message whose sender has to be looked up first
     /// comes with a later receive (`WalletReceiveReport::senders_awaited`).

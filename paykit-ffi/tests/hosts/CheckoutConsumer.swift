@@ -96,10 +96,17 @@ class CheckoutMethod: ReceiptReader, @unchecked Sendable {
 
 extension NativeWallet {
     /// Read until the feed is done and every record the app's scopes read is listed (Paykit spec 6).
+    /// A message whose sender is still looked up comes with the receive after that: a flush ends
+    /// once the look-ups did. One that failed holds this up no longer.
     func finishReceive() async throws {
+        var lookedUp = false
         for _ in 0..<8 {
             let report = try await receive()
-            if !report.more && report.recordsUnlisted == nil { return }
+            if !report.more && report.recordsUnlisted == nil {
+                if report.sendersAwaited == 0 || lookedUp { return }
+                try await flush()
+                lookedUp = true
+            }
         }
         preconditionFailure("wallet did not complete its feed")
     }
@@ -450,8 +457,9 @@ private func driveCheckout(_ recovery: CheckoutReview, restore: String? = nil) a
     let reference = Data(repeating: 23, count: 16)
     let secret = Data(repeating: 9, count: 32)
     let owner = WalletEnrollment(store: store)
-    let enrolled = try await owner.beginEnrollment(reference: reference)
-    let original = try await owner.prepareEnrollment(reference: reference, clientId: "wallet.example", clientKey: Data(repeating: 8, count: 32), capabilities: enrolled.appRecordPath + ":rw", authSecret: secret, scopes: WalletScopes(pay: true, recovery: recovery == .providerLoss))
+    let scopes = WalletScopes(pay: true, recovery: recovery == .providerLoss)
+    let enrolled = try await owner.beginEnrollment(reference: reference, scopes: scopes)
+    let original = try await owner.prepareEnrollment(reference: reference, clientId: "wallet.example", clientKey: Data(repeating: 8, count: 32), capabilities: enrolled.capabilities, authSecret: secret, scopes: scopes)
     let approval = try await fixture.approve(request: original.signedRequest, secret: secret)
     try await owner.acceptApproval(reference: reference, identity: fixture.identity(), claim: approval)
     let host = fixture.host()

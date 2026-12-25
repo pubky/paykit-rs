@@ -3,14 +3,15 @@
 //! contact's servers in between, without the wallet. So a contact that can't be reached holds up
 //! neither a call nor the messages to others (Dispatch spec 11). A contact whose own message
 //! waits for them to be looked up has a task too, so a receive waits for no contact either
-//! (Dispatch spec 8.2).
+//! (Dispatch spec 8.2). What a call asks of a payee is asked here too,
+//! between the call's turns.
 
 use crate::{
     runtime, swap_requests,
-    wallet::{job, Job},
+    wallet::{job, Calls, Job},
     MessageDelivery, WalletError,
 };
-use paykit_sdk::{Paykit, WaitingCall, WaitingCalls};
+use paykit_sdk::{PayeeAsk, PayeeLookUp, Paykit, WaitingCall};
 use pubky_dispatch_client::{app::PeerWork, transport::BoxFuture};
 use std::{
     collections::{BTreeSet, HashSet},
@@ -39,7 +40,7 @@ pub(crate) struct Senders {
     /// The tasks' turns. The worker takes one when no call waits.
     turns: mpsc::UnboundedSender<Turn>,
     /// Where each turn counts while it waits, so that a read ends for it.
-    calls: WaitingCalls,
+    calls: Calls,
     /// Set, or left by its sender, once the wallet closes: every task and every wait ends then.
     closing: watch::Receiver<bool>,
     open: Arc<Mutex<Open>>,
@@ -88,7 +89,7 @@ impl Senders {
     /// The senders of a wallet, and the turns its worker takes for them.
     pub(crate) fn new(
         closing: watch::Receiver<bool>,
-        calls: WaitingCalls,
+        calls: Calls,
     ) -> (Self, mpsc::UnboundedReceiver<Turn>) {
         let (turns, queue) = mpsc::unbounded_channel();
         let senders = Self {
@@ -100,10 +101,21 @@ impl Senders {
         (senders, queue)
     }
 
-    /// Start a task for each contact whose servers are to be asked for something, and end the
-    /// waits for the messages that were tried. The worker does it after every use of `app`,
-    /// before the caller has its answer.
-    pub(crate) fn start(&self, app: &Paykit) {
+    /// Start a task for each contact whose servers are to be asked for something, and one for each
+    /// payee's Dispatch that was asked, and end the waits for the messages that were tried. The
+    /// worker does it after every use of `app`, before the caller has its answer.
+    pub(crate) fn start(&self, app: &mut Paykit) {
+        for look_up in app.take_look_ups() {
+            let senders = self.clone();
+            // No flush waits for it.
+            let _ = self.run(async move {
+                // Its answer counts for the next payment also when nobody waits for it now.
+                look_up.ask().await;
+                let turn = senders
+                    .turn(|app| Box::pin(async move { Ok(app.look_up_answered(look_up).await?) }));
+                let _ = turn.await;
+            });
+        }
         for work in app.work_due() {
             if self.open().starting.insert(work.clone()) {
                 let senders = self.clone();
@@ -148,6 +160,15 @@ impl Senders {
             })
         });
         let _ = put_off.await;
+    }
+
+    /// Ask the payee's servers for what a call needs before its next turn. No flush waits for it.
+    pub(crate) async fn ask_payee(&self, ask: PayeeAsk) -> Result<PayeeLookUp, WalletError> {
+        let asked = self
+            .run(ask.ask())?
+            .await
+            .map_err(|_| WalletError::Closed)?;
+        asked.ok_or(WalletError::Closed)
     }
 
     /// In a flush: send the swap requests that wait for their reply grant, those to each
@@ -249,7 +270,7 @@ impl Senders {
         answered.await.map_err(|_| WalletError::Closed)?
     }
 
-    /// Run `work` in a task until the wallet closes ([`Task`]).
+    /// Run `work` in a [`Task`] until the wallet closes.
     fn spawn<F>(
         &self,
         looks_up: bool,
@@ -265,9 +286,20 @@ impl Senders {
             open.tasks.retain(Task::is_running);
             open.tasks.push(Task { ended, looks_up });
         }
+        self.run(async move {
+            let _end = end;
+            work.await
+        })
+    }
+
+    /// Run `work` until the wallet closes, with nobody told of it.
+    fn run<F>(&self, work: F) -> Result<JoinHandle<Option<F::Output>>, WalletError>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
         let mut closing = self.closing.clone();
         runtime::spawn(async move {
-            let _end = end;
             tokio::select! {
                 biased;
                 _ = closing.wait_for(|closing| *closing) => None,

@@ -249,8 +249,8 @@ scopes or permissions aren't what a v0.2 signer issues, each this file's certifi
 wallet or, for the nine labels, the hosted app, with scopes and permissions changed, signed \
 again by its identity's key; the signatures verify and the Dispatch takes each \
 (dispatch_accepts). paykit_permissions is the list Paykit's table gives the scopes. reader \
-takes every one: a permission missing or beyond that list, paykit_prune, a scope it doesn't \
-know and more than 8 labels say nothing of a use the certificate has the scope for. own \
+takes every one: a permission missing or beyond that list, a scope it doesn't know \
+and more than 8 labels say nothing of a use the certificate has the scope for. own \
 takes all but the one missing a permission its scopes need. reason is paykit-lib's wording \
 of the own app's refusal. The lists that aren't well formed, which every verifier refuses, \
 are the Dispatch set's permission_rejections.";
@@ -893,7 +893,7 @@ pub(crate) fn generate(keys: &Keys) {
 }
 
 /// The cases of `certificate_checks`: their names, apps, scopes and permissions.
-const CERTIFICATE_CHECKS: [CertCase; 5] = [
+const CERTIFICATE_CHECKS: [CertCase; 4] = [
     (
         "extra: lists.manage kept after paykit_manage_contacts is gone",
         "wallet",
@@ -915,17 +915,6 @@ const CERTIFICATE_CHECKS: [CertCase; 5] = [
             Permission::ClaimsWrite,
             LISTS_READ,
             Permission::ListsManage,
-        ],
-    ),
-    (
-        "paykit_prune: issued by no v0.2 signer",
-        "wallet",
-        &["paykit_pay", "paykit_contacts", "paykit_prune"],
-        &[
-            Permission::ClaimsRead,
-            Permission::ClaimsWrite,
-            LISTS_READ,
-            ADD,
         ],
     ),
     (

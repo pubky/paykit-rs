@@ -21,6 +21,7 @@ use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
 use super::{declare_loss, declare_second_loss, follow_loss};
 use crate::common::{asked, btc, endpoint, possibly_delivered, World};
 use crate::credit_once::{all_confirmed, paid_request, payee_target, selling};
+use crate::divergent::{confirm_refused, refused_records, shown_for_a_credit, shown_paused};
 use crate::period_payments::{by_user, january, monthly};
 use crate::periods::{payee_request_at, writes_value};
 
@@ -152,6 +153,93 @@ async fn lost(w: &World, apps: &mut [&mut Paykit], losses: usize) {
         for app in apps.iter_mut() {
             let until = follow_loss(app).await;
             past_the_window(w, until);
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_provider_loss_credit_waits_for_a_divergence_ended_before_the_receive() {
+    // An upload conflicts with the record of a payment, a read shows it, and a newer write
+    // ends that before the next receive: the upload may hold a receipt. A credit of that
+    // payment asks the user first; one of a payment without a request by the same payer waits
+    // with no refusal (Paykit spec 6, "Divergent records"; 8.1 step 4).
+    for how in [Occurrence::Request, Occurrence::Unrequested] {
+        let w = World::new();
+        let mut shop = w.join(&w.alice, "shop", selling()).await;
+        let mut buyer = buyer(&w, &mut shop).await;
+        w.clock.advance_ms(60_000);
+        let service = declare_loss(&w);
+        let until = follow_loss(&mut shop).await;
+        past_the_window(&w, until);
+        let ([one, other, _], ..) = settlements(&shop);
+        let (request, requested) = paid_request(&w, &mut shop, &mut buyer, ON, one).await;
+        let unrequested = pays(&w, &mut shop, &mut buyer, Occurrence::Unrequested, other).await;
+
+        service
+            .make_divergent([0x5a; 16], requested, [7; 32])
+            .unwrap();
+        let target = payee_request_at(&request);
+        shop.app_mut().read_record_fresh(&target).await.unwrap();
+        let held = shop.app().shared_record(&requested).await.unwrap().unwrap();
+        assert!(held.divergent, "{how:?}");
+        writes_value(&mut shop, &target, held.content.value().unwrap()).await;
+        let held = shop.app().shared_record(&requested).await.unwrap().unwrap();
+        assert!(!held.divergent, "{how:?}");
+
+        if how == Occurrence::Unrequested {
+            let credit = shop.confirm_payment(&unrequested).await;
+            assert!(matches!(credit, Ok(None)), "{credit:?}");
+        }
+        let refused = shop.confirm_payment(&requested).await.unwrap_err();
+        assert_eq!(refused_records(&refused), vec![(requested, true, false)]);
+        assert!(shown_for_a_credit(&refused), "{how:?}");
+        confirm_refused(&mut shop, &refused).await;
+        for record in [requested, unrequested] {
+            let case = format!("{how:?} first, confirmed");
+            credits(&mut shop, &mut buyer, &record, &case).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_provider_loss_credit_waits_for_a_divergence_it_is_the_first_to_read() {
+    // An upload conflicts with the payment's record, and nothing has read it since: the upload
+    // may hold a receipt, and the credit's receipt would write over it. The credit reads the
+    // record first: a request's asks the user, and that of a payment without a request waits
+    // (Paykit spec 6, "Divergent records"; 8.1 step 4).
+    for how in [Occurrence::Request, Occurrence::Unrequested] {
+        let w = World::new();
+        let mut shop = w.join(&w.alice, "shop", selling()).await;
+        let mut buyer = buyer(&w, &mut shop).await;
+        w.clock.advance_ms(60_000);
+        let service = declare_loss(&w);
+        let until = follow_loss(&mut shop).await;
+        past_the_window(&w, until);
+        // The new service takes the buyer's messages, and the buyer learns of it.
+        shop.app_mut().invite(&w.bob_id()).await.unwrap();
+        let buyers = buyer.app_mut();
+        buyers.identity_of(&w.alice_id(), true).await.unwrap();
+        let ([one, ..], ..) = settlements(&shop);
+        let record = pays(&w, &mut shop, &mut buyer, how, one).await;
+        // A read that fails is the call's error, with nothing credited.
+        service.fail_next(Fault::Unreachable {
+            path: format!("/records/{}", pubky_dispatch_core::enc::b64(&record)),
+            after: 0,
+        });
+        let failed = shop.confirm_payment(&record).await;
+        assert!(failed.is_err(), "{how:?}: {failed:?}");
+
+        service.make_divergent([0x5a; 16], record, [7; 32]).unwrap();
+        let credit = shop.confirm_payment(&record).await;
+        assert!(shown_paused(&shop, &record).await, "{how:?}");
+        if how == Occurrence::Unrequested {
+            assert!(matches!(credit, Ok(None)), "{credit:?}");
+        } else {
+            let refused = credit.unwrap_err();
+            assert_eq!(refused_records(&refused), vec![(record, true, true)]);
+            assert!(shown_for_a_credit(&refused));
+            confirm_refused(&mut shop, &refused).await;
+            credits(&mut shop, &mut buyer, &record, "confirmed").await;
         }
     }
 }

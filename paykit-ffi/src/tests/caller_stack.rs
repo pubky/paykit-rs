@@ -14,14 +14,14 @@ use super::{
 };
 use crate::{
     fixture_relay::Relay, PaymentOptions, RecurringRequestStatus, StoppedBy, WalletEnrollment,
-    WalletError, WalletScopes,
+    WalletError,
 };
 use pubky_dispatch_core::records::AuthRequest;
 use pubky_dispatch_harness::{parties::Asking, Backend, World};
 use std::future::Future;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
@@ -35,11 +35,21 @@ const GUARDED_STACK: usize = 160 * 1024;
 /// The stack of the steps a probe doesn't measure.
 const UNMEASURED_STACK: usize = 8 * 1024 * 1024;
 
-/// Names what a child process measures, as `name=bytes`: one call, or `lifecycle` for all.
+/// Names what a child process measures, as `name=bytes`: one call, one journey's calls, or
+/// `lifecycle` for the calls of both journeys.
 const PROBE: &str = "PAYKIT_FFI_CALLER_STACK_PROBE";
 
+/// The probe of every export in [`EXPORTS`].
+const WALLET_JOURNEY: &str = "wallet_journey";
+
+/// The probe of every export in [`CANCELLATION`].
+const CANCELLATION_JOURNEY: &str = "cancellation_journey";
+
+/// The exports this process has called to their end on a measured stack, in order.
+static MEASURED: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+
 /// Every export the lifecycle calls, in its order.
-const EXPORTS: &[&str] = &[
+const EXPORTS: &[&str; 26] = &[
     "begin_enrollment",
     "prepare_enrollment",
     "accept_approval",
@@ -57,20 +67,20 @@ const EXPORTS: &[&str] = &[
     "drop_wallet",
     "restore",
     "leave_dispatch",
-    "restore_own_signer",
-    "take_over_signing",
-    "start_account_again",
     "approve_own_enrollment",
     "review_app",
     "approve_app",
     "resume_app_approvals",
     "apps",
     "revoke_app",
+    "restore_own_signer",
+    "take_over_signing",
+    "start_account_again",
 ];
 
 /// The calls that end a subscription, in their order: its cancellation, and the resume that
 /// finishes it.
-const CANCELLATION: &[&str] = &["cancel_request", "resume_cancelled"];
+const CANCELLATION: &[&str; 2] = &["cancel_request", "resume_cancelled"];
 
 /// Drive `future` to its end on this thread, as a foreign caller does: it is moved to the
 /// heap, polled here, and this thread sleeps between its wakes. No runtime of its own.
@@ -110,23 +120,37 @@ fn poll_until<F: Future>(future: F, stop: &AtomicBool) {
 fn stack_of(name: &str) -> usize {
     let asked = std::env::var(PROBE).unwrap_or_default();
     match asked.split_once('=') {
-        Some((probe, bytes)) if probe == name || probe == "lifecycle" => bytes.parse().unwrap(),
+        // A journey's process calls only that journey's exports.
+        Some((probe, bytes))
+            if probe == name
+                || ["lifecycle", WALLET_JOURNEY, CANCELLATION_JOURNEY].contains(&probe) =>
+        {
+            bytes.parse().unwrap()
+        }
         _ => UNMEASURED_STACK,
     }
 }
 
 /// Call `call` on a thread of its own named after the export `name`, of the stack the probe
 /// gives it: an overflow there names the export. The world's own tasks go on meanwhile.
-async fn call<T: Send + 'static>(name: &str, call: impl FnOnce() -> T + Send + 'static) -> T {
+async fn call<T: Send + 'static>(
+    name: &'static str,
+    call: impl FnOnce() -> T + Send + 'static,
+) -> T {
     let (answer, answered) = tokio::sync::oneshot::channel();
+    let stack = stack_of(name);
     std::thread::Builder::new()
         .name(format!("caller {name}"))
-        .stack_size(stack_of(name))
+        .stack_size(stack)
         .spawn(move || {
             let _ = answer.send(call());
         })
         .unwrap();
-    answered.await.unwrap()
+    let answer = answered.await.unwrap();
+    if stack != UNMEASURED_STACK {
+        MEASURED.lock().unwrap().push(name);
+    }
+    answer
 }
 
 /// A wallet's life through the exports, from a process whose runtime isn't built yet:
@@ -145,13 +169,13 @@ async fn lifecycle(world: &World) -> TestResult {
 
     let (owner, at) = (enrollment.clone(), reference.clone());
     let info = call("begin_enrollment", move || {
-        block_on(owner.begin_enrollment(at))
+        block_on(owner.begin_enrollment(at, super::paying()))
     })
     .await?;
     let auth = AuthRequest {
         client_id: "wallet.example".into(),
         client_key: [8; 32],
-        caps: format!("{}:rw", info.app_record_path),
+        caps: info.capabilities,
         secret: [9; 32],
     };
     let (owner, at, asked) = (enrollment.clone(), reference.clone(), auth.clone());
@@ -162,10 +186,7 @@ async fn lifecycle(world: &World) -> TestResult {
             asked.client_key.into(),
             asked.caps.clone(),
             asked.secret.into(),
-            WalletScopes {
-                pay: true,
-                ..Default::default()
-            },
+            super::paying(),
         ))
     })
     .await?;
@@ -274,16 +295,14 @@ async fn own_key(world: &World) -> TestResult {
     let wallet_host = host(world, root.path(), account);
     let enrollment = WalletEnrollment::new(Arc::new(DeviceStore::open(root.path())));
     let reference = vec![12; 16];
-    let info = enrollment.begin_enrollment(reference.clone()).await?;
+    let info = enrollment
+        .begin_enrollment(reference.clone(), super::paying())
+        .await?;
     let auth = AuthRequest {
         client_id: "self.example".into(),
         client_key: [7; 32],
-        caps: format!("{}:rw", info.app_record_path),
+        caps: info.capabilities,
         secret: [13; 32],
-    };
-    let scopes = WalletScopes {
-        pay: true,
-        ..Default::default()
     };
     let request = enrollment
         .prepare_enrollment(
@@ -292,7 +311,7 @@ async fn own_key(world: &World) -> TestResult {
             auth.client_key.into(),
             auth.caps.clone(),
             auth.secret.into(),
-            scopes,
+            super::paying(),
         )
         .await?;
     let secret = id.key().secret_bytes().to_vec();
@@ -484,18 +503,20 @@ fn test_caller_stack_probe() {
             .unwrap();
         return;
     }
-    let all = name == "lifecycle";
-    let cancellation = CANCELLATION.contains(&name);
-    assert!(
-        all || cancellation || EXPORTS.contains(&name),
-        "no probe {name}"
-    );
-    if !cancellation {
+    let measured = match name {
+        "lifecycle" => [&EXPORTS[..], &CANCELLATION[..]].concat(),
+        WALLET_JOURNEY => EXPORTS.to_vec(),
+        CANCELLATION_JOURNEY => CANCELLATION.to_vec(),
+        _ => vec![name],
+    };
+    if measured.iter().any(|name| EXPORTS.contains(name)) {
         super::wallet::run(Backend::Scripted, lifecycle);
     }
-    if all || cancellation {
+    if measured.iter().any(|name| CANCELLATION.contains(name)) {
         super::wallet::run(Backend::Scripted, cancelled_subscription);
     }
+    // Each export the probe names was called to its end on the measured stack.
+    assert_eq!(*MEASURED.lock().unwrap(), measured, "probe {name}");
 }
 
 #[test]
@@ -511,13 +532,26 @@ fn test_caller_stack_lifecycle_fits_a_swift_worker() {
 
 #[test]
 fn test_caller_stack_each_export_fits_the_guard() {
-    let overflowed: Vec<String> = EXPORTS
-        .iter()
-        .chain(CANCELLATION)
-        .filter_map(|name| {
-            passes(name, GUARDED_STACK)
-                .err()
-                .map(|said| format!("{name}: {said}"))
+    // One process for each journey, so the two don't share a runtime's state; in it, each
+    // export on a thread of its own.
+    let journeys = [
+        (WALLET_JOURNEY, &EXPORTS[..]),
+        (CANCELLATION_JOURNEY, &CANCELLATION[..]),
+    ];
+    let overflowed: Vec<String> = journeys
+        .into_iter()
+        .filter_map(|(journey, exports)| {
+            let said = passes(journey, GUARDED_STACK).err()?;
+            // A process for each export then names those at fault. The journey's failure
+            // stands, whatever they say.
+            let alone = exports.iter().filter_map(|name| {
+                passes(name, GUARDED_STACK)
+                    .err()
+                    .map(|said| format!("{name}: {said}"))
+            });
+            let mut failed = vec![format!("{journey}: {said}")];
+            failed.extend(alone);
+            Some(failed.join("\n"))
         })
         .collect();
     assert!(

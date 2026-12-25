@@ -4,7 +4,7 @@
 use super::{
     method::Account,
     signer::serving,
-    wallet::{configured_host, configured_shop_seller, enrolled_wallet, joined, receive, run},
+    wallet::{configured_host, enrolled_wallet, joined, joined_with_signer, receive, run},
 };
 use crate::{
     wallet::current_app, Amount, FeedWake, ListEndpoint, MessageDelivery, NativeWallet,
@@ -14,11 +14,12 @@ use crate::{
 };
 use paykit_sdk::{AppScopes, PayOutcome, Paykit, RequestRef, LISTS_REFRESH_MS};
 use pubky_dispatch_client::{
-    app::{AppEvent, HomeserverReader, DOC_CACHE_MS},
+    app::{AppConfig, AppEvent, HomeserverReader, DOC_CACHE_MS, PEERS_ASKED_AT_ONCE},
     transport::{BoxFuture, TransportError},
 };
 use pubky_dispatch_core::{enc::pubky_id, records::DAY_MS};
 use pubky_dispatch_harness::{Backend, World};
+use pubky_dispatch_signer::Signer;
 use std::{
     collections::BTreeSet,
     error::Error,
@@ -34,10 +35,11 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{Notify, Semaphore},
+    sync::{watch, Notify, Semaphore},
     task::JoinHandle,
 };
 
+mod payee;
 mod resume;
 mod silent;
 mod waiting;
@@ -208,13 +210,28 @@ async fn shop(
     host: &crate::WalletHost,
     wallet: &NativeWallet,
 ) -> TestResult<Paykit> {
-    let seller = configured_shop_seller(world, host, Default::default());
-    let (shop, mut seller) = Box::pin(seller).await?;
+    Ok(Box::pin(shop_of(world, host, wallet, "shop")).await?.0)
+}
+
+/// The shop of the identity `name`, which sells to the wallet, and the identity's signer.
+async fn shop_of(
+    world: &World,
+    host: &crate::WalletHost,
+    wallet: &NativeWallet,
+    name: &str,
+) -> TestResult<(Paykit, Signer)> {
+    let scopes = AppScopes::new().request();
+    let config = paykit_sdk::PaykitConfig::default().with_app(AppConfig {
+        publishes_record: true,
+        ..AppConfig::default()
+    });
+    let seller = joined_with_signer(world, host, name, scopes, config);
+    let (shop, mut seller, signer) = Box::pin(seller).await?;
     let buyer = world.identity("buyer")?.public();
     Box::pin(receive(&mut seller)).await?;
     seller.app_mut().allow_connect(&buyer).await?;
     wallet.allow_connect(shop.public().into()).await?;
-    Ok(seller)
+    Ok((seller, signer))
 }
 
 /// The identity `peer` with a wallet that takes messages from this one.
@@ -274,8 +291,22 @@ async fn requested(
     wallet: &NativeWallet,
     reference: &str,
 ) -> TestResult<RequestId> {
+    Box::pin(received_request(
+        seller,
+        wallet,
+        draft(reference).try_into()?,
+    ))
+    .await
+}
+
+/// The seller sends `draft`, and the wallet receives the request.
+async fn received_request(
+    seller: &mut Paykit,
+    wallet: &NativeWallet,
+    draft: paykit_sdk::RequestDraft,
+) -> TestResult<RequestId> {
     let buyer = crate::fixed(wallet.identity().await?, "identity")?;
-    let sent = Box::pin(seller.send_request(buyer, draft(reference).try_into()?)).await?;
+    let sent = Box::pin(seller.send_request(buyer, draft)).await?;
     loop {
         let report = soon(Box::pin(wallet.receive())).await?;
         if report.applied.contains(&sent.msg_id) {
@@ -356,7 +387,7 @@ async fn contact_lookups_hold_up_no_call(world: &World, count: usize) -> TestRes
         soon(wallet.publish_list_to(away.into(), list("lno1away"))).await?;
     }
     homes.asked(0).await;
-    let (flushing, places) = (flush(&wallet), count.min(32));
+    let (flushing, places) = (flush(&wallet), count.min(PEERS_ASKED_AT_ONCE));
     homes.asked(places).await;
 
     assert!(soon(wallet.payments()).await?.is_empty());
@@ -508,9 +539,22 @@ fn test_lookups_hold_up_no_message_to_another() {
     run(Backend::Service, contact_lookups_hold_up_no_message);
 }
 
+/// How far `call` is, looked at once.
+async fn looked_at<F: Future + Unpin>(call: &mut F) -> Poll<F::Output> {
+    poll_fn(|cx| Poll::Ready(Pin::new(&mut *call).poll(cx))).await
+}
+
 /// Whether `call` ended, looked at once.
 async fn ended<F: Future + Unpin>(call: &mut F) -> bool {
-    poll_fn(|cx| Poll::Ready(Pin::new(&mut *call).poll(cx).is_ready())).await
+    looked_at(call).await.is_ready()
+}
+
+/// Wait until each of `tasks` ([`crate::senders::Senders::under_way`]) ended. Another call that
+/// waits for the same end may be woken a moment later: look at it with [`soon`], not once.
+async fn all_ended(tasks: Vec<watch::Receiver<()>>) {
+    for mut task in tasks {
+        while soon(task.changed()).await.is_ok() {}
+    }
 }
 
 /// The provider of a swap request that waits for its reply grant is looked up in the same way,
@@ -545,6 +589,30 @@ async fn provider_lookups_hold_up_no_call(world: &World) -> TestResult {
 fn test_lookups_of_swap_providers_hold_up_no_call() {
     run(Backend::Scripted, provider_lookups_hold_up_no_call);
     run(Backend::Service, provider_lookups_hold_up_no_call);
+}
+
+/// A swap provider whose offers are read is looked up in the same way.
+async fn offers_hold_up_no_call(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let (wallet, homes, _, silent) = Box::pin(opened(world, root.path(), account)).await?;
+    let asking = tokio::spawn(wallet.clone().swap_offers(pubky_id(&silent)));
+    homes.asked(1).await;
+    assert!(soon(wallet.payments()).await?.is_empty());
+    assert!(!asking.is_finished());
+    homes.gate.close();
+    // It has no identity.json.
+    let unanswered = soon(asking).await?;
+    assert!(matches!(unanswered, Err(WalletError::RetryLater { .. })));
+    homes.asked(1).await;
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_lookups_of_swap_offers_hold_up_no_call() {
+    run(Backend::Scripted, offers_hold_up_no_call);
+    run(Backend::Service, offers_hold_up_no_call);
 }
 
 /// A call that works the outbox while a provider is looked up leaves the request its turn.
@@ -741,9 +809,11 @@ async fn proof_goes_with_the_message_before_it(world: &World) -> TestResult {
     // In line now, so it has its turn before the one that takes the lookup's answer.
     assert!(!ended(&mut paying).await);
     let paying = tokio::spawn(paying);
-    // It holds the wallet meanwhile, longer than a busy machine takes for a call.
-    let free = || tokio::time::timeout(Duration::from_secs(2), wallet.payments());
-    while free().await.is_ok() {}
+    // It leaves the wallet free meanwhile.
+    for _ in 0..5 {
+        assert!(soon(wallet.payments()).await?.is_empty());
+    }
+    homes.asked(1).await;
     assert!(!paying.is_finished());
     assert_eq!(tries.load(Ordering::SeqCst), 0);
     homes.gate.close();
@@ -1147,6 +1217,7 @@ async fn flush_waits_for_no_later_send(world: &World) -> TestResult {
     let (wallet, homes, host, silent) = Box::pin(opened(world, root.path(), account)).await?;
     let mut sellers = Box::pin(silent_sellers(world, &host, &homes, &wallet, 1)).await?;
     Box::pin(looked_up(&mut sellers[0], &wallet, &homes, 1)).await?;
+    let first = wallet.senders.under_way();
     // The flush had its turn once the next call has answered.
     let mut flushing = Box::pin(wallet.flush());
     assert!(!ended(&mut flushing).await);
@@ -1155,6 +1226,7 @@ async fn flush_waits_for_no_later_send(world: &World) -> TestResult {
     let asking = ask(&wallet, silent, "later");
     homes.asked(2).await;
     homes.gate.add_permits(1);
+    all_ended(first).await;
     soon(flushing).await?;
     assert_eq!(
         homes.waiting.load(Ordering::SeqCst),
@@ -1181,11 +1253,13 @@ async fn wait_ends_with_its_time(world: &World) -> TestResult {
     let (wallet, homes, host, _) = Box::pin(opened(world, root.path(), account)).await?;
     let mut sellers = Box::pin(silent_sellers(world, &host, &homes, &wallet, 2)).await?;
     Box::pin(looked_up(&mut sellers[0], &wallet, &homes, 1)).await?;
+    let first = wallet.senders.under_way();
     let mut waiting = Box::pin(wallet.senders.finish_all(Duration::ZERO));
     assert!(!ended(&mut waiting).await);
     Box::pin(looked_up(&mut sellers[1], &wallet, &homes, 2)).await?;
     assert!(!ended(&mut waiting).await);
     homes.gate.add_permits(1);
+    all_ended(first).await;
     soon(waiting).await;
     assert_eq!(
         homes.waiting.load(Ordering::SeqCst),
@@ -1206,7 +1280,7 @@ fn test_lookups_that_keep_coming_hold_no_flush_past_its_time() {
 /// More senders wrote than are looked up at once. One flush waits for them all, also for those
 /// whose look-up began only as another's ended.
 async fn flush_waits_for_the_senders_past_the_places(world: &World) -> TestResult {
-    const PLACES: usize = 32;
+    const PLACES: usize = PEERS_ASKED_AT_ONCE;
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
     let (wallet, homes, host, _) = Box::pin(opened(world, root.path(), account)).await?;
@@ -1221,8 +1295,9 @@ async fn flush_waits_for_the_senders_past_the_places(world: &World) -> TestResul
     let report = soon(Box::pin(wallet.receive())).await?;
     assert_eq!(report.senders_awaited as usize, sent.len());
     homes.asked(PLACES).await;
+    // For each sender a task that goes on with the look-up, and one for its request.
     let first = wallet.senders.under_way();
-    assert_eq!(first.len(), PLACES);
+    assert_eq!(first.len(), 2 * PLACES);
     // The first look asks for its turn, before the one of the next call; at the second look it
     // had that turn, and waits for the first ones.
     let mut flushing = Box::pin(wallet.flush());
@@ -1231,9 +1306,7 @@ async fn flush_waits_for_the_senders_past_the_places(world: &World) -> TestResul
     assert!(!ended(&mut flushing).await);
     // They answer and end, and the last two begin.
     homes.gate.add_permits(PLACES);
-    for mut task in first {
-        while soon(task.changed()).await.is_ok() {}
-    }
+    all_ended(first).await;
     homes.asked(sent.len()).await;
     assert!(!ended(&mut flushing).await, "it waits for the last two");
     homes.gate.close();

@@ -78,10 +78,6 @@ pub enum Refusal {
         /// The Allowance to confirm, with the hold in force when it was shown.
         hold: crate::AllowanceHold,
     },
-    /// A payee activity record lost credit history to a delete. A new receipt cannot
-    /// be issued for this occurrence, including by hand (Paykit spec 6).
-    #[error("Paykit spec 6: the payee record lost credit history to a delete")]
-    CreditHistoryLost,
     /// The obligation is paid: its claim is SETTLED, or its record holds the proof of a
     /// payment (Paykit spec 7.2).
     #[error("already paid")]
@@ -237,6 +233,9 @@ pub enum Refusal {
     /// pay. A payment naming a destination a preview showed is refused with
     /// [`crate::HeldForUserReason::DestinationChanged`] instead. Nothing was written. Another list or request from the payee, or another payment
     /// method, may serve.
+    ///
+    /// Under an Allowance, also where a rate prices every endpoint the payment may use: the
+    /// user can pay by hand (Paykit spec 7.2 step 1).
     #[error("no endpoint the payment method pays: {0}")]
     UnsupportedEndpoint(String),
     /// No usable Private Payment List from the payee: none held, or each one expired, of a

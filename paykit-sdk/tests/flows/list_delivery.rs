@@ -6,7 +6,7 @@ use crate::common::{draft, over_hold, request_from, store, FinishRestore, World,
 use crate::publishing::{contacts_shop, offered, send_list_request, version, HALF_LIFETIME_MS};
 use crate::sends::{asking, finish};
 use paykit_sdk::{
-    AppScopes, ListCall, PayOptions, PayOutcome, Paykit, PaykitConfig, PeerAsk, PeerWork, Rail,
+    AppScopes, ListCall, PayOptions, PayOutcome, Paykit, PaykitConfig, PeerWork, Rail, StepAsk,
 };
 use pubky_dispatch_client::app::{Delivery, DOC_CACHE_MS};
 use pubky_dispatch_client::clock::Clock;
@@ -254,7 +254,7 @@ async fn test_list_delivery_receiving_and_paying_read_no_other_contact() {
 
 /// A shop that sends apart, whose list for `wallet`, version 1, is delivered, and whose host
 /// queued version 2. A flush leaves it to the contact's steps, which look the contact up first.
-async fn looking_up(w: &World) -> (Paykit, Paykit, (PeerWork, PeerAsk)) {
+async fn looking_up(w: &World) -> (Paykit, Paykit, (PeerWork, StepAsk)) {
     let mut shop = contacts_shop(w, store()).await;
     let mut wallet = reachable(w, &mut shop).await;
     let to = wallet.identity();
@@ -279,7 +279,7 @@ fn share(recipient: [u8; 32], payload: &str) -> ListCall {
 }
 
 /// The rest of the contact's steps, once its Homeserver answered.
-async fn finish_lookup(shop: &mut Paykit, (work, ask): (PeerWork, PeerAsk)) {
+async fn finish_lookup(shop: &mut Paykit, (work, ask): (PeerWork, StepAsk)) {
     finish(shop, &work, Some(ask.ask().await)).await;
 }
 

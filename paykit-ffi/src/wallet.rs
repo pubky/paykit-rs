@@ -6,7 +6,8 @@ use crate::{
 };
 use paykit_lib::AttemptId;
 use paykit_sdk::{
-    AppEnv, Paykit, PaykitError, PaykitProtocol, PaymentView, Stage, WaitingCall, WaitingCalls,
+    AppEnv, PayeeLookUp, PayeeTurn, Paykit, PaykitError, PaykitProtocol, PaymentView, Stage,
+    WaitingCall, WaitingCalls,
 };
 use pubky_dispatch_client::app::{
     AppError, LeaveMode, LeaveReport, Protocol, ProtocolSet, Refusal, UserConfirmed,
@@ -14,13 +15,12 @@ use pubky_dispatch_client::app::{
 use pubky_dispatch_client::store::StoreHandle;
 use pubky_dispatch_client::transport::{BoxFuture, Transport};
 use std::collections::HashMap;
-use std::future::Future;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot, watch, Mutex};
+use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify};
 
 /// One wallet command: it runs on the wallet's worker with the SDK value to itself and sends
 /// its own answer.
@@ -33,7 +33,7 @@ enum Command {
     Shutdown(oneshot::Sender<Result<(), WalletError>>),
     /// Leave the identity, then stop.
     Leave,
-    /// Read the feed until a call waits. This is the one command that doesn't count as one.
+    /// Read the feed until a call waits. This is the one command that ends no other read.
     Receive(Job),
     /// Hand the SDK value to a test and wait for it to come back.
     #[cfg(test)]
@@ -43,9 +43,40 @@ enum Command {
 /// The commands sent to the wallet's worker, and which of its calls wait.
 struct Commands {
     queue: mpsc::UnboundedSender<Waiting>,
-    /// Ends the read under way after the message in hand while a call waits
-    /// ([`Paykit::receive_until_called`]).
-    calls: WaitingCalls,
+    calls: Calls,
+}
+
+/// Who waits for the wallet's worker: whatever is queued for it holds its count until the
+/// worker takes it.
+#[derive(Clone, Default)]
+pub(crate) struct Calls {
+    /// The calls and the turns of the sends. While one waits, the read under way ends after the
+    /// message in hand ([`Paykit::receive_until_called`]).
+    waiting: WaitingCalls,
+    /// The reads of the feed. As the others, one that waits ends the wait for a payment method
+    /// ([`called`]).
+    reads: WaitingCalls,
+    /// Told of each new count.
+    added: Arc<Notify>,
+}
+
+impl Calls {
+    pub(crate) fn add(&self) -> WaitingCall {
+        self.count(&self.waiting)
+    }
+
+    fn count(&self, calls: &WaitingCalls) -> WaitingCall {
+        let waiting = calls.add();
+        self.added.notify_one();
+        waiting
+    }
+
+    /// Ends once something waits for the worker, which alone waits here.
+    async fn any(&self) {
+        while !self.waiting.any() && !self.reads.any() {
+            self.added.notified().await;
+        }
+    }
 }
 
 /// A command in the queue. The worker drops the count as it takes the command, and a closed
@@ -54,9 +85,13 @@ type Waiting = (Command, Option<WaitingCall>);
 
 impl Commands {
     fn send(&self, command: Command) -> Result<(), WalletError> {
-        let waiting = (!matches!(command, Command::Receive(_))).then(|| self.calls.add());
+        let calls = &self.calls;
+        let waiting = match command {
+            Command::Receive(_) => calls.count(&calls.reads),
+            _ => calls.add(),
+        };
         self.queue
-            .send((command, waiting))
+            .send((command, Some(waiting)))
             .map_err(|_| WalletError::Closed)
     }
 }
@@ -70,13 +105,15 @@ type SeenRecords = HashMap<([u8; 32], [u8; 16]), (u64, [u8; 32])>;
 /// The wallet's worker, a task on the bindings' runtime, owns the SDK value and runs one
 /// call at a time in the order the calls arrive. A host thread only waits for the answer.
 /// A host that stops waiting (a cancelled coroutine, a dropped future) stops only its wait:
-/// the call runs to its end, and its effect is in the store for the next read.
+/// the call runs to its end, and its effect is in the store for the next read. Only a call
+/// that still waits for a payee's servers, before it wrote anything, ends there.
 ///
 /// A payment doesn't hold up the other calls while the host's `pay` runs: once one waits, the
 /// wallet goes on, and the payment's own call waits for `pay` beside it.
 ///
 /// A call queues its messages, and each contact's go on their own, so a contact that can't be
-/// reached holds up neither the call nor a message to another ([`NativeWallet::flush`]).
+/// reached holds up neither the call nor a message to another ([`NativeWallet::flush`]). A
+/// preview or a payment asks the payee's servers while the worker is free for other calls.
 #[derive(uniffi::Object)]
 pub struct NativeWallet {
     /// Fixed while the wallet is open, so read once, at the opening.
@@ -111,7 +148,7 @@ impl NativeWallet {
         ownership: Option<Arc<crate::LeaseOwner>>,
     ) -> Result<Arc<Self>, WalletError> {
         let (commands, queue) = mpsc::unbounded_channel();
-        let calls = WaitingCalls::default();
+        let calls = Calls::default();
         let (leave_by, cut) = watch::channel(None);
         let (outcome, left) = watch::channel(None);
         let flights = rail.flights().clone();
@@ -120,15 +157,15 @@ impl NativeWallet {
         let (senders, turns) = Senders::new(closing.subscribe(), calls.clone());
         let work_senders = senders.clone();
         let (app_id, identity) = (app.app_id(), app.identity());
+        let current = Current {
+            app: app_id,
+            calls: calls.clone(),
+            closing: closing.subscribe(),
+        };
         runtime::spawn(async move {
-            let queues = Queues {
-                calls: queue,
-                first_call: None,
-                turns,
-                first_turn: None,
-            };
-            if let Some(ended) = work(app, flights, own, queues, work_senders, cut, ownership).await
-            {
+            let queues = (queue, turns);
+            let work = work(app, flights, own, queues, work_senders, cut, ownership);
+            if let Some(ended) = CURRENT.scope(current, work).await {
                 outcome.send_replace(Some(ended));
             }
         })?;
@@ -169,36 +206,67 @@ impl NativeWallet {
         self.run(call, true).await
     }
 
-    /// [`Self::with_wallet`] for a payment. The refusal of a removed app is the payment's
+    /// [`Self::with_wallet`] for a call that may need something of a payee: the call runs anew
+    /// after each time their servers were asked, which the worker doesn't wait for, and only
+    /// its last turn writes ([`Paykit::payee_turn`]).
+    pub(crate) async fn with_payee<T, F>(&self, call: F) -> Result<T, WalletError>
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<T, WalletError>>
+            + Clone
+            + Send
+            + 'static,
+    {
+        let mut look_up = PayeeLookUp::default();
+        loop {
+            let call = call.clone();
+            let turn = self.with_wallet(move |app| {
+                Box::pin(async move {
+                    match app.payee_turn(look_up, call).await {
+                        PayeeTurn::Ask(ask) => Ok(PayeeTurn::Ask(ask)),
+                        PayeeTurn::Done(told) => told.map(PayeeTurn::Done),
+                    }
+                })
+            });
+            look_up = match turn.await? {
+                PayeeTurn::Ask(ask) => self.senders.ask_payee(ask).await?,
+                PayeeTurn::Done(told) => return Ok(told),
+            };
+        }
+    }
+
+    /// [`Self::with_payee`] for a payment. The refusal of a removed app is the payment's
     /// answer, as every refusal of the SDK is, whether this call found the removal or an
     /// earlier one did.
     pub(crate) async fn pay_with_wallet<F>(&self, call: F) -> Result<PaymentResult, WalletError>
     where
         F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<PaymentResult, WalletError>>
+            + Clone
             + Send
             + 'static,
     {
-        match self.with_payment(call).await {
+        let left = LeftPaying::default();
+        let slot = left.clone();
+        let told = self.with_payee(move |app| Box::pin(LEFT_PAYING.scope(slot, call(app))));
+        match told.await {
             Err(error) if error.is_app_removed() => Ok(PaymentResult {
                 decision: PaymentDecision::Error { error },
                 public_failures: Vec::new(),
             }),
-            Ok((mut told, Some(outcome))) => {
-                told.decision = PaymentDecision::Outcome { outcome };
+            Ok(mut told) => {
+                if let Some(outcome) = self.later_outcome(&left).await {
+                    told.decision = PaymentDecision::Outcome { outcome };
+                }
                 Ok(told)
             }
-            told => told.map(|(told, _)| told),
+            refused => refused,
         }
     }
 
     /// [`Self::with_wallet`] for a call that has the payment method pay. The wallet waits for
-    /// the method only while no other command waits for the wallet: it then goes on, with the
-    /// attempt left open as one past the method's limit. This call waits on outside the wallet,
-    /// up to the same limit, and then for the settle that records the answer.
-    ///
-    /// The second value is the payment's outcome from then on, in place of the one `call` told.
-    /// It is `None` while that one stands: the method answered inside `call`, or hasn't yet. The
-    /// app's leave ends the wait too.
+    /// the method only while nothing else waits for the wallet: it then goes on, with the
+    /// attempt left open as one past the method's limit. The second value is the payment's
+    /// outcome from then on ([`Self::later_outcome`]).
     pub(crate) async fn with_payment<T, F>(
         &self,
         call: F,
@@ -209,13 +277,16 @@ impl NativeWallet {
     {
         let left = LeftPaying::default();
         let slot = left.clone();
-        let told = self
-            .with_wallet(move |app| Box::pin(LEFT_PAYING.scope(slot, call(app))))
-            .await?;
-        let paying = left.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let Some(paying) = paying else {
-            return Ok((told, None));
-        };
+        let told = self.with_wallet(move |app| Box::pin(LEFT_PAYING.scope(slot, call(app))));
+        Ok((told.await?, self.later_outcome(&left).await))
+    }
+
+    /// The outcome of the payment the wallet left in `left` when it went on, in place of the one
+    /// told then. This waits for the method outside the wallet, up to the method's limit, and
+    /// then for the settle that records the answer. `None` while the outcome told stands: the
+    /// method answered the wallet itself, or hasn't yet. The app's leave ends the wait too.
+    async fn later_outcome(&self, left: &LeftPaying) -> Option<PaymentOutcome> {
+        let paying = left.lock().unwrap_or_else(|e| e.into_inner()).take()?;
         let attempt_id = paying.attempt.clone();
         let mut leaving = self.leave_by.subscribe();
         let ended = runtime::run_while_waited(move || async move {
@@ -224,12 +295,8 @@ impl NativeWallet {
                 _ = leaving.wait_for(Option::is_some) => None,
             })
         });
-        let Some(paid) = ended.await.ok().flatten() else {
-            return Ok((told, None));
-        };
-        let Ok(attempt) = AttemptId::parse(&attempt_id) else {
-            return Ok((told, None));
-        };
+        let paid = ended.await.ok().flatten()?;
+        let attempt = AttemptId::parse(&attempt_id).ok()?;
         let recorded = self
             .read_wallet(move |app| {
                 Box::pin(async move { Ok(app.payment_outcome(&attempt).await?) })
@@ -239,10 +306,9 @@ impl NativeWallet {
         // The wallet may have closed, or not have recorded the answer yet. Neither takes back
         // that the method paid.
         if paid && !recorded.as_ref().is_some_and(PaymentOutcome::is_paid) {
-            let paid = PaymentOutcome::PaidUnreported { attempt_id };
-            return Ok((told, Some(paid)));
+            return Some(PaymentOutcome::PaidUnreported { attempt_id });
         }
-        Ok((told, recorded))
+        recorded
     }
 
     /// [`Self::with_wallet`] for a call that only reads or tidies what the wallet holds, and
@@ -264,14 +330,26 @@ impl NativeWallet {
         F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
     {
         let senders = self.senders.clone();
-        let sent = self.with_wallet(|app| {
-            Box::pin(async move {
-                let mut sent = call(app).await?;
-                let tried = senders.tried([sent.message().0.to_owned()].into());
-                Ok((sent, tried))
-            })
-        });
-        let (mut sent, tried) = sent.await?;
+        let sent = self.with_wallet(move |app| noting_the_try(app, senders, call));
+        self.sent(sent.await?).await
+    }
+
+    /// [`Self::send_with_wallet`] for a call that may need something of a payee.
+    pub(crate) async fn send_with_payee<T, F>(&self, call: F) -> Result<T, WalletError>
+    where
+        T: Sent + Send + 'static,
+        F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<T, WalletError>>
+            + Clone
+            + Send
+            + 'static,
+    {
+        let senders = self.senders.clone();
+        let sent = self.with_payee(move |app| noting_the_try(app, senders, call));
+        self.sent(sent.await?).await
+    }
+
+    /// Wait for the try of the message `sent`.
+    async fn sent<T: Sent>(&self, (mut sent, tried): SentTry<T>) -> Result<T, WalletError> {
         self.senders.wait_for(tried).await;
         let (msg_id, delivery) = sent.message();
         // It is queued, whatever this read says: an error here would have the host send it
@@ -291,7 +369,7 @@ impl NativeWallet {
             + Send
             + 'static,
     {
-        let calls = self.commands.calls.clone();
+        let calls = self.commands.calls.waiting.clone();
         self.queue(|app| call(app, calls), true, Command::Receive)
             .await
     }
@@ -336,6 +414,26 @@ impl NativeWallet {
     }
 }
 
+/// What a call sent, with the end of its message's try.
+type SentTry<T> = (T, oneshot::Receiver<()>);
+
+/// What `call` sent, with the end of its message's try ([`Senders::tried`]).
+fn noting_the_try<'a, T, F>(
+    app: &'a mut Paykit,
+    senders: Senders,
+    call: F,
+) -> BoxFuture<'a, Result<SentTry<T>, WalletError>>
+where
+    T: Sent + Send + 'static,
+    F: for<'b> FnOnce(&'b mut Paykit) -> BoxFuture<'b, Result<T, WalletError>> + Send + 'static,
+{
+    Box::pin(async move {
+        let mut sent = call(app).await?;
+        let tried = senders.tried([sent.message().0.to_owned()].into());
+        Ok((sent, tried))
+    })
+}
+
 /// How far the wallet's app is with leaving the identity ([`NativeWallet::leave_dispatch`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum LeaveOutcome {
@@ -356,18 +454,18 @@ pub enum LeaveOutcome {
 type LeftPaying = Arc<std::sync::Mutex<Option<StillPaying>>>;
 
 tokio::task_local! {
-    /// The command the wallet's worker runs now.
+    /// The wallet whose worker runs this.
     static CURRENT: Current;
-    /// Set in a call that waits on for the payment it makes ([`NativeWallet::with_payment`]).
+    /// Set in a call that waits on for the payment it makes ([`NativeWallet::later_outcome`]).
     static LEFT_PAYING: LeftPaying;
 }
 
 #[derive(Clone)]
 struct Current {
-    /// The App ID of the worker's wallet.
     app: AppId,
-    /// Whether another command waits for the worker.
-    called: watch::Receiver<bool>,
+    calls: Calls,
+    /// Set, or left by its sender, once the wallet closes.
+    closing: watch::Receiver<bool>,
 }
 
 /// Inside a wallet command: the App ID the command's payments belong to.
@@ -375,19 +473,19 @@ pub(crate) fn current_app() -> Option<AppId> {
     CURRENT.try_with(|current| current.app).ok()
 }
 
-/// Inside a wallet command: wait until another one waits for the wallet. Elsewhere it never
-/// ends.
+/// Inside a wallet command: wait until something else waits for the wallet, or the wallet is
+/// to close. Elsewhere it never ends.
 pub(crate) async fn called() {
-    let called = CURRENT.try_with(|current| current.called.clone());
-    if let Ok(mut called) = called {
-        if called.wait_for(|called| *called).await.is_ok() {
-            return;
-        }
+    let Ok(mut current) = CURRENT.try_with(Current::clone) else {
+        return std::future::pending().await;
+    };
+    tokio::select! {
+        () = current.calls.any() => {}
+        _ = current.closing.wait_for(|closing| *closing) => {}
     }
-    std::future::pending().await
 }
 
-/// Whether this runs in a call that pays ([`NativeWallet::with_payment`]).
+/// Whether this runs in a call that waits on for the payment it makes ([`left_paying`]).
 pub(crate) fn in_payment() -> bool {
     LEFT_PAYING.try_with(|_| ()).is_ok()
 }
@@ -411,12 +509,12 @@ const SETTLE_RETRY_CAP: Duration = Duration::from_secs(60);
 /// Any outcome this settle computes stays durably recorded in Paykit's local state until the
 /// host reads and acknowledges it (`payment_outcomes` / `acknowledge_payment_outcome`, Paykit
 /// spec 7.2). A kept answer is let go only once the journal holds what it says ([`journaled`])
-/// or the resume let the payment go, past the time the journal keeps it, and any but a
-/// kept `Paid` also when the attempt is handed off again (a kept `Paid` answers that handoff and stays).
-/// Until then it stays kept. Returns whether the settle is done. It isn't, and is retried, after
-/// a resume that stopped early, on a lookup or a store write, with or without kept answers, and
-/// while the wallet can't record an answer, as without `paykit_pay`. It is for a payment the
-/// journal lacks, as after a restore from an older backup: no resume records its answer, and the
+/// or the resume let the payment go, past the time the journal keeps it, and any but a kept
+/// `Paid` also when the attempt is handed off again (a kept `Paid` answers that handoff and
+/// stays). Until then it stays kept. Returns whether the settle is done. It isn't, and is
+/// retried, after a resume that stopped early, on a lookup or a store write, with or without
+/// kept answers, and while the wallet can't record an answer, as without `paykit_pay`. It is
+/// for a payment the journal lacks, as after a restore from an older backup: no resume records its answer, and the
 /// reconciliation that does settles again ([`Flights::settle_kept`]). It is in a removed app
 /// too, and in one another copy took over from: every later resume of this handle is refused.
 /// What is kept stays for the wallet a restore opens here (Dispatch spec 3.6).
@@ -466,8 +564,8 @@ fn records_no_more(app: &Paykit) -> bool {
 
 /// Whether `entry` holds what the kept `answer` says of its attempt: for a paid one, its proof,
 /// which a payment finished by the user's word lacks; for a failed or refused one, that the
-/// attempt no longer pays. An entry before its handoff holds no answer yet: a restore brought it back, and
-/// the resume couldn't look at it (Paykit spec 7.2).
+/// attempt no longer pays. An entry before its handoff holds no answer yet: a restore brought
+/// it back, and the resume couldn't look at it (Paykit spec 7.2).
 pub(crate) fn journaled(answer: &Answer, entry: &PaymentView) -> bool {
     match answer {
         Ok(MethodOutcome::Paid { .. }) => entry.paid_by_method,
@@ -518,76 +616,11 @@ enum Stopped {
     Left(LeaveOutcome),
 }
 
-/// The calls of a wallet and the turns of its sends, as its worker takes them. What came while
-/// it ran the last command, and told it so ([`called`]), stays first in its line.
-struct Queues {
-    calls: mpsc::UnboundedReceiver<Waiting>,
-    first_call: Option<Waiting>,
-    turns: mpsc::UnboundedReceiver<Turn>,
-    first_turn: Option<Turn>,
-}
-
-impl Queues {
-    /// The next command: a call, else a settle once `settle_at` ends, else a turn. `None` once
-    /// every handle is gone.
-    async fn next(&mut self, settle_at: impl Future<Output = ()>) -> Option<Waiting> {
-        if self.first_call.is_some() {
-            return self.first_call.take();
-        }
-        let turn = async {
-            match self.first_turn.take() {
-                Some(turn) => Some(turn),
-                None => self.turns.recv().await,
-            }
-        };
-        tokio::select! {
-            biased;
-            call = self.calls.recv() => call,
-            () = settle_at => Some((Command::Settle, None)),
-            Some((turn, waiting)) = turn => Some((Command::Run(turn), Some(waiting))),
-        }
-    }
-
-    /// Wait until something waits for the worker, or every handle is gone.
-    async fn arrival(&mut self) {
-        if self.first_call.is_none() && self.first_turn.is_none() {
-            tokio::select! {
-                biased;
-                call = self.calls.recv() => self.first_call = call,
-                turn = self.turns.recv() => self.first_turn = turn,
-            }
-        }
-    }
-
-    fn waiting_turns(&self) -> usize {
-        self.turns.len() + usize::from(self.first_turn.is_some())
-    }
-
-    /// The next turn, if one waits.
-    fn turn(&mut self) -> Option<Turn> {
-        self.first_turn
-            .take()
-            .or_else(|| self.turns.try_recv().ok())
-    }
-}
-
-/// Run `work` of the wallet `id` to its end, and let it tell once something else waits for the
-/// worker ([`called`]).
-async fn attend<T>(id: AppId, queues: &mut Queues, work: impl Future<Output = T>) -> T {
-    let called = watch::Sender::new(false);
-    let current = Current {
-        app: id,
-        called: called.subscribe(),
-    };
-    let mut work = std::pin::pin!(CURRENT.scope(current, work));
-    tokio::select! {
-        biased;
-        done = &mut work => return done,
-        () = queues.arrival() => {}
-    }
-    called.send_replace(true);
-    work.await
-}
+/// The calls of a wallet and the turns of its sends, as its worker takes them.
+type Queues = (
+    mpsc::UnboundedReceiver<Waiting>,
+    mpsc::UnboundedReceiver<Turn>,
+);
 
 /// The wallet's worker. It stops after a shutdown or a leave, or once every handle is gone and
 /// the calls already sent have run; then it drops the SDK value and releases the store. Once
@@ -597,7 +630,7 @@ async fn attend<T>(id: AppId, queues: &mut Queues, work: impl Future<Output = T>
 async fn work(
     app: Paykit,
     flights: Flights,
-    (own, calls): (mpsc::WeakUnboundedSender<Waiting>, WaitingCalls),
+    (own, calls): (mpsc::WeakUnboundedSender<Waiting>, Calls),
     queues: Queues,
     senders: Senders,
     cut: watch::Receiver<Option<Instant>>,
@@ -667,50 +700,52 @@ async fn serve(
     id: AppId,
     flights: &Flights,
     queued: &AtomicBool,
-    mut queues: Queues,
+    (mut queue, mut turns): Queues,
     senders: &Senders,
 ) -> Stopped {
     // Answers that came while no wallet for this App ID was open are settled before the first
     // host call runs.
     let mut retry = None;
-    if !flights.late_of(&id).is_empty() {
-        let settling = settle(&mut app, flights, &id);
-        if !attend(id, &mut queues, settling).await {
-            retry = Some((Instant::now() + SETTLE_RETRY, SETTLE_RETRY * 2));
-        }
+    if !flights.late_of(&id).is_empty() && !settle(&mut app, flights, &id).await {
+        retry = Some((Instant::now() + SETTLE_RETRY, SETTLE_RETRY * 2));
     }
     loop {
         // What a settle left to send: a call's own sends have started.
-        senders.start(&app);
+        senders.start(&mut app);
         let settle_at = async move {
             match retry {
                 Some((at, _)) => tokio::time::sleep_until(at.into()).await,
                 None => std::future::pending().await,
             }
         };
-        let Some((command, waiting)) = queues.next(settle_at).await else {
+        let command = tokio::select! {
+            biased;
+            command = queue.recv() => command,
+            () = settle_at => Some((Command::Settle, None)),
+            Some((turn, waiting)) = turns.recv() => Some((Command::Run(turn), Some(waiting))),
+        };
+        let Some((command, waiting)) = command else {
             return Stopped::Dropped;
         };
         // What was taken waits no more.
         drop(waiting);
         match command {
-            Command::Run(job) => attend(id, &mut queues, job(&mut app)).await,
+            Command::Run(job) => job(&mut app).await,
             Command::Receive(job) => {
                 // The turns that wait now go first: the read would end for them, and the host's
                 // next read could come before them each time.
-                for _ in 0..queues.waiting_turns() {
-                    let Some((turn, waiting)) = queues.turn() else {
+                for _ in 0..turns.len() {
+                    let Ok((turn, waiting)) = turns.try_recv() else {
                         break;
                     };
                     drop(waiting);
-                    attend(id, &mut queues, turn(&mut app)).await;
+                    turn(&mut app).await;
                 }
-                attend(id, &mut queues, job(&mut app)).await;
+                job(&mut app).await;
             }
             Command::Settle => {
                 queued.store(false, Ordering::SeqCst);
-                let settling = settle(&mut app, flights, &id);
-                let done = attend(id, &mut queues, settling).await;
+                let done = settle(&mut app, flights, &id).await;
                 retry = match (done, retry) {
                     (true, _) => None,
                     (false, Some((_, wait))) => {
@@ -724,14 +759,12 @@ async fn serve(
             Command::Shutdown(done) => return Stopped::Shutdown(done),
             Command::Leave => {
                 let confirmed = LeaveMode::Immediate(UserConfirmed::new());
-                let leaving = app.app_mut().leave(confirmed);
-                let mut left = attend(id, &mut queues, leaving).await;
+                let mut left = app.app_mut().leave(confirmed).await;
                 // This leave found that another copy took over, and stopped before it told the
                 // Dispatch anything. A paused app's own leave only deletes what this device
                 // holds, so the sign-out ends here and the other copy stays.
                 if matches!(left, Err(AppError::Refused(Refusal::Paused))) {
-                    let leaving = app.app_mut().leave(confirmed);
-                    left = attend(id, &mut queues, leaving).await;
+                    left = app.app_mut().leave(confirmed).await;
                 }
                 return Stopped::Left(match left {
                     Ok(LeaveReport::Done) => LeaveOutcome::Left,

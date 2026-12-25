@@ -8,8 +8,9 @@ const OWN: [u8; 32] = [2; 32];
 fn mark(settlement: u8, occurrence: u8) -> SettlementMark {
     SettlementMark {
         settlement: [settlement; 12],
-        kind: OccurrenceKind::OneTimeRequest,
+        kind: OccurrenceKind::OneTimeRequest.code(),
         occurrence: [occurrence; 8],
+        day: 20_454,
     }
 }
 

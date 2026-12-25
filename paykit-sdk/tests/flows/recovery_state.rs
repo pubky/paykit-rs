@@ -190,15 +190,10 @@ async fn refuse_current(family: Family, how: Damage) {
     )
     .await;
     let error = match family {
-        // Load checks the restore's durable verdict and bounds its block window.
-        Family::RestoreHold => result.expect_err("malformed restore hold was loaded"),
-        Family::MissedHold => {
-            let mut loaded = result.unwrap();
-            loaded.receive(None).await.unwrap();
-            loaded
-                .requests()
-                .await
-                .expect_err("malformed missed hold was read")
+        // Load checks the restore's durable verdict and bounds its block window, and starts
+        // the copy of the missed items' bound.
+        Family::RestoreHold | Family::MissedHold => {
+            result.expect_err("a malformed hold was loaded")
         }
         _ => result
             .unwrap()
@@ -836,7 +831,7 @@ async fn checkpoint_own_request(w: &World) -> (Paykit, Arc<dyn StateStore>, Stor
 async fn test_recovery_checkpoint_empty_waiting_after_reload_refused() {
     let w = World::new();
     let (mut shop, storage, original) = Box::pin(checkpoint_own_request(&w)).await;
-    let value = json!({"v": 8, "d": {"waiting": [], "restored_at_ms": w.clock.now_ms()}});
+    let value = json!({"v": 10, "d": {"waiting": [], "restored_at_ms": w.clock.now_ms()}});
     let bad = checkpoint_put(&mut shop, b"ro", &value).await;
     let mut shop = checkpoint_reload(&w, shop, storage).await;
     let error = shop

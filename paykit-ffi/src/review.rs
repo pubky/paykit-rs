@@ -75,6 +75,10 @@ pub struct PriorPaymentDoubt {
     pub before_loss: Option<ProviderLossBoundary>,
     /// Whether history continuity or the provider-loss boundary is unverified.
     pub unverified_history: bool,
+    /// This has no deadline and is old enough that the Dispatch may have deleted an earlier
+    /// claim of it: another of the user's apps may have settled it as paid without a proof,
+    /// and nothing would show it any more.
+    pub claim_deleted_by_age: bool,
 }
 /// The SDK refusal, including the exact quote, restored obligation or other evidence for review.
 #[derive(uniffi::Enum)]
@@ -200,8 +204,6 @@ pub enum RefusalKind {
         /// The 32-byte record key of the Allowance to confirm.
         record: Vec<u8>,
     },
-    /// A payee activity record lost credit history to a delete.
-    CreditHistoryLost,
     /// The obligation is paid: its claim is SETTLED, or its record holds the proof of a payment
     /// (Paykit spec 7.2).
     AlreadyPaid,
@@ -346,6 +348,7 @@ impl PaymentRefusal {
                         .before_loss
                         .map(|loss| ProviderLossBoundary::for_payment(d.obligation, loss)),
                     unverified_history: d.unverified_history,
+                    claim_deleted_by_age: d.claim_deleted_by_age,
                 }),
             },
             Refusal::LossChanged { decisive } => D::LossChanged {
@@ -402,7 +405,6 @@ impl PaymentRefusal {
             Refusal::AllowanceConfirmationNeeded { hold } => D::AllowanceConfirmationNeeded {
                 record: hold.record().into(),
             },
-            Refusal::CreditHistoryLost => D::CreditHistoryLost,
             Refusal::AlreadyPaid => D::AlreadyPaid,
             Refusal::BeingHandledByOtherWallet => D::BeingHandledByOtherWallet,
             Refusal::DeadlinePassed => D::DeadlinePassed,

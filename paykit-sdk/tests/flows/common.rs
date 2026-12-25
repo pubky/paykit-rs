@@ -19,7 +19,7 @@ use paykit_lib::{
 use paykit_lib::{Label, PaymentReference};
 use paykit_sdk::rail::FakeRail;
 use paykit_sdk::{AppScopes, Paykit, PaykitConfig, RequestDraft, RequestRef, RequestedScopes};
-use pubky_dispatch_client::app::RecordTarget;
+use pubky_dispatch_client::app::{PeerIdentity, RecordTarget};
 use pubky_dispatch_client::clock::{Clock, TestClock};
 use pubky_dispatch_client::store::{MemoryStore, StateStore};
 use pubky_dispatch_client::testing::{
@@ -294,7 +294,7 @@ pub async fn keep_sighting(
     let key = format!("jf/{}", attempt.to_text());
     let mut facts = match wallet.app().protocol_get("paykit", key.as_bytes()).await {
         Ok(Some(bytes)) => serde_json::from_slice(&bytes).unwrap(),
-        _ => serde_json::json!({ "v": 8, "d": {
+        _ => serde_json::json!({ "v": 10, "d": {
             "attempt_id": attempt.to_text(), "proof": null, "paid_at_ms": null,
             "proof_msg_id": null, "method_failed": false, "failed_on_claim": false, "ask_again": false,
             "paid_seen": null, "ledger_dropped": false,
@@ -440,15 +440,15 @@ pub struct World {
     pub competing: std::sync::Mutex<std::collections::BTreeMap<[u8; 32], Vec<u8>>>,
 }
 
-/// The host's timer in the tests: its sleep moves the test clock on and resolves at once.
+/// The host's timer in the tests: its sleep moves the test clock on and resolves once polled.
 pub struct TestTimer {
     pub clock: Arc<TestClock>,
 }
 
 impl paykit_sdk::Timer for TestTimer {
     fn sleep(&self, ms: u64) -> pubky_dispatch_client::transport::BoxFuture<'static, ()> {
-        self.clock.advance_ms(ms);
-        Box::pin(async {})
+        let clock = Arc::clone(&self.clock);
+        Box::pin(async move { clock.advance_ms(ms) })
     }
 }
 
@@ -748,6 +748,7 @@ pub fn store() -> Arc<dyn StateStore> {
 #[derive(Default)]
 pub struct FailingRecordReads {
     inner: MemoryStore,
+    duty_scans: std::sync::atomic::AtomicUsize,
     armed: std::sync::atomic::AtomicBool,
     /// Once set, the read of a held record that brings it to 1 fails, alone.
     countdown: std::sync::atomic::AtomicU64,
@@ -769,15 +770,21 @@ pub struct FailingRecordReads {
     failing_record_listing: std::sync::atomic::AtomicBool,
     /// A read of this key fails once, after the given number of reads of it pass.
     failing_get: std::sync::Mutex<Option<(Vec<u8>, u32)>>,
-    /// How many scans of the retained receipts (`rc/`) were made.
-    retained_scans: std::sync::atomic::AtomicUsize,
+    /// How many scans of the payment journal, or of one obligation's part of it, were started.
+    journal_scans: std::sync::atomic::AtomicUsize,
 }
 
 impl FailingRecordReads {
-    /// How many scans of the retained receipts (`rc/`) were made so far.
-    pub fn retained_scans(&self) -> usize {
-        self.retained_scans
-            .load(std::sync::atomic::Ordering::SeqCst)
+    /// Full listings of duty events started since the last count.
+    pub fn take_duty_scans(&self) -> usize {
+        self.duty_scans
+            .swap(0, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How many scans of the payment journal, whole or for one obligation, were started so far,
+    /// one read in pages as one.
+    pub fn journal_scans(&self) -> usize {
+        self.journal_scans.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn limit_next_record(&self, key: &[u8; 32]) {
@@ -919,8 +926,15 @@ impl StateStore for FailingRecordReads {
         limit: u32,
     ) -> Result<Vec<pubky_dispatch_client::store::KeyValue>, pubky_dispatch_client::error::StoreError>
     {
-        if prefix.ends_with(b"/rc/") {
-            self.retained_scans
+        if prefix == b"duty/" && after.is_none() {
+            self.duty_scans
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        // The whole journal, or the rows of one obligation's entries.
+        let of_journal = prefix == b"p/paykit/j/"
+            || prefix.starts_with(b"p/paykit/jo/") && prefix != b"p/paykit/jo/";
+        if of_journal && after.is_none() {
+            self.journal_scans
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         // The client lists a collection's records by their index (`recc/`), and all of them
@@ -1269,6 +1283,18 @@ pub fn recorded_settlement(
     Some(paykit_lib::records::RecordedSettlement::Named(id))
 }
 
+/// The copy of `peer`'s `identity.json` once its Homeserver was read if a read is due, or
+/// with `refresh`; its Dispatch isn't asked.
+pub async fn homeserver_copy(app: &mut Paykit, peer: &[u8; 32], refresh: bool) -> PeerIdentity {
+    let app = app.app_mut();
+    let mut lookup = app.begin_identity_lookup(peer, refresh).await.unwrap();
+    if lookup.identity.is_none() {
+        let answer = lookup.ask.unwrap().ask().await;
+        lookup = app.continue_identity_lookup(answer).await.unwrap();
+    }
+    lookup.identity.unwrap()
+}
+
 /// Bob sends alice a request from `shop`; alice's `wallets` receive it. Returns the request.
 pub async fn request_from(shop: &mut Paykit, alice: [u8; 32], draft: RequestDraft) -> RequestRef {
     let sent = shop.send_request(alice, draft).await.unwrap();
@@ -1383,7 +1409,7 @@ impl World {
                 (id.as_str().to_owned(), offered)
             })
             .collect();
-        let offer = serde_json::json!({ "v": 8, "d": {
+        let offer = serde_json::json!({ "v": 10, "d": {
             "recipient": self.alice_id(), "version": version, "expires": expires_at,
             "endpoints": endpoints,
         }});
@@ -1804,7 +1830,7 @@ pub async fn seed_marks(app: &mut Paykit, prefix: &str, n: usize, latest: u64) -
         let sender = [u8::try_from(i + 100).unwrap(); 32];
         let at = latest + u64::try_from(i).unwrap();
         let value = serde_json::json!({
-            "v": 8,
+            "v": 10,
             "d": {
                 "sender": pubky_dispatch_core::enc::b64(&sender),
                 "earliest_ms": at,

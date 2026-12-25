@@ -20,12 +20,13 @@ use super::ExecutorHistory;
 use crate::allowances::{
     allowance_target, bind_at, named_allowance, Consent, ConsentEnd, ConsentEntry, ConsentState,
 };
+use crate::divergent::Pause;
 use crate::journal::JournalEntry;
 use crate::marks::{DropMark, MarkFamily};
 use crate::pay::Handoff;
 use crate::records::KeptMessage;
 use crate::state::key;
-use crate::stored::BoundNote;
+use crate::stored::{parked_message, BoundNote};
 use crate::{AllowanceRole, AllowanceStatus, AllowanceView, Paykit, Refusal, Result};
 
 /// The original grant the atomic opening claim and ledger write were conditioned on.
@@ -486,8 +487,10 @@ impl AllowanceReservation {
         if record.manual_only {
             return Err(Refusal::ManualOnly.into());
         }
-        if (request.conversion.is_some() && !request.is_recurring())
-            || request.amount.asset != self.checked.terms.asset
+        // Conversion terms decide per endpoint, not for the request: one a rate prices is
+        // never paid under an Allowance, and one of the requested asset that none prices is,
+        // as in v0.1 (Paykit spec 7.2 step 1; `specs/payment-conversion.md`).
+        if request.amount.asset != self.checked.terms.asset
             || period_start
                 .map_or(record.allowance_id.as_ref(), |start| {
                     record.allowance_for(start)
@@ -546,10 +549,9 @@ impl AllowanceReservation {
         }
         if let Some(ids) = self.endpoints() {
             let pricing = crate::pay::Pricing::of_request(
-                &body.amount,
+                body,
                 *request,
                 None,
-                body.conversion.as_ref(),
                 pubky_dispatch_client::app::Initiator::Automatic,
             )
             .under_allowance();
@@ -579,9 +581,10 @@ impl AllowanceReservation {
     }
 
     /// Refused as already paid when this Allowance's ledger lists an attempt of
-    /// `obligation` this installation has seen paid ([`Paykit::paid_seen`]). Reading the
-    /// account inventory to build the reservation keeps a payment it shows made
-    /// ([`Paykit::saw_paid`]), which may be one the claim's check, read before, didn't yet
+    /// `obligation` this installation has seen paid ([`Paykit::paid_seen`]), or one its read
+    /// of the claim shows `done` ([`ReconciledLedger::shown_done`]). Reading the account
+    /// inventory to build the reservation keeps a payment it shows made
+    /// ([`Paykit::saw_paid`]). Either may be one the claim's check, read before, didn't yet
     /// see answered paid (Paykit spec 7.1, No new attempt once paid; 7.2, "a payment reported
     /// failed may still complete").
     ///
@@ -616,7 +619,11 @@ impl AllowanceReservation {
         if attempts.is_empty() {
             return Ok(());
         }
-        if seen_paid_for(obligation, &app.paid_seen_of(&attempts).await?)? {
+        if attempts
+            .iter()
+            .any(|id| self.checked.shown_done.contains(id))
+            || seen_paid_for(obligation, &app.paid_seen_of(&attempts).await?)?
+        {
             return Err(crate::Refusal::AlreadyPaid.into());
         }
         Ok(())
@@ -785,7 +792,10 @@ impl AllowanceReservation {
 
 impl Paykit {
     /// An incorporated reply supplies the exact application of this app's own
-    /// prepared write. Retain it before the first handoff or return from the outcome.
+    /// prepared write. Retain it before the first handoff or return from the outcome. The
+    /// answer proved the ledger and the claim of the batch, at the Allowance version the batch
+    /// is conditioned on, and the app holds all three: the service is read only where those
+    /// copies don't establish the write (Paykit spec 8.3, Last ledger version).
     pub(crate) async fn keep_executor_reply(
         &mut self,
         entry: &JournalEntry,
@@ -832,7 +842,7 @@ impl Paykit {
         else {
             return Ok(None);
         };
-        let Some(read) = self.app.read_claim(obligation).await? else {
+        let Some(read) = self.read_claim(obligation).await? else {
             return Ok(None);
         };
         let Some(application) = super::evidence::AppliedRecord::retained(
@@ -862,11 +872,15 @@ impl Paykit {
     }
 
     /// A verified current base may record an outcome together with the claim. An
-    /// unverifiable base grants no ledger write (Paykit spec 8.3).
+    /// unverifiable base grants no ledger write (Paykit spec 8.3). `held` takes the Allowance
+    /// and the ledger as this app holds them, where they are the ones it accepted last: the
+    /// write names both exact versions, so one that changed since is a `409 conflict`, never
+    /// written over, and the caller tries again without it.
     pub(crate) async fn executor_outcome(
         &mut self,
         entry: &JournalEntry,
         paid: bool,
+        held: bool,
         batch: OpBatch,
     ) -> Result<OpBatch> {
         let Some(under) = &entry.allowance else {
@@ -882,7 +896,7 @@ impl Paykit {
         // A payment the ledger's own lookups show made is kept as seen, with its proof, and
         // no `failed` goes into the ledger for it; the caller then writes nothing of the
         // failure (Paykit spec 7.2, "Failed means definitively not paid").
-        let base = Box::pin(self.executor_base(&key, LedgerRead::Outcome)).await;
+        let base = Box::pin(self.executor_base(&key, LedgerRead::Outcome { held })).await;
         let Some(mut checked) = base? else {
             return Ok(batch);
         };
@@ -950,17 +964,18 @@ impl Paykit {
         if self
             .executor_replies_pending(record, payee, &view.allowance_id, false)
             .await?
+            || self
+                .executor_reply_stored(payee, &view.allowance_id, false)
+                .await?
         {
             // A reply's mark can outlive its delivery: shown, not waited on.
             return Err(execution_held("a reply to the Allowance waits to be written").into());
         }
-        let target = ledger_target(payee, &view.allowance_id);
-        if self.pause_at(record).await?.blocks_automatic()
-            || self
-                .pause_at(&self.app.record_key(&target)?)
-                .await?
-                .blocks_automatic()
-        {
+        let ledger = self
+            .app
+            .record_key(&ledger_target(payee, &view.allowance_id))?;
+        let pauses = Box::pin(self.pauses_at(&[*record, ledger])).await?;
+        if pauses.into_iter().any(Pause::blocks_automatic) {
             return Err(Refusal::HeldForUser(crate::HeldForUserReason::HeldFromAutomatic).into());
         }
         let checked = Box::pin(self.paying_base(record, LedgerRead::Inventory))
@@ -976,9 +991,9 @@ impl Paykit {
     /// Whether a confirmed resume counted `entry`'s attempt, or another attempt of its
     /// obligation, spent: such an attempt is never handed off automatically again, by any
     /// kind of handoff, first, staged or repeated, and whatever the payment method declares
-    /// (Paykit spec 8.3, Resuming on confirmation). Read once from the app's own store, before
-    /// the reads every automatic handoff makes ([`Paykit::automatic_handoff_held`]); a
-    /// user's own payment by hand isn't held by it.
+    /// (Paykit spec 8.3, Resuming on confirmation). Read from the app's own store, for every
+    /// judgment of an automatic handoff ([`Paykit::judge_handoff`]); a user's own payment by
+    /// hand isn't held by it.
     pub(crate) async fn counted_by_a_resume(&self, entry: &JournalEntry) -> Result<bool> {
         let Some(under) = &entry.allowance else {
             return Ok(false);
@@ -1008,7 +1023,31 @@ impl Paykit {
         Ok(false)
     }
 
-    pub(crate) async fn executor_handoff_held(
+    /// The keys of the records of the Allowance `entry` was reserved under, and of its ledger:
+    /// none for a payment under no Allowance.
+    pub(crate) fn allowance_records(&self, entry: &JournalEntry) -> Result<Vec<[u8; 32]>> {
+        let Some(under) = &entry.allowance else {
+            return Ok(Vec::new());
+        };
+        let id = under.id()?;
+        Ok(vec![
+            self.app.record_key(&allowance_target(&entry.payee, &id))?,
+            self.app.record_key(&ledger_target(&entry.payee, &id))?,
+        ])
+    }
+
+    /// Read the Allowance `entry` was reserved under once for its handoff (Paykit spec 8.3,
+    /// "Executor"; 14, "Payment checks"), and whether the handoff is held already: a record
+    /// that can't be read or doesn't read pays nothing. A first handoff that ends a wait reads
+    /// it with the ledger and the payment method's account inventory ([`Paykit::paying_base`]),
+    /// which are judged here alone. What the record then allows is
+    /// [`Paykit::allowance_withholds`]'s to judge.
+    ///
+    /// # Errors
+    ///
+    /// As [`Paykit::allowance_withholds`], and [`Refusal::AlreadyPaid`] or
+    /// [`Refusal::NotAutomatic`] for an inventory that ends the wait; a wallet-wide stop.
+    pub(crate) async fn read_allowance_for_handoff(
         &mut self,
         entry: &JournalEntry,
         kind: Handoff,
@@ -1022,13 +1061,104 @@ impl Paykit {
         let id = under.id()?;
         let target = allowance_target(&entry.payee, &id);
         let key = self.app.record_key(&target)?;
-        let ledger_key = self.app.record_key(&ledger_target(&entry.payee, &id))?;
-        let (checked, _) = match self.current_executor_record(&target).await {
-            Ok(read) => read,
+        let renewed = matches!(
+            kind,
+            Handoff::First {
+                renewed: Some(_),
+                ..
+            }
+        );
+        // A first handoff that ends a wait reads the account inventory as the attempt's
+        // opening did, through the same reservation: an earlier attempt of the obligation it
+        // shows paid ends the wait, one it shows still pending holds it, whatever a lookup of
+        // that attempt answered, and an inventory that can't be read holds it (Paykit spec
+        // 7.1, No new attempt once paid; 7.2, "a payment reported failed may still complete").
+        let read = if renewed {
+            Box::pin(self.paying_base(&key, LedgerRead::Inventory)).await
+        } else {
+            self.current_executor_record(&target).await.map(|_| None)
+        };
+        let inventory = match read {
+            Ok(inventory) => inventory,
+            Err(error) => {
+                crate::pay::unless_stop(error)?;
+                if !renewed {
+                    return Ok(true);
+                }
+                None
+            }
+        };
+        let repeat = matches!(kind, Handoff::Repeat { .. });
+        if repeat && Box::pin(self.approved_opening(&key)).await?.is_none() {
+            return Ok(true);
+        }
+        // Judged first: an Allowance the read shows ended or conflicted ends the wait, and
+        // gives no inventory.
+        if renewed && Box::pin(self.allowance_withholds(entry, kind)).await? {
+            return Ok(true);
+        }
+        // Only a receive or a retry changes the entries stored, and none runs before the call.
+        if self
+            .executor_reply_stored(&entry.payee, &id, repeat)
+            .await?
+        {
+            return Ok(true);
+        }
+        let Some(checked) = inventory else {
+            return Ok(renewed);
+        };
+        let reservation = AllowanceReservation { key, id, checked };
+        match reservation.refuse_seen_paid(self, &entry.obligation).await {
+            Ok(()) => {}
+            Err(error @ crate::PaykitError::Refused(Refusal::AlreadyPaid)) => return Err(error),
             Err(error) => {
                 crate::pay::unless_stop(error)?;
                 return Ok(true);
             }
+        }
+        let own = entry.attempt()?;
+        if reservation
+            .refuse_pending_at_method(&entry.obligation, Some(&own))
+            .is_err()
+        {
+            return Ok(true);
+        }
+        match reservation.limits_hold_own(&own) {
+            Ok(()) => Ok(false),
+            // A limit no outcome or window frees ends the wait (Paykit spec 8.3).
+            Err(error @ crate::PaykitError::Refused(Refusal::NotAutomatic(_))) => Err(error),
+            Err(error) => {
+                crate::pay::unless_stop(error)?;
+                Ok(true)
+            }
+        }
+    }
+
+    /// Whether the Allowance `entry` was reserved under withholds its handoff, judged with no
+    /// read on the record [`Paykit::read_allowance_for_handoff`] left held and on what this
+    /// app keeps of it (Paykit spec 8.3, "Executor").
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::AllowanceConflicted`] or [`Refusal::AllowanceEnded`] for a first handoff
+    /// that ends a wait, on a record that shows it; a store failure.
+    pub(crate) async fn allowance_withholds(
+        &self,
+        entry: &JournalEntry,
+        kind: Handoff,
+    ) -> Result<bool> {
+        let Some(under) = &entry.allowance else {
+            return Ok(false);
+        };
+        if !self.holds("paykit_allowance_execute") {
+            return Ok(true);
+        }
+        let id = under.id()?;
+        let target = allowance_target(&entry.payee, &id);
+        let key = self.app.record_key(&target)?;
+        let ledger_key = self.app.record_key(&ledger_target(&entry.payee, &id))?;
+        let Some(checked) = self.executor_record_as_read(&target).await? else {
+            return Ok(true);
         };
         let repeat = matches!(kind, Handoff::Repeat { .. });
         if repeat {
@@ -1041,7 +1171,7 @@ impl Paykit {
             else {
                 return Ok(true);
             };
-            let Some(opening) = Box::pin(self.approved_opening(&key)).await? else {
+            let Some(opening) = Box::pin(self.approved_opening_held(&key)).await? else {
                 return Ok(true);
             };
             let Some(original) = history
@@ -1101,65 +1231,17 @@ impl Paykit {
             }
             return Ok(true);
         }
-        if self.pause_at(&key).await?.blocks_automatic()
-            || self.pause_at(&ledger_key).await?.blocks_automatic()
+        Ok(self.pause_seen(&key).await?.blocks_automatic()
+            || self.pause_seen(&ledger_key).await?.blocks_automatic()
             || self
                 .executor_replies_pending(&key, &entry.payee, &id, repeat)
-                .await?
-        {
-            return Ok(true);
-        }
-        if !matches!(
-            kind,
-            Handoff::First {
-                renewed: Some(_),
-                ..
-            }
-        ) {
-            return Ok(false);
-        }
-        // A first handoff that ends a wait reads the account inventory as the attempt's
-        // opening did, through the same reservation: an earlier attempt of the obligation it
-        // shows paid ends the wait, one it shows still pending holds it, whatever a lookup of
-        // that attempt answered, and an inventory that can't be read holds it (Paykit spec
-        // 7.1, No new attempt once paid; 7.2, "a payment reported failed may still complete").
-        let checked = match Box::pin(self.paying_base(&key, LedgerRead::Inventory)).await {
-            Ok(Some(checked)) => checked,
-            Ok(None) => return Ok(true),
-            Err(error) => {
-                crate::pay::unless_stop(error)?;
-                return Ok(true);
-            }
-        };
-        let reservation = AllowanceReservation { key, id, checked };
-        match reservation.refuse_seen_paid(self, &entry.obligation).await {
-            Ok(()) => {}
-            Err(error @ crate::PaykitError::Refused(Refusal::AlreadyPaid)) => return Err(error),
-            Err(error) => {
-                crate::pay::unless_stop(error)?;
-                return Ok(true);
-            }
-        }
-        let own = entry.attempt()?;
-        if reservation
-            .refuse_pending_at_method(&entry.obligation, Some(&own))
-            .is_err()
-        {
-            return Ok(true);
-        }
-        match reservation.limits_hold_own(&own) {
-            Ok(()) => Ok(false),
-            // A limit no outcome or window frees ends the wait (Paykit spec 8.3).
-            Err(error @ crate::PaykitError::Refused(Refusal::NotAutomatic(_))) => Err(error),
-            Err(error) => {
-                crate::pay::unless_stop(error)?;
-                Ok(true)
-            }
-        }
+                .await?)
     }
 
+    /// Whether this app keeps a reply of `peer`'s to the Allowance `id` at `record` it hasn't
+    /// taken yet, which holds an executor; for a `repeat`, only one that ends it.
     async fn executor_replies_pending(
-        &mut self,
+        &self,
         record: &[u8; 32],
         peer: &[u8; 32],
         id: &AllowanceId,
@@ -1172,13 +1254,11 @@ impl Paykit {
         {
             return Ok(true);
         }
-        let holds =
-            |kind: Kind| !repeat || matches!(kind, Kind::AllowanceEnd | Kind::AllowanceRejection);
         for (_, value) in self
             .local_scan::<KeptMessage>(&key::kept_reply(peer, record, ""))
             .await?
         {
-            if holds(value.stored(&self.identity())?.body().kind()) {
+            if holds_executor(value.stored(&self.identity())?.body().kind(), repeat) {
                 return Ok(true);
             }
         }
@@ -1186,20 +1266,45 @@ impl Paykit {
         for (_, BoundNote { note, message }) in self.local_scan(&notes).await? {
             if !note.placed
                 && named_allowance(message.body()) == Some(id)
-                && holds(message.body().kind())
+                && holds_executor(message.body().kind(), repeat)
             {
                 return Ok(true);
             }
         }
+        Ok(false)
+    }
+
+    /// [`Paykit::executor_replies_pending`] for the entries the client stored and hasn't
+    /// admitted: one of `peer`'s whose Allowance or kind can't be told holds too.
+    ///
+    /// Every caller asks [`Paykit::unjudged_message`] first, which holds for a message of
+    /// `peer` whose sender couldn't be checked or that doesn't read (Paykit spec 8.1,
+    /// "Messages not judged yet").
+    async fn executor_reply_stored(
+        &mut self,
+        peer: &[u8; 32],
+        id: &AllowanceId,
+        repeat: bool,
+    ) -> Result<bool> {
+        let own = self.identity();
         for info in self.app.parked_entries().await? {
+            // One of `peer`'s that doesn't read holds in `unjudged_message` already.
             if !info.readable {
-                return Ok(true);
+                continue;
             }
             let Some(parked) = self.app.parked_entry(info.stored_id).await? else {
                 continue;
             };
-            if parked.sender == *peer
-                && parked.message.as_ref().is_none_or(|m| {
+            if parked.sender != *peer {
+                continue;
+            }
+            let waits = match parked_message(&parked, &own) {
+                Some(message) => {
+                    named_allowance(message.body()) == Some(id)
+                        && holds_executor(message.body().kind(), repeat)
+                }
+                // Which Allowance it names can't be told: any may be the one.
+                None => parked.message.as_ref().is_none_or(|m| {
                     [
                         Kind::AllowanceProposal,
                         Kind::AllowanceAcceptance,
@@ -1207,9 +1312,10 @@ impl Paykit {
                         Kind::AllowanceEnd,
                     ]
                     .into_iter()
-                    .any(|kind| m.kind == kind.as_str() && holds(kind))
-                })
-            {
+                    .any(|kind| m.kind == kind.as_str() && holds_executor(kind, repeat))
+                }),
+            };
+            if waits {
                 return Ok(true);
             }
         }
@@ -1217,9 +1323,153 @@ impl Paykit {
     }
 }
 
+/// Whether a reply of `kind` not taken yet holds an executor's handoff: any reply to its
+/// Allowance, or, for a `repeat`, only one that ends it.
+fn holds_executor(kind: Kind, repeat: bool) -> bool {
+    !repeat || matches!(kind, Kind::AllowanceEnd | Kind::AllowanceRejection)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The transition proof of the write of the ledger `app` holds, as the answer of its batch
+    /// gave it.
+    async fn ledger_proof(
+        app: &Paykit,
+        ledger: &[u8; 32],
+    ) -> pubky_dispatch_core::chain::TransitionProof {
+        use pubky_dispatch_core::chain::TransitionProof;
+        let held = app.app().shared_record(ledger).await.unwrap().unwrap();
+        let name = pubky_dispatch_core::enc::b64(ledger);
+        let own = app.app().own_identity();
+        let service = own.service_key_of(held.version.generation).unwrap();
+        let evidence = app.app().shared_evidence().await.unwrap();
+        let proofs = evidence.ops.iter().filter_map(|kept| kept.proof.as_ref());
+        proofs
+            .filter_map(|proof| TransitionProof::verify(proof, &service, &app.identity()).ok())
+            .find(|proof| {
+                proof.body().object == name
+                    && proof
+                        .record_revision()
+                        .is_ok_and(|revision| revision.seq == held.version.version)
+            })
+            .expect("the ledger's write is kept with its proof")
+    }
+
+    #[tokio::test]
+    async fn test_spend_keeps_only_the_exact_ledger_its_own_batch_wrote() {
+        // The reservation's batch proves the ledger the app holds: it is kept with no request.
+        // Then another installation reserves for a payment of its own, and this app reads and
+        // accepts that ledger: the copy held is later than the batch's write, valid in itself, and
+        // still never taken for it.
+        use std::sync::Arc;
+
+        use crate::rail::{Behaviour, FakeRail};
+        use crate::testkit::Dispatches;
+        use crate::{AppScopes, UserConfirmed};
+
+        let w = Dispatches::new();
+        let scopes = AppScopes::new().allowance_execute().build().unwrap();
+        let mut payer = Box::pin(w.join(&w.alice, "wallet", scopes)).await;
+        let rail = Arc::new(FakeRail::with_clock(w.clock.clone()));
+        rail.set_history_payer(payer.identity());
+        payer.rail = rail.clone();
+        let scopes = AppScopes::new().allowance().request().build().unwrap();
+        let mut shop = Box::pin(w.join(&w.bob, "shop", scopes)).await;
+        payer.app_mut().invite(&shop.identity()).await.unwrap();
+        shop.app_mut().invite(&payer.identity()).await.unwrap();
+        let terms = paykit_lib::allowances::AllowanceTerms::from_json(&serde_json::json!({
+            "asset": "btc", "lifetime_amount_limit": "100", "period_limits": [],
+            "per_payment_amount": null, "active_from": null, "expires_at": null,
+            "allowed_payment_endpoint_identifiers": null
+        }))
+        .unwrap();
+        let confirmed = UserConfirmed::new();
+        Box::pin(payer.propose_executable_allowance(shop.identity(), terms, confirmed))
+            .await
+            .unwrap();
+        Box::pin(shop.receive(None)).await.unwrap();
+        let offer = shop.allowances().await.unwrap().entries.pop().unwrap();
+        Box::pin(shop.accept_allowance(&offer.record))
+            .await
+            .unwrap();
+        Box::pin(payer.receive(None)).await.unwrap();
+        let allowance = payer.allowances().await.unwrap().entries.pop().unwrap();
+        Box::pin(payer.resume_allowance_executor(&allowance.record))
+            .await
+            .unwrap();
+        let mut requests = Vec::new();
+        for (value, reference) in [("7", "order-1"), ("3", "order-2")] {
+            let endpoint = paykit_lib::PaymentEndpointIdentifier::new("btc-lightning-bolt11");
+            let payload = paykit_lib::PaymentEndpointPayload::new("lnbc1invoice");
+            let draft = crate::requests::RequestDraft::new(
+                paykit_lib::PaymentAmount {
+                    value: paykit_lib::Decimal::new(value).unwrap(),
+                    asset: paykit_lib::Asset::new("btc").unwrap(),
+                },
+                paykit_lib::PaymentReference::new(reference).unwrap(),
+                paykit_lib::bodies::RequestDestination::Endpoints(
+                    [(endpoint.unwrap(), payload.unwrap())].into(),
+                ),
+            );
+            let sent = Box::pin(shop.send_request(payer.identity(), draft)).await;
+            requests.push(sent.unwrap().request.unwrap());
+        }
+        Box::pin(payer.receive(None)).await.unwrap();
+        rail.next(Behaviour::Hang);
+        let paid = Box::pin(payer.pay_under_allowance(&requests[0], &allowance.record)).await;
+        let attempt = paid.outcome.unwrap().attempt_id();
+
+        let entry = payer.journal_entry(&attempt).await.unwrap().unwrap();
+        let id = entry.allowance.as_ref().unwrap().id().unwrap();
+        let target = ledger_target(&entry.payee, &id);
+        let ledger = payer.app().record_key(&target).unwrap();
+        let written = ledger_proof(&payer, &ledger).await;
+        let sent = w.log().len();
+        let proofs = std::slice::from_ref(&written);
+        assert!(Box::pin(payer.keep_executor_reply(&entry, proofs))
+            .await
+            .unwrap());
+        assert_eq!(w.log().len(), sent);
+
+        let mut other = Box::pin(w.restored(&w.alice, &mut payer)).await;
+        for _ in 0..8 {
+            Box::pin(other.receive(None)).await.unwrap();
+            // Refused while the restored wallet still lists its records.
+            let _ = Box::pin(other.reconcile()).await;
+            if Box::pin(other.finish_reconcile()).await.unwrap() != crate::ReconcileFinish::Later {
+                break;
+            }
+        }
+        Box::pin(other.resume_allowance_executor(&allowance.record))
+            .await
+            .unwrap();
+        let hold = other.allowance(&allowance.record).await.unwrap().hold;
+        Box::pin(other.confirm_allowance_executor(&hold, UserConfirmed::new()))
+            .await
+            .unwrap();
+        // As the devices of one app share their receive keys, so neither pauses.
+        let keys = other.app().device_keys();
+        payer.app_mut().take_device_keys(keys).await.unwrap();
+        w.clock.advance_ms(60_001);
+        Box::pin(other.receive(None)).await.unwrap();
+        if let Some(held) = other.request(&requests[1]).await.unwrap().held {
+            Box::pin(other.confirm_possibly_cancelled(&requests[1], &held, UserConfirmed::new()))
+                .await
+                .unwrap();
+        }
+        rail.next(Behaviour::Hang);
+        let theirs = Box::pin(other.pay_under_allowance(&requests[1], &allowance.record)).await;
+        assert!(theirs.outcome.is_ok(), "{theirs:?}");
+        let usage = Box::pin(payer.reconcile_allowance(&allowance.record)).await;
+        assert_eq!(usage.unwrap().unwrap().lifetime().as_str(), "10");
+        let later = ledger_proof(&payer, &ledger).await;
+        assert!(later.record_revision().unwrap().seq > written.record_revision().unwrap().seq);
+        assert!(!Box::pin(payer.keep_executor_reply(&entry, proofs))
+            .await
+            .unwrap());
+    }
 
     #[test]
     fn test_spend_seen_paid_for_its_obligation_and_refuses_another() {

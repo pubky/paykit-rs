@@ -24,11 +24,12 @@ func checkAppApproval(fixture: CheckoutFixture) async throws {
     let clientKey = Data(repeating: 8, count: 32)
     let signIn = Data(repeating: 9, count: 32)
     let owner = WalletEnrollment(store: store)
-    let record = try await owner.beginEnrollment(reference: reference).appRecordPath
-    let paths = record + ":rw,/pub/pubky.app/files/:rw,/priv/social/v1/_migrated.json:r"
+    let scopes = WalletScopes(pay: true)
+    let begun = try await owner.beginEnrollment(reference: reference, scopes: scopes)
+    let paths = begun.capabilities + ",/pub/pubky.app/files/:rw,/priv/social/v1/_migrated.json:r"
     let request = try await owner.prepareEnrollment(
         reference: reference, clientId: "wallet.example", clientKey: clientKey, capabilities: paths,
-        authSecret: signIn, scopes: WalletScopes(pay: true))
+        authSecret: signIn, scopes: scopes)
     let own = try await host.approveOwnEnrollment(
         identitySecret: identity, dispatchOrigin: owned.dispatchOrigin(), signedRequest: request.signedRequest,
         clientId: "wallet.example", clientKey: clientKey, capabilities: paths, authSecret: signIn)

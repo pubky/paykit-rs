@@ -385,7 +385,12 @@ impl Paykit {
     /// Project a verified pending proposal at its canonical Allowance key. A retained
     /// conflict still shows the original terms until its pending lifetime ends. The records
     /// no view shows are told beside the views ([`PendingViews`]).
-    pub(super) async fn pending_views(&self, wanted: Option<&[u8; 32]>) -> Result<PendingViews> {
+    /// `stops` holds the stops where a list read them.
+    pub(super) async fn pending_views(
+        &self,
+        wanted: Option<&[u8; 32]>,
+        stops: Option<&super::AllowanceStops>,
+    ) -> Result<PendingViews> {
         let mut by_key = BTreeMap::new();
         for (_, stop) in self
             .local_scan::<PendingConflict>(key::PENDING_CONFLICTS)
@@ -429,14 +434,14 @@ impl Paykit {
             let unresolved = self.unresolved_allowance(&pending_key).await?
                 || self.unresolved_allowance(&permanent).await?;
             let status = if conflicted
-                || self.conflict_kept(&permanent).await?
+                || self.conflict_kept_with(stops, &permanent).await?
                 || (!unresolved
                     && self
                         .competing_proposal_owed(&pending, &pending_key, &permanent)
                         .await?)
             {
                 AllowanceStatus::Conflicted
-            } else if self.allowance_stopped(&permanent).await? {
+            } else if self.allowance_stopped_with(stops, &permanent).await? {
                 AllowanceStatus::Ended
             } else {
                 AllowanceStatus::Proposed
@@ -1438,6 +1443,8 @@ mod tests {
     /// A pending record whose value waits for its scope key.
     fn sealed_record() -> SharedRecord {
         SharedRecord {
+            may_be_deleted: false,
+            deleted: false,
             key: [4; 32],
             collection: Collection::AllowanceProposals.name().into(),
             policy: Collection::AllowanceProposals.fixed_policy(),

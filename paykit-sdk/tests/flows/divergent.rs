@@ -26,23 +26,74 @@ use crate::common::{
     btc, draft, endpoint, list_version, request_from, store, FinishRestore, World, HOUR_MS,
 };
 
+/// The row the client writes for `value`, at the version of its store.
+pub(crate) fn client_row(value: serde_json::Value) -> Vec<u8> {
+    let version = pubky_dispatch_client::app::SCHEMA_VERSION;
+    serde_json::to_vec(&serde_json::json!({ "v": version, "d": value })).unwrap()
+}
+
 /// Set (`on`) or clear the client's flag that the latest view of `record` shows it divergent,
 /// in the namespace of `app` on `store`.
 pub fn set_divergent(store: &Arc<dyn StateStore>, app: &Paykit, record: &[u8; 32], on: bool) {
-    let ns = pubky_dispatch_client::store::client_namespace(&app.app_id());
+    set_divergent_for(store, &app.app_id(), record, on);
+}
+
+/// [`set_divergent`], in the namespace of the app `app_id`.
+pub(crate) fn set_divergent_for(
+    store: &Arc<dyn StateStore>,
+    app_id: &[u8; 16],
+    record: &[u8; 32],
+    on: bool,
+) {
+    let ns = pubky_dispatch_client::store::client_namespace(app_id);
     let key = format!("rcdiv/{}", pubky_dispatch_core::enc::b64(record));
     let mut batch = WriteBatch::new();
     if on {
         batch
-            .put(&ns, key.into_bytes(), br#"{"v":3,"d":null}"#.to_vec())
+            .put(&ns, key.into_bytes(), client_row(().into()))
             .unwrap();
+        needs_care(store, app_id, record);
     } else {
         batch.delete(&ns, key.into_bytes()).unwrap();
     }
     store.commit(batch).unwrap();
 }
 
-/// Change the row the client of the app `app_id` keeps of `record` on `store`.
+/// List `record` among those needing care in the namespace of the app `app_id` on `store`
+/// (`rcare/<collection>/<key>` and their number), as the client does with a view that shows
+/// it divergent or a value that doesn't open. It stays listed until the client hands a value
+/// of it to its protocol again. One the app doesn't hold is never listed.
+pub(crate) fn needs_care(store: &Arc<dyn StateStore>, app_id: &[u8; 16], record: &[u8; 32]) {
+    let ns = pubky_dispatch_client::store::client_namespace(app_id);
+    let name = pubky_dispatch_core::enc::b64(record);
+    let index = store.scan(&ns, b"recc/", None, u32::MAX).unwrap();
+    let Some(listed_at) = index.iter().find_map(|(key, _)| {
+        let key = std::str::from_utf8(key).unwrap();
+        let collection = key.strip_suffix(name.as_str())?;
+        collection.strip_prefix("recc/")
+    }) else {
+        return;
+    };
+    let list = format!("rcare/{}", listed_at.trim_end_matches('/'));
+    let row = format!("{list}/{name}").into_bytes();
+    if store.get(&ns, &row).unwrap().is_some() {
+        return;
+    }
+    let count = store.get(&ns, list.as_bytes()).unwrap().map_or(0, |held| {
+        serde_json::from_slice::<serde_json::Value>(&held).unwrap()["d"]
+            .as_u64()
+            .unwrap()
+    });
+    let mut batch = WriteBatch::new();
+    batch.put(&ns, row, client_row(().into())).unwrap();
+    batch
+        .put(&ns, list.into_bytes(), client_row((count + 1).into()))
+        .unwrap();
+    store.commit(batch).unwrap();
+}
+
+/// Change the row the client of the app `app_id` keeps of `record` on `store` to one that
+/// needs care.
 pub(crate) fn edit_held(
     store: &Arc<dyn StateStore>,
     app_id: &[u8; 16],
@@ -59,6 +110,7 @@ pub(crate) fn edit_held(
         .put(&ns, key, serde_json::to_vec(&row).unwrap())
         .unwrap();
     store.commit(batch).unwrap();
+    needs_care(store, app_id, record);
 }
 
 /// Confirm `record` as the app shows it now ([`Paykit::divergent_records`]), as a host does
@@ -74,7 +126,7 @@ pub async fn confirm(app: &mut Paykit, record: &[u8; 32]) -> paykit_sdk::Result<
 }
 
 /// The divergent records a refusal names, as `(record, paused, divergent)`.
-fn refused_records(error: &paykit_sdk::PaykitError) -> Vec<([u8; 32], bool, bool)> {
+pub(crate) fn refused_records(error: &paykit_sdk::PaykitError) -> Vec<([u8; 32], bool, bool)> {
     match error.refusal() {
         Some(Refusal::Divergent { records }) => records
             .iter()
@@ -1103,7 +1155,7 @@ async fn test_divergent_kept_value_that_doesnt_read_holds_the_new_message() {
 /// The payee's kept messages over its divergent record: the shop's record of a request
 /// alice pays, with the client's flag set before her acceptance and proof come. Returns the
 /// shop's store, the shop, alice's wallet, the request and the record.
-async fn kept_at_the_shop(
+pub(crate) async fn kept_at_the_shop(
     w: &World,
 ) -> (Arc<dyn StateStore>, Paykit, Paykit, RequestRef, [u8; 32]) {
     let base = store();
@@ -1245,6 +1297,52 @@ async fn test_divergent_users_done_waits_for_the_confirmation_once_the_view_clea
     assert_eq!(refused_records(&refused), vec![(record, true, false)]);
     confirm(&mut wallet, &record).await.unwrap();
     done(&mut wallet).await.unwrap();
+}
+
+#[tokio::test]
+async fn test_divergent_users_done_of_a_billing_period_waits_on_either_record() {
+    // The user's `done` on a Billing Period goes by the period's record and by its request's:
+    // it waits while either is divergent, with nothing written, and goes once the user
+    // confirmed it (Paykit spec 6, 7.3).
+    use crate::period_payments::{by_user, january, monthly, subscribed_to};
+    for on_the_request in [false, true] {
+        let w = World::new();
+        let base = store();
+        let mut wallet = w.wallet_on("wallet", Arc::clone(&base)).await;
+        let mut shop = w.shop().await;
+        let (request, _) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
+        w.rail.next(Behaviour::Hang);
+        let paid = by_user(&mut wallet, &request, january(), PayOptions::default()).await;
+        let attempt_id = paid.unwrap().attempt_id();
+        let obligation = wallet.payments().await.unwrap()[0].obligation;
+        let shown = wallet.request(&request).await.unwrap();
+        let record = if on_the_request {
+            shown.record
+        } else {
+            shown.periods[0].record
+        };
+        let done = async |wallet: &mut Paykit| {
+            wallet
+                .resolve_attempt(
+                    &obligation,
+                    attempt_id,
+                    paykit_sdk::Resolution::Done,
+                    UserConfirmed::new(),
+                )
+                .await
+        };
+        let shown_paid = async |wallet: &Paykit| {
+            let shown = wallet.request(&request).await.unwrap();
+            shown.periods[0].paid
+        };
+        set_divergent(&base, &wallet, &record, true);
+        let refused = done(&mut wallet).await.unwrap_err();
+        assert_eq!(refused_records(&refused), vec![(record, true, true)]);
+        assert!(!shown_paid(&wallet).await, "request: {on_the_request}");
+        confirm(&mut wallet, &record).await.unwrap();
+        done(&mut wallet).await.unwrap();
+        assert!(shown_paid(&wallet).await, "request: {on_the_request}");
+    }
 }
 
 #[tokio::test]

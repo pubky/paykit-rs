@@ -418,9 +418,19 @@ async fn test_payee_receipt_a_misplaced_custom_receipt_does_not_count_as_credit(
         .unwrap()
         .is_empty());
     // The permanent mark belongs to the original credit. The misplaced receipt
-    // neither supplies its missing signed receipt nor authorizes another credit.
+    // neither supplies its missing signed receipt nor authorizes another credit, and the
+    // host is told that the record shows none.
     let before = w.record_writes(&w.bob, &key);
-    assert_eq!(installed.confirm_payment(&key).await.unwrap(), None);
+    let refused = installed.confirm_payment(&key).await.unwrap_err();
+    assert!(
+        matches!(
+            refused.refusal(),
+            Some(paykit_sdk::Refusal::HeldForUser(
+                paykit_sdk::HeldForUserReason::RecordUnreadable(_)
+            ))
+        ),
+        "{refused:?}"
+    );
     let buckets = installed
         .app()
         .records_of(Collection::Settlements.name())

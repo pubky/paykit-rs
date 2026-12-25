@@ -5,6 +5,7 @@
 // real app's store must be synchronous, encrypted, atomic and durable, and
 // exclude other processes' writers too; see the package README, "The store".
 import {
+  StorageError,
   StoreEntry,
   StoreWrite_Tags,
   type StoreWrite,
@@ -149,5 +150,17 @@ export class InMemoryWalletStore implements WalletStore {
       }
     }
     return true;
+  }
+}
+
+/** A store whose reads can be made to fail with its own declared error. */
+export class UnreadableStore extends InMemoryWalletStore {
+  unreadable = false;
+
+  get(namespace: string, key: ArrayBuffer): ArrayBuffer | undefined {
+    if (this.unreadable) {
+      throw new StorageError.Unavailable();
+    }
+    return super.get(namespace, key);
   }
 }

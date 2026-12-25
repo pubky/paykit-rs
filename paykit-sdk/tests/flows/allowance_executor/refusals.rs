@@ -971,21 +971,102 @@ async fn test_allowance_refusals_the_allowee_resuming_execution_is_usage() {
     );
 }
 
+/// A one-time request of bob's for `value` btc to `endpoints`, with `rates` as its fixed rates.
+fn with_rates(now: u64, value: &str, endpoints: &[&str], rates: &[(&str, &str)]) -> RequestDraft {
+    let endpoints = endpoints
+        .iter()
+        .map(|id| {
+            let payload = PaymentEndpointPayload::new(&format!("{id}-destination"));
+            (endpoint(id), payload.unwrap())
+        })
+        .collect();
+    let rates = rates
+        .iter()
+        .map(|(asset, rate)| {
+            paykit_lib::Rate::new(Asset::new(asset).unwrap(), Decimal::new(rate).unwrap()).unwrap()
+        })
+        .collect();
+    let mut draft = draft(value, now).with_conversion(paykit_lib::bodies::Conversion::Fixed(rates));
+    draft.destination = RequestDestination::Endpoints(endpoints);
+    draft
+}
+
 #[tokio::test]
-async fn test_allowance_refusals_one_time_conversion_is_not_automatic() {
+async fn test_allowance_pays_the_endpoint_no_rate_prices_beside_priced_ones() {
+    // The request asks for btc, the Allowance's asset, and also takes usd at its rate. The
+    // executor pays the btc endpoint exactly what is asked and counts that amount (Paykit spec
+    // 7.2 step 1, 8.3). An installation restored from a backup older than the payment counts
+    // it the same.
     let (w, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), terms())).await;
     w.rail.set_history_payer(payer.identity());
-    let rate =
-        paykit_lib::Rate::new(Asset::new("btc").unwrap(), Decimal::new("1").unwrap()).unwrap();
-    let priced = draft("1", w.clock.now_ms())
-        .with_conversion(paykit_lib::bodies::Conversion::Fixed(vec![rate]));
-    let request = Box::pin(request_from(&mut shop, w.alice_id(), priced)).await;
+    let backup = Box::pin(payer.backup()).await.unwrap();
+    let draft = with_rates(
+        w.clock.now_ms(),
+        "2",
+        &["usd-ach-account", "btc-lightning-bolt11"],
+        &[("usd", "60000")],
+    );
+    let request = Box::pin(request_from(&mut shop, w.alice_id(), draft)).await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    let result = Box::pin(payer.pay_under_allowance(&request, &key)).await;
+    let PayOutcome::Paid { attempt_id, .. } = result.outcome.unwrap() else {
+        panic!("not paid");
+    };
+    let asked = PaymentAmount {
+        value: Decimal::new("2").unwrap(),
+        asset: Asset::new("btc").unwrap(),
+    };
+    assert_eq!(w.rail.paid_amount(&attempt_id), Some(asked));
+    let payment = payer.payments().await.unwrap().remove(0);
+    assert_eq!(payment.rate, None);
+    assert_eq!(super::resume::lifetime(&mut payer, &key).await, "2");
+    Box::pin(shop.receive(None)).await.unwrap();
+    Box::pin(payer.receive(None)).await.unwrap();
+
+    let mut restored = Box::pin(super::resume::restored_from(&w, &backup)).await;
+    let offer = super::resume::offered(&mut restored, &key).await;
+    assert_eq!(offer.usage.lifetime().as_str(), "2");
+    let resumed = restored.confirm_allowance_resume(&offer, UserConfirmed::new());
+    assert_eq!(
+        Box::pin(resumed).await.unwrap(),
+        paykit_sdk::ResumeOutcome::Resumed
+    );
+    assert_eq!(super::resume::lifetime(&mut restored, &key).await, "2");
+    assert_eq!(w.rail.executions(&attempt_id), 1);
+}
+
+#[tokio::test]
+async fn test_allowance_refusals_only_priced_endpoints_are_paid_by_hand() {
+    // A rate prices each endpoint of the request, one in the Allowance's own asset included:
+    // an Allowance never pays at a rate, and the user still can (Paykit spec 7.2 step 1, 8.3).
+    let (w, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), terms())).await;
+    w.rail.set_history_payer(payer.identity());
+    let draft = with_rates(
+        w.clock.now_ms(),
+        "1",
+        &["usd-ach-account", "btc-lightning-bolt11"],
+        &[("usd", "60000"), ("btc", "1")],
+    );
+    let request = Box::pin(request_from(&mut shop, w.alice_id(), draft)).await;
     Box::pin(payer.receive(None)).await.unwrap();
     assert_eq!(
         refused(Box::pin(payer.pay_under_allowance(&request, &key)).await),
-        Refusal::NotAutomatic("the request does not qualify under this Allowance".into())
+        Refusal::UnsupportedEndpoint(
+            "Paykit spec 8.3: an Allowance cannot pay at a rate, so its user pays by hand".into()
+        )
     );
     assert!(w.rail.all_executions().is_empty());
+    assert!(payer.payments().await.unwrap().is_empty());
+    let by_hand = Box::pin(payer.pay_request(&request, PayOptions::default())).await;
+    let Refusal::PricedByRate { payment } = refused(by_hand) else {
+        panic!("not shown to its user with its price");
+    };
+    let options = PayOptions::default().with_rate_authorized(*payment);
+    let paid = Box::pin(payer.pay_request(&request, options)).await;
+    assert!(
+        matches!(paid.outcome, Ok(PayOutcome::Paid { .. })),
+        "{paid:?}"
+    );
 }
 
 #[tokio::test]
@@ -1310,7 +1391,7 @@ async fn test_allowance_refusals_missed_mark_waits_with_its_reason() {
             "paykit",
             &[LocalWrite::Put {
                 key: b"mc".to_vec(),
-                value: br#"{"v":8,"d":true}"#.to_vec(),
+                value: br#"{"v":10,"d":true}"#.to_vec(),
             }],
         )
         .await
@@ -1444,7 +1525,7 @@ impl HoldOnLanding {
         out.put(
             &ns,
             b"p/paykit/he".to_vec(),
-            format!(r#"{{"v":8,"d":"{epoch}"}}"#),
+            format!(r#"{{"v":10,"d":"{epoch}"}}"#),
         )
         .unwrap();
         out
@@ -1646,7 +1727,7 @@ async fn test_allowance_refusals_removal_comes_before_a_missed_mark() {
             "paykit",
             &[LocalWrite::Put {
                 key: b"mc".to_vec(),
-                value: br#"{"v":8,"d":true}"#.to_vec(),
+                value: br#"{"v":10,"d":true}"#.to_vec(),
             }],
         )
         .await

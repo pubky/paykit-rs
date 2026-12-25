@@ -55,6 +55,7 @@ fn test_payment_refusals_keep_policy_evidence_and_the_original_attempt_failure()
     doubt.obligation = [9; 32];
     doubt.step = Some(4);
     doubt.next_possibly_duplicate = true;
+    doubt.claim_deleted_by_age = true;
     doubt.pending_at_method = vec![paykit_lib::AttemptId::from_bytes([3; 16])];
     doubt.other_app_failed = vec![paykit_lib::AttemptId::from_bytes([5; 16])];
     for prior in [None, Some(Box::new(doubt))] {
@@ -71,6 +72,7 @@ fn test_payment_refusals_keep_policy_evidence_and_the_original_attempt_failure()
             assert_eq!(doubt.obligation, [9; 32]);
             assert_eq!(doubt.step, Some(4));
             assert!(doubt.next_possibly_duplicate);
+            assert!(doubt.claim_deleted_by_age);
             assert_eq!(
                 doubt.pending_at_method,
                 vec![paykit_lib::AttemptId::from_bytes([3; 16]).to_text()]
@@ -515,6 +517,7 @@ fn every_refusal_kind() -> Vec<RefusalKind> {
                 early_pin: false,
                 before_loss: None,
                 unverified_history: false,
+                claim_deleted_by_age: false,
             }),
         },
         RefusalKind::LossChanged { boundary: None },
@@ -562,7 +565,6 @@ fn every_refusal_kind() -> Vec<RefusalKind> {
         RefusalKind::AllowanceConfirmationNeeded {
             record: vec![0; 32],
         },
-        RefusalKind::CreditHistoryLost,
         RefusalKind::AlreadyPaid,
         RefusalKind::BeingHandledByOtherWallet,
         RefusalKind::DeadlinePassed,
@@ -686,7 +688,6 @@ fn every_refusal_kind() -> Vec<RefusalKind> {
             | K::AllowanceEnded
             | K::AllowanceConflicted
             | K::AllowanceConfirmationNeeded { .. }
-            | K::CreditHistoryLost
             | K::AlreadyPaid
             | K::BeingHandledByOtherWallet
             | K::DeadlinePassed
