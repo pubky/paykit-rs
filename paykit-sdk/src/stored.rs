@@ -636,7 +636,8 @@ impl Paykit {
                 divergent: false,
                 receipt: None,
                 allowance: None,
-                manual_only: self.came_back_from_block(&stored).await?,
+                manual_only: self.came_back_from_block(&stored).await?
+                    || self.opens_over_a_move(&target, &stored).await?,
                 periods: Vec::new(),
             });
         }
@@ -1358,6 +1359,16 @@ impl Paykit {
         if into != *target {
             let period = self.held_activity(&into).await?;
             if crate::receive::awaits_named_details(period.as_ref(), into.side.side(), stored) {
+                return Ok(PeriodPlace::AwaitsWrite);
+            }
+            // The period may have been credited under a record that was moved: its proof waits,
+            // and never opens another (Paykit spec 6.1, "Not here").
+            if period.is_none()
+                && into.side.side() == paykit_lib::records::ActivitySide::Payee
+                && self
+                    .may_be_moved(&into.record_target(), stored, record.request.as_ref())
+                    .await?
+            {
                 return Ok(PeriodPlace::AwaitsWrite);
             }
         }
@@ -2310,6 +2321,7 @@ impl Paykit {
             }
         }
         let disputed = held.as_ref().is_some_and(crate::records::content_disputed);
+        let kept_over_a_delete = held.as_ref().is_some_and(crate::history::is_over_a_delete);
         let content = held.map(|record| record.content);
         // Absent or deleted while the copy of its side may lack records: the copy decides
         // nothing yet (Paykit spec 8.1, "Records not listed yet"), whatever key the record's
@@ -2340,7 +2352,15 @@ impl Paykit {
             return Ok(Placed::Not);
         }
         match content {
-            None => {
+            // A request or period details open their record over a delete too, paid only by
+            // hand (Paykit spec 6.1, "A request that arrives"). No other message does: a delete
+            // never reads as a record never written (Paykit spec 6).
+            Some(RecordContent::Deleted)
+                if !matches!(role, Role::Request | Role::PeriodDetails) =>
+            {
+                return Ok(Placed::Not)
+            }
+            None | Some(RecordContent::Deleted) => {
                 if !creates {
                     return Ok(Placed::Not);
                 }
@@ -2381,9 +2401,7 @@ impl Paykit {
             // A value sealed under a key the app doesn't hold yet: the message waits for it,
             // within its window.
             Some(content) if crate::hold::awaits_key(&content) => return Ok(Placed::Not),
-            // A delete is never taken, so it never reads as a record never written (Paykit spec
-            // 6).
-            Some(RecordContent::Deleted | RecordContent::Unreadable(_)) => return Ok(Placed::Not),
+            Some(RecordContent::Unreadable(_)) => return Ok(Placed::Not),
             Some(RecordContent::Value(_)) => {
                 let Some(record) = self.held_activity(target).await? else {
                     return Ok(Placed::Not);
@@ -2394,6 +2412,11 @@ impl Paykit {
                 if role != Role::Receipt && record.counterparty != stored.sender() {
                     self.local_commit(locals).await?;
                     return Ok(Placed::Done);
+                }
+                // The record's file may hold more than a copy over a delete: a message the
+                // copy lacks waits, and nothing is written (Paykit spec 6.1, "Joining").
+                if kept_over_a_delete && !record.reflects(&stored.message().msg_id) {
+                    return Ok(Placed::Not);
                 }
                 if role == Role::Receipt {
                     return Box::pin(self.place_receipt(target, &record, stored, order, locals))
@@ -2685,9 +2708,17 @@ impl Paykit {
         if let Some((peer, at)) = peer {
             tx.put(&peer, &at)?;
         }
-        // A one-time request that came back after the user's block opens its record paid only
-        // by hand, as at its first read (`receive.rs`).
-        let manual_only = role == Role::Request && self.came_back_from_block(&stored).await?;
+        // A one-time request that came back after the user's block, and a request or period
+        // details whose record may have been moved, open their record paid only by hand, as at
+        // their first read (`receive.rs`).
+        let manual_only = match role {
+            Role::Request => {
+                self.came_back_from_block(&stored).await?
+                    || self.opens_over_a_move(target, &stored).await?
+            }
+            Role::PeriodDetails => self.opens_over_a_move(target, &stored).await?,
+            _ => false,
+        };
         let Some(entry) = self
             .placed_write_with(
                 target,
