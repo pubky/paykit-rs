@@ -1,23 +1,23 @@
 //! Reading the history files at the user's Homeserver (Paykit spec 6.1; Dispatch spec 10.4):
-//! before the user acts on a payment whose record may have been moved, and while the app is
-//! idle.
+//! before the user makes a payment whose record may have been moved, and their index while the
+//! app is idle. No automatic payment waits for them.
 //!
 //! The wallet itself never asks the Homeserver about a moved record: a call judges by the index
 //! on the device ([`Paykit::absent`]) and by the files read before it, and a listed file that
 //! wasn't read is one the app can't tell of. The host reads them in steps, each without the
 //! wallet, so no other call waits for the Homeserver.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use paykit_lib::history::old;
 use paykit_lib::periods::PeriodRef;
 use paykit_lib::records::{ActivityRecord, StoredMessage};
 use pubky_dispatch_client::app::{
     Found, HistoryAnswer, HistoryHomeserver, HistoryRun, HistoryTask, Initiator, LookUp,
-    LookUpRead, Moved, OpBatch, RecordTarget, Wanted,
+    LookUpRead, OpBatch, RecordTarget, Wanted,
 };
 
-use super::join::{join, join_stops};
+use super::join::join;
 use super::{occurrence_date, occurrence_target, takes_from_files};
 use crate::activity::ActivityTarget;
 use crate::error::{Refusal, Result};
@@ -48,36 +48,26 @@ pub struct HistoryWork {
 
 /// What the files are read for.
 enum About {
-    /// Everything the app has to do there.
+    /// Nothing the user does now.
     Idle,
-    /// What the user is about to do with a request, or with one of its Billing Periods.
-    Act(RequestRef, Option<PeriodRef>),
+    /// The user's payment of a request, or of one of its Billing Periods.
+    Pay(RequestRef, Option<PeriodRef>),
 }
 
 enum Stage {
     Begin,
     /// The index first: which files there are to read.
     Index(Box<HistoryRun>),
-    /// The files with the records of these targets, each with those that the index lists it in.
-    /// What was read is written back afterwards.
-    Files(Vec<(ActivityTarget, Vec<[u8; 32]>)>),
+    /// The files with the record of this target. What was read is written back afterwards.
+    Files(ActivityTarget),
     Done,
 }
 
 /// What was read of one record in the history files, in memory only.
 pub(crate) struct Filed {
     target: ActivityTarget,
-    /// The files that the index listed it in when they were last read.
-    files: BTreeSet<[u8; 32]>,
     /// The record as each file has it, by its value there. What a file once showed stays.
     records: BTreeMap<Vec<u8>, ActivityRecord>,
-}
-
-impl Filed {
-    /// Whether these are the files that were read.
-    fn is_of(&self, files: &[[u8; 32]]) -> bool {
-        self.files == files.iter().copied().collect()
-    }
 }
 
 /// One step of a [`HistoryWork`], for [`HistoryStep::run`].
@@ -98,18 +88,18 @@ enum Answer {
 
 impl HistoryWork {
     /// The work for a time the app is idle, such as after a [`Paykit::receive`] with nothing
-    /// left to read: it keeps the index on the device current and reads the files the app needs.
+    /// left to read: it keeps the index on the device current.
     /// With no history record at the Dispatch, and no provider lost, it has no step.
     pub fn idle() -> Self {
         Self::about(About::Idle)
     }
 
-    /// What to read before the user is shown the payment or the acceptance of `request`, or the
-    /// payment of its Billing Period `period`, and before each is made (Paykit spec 6.1, "Not
-    /// here"). It has no step where nothing about it may have been moved. Without it, or where
-    /// it is cut off, the call that follows judges as an app that can't tell.
+    /// What to read before the user is shown the payment of `request`, or of its Billing Period
+    /// `period`, and before it is made (Paykit spec 6.1, "Not here"). It has no step where its
+    /// record can't have been moved. Without it, or where it is cut off, the call that follows
+    /// judges as an app that can't tell.
     pub fn before(request: RequestRef, period: Option<PeriodRef>) -> Self {
-        Self::about(About::Act(request, period))
+        Self::about(About::Pay(request, period))
     }
 
     fn about(about: About) -> Self {
@@ -149,15 +139,10 @@ impl Paykit {
         if matches!(work.stage, Stage::Begin) {
             work.stage = match &work.about {
                 About::Idle => Stage::Index(Box::new(HistoryRun::reading())),
-                About::Act(request, period) => {
-                    let wanted = self.before_acting(request, *period).await?;
-                    if wanted.is_empty() {
-                        Stage::Done
-                    } else {
-                        let wanted: Vec<_> = wanted.into_iter().map(|(_, wanted)| wanted).collect();
-                        Stage::Index(Box::new(HistoryRun::index_of(&wanted)))
-                    }
-                }
+                About::Pay(request, period) => match self.before_paying(request, *period).await? {
+                    Some((_, wanted)) => Stage::Index(Box::new(HistoryRun::index_of(&[wanted]))),
+                    None => Stage::Done,
+                },
             };
         }
         if let Stage::Index(run) = &mut work.stage {
@@ -165,39 +150,29 @@ impl Paykit {
                 return Ok(Some(HistoryStep(Step::Index(Box::new(task)))));
             }
             work.stage = Stage::Done;
-            let wanted = match &work.about {
+            match &work.about {
                 About::Idle => {
                     self.forget_unread().await?;
-                    self.subscriptions_before_a_loss().await?
+                    // What an earlier write didn't place is tried again.
+                    let read: Vec<_> = self.filed.values().map(|f| f.target.clone()).collect();
+                    for target in &read {
+                        self.join_filed(target).await?;
+                    }
                 }
-                About::Act(request, period) => self.before_acting(request, *period).await?,
-            };
-            let mut reading = Vec::with_capacity(wanted.len());
-            for (target, wanted) in &wanted {
-                let record = target.record_target();
-                let files = match self.moved(&record, wanted.dated_ms).await? {
-                    Moved::Listed(files) => files,
-                    _ => Vec::new(),
-                };
-                reading.push((target.clone(), files));
-            }
-            let wanted: Vec<_> = wanted.into_iter().map(|(_, wanted)| wanted).collect();
-            let files = self.app.look_up(&wanted).await?;
-            work.stage = Stage::Files(reading);
-            if !files.is_local() {
-                return Ok(Some(HistoryStep(Step::Files(files))));
+                About::Pay(request, period) => {
+                    if let Some((target, wanted)) = self.before_paying(request, *period).await? {
+                        let files = self.app.look_up(&[wanted]).await?;
+                        work.stage = Stage::Files(target);
+                        if !files.is_local() {
+                            return Ok(Some(HistoryStep(Step::Files(files))));
+                        }
+                    }
+                }
             }
         }
-        // Everything read is in memory by now, so a write that fails loses nothing of it.
-        if let Stage::Files(read) = std::mem::replace(&mut work.stage, Stage::Done) {
-            let read: Vec<_> = match work.about {
-                // What an earlier write didn't place is tried again.
-                About::Idle => self.filed.values().map(|f| f.target.clone()).collect(),
-                About::Act(..) => read.into_iter().map(|(target, _)| target).collect(),
-            };
-            for target in &read {
-                self.join_filed(target).await?;
-            }
+        // What was read is in memory by now, so a write that fails loses nothing of it.
+        if let Stage::Files(target) = std::mem::replace(&mut work.stage, Stage::Done) {
+            self.join_filed(&target).await?;
         }
         Ok(None)
     }
@@ -241,16 +216,11 @@ impl Paykit {
             (Answer::Index(answer), Stage::Index(run)) => {
                 self.app.finish_history_task(run, *answer).await?;
             }
-            (Answer::Files(read), Stage::Files(reading)) => {
-                let found = self.app.finish_look_up(read).await?;
-                for ((target, files), found) in reading.iter().zip(found) {
-                    let (values, later) = match found {
-                        Found::Values(values) => (values, false),
-                        Found::NotListed => (Vec::new(), false),
-                        Found::CantTell { values, later } => (values, later),
-                        Found::NoHistory => continue,
-                    };
-                    self.take_filed(target, files, values, later)?;
+            (Answer::Files(read), Stage::Files(target)) => {
+                for found in self.app.finish_look_up(read).await? {
+                    if let Found::Values(values) | Found::CantTell { values, .. } = found {
+                        self.take_filed(target, values)?;
+                    }
                 }
             }
             // An answer of other work says nothing here.
@@ -259,23 +229,13 @@ impl Paykit {
         Ok(())
     }
 
-    /// Keep what the index's `files` hold of the record at `target`, `values`, for the call the user
-    /// makes next. Each that is a record of that key counts, whatever another file has there or
-    /// whether it could be read (Paykit spec 6.1, "Joining"). While one may be read `later`, all of
-    /// them are read again.
+    /// Keep what the files hold of the record at `target`, `values`, for the call the user makes
+    /// next. Each that is a record of that key counts, whatever another file has there or whether
+    /// it could be read (Paykit spec 6.1, "Joining").
     ///
     /// They only ever show what happened to the record, never that nothing else did: what may be
     /// paid without a doubt is the index's to say ([`Paykit::moved`]).
-    fn take_filed(
-        &mut self,
-        target: &ActivityTarget,
-        files: &[[u8; 32]],
-        values: Vec<Vec<u8>>,
-        later: bool,
-    ) -> Result<()> {
-        if files.is_empty() || later && values.is_empty() {
-            return Ok(());
-        }
+    fn take_filed(&mut self, target: &ActivityTarget, values: Vec<Vec<u8>>) -> Result<()> {
         let key = self.activity_key(target)?;
         let (side, label) = (target.side.side(), target.label());
         let mut read = Vec::with_capacity(values.len());
@@ -284,43 +244,39 @@ impl Paykit {
                 read.push((value, record));
             }
         }
+        if read.is_empty() {
+            return Ok(());
+        }
         let filed = self.filed.entry(key).or_insert_with(|| Filed {
             target: target.clone(),
-            files: BTreeSet::new(),
             records: BTreeMap::new(),
         });
         filed.records.extend(read);
-        if !later {
-            filed.files = files.iter().copied().collect();
-        }
         Ok(())
     }
 
     /// Write into the record at `target`, where it is at the Dispatch, what the files read of it
     /// hold and it lacks (Paykit spec 6.1, "Joining"). While its upload may hold what nobody has
-    /// seen, only a stop is written, and the rest once its user confirmed it (Paykit spec 6,
-    /// "Divergent records").
+    /// seen, that waits until its user confirmed it (Paykit spec 6, "Divergent records").
     async fn join_filed(&mut self, target: &ActivityTarget) -> Result<()> {
         let key = self.activity_key(target)?;
         let held = self.app.shared_record(&key).await?;
         let Some(held) = held.filter(takes_from_files) else {
             return Ok(());
         };
-        let Some(record) = self.read_activity(target, Some(&held)) else {
+        let Some(mut record) = self.read_activity(target, Some(&held)) else {
             return Ok(());
         };
-        let Some(mut joined) = self.with_files(&key, &record, join) else {
-            return Ok(());
-        };
+        let mut took = false;
+        for filed in self.files_of(&key) {
+            took |= join(&mut record, filed);
+        }
         // Every own write takes the record's view first (`divergent.rs`).
-        if Box::pin(self.pause_of(&held)).await?.adds_no_stop_waits() {
-            let Some(stopped) = self.with_files(&key, &record, join_stops) else {
-                return Ok(());
-            };
-            joined = stopped;
+        if !took || Box::pin(self.pause_of(&held)).await?.adds_no_stop_waits() {
+            return Ok(());
         }
         // Messages that can't be in one record leave it as it is.
-        let Ok(value) = joined.to_json() else {
+        let Ok(value) = record.to_json() else {
             return Ok(());
         };
         let entry = self
@@ -333,97 +289,44 @@ impl Paykit {
         Ok(())
     }
 
-    /// `record`, the one at `key`, with what `join` takes into it from the files read. `None` where
-    /// it takes nothing.
-    fn with_files(
-        &self,
-        key: &[u8; 32],
-        record: &ActivityRecord,
-        join: fn(&mut ActivityRecord, &ActivityRecord) -> bool,
-    ) -> Option<ActivityRecord> {
-        let mut joined = record.clone();
-        let mut took = false;
-        for filed in self
-            .filed
-            .get(key)
-            .into_iter()
-            .flat_map(|f| f.records.values())
-        {
-            took |= join(&mut joined, filed);
-        }
-        took.then_some(joined)
+    /// The record at `key` as each file read has it.
+    fn files_of(&self, key: &[u8; 32]) -> impl Iterator<Item = &ActivityRecord> {
+        let filed = self.filed.get(key).into_iter();
+        filed.flat_map(|filed| filed.records.values())
     }
 
-    /// The payer's records to look up before the user pays or accepts `request`, or pays its
-    /// Billing Period `period` (Paykit spec 6.1, "Not here" and "Here counts"): each that may
-    /// have been moved for a payment by hand, and, after a provider loss, each from before the
-    /// end of its window, whose copy at the new service may be an older one. The request's own
-    /// first: a recurring request decides for its periods.
-    async fn before_acting(
+    /// The payer's record to look up before the user pays `request`, or its Billing Period
+    /// `period` (Paykit spec 6.1, "Not here" and "Here counts"), if it may have been moved for a
+    /// payment by hand. After a provider loss also one from before the end of its window, whose
+    /// copy at the new service may be an older one. The request's own record of a recurring
+    /// request never moves, so none is looked up (Paykit spec 6.1, "Which records move").
+    async fn before_paying(
         &self,
         request: &RequestRef,
         period: Option<PeriodRef>,
-    ) -> Result<Vec<(ActivityTarget, Wanted)>> {
-        let mut wanted = Vec::new();
+    ) -> Result<Option<(ActivityTarget, Wanted)>> {
         let Some(parent) = self.held_activity(&request.record()).await? else {
-            return Ok(wanted);
+            return Ok(None);
         };
-        let Some((stored, _)) = request_of(&parent) else {
-            return Ok(wanted);
+        let Some((stored, body)) = request_of(&parent) else {
+            return Ok(None);
         };
-        for record in period.map(|_| None).into_iter().chain([period]) {
-            let target = occurrence_target(stored, record);
-            let held = self.app.shared_record(&self.activity_key(&target)?).await?;
-            let read = self.read_activity(&target, held.as_ref());
-            let date = occurrence_date(stored, record)?;
-            let manual_only = read.as_ref().map(|read| read.manual_only);
-            let may_be_moved = self
-                .record_may_be_moved(stored, record, held.as_ref(), manual_only, Initiator::User)
-                .await?;
-            if may_be_moved || read.is_some() && self.before_a_loss_and_old(date).await? {
-                wanted.push(self.wanted(target, date)?);
-            }
+        if body.is_recurring() && period.is_none() {
+            return Ok(None);
         }
-        Ok(wanted)
-    }
-
-    /// The payer's request records of the subscriptions from before a provider loss that are at
-    /// the Dispatch and in a file nobody read since the app was opened, which may hold a stop that
-    /// they lack.
-    async fn subscriptions_before_a_loss(&self) -> Result<Vec<(ActivityTarget, Wanted)>> {
-        let mut wanted = Vec::new();
-        if !self.dated_before_a_loss(0).await? {
-            return Ok(wanted);
+        let target = occurrence_target(stored, period);
+        let held = self.app.shared_record(&self.activity_key(&target)?).await?;
+        let read = self.read_activity(&target, held.as_ref());
+        let date = occurrence_date(stored, period)?;
+        let manual_only = read.as_ref().map(|read| read.manual_only);
+        let may_be_moved = self
+            .record_may_be_moved(stored, period, held.as_ref(), manual_only, Initiator::User)
+            .await?;
+        if !may_be_moved && (read.is_none() || !self.before_a_loss_and_old(date).await?) {
+            return Ok(None);
         }
-        for record in self.payer_records().await? {
-            let Some((stored, body)) = request_of(&record) else {
-                continue;
-            };
-            if !body.is_recurring() || record.response.is_none() || stopped(&record) {
-                continue;
-            }
-            let date = occurrence_date(stored, None)?;
-            let target = occurrence_target(stored, None);
-            if self.before_a_loss_and_old(date).await? && !self.was_read(&target, date).await? {
-                wanted.push(self.wanted(target, date)?);
-            }
-        }
-        Ok(wanted)
-    }
-
-    /// Whether the files that the index lists the record at `target`, dated `dated_ms`, in were read
-    /// since the app was opened. A file never changes, so none is read again, whatever it gave.
-    async fn was_read(&self, target: &ActivityTarget, dated_ms: u64) -> Result<bool> {
-        let Some(filed) = self.filed.get(&self.activity_key(target)?) else {
-            return Ok(false);
-        };
-        let moved = self.moved(&target.record_target(), dated_ms).await?;
-        Ok(matches!(moved, Moved::Listed(files) if filed.is_of(&files)))
-    }
-
-    fn wanted(&self, target: ActivityTarget, dated_ms: u64) -> Result<(ActivityTarget, Wanted)> {
-        let wanted = self.to_look_up(target.record_target(), dated_ms)?;
-        Ok((target, wanted))
+        let wanted = self.to_look_up(target.record_target(), date)?;
+        Ok(Some((target, wanted)))
     }
 
     /// The record at `target`, dated `dated_ms`, as the client looks it up.
@@ -442,8 +345,8 @@ impl Paykit {
     }
 
     /// Whether the files read hold of `request`, or of its Billing Period `period`, what refuses
-    /// its payment and its acceptance (Paykit spec 6.1, "Not here"): the payer's own proof, a
-    /// rejection or a cancellation.
+    /// its payment (Paykit spec 6.1, "Not here"): the payer's own proof, a rejection or a
+    /// cancellation.
     ///
     /// # Errors
     ///
@@ -453,75 +356,16 @@ impl Paykit {
         request: &StoredMessage,
         period: Option<PeriodRef>,
     ) -> Result<()> {
-        let parent = self.activity_key(&occurrence_target(request, None))?;
-        let own = self.activity_key(&occurrence_target(request, period))?;
-        let filed = |key| {
-            self.filed
-                .get(key)
-                .into_iter()
-                .flat_map(|f| f.records.values())
-        };
-        if filed(&own).any(ActivityRecord::shows_paid) {
+        let key = self.activity_key(&occurrence_target(request, period))?;
+        if self.files_of(&key).any(ActivityRecord::shows_paid) {
             return Err(Refusal::AlreadyPaid.into());
         }
-        if filed(&parent).any(rejected) {
+        if self.files_of(&key).any(rejected) {
             return Err(Refusal::Rejected.into());
         }
-        if filed(&parent).any(cancelled) {
+        if self.files_of(&key).any(cancelled) {
             return Err(Refusal::Cancelled.into());
         }
         Ok(())
     }
-
-    /// Whether the later Billing Periods of the subscription `request`, which its user confirmed
-    /// after a provider loss, wait: its record at the new service may lack a stop that was moved
-    /// (Paykit spec 6.1, "Automatic payments"). They wait until the app can tell, and for good
-    /// where a file lists the record, whatever it could read of it: only the record of a
-    /// subscription that was stopped or has ended moves. Where nobody can tell, without the folder
-    /// or with that part of the index lost, the confirmation alone decides.
-    pub(crate) async fn subscription_may_be_over(&self, request: &StoredMessage) -> Result<bool> {
-        let date = occurrence_date(request, None)?;
-        let target = occurrence_target(request, None);
-        let key = self.activity_key(&target)?;
-        if let Some(over) = self.told.is_over(self.protocol.delivery.current(), &key) {
-            return Ok(over);
-        }
-        // Listed when it was looked up, whatever became of that part of the index since.
-        if self.filed.contains_key(&key) {
-            return Ok(true);
-        }
-        Ok(match self.moved(&target.record_target(), date).await? {
-            Moved::NoHistory | Moved::NotListed => false,
-            Moved::Listed(_) => true,
-            Moved::CantTell { later } => later,
-        })
-    }
-
-    /// Have the host's call go by one answer of [`Paykit::subscription_may_be_over`] to its end,
-    /// before an automatic payment of a Billing Period of `request`. The handoff reads the
-    /// request's record again, later than the app knows the history record, and could never tell
-    /// then. Without a provider loss after the request there is nothing to ask.
-    pub(crate) async fn tell_if_over(&mut self, request: &StoredMessage) -> Result<()> {
-        let date = occurrence_date(request, None)?;
-        if !self.lost_a_provider() || !self.dated_before_a_loss(date).await? {
-            return Ok(());
-        }
-        let target = occurrence_target(request, None);
-        let (call, key) = (
-            self.protocol.delivery.current(),
-            self.activity_key(&target)?,
-        );
-        if self.told.is_over(call, &key).is_none() {
-            self.read_history_again(&target.record_target(), date)
-                .await?;
-            let over = self.subscription_may_be_over(request).await?;
-            self.told.keep_over(call, key, over);
-        }
-        Ok(())
-    }
-}
-
-/// Whether `record` shows its request rejected or cancelled.
-fn stopped(record: &ActivityRecord) -> bool {
-    rejected(record) || cancelled(record)
 }

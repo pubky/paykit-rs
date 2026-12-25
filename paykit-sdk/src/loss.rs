@@ -890,18 +890,7 @@ impl Paykit {
                 };
                 if let Some(answer) = answer.filter(|_| loss.statements_count) {
                     if self.local_get::<bool>(&answer).await?.is_some() {
-                        // Its later periods wait for what a file may hold of the subscription.
-                        let waits = match request.filter(|_| period.is_some()) {
-                            Some(subscription)
-                                if by == pubky_dispatch_client::app::Initiator::Automatic =>
-                            {
-                                self.subscription_may_be_over(subscription).await?
-                            }
-                            _ => false,
-                        };
-                        if !waits {
-                            return Ok(LossDoubt::None);
-                        }
+                        return Ok(LossDoubt::None);
                     }
                 }
                 Ok(LossDoubt::Boundary(loss.boundary))

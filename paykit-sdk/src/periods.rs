@@ -1661,7 +1661,6 @@ impl Paykit {
                 .record_moved_for_payment(&stored, Some(period), own.as_ref(), own_mark, by)
                 .await?;
         if automatic {
-            Box::pin(self.tell_if_over(&stored)).await?;
             let pauses = Box::pin(self.pauses_held(&records)).await?;
             if let Some(at) = pauses.into_iter().position(Pause::blocks_automatic) {
                 return Err(self.divergent_refusal(records[at].0).await?);

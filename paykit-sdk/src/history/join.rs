@@ -3,11 +3,11 @@
 use paykit_lib::records::{ActivityRecord, StoredMessage};
 
 use crate::activity::{self, Role};
-use crate::divergent::adds_stop;
 
 /// Take into `record` what `other`, another copy of the same record, holds and it lacks (Paykit
-/// spec 6.1, "Joining"), and whether there was any. Of two different messages of one role
-/// `record` keeps its own.
+/// spec 6.1, "Joining"), and whether there was any. Of two different messages of one role, or two
+/// Allowances, `record` keeps its own. Neither is the request's record of a recurring request,
+/// which never moves.
 pub(super) fn join(record: &mut ActivityRecord, other: &ActivityRecord) -> bool {
     let mut took = false;
     for (_, message) in other.stored() {
@@ -38,59 +38,23 @@ pub(super) fn join(record: &mut ActivityRecord, other: &ActivityRecord) -> bool 
         record.manual_only = true;
         took = true;
     }
-    took | join_allowance(record, other)
-}
-
-/// Take into `record` the Allowance that `other` names, together with its moves to others, where the
-/// readers of `record` take both whole: it names the same one or none, the list begins with its own,
-/// each move it lacks starts after every Billing Period it lists as attempted, and there are at most
-/// 16. Else it keeps its own of both, or none: with the first alone, periods would be paid under an
-/// Allowance the user moved them from (Paykit spec 6.1, "Joining"; Paykit wire 5.3, "Seen
-/// Allowance").
-fn join_allowance(record: &mut ActivityRecord, other: &ActivityRecord) -> bool {
-    if other.allowance_id.is_none()
-        || record.allowance_id == other.allowance_id
-            && record.reassociations == other.reassociations
-    {
-        return false;
+    if record.allowance_id.is_none() && other.allowance_id.is_some() {
+        record.allowance_id.clone_from(&other.allowance_id);
+        took = true;
     }
-    let joined = ActivityRecord {
-        allowance_id: other.allowance_id.clone(),
-        reassociations: other.reassociations.clone(),
-        ..record.clone()
-    };
-    let taken = record.check_later_write_built_on(&joined).is_ok();
-    if taken {
-        *record = joined;
-    }
-    taken
-}
-
-/// [`join`], for a stop alone: a rejection, a cancellation or `manual_only` (Paykit spec 6,
-/// "Divergent records").
-pub(super) fn join_stops(record: &mut ActivityRecord, other: &ActivityRecord) -> bool {
-    let stops = ActivityRecord {
-        response: other.response.clone().filter(adds_stop),
-        cancellation: other.cancellation.clone(),
-        manual_only: other.manual_only,
-        ..record.clone()
-    };
-    join(record, &stops)
+    took
 }
 
 #[cfg(test)]
 mod tests {
     use paykit_lib::bodies::{PaymentProof, PaymentReceipt};
     use paykit_lib::identifiers::{AllowanceId, SettlementId};
-    use paykit_lib::records::{ActivitySide, Reassociation, RecordedSettlement};
+    use paykit_lib::records::{ActivitySide, RecordedSettlement};
     use paykit_lib::{AttemptId, PaymentEndpointIdentifier};
     use serde_json::json;
 
     use super::*;
     use crate::testkit::{object, Party};
-
-    /// 1 January 2026, in Unix seconds.
-    const FIRST_DAY: u64 = 1_767_225_600;
 
     /// Alice pays bob's request.
     struct Sale {
@@ -101,27 +65,11 @@ mod tests {
 
     impl Sale {
         fn new() -> Self {
-            Self::of(json!({
+            let terms = json!({
                 "amount": { "asset": "btc", "value": "1" },
                 "payment_reference": "order-1",
                 "proposal_expires_at": null
-            }))
-        }
-
-        /// Of a subscription due every day from [`FIRST_DAY`] on.
-        fn daily() -> Self {
-            let from = "2026-01-01T00:00:00.000Z";
-            Self::of(json!({
-                "amount": { "asset": "btc", "value": "1" },
-                "payment_reference": "plan-1",
-                "proposal_expires_at": null,
-                "recurrence": {
-                    "every": 1, "unit": "day", "anchor": from, "starts_at": from, "ends_at": null
-                }
-            }))
-        }
-
-        fn of(terms: serde_json::Value) -> Self {
+            });
             let [alice, bob] = [("alice", "paykit_pay"), ("bob", "paykit_request")]
                 .map(|(name, scope)| Party::new(name, "app", &[scope, "paykit_contacts"]));
             let request = bob.message(&alice, "paykit.payment_request", vec![], object(terms));
@@ -222,64 +170,20 @@ mod tests {
         assert!(!join(&mut record, &sale.record(ActivitySide::Payer)) && record.manual_only);
     }
 
-    /// Whatever is taken of the Allowance and its moves, all else that the file holds is.
     #[test]
-    fn test_history_join_takes_the_allowance_with_all_its_moves_or_neither() {
-        let sale = Sale::daily();
-        let allowance = |id| AllowanceId::parse(id).unwrap();
-        let first = &allowance("d0efffb7-191b-4709-b6c7-e343af5500b4");
-        let other = &allowance("55de1f16-1a9e-4504-bc9c-57efc3a2b38c");
-        let day = |day: u64| FIRST_DAY + day * 86_400;
-        let to = |allowance: &AllowanceId, from| Reassociation {
-            allowance_id: allowance.clone(),
-            from_period: day(from),
+    fn test_history_join_takes_the_allowance_where_it_names_none() {
+        let sale = Sale::new();
+        let under = |id: Option<&str>| ActivityRecord {
+            allowance_id: id.map(|id| AllowanceId::parse(id).unwrap()),
+            ..sale.record(ActivitySide::Payer)
         };
-        // The user moves the request on day 1 and every day after, from one to the other.
-        let moves = |until: u64| -> Vec<_> {
-            let on = |day| to(if day % 2 == 1 { other } else { first }, day);
-            (1..=until).map(on).collect()
-        };
-        let under =
-            |allowance: Option<&AllowanceId>, moves, attempted: Option<u64>| ActivityRecord {
-                allowance_id: allowance.cloned(),
-                reassociations: moves,
-                attempted_periods: attempted.map(day).into_iter().collect(),
-                ..sale.record(ActivitySide::Payer)
-            };
-        let filed = |until| ActivityRecord {
-            manual_only: true,
-            ..under(Some(first), moves(until), None)
-        };
-        for (held, filed, taken) in [
-            (under(None, vec![], None), filed(2), true),
-            (under(Some(first), vec![], None), filed(2), true),
-            (under(Some(first), moves(2), None), filed(1), false),
-            (under(Some(first), moves(15), None), filed(16), true),
-            (under(Some(first), moves(15), None), filed(17), false),
-            (under(None, vec![], None), filed(17), false),
-            // The last period attempted is before the first move it lacks, at it, or after it.
-            (under(Some(first), moves(1), Some(1)), filed(2), true),
-            (under(Some(first), moves(1), Some(2)), filed(2), false),
-            (under(Some(first), moves(1), Some(3)), filed(2), false),
-            (under(None, vec![], Some(0)), filed(2), true),
-            (under(None, vec![], Some(1)), filed(2), false),
-            // Another Allowance, and another list.
-            (under(Some(other), vec![], None), filed(2), false),
-            (
-                under(Some(first), vec![to(other, 2)], None),
-                filed(2),
-                false,
-            ),
-        ] {
-            let mut record = held.clone();
-            assert_eq!(join_allowance(&mut record, &filed), taken);
-            assert!(join(&mut record, &filed) && record.manual_only);
-            let expected = if taken { &filed } else { &held };
-            assert!(record.allowance_id == expected.allowance_id);
-            assert!(record.reassociations == expected.reassociations);
-            assert!(record.attempted_periods == held.attempted_periods);
-            assert!(record.to_json().is_ok());
-            assert!(!join(&mut record, &filed));
-        }
+        let first = under(Some("d0efffb7-191b-4709-b6c7-e343af5500b4"));
+        let other = under(Some("55de1f16-1a9e-4504-bc9c-57efc3a2b38c"));
+        let mut record = under(None);
+        assert!(join(&mut record, &first));
+        assert!(record.allowance_id == first.allowance_id);
+        assert!(!join(&mut record, &other) && !join(&mut record, &under(None)));
+        assert!(record.allowance_id == first.allowance_id);
+        assert!(record.to_json().is_ok());
     }
 }

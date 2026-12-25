@@ -489,7 +489,6 @@ impl NativeWallet {
     ) -> Result<SentMessage, WalletError> {
         let request = id.try_into()?;
         let options = options.map(TryInto::try_into).transpose()?;
-        self.look_up(HistoryWork::before(request, None)).await?;
         self.send_with_wallet(move |app| {
             Box::pin(async move {
                 let sent = match options {
@@ -512,7 +511,6 @@ impl NativeWallet {
     ) -> Result<SentMessage, WalletError> {
         let request = id.try_into()?;
         let allowance = fixed(allowance, "allowance")?;
-        self.look_up(HistoryWork::before(request, None)).await?;
         self.send_with_wallet(move |app| {
             Box::pin(async move {
                 Ok(app

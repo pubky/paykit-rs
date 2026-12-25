@@ -2,8 +2,7 @@
 //! to one attempt" and "Going on with a subscription", and 8.2). One that started before the
 //! end of the loss's window is paid by hand once its user has seen that it may already be
 //! paid, and never automatically. The first period paid that way confirms the subscription,
-//! and its later periods are ordinary ones once the idle wallet has looked at the Homeserver
-//! whether a stop was moved there before the loss (Paykit spec 6.1, "Automatic payments").
+//! and its later periods are ordinary ones from then on.
 
 use std::sync::Arc;
 
@@ -166,35 +165,29 @@ async fn test_billing_periods_after_a_loss_resume_never_repeats_a_consented_hand
 #[tokio::test]
 async fn test_billing_periods_confirmed_after_a_loss_resume_repeats_a_later_one() {
     // An automatic payment of a later period whose answer never came is an ordinary one: a
-    // resume repeats it as the same attempt. So it does in March, when the request is old and
-    // its record could have been moved: the reads before the handoff change nothing about that.
-    for period in [february(), march()] {
-        let w = World::new();
-        repeatable_calls(&w);
-        let mut shop = w.shop().await;
-        let mut wallet = w
-            .wallet_with("wallet", store(), crate::common::day_window())
-            .await;
-        let (request, _) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
-        w.clock.advance_ms(60_000);
-        declare_loss(&w);
-        follow_loss(&mut wallet).await;
-        idle(&w, &mut wallet).await;
-        let paid =
-            pay_over_the_doubt(&mut wallet, &request, january(), PayOptions::default()).await;
-        assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
-        into(&w, period);
-        wallet.receive(None).await.unwrap();
-        w.rail.next(Behaviour::Hang);
-        let pending = by_policy(&mut wallet, &request, period).await.unwrap();
-        let PayOutcome::Pending { attempt_id, .. } = pending else {
-            panic!("not in flight: {pending:?}");
-        };
-        assert_eq!(w.rail.pay_calls(&attempt_id), 1, "{period:?}");
-        w.clock.advance_ms(60_000);
-        wallet.resume_payments().await.unwrap();
-        assert_eq!(w.rail.pay_calls(&attempt_id), 2, "{period:?}");
-    }
+    // resume repeats it as the same attempt.
+    let w = World::new();
+    repeatable_calls(&w);
+    let mut shop = w.shop().await;
+    let mut wallet = w
+        .wallet_with("wallet", store(), crate::common::day_window())
+        .await;
+    let (request, _) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
+    w.clock.advance_ms(60_000);
+    declare_loss(&w);
+    follow_loss(&mut wallet).await;
+    let paid = pay_over_the_doubt(&mut wallet, &request, january(), PayOptions::default()).await;
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+    into(&w, february());
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let pending = by_policy(&mut wallet, &request, february()).await.unwrap();
+    let PayOutcome::Pending { attempt_id, .. } = pending else {
+        panic!("not in flight: {pending:?}");
+    };
+    w.clock.advance_ms(60_000);
+    wallet.resume_payments().await.unwrap();
+    assert_eq!(w.rail.pay_calls(&attempt_id), 2);
 }
 
 #[tokio::test]
@@ -389,7 +382,6 @@ async fn test_billing_periods_after_a_loss_go_on_once_one_is_paid_over_the_doubt
     w.clock.advance_ms(60_000);
     declare_loss(&w);
     let until = follow_loss(&mut wallet).await;
-    idle(&w, &mut wallet).await;
     assert!(until < february().starts_at);
     let paid = pay_over_the_doubt(&mut wallet, &request, january(), PayOptions::default()).await;
     assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
@@ -615,7 +607,6 @@ async fn test_billing_periods_confirmed_after_a_loss_wait_for_their_allowance() 
     w.clock.advance_ms(60_000);
     declare_loss(&w);
     follow_loss(&mut wallet).await;
-    idle(&w, &mut wallet).await;
     let paid = pay_over_the_doubt(&mut wallet, &request, january(), PayOptions::default()).await;
     assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
     into(&w, february());
@@ -657,7 +648,7 @@ async fn test_billing_periods_after_a_loss_go_by_their_own_date_where_records_we
     assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
     moved_some(&mut wallet, Collection::PayerHistory).await;
     into(&w, march());
-    idle(&w, &mut wallet).await;
+    wallet.receive(None).await.unwrap();
     let automatic = by_policy(&mut wallet, &request, march()).await;
     assert!(
         matches!(automatic, Ok(PayOutcome::Paid { .. })),
@@ -679,10 +670,9 @@ async fn test_billing_periods_paid_over_a_loss_and_a_moved_record_confirm_the_su
     declare_loss(&w);
     follow_loss(&mut wallet).await;
     moved_some(&mut wallet, Collection::PayerHistory).await;
-    // In March, January ended more than 30 days ago. The index isn't at the Homeserver, so
-    // nobody can tell what was moved.
+    // In March, January ended more than 30 days ago.
     w.clock.set_ms(january().ends_at + MOVED_AFTER_MS);
-    idle(&w, &mut wallet).await;
+    wallet.receive(None).await.unwrap();
     let shown = doubt(&mut wallet, &request, january(), PayOptions::default()).await;
     assert!(
         shown.before_loss.is_some() && shown.may_be_moved,
@@ -850,7 +840,6 @@ async fn test_billing_periods_restore_brings_only_the_confirmation_its_backup_ho
         app.receive(None).await.unwrap();
         app.reconcile().await.unwrap();
         app.finish_restore().await.unwrap();
-        idle(&w, &mut app).await;
         end_restore_hold(&mut app, &request).await;
         into(&w, february());
         app.receive(None).await.unwrap();
