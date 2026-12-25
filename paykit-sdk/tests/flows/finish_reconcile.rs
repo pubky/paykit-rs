@@ -175,19 +175,11 @@ pub(crate) fn pending(result: paykit_sdk::Result<PayOutcome>) -> AttemptId {
     }
 }
 
-/// Whether `report` names `attempt`, in doubt or with the outcome of a payment still open.
+/// Whether `report` lists `attempt` as in doubt. The outcome of a payment still open doesn't
+/// count: the host may have acknowledged it, and is then told of it no more.
 pub(crate) fn reported(report: &ReconcileReport, attempt: AttemptId) -> bool {
-    report
-        .doubtful
-        .iter()
-        .any(|d| d.attempts.contains(&attempt))
-        || report.resolved.iter().any(|outcome| {
-            matches!(
-                outcome,
-                PayOutcome::Pending { attempt_id, .. } | PayOutcome::Uncertain { attempt_id, .. }
-                    if *attempt_id == attempt
-            )
-        })
+    let mut doubtful = report.doubtful.iter();
+    doubtful.any(|doubt| doubt.attempts.contains(&attempt))
 }
 
 /// The doubt a payment is refused with, for the user to confirm.
@@ -440,25 +432,87 @@ async fn test_finish_reconcile_unresolved_payment_ends_and_stays_held() {
     }
 }
 
+/// What the payment method says of a payment a restore left open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lookup {
+    /// It still runs.
+    Running,
+    /// It can't tell for now, as while its node syncs.
+    Unavailable,
+    /// It refuses to look the payment up.
+    Refused,
+}
+
 #[tokio::test]
-async fn test_finish_reconcile_lists_an_open_payment_of_the_backup_as_doubtful() {
-    // A payment the backup shows open, which the method still reports running: the report
-    // lists it as one that may be paid, as it lists one made after the backup.
-    let w = World::new();
+async fn test_finish_reconcile_lists_an_open_payment_as_doubtful_until_it_ends() {
+    // A payment the restore leaves open, made before the backup or after it, with a method
+    // whose history survives a restore. Every report lists it as one that may be paid, also
+    // once the host has acknowledged its open outcome and is told of that no more, until the
+    // payment ends (Paykit spec 7.2, 7.3).
+    for journaled in [true, false] {
+        for lookup in [Lookup::Running, Lookup::Unavailable, Lookup::Refused] {
+            Box::pin(lists_an_open_payment(journaled, lookup)).await;
+        }
+    }
+}
+
+/// `journaled`: the payment was made before the backup, whose journal holds it.
+async fn lists_an_open_payment(journaled: bool, lookup: Lookup) {
+    let case = format!("journaled {journaled}, {lookup:?}");
+    let w = LeftOpen::of(journaled, true).world();
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
+    let before = wallet.backup().await.unwrap();
     w.rail.next(Behaviour::Hang);
     let open = wallet.pay_request(&request, PayOptions::default()).await;
     let attempt = pending(open.outcome);
-    let backup = wallet.backup().await.unwrap();
+    let after = wallet.backup().await.unwrap();
     drop(wallet);
+    let silent = |silent: bool| match lookup {
+        Lookup::Running => {}
+        Lookup::Unavailable => w.rail.set_lookup_unavailable(&attempt, silent),
+        Lookup::Refused => w.rail.set_lookup_refused(&attempt, silent),
+    };
+    silent(true);
+    let backup = if journaled { after } else { before };
     let mut app = restore_on(&w, &backup, store()).await;
     app.receive(None).await.unwrap();
+    let listed = |report: &ReconcileReport| -> Vec<AttemptId> {
+        let doubtful = report.doubtful.iter();
+        doubtful.flat_map(|doubt| doubt.attempts.clone()).collect()
+    };
     let report = finished(&mut app).await;
-    let listed: Vec<_> = report.doubtful.iter().flat_map(|d| &d.attempts).collect();
-    assert_eq!(listed, [&attempt], "{report:?}");
+    assert_eq!(listed(&report), [attempt], "{case}: {report:?}");
+
+    let mut acknowledged = 0;
+    for round in 0..2 {
+        let resumed = app.resume_payments().await;
+        assert_eq!(resumed.is_err(), lookup == Lookup::Refused, "{resumed:?}");
+        for outcome in app.payment_outcomes().await.unwrap() {
+            assert_eq!(outcome.attempt_id(), attempt, "{case}: {outcome:?}");
+            app.acknowledge_payment_outcome(&outcome).await.unwrap();
+            acknowledged += 1;
+        }
+        let report = app.reconcile().await.unwrap();
+        assert!(report.resolved.is_empty(), "{case}, {round}: {report:?}");
+        assert_eq!(listed(&report), [attempt], "{case}, {round}: {report:?}");
+    }
+    // The host is told once that it is open, where the method says so.
+    assert!(acknowledged <= 1, "{case}: {acknowledged}");
+    if lookup == Lookup::Running {
+        assert_eq!(acknowledged, 1, "{case}");
+    }
+
+    silent(false);
+    w.rail.settle(&attempt, true);
+    app.resume_payments().await.unwrap();
+    let report = app.reconcile().await.unwrap();
+    assert!(report.doubtful.is_empty(), "{case}: {report:?}");
+    let paid = app.request(&request).await.unwrap().status;
+    assert_eq!(paid, RequestStatus::Paid, "{case}");
+    assert_eq!(w.rail.pay_calls(&attempt), 1, "{case}");
 }
 
 #[tokio::test]
@@ -819,6 +873,28 @@ async fn test_finish_reconcile_restored_attempt_no_claim_lists_ends_and_stays_he
     );
     assert_eq!(doubt.restored, vec![attempt]);
     assert!(w.rail.all_pay_calls().is_empty());
+
+    // The report lists it with its request, also once the host acknowledged its outcome,
+    // until the user resolves it.
+    for outcome in app.payment_outcomes().await.unwrap() {
+        app.acknowledge_payment_outcome(&outcome).await.unwrap();
+    }
+    let report = app.reconcile().await.unwrap();
+    assert!(report.resolved.is_empty(), "{report:?}");
+    let [doubtful] = report.doubtful.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(doubtful.attempts, [attempt]);
+    assert_eq!(doubtful.payee, Some(request.payee));
+    assert_eq!(doubtful.request_hash, Some(request.request_hash));
+    let (key, confirmed) = (doubtful.obligation, UserConfirmed::new());
+    app.resolve_attempt(&key, attempt, Resolution::Failed, confirmed)
+        .await
+        .unwrap();
+    let report = app.reconcile().await.unwrap();
+    assert!(report.doubtful.is_empty(), "{report:?}");
+    let status = app.request(&request).await.unwrap().status;
+    assert_eq!(status, RequestStatus::Open);
 }
 
 #[tokio::test]

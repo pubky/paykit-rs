@@ -100,9 +100,10 @@ pub enum Resolution {
 pub struct Doubtful {
     /// The claim key.
     pub obligation: [u8; 32],
-    /// The attempts in doubt: `unknown`, or open and orphaned or unresolved here. Empty for
-    /// an obligation in doubt only after a provider loss ([`Doubtful::before_loss`]): the
-    /// attempts the old service took don't reach the new one.
+    /// The attempts in doubt: `unknown`, or open and orphaned or unresolved here, or this
+    /// app's own that a restore left in doubt and no claim lists. Empty for an obligation in
+    /// doubt only after a provider loss ([`Doubtful::before_loss`]): the attempts the old
+    /// service took don't reach the new one.
     pub attempts: Vec<AttemptId>,
     /// The payee, when the app's records name the obligation.
     pub payee: Option<[u8; 32]>,
@@ -644,6 +645,37 @@ impl Paykit {
                     before_loss,
                 });
             }
+        }
+        // A payment a restore left in doubt may have been made whether or not its claim lists
+        // it, as one whose batch never reached the Dispatch: it is reported by the journal's
+        // rule, as its row shows it, unless its obligation is settled (Paykit spec 7.2, 8.4).
+        let in_doubt = journal.iter().filter(|e| e.left_in_doubt_by_restore());
+        for entry in in_doubt.filter(|_| payer_pass) {
+            let attempt = entry.attempt()?;
+            let judged = match claims_read.get(&entry.obligation) {
+                Some(Some(claim)) => claim.settled || claim.attempts.contains(&attempt.to_bytes()),
+                _ => self
+                    .local_get::<crate::state::SettledObligation>(&key::settled_obligation(
+                        &entry.obligation,
+                    ))
+                    .await?
+                    .is_some(),
+            };
+            if judged {
+                continue;
+            }
+            let mut rows = report.doubtful.iter_mut();
+            if let Some(row) = rows.find(|row| row.obligation == entry.obligation) {
+                row.attempts.push(attempt);
+                continue;
+            }
+            report.doubtful.push(Doubtful {
+                obligation: entry.obligation,
+                attempts: vec![attempt],
+                payee: Some(entry.payee),
+                request_hash: entry.request_hash()?,
+                before_loss: None,
+            });
         }
         for (claim_key, doubt) in self.app.doubtful_claims().await? {
             let mut attempts: Vec<_> = doubt
