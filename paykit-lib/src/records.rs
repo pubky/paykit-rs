@@ -5,7 +5,10 @@
 //!
 //! A value is JSON (Dispatch wire 1.1), sealed by the Dispatch under the collection's read scope
 //! (Dispatch wire 6.2). Readers verify every stored message on use and work out status from
-//! the verified messages and the claim, never from an unsigned member alone.
+//! the verified messages and the claim, never from an unsigned member alone, but for two of an
+//! activity record: `manual_only`, which only withholds, and `paid_periods`, which shows a
+//! Billing Period as paid once its own record has moved and makes no payment and no credit
+//! (Paykit wire 5).
 //!
 //! Security: a record binds its key by its messages' own signed fields (Dispatch spec 8.2).
 //! The reader recomputes the key with its own naming key and acts on a record only if the
