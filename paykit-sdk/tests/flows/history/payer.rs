@@ -44,18 +44,22 @@ pub(super) async fn a_year_on(w: &World, sent: &Sent) -> Paykit {
     later
 }
 
-/// While nothing of alice's ever moved, a wallet pays the oldest request as it always did, and
-/// looks nothing up.
+/// While nothing of alice's ever moved, she pays an old request by hand as she always did: she
+/// sees no warning, and nothing is looked up.
 #[tokio::test]
-async fn test_history_old_request_is_paid_by_itself_where_nothing_ever_moved() {
+async fn test_history_old_request_is_paid_by_hand_where_nothing_ever_moved() {
     let w = World::new();
     let _shop = w.shop().await;
     let folder = NoFolder::of(&w);
     let mut wallet = wallet_at(&w, "wallet", Arc::clone(&folder)).await;
     let sent = Sent::new(&w, "old", None);
-    w.clock.advance_ms(OLD_MS + DAY_MS);
+    w.clock.advance_ms(OLD_MS);
     sent.comes_to(&w, &mut wallet).await;
-    assert!(pays_by_itself(&mut wallet, &sent.request).await);
+    let shown = wallet.request(&sent.request).await.unwrap().status;
+    assert_eq!(shown, RequestStatus::Open);
+    let options = PayOptions::default();
+    let paid = by_hand_over(&*folder, &mut wallet, &sent.request, options).await;
+    paid.unwrap();
     assert_eq!(payments(&w), 1);
     assert!(!folder.asked());
 }
@@ -104,7 +108,9 @@ async fn test_history_old_request_before_its_deadline_is_paid_by_its_claim() {
     let _mover = a_month_on(&w, &mut wallet).await;
     sent.comes_to(&w, &mut wallet).await;
     assert!(!pays_by_itself(&mut wallet, &sent.request).await);
-    by_hand(&w, &mut wallet, &sent.request).await.unwrap();
+    let options = PayOptions::default();
+    let paid = by_hand_over(&*folder, &mut wallet, &sent.request, options).await;
+    paid.unwrap();
     assert_eq!(payments(&w), 1);
     assert!(!folder.asked());
 }
@@ -679,6 +685,8 @@ async fn test_history_moved_proof_says_paid_when_the_request_comes_again() {
     assert!(!pays_by_itself(&mut later, &sent.request).await);
     let again = by_hand(&w, &mut later, &sent.request).await;
     assert_eq!(again, Err(Refusal::AlreadyPaid));
+    let shown = later.request(&sent.request).await.unwrap().status;
+    assert_eq!(shown, RequestStatus::Paid);
     assert_eq!(payments(&w), 1);
 }
 

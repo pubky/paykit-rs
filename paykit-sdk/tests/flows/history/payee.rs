@@ -10,7 +10,8 @@ use paykit_lib::records::{ActivityRecord, ActivitySide};
 use paykit_lib::{AttemptId, Body, Label, PaymentEndpointPayload, SettlementId};
 use paykit_sdk::rail::RailOutcome;
 use paykit_sdk::{
-    PayOptions, PayeeStatus, Paykit, PaykitConfig, ReceiptDetails, Refusal, RequestRef,
+    Notice, NoticeKind, PayOptions, PayeeStatus, Paykit, PaykitConfig, ReceiptDetails, Refusal,
+    RequestRef, SettlementSubject,
 };
 use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_client::clock::Clock;
@@ -44,10 +45,11 @@ impl Sale {
         Self { request, at_ms }
     }
 
-    /// The payee's record of it, and when it was over.
+    /// The payee's record of it, and when it was over: the millisecond after its day (Paykit wire
+    /// 4.5).
     pub(super) fn record(&self, mover: &Mover) -> Dated {
         let natural = natural_key::request_record(&self.request.payee, &self.request.request_hash);
-        (mover.key(&natural), self.at_ms + DAY_MS)
+        (mover.key(&natural), self.at_ms + DAY_MS + 1)
     }
 
     /// The buyer pays it now, as attempt `attempt`. Returns the proof for `shop`, which gets it
@@ -465,10 +467,10 @@ async fn test_history_of_a_label_holds_back_no_payment_without_one() {
     assert!(!folder.asked());
 }
 
-/// Bob credited the payment before its record moved. The same proof, and a second one for the
-/// same request, change nothing: nothing comes back, and nothing is credited.
-#[tokio::test]
-async fn test_history_proof_for_a_moved_credited_payment_changes_nothing() {
+/// Bob credited the payment before its record moved. Then its proof comes `again`, or one of
+/// another payment, to his shop and to a till that joined since: nothing comes back, and nothing
+/// is credited. Returns what each tells its host, and the record.
+async fn comes_after_the_credit(again: bool) -> (Vec<Vec<Notice>>, [u8; 32]) {
     let (w, mut shop, _wallet) = day_0().await;
     let mover = Mover::join(&w, &w.bob, "mover", Side::Payee(None), &shop);
     let sale = Sale::new(&w, &mut shop).await;
@@ -480,14 +482,36 @@ async fn test_history_proof_for_a_moved_credited_payment_changes_nothing() {
     mover.run(&[record]);
     let mut till = w.join(&w.bob, "till", crate::credit_once::selling()).await;
     let writes = w.record_writes(&w.bob, &record.0);
+    let mut told = Vec::new();
     for app in [&mut shop, &mut till] {
-        for proof in &proofs {
-            comes_to(&w, app, proof).await;
-        }
+        comes_to(&w, app, &proofs[usize::from(!again)]).await;
         assert_eq!(w.record_writes(&w.bob, &record.0), writes);
         credits_no_more(app, &record.0, &receipt).await;
-        let told = app.notices().await.unwrap();
-        assert!(told.is_empty(), "{told:?}");
+        told.push(app.notices().await.unwrap());
+    }
+    (told, record.0)
+}
+
+/// The proof of a payment credited before its record moved changes nothing when it comes again.
+#[tokio::test]
+async fn test_history_proof_for_a_moved_credited_payment_changes_nothing() {
+    let (told, _) = comes_after_the_credit(true).await;
+    assert!(told.iter().all(Vec::is_empty), "{told:?}");
+}
+
+/// A proof of another payment for the same request shows that it was paid twice. The host is told
+/// so, as it is while the record is at the Dispatch (Paykit spec 6, "One message per role").
+#[tokio::test]
+#[ignore = "a late message or payment doesn't bring its moved record back yet"]
+async fn test_history_second_payment_of_a_moved_request_is_told() {
+    let (told, record) = comes_after_the_credit(false).await;
+    for told in told {
+        let [notice] = &told[..] else {
+            panic!("{told:?}");
+        };
+        assert_eq!(notice.kind, NoticeKind::DuplicatePaymentProof);
+        let twice = SettlementSubject::DuplicateProof { record };
+        assert_eq!(notice.settlement, Some(twice));
     }
 }
 

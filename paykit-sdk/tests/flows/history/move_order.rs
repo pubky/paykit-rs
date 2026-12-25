@@ -77,26 +77,34 @@ async fn test_history_record_is_listed_before_it_is_deleted() {
     assert!(all_there(&mover, &before));
 }
 
-/// The service refuses a delete before its own clock allows it, whatever clock the mover has.
+/// The service refuses a delete before its own clock allows it, whatever clock the mover has: 30
+/// days and 10 minutes after the last write, or after the deadline (Paykit wire 5.11).
 #[tokio::test]
 async fn test_history_early_delete_is_refused_by_the_service() {
-    let (w, _shop, mut wallet) = day_0().await;
-    let mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
-    let sent = Sent::new(&w, "paid", None);
-    sent.comes_to(&w, &mut wallet).await;
-    // Its last write is a day after its date, so that day counts.
-    w.clock.advance_ms(DAY_MS);
-    by_hand(&w, &mut wallet, &sent.request).await.unwrap();
-    let record = sent.payer_record(&mover);
-    let begun = mover.begin(&[record]);
-    let root = mover.write(&begun);
-    let history = mover.point(&begun, &root).unwrap();
-    w.clock.advance_ms(MOVES_AFTER_MS - 1_000);
-    assert!(refused(mover.delete(&begun, 0, history)));
-    assert!(mover.holds(&record.0));
-    w.clock.advance_ms(1_000);
-    mover.delete(&begun, 0, history).unwrap();
-    assert!(!mover.holds(&record.0));
+    for paid in [true, false] {
+        let (w, _shop, mut wallet) = day_0().await;
+        let mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
+        let until = sent_until(&w);
+        let sent = Sent::new(&w, "old", (!paid).then_some(until));
+        sent.comes_to(&w, &mut wallet).await;
+        w.clock.set_ms(until);
+        if paid {
+            // Its last write is a day after its date, so that day counts.
+            by_hand(&w, &mut wallet, &sent.request).await.unwrap();
+        }
+        let record = sent.payer_record(&mover);
+        let begun = mover.begin(&[record]);
+        let root = mover.write(&begun);
+        let history = mover.point(&begun, &root).unwrap();
+        // The unpaid one could be paid through the last millisecond of its day.
+        let due = until + u64::from(!paid) + MOVES_AFTER_MS;
+        w.clock.set_ms(due - 1);
+        assert!(refused(mover.delete(&begun, 0, history)), "{paid}");
+        assert!(mover.holds(&record.0));
+        w.clock.set_ms(due);
+        mover.delete(&begun, 0, history).unwrap();
+        assert!(!mover.holds(&record.0));
+    }
 }
 
 /// Two apps move at once. The one whose history record comes second is refused, deletes
@@ -112,7 +120,7 @@ async fn test_history_second_app_adds_to_the_first_ones_index() {
         sent.comes_to(&w, &mut wallet).await;
         records.push(sent.payer_record(&one));
     }
-    w.clock.advance_ms(MOVES_AFTER_MS + DAY_MS);
+    w.clock.advance_ms(MOVES_AFTER_MS + DAY_MS + 1);
     let before = values(&one, &records);
     let (first, second) = (one.begin(&records[..1]), two.begin(&records[1..]));
     let late = two.write(&second);
