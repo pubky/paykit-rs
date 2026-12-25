@@ -168,7 +168,9 @@ async fn test_history_old_request_before_its_deadline_is_paid_by_its_claim() {
     let _mover = a_month_on(&w, &mut wallet).await;
     sent.comes_to(&w, &mut wallet).await;
     assert!(!pays_by_itself(&mut wallet, &sent.request).await);
-    by_hand(&w, &mut wallet, &sent.request).await.unwrap();
+    let options = PayOptions::default();
+    let paid = by_hand_over(&*folder, &mut wallet, &sent.request, options).await;
+    paid.unwrap();
     assert_eq!(payments(&w), 1);
     assert!(!folder.asked());
 }
@@ -748,6 +750,8 @@ async fn test_history_moved_proof_says_paid_when_the_request_comes_again() {
     assert!(!pays_by_itself(&mut later, &sent.request).await);
     let again = by_hand(&w, &mut later, &sent.request).await;
     assert_eq!(again, Err(Refusal::AlreadyPaid));
+    let shown = later.request(&sent.request).await.unwrap().status;
+    assert_eq!(shown, RequestStatus::Paid);
     assert_eq!(payments(&w), 1);
 }
 

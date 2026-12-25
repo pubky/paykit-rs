@@ -372,11 +372,9 @@ async fn confirmed_by_january(
 ) -> paykit_sdk::Result<PayOutcome> {
     let options = PayOptions::default();
     let seen = by_user(homeserver, wallet, request, january(), options.clone()).await;
-    let Err(error) = &seen else { return seen };
-    let Some(Refusal::MayBePaid { .. }) = error.refusal() else {
-        return seen;
-    };
-    let options = options.with_may_be_paid_confirmed(doubt_of(&seen));
+    let doubt = doubt_of(&seen);
+    assert!(doubt.before_loss.is_some(), "{doubt:?}");
+    let options = options.with_may_be_paid_confirmed(doubt);
     by_user(homeserver, wallet, request, january(), options).await
 }
 
