@@ -1,5 +1,5 @@
 //! Records of finished payments at the user's Homeserver (Paykit spec 6.1): keeping what the
-//! wallet knows of them current, and reading them before the user acts on one.
+//! wallet knows of them current, and reading one before the user makes the payment.
 
 use crate::runtime::{self, HOST_CALL_LIMIT};
 use crate::{NativeWallet, WalletError};
@@ -56,8 +56,8 @@ impl NativeWallet {
         self.history.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Run `call`, what the user does with a request or a Billing Period, once `work` read what
-    /// it is about ([`Self::look_up`]).
+    /// Run `call`, about the user's payment of a request or a Billing Period, once `work` read
+    /// what the history files hold of it ([`Self::look_up`]).
     pub(crate) async fn once_looked_up<T, F>(
         &self,
         work: impl Into<Option<HistoryWork>>,
@@ -76,8 +76,8 @@ impl NativeWallet {
         self.with_payee(call).await
     }
 
-    /// Have `work` read the history files that may hold a payment or a stop of what the user is
-    /// about to act on (Paykit spec 6.1, "Not here"). They are read without the wallet, for at
+    /// Have `work` read the history files that may hold the payment the user is about to make
+    /// (Paykit spec 6.1, "Not here"). They are read without the wallet, for at
     /// most [`HOST_CALL_LIMIT`] in all: what wasn't read by then the wallet can't tell of, and
     /// the call that follows judges it so.
     pub(crate) async fn look_up(&self, mut work: HistoryWork) -> Result<(), WalletError> {

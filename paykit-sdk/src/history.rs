@@ -367,9 +367,6 @@ pub(crate) struct Told {
     /// The call, as its delivery operation is numbered.
     call: Option<u64>,
     records: BTreeMap<[u8; 32], Moved>,
-    /// Whether the subscriptions with these request records may be over
-    /// ([`Paykit::subscription_may_be_over`]).
-    over: BTreeMap<[u8; 32], bool>,
 }
 
 impl Told {
@@ -379,27 +376,11 @@ impl Told {
     }
 
     fn keep(&mut self, call: Option<u64>, record: [u8; 32], moved: Moved) {
-        self.begin(call);
-        self.records.insert(record, moved);
-    }
-
-    fn is_over(&self, call: Option<u64>, record: &[u8; 32]) -> Option<bool> {
-        call.filter(|_| call == self.call)
-            .and_then(|_| self.over.get(record).copied())
-    }
-
-    fn keep_over(&mut self, call: Option<u64>, record: [u8; 32], over: bool) {
-        self.begin(call);
-        self.over.insert(record, over);
-    }
-
-    fn begin(&mut self, call: Option<u64>) {
         if call != self.call {
-            *self = Self {
-                call,
-                ..Self::default()
-            };
+            self.call = call;
+            self.records.clear();
         }
+        self.records.insert(record, moved);
     }
 }
 
@@ -460,13 +441,12 @@ impl Paykit {
     /// `manual_only` its mark, `None` for a record that doesn't read.
     ///
     /// Not so for a record that was there from the start. A recurring request decides for its
-    /// Billing Periods, whatever their own records, dates and deadlines: a record of it that was
-    /// moved may hold a cancellation. One with the mark may have been opened over the
-    /// place of a moved one, as the record of an old request sent again is, or written back by
-    /// an app that couldn't tell what was moved, also with an acceptance (Paykit spec 6.1, "Here
-    /// counts"). A payment by hand sets the mark too, so an occurrence one left unpaid counts as
-    /// not here as well, which is the safe side. So does a copy over a delete
-    /// ([`over_a_delete`]).
+    /// Billing Periods, whatever their own records, dates and deadlines. One with the mark may
+    /// have been opened over the place of a moved one, as the record of an old request sent again
+    /// is, or written back by an app that couldn't tell what was moved, also with an acceptance
+    /// (Paykit spec 6.1, "Here counts"). A payment by hand sets the mark too, so an occurrence
+    /// one left unpaid counts as not here as well, which is the safe side. So does a copy over a
+    /// delete ([`over_a_delete`]).
     pub(crate) async fn record_may_be_moved(
         &self,
         request: &StoredMessage,
