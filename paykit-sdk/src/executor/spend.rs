@@ -487,8 +487,10 @@ impl AllowanceReservation {
         if record.manual_only {
             return Err(Refusal::ManualOnly.into());
         }
-        if (request.conversion.is_some() && !request.is_recurring())
-            || request.amount.asset != self.checked.terms.asset
+        // Conversion terms decide per endpoint, not for the request: one a rate prices is
+        // never paid under an Allowance, and one of the requested asset that none prices is,
+        // as in v0.1 (Paykit spec 7.2 step 1; `specs/payment-conversion.md`).
+        if request.amount.asset != self.checked.terms.asset
             || period_start
                 .map_or(record.allowance_id.as_ref(), |start| {
                     record.allowance_for(start)

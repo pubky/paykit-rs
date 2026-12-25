@@ -1,14 +1,14 @@
 //! What a payment checks of the journal (Paykit spec 7.2): the entries of its own obligation
-//! in full, their messages' signatures included, and of every other one that it reads and
-//! pays the claim it names. So a payment never verifies the earlier payments again, and no
-//! entry that could be of its obligation is passed over. The list of the payments verifies an
-//! entry's signatures once for the bytes it shows, the list of the requests only those of a
-//! payment still open, and a resume only where it does something about the payment. The
-//! signed app record of a payment to a public endpoint is verified as the messages are.
+//! in full, their messages' signatures included, found by their rows (`journal_rows.rs`), and
+//! no other. So a payment never verifies the earlier payments again. The list of the payments
+//! verifies an entry's signatures once for the bytes it shows, the list of the requests only
+//! those of a payment still open, and a resume only where it does something about the
+//! payment. The signed app record of a payment to a public endpoint is verified as the
+//! messages are.
 
 use paykit_lib::AttemptId;
 use paykit_sdk::rail::Behaviour;
-use paykit_sdk::{PayOptions, PayOutcome, Paykit, PaykitConfig, RequestRef, RequestStatus};
+use paykit_sdk::{PayOptions, PayOutcome, Paykit, PaykitConfig, RequestRef, RequestStatus, Stage};
 use pubky_dispatch_client::app::LocalWrite;
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_core::claims::RECONCILIATION_MS;
@@ -244,16 +244,18 @@ async fn test_journal_checks_bad_signature_of_another_request_stops_only_its_own
 }
 
 #[tokio::test]
-async fn test_journal_checks_wrong_claim_in_any_entry_stops_a_payment() {
-    // An entry that names a claim it doesn't pay could be of the obligation being paid.
+async fn test_journal_checks_wrong_claim_stops_its_own_payment_and_a_resume() {
+    // An entry that names a claim it doesn't pay is found by the row of the claim it was
+    // written for: that one isn't paid again. Another request's payment doesn't read it.
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
-    let requests = requests(&w, &mut wallet, &mut shop, 4).await;
+    let requests = requests(&w, &mut wallet, &mut shop, 3).await;
     let mut earlier = Vec::new();
-    for request in &requests[1..] {
+    for request in &requests {
         earlier.push(refused(&w, &mut wallet, request).await);
     }
+    let of = |at| &requests[earlier.iter().position(|a| *a == at).unwrap()];
     for (at, other) in std::iter::zip(ends(&earlier), ends(&earlier).into_iter().rev()) {
         let entry = held_json(&wallet, &journal(&at)).await;
         let other = held_json(&wallet, &journal(&other)).await;
@@ -263,35 +265,46 @@ async fn test_journal_checks_wrong_claim_in_any_entry_stops_a_payment() {
         // Whole entries of another attempt under this one's key are refused the same way.
         for damaged in [wrong, other] {
             put(&mut wallet, &journal(&at), &damaged).await;
-            assert_stopped(&w, &mut wallet, &requests[0], "another claim").await;
+            assert_stopped(&w, &mut wallet, of(at), "another claim").await;
+            assert_resume_stopped(&w, &mut wallet, "another claim").await;
+            let another = requests_paid(&w, &mut wallet, &mut shop).await;
+            assert!(matches!(another, PayOutcome::Paid { .. }), "{another:?}");
         }
         put(&mut wallet, &journal(&at), &entry).await;
     }
-    let paid = pay(&mut wallet, &requests[0]).await.unwrap();
-    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+    wallet.resume_payments().await.unwrap();
+}
+
+/// A new request of bob's, paid by alice's wallet.
+async fn requests_paid(w: &World, wallet: &mut Paykit, shop: &mut Paykit) -> PayOutcome {
+    let request = requests(w, wallet, shop, 1).await[0];
+    pay(wallet, &request).await.unwrap()
 }
 
 #[tokio::test]
-async fn test_journal_checks_unreadable_entry_anywhere_stops_a_payment() {
+async fn test_journal_checks_unreadable_entry_stops_its_own_payment_and_a_resume() {
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
-    let requests = requests(&w, &mut wallet, &mut shop, 4).await;
+    let requests = requests(&w, &mut wallet, &mut shop, 3).await;
     let mut earlier = Vec::new();
-    for request in &requests[1..] {
+    for request in &requests {
         earlier.push(refused(&w, &mut wallet, request).await);
     }
+    let of = |at| &requests[earlier.iter().position(|a| *a == at).unwrap()];
     for at in ends(&earlier) {
         let key = journal(&at);
         let entry = held(&wallet, &key).await.unwrap();
         for damaged in [entry[..entry.len() - 1].to_vec(), Vec::new()] {
             put_bytes(&mut wallet, &key, damaged).await;
-            assert_stopped(&w, &mut wallet, &requests[0], "unreadable").await;
+            assert_stopped(&w, &mut wallet, of(at), "unreadable").await;
+            assert_resume_stopped(&w, &mut wallet, "unreadable").await;
+            let another = requests_paid(&w, &mut wallet, &mut shop).await;
+            assert!(matches!(another, PayOutcome::Paid { .. }), "{another:?}");
         }
         put_bytes(&mut wallet, &key, entry).await;
     }
-    let paid = pay(&mut wallet, &requests[0]).await.unwrap();
-    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+    wallet.resume_payments().await.unwrap();
 }
 
 #[tokio::test]
@@ -377,6 +390,8 @@ async fn assert_resume_stopped(w: &World, wallet: &mut Paykit, why: &str) {
 
 #[tokio::test]
 async fn test_journal_checks_resume_only_looks_at_a_payment_that_is_over() {
+    // Looked at by the first resume after it, and by no later one, which leaves a damaged
+    // entry to whatever reads it: the lists, and its own payment.
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
@@ -384,8 +399,15 @@ async fn test_journal_checks_resume_only_looks_at_a_payment_that_is_over() {
     let paid = pay(&mut wallet, &request).await.unwrap();
     let key = journal(&paid.attempt_id());
     let entry = held_json(&wallet, &key).await;
-    let resumed = wallet.resume_payments().await.unwrap();
+    let mut wrong = entry.clone();
+    wrong["d"]["obligation"] = Value::from(b64(&[7; 32]));
+    put(&mut wallet, &key, &wrong).await;
+    assert_resume_stopped(&w, &mut wallet, "another claim").await;
+    put_bytes(&mut wallet, &key, Vec::new()).await;
+    assert_resume_stopped(&w, &mut wallet, "unreadable").await;
     let start = wallet.journal_checks();
+    put(&mut wallet, &key, &forged(&entry, SIGNATURES[0])).await;
+    let resumed = wallet.resume_payments().await.unwrap();
     for at in SIGNATURES {
         put(&mut wallet, &key, &forged(&entry, at)).await;
         assert_eq!(wallet.resume_payments().await.unwrap(), resumed, "{at}");
@@ -393,12 +415,10 @@ async fn test_journal_checks_resume_only_looks_at_a_payment_that_is_over() {
         assert_eq!(held_json(&wallet, &key).await, forged(&entry, at));
     }
     assert_eq!(wallet.journal_checks(), start);
-    let mut wrong = entry.clone();
-    wrong["d"]["obligation"] = Value::from(b64(&[7; 32]));
-    put(&mut wallet, &key, &wrong).await;
-    assert_resume_stopped(&w, &mut wallet, "another claim").await;
     put_bytes(&mut wallet, &key, Vec::new()).await;
-    assert_resume_stopped(&w, &mut wallet, "unreadable").await;
+    assert_eq!(wallet.resume_payments().await.unwrap(), resumed);
+    let error = wallet.payments().await.unwrap_err();
+    assert!(corrupt(&error), "{error:?}");
 }
 
 #[tokio::test]
@@ -513,33 +533,55 @@ async fn test_journal_checks_resume_reads_an_entry_in_full_before_pruning_it() {
     assert!(held(&wallet, &key).await.is_none());
 }
 
+/// Finish every other payment in journal order, starting and ending with a finished one.
+async fn alternating(
+    w: &World,
+    wallet: &mut Paykit,
+    shop: &mut Paykit,
+    open: usize,
+) -> Vec<AttemptId> {
+    let mut attempts = Vec::new();
+    for request in requests(w, wallet, shop, 2 * open + 1).await {
+        w.rail.next(Behaviour::Hang);
+        let pending = pay(wallet, &request).await.unwrap();
+        assert!(matches!(pending, PayOutcome::Pending { .. }), "{pending:?}");
+        attempts.push(pending.attempt_id());
+    }
+    attempts.sort_by_key(journal);
+    for attempt in attempts.iter().step_by(2) {
+        w.rail.settle(attempt, true);
+    }
+    wallet.resume_payments().await.unwrap();
+    let listed = wallet.payments().await.unwrap();
+    assert_eq!(listed.len(), attempts.len());
+    for (i, payment) in listed.iter().enumerate() {
+        assert_eq!(payment.attempt_id, attempts[i], "journal order at {i}");
+        let stage = if i.is_multiple_of(2) {
+            Stage::Finished
+        } else {
+            Stage::Paying
+        };
+        assert_eq!(payment.stage, stage, "journal entry {i}");
+    }
+    attempts
+}
+
 #[tokio::test]
 async fn test_journal_checks_resume_drops_the_held_notice_of_a_payment_that_is_over() {
     // Under `paykit_pay` a payment is held without it no more, so its notice goes at the
-    // resume that comes to it: kept before the call, or by the step of an earlier entry in
-    // the same call (Paykit spec 3.1, 7.3).
+    // next resume: kept before the call, or by the step of an open payment in the same
+    // call (Paykit spec 3.1, 7.3).
     for during in [false, true] {
         let w = World::new();
         let reads = std::sync::Arc::new(ReadStore::default());
         let mut wallet = w.wallet_on("wallet", reads.clone()).await;
         let mut shop = w.shop().await;
-        let mut open = Vec::new();
-        for request in requests(&w, &mut wallet, &mut shop, 4).await {
-            w.rail.next(Behaviour::Hang);
-            let pending = pay(&mut wallet, &request).await.unwrap();
-            assert!(matches!(pending, PayOutcome::Pending { .. }), "{pending:?}");
-            open.push(pending.attempt_id());
-        }
-        let first = open.iter().map(journal).min().unwrap();
-        // Finished payments, up to one the journal lists after an open one.
-        let over = loop {
-            let request = requests(&w, &mut wallet, &mut shop, 1).await[0];
-            let paid = pay(&mut wallet, &request).await.unwrap();
-            assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
-            if journal(&paid.attempt_id()) > first {
-                break paid.attempt_id();
-            }
+        // The resume settles both open payments before it reads the notices.
+        let attempts = alternating(&w, &mut wallet, &mut shop, 2).await;
+        let [_, first, over, last, _] = attempts[..] else {
+            panic!("expected a finished payment between two open ones");
         };
+        let open = [first, last];
         let entry = held_json(&wallet, &journal(&over)).await;
         let key = format!("nt/{}/held_without_pay", over.to_text());
         let notice = serde_json::json!({ "v": entry["v"], "d": {

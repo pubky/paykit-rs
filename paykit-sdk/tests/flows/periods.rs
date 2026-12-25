@@ -2833,6 +2833,29 @@ async fn check_prior_settlement(same_settlement: bool) {
 }
 
 #[tokio::test]
+async fn test_periods_send_details_keeps_the_dispatch_refusal_of_the_period_read() {
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let (request, sale) = subscribed(&w, &mut shop, &mut wallet).await;
+    let key = shop.app().record_key(&payee_period(&request)).unwrap();
+    let code = pubky_dispatch_core::http::ErrorCode::PermissionMissing;
+    w.bob.dispatch().fail_next(Fault::Error {
+        path: format!("/records/{}", pubky_dispatch_core::enc::b64(&key)),
+        code,
+        current: serde_json::Value::Null,
+    });
+    let details = january_details(w.clock.now_ms() + DAY_MS);
+    let error = shop
+        .send_period_details(&sale, details.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Some(code), "{error:?}");
+    assert!(w.bob.dispatch().record(&key).is_none());
+    shop.send_period_details(&sale, details).await.unwrap();
+}
+
+#[tokio::test]
 async fn test_periods_send_details_over_an_answer_from_before_the_record_refused_for_now() {
     // The Dispatch answers for the shop's period record as it stood before the record, which
     // says nothing of it now: the details wait for a later read, as while the Dispatch doesn't

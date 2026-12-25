@@ -1146,7 +1146,8 @@ async fn test_request_destination_preview_after_a_failure_later_paid_asks_no_met
 async fn test_request_destination_preview_of_an_attempt_its_gone_claim_held_asks_no_method() {
     // The user marked an attempt failed, the Dispatch no longer keeps its claim, and the
     // method now has it paid. The preview asks the method nothing about it and writes
-    // nothing; the payment asks, and learns it was paid (Paykit spec 7.1, 8.1).
+    // nothing: it shows that the claim gone may have held a payment, and with that confirmed
+    // the destination. The payment asks, and learns it was paid (Paykit spec 7.1, 7.2, 8.1).
     const DAY_MS: u64 = pubky_dispatch_core::records::DAY_MS;
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
@@ -1168,7 +1169,14 @@ async fn test_request_destination_preview_of_an_attempt_its_gone_claim_held_asks
     let lookups = w.rail.lookups_asked(&attempt);
     let before = kept(&wallet).await;
 
-    let shown = only_shown(&mut wallet, &request, PayOptions::default()).await;
+    let refused = wallet
+        .request_destination_preview(&request, PayOptions::default())
+        .await
+        .unwrap_err();
+    let doubt = doubt_of(&refused);
+    assert!(doubt.claim_deleted_by_age, "{doubt:?}");
+    let over = PayOptions::default().with_may_be_paid_confirmed(doubt);
+    let shown = only_shown(&mut wallet, &request, over).await;
     assert_eq!(shown.payload.as_str(), "lnbc1invoice");
     assert_eq!(w.rail.lookups_asked(&attempt), lookups);
     assert_eq!(kept(&wallet).await, before);

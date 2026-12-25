@@ -155,9 +155,12 @@ impl NativeWallet {
     }
 
     /// Record the user's decision for this reported attempt after showing that it may
-    /// already have paid. A paid decision also updates the payer's activity record.
-    /// If the claim has lost the attempt, only an open restored handoff can still be
-    /// resolved as paid or failed. Call it only with the user's answer (Paykit spec 7.2, 7.3).
+    /// already have paid. A paid decision also updates the payer's activity record, but for a
+    /// payment made offline and not recorded yet, which is recorded with its proof, if one is
+    /// found later. If no claim shows the attempt, as for a payment made offline, only this
+    /// wallet's own open handoff can be resolved, as paid or failed. An attempt of this
+    /// wallet's whose payment never started can't be resolved as paid: that is refused as
+    /// invalid input. Call it only with the user's answer (Paykit spec 7.2, 7.3, 8.4).
     pub async fn resolve_confirmed_attempt(
         &self,
         attempt: Arc<DoubtfulAttempt>,
