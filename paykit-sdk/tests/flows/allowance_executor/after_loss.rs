@@ -677,6 +677,33 @@ async fn test_allowance_after_loss_divergence_first_shown_by_the_plan_stops_the_
 }
 
 #[tokio::test]
+async fn test_allowance_after_loss_outcome_is_written_on_a_ledger_read_again() {
+    // An upload conflicts with the ledger while the payment method pays, and leaves its version
+    // as it is: no condition of the outcome's batch finds it, and the write ends it at the
+    // service. So the ledger is read before the outcome, not taken as held, and its user is
+    // still told of the conflict (Paykit spec 6, Divergent records).
+    let stages = Arc::new(StageStore::default());
+    let disk: Arc<dyn StateStore> = stages.clone();
+    let grant = Box::pin(first_grant_in(disk, terms())).await;
+    let (w, mut payer, mut shop, key) = grant;
+    let service = Box::pin(lost(&w, &mut payer, &mut shop)).await;
+    Box::pin(resumed(&mut payer, &key)).await;
+    Box::pin(past_the_loss(&w, &payer)).await;
+    let target = ledger_target(&payer, &key).await;
+    let ledger = payer.app().record_key(&target).unwrap();
+    stages.on_stage("rail_paid", move || {
+        service.make_divergent([0x5a; 16], ledger, [1; 32]).unwrap();
+    });
+    let paid = Box::pin(pays_under(&w, &mut shop, &mut payer, &key, "1")).await;
+    assert!(
+        matches!(paid.outcome, Ok(PayOutcome::Paid { .. })),
+        "{paid:?}"
+    );
+    Box::pin(payer.receive(None)).await.unwrap();
+    assert!(crate::divergent::shown_paused(&payer, &ledger).await);
+}
+
+#[tokio::test]
 async fn test_allowance_after_loss_divergent_ledger_waits_once_its_view_clears() {
     // The ledger is seen divergent, then a newer write of another own app, with more spent,
     // clears the view. Its user hasn't confirmed the record, so nothing is offered or written,

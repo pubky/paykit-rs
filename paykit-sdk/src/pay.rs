@@ -9020,8 +9020,10 @@ impl Paykit {
             }
             if step.is_some() {
                 // The Allowance and its ledger as held at the first try, read again after a
-                // `409 conflict`. A repair has one try only, so it reads them.
-                let held = tried == 0 && !overwrite;
+                // `409 conflict`. A repair has one try only, so it reads them. So does an
+                // identity that lost a provider: a conflicting upload leaves the version as
+                // it is, so no condition finds it (Paykit spec 6, Divergent records).
+                let held = tried == 0 && !overwrite && !self.lost_a_provider();
                 batch = on_heap(|| self.executor_outcome(entry, paid, held, batch)).await?;
                 // The ledger's read may have seen the payment made: no failure goes over it.
                 if !paid && self.paid_seen(&entry.attempt()?).await?.is_some() {
