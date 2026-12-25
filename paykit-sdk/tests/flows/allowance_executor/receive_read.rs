@@ -59,13 +59,13 @@ async fn read_in_a_receive(world: &World, app: &mut Paykit) -> usize {
 }
 
 /// The key of the one ledger `app` holds.
-async fn ledger_key(app: &Paykit) -> [u8; 32] {
+pub(super) async fn ledger_key(app: &Paykit) -> [u8; 32] {
     let ledgers = app.app().records_of("paykit.allowance_ledgers").await;
     ledgers.unwrap()[0].key
 }
 
 /// The ledger's outcome of `attempt`, listed or compacted as `failed`.
-async fn outcome_of(app: &Paykit, attempt: &AttemptId) -> Option<EntryOutcome> {
+pub(super) async fn outcome_of(app: &Paykit, attempt: &AttemptId) -> Option<EntryOutcome> {
     let ledger = only_ledger(app).await.0;
     let entry = ledger.entries.iter().find(|e| e.attempt_id == *attempt);
     entry.expect("the ledger lists the attempt").outcome
@@ -185,6 +185,25 @@ async fn test_allowance_receive_copies_a_late_done_the_kept_claim_shows() {
     Box::pin(payer.receive(None)).await.unwrap();
     assert_eq!(outcome_of(&payer, &id).await, Some(EntryOutcome::Done));
     assert_eq!(lifetime(&mut payer, &key).await, "60");
+}
+
+#[tokio::test]
+async fn test_allowance_receive_reads_again_after_a_conflict_over_an_outcome() {
+    // The batch that copies the outcome is refused as a conflict: the receive writes nothing
+    // over the ledger, and the next one reads it from the service and copies the outcome, once.
+    let (world, mut payer, _shop, key, id, obligation) = Box::pin(one_failed()).await;
+    Box::pin(settles(&mut payer, obligation, id)).await;
+    world.alice.dispatch().fail_next(Fault::Error {
+        path: "/ops".into(),
+        code: pubky_dispatch_core::http::ErrorCode::Conflict,
+        current: serde_json::Value::Null,
+    });
+    Box::pin(payer.receive(None)).await.unwrap();
+    assert_eq!(outcome_of(&payer, &id).await, Some(EntryOutcome::Failed));
+    assert!(read_in_a_receive(&world, &mut payer).await > 0);
+    assert_eq!(outcome_of(&payer, &id).await, Some(EntryOutcome::Done));
+    assert_eq!(lifetime(&mut payer, &key).await, "60");
+    assert_eq!(read_in_a_receive(&world, &mut payer).await, 0);
 }
 
 #[tokio::test]
@@ -375,7 +394,11 @@ async fn test_allowance_late_paid_shows_at_the_resume_and_pays_nothing_twice_bef
 
 /// Another installation of `payer`'s app, restored from its backup, that goes on under the
 /// Allowance at `key`, both wallets supplying the complete history.
-async fn another_installation(world: &World, payer: &mut Paykit, key: &[u8; 32]) -> Paykit {
+pub(super) async fn another_installation(
+    world: &World,
+    payer: &mut Paykit,
+    key: &[u8; 32],
+) -> Paykit {
     world.rail.set_history_payer(payer.identity());
     let backup = Box::pin(payer.backup()).await.unwrap();
     let mut other = Box::pin(restored_on_a_new_device(world, &backup)).await;
@@ -439,7 +462,7 @@ async fn test_allowance_payment_stops_for_a_ledger_written_since_the_receive() {
 }
 
 /// Whether a ledger write of `app`'s waits for its answer.
-async fn prepared(app: &Paykit) -> bool {
+pub(super) async fn prepared(app: &Paykit) -> bool {
     let rows = app.app().protocol_scan("paykit", b"lb/").await.unwrap();
     !rows.is_empty()
 }
