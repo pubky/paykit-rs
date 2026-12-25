@@ -10538,14 +10538,17 @@ impl Paykit {
 
     /// Keep the `msg_id` the outcome sent `entry`'s proof under, beside the proof
     /// ([`AttemptFacts::proof_msg_id`]), so an older copy of the entry is read finished and
-    /// its proof is never signed again.
+    /// its proof is never signed again; and whether its record wasn't here
+    /// ([`AttemptFacts::record_not_here`]).
     async fn learn_sent(&mut self, entry: &mut JournalEntry) -> Result<()> {
         let Some(sent) = entry.proof_msg_id.clone() else {
             return Ok(());
         };
+        let not_here = entry.record_not_here;
         self.learn(entry, |facts| {
             if facts.proof.is_some() && facts.proof_msg_id.is_none() {
                 facts.proof_msg_id = Some(sent);
+                facts.record_not_here = not_here;
             }
         })
         .await

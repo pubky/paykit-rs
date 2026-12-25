@@ -640,6 +640,11 @@ pub(crate) struct AttemptFacts {
     /// cleared: a copy of the entry from before the proof takes it from here, while a copy
     /// holding the proof keeps its own flag, which the receipt clears.
     pub(crate) failed_on_claim: bool,
+    /// The outcome that sent the proof found the payment's record moved
+    /// ([`JournalEntry::record_not_here`]). Kept with the `msg_id`, and never cleared, so an
+    /// older copy of the entry that a restore puts back is kept as long as the entry was.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) record_not_here: bool,
     /// The recheck asks the method's history about that failure again, while the history
     /// keeps it. Only the recheck clears it.
     pub(crate) ask_again: bool,
@@ -791,6 +796,7 @@ impl AttemptFacts {
             && (self.proof_msg_id.is_none() || next.proof_msg_id == self.proof_msg_id)
             && (!self.method_failed || next.method_failed)
             && (!self.failed_on_claim || next.failed_on_claim)
+            && (!self.record_not_here || next.record_not_here)
             && match (&self.paid_seen, &next.paid_seen) {
                 (None, _) => true,
                 (Some(held), Some(next)) => held.grows_to(next),
@@ -857,6 +863,7 @@ impl AttemptFacts {
             proof_msg_id,
             method_failed: self.method_failed || other.method_failed,
             failed_on_claim: self.failed_on_claim || other.failed_on_claim,
+            record_not_here: self.record_not_here || other.record_not_here,
             paid_seen,
             ledger_dropped: self.ledger_dropped || other.ledger_dropped,
             running_seen,
@@ -865,12 +872,14 @@ impl AttemptFacts {
     }
 
     /// Whether these facts can be held: of an attempt; a time, a `msg_id` and the claim's
-    /// failure only with a proof; and the recheck asking only while no proof answers it.
+    /// failure only with a proof; a record not here only with the `msg_id` of the proof its
+    /// outcome sent; and the recheck asking only while no proof answers it.
     pub(crate) fn check(&self) -> Result<()> {
         if AttemptId::parse(&self.attempt_id).is_err()
             || (self.paid_at_ms.is_some() && self.proof.is_none())
             || (self.proof_msg_id.is_some() && self.proof.is_none())
             || (self.failed_on_claim && self.proof.is_none())
+            || (self.record_not_here && self.proof_msg_id.is_none())
             || (self.ask_again && self.proof.is_some())
         {
             return Err(PaykitError::corrupt());
@@ -935,6 +944,8 @@ impl JournalEntry {
             } else if !had_msg_id && self.proof_msg_id.is_some() && self.stage == Stage::RailPaid {
                 self.record_sent()?;
             }
+            // With the send recorded the entry is past `RailPaid` here, where it can hold this.
+            self.record_not_here |= facts.record_not_here;
         } else if facts.method_failed
             && matches!(
                 self.stage,
@@ -2557,13 +2568,14 @@ pub(crate) mod tests {
         let mut records = Vec::new();
         for proof_msg_id in [None, Some(None), Some(Some("sent"))] {
             for method_failed in [false, true] {
-                for ask_again in [false, true] {
+                for bits in 0..4 {
                     let facts = AttemptFacts {
                         proof: proof_msg_id.is_some().then(|| proof.clone()),
                         paid_at_ms: proof_msg_id.is_some().then_some(5),
                         proof_msg_id: proof_msg_id.flatten().map(Into::into),
                         method_failed,
-                        ask_again,
+                        ask_again: bits & 1 != 0,
+                        record_not_here: bits & 2 != 0,
                         ..none.clone()
                     };
                     if facts.check().is_ok() {
@@ -2573,7 +2585,7 @@ pub(crate) mod tests {
             }
         }
         assert!(
-            entries.len() > 100 && records.len() == 8,
+            entries.len() > 100 && records.len() == 10,
             "{} {}",
             entries.len(),
             records.len()
@@ -2609,6 +2621,7 @@ pub(crate) mod tests {
                     read.members()
                 );
                 assert!(read.stage != Stage::AcceptanceOwed || read.acceptance_owed);
+                assert!(read.record_not_here || !facts.record_not_here);
                 // A payment time and a message only with a proof; never_dispatched never
                 // beside the method's word; a proof laid over a copy without one rebuilds its
                 // outcome (no step kept); one with its message recorded is finished or owes
@@ -3100,6 +3113,50 @@ pub(crate) mod tests {
         assert!(none.merged(listed.clone()).unwrap().history_listed);
         assert!(!listed.guards_without_entry());
         listed.check().unwrap();
+    }
+
+    /// An in-place restore keeps it where either copy holds it, and an older copy of the entry
+    /// reads with it.
+    #[test]
+    fn test_journal_facts_record_not_here_never_cleared() {
+        let attempt = paykit_lib::AttemptId::from_bytes([7; 16]);
+        let sent = AttemptFacts {
+            proof: Some(serde_json::from_str(r#"{"ref":"a"}"#).unwrap()),
+            paid_at_ms: Some(5),
+            proof_msg_id: Some("sent".into()),
+            ..AttemptFacts::of(&attempt)
+        };
+        let not_here = AttemptFacts {
+            record_not_here: true,
+            ..sent.clone()
+        };
+        assert!(sent.grows_to(&not_here));
+        assert!(!not_here.grows_to(&sent));
+        for merged in [
+            sent.clone().merged(not_here.clone()),
+            not_here.clone().merged(sent.clone()),
+            AttemptFacts::of(&attempt).merged(not_here.clone()),
+        ] {
+            assert!(merged.unwrap().record_not_here);
+        }
+        let written = serde_json::to_value(&sent).unwrap();
+        assert!(written.get("record_not_here").is_none(), "{written}");
+        let bytes = serde_json::to_vec(&not_here).unwrap();
+        let read: AttemptFacts = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(read, not_here);
+        // Of an outcome that sent the proof alone.
+        let unsent = AttemptFacts {
+            proof_msg_id: None,
+            ..not_here.clone()
+        };
+        assert!(unsent.check().is_err());
+        for older in [Stage::Paying, Stage::Finished] {
+            for (facts, kept) in [(&sent, false), (&not_here, true)] {
+                let read = an_entry(older).with_facts(Some(facts)).unwrap();
+                assert_eq!(read.stage, Stage::Finished);
+                assert_eq!(read.record_not_here, kept);
+            }
+        }
     }
 
     /// An in-place restore keeps the doubt where either copy holds it.
