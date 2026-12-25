@@ -5,19 +5,26 @@ use super::{
 };
 use crate::error::Result;
 use crate::notices::{KeptNotice, NoticeKind};
+use crate::protocol::BACKUP_NAME;
+use crate::restore_held::HeldPass;
+use crate::send_holds::first_delivery_end;
 use crate::state::{key, StateKey, Tx};
 use crate::Paykit;
 use paykit_lib::bodies::PRIVATE_LIST_MAX_AGE_MS;
 use paykit_lib::records::UnknownMembers;
-use paykit_lib::ListVersion;
+use paykit_lib::{Kind, ListVersion};
 use pubky_dispatch_client::app::{ReceiveReport, RecordApplication};
 use pubky_dispatch_core::ops::Condition;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 /// Latest possible expiry of an older nonempty list. A counter observed without its
-/// original signed list gives no expiry. A newly created counter has no earlier offer.
+/// original signed list gives no expiry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub(super) enum Payable {
+    /// There is no older version, empty or not, that can have left the app, so the
+    /// counterparty holds none.
+    NeverSent,
     Until(u64),
     Unknown,
 }
@@ -25,15 +32,31 @@ pub(super) enum Payable {
 impl Payable {
     pub(super) fn union(self, other: Self) -> Self {
         match (self, other) {
+            (Self::NeverSent, other) | (other, Self::NeverSent) => other,
             (Self::Until(left), Self::Until(right)) => Self::Until(left.max(right)),
             _ => Self::Unknown,
         }
+    }
+
+    /// When the last older offer ends; `None` when that isn't known.
+    fn end(self) -> Option<u64> {
+        match self {
+            Self::NeverSent => Some(0),
+            Self::Until(end) => Some(end),
+            Self::Unknown => None,
+        }
+    }
+
+    fn ended(self, now: u64) -> bool {
+        self.end().is_some_and(|end| end <= now)
     }
 }
 
 /// What the client reported about a list's first delivery (Pubky Dispatch spec 11).
 /// `Undelivered` proves the recipient never got it. `Unknown` means it may have: no
 /// replacement follows without the user's confirmation (Paykit spec 8.4, 9).
+/// A list that arrived, which is kept apart, is `Unknown` once the client sends it no more
+/// ([`Paykit::repeat_list`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum FirstDelivery {
@@ -63,13 +86,13 @@ pub(super) struct Withdrawal {
 
 impl ListReservation {
     pub(super) fn payable_after(&self, accepted: Option<u64>) -> Payable {
-        if self.revision.is_none() && accepted.is_some() {
-            return Payable::Until(0);
-        }
-        if self.revision.is_none()
-            || (self.delivery == FirstDelivery::Undelivered && accepted.is_none())
-        {
+        if self.delivery == FirstDelivery::Undelivered && accepted.is_none() {
             return self.predecessors;
+        }
+        if self.revision.is_none() {
+            // An empty version ends every older offer once it arrived.
+            let older = self.predecessors.union(Payable::Until(0));
+            return accepted.map_or(older, |_| Payable::Until(0));
         }
         let expires = accepted.map_or(self.expires, |at| {
             self.expires.min(at.saturating_add(PRIVATE_LIST_MAX_AGE_MS))
@@ -94,9 +117,7 @@ impl ListReservation {
         let Some(withdrawal) = self.withdrawal else {
             return false;
         };
-        if self.delivery != FirstDelivery::Undelivered
-            || matches!(self.predecessors, Payable::Until(end) if end <= now)
-        {
+        if self.delivery != FirstDelivery::Undelivered || self.predecessors.ended(now) {
             return false;
         }
         let interval = if now.saturating_sub(withdrawal.first) < DAY {
@@ -156,6 +177,65 @@ impl Paykit {
             return Ok(None);
         }
         Ok(Some((0, UnknownMembers::default(), conditions)))
+    }
+
+    /// Before a withdrawal, take back each version of its recipient's list that is still
+    /// queued: only one that may have left needs an empty version after it (Paykit spec 8.4,
+    /// "Withdrawing a list"). `newest` is the version signed last. What the client reports of
+    /// them is kept with it at once, since the recipient's counter may not be readable until
+    /// later. The host withdrew the list, so it is told of none of them.
+    ///
+    /// A list a restore carried isn't taken back: the restore ends it, and the host is told
+    /// (Paykit spec 7.2). Its first pass ends every list that isn't current, held or not, so
+    /// none is taken back until that pass is done.
+    pub(super) async fn take_back_lists(&mut self, newest: &mut ListReservation) -> Result<()> {
+        let pass = self.local_get::<HeldPass>(key::HELD_MESSAGES_OWED).await?;
+        if pass == Some(HeldPass::CarriedLists) {
+            return Ok(());
+        }
+        let mut taken = BTreeSet::new();
+        for queued in self.app.queued_messages(BACKUP_NAME).await? {
+            if queued.to == newest.recipient
+                && queued.kind == Kind::PrivatePaymentList.as_str()
+                && self
+                    .app
+                    .withdraw_message(BACKUP_NAME, &queued.msg_id)
+                    .await?
+            {
+                taken.insert(queued.msg_id);
+            }
+        }
+        if taken.is_empty() {
+            return Ok(());
+        }
+        let mut tx = Tx::default();
+        let mut unsent = 0_u64;
+        for duty in self.app.pending_duty_events().await? {
+            let (Some((id, undelivered)), Some(event)) =
+                (first_delivery_end(&duty.event), duty.event.id())
+            else {
+                continue;
+            };
+            if !taken.contains(id) {
+                continue;
+            }
+            tx.put(&key::taken(&event), &false)?;
+            unsent += u64::from(undelivered);
+            if id == newest.id {
+                newest.delivery = newest.delivery.with(if undelivered {
+                    FirstDelivery::Undelivered
+                } else {
+                    FirstDelivery::Unknown
+                });
+            }
+        }
+        // Each version has a counter of its own, from 1 on in the first generation, whichever
+        // copy of the app reserved it. A later generation's counter tells of none before it.
+        if newest.generation == 1 && newest.counter == unsent {
+            newest.predecessors = Payable::NeverSent;
+        }
+        tx.put(&key::list_reservation(&newest.recipient), newest)?;
+        self.local_commit(tx).await
     }
 
     pub(super) async fn retire_obsolete_withdrawal(
@@ -349,10 +429,7 @@ impl Paykit {
             msg_id: issue.id.clone(),
             withdrawal,
             payable_until_ms: if withdrawal {
-                match issue.predecessors {
-                    Payable::Until(end) => Some(end),
-                    Payable::Unknown => None,
-                }
+                issue.predecessors.end()
             } else {
                 Some(issue.expires)
             },
@@ -368,7 +445,7 @@ impl ListReservation {
         if self.revision.is_some() {
             return self.expires > now;
         }
-        !matches!(self.predecessors, Payable::Until(end) if end <= now)
+        !self.predecessors.ended(now)
     }
 }
 
@@ -388,8 +465,9 @@ pub(super) mod tests {
             id: "37463d05-59a1-4267-bdd5-f152b03476dc".into(),
             hash: [4; 32],
             expires: 5 * DAY,
-            answer: Default::default(),
-            missing: None,
+            answers: Vec::new(),
+            word: None,
+            paid: false,
             predecessors,
             delivery: FirstDelivery::Undelivered,
             confirmed: false,
@@ -487,5 +565,36 @@ pub(super) mod tests {
         assert_eq!(prior.payable_after(Some(DAY)), Payable::Until(31 * DAY));
         prior.predecessors = Payable::Unknown;
         assert_eq!(prior.payable_after(Some(DAY)), Payable::Unknown);
+    }
+
+    #[test]
+    fn test_withdrawal_none_is_due_after_versions_that_never_left() {
+        use Payable::{NeverSent, Unknown, Until};
+        for (left, right, expected) in [
+            (NeverSent, NeverSent, NeverSent),
+            (NeverSent, Until(DAY), Until(DAY)),
+            (NeverSent, Unknown, Unknown),
+            (Until(DAY), Until(2 * DAY), Until(2 * DAY)),
+            (Until(DAY), Unknown, Unknown),
+        ] {
+            assert_eq!(left.union(right), expected);
+            assert_eq!(right.union(left), expected);
+        }
+        let empty = issue(NeverSent);
+        let mut list = issue(NeverSent);
+        list.revision = Some([8; 16]);
+        list.withdrawal = None;
+        for (mut only, ends) in [(empty, 0), (list, 5 * DAY)] {
+            assert_eq!(only.payable_after(None), NeverSent);
+            // The counterparty holds it after all, or may.
+            assert_eq!(only.payable_after(Some(0)), Until(ends));
+            for delivery in [FirstDelivery::Open, FirstDelivery::Unknown] {
+                only.delivery = delivery;
+                assert_eq!(only.payable_after(None), Until(ends));
+            }
+        }
+        let retried = issue(NeverSent);
+        assert!(!retried.withdrawal_due(DAY));
+        assert!(!retried.unknown_matters(0));
     }
 }

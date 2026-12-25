@@ -9,7 +9,7 @@ use paykit_lib::{
 };
 use paykit_sdk::{AppScopes, Paykit, RequestDestination, RequestDraft, RequestRef};
 use pubky_dispatch_client::{
-    store::MemoryStore,
+    store::{MemoryStore, StateStore, StoreError},
     testing::TestIdentity,
     transport::{BoxFuture, FirstSend, Request, Response, Transport, TransportError},
 };
@@ -586,12 +586,9 @@ impl CheckoutFixture {
             let record: [u8; 32] = crate::fixed(record, "test record key")?;
             let namespace = pubky_dispatch_client::store::client_namespace(&app_id);
             let session =
-                crate::WalletStoreSession::open(self.host.store.clone(), namespace).await?;
+                crate::WalletStoreSession::open(self.host.store.clone(), namespace.clone()).await?;
             let owner = session.ownership.clone();
-            let key = format!("rcdiv/{}", pubky_dispatch_core::enc::b64(&record));
-            let result = session
-                .put(key.as_bytes(), br#"{"v":3,"d":null}"#.to_vec())
-                .await;
+            let result = show_divergent(&session, namespace, &record).await;
             drop(session);
             owner.finish().await?;
             Ok(result?)
@@ -1003,6 +1000,56 @@ pub fn test_method_answers(
             .map(Amount::from),
         settlement_id: rail.settlement_id(&endpoint, &proof),
     })
+}
+
+/// Mark `record` divergent in the wallet's store and list it among those needing care, as the
+/// Dispatch client does with a view that shows it so.
+async fn show_divergent(
+    session: &Arc<crate::WalletStoreSession>,
+    namespace: String,
+    record: &[u8; 32],
+) -> Result<(), StoreError> {
+    let name = pubky_dispatch_core::enc::b64(record);
+    let held = Arc::clone(session);
+    let index =
+        tokio::task::spawn_blocking(move || held.scan(&namespace, b"recc/", None, u32::MAX))
+            .await
+            .map_err(|_| StoreError::Unknown)??;
+    let collection = index
+        .iter()
+        .find_map(|(key, _)| {
+            let key = std::str::from_utf8(key).ok()?;
+            key.strip_prefix("recc/")?.strip_suffix(&format!("/{name}"))
+        })
+        .ok_or(StoreError::Corrupt)?;
+    let list = format!("rcare/{collection}");
+    let listed = format!("{list}/{name}");
+    let row = |value: serde_json::Value| {
+        let version = pubky_dispatch_client::app::SCHEMA_VERSION;
+        serde_json::json!({ "v": version, "d": value })
+            .to_string()
+            .into_bytes()
+    };
+    session
+        .put(
+            format!("rcdiv/{name}").as_bytes(),
+            row(serde_json::Value::Null),
+        )
+        .await?;
+    if session.get(listed.as_bytes()).await?.is_some() {
+        return Ok(());
+    }
+    let count = match session.get(list.as_bytes()).await? {
+        None => 0,
+        Some(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|count| count["d"].as_u64())
+            .ok_or(StoreError::Corrupt)?,
+    };
+    session
+        .put(listed.as_bytes(), row(serde_json::Value::Null))
+        .await?;
+    session.put(list.as_bytes(), row((count + 1).into())).await
 }
 
 /// A wallet error whose SDK refusal quotes `text`, as one quoting the Dispatch's own message

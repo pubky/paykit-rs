@@ -1,6 +1,7 @@
 //! A turn on the wallet's worker asks nothing of another identity's servers: those may take
 //! seconds to answer, and every other call of the wallet would wait for them. Each journey
-//! run by [`super::wallet::run`] is checked for that, but for [`STILL_ASKED`].
+//! run by [`super::wallet::run`] is checked for that: a request to another identity is made
+//! between two turns (`crate::senders`).
 
 use crate::wallet::current_app;
 use pubky_dispatch_client::{
@@ -13,23 +14,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
 };
-
-/// What a turn still asks for, by how it begins, each with the work that makes it. An entry
-/// goes once that work is done between two turns, as the sends of messages are
-/// (`crate::senders`). None is added: a new request to another identity is made there too.
-/// While the payee's look-up is listed, a recipient's or a sender's in a turn isn't told apart
-/// from it; [`super::lookups`] tests that there is none.
-const STILL_ASKED: &[(&str, &str)] = &[
-    ("GET identity", "the payee's look-up"),
-    (
-        "Homeserver /pub/pubky-dispatch/v1/apps/",
-        "the payee's look-up",
-    ),
-    (
-        "Homeserver /pub/pubky-dispatch/v1/identity.json",
-        "the payee's look-up",
-    ),
-];
 
 /// Only an identity's own apps make these requests, so they show which identity an app has.
 const OWN: &[&str] = &["feed", "ops", "allow", "records", "claims"];
@@ -53,11 +37,6 @@ pub(super) fn check() {
         let others = asked.iter().filter(|(whom, _)| whom != own);
         waits.extend(others.map(|(_, what)| what.as_str()));
     }
-    waits.retain(|what| {
-        STILL_ASKED
-            .iter()
-            .all(|(still, _)| !what.starts_with(still))
-    });
     assert!(
         waits.is_empty(),
         "a turn waits for another identity's server: {waits:?}"

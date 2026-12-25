@@ -1249,8 +1249,7 @@ fn place_with(
     }
     let read = held_bound_record(cx, target, held.as_ref())?;
     // Whatever is held that doesn't read may have held this message or its answer: nothing is
-    // opened over it, a delete included, which never reads as never written (Paykit spec 6,
-    // "A delete is never taken").
+    // opened over it, a delete included, which never reads as never written (Paykit spec 6).
     if read.is_none() && held.is_some() {
         return hold_until_it_reads(cx, stored);
     }
@@ -1970,11 +1969,11 @@ fn payer_reply(
             let Body::PaymentProof(proof) = stored.body() else {
                 return Ok(false);
             };
-            // A method that doesn't state who paid leaves its payer unknown: nothing is kept
-            // of the proof, at once, before its record, its sender's standing or the method
-            // is asked, and no notice is raised. It shows which list version its sender held
-            // only while the lists copy is known and its sender neither blocked nor flagged
-            // (Paykit spec 8.4, "Who paid"; 9).
+            // A method that doesn't state who paid leaves its payer unknown: no record is
+            // opened, at once, before its record, its sender's standing or the method is
+            // asked, and no notice is raised. It shows which list version its sender held, and
+            // used up, only while the lists copy is known and its sender neither blocked nor
+            // flagged (Paykit spec 8.4, "Who paid", "Answering a list request"; 9).
             if !states_payer(&proof.payment_endpoint_identifier) {
                 if sender_admitted(cx, &sender, scopes)? == Some(true) {
                     crate::publish::answers::note_proof(cx, stored, proof)?;
@@ -2280,6 +2279,9 @@ fn receipt_effect(
         }
         None => None,
     };
+    if let Some(DispatchClaim::Read(Some(view))) = &read {
+        keep_settled_mark(cx, view, position.generation)?;
+    }
     match placement {
         Some(ReceiptPlacement::Period(updated)) => {
             cx.put_record(
@@ -2343,6 +2345,25 @@ fn receipt_effect(
             .map_err(|_| Fail::corrupt())?;
         keep_local(cx, local(&key::journal(&attempt_id), &entry)?);
     }
+    Ok(())
+}
+
+/// Keep the SETTLED mark of a claim the client read for the step, where `view` shows it SETTLED,
+/// as [`Paykit::read_claim`] does of its own reads: the client tells no change of it.
+fn keep_settled_mark(
+    cx: &mut ReceiveContext<'_>,
+    view: &ClaimView,
+    generation: u64,
+) -> Result<(), Fail> {
+    let Some(seen) = state::SettledObligation::from_view(view, generation) else {
+        return Ok(());
+    };
+    let slot = key::settled_obligation(&view.claim_key);
+    let mark = match state::cx_get::<state::SettledObligation>(cx, &slot)? {
+        Some(kept) => kept.merge(seen),
+        None => seen,
+    };
+    keep_local(cx, local(&slot, &mark)?);
     Ok(())
 }
 
@@ -4445,27 +4466,30 @@ impl Paykit {
     /// [`crate::Refusal::DispatchUnavailable`] when the own Dispatch doesn't answer; the
     /// client's errors: a read that fails is never taken as a payee not blocked.
     pub(crate) async fn denied(&mut self, pubky: &[u8; 32]) -> crate::error::Result<bool> {
-        Ok(self.deny_list_now().await?.contains(pubky))
+        Ok(self.deny_list_now().await?.0.contains(pubky))
     }
 
     /// The deny list as this app judges payments by ([`Paykit::judged_deny`]), read from the
-    /// Dispatch now, as [`Paykit::denied`] reads it, sorted and without repeats.
+    /// Dispatch now, as [`Paykit::denied`] reads it, sorted and without repeats, with the
+    /// position of the signed head its answer was verified at (Dispatch wire 6.7).
     ///
     /// # Errors
     ///
     /// As [`Paykit::denied`].
-    pub(crate) async fn deny_list_now(&mut self) -> crate::error::Result<Vec<[u8; 32]>> {
+    pub(crate) async fn deny_list_now(
+        &mut self,
+    ) -> crate::error::Result<(Vec<[u8; 32]>, Option<FeedPosition>)> {
         if self.floor_write_is_kept().await? {
             return Err(crate::floor::unreadable_floor());
         }
-        let lists = self.read_lists().await?.map_err(|error| {
+        let (lists, head) = self.read_lists_with_head().await?.map_err(|error| {
             if crate::pay::dispatch_unavailable(&error) {
                 crate::error::Refusal::DispatchUnavailable(error.to_string()).into()
             } else {
                 crate::error::PaykitError::from(error)
             }
         })?;
-        self.record_lists(lists, self.now()).await
+        Ok((self.record_lists(lists, self.now()).await?, head))
     }
 
     /// Read the lists ([`Paykit::allow_list_with_owed_denies`]), every read of them made by
@@ -4484,6 +4508,22 @@ impl Paykit {
         &mut self,
     ) -> crate::error::Result<
         std::result::Result<pubky_dispatch_client::client::answers::AllowList, AppError>,
+    > {
+        Ok(self.read_lists_with_head().await?.map(|(lists, _)| lists))
+    }
+
+    /// [`Paykit::read_lists`], with the position of the signed head the answer was verified
+    /// at.
+    async fn read_lists_with_head(
+        &mut self,
+    ) -> crate::error::Result<
+        std::result::Result<
+            (
+                pubky_dispatch_client::client::answers::AllowList,
+                Option<FeedPosition>,
+            ),
+            AppError,
+        >,
     > {
         self.refuse_removed()?;
         if self.certificate_refused().is_none() {
@@ -4505,11 +4545,17 @@ impl Paykit {
     /// [`App::recovery_deny_entries`]: pubky_dispatch_client::app::App::recovery_deny_entries
     async fn allow_list_with_owed_denies(
         &mut self,
-    ) -> std::result::Result<pubky_dispatch_client::client::answers::AllowList, AppError> {
-        let mut lists = self.app.allow_list().await?;
+    ) -> std::result::Result<
+        (
+            pubky_dispatch_client::client::answers::AllowList,
+            Option<FeedPosition>,
+        ),
+        AppError,
+    > {
+        let (mut lists, head) = self.app.allow_list_with_head().await?;
         let owed = self.app.recovery_deny_entries().await?;
         lists.deny.extend(owed.into_iter().map(|entry| entry.pubky));
-        Ok(lists)
+        Ok((lists, head))
     }
 
     /// Fetch the Dispatch admission lists (`GET /allow`, requires `lists.read`) with Paykit's
@@ -4884,7 +4930,7 @@ impl Paykit {
         // which the client lets an app with `lists.read` alone do (Dispatch wire 7.4.14,
         // "Lists").
         if self.holds("paykit_pay") && self.unblock_removes(pubky).await? {
-            if !Box::pin(self.deny_list_now()).await?.contains(pubky) {
+            if !Box::pin(self.denied(pubky)).await? {
                 return Ok(());
             }
             Box::pin(self.apply_floor_before_unblock()).await?;

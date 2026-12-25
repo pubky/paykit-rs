@@ -434,7 +434,7 @@ impl NativeWallet {
         let to = fixed(to, "to")?;
         let role = role.try_into()?;
         let terms = terms.try_into()?;
-        self.send_with_wallet(move |app| {
+        self.send_with_payee(move |app| {
             Box::pin(async move { Ok(app.propose_allowance(to, role, terms).await?.into()) })
         })
         .await

@@ -32,8 +32,9 @@ fn mark(settlement: u32, kind: OccurrenceKind, occurrence: u8) -> SettlementMark
     tag[8..].copy_from_slice(&settlement.to_be_bytes());
     SettlementMark {
         settlement: tag,
-        kind,
+        kind: kind.code(),
         occurrence: [occurrence; 8],
+        day: 20_454,
     }
 }
 

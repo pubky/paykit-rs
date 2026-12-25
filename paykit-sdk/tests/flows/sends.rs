@@ -6,10 +6,10 @@ use crate::cancelled_request::uninviting_wallet;
 use crate::common::{
     draft, over_hold, request_from, store, World, ALICE_ORIGIN, BOB_ORIGIN, HOUR_MS,
 };
-use crate::publishing::contacts_shop;
+use crate::publishing::{contacts_shop, lists_signed_to, offered, pays, queued, version};
 use paykit_sdk::{
-    AppScopes, MessageDelivery, PayOutcome, Paykit, PaykitConfig, PaykitError, PeerAnswer, PeerAsk,
-    PeerWork, RequestRef, ResendSelection, LISTS_REFRESH_MS,
+    AppScopes, MessageDelivery, PayOutcome, Paykit, PaykitConfig, PaykitError, PeerWork,
+    RequestRef, ResendSelection, StepAnswer, StepAsk, LISTS_REFRESH_MS,
 };
 use pubky_dispatch_client::app::{
     AppError, AppEvent, Delivery, Refusal as ClientRefusal, DOC_CACHE_MS, UNDELIVERABLE_QUICK_MS,
@@ -31,14 +31,14 @@ pub(crate) fn due(app: &Paykit) -> PeerWork {
 }
 
 /// The first request to the one contact whose servers are to be asked for something.
-pub(crate) async fn asking(app: &mut Paykit) -> (PeerWork, PeerAsk) {
+pub(crate) async fn asking(app: &mut Paykit) -> (PeerWork, StepAsk) {
     let work = due(app);
     let ask = app.peer_step(&work, None).await.unwrap().unwrap();
     (work, ask)
 }
 
 /// Drive `work` to its end, from the answer to its last request.
-pub(crate) async fn finish(app: &mut Paykit, work: &PeerWork, answer: Option<PeerAnswer>) {
+pub(crate) async fn finish(app: &mut Paykit, work: &PeerWork, answer: Option<StepAnswer>) {
     let mut next = app.peer_step(work, answer).await.unwrap();
     while let Some(ask) = next {
         next = app.peer_step(work, Some(ask.ask().await)).await.unwrap();
@@ -136,6 +136,61 @@ async fn test_sends_two_messages_to_a_contact_go_in_order_past_a_flush() {
     assert_eq!(asked(&w, from, "/inbox"), 2);
     assert_eq!(w.homeserver.identity_reads(&to), reads + 1);
     assert_eq!(received(&mut wallet).await, [first, second]);
+}
+
+/// The user withdraws a list while it is being sent. Where the contact's Dispatch took it and
+/// the answer is lost, the contact may hold it, so an empty version follows and ends the offer.
+/// One request earlier the list hasn't left: it is taken back, and the contact gets nothing
+/// (Paykit spec 8.4, "Withdrawing a list").
+#[tokio::test]
+async fn test_sends_list_withdrawn_on_its_way_is_followed_by_an_empty_one_once_it_left() {
+    let mut before_it_leaves = 0;
+    for left in [true, false] {
+        let w = World::new();
+        let (mut shop, mut wallet) = apart(&w).await;
+        let to = wallet.identity();
+        shop.publish_list_to(to, offered("lno1first"))
+            .await
+            .unwrap();
+        w.alice.dispatch().fail_next(Fault::LoseAnswer {
+            path: "/inbox".into(),
+        });
+        let from = w.router.log().len();
+        let (work, mut ask) = asking(&mut shop).await;
+        let mut answered = 0;
+        let answer = loop {
+            let answer = ask.ask().await;
+            answered += 1;
+            if asked(&w, from, "/inbox") == 1 || !left && answered == before_it_leaves {
+                break answer;
+            }
+            ask = shop.peer_step(&work, Some(answer)).await.unwrap().unwrap();
+        };
+        assert_eq!(asked(&w, from, "/inbox"), usize::from(left));
+        if left {
+            before_it_leaves = answered - 1;
+        }
+        shop.withdraw_list_from(to).await.unwrap();
+        assert_eq!(queued(&shop).await, usize::from(left));
+        finish(&mut shop, &work, Some(answer)).await;
+        shop.flush().await.unwrap();
+        shop.send_now().await.unwrap();
+        shop.receive(None).await.unwrap();
+        shop.flush().await.unwrap();
+        shop.send_now().await.unwrap();
+
+        let read = wallet.receive(None).await.unwrap().report;
+        let lists = read.events.iter().filter(|event| {
+            matches!(event, AppEvent::MessageReceived { kind, .. }
+                if kind == paykit_lib::Kind::PrivatePaymentList.as_str())
+        });
+        assert_eq!(lists.count(), if left { 2 } else { 0 });
+        let withdrawal = [(version(2), Vec::new())];
+        let expected = if left { &withdrawal[..] } else { &[] };
+        assert_eq!(lists_signed_to(&shop, &to).await, expected);
+        assert_eq!(asked(&w, from, "/inbox"), if left { 2 } else { 0 });
+        assert!(!pays(&w, &mut wallet).await, "left {left}");
+    }
 }
 
 /// Contacts whose lookup fails at once, as while the device is offline, take two steps and one
@@ -471,8 +526,9 @@ async fn test_sends_contact_blocked_between_the_steps_gets_nothing() {
     assert!(received(&mut wallet).await.is_empty());
 }
 
-/// The service time of the first step goes on to the second and ages meanwhile (Paykit spec
-/// 8.1, "Messages already queued").
+/// The service time of the first step goes on to the second and ages meanwhile. The message ends
+/// by Paykit's window, which is over a clock tolerance of 5 minutes before the 30 days that the
+/// client gives it (Paykit spec 8.1, "Messages already queued").
 #[tokio::test]
 async fn test_sends_window_that_ends_between_the_steps_ends_the_message() {
     for ends in [false, true] {
@@ -485,7 +541,7 @@ async fn test_sends_window_that_ends_between_the_steps_ends_the_message() {
         w.clock.advance_ms(30 * 24 * HOUR_MS - 6 * MINUTE_MS);
         let (work, ask) = asking(&mut shop).await;
         let from = w.router.log().len();
-        w.clock.advance_ms(if ends { 7 } else { 0 } * MINUTE_MS);
+        w.clock.advance_ms(if ends { 2 } else { 0 } * MINUTE_MS);
         finish(&mut shop, &work, Some(ask.ask().await)).await;
         assert_eq!(asked(&w, from, "/allow"), 0, "the lists are fresh");
         assert_eq!(asked(&w, from, "/inbox"), usize::from(!ends));
@@ -496,35 +552,38 @@ async fn test_sends_window_that_ends_between_the_steps_ends_the_message() {
 }
 
 /// A higher service time that a call of the client verified between the steps counts, although
-/// the device clock stood still: the message's window has ended by it (Paykit spec 8.1).
+/// the device clock stood still: Paykit's window for the message has ended by it, and the
+/// client's own hasn't (Paykit spec 8.1).
 #[tokio::test]
 async fn test_sends_service_time_verified_between_the_steps_ends_the_message() {
-    let w = World::new();
-    let wallet = w.wallet("wallet").await;
-    let kept = store();
-    let app_id = contacts_shop(&w, kept.clone()).await.app_id();
-    let device = w.device_clock(w.clock.now_ms());
-    let mut shop = w.load_on_clock(&w.bob, kept, app_id, device.clone()).await;
-    shop.send_apart(true);
-    let mut lasting = draft("1", w.clock.now_ms());
-    lasting.proposal_expires_at_ms = None;
-    let sent = shop.send_request(wallet.identity(), lasting).await.unwrap();
-    for clock in [&w.clock, &device] {
-        clock.advance_ms(30 * 24 * HOUR_MS - 6 * MINUTE_MS);
+    for ends in [false, true] {
+        let w = World::new();
+        let wallet = w.wallet("wallet").await;
+        let kept = store();
+        let app_id = contacts_shop(&w, kept.clone()).await.app_id();
+        let device = w.device_clock(w.clock.now_ms());
+        let mut shop = w.load_on_clock(&w.bob, kept, app_id, device.clone()).await;
+        shop.send_apart(true);
+        let mut lasting = draft("1", w.clock.now_ms());
+        lasting.proposal_expires_at_ms = None;
+        let sent = shop.send_request(wallet.identity(), lasting).await.unwrap();
+        for clock in [&w.clock, &device] {
+            clock.advance_ms(30 * 24 * HOUR_MS - 6 * MINUTE_MS);
+        }
+        let (work, ask) = asking(&mut shop).await;
+        let from = w.router.log().len();
+        w.clock.advance_ms(if ends { 2 } else { 0 } * MINUTE_MS);
+        // A read that tells of no change of the lists, so nothing else has the time read anew.
+        shop.app_mut().connect_requests().await.unwrap();
+        finish(&mut shop, &work, Some(ask.ask().await)).await;
+        assert_eq!(asked(&w, from, "/allow"), 0, "the lists are fresh");
+        assert_eq!(asked(&w, from, "/inbox"), usize::from(!ends));
+        let delivery = shop.message_delivery(&sent.msg_id).await.unwrap();
+        let accepted = matches!(delivery, Some(MessageDelivery::Accepted { .. }));
+        assert_eq!(accepted, !ends, "{delivery:?}");
     }
-    let (work, ask) = asking(&mut shop).await;
-    let from = w.router.log().len();
-    w.clock.advance_ms(7 * MINUTE_MS);
-    shop.app_mut().receive(None).await.unwrap();
-    finish(&mut shop, &work, Some(ask.ask().await)).await;
-    assert_eq!(asked(&w, from, "/inbox"), 0);
-    let delivery = shop.message_delivery(&sent.msg_id).await.unwrap();
-    let accepted = matches!(delivery, Some(MessageDelivery::Accepted { .. }));
-    assert!(!accepted, "{delivery:?}");
 }
 
-/// However many contacts a call leaves messages for, their steps read the lists once, as the
-/// call would have, and after a read that failed not before the next flush.
 /// The wallet follows the loss of its provider with a message still to send: nothing goes to
 /// the contact before the first read of the new service's feed (Dispatch spec 12.6), and the
 /// next flush sends it.
@@ -564,6 +623,8 @@ async fn test_sends_wait_for_the_first_read_after_a_provider_loss() {
     assert_eq!(received(&mut other).await, [id]);
 }
 
+/// However many contacts a call leaves messages for, their steps read the lists once, as the
+/// call would have, and after a read that failed not before the next flush.
 #[tokio::test]
 async fn test_sends_steps_of_several_contacts_read_the_lists_once() {
     for fails in [false, true] {
@@ -705,8 +766,8 @@ async fn test_sends_flush_reads_the_outbox_once() {
         costs.push((less(noted, before), less(counts(), noted)));
     }
     // Each contact's two steps read 31 values by key. The rest is one read of the lists, for the
-    // service time that a message is judged by: 30 reads, 3 scans and 4 commits.
-    let sent = |contacts: u64| (30 + 31 * contacts, 3, 4);
+    // service time that a message is judged by: 31 reads, 3 scans and 4 commits.
+    let sent = |contacts: u64| (31 + 31 * contacts, 3, 4);
     assert_eq!(costs, [((8, 8, 0), sent(1)), ((8, 8, 0), sent(47))]);
 }
 

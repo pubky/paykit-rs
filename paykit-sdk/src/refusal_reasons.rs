@@ -145,7 +145,9 @@ pub enum HeldForUserReason {
     /// the paused record, or paying it by hand clears it; a floor holds until it is paid by
     /// hand (Paykit spec 8.1, Paykit wire 5.6). So is one whose list an app removed since
     /// wrote and nothing dates, as after a provider loss: the payee's next list, or paying
-    /// it by hand, clears it (Dispatch spec 12.2).
+    /// it by hand, clears it (Dispatch spec 12.2). A request whose rejection or cancellation
+    /// by the user isn't recorded is held too, until the user answers it again, accepts it,
+    /// pays it or cancels it (Paykit spec 8.1).
     #[error("this request is held from automatic payment")]
     HeldFromAutomatic,
     /// After a provider loss the Dispatch shows another write at the held activity record's

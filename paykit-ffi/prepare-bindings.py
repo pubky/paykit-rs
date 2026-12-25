@@ -422,7 +422,7 @@ def redact(kotlin_path, swift_source_path, swift_path):
     kotlin = kotlin.replace(length, "getByteBuffer(0, this.len)")
     kotlin, swift_source = guard_callbacks(kotlin, swift_source)
     # Records and variants with fields can carry protected wallet or provider data.
-    # EnrollmentInfo contains the public App ID/path; the two host errors expose
+    # EnrollmentInfo contains the public App ID and paths; the two host errors expose
     # only failure classifications and byte counts. Fieldless enums have no payload.
     public_types = {"EnrollmentInfo", "HomeserverException", "StorageException"}
     types = re.findall(r"^(?:data|sealed) class (\w+)\b", kotlin, re.MULTILINE)

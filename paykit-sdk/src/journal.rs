@@ -31,7 +31,7 @@ use pubky_dispatch_client::app::Initiator;
 use pubky_dispatch_core::chain::TransitionProof;
 use pubky_dispatch_core::enc::{serde_b64, serde_b64_vec};
 use pubky_dispatch_core::message::MessagePlaintext;
-use pubky_dispatch_core::records::{AppCert, AppRecord};
+use pubky_dispatch_core::records::{AppCert, AppRecord, AppRecordBody};
 use pubky_dispatch_core::sig::SignedDoc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -1504,14 +1504,17 @@ impl JournalEntry {
     /// - an acceptance is kept with its plaintext, which reads, and only when owed;
     /// - the method's proof is kept from `RailPaid` on, and before any payment time or
     ///   proof message; a `Finished` entry marked failed by the method holds no proof;
-    /// - at most one carrier, which reads, and read limits only beside a record, never
-    ///   looser than its own; the attempt's proof, when kept, reads;
+    /// - at most one carrier, which reads, a record as the payee's, and read limits only
+    ///   beside a record, never looser than its own; the attempt's proof, when kept, reads;
     /// - an entry that ended its wait before the handoff no longer waits, stands at
     ///   `RailFailed`, `Finished` or `Abandoned`, and holds no proof, no failure by the
     ///   method, no question to the method and no released acceptance;
     /// - a kept request only in a payment of a request, and it reads; an outcome held for
     ///   its record, and a payment made after `failed` was written, only once paid by the
     ///   method.
+    ///
+    /// No signature is verified here: what the kept messages and the kept record say counts
+    /// only once [`JournalEntry::check_restored`] verified them.
     pub(crate) fn check(&self) -> Result<()> {
         let bad = || Err(PaykitError::corrupt());
         self.attempt()?;
@@ -1613,12 +1616,13 @@ impl JournalEntry {
             (Some(_), None) if self.read_limits.is_some() => return bad(),
             (Some(kept), None) => kept.check_shape()?,
             (None, Some(signed)) => {
-                let record =
-                    AppRecord::verify(signed, &self.payee).map_err(|_| PaykitError::corrupt())?;
+                // Read, not verified: [`JournalEntry::kept_carrier`] verifies it.
+                let record: AppRecordBody = signed.peek().map_err(|_| PaykitError::corrupt())?;
                 // Read limits only ever bring the kept record's own sooner (Paykit spec 4).
-                if self
-                    .read_limits
-                    .is_some_and(|limits| !limits.within(&record))
+                if record.identity != self.payee
+                    || self
+                        .read_limits
+                        .is_some_and(|limits| !limits.within(&record))
                 {
                     return bad();
                 }

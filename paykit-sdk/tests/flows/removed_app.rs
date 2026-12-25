@@ -385,6 +385,53 @@ async fn test_removed_app_open_payment_stays_in_doubt_for_the_new_approval() {
 }
 
 #[tokio::test]
+async fn test_removed_app_open_payment_is_refused_before_any_reconciliation() {
+    // The user's new approval has only read the feed and the records, which don't tell of an
+    // attempt the removed app left open. A payment reads the claim itself, and what it found
+    // stays known (Paykit spec 7.1, 7.3).
+    let w = World::new();
+    let (old, request) = {
+        let (mut old, request) = requested(&w).await;
+        w.rail.next(Behaviour::Hang);
+        old.pay_request(&request, PayOptions::default())
+            .await
+            .outcome
+            .unwrap();
+        (old, request)
+    };
+    remove(&w, old.app_id());
+    let mut wallet = wallet_on(&w, "wallet again", store()).await;
+    while wallet
+        .receive(None)
+        .await
+        .unwrap()
+        .records_unlisted
+        .is_some()
+    {}
+    assert_eq!(
+        wallet.request(&request).await.unwrap().status,
+        RequestStatus::Open
+    );
+    let refused = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(
+        matches!(
+            refused.refusal(),
+            Some(Refusal::MayBePaid { doubt: None, .. })
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(
+        wallet.request(&request).await.unwrap().status,
+        RequestStatus::MayBePaid
+    );
+    assert_eq!(w.rail.all_executions().len(), 1);
+}
+
+#[tokio::test]
 async fn test_removed_app_is_refused_by_the_steps_its_calls_share() {
     // The removal is known from a read of the Homeserver alone: the client still takes itself
     // for current. The step a host runs before a direct call of the client, the calls that act,

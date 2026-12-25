@@ -11,21 +11,20 @@
 //! Recurring requests' Billing Periods have theirs (`periods.rs`); Allowances and publishing
 //! Private Payment Lists add their own the same way.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use paykit_lib::derive::request_obligation_blinded;
 use paykit_lib::scopes::acts_as_payee;
 use paykit_lib::Label;
 use pubky_dispatch_client::app::{
-    App, AppBackup, AppConfig, AppEnv, AppError, AppEvent, HeldCursor, HomeserverReader,
-    IdentityRefresh, JoinRequest, ProtocolSet, ReceiveReport, WaitingCalls,
+    App, AppBackup, AppConfig, AppEnv, AppError, AppEvent, HeldCursor, IdentityRefresh,
+    JoinRequest, ProtocolSet, ReceiveReport, WaitingCalls,
 };
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_core::records::{AppCert, AppRecordBody, Approval, IdentityDoc, IDENTITY_PATH};
 use pubky_dispatch_core::scopes::owns_root;
 
-use crate::destination::KeptLookup;
 use crate::error::{Refusal, Result};
 use crate::heap::on_heap;
 use crate::hold::OwnResendOwed;
@@ -499,6 +498,9 @@ pub(crate) struct ReadResult {
     report: ReceiveReport,
     paused_before: std::collections::BTreeSet<[u8; 32]>,
     keys_held_before: bool,
+    /// The client's first listing as it was owed before this read
+    /// ([`Paykit::first_listing_owed`]).
+    first_listing: Option<[u8; 32]>,
     blocks_after_read: bool,
     /// Whether the record's `accepts` wasn't brought up to date before this read, since the
     /// first edit of the record made it while its read was still owed (`crate::own_record`).
@@ -787,13 +789,10 @@ pub struct Paykit {
     pub(crate) protocol: Arc<PaykitProtocol>,
     pub(crate) rail: Arc<dyn Rail>,
     pub(crate) clock: Arc<dyn Clock>,
-    /// The Homeserver reader, for the payees' app records (Paykit spec 4).
-    pub(crate) homeserver: Arc<dyn HomeserverReader>,
     /// The host's timer, which bounds the wait for a payee's Dispatch (Dispatch spec 4.3).
     pub(crate) timer: Arc<dyn Timer>,
-    /// The payees' Dispatch lookups still running after their grace: an answer that arrives
-    /// before money moves is still used (Paykit spec 4).
-    pub(crate) lookups: HashMap<[u8; 32], KeptLookup>,
+    /// The payees' look-ups (`crate::payees`).
+    pub(crate) payees: crate::payees::Payees,
     /// The method lookups a resume made, by attempt, while it runs: each attempt is asked
     /// at most once per resume (Paykit spec 7.2). Empty outside a resume.
     pub(crate) resume_lookups: crate::executor::ResumeLookups,
@@ -867,11 +866,12 @@ pub struct Paykit {
     /// with no loss and a floor that is fine reads nothing more (Paykit wire 5.6, Rewriting the
     /// floor).
     pub(crate) floor_rewrite_due: bool,
-    /// Whether the continuity copy of what this app has seen of the floor may hold what a
-    /// read told it of a commit that never applied: set before every client read, cleared
-    /// once the read ends well or the copy started again from what the app keeps
-    /// ([`Paykit::start_floor_seen`]). A read that failed, or whose future was dropped,
-    /// leaves it set, and the next read starts the copy again first.
+    /// Whether the continuity copy of what this app has seen of the floor, and of the bound
+    /// of the `missed` items' hold, may hold what a read told it of a commit that never
+    /// applied: set before every client read, cleared once the read ends well or the copy
+    /// started again from what the app keeps ([`Paykit::start_floor_seen`]). A read that
+    /// failed, or whose future was dropped, leaves it set, and the next read starts the copy
+    /// again first.
     pub(crate) floor_seen_unsettled: bool,
     /// Whether the lists were read since this handle's last receive or flush began: a raise
     /// owed asks for no second read before the next one ([`Paykit::raise_owed`]).
@@ -904,6 +904,9 @@ pub struct Paykit {
     /// How many journal entries this handle checked in full ([`Paykit::journal_checks`]).
     #[cfg(feature = "test-support")]
     pub(crate) journal_checks: std::sync::atomic::AtomicU64,
+    /// Whether a reconciliation reads each claim by itself ([`Paykit::read_claims_singly`]).
+    #[cfg(feature = "test-support")]
+    pub(crate) claims_read_singly: bool,
     /// The certificates this handle verified (`crate::records::Certificates`): empty when it
     /// is built, at a load, a join or a restore, so each certificate is verified in full the
     /// first time this handle reads it.
@@ -968,12 +971,11 @@ impl Paykit {
         let method_answers = protocol.answers.clone();
         let paykit = Self {
             clock: app.clock(),
-            homeserver: app.homeserver_reader(),
             app,
             protocol,
             rail,
             timer,
-            lookups: HashMap::new(),
+            payees: Default::default(),
             resume_lookups: Default::default(),
             last_public_read: None,
             config,
@@ -1007,6 +1009,8 @@ impl Paykit {
             activity_binds: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "test-support")]
             journal_checks: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "test-support")]
+            claims_read_singly: false,
             certificates: std::sync::Mutex::default(),
             shown_entries: std::sync::Mutex::default(),
         };
@@ -1031,6 +1035,13 @@ impl Paykit {
     pub fn journal_checks(&self) -> u64 {
         self.journal_checks
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Have this handle's reconciliations read each claim by itself, at its obligation's turn,
+    /// never from the list of claims. For tests that compare the two.
+    #[cfg(feature = "test-support")]
+    pub fn read_claims_singly(&mut self) {
+        self.claims_read_singly = true;
     }
 
     /// Move this handle's last unwritten floor raise try `ms` back on its monotonic clock, as
@@ -1783,7 +1794,11 @@ impl Paykit {
     /// verifies as the identity's, follows the copy held and doesn't list the app.
     async fn removal_published(&self) -> bool {
         let identity = self.app.identity();
-        let read = self.homeserver.get(identity, IDENTITY_PATH.into()).await;
+        let read = self
+            .app
+            .homeserver_reader()
+            .get(identity, IDENTITY_PATH.into())
+            .await;
         let published = read
             .ok()
             .flatten()
@@ -2062,6 +2077,7 @@ impl Paykit {
         let paused_before = on_heap(|| self.paused_records()).await?;
         // Whether the client may list at this read's start ([`Paykit::records_listed`]).
         let keys_held_before = self.holds_scope_keys();
+        let first_listing = self.first_listing_owed().await?;
         // A read that failed or was dropped before may have told the copy of a commit that
         // never applied: it starts again from what the app keeps before this read judges
         // with it, and this read's failure is the call's if that can't be read.
@@ -2082,9 +2098,6 @@ impl Paykit {
         if received.is_ok() || self.start_floor_seen().await.is_ok() {
             self.floor_seen_unsettled = false;
         }
-        // The read imports the records other own apps wrote, and sends again the batches the
-        // client keeps: a credit may have changed (Paykit spec 8.4).
-        self.standing_changed();
         self.sync_continuity();
         // A read that stopped before any page got no response to observe, nor did one that judged
         // the last page again (Paykit spec 8.1).
@@ -2115,6 +2128,7 @@ impl Paykit {
                 self.keep_settled_mark(claim_key, None).await?;
             }
         }
+        on_heap(|| self.keep_settled_marks_since_loss()).await?;
         // Taken at the generation the read ended at, which may be of a provider loss it
         // followed (Dispatch spec 12.6).
         self.feed_reads = self.feed_reads.at(report.cursor.generation);
@@ -2144,6 +2158,7 @@ impl Paykit {
         Box::pin(self.mark_lists_behind_if_untold(&report, listing_owed)).await?;
         // A deny change or gap the read told takes effect before the sends that follow it.
         on_heap(|| self.take_learned_lists()).await?;
+        self.feed_reads.page_read |= report.held_cursor.is_some();
         // A successful call can stop while keys or a listing wait, before any page.
         // Only a page's verdict under the confirmed current identity opens outgoing work.
         if report.held_cursor.is_some() && self.app.identity_confirmed_at().is_some() {
@@ -2153,6 +2168,7 @@ impl Paykit {
             report,
             paused_before,
             keys_held_before,
+            first_listing,
             blocks_after_read: first_read,
             accepts_deferred,
             for_record_edit,
@@ -2241,6 +2257,7 @@ impl Paykit {
             mut report,
             paused_before,
             keys_held_before,
+            first_listing,
             blocks_after_read,
             accepts_deferred,
             for_record_edit,
@@ -2348,7 +2365,7 @@ impl Paykit {
         // receive runs it whenever its read didn't stop.
         let upkeep_tried = !report.stopped && !(for_record_edit && self.own_record_read_owed);
         if !report.stopped {
-            on_heap(|| self.records_listed(keys_held_before)).await?;
+            on_heap(|| self.records_listed(keys_held_before, first_listing)).await?;
             // A restore's hold, and that of a `missed` item whose end isn't known, hold every
             // open request until a read completes, which sets their bound (`hold.rs`). A read
             // can end well without reaching a page, while a listing waits: the service time

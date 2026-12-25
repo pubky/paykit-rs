@@ -8,21 +8,21 @@ what: as join_app, but the app is the seller's shop, which holds paykit_pay, pay
 latency: 80 ms per request
 
 totals
-  requests: 17
-  requests by callee: own-dispatch 13, peer-dispatch 0, own-homeserver 4, peer-homeserver 0
+  requests: 16
+  requests by callee: own-dispatch 12, peer-dispatch 0, own-homeserver 4, peer-homeserver 0
   requests still open at the end: 0
-  virtual time: 1360 ms
-  rounds: 17
-  wire bytes: up 11470, down 16649
-  store calls: get 228, scan 153, commit 31, commit_if 0, acquire 0
-  store bytes: read 6198, scanned 0, written 50222
+  virtual time: 1280 ms
+  rounds: 16
+  wire bytes: up 11470, down 16596
+  store calls: get 155, scan 93, commit 27, commit_if 0, acquire 0
+  store bytes: read 4206, scanned 0, written 51480
   timers armed: none
   rail calls: none
 
 marks
   start: 0 ms, rounds 0, requests 0
-  user_sees_result: 1360 ms, rounds 17, requests 17
-  background_done: 1360 ms, rounds 17, requests 17
+  user_sees_result: 1280 ms, rounds 16, requests 16
+  background_done: 1280 ms, rounds 16, requests 16
 
 store bytes scanned by key family
   chain/: 0
@@ -30,6 +30,7 @@ store bytes scanned by key family
   clcert/: 0
   clread/: 0
   duty/: 0
+  lc/: 0
   opq/: 0
   opqm/: 0
   owed/: 0
@@ -98,7 +99,6 @@ calls in order
   round 13, 960 ms | shop -> own-dispatch GET /v1/{seller}/records?collection&limit [list_records] -> 200, up 0, down 34
   round 14, 1040 ms | shop -> own-dispatch GET /v1/{seller}/records?collection&limit [list_records] -> 200, up 0, down 34
   round 15, 1120 ms | shop -> own-dispatch GET /v1/{seller}/records?collection&limit [list_records] -> 200, up 0, down 34
-  round 16, 1200 ms | shop -> own-dispatch GET /v1/{seller}/allow [get_allow] -> 200, up 0, down 53
-  round 17, 1280 ms | shop -> own-dispatch GET /v1/{seller}/feed?after&limit [feed] -> 200, up 0, down 7630
-  1360 ms | mark user_sees_result
-  1360 ms | mark background_done
+  round 16, 1200 ms | shop -> own-dispatch GET /v1/{seller}/feed?after&limit [feed] -> 200, up 0, down 7630
+  1280 ms | mark user_sees_result
+  1280 ms | mark background_done

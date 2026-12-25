@@ -6,8 +6,8 @@
 use paykit_lib::AttemptId;
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
-    AppScopes, NotNowReason, PayOptions, PayOutcome, Paykit, PaykitError, PeerAsk, PeerWork,
-    ReconcileFinish, Refusal, RequestRef, RequestStatus,
+    AppScopes, NotNowReason, PayOptions, PayOutcome, Paykit, PaykitError, PeerWork,
+    ReconcileFinish, Refusal, RequestRef, RequestStatus, StepAsk,
 };
 use pubky_dispatch_client::app::{AppError, Refusal as ClientRefusal, Woken, DOC_CACHE_MS};
 use pubky_dispatch_client::clock::Clock;
@@ -99,7 +99,7 @@ impl Restored {
     }
 
     /// Bob's look-up, which his message waits for.
-    async fn ask(&mut self) -> (PeerWork, PeerAsk) {
+    async fn ask(&mut self) -> (PeerWork, StepAsk) {
         let bob = self.w.bob_id();
         let mut bobs = None;
         for work in self.wallet.work_due() {
@@ -114,7 +114,7 @@ impl Restored {
     }
 
     /// Bob's Homeserver doesn't answer `ask`.
-    async fn fails(&mut self, (work, ask): (PeerWork, PeerAsk)) {
+    async fn fails(&mut self, (work, ask): (PeerWork, StepAsk)) {
         self.w.homeserver.set_down(true);
         finish(&mut self.wallet, &work, Some(ask.ask().await)).await;
         self.w.homeserver.set_down(false);

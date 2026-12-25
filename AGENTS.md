@@ -27,6 +27,7 @@
   - Private Payment Lists, and labelled selling scopes;
   - receiving and re-sends;
   - the Paykit side of approval: the scopes an app asks for, and the permissions `paykit-lib` derives from them, which the signer signs.
+- **`paykit-router`** plans, ranks and executes payment routes for a wallet. It is a layer above `paykit-lib` and `paykit-sdk`: neither depends on it.
 - **`paykit-browser`** holds the `wasm32-unknown-unknown` build support (the browser random number backends), the first browser host pieces (a clock, a timer, a `Send` bridge, a panic hook, and a `fetch` transport and a durable store on the Origin Private File System, sealed under a data key kept wrapped in IndexedDB, for the Dispatch client, Rust items on wasm32 only, not exported to JavaScript), and the tests that run Paykit in browser engines. It is `publish = false`. It depends on `paykit-lib` and `paykit-sdk`, never the reverse. The `Browser` workflow checks it: a dependency of either crate that does not build for wasm32 fails it, and so do a native networking or TLS crate in their wasm32 dependency graph (the list in `paykit-browser/rig/check-wasm-deps.sh`) and a std clock that panics on wasm32 in their code (the list in `paykit-browser/rig/wasm-clippy/clippy.toml`). Its test harness bundle, the workspace member `paykit-browser/rig/harness` (`paykit-browser-harness`, also `publish = false`), is test rig code: empty on every target but `wasm32-unknown-unknown`, it runs Paykit in a dedicated worker of a page served under a strict Content Security Policy.
 - **The Dispatch crates** live in `pubky/pubky-dispatch`:
   - `pubky-dispatch-core`: the stateless Dispatch formats and checks;
@@ -43,7 +44,7 @@
 - `cargo clippy --workspace --all-targets --all-features -- -D warnings` : warnings are errors; fix them, or allow one locally with a comment that justifies it.
 - `cargo test --workspace --all-features` : unit, integration and doc tests; use `cargo test -p <crate> mod_name::case` for focused runs.
 - `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features` : public API docs must build without warnings.
-- The end-to-end tests run a local Pubky testnet, which needs PostgreSQL.
+- The tests that run against the Dispatch service need PostgreSQL: set `PUBKY_DISPATCH_TEST_DATABASE_URL`. Without it they are skipped, and the scripted Dispatch tests still run. CI also sets `PUBKY_DISPATCH_REQUIRE_DB=1`, so that a missing database fails them.
 
 ## Coding Style & Naming Conventions
 - Follow Rust 2021 defaults: four-space indentation, snake_case for functions and modules, UpperCamelCase for types and traits, SCREAMING_SNAKE_CASE for consts.
@@ -60,6 +61,7 @@
 ## Paths and Labels
 - The Dispatch's paths are the Dispatch's (Dispatch spec 4.1): `identity.json`, app records and app backups live under `/pub/pubky-dispatch/v1/` and `/priv/pubky-dispatch/v1/`. Take them from the Dispatch crates; never build them here.
 - Paykit uses the Dispatch app record and optional backup paths. Each app manages its own contact details (Paykit spec 2, 3.4, 17.10).
+- Paykit's own files at the Homeserver live in Paykit's own folders under `/priv/paykit/v1/`, never in the Dispatch's. An app asks for the folders of its scopes at approval (Paykit spec 3.4); take them from `PaykitScope::homeserver_folder`.
 - Paykit's own signed formats and derivations use labels under `paykit/v1/`, such as `paykit/v1/executor-grant` and `paykit/v1/obligation` (Paykit spec 10, Paykit wire 1.5). Never sign or derive a Paykit format under a `pubky-dispatch/v1/` label (Dispatch spec 1).
 
 ## Messages and Shared State
@@ -86,9 +88,9 @@
 - **Every rule gets a positive and a failure-path test.**
 - **Vectors:** `paykit-lib` has one test per file of Paykit's set in `specs/v0.2/vectors/`, reading the file from that folder rather than copying it. Every deterministic value is rebuilt byte for byte, and every rejection case is refused for its stated rule. The Dispatch's set is tested in `pubky/pubky-dispatch`.
 - **Test-only code stays test-only:** fault injection, the fake rail and any fixed randomness the vectors need go behind `cfg(test)` or a test-only feature that no production build enables.
-- **End-to-end tests** run the Paykit flows against the Dispatch service and a local Pubky testnet. Tests that need a Dispatch service CI can't start yet are `#[ignore]`d with a reason, so CI skips them, and are turned on once the service is available as a dependency. No service code is committed here for them.
+- **End-to-end tests** run the Paykit flows on `pubky-dispatch-harness`, against its scripted Dispatch and, with a database, the Dispatch service (see above). Tests that need something CI can't start yet are `#[ignore]`d with a reason, so CI skips them, and are turned on once it is available. No service code is committed here for them.
 - Aim for full coverage of serialization, parsing and signature paths: they handle network data.
-- **Request counts:** `paykit-sdk/tests/request_counts` counts the requests and rounds of each user action, against its committed files under `observed/` and the Paykit spec 14 targets in `targets.rs`; its `README.md` explains both. Run `cargo test -p paykit-sdk --test request_counts` before opening a PR that touches `paykit-sdk` or moves the pinned `pubky-dispatch` commit. Never write the observed counts again, or edit a target or a known gap, to make CI pass. A target changes only with Paykit spec 14, or when a known gap closes or shrinks.
+- **Request counts:** `paykit-sdk/tests/request_counts` counts the requests and rounds of each user action, against its committed files under `observed/` and the Paykit spec 14 targets in `targets.rs`; its `README.md` explains both. Run `cargo test -p paykit-sdk --test request_counts` before opening a PR that touches `paykit-sdk` or moves the pinned `pubky-dispatch` commit. Never write the observed counts again, or edit a target or a known gap, to make CI pass. A target changes only with Paykit spec 14, or when a known gap closes or shrinks. `GROWTH_GAPS` (`growth.rs`) records how an action's store work grows with the wallet's history: that growth may only shrink. The fixed part, which is the same at both history sizes, is recorded like any observed count, with the reason for a change under `Performance impact`.
 
 ## Comments, Docs and Public Material
 These rules apply to everything that goes into this repository: code, comments, docs, test names and commit messages.
