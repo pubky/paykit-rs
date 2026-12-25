@@ -830,7 +830,7 @@ impl Paykit {
             .filter_map(|duty| duty.event.id())
             .collect();
         for id in ids {
-            on_heap(|| self.ack_taken(id)).await?;
+            on_heap(|| self.ack_taken(id, &[])).await?;
         }
         Ok(())
     }

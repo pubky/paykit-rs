@@ -4202,42 +4202,113 @@ mod admission {
         );
     }
 
-    #[tokio::test]
-    async fn test_stored_admission_drop_waits_for_room_among_the_losses_kept() {
-        use crate::replies::{keep_loss_fixture, loss_notice, retired_windows};
-        use pubky_dispatch_client::app::WaitingReason;
-
-        let w = World::new();
-        let storage = store();
-        let mut wallet = w.wallet_on("wallet", Arc::clone(&storage)).await;
-        let mut shop = w.shop().await;
+    /// A request of `shop`'s waited for admission at `wallet`, on `storage`, until the client
+    /// dropped it for its age; Paykit hasn't seen the report. Returns when it was accepted.
+    async fn dropped_while_waiting(
+        w: &World,
+        wallet: &mut Paykit,
+        shop: &mut Paykit,
+        storage: Arc<dyn pubky_dispatch_client::store::StateStore>,
+    ) -> u64 {
         let sent = shop
             .send_request(w.alice_id(), draft("1", w.clock.now_ms()))
             .await
             .unwrap();
-        keep_waiting(
-            &w,
-            &mut wallet,
-            storage,
-            &sent.msg_id,
-            Arc::new(AtomicUsize::new(0)),
-        )
-        .await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        keep_waiting(w, wallet, storage, &sent.msg_id, calls).await;
         let at = w.clock.now_ms();
         wallet.app_mut().receive_and_look_up(None).await.unwrap();
         w.clock
             .set_ms(at + pubky_dispatch_client::app::MAX_UNVERIFIED_AGE_MS + DAY_MS);
         wallet.app_mut().receive_and_look_up(None).await.unwrap();
         wallet.app_mut().receive_and_look_up(None).await.unwrap();
+        at
+    }
+
+    /// Every loss the host is still to be told is held, all of `peer`'s.
+    async fn fill_losses(wallet: &mut Paykit, peer: &[u8; 32]) {
+        use crate::replies::{keep_loss_fixture, loss_notice, retired_windows};
+        let mut losses = (1..=63)
+            .map(|n| loss_notice(peer, n, n))
+            .collect::<Vec<_>>();
+        losses.push(retired_windows(peer, 64..=64));
+        keep_loss_fixture(wallet, losses).await;
+    }
+
+    #[tokio::test]
+    async fn test_stored_admission_drop_is_counted_in_the_commit_that_acknowledges_it() {
+        let w = World::new();
+        let storage = Arc::new(crate::paid_after_failure::RecordingStore::default());
+        let shared = Arc::clone(&storage) as Arc<dyn pubky_dispatch_client::store::StateStore>;
+        let mut wallet = w.wallet_on("wallet", Arc::clone(&shared)).await;
+        let mut shop = w.shop().await;
+        dropped_while_waiting(&w, &mut wallet, &mut shop, shared).await;
+        wallet.receive(None).await.unwrap();
+        // No crash leaves the mark without the acknowledgment, or the other way round (Paykit
+        // spec 8.1, "Waiting for admission").
+        let mark = format!("pd/{}", pubky_dispatch_core::enc::b64(&w.bob_id()));
+        let (_, deleted) = storage.first_writing(&mark, |_| true).unwrap();
+        assert!(deleted.iter().any(|key| key.starts_with(b"duty/")));
+        assert!(kept(&wallet, "dt/").await.is_empty());
+        assert!(wallet
+            .app_mut()
+            .unacknowledged_events_for("paykit")
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_stored_admission_drop_takes_the_place_of_a_mark_already_asked_for() {
+        let w = World::new();
+        let storage = store();
+        let mut wallet = w.wallet_on("wallet", Arc::clone(&storage)).await;
+        wallet.app_mut().invite(&w.carol_id()).await.unwrap();
+        let _asked = w.shop().await;
+        let request = AppScopes::new().request().build().unwrap();
+        let mut shop = w.join(&w.carol, "shop", request).await;
+        // Bob's mark is the newest, and he was asked for all it covers.
+        let at = w.clock.now_ms();
+        crate::common::seed_marks_of(&mut wallet, "pd/", &[(w.bob_id(), at)]).await;
+        wallet.receive(None).await.unwrap();
+        assert_eq!(asked(&wallet, &w.bob_id()).await, [(Some(at), None)]);
+        dropped_while_waiting(&w, &mut wallet, &mut shop, storage).await;
+        let others = paykit_sdk::MAX_DROPPED_MARKS - 1;
+        let marks = seed_marks(&mut wallet, "pd/", others, at - 1000).await;
+        fill_losses(&mut wallet, &[7; 32]).await;
+
+        // It goes for the drop's mark, not one still owed its ask, and with nothing lost the
+        // drop needs no room among the losses (Paykit spec 8.1, 9).
+        wallet.receive(None).await.unwrap();
+        let senders = mark_senders(&wallet, "pd/").await;
+        assert_eq!(senders.len(), paykit_sdk::MAX_DROPPED_MARKS);
+        assert!(senders.contains(&w.carol_id()) && !senders.contains(&w.bob_id()));
+        assert!(marks.iter().all(|sender| senders.contains(sender)));
+        let shown = wallet.notices().await.unwrap();
+        assert!(shown
+            .iter()
+            .all(|n| n.lost_from_ms.is_none() || n.counterparty == Some([7; 32])));
+        assert!(wallet
+            .app_mut()
+            .unacknowledged_events_for("paykit")
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_stored_admission_drop_waits_for_room_among_the_losses_kept() {
+        use pubky_dispatch_client::app::WaitingReason;
+
+        let w = World::new();
+        let storage = store();
+        let mut wallet = w.wallet_on("wallet", Arc::clone(&storage)).await;
+        let mut shop = w.shop().await;
+        let at = dropped_while_waiting(&w, &mut wallet, &mut shop, storage).await;
         // Every mark is held, and so is every loss the host is still to be told.
         let first = at - 1000;
         let marks = seed_marks(&mut wallet, "pd/", paykit_sdk::MAX_DROPPED_MARKS, first).await;
-        let peer = w.carol_id();
-        let mut losses = (1..=63)
-            .map(|n| loss_notice(&peer, n, n))
-            .collect::<Vec<_>>();
-        losses.push(retired_windows(&peer, 64..=64));
-        keep_loss_fixture(&mut wallet, losses).await;
+        fill_losses(&mut wallet, &w.carol_id()).await;
 
         // The drop's mark would drop the earliest one, whose loss has no room: neither is
         // lost, and the report stays (Paykit spec 8.1, "Waiting for admission").

@@ -3586,16 +3586,22 @@ pub(crate) fn mark_dropped(
     cx: &mut ReceiveContext<'_>,
     dropped: impl IntoIterator<Item = ([u8; 32], (u64, u64))>,
 ) -> Result<(), Fail> {
-    let mut dropped = dropped.into_iter().peekable();
-    if dropped.peek().is_none() {
+    let dropped: Vec<_> = dropped.into_iter().collect();
+    if dropped.is_empty() {
         return Ok(());
     }
-    let held = state::cx_scan::<crate::marks::DropMark>(cx, MarkFamily::Replies.prefix())?
+    let held: Vec<_> = state::cx_scan::<crate::marks::DropMark>(cx, MarkFamily::Replies.prefix())?
         .into_iter()
         .map(|(_, mark)| mark)
         .collect();
-    let (writes, retired) = drop_marks(held, dropped)?;
-    crate::reply_asks::retire_in_receive(cx, &retired)?;
+    let asks: std::collections::BTreeMap<String, crate::reply_asks::ReplyAsks> =
+        if marks_fit(&held, &dropped) {
+            Default::default()
+        } else {
+            state::cx_scan(cx, key::REPLY_ASKS)?.into_iter().collect()
+        };
+    let (writes, retired) = drop_marks(held, &asks, dropped)?;
+    crate::reply_asks::retire_in_receive(cx, asks, &retired)?;
     for write in writes {
         keep_local(cx, write);
     }
@@ -3606,14 +3612,31 @@ pub(crate) fn mark_dropped(
 /// acceptance time.
 pub(crate) type RetiredWindow = ([u8; 32], u64, u64);
 
+/// Whether the marks `held` and those of `dropped`'s senders stay within the bound on marks,
+/// so that none goes and [`drop_marks`] needs no asks read.
+pub(crate) fn marks_fit(
+    held: &[crate::marks::DropMark],
+    dropped: &[([u8; 32], (u64, u64))],
+) -> bool {
+    let senders: std::collections::BTreeSet<_> = held
+        .iter()
+        .map(|mark| mark.sender)
+        .chain(dropped.iter().map(|(sender, _)| *sender))
+        .collect();
+    senders.len() <= crate::marks::MAX_DROPPED_MARKS
+}
+
 /// The one count of replies dropped for the bounds on kept replies, in their marks
 /// (`pd/<sender>`, Paykit spec 9), from the marks `held`: the writes of the marks that
 /// change, and the windows the bound on marks retires, each of which ends the recovery its
 /// re-send would have made and is told to the host (`DroppedMessagesLost`,
-/// `reply_asks::retire_in_receive`, `Paykit::retire_windows`). Used by a receive step
-/// ([`mark_dropped`]) and by the app after a read (`Paykit::keep_replies_in_bounds`).
+/// `reply_asks::retire_in_receive`, `Paykit::retire_windows`). A mark whose window one of its
+/// sender's `asks`, by their keys, was delivered for goes first, and has nothing to tell.
+/// Used by a receive step ([`mark_dropped`]) and by the app after a read
+/// (`Paykit::keep_replies_in_bounds`).
 pub(crate) fn drop_marks(
     held: Vec<crate::marks::DropMark>,
+    asks: &std::collections::BTreeMap<String, crate::reply_asks::ReplyAsks>,
     dropped: impl IntoIterator<Item = ([u8; 32], (u64, u64))>,
 ) -> Result<(Vec<LocalWrite>, Vec<RetiredWindow>), Fail> {
     let family = MarkFamily::Replies;
@@ -3624,7 +3647,15 @@ pub(crate) fn drop_marks(
     for (sender, (earliest, latest)) in dropped {
         let prior = held.remove(&sender);
         let others = if prior.is_none() {
-            held.values().map(|m| (m.sender, m.latest_ms)).collect()
+            held.values()
+                .map(|m| crate::marks::Standing {
+                    owed: asks
+                        .get(&key::reply_asks(&m.sender))
+                        .is_none_or(|asks| !asks.delivered_in_time(m.earliest_ms, m.latest_ms)),
+                    latest_ms: m.latest_ms,
+                    sender: m.sender,
+                })
+                .collect()
         } else {
             Vec::new()
         };

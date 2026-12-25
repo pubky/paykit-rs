@@ -1862,9 +1862,13 @@ impl Paykit {
     /// for Paykit the duty events up to the last one its summary's report shows, with
     /// [`App::ack_events_for`] under `"paykit"`, the name [`PaykitProtocol`] registers,
     /// whether the call returned early, as with an account gone, or not: the SDK has kept what
-    /// it needs of the events about stored entries before it returns. The app-wide [`App::ack_events`] acknowledges each event for every
-    /// protocol it is for, so in an app with other protocols the host calls it only once
-    /// each of those has handled the event too. The SDK itself acknowledges for Paykit each
+    /// it needs of the events about stored entries before it returns. One case waits for the
+    /// host: with as many notices of lost messages unacknowledged as the SDK keeps, a message
+    /// dropped while it waited for admission may not be counted yet, so the host acknowledges
+    /// such notices ([`Paykit::acknowledge_notice`]) before the events. The app-wide
+    /// [`App::ack_events`] acknowledges each event for every protocol it is for, so in an app
+    /// with other protocols the host calls it only once each of those has handled the event
+    /// too. The SDK itself acknowledges for Paykit each
     /// event it took, one by one ([`App::ack_event_with`]); the rest wait for the host, such
     /// as `AppEvent::ListsUnverified`, which the host shows the user, and none of them holds
     /// back an event the SDK took. An entry the client dropped while it waited
