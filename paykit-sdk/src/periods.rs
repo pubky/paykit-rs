@@ -600,32 +600,24 @@ impl Paykit {
             })
     }
 
-    /// Read the parent's or period's record at `target` once for a handoff of a Billing Period
-    /// that `by` starts, before the journal shows the payment starting (Paykit spec 8.2; 14,
-    /// "Payment checks"). Whether the copy the app holds is then the Dispatch's and can be
-    /// judged ([`Paykit::judge_handoff`]): not for a record that isn't there, was deleted or
-    /// doesn't read.
+    /// Read the parent's or period's record at `target` once for a handoff of a Billing Period,
+    /// before the journal shows the payment starting (Paykit spec 8.2; 14, "Payment checks").
+    /// Whether the copy the app holds is then the Dispatch's and can be judged
+    /// ([`Paykit::judge_handoff`]): not for a record that isn't there, was deleted or doesn't
+    /// read.
     ///
     /// # Errors
     ///
-    /// By hand, the read's failure, which shows nothing of the record: an automatic handoff is
-    /// held on it, but for a wallet-wide stop. The store's.
+    /// The read's failure, which shows nothing of the record, and the store's.
     pub(crate) async fn read_period_for_handoff(
         &mut self,
         target: &ActivityTarget,
         crossing_payee: Option<[u8; 32]>,
-        by: Initiator,
     ) -> Result<bool> {
         match self.read_period_activity(target, crossing_payee).await {
             Ok(Ok(record)) => Ok(record.is_some()),
-            Ok(Err(reason)) if by == Initiator::User => {
-                Err(read_failure(&reason).unwrap_or_else(period_record_unread))
-            }
-            Ok(Err(_)) | Err(PaykitError::Refused(_)) => Ok(false),
-            Err(error) if by == Initiator::Automatic => {
-                crate::pay::unless_stop(error)?;
-                Ok(false)
-            }
+            Ok(Err(reason)) => Err(read_failure(&reason).unwrap_or_else(period_record_unread)),
+            Err(PaykitError::Refused(_)) => Ok(false),
             Err(error) => Err(error),
         }
     }

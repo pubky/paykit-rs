@@ -346,6 +346,47 @@ async fn test_repeat_withheld_by_its_record_may_be_paid_and_held_otherwise_is_pe
     }
 }
 
+#[tokio::test]
+async fn test_repeat_held_while_a_period_record_cannot_be_read_is_pending() {
+    // The read's failure shows nothing of the record, so it doesn't make the attempt "may be
+    // paid".
+    for pays in [
+        Pays::PeriodByPolicy,
+        Pays::PeriodUnderAllowance,
+        Pays::PeriodByHand,
+    ] {
+        for of_period in [false, true] {
+            let case = format!("{pays:?} period {of_period}");
+            let (mut s, request, attempt) = in_flight(pays).await;
+            let app = s.wallet.app();
+            let key = if of_period {
+                period_key(&s.wallet, &request, january())
+            } else {
+                app.record_key(&payer_record(&request)).unwrap()
+            };
+            let key = pubky_dispatch_core::enc::b64(&key);
+            unavailable(&s.w, &format!("/records/{key}"));
+            assert_not_repeated(&mut s, attempt, false, &case).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_repeat_withheld_by_an_answer_not_recorded_yet() {
+    // The user rejects the request while an automatic payment of it is on its way: the record
+    // can't take the answer, and the wallet repeats no handoff against it (Paykit spec 8.1).
+    for (pays, refused) in [
+        (Pays::RequestUnderAllowance, Refusal::PaymentInProgress),
+        (Pays::PeriodUnderAllowance, Refusal::Subscribed),
+    ] {
+        let case = format!("{pays:?}");
+        let (mut s, request, attempt) = in_flight(pays).await;
+        let answer = Box::pin(s.wallet.reject_request(&request, None)).await;
+        assert_eq!(answer.unwrap_err().refusal(), Some(&refused), "{case}");
+        assert_not_repeated(&mut s, attempt, true, &case).await;
+    }
+}
+
 /// The next request of alice's apps to a path that holds `path` is answered `unavailable`.
 fn unavailable(w: &World, path: &str) {
     w.alice
