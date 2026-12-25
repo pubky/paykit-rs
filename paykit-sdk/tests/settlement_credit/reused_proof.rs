@@ -307,56 +307,6 @@ async fn told_after_reading_the_other_credit(world: &World) -> TestResult {
 }
 
 #[tokio::test]
-async fn test_settlement_credited_elsewhere_notice_from_another_record_alone() -> TestResult {
-    for backend in [Backend::Scripted, Backend::Service] {
-        let Some(world) = World::start(backend)? else {
-            continue;
-        };
-        let result = Box::pin(told_from_another_record_alone(&world)).await;
-        world.close().await?;
-        result?;
-    }
-    Ok(())
-}
-
-/// A holds B's credited record but no retained receipt of it, so only that record shows
-/// where the settlement is credited (Paykit spec 6 and 8.1 step 4).
-async fn told_from_another_record_alone(world: &World) -> TestResult {
-    let ReusedProof {
-        mut a,
-        mut b,
-        buyer,
-        rail,
-        first_record,
-        second_record,
-        first_proof,
-        ..
-    } = Box::pin(reused_proof(world)).await?;
-    assert!(b.verify_payment(&second_record).await?.is_some());
-    assert!(
-        Box::pin(b.confirm_payment_with(&second_record, ReceiptDetails::new()))
-            .await?
-            .is_some()
-    );
-    a.receive(None).await?;
-    // Reading B's credit retained its receipt; forget it, keeping B's record.
-    let retained = a.app().protocol_scan("paykit", b"rc/").await?;
-    assert!(!retained.is_empty());
-    let forget: Vec<_> = retained
-        .into_iter()
-        .map(|(key, _)| pubky_dispatch_client::app::LocalWrite::Delete { key })
-        .collect();
-    a.app_mut().protocol_commit("paykit", &forget).await?;
-    let checks = rail.proof_checks().len();
-    assert!(a.verify_payment(&first_record).await?.is_none());
-    assert_eq!(rail.proof_checks().len(), checks);
-    assert!(a.app().protocol_scan("paykit", b"rc/").await?.is_empty());
-    told_once(&a, first_record, first_proof, buyer.identity()).await?;
-    assert!(credited_elsewhere(&b).await?.is_empty());
-    Ok(())
-}
-
-#[tokio::test]
 async fn test_settlement_credited_elsewhere_notice_not_raised_for_own_retained_receipt(
 ) -> TestResult {
     for backend in [Backend::Scripted, Backend::Service] {

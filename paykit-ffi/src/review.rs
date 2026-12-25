@@ -200,8 +200,6 @@ pub enum RefusalKind {
         /// The 32-byte record key of the Allowance to confirm.
         record: Vec<u8>,
     },
-    /// A payee activity record lost credit history to a delete.
-    CreditHistoryLost,
     /// The obligation is paid: its claim is SETTLED, or its record holds the proof of a payment
     /// (Paykit spec 7.2).
     AlreadyPaid,
@@ -402,7 +400,6 @@ impl PaymentRefusal {
             Refusal::AllowanceConfirmationNeeded { hold } => D::AllowanceConfirmationNeeded {
                 record: hold.record().into(),
             },
-            Refusal::CreditHistoryLost => D::CreditHistoryLost,
             Refusal::AlreadyPaid => D::AlreadyPaid,
             Refusal::BeingHandledByOtherWallet => D::BeingHandledByOtherWallet,
             Refusal::DeadlinePassed => D::DeadlinePassed,

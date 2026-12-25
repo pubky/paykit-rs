@@ -1439,15 +1439,14 @@ impl Paykit {
     /// Without fixed endpoints, the method verifies the destination itself.
     ///
     /// **One payment, one occurrence**, as in v0.1: a payment whose settlement this app has
-    /// credited to another request, Billing Period or payment without a request, of any
-    /// payer, is `None` too: that record's receipt is for the settlement the record names,
-    /// and also for the one the payment method names now for its proof (Paykit wire 5.3,
-    /// Settlement credited). The proof checked stays in its record and gets no receipt. Its
-    /// settlement is the one the payment method names ([`crate::Rail::settlement_id`]):
-    /// whether one transaction can pay two occurrences is the method's rule, not Paykit's. A
-    /// proof without a receipt,
-    /// such as late evidence, credits nothing. When two occurrences present one
-    /// settlement, either may be credited.
+    /// credited to another request, Billing Period or payment without a request, of any payer, is
+    /// `None` too: that record's receipt is for the settlement the record names, and also for the
+    /// one the payment method named for its proof when the app took it, or names now if it
+    /// couldn't then (Paykit wire 5.3, Settlement credited). The proof checked stays in its record
+    /// and gets no receipt. Its settlement is the one the payment method names
+    /// ([`crate::Rail::settlement_id`]): whether one transaction can pay two occurrences is the
+    /// method's rule, not Paykit's. A proof without a receipt, such as late evidence, credits
+    /// nothing. When two occurrences present one settlement, either may be credited.
     ///
     /// Only a `None` for a settlement credited to another occurrence raises
     /// [`crate::NoticeKind::SettlementCreditedElsewhere`], naming this record and its proof,
@@ -1462,11 +1461,12 @@ impl Paykit {
     /// # Errors
     ///
     /// [`Refusal::CertificateRefused`] while the app's certificate fails Paykit's checks;
-    /// [`Refusal::NotFound`] for a record without a proof; [`Refusal::NotNow`] for a Billing
-    /// Period's record whose request record the app holds but can't open or bind yet;
-    /// [`Refusal::MaybeCredited`] while
+    /// [`Refusal::NotFound`] for a record without a proof; [`Refusal::NotNow`] for a record
+    /// whose value waits for its key, and for a Billing Period's record whose request record
+    /// the app holds but can't open or bind yet; [`Refusal::MaybeCredited`] while
     /// whether another record credits the settlement can't be told;
     /// [`Refusal::DispatchUnavailable`] while the settlement's bucket can't be read for now,
+    /// or, when its mark names this occurrence, the record another own app credited it in,
     /// with no notice: call again once the Dispatch answers;
     /// [`Refusal::PaymentTimeOutside`] for a payment the method verified at a time the
     /// occurrence doesn't allow: before the request's `created_at` less the method's declared
@@ -1474,10 +1474,10 @@ impl Paykit {
     /// rates it was paid by, unless the record holds its receipt already; the rail's errors.
     /// [`Paykit::confirm_payment`] runs these checks too, and refuses further as its own list
     /// says. This call also refuses with [`Refusal::SettlementBucketFull`] when the
-    /// settlement's bucket can't take its mark, [`Refusal::CreditHistoryLost`] when the
-    /// record lost its credit history to a delete, and [`Refusal::HeldForUser`] with
+    /// settlement's bucket can't take its mark, and [`Refusal::HeldForUser`] with
     /// [`crate::HeldForUserReason::RecordUnreadable`] while the record's current write wasn't
-    /// accepted. It reads the settlement's bucket and can raise
+    /// accepted, or the settlement's mark names this occurrence and the record shows no
+    /// receipt. It reads the settlement's bucket and can raise
     /// [`crate::NoticeKind::CreditNeedsUser`] and [`crate::NoticeKind::SettlementBucketFull`].
     /// Only [`Paykit::confirm_payment_with`] carries the user's confirmation.
     pub async fn verify_payment(&mut self, record: &[u8; 32]) -> Result<Option<u64>> {
@@ -1492,9 +1492,8 @@ impl Paykit {
         on_heap(|| self.first_read_before_writing()).await?;
         self.refresh_own()?;
         self.records_known().await?;
-        // One read of the settlement's standing and one answer of the method per proof for
-        // the rest of the call, begun after the first read, whose receive keeps and then
-        // forgets its own.
+        // One answer of the method per proof for the rest of the call, begun after the first
+        // read, whose receive keeps and then forgets its own.
         let _answers = self.begin_call_answers();
         // A record not open yet opens with its earliest waiting proof that may open it,
         // the proof alone, before the check (Paykit spec 8.4, "Opened once verified").
@@ -1517,12 +1516,7 @@ impl Paykit {
     ) -> Result<Option<pubky_dispatch_client::app::SharedRecord>> {
         let held = self.activity_write_base(key).await?;
         if held.as_ref().is_some_and(|r| r.flagged || r.not_taken) {
-            return Err(
-                Refusal::HeldForUser(crate::HeldForUserReason::RecordUnreadable(
-                    "the current payee activity was not accepted",
-                ))
-                .into(),
-            );
+            return Err(payee_activity_not_accepted());
         }
         Ok(held)
     }
@@ -1606,14 +1600,14 @@ impl Paykit {
         maybe_credited_confirmed: bool,
         unmarked_credit_confirmed: bool,
     ) -> Result<Option<Box<VerifiedCredit>>> {
-        if self.payee_deletion_held(record).await? {
-            return Err(Refusal::CreditHistoryLost.into());
-        }
         let mut conditions = vec![self.app.record_condition(record).await?];
         // A record not open yet is opened by this credit, at version 0, from its earliest
         // waiting proof that may open it, the receipt and the mark in the same batch (Paykit
         // spec 8.4, "Opened once verified" and "Who paid"; Paykit spec 6, First creation).
         let (target, bound, opening) = match self.credit_input(record).await? {
+            Some(held) if crate::hold::awaits_key(&held.content) => {
+                return Err(crate::hold::value_awaits_key())
+            }
             Some(held) => {
                 let (target, bound) = self.bound_payee_record(&held)?;
                 (target, bound, None)
@@ -1633,9 +1627,6 @@ impl Paykit {
         let parent = self.payee_period_parent(&target, &bound);
         if let Some(parent) = &parent {
             let key = self.activity_key(parent)?;
-            if self.payee_deletion_held(&key).await? {
-                return Err(Refusal::CreditHistoryLost.into());
-            }
             conditions.push(self.app.record_condition(&key).await?);
         }
         let proof_stored = bound.proof.as_ref().ok_or(Refusal::NotFound)?;
@@ -1874,24 +1865,11 @@ impl Paykit {
         if bound.receipt.is_none() {
             // Who the settlement is credited to, the one answer of it, for the retained
             // receipts of other occurrences beside this one's own.
-            // The retained receipts are read once, for the standing and for this occurrence's
-            // own.
-            let index = self.retained_index().await?;
             let standing = match settlement_id.as_ref() {
-                Some(settlement) => self.standing_with(settlement, &index).await?,
+                Some(settlement) => on_heap(|| self.standing_of(settlement)).await?,
                 None => crate::waiting::Standing::default(),
             };
-            match on_heap(|| {
-                self.retained_credit(
-                    record,
-                    bound.receipt.as_ref().map(|r| r.hash()),
-                    &index,
-                    &standing,
-                    crate::waiting::says_nothing,
-                )
-            })
-            .await?
-            {
+            match on_heap(|| self.retained_credit(record, &standing)).await? {
                 RetainedCredit::ThisOccurrence => return Ok(None),
                 RetainedCredit::OtherOccurrence => {
                     self.raise_settlement_notice(credited_elsewhere, bound.counterparty)
@@ -1990,22 +1968,24 @@ impl Paykit {
                 {
                     SettlementCredit::SameOccurrence => {
                         // A competing app stored the receipt in the same batch as this
-                        // mark. Read and verify the signed activity before returning it.
+                        // mark. Read and verify the signed activity before returning it. A
+                        // value that opens and doesn't read shows no receipt either.
                         let read = self.app.read_record_fresh(&target.record_target()).await?;
-                        let RecordRead::Fresh(current) = read else {
-                            return Ok(None);
-                        };
-                        if self.bound_payee_record(&current)?.1.receipt.is_some() {
-                            return on_heap(|| {
-                                self.verified(
-                                    record,
-                                    maybe_credited_confirmed,
-                                    unmarked_credit_confirmed,
-                                )
-                            })
-                            .await;
+                        let current = credited_record(read)?;
+                        if !self
+                            .bound_payee_record(&current)
+                            .is_ok_and(|(_, credited)| credited.receipt.is_some())
+                        {
+                            return Err(credited_without_its_receipt());
                         }
-                        return Ok(None);
+                        return on_heap(|| {
+                            self.verified(
+                                record,
+                                maybe_credited_confirmed,
+                                unmarked_credit_confirmed,
+                            )
+                        })
+                        .await;
                     }
                     SettlementCredit::AlreadyCredited => {
                         self.raise_settlement_notice(credited_elsewhere, bound.counterparty)
@@ -2063,7 +2043,7 @@ impl Paykit {
 
     /// Whether another `payee_activity` record than `record` credits `settlement` from
     /// any payer, held live or by a retained receipt: the settlement's one answer of who it
-    /// is credited to ([`Paykit::standing_with`], Paykit spec 6 and 8.1 step 4), by its
+    /// is credited to ([`Paykit::standing_of`], Paykit spec 6 and 8.1 step 4), by its
     /// one predicate ([`crate::waiting::Verdict`]). When the app cannot open a held value or
     /// its copy may lack records, it cannot tell whether another occurrence was credited. A
     /// record holding a different write at its held version refuses the credit, unless its key
@@ -2205,9 +2185,8 @@ impl Paykit {
         on_heap(|| self.first_read_before_writing()).await?;
         self.refresh_own()?;
         self.records_known().await?;
-        // One read of the settlement's standing and one answer of the method per proof for
-        // each prepared attempt: a submitted batch forgets the standing, and a retry starts
-        // from nothing.
+        // One answer of the method per proof for each prepared attempt: a retry starts from
+        // nothing.
         let _answers = self.begin_call_answers();
         let confirmed = details.maybe_credited_confirmed.is_some();
         let mut tries = 0;
@@ -4506,6 +4485,54 @@ pub(crate) fn read_failure(reason: &KeptReason) -> Option<PaykitError> {
         ))),
         _ => None,
     }
+}
+
+/// The refusal of an occurrence its settlement's mark names as credited while its record
+/// shows no receipt: another own app may still bring that back, as after a provider loss.
+fn credited_without_its_receipt() -> PaykitError {
+    Refusal::HeldForUser(crate::HeldForUserReason::RecordUnreadable(
+        "the payment is credited to this record, which shows no receipt",
+    ))
+    .into()
+}
+
+/// The refusal of a payee record whose write at the Dispatch the app didn't take.
+fn payee_activity_not_accepted() -> PaykitError {
+    Refusal::HeldForUser(crate::HeldForUserReason::RecordUnreadable(
+        "the current payee activity was not accepted",
+    ))
+    .into()
+}
+
+/// The payee record of an occurrence that its settlement's mark names, as `read` shows it now.
+/// The occurrence is credited, so a read that doesn't show the record is never answered as a
+/// payment that credits nothing: one that says nothing of the record now is made again later,
+/// one of a value sealed under a key the app doesn't hold yet waits for the key, and a record
+/// the Dispatch no longer holds shows no receipt.
+fn credited_record(read: RecordRead) -> Result<pubky_dispatch_client::app::SharedRecord> {
+    let reason = match read {
+        RecordRead::Fresh(record) if crate::hold::awaits_key(&record.content) => {
+            return Err(crate::hold::value_awaits_key())
+        }
+        RecordRead::Fresh(record) => return Ok(record),
+        RecordRead::Kept { reason, .. } => reason,
+        // A read a later client names.
+        _ => KeptReason::Inconclusive,
+    };
+    Err(match reason {
+        KeptReason::NotFound => credited_without_its_receipt(),
+        KeptReason::Refused | KeptReason::Older(_) => payee_activity_not_accepted(),
+        // Not reached, or overtaken by the write held.
+        _ => says_nothing_now(&reason),
+    })
+}
+
+/// The error of a read that says nothing of the record now: [`read_failure`]'s, and for any
+/// other reason, such as an answer overtaken by the write held, to read it again.
+pub(crate) fn says_nothing_now(reason: &KeptReason) -> PaykitError {
+    read_failure(reason).unwrap_or_else(|| {
+        Refusal::DispatchUnavailable("its answer says nothing of the record now".into()).into()
+    })
 }
 
 /// The refusal of a request record that doesn't read as the request it should hold.
