@@ -2,16 +2,21 @@
 //! contact"): it goes once the own Dispatch applied the addition, is tried once, and neither
 //! holds anything up nor shows.
 
-use crate::common::{asked as windows, draft, store, World, ALICE_ORIGIN, BOB_ORIGIN};
+use crate::common::{
+    asked as windows, draft, request_from, store, World, ALICE_ORIGIN, BOB_ORIGIN,
+};
 use crate::list_delivery::share;
 use crate::publishing::contacts_shop;
 use crate::sends::{asked, due, finish, nobody, queue, received};
+use paykit_lib::Kind;
 use paykit_sdk::{
-    AppScopes, MessageDelivery, Paykit, PaykitBackup, PaykitConfig, StepAnswer, LISTS_REFRESH_MS,
+    AppScopes, MessageDelivery, PayOptions, Paykit, PaykitBackup, PaykitConfig, PaykitError,
+    StepAnswer, LISTS_REFRESH_MS,
 };
-use pubky_dispatch_client::app::{AppEvent, PeerWork, DOC_CACHE_MS};
+use pubky_dispatch_client::app::{AppError, AppEvent, PeerWork, DOC_CACHE_MS};
 use pubky_dispatch_client::clock::Clock;
-use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore};
+use pubky_dispatch_client::error::StoreError;
+use pubky_dispatch_client::store::{client_namespace, Fault as StoreFault, FaultStore, StateStore};
 use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_core::http::ErrorCode;
 use std::sync::Arc;
@@ -287,6 +292,59 @@ async fn test_new_contact_ask_accepted_beside_another_message_is_not_told() {
         assert!(!tell_an_end(&read.events), "{:?}", read.events);
         assert!(shop.app().delivery(&request).await.unwrap().is_some());
     }
+}
+
+/// Nor does the host hear of it through the read a payment makes, when a step fails after the
+/// receive forgot the accepted ask: the rest of what that read brought is told.
+#[tokio::test]
+async fn test_new_contact_ask_accepted_before_a_payment_whose_read_fails_is_not_told() {
+    let w = World::new();
+    let mut seller = seller(&w).await;
+    seller.app_mut().keep_peer(&w.bob_id()).await.unwrap();
+    let scopes = AppScopes::new().request().manage_contacts();
+    let mut carol = w.join(&w.carol, "shop", scopes.build().unwrap()).await;
+    carol.app_mut().keep_peer(&w.bob_id()).await.unwrap();
+    let store = Arc::new(FaultStore::new(store(), StoreFault::None));
+    let scopes = AppScopes::new().pay().manage_contacts().build().unwrap();
+    let config = PaykitConfig::default();
+    let mut wallet = w
+        .join_with(&w.bob, "wallet", scopes, config, store.clone())
+        .await;
+    wallet.app_mut().keep_peer(&w.alice_id()).await.unwrap();
+    let request = request_from(&mut seller, w.bob_id(), draft("1", w.clock.now_ms())).await;
+    assert_eq!(received(&mut wallet).await.len(), 1);
+    // Alice's cancellation waits for her to be looked up, and carol accepts the ask meanwhile.
+    wallet.send_apart(true);
+    w.clock.advance_ms(DOC_CACHE_MS);
+    let sale = seller.payee_activity().await.unwrap()[0].record;
+    seller.cancel_sent_request(&sale, None).await.unwrap();
+    let read = wallet.receive(None).await.unwrap().report;
+    assert_eq!(read.senders_awaited, 1);
+    wallet.keep_peer(&w.carol_id()).await.unwrap();
+    let mut due = wallet.work_due().into_iter();
+    let to_carol = due.find(|work| work.contact() == w.carol_id()).unwrap();
+    finish(&mut wallet, &to_carol, None).await;
+    assert_eq!(windows(&wallet, &w.carol_id()).await.len(), 1);
+    let namespace = client_namespace(&wallet.app_id());
+    let noted = || store.scan(&namespace, b"p/paykit/qs/", None, 10).unwrap();
+    assert_eq!(noted().len(), 1);
+    // The payment's read forgets the ask, and the store then fails the next step.
+    store.fail_scan(b"p/paykit/ha/", 0);
+    let paid = wallet.pay_request(&request, PayOptions::default()).await;
+    let error = paid.outcome.unwrap_err();
+    let failed = matches!(
+        error,
+        PaykitError::Client(AppError::Store(StoreError::Unavailable))
+    );
+    assert!(failed, "{error:?}");
+    assert!(noted().is_empty());
+    let events = wallet.receive(None).await.unwrap().report.events;
+    let cancelled = |event: &AppEvent| {
+        matches!(event, AppEvent::MessageReceived { kind, .. }
+            if kind == Kind::PaymentRequestCancellation.as_str())
+    };
+    assert!(events.iter().any(cancelled), "{events:?}");
+    assert!(!tell_an_end(&events), "{events:?}");
 }
 
 /// Looking the contact up for a message of theirs is no try of the ask, which goes meanwhile.

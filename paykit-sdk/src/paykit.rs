@@ -1934,7 +1934,7 @@ impl Paykit {
         self.begin_read()?;
         let read = on_heap(|| self.read_before_effects(wait)).await?;
         self.refuse_removal_read(&read).await?;
-        on_heap(|| self.after_read(read)).await
+        on_heap(|| self.after_read(read, None)).await
     }
 
     /// The receive a payment the user starts makes before it is planned
@@ -1947,17 +1947,23 @@ impl Paykit {
         let read = on_heap(|| self.read_before_effects(None)).await?;
         self.refuse_removal_read(&read).await?;
         let (mut report, paused_before) = (read.report.clone(), read.paused_before.clone());
-        let error = match on_heap(|| self.after_read(read)).await {
+        let mut shown = None;
+        let error = match on_heap(|| self.after_read(read, Some(&mut shown))).await {
             Ok(summary) => {
                 self.remember_read(summary);
                 return Ok(());
             }
             Err(error) => error,
         };
-        if let (Ok(events), Ok(divergent)) = (
-            on_heap(|| self.shown_events(report.events)).await,
-            on_heap(|| self.newly_paused(&paused_before)).await,
-        ) {
+        // The events as shown when the step failed: it may have come after what they are judged
+        // by was gone. Before they were judged, all of that still stands.
+        let events = match shown {
+            Some(events) => Ok(events),
+            None => on_heap(|| self.shown_events(std::mem::take(&mut report.events))).await,
+        };
+        if let (Ok(events), Ok(divergent)) =
+            (events, on_heap(|| self.newly_paused(&paused_before)).await)
+        {
             report.events = events;
             self.remember_read(ReceiveSummary {
                 applied: applied(&report),
@@ -2162,7 +2168,7 @@ impl Paykit {
 
     /// Finish a first read made for an explicit block, keeping its report for the host.
     pub(crate) async fn finish_first_read(&mut self, read: ReadResult) -> Result<()> {
-        let summary = on_heap(|| self.after_read(read)).await?;
+        let summary = on_heap(|| self.after_read(read, None)).await?;
         self.remember_read(summary);
         Ok(())
     }
@@ -2177,7 +2183,7 @@ impl Paykit {
         // a receive.
         let _answers = self.begin_read_answers();
         let read = Box::pin(self.read_before_effects(None)).await?;
-        let summary = Box::pin(self.after_read(read)).await?;
+        let summary = Box::pin(self.after_read(read, None)).await?;
         let report = summary
             .records_unlisted
             .is_none()
@@ -2195,13 +2201,19 @@ impl Paykit {
         }));
     }
 
-    /// Run the SDK's recovery work after the client's read and any explicit block.
-    async fn after_read(&mut self, read: ReadResult) -> Result<ReceiveSummary> {
+    /// Run the SDK's recovery work after the client's read and any explicit block. `shown` is
+    /// given the events the host is shown ([`Paykit::shown_events`]), also when a later step
+    /// fails.
+    async fn after_read(
+        &mut self,
+        read: ReadResult,
+        shown: Option<&mut Option<Vec<AppEvent>>>,
+    ) -> Result<ReceiveSummary> {
         // Every pass after a read asks the method once per proof and files the proofs kept
         // with no record yet, whichever call made the read: a receive, which keeps its
         // answers already, a block's first read or an Allowance proposal's count.
         let _answers = self.begin_read_answers();
-        let summary = on_heap(|| self.after_read_steps(read)).await?;
+        let summary = on_heap(|| self.after_read_steps(read, shown)).await?;
         Ok(summary.with_record_latch(self.own_record_unknown))
     }
 
@@ -2229,7 +2241,11 @@ impl Paykit {
     }
 
     /// The steps of [`Paykit::after_read`].
-    async fn after_read_steps(&mut self, read: ReadResult) -> Result<ReceiveSummary> {
+    async fn after_read_steps(
+        &mut self,
+        read: ReadResult,
+        shown: Option<&mut Option<Vec<AppEvent>>>,
+    ) -> Result<ReceiveSummary> {
         let ReadResult {
             mut report,
             paused_before,
@@ -2255,6 +2271,9 @@ impl Paykit {
         // the Dispatch (`stored.rs`, `divergent.rs`).
         on_heap(|| self.take_stored_events(&duties)).await?;
         report.events = on_heap(|| self.shown_events(report.events)).await?;
+        if let Some(shown) = shown {
+            *shown = Some(report.events.clone());
+        }
         // Again after the read, at the service time it verified, before anything decides a
         // held message and before any return below, so every receive that read gives up
         // what is past its deadline (`Paykit::give_up_expired_held`), even when the read
