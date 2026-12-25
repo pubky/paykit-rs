@@ -937,8 +937,8 @@ async fn test_unjudged_stop_kept_while_stored_holds_only_what_it_stops() {
 async fn test_unjudged_stored_message_holds_by_its_kind_not_by_what_it_is_stored_for() {
     // With its sender checked, bob's stored cancellation holds back his payments whatever it
     // is stored for, and his stored request, such as one that waits for room, holds nothing.
-    // The host's question before a new Allowance counts both: once recorded, the request
-    // would be paid under it.
+    // The host's question before a new Allowance also counts the request while the client
+    // tries its entry again: once recorded, it would be paid under the Allowance.
     let reasons = [
         json!("AwaitingAdmission"),
         json!("Quota"),
@@ -969,7 +969,13 @@ async fn test_unjudged_stored_message_holds_by_its_kind_not_by_what_it_is_stored
             s = s
                 .reload_changed(|entry| entry["reason"] = reason.clone())
                 .await;
-            for (contact, waits) in [(s.w.bob_id(), true), (s.w.carol_id(), false)] {
+            // Kept by neither the client nor a note of the wallet's, a request stored for good
+            // is never recorded.
+            let for_good = reason == "Refused" || reason == "Uncertain";
+            for (contact, waits) in [
+                (s.w.bob_id(), cancels || !for_good),
+                (s.w.carol_id(), false),
+            ] {
                 let counted = s.wallet.has_unjudged_message_from(&contact).await.unwrap();
                 assert_eq!(counted, waits, "{reason}");
             }
@@ -1431,5 +1437,92 @@ async fn test_unjudged_allowance_end_that_stops_nothing_holds_no_payment() {
         let mut s = s.stored_for_good("Refused").await;
         let paid = Pays::PeriodByPolicy.pay(&mut s, &request).await.unwrap();
         assert!(matches!(paid, PayOutcome::Paid { .. }), "{case}: {paid:?}");
+    }
+}
+
+#[tokio::test]
+async fn test_unjudged_request_stored_for_good_waits_until_the_wallet_has_taken_its_event() {
+    // The client stores bob's request for good, and the app stops before Paykit takes the
+    // event of it. The next receive still records the request, so it counts until then,
+    // although the client never tries its entry again.
+    for reason in FOR_GOOD {
+        let mut s = Box::pin(Setup::both_ways()).await;
+        let bob = s.w.bob_id();
+        let mut asked = draft("1", s.w.clock.now_ms());
+        asked.proposal_expires_at_ms = None;
+        let request = Box::pin(request_from(&mut s.shop, s.w.alice_id(), asked)).await;
+        s.store_unjudged().await;
+        let mut s = s.stored_for_good(reason).await;
+        // The client's read alone tells the event.
+        s.wallet.app_mut().receive(None).await.unwrap();
+        let waits = s.wallet.has_unjudged_message_from(&bob).await.unwrap();
+        assert!(waits, "{reason}");
+        s.receive().await;
+        let recorded = s.wallet.requests().await.unwrap();
+        let recorded = recorded.iter().any(|view| view.request == request);
+        assert!(recorded, "{reason}");
+        let waits = s.wallet.has_unjudged_message_from(&bob).await.unwrap();
+        assert!(!waits, "{reason}");
+    }
+}
+
+#[tokio::test]
+async fn test_unjudged_request_stored_before_the_app_may_pay_waits_only_if_it_is_recorded() {
+    // The wallet only sells when bob's request is stored for good, so it keeps nothing of it.
+    // Renewed to pay as well, it records the request if the client's word of it is still to be
+    // taken. Once the host has acknowledged that word, nothing records it, and the host's
+    // question before a new Allowance must not hold bob's for good.
+    for acknowledged in [false, true] {
+        let store = Arc::new(FailingRecordReads::default());
+        let w = World::new();
+        let selling = AppScopes::new().request().build().unwrap();
+        let join = w.join_with(&w.alice, "wallet", selling, day_window(), store.clone());
+        let mut wallet = Box::pin(join).await;
+        wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+        let _phone = Box::pin(w.wallet("phone")).await;
+        let both = || AppScopes::new().pay().request().build().unwrap();
+        let mut shop = Box::pin(w.join(&w.bob, "shop", both())).await;
+        shop.app_mut().invite(&w.alice_id()).await.unwrap();
+        let mut asked = draft("1", w.clock.now_ms());
+        asked.proposal_expires_at_ms = None;
+        let request = Box::pin(request_from(&mut shop, w.alice_id(), asked)).await;
+        let sent = shop.app().sent_to(&w.alice_id(), 0, u64::MAX).await;
+        let sent = sent.unwrap().pop().unwrap();
+        assert_eq!(sent.kind, "paykit.payment_request");
+        w.deliver(
+            &w.bob,
+            "shop",
+            &w.alice,
+            &[wallet.app_id()],
+            &sent.plaintext,
+        );
+        let bob = w.bob_id();
+        let mut s = Setup {
+            w,
+            store,
+            wallet,
+            shop,
+            allowance: [0; 32],
+        };
+        s.store_unjudged().await;
+        let mut s = s.stored_for_good("Refused").await;
+        let read = Box::pin(s.wallet.receive(None)).await.unwrap();
+        assert!(!s.wallet.has_unjudged_message_from(&bob).await.unwrap());
+        if acknowledged {
+            let told = |event: &AppEvent| matches!(event, AppEvent::Parked { .. });
+            let told = read.report.events.iter().find(|event| told(event)).unwrap();
+            let id = told.id().unwrap();
+            let acked = s.wallet.app_mut().ack_events_for("paykit", id).await;
+            acked.unwrap();
+        }
+
+        let alice = &s.w.alice;
+        renew_with_keys(&s.w, alice, "wallet", &mut s.wallet, both(), 1_000).await;
+        s.receive().await;
+        let recorded = s.wallet.requests().await.unwrap();
+        let recorded = recorded.iter().any(|view| view.request == request);
+        assert_eq!(recorded, !acknowledged);
+        assert_eq!(s.stored().await.len(), usize::from(acknowledged));
+        assert!(!s.wallet.has_unjudged_message_from(&bob).await.unwrap());
     }
 }

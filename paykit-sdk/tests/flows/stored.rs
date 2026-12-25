@@ -1380,7 +1380,12 @@ async fn test_stored_request_counts_as_waiting_until_recorded_or_given_up() {
         let bob = w.bob_id();
         let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
         refuse_writes(&w.alice, 2);
+        // The client's read alone: the wallet hasn't taken its word of the refusal yet.
+        wallet.app_mut().receive(None).await.unwrap();
+        assert!(kept(&wallet, "se/").await.is_empty());
+        assert!(wallet.has_unjudged_message_from(&bob).await.unwrap());
         wallet.receive(None).await.unwrap();
+        assert_eq!(kept(&wallet, "se/").await.len(), 1);
         assert!(wallet.has_unjudged_message_from(&bob).await.unwrap());
         if given_up {
             w.clock.advance_ms(paykit_sdk::KEPT_MESSAGE_MS);
@@ -1399,6 +1404,28 @@ async fn test_stored_request_counts_as_waiting_until_recorded_or_given_up() {
         }
         assert!(!wallet.has_unjudged_message_from(&bob).await.unwrap());
     }
+}
+
+#[tokio::test]
+async fn test_stored_request_counts_as_waiting_once_its_entry_is_forgotten() {
+    // The host has the client forget the entry; the wallet still keeps the request, and
+    // records it at a later receive.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let bob = w.bob_id();
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    refuse_writes(&w.alice, 2);
+    wallet.receive(None).await.unwrap();
+    let entry = wallet.app_mut().parked_entries().await.unwrap().remove(0);
+    let forgotten = wallet.app_mut().forget_parked(entry.stored_id, &entry.hash);
+    forgotten.await.unwrap();
+    assert!(wallet.app_mut().parked_entries().await.unwrap().is_empty());
+    assert!(wallet.has_unjudged_message_from(&bob).await.unwrap());
+    wallet.receive(None).await.unwrap();
+    let recorded = wallet.request(&request).await.unwrap();
+    assert_eq!(recorded.status, RequestStatus::Open);
+    assert!(!wallet.has_unjudged_message_from(&bob).await.unwrap());
 }
 
 /// The wallet's verified receipt for bob's request, stored with its note (`se/`) after its
