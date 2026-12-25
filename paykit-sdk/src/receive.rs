@@ -59,7 +59,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::activity::{self, ActivityTarget, Role};
-use crate::history::{step_may_be_moved, step_receipt_may_be_moved};
+use crate::history::{step_may_be_moved, step_opens_by_hand, step_receipt_may_be_moved};
 use crate::hold::RecordSide;
 use crate::journal::JournalEntry;
 use crate::marks::{count_dropped, MarkFamily};
@@ -268,21 +268,13 @@ pub(crate) fn effect(
                 }
                 let ops = cx.len();
                 // A one-time request that came back after a block opens its record held for
-                // the user's confirmation (`manual_only`), and so does any request whose
-                // record isn't here and may have been moved (Paykit spec 6.1, "Not here").
+                // the user's confirmation (`manual_only`), and so does an old request that
+                // nothing shows to be new (Paykit spec 6.1, "A request that arrives").
                 let one_time =
                     matches!(stored.body(), Body::PaymentRequest(r) if !r.is_recurring());
                 if !here
                     && (one_time && came_back_from_block(cx, &sender, stored, continuity)?
-                        || step_may_be_moved(
-                            cx,
-                            &target.record_target(),
-                            held.as_ref(),
-                            stored,
-                            seq,
-                            None,
-                            continuity.recovery_from,
-                        )?)
+                        || step_opens_by_hand(cx, held.as_ref(), stored, seq, None)?)
                 {
                     place_manual_only(
                         cx,
@@ -1840,18 +1832,10 @@ fn period_details_effect(
             return Err(Fail::wait_for("service time unknown"));
         }
     }
-    // Over the place of a period record that may have been moved, the period is paid only by
-    // hand (Paykit spec 6.1, "Not here").
+    // An old period that nothing shows to be new is paid only by hand (Paykit spec 6.1, "A
+    // request that arrives").
     let manual_only = period.is_none()
-        && step_may_be_moved(
-            cx,
-            &target.record_target(),
-            held.as_ref(),
-            stored,
-            seq,
-            record.request.as_ref(),
-            recovery_from,
-        )?;
+        && step_opens_by_hand(cx, held.as_ref(), stored, seq, record.request.as_ref())?;
     // The period record is of the request record's side, whose hold was judged above, and
     // `place_with` holds the entry while its value waits for its key.
     place_with(
@@ -2027,7 +2011,6 @@ fn payer_reply(
                         &target.record_target(),
                         kept.as_ref(),
                         stored,
-                        position.seq,
                         bound.request.as_ref(),
                         recovery_from,
                     )? =>

@@ -416,6 +416,10 @@ blocked before or not: it is paid only by hand. One created later opens without 
 unless a higher floor or a hold covers it too, or it may be an old request sent again
 ([Restoring a backup](#restoring-a-backup)).
 
+A request 30 days old or older opens `manual_only` too, unless the Dispatch accepted it
+before that and the wallet only reads it late (Paykit spec 6.1). The user pays it as any
+other. If it is a subscription, its Billing Periods are paid by hand.
+
 When `reject_request`, or `cancel_request` of a one-time request, fails and the error's
 `kept_batch()` names a batch, don't call it again: the wallet sends that batch by itself.
 Until the request record shows the answer, `manual_only` is set, and this wallet neither

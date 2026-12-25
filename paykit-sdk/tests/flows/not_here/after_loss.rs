@@ -1,6 +1,6 @@
 //! After a provider loss the history record may be gone with the service: what is dated before
 //! the end of the loss's window is judged as if records of its side were moved, and what is
-//! dated later as ever (Paykit spec 6.1, "Histories").
+//! dated later as where none were (Paykit spec 6.1, "Histories").
 
 use std::sync::Arc;
 
@@ -103,8 +103,8 @@ async fn test_not_here_after_loss_ended_subscription_sent_again_stays_by_hand() 
 }
 
 #[tokio::test]
-async fn test_not_here_after_loss_later_requests_are_paid_as_ever() {
-    // Dated after the loss's window, and sent again once old.
+async fn test_not_here_after_loss_later_requests_are_in_no_doubt() {
+    // Dated after the loss's window, and sent again once old: for their user to pay.
     let w = World::new();
     drop(w.wallet("phone").await);
     let mut shop = w.shop().await;
@@ -119,14 +119,17 @@ async fn test_not_here_after_loss_later_requests_are_paid_as_ever() {
     comes(&w, &next, &mut wallet, &monthly).await;
     let shown = as_listed(&wallet, &request).await;
     assert_eq!(shown.status, RequestStatus::Open);
-    assert!(!shown.manual_only);
+    assert!(shown.manual_only);
     let paid = pay(&mut wallet, &request, PayOptions::default()).await;
     assert!(is_paid(&paid), "{paid:?}");
-    assert!(!as_listed(&wallet, &subscription).await.manual_only);
+    assert!(as_listed(&wallet, &subscription).await.manual_only);
     wallet.accept_subscription(&subscription).await.unwrap();
     w.clock.set_ms(w.clock.now_ms().max(february().starts_at));
     wallet.receive(None).await.unwrap();
-    let paid = by_policy(&mut wallet, &subscription, february()).await;
+    let itself = by_policy(&mut wallet, &subscription, february()).await;
+    assert!(itself.is_err(), "{itself:?}");
+    let options = PayOptions::default();
+    let paid = by_user(&mut wallet, &subscription, february(), options).await;
     assert!(is_paid(&paid), "{paid:?}");
 }
 
