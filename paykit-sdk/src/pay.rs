@@ -7327,6 +7327,9 @@ impl Paykit {
             entry.deadline,
         );
         let mut conditions = plan_conditions;
+        if selected_period.is_some() && self.lost_a_provider() {
+            on_heap(|| self.read_period_before_attempt(&entry, &record_writes, by)).await?;
+        }
         if let Some(judged) = on_record {
             // The record moved on since the plan judged it: another own app may have rejected
             // or cancelled the request, or a write of this app's kept from before went
@@ -7362,7 +7365,11 @@ impl Paykit {
                     current = self.request_as_held(&record).await?;
                 }
                 if !matches!(current, Fresh::Held(_)) {
-                    current = on_heap(|| self.fresh_request(&record)).await?;
+                    let read = on_heap(|| self.fresh_request(&record)).await;
+                    // The batch would write over a divergence this read is the first to show.
+                    let written_over = [self.activity_key(&record)?];
+                    on_heap(|| self.refuse_payment_over(&written_over, by)).await?;
+                    current = read?;
                 }
                 if !matches!(current, Fresh::Held(ref value) if value.to_json()? == original.to_json()?)
                 {
@@ -11131,8 +11138,10 @@ impl Paykit {
         self.keep_divergence_at(&records).await
     }
 
-    /// [`Paykit::keep_divergence`], of `records`.
+    /// [`Paykit::keep_divergence`], of `records`, one that the client has reported and no
+    /// receive has taken yet included ([`Paykit::take_waiting_reports`]).
     async fn keep_divergence_at(&mut self, records: &[[u8; 32]]) -> Result<()> {
+        on_heap(|| self.take_waiting_reports(records)).await?;
         for record in records {
             on_heap(|| self.pause_at(record)).await?;
         }
@@ -11280,8 +11289,41 @@ impl Paykit {
     /// Whether the identity has lost a provider: an upload can then conflict with a record and
     /// leave its version as it is, so only a read shows it divergent (Paykit spec 6, Divergent
     /// records; Dispatch spec 12.6).
-    fn lost_a_provider(&self) -> bool {
+    pub(crate) fn lost_a_provider(&self) -> bool {
         self.app.own_identity().body().recovery_from.is_some()
+    }
+
+    /// Read each record of `entry`'s Billing Period that `writes`, its attempt's batch, writes
+    /// over, for an identity that has lost a provider ([`Paykit::lost_a_provider`]). The
+    /// attempt's write ends a divergence at the Dispatch, and no condition of the batch finds
+    /// one, so an attempt over one this read is the first to show is refused before it is
+    /// written, and the record stays paused for the user (Paykit spec 6, Divergent records).
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Divergent`], and a read that fails: nothing of the attempt is written.
+    async fn read_period_before_attempt(
+        &mut self,
+        entry: &JournalEntry,
+        writes: &[(Vec<Condition>, OpKind)],
+        by: Initiator,
+    ) -> Result<()> {
+        let subscription = entry.request_record()?.ok_or_else(PaykitError::corrupt)?;
+        for natural in [subscription, entry.natural_key.clone()] {
+            let target = ActivityTarget::payer(natural);
+            let record = [self.activity_key(&target)?];
+            let written_over = |(_, op): &(Vec<Condition>, OpKind)| {
+                matches!(op, OpKind::RecordPut(put)
+                    if [put.key] == record && !put.expected_version.is_none())
+            };
+            if !writes.iter().any(written_over) {
+                continue;
+            }
+            let read = on_heap(|| self.current_period_activity(&target, None)).await;
+            on_heap(|| self.refuse_payment_over(&record, by)).await?;
+            read?;
+        }
+        Ok(())
     }
 
     /// The one pass of the payer's own records before a handoff of `entry` (Paykit spec 14,
