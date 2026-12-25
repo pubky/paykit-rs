@@ -76,7 +76,7 @@ use crate::journal::{
     AttemptFacts, Destination, JournalEntry, KeptAmount, KeptPrice, PaymentView, Stage,
     TransferBound,
 };
-use crate::notices::NoticeKind;
+use crate::notices::{notice_id, NoticeKind};
 use crate::paykit::Paykit;
 use crate::rail::{
     CandidateId, EndpointSource, PaidFor, PaymentEndpointCandidate, RailDeclaration, RailError,
@@ -9539,11 +9539,16 @@ impl Paykit {
         let mut turns = Turns::default();
         let mut failures = Vec::new();
         let mut worked = false;
+        let mut notices = None;
         for listed in &journal {
             let Some(turn) = on_heap(|| self.at_its_turn(listed, worked)).await? else {
                 continue;
             };
-            worked |= matches!(turn, Turn::Open(_));
+            if matches!(turn, Turn::Open(_)) {
+                worked = true;
+                // Its step may keep a notice: read again for the next payment that is over.
+                notices = None;
+            }
             let attempt = Some((*listed.attempt(), *listed.obligation()));
             match turn {
                 // An outcome written whose acceptance is still owed: queued and placed now.
@@ -9570,7 +9575,10 @@ impl Paykit {
                     let mut told = Vec::new();
                     let step = match turn {
                         // Nothing is left to do for the payment, but its notice may be.
-                        Turn::Over(over) => self.held_no_more(&over.attempt_id, payer_waits).await,
+                        Turn::Over(over) => {
+                            self.over_held_no_more(&over.attempt_id, payer_waits, &mut notices)
+                                .await
+                        }
                         Turn::Open(entry) => {
                             on_heap(|| {
                                 self.resume_entry(*entry, payer_waits, &mut told, &mut asked)
@@ -9785,6 +9793,28 @@ impl Paykit {
             return Ok(());
         }
         self.drop_notice(NoticeKind::HeldWithoutPay, attempt).await
+    }
+
+    /// [`Paykit::held_no_more`] for a payment that is over, which rarely has a notice: its
+    /// notice is read only when `notices` names it, the IDs of those kept, read when first
+    /// needed. The caller clears `notices` after a step that may have kept one.
+    async fn over_held_no_more(
+        &mut self,
+        attempt: &AttemptId,
+        payer_waits: bool,
+        notices: &mut Option<HashSet<String>>,
+    ) -> Result<()> {
+        if self.pays_nothing(payer_waits) {
+            return Ok(());
+        }
+        if notices.is_none() {
+            *notices = Some(self.notice_ids().await?);
+        }
+        let id = notice_id(attempt, NoticeKind::HeldWithoutPay);
+        if notices.as_ref().is_some_and(|kept| kept.contains(&id)) {
+            self.held_no_more(attempt, payer_waits).await?;
+        }
+        Ok(())
     }
 
     /// One open journal entry's resume (Paykit spec 7.2, 7.3). What its steps tell goes to

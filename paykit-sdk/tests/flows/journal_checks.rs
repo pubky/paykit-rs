@@ -17,6 +17,7 @@ use pubky_dispatch_core::records::{AppRecordBody, DAY_MS};
 use serde_json::Value;
 
 use crate::common::{draft, request_from, store, World};
+use crate::list_reads::ReadStore;
 use crate::local_state::{corrupt, held, held_json, journal, put};
 use crate::period_payments::{
     by_user, february, january, monthly, pays_february, period_key, period_record, restored,
@@ -510,6 +511,64 @@ async fn test_journal_checks_resume_reads_an_entry_in_full_before_pruning_it() {
     put(&mut wallet, &key, &entry).await;
     wallet.resume_payments().await.unwrap();
     assert!(held(&wallet, &key).await.is_none());
+}
+
+#[tokio::test]
+async fn test_journal_checks_resume_drops_the_held_notice_of_a_payment_that_is_over() {
+    // Under `paykit_pay` a payment is held without it no more, so its notice goes at the
+    // resume that comes to it: kept before the call, or by the step of an earlier entry in
+    // the same call (Paykit spec 3.1, 7.3).
+    for during in [false, true] {
+        let w = World::new();
+        let reads = std::sync::Arc::new(ReadStore::default());
+        let mut wallet = w.wallet_on("wallet", reads.clone()).await;
+        let mut shop = w.shop().await;
+        let mut open = Vec::new();
+        for request in requests(&w, &mut wallet, &mut shop, 4).await {
+            w.rail.next(Behaviour::Hang);
+            let pending = pay(&mut wallet, &request).await.unwrap();
+            assert!(matches!(pending, PayOutcome::Pending { .. }), "{pending:?}");
+            open.push(pending.attempt_id());
+        }
+        let first = open.iter().map(journal).min().unwrap();
+        // Finished payments, up to one the journal lists after an open one.
+        let over = loop {
+            let request = requests(&w, &mut wallet, &mut shop, 1).await[0];
+            let paid = pay(&mut wallet, &request).await.unwrap();
+            assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+            if journal(&paid.attempt_id()) > first {
+                break paid.attempt_id();
+            }
+        };
+        let entry = held_json(&wallet, &journal(&over)).await;
+        let key = format!("nt/{}/held_without_pay", over.to_text());
+        let notice = serde_json::json!({ "v": entry["v"], "d": {
+            "kind": "held_without_pay",
+            "attempt_id": over.to_text(),
+            "msg_id": null,
+            "counterparty": b64(&w.bob_id()),
+            "request_hash": null,
+            "raised_at_ms": w.clock.now_ms(),
+            "acknowledged": false,
+        }});
+        if during {
+            let notice = serde_json::to_vec(&notice).unwrap();
+            reads.keep_with_finished(key.clone(), notice);
+        } else {
+            put(&mut wallet, &key, &notice).await;
+            assert_eq!(wallet.notices().await.unwrap().len(), 1);
+        }
+        for attempt in &open {
+            w.rail.settle(attempt, true);
+        }
+        let resumed = wallet.resume_payments().await.unwrap();
+        for attempt in open {
+            assert!(resumed.iter().any(|told| paid(told, attempt)));
+        }
+        assert!(reads.kept_with_finished());
+        assert!(held(&wallet, &key).await.is_none(), "during: {during}");
+        assert!(wallet.notices().await.unwrap().is_empty());
+    }
 }
 
 #[tokio::test]

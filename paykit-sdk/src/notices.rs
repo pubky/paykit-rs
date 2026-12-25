@@ -1521,6 +1521,19 @@ impl Paykit {
         }
         Ok(())
     }
+
+    /// The IDs of the notices kept, read once for a step that asks about many payments. Each
+    /// counts whether or not it reads: whoever acts on one reads it whole.
+    ///
+    /// # Errors
+    ///
+    /// A store failure.
+    pub(crate) async fn notice_ids(&self) -> Result<std::collections::HashSet<String>> {
+        let kept = self
+            .local_scan_or_damaged::<KeptNotice>(key::NOTICES)
+            .await?;
+        Ok(kept.into_iter().map(|(id, _)| id).collect())
+    }
 }
 
 #[cfg(test)]
