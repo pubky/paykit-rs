@@ -257,7 +257,7 @@ Kind strings are `paykit.` followed by the names below, or extension kinds `<pre
 
 The Dispatch holds what is in use. A finished payer or payee activity record moves to a sealed file at the user's Homeserver and is then deleted at the Dispatch. The files, their index, the order of the writes, the look-up and the joining of indexes are a mechanism of the Dispatch for any protocol (Pubky Dispatch spec, Section 10.4; Dispatch wire 3.14). This section says which records move, and what a record that isn't at the Dispatch means for a payment.
 
-The Dispatch revision this specification names doesn't define that mechanism yet. No app writes a history record or deletes an activity record until a revision of this specification names one that does. An app keeps the rules for readers below from now on, and until then a look-up can't tell. Where nothing was ever moved, they change nothing, except after a provider loss (Histories and Here counts, below).
+The Dispatch revision this specification names doesn't define that mechanism yet. No app writes a history record or deletes an activity record until a revision of this specification names one that does. An app keeps the rules for readers below from now on, and until then a look-up can't tell. Where nothing was ever moved, they change nothing, except for subjects dated before the end of a provider loss's window (Histories and Here counts, below).
 
 **Histories**
 
@@ -265,7 +265,7 @@ The Dispatch revision this specification names doesn't define that mechanism yet
 - The history record names the current index and nothing else. It tells an app where to look, never that something was paid.
 - A history record that can't be read never counts as none. It can't be read when it has a later `v` or a value that doesn't parse, when the app lacks its scope key, when its view shows it divergent, when the app doesn't take its current write, or when the app has seen one and the service shows none.
 - A divergent history record, or one whose current write the app doesn't take, needs no user. The next app with the folder that looks a record up or moves one joins the indexes it finds there and writes the history record again (Pubky Dispatch spec, Section 10.4).
-- After a provider loss an app that finds no history record takes it as one that can't be read until it has listed the folder and found no index there: files may exist that nothing at the new service names.
+- After a provider loss an app that finds no history record takes it, for a subject dated before the end of the loss's window, as one that can't be read until it has listed the folder and found no index there: files may exist that nothing at the new service names. The record of a later subject can only have been moved at the new service, which then shows a history record.
 
 **Here counts.** A record at the Dispatch is used as Sections 6 to 9 say, whatever a file holds. In two cases the app looks it up as well, and what the files hold counts too (Joining, below):
 
@@ -276,7 +276,7 @@ The Dispatch revision this specification names doesn't define that mechanism yet
 
 - a Payment Request, one-time or recurring, and a Private Payment List: the message's `created_at`;
 - a Billing Period: the end of the time in which it can be paid automatically, which is the earlier of its `ends_at` and its attempt's deadline, if it has one (Sections 7.1 and 8.2);
-- a payment without a request has none. The payer never creates its record twice, and for the payee the settlement's mark decides. For a message that arrives about one whose record isn't here, it counts as old, and as dated before any lost part of the index.
+- a payment without a request has none. The payer never creates its record twice, and for the payee the settlement's mark decides. For a message that arrives about one whose record isn't here, it counts as old, and as dated before any provider loss and any lost part of the index.
 
 Its **deadline**, if it has one, is also signed (wire 5.11). A one-time request and a Billing Period have the one an attempt on them carries (Section 7.1). A recurring request has its proposal expiry, after which nobody can accept it.
 
@@ -325,10 +325,10 @@ For a `payment_lists` record the copy is not used, and the payer asks for a newe
   - If a file holds the record, the proof is processed as over the joined record. Without a receipt in it, the app writes the record back and credits the proof under Section 8.1. With a receipt in it, it is a further proof of a credited occurrence.
   - If the index doesn't list the record and the app has read no delete of it, Section 8.1 applies as to any reply without a record. A Billing Period whose request is here or in a file then never had a record, and the app opens it as usual.
   - While the app can't tell, or has read a delete of a record the index doesn't list, it keeps the proof and tries again, for the 30 days it keeps such replies. If it holds the signed request, its user may credit the proof by hand meanwhile, once shown that it may already be credited, as with missing history (Section 6; Section 8.1 step 4).
-- **An acceptance:** a payee app looks the request's record up as for a proof, and keeps the acceptance the same way meanwhile. If a file holds a recurring request that this app cancelled itself, without an acceptance, the app writes the record back and processes the acceptance over it, so that a lost cancellation goes again (Section 8.1, Messages that cross). For any other moved record it writes nothing back for an acceptance.
+- **An acceptance:** a payee app looks the request's record up as for a proof, and keeps the acceptance the same way meanwhile. If a file holds a recurring request that this app cancelled itself and the payer neither accepted nor rejected, the app writes the record back and processes the acceptance over it, so that a lost cancellation goes again (Section 8.1, Messages that cross). For any other moved record it writes nothing back for an acceptance.
 - **A proof of a payment without a request:** the settlement's mark decides. If the mark names the same occurrence and its record isn't here, the payment is credited already and the app writes nothing.
 - **A payment of its own:** a payer app may find one paid after the record moved, such as an attempt marked `failed`. It writes the proof into the record only joined (Joining, above). While it can't tell, which without the folder is always, it writes nothing and keeps the proof in its own state. Nothing else waits: the app shows the payment as paid, makes no new attempt (Section 7.1, No new attempt once paid) and sends the proof to the payee, whose receipt can correct the claim (Section 7.2, What a payment method declares). Under an Allowance the executor counts the attempt as spent from its payment method's answer (Section 8.3, Pending holds a failure).
-- **A receipt:** a payer app looks the record up to verify it, and writes it back with the receipt. While it can't tell, it keeps the receipt as a reply before its record.
+- **A receipt:** a payer app looks the record up to verify it, and writes it back with the receipt. While it can't tell, it keeps the receipt as a reply before its record. A receipt that confirms the proof of a payment this app made settles the claim at once, by the app's own entry of the attempt (Sections 7.3 and 8.4); only the write into the record waits.
 - **A repair of an Allowance's ledger** (Section 8.3, After a confirmation) looks up the payer's records of the obligations it walks that aren't here. One the app can't look up is a record it can't read.
 - A record written back names the delete's version, or version 0 once the service has forgotten it (Section 6, Writing over a delete). A Billing Period's goes in one batch with its request's, if that isn't at the Dispatch either.
 
