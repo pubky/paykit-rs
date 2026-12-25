@@ -298,7 +298,8 @@ impl NativeWallet {
     /// grant can't be written now, or that isn't delivered, waits for the next flush, which
     /// checks it again. The requests to one provider go one after the other: beside another
     /// flush this one waits until that one's were tried. Where a request to the provider was
-    /// waiting when this flush began, it then tries those that still wait.
+    /// waiting when this flush began, it then tries those that still wait, but after one that
+    /// isn't delivered no other of its kind.
     ///
     /// A message that isn't delivered, as when its recipient can't be reached, is no error: it
     /// stays queued, and [`NativeWallet::message_delivery`] says so.
@@ -328,7 +329,7 @@ impl NativeWallet {
             })
         });
         let (tried, swaps) = turn.await?;
-        self.senders.wait_for(tried).await;
+        self.senders.wait_for(tried).await?;
         let budget = Duration::from_millis(DEFAULT_CALL_BUDGET_MS);
         self.senders.finish_all(budget).await;
         if let Some(swaps) = swaps {
@@ -350,5 +351,27 @@ impl NativeWallet {
             Box::pin(async move { Ok(app.message_delivery(&msg_id).await?.map(Into::into)) })
         })
         .await
+    }
+
+    /// [`NativeWallet::message_delivery`] once the message's try has ended, for a host that
+    /// shows what became of a message it just sent. The wallet begins that try as soon as the
+    /// sending call has answered; what is still queued after it is tried again by a later
+    /// [`NativeWallet::flush`].
+    ///
+    /// While a try is due or under way the call waits for it, with no time limit of its own: a
+    /// contact's servers may take long to answer. Otherwise it answers at once, as for a message
+    /// accepted or failed already, one tried before, one whose batch is still kept, one the
+    /// wallet holds back, or an ID it keeps nothing of. A host may stop waiting at any point:
+    /// the message goes all the same. Once the wallet shuts down or leaves, the call fails with
+    /// `Closed`.
+    pub async fn message_delivery_after_try(
+        &self,
+        msg_id: String,
+    ) -> Result<Option<MessageDelivery>, WalletError> {
+        let (senders, message) = (self.senders.clone(), msg_id.clone());
+        let tried =
+            self.read_wallet(move |_| Box::pin(async move { Ok(senders.tried([message].into())) }));
+        self.senders.wait_for(tried.await?).await?;
+        self.message_delivery(msg_id).await
     }
 }
