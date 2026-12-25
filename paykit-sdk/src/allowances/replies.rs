@@ -876,41 +876,71 @@ pub(crate) fn lifetime_ended(
             )
             .map_err(view_failure)?,
         );
-        writes.extend(accepted_despite(cx, &permanent, &stop)?);
     }
 
     Ok(writes)
 }
 
-/// The writes that carry the pending conflict `stop` over to the Allowance at `permanent`,
-/// where its proposal ended by being accepted: the message that contradicts the proposal or
-/// its acceptance stays the Allowance's stop (`cf/`), in the commit that sees the end, so the
-/// Allowance shows as conflicted and nothing is paid under it (Paykit spec 8.3,
-/// "Conflicted"). None where the proposal ended without an Allowance.
-fn accepted_despite(
+/// The stop of an Allowance that opened despite a pending conflict: the message kept beside
+/// its proposal (`pc/`) that contradicts the proposal or its acceptance becomes the
+/// Allowance's own stop (`cf/`), in the commit that takes its record in. So it shows as
+/// conflicted from the start, and nothing is paid under it (Paykit spec 8.3, "Conflicted").
+///
+/// Every record comes through here, whoever wrote it and however this app learns of it: from
+/// its own batch, the feed or a listing. A listing after a restore shows the Allowance alone,
+/// and never that its proposal ended.
+pub(crate) fn opened_despite(
+    observation: &pubky_dispatch_client::app::RecordObservation<'_>,
     cx: &ReceiveContext<'_>,
-    permanent: &[u8; 32],
-    stop: &PendingConflict,
 ) -> std::result::Result<Vec<LocalWrite>, StoreFailure> {
+    let held = observation.record;
+    // Once the record is held, a message that contradicts it is judged against the record
+    // itself, and never kept beside the proposal.
+    let known = observation
+        .previous
+        .is_some_and(|previous| previous.content.value().is_some());
+    if known
+        || held.collection != Collection::Allowances.name()
+        || held.policy != Collection::Allowances.fixed_policy()
+    {
+        return Ok(Vec::new());
+    }
     let own = cx.identity();
+    let Some(record) = held
+        .content
+        .value()
+        .and_then(|value| super::AllowanceRecord::read(value, &own).ok())
+        .filter(|record| record.conflicted.is_none())
+    else {
+        return Ok(Vec::new());
+    };
+    let (peer, id) = (&record.counterparty, &record.allowance_id);
+    let bound = cx
+        .record_key(&super::allowance_target(peer, id))
+        .map_err(store_failure)?;
+    if bound != held.key {
+        return Ok(Vec::new());
+    }
+    let pending = allowance_record_target(Collection::AllowanceProposals, peer, id);
+    let pending = cx.record_key(&pending).map_err(store_failure)?;
+    let Some(stop) = state::cx_get::<PendingConflict>(cx, &key::pending_conflict(&pending))
+        .map_err(step_failure)?
+    else {
+        return Ok(Vec::new());
+    };
     let evidence = stop
         .second
         .as_ref()
         .or(stop.replies.as_ref().map(|replies| &replies.rejection))
         .ok_or_else(|| view_failure(PaykitError::corrupt()))?;
     let message = evidence.stored(&own).map_err(view_failure)?;
-    let accepted = cx
-        .record_at(permanent)
-        .map_err(store_failure)?
-        .filter(|held| held.policy == Collection::Allowances.fixed_policy())
-        .and_then(|held| super::AllowanceRecord::read(held.content.value()?, &own).ok());
-    if !accepted.is_some_and(|record| super::conflicts(&record, &message)) {
+    if !super::conflicts(&record, &message) {
         return Ok(Vec::new());
     }
-    let kept = state::cx_get::<KeptMessage>(cx, &key::conflict(permanent)).map_err(step_failure)?;
-    let consent = state::cx_get(cx, &key::consent(permanent)).map_err(step_failure)?;
+    let kept = state::cx_get::<KeptMessage>(cx, &key::conflict(&held.key)).map_err(step_failure)?;
+    let consent = state::cx_get(cx, &key::consent(&held.key)).map_err(step_failure)?;
     super::conflict_writes(
-        permanent,
+        &held.key,
         &message,
         evidence,
         kept.is_some(),

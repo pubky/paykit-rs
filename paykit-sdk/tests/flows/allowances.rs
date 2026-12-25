@@ -3312,22 +3312,43 @@ async fn test_allowances_second_response_conflicts_and_nothing_is_sent() {
     );
 }
 
-#[tokio::test]
-async fn test_allowances_rejection_kept_before_the_acceptance_applies_conflicts() {
-    Box::pin(rejection_kept_before_the_acceptance_applies(false)).await;
+/// What becomes of the write that opens the Allowance, kept until then.
+#[derive(Clone, Copy, Debug)]
+enum KeptOpening {
+    /// The wallet sends it again and learns that it applied.
+    AppliesHere,
+    /// It applies, no app writes the conflict to the record, and a wallet restored from the
+    /// backup made before takes this one's place. The feed still shows it that the proposal
+    /// ended, or no longer does, once the app's cursor passed that at the Dispatch (Pubky
+    /// Dispatch spec, Section 10.3).
+    AppliesBeforeARestore { end_in_feed: bool },
 }
 
 #[tokio::test]
-async fn test_allowances_rejection_kept_before_a_restore_lists_the_acceptance_conflicts() {
-    Box::pin(rejection_kept_before_the_acceptance_applies(true)).await;
+async fn test_allowances_rejection_kept_before_the_acceptance_applies_conflicts() {
+    Box::pin(rejection_kept_before_the_acceptance_applies(
+        KeptOpening::AppliesHere,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_allowances_rejection_kept_in_a_backup_conflicts_with_the_listed_acceptance() {
+    for end_in_feed in [true, false] {
+        Box::pin(rejection_kept_before_the_acceptance_applies(
+            KeptOpening::AppliesBeforeARestore { end_in_feed },
+        ))
+        .await;
+    }
 }
 
 /// The shop accepts the wallet's proposal, and the write that opens the Allowance doesn't
 /// reach the Dispatch and stays kept. Meanwhile a rejection of the same proposal arrives. The
-/// kept write then applies: the Allowance is conflicted, not accepted, and pays nothing. So it
-/// is at a wallet restored from a backup made before that, which lists both records at once
-/// (Paykit spec 8.3, "Conflicted").
-async fn rejection_kept_before_the_acceptance_applies(restored: bool) {
+/// kept write then applies: the Allowance is conflicted, not accepted, and nothing is sent
+/// under it (Paykit spec 8.3, "Conflicted"). A wallet restored from a backup made before that
+/// finds it so by itself: the Allowance it lists shows the acceptance alone, and it may never
+/// see that the proposal ended.
+async fn rejection_kept_before_the_acceptance_applies(opening: KeptOpening) {
     let w = World::new();
     let mut shop = Box::pin(shop(&w)).await;
     let mut wallet = Box::pin(paying_wallet(&w)).await;
@@ -3350,9 +3371,7 @@ async fn rejection_kept_before_the_acceptance_applies(restored: bool) {
     };
     unreachable();
     let _ = wallet.receive(None).await;
-    let held = wallet.app().shared_record(&offer.record).await.unwrap();
-    assert!(held.is_none());
-    w.inject(
+    let rejection = w.inject(
         &w.bob,
         "shop",
         &w.alice,
@@ -3366,24 +3385,44 @@ async fn rejection_kept_before_the_acceptance_applies(restored: bool) {
     );
     unreachable();
     let _ = wallet.receive(None).await;
-    let held = wallet.app().shared_record(&offer.record).await.unwrap();
-    assert!(held.is_none());
+    assert_eq!(w.record_writes(&w.alice, &offer.record), 0);
     assert_eq!(Box::pin(kept_under(&wallet, b"pc/")).await, 1);
-    let backup = wallet.backup().await.unwrap();
 
-    for _ in 0..2 {
-        wallet.receive(None).await.unwrap();
-    }
-    if restored {
+    if let KeptOpening::AppliesBeforeARestore { end_in_feed } = opening {
+        let backup = wallet.backup().await.unwrap();
+        w.alice
+            .dispatch()
+            .fail_next(pubky_dispatch_client::testing::Fault::LoseAnswer {
+                path: "/ops".into(),
+            });
+        let _ = wallet.app_mut().send_kept_batches().await;
+        if !end_in_feed {
+            let dispatch = w.alice.dispatch();
+            dispatch.set_held_cursor(&wallet.app_id(), dispatch.seq());
+        }
         drop(wallet);
+        // The write that opens the Allowance, and none that says it is conflicted.
+        assert_eq!(w.record_writes(&w.alice, &offer.record), 1);
         wallet = Box::pin(restored_unreceived(&w, &backup)).await;
         Box::pin(read_restored_records(&mut wallet)).await;
     }
-    let held = wallet.app().shared_record(&offer.record).await.unwrap();
-    assert!(held.is_some());
+    wallet.receive(None).await.unwrap();
     assert_eq!(
         wallet.allowance(&offer.record).await.unwrap().status,
-        AllowanceStatus::Conflicted
+        AllowanceStatus::Conflicted,
+        "{opening:?}"
+    );
+    let error = wallet.end_allowance(&offer.record).await.unwrap_err();
+    assert!(
+        matches!(refusal(&error), Some(Refusal::AllowanceConflicted)),
+        "{error:?}"
+    );
+    wallet.receive(None).await.unwrap();
+    let record =
+        AllowanceRecord::read(&raw(&wallet, &offer.record).await, &wallet.identity()).unwrap();
+    assert_eq!(
+        record.conflicted.map(|kept| kept.message().msg_id.clone()),
+        Some(rejection)
     );
 }
 
