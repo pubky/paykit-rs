@@ -1084,8 +1084,8 @@ impl Paykit {
     }
 
     /// Stop sharing with this counterparty. A fresh, empty list supersedes what it may hold.
-    /// Lists still queued are taken back, and when none has ever left the app nothing is sent
-    /// (Paykit spec 8.4, "Withdrawing a list").
+    /// Lists still queued are taken back, and nothing is sent when the app can tell that none has
+    /// ever left it (Paykit spec 8.4, "Withdrawing a list").
     /// If the client confirms first non-delivery, later receives can reserve a replacement
     /// after an hour, then hourly for the first day and daily while an earlier offer may be paid.
     /// Choosing the counterparty again ends this withdrawal.

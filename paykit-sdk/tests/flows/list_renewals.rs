@@ -17,7 +17,6 @@ use paykit_sdk::{AppScopes, Paykit, PaykitBackup, PaykitConfig};
 use pubky_dispatch_client::app::RecordApplication;
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::error::TransportError;
-use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
 use pubky_dispatch_client::testing::{Fault, Router, ScriptedDispatch};
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport};
 use pubky_dispatch_core::http::ErrorCode;
@@ -977,7 +976,10 @@ async fn test_list_answer_replaces_no_accepted_list_after_a_failed_repeat() {
 }
 
 /// Bob's shop, whose first list alice's wallet holds, restored on `storage` from a backup.
-async fn shop_restored_with_a_list(w: &World, storage: Arc<dyn StateStore>) -> (Paykit, Paykit) {
+async fn shop_restored_with_a_list(
+    w: &World,
+    storage: Arc<dyn pubky_dispatch_client::store::StateStore>,
+) -> (Paykit, Paykit) {
     let buyer = w.wallet("wallet").await;
     let payer = buyer.identity();
     let mut shop = w.shop().await;
@@ -1035,6 +1037,8 @@ async fn test_list_answer_repeats_nothing_in_the_hour_after_a_restore() {
 /// hours later: the hour counts from the restore, not from that start.
 #[tokio::test]
 async fn test_list_answer_counts_the_hour_from_the_restore_after_a_late_start() {
+    use pubky_dispatch_client::store::{Fault, FaultStore};
+
     let mut stopped_there = 0;
     for writes in 1.. {
         let w = World::new();
@@ -1042,10 +1046,7 @@ async fn test_list_answer_counts_the_hour_from_the_restore_after_a_late_start() 
         let (mut buyer, shop) = shop_restored_with_a_list(&w, storage.clone()).await;
         let (payer, app_id) = (buyer.identity(), shop.app_id());
         drop(shop);
-        let stopping = Arc::new(FaultStore::new(
-            storage.clone(),
-            StoreFault::StopAfter(writes),
-        ));
+        let stopping = Arc::new(FaultStore::new(storage.clone(), Fault::StopAfter(writes)));
         let clock = Arc::clone(&w.clock);
         let mut shop = w
             .load_on_clock(&w.bob, stopping.clone(), app_id, clock)
