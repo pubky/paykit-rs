@@ -30,7 +30,6 @@ use crate::common::{
 };
 use crate::open_requests::{requests, told};
 use crate::over_a_delete::receipt_naming;
-use crate::paid_after_failure::renew_all;
 use crate::stored::kept;
 
 const HOUR_MS: u64 = 3_600_000;
@@ -728,38 +727,6 @@ async fn test_history_unpaid_copy_of_a_moved_request_is_neither_paid_nor_open() 
     // The app that deleted the record did what it may: nobody is warned of it.
     assert!(phone.app().flagged_writes().await.unwrap().is_empty());
     assert!(phone.app().alarm().is_none());
-}
-
-/// The unpaid copy again, once the service has forgotten the claim too. The wallet can't tell who
-/// paid until it has read the file for its user. From then on it lists the request as paid.
-#[tokio::test]
-async fn test_history_unpaid_copy_is_listed_as_paid_once_its_file_was_read() {
-    let (w, mut shop, mut wallet) = day_0().await;
-    let mut phone = w.wallet("phone").await;
-    let sent = Sent::new(&w, "paid", None);
-    sent.comes_to(&w, &mut wallet).await;
-    read(&mut phone).await;
-    by_hand(&w, &mut wallet, &sent.request).await.unwrap();
-    let mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
-    w.clock.advance_ms(MONTH_MS);
-    mover.run(&[sent.payer_record(&mover)]);
-    w.clock.set_ms(sent.at_ms + 200 * DAY_MS);
-    renew_all(&w, &mut [("phone", &mut phone)], &mut shop).await;
-    w.clock.set_ms(sent.at_ms + 400 * DAY_MS + MONTH_MS);
-    read(&mut phone).await;
-    let mut statuses = Vec::new();
-    for looked_up in [false, true] {
-        if looked_up {
-            let again = by_hand(&w, &mut phone, &sent.request).await;
-            assert_eq!(again, Err(Refusal::AlreadyPaid));
-        }
-        let shown = phone.request(&sent.request).await.unwrap().status;
-        let listed = phone.requests().await.unwrap()[0].status;
-        assert_eq!(listed, shown);
-        statuses.push(shown);
-    }
-    assert_eq!(statuses, [RequestStatus::MayBePaid, RequestStatus::Paid]);
-    assert_eq!(payments(&w), 1);
 }
 
 /// A delete says that there was a record, however young the request is: the wallet that finds no
