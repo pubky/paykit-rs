@@ -14,7 +14,9 @@
 //! Writers may write every member, with `null` for absent; readers read `null` as absent.
 
 mod pending;
+mod seen;
 pub use pending::PendingAllowanceRecord;
+pub use seen::SeenActivity;
 
 use std::collections::HashSet;
 
@@ -2184,58 +2186,7 @@ impl ActivityRecord {
     ///
     /// [`Error::Invalid`] naming the rule `later` breaks.
     pub fn check_later_write(&self, later: &ActivityRecord) -> Result<()> {
-        // Records built in code are held to the reader's rules first (Paykit wire 5.3).
-        self.check()?;
-        later.check()?;
-        self.check_same_record(later)?;
-        let later_roles = later.stored();
-        for (role, seen) in self.stored() {
-            if role == "period_details" || role == EARLIER_DETAILS.0 {
-                continue;
-            }
-            let now = later_roles
-                .iter()
-                .find(|(r, _)| *r == role)
-                .map(|(_, s)| *s);
-            ensure(
-                now.is_some_and(|n| n.hash() == seen.hash()),
-                "Paykit wire 5.3: a later write drops or replaces a message in a role seen",
-            )?;
-        }
-        // Paykit wire 4.9: each details stays valid until its own expiry, so none replaces
-        // another. Other details as late as those seen, an equivocation, can't come beside
-        // them: a valid record holds no two details as late as each other.
-        let (seen, now) = (self.details(), later.details());
-        ensure(
-            seen.iter()
-                .all(|s| now.iter().any(|n| n.hash() == s.hash())),
-            "Paykit wire 5.3: a later write drops period details seen",
-        )?;
-        // Where period_details may move follows: a valid record holds the latest details in
-        // it unless its proof names others, and a later write keeps every details seen, so
-        // only the write that stores a proof naming earlier details moves it back.
-        if let Some(seen) = &self.allowance_id {
-            ensure(
-                later.allowance_id.as_ref() == Some(seen),
-                "Paykit wire 5.3: a later write changes or drops the allowance_id seen",
-            )?;
-        }
-        if let Some(seen) = &self.settlement {
-            ensure(
-                later.settlement.as_ref() == Some(seen),
-                "Paykit wire 5.3: a later write changes or drops the settlement_id seen",
-            )?;
-        }
-        // Entries only follow those seen: the list is strictly ascending, so an entry added
-        // after them is after the last one seen.
-        ensure(
-            later.reassociations.starts_with(&self.reassociations),
-            "Paykit wire 5.3: a later write changes or drops a reassociation seen",
-        )?;
-        ensure(
-            !self.manual_only || later.manual_only,
-            "Paykit wire 5.3: a later write drops the manual_only seen",
-        )
+        self.seen()?.check_later_write(later)
     }
 
     /// [`ActivityRecord::check_later_write`] for a reader that holds the version `later`
@@ -2253,33 +2204,7 @@ impl ActivityRecord {
     ///
     /// [`Error::Invalid`] naming the rule `later` breaks.
     pub fn check_later_write_built_on(&self, later: &ActivityRecord) -> Result<()> {
-        self.check_later_write(later)?;
-        let added = later.reassociations.get(self.reassociations.len()..);
-        ensure(
-            added.into_iter().flatten().all(|entry| {
-                self.attempted_periods
-                    .iter()
-                    .all(|start| entry.from_period > *start)
-            }),
-            "Paykit wire 5.3: a later write adds a reassociation at or before an attempted period",
-        )
-    }
-
-    /// Two versions of one activity record (Paykit wire 5.3): the same collection and
-    /// counterparty, the same binding (request, Billing Period, or a payment without a
-    /// request), and, for a payment without a request, the `attempt_id` held.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Invalid`] for another record.
-    fn check_same_record(&self, later: &ActivityRecord) -> Result<()> {
-        ensure(
-            self.side == later.side
-                && self.counterparty == later.counterparty
-                && self.binding()? == later.binding()?
-                && self.attempt_id.is_none_or(|a| later.attempt_id == Some(a)),
-            "Paykit wire 5.3: a later write is another record's",
-        )
+        self.seen()?.check_later_write_built_on(later)
     }
 
     /// "Attempted periods" (Paykit wire 5.3): a reader that holds the version a write was
@@ -2300,10 +2225,7 @@ impl ActivityRecord {
         own: &[u8; 32],
         naming_key: &NamingKey,
     ) -> Result<Vec<u64>> {
-        // Records built in code are held to the reader's rules first (Paykit wire 5.3).
-        self.check()?;
-        later.check()?;
-        self.check_same_record(later)?;
+        self.seen()?.check_same_record(&later.seen()?)?;
         let RecordBinding::Request { request_hash } = self.binding()? else {
             return invalid("Paykit wire 5.3: attempted_periods belong to a request record");
         };

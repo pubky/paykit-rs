@@ -99,10 +99,10 @@ async fn refuse_mark_backup(w: &World, wallet: &mut Paykit, key: &[u8], bad: Vec
         serde_json::from_slice(&wallet.backup().await.unwrap().to_bytes().unwrap()).unwrap();
     let layer =
         pubky_dispatch_core::enc::unb64(backup["layers"][0]["data"].as_str().unwrap()).unwrap();
-    let mut layer = pubky_dispatch_client::app::decode_local_state(&layer).unwrap();
+    let mut layer = paykit_sdk::read_backup_layer(&layer).unwrap();
     layer.iter_mut().find(|(k, _)| k == key).unwrap().1 = bad;
     backup["layers"][0]["data"] = serde_json::Value::String(pubky_dispatch_core::enc::b64(
-        &pubky_dispatch_client::app::encode_local_state(&layer),
+        &paykit_sdk::write_backup_layer(&layer),
     ));
     let backup =
         paykit_sdk::PaykitBackup::from_bytes(&serde_json::to_vec(&backup).unwrap()).unwrap();

@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use paykit_lib::allowances::AllowanceTerms;
 use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
+use paykit_lib::records::{ActivityRecord, ActivitySide};
 use paykit_lib::{Asset, Decimal, Label, PaymentEndpointPayload};
 use paykit_sdk::{
     AppScopes, HeldForUserReason, PayOptions, PayOutcome, Paykit, PaykitConfig, Rail,
@@ -236,6 +237,13 @@ pub(crate) async fn assert_wrong_key_refused(reader: &Paykit, target: &RecordTar
     );
 }
 
+/// The mark an app of `identity` keeps once it has seen `value`, an activity record of `side`:
+/// what a later write is checked against, not the value (Dispatch spec 8.2).
+pub(crate) fn activity_mark(identity: &[u8; 32], side: ActivitySide, value: &[u8]) -> Vec<u8> {
+    let record = ActivityRecord::read(value, identity, side).unwrap();
+    record.seen().unwrap().to_json().unwrap()
+}
+
 /// Assert that the natural-key control or legitimate successor is live and seen.
 pub(crate) async fn assert_value_accepted(reader: &Paykit, target: &RecordTarget, value: &[u8]) {
     let key = reader.app().record_key(target).unwrap();
@@ -245,10 +253,15 @@ pub(crate) async fn assert_value_accepted(reader: &Paykit, target: &RecordTarget
         "bound value was not accepted: {held:?}"
     );
     assert_eq!(held.content.value(), Some(value));
-    assert_eq!(
-        reader.app().record_seen(&key).await.unwrap().as_deref(),
-        Some(value)
+    // Of a record of any other collection the app keeps the value.
+    let side = [ActivitySide::Payer, ActivitySide::Payee]
+        .into_iter()
+        .find(|side| side.collection().name() == target.collection.name);
+    let mark = side.map_or_else(
+        || value.to_vec(),
+        |side| activity_mark(&reader.identity(), side, value),
     );
+    assert_eq!(reader.app().record_seen(&key).await.unwrap(), Some(mark));
 }
 
 /// Assert that `app`'s own write of `value` at `target` is refused before anything is signed.
@@ -731,8 +744,8 @@ async fn test_protected_labelled_payee_activity_payer_message_of_another_label_r
     );
     assert_eq!(held.content.value(), Some(requested.as_slice()));
     assert_eq!(
-        reader.app().record_seen(&key).await.unwrap().as_deref(),
-        Some(requested.as_slice())
+        reader.app().record_seen(&key).await.unwrap(),
+        Some(activity_mark(&w.bob_id(), ActivitySide::Payee, &requested))
     );
 
     inject_raw_value(&w.bob, "writer", &mut writer, &target, &accepted).await;
