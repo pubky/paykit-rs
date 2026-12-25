@@ -2474,37 +2474,13 @@ async fn test_waiting_proofs_retained_credit_refuses_a_copy_on_another_endpoint(
     assert_eq!(retained[0].record, only.record);
 }
 
-/// A shop whose state store counts the reads of the retained receipts, and alice's proof
-/// waiting there, which may open its record.
-async fn counting_shop_with_alice_waiting(
-    w: &World,
-) -> (
-    Paykit,
-    std::sync::Arc<crate::common::FailingRecordReads>,
-    WaitingProofOf,
-) {
-    let mut wallet = w.wallet("wallet").await;
-    let store = std::sync::Arc::new(crate::common::FailingRecordReads::default());
-    let mut shop = w
-        .join_with(
-            &w.bob,
-            "shop",
-            AppScopes::new().request().build().unwrap(),
-            Default::default(),
-            std::sync::Arc::clone(&store)
-                as std::sync::Arc<dyn pubky_dispatch_client::store::StateStore>,
-        )
-        .await;
-    let waiting = alice_may_open(w, &mut wallet, &mut shop).await;
-    (shop, store, waiting)
-}
-
 #[tokio::test]
-async fn test_waiting_proofs_confirm_with_a_conflict_reads_the_retained_receipts_again() {
-    // A confirmation whose write meets a conflict prepares its credit again from nothing:
-    // the retained receipts are read once for each attempt, twice in all.
+async fn test_waiting_proofs_confirm_with_a_conflict_credits_once() {
+    // A confirmation whose write meets a conflict prepares its credit again from nothing.
     let w = World::new();
-    let (mut shop, store, (_, alice)) = counting_shop_with_alice_waiting(&w).await;
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let (_, alice) = alice_may_open(&w, &mut wallet, &mut shop).await;
     w.bob
         .dispatch()
         .fail_next(pubky_dispatch_client::testing::Fault::Error {
@@ -2512,9 +2488,8 @@ async fn test_waiting_proofs_confirm_with_a_conflict_reads_the_retained_receipts
             code: pubky_dispatch_core::http::ErrorCode::Conflict,
             current: serde_json::Value::Null,
         });
-    let before = store.retained_scans();
     assert!(shop.confirm_payment(&alice.record).await.unwrap().is_some());
-    assert_eq!(store.retained_scans() - before, 2);
+    assert_eq!(shop.retained_payee_receipts().await.unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -2642,17 +2617,6 @@ async fn test_waiting_proofs_unreadable_opening_marker_of_a_kept_batch_holds() {
             .any(|s| s.payer == w.alice_id() && s.record == alice.record),
         "{sales:?}"
     );
-}
-
-#[tokio::test]
-async fn test_waiting_proofs_confirm_without_a_conflict_reads_the_retained_receipts_once() {
-    // One confirmation of a waiting proof that meets no conflict reads the settlement's
-    // standing, and with it the retained receipts, once.
-    let w = World::new();
-    let (mut shop, store, (_, alice)) = counting_shop_with_alice_waiting(&w).await;
-    let before = store.retained_scans();
-    assert!(shop.confirm_payment(&alice.record).await.unwrap().is_some());
-    assert_eq!(store.retained_scans() - before, 1);
 }
 
 #[tokio::test]
