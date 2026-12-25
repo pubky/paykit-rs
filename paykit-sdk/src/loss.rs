@@ -565,7 +565,13 @@ pub(crate) fn continuous_history_for_list_in_cx(
     let target = crate::records::list_target(&list.sender(), &list.message().from.app_id);
     let held = cx.record(&target)?;
     let created_at = list.message().created_at_ms;
-    let absent = crate::history::step_absent(cx, &target, held.as_ref(), created_at)?;
+    let absent = crate::history::step_absent(
+        cx,
+        &target,
+        held.as_ref(),
+        created_at,
+        continuity.recovery_from,
+    )?;
     if cx.chain_gap() || absent.outdates_a_list() {
         return Ok(false);
     }
@@ -588,6 +594,31 @@ pub(crate) fn continuous_history_for_list_in_cx(
         return Ok(false);
     }
     Ok(!boundary.uncertain(Some(list)))
+}
+
+/// Whether what is dated `date_ms` is from before the end of the residual window of the newest
+/// provider loss (Paykit spec 7.3). `known` is the newest whose window the app knows, and `start`
+/// the first generation after every loss it knows of ([`first_generation_after`]): with a loss
+/// whose window it doesn't know, every date is. An unproved stretch of the chain is no loss.
+fn before_a_loss(known: Option<&LossBoundary>, start: Option<u64>, date_ms: u64) -> bool {
+    start.is_some_and(|start| {
+        known
+            .filter(|loss| loss.generation >= start && loss.declared_at_ms != 0)
+            .is_none_or(|loss| date_ms < loss.uncertain_until_ms)
+    })
+}
+
+/// [`Paykit::dated_before_a_loss`] in the receive step, with `identity.json`'s `recovery_from`.
+pub(crate) fn step_dated_before_a_loss(
+    cx: &ReceiveContext<'_>,
+    recovery_from: Option<u64>,
+    date_ms: u64,
+) -> std::result::Result<bool, crate::receive::Fail> {
+    let kept = state::cx_get::<LossBoundary>(cx, key::LOSS_BOUNDARY)?;
+    let recorded = state::cx_get::<u64>(cx, key::LOSS_RECORDED)?;
+    let known = kept.as_ref().map(|loss| loss.generation);
+    let start = first_generation_after(known, recorded, recovery_from);
+    Ok(before_a_loss(kept.as_ref(), start, date_ms))
 }
 
 /// The first generation after the newest of the provider losses that began the generations
@@ -785,15 +816,11 @@ impl Paykit {
     }
 
     /// Whether what is dated `date_ms` is from before the end of the residual window of the
-    /// provider loss that decides now (Paykit spec 7.3), or of one whose window isn't known.
+    /// newest provider loss this app knows of ([`before_a_loss`]).
     pub(crate) async fn dated_before_a_loss(&self, date_ms: u64) -> Result<bool> {
-        Ok(match self.loss_state().await? {
-            LossState::None => false,
-            LossState::Unverified { .. } => true,
-            LossState::Decisive(loss) => {
-                loss.boundary.declared_at_ms == 0 || date_ms < loss.boundary.uncertain_until_ms
-            }
-        })
+        let known = self.settlement_loss().await?;
+        let start = self.history_start().await?;
+        Ok(before_a_loss(known.as_ref(), start, date_ms))
     }
 
     /// The newest declared loss known to this wallet or its current service.
@@ -1026,6 +1053,33 @@ mod tests {
         assert_eq!(first_generation_after(Some(3), Some(5), Some(2)), Some(5));
         assert_eq!(first_generation_after(Some(3), Some(3), Some(4)), Some(5));
         assert_eq!(first_generation_after(None, None, Some(1)), Some(2));
+    }
+
+    #[test]
+    fn test_loss_dates_before_it_until_its_window_ends() {
+        let loss = boundary();
+        let started = Some(loss.generation);
+        for (known, start, date, before) in [
+            // No loss, also while a stretch of the chain is unproved.
+            (None, None, 0, false),
+            (Some(&loss), started, 0, true),
+            (Some(&loss), started, UNTIL - 1, true),
+            (Some(&loss), started, UNTIL, false),
+            // One whose window isn't known: any date may be from before it.
+            (None, started, UNTIL, true),
+            (Some(&loss), Some(loss.generation + 1), UNTIL, true),
+        ] {
+            assert_eq!(
+                before_a_loss(known, start, date),
+                before,
+                "{start:?} {date}"
+            );
+        }
+        let undated = LossBoundary {
+            declared_at_ms: 0,
+            ..loss
+        };
+        assert!(before_a_loss(Some(&undated), started, UNTIL));
     }
 
     #[test]

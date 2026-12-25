@@ -682,18 +682,7 @@ impl Paykit {
         let held = match read {
             // Not here: what that says of a payment is judged where one is planned
             // ([`Paykit::absent`]).
-            RecordRead::Fresh(held) if held.content == RecordContent::Deleted => {
-                return Ok(Ok(None))
-            }
-            RecordRead::Kept {
-                reason: KeptReason::NotFound,
-                record,
-            } if record
-                .as_ref()
-                .is_none_or(|held| held.content == RecordContent::Deleted) =>
-            {
-                return Ok(Ok(None))
-            }
+            read if crate::history::shows_none(&read) => return Ok(Ok(None)),
             RecordRead::Fresh(held) => held,
             RecordRead::Kept {
                 reason:
@@ -954,6 +943,7 @@ impl Paykit {
             // uploads can leave: the client builds the next write on that one, which this
             // app hasn't read, and may hold a receipt (Dispatch spec 12.6 step 3).
             match self.app.read_record_fresh(&into.record_target()).await? {
+                read if crate::history::shows_none(&read) => {}
                 RecordRead::Fresh(_)
                 | RecordRead::Kept {
                     reason:
@@ -978,7 +968,7 @@ impl Paykit {
                 None => {
                     let date = billing_period_date(request, &details.billing_period)?;
                     let target = into.record_target();
-                    if self.payee_period_may_be_moved(&target, date).await? {
+                    if self.absent(&target, None, date).await?.may_be_moved() {
                         return Err(period_record_moved());
                     }
                     None

@@ -32,6 +32,10 @@ use crate::period_payments::{
 use crate::periods::period_proof;
 use crate::provider_loss::{declare_loss, doubt_of, executions, follow_loss, restored};
 
+mod after_loss;
+
+pub(crate) use after_loss::comes;
+
 /// Write the history record of `app`'s side `history`, as the own app that moved a record does.
 pub(crate) async fn moved_some(app: &mut Paykit, history: Collection) {
     let target = RecordTarget::new(

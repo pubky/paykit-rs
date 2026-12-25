@@ -3428,9 +3428,9 @@ impl Paykit {
     /// 7.4.9): only a write the read shows current is evidence, never a copy the app keeps
     /// from before. A value is held only when it reads and is bound to the key it was read
     /// at, whose natural key the request derives, so it holds that same request (Paykit wire
-    /// 5.3). The Dispatch holding none (`404`) is [`Fresh::Missing`]; a newer write the app
-    /// refused, or one no newer than what it holds, is [`Fresh::Unreadable`]: the copy kept
-    /// then shows nothing of the request now.
+    /// 5.3). The Dispatch holding none (`404`), or a delete, is [`Fresh::Missing`]; a newer
+    /// write the app refused, or one no newer than what it holds, is [`Fresh::Unreadable`]:
+    /// the copy kept then shows nothing of the request now.
     ///
     /// # Errors
     ///
@@ -3439,12 +3439,8 @@ impl Paykit {
     /// refused; never taken as the record unchanged.
     pub(crate) async fn fresh_request(&mut self, target: &ActivityTarget) -> Result<Fresh> {
         let record = match self.app.read_record_fresh(&target.record_target()).await? {
+            read if crate::history::shows_none(&read) => return Ok(Fresh::Missing),
             RecordRead::Fresh(record) => record,
-            // The delete the app can't take yet, read as one it took is.
-            RecordRead::Kept {
-                record: Some(copy),
-                reason: KeptReason::Refused,
-            } if crate::history::is_over_a_delete(&copy) => return Ok(Fresh::Missing),
             RecordRead::Kept { reason, .. } => return fresh_kept(&reason),
             // A read a later client names: nothing shows the Dispatch's write held now.
             _ => return Ok(Fresh::Unreadable),

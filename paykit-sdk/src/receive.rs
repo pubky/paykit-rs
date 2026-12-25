@@ -285,6 +285,7 @@ pub(crate) fn effect(
                             stored,
                             seq,
                             None,
+                            continuity.recovery_from,
                         )?)
                 {
                     place_manual_only(
@@ -1828,6 +1829,7 @@ fn period_details_effect(
             stored,
             seq,
             record.request.as_ref(),
+            recovery_from,
         )?;
     // The period record is of the request record's side, whose hold was judged above, and
     // `place_with` holds the entry while its value waits for its key.
@@ -1982,6 +1984,7 @@ fn payer_reply(
                         stored,
                         position.seq,
                         bound.request.as_ref(),
+                        recovery_from,
                     )? =>
                     {
                         keep_reply(cx, &request_target, stored, position)?;
