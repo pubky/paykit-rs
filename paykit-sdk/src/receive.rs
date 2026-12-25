@@ -2247,7 +2247,9 @@ fn receipt_effect(
             return keep_reply(cx, &target, stored, position);
         };
         match period_receipt(stored, &record, &parent) {
-            PeriodReceipt::Missing => return keep_reply(cx, &target, stored, position),
+            PeriodReceipt::Missing | PeriodReceipt::AnotherProof => {
+                return keep_reply(cx, &target, stored, position)
+            }
             PeriodReceipt::Different => return Ok(()),
             PeriodReceipt::Matched => {}
         }
@@ -2704,6 +2706,9 @@ pub(crate) fn waits_for_requested_record(
 /// The signed evidence for a receipt naming a Billing Period (Paykit wire 4.11).
 pub(crate) enum PeriodReceipt {
     Matched,
+    /// The period record holds another proof than the one the receipt names
+    /// ([`ReceiptOnRecord::beside_another_proof`]).
+    AnotherProof,
     Missing,
     Different,
 }
@@ -2726,7 +2731,7 @@ pub(crate) fn period_receipt(
         return PeriodReceipt::Missing;
     };
     if receipt.message().refs.first() != Some(&proof.hash()) {
-        return PeriodReceipt::Missing;
+        return PeriodReceipt::AnotherProof;
     }
     let (Body::PaymentProof(paid), Body::PaymentReceipt(confirmed)) =
         (proof.body(), receipt.body())
@@ -2752,8 +2757,9 @@ pub(crate) struct ReceiptOnRecord {
     pub(crate) waits_for_proof: bool,
     /// The record holds the proof the receipt names, so the receipt goes beside it.
     pub(crate) names_held_proof: bool,
-    /// The record holds the receipt's one-time request and another proof than the one the
-    /// receipt names: only the app that sent that proof can check the receipt.
+    /// The record holds the receipt's one-time request, or is of its Billing Period, and holds
+    /// another proof than the one the receipt names: only the app that sent that proof can
+    /// check the receipt.
     pub(crate) beside_another_proof: bool,
     /// The record holds the proof the receipt names and no receipt yet: this receipt is the
     /// first of that payment.
@@ -2805,8 +2811,8 @@ pub(crate) fn receipt_on_record(
     Some(ReceiptOnRecord {
         waits_for_proof,
         names_held_proof,
-        beside_another_proof: waits_for_proof
-            && terms.is_some()
+        beside_another_proof: requested.is_some()
+            && (terms.is_some() || receipt.billing_period.is_some())
             && record.proof.is_some()
             && named.is_none(),
         first_receipt: names_held_proof && record.receipt.is_none(),

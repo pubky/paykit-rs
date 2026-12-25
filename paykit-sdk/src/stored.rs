@@ -2424,7 +2424,8 @@ impl Paykit {
                     self.local_commit(locals).await?;
                     return Ok(Placed::Done);
                 }
-                crate::receive::PeriodReceipt::Matched => {}
+                crate::receive::PeriodReceipt::Matched
+                | crate::receive::PeriodReceipt::AnotherProof => {}
             }
             terms = Some(parent);
             record
@@ -2457,7 +2458,8 @@ impl Paykit {
             |request, start| self.obligation(&sender, request, start),
             |attempt| self.payment_obligation(attempt),
         );
-        // The record holds the proof of another attempt, as where the request was paid twice:
+        // The record holds the proof of another attempt, as where the request, or one of its
+        // Billing Periods, was paid twice:
         // this app checks the receipt against the proof it sent of its own attempt. The record
         // keeps the one proof, and only reflects the receipt (Paykit spec 6, "One message per
         // role"; 7.3).
@@ -2465,7 +2467,7 @@ impl Paykit {
             && self
                 .confirms_sent_proof(&attempt_id, &obligation, &stored)
                 .await?;
-        if found.waits_for_proof && !of_sent_proof {
+        if (found.waits_for_proof || found.beside_another_proof) && !of_sent_proof {
             // The own app whose attempt it names checked it, and the record reflects it.
             if record.reflects(&stored.message().msg_id) {
                 self.local_commit(tx).await?;
