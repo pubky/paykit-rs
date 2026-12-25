@@ -12,6 +12,20 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   to 5). Nothing that existed changes.
 - `swap_fail_payment` answers `swap_resolved` also for a `disputed` reverse swap whose record
   shows its lockup, since the provider may have been paid.
+- `WalletHost::approve_own_enrollment` goes on where a first use stopped at a
+  wrong address or at a Dispatch that is gone: at the `dispatch_origin` the next
+  call names or, where another installation set the identity up elsewhere
+  meanwhile, with `SignerRestoreRequired`, after which `take_over_signing` and
+  `start_account_again` sign here at the identity's own Dispatch. Before, every
+  call failed. Once the identity is set up, `dispatch_origin` no longer counts,
+  and another one than the identity's no longer answers `EnrollmentConflict`.
+- `WalletHost::start_account_again` with no `loss` also ends an alarm that only
+  this device's signer holds, which every other call answers with the code
+  `stopped`. Where the Dispatch went back on what that signer had delivered, it
+  starts the account again. The host offers it in its settings while a call of
+  this device's signer answers `stopped`.
+- `WalletHost::resume_app_approvals` renews the wallet's own certificate also
+  after the signer stopped renewing it because the wallet was away for long.
 
 ## [0.2.0-rc8] - 2026-12-24
 

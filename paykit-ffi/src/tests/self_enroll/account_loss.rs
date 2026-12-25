@@ -1258,30 +1258,40 @@ fn test_start_account_again_past_an_alarm_the_signer_holds() {
     run(Backend::Service, past_an_alarm_the_signer_holds);
 }
 
-/// The Dispatch serves the account, no loss is given, and the signer holds an alarm. It stands:
-/// only the start of a lost account clears one.
-async fn keeps_an_alarm_where_nothing_is_lost(world: &World) -> TestResult {
-    let [id] = identities(world, ["stands"]).await?;
-    let (own, wallet, saved) = joined(world, &id).await?;
-    wallet.shutdown().await?;
-    let held = at_dispatch(world, &id).await?;
-    publish_another(world, &id).await?;
-    let shown = world.files().identity_doc(&id.public());
-    for _ in 0..2 {
-        let stopped = own.restore(&saved).await;
-        assert_eq!(code(&stopped).as_deref(), Some("stopped"));
-        let stopped = own.start(Some(&saved), ORIGIN, None).await;
-        assert_eq!(code(&stopped).as_deref(), Some("stopped"), "{stopped:?}");
-        assert_eq!(world.files().identity_doc(&id.public()), shown);
-        assert_eq!(at_dispatch(world, &id).await?.hash(), held.hash());
+/// The Dispatch serves the account, no loss is given, and the signer holds an alarm about what
+/// the Homeserver shows. No call the wallet makes by itself ends it. The user's tap does, with the
+/// ID the wallet saved or with none: the same account goes on, and so do the calls it held back.
+async fn ends_an_alarm_where_nothing_is_lost(world: &World) -> TestResult {
+    let names = ["saved", "none saved"];
+    for (case, id) in names.into_iter().zip(identities(world, names).await?) {
+        let (own, wallet, saved) = joined(world, &id).await?;
+        wallet.shutdown().await?;
+        let held = at_dispatch(world, &id).await?;
+        publish_another(world, &id).await?;
+        let shown = world.files().identity_doc(&id.public());
+        let app = own.ask(2).await?;
+        for _ in 0..2 {
+            let stopped = own.restore(&saved).await;
+            assert_eq!(code(&stopped).as_deref(), Some("stopped"), "{case}");
+            let stopped = own.approve(&app).await;
+            assert_eq!(code(&stopped).as_deref(), Some("stopped"), "{case}");
+            assert_eq!(world.files().identity_doc(&id.public()), shown);
+            assert_eq!(at_dispatch(world, &id).await?.hash(), held.hash());
+        }
+        let saved = (case == "saved").then_some(saved);
+        let first = own.start(saved.as_deref(), ORIGIN, None).await;
+        let first = first.map_err(|error| format!("{case}: {error:?}"))?;
+        assert!(saved.is_none_or(|saved| saved == first.signer_id), "{case}");
+        started(world, &id, FIRST, &first.signer_id).await?;
+        own.approve(&app).await?;
     }
     Ok(())
 }
 
 #[test]
-fn test_start_account_again_keeps_an_alarm_where_nothing_is_lost() {
-    run(Backend::Scripted, keeps_an_alarm_where_nothing_is_lost);
-    run(Backend::Service, keeps_an_alarm_where_nothing_is_lost);
+fn test_start_account_again_ends_an_alarm_where_nothing_is_lost() {
+    run(Backend::Scripted, ends_an_alarm_where_nothing_is_lost);
+    run(Backend::Service, ends_an_alarm_where_nothing_is_lost);
 }
 
 /// The signer holds that alarm, no loss is given, and a start stopped before the Dispatch took
@@ -2078,9 +2088,15 @@ async fn signed_by_another(world: &World, id: &TestIdentity) -> TestResult<Signe
 
 /// The Dispatch went back to an earlier version of the account and gives no notice, while the
 /// Homeserver shows the version it had taken since. With no wallet to tell that loss, as on a
-/// new phone, the Dispatch's own answer tells it: whoever holds the identity key goes on.
+/// new phone, the Dispatch's own answer tells it: whoever holds the identity key goes on. Where the
+/// Homeserver lost its files too, only the records of the device that signs tell it.
 async fn where_the_dispatch_went_back(world: &World) -> TestResult {
-    let names = ["new phone", "no backup", "the device that signs"];
+    let names = [
+        "new phone",
+        "no backup",
+        "the device that signs",
+        "only the device that signs",
+    ];
     for (case, id) in names.into_iter().zip(identities(world, names).await?) {
         let (mut own, wallet, saved) = joined(world, &id).await?;
         wallet.shutdown().await?;
@@ -2093,7 +2109,7 @@ async fn where_the_dispatch_went_back(world: &World) -> TestResult {
         }
         let mut phone = Installation::new(world, &id)?;
         let (here, saved) = match case {
-            "the device that signs" => (&mut own, Some(saved)),
+            "the device that signs" | "only the device that signs" => (&mut own, Some(saved)),
             _ => (&mut phone, None),
         };
         here.through(|inner| Answers {
@@ -2101,6 +2117,15 @@ async fn where_the_dispatch_went_back(world: &World) -> TestResult {
             key: its_key(),
             says: went_back(before),
         });
+        if case == "only the device that signs" {
+            for path in [IDENTITY_PATH, SIGNER_BACKUP_PATH] {
+                world.files().remove(id.public(), path);
+            }
+            for _ in 0..2 {
+                let stopped = here.restore(saved.as_deref().ok_or("the saved ID")?).await;
+                assert_eq!(code(&stopped).as_deref(), Some("stopped"), "{stopped:?}");
+            }
+        }
         let first = here.start(saved.as_deref(), ORIGIN, None).await;
         let first = first.map_err(|error| format!("{case}: {error:?}"))?;
         assert!(saved.is_none_or(|saved| saved == first.signer_id), "{case}");

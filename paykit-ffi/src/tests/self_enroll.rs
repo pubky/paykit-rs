@@ -159,23 +159,20 @@ async fn self_enrollment_roundtrip(world: &World) -> TestResult {
     assert!(debug.contains("claim_bytes"));
     assert!(!debug.contains(&format!("{:?}", &approved.claim[..4])));
 
-    // Retrying with a different dispatch origin is refused instead of silently using the
-    // stored origin.
+    // The origin is for a first set-up only: from then on the identity's own one counts.
     let other_origin = "https://other-dispatch.payments.test";
-    assert!(matches!(
-        wallet_host
-            .approve_own_enrollment(
-                secret.into(),
-                other_origin.into(),
-                request.signed_request.clone(),
-                auth.client_id.clone(),
-                auth.client_key.into(),
-                auth.caps.clone(),
-                auth.secret.into(),
-            )
-            .await,
-        Err(WalletError::EnrollmentConflict)
-    ));
+    let elsewhere = wallet_host
+        .approve_own_enrollment(
+            secret.into(),
+            other_origin.into(),
+            request.signed_request.clone(),
+            auth.client_id.clone(),
+            auth.client_key.into(),
+            auth.caps.clone(),
+            auth.secret.into(),
+        )
+        .await?;
+    assert_eq!(elsewhere.claim, approved.claim);
 
     // Retrying with the exact same request returns the original approval claim idempotently
     // and confirms the signer store lease was cleanly released after the first call.
@@ -821,27 +818,12 @@ async fn self_enrollment_restores_existing_account_from_fresh_store(world: &Worl
         .signer_id;
     assert_ne!(signer_b, approved_a.signer_id);
 
-    // Passing a mismatched origin after restore is still refused.
-    assert!(matches!(
-        host_b
-            .approve_own_enrollment(
-                secret.into(),
-                other_origin.into(),
-                req_b.signed_request.clone(),
-                auth_b.client_id.clone(),
-                auth_b.client_key.into(),
-                auth_b.caps.clone(),
-                auth_b.secret.into(),
-            )
-            .await,
-        Err(WalletError::EnrollmentConflict)
-    ));
-
-    // Retrying with the identity's origin succeeds and installs Device B's wallet.
+    // Whichever origin the host names, the identity's own one counts, and Device B's wallet is
+    // installed there.
     let approved_b = host_b
         .approve_own_enrollment(
             secret.into(),
-            origin.into(),
+            other_origin.into(),
             req_b.signed_request,
             auth_b.client_id.clone(),
             auth_b.client_key.into(),
@@ -1096,6 +1078,66 @@ impl<'a> Installation<'a> {
         store.finish_leases().await?;
         done
     }
+}
+
+const DAY_MS: u64 = 24 * 60 * 60 * 1_000;
+
+/// Two wallets are away while the signer beside the first one renews both twice, and their
+/// certificates run out. The signer renews neither again by itself (Dispatch spec 3.1), but the
+/// first wallet is back with the call it makes at its start, and goes on. The other one is still
+/// away.
+async fn renews_its_own_certificate_once_back(world: &World) -> TestResult {
+    let id = world.identity("away")?;
+    world.add_dispatch(ORIGIN, &[&id]).await?;
+    let (own, other) = (
+        Installation::new(world, &id)?,
+        Installation::new(world, &id)?,
+    );
+    let wallet = own.join(own.ask(1).await?).await?;
+    let asked = other.ask(2).await?;
+    let approved = own.approve(&asked).await?;
+    let reference = asked.reference;
+    other
+        .enrollment
+        .accept_approval(reference.clone(), approved.identity, approved.claim)
+        .await?;
+    let away = other.host.complete_enrollment(reference).await?;
+    for joined in [&wallet, &away] {
+        while joined.receive().await?.more {}
+    }
+
+    // A certificate lasts a year, and is renewed once less than half of it is left.
+    for days in [190, 190, 380] {
+        world.advance_ms(days * DAY_MS);
+        let failed = own.at_start().await?.periodic_work_error;
+        assert!(failed.is_none(), "{failed:?}");
+    }
+    // Another start before the wallet took the renewal makes no other one.
+    let renewed = at_dispatch(world, &id).await?;
+    own.at_start().await?;
+    assert_eq!(at_dispatch(world, &id).await?.hash(), renewed.hash());
+    while wallet.receive().await?.more {}
+    let lapsed = away.receive().await.err();
+    assert!(
+        matches!(&lapsed, Some(WalletError::Recovery { failure })
+            if failure.code() == "dispatch_cert_expired"),
+        "{lapsed:?}"
+    );
+    // Once it did, the next start closes the renewal (Dispatch spec 3.2), and the one after that
+    // changes nothing.
+    own.at_start().await?;
+    let closed = at_dispatch(world, &id).await?;
+    assert_eq!(closed.version(), renewed.version() + 1);
+    assert_eq!(closed.body().apps, renewed.body().apps);
+    own.at_start().await?;
+    assert_eq!(at_dispatch(world, &id).await?.hash(), closed.hash());
+    Ok(())
+}
+
+#[test]
+fn test_resume_app_approvals_renews_the_wallet_that_is_back() {
+    run(Backend::Scripted, renews_its_own_certificate_once_back);
+    run(Backend::Service, renews_its_own_certificate_once_back);
 }
 
 /// The version of `identity.json` the Dispatch holds, as any reader gets it.

@@ -5,14 +5,16 @@
 //! grant.
 
 use crate::{
-    app_approval::{call_error, refuse_on_alarm, refuse_own_app},
+    app_approval::{call_error, is_own_app, refuse_on_alarm, refuse_own_app},
     relay::RelayClient,
     runtime::host_call,
     self_enroll::own_keyring,
-    ReviewedApp, WalletError, WalletHost,
+    ReviewedApp, SignerStore, WalletError, WalletHost,
 };
 use pubky_dispatch_client::approval::{ApprovalLink, Error as RelayError, InboxHttp};
-use pubky_dispatch_signer::{ApprovalHost, ApprovalOutcome, GrantOutcome, ResumedApproval};
+use pubky_dispatch_signer::{
+    Alert, ApprovalHost, ApprovalOutcome, CertChange, GrantOutcome, ResumedApproval, Signer,
+};
 use reqwest::{Method, RequestBuilder, Url};
 use std::{
     sync::{Arc, PoisonError},
@@ -231,13 +233,48 @@ impl ReviewedApp {
     }
 }
 
+/// Renew this wallet's own certificate, for the lifetime it has, where the signer stopped renewing
+/// it: two renewals in a row weren't taken up, and the wallet that calls is back (Dispatch spec
+/// 3.1). Of any other app the user decides.
+async fn renew_own_app(
+    signer: &mut Signer,
+    store: &Arc<SignerStore>,
+    now_ms: u64,
+) -> Result<(), WalletError> {
+    let stopped: Vec<_> = signer
+        .alerts()
+        .iter()
+        .filter_map(|alert| match alert {
+            Alert::RenewalsStopped { app_id, .. } => Some(*app_id),
+            _ => None,
+        })
+        .collect();
+    for app_id in stopped {
+        if !is_own_app(store, &app_id).await? {
+            continue;
+        }
+        let mut apps = signer.apps().map_err(call_error)?.into_iter();
+        let lifetime = apps
+            .find(|app| app.app_id == app_id)
+            .and_then(|app| app.cert)
+            .map(|cert| cert.expires_at().saturating_sub(cert.issued_at()));
+        let change = CertChange {
+            scopes: None,
+            expires_at: lifetime.map(|lifetime| now_ms.saturating_add(lifetime)),
+        };
+        signer.renew(app_id, change).await.map_err(call_error)?;
+    }
+    Ok(())
+}
+
 #[uniffi::export]
 impl WalletHost {
     /// Finish the approvals `ReviewedApp::approve` left unfinished, end those whose hour is
     /// over or whose app was revoked, then do the signer's periodic work: finish a step that
     /// stopped, renew the apps' certificates, answer their key requests and publish
     /// `identity.json` again where the Homeserver lost it (Dispatch spec 3.2, 12.1; Dispatch
-    /// wire 3.10.1). The wallet's own certificate is among them.
+    /// wire 3.10.1). The wallet's own certificate is among them, also after the signer stopped
+    /// renewing it because the wallet was away for long: with this call the wallet is back.
     ///
     /// Call it at the app's start and when it comes to the front, in the background: nothing on
     /// the screen waits for it. Each call reads the network, so the host guide's "Approve an app"
@@ -268,13 +305,17 @@ impl WalletHost {
         crate::runtime::run(move || async move {
             let relay = RelayClient::new(this.relays)?;
             let link_host = LinkHost { relay, grants };
-            this.with_signer(keyring, async |signer, _| {
+            this.with_signer(keyring, async |signer, store| {
                 let resumed = signer.resume_approvals(&link_host).await;
                 let resumed = resumed.map_err(call_error)?;
+                let work = match resumed.due {
+                    Ok(_) => renew_own_app(signer, store, this.clock.now_ms()).await,
+                    Err(error) => Err(call_error(error)),
+                };
                 Ok(ResumedAppApprovals {
                     signer_id: signer.install_id().into(),
                     approvals: resumed.approvals.into_iter().map(Into::into).collect(),
-                    periodic_work_error: resumed.due.err().map(call_error),
+                    periodic_work_error: work.err(),
                 })
             })
             .await

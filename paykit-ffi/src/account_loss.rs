@@ -82,8 +82,15 @@ impl WalletHost {
     /// answers none, `loss` is none. This then asks the identity's Dispatch, and starts the
     /// account again only where a signed answer says that it is gone: a recovery notice that is
     /// permanent, that the Dispatch no longer holds the account `identity.json` names there, or
-    /// an earlier version of the account than `identity.json` shows, back to which it went.
-    /// Otherwise it signs here as those two calls do, and returns what they return.
+    /// an earlier version of the account than `identity.json` or this device's signer shows, back
+    /// to which it went. Otherwise it signs here as those two calls do, and returns what they
+    /// return.
+    ///
+    /// It also ends an alarm that this device's signer holds, for which those two calls and the
+    /// ones for the identity's other apps answer the code `stopped`: the Dispatch is asked again
+    /// and, where it still serves the account as it took it, its `identity.json` is published
+    /// again and the account goes on. The host offers this call in its settings meanwhile, with
+    /// the saved `signer_id` and no `loss`.
     /// `dispatch_origin` is the address the host sets identities up at, as for
     /// `WalletHost::approve_own_enrollment`. It counts only where neither `loss`, a copy of
     /// `identity.json` nor this device's signer records name the identity's Dispatch.
@@ -567,8 +574,8 @@ impl StartAgain {
     }
 
     /// Finish the start that has begun, and sign here. `None` when it can't be finished, so
-    /// another one is needed ([`StartAgain::another_start`]). Where nothing shows a loss,
-    /// `needed` is false: this only signs here, and a failure is the answer.
+    /// another one is needed ([`went_back`], [`StartAgain::another_start`]). Where nothing shows
+    /// a loss, `needed` is false: this only signs here, and any other failure is the answer.
     async fn finish(
         &self,
         held: &Held,
@@ -583,18 +590,20 @@ impl StartAgain {
             let _ = self.clear_held_alarms().await?;
         }
         let mut signed = self.sign_here().await?;
-        if needed && matches!(signed, Err(SignerError::Alarm(_))) {
+        if matches!(signed, Err(SignerError::Alarm(_))) {
+            // The user's tap is the confirmation an alarm waits for (Dispatch spec 4.3).
             signed = match self.clear_held_alarms().await? {
                 Ok(()) => self.sign_here().await?,
                 Err(error) => Err(error),
             };
         }
         let settled = match signed {
-            Ok(finished) => settle(finished, needed).await,
+            Ok(finished) => settle(finished).await,
             Err(error) => Err(error),
         };
         let finished = match settled {
             Ok(finished) => finished,
+            Err(error) if went_back(&error) => return Ok(None),
             Err(error) if !needed => return Err(map_restore_error(error)),
             Err(error) => {
                 self.another_start(held, survey, lost, error).await?;
@@ -649,10 +658,9 @@ impl StartAgain {
     /// Whether the start that failed with `error` can't be finished, so that another one is
     /// made, which leaves its generation behind. The error where trying again may finish it.
     ///
-    /// Only what the Dispatch signed ends a start: its copy, which raised an alarm that came
-    /// back once it was cleared, or its word that it doesn't serve the start after it refused
-    /// it, or answered under another key than the one the start was made for. An outage never
-    /// does, however long it lasts.
+    /// Only what the Dispatch signed ends a start: its word that it doesn't serve the start
+    /// after it refused it, or answered under another key than the one the start was made for.
+    /// An outage never does, however long it lasts.
     async fn another_start(
         &self,
         held: &Held,
@@ -661,16 +669,6 @@ impl StartAgain {
         error: SignerError,
     ) -> Result<(), WalletError> {
         let ends = match &error {
-            SignerError::Alarm(
-                Alert::Rollback {
-                    source: Source::Dispatch,
-                    ..
-                }
-                | Alert::Equivocation {
-                    source: Source::Dispatch,
-                    ..
-                },
-            ) if lost.is_some() => return Ok(()),
             // A `5xx` with no signature is an intermediary's, or the Dispatch's in an outage.
             SignerError::Alarm(_)
             | SignerError::Dispatch(ClientError::BadServiceSignature { status: 500.. }) => {
@@ -810,15 +808,33 @@ fn generation_of(signer: &Signer) -> Result<u64, WalletError> {
     Ok(newest.map_or(0, |doc| doc.generation()))
 }
 
+/// Whether `error` is an alarm that the Dispatch's own copy raised again after it was cleared.
+/// The Dispatch signed that it no longer holds what this signer delivered there, so only a later
+/// generation goes on, as after any loss (Dispatch spec 4.3, 12.6).
+fn went_back(error: &SignerError) -> bool {
+    matches!(
+        error,
+        SignerError::Alarm(
+            Alert::Rollback {
+                source: Source::Dispatch,
+                ..
+            } | Alert::Equivocation {
+                source: Source::Dispatch,
+                ..
+            }
+        )
+    )
+}
+
 /// Go on with a start the restored signer holds: it is returned also when the delivery failed,
-/// and the same step made once more says why. With `needed`, clear the alarms met meanwhile.
-async fn settle(mut restored: RestoredSigner, needed: bool) -> Result<RestoredSigner, SignerError> {
+/// and the same step made once more says why. The alarms met meanwhile are cleared.
+async fn settle(mut restored: RestoredSigner) -> Result<RestoredSigner, SignerError> {
     let signer = &mut restored.signer;
     let mut settled = Ok(());
     if let SignerStatus::Recovering { .. } = signer.status() {
         settled = signer.resume().await;
     }
-    if settled.is_ok() && needed {
+    if settled.is_ok() {
         settled = clear_alarms(signer).await;
     }
     match settled {
