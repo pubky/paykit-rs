@@ -321,6 +321,39 @@ async fn test_allowance_after_loss_older_subscription_stays_by_hand() {
 }
 
 #[tokio::test]
+async fn test_allowance_after_loss_old_subscription_sent_again_stays_by_hand() {
+    // The payer may have rejected or cancelled it on another device, and the record of that have
+    // moved before the loss: nothing at the new service says so (Paykit spec 6.1, "Histories").
+    // The Allowance is approved again, and pays a new request, but neither accepts the
+    // subscription nor pays a period of it.
+    let (w, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), terms())).await;
+    w.rail.set_history_payer(payer.identity());
+    let start = w.clock.now_ms() / 1_000 * 1_000;
+    let rule = AnchoredRule::new(start, 1, Unit::Hour).unwrap();
+    let schedule = Recurrence::new(rule, start, None).unwrap();
+    let sent = crate::paid_after_failure::undated().with_recurrence(schedule);
+    let (plaintext, request) = crate::not_here::signed(&w, sent);
+    w.clock.advance_ms(paykit_lib::history::MOVED_AFTER_MS);
+    let service = Box::pin(lost(&w, &mut payer, &mut shop)).await;
+    Box::pin(past_the_loss(&w, &payer)).await;
+    Box::pin(resumed(&mut payer, &key)).await;
+    crate::not_here::comes(&w, &service, &mut payer, &plaintext).await;
+    assert!(crate::common::as_listed(&payer, &request).await.manual_only);
+    let accepted = Box::pin(payer.accept_subscription_under_allowance(&request, &key)).await;
+    assert_eq!(refusal_of(accepted), Refusal::ManualOnly);
+    // Nor once its user accepted it.
+    Box::pin(payer.accept_subscription(&request)).await.unwrap();
+    let now = w.clock.now_ms();
+    let periods = schedule.periods(1_000).unwrap().into_iter();
+    let mut current = periods.filter(|period| (period.starts_at..period.ends_at).contains(&now));
+    let period = PeriodRef::from(current.next().unwrap());
+    let paid = Box::pin(payer.pay_period_under_allowance(&request, &period)).await;
+    assert!(paid.outcome.is_err(), "{paid:?}");
+    assert!(w.rail.all_executions().is_empty());
+    Box::pin(assert_pays_under(&w, &mut shop, &mut payer, &key, "1")).await;
+}
+
+#[tokio::test]
 async fn test_allowance_after_loss_older_subscription_goes_on_once_confirmed() {
     // The user approves the Allowance, and confirms a subscription accepted under it before
     // the loss by paying one of its periods by hand. Its later periods are then paid under the
