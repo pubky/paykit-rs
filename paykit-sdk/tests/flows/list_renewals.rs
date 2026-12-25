@@ -863,8 +863,9 @@ async fn test_list_upkeep_left_by_a_read_ends_with_the_next_read() {
     w.clock.advance_ms(HALF_LIFETIME_MS + 1);
     assert!(receive_while_called(&mut shop).await);
     list_for(&w.bob, shop.app_id(), &old, &renewed);
-    assert!(!receive_while_called(&mut shop).await);
-    assert!(shop.certificate_refused().is_some());
+    let read = shop.receive(None).await.unwrap();
+    assert!(read.certificate_refused.is_some());
+    assert!(!read.report.more && !shop.reads_on());
 }
 
 /// Lists that can't be brought keep no renewal from its turn while calls wait all the time,
