@@ -358,6 +358,12 @@ one of a payment naming nothing, such as `WaitingForList` once the contact was
 asked for a list. A change found after the attempt was recorded refuses it with
 `AttemptFailed`: nothing was paid either.
 
+Every call of `pay_without_request` (`payWithoutRequest`) starts a new payment.
+An earlier one to the same contact that is still open doesn't stop it. After
+`Pending`, a time limit of the host's own or no answer, the host reads `payments`
+and `payment_outcomes` (`paymentOutcomes`) first, and doesn't call again by
+itself. The user may pay the same contact again on purpose.
+
 A preview with a destination to show sends nothing. With no usable list, a
 private one asks the contact for a list, at most once a day for each app and
 version held, and answers `WaitingForList`: preview again after a `receive`. A
@@ -718,6 +724,12 @@ An app granted `paykit_pay` can make payments and read the identity's past and
 future outgoing Paykit history. This includes earlier payments made by other
 wallets under the same identity and payments made without a request.
 
+The bindings' calls don't show all of it. `requests` and `recurringRequests` show
+which requests and Billing Periods were paid, by whichever wallet. `payments`
+lists only this installation's own payments, and doesn't bring back those made
+after the backup it was restored from. No call shows a payment without a request
+that another wallet made.
+
 We recommend that the signer or host explain this access in its own words
 before the user approves the grant. This applies to direct payer grants,
 Allowance executor grants with payer access, and grants that bundle payer
@@ -1006,8 +1018,12 @@ counterparty, terms and this executor before calling
 Call `Paykit::reconcile_allowance` to read this executor's verified usage.
 The method adapter supplies `Rail::allowance_history` for the payer's entire
 wallet account, including other installations and previous certificate lifetimes.
-Return `None` when that history is incomplete. While it answers `None`, Paykit
-can still pay automatically from the method's lookup (`Rail::payment_by`) of each
+In this version, return `None` (`null` from `allowanceHistory` in the bindings),
+also where the wallet keeps a complete history. Once a method answers with a
+history, it counts for every automatic payment, and a failed or pending payment
+the user made by hand in it holds automatic payment. While the method answers
+`None`, Paykit can still pay automatically from the method's lookup
+(`Rail::payment_by`) of each
 attempt the Allowance ledger lists that isn't `done`. An attempt this
 installation made that the lookup doesn't know counts as never handed off, and
 its reservation is released. Any other attempt the lookup doesn't know, such as
@@ -1021,13 +1037,11 @@ lookups are used only when all of these hold:
 - its app has held every grant of the Allowance and has written no repair;
 - the method keeps its history for good (it declares no history retention);
 - the lookup answers for every installation that uses the App ID: a wallet that
-  shares its App ID across installations answers it for all of them, or supplies
-  the complete history.
+  shares its App ID across installations answers it for all of them.
 
-Otherwise `None` holds automatic payment, and the complete history is what lets
-it pay. An error from `Rail::allowance_history` is no answer: it holds automatic
-payment and never falls back to the lookups, so return one when the history
-exists but can't be read now. When reconciliation
+Otherwise `None` holds automatic payment. An error from `Rail::allowance_history`
+is no answer: it holds automatic payment and never falls back to the lookups, so
+don't return one in place of `None`. When reconciliation
 returns `None`, show usage as unknown and keep automatic payment on hold.
 An older backup can predate the proof of the original grant. When the
 installed wallet still has that proof and its later ledger, reconciliation
@@ -1333,7 +1347,7 @@ A message that a call sends goes at once, however many contacts are being asked 
 
 A received message is checked against its sender's `identity.json`, and the wallet looks a sender up again when its copy is more than 10 minutes old. That goes the same way: `receive` waits for no contact, and brings the messages of all others. Its report counts the contacts being looked up in `sendersAwaited`. The host does nothing for it: once a message can be processed, `feedWait` ends as `Ready`, and the next `receive` brings it. An app that a push woke only for a moment, and whose report counts some, calls `flush`, then `receive` once more. A message of a contact that can't be reached waits, and each `receive` has the contact looked up again.
 
-A payee is looked up that way too. While a preview, a payment, `payeePublicEndpoints` or `proposeAllowance` asks the payee's Homeserver or Dispatch, the wallet answers its other calls and pays others, so only the call for that payee waits. Calls for one payee at the same time share the requests. A call that the host stops awaiting, or that `shutdown` ends, while it still asks has written nothing and paid nothing. When the payee's Dispatch answers only after the call returned, the wallet still takes the answer, and the next payment goes by it (Paykit spec 4).
+A payee is looked up that way too. While a preview, a payment, `payeePublicEndpoints`, `proposeAllowance` or `swapOpenPayment` asks the payee's Homeserver or Dispatch, the wallet answers its other calls and pays others, so only the call for that payee waits. Calls for one payee at the same time share the requests. A call that the host stops awaiting, or that `shutdown` ends, while it still asks has written nothing and paid nothing. Stopped at another time, it may run to its end with nobody to hear the answer. So a cancelled call isn't proof that nothing was paid: the host reads `payments` and `paymentOutcomes`. When the payee's Dispatch answers only after the call returned, the wallet still takes the answer, and the next payment goes by it (Paykit spec 4).
 
 A Rust host, such as a shop's server, makes these requests itself. After every call on the wallet it asks whose servers there is something to ask (`Paykit::work_due`) and gives each contact a task of its own, which holds the wallet only between its requests (`Paykit::peer_step`, whose documentation has the loop). Without them nothing is sent and no sender is looked up: `Paykit::flush` and the calls that send only note their messages. `Paykit::messages_to_send` tells which of them still wait for their try, and `Paykit::message_delivery` what became of one. For the payees, it runs a preview or a payment through `Paykit::payee_turn`, whose documentation has the loop, and after every call it also makes the requests of `Paykit::take_look_ups`, each in a task of its own. Without `payee_turn`, the call holds the wallet while the payee's servers are asked.
 
@@ -1898,8 +1912,11 @@ reads the rest at its next wake. If
 `records_unlisted` says the listing has more to read, call `receive(None)` again. The wallet can still be listing
 collections after the Dispatch has finished its feed read. An explicit `reconcile`
 can also run its own listing. Follow the action named in its
-`NotNow` result to resume that scan. After a receive error,
-read and retain committed duties from `wallet.unacknowledged_events()`.
+`NotNow` result to resume that scan. A `receive` that the host cancels in the
+bindings runs to its end, but its report is lost, and later reports don't repeat
+its duties. Acknowledging a later duty would confirm them unseen. So after a
+receive that failed or was cancelled, read and retain committed duties from
+`wallet.unacknowledged_events()` before the next acknowledgement, and show them.
 Wait for a later successful `receive` so the SDK can process its duties, then
 acknowledge for `"paykit"` with `App::ack_events_for` up to the last duty in
 that successful report. The SDK acknowledges each duty it takes by itself, so a duty left to the host

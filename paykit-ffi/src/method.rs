@@ -405,7 +405,9 @@ pub trait PaymentMethod: Send + Sync {
     /// payment be made twice.
     async fn payment(&self, attempt_id: String) -> Result<Option<MethodOutcome>, MethodError>;
     /// Complete account-wide handoff inventory, including manual, failed and pending attempts.
-    /// Return null for incomplete coverage and an empty list only for proven empty history.
+    /// In this version, return null, also where the wallet keeps a complete history: once a
+    /// method answers with one, it counts for every automatic payment, and a failed or pending
+    /// payment made by hand in it holds automatic payment.
     /// While it is null, an executor can still pay automatically by asking `payment` about each
     /// attempt of its Allowance ledger that isn't `done`, where null means that an attempt this
     /// installation made never went out; any other attempt answered null stays reserved until it
@@ -414,9 +416,9 @@ pub trait PaymentMethod: Send + Sync {
     /// installation journaled after it), its app has held every grant of the Allowance
     /// and written no repair, the method keeps its history for good (no history retention), and
     /// `payment` answers for every installation that uses its App ID (a wallet sharing its App
-    /// ID across installations answers for all of them, or supplies this history). Otherwise null holds automatic payment. An error is no answer: it holds
-    /// automatic payment and never falls back to `payment`; return null only when the wallet
-    /// keeps no complete history.
+    /// ID across installations answers for all of them). Otherwise null holds automatic
+    /// payment. An error is no answer: it holds automatic payment and never falls back to
+    /// `payment`, so don't throw one in place of null.
     async fn allowance_history(
         &self,
         payer: Vec<u8>,

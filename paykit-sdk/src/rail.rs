@@ -810,6 +810,10 @@ pub trait Rail: Send + Sync {
     /// through one consistent current wallet snapshot. The wallet establishes coverage
     /// using its own history. A Dispatch timestamp cannot date a wallet handoff.
     ///
+    /// In this version, return `None`, also where the wallet keeps a complete history: once a
+    /// method answers with one, it counts for every automatic payment, and a failed or pending
+    /// payment made by hand in it holds automatic payment.
+    ///
     /// Return `None` when any account, path, original attempt ID, transfer amount or part
     /// of that history cannot be accounted for. Only a complete scan may return `Some`,
     /// including `Some(vec![])` for an account that has never submitted a payment.
@@ -819,8 +823,7 @@ pub trait Rail: Send + Sync {
     /// [`Rail::payment_by`] about each attempt its Allowance ledger lists that isn't `done`,
     /// and reads an attempt its installation made that the lookup doesn't know as never handed
     /// off; any other one the lookup doesn't know stays reserved until it is `done`. It does so
-    /// only when all of these hold; otherwise `None` holds automatic payment, and this history
-    /// is what lets it pay:
+    /// only when all of these hold; otherwise `None` holds automatic payment:
     /// - its state for the Allowance was never restored from a backup, or its user confirmed
     ///   a resume since the last restore: then the lookups answer for the attempts this
     ///   installation journaled after that confirmation, and every attempt the confirmation
@@ -828,12 +831,11 @@ pub trait Rail: Send + Sync {
     /// - its app has held every grant of the Allowance, and it has written no repair;
     /// - the method keeps its history for good (no [`RailDeclaration::history_retention_ms`]);
     /// - the lookup answers for every installation that uses its App ID: a wallet that shares
-    ///   its App ID across installations answers it for all of them, or supplies this history
-    ///   (Paykit spec 11, App IDs across installations).
+    ///   its App ID across installations answers it for all of them (Paykit spec 11, App IDs
+    ///   across installations).
     ///
     /// An `Err` is no answer: it holds automatic payment and never falls back to those lookups,
-    /// so return one when the history exists but can't be read now, and `None` only when the
-    /// wallet keeps no complete history.
+    /// so don't return one in place of `None`.
     ///
     /// It is asked only of a method whose declaration has both [`RailDeclaration::history`]
     /// and [`RailDeclaration::history_survives_restore`]; any other method supplies no complete
