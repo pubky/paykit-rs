@@ -260,19 +260,6 @@ impl Senders {
         }
     }
 
-    /// The answer of `work`, or `Closed` once the wallet closes, which ends it.
-    pub(crate) async fn until_closed<T>(
-        &self,
-        work: impl Future<Output = Result<T, WalletError>>,
-    ) -> Result<T, WalletError> {
-        let mut closing = self.closing.clone();
-        tokio::select! {
-            biased;
-            _ = closing.wait_for(|closing| *closing) => Err(WalletError::Closed),
-            done = work => done,
-        }
-    }
-
     /// Wait until the tasks there are now have ended. Of those that start meanwhile, only the
     /// look-ups that received messages wait for count: each that ends makes room for the next.
     /// It waits for no further ones once `budget` is over.

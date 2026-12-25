@@ -758,6 +758,31 @@ fn test_swap_quote_of_a_slow_provider_holds_up_no_other_call() {
     });
 }
 
+/// A call on the wallet's only handle holds the wallet to its end, and brings its answer.
+#[test]
+fn test_swap_offers_on_the_only_handle_bring_their_answer() {
+    run(Backend::Scripted, async |world: &World| {
+        let (wallet, owner) = wallet(world, "asker", true).await?;
+        let provider = Provider::start(world, owner).await?;
+        assert_eq!(Arc::strong_count(&wallet), 1);
+        let offers = wallet.swap_offers(provider.id()).await?;
+        assert_eq!(offers.offers.len(), 1);
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_quote_on_the_only_handle_brings_its_answer() {
+    run(Backend::Scripted, async |world: &World| {
+        let (wallet, owner) = wallet(world, "asker", true).await?;
+        let provider = Provider::start(world, owner).await?;
+        assert_eq!(Arc::strong_count(&wallet), 1);
+        let answer = wallet.swap_quote(provider.id(), reverse()).await?;
+        assert!(matches!(answer, SwapQuoteAnswer::Quoted { .. }));
+        Ok(())
+    });
+}
+
 /// A provider never read before whose Homeserver doesn't answer can be asked again.
 #[test]
 fn test_swap_quote_of_an_unread_provider_can_be_asked_again() {

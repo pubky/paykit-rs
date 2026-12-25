@@ -12,6 +12,7 @@ use pubky_dispatch_client::app::{
 use pubky_dispatch_client::store::StoreHandle;
 use pubky_dispatch_client::transport::{BoxFuture, Transport};
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -241,6 +242,21 @@ impl NativeWallet {
             .send(Command::Run(job))
             .map_err(|_| WalletError::Closed)?;
         answered.await.map_err(|_| WalletError::Closed)?
+    }
+
+    /// The answer of `work`, or `Closed` once the wallet shuts down, which ends it. `work` may
+    /// hold a handle of its own, and drops it before its answer is read: the one borrowed here
+    /// keeps the wallet open until then.
+    pub(crate) async fn until_closed<T>(
+        &self,
+        work: impl Future<Output = Result<T, WalletError>>,
+    ) -> Result<T, WalletError> {
+        let mut closing = self.closing.subscribe();
+        tokio::select! {
+            biased;
+            _ = closing.wait_for(|closing| *closing) => Err(WalletError::Closed),
+            done = work => done,
+        }
     }
 
     /// Lend the SDK value to a test that needs it with borrowed state of its own.

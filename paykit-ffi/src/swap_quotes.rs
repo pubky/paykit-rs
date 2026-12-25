@@ -763,7 +763,7 @@ impl NativeWallet {
     /// seen signing two versions of one `identity.json`. `Closed` once the wallet is shut down,
     /// also while it waits for the provider's servers.
     pub async fn swap_offers(self: Arc<Self>, provider: String) -> Result<SwapOffers, WalletError> {
-        let senders = self.senders.clone();
+        let wallet = self.clone();
         let offers = crate::runtime::run_while_waited(move || async move {
             let provider = self.may_ask(provider).await?;
             let client = RelayClient::new(self.relays)?;
@@ -781,7 +781,7 @@ impl NativeWallet {
                     .collect(),
             })
         });
-        senders.until_closed(offers).await
+        wallet.until_closed(offers).await
     }
 
     /// Ask `provider` for a quote (`specs/swap/spec.md` Section 4). The wallet reads the
@@ -811,7 +811,7 @@ impl NativeWallet {
         provider: String,
         request: SwapQuoteRequest,
     ) -> Result<SwapQuoteAnswer, WalletError> {
-        let senders = self.senders.clone();
+        let wallet = self.clone();
         let quote = crate::runtime::run_while_waited(move || async move {
             let rfq = Rfq {
                 dir: if request.from == kinds::LIGHTNING {
@@ -857,7 +857,7 @@ impl NativeWallet {
             }
             answer.and(Err(unanswered()))
         });
-        senders.until_closed(quote).await
+        wallet.until_closed(quote).await
     }
 }
 
