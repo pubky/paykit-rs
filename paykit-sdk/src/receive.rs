@@ -232,10 +232,12 @@ pub(crate) type AskSettled<'a> =
 pub(crate) type StatesPayer<'a> = &'a dyn Fn(&paykit_lib::PaymentEndpointIdentifier) -> bool;
 
 /// The writes `stored`, a message that passed check 10, causes, added to `cx` (module docs).
+/// `conflict` is what the Dispatch answered when it refused the step's last batch.
 pub(crate) fn effect(
     cx: &mut ReceiveContext<'_>,
     stored: &StoredMessage,
     position: pubky_dispatch_client::app::FeedPosition,
+    conflict: Option<&Value>,
     continuity: crate::loss::Continuity,
     settled: AskSettled<'_>,
     states_payer: StatesPayer<'_>,
@@ -438,6 +440,7 @@ pub(crate) fn effect(
                 stored,
                 position,
                 receipt.attempt_id,
+                shows_no_claim(conflict),
                 continuity.recovery_from,
             )?;
         }
@@ -2158,6 +2161,7 @@ fn receipt_effect(
     stored: &StoredMessage,
     position: FeedPosition,
     attempt_id: AttemptId,
+    claim_gone: bool,
     recovery_from: Option<u64>,
 ) -> Result<(), Fail> {
     let seq = position.seq;
@@ -2360,7 +2364,9 @@ fn receipt_effect(
         journaled.as_ref(),
     );
     let service_time = cx.highest_service_time();
-    let views = failure_view(kept_view, read, service_time, &attempt_id);
+    // The context's view doesn't say whether the claim is gone, which a `done` written by it
+    // finds out: the Dispatch refuses it showing no claim (`claim_gone`).
+    let views = failure_view(kept_view, claim_gone, read, service_time, &attempt_id);
     let (view, kept) = match views {
         FailureView::View(views) => (views.current, views.kept),
         FailureView::ReadDispatch => return Err(Fail::Need(vec![Need::Claim(obligation)])),
@@ -2579,10 +2585,12 @@ pub(crate) enum FailureView {
 /// (`Paykit::place_receipt`). The Dispatch's answer, `read`, which the caller fetches once
 /// this asks for it, decides whenever it is there. Without it the view the app keeps,
 /// `kept`, decides while its pinned deadline plus the reconciliation window is after
-/// `service_time`, the highest service time verified: the Dispatch holds the claim through
-/// that window, and a `done` written on a view that has moved on meets a different step and
-/// is answered `409 conflict`, after which the client reads the claim again (Dispatch spec
-/// 6.3, 10.2). Past the window, or with no view kept, only the Dispatch's answer shows
+/// `service_time`, the highest service time verified. A provider loss can leave the claim
+/// gone even then. Only a view seen SETTLED still counts in that case, as in
+/// [`crate::pay::counted_view`] (Dispatch spec 12.6). Otherwise the Dispatch holds the claim
+/// through that window. A `done` at a step that has moved on meets `409 conflict`,
+/// after which the client reads the claim again (Dispatch spec 6.3, 10.2).
+/// Past the window, or with no view kept, only the Dispatch's answer shows
 /// whether it still holds the claim: the time alone never shows it gone, since a claim with
 /// an open or `unknown` attempt is never deleted by age and the others go only when the
 /// service's own time base allows (Dispatch spec 6.3; Dispatch wire 7.3). The kept view
@@ -2592,6 +2600,7 @@ pub(crate) enum FailureView {
 /// view still shows the failure the notice needs in both cases.
 pub(crate) fn failure_view(
     kept: Option<ClaimView>,
+    gone: bool,
     read: Option<DispatchClaim>,
     service_time: Option<u64>,
     attempt: &AttemptId,
@@ -2604,7 +2613,9 @@ pub(crate) fn failure_view(
             current: None,
             kept,
         })),
-        (Some(view), None) if !past_window(&view, service_time) && kept_decides(&view, attempt) => {
+        (Some(view), None)
+            if !past_window(&view, service_time) && kept_decides(&view, gone, attempt) =>
+        {
             FailureView::View(Box::new(ClaimViews {
                 current: Some(view.clone()),
                 kept: Some(view),
@@ -2614,16 +2625,25 @@ pub(crate) fn failure_view(
     }
 }
 
+/// Whether `conflict`, the `current` of a `409 conflict` on a claim, shows that the Dispatch
+/// holds none (Dispatch wire 7.6).
+fn shows_no_claim(conflict: Option<&Value>) -> bool {
+    conflict
+        .and_then(|current| current.get("claim"))
+        .is_some_and(Value::is_null)
+}
+
 /// Whether the kept view `view` decides a receipt for `attempt` without the Dispatch's
-/// answer: it shows the attempt, on a claim not SETTLED, where the receipt writes `done`,
-/// which meets `409 conflict` if the claim has moved on; or on a SETTLED claim, done or
-/// failed, which no later entry changes (Dispatch spec 10.2). A view without the attempt,
-/// or SETTLED with it still open or `unknown`, may be behind an entry the receipt needs.
-fn kept_decides(view: &ClaimView, attempt: &AttemptId) -> bool {
+/// answer: it shows the attempt on a claim neither gone nor SETTLED, where the receipt
+/// writes `done`, which meets `409 conflict` if the claim has moved on, or on a SETTLED
+/// claim, done or failed, which no later entry changes (Dispatch spec 10.2). A view
+/// without the attempt, or SETTLED with it still open or `unknown`, may be behind an
+/// entry the receipt needs.
+fn kept_decides(view: &ClaimView, gone: bool, attempt: &AttemptId) -> bool {
     view.attempt(&attempt.to_bytes())
         .is_some_and(|shown| match view.status {
             ClaimStatus::Settled => matches!(shown.outcome, Outcome::Done | Outcome::Failed),
-            ClaimStatus::Free | ClaimStatus::Attempting => true,
+            ClaimStatus::Free | ClaimStatus::Attempting => !gone,
         })
 }
 
@@ -6153,6 +6173,7 @@ mod tests {
             let read = Some(DispatchClaim::Read(Some(view.clone())));
             let views = failure_view(
                 Some(view),
+                false,
                 read,
                 Some(PAST_WINDOW),
                 &AttemptId::from_bytes([1; 16]),
@@ -6175,6 +6196,7 @@ mod tests {
         let (receipt, view) = receipt_and_claim("failed");
         let views = failure_view(
             Some(view),
+            false,
             Some(DispatchClaim::Read(None)),
             Some(PAST_WINDOW),
             &AttemptId::from_bytes([1; 16]),
@@ -6191,6 +6213,7 @@ mod tests {
         let (_, view) = receipt_and_claim("failed");
         let views = failure_view(
             Some(view),
+            false,
             None,
             Some(PAST_WINDOW),
             &AttemptId::from_bytes([1; 16]),
@@ -6206,6 +6229,7 @@ mod tests {
         let inside = crate::testkit::NOW + RECONCILIATION_MS - 1;
         let views = failure_view(
             Some(view),
+            false,
             None,
             Some(inside),
             &AttemptId::from_bytes([1; 16]),
@@ -6223,6 +6247,34 @@ mod tests {
         (receipt, view)
     }
 
+    #[test]
+    fn test_receive_receipt_inside_the_window_of_a_gone_claim() {
+        let at = crate::testkit::NOW;
+        let attempt = AttemptId::from_bytes([1; 16]);
+        let (receipt, view) = receipt_and_claim("open");
+        let current = failure_view(Some(view.clone()), false, None, Some(at), &attempt);
+        assert!(settles_on(&receipt, current, at).claim.is_some());
+
+        let gone = failure_view(Some(view.clone()), true, None, Some(at), &attempt);
+        assert!(matches!(gone, FailureView::ReadDispatch), "{gone:?}");
+        let absent = failure_view(
+            Some(view),
+            true,
+            Some(DispatchClaim::Read(None)),
+            Some(at),
+            &attempt,
+        );
+        let settles = settles_on(&receipt, absent, at);
+        assert!(settles.claim.is_none());
+        assert_eq!(settles.notice.unwrap().kind, NoticeKind::PaidAfterFailed);
+
+        let (receipt, settled) = settled_by_second();
+        let gone = failure_view(Some(settled), true, None, Some(at), &attempt);
+        let settles = settles_on(&receipt, gone, at);
+        assert!(settles.claim.is_none());
+        assert_eq!(settles.notice.unwrap().kind, NoticeKind::PaidAfterFailed);
+    }
+
     /// On a claim SETTLED that shows the named attempt failed, the receipt writes nothing on
     /// the claim and the user is told a payment marked failed was paid, inside the window as
     /// past it.
@@ -6232,7 +6284,13 @@ mod tests {
         for at in [inside, PAST_WINDOW] {
             let (receipt, view) = settled_by_second();
             let read = Some(DispatchClaim::Read(Some(view.clone())));
-            let views = failure_view(Some(view), read, Some(at), &AttemptId::from_bytes([1; 16]));
+            let views = failure_view(
+                Some(view),
+                false,
+                read,
+                Some(at),
+                &AttemptId::from_bytes([1; 16]),
+            );
             let settles = settles_on(&receipt, views, at);
             assert!(settles.claim.is_none(), "{at}: wrote on a settled claim");
             assert!(settles.received.is_none(), "{at}: changed the journal");
@@ -6247,6 +6305,7 @@ mod tests {
         let (receipt, view) = settled_by_second();
         let views = failure_view(
             Some(view),
+            false,
             None,
             Some(crate::testkit::NOW),
             &AttemptId::from_bytes([2; 16]),
@@ -6262,6 +6321,7 @@ mod tests {
         let (receipt, view) = settled_by_second();
         let views = failure_view(
             Some(view),
+            false,
             None,
             Some(crate::testkit::NOW),
             &AttemptId::from_bytes([1; 16]),
@@ -6279,7 +6339,7 @@ mod tests {
         let inside = crate::testkit::NOW + RECONCILIATION_MS - 1;
         let (_, view) = receipt_and_claim("failed");
         let unknown_attempt = AttemptId::from_bytes([9; 16]);
-        let views = failure_view(Some(view), None, Some(inside), &unknown_attempt);
+        let views = failure_view(Some(view), false, None, Some(inside), &unknown_attempt);
         assert!(matches!(views, FailureView::ReadDispatch), "{views:?}");
         for outcome in ["open", "unknown"] {
             let (_, mut view) = receipt_and_claim("done");
@@ -6290,7 +6350,7 @@ mod tests {
                 Outcome::Unknown
             };
             let named = AttemptId::from_bytes([1; 16]);
-            let views = failure_view(Some(view), None, Some(inside), &named);
+            let views = failure_view(Some(view), false, None, Some(inside), &named);
             assert!(
                 matches!(views, FailureView::ReadDispatch),
                 "{outcome}: {views:?}"
@@ -6305,6 +6365,7 @@ mod tests {
         let (receipt, view) = receipt_and_claim("failed");
         let views = failure_view(
             Some(view),
+            false,
             Some(DispatchClaim::Refused),
             Some(PAST_WINDOW),
             &AttemptId::from_bytes([1; 16]),

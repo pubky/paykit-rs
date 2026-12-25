@@ -383,3 +383,51 @@ fn test_lookups_dropped_payment_leaves_nothing_written() {
     run(Backend::Scripted, dropped_payment_leaves_nothing);
     run(Backend::Service, dropped_payment_leaves_nothing);
 }
+
+/// The payee cancels, and the wallet reads that while their Homeserver is silent: it says that a
+/// message of theirs waits, and of nobody else's. The user pays meanwhile. The payment waits for
+/// the payee as it does anyway, judges the cancellation and is refused.
+async fn waiting_cancellation_refuses_a_payment(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let opening = opened(world, root.path(), account.clone());
+    let (wallet, homes, host, other) = Box::pin(opening).await?;
+    let mut seller = Box::pin(shop(world, &host, &wallet)).await?;
+    let payee = seller.identity();
+    let request = Box::pin(requested(&mut seller, &wallet, "cancelled")).await?;
+    assert!(!wallet.has_unjudged_message_from(payee.into()).await?);
+    homes.silence(world, payee);
+    let sale = seller.payee_activity().await?[0].record;
+    Box::pin(seller.cancel_sent_request(&sale, None)).await?;
+    assert!(soon(wallet.receive()).await?.senders_awaited > 0);
+    assert!(wallet.has_unjudged_message_from(payee.into()).await?);
+    assert!(!wallet.has_unjudged_message_from(other.into()).await?);
+    assert!(matches!(
+        wallet.has_unjudged_message_from(vec![1; 31]).await,
+        Err(WalletError::InvalidInput { field }) if field == "counterparty identity"
+    ));
+
+    let paying = paying(&wallet, request);
+    assert!(soon(wallet.payments()).await?.is_empty());
+    homes.gate.close();
+    let refused = match soon(paying).await??.decision {
+        PaymentDecision::Error { error } => error,
+        PaymentDecision::Outcome { .. } => return Err("a cancelled request was paid".into()),
+    };
+    let refusal = match refused {
+        WalletError::Permanent { failure } => failure.refusal().ok_or("missing refusal")?,
+        error => return Err(error.into()),
+    };
+    assert!(matches!(refusal.kind(), RefusalKind::Cancelled));
+    assert!(!wallet.has_unjudged_message_from(payee.into()).await?);
+    assert!(soon(wallet.payments()).await?.is_empty());
+    assert_eq!(account.calls.load(Ordering::SeqCst), 0);
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_lookups_waiting_cancellation_refuses_a_payment_by_hand() {
+    run(Backend::Scripted, waiting_cancellation_refuses_a_payment);
+    run(Backend::Service, waiting_cancellation_refuses_a_payment);
+}
