@@ -8,7 +8,9 @@ use crate::error::{
     SWAP_QUOTE_UNANSWERED,
 };
 use crate::relay::RelayClient;
-use crate::swap::{other_identity, quote_bounded, reconciling, refuse_blocked, runs_swap};
+use crate::swap::{
+    lasts_no_longer, other_identity, quote_bounded, reconciling, refuse_blocked, runs_swap,
+};
 use crate::{NativeWallet, WalletError};
 use paykit_sdk::{Paykit, PaykitError, Refusal as PaykitRefusal, IDENTITY_GRACE_MS};
 use pubky_dispatch_client::app::{
@@ -38,10 +40,6 @@ use tokio::task::JoinSet;
 /// How long a provider has to answer an RFQ: the request ends then. `respond_by` names it with
 /// the clock tolerance added, since the provider judges it by its own clock.
 const ANSWER_LIMIT: Duration = Duration::from_secs(30);
-
-/// The longest a quote lasts, in seconds (`specs/swap/spec.md` Section 7.1 step 1), from the
-/// provider's signed `created_at`: `valid_until` is a time of the provider's clock.
-pub(crate) const QUOTE_LIFETIME_S: u64 = 300;
 
 /// The most bytes a quote frame takes (`specs/swap/spec.md` Section 4.2 step 0).
 const MAX_FRAME: usize = swap_protocol::frame::MAX_FRAME;
@@ -669,7 +667,7 @@ impl NativeWallet {
             || !quote_bounded(&quote)
             || quote.valid_until <= now_s
             || created_at.abs_diff(now) > CLOCK_TOLERANCE_MS
-            || quote.valid_until > (created_at / 1000).saturating_add(QUOTE_LIFETIME_S)
+            || !lasts_no_longer(&quote, created_at)
         {
             return Err(unusable());
         }

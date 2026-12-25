@@ -19,6 +19,7 @@ use pubky_dispatch_core::enc::{b64, pubky_key, unb64};
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::message::{Message, Sender};
 use pubky_dispatch_core::ops::{Condition, OpKind};
+use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
 use pubky_dispatch_core::time::parse_rfc3339;
 use serde_json::{Map, Value};
 use swap_protocol::client::{self, Held, HeldKind, Received, Role};
@@ -35,6 +36,10 @@ const WRITE_ROUNDS: usize = 8;
 
 /// Seconds a block takes on average.
 const BLOCK_S: u64 = 600;
+
+/// The longest a quote lasts, in seconds (`specs/swap/spec.md` Section 7.1 step 1), from the
+/// provider's signed `created_at`: `valid_until` is a time of the provider's clock.
+const QUOTE_LIFETIME_S: u64 = 300;
 
 /// Blocks a reverse swap leaves between the lockup's expected confirmation and the last height
 /// a first claim is broadcast at, and those that height is before the timeout
@@ -321,6 +326,9 @@ impl NativeWallet {
                     .is_some_and(|held| !deleted(&held))
                 {
                     return Err(own_failure(SWAP_QUOTE_USED));
+                }
+                if too_far_ahead(&quote.body, crate::swap_payment::service_time(app)?) {
+                    return Err(WalletError::invalid("record"));
                 }
                 let value =
                     serde_json::to_vec(&record).map_err(|_| WalletError::invalid("record"))?;
@@ -1430,8 +1438,21 @@ pub(crate) fn quote_of(frame: &str) -> Option<Chained<Quote>> {
     if doc.v != 1 || doc.kind != "swap.frame" || doc.invite.is_some() {
         return None;
     }
-    let quote = Chained::<Quote>::parse(&unb64(&doc.message).ok()?).ok()?;
-    quote_bounded(&quote.body).then_some(quote)
+    let message = unb64(&doc.message).ok()?;
+    let created_at = Message::parse(&message, &[]).ok()?.created_at_ms;
+    let quote = Chained::<Quote>::parse(&message).ok()?;
+    (quote_bounded(&quote.body) && lasts_no_longer(&quote.body, created_at)).then_some(quote)
+}
+
+/// Whether the quote its provider signed at `created_at` lasts no longer than one may.
+pub(crate) fn lasts_no_longer(quote: &Quote, created_at: u64) -> bool {
+    quote.valid_until <= (created_at / 1000).saturating_add(QUOTE_LIFETIME_S)
+}
+
+/// Whether the quote was signed too far ahead of the service's time `now_ms` to be used: it
+/// ends later than one signed within the clock tolerance may.
+pub(crate) fn too_far_ahead(quote: &Quote, now_ms: u64) -> bool {
+    !lasts_no_longer(quote, now_ms.saturating_add(CLOCK_TOLERANCE_MS))
 }
 
 /// Whether the quote keeps the bounds of Section 5 that it alone shows.

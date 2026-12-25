@@ -8,9 +8,9 @@ use crate::error::{
 };
 use crate::swap::{
     disputed, fresh, fresh_at, funding_deadline_ms, funding_evidence, later, other_identity,
-    quote_of, reconciling, refuse_blocked, refused_now, runs_swap, target, write_record,
+    quote_of, reconciling, refuse_blocked, refused_now, runs_swap, target, too_far_ahead,
+    write_record,
 };
-use crate::swap_quotes::QUOTE_LIFETIME_S;
 use crate::swap_requests::{deleted, may_lack, pair_doubted, trusted_record};
 use crate::{
     fixed, Amount, BillingPeriod, NativeWallet, PaymentOptions, PaymentOutcome, PaymentResult,
@@ -26,7 +26,6 @@ use pubky_dispatch_client::app::{
 };
 use pubky_dispatch_core::enc::{b64, hash, pubky_id, unb64};
 use pubky_dispatch_core::message::{Message, Sender};
-use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -228,11 +227,9 @@ impl NativeWallet {
                     return Err(own_failure(SWAP_QUOTE_USED));
                 }
                 let now_ms = service_time(app)?;
-                // The horizon counts from `valid_until`, so a quote that lasts longer than one
-                // may (Section 7.1 step 1), the clock tolerance added, opens nothing either.
-                let latest_s = (now_ms + CLOCK_TOLERANCE_MS) / 1000 + QUOTE_LIFETIME_S;
+                // The horizon counts from `valid_until`.
                 if now_ms >= quote.body.valid_until.saturating_mul(1000)
-                    || quote.body.valid_until > latest_s
+                    || too_far_ahead(&quote.body, now_ms)
                 {
                     return Err(WalletError::invalid("quote"));
                 }
@@ -705,7 +702,7 @@ pub(crate) fn fundable(record: &SwapRecord) -> bool {
         && record.final_at.is_none()
 }
 
-fn service_time(app: &Paykit) -> Result<u64, WalletError> {
+pub(crate) fn service_time(app: &Paykit) -> Result<u64, WalletError> {
     verified(app.app().highest_service_time())
 }
 
