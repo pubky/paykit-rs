@@ -317,7 +317,7 @@ impl Paykit {
             .entry(write)
             // The original ID and signed operations become durable together (Paykit spec 8.4).
             .keep_id_at(marker.as_bytes().to_vec())
-            .local(self.journal_write(&applied)?)
+            .locals(self.journal_write(&applied)?)
             .local(LocalWrite::Delete {
                 key: marker.into_bytes(),
             });

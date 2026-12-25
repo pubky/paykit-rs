@@ -1190,3 +1190,29 @@ async fn test_list_expired_by_the_service_time_is_not_sent_again() {
         assert_eq!(published(&shop, &buyer).await[0].repeats, 1);
     }
 }
+
+#[tokio::test]
+async fn test_list_renewals_refuse_an_unresolved_publication_key_that_names_none() {
+    // The key of a list whose fate isn't known lost its end. Read as the counterparty's
+    // alone, it would hold no batch, and the list would go out as if none were unresolved
+    // (Paykit spec 8.4.1).
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let payer = w.alice_id();
+    shop.app_mut().invite(&payer).await.unwrap();
+    shop.publish_list_to(payer, offered("lno1offer"))
+        .await
+        .unwrap();
+    shop.receive(None).await.unwrap();
+    let cut = format!("lp/{}", pubky_dispatch_core::enc::b64(&payer));
+    let put = pubky_dispatch_client::app::LocalWrite::Put {
+        key: cut.into_bytes(),
+        value: vec![7; 16],
+    };
+    shop.app_mut()
+        .protocol_commit("paykit", &[put])
+        .await
+        .unwrap();
+    let error = shop.receive(None).await.unwrap_err();
+    assert!(crate::local_state::corrupt(&error), "{error:?}");
+}

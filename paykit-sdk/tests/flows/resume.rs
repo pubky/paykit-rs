@@ -3900,7 +3900,12 @@ async fn test_resume_keeps_the_message_a_proof_was_sent_under() {
         facts["d"]["attempt_id"],
         serde_json::json!(attempt_id.to_text())
     );
-    // The copy from while it was in flight, written back as a kept batch would.
+    // The copy from while it was in flight, written back with its row as a kept batch would.
+    let entry: serde_json::Value = serde_json::from_slice(&older).unwrap();
+    let obligation = entry["d"]["obligation"].as_str().unwrap();
+    let row_key = format!("jo/{obligation}/{}", attempt_id.to_text());
+    let open = crate::local_state::versioned(&wallet, serde_json::json!("open")).await;
+    crate::local_state::put(&mut wallet, &row_key, &open).await;
     wallet
         .app_mut()
         .protocol_commit(

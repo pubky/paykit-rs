@@ -407,6 +407,7 @@ impl Paykit {
         // The journal, and the facts no entry holds, whose doubts this pass may retire.
         let (journal, loose) = self.journal_and_loose_facts().await?;
         let journal: Vec<JournalEntry> = journal.into_iter().map(|(entry, _)| entry).collect();
+        self.check_journal_rows(&journal).await?;
         let journaled: HashSet<[u8; 16]> = journal
             .iter()
             .filter(|e| e.open())
@@ -1423,7 +1424,7 @@ impl Paykit {
             entry.ask_method = ask;
             entry.end_unfunded();
             entry.enter_stage(Stage::Finished);
-            batch = batch.local(self.journal_write(entry)?);
+            batch = batch.locals(self.journal_write(entry)?);
         }
         let applied = self.submit(batch).await?;
         if finished_here {
