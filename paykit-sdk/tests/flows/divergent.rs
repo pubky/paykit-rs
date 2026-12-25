@@ -1527,6 +1527,71 @@ async fn test_divergent_restore_carries_a_kept_proof_and_writes_it_once_confirme
 }
 
 #[tokio::test]
+async fn test_divergent_restore_in_place_keeps_the_pause_and_the_messages_kept_over_it() {
+    // The shop sees its record divergent after its backup, keeps the acceptance and the proof
+    // over it, and a newer write clears the view. The backup restored in place knows none of
+    // it: the record stays paused, a confirmation given before the restore included, and the
+    // messages wait for the user's confirmation (Paykit spec 6, 7.2).
+    for confirmed in [false, true] {
+        let w = World::new();
+        let base = store();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = shop_on(&w, Arc::clone(&base)).await;
+        let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+        let record = sale(&shop, &request).await.record;
+        let backup = shop.backup().await.unwrap();
+        set_divergent(&base, &shop, &record, true);
+        wallet.receive(None).await.unwrap();
+        wallet
+            .pay_request(&request, PayOptions::default())
+            .await
+            .outcome
+            .unwrap();
+        shop.receive(None).await.unwrap();
+        // The service deletes the entries the messages came in.
+        shop.app_mut().flush_cursor().await.unwrap();
+        set_divergent(&base, &shop, &record, false);
+        if confirmed {
+            confirm(&mut shop, &record).await.unwrap();
+        }
+        let kept = shop.app().protocol_scan("paykit", b"dw/").await.unwrap();
+        assert_eq!(kept.len(), 2);
+        drop(shop);
+        let mut restored = Paykit::restore(
+            w.env(&w.bob, base),
+            PaykitConfig::default(),
+            &backup,
+            Arc::clone(&w.rail) as Arc<dyn Rail>,
+            w.timer(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            restored
+                .app()
+                .protocol_scan("paykit", b"dw/")
+                .await
+                .unwrap(),
+            kept
+        );
+        for _ in 0..2 {
+            restored.receive(None).await.unwrap();
+        }
+        assert!(shown_paused(&restored, &record).await);
+        assert_eq!(
+            sale(&restored, &request).await.status,
+            PayeeStatus::Requested
+        );
+        confirm(&mut restored, &record).await.unwrap();
+        restored.receive(None).await.unwrap();
+        assert_eq!(
+            sale(&restored, &request).await.status,
+            PayeeStatus::ProofReceived
+        );
+    }
+}
+
+#[tokio::test]
 async fn test_divergent_placed_write_stays_placed_through_a_restore_and_a_resend() {
     let w = World::new();
     let (_base, mut shop, mut wallet, request, record) = kept_at_the_shop(&w).await;

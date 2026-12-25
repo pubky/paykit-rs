@@ -2580,6 +2580,10 @@ pub(crate) fn restore_paykit_layer(
 ///   "Blocked counterparties");
 /// - every block of its own the list doesn't show yet, which the restored app writes
 ///   again (Paykit spec 8.1);
+/// - every pause of a record it saw divergent, unconfirmed as the backup's come back, and
+///   the messages it keeps over one, which wait for the user's confirmation (Paykit spec 6,
+///   "Divergent records"): a newer write may have cleared the view since, and the entries
+///   those messages came in may be gone;
 /// - the payee app records it has seen, merged with the backup's as one set, so a record
 ///   older than one seen, or one side of a conflict either saw, is never used again (Dispatch
 ///   spec 4.2);
@@ -2650,6 +2654,29 @@ fn keep_installation_stops(
                     || key.as_slice() == approval.as_bytes())
         });
         writes.push(LocalWrite::Put { key: at, value });
+    }
+    for (at, value) in restoring
+        .previous_local_scan(key::DIVERGENT.as_bytes())
+        .map_err(|_| "the installation's marks of divergent records cannot be read")?
+    {
+        let mark = state::restored::<crate::divergent::DivergentMark>(&at, &value, binder)
+            .map_err(|_| "the installation holds a divergent record's mark that doesn't verify")?;
+        if !written(writes, &at) {
+            let value = state::encode(&mark.restored())
+                .map_err(|_| "a divergent record's mark cannot be retained")?;
+            writes.push(LocalWrite::Put { key: at, value });
+        }
+    }
+    for (at, value) in restoring
+        .previous_local_scan(key::DIVERGENT_WRITES.as_bytes())
+        .map_err(|_| "the installation's messages over divergent records cannot be read")?
+    {
+        state::restored::<crate::divergent::DivergentWrite>(&at, &value, binder).map_err(|_| {
+            "the installation holds a message over a divergent record that doesn't verify"
+        })?;
+        if !written(writes, &at) {
+            writes.push(LocalWrite::Put { key: at, value });
+        }
     }
     for (at, value) in restoring
         .previous_local_scan(key::HELD_ANSWERS.as_bytes())

@@ -33,6 +33,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   again by each later `resume_payments`, which writes its outcome and sends its proof
   once it ends, where the payment method's history survives a restore. Before, only
   another `reconcile` asked (Paykit spec 7.2).
+- A backup restored in place keeps the pause of each record the installation saw
+  divergent, and the messages it kept over one, which wait for the user's
+  confirmation (Paykit spec 6). Before, they were gone.
 
 ## [0.2.0-rc9] - 2026-12-25
 
