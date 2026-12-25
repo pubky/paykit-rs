@@ -4084,6 +4084,29 @@ impl Paykit {
         answered
     }
 
+    /// Read the recurring request's record at `target` again before an acceptance judged on
+    /// `record` is written over it.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::NotNow`] for a copy older than the one read: the request stays bound to its
+    /// signed hash, and the call made again starts from the fresh copy (Paykit spec 8.1). A
+    /// read that fails, or a record that doesn't read.
+    async fn read_before_acceptance(
+        &mut self,
+        target: &ActivityTarget,
+        record: &ActivityRecord,
+    ) -> Result<()> {
+        let fresh = on_heap(|| self.current_period_activity(target, None)).await?;
+        if !matches!(fresh, Some(ref current) if current.to_json()? == record.to_json()?) {
+            return Err(Refusal::NotNow(crate::NotNowReason::ReadAgain(
+                "the subscription changed since it was read: answer the current one",
+            ))
+            .into());
+        }
+        Ok(())
+    }
+
     /// Record the answer in the request record and queue its message, in one batch: the ID of
     /// the message, with its delivery unless it is held.
     async fn record_answer(
@@ -4137,8 +4160,16 @@ impl Paykit {
             let record_key = self.activity_key(&target)?;
             // An acceptance by hand of a request whose record is paused as divergent, or whose
             // kept messages wait, waits for the user's confirmation: the payee may have
-            // cancelled it (Paykit spec 6). Refused naming the record, nothing recorded.
+            // cancelled it (Paykit spec 6). Refused naming the record, nothing recorded. After a
+            // provider loss only a read shows it divergent, and the acceptance would write over
+            // that: it is read first. One under an Allowance reads it below, in every case.
+            let read = if allowance.is_none() && self.lost_a_provider() {
+                self.read_before_acceptance(&target, &record).await
+            } else {
+                Ok(())
+            };
             Box::pin(self.refuse_while_paused(&[record_key])).await?;
+            read?;
             end_hold = self
                 .pass_hold(
                     &record_key,
@@ -4157,17 +4188,9 @@ impl Paykit {
             return Err(self.expired_answer(&target, answer, None).await?);
         }
         let funding = if let Some(key) = allowance {
-            let fresh = on_heap(|| self.current_period_activity(&target, None)).await?;
+            self.read_before_acceptance(&target, &record).await?;
             let request_key = self.activity_key(&target)?;
             let held = self.app.shared_record(&request_key).await?;
-            // A copy older than the fresh one: the request stays bound to its signed hash, and
-            // the call made again starts from the fresh copy, so it waits (Paykit spec 8.1).
-            if !matches!(fresh, Some(ref current) if current.to_json()? == record.to_json()?) {
-                return Err(Refusal::NotNow(crate::NotNowReason::ReadAgain(
-                    "the subscription changed since it was read: answer the current one",
-                ))
-                .into());
-            }
             // A held write not authenticated, or one nothing dates, lasts until a write the
             // app takes replaces it: automatic acceptance only, so the user may accept by hand.
             if !held.is_some_and(|r| r.authenticated && !r.doubtful) {
