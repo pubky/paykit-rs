@@ -572,7 +572,8 @@ impl Paykit {
     /// Look up what the payment of `request`, of its Billing Period `period`, or without a
     /// request may need of `payee`, for a call that makes requests of its own to the user's
     /// Dispatch before it pays, so that they are made once ([`Paykit::payee_turn`]). It
-    /// refuses nothing: the payment judges everything itself, and asks for what it lacks.
+    /// refuses nothing: the payment judges everything itself, a period of a one-time request
+    /// included, and asks for what it lacks.
     ///
     /// # Errors
     ///
@@ -593,6 +594,9 @@ impl Paykit {
             let Some((_, body)) = record.as_ref().and_then(request_of) else {
                 return Ok(());
             };
+            if period.is_some() && !body.is_recurring() {
+                return Ok(());
+            }
             own_endpoints = matches!(body.destination, RequestDestination::Endpoints(_))
                 || match period {
                     Some(period) => needs_period_destination(body, *period)?,

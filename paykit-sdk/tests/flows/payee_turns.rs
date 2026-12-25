@@ -1340,6 +1340,32 @@ async fn test_payee_turns_look_up_of_another_payee_leaves_the_one_the_host_is_to
     assert_eq!(p.wallet.take_look_ups().len(), 1);
 }
 
+/// A Billing Period named for a one-time request is the caller's mistake. The look-up before the
+/// payment leaves the answer to it and asks bob for nothing.
+#[tokio::test]
+async fn test_payee_turns_period_of_a_one_time_request_is_the_payments_to_refuse() {
+    let mut p = Payer::new().await;
+    let (bob, request) = (p.w.bob_id(), p.request);
+    let paying = p.wallet.payee_turn(PayeeLookUp::default(), move |app| {
+        Box::pin(async move {
+            let (period, options) = (january(), PayOptions::default());
+            app.look_payee_up(&bob, Some(&request), Some(&period), &options)
+                .await?;
+            app.pay_period(&request, &period, options).await.outcome
+        })
+    });
+    let PayeeTurn::Done(told) = paying.await else {
+        panic!("the turn asks");
+    };
+    let refused = told.unwrap_err();
+    assert!(
+        matches!(refused.refusal(), Some(Refusal::Usage(_))),
+        "{refused:?}"
+    );
+    assert!(p.servers.asked().is_empty());
+    p.unpaid().await;
+}
+
 /// Bob's Dispatch answers an earlier look-up while a later one still runs: the later began under
 /// a newer document, or 10 minutes after the earlier. The answer removes the shop, and nothing
 /// is paid to it.

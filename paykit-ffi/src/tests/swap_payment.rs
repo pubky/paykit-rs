@@ -13,10 +13,10 @@ use crate::swap::{deadline_between, funding_deadline_ms, quote_of};
 use crate::swap_payment::settled;
 use crate::swap_requests::may_lack;
 use crate::{
-    swap_payment_outcome, NativeWallet, PaymentDecision, PaymentEntry, PaymentOptions,
-    PaymentOutcome, PaymentStage, SwapFacts, SwapFunding, SwapHeldKind, SwapLockup, SwapPayment,
-    SwapPaymentOutcome, SwapRecordRead, SwapSent, SwapSpend, SwapWrite, WalletError, WalletHost,
-    WalletScopes,
+    swap_payment_outcome, BillingPeriod, NativeWallet, PaymentDecision, PaymentEntry,
+    PaymentOptions, PaymentOutcome, PaymentStage, SwapFacts, SwapFunding, SwapHeldKind, SwapLockup,
+    SwapPayment, SwapPaymentOutcome, SwapRecordRead, SwapSent, SwapSpend, SwapWrite, WalletError,
+    WalletHost, WalletScopes,
 };
 use paykit_lib::{
     Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
@@ -1733,6 +1733,44 @@ async fn opens_moving(world: &World, quoted: &str, moves: &str) -> Res<bool> {
     .await?;
     assert_eq!(buyer.account.calls.load(Ordering::SeqCst), 0);
     Ok(opened.attempt.is_some())
+}
+
+/// A Billing Period named for a one-time request is the caller's mistake, and answered as one,
+/// not as a store that doesn't read.
+#[test]
+fn test_swap_payment_of_a_period_of_a_one_time_request_is_a_usage_error() {
+    run(Backend::Scripted, async |world: &World| {
+        let mut buyer = buyer(world, Dir::Reverse).await?;
+        // The payee's servers name where to pay, so they are looked up before the payment.
+        let draft = RequestDraft::new(
+            PaymentAmount {
+                asset: Asset::new("btc")?,
+                value: Decimal::new("0.0002")?,
+            },
+            PaymentReference::new("one-time")?,
+            RequestDestination::Any,
+        );
+        let owner = world.identity("buyer")?.public();
+        let sent = Box::pin(buyer.shop.send_request(owner, draft)).await?;
+        receive(&buyer.wallet, 0).await?;
+        let payment = SwapPayment::Period {
+            id: sent.request.ok_or("missing request")?.into(),
+            period: BillingPeriod {
+                starts_at: 0,
+                ends_at: world.now_ms(),
+            },
+            options: PaymentOptions::default(),
+        };
+        let opening = buyer.wallet.swap_open_payment(buyer.frame()?, payment);
+        let opened = Box::pin(opening).await?;
+        assert!(opened.attempt.is_none());
+        let PaymentDecision::Error { error } = opened.result.decision else {
+            return Err("the period was taken".into());
+        };
+        let failure = error.failure().ok_or("no failure")?;
+        assert_eq!(failure.code(), "usage");
+        Ok(())
+    });
 }
 
 #[test]
