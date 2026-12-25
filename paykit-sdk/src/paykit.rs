@@ -2202,6 +2202,8 @@ impl Paykit {
         let mut last_read = report.clone();
         last_read.events.clear();
         self.last_read = Some(last_read);
+        // Known once this read's own pass over the lists ends, which it may not reach.
+        self.lists_left = false;
         self.feed_reads.key_awaited = report
             .events
             .iter()
