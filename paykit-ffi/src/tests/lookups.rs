@@ -1226,8 +1226,9 @@ fn test_lookups_flush_waits_for_no_message_that_begins_later() {
     run(Backend::Service, flush_waits_for_no_later_send);
 }
 
-/// The user writes to the very contact a received message has looked up: the message goes in a
-/// task of its own beside the look-up's, and both take the answer of one request.
+/// The user writes to the very contact a received message has looked up. The call answers while
+/// the look-up is still open, the message goes in a task of its own beside the look-up's, and
+/// both take the answer of one request.
 async fn send_goes_beside_the_look_up(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
@@ -1236,7 +1237,8 @@ async fn send_goes_beside_the_look_up(world: &World) -> TestResult {
     Box::pin(looked_up(&mut sellers[0], &wallet, &homes, 1)).await?;
     let look_up = wallet.senders.under_way();
     assert_eq!(look_up.len(), 2, "the look-up's task and its request's");
-    let asking = ask(&wallet, sellers[0].identity(), "beside");
+    let sent = soon(ask(&wallet, sellers[0].identity(), "beside")).await??;
+    assert_eq!(sent.delivery, super::QUEUED);
     soon(async {
         while wallet.senders.under_way().len() < 4 {
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -1244,11 +1246,11 @@ async fn send_goes_beside_the_look_up(world: &World) -> TestResult {
     })
     .await;
     homes.asked(1).await;
+    let mut told = Box::pin(delivered(&wallet, sent.msg_id));
+    assert!(!ended(&mut told).await);
     homes.gate.add_permits(1);
     all_ended(look_up).await;
-    let sent = soon(asking).await??.delivery;
-    let accepted = matches!(sent, MessageDelivery::Accepted { .. });
-    assert!(accepted, "{sent:?}");
+    soon(told).await?;
     homes.asked(1).await;
     wallet.shutdown().await?;
     Ok(())

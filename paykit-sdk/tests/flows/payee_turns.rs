@@ -9,9 +9,10 @@ use futures_util::FutureExt;
 use paykit_lib::bodies::{PrivatePaymentList, RequestDestination};
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
-    AllowanceRole, AppScopes, AttemptId, CommitOutcome, HeldForUserReason, NotNowReason,
-    PayOptions, PayOutcome, PayResult, PayeeAsk, PayeeLookUp, PayeeTurn, Paykit, PaykitConfig,
-    PaymentMode, PeriodPrice, Refusal, RequestRef, SentAllowance, Stage, Timer, IDENTITY_GRACE_MS,
+    AllowanceRole, AllowanceStatus, AppScopes, AttemptId, CommitOutcome, HeldForUserReason,
+    NotNowReason, PayOptions, PayOutcome, PayResult, PayeeAsk, PayeeLookUp, PayeeTurn, Paykit,
+    PaykitConfig, PaymentMode, PeriodPrice, Refusal, RequestRef, SentAllowance, Stage, Timer,
+    IDENTITY_GRACE_MS,
 };
 use pubky_dispatch_client::app::{AppEvent, HomeserverReader, UserConfirmed, DOC_CACHE_MS};
 use pubky_dispatch_client::clock::{Clock, TestClock};
@@ -553,11 +554,16 @@ async fn proposing(
     turn.await
 }
 
+/// An app of bob's that takes proposals joins.
+async fn takes_proposals(w: &World) {
+    let takes = AppScopes::new().request().allowance().build().unwrap();
+    drop(w.join(&w.bob, "shop", takes).await);
+}
+
 /// Alice's wallet with `scopes` on `store`, which holds a fresh copy of bob's `identity.json`. An
 /// app of bob's takes the proposals.
 async fn proposer(w: &World, scopes: AppScopes, store: Arc<dyn StateStore>) -> Paykit {
-    let takes = AppScopes::new().request().allowance().build().unwrap();
-    drop(w.join(&w.bob, "shop", takes).await);
+    takes_proposals(w).await;
     let scopes = scopes.build().unwrap();
     let config = PaykitConfig::default();
     let mut wallet = w.join_with(&w.alice, "wallet", scopes, config, store).await;
@@ -576,6 +582,25 @@ fn lacks_allowance(turn: PayeeTurn<paykit_sdk::Result<SentAllowance>>) -> bool {
     matches!(refused.refusal(), Some(Refusal::ScopeMissing(scope)) if scope == "paykit_allowance")
 }
 
+/// `turn` asks for bob, and the proposal goes on from there to its end: the only one `wallet`
+/// holds.
+async fn proposes_once(
+    w: &World,
+    wallet: &mut Paykit,
+    turn: PayeeTurn<paykit_sdk::Result<SentAllowance>>,
+) {
+    let PayeeTurn::Ask(ask) = turn else {
+        panic!("the turn asks for bob");
+    };
+    let sent = proposed(w, wallet, ask.ask().await).await.unwrap();
+    let held = wallet.allowances().await.unwrap();
+    let [view] = held.entries.as_slice() else {
+        panic!("{held:?}");
+    };
+    assert_eq!(view.record, sent.record);
+    assert_eq!(view.status, AllowanceStatus::Proposed);
+}
+
 /// A proposal goes by the certificate its own read takes (Dispatch spec 3.2). With a renewal
 /// that brings the scope, a wallet restored from an earlier backup looks bob up in that call.
 /// One that only hasn't read since has the new scope's records to list first, and looks him up
@@ -587,9 +612,10 @@ async fn test_payee_turns_proposal_goes_by_the_certificate_its_read_takes() {
     let with = || AppScopes::new().pay().allowance();
 
     let w = World::new();
+    takes_proposals(&w).await;
     let (mut wallet, _) = restored_wallet(&w, without(), Some(with())).await;
     let turn = proposing(&w, &mut wallet, PayeeLookUp::default()).await;
-    assert!(matches!(turn, PayeeTurn::Ask(_)));
+    proposes_once(&w, &mut wallet, turn).await;
 
     let w = World::new();
     let mut wallet = proposer(&w, without(), store()).await;
@@ -604,7 +630,7 @@ async fn test_payee_turns_proposal_goes_by_the_certificate_its_read_takes() {
     let unlisted = Some(&Refusal::NotNow(NotNowReason::RecordsNotListed));
     assert_eq!(waits.refusal(), unlisted);
     let turn = proposing(&w, &mut wallet, PayeeLookUp::default()).await;
-    assert!(matches!(turn, PayeeTurn::Ask(_)));
+    proposes_once(&w, &mut wallet, turn).await;
 
     let w = World::new();
     let (mut wallet, _) = restored_wallet(&w, with(), Some(without())).await;
