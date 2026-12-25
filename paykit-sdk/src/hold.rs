@@ -1437,10 +1437,14 @@ impl Paykit {
         let Some(PayerPass::Sealed(before)) = self.payer_pass().await? else {
             return Ok(false);
         };
-        let sealed = self.sealed_payer_records().await?;
-        Ok(before
-            .iter()
-            .any(|record| sealed.binary_search(record).is_err()))
+        // Those records alone: a host asks after each receive, for as long as a key is missing.
+        for record in &before {
+            let held = self.app.shared_record(record).await?;
+            if !held.is_some_and(|held| awaits_key(&held.content)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The keys of the payer's activity records that wait for a scope key ([`awaits_key`]), in

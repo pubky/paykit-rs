@@ -441,6 +441,27 @@ async fn test_finish_reconcile_unresolved_payment_ends_and_stays_held() {
 }
 
 #[tokio::test]
+async fn test_finish_reconcile_lists_an_open_payment_of_the_backup_as_doubtful() {
+    // A payment the backup shows open, which the method still reports running: the report
+    // lists it as one that may be paid, as it lists one made after the backup.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let open = wallet.pay_request(&request, PayOptions::default()).await;
+    let attempt = pending(open.outcome);
+    let backup = wallet.backup().await.unwrap();
+    drop(wallet);
+    let mut app = restore_on(&w, &backup, store()).await;
+    app.receive(None).await.unwrap();
+    let report = finished(&mut app).await;
+    let listed: Vec<_> = report.doubtful.iter().flat_map(|d| &d.attempts).collect();
+    assert_eq!(listed, [&attempt], "{report:?}");
+}
+
+#[tokio::test]
 async fn test_finish_reconcile_payment_the_method_cannot_answer_for_holds_only_itself() {
     // Alice pays bob after her backup, and her phone is lost before the outcome is written.
     // On the new one the method can't yet say what became of that payment, as while its node
@@ -1133,6 +1154,44 @@ async fn test_finish_reconcile_reads_a_record_once_its_key_comes() {
         .find(|sale| sale.request_hash == Some(first.request_hash));
     assert!(sale.is_some_and(|s| s.attempt_id.is_some()), "{sales:?}");
     assert_eq!(done(app.finish_reconcile().await.unwrap()), None);
+}
+
+#[tokio::test]
+async fn test_finish_reconcile_after_each_receive_reports_a_payment_whose_key_comes_later() {
+    // The host calls the finish after each receive, also once it answered `Done`, as the guide
+    // says. While the key is missing such a call sends and writes nothing. The call after the
+    // receive that brings the key reports the payment, and the ones after it do nothing again
+    // (Paykit spec 7.2, 7.3).
+    let w = World::new();
+    let (mut app, mut shop, [first, _]) =
+        restored_beside_a_record_awaiting_its_key(&w, Sealed::PaidAfterBackup, false).await;
+    done(finish_after_receives(&mut app).await);
+    for _ in 0..3 {
+        app.receive(None).await.unwrap();
+        let requests = w.router.log().len();
+        assert_eq!(done(app.finish_reconcile().await.unwrap()), None);
+        assert_eq!(w.router.log().len(), requests);
+    }
+    let cert = app.app().cert().clone();
+    crate::unrequested::store_bundle(&w, app.app_id(), &cert);
+    let mut reports = Vec::new();
+    for _ in 0..4 {
+        app.receive(None).await.unwrap();
+        reports.extend(done(app.finish_reconcile().await.unwrap()));
+        app.flush().await.unwrap();
+    }
+    assert!(
+        matches!(reports.as_slice(), [report]
+            if matches!(report.resolved.as_slice(), [PayOutcome::Paid { .. }])),
+        "{reports:?}"
+    );
+    shop.receive(None).await.unwrap();
+    let sales = shop.payee_activity().await.unwrap();
+    let sale = sales
+        .iter()
+        .find(|sale| sale.request_hash == Some(first.request_hash));
+    assert!(sale.is_some_and(|s| s.attempt_id.is_some()), "{sales:?}");
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
 }
 
 #[tokio::test]

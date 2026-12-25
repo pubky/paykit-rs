@@ -97,7 +97,9 @@
 //!
 //! **Restore.** A backup carries the marks and the kept writes. A restore installs every
 //! mark unconfirmed, a confirmation given before it included: the restored app pauses each
-//! record it had seen divergent until its user confirms again. A `missed` item changes no
+//! record it had seen divergent until its user confirms again. A restore in place keeps the
+//! marks and the kept writes of the installation it replaces the same way, beside the
+//! backup's (`protocol::keep_installation_stops`). A `missed` item changes no
 //! mark: it loses inbox entries, not the records' views, which the listing after it reads
 //! again.
 //!

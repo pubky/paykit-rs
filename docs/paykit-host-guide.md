@@ -696,7 +696,8 @@ A backup restored in place, into the store of the installation it came from, kee
 what that installation still holds that stops a payment or records the payment
 method's answer: a cancellation or an Allowance end not yet recorded, an Allowance
 removed from the consent list, an answer held back, a block not yet in the deny
-list, the newest payee records seen, a list held over an unreadable record, and
+list, the newest payee records seen, the pause over a divergent record and the
+messages kept over it, a list held over an unreadable record, and
 each attempt's payment-method proof or failure (`jf/`). An attempt that ended
 there after the backup, since no payment was started or the user resolved it, stays
 ended; an end that isn't sure stays in doubt. Those method facts are
@@ -715,6 +716,10 @@ app's hold then reaches as far as the later of the two sides', and no answer giv
 before the restore counts: each request it covers and each Allowance on the consent
 list waits until the user lets it go on again, also after a clean restore (Paykit
 spec 7.2).
+
+A receipt that installation sent with no answer yet may have been delivered or not.
+The restored app sends none by itself and tells the host once, with
+`NoticeKind::PossiblyDelivered`.
 
 Every restore, in place or into a new store, installs the seen marks the backup
 carries in place of the store's own (Dispatch spec 12.4 "Seen marks"). When some
@@ -853,15 +858,17 @@ own part, that one's through `App::end_reconcile_for` or
 restore-held messages aren't settled by the finish: a later `receive` decides
 them.
 
-Keep calling `finish_reconcile` after each `receive` until it answers `Done`,
-even if reconcile mode has ended. If the app stopped between the end and the
-call's last write, new payments may still wait for that `Done`
-(`RecoveryReason::PayerPassOwed`).
-After that it does nothing while there is nothing to do: call it at every
-start, after the first `receive`, and once more when the app is given
-`paykit_pay` later. It never reads the feed or lists the records itself:
-`receive` does. Once those reads are done it reconciles as `reconcile` does,
-then answers:
+Call `finish_reconcile` after each `receive`, always: also once it has answered
+`Done`, and in an app that was never restored. The host then keeps no state of
+its own about a restore, and misses none of what a call can still have to do
+after a `Done`: a payment record whose key comes later (below), an app given
+`paykit_pay` later, or an app that stopped between the end of reconcile mode and
+the call's last write, whose new payments wait for the next `Done`
+(`RecoveryReason::PayerPassOwed`). With nothing due a call sends no request and
+writes nothing: it reads the events not acknowledged yet, two marks, and each
+record that still waits for its key, from the app's own store. It never reads
+the feed or lists the records itself: `receive` does. Once those reads are done
+it reconciles as `reconcile` does, then answers:
 
 - `Done`: Paykit's part of reconcile mode is over, or there was nothing to
   finish. Ask nothing. Payments the restore left in doubt don't hold it: from
@@ -896,9 +903,11 @@ payment of that request, by hand too, is refused as
 `NotNowReason::ValueAwaitsKey`, since the record may show it paid. Once the
 signer has stored the key, the record opens at the next `receive`. The first
 finish after that reconciles again: a payment made after the backup, which only
-that record names, is reported and its proof sent. That is why the finish is
-called at every start. Until then nothing needs the user, and a key that never
-comes leaves that one request unpaid through Paykit.
+that record names, is reported and its proof sent. No `receive` or resume does
+that, which is why the finish is called after each `receive`, also after `Done`:
+a host that stops calling it leaves the payee without the proof of a payment
+made, until its next finish or `reconcile`. Until the key comes nothing needs the
+user, and a key that never comes leaves that one request unpaid through Paykit.
 
 Each call answers from state only: a `Later` stays the answer until the state
 changes. `Refusal::NotNow` (`RetryLater` in the bindings) means that this app's
@@ -1760,7 +1769,7 @@ The copy that goes on publishes its Private Payment Lists again, as after any re
 
 This is for Rust hosts, such as a payment server whose database went back to an earlier copy. What the app did after that copy looks to a load like another copy's work, and pauses it. When the host knows that its own store went back, and that no other instance of the app runs, it opens the store once with `Paykit::restore_from_store` (`Paykit::restore_from_store_with_protocols` for an app with other protocols) instead of `Paykit::load`. It takes the same arguments as the load, needs no backup and keeps the App ID (Dispatch spec 12.4). It ends a pause too, so a server that finds itself paused after such a change shuts the app down and opens it this way.
 
-It then goes as any restore: `receive`, and `finish_reconcile` until it answers `Done`, which finds the payments made since that copy on their claims. Nothing is paid before that. On an error the store has lost nothing it held, though the restore itself may be done by then: call it again. Later starts use `Paykit::load`. Never call it at every start, nor while another instance may run: two copies would take over from each other.
+It then goes as any restore: `finish_reconcile` after each `receive`, which finds the payments made since that copy on their claims. Nothing is paid before its first `Done`. On an error the store has lost nothing it held, though the restore itself may be done by then: call it again. Later starts use `Paykit::load`. Never call it at every start, nor while another instance may run: two copies would take over from each other.
 
 ### Stores and backups of another version
 
@@ -1816,7 +1825,7 @@ When the Dispatch loses an account's data for good, or shows data that contradic
 2. While it answers a loss, offer the start: in a pop-up the user can close, and in the app's settings. Remove both once it answers nothing. Meanwhile fund no swap. The device that funded an open one claims or refunds it as while the Dispatch can't be reached, and goes on raising the fee of a claim or refund already sent (swap spec 6, 9.2).
 3. When the user taps it, call `WalletHost.startAccountAgain(identitySecret, signerId, dispatchOrigin, loss)`, with the signer ID saved in the wallet's backup, the Dispatch address the app sets identities up at and the `AccountLoss` as it came. The tap is the confirmation: ask nothing more, and never call it without one.
 4. Save the `signerId` it returns, and show its `cutOff` and `recordsReplaced`, as after a restore of the signer ("Replacing the signer").
-5. Call `receive`, and `finishReconciliation` after each one until it answers `Done`; in a wallet that runs `swap`, `finishSwapReconciliation` too. Then ask `accountLoss()` again.
+5. Call `receive`, and `finishReconciliation` after each one, as always; in a wallet that runs `swap`, `finishSwapReconciliation` too, until it answers `Done`. Then ask `accountLoss()` again.
 
 It works from whatever the device holds, a new phone with only the wallet's backup and the identity key included, and where the public `identity.json` or the signer's backup is missing. On a new phone with the wallet's backup, restore the wallet first, so that `accountLoss()` can answer.
 
