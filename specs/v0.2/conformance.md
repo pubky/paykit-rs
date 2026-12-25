@@ -580,6 +580,17 @@ A payer app makes no automatic payment to a payee, by its own policy or under an
 
 A payer app sends at most one response, an acceptance or a rejection, to a request, and only while the request record holds neither a response nor a cancellation: after an acceptance it may cancel, after a rejection it neither accepts nor cancels, and after a cancellation it sends no response; it judges this from the request record, so a response another own app recorded counts, and sends none while its copy may lack that record or can't open it (Section 8.1, Rejecting and cancelling).
 
+### An answer not recorded yet
+
+The app that took its user's rejection, or cancellation of a one-time request, pays and accepts nothing automatically on that request until the request record settles it (Section 8.1, Rejecting and cancelling). Required runtime case: the user of an executor rejects a one-time request that the Allowance covers, the batch gets no answer, another own app then writes the request record, and the kept batch is refused.
+
+- The executor makes no automatic payment of the request, whether or not it read its feed since, after a restart, and after a restore from a backup made meanwhile.
+- The request stays open and is shown as one paid only by hand. Its user can pay it or reject it again, and either one settles the kept answer once it is recorded.
+- An automatic attempt whose own batch had no answer yet, and which applies just before the rejection's batch goes, so that the rejection is refused over the claim, whether before its call ends or later, is never handed off and is written `failed`.
+- The same holds for the cancellation of a one-time request, and for the rejection of a recurring request, which the executor doesn't accept meanwhile.
+- An automatic acceptance of a recurring request whose own batch had no answer yet, and which applies just before the rejection's batch goes, so that the rejection is refused, whether before its call ends or later, doesn't settle the rejection: the executor pays no Billing Period of it automatically until its user cancels the subscription. An acceptance by hand settles it.
+- A rejection refused before its call ends, with no automatic attempt or acceptance of the app's own ahead of it, keeps nothing: the user is told, and the request is paid automatically as before.
+
 ### Cancelling a subscription while a payment is under way
 
 A payer's cancellation of a recurring request goes also while a listed Billing Period has an open or `unknown` attempt, no attempt built before it applies after it, and an attempt it crosses is resolved as any other (Section 8.1, Messages that cross; Section 8.2, Attempted periods and Ending; wire 4.8, 5.3). Required cases, each pair one that goes and one that doesn't:
