@@ -12800,6 +12800,7 @@ mod tests {
                                 if !crate::journal::members_hold(&crate::journal::EntryMembers {
                                     stage: Some(stage),
                                     proof,
+                                    proof_sent: proof_msg_id.flatten().is_some(),
                                     failed_by_method: ask_again && method_failed,
                                     ask_method: ask_again && !method_failed,
                                     failed_before_call,
