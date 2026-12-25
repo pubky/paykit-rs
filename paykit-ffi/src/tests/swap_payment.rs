@@ -1341,14 +1341,9 @@ fn opened_again(requested: bool) {
         }
         world.advance_ms(VALID_MS);
         assert!(in_progress(open().await??));
-        let waiting = buyer.wallet.payments().await?.into_iter();
-        let waiting = waiting.filter(|payment| payment.commit_pending);
-        assert_eq!(
-            waiting
-                .map(|payment| payment.attempt_id)
-                .collect::<Vec<_>>(),
-            [attempt.clone()]
-        );
+        let payments = buyer.wallet.payments().await?;
+        let waiting = payments.iter().filter(|payment| payment.commit_pending);
+        assert!(waiting.map(|payment| &payment.attempt_id).eq([&attempt]));
         assert_eq!(ended(buyer.fail(&attempt).await)?, ("unfunded", "failed"));
         assert!(refuses_the_quote(open().await?));
         Ok(())
