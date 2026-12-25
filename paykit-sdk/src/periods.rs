@@ -683,18 +683,7 @@ impl Paykit {
         let held = match read {
             // Not here: what that says of a payment is judged where one is planned
             // ([`Paykit::absent`]).
-            RecordRead::Fresh(held) if held.content == RecordContent::Deleted => {
-                return Ok(Ok(None))
-            }
-            RecordRead::Kept {
-                reason: KeptReason::NotFound,
-                record,
-            } if record
-                .as_ref()
-                .is_none_or(|held| held.content == RecordContent::Deleted) =>
-            {
-                return Ok(Ok(None))
-            }
+            read if crate::history::shows_none(&read) => return Ok(Ok(None)),
             RecordRead::Fresh(held) => held,
             RecordRead::Kept {
                 reason:
@@ -955,6 +944,7 @@ impl Paykit {
             // uploads can leave: the client builds the next write on that one, which this
             // app hasn't read, and may hold a receipt (Dispatch spec 12.6 step 3).
             match self.app.read_record_fresh(&into.record_target()).await? {
+                read if crate::history::shows_none(&read) => {}
                 RecordRead::Fresh(_)
                 | RecordRead::Kept {
                     reason:
@@ -1580,6 +1570,12 @@ impl Paykit {
         {
             return Err(Refusal::ManualOnly.into());
         }
+        // The user's rejection, not recorded, over an acceptance under an Allowance: the
+        // subscription's periods are paid by hand (Paykit spec 8.1, "An answer not recorded
+        // yet").
+        if automatic && self.keeps_unrecorded_answer(&record_key, &record).await? {
+            return Err(Refusal::HeldForUser(crate::HeldForUserReason::HeldFromAutomatic).into());
+        }
         if automatic
             && held_period
                 .as_ref()
@@ -2061,14 +2057,8 @@ impl Paykit {
         } else {
             (paid.details.clone(), options.selected_period_rate())
         };
-        let pricing = Pricing::of_request(
-            &body.amount,
-            paid.request,
-            Some(paid.period),
-            body.conversion.as_ref(),
-            paid.by,
-        )
-        .unanswered(paid.unanswered);
+        let pricing = Pricing::of_request(body, paid.request, Some(paid.period), paid.by)
+            .unanswered(paid.unanswered);
         if !matches!(
             body.conversion,
             Some(paykit_lib::bodies::Conversion::PerPeriod)
@@ -2252,7 +2242,7 @@ mod not_open_tests {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use serde_json::json;
 
     use paykit_lib::Label;
@@ -2278,7 +2268,7 @@ mod tests {
     }
 
     /// A monthly usd request from 2026-01-31, with `conversion` as its conversion terms.
-    fn monthly(conversion: Option<serde_json::Value>) -> PaymentRequest {
+    pub(crate) fn monthly(conversion: Option<serde_json::Value>) -> PaymentRequest {
         let mut body = json!({
             "amount": { "asset": "usd", "value": "10" },
             "payment_reference": "plan-1",

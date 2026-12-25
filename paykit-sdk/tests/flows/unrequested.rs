@@ -1959,12 +1959,19 @@ async fn test_unrequested_proof_of_a_settlement_seen_not_credited_again_after_lo
     )
     .unwrap();
     shop.receive(None).await.unwrap();
+    // The settlement's mark names this payment, whose record may have been moved before the loss:
+    // it is credited already, and its proof opens no record and isn't kept (Paykit spec 6.1).
+    assert!(shop.app().shared_record(&key).await.unwrap().is_none());
+    assert!(crate::stored::kept(&shop, "pr/").await.is_empty());
     let confirmed = ReceiptDetails::new().with_maybe_credited_confirmed(UserConfirmed::new());
-    assert_eq!(shop.confirm_payment(&key).await.unwrap(), None);
-    assert_eq!(
-        shop.confirm_payment_with(&key, confirmed).await.unwrap(),
-        None
-    );
+    for refused in [
+        shop.confirm_payment(&key).await.unwrap_err(),
+        shop.confirm_payment_with(&key, confirmed)
+            .await
+            .unwrap_err(),
+    ] {
+        assert_eq!(refused.refusal(), Some(&Refusal::NotFound));
+    }
     let retained = shop.retained_payee_receipts().await.unwrap();
     assert_eq!(retained.len(), 1);
     assert_eq!(retained[0].receipt.message().msg_id, first_receipt);

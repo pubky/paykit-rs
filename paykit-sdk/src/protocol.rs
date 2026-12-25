@@ -63,7 +63,7 @@ use crate::pay::ListAsk;
 use crate::rail::Rail;
 use crate::receive::{self, Fail, QueuedAnswer};
 use crate::records::KeptMessage;
-use crate::requests::OwnCancellation;
+use crate::requests::{AnswerNotRecorded, OwnCancellation};
 use crate::short_list::ShortList;
 use crate::state::{self, key, StateKey};
 
@@ -1738,6 +1738,14 @@ pub(crate) fn restore_paykit_layer(
                 writes.push(LocalWrite::Put { key, value });
                 continue;
             }
+            // Judged by the request record too, once listed
+            // ([`crate::Paykit::drop_settled_answers`]).
+            StateKey::AnswerNotRecorded(_) => {
+                state::restored::<AnswerNotRecorded>(&key, &value, &binder)
+                    .map_err(|_| unread())?;
+                writes.push(LocalWrite::Put { key, value });
+                continue;
+            }
             StateKey::PendingRetirement(record) => {
                 let end =
                     state::restored::<crate::allowances::PendingRetirement>(&key, &value, &binder)
@@ -2611,8 +2619,9 @@ pub(crate) fn restore_paykit_layer(
 ///
 /// - every stop it keeps: a payee's cancellation not yet placed in its request record
 ///   (Paykit spec 8.1), a counterparty's Allowance end not yet placed in its record
-///   (Paykit spec 8.3) and its user's cancellation of a subscription, not recorded yet
-///   (Paykit spec 8.2);
+///   (Paykit spec 8.3), its user's cancellation of a subscription, not recorded yet
+///   (Paykit spec 8.2), and its user's rejection, or cancellation of a one-time request, not
+///   recorded yet (Paykit spec 8.1);
 /// - every Allowance it removed from its consent list, which stays removed for good (the
 ///   consent list, Paykit spec 8.3);
 /// - every answer it holds back, a rejection or a cancellation, marked restored as the
@@ -2642,16 +2651,24 @@ fn keep_installation_stops(
             .iter()
             .any(|w| matches!(w, LocalWrite::Put { key, .. } if key.as_slice() == at))
     };
-    let cancellations = key::OWN_CANCELLATIONS;
-    for prefix in [key::KEPT_CANCELLATIONS, key::ALLOWANCE_ENDS, cancellations] {
+    for prefix in [
+        key::KEPT_CANCELLATIONS,
+        key::ALLOWANCE_ENDS,
+        key::OWN_CANCELLATIONS,
+        key::ANSWERS_NOT_RECORDED,
+    ] {
         for (at, value) in restoring
             .previous_local_scan(prefix.as_bytes())
             .map_err(|_| "the installation's kept stops cannot be read")?
         {
-            if prefix == cancellations {
-                state::restored::<OwnCancellation>(&at, &value, binder).map(drop)
-            } else {
-                state::restored::<KeptMessage>(&at, &value, binder).map(drop)
+            match prefix {
+                key::OWN_CANCELLATIONS => {
+                    state::restored::<OwnCancellation>(&at, &value, binder).map(drop)
+                }
+                key::ANSWERS_NOT_RECORDED => {
+                    state::restored::<AnswerNotRecorded>(&at, &value, binder).map(drop)
+                }
+                _ => state::restored::<KeptMessage>(&at, &value, binder).map(drop),
             }
             .map_err(|_| "the installation holds a kept stop that doesn't verify")?;
             if !written(writes, &at) {
@@ -5403,6 +5420,30 @@ mod receive_tests {
         assert!(restores(&at, &value));
         assert!(!restores(&key::own_cancellation(&[9; 32]), &value));
         assert!(!restores(&key::owed_end(&record), &value));
+        let mut partial: serde_json::Value = serde_json::from_slice(&value).unwrap();
+        partial["d"].as_object_mut().unwrap().remove("request_hash");
+        assert!(!restores(&at, &serde_json::to_vec(&partial).unwrap()));
+    }
+
+    /// The user's rejection of bob's request `[4; 32]`, not recorded yet, binds to the record
+    /// of that request alone, and only whole.
+    #[test]
+    fn test_protocol_restore_binds_an_answer_not_recorded_to_its_record() {
+        let alice = Party::new("alice", "wallet", &["paykit_pay", "paykit_contacts"]);
+        let bob = Party::new("bob", "shop", &["paykit_request", "paykit_settlements"]);
+        let stop = AnswerNotRecorded {
+            payee: bob.id(),
+            request_hash: [4; 32],
+        };
+        let value = state::encode(&stop).unwrap();
+        let target = ActivityTarget::payer(natural_key::request_record(&bob.id(), &[4; 32]));
+        let record = fake_key(&alice, &target.record_target());
+        let at = key::answer_not_recorded(&record);
+        let restores =
+            |at: &str, value: &[u8]| restores::<AnswerNotRecorded>(&alice, at.as_bytes(), value);
+        assert!(restores(&at, &value));
+        assert!(!restores(&key::answer_not_recorded(&[9; 32]), &value));
+        assert!(!restores(&key::own_cancellation(&record), &value));
         let mut partial: serde_json::Value = serde_json::from_slice(&value).unwrap();
         partial["d"].as_object_mut().unwrap().remove("request_hash");
         assert!(!restores(&at, &serde_json::to_vec(&partial).unwrap()));

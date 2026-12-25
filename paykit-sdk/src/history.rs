@@ -7,7 +7,9 @@
 //! `payee_history` record under the same label, says that records of its side were moved: while
 //! there is none, an absent record is a new one, as everywhere else (Paykit wire 5.11). Once
 //! there is one, the index of the history files says whether they have the record, as far as
-//! the host had it read ([`HistoryWork`]).
+//! the host had it read ([`HistoryWork`]). After a provider loss that record may be gone with
+//! the service, so none counts only once the app found the folder empty (Paykit spec 6.1,
+//! "Histories").
 //!
 //! The rule comes after the checks of continuous history (Paykit spec 6, "Continuous
 //! history"), which the callers make first: a delete the app hasn't read yet is theirs.
@@ -28,7 +30,8 @@ use paykit_lib::records::{ActivityRecord, ActivitySide, StoredMessage};
 use paykit_lib::scopes::{PaykitScope, ScopeName};
 use paykit_lib::Label;
 use pubky_dispatch_client::app::{
-    History, Initiator, Moved, ReceiveContext, RecordContent, RecordTarget, SharedRecord,
+    History, Initiator, KeptReason, Moved, ReceiveContext, RecordContent, RecordRead, RecordTarget,
+    SharedRecord,
 };
 use pubky_dispatch_core::ident::Policy;
 
@@ -43,6 +46,11 @@ use crate::receive::{
 use crate::records::KeptMessage;
 use crate::state::key;
 use crate::waiting::KeptProof;
+
+/// The date of a subject that has none of its own, such as a payment without a request: it
+/// counts as old, and as dated before any provider loss (Paykit spec 6.1, "The date of a
+/// subject").
+const UNDATED: u64 = 0;
 
 /// What a record that isn't at the Dispatch says (Paykit spec 6.1, "Not here").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,6 +186,25 @@ pub(crate) fn read_deleted(held: &SharedRecord) -> bool {
     is_over_a_delete(held) || held.content == RecordContent::Deleted
 }
 
+/// Whether `read`, a read of a record now, shows that the Dispatch holds none: it was never
+/// written, or was deleted, also by a delete the app can't take yet ([`is_over_a_delete`]). Not
+/// so for a record that is gone while the app holds it live (Paykit spec 6, "A record that
+/// disappears"), nor for a newer write the app refused.
+pub(crate) fn shows_none(read: &RecordRead) -> bool {
+    match read {
+        RecordRead::Fresh(held) => read_deleted(held),
+        RecordRead::Kept {
+            record,
+            reason: KeptReason::NotFound,
+        } => record.as_ref().is_none_or(read_deleted),
+        RecordRead::Kept {
+            record: Some(held),
+            reason: KeptReason::Refused,
+        } => held.may_be_deleted,
+        _ => false,
+    }
+}
+
 /// Whether the payer's record the app holds as `held` was there from the start
 /// ([`Paykit::record_may_be_moved`]). Not so with `manual_only`, `None` for a record that doesn't
 /// read, nor for one the app read a delete of ([`read_deleted`]).
@@ -245,6 +272,20 @@ pub(crate) fn step_may_be_moved(
         Absent::NotListed | Absent::MayBeMoved => !never_moved(cx.held_cursor(), stored, seq, date),
         Absent::Deleted { .. } => true,
     })
+}
+
+/// Whether the payer's record at `target` that a receipt names, of which the client keeps
+/// `held`, may have been moved ([`step_absent`]), and not where the index doesn't list it: the
+/// receipt then names no payment. It alone doesn't date its subject.
+pub(crate) fn step_receipt_may_be_moved(
+    cx: &ReceiveContext<'_>,
+    target: &RecordTarget,
+    held: Option<&SharedRecord>,
+) -> std::result::Result<bool, Fail> {
+    Ok(matches!(
+        step_absent(cx, target, held, UNDATED)?,
+        Absent::MayBeMoved | Absent::Deleted { .. }
+    ))
 }
 
 /// Whether the request or period details `stored`, the entry at `seq` about a subject dated
@@ -363,9 +404,10 @@ impl Paykit {
     /// may have been: over a delete, or with none held once records of its side were moved and
     /// its subject is old. The outcome of the payment then writes nothing into it (Paykit spec
     /// 6.1, "A late message or payment"). A payment without a request has no date of its own;
-    /// its record was written no earlier than its entry, and no record moves before 30 days
-    /// after its last write (Paykit wire 5.11). Nor has one with no `entry`, an attempt of
-    /// another app or from a store lost since: none held was moved once any record was.
+    /// its record was written no earlier than its handoff was journaled, and no record moves
+    /// before 30 days after its last write (Paykit wire 5.11). One whose handoff this app didn't
+    /// journal has none, nor has one with no `entry`, an attempt of another app or from a store
+    /// lost since ([`UNDATED`]).
     pub(crate) async fn payment_record_moved(
         &self,
         entry: Option<&JournalEntry>,
@@ -375,40 +417,41 @@ impl Paykit {
         if let Some(held) = held {
             return Ok(read_deleted(held));
         }
-        let Some(entry) = entry else {
-            return self.side_moved(target).await;
+        let date = match entry.map(|entry| (entry, &entry.request)) {
+            None => UNDATED,
+            Some((entry, None)) => entry.handoff_journaled_at().unwrap_or(UNDATED),
+            Some((entry, Some(kept))) => {
+                occurrence_date(&kept.stored(&self.identity())?, entry.period()?)?
+            }
         };
-        let date = match &entry.request {
-            None => entry.journaled_at_ms,
-            Some(kept) => occurrence_date(&kept.stored(&self.identity())?, entry.period()?)?,
-        };
-        Ok(old(date, self.now(), self.service_time()) && self.side_moved(target).await?)
+        self.side_moved(target, date).await
     }
 
-    /// Whether records of the side of `target` were moved, by the history record in a copy of
-    /// that side that lacks none.
-    async fn side_moved(&self, target: &ActivityTarget) -> Result<bool> {
-        match history_of(&self.identity(), &target.record_target()) {
-            Some((history, side)) => self.records_moved(&history, side).await,
-            None => Ok(false),
-        }
+    /// Whether the record at `target`, dated `date_ms`, isn't here while records of its side were
+    /// moved, or may have been, in a copy of that side that lacks none.
+    async fn side_moved(&self, target: &ActivityTarget, date_ms: u64) -> Result<bool> {
+        let target = target.record_target();
+        let Some((_, side)) = history_of(&self.identity(), &target) else {
+            return Ok(false);
+        };
+        Ok(!self.side_unlisted(side).await?
+            && self.moved(&target, date_ms).await? != Moved::NoHistory)
     }
 
-    /// [`Paykit::side_moved`] for the payer's side, of a payment no record at hand names.
+    /// [`Paykit::side_moved`] for the payer's side, of a payment no record at hand names: the
+    /// history record is there, or may have gone with a lost service.
     pub(crate) async fn payer_records_moved(&self) -> Result<bool> {
         let history = history_target(&self.identity(), Collection::PayerHistory, None);
-        self.records_moved(&history, RecordSide::Payer).await
-    }
-
-    async fn records_moved(&self, history: &RecordTarget, side: RecordSide) -> Result<bool> {
-        let history = self.app.record_key(history)?;
-        Ok(self.app.shared_record(&history).await?.is_some() && !self.side_unlisted(side).await?)
+        let history = self.app.record_key(&history)?;
+        Ok(!self.side_unlisted(RecordSide::Payer).await?
+            && (self.app.shared_record(&history).await?.is_some()
+                || self.dated_before_a_loss(UNDATED).await?))
     }
 
     /// Whether the payment without a request at `target`, a payee's record, was credited and its
-    /// record moved: it is a copy over a delete, or isn't here while records of its side were
-    /// moved, and a mark this app has seen credits its settlement `id` to it (Paykit spec 6.1,
-    /// "Not here"). It has no date: the mark alone decides.
+    /// record moved: the app read its delete, or it isn't here while records of its side were
+    /// moved, or may have been, and a mark this app has seen credits its settlement `id` to it
+    /// (Paykit spec 6.1, "Not here"). It has no date: the mark alone decides.
     pub(crate) async fn credited_then_moved(
         &self,
         id: &[u8],
@@ -416,9 +459,9 @@ impl Paykit {
     ) -> Result<bool> {
         let held = self.app.shared_record(&self.activity_key(target)?).await?;
         let moved = match &held {
-            Some(held) if is_over_a_delete(held) => true,
+            Some(held) if read_deleted(held) => true,
             held if holds_activity(held.as_ref()) => false,
-            _ => self.side_moved(target).await?,
+            _ => self.side_moved(target, UNDATED).await?,
         };
         Ok(moved && self.marked_as_credited(id, target).await?)
     }
@@ -622,6 +665,35 @@ mod tests {
             may_be_deleted: false,
             different_write_at_held_version: false,
             divergent: false,
+        }
+    }
+
+    #[test]
+    fn test_history_read_shows_none_of_a_record_deleted_or_never_written() {
+        let kept = |record: Option<SharedRecord>, reason| RecordRead::Kept { record, reason };
+        let [none, taken, not_taken] = read_deletes();
+        for read in [
+            RecordRead::Fresh(none.clone()),
+            kept(None, KeptReason::NotFound),
+            kept(Some(none), KeptReason::NotFound),
+            kept(Some(taken.clone()), KeptReason::NotFound),
+            kept(Some(not_taken.clone()), KeptReason::Refused),
+        ] {
+            assert!(shows_none(&read), "{read:?}");
+        }
+        for read in [
+            RecordRead::Fresh(held_value()),
+            // Gone, though no delete was read.
+            kept(Some(held_value()), KeptReason::NotFound),
+            // A newer write, over a delete read before too, may hold anything.
+            kept(Some(under_a_write_not_taken()), KeptReason::Refused),
+            kept(Some(taken), KeptReason::Refused),
+            kept(None, KeptReason::Refused),
+            // The answer says nothing of the record now.
+            kept(None, KeptReason::Inconclusive),
+            kept(Some(not_taken), KeptReason::Inconclusive),
+        ] {
+            assert!(!shows_none(&read), "{read:?}");
         }
     }
 
