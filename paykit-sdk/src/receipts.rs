@@ -70,10 +70,10 @@ pub struct ReceiptDetails {
     /// The payee's reference for a payment without a request; a receipt of a request
     /// carries none, since the request's applies.
     pub payment_reference: Option<PaymentReference>,
-    /// The user has seen that this payment may be credited already to another occurrence,
-    /// a record of the payer's the app can't open or a copy that may lack records hiding
-    /// it, and credits it anyway ([`crate::Refusal::MaybeCredited`]). It never overrides a
-    /// credit the app can see.
+    /// The user has seen that this payment may be credited already, to another occurrence, a record
+    /// of the payer's the app can't open or a copy that may lack records hiding it, or under its
+    /// own record, moved since, and credits it anyway ([`crate::Refusal::MaybeCredited`]). It never
+    /// overrides a credit the app can see.
     pub maybe_credited_confirmed: Option<UserConfirmed>,
 }
 
@@ -127,9 +127,10 @@ impl ReceiptDetails {
         self
     }
 
-    /// The user has seen that this payment may be credited already to another occurrence,
-    /// and credits it anyway ([`crate::Refusal::MaybeCredited`]): a record that never opens
-    /// then can't hold the credit for good. A credit the app can see still refuses it.
+    /// The user has seen that this payment may be credited already, to another occurrence or under
+    /// its own record, moved since, and credits it anyway ([`crate::Refusal::MaybeCredited`]): a
+    /// record that never opens then can't hold the credit for good. A credit the app can see still
+    /// refuses it.
     #[must_use]
     pub fn with_maybe_credited_confirmed(mut self, confirmed: UserConfirmed) -> Self {
         self.maybe_credited_confirmed = Some(confirmed);
