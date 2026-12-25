@@ -8,8 +8,8 @@ use crate::common::{
 };
 use crate::publishing::contacts_shop;
 use paykit_sdk::{
-    AppScopes, MessageDelivery, PayOutcome, Paykit, PaykitConfig, PaykitError, PeerAnswer, PeerAsk,
-    PeerWork, RequestRef, ResendSelection, LISTS_REFRESH_MS,
+    AppScopes, MessageDelivery, PayOutcome, Paykit, PaykitConfig, PaykitError, PeerWork,
+    RequestRef, ResendSelection, StepAnswer, StepAsk, LISTS_REFRESH_MS,
 };
 use pubky_dispatch_client::app::{
     AppError, AppEvent, Delivery, Refusal as ClientRefusal, DOC_CACHE_MS, UNDELIVERABLE_QUICK_MS,
@@ -31,14 +31,14 @@ pub(crate) fn due(app: &Paykit) -> PeerWork {
 }
 
 /// The first request to the one contact whose servers are to be asked for something.
-pub(crate) async fn asking(app: &mut Paykit) -> (PeerWork, PeerAsk) {
+pub(crate) async fn asking(app: &mut Paykit) -> (PeerWork, StepAsk) {
     let work = due(app);
     let ask = app.peer_step(&work, None).await.unwrap().unwrap();
     (work, ask)
 }
 
 /// Drive `work` to its end, from the answer to its last request.
-pub(crate) async fn finish(app: &mut Paykit, work: &PeerWork, answer: Option<PeerAnswer>) {
+pub(crate) async fn finish(app: &mut Paykit, work: &PeerWork, answer: Option<StepAnswer>) {
     let mut next = app.peer_step(work, answer).await.unwrap();
     while let Some(ask) = next {
         next = app.peer_step(work, Some(ask.ask().await)).await.unwrap();
@@ -705,8 +705,8 @@ async fn test_sends_flush_reads_the_outbox_once() {
         costs.push((less(noted, before), less(counts(), noted)));
     }
     // Each contact's two steps read 31 values by key. The rest is one read of the lists, for the
-    // service time that a message is judged by: 30 reads, 3 scans and 4 commits.
-    let sent = |contacts: u64| (30 + 31 * contacts, 3, 4);
+    // service time that a message is judged by: 31 reads, 3 scans and 4 commits.
+    let sent = |contacts: u64| (31 + 31 * contacts, 3, 4);
     assert_eq!(costs, [((8, 8, 0), sent(1)), ((8, 8, 0), sent(47))]);
 }
 

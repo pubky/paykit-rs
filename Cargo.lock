@@ -2207,6 +2207,7 @@ dependencies = [
 name = "paykit-sdk"
 version = "0.2.0-rc8"
 dependencies = [
+ "futures-util",
  "paykit-lib",
  "paykit-sdk",
  "pubky-dispatch-client",

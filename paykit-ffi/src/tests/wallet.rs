@@ -350,6 +350,19 @@ pub(super) async fn joined(
     scopes: AppScopes,
     config: paykit_sdk::PaykitConfig,
 ) -> TestResult<(TestIdentity, Paykit)> {
+    let (owner, wallet, _) =
+        Box::pin(joined_with_signer(world, host, name, scopes, config)).await?;
+    Ok((owner, wallet))
+}
+
+/// As [`joined`], with the identity's signer.
+pub(super) async fn joined_with_signer(
+    world: &World,
+    host: &WalletHost,
+    name: &str,
+    scopes: AppScopes,
+    config: paykit_sdk::PaykitConfig,
+) -> TestResult<(TestIdentity, Paykit, pubky_dispatch_signer::Signer)> {
     let owner = world.identity(name)?;
     let mut signer = Box::pin(signer::serving(world, name)).await?;
     let scopes = scopes.build()?;
@@ -366,7 +379,7 @@ pub(super) async fn joined(
     ))
     .await?;
     signer.claim_delivered(&approved.request).await?;
-    Ok((owner, wallet))
+    Ok((owner, wallet, signer))
 }
 
 async fn payment(

@@ -8,7 +8,7 @@
 
 use std::collections::BTreeSet;
 
-use pubky_dispatch_client::app::{AppError, PeerAnswer, PeerAsk, PeerWork, ReceiveReport};
+use pubky_dispatch_client::app::{AppError, PeerWork, ReceiveReport, StepAnswer, StepAsk};
 
 use crate::error::Result;
 use crate::paykit::Paykit;
@@ -147,8 +147,8 @@ impl Paykit {
     pub async fn peer_step(
         &mut self,
         work: &PeerWork,
-        answer: Option<PeerAnswer>,
-    ) -> Result<Option<PeerAsk>> {
+        answer: Option<StepAnswer>,
+    ) -> Result<Option<StepAsk>> {
         let step = Box::pin(self.peer_step_inner(work, answer)).await;
         if step.is_err() {
             // A wallet that can't go on would try the same over and over.
@@ -187,8 +187,8 @@ impl Paykit {
     async fn peer_step_inner(
         &mut self,
         work: &PeerWork,
-        answer: Option<PeerAnswer>,
-    ) -> Result<Option<PeerAsk>> {
+        answer: Option<StepAnswer>,
+    ) -> Result<Option<StepAsk>> {
         if work.looks_up() {
             // Nothing is sent, and what waits for the contact may be another protocol's, so a
             // certificate Paykit refuses holds up nobody's look-up. A removed app acts for none.
@@ -264,6 +264,16 @@ impl Paykit {
             self.send_now().await?;
         }
         Ok(())
+    }
+
+    /// Whether the host makes the requests a call leaves: always, but in a test
+    /// ([`send_before_return`]).
+    pub(crate) fn sends_apart(&self) -> bool {
+        #[cfg(feature = "test-support")]
+        let apart = !self.sends.before_return;
+        #[cfg(not(feature = "test-support"))]
+        let apart = true;
+        apart
     }
 
     /// Whether this wallet sends as in a production build, where a call only notes its messages,

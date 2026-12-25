@@ -78,6 +78,7 @@ mod outbound;
 mod outcomes;
 pub mod own_record;
 mod pay;
+mod payees;
 mod paykit;
 mod periods;
 mod protocol;
@@ -134,6 +135,7 @@ pub use pay::{
     ExecutorPayOptions, PayOptions, PayOutcome, PayResult, PaymentDoubt, PaymentMode,
     ShownDestination, StagedAttempt, TransferQuote, UnrequestedPayment, UNREQUESTED_DEADLINE_MS,
 };
+pub use payees::{DispatchLookUp, PayeeAsk, PayeeLookUp, PayeeTurn};
 pub use paykit::{
     orphan_floor_s, HeldMessages, Paykit, PaykitBackup, PaykitConfig, ReceiveSummary,
     DEFAULT_RESEND_BUDGET, PRE_HANDOFF_BUDGET_MS,
@@ -146,7 +148,7 @@ pub use paykit_lib::{
 pub use periods::{PeriodDetailsView, PeriodPrice, PeriodView};
 pub use protocol::{PaykitProtocol, HANDLED_KINDS};
 pub use pubky_dispatch_client::app::{
-    App, AppConfig, AppEnv, JoinRequest, Pause, PeerAnswer, PeerAsk, PeerWork, ProtocolSet,
+    App, AppConfig, AppEnv, JoinRequest, Pause, PeerWork, ProtocolSet, StepAnswer, StepAsk,
     UserConfirmed,
 };
 pub use publish::history::PublicationConflict;
