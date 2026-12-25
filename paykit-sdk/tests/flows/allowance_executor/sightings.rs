@@ -156,13 +156,18 @@ async fn facts_once_the_ledger_drops_the_attempt(
     }
     put(&mut payer, &facts_key, &facts).await;
     if !journaled {
-        commit(
-            &mut payer,
-            LocalWrite::Delete {
-                key: entry_key.into_bytes(),
-            },
-        )
-        .await;
+        // The entry goes with its row, as the SDK deletes them.
+        let row_key = format!("jo/{}/{}", b64(&obligation), attempt.to_text());
+        for key in [entry_key, row_key] {
+            assert!(held(&payer, &key).await.is_some());
+            commit(
+                &mut payer,
+                LocalWrite::Delete {
+                    key: key.into_bytes(),
+                },
+            )
+            .await;
+        }
     }
     let grown = held(&payer, &facts_key).await;
 
