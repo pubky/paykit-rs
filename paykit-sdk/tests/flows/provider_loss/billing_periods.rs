@@ -46,7 +46,7 @@ async fn doubt(
 }
 
 /// Pay `period` by hand over the doubt it is refused with.
-async fn pay_over_the_doubt(
+pub(super) async fn pay_over_the_doubt(
     wallet: &mut Paykit,
     request: &RequestRef,
     period: PeriodRef,
@@ -65,12 +65,17 @@ async fn pay_over_the_doubt(
 }
 
 /// Move the clock into `period`, past its start.
-fn into(w: &World, period: PeriodRef) {
+pub(super) fn into(w: &World, period: PeriodRef) {
     w.clock.set_ms(period.starts_at + 60_000);
 }
 
 /// Alice's wallet, which executes Allowances, and bob's shop, each knowing the other.
 async fn with_allowances(w: &World) -> (Paykit, Paykit) {
+    with_allowances_on(w, store()).await
+}
+
+/// [`with_allowances`], alice's wallet on `disk`.
+pub(super) async fn with_allowances_on(w: &World, disk: Arc<dyn StateStore>) -> (Paykit, Paykit) {
     let mut wallet = w
         .join_with(
             &w.alice,
@@ -81,7 +86,7 @@ async fn with_allowances(w: &World) -> (Paykit, Paykit) {
                 .build()
                 .unwrap(),
             Default::default(),
-            store(),
+            disk,
         )
         .await;
     let mut shop = w

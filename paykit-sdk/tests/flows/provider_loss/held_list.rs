@@ -25,6 +25,7 @@ use pubky_dispatch_core::records::{RemovedApp, CLOCK_TOLERANCE_MS};
 use super::{declare_loss, doubt_of, executions, follow_generation, follow_loss, held_after_loss};
 use crate::common::{btc, draft, endpoint, list_version, request_from, World, HOUR_MS};
 use crate::destinations::list_requests_sent;
+use crate::request_destination::{lightning_list, list_until, two_apps};
 use crate::unrequested::{list_record, stored_list, used_entries};
 
 const SINGLE_USE: &str = "btc-bitcoin-p2wpkh";
@@ -131,6 +132,89 @@ fn waits_for_list(paid: &paykit_sdk::Result<PayOutcome>) -> bool {
 /// The one way a list from before a loss is paid: at a reusable endpoint, by hand.
 fn paid_from_an_old_list((id, automatic): (&str, bool)) -> bool {
     id == REUSABLE && !automatic
+}
+
+#[tokio::test]
+async fn test_list_missing_the_chosen_endpoint_beside_an_expired_list_asks_again() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let (mut shop, mut seller) = two_apps(&w).await;
+    seller.app_mut().invite(&w.alice_id()).await.unwrap();
+    let version = list_version(1, 1);
+    lightning_list(&w, &mut shop, &[wallet.app_id()], version, "lno1shop").await;
+    let invoice = "btc-lightning-bolt11";
+    list_until(
+        &w,
+        "seller-wallet",
+        wallet.app_id(),
+        invoice,
+        "lnbc1seller",
+        w.clock.now_ms() + HOUR_MS,
+    );
+    wallet.receive(None).await.unwrap();
+    w.clock.advance_ms(HOUR_MS);
+
+    let outcome = pays(&w, &mut wallet, invoice).await;
+    assert!(waits_for_list(&outcome), "{outcome:?}");
+    assert!(list_requests_sent(&w, &wallet)
+        .await
+        .contains(&(Some(seller.app_id()), Some(version))));
+    assert!(w.rail.all_pay_calls().is_empty());
+}
+
+#[tokio::test]
+async fn test_provider_loss_without_a_known_window_allows_only_reusable_endpoints_by_hand() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    w.list_to_alice(&mut shop, &[wallet.app_id()], list_version(1, 1))
+        .await;
+    let request = asked(&w, &mut shop, "1").await;
+    wallet.receive(None).await.unwrap();
+    // The loss is recorded without a window covering it (Paykit spec 6).
+    let recorded = crate::local_state::versioned(&wallet, serde_json::json!(2)).await;
+    crate::local_state::put(&mut wallet, "rl", &recorded).await;
+
+    for id in [SINGLE_USE, REUSABLE] {
+        let automatic = pays_request(&mut wallet, &request, id, true).await;
+        assert!(held_after_loss(&automatic), "{id}: {automatic:?}");
+    }
+    let single = pays(&w, &mut wallet, SINGLE_USE).await;
+    assert!(waits_for_list(&single), "{single:?}");
+    assert!(w.rail.all_pay_calls().is_empty());
+    let reusable = pays(&w, &mut wallet, REUSABLE).await;
+    assert!(paid(&reusable), "{reusable:?}");
+    assert_eq!(executions(&w), 1);
+}
+
+#[tokio::test]
+async fn test_provider_loss_confirmed_held_list_pays_only_reusable_endpoints_by_hand() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    w.list_to_alice(&mut shop, &[wallet.app_id()], list_version(1, 1))
+        .await;
+    crate::common::refuse_writes(&w.alice, 2);
+    wallet.receive(None).await.unwrap();
+    w.clock.advance_ms(60_000);
+    declare_loss(&w);
+    let until = follow_loss(&mut wallet).await;
+    let held = wallet.held_lists().await.unwrap();
+    wallet
+        .confirm_held_list(&held[0], UserConfirmed::new())
+        .await
+        .unwrap();
+    let request = asked_after(&w, &mut shop, &mut wallet, until).await;
+    for id in [SINGLE_USE, REUSABLE] {
+        let automatic = pays_request(&mut wallet, &request, id, true).await;
+        assert!(waits_for_list(&automatic), "{id}: {automatic:?}");
+    }
+    let single = pays_request(&mut wallet, &request, SINGLE_USE, false).await;
+    assert!(waits_for_list(&single), "{single:?}");
+    assert!(w.rail.all_pay_calls().is_empty());
+    let reusable = pays_request(&mut wallet, &request, REUSABLE, false).await;
+    assert!(paid(&reusable), "{reusable:?}");
+    assert_eq!(executions(&w), 1);
 }
 
 #[tokio::test]
