@@ -765,9 +765,10 @@ async fn test_sends_flush_reads_the_outbox_once() {
         shop.send_now().await.unwrap();
         costs.push((less(noted, before), less(counts(), noted)));
     }
-    // Each contact's two steps read 31 values by key. The rest is one read of the lists, for the
-    // service time that a message is judged by: 31 reads, 3 scans and 4 commits.
-    let sent = |contacts: u64| (31 + 31 * contacts, 3, 4);
+    // Each contact's two steps read 33 values by key, one in each of them to see that the reply
+    // grant is still held (Dispatch spec 7). The rest is one read of the lists, for the service
+    // time that a message is judged by: 31 reads, 3 scans and 4 commits.
+    let sent = |contacts: u64| (31 + 33 * contacts, 3, 4);
     assert_eq!(costs, [((8, 8, 0), sent(1)), ((8, 8, 0), sent(47))]);
 }
 

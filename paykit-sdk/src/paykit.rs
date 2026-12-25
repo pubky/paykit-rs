@@ -2483,6 +2483,9 @@ impl Paykit {
         // conflicted (Paykit spec 8.3). After a `missed` item, every Allowance on it is to be confirmed
         // again, as after a restore. An executor notice's target goes once its notice has.
         on_heap(|| self.update_listing(&mut listing)).await?;
+        // The user's ends not recorded yet go first, so a counterparty's end is placed over a
+        // record that shows them.
+        on_heap(|| self.finish_users_ends()).await?;
         on_heap(|| self.place_allowance_stops(&listing)).await?;
         on_heap(|| self.send_owed_ends()).await?;
         on_heap(|| self.send_cancellations_again()).await?;
