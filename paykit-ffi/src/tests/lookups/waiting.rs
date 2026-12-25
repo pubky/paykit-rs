@@ -275,3 +275,50 @@ fn test_waiting_calls_feed_wait_ends_after_a_read_that_says_more() {
         feed_wait_ends_after_a_read_that_says_more,
     );
 }
+
+/// A call after a read that says `more` finds that the wallet runs on another device now, and
+/// pauses it: the wait for the feed says so after a pause, and never that there is more to read.
+async fn feed_wait_of_a_wallet_paused_after_a_read_that_says_more(world: &World) -> TestResult {
+    let b = Box::pin(Behind::new(world, 3)).await?;
+    let read = b.reading(world).await;
+    let mut tap = Box::pin(b.wallet.payments());
+    assert!(!ended(&mut tap).await);
+    world.let_go();
+    assert!(soon(read).await??.more);
+    soon(tap).await?;
+
+    let other = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(other.path(), world.clock().clone()));
+    let backup = b.wallet.backup().await?;
+    let copy = configured_host(world, other.path(), account, None)
+        .restore(b.wallet.app_id().await?, backup)
+        .await?;
+    Box::pin(copy.receive()).await?;
+    let paused = b.wallet.with_wallet(|app| {
+        Box::pin(async move {
+            for _ in 0..8 {
+                if app.app().pause().is_none() {
+                    app.app_mut().receive(None).await?;
+                }
+            }
+            assert!(app.reads_on());
+            Ok(app.app().pause().is_some())
+        })
+    });
+    assert!(paused.await?);
+    assert!(matches!(
+        soon(b.wallet.feed_wait(25)).await?,
+        FeedWake::ReadLater
+    ));
+    copy.shutdown().await?;
+    b.wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_waiting_calls_feed_wait_of_a_wallet_paused_after_a_read_that_says_more() {
+    run(
+        Backend::Scripted,
+        feed_wait_of_a_wallet_paused_after_a_read_that_says_more,
+    );
+}
