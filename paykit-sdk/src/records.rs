@@ -1550,7 +1550,7 @@ mod own_message_tests {
         assert!(
             withdrawal.contains(".queue_signed_with(crate::protocol::BACKUP_NAME, signed, &local)")
         );
-        let answer = body(allowances, "answer_allowance");
+        let answer = body(allowances, "record_users_end");
         assert!(answer.contains("self.own_copy(&signed)"));
         assert!(answer.contains("let mut queue = vec![signed];"));
         assert!(answer.contains(".submit_with_record(&target, &next, queue, locals, None)"));

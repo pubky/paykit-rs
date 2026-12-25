@@ -434,14 +434,15 @@ pub enum PaykitError {
     /// own refusals.
     #[error(transparent)]
     Client(AppError),
-    /// The original marked receipt is still pending and the store could not save its
-    /// bucket warning. Show the warning once for this bucket and follow the original
-    /// batch ID. The warning grants no consent to issue another receipt (Paykit wire 5.7).
-    #[error("the warning that settlement bucket {bucket} got no record key could not be saved ({storage}); the credit waits with its kept batch: {submission}")]
+    /// The Dispatch had no record slot for a new settlement bucket, so nothing was credited,
+    /// and the store could not save the bucket's warning. Show the warning once for this bucket
+    /// and make the call again once there is room. The warning grants no consent to issue a
+    /// receipt without a mark (Paykit wire 5.7).
+    #[error("the warning that settlement bucket {bucket} got no record key could not be saved ({storage}); the credit waits for room: {submission}")]
     SettlementNoticeUnavailable {
         /// The settlement bucket to which the verified record-slot refusal applies.
         bucket: u16,
-        /// The original Dispatch error, including the ID of the kept merchant submission.
+        /// The Dispatch's refusal of the credit's batch.
         #[source]
         submission: Box<AppError>,
         /// Why the warning could not be saved or its existing status checked.
