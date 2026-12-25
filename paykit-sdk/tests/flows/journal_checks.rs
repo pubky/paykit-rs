@@ -569,14 +569,14 @@ async fn alternating(
 #[tokio::test]
 async fn test_journal_checks_resume_drops_the_held_notice_of_a_payment_that_is_over() {
     // Under `paykit_pay` a payment is held without it no more, so its notice goes at the
-    // resume that comes to it: kept before the call, or by the step of an earlier entry in
-    // the same call (Paykit spec 3.1, 7.3).
+    // next resume: kept before the call, or by the step of an open payment in the same
+    // call (Paykit spec 3.1, 7.3).
     for during in [false, true] {
         let w = World::new();
         let reads = std::sync::Arc::new(ReadStore::default());
         let mut wallet = w.wallet_on("wallet", reads.clone()).await;
         let mut shop = w.shop().await;
-        // The first finished payment reads the notices before the first open one writes.
+        // The resume settles both open payments before it reads the notices.
         let attempts = alternating(&w, &mut wallet, &mut shop, 2).await;
         let [_, first, over, last, _] = attempts[..] else {
             panic!("expected a finished payment between two open ones");
