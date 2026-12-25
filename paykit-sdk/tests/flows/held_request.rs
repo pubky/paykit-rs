@@ -406,7 +406,7 @@ async fn test_held_request_record_found_gone_read_before_the_attempt_not_paid() 
 async fn test_held_request_after_a_provider_loss_read_before_and_after_the_attempt() {
     // A recovery upload can conflict with the record and leave its version as it is (Dispatch
     // spec 12.6), so only a read shows it divergent: once the identity has lost a provider,
-    // the record is read before the attempt and twice after it.
+    // the record is read before the attempt and once after it, before the payment starts.
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
@@ -427,10 +427,10 @@ async fn test_held_request_after_a_provider_loss_read_before_and_after_the_attem
     let before = w.router.log().len();
     let outcome = pay(&mut wallet, &paid).await.unwrap();
     assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
-    assert_eq!(record_reads(&w, before), 3);
+    assert_eq!(record_reads(&w, before), 2);
     let calls = w.rail.all_pay_calls();
     // The other request's record, marked already so the attempt writes nothing over it, turned
-    // divergent since the wallet's last read: the reads after the attempt show it.
+    // divergent since the wallet's last read: the read after the attempt shows it.
     mark_manual_only(&mut wallet, &divergent).await;
     let key = record_key(&wallet, &divergent);
     next.make_divergent(wallet.app_id(), key, [7; 32]).unwrap();

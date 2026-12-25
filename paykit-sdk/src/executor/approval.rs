@@ -147,6 +147,16 @@ impl Paykit {
         &mut self,
         record: &[u8; 32],
     ) -> Result<Option<ApprovedOpening>> {
+        self.applied_original_approval(record).await?;
+        self.approved_opening_held(record).await
+    }
+
+    /// [`Self::approved_opening`], with no request: `None` also while the original application
+    /// isn't kept yet.
+    pub(super) async fn approved_opening_held(
+        &self,
+        record: &[u8; 32],
+    ) -> Result<Option<ApprovedOpening>> {
         let source = self.original_allowance_application(record).await?;
         let established = self
             .local_get::<super::checkpoint::ExecutorHistory>(

@@ -48,6 +48,27 @@ impl Paykit {
             .ok_or_else(|| held().into())
     }
 
+    /// The record at `target` as the last read of it left the copy held, with no request;
+    /// `None` for one this app has no evidence of, or that isn't the Dispatch's current write
+    /// ([`AppliedRecord::current`]).
+    pub(super) async fn executor_record_as_read(
+        &self,
+        target: &RecordTarget,
+    ) -> Result<Option<AppliedRecord>> {
+        let key = self.app.record_key(target)?;
+        let Some(held) = self.app.shared_record(&key).await? else {
+            return Ok(None);
+        };
+        if self.record_gone(&key).await? {
+            return Ok(None);
+        }
+        let evidence = self.app.shared_evidence().await?;
+        Ok(evidence
+            .ops
+            .iter()
+            .find_map(|op| AppliedRecord::current(&self.app, target, &held, op)))
+    }
+
     /// [`Self::current_executor_record`], with the position of the signed head the read was
     /// verified at (Dispatch wire 6.7, 7.4.9), and the local evidence gathered before the
     /// read: a write this app already holds is matched against it, so nothing is awaited

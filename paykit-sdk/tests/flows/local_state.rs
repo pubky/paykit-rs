@@ -64,6 +64,16 @@ pub(crate) async fn put(app: &mut Paykit, key: &str, value: &Value) {
         .unwrap();
 }
 
+/// `value` in the form Paykit keeps its values in, with the version those `app` holds carry.
+pub(crate) async fn versioned(app: &Paykit, value: Value) -> Value {
+    let kept = app.app().protocol_scan("paykit", b"").await.unwrap();
+    let version = kept.iter().find_map(|(_, bytes)| {
+        let kept: Value = serde_json::from_slice(bytes).ok()?;
+        kept.get("v").cloned()
+    });
+    json!({ "v": version.unwrap(), "d": value })
+}
+
 /// Delete `key` of Paykit's state.
 pub(crate) async fn delete(app: &mut Paykit, key: &str) {
     app.app_mut()
