@@ -257,7 +257,7 @@ Kind strings are `paykit.` followed by the names below, or extension kinds `<pre
 
 The Dispatch holds what is in use. A finished payer or payee activity record moves to a sealed file at the user's Homeserver and is then deleted at the Dispatch. The files, their index, the order of the writes, the look-up and the joining of indexes are a mechanism of the Dispatch for any protocol (Pubky Dispatch spec, Section 10.4; Dispatch wire 3.14). This section says which records move, and what a record that isn't at the Dispatch means for a payment.
 
-The Dispatch revision this specification names defines that mechanism ([Pubky Dispatch spec, Section 10.4](https://github.com/pubky/pubky-dispatch/blob/DISPATCH_COMMIT/spec/spec.md)), so an app may move finished records by the rules below. Every app keeps the rules for readers, whether it moves records or not. Where nothing was ever moved, they change nothing, except for subjects dated before the end of a provider loss's window (Histories and Here counts, below).
+The Dispatch revision this specification names defines that mechanism ([Pubky Dispatch spec, Section 10.4](https://github.com/pubky/pubky-dispatch/blob/DISPATCH_COMMIT/spec/spec.md)), so an app may move finished records by the rules below. Every app keeps the rules for readers, whether it moves records or not. Where nothing was ever moved, they change nothing, except after a provider loss (Histories and Here counts, below).
 
 **Histories**
 
@@ -265,7 +265,7 @@ The Dispatch revision this specification names defines that mechanism ([Pubky Di
 - The history record names the current index and nothing else. It tells an app where to look, never that something was paid.
 - A history record that can't be read never counts as none. It can't be read when it has a later `v` or a value that doesn't parse, when the app lacks its scope key, when its view shows it divergent, when the app doesn't take its current write, or when the app has seen one and the service shows none.
 - A divergent history record, or one whose current write the app doesn't take, needs no user. The next app with the folder that looks a record up or moves one joins the indexes it finds there and writes the history record again (Pubky Dispatch spec, Section 10.4).
-- After a provider loss an app that finds no history record takes it, for a subject dated before the end of the loss's window, as one that can't be read until it has listed the folder and found no index there: files may exist that nothing at the new service names. The record of a later subject can only have been moved at the new service, which then shows a history record.
+- After a provider loss an app that finds no history record takes it as one that can't be read until it has listed the folder and found no index there: files may exist that nothing at the new service names.
 
 **Here counts.** A record at the Dispatch is used as Sections 6 to 9 say, whatever a file holds. In two cases the app looks it up as well, and what the files hold counts too (Joining, below):
 
