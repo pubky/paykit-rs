@@ -7,10 +7,6 @@ for store guarantees, approval and client outcomes. Keep app keys and backups in
 host-protected storage and serialize operations on the handle. A memory store
 cannot preserve unanswered writes or payments across a restart.
 
-Payment records stay on the Dispatch and only grow: this release deletes and moves none of
-them (Paykit spec 6.1, 13). The default account quota suits ordinary use. A merchant who takes
-many payments needs the Dispatch operator to raise the account's quota.
-
 Stored state and backups written by a build before the first release of v0.2 are
 not carried across builds: a later build may refuse them, and nothing is upgraded.
 From the first release on, every change to a stored format comes with a migration.
