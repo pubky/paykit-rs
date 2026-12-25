@@ -172,7 +172,7 @@ fn test_slow_pay_holds_up_no_other_call_and_answers_paid() {
     run(Backend::Service, other_calls_go_on);
 }
 
-/// As [`other_calls_go_on`], for a payment without a request.
+/// As [`other_calls_go_on`], for a payment without a request that a read of the feed meets first.
 async fn other_calls_go_on_without_a_request(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()).held_for(NEVER));
@@ -204,6 +204,7 @@ async fn other_calls_go_on_without_a_request(world: &World) -> TestResult {
         }
     });
     soon(account.entered.notified()).await;
+    soon(receive(&wallet, 0)).await?;
     let attempt = shown_paying(&wallet).await?.attempt_id;
     account.finish.notify_one();
     assert!(is_paid(&told(call).await?, &attempt));
