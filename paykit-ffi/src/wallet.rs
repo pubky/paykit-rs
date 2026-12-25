@@ -296,6 +296,12 @@ impl NativeWallet {
         answered.await.map_err(|_| WalletError::Closed)?
     }
 
+    /// Whether a call or a send's turn waits for the wallet now.
+    #[cfg(test)]
+    pub(crate) fn call_waits(&self) -> bool {
+        self.commands.calls.any()
+    }
+
     /// Lend the SDK value to a test that needs it with borrowed state of its own.
     #[cfg(test)]
     pub(crate) async fn lend<T>(

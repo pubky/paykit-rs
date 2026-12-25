@@ -224,8 +224,12 @@ async fn sends_go_before_the_next_read(world: &World) -> TestResult {
     b.homes.asked(1).await;
     let read = b.reading(world).await;
     b.homes.gate.close();
-    b.homes.left().await;
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    soon(async {
+        while !b.wallet.call_waits() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
     let mut next = Box::pin(b.wallet.receive());
     assert!(!ended(&mut next).await);
     world.let_go();
