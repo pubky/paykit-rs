@@ -15,6 +15,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   `early_payment_confirmed`, the user's choice to pay a Billing Period before it starts; and
   `receipts` reads every receipt the identity holds, those of payments without a request
   included. Nothing that existed changes.
+- In the bindings, a host's `payment` that answers null for an attempt whose `pay` hasn't
+  returned yet in this process no longer lets the payment be made again, however long the
+  call has been running: the payment stays open until the call returns or the process ends.
+  An `allowance_history` that lacks such an attempt holds automatic payment in the same way.
 - `swap_fail_payment` answers `swap_resolved` also for a `disputed` reverse swap whose record
   shows its lockup, since the provider may have been paid.
 

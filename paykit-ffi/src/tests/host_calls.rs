@@ -635,6 +635,8 @@ struct Scripted {
     lookups: std::sync::atomic::AtomicUsize,
     /// The lookup fails, as a host whose history can't be read now.
     failing: std::sync::atomic::AtomicBool,
+    /// The attempts the account history lists as pending, or no complete history for `None`.
+    history: std::sync::Mutex<Option<Vec<AttemptId>>>,
     /// Holds each lookup, which reads its answer first.
     gate: Option<Gate>,
 }
@@ -683,7 +685,18 @@ impl PaymentMethod for Scripted {
         if let Some(gate) = &self.gate {
             gate.pass().await;
         }
-        Ok(None)
+        let history = self.history.lock().unwrap().clone();
+        Ok(history.map(|attempts| {
+            let handoffs = attempts.into_iter().map(|attempt| MethodHandoff {
+                attempt_id: attempt.to_text(),
+                amount: Amount {
+                    asset: "btc".into(),
+                    value: "1".into(),
+                },
+                outcome: MethodOutcome::Pending,
+            });
+            handoffs.collect()
+        }))
     }
     async fn verify(&self, _: MethodProof) -> Result<Option<u64>, MethodError> {
         Ok(None)
@@ -731,6 +744,87 @@ async fn rail_with_kept(attempt: AttemptId, answer: MethodOutcome) -> (Arc<Scrip
     }
     assert!(rail.flights().late(&attempt.to_text()).is_some());
     (host, rail)
+}
+
+/// A rail over a scripted host with its own flights, where the `pay` of `attempt` still runs
+/// past the time it counts as in flight. The sender ends that `pay`.
+async fn rail_with_overdue(
+    attempt: AttemptId,
+) -> (Arc<Scripted>, HostRail, tokio::sync::oneshot::Sender<()>) {
+    let host = Arc::new(Scripted::default());
+    let rail = HostRail::new(host.clone(), declared(true), Vec::new()).with_own_flights();
+    let (end, ended) = tokio::sync::oneshot::channel::<()>();
+    let pay = async move {
+        let _ = ended.await;
+        Err(MethodError::Unknown {
+            reason: "ended".into(),
+        })
+    };
+    let limit = std::time::Duration::from_secs(1);
+    let flights = rail.flights();
+    let waited = within(flights.handoff(attempt.to_text(), None, pay, limit)).await;
+    assert!(matches!(waited, crate::flights::Waited::StillRunning));
+    flights.set_in_flight(&attempt.to_text(), false);
+    (host, rail, end)
+}
+
+/// While the host's `pay` hasn't returned, however long it runs, a lookup that doesn't know the
+/// attempt is no word that it was never made: the call may still submit it. An outcome counts,
+/// and once the call has returned an empty lookup counts too (Paykit spec 7.2).
+#[tokio::test(start_paused = true)]
+async fn test_host_calls_empty_lookup_is_no_answer_until_the_pay_returns() {
+    use paykit_sdk::RailOutcome;
+    let attempt = AttemptId::from_bytes([31; 16]);
+    let (host, rail, end) = rail_with_overdue(attempt).await;
+    let unavailable = within(rail.payment(attempt)).await;
+    assert!(matches!(unavailable, Err(RailError::Unavailable(_))));
+    assert_eq!(host.lookups.load(Ordering::SeqCst), 1);
+    for (answer, read) in [
+        (MethodOutcome::Pending, RailOutcome::Pending),
+        (MethodOutcome::Failed, RailOutcome::Failed),
+    ] {
+        *host.lookup.lock().unwrap() = Some(answer);
+        assert_eq!(within(rail.payment(attempt)).await.unwrap(), Some(read));
+    }
+    *host.lookup.lock().unwrap() = Some(paid_answer(&attempt.to_text()));
+    assert!(matches!(
+        within(rail.payment(attempt)).await,
+        Ok(Some(RailOutcome::Paid(_)))
+    ));
+
+    *host.lookup.lock().unwrap() = None;
+    end.send(()).unwrap();
+    while rail.flights().running(&attempt.to_text()) {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(within(rail.payment(attempt)).await.unwrap(), None);
+}
+
+/// The same for the account's history: one that lacks a `pay` that hasn't returned isn't
+/// complete, so it is no answer. A payment another wallet makes isn't missed in it (Paykit
+/// spec 8.3).
+#[tokio::test(start_paused = true)]
+async fn test_host_calls_history_without_a_running_pay_is_no_answer() {
+    let attempt = AttemptId::from_bytes([32; 16]);
+    let (host, rail, end) = rail_with_overdue(attempt).await;
+    let history = async || within(rail.allowance_history([4; 32])).await;
+    *host.history.lock().unwrap() = Some(Vec::new());
+    assert!(matches!(history().await, Err(RailError::Unavailable(_))));
+    *host.history.lock().unwrap() = Some(vec![attempt]);
+    assert_eq!(history().await.unwrap().unwrap().len(), 1);
+
+    let other = AttemptId::from_bytes([33; 16]).to_text();
+    let never = std::future::pending::<Result<MethodOutcome, MethodError>>();
+    let limit = std::time::Duration::from_secs(1);
+    within(rail.flights().handoff(other, Some(WALLET), never, limit)).await;
+    assert_eq!(history().await.unwrap().unwrap().len(), 1);
+
+    end.send(()).unwrap();
+    while rail.flights().running(&attempt.to_text()) {
+        tokio::task::yield_now().await;
+    }
+    *host.history.lock().unwrap() = Some(Vec::new());
+    assert_eq!(history().await.unwrap(), Some(Vec::new()));
 }
 
 /// A payment reported failed may still complete: a kept `Failed` is the method's answer to the

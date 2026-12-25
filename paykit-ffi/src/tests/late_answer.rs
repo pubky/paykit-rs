@@ -295,6 +295,60 @@ fn test_late_answer_settled_in_the_background_sends_its_proof() {
     run(Backend::Service, late_paid_in_the_background);
 }
 
+/// The system freezes the app after the wallet called `pay` and before the host saved the
+/// attempt. Past the time the call counts as in flight, the host truthfully knows nothing of the
+/// payment: it stays open, and a payment made again is refused, since the first call goes on and
+/// pays once the app runs again. Its answer is then recorded once (Paykit spec 7.2).
+async fn late_paid_after_a_freeze(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Account::open_held(root.path(), world.clock().clone());
+    account.park.store(false, Ordering::SeqCst);
+    account.freeze.store(true, Ordering::SeqCst);
+    let account = Arc::new(account);
+    let (_host, wallet, id, _signer) =
+        Box::pin(enrolled_payer(world, root.path(), account.clone())).await?;
+    let app: AppId = crate::fixed(id, "app id")?;
+    let request = Box::pin(requested(world, &wallet, draft()?)).await?;
+    let attempt = Box::pin(pay_held(&wallet, &request)).await?;
+    Flights::process().set_in_flight(&attempt, false);
+
+    let asked = account.lookups.load(Ordering::SeqCst);
+    let resumed = Box::pin(wallet.resume_payments()).await?;
+    assert!(account.lookups.load(Ordering::SeqCst) > asked);
+    assert!(resumed.iter().all(
+        |outcome| matches!(outcome, PaymentOutcome::Pending { attempt_id } if *attempt_id == attempt)
+    ));
+    let again = wallet
+        .pay_request(request.into(), PaymentOptions::default())
+        .await?;
+    let PaymentDecision::Error { error } = again.decision else {
+        return Err("a payment that may still go out was made again".into());
+    };
+    let (_, failure) = super::refusal::categorized(error).ok_or("an uncategorized refusal")?;
+    assert_eq!(failure.code(), "payment_in_progress");
+    let entries = wallet.payments().await?;
+    let [entry] = entries.as_slice() else {
+        return Err("expected one payment".into());
+    };
+    assert_eq!(entry.attempt_id, attempt);
+    assert!(!entry.paid_by_method && !matches!(entry.stage, PaymentStage::Finished));
+    assert_eq!(account.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(account.count(), 0);
+
+    // The app runs again.
+    Flights::process().set_in_flight(&attempt, true);
+    answer(&account, &attempt).await?;
+    recorded_once(&wallet, &app, &account, &attempt).await?;
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_late_answer_after_a_freeze_before_the_host_saved_it_pays_once() {
+    run(Backend::Scripted, late_paid_after_a_freeze);
+    run(Backend::Service, late_paid_after_a_freeze);
+}
+
 /// The user marks `sdk`'s one payment, `attempt`, failed.
 async fn marked_failed(sdk: &mut Paykit, attempt: &str) -> TestResult {
     let obligation = sdk.payments().await?[0].obligation;

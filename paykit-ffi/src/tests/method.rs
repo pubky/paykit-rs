@@ -64,6 +64,9 @@ pub(super) struct Account {
     /// `pay` waits for `finish` before it answers. Set from the start on an account opened
     /// with [`Account::open_held`].
     pub park: AtomicBool,
+    /// `pay` waits for `finish` before it records or charges anything, as one the system froze
+    /// with the app.
+    pub freeze: AtomicBool,
     /// `pay` charges nothing and answers that the payment failed, definitively.
     pub fail_pay: AtomicBool,
     /// Notified once `pay` has recorded the payment. A test that races it against the payment
@@ -125,6 +128,7 @@ impl Account {
             lookup_pending: AtomicBool::new(false),
             lookup_silent: AtomicBool::new(false),
             park: AtomicBool::new(false),
+            freeze: AtomicBool::new(false),
             fail_pay: AtomicBool::new(false),
             entered: Notify::new(),
             finish: Notify::new(),
@@ -309,6 +313,9 @@ impl PaymentMethod for Account {
         self.calls.fetch_add(1, Ordering::SeqCst);
         *self.last_context.lock().unwrap() = (p.user_started, p.allowance_record_key);
         *self.paid_parties.lock().unwrap() = Some((p.payer, p.payee));
+        if self.freeze.load(Ordering::SeqCst) {
+            self.finish.notified().await;
+        }
         if self.fail_pay.load(Ordering::SeqCst) {
             self.entered.notify_one();
             if self.park.load(Ordering::SeqCst) {
