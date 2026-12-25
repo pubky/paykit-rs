@@ -224,8 +224,6 @@ impl Paykit {
     ) -> std::result::Result<Submitted, AppError> {
         self.require_first_read()?;
         let submitted = Box::pin(self.app.submit_batch(batch)).await;
-        // A write of this app's may change a record, so a credit (Paykit spec 8.4).
-        self.standing_changed();
         if submitted.is_ok() {
             self.observe_service_time();
         }

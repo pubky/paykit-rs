@@ -5501,12 +5501,16 @@ seed sealed/settlement_marks/<kind>/txid, as UTF-8 text bytes given rather than 
 proof, except kind 3 which uses identifiers.json's settlement_id. The occurrence keys refer to the requests in messages.json; kind 2 \
 uses the February period starting at 1772236800. Bucket, record key and mark tags follow \
 wire 1.5 under bob's naming key. The fixed policy reads and writes paykit_settlements. \
+Each mark's day is given: 20454 is 1 January 2026, 20512 is 28 February 2026. \
 Values are sealed at data epoch 1 with its key from keys.json, the nonce seed \
 sealed/settlement_marks/<kind>/nonce cut to 24 bytes, and the Dispatch sealed AAD. Neither \
-paykit_request nor its shop1 key opens them. example reproduces wire 5.7. refused contains \
+paykit_request nor its shop1 key opens them. example reproduces wire 5.7. unknown_kinds is a value \
+with marks of kinds no writer of this version produces, which reads and is written again byte \
+for byte. refused contains \
 malformed marks and the wrong collection policy, with the library's exact error. merges \
 merges a seen copy into a current write: the lower mark where two name one settlement, the \
-union of different marks, and over 9,000 marks the current write's settlements then the \
+union of different marks, the earlier day of one credit with two days, a mark of an unknown \
+kind kept as it is, and over 8,500 marks the current write's settlements then the \
 seen marks in ascending byte order while places remain, with no write when that equals the \
 current write. These are format and merge vectors; they decide no credit and test no \
 read at the Dispatch, rollback alarm or provider-loss rule.";
@@ -5521,7 +5525,12 @@ struct Credited {
     kind: OccurrenceKind,
     settlement_id: String,
     occurrence: Vec<u8>,
+    /// The mark's day.
+    day: u16,
 }
+
+/// The milliseconds of a day.
+const DAY_MS: u64 = 86_400_000;
 
 /// The seed label of a `settlement_marks` value of `kind`, by its use (`txid`, the settlement ID's seed, or `nonce`).
 fn settlement_seed_label(kind: OccurrenceKind, what: &str) -> String {
@@ -5543,6 +5552,7 @@ fn credited() -> [Credited; 3] {
                 &bob,
                 &request_hash(&message_json("payment_request")),
             ),
+            day: 20_454,
         },
         Credited {
             name: "a Billing Period's mark",
@@ -5553,6 +5563,7 @@ fn credited() -> [Credited; 3] {
                 &request_hash(&message_json("payment_request_recurring")),
                 1_772_236_800,
             ),
+            day: 20_512,
         },
         Credited {
             name: "a payment without a request's mark",
@@ -5562,6 +5573,7 @@ fn credited() -> [Credited; 3] {
                 &PaymentEndpointIdentifier::parse("btc-bitcoin-p2wpkh").unwrap(),
                 UNREQUESTED_SETTLEMENT.as_bytes(),
             ),
+            day: 20_454,
         },
     ]
 }
@@ -5570,14 +5582,20 @@ fn credited() -> [Credited; 3] {
 fn credited_mark(keys: &Keys, c: &Credited) -> (u16, SettlementMark) {
     let nk = keys.identity(&pubky(BOB)).naming_key();
     let tag = settlement_tag(&nk, c.settlement_id.as_bytes());
-    let mark = SettlementMark::new(&tag, c.kind, occurrence_tag(&nk, &c.occurrence));
+    let mark = SettlementMark::new(
+        &tag,
+        c.kind,
+        occurrence_tag(&nk, &c.occurrence),
+        u64::from(c.day) * DAY_MS,
+    );
     (settlement_bucket(&tag), mark)
 }
 
 /// A mark as `settlement_marks` lists it.
 fn mark_json(mark: &SettlementMark) -> Value {
     serde_json::json!({
-        "kind": mark.kind.code(),
+        "day": mark.day,
+        "kind": mark.kind,
         "occurrence_tag_hex": hex(&mark.occurrence),
         "settlement_tag_hex": hex(&mark.settlement),
     })
@@ -5590,7 +5608,7 @@ fn raw_bucket(bytes: &[u8]) -> String {
 
 /// The value of wire 5.7's example.
 const SETTLEMENT_MARKS_EXAMPLE: &str =
-    r#"{"v":1,"marks":"fMwzZXxKU-r3TUswAdLhLnFb3qh7uLRaxJvmJjPm0NJwAoHqru5D8S_X"}"#;
+    r#"{"v":1,"marks":"fMwzZXxKU-r3TUswAdLhLnFb3qh7T-a4tFrEm-YmM-bQ0nACgequ7kPxL9dQIA"}"#;
 
 /// `settlement_marks` (Paykit wire 5.7): bob's buckets of a settlement of each kind, sealed and
 /// opened; wire 5.7's example; and the values a reader refuses.
@@ -5657,11 +5675,14 @@ fn settlement_marks(keys: &Keys) -> Value {
     twice[1].kind = marks[1].kind;
     twice[1].occurrence = marks[1].occurrence;
     twice.sort();
-    let with_kind = |kind: u8| {
-        let mut bytes = low;
-        bytes[12] = kind;
-        bytes
-    };
+    // The same two settlements marked with kinds no writer of this version produces.
+    let mut unknown = [marks[0], marks[1]];
+    unknown[0].kind = 0;
+    unknown[1].kind = 4;
+    let unknown_kinds = raw_bucket(&unknown.map(|m| m.to_bytes()).concat());
+    let kept = bucket_at(&nk, unknown_kinds.as_bytes()).unwrap();
+    assert_eq!(kept.marks(), unknown);
+    assert_eq!(kept.to_json().unwrap(), unknown_kinds.as_bytes());
     let one_time = credited_mark(keys, &credited()[0]).1;
     let over: Vec<u8> = (0..=MAX_SETTLEMENT_MARKS as u128)
         .flat_map(|i| {
@@ -5669,8 +5690,7 @@ fn settlement_marks(keys: &Keys) -> Value {
             settlement.copy_from_slice(&i.to_be_bytes()[4..]);
             SettlementMark {
                 settlement,
-                kind: OccurrenceKind::OneTimeRequest,
-                occurrence: one_time.occurrence,
+                ..one_time
             }
             .to_bytes()
         })
@@ -5689,20 +5709,10 @@ fn settlement_marks(keys: &Keys) -> Value {
         ),
         (
             "a length that isn't a whole number of marks",
-            raw_bucket(&[&low[..], &high[..20]].concat()),
+            raw_bucket(&[&low[..], &high[..22]].concat()),
             "not a whole number of marks",
         ),
-        (
-            "a mark of kind 0",
-            raw_bucket(&with_kind(0)),
-            "a mark of an unknown kind",
-        ),
-        (
-            "a mark of kind 4",
-            raw_bucket(&with_kind(4)),
-            "a mark of an unknown kind",
-        ),
-        ("9,001 marks", raw_bucket(&over), "more than 9,000 marks"),
+        ("8,501 marks", raw_bucket(&over), "more than 8,500 marks"),
     ];
     let mut refused: Vec<Value> = values
         .iter()
@@ -5728,7 +5738,7 @@ fn settlement_marks(keys: &Keys) -> Value {
             "Paykit wire 5.7: the record isn't at the key of its bucket".into()
         )
     );
-    let mut wrong_policy = json!({
+    refused.push(json!({
         "bucket": unrequested.0,
         "name": "the payment without a request's bucket under payee_activity's policy",
         "policy_hash": b64(&other.hash().unwrap()),
@@ -5737,14 +5747,10 @@ fn settlement_marks(keys: &Keys) -> Value {
         "record_key": b64(&other_key),
         "value": String::from_utf8(value).unwrap(),
         "write_scopes": other.write_scopes,
-    });
-    if let Some(scope) = &other.delete_scope {
-        wrong_policy["delete_scope"] = json!(scope);
-    }
-    refused.push(wrong_policy);
+    }));
     json!({
         "accepted": accepted,
-        "merges": settlement_mark_merges(&nk, &marks, &twice, one_time.occurrence),
+        "merges": settlement_mark_merges(&nk, &marks, &twice, one_time),
         "data_epoch": SETTLEMENTS_EPOCH,
         "description": SETTLEMENT_MARKS_DESCRIPTION,
         "example": {
@@ -5757,6 +5763,11 @@ fn settlement_marks(keys: &Keys) -> Value {
         "read_scope": policy.read_scope,
         "refused": refused,
         "scope_key_hex": hex(&scope_key),
+        "unknown_kinds": {
+            "marks": kept.marks().iter().map(mark_json).collect::<Vec<_>>(),
+            "name": "marks of kinds 0 and 4",
+            "value": unknown_kinds,
+        },
         "write_scopes": policy.write_scopes,
     })
 }
@@ -5792,12 +5803,12 @@ fn merge_result(merge: SeenMerge) -> (Option<SettlementBucket>, bool, Vec<[u8; 1
 
 /// `settlement_marks.merges` (Paykit wire 5.7, Seen marks and Over capacity): a seen copy
 /// merged into a current write, from the accepted marks, the two marks of one settlement and
-/// numbered settlements of the one-time request's occurrence.
+/// numbered settlements marked otherwise as `one_time`, the one-time request's.
 fn settlement_mark_merges(
     nk: &NamingKey,
     marks: &[SettlementMark],
     twice: &[SettlementMark; 2],
-    occurrence: [u8; 8],
+    one_time: SettlementMark,
 ) -> Value {
     use serde_json::json;
     let bucket = |marks: &[SettlementMark]| {
@@ -5811,8 +5822,7 @@ fn settlement_mark_merges(
         settlement.copy_from_slice(&i.to_be_bytes()[4..]);
         SettlementMark {
             settlement,
-            kind: OccurrenceKind::OneTimeRequest,
-            occurrence,
+            ..one_time
         }
     };
     let filling: Vec<SettlementMark> = (0..MAX_SETTLEMENT_MARKS as u128 - 1)
@@ -5831,6 +5841,11 @@ fn settlement_mark_merges(
         panic!("one place remains");
     };
     let [low, high] = *twice;
+    let later_day = SettlementMark {
+        day: low.day + 1,
+        ..low
+    };
+    let unknown = SettlementMark { kind: 4, ..low };
     [
         (
             "a lower seen mark of a settlement replaces the current mark",
@@ -5841,6 +5856,26 @@ fn settlement_mark_merges(
             "a higher seen mark of a settlement leaves the current write",
             bucket(&[low]),
             bucket(&[high]),
+        ),
+        (
+            "an earlier seen day of one credit replaces the current day",
+            bucket(&[later_day]),
+            bucket(&[low]),
+        ),
+        (
+            "a later seen day of one credit leaves the current write",
+            bucket(&[low]),
+            bucket(&[later_day]),
+        ),
+        (
+            "a seen mark of an unknown kind joins the current write as it is",
+            bucket(&marks[1..2]),
+            bucket(&[unknown]),
+        ),
+        (
+            "an unknown kind and a known one name a settlement twice",
+            bucket(&[unknown]),
+            bucket(&[low]),
         ),
         (
             "different marks are united",
@@ -5878,7 +5913,7 @@ fn settlement_mark_merges(
 /// Merge every `settlement_marks.merges` case's seen copy into its current write again.
 fn check_settlement_mark_merges(nk: &NamingKey, cases: &Value) {
     let cases = cases.as_array().unwrap();
-    assert_eq!(cases.len(), 5);
+    assert_eq!(cases.len(), 9);
     for case in cases {
         let name = st(case, "name");
         let current = bucket_at(nk, st(case, "current").as_bytes()).unwrap();
@@ -5932,7 +5967,8 @@ fn naming_record_key(
 /// `settlement_marks` (Paykit wire 5.7): each accepted bucket is its settlement's, its mark
 /// that settlement's and its occurrence's, sealed byte for byte under bob's
 /// `paykit_settlements` key, which alone of bob's keys opens it, and bound at its bucket's key;
-/// the example reads with its marks; and every refused value is refused.
+/// the example reads with its marks; marks of unknown kinds are read and written again as they
+/// are; and every refused value is refused.
 fn check_settlement_marks(keys: &Keys, m: &Value) {
     let bob = pubky(BOB);
     assert_eq!(unhex32(st(m, "identity_hex")), bob);
@@ -6001,19 +6037,19 @@ fn check_settlement_marks(keys: &Keys, m: &Value) {
     let example = &m["example"];
     let read = bucket_at(&nk, st(example, "value").as_bytes()).unwrap();
     assert_eq!(json_marks(&read), example["marks"]);
+    let unknown = &m["unknown_kinds"];
+    let read = bucket_at(&nk, st(unknown, "value").as_bytes()).unwrap();
+    assert_eq!(json_marks(&read), unknown["marks"]);
+    assert_eq!(read.to_json().unwrap(), st(unknown, "value").as_bytes());
     let refused = arr(m, "refused");
-    assert_eq!(refused.len(), 8);
+    assert_eq!(refused.len(), 6);
     for case in refused {
         let name = st(case, "name");
         let value = st(case, "value").as_bytes();
         let error = match case.get("record_key") {
             None => bucket_at(&nk, value).unwrap_err(),
             Some(key) => {
-                let mut policy =
-                    Policy::new(st(case, "read_scope"), &strings(&case["write_scopes"]));
-                if let Some(scope) = case.get("delete_scope").and_then(Value::as_str) {
-                    policy = policy.with_delete_scope(scope);
-                }
+                let policy = Policy::new(st(case, "read_scope"), &strings(&case["write_scopes"]));
                 assert_eq!(
                     Collection::Settlements.policy_label(&policy),
                     None,

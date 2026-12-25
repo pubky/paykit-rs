@@ -528,7 +528,6 @@ pub(crate) fn refusal_category(kind: &crate::RefusalKind) -> (Category, &'static
         K::Cancelled => (Permanent, "cancelled"),
         K::AllowanceEnded => (Permanent, "allowance_ended"),
         K::AllowanceConflicted => (Permanent, "allowance_conflicted"),
-        K::CreditHistoryLost => (Permanent, "credit_history_lost"),
         K::AlreadyPaid => (Permanent, "already_paid"),
         K::DeadlinePassed => (Permanent, "deadline_passed"),
         K::PaymentTimeOutside { .. } => (Permanent, "payment_time_outside"),

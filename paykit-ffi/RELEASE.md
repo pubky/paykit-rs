@@ -115,6 +115,7 @@ minification. An app that minifies should run its own build against the AAR.
 | Android Gradle plugin 9.3.0 | `bindings/android/lib/build.gradle.kts`, `.github/workflows/packages.yml`, `tests/android/build.gradle.kts` |
 | JNA 5.17.0, kotlinx-coroutines 1.10.2 | `bindings/android/lib/build.gradle.kts`, `tests/android/build.gradle.kts`, `tests/hosts/build.gradle.kts`, `README.md` |
 | compileSdk 36, minSdk 28 | `bindings/android/lib/build.gradle.kts`, `.github/workflows/packages.yml`, `build_android.sh` (`--platform 28`, `android-36`), `README.md` |
+| NDK r28c | `.github/workflows/packages.yml`, `.github/workflows/gradle-publish.yml`, `.github/workflows/ci.yml` |
 | cargo-ndk 4.1.2 | `.github/workflows/packages.yml`, `.github/workflows/gradle-publish.yml`, `.github/workflows/ci.yml`, `build_android.sh` |
 | JDK 17 | `.github/workflows/packages.yml`, `.github/workflows/gradle-publish.yml`, `.github/workflows/ci.yml` |
 | iOS 15 | `build_ios.sh` (`IPHONEOS_DEPLOYMENT_TARGET`), `swift/Package.release.swift`, `swift/Package.swift`, `tests/Package.swift`, `.github/workflows/packages.yml`, `README.md` |

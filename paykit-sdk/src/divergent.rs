@@ -66,8 +66,8 @@
 //!   one of the waiting proofs from then on (`crate::waiting`,
 //!   [`Paykit::file_proofs_of_gone_records`]).
 //! - **A confirmation is of the write shown** ([`DivergentRecord::version`]): one given for
-//!   another write than the one the app holds is refused, and the host shows the record
-//!   again.
+//!   another write than the one the app holds is refused, and so is one shown not divergent
+//!   whose view shows it divergent by then: the host shows the record again.
 //! - **Pointers are proven** before anything acts on them: a mark and a kept message keep
 //!   the collection of their record and the write they were seen at, and a record held at
 //!   their key of another collection or at an earlier write isn't theirs. Every reader of a
@@ -90,7 +90,11 @@
 //! took, by its ID: the same event delivered again, as after a stop before the commit that
 //! counts it taken, changes nothing, so it never pauses again a record confirmed after it;
 //! an event raised again under a new ID while a paused mark waits, as after a restore,
-//! leaves the pause as it is. At a load, every record held is looked at once too.
+//! leaves the pause as it is. At a load, every record held is looked at once too. A payment, a
+//! credit and an acceptance by hand don't wait for the next receive to take it: before one
+//! goes, the waiting reports of its records are taken ([`Paykit::take_waiting_reports`]). A
+//! mark that a view sets, or the user's confirmation, takes the report of that view, so the
+//! user is asked about one divergence once.
 //!
 //! **Restore.** A backup carries the marks and the kept writes. A restore installs every
 //! mark unconfirmed, a confirmation given before it included: the restored app pauses each
@@ -107,8 +111,8 @@ use paykit_lib::identifiers::SettlementId;
 use paykit_lib::records::StoredMessage;
 use paykit_lib::Body;
 use pubky_dispatch_client::app::{
-    AppError, EventId, ReceiveContext, RecordContent, RecordTarget, Refusal as ClientRefusal,
-    SharedRecord, UserConfirmed,
+    AppError, AppEvent, EventId, Initiator, ReceiveContext, RecordContent, RecordTarget,
+    Refusal as ClientRefusal, SharedRecord, UserConfirmed,
 };
 use pubky_dispatch_core::enc::serde_b64;
 use pubky_dispatch_core::ops::RecordVersion;
@@ -1376,6 +1380,9 @@ impl Paykit {
         let marked = self.marked(&held.key, Some(&view)).await?;
         if let Some(after) = marked.after_view(&view) {
             self.put_mark(&held.key, &after).await?;
+            // The mark takes the client's report of this divergence, so the report doesn't
+            // pause the record again once the user has confirmed it.
+            self.take_waiting_reports(&[held.key]).await?;
         }
         self.pause_with(&held.key, &marked, Some(&view)).await
     }
@@ -1435,14 +1442,30 @@ impl Paykit {
             .await
     }
 
+    /// Refused while any of `records` holds back a payment that `by` starts, naming those, for
+    /// the user to confirm ([`Refusal::Divergent`]). Each record's view is taken first.
+    pub(crate) async fn refuse_payment_over(
+        &mut self,
+        records: &[[u8; 32]],
+        by: Initiator,
+    ) -> Result<()> {
+        let gate = match by {
+            Initiator::User => Pause::blocks_by_hand,
+            _ => Pause::blocks_automatic,
+        };
+        self.refuse_where(records, gate, false).await
+    }
+
     /// Refused while `gate` holds any of `records`, naming those, each shown for a credit
-    /// when `credit`. Each record's view is taken first.
+    /// when `credit`. The records' waiting reports ([`Paykit::take_waiting_reports`]) and
+    /// each one's view are taken first.
     async fn refuse_where(
         &mut self,
         records: &[[u8; 32]],
         gate: fn(Pause) -> bool,
         credit: bool,
     ) -> Result<()> {
+        self.take_waiting_reports(records).await?;
         let mut held = Vec::new();
         for record in records {
             let pause = self.pause_at(record).await?;
@@ -1533,19 +1556,15 @@ impl Paykit {
     /// the user could confirm, and is made once none does (Paykit spec 6, "Divergent
     /// records"; 8.1 step 4). Whether the credit may go on.
     ///
-    /// Whose each record is comes from the standing's pass of the same attempt
-    /// ([`Paykit::kept_counterparties`]), or, where none is kept, from opening each here.
-    /// Whether a record is paused is always read here.
+    /// Only a record seen divergent, or with messages kept over it, can hold a credit
+    /// ([`Pause`]), so only those are opened ([`Paykit::payee_records_that_may_pause`]).
     pub(crate) async fn refuse_credit_while_paused(
         &mut self,
         record: &[u8; 32],
         counterparty: &[u8; 32],
         unrequested: bool,
     ) -> Result<bool> {
-        let held = match self.kept_counterparties() {
-            Some(kept) => kept,
-            None => self.read_counterparties().await?,
-        };
+        let held = self.payee_records_that_may_pause().await?;
         // A record that doesn't open or bind, a delete among them, may be of the same
         // counterparty, and its upload may hold a receipt: it counts as one of the
         // counterparty's here, failing closed, and holds the credit only while it is
@@ -1557,6 +1576,7 @@ impl Paykit {
                 .map(|(key, _)| key),
         );
         if unrequested {
+            self.take_waiting_reports(&records).await?;
             for record in &records {
                 let pause = self.pause_at(record).await?;
                 if pause.divergent || pause.blocks_credit() {
@@ -1570,22 +1590,49 @@ impl Paykit {
         Ok(true)
     }
 
-    /// Whose each `payee_activity` record held is, opening each. A failure to read one is the
-    /// call's error.
-    async fn read_counterparties(&self) -> Result<crate::waiting::RecordCounterparties> {
-        let held = self
-            .app
-            .records_of(Collection::PayeeActivity.name())
+    /// The `payee_activity` records held that a pause may hold a credit for, in the order of
+    /// their keys, with whose each is: those with a pause mark (`dv/`), with a message kept
+    /// over them (`dw/`), those the client's view shows divergent, and those a report says
+    /// were, which no receive has taken yet ([`Paykit::waiting_reports`]). `None` for one that
+    /// doesn't open or bind. A failure to read one is the call's error.
+    async fn payee_records_that_may_pause(&mut self) -> Result<Vec<([u8; 32], Option<[u8; 32]>)>> {
+        let payee = Collection::PayeeActivity.name();
+        let marked = self.divergent_marks().await?;
+        let written = self
+            .local_scan::<DivergentWrite>(key::DIVERGENT_WRITES)
             .await?;
-        held.iter()
-            .map(|held| match self.bound_payee_record(held) {
-                Ok((_, bound)) => Ok((held.key, Some(bound.counterparty))),
+        let shown = self.app.records_needing_care(payee).await?;
+        let reported = self.waiting_reports().await?;
+        let records: std::collections::BTreeMap<String, [u8; 32]> = marked
+            .iter()
+            .map(|mark| mark.record)
+            .chain(written.iter().map(|(_, kept)| kept.record))
+            .chain(
+                shown
+                    .iter()
+                    .filter(|held| held.divergent)
+                    .map(|held| held.key),
+            )
+            .chain(reported.iter().map(|(record, _)| *record))
+            .map(|record| (pubky_dispatch_core::enc::b64(&record), record))
+            .collect();
+        let mut out = Vec::new();
+        for record in records.into_values() {
+            let Some(held) = self.app.shared_record(&record).await? else {
+                continue;
+            };
+            if held.collection != payee {
+                continue;
+            }
+            out.push(match self.bound_payee_record(&held) {
+                Ok((_, bound)) => (record, Some(bound.counterparty)),
                 Err(PaykitError::Refused(Refusal::NotFound) | PaykitError::Lib(_)) => {
-                    Ok((held.key, None))
+                    (record, None)
                 }
-                Err(error) => Err(error),
-            })
-            .collect()
+                Err(error) => return Err(error),
+            });
+        }
+        Ok(out)
     }
 
     /// The mark the client's report `event` that `record` was seen divergent sets, a duty
@@ -1620,12 +1667,54 @@ impl Paykit {
         Ok(())
     }
 
-    /// Take the view of every record of Paykit's collections the app holds, once at a load:
-    /// a flag a crash left before a receive's events were taken still pauses its record.
+    /// Take the client's reports that any of `records` was seen divergent which no receive has
+    /// taken yet, each as the next receive would ([`Paykit::take_divergent_event`]). Run
+    /// before the records are judged for a refusal the user can confirm
+    /// ([`Paykit::refuse_where`]), the credit of a payment without a request, the plan of a
+    /// payment under an Allowance and a handoff: any read since the last receive, a plan's or a
+    /// wait's included, may have shown one divergent, and a newer view cleared it since (Paykit
+    /// spec 6).
+    pub(crate) async fn take_waiting_reports(&mut self, records: &[[u8; 32]]) -> Result<()> {
+        for (record, event) in self.waiting_reports().await? {
+            if records.contains(&record) {
+                self.take_divergent_event(&record, &event).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The client's reports that a record was seen divergent which no receive has taken yet:
+    /// the record and the event. Nothing is read for an identity that has lost no provider:
+    /// only an upload after a loss makes a record divergent (Dispatch spec 12.6).
+    async fn waiting_reports(&mut self) -> Result<Vec<([u8; 32], EventId)>> {
+        if !self.lost_a_provider() {
+            return Ok(Vec::new());
+        }
+        let mut reports = Vec::new();
+        for duty in self.app.pending_duty_events().await? {
+            let AppEvent::RecordDivergent { id, key, .. } = &duty.event else {
+                continue;
+            };
+            // One Paykit has acknowledged may still be owed to another protocol.
+            let owed = duty
+                .owners
+                .iter()
+                .any(|owner| owner == crate::protocol::BACKUP_NAME);
+            if owed {
+                reports.push((*key, *id));
+            }
+        }
+        Ok(reports)
+    }
+
+    /// Take the view of every record of Paykit's collections the client shows divergent, from
+    /// its own list of the records needing care, once at a load: a flag a crash left before a
+    /// receive's events were taken still pauses its record. No other record is read, so one
+    /// that is damaged is found when it is used.
     pub(crate) async fn sweep_divergent(&mut self) -> Result<()> {
         Box::pin(self.keep_held_floor()).await?;
         for collection in divergent_collections() {
-            for held in self.app.records_of(collection).await? {
+            for held in self.app.records_needing_care(collection).await? {
                 if held.divergent {
                     self.pause_of(&held).await?;
                 }
@@ -2082,7 +2171,8 @@ impl Paykit {
     /// # Errors
     ///
     /// [`PaykitError::Conflict`] when the record the app holds is another write than the one
-    /// shown, or no longer held: the host shows it again; [`Refusal::NotFound`] for a record
+    /// shown, is no longer held, or shows divergent now and was shown not to: the host shows
+    /// it again; [`Refusal::NotFound`] for a record
     /// the app neither has seen divergent nor holds divergent now;
     /// [`Refusal::CertificateRefused`] while the app's certificate fails Paykit's checks; a
     /// store failure, or a mark that doesn't read.
@@ -2107,11 +2197,21 @@ impl Paykit {
             )
             .into());
         }
-        let (marked, view) = self.mark_and_view(record).await?;
-        if marked == Marked::Clear && !view.is_some_and(|view| view.divergent) {
+        let (mut marked, mut view) = self.mark_and_view(record).await?;
+        if marked == Marked::Clear {
+            // Shown by its view alone, as the list shows it, with no mark that took the
+            // client's report: taken now, or it would pause the record again. A report beside
+            // a mark may be of a later divergence than the one shown, and asks again.
+            self.take_waiting_reports(&[*record]).await?;
+            (marked, view) = self.mark_and_view(record).await?;
+        }
+        let divergent = view.is_some_and(|view| view.divergent);
+        if marked == Marked::Clear && !divergent {
             return Err(Refusal::NotFound.into());
         }
-        if view.map(|view| view.version.record_version()) != shown.version {
+        if view.map(|view| view.version.record_version()) != shown.version
+            || (divergent && !shown.divergent)
+        {
             return Err(PaykitError::Conflict(
                 "the record changed since it was shown".into(),
             ));
