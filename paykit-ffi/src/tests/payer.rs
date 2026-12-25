@@ -1024,6 +1024,7 @@ async fn reads_the_receipt_of_an_unrequested_payment(world: &World) -> TestResul
         laptop,
         payer.rail(),
         world.transport(),
+        payer.home.clone(),
         crate::relay::Relays::Loopback,
         None,
     )?;
