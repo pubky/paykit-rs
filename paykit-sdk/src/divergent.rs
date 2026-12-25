@@ -1701,7 +1701,7 @@ impl Paykit {
                 .iter()
                 .any(|owner| owner == crate::protocol::BACKUP_NAME);
             if owed {
-                reports.push((*key, id.clone()));
+                reports.push((*key, *id));
             }
         }
         Ok(reports)
