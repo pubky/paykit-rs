@@ -3,6 +3,7 @@
 //! with the move at every step, and after restores and provider losses.
 
 mod format;
+mod guards;
 mod look_up;
 mod losses;
 mod move_order;

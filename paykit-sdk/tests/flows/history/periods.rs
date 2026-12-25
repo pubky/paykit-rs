@@ -428,7 +428,7 @@ async fn test_history_loss_subscription_waits_for_the_homeserver() {
 
 /// The shop sends the details of `period` to alice, who pays at them, each period in an attempt
 /// of its own. Returns her proof, which the shop gets when a test delivers it.
-async fn proof_of(
+pub(super) async fn proof_of(
     w: &World,
     shop: &mut Paykit,
     request: &RequestRef,

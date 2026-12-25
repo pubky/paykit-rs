@@ -286,6 +286,11 @@ async fn payment_by_hand_waits_no_longer(world: &World) -> TestResult {
         _ = &mut paying => return Err("the payment held the wallet".into()),
         read = reads(&old.wallet) => read?,
     }
+    // The other calls went through before the Homeserver answered.
+    assert!(
+        from.elapsed() < HOST_CALL_LIMIT * 4 / 5,
+        "the wallet was held"
+    );
     assert!(may_be_paid(paying.await?));
     let took = from.elapsed();
     assert!(
