@@ -133,7 +133,10 @@ pub struct ReconcileReport {
     /// The outcomes of the payments it finished.
     pub resolved: Vec<PayOutcome>,
     /// What stays doubtful, for the user: the attempts nothing here could resolve, and the
-    /// obligations a provider loss leaves in doubt ([`Doubtful::before_loss`]).
+    /// obligations a provider loss leaves in doubt ([`Doubtful::before_loss`]). An attempt a
+    /// restore left open isn't listed once another one settled its obligation: that is paid,
+    /// so nothing is left for the user to decide. [`Paykit::payments`] still shows the attempt,
+    /// and a resume still asks the payment method about it.
     pub doubtful: Vec<Doubtful>,
     /// The payer pass was skipped, the certificate lacking `paykit_pay`: the payer's obligations
     /// weren't read, so `doubtful` holds only the client's own doubtful claims, and none a

@@ -2656,11 +2656,14 @@ fn keep_installation_stops(
     binder: &state::Binder<'_>,
     writes: &mut Vec<LocalWrite>,
 ) -> Result<(), String> {
-    let written = |writes: &[LocalWrite], at: &[u8]| {
-        writes
-            .iter()
-            .any(|w| matches!(w, LocalWrite::Put { key, .. } if key.as_slice() == at))
-    };
+    // The keys written before this call, which adds each key it scans at most once.
+    let written: std::collections::BTreeSet<Vec<u8>> = writes
+        .iter()
+        .filter_map(|write| match write {
+            LocalWrite::Put { key, .. } => Some(key.clone()),
+            _ => None,
+        })
+        .collect();
     for prefix in [
         key::KEPT_CANCELLATIONS,
         key::ALLOWANCE_ENDS,
@@ -2683,7 +2686,7 @@ fn keep_installation_stops(
                 _ => state::restored::<KeptMessage>(&at, &value, binder).map(drop),
             }
             .map_err(|_| "the installation holds a kept stop that doesn't verify")?;
-            if !written(writes, &at) {
+            if !written.contains(&at) {
                 writes.push(LocalWrite::Put { key: at, value });
             }
         }
@@ -2718,7 +2721,7 @@ fn keep_installation_stops(
     {
         let mark = state::restored::<crate::divergent::DivergentMark>(&at, &value, binder)
             .map_err(|_| "the installation holds a divergent record's mark that doesn't verify")?;
-        if !written(writes, &at) {
+        if !written.contains(&at) {
             let value = state::encode(&mark.restored())
                 .map_err(|_| "a divergent record's mark cannot be retained")?;
             writes.push(LocalWrite::Put { key: at, value });
@@ -2731,7 +2734,7 @@ fn keep_installation_stops(
         state::restored::<crate::divergent::DivergentWrite>(&at, &value, binder).map_err(|_| {
             "the installation holds a message over a divergent record that doesn't verify"
         })?;
-        if !written(writes, &at) {
+        if !written.contains(&at) {
             writes.push(LocalWrite::Put { key: at, value });
         }
     }
@@ -2741,7 +2744,7 @@ fn keep_installation_stops(
     {
         let mut answer = state::restored::<crate::hold::HeldAnswer>(&at, &value, binder)
             .map_err(|_| "the installation holds a held answer that doesn't verify")?;
-        if !written(writes, &at) {
+        if !written.contains(&at) {
             answer.restored = true;
             let value = state::encode(&answer).map_err(|_| "a held answer cannot be retained")?;
             writes.push(LocalWrite::Put { key: at, value });
@@ -2753,7 +2756,7 @@ fn keep_installation_stops(
     {
         let mark = state::restored::<state::OwnBlockMark>(&at, &value, binder)
             .map_err(|_| "the installation holds an own block that doesn't verify")?;
-        if mark.blocked() && !written(writes, &at) {
+        if mark.blocked() && !written.contains(&at) {
             writes.push(LocalWrite::Put { key: at, value });
         }
     }
