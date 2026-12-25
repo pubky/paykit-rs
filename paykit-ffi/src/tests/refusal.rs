@@ -562,7 +562,6 @@ fn every_refusal_kind() -> Vec<RefusalKind> {
         RefusalKind::AllowanceConfirmationNeeded {
             record: vec![0; 32],
         },
-        RefusalKind::CreditHistoryLost,
         RefusalKind::AlreadyPaid,
         RefusalKind::BeingHandledByOtherWallet,
         RefusalKind::DeadlinePassed,
@@ -686,7 +685,6 @@ fn every_refusal_kind() -> Vec<RefusalKind> {
             | K::AllowanceEnded
             | K::AllowanceConflicted
             | K::AllowanceConfirmationNeeded { .. }
-            | K::CreditHistoryLost
             | K::AlreadyPaid
             | K::BeingHandledByOtherWallet
             | K::DeadlinePassed

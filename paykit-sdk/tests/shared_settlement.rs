@@ -22,14 +22,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use paykit_lib::bodies::RequestDestination;
-use paykit_lib::derive::{natural_key, occurrence_tag, settlement_bucket, settlement_tag};
+use paykit_lib::derive::{
+    mark_settlement_tag, natural_key, occurrence_tag, settlement_bucket, settlement_tag,
+};
 use paykit_lib::identifiers::{
     PaymentEndpointIdentifier, PaymentEndpointPayload, PaymentReference,
 };
 use paykit_lib::periods::PeriodRef;
-use paykit_lib::records::{
-    ActivityRecord, ActivitySide, OccurrenceKind, SettlementBucket, SettlementMark,
-};
+use paykit_lib::records::{ActivityRecord, ActivitySide, OccurrenceKind, SettlementBucket};
 use paykit_lib::{Asset, Body, Decimal, PaymentAmount};
 use paykit_sdk::rail::FakeRail;
 use paykit_sdk::{
@@ -863,12 +863,14 @@ async fn check_period_mark(
         &key,
     )?;
     let natural = natural_key::period_record(&shop.identity(), request_hash, period.start_secs());
-    let expected = SettlementMark::new(
-        &tag,
+    let [mark] = bucket.marks() else {
+        return Err("expected one settlement mark".into());
+    };
+    assert_eq!(mark.settlement, mark_settlement_tag(&tag));
+    assert!(mark.names(
         OccurrenceKind::BillingPeriod,
-        occurrence_tag(naming, &natural),
-    );
-    assert_eq!(bucket.marks(), &[expected]);
+        &occurrence_tag(naming, &natural)
+    ));
     Ok(())
 }
 

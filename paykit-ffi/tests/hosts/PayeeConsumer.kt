@@ -51,11 +51,11 @@ internal suspend fun checkPayee(fixture: CheckoutFixture, wallet: NativeWallet) 
         val reference = ByteArray(16) { 31 }
         val secret = ByteArray(32) { 9 }
         val info = WalletEnrollment(store).use { owner ->
-            val enrolled = owner.beginEnrollment(reference)
             val scopes = WalletScopes(pay = true, request = true, contacts = true, manageContacts = true,
                 extensions = listOf("paykit-cap"))
+            val enrolled = owner.beginEnrollment(reference, scopes)
             val original = owner.prepareEnrollment(reference, "wallet.example", ByteArray(32) { 8 },
-                enrolled.appRecordPath + ":rw", secret, scopes)
+                enrolled.capabilities, secret, scopes)
             owner.acceptApproval(reference, checkout.identity(), checkout.approve(original.signedRequest, secret))
             enrolled
         }
@@ -74,7 +74,8 @@ internal suspend fun checkPayee(fixture: CheckoutFixture, wallet: NativeWallet) 
             }
 
             // An unreadable retained receipt fails the entire list (Paykit spec 6).
-            val app = info.appRecordPath.substringAfterLast('/').removeSuffix(".json")
+            // The store's namespace names the app as the app's record does, the first capability.
+            val app = info.capabilities.substringBefore(".json").substringAfterLast('/')
             val encoder = Base64.getEncoder()
             val key = encoder.encodeToString("p/paykit/rc/unreadable".toByteArray())
             val value = encoder.encodeToString("{}".toByteArray())

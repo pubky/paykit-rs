@@ -53,7 +53,7 @@ axis: records
     rcare/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcdiv/: 12 at N, 12 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcread/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    rec/: 19 at N, 19 at 8N; 19 at N, 19 at 8N; 179544 at N, 179544 at 8N
+    rec/: 19 at N, 19 at 8N; 19 at N, 19 at 8N; 178328 at N, 178328 at 8N
   verdict: flat
 
 axis: messages
@@ -101,7 +101,7 @@ axis: messages
     rcare/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcdiv/: 12 at N, 12 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcread/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    rec/: 19 at N, 19 at 8N; 19 at N, 19 at 8N; 179544 at N, 179544 at 8N
+    rec/: 19 at N, 19 at 8N; 19 at N, 19 at 8N; 178328 at N, 178328 at 8N
   verdict: flat
 
 axis: journal
@@ -149,5 +149,5 @@ axis: journal
     rcare/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcdiv/: 12 at N, 12 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcread/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    rec/: 19 at N, 19 at 8N; 19 at N, 19 at 8N; 179544 at N, 179712 at 8N
+    rec/: 19 at N, 19 at 8N; 19 at N, 19 at 8N; 178328 at N, 178496 at 8N
   verdict: known gap: the store work grows with unrelated history, in p/paykit/j/

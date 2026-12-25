@@ -3067,6 +3067,7 @@ pub(super) fn diverge_at_paying(base: &Arc<StageStore>, app: [u8; 16], record: [
             )
             .unwrap();
         store.commit(batch).unwrap();
+        crate::divergent::needs_care(&store, &app, &record);
     });
 }
 

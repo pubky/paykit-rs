@@ -1146,7 +1146,7 @@ mod tests {
     fn taken_from(kind: &str, body: Value, named: &[&str], own: &[&str]) -> bool {
         let identity = IdentityKey::from_secret([6; 32]);
         let mut scopes = named.to_vec();
-        scopes.extend(["paykit_future", "paykit_ext:cap", crate::scopes::PRUNE]);
+        scopes.extend(["paykit_future", "paykit_ext:cap"]);
         let sender = issued(&identity, &scopes, &Permission::ALL);
         PaykitKindRules::new(owned(own))
             .check_scopes(&message(kind, body), &sender)

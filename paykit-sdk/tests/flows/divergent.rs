@@ -52,13 +52,48 @@ pub(crate) fn set_divergent_for(
         batch
             .put(&ns, key.into_bytes(), client_row(().into()))
             .unwrap();
+        needs_care(store, app_id, record);
     } else {
         batch.delete(&ns, key.into_bytes()).unwrap();
     }
     store.commit(batch).unwrap();
 }
 
-/// Change the row the client of the app `app_id` keeps of `record` on `store`.
+/// List `record` among those needing care in the namespace of the app `app_id` on `store`
+/// (`rcare/<collection>/<key>` and their number), as the client does with a view that shows
+/// it divergent or a value that doesn't open. It stays listed until the client hands a value
+/// of it to its protocol again. One the app doesn't hold is never listed.
+pub(crate) fn needs_care(store: &Arc<dyn StateStore>, app_id: &[u8; 16], record: &[u8; 32]) {
+    let ns = pubky_dispatch_client::store::client_namespace(app_id);
+    let name = pubky_dispatch_core::enc::b64(record);
+    let index = store.scan(&ns, b"recc/", None, u32::MAX).unwrap();
+    let Some(listed_at) = index.iter().find_map(|(key, _)| {
+        let key = std::str::from_utf8(key).unwrap();
+        let collection = key.strip_suffix(name.as_str())?;
+        collection.strip_prefix("recc/")
+    }) else {
+        return;
+    };
+    let list = format!("rcare/{}", listed_at.trim_end_matches('/'));
+    let row = format!("{list}/{name}").into_bytes();
+    if store.get(&ns, &row).unwrap().is_some() {
+        return;
+    }
+    let count = store.get(&ns, list.as_bytes()).unwrap().map_or(0, |held| {
+        serde_json::from_slice::<serde_json::Value>(&held).unwrap()["d"]
+            .as_u64()
+            .unwrap()
+    });
+    let mut batch = WriteBatch::new();
+    batch.put(&ns, row, client_row(().into())).unwrap();
+    batch
+        .put(&ns, list.into_bytes(), client_row((count + 1).into()))
+        .unwrap();
+    store.commit(batch).unwrap();
+}
+
+/// Change the row the client of the app `app_id` keeps of `record` on `store` to one that
+/// needs care.
 pub(crate) fn edit_held(
     store: &Arc<dyn StateStore>,
     app_id: &[u8; 16],
@@ -75,6 +110,7 @@ pub(crate) fn edit_held(
         .put(&ns, key, serde_json::to_vec(&row).unwrap())
         .unwrap();
     store.commit(batch).unwrap();
+    needs_care(store, app_id, record);
 }
 
 /// Confirm `record` as the app shows it now ([`Paykit::divergent_records`]), as a host does
@@ -1119,7 +1155,7 @@ async fn test_divergent_kept_value_that_doesnt_read_holds_the_new_message() {
 /// The payee's kept messages over its divergent record: the shop's record of a request
 /// alice pays, with the client's flag set before her acceptance and proof come. Returns the
 /// shop's store, the shop, alice's wallet, the request and the record.
-async fn kept_at_the_shop(
+pub(crate) async fn kept_at_the_shop(
     w: &World,
 ) -> (Arc<dyn StateStore>, Paykit, Paykit, RequestRef, [u8; 32]) {
     let base = store();

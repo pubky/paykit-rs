@@ -2151,7 +2151,7 @@ impl Paykit {
             // within its window.
             Some(content) if crate::hold::awaits_key(&content) => return Ok(Placed::Not),
             // A delete is never taken, so it never reads as a record never written (Paykit spec
-            // 6, "A delete is never taken").
+            // 6).
             Some(RecordContent::Deleted | RecordContent::Unreadable(_)) => return Ok(Placed::Not),
             Some(RecordContent::Value(_)) => {
                 let Some(record) = self.held_activity(target).await? else {
