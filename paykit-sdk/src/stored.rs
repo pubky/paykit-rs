@@ -2441,11 +2441,9 @@ impl Paykit {
             |attempt| self.payment_obligation(attempt),
         );
         let journaled = self.journal_entry_on(&attempt_id, &obligation).await?;
-        let kept = self
-            .app
-            .claim_evidence(&obligation)
-            .await?
-            .map(|kept| kept.view);
+        let evidence = self.app.claim_evidence(&obligation).await?;
+        let gone = evidence.as_ref().is_some_and(|kept| kept.gone);
+        let kept = evidence.map(|kept| kept.view);
         if self.app.cert().has_permission(Permission::ClaimsWrite)
             && !receipt_repeats(&found, journaled.as_ref(), kept.as_ref(), &attempt_id)
         {
@@ -2459,7 +2457,7 @@ impl Paykit {
             // it asks for it, with no view kept, past the window or where the kept view can't
             // decide. A read the Dispatch refuses for good writes nothing on the claim.
             let service_time = self.service_time();
-            let mut view = failure_view(kept.clone(), None, service_time, &attempt_id);
+            let mut view = failure_view(kept.clone(), gone, None, service_time, &attempt_id);
             if matches!(view, FailureView::ReadDispatch) {
                 let read = self
                     .read_claim(&obligation)
@@ -2469,7 +2467,7 @@ impl Paykit {
                     Ok(read) => read,
                     Err(placed) => return Ok(placed),
                 };
-                view = failure_view(kept, Some(read), service_time, &attempt_id);
+                view = failure_view(kept, gone, Some(read), service_time, &attempt_id);
             }
             // The notice is raised at the service time the read verified, not before it.
             let service_time = self.service_time();
@@ -2980,7 +2978,7 @@ pub(crate) mod tests {
         // Kept, then sent again by the client's next read, past the rate limit, and applied.
         w.hold_write(&mut wallet, &stored).await;
         w.clock.advance_ms(11 * 60_000);
-        wallet.app_mut().receive(None).await.unwrap();
+        wallet.app_mut().receive_and_look_up(None).await.unwrap();
         assert_eq!(
             Box::pin(wallet.give_up_stored(&note_key, &noted, &stored))
                 .await
@@ -3095,7 +3093,9 @@ pub(crate) mod tests {
             .dispatch()
             .send_plaintext(bob, shop.app.cert(), signed.plaintext(), &[wallet.app_id()])
             .unwrap();
-        let report = Box::pin(wallet.app_mut().receive(None)).await.unwrap();
+        let report = Box::pin(wallet.app_mut().receive_and_look_up(None))
+            .await
+            .unwrap();
         wallet.local_delete(&notice).await.unwrap();
         let parked = wallet.app_mut().parked_entries().await.unwrap();
         let id = parked.iter().find(|p| p.seq == seq).unwrap().stored_id;

@@ -349,6 +349,15 @@ impl Transport for FetchTransport {
                 })
         })
     }
+
+    fn limit_ms(&self, class: TimeoutClass) -> Option<u64> {
+        let FetchConfig {
+            request_timeout_ms: short,
+            long_timeout_ms: long,
+            ..
+        } = self.config;
+        Some(longest_timeout_ms(class, short, long))
+    }
 }
 
 /// The names under which hosts resolve to the local machine: `localhost`, and `localdomain`
@@ -402,14 +411,21 @@ const LONG_BODY_BYTES: usize = 1 << 20;
 /// body is of [`LONG_BODY_BYTES`], at most `long`; for a long poll its wait, then `long`; for
 /// a bulk call `long`.
 fn call_timeout_ms(request: &Request, short: u64, long: u64) -> u64 {
-    match request.timeout {
-        TimeoutClass::Ordinary => {
-            let extra = u128::from(long.saturating_sub(short)) * request.body.len() as u128
-                / LONG_BODY_BYTES as u128;
-            short
-                .saturating_add(u64::try_from(extra).unwrap_or(u64::MAX))
-                .min(long.max(short))
-        }
+    let longest = longest_timeout_ms(request.timeout, short, long);
+    if request.timeout != TimeoutClass::Ordinary {
+        return longest;
+    }
+    let extra = u128::from(long.saturating_sub(short)) * request.body.len() as u128
+        / LONG_BODY_BYTES as u128;
+    short
+        .saturating_add(u64::try_from(extra).unwrap_or(u64::MAX))
+        .min(longest)
+}
+
+/// The longest timeout of any call of `class` ([`call_timeout_ms`]), in milliseconds.
+fn longest_timeout_ms(class: TimeoutClass, short: u64, long: u64) -> u64 {
+    match class {
+        TimeoutClass::Ordinary => long.max(short),
         TimeoutClass::LongPoll { wait_s } => {
             long.saturating_add(u64::from(wait_s).saturating_mul(1_000))
         }

@@ -159,6 +159,13 @@ fn claim_reads(w: &World, from: usize) -> (usize, usize) {
     (reads(false), reads(true))
 }
 
+/// How many requests for the claim `claim` by itself the router's log holds from `from` on.
+fn single_reads_of(w: &World, from: usize, claim: &[u8; 32]) -> usize {
+    let single = format!("/claims/{}", b64(claim));
+    let log = w.router.log();
+    log[from..].iter().filter(|l| l.contains(&single)).count()
+}
+
 /// The wallet pays `request`, its payment left running: an attempt open on the claim.
 async fn left_running(w: &World, wallet: &mut Paykit, request: &RequestRef) {
     w.rail.next(Behaviour::Hang);
@@ -273,10 +280,14 @@ async fn test_reconcile_claims_from_the_list_judged_as_single_reads() {
             let from = w.router.log().len();
             let report = app.reconcile().await.unwrap();
             let reads = claim_reads(&w, from);
-            runs.push((way, report, stored(&copy, &app_id), reads, app));
+            let each: Vec<_> = requests
+                .iter()
+                .map(|r| single_reads_of(&w, from, &claim_of(&app, r)))
+                .collect();
+            runs.push((way, report, stored(&copy, &app_id), (reads, each), app));
         }
         let (_, single, by_single, single_reads, _) = runs.remove(0);
-        assert_eq!(single_reads.0, 0, "lost: {lost}");
+        assert_eq!(single_reads.0 .0, 0, "lost: {lost}");
         for (way, report, by_way, reads, _) in &runs {
             assert_eq!(report, &single, "lost: {lost}, {way:?}");
             for (one, other) in by_way.iter().zip(&by_single) {
@@ -284,7 +295,7 @@ async fn test_reconcile_claims_from_the_list_judged_as_single_reads() {
                 assert_eq!(one, other, "lost: {lost}, {way:?}: {key}");
             }
             assert_eq!(by_way.len(), by_single.len(), "lost: {lost}, {way:?}");
-            assert_eq!(reads.0, 1, "lost: {lost}, {way:?}");
+            assert_eq!(reads.0 .0, 1, "lost: {lost}, {way:?}");
         }
         let (_, listed, _, first_page_reads, mut app) = runs.pop().unwrap();
 
@@ -296,13 +307,17 @@ async fn test_reconcile_claims_from_the_list_judged_as_single_reads() {
             views.push(read.map(|read| read.view));
         }
         assert_eq!((&views[DELETED], &views[NONE]), (&None, &None));
-        // What the first page doesn't show finished is read at its turn.
-        let finished = views.iter().flatten().filter(|view| view.tombstone).count();
-        assert_eq!(
-            first_page_reads.1,
-            single_reads.1 - finished,
-            "lost: {lost}"
-        );
+        // What the first page doesn't show is read at its turn, and what it shows finished
+        // isn't read. An unfinished claim it shows is read only where the page can't answer
+        // for it, or once the method was asked.
+        for (at, view) in views.iter().enumerate() {
+            let read = first_page_reads.1[at];
+            match view {
+                None => assert_eq!(read, 1, "lost: {lost}, {at}"),
+                Some(view) if view.tombstone => assert_eq!(read, 0, "lost: {lost}, {at}"),
+                Some(_) => assert!(read <= 1, "lost: {lost}, {at}: {read}"),
+            }
+        }
         let doubtful = |at: usize| {
             let claim = claim_of(&app, &requests[at]);
             listed.doubtful.iter().any(|d| d.obligation == claim)
@@ -435,10 +450,15 @@ async fn test_reconcile_claims_read_again_after_its_outcome_leaves_no_doubt_of_a
 
 #[tokio::test]
 async fn test_reconcile_claims_a_failed_read_holds_payments_and_the_next_call_succeeds() {
-    // The list of claims fails, or a claim it shows unfinished does.
+    // The list of claims fails, or the read of a claim it shows with an attempt this app
+    // hasn't seen.
     for path in ["/claims", "/claims/"] {
         let w = World::new();
+        let phone = phone(&w).await;
         let (mut app, requests) = restored_before_an_attempt(&w, 3).await;
+        let deadline = w.clock.now_ms() + 30 * DAY_MS;
+        let unseen = claim_of(&app, &requests[1]);
+        leave(&w, &phone, unseen, Left::Open, deadline);
         let paid = w.rail.all_pay_calls();
         let fault = Fault::Unreachable {
             path: path.into(),
@@ -464,7 +484,7 @@ async fn test_reconcile_claims_a_failed_read_holds_payments_and_the_next_call_su
 
         let report = app.reconcile().await.unwrap();
         let doubtful: Vec<_> = report.doubtful.iter().map(|d| d.obligation).collect();
-        assert_eq!(doubtful, [claim_of(&app, &requests[0])], "{path}");
+        assert_eq!(doubtful, [claim_of(&app, &requests[0]), unseen], "{path}");
         app.finish_restore().await.unwrap();
         assert!(!app.app().reconcile_mode(), "{path}");
     }
@@ -595,17 +615,17 @@ async fn test_reconcile_claims_a_doubt_outside_the_records_ends_with_its_claim()
         assert!(!doubted, "settled meanwhile: {settled_meanwhile}");
         let mark = held(&app, &format!("so/{}", b64(&claim))).await;
         assert!(mark.is_some(), "settled meanwhile: {settled_meanwhile}");
-        let single = format!("/claims/{}", b64(&claim));
-        let log = w.router.log();
-        let reads = log[from..].iter().filter(|l| l.contains(&single)).count();
-        assert_eq!(reads, if settled_meanwhile { 2 } else { 0 });
+        // The list answers for the claim, until the method was asked.
+        let reads = single_reads_of(&w, from, &claim);
+        assert_eq!(reads, usize::from(settled_meanwhile));
     }
 }
 
 #[tokio::test]
 async fn test_reconcile_claims_a_doubt_stays_where_the_list_didnt_reach_its_claim() {
-    // The time budget ends before the claim of a running payment's doubt is read. That says
-    // nothing about the claim: it is read by itself, and shows the attempt open.
+    // The time budget ends before the claim of a running payment's doubt is read, on which
+    // another app wrote since this one read its feed, so that the list can't answer for it.
+    // That says nothing about the claim: it is read by itself, and shows the attempt `unknown`.
     let w = World::new();
     let storage = store();
     let (mut app, requests) = every_kind(&w, &storage).await;
@@ -621,19 +641,21 @@ async fn test_reconcile_claims_a_doubt_stays_where_the_list_didnt_reach_its_clai
     let at = Arc::clone(w.alice.dispatch());
     at.app_op(&phone, opened.kind()).unwrap();
     app.app_mut().read_claim(&claim).await.unwrap().unwrap();
+    w.clock.advance_ms(61_000);
     let mut claims = vec![claim];
     claims.extend(requests[OWN_DONE..].iter().map(|r| claim_of(&app, r)));
     let app_id = app.app_id();
     drop(app);
 
     let mut app = loaded(&w, &storage, app_id, true).await;
+    app.receive(None).await.unwrap();
+    at.app_op(&phone, ClaimOp::unknown(claim, 1, attempt).kind())
+        .unwrap();
     name_another_page(&at, &claims);
     let from = w.router.log().len();
     app.reconcile().await.unwrap();
     let facts = held_json(&app, &slot).await;
     assert!(!facts["d"]["running_seen"].is_null(), "{facts}");
-    let single = format!("/claims/{}", b64(&claim));
-    let log = w.router.log();
-    let reads = log[from..].iter().filter(|l| l.contains(&single)).count();
+    let reads = single_reads_of(&w, from, &claim);
     assert_eq!((claim_reads(&w, from).0, reads), (1, 1));
 }

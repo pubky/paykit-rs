@@ -1436,7 +1436,9 @@ impl Paykit {
     }
 
     /// [`Paykit::pause_at`] for each of `records`, in their order, with the waiting reports of
-    /// all of them taken once.
+    /// all of them taken once. Run before the reads of the records a payment goes by, so that
+    /// no newer view of one clears its divergence before the user confirms it (Paykit spec 6),
+    /// and after them.
     pub(crate) async fn pauses_at(&mut self, records: &[[u8; 32]]) -> Result<Vec<Pause>> {
         self.take_waiting_reports(records).await?;
         let mut pauses = Vec::with_capacity(records.len());

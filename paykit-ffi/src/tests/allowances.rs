@@ -76,7 +76,7 @@ fn invalid<T>(result: Result<T, WalletError>, expected: &str) {
 
 async fn receive(wallet: &NativeWallet) -> TestResult {
     for _ in 0..8 {
-        let report = wallet.receive().await?;
+        let report = wallet.receive_and_look_up().await?;
         if !report.more && report.records_unlisted.is_none() {
             return Ok(());
         }

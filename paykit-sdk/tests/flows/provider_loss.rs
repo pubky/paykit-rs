@@ -429,7 +429,7 @@ async fn test_provider_loss_activity_with_another_write_at_its_version_survives_
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     // The receive step has opened the one-time request and queued its floor check.
     // The host has not yet run the SDK pass that acts on that obligation.
-    wallet.app_mut().receive(None).await.unwrap();
+    wallet.app_mut().receive_and_look_up(None).await.unwrap();
     let owed_floor = wallet.app().protocol_scan("paykit", b"fo/").await.unwrap();
     assert_eq!(owed_floor.len(), 1);
     let target = request_target(&request);
@@ -1065,7 +1065,7 @@ async fn test_provider_loss_disputed_subscription_classifies_replies_by_its_sign
                 .msg_id;
             next.send_plaintext(w.carol_id(), guest.app().cert(), &reply, &[shop.app_id()])
                 .unwrap();
-            let read = shop.app_mut().receive(None).await.unwrap();
+            let read = shop.app_mut().receive_and_look_up(None).await.unwrap();
             let kept = shop.app().protocol_scan("paykit", b"pr/").await.unwrap();
             assert_eq!(
                 kept.iter().any(|(key, _)| key.ends_with(id.as_bytes())),
@@ -1482,7 +1482,7 @@ async fn test_provider_loss_kept_and_stored_details_wait_for_each_disputed_recor
             .msg_id;
         next.send_plaintext(w.bob_id(), shop.app().cert(), &message, &[wallet.app_id()])
             .unwrap();
-        wallet.app_mut().receive(None).await.unwrap();
+        wallet.app_mut().receive_and_look_up(None).await.unwrap();
         // The details wait for the user's confirmation of the divergent record, held on the
         // feed, never written into the period record (Paykit spec 6); the notices below show
         // they are given up, not dropped, once they are 30 days old.
@@ -1536,6 +1536,7 @@ async fn test_provider_loss_kept_and_stored_details_wait_for_each_disputed_recor
         // The January record no longer takes these details. While its write is
         // disputed the original entries still have to be given up with their IDs.
         w.clock.advance_ms(paykit_sdk::KEPT_MESSAGE_MS);
+        crate::common::look_up(&mut wallet, w.bob_id()).await;
         wallet.receive(None).await.unwrap();
         let notices = wallet.notices().await.unwrap();
         for msg_id in [&parked, &id] {

@@ -237,6 +237,58 @@ async fn pay_public(disconnect: bool) {
 }
 
 #[tokio::test]
+async fn test_offline_public_confirmed_transfer_is_the_amount_recorded_and_proven() {
+    // Bob's public endpoint fixes 0.002 btc where alice enters 0.001, and she confirms it:
+    // the record and the proof state the 0.002 that moved, and bob's method confirms the
+    // payment, made while her Dispatch answers or recorded once it does again (Paykit spec
+    // 8.4, "Late recording"; wire 4.10, 5.3).
+    for disconnect in [false, true] {
+        let world = World::new();
+        let mut wallet = world.wallet("wallet").await;
+        let mut shop = shop_with_endpoint(&world).await;
+        let fixed = PaymentEndpointPayload::new("lno1tips?amount=0.002").unwrap();
+        shop.set_public_endpoint(endpoint("btc-lightning-bolt12"), fixed)
+            .await
+            .unwrap();
+        wallet.receive(None).await.unwrap();
+        if disconnect {
+            world.router.remove(world.alice.origin());
+        }
+        let refused = wallet.pay_without_request(payment(&world)).await.outcome;
+        let refused = refused.unwrap_err();
+        let Some(paykit_sdk::Refusal::Transfer { quote, .. }) = refused.refusal() else {
+            panic!("{refused:?}");
+        };
+        let mut confirmed = payment(&world);
+        confirmed.options = confirmed.options.with_transfer_confirmed((**quote).clone());
+        let attempt_id = wallet
+            .pay_without_request(confirmed)
+            .await
+            .outcome
+            .unwrap()
+            .attempt_id();
+        assert_eq!(world.rail.paid_amount(&attempt_id), Some(btc("0.002")));
+        if disconnect {
+            world
+                .router
+                .add_dispatch(world.alice.origin(), world.alice.dispatch());
+            wallet.resume_payments().await.unwrap();
+            wallet.flush().await.unwrap();
+        }
+        assert_eq!(
+            wallet.payments().await.unwrap()[0].stage,
+            Stage::Finished,
+            "disconnected: {disconnect}"
+        );
+        shop.receive(None).await.unwrap();
+        shop.receive(None).await.unwrap();
+        let sale = shop.payee_activity().await.unwrap()[0].clone();
+        assert_eq!(sale.amount, Some(btc("0.002")));
+        assert!(shop.confirm_payment(&sale.record).await.unwrap().is_some());
+    }
+}
+
+#[tokio::test]
 async fn test_offline_public_paid_journal_after_restore_waits_on_silent_claim() {
     use paykit_sdk::{Paykit, Rail};
     use std::sync::Arc;

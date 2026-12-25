@@ -37,7 +37,7 @@ async fn call_waits_for_no_contact(
             return Err("the payment was not left open".into());
         };
         assert!(matches!(outcome, PaymentOutcome::Pending { .. }));
-        while soon(wallet.flush()).await? {}
+        soon(wallet.flush()).await?;
     }
     let restored = tempfile::tempdir()?;
     if call == Call::Finish {

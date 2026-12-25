@@ -93,12 +93,21 @@ function describeError(error: unknown): string {
   return 'unknown error';
 }
 
-/** Read until the feed is done and every record is listed (Paykit spec 6). */
+/**
+ * Read until the feed is done and every record is listed (Paykit spec 6). A
+ * message whose sender is still looked up comes with the receive after that: a
+ * flush ends once the look-ups did. One that failed holds this up no longer.
+ */
 async function finishReceive(wallet: NativeWalletInterface): Promise<void> {
+  let lookedUp = false;
   for (let round = 0; round < 8; round++) {
     const report = await wallet.receive();
     if (!report.more && report.recordsUnlisted === undefined) {
-      return;
+      if (report.sendersAwaited === 0 || lookedUp) {
+        return;
+      }
+      await wallet.flush();
+      lookedUp = true;
     }
   }
   throw new Error('wallet did not complete its feed');
@@ -163,9 +172,7 @@ async function stepCheckout(): Promise<string> {
   );
   const { attemptId } = decision.inner.outcome.inner;
   // The payment answers before its proof is sent.
-  while (await wallet.flush()) {
-    // The pass has messages left.
-  }
+  await wallet.flush();
   const receipt = await fixture.confirmPayment(sent);
   await finishReceive(wallet);
   const receipts = await wallet.requestReceipts(sent);

@@ -13,6 +13,8 @@ mod resume;
 mod shown;
 mod sightings;
 
+pub(crate) use receive_read::settles;
+
 use paykit_lib::allowances::{AllowanceTerms, EntryOutcome, Ledger};
 use paykit_lib::records::AllowanceRecord;
 use paykit_sdk::{AllowanceRole, AllowanceStatus, AppScopes};
@@ -8312,6 +8314,9 @@ async fn test_executor_restore_of_a_backup_from_before_the_grant_across_a_change
     .await;
     drop(payer);
     let mut restored = Box::pin(restored_on_a_new_device(&world, &backup)).await;
+    // The service key changed since the backup, so the first receive after the restore ends
+    // with the lists unread; the next one reads them.
+    restored.receive(None).await.unwrap();
     // Nothing establishes the grant here: confirming and resuming are held, and nothing is
     // paid. The user can still end the Allowance.
     assert!(!restored.allowance(&key).await.unwrap().consented);
@@ -8661,7 +8666,7 @@ async fn proposal_across_a_move(establish: bool) {
     }
 }
 
-async fn assert_pays_under(
+pub(crate) async fn assert_pays_under(
     world: &World,
     shop: &mut paykit_sdk::Paykit,
     payer: &mut paykit_sdk::Paykit,
