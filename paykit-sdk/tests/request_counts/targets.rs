@@ -685,15 +685,16 @@ const ACCEPT_ALLOWANCE: Row = Row {
 
 /// "For each automatic handoff of a one-time request [...], also read the current request
 /// record and the `block_floor` record, and check that answer against the app's own
-/// `identity.json` [...]. The Dispatch serves each in a separate call. Count any reads
-/// needed to confirm the same current state" (Paykit spec 14, Payment checks). The reads
-/// are listed, not their rounds, and this action also receives the request.
+/// `identity.json` [...]; an executor also reads the Allowance record [...]. The Dispatch
+/// serves each in a separate call. Each is read once per handoff, freshly" (Paykit spec 14,
+/// Payment checks). The reads are listed, not their rounds, and this action also receives
+/// the request.
 const PAY_UNDER_ALLOWANCE: Row = Row {
     action: "pay_under_allowance",
     cite: "Paykit spec 14, Payment checks",
     target: Target::None {
-        why: "the spec lists the reads an automatic handoff adds and asks to count them, \
-              with no ceiling in requests or rounds",
+        why: "the spec lists the reads an automatic handoff adds, each made once, with no \
+              ceiling in requests or rounds",
     },
 };
 

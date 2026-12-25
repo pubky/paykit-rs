@@ -878,7 +878,8 @@ project_event_families! {
         KeptBatchesWaiting {
             /// How many batches are kept now.
             kept: u64,
-            /// The Dispatch's error code; `None` for the network or an answer that didn't verify.
+            /// The Dispatch's error code, also one this version doesn't know (Dispatch wire
+            /// 7.6); `None` for the network or an answer that didn't verify.
             code: Option<String>,
         },
         /// A retained batch was dropped.

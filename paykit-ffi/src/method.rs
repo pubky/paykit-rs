@@ -83,8 +83,9 @@ pub struct EndpointSupport {
     pub fraction_digits: Option<u32>,
     /// Whether the method can state who paid a payment to this endpoint, which
     /// `PaymentMethod::paid_by` then answers (Paykit spec 7.2, 8.4, "Who paid"). Where it
-    /// can't, or for an endpoint not listed here, the wallet keeps nothing of a proof of a
-    /// payment without a request, and credits none.
+    /// can't, or for an endpoint not listed here, the wallet credits no payment without a
+    /// request, and keeps nothing of its proof but to ask `PaymentMethod::verify` when the
+    /// sender's next Private Payment List may go.
     pub states_payer: bool,
 }
 
@@ -420,7 +421,12 @@ pub trait PaymentMethod: Send + Sync {
     /// Verify the proof against the original payment and return its verified payment time,
     /// in Unix milliseconds, or null when it can't be verified. That time decides credit:
     /// the payee credits the request only when it lies within the request's times, so
-    /// return the time the payment's evidence dates it, never a placeholder.
+    /// return the time the payment's evidence dates it, never a placeholder. Answer for a
+    /// payment without a request too, on every endpoint, also one declared without
+    /// `EndpointSupport::states_payer`: once a payment to a single-use endpoint of a contact's
+    /// list is confirmed, that contact gets its next list, however often it pays. While the
+    /// contact waits for one, each receive asks again (Paykit spec 8.4, "Answering a list
+    /// request").
     async fn verify(&self, proof: MethodProof) -> Result<Option<u64>, MethodError>;
     /// Whether `sender`, the identity that sent the proof, is the one that paid (Paykit spec
     /// 8.4, "Who paid"). Asked for a payment without a request that `verify` confirmed, to an
@@ -447,8 +453,8 @@ pub trait PaymentMethod: Send + Sync {
     /// reached: a requested proof is then credited by nothing until the method answers, and a
     /// proof of a payment without a request waits. Failing never fails a receive, even for a
     /// proof the method fails on every time. It isn't asked about a payment without a request
-    /// to an endpoint declared without `EndpointSupport::states_payer`: nothing is kept of its
-    /// proof (Paykit spec 8.4, "Who paid").
+    /// to an endpoint declared without `EndpointSupport::states_payer`: its proof opens no
+    /// record (Paykit spec 8.4, "Who paid").
     fn settlement_id(
         &self,
         endpoint: String,
