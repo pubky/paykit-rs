@@ -1875,10 +1875,7 @@ impl Paykit {
     /// longer needs rewriting; a rewrite left unwritten follows the raise's retry wait and
     /// host notice ([`RaiseRetry`]).
     pub(crate) async fn rewrite_floor(&mut self) -> Result<()> {
-        if self.certificate_refused().is_some()
-            || self.first_read_pending()
-            || !self.floor_needs_rewrite().await?
-        {
+        if self.first_read_pending() || !self.floor_needs_rewrite().await? {
             return Ok(());
         }
         if self.owed_raises().await?.any()

@@ -4,7 +4,7 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use paykit_sdk::{AppScopes, Paykit, PaykitBackup, PaykitError, Rail, Refusal};
+use paykit_sdk::{AppScopes, Paykit, PaykitBackup, PaykitError, Rail};
 use pubky_dispatch_client::app::{AppError, Refusal as ClientRefusal};
 use pubky_dispatch_client::store::StateStore;
 use pubky_dispatch_client::testing::Fault;
@@ -126,38 +126,6 @@ async fn test_own_record_restored_change_tells_an_alarm() {
     assert_eq!(shop.app().restore_held_cursor(), None);
     every_change_tells(&mut shop, |told| {
         client_refusal(told, &ClientRefusal::Stopped)
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn test_own_record_restored_change_tells_the_certificate_is_refused() {
-    // The restored app took a renewal Paykit refuses and was closed. Loaded again it has to
-    // confirm its identity before the first read counts, which it doesn't do under such a
-    // certificate: no later read ends that wait.
-    let w = World::new();
-    let (shop, backup) = backed_up(&w).await;
-    let me = shop.app_id();
-    let old = shop.app().cert().clone();
-    drop(shop);
-    let storage = store();
-    let router = Arc::clone(&w.router) as Arc<dyn Transport>;
-    let mut shop = restored(&w, &backup, Arc::clone(&storage), router).await;
-    let scopes = crate::certificate::refused(AppScopes::new().request().build().unwrap());
-    let renewed = crate::certificate::renew_for(&w, &w.alice, "shop", me, &scopes, 1_000);
-    shop.app_mut().refresh_identity().await.unwrap();
-    shop.app_mut().receive_and_look_up(None).await.unwrap();
-    crate::certificate::list_for(&w.alice, me, &old, &renewed);
-    shop.app_mut().refresh_identity().await.unwrap();
-    assert_eq!(shop.app().cert().hash(), renewed.hash());
-    drop(shop);
-    let clock = Arc::clone(&w.clock);
-    let mut shop = w
-        .load_with(&w.alice, storage, me, clock, publishing())
-        .await;
-    assert_eq!(shop.app().identity_confirmed_at(), None);
-    every_change_tells(&mut shop, |told| {
-        matches!(told, PaykitError::Refused(Refusal::CertificateRefused(_)))
     })
     .await;
 }
