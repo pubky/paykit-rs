@@ -14,7 +14,7 @@ use paykit_lib::identifiers::SettlementId;
 use paykit_lib::records::{
     bounded_msg_ids, ActivityRecord, ActivitySide, RecordBinding, RecordedSettlement, StoredMessage,
 };
-use paykit_lib::{Body, Label, PaymentEndpointIdentifier};
+use paykit_lib::{AttemptId, Body, Label, PaymentEndpointIdentifier};
 use pubky_dispatch_client::app::{Collection as DispatchCollection, RecordTarget};
 use serde::{Deserialize, Serialize};
 
@@ -367,6 +367,17 @@ fn order_details(record: &mut ActivityRecord) {
         .unwrap_or(all.len() - 1);
     record.period_details = Some(all.remove(current));
     record.earlier_details = all;
+}
+
+/// Whether the proof `record` holds is of another payment attempt than `attempt`: the
+/// occurrence was paid twice. The proof of `attempt` is still sent and processed, but the
+/// record keeps the one it holds, and reflects the other by its `msg_id` only (Paykit spec 6,
+/// "One message per role"; 7.2).
+pub(crate) fn holds_proof_of_another_attempt(record: &ActivityRecord, attempt: AttemptId) -> bool {
+    matches!(
+        record.proof.as_ref().map(StoredMessage::body),
+        Some(Body::PaymentProof(held)) if held.attempt_id != attempt
+    )
 }
 
 /// Whether the proof `stored` names period details `record` doesn't hold: placed now, the

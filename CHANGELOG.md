@@ -16,6 +16,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   returns that receipt also where this app's own payment method can't tell of the payment,
   as on the second till of a shop. It returned nothing before. Without a receipt that
   verifies, the app's own method still decides (Paykit spec 6, 8.1).
+- When a Billing Period is paid twice, for example because a payment the user marked failed
+  completes after a second one, the second payment's proof is sent to the payee, as for a
+  one-time request. That payment stayed `RecordHeld` before and its proof was never sent
+  (Paykit spec 6, 7.2).
 
 ## [0.2.0-rc8] - 2026-12-24
 
