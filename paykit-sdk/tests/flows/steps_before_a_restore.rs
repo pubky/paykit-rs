@@ -191,6 +191,10 @@ async fn paid(case: Case, step: usize) -> Paid {
     if case.running_first {
         paid.w.rail.next(Behaviour::Hang);
     }
+    if case.asked == Asked::PeriodByPolicy {
+        // The policy pays only once a read got to the end of the feed (Paykit spec 8.1).
+        let _ = wallet.receive(None).await;
+    }
     let options = PayOptions::default();
     let _ = case.asked.pay(&mut wallet, &paid.request, options).await;
     let _ = wallet.receive(None).await;

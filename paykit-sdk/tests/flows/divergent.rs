@@ -1300,6 +1300,52 @@ async fn test_divergent_users_done_waits_for_the_confirmation_once_the_view_clea
 }
 
 #[tokio::test]
+async fn test_divergent_users_done_of_a_billing_period_waits_on_either_record() {
+    // The user's `done` on a Billing Period goes by the period's record and by its request's:
+    // it waits while either is divergent, with nothing written, and goes once the user
+    // confirmed it (Paykit spec 6, 7.3).
+    use crate::period_payments::{by_user, january, monthly, subscribed_to};
+    for on_the_request in [false, true] {
+        let w = World::new();
+        let base = store();
+        let mut wallet = w.wallet_on("wallet", Arc::clone(&base)).await;
+        let mut shop = w.shop().await;
+        let (request, _) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
+        w.rail.next(Behaviour::Hang);
+        let paid = by_user(&mut wallet, &request, january(), PayOptions::default()).await;
+        let attempt_id = paid.unwrap().attempt_id();
+        let obligation = wallet.payments().await.unwrap()[0].obligation;
+        let shown = wallet.request(&request).await.unwrap();
+        let record = if on_the_request {
+            shown.record
+        } else {
+            shown.periods[0].record
+        };
+        let done = async |wallet: &mut Paykit| {
+            wallet
+                .resolve_attempt(
+                    &obligation,
+                    attempt_id,
+                    paykit_sdk::Resolution::Done,
+                    UserConfirmed::new(),
+                )
+                .await
+        };
+        let shown_paid = async |wallet: &Paykit| {
+            let shown = wallet.request(&request).await.unwrap();
+            shown.periods[0].paid
+        };
+        set_divergent(&base, &wallet, &record, true);
+        let refused = done(&mut wallet).await.unwrap_err();
+        assert_eq!(refused_records(&refused), vec![(record, true, true)]);
+        assert!(!shown_paid(&wallet).await, "request: {on_the_request}");
+        confirm(&mut wallet, &record).await.unwrap();
+        done(&mut wallet).await.unwrap();
+        assert!(shown_paid(&wallet).await, "request: {on_the_request}");
+    }
+}
+
+#[tokio::test]
 async fn test_divergent_older_kept_list_leaves_a_newer_held_list() {
     // A list v3 is held over a payment_lists record that doesn't read; the record goes
     // divergent and a list v2 is kept over it. Once confirmed, the kept v2 leaves v3 held.
@@ -3754,6 +3800,58 @@ async fn test_divergent_proof_after_a_confirmation_leaves_the_kept_one_credited(
         sale(&shop, &request).await.status,
         PayeeStatus::ProofReceived
     );
+}
+
+#[tokio::test]
+async fn test_divergent_second_payment_kept_is_told_once_it_is_written() {
+    // The proof of a payment is kept over the divergent record, and so is one of a second
+    // payment. Once the user confirms, both are written: the record keeps the first, and the
+    // shop's host is told of the second (Paykit spec 6, "One message per role").
+    let w = World::new();
+    let (_base, mut shop, wallet, request, record) = kept_at_the_shop(&w).await;
+    let sent = wallet
+        .app()
+        .sent_to(&w.bob_id(), 0, u64::MAX)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|sent| sent.kind == "paykit.payment_proof")
+        .unwrap();
+    let message = pubky_dispatch_core::message::Message::parse(
+        sent.plaintext.json(),
+        paykit_lib::kinds::OPAQUE_MEMBERS,
+    )
+    .unwrap();
+    let mut body = message.body.clone();
+    let attempt = paykit_lib::AttemptId::from_bytes([9; 16]).to_text();
+    body.insert("attempt_id".into(), attempt.into());
+    body.insert("proof".into(), serde_json::json!({ "tx": "another" }));
+    w.clock.advance_ms(1_000);
+    w.inject(
+        &w.alice,
+        "wallet",
+        &w.bob,
+        &[shop.app_id()],
+        "paykit.payment_proof",
+        vec![request.request_hash],
+        body,
+    );
+    shop.receive(None).await.unwrap();
+    assert!(!told_paid_twice(&shop, &record).await);
+    confirm(&mut shop, &record).await.unwrap();
+    shop.receive(None).await.unwrap();
+    assert_eq!(
+        in_role(&shop, &record, "proof").await,
+        Some(message.msg_id.clone())
+    );
+    assert!(told_paid_twice(&shop, &record).await);
+}
+
+/// Whether `shop`'s host is told that the occurrence of `record` was paid twice.
+async fn told_paid_twice(shop: &Paykit, record: &[u8; 32]) -> bool {
+    let subject = paykit_sdk::SettlementSubject::DuplicateProof { record: *record };
+    let notices = shop.notices().await.unwrap();
+    notices.iter().any(|n| n.settlement == Some(subject))
 }
 
 #[tokio::test]

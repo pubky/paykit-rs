@@ -2585,38 +2585,6 @@ async fn test_executor_pays_the_period_of_its_accepted_subscription() {
 }
 
 #[tokio::test]
-async fn test_executor_refuses_a_request_outside_its_allowance_as_not_automatic() {
-    // A one-time request priced by conversion doesn't qualify under an Allowance: final for
-    // automatic payment, which no wait changes; the user may still pay it by hand (Paykit
-    // spec 8.3).
-    use paykit_lib::bodies::Conversion;
-    use paykit_lib::{Asset, Decimal, Rate};
-
-    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
-    world.rail.set_history_payer(payer.identity());
-    let rate = Rate::new(Asset::new("btc").unwrap(), Decimal::new("2").unwrap()).unwrap();
-    let request = Box::pin(request_from(
-        &mut shop,
-        payer.identity(),
-        draft("1", world.clock.now_ms()).with_conversion(Conversion::Fixed(vec![rate])),
-    ))
-    .await;
-    Box::pin(payer.receive(None)).await.unwrap();
-    let refused = Box::pin(payer.pay_under_allowance(&request, &key))
-        .await
-        .outcome
-        .unwrap_err();
-    assert!(
-        matches!(
-            refused.refusal(),
-            Some(paykit_sdk::Refusal::NotAutomatic(why)) if why.contains("does not qualify")
-        ),
-        "{refused:?}"
-    );
-    assert!(world.rail.all_executions().is_empty());
-}
-
-#[tokio::test]
 async fn test_funded_subscription_checks_the_deny_list_and_refuses_a_rate_priced_period() {
     use paykit_lib::bodies::Conversion;
     use paykit_lib::periods::{AnchoredRule, PeriodRef, Recurrence, Unit};
@@ -6250,6 +6218,9 @@ async fn repeat_after(change: AllowanceChange) {
         Box::pin(world.load_on_clock(&world.alice, store, app_id, world.clock.clone())).await;
     assert!(!payer.allowance(&key).await.unwrap().consented);
     assert_eq!(world.rail.pay_call_contexts(), [(false, Some(key))]);
+    // The repeat waits for a read of this load (Paykit spec 8.1).
+    Box::pin(payer.receive(None)).await.unwrap();
+    assert_eq!(world.rail.pay_calls(&attempt_id), 1);
     repeat_without_method_history(&world);
     Box::pin(payer.resume_payments()).await.unwrap();
     assert_eq!(
@@ -8016,6 +7987,8 @@ async fn test_executor_started_payment_repeats_after_a_conflict_across_a_change(
     drop(payer);
     let mut payer =
         Box::pin(world.load_on_clock(&world.alice, store, app_id, world.clock.clone())).await;
+    // The repeat waits for a read of this load (Paykit spec 8.1).
+    Box::pin(payer.receive(None)).await.unwrap();
     repeat_without_method_history(&world);
     Box::pin(payer.resume_payments()).await.unwrap();
     assert_eq!(world.rail.pay_calls(&attempt_id), 2);

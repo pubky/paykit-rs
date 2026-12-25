@@ -85,8 +85,9 @@ pub enum NotNowReason {
     /// (Dispatch spec 10.1). The text names the call's rule.
     #[error("{0}")]
     NoServiceTime(&'static str),
-    /// What the call relies on isn't verified, isn't current or changed during the read; a
-    /// later read clears this. The text names what.
+    /// What the call relies on isn't verified, isn't current or changed during the read, or an
+    /// automatic payment waits for the rest of the feed; a later read clears this. The text
+    /// names what.
     #[error("{0}")]
     ReadAgain(&'static str),
     /// An earlier write of this app is unresolved; its answer clears this. The text names it.

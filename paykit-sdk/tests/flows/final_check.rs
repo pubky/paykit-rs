@@ -2830,11 +2830,13 @@ async fn test_acceptance_never_sent_for_an_unsubmitted_payment_another_app_resol
 }
 
 #[tokio::test]
-async fn test_acceptance_never_sent_for_an_unsubmitted_payment_the_user_resolves_done() {
+async fn test_acceptance_never_sent_for_an_unsubmitted_payment_its_user_marks_paid() {
+    // This app never called the method, so its user can't mark the payment paid here (Paykit
+    // spec 7.2). A resume ends it, with nothing paid and no acceptance sent.
     let w = World::new();
     let (store, mut wallet, attempt_id) = stopped_unsubmitted(&w).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
-    wallet
+    let refused = wallet
         .resolve_attempt(
             &obligation,
             attempt_id,
@@ -2842,7 +2844,12 @@ async fn test_acceptance_never_sent_for_an_unsubmitted_payment_the_user_resolves
             pubky_dispatch_client::app::UserConfirmed::new(),
         )
         .await
-        .unwrap();
+        .unwrap_err();
+    assert!(
+        matches!(refused.refusal(), Some(paykit_sdk::Refusal::Usage(_))),
+        "{refused:?}"
+    );
+    wallet.resume_payments().await.unwrap();
     assert_eq!(
         wallet.payments().await.unwrap()[0].stage,
         paykit_sdk::Stage::Finished
@@ -3729,6 +3736,24 @@ async fn test_pay_whose_store_fails_once_paid_is_paid_and_unreported() {
             );
         }
         store.restart();
+        // Her policy waits for a read that gets to the end of the feed (Paykit spec 8.1). By
+        // hand the call meets the open payment.
+        let payable = match payable {
+            Payable::AutomaticPeriod(request, period) => {
+                let held = pay(&w, &mut wallet, payable).await.unwrap_err();
+                assert!(
+                    matches!(
+                        held.refusal(),
+                        Some(paykit_sdk::Refusal::NotNow(
+                            paykit_sdk::NotNowReason::ReadAgain(_)
+                        ))
+                    ),
+                    "{held:?}"
+                );
+                Payable::Period(request, period)
+            }
+            other => other,
+        };
         still_open_then_paid_once(&w, &mut wallet, payable).await;
     }
 }
@@ -5128,7 +5153,9 @@ async fn aging_subscriber(
     subscriber.accept_subscription(&request).await.unwrap();
     shop.receive(None).await.unwrap();
     drop(subscriber);
-    let (reads, wallet) = aging_wallet_on(w, &store, app_id, None, async |_| {}).await;
+    let (reads, mut wallet) = aging_wallet_on(w, &store, app_id, None, async |_| {}).await;
+    // An automatic payment waits for a read of this load (Paykit spec 8.1).
+    wallet.receive(None).await.unwrap();
     (store, reads, wallet, request, period)
 }
 
@@ -5289,7 +5316,9 @@ async fn aging_executor(
         Box::pin(executor_on(w, &store, w.router.clone(), expires_at)).await;
     let app_id = executor.app_id();
     drop(executor);
-    let (reads, wallet) = aging_wallet_on(w, &store, app_id, None, async |_| {}).await;
+    let (reads, mut wallet) = aging_wallet_on(w, &store, app_id, None, async |_| {}).await;
+    // An automatic payment waits for a read of this load (Paykit spec 8.1).
+    wallet.receive(None).await.unwrap();
     (store, reads, wallet, request, key)
 }
 
@@ -5482,9 +5511,6 @@ async fn test_final_check_reopened_before_paying_reads_everything_again() {
         assert_eq!(list_reads(from), 1, "{write:?}: the pass was answered");
         assert!(w.rail.all_pay_calls().is_empty());
         drop(wallet);
-        if let Some(write) = write {
-            write.run(w.bob_id(), &mut manager, &key).await;
-        }
         let mut wallet = w
             .load_with(
                 &w.alice,
@@ -5494,6 +5520,13 @@ async fn test_final_check_reopened_before_paying_reads_everything_again() {
                 day_window(),
             )
             .await;
+        // An automatic payment waits for a read of this load (Paykit spec 8.1). The other app
+        // writes after it, so only the payment's own reads can show it.
+        Box::pin(wallet.receive(None)).await.unwrap();
+        assert!(w.rail.all_pay_calls().is_empty());
+        if let Some(write) = write {
+            write.run(w.bob_id(), &mut manager, &key).await;
+        }
         let from = w.router.log().len();
         let outcome = Box::pin(wallet.fund_staged_attempt(attempt_id)).await;
         if write.is_some() {

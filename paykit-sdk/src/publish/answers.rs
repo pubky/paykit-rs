@@ -1,7 +1,9 @@
 //! A publisher's replies to one chosen recipient (Paykit spec 8.4, "Answering a list request").
 
 use super::offers::{ListOffer, OfferNamed};
-use super::{counter_unavailable, FirstDelivery, ListRecipient, ListReservation, HOUR, SCOPE};
+use super::{
+    counter_unavailable, FirstDelivery, ListRecipient, ListReservation, Visit, HOUR, SCOPE,
+};
 use crate::error::{PaykitError, Result};
 use crate::rail::ProofCheck;
 use crate::receive::{keep_local, local, Fail};
@@ -137,7 +139,7 @@ impl Newest {
 }
 
 impl ListReservation {
-    fn version(&self) -> Result<ListVersion> {
+    pub(super) fn version(&self) -> Result<ListVersion> {
         Ok(ListVersion::new(self.generation, self.counter)?)
     }
 
@@ -777,11 +779,11 @@ impl Paykit {
         recipient: &mut ListRecipient,
         issue: &ListReservation,
         report: Option<&ReceiveReport>,
-    ) -> Result<()> {
+    ) -> Result<Visit> {
         self.refuse_while_sends_held(&recipient.recipient).await?;
         match self.app.delivery(&issue.id).await? {
             Some(Delivery::Accepted { .. }) => {}
-            Some(_) => return Ok(()),
+            Some(_) => return Ok(Visit::Nothing),
             // The client dropped its copy of the accepted list, so nothing sends it again: no
             // repeat is owed any more, neither one begun nor one a request held asks for.
             None => {
@@ -789,19 +791,20 @@ impl Paykit {
                 let newest = recipient.answers.newest(issue, now)?;
                 recipient.answers.repeat = None;
                 recipient.answers.take_repeat_hints(newest);
-                return self
-                    .local_put(&key::list_recipient(&recipient.recipient), recipient)
-                    .await;
+                self.local_put(&key::list_recipient(&recipient.recipient), recipient)
+                    .await?;
+                return Ok(Visit::Nothing);
             }
         }
         self.own_identity_confirmed(false).await??;
         let generation = self.app.own_identity().generation();
         if self
-            .repeated_base(issue, generation, report)
+            .repeated_base(&issue.recipient, issue.version()?, generation, report)
             .await?
             .is_none()
         {
-            return self.leave_requests(recipient).await;
+            self.leave_requests(recipient).await?;
+            return Ok(Visit::Asked);
         }
         // The reads above can have shown a later service time.
         let now = self.service_time().ok_or_else(counter_unavailable)?;
@@ -821,7 +824,7 @@ impl Paykit {
             .prepare_repeat(issue, now, latest, last_repeat)?;
         self.local_put(&at, recipient).await?;
         if !due {
-            return Ok(());
+            return Ok(Visit::Asked);
         }
         self.own_identity_confirmed(false).await??;
         if self.app.own_identity().generation() != generation || !self.holds(SCOPE) {
@@ -838,7 +841,7 @@ impl Paykit {
             }
             Err(error) => return Err(error.into()),
         }
-        Ok(())
+        Ok(Visit::Asked)
     }
 }
 

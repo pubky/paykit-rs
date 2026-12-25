@@ -62,7 +62,7 @@ use crate::activity::{self, ActivityTarget, Role};
 use crate::hold::RecordSide;
 use crate::journal::JournalEntry;
 use crate::marks::{count_dropped, MarkFamily};
-use crate::notices::{KeptNotice, NoticeKind};
+use crate::notices::{KeptNotice, NoticeKind, SettlementSubject};
 use crate::paykit::Paykit;
 use crate::protocol::writes_payee_label;
 use crate::records::{list_target, KeptMessage};
@@ -1284,6 +1284,11 @@ fn place_with(
     } else {
         activity::place(&mut record, role, stored.clone())
     };
+    // Told also when the record reflects the proof already: another own app may have placed it
+    // there first, and that app told only its own host.
+    if activity::shows_duplicate_payment(target, &record, stored) {
+        tell_duplicate_payment(cx, &record_target, counterparty)?;
+    }
     if !placed {
         return Ok(());
     }
@@ -1310,6 +1315,25 @@ fn place_with(
         }
     }
     cx.put_record(&target.record_target(), &record.to_json()?, Vec::new())?;
+    Ok(())
+}
+
+/// Tell the user, once per record, that `payer` sent a proof of a second payment for the
+/// occurrence at `target` ([`activity::shows_duplicate_payment`]).
+fn tell_duplicate_payment(
+    cx: &mut ReceiveContext<'_>,
+    target: &pubky_dispatch_client::app::RecordTarget,
+    payer: [u8; 32],
+) -> Result<(), Fail> {
+    let subject = SettlementSubject::DuplicateProof {
+        record: cx.record_key(target)?,
+    };
+    let notice = subject.key();
+    if !state::cx_holds(cx, &notice)? {
+        let at = cx.highest_service_time().unwrap_or(0);
+        let kept = KeptNotice::settlement(subject, Some(payer), at);
+        keep_local(cx, local(&notice, &kept)?);
+    }
     Ok(())
 }
 
@@ -1851,6 +1875,25 @@ fn keeps_stored_of(
     Ok(false)
 }
 
+/// Whether `stored`, the payer's message about the request whose payee record is `bound`,
+/// shows that the payer may not have this app's cancellation of it: the acceptance of a
+/// recurring request, or the proof of one of its Billing Periods, whose next ones it would
+/// pay too. A one-time request's come with its one payment, which leaves nothing to stop.
+/// Only the app that signed the cancellation knows its delivery, so it alone sends it again
+/// ([`crate::Paykit::send_cancellations_again`]; Paykit spec 8.1, "Messages that cross").
+fn shows_cancellation_missed(
+    cx: &ReceiveContext<'_>,
+    bound: &paykit_lib::records::ActivityRecord,
+    stored: &StoredMessage,
+) -> bool {
+    matches!(
+        stored.body(),
+        Body::PaymentRequestAcceptance(_) | Body::PaymentProof(_)
+    ) && bound.cancellation.as_ref().is_some_and(|cancellation| {
+        crate::hold::own_signed(cancellation, &cx.identity(), &cx.app_id())
+    }) && crate::requests::request_of(bound).is_some_and(|(_, sent)| sent.recurrence.is_some())
+}
+
 /// A payer's acceptance, rejection, cancellation or proof, at the payee (Paykit spec 3.4,
 /// 6, 8.4). Returns whether it is about a record of this app's: a request it holds, or a
 /// payment without a request.
@@ -1922,6 +1965,11 @@ fn payer_reply(
                 return Err(Fail::Drop(
                     "Paykit spec 8.1: a reply from someone other than the request's payer".into(),
                 ));
+            }
+            if shows_cancellation_missed(cx, &bound, stored) {
+                let again =
+                    key::cancellation_again(&cx.record_key(&request_target.record_target())?);
+                keep_local(cx, local(&again, &true)?);
             }
             // A request can be paid from this app's list too (Paykit spec 8.4). As for a
             // payment without a request, only a sender admitted now gives evidence.
@@ -5087,7 +5135,7 @@ impl Paykit {
         // as in a receive.
         let _answers = self.begin_read_answers();
         let first_read = if self.first_read_pending() {
-            Some(Box::pin(self.read_before_effects(None)).await?)
+            Some(Box::pin(self.read_before_effects(None, None)).await?)
         } else {
             None
         };
