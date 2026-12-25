@@ -1051,7 +1051,8 @@ impl Paykit {
     /// any attempt this installation saw paid; [`Refusal::RecordHeld`] for a
     /// `done` whose record can't be updated, with nothing written; [`PaykitError::Conflict`]
     /// when the claim changed between two tries of a `done`, with nothing written; the
-    /// Dispatch's refusal, such as `409 conflict`, for a resolution its rows don't allow now.
+    /// Dispatch's refusal, such as `409 conflict`, for a resolution its rows don't allow now, or
+    /// for a `done` with no claim entry when the claim changed since it was read.
     pub async fn resolve_attempt(
         &mut self,
         obligation: &[u8; 32],
@@ -1322,6 +1323,15 @@ impl Paykit {
             Some((conditions, None)) => batch = conditions.into_iter().fold(batch, OpBatch::when),
             None => {}
         }
+        // With no claim entry, the record's update goes only while the claim is as just read:
+        // an attempt another app opens on it meanwhile refuses the `done`, as one open then.
+        let paid_off_claim = !on_claim && resolution == Resolution::Done;
+        if paid_off_claim {
+            batch = batch.when(Condition::ClaimStep {
+                claim_key: *obligation,
+                step: step.unwrap_or(0),
+            });
+        }
         // An Allowance ledger's outcome goes only beside the claim entry it records: a
         // ledger successor with no claim entry in its batch can't be verified again (Paykit
         // spec 8.3), as at a payment's outcome. With no claim, the reservation stays counted.
@@ -1352,13 +1362,6 @@ impl Paykit {
                     .await?,
             );
         }
-        // With no claim entry, the journal keeps the user's `done` on the entry itself: no
-        // payment of its obligation goes again while it is journaled (Paykit spec 8.4).
-        if !on_claim && resolution == Resolution::Done {
-            if let Some(entry) = entry.as_mut() {
-                entry.user_paid = true;
-            }
-        }
         // With no claim entry, record or ledger write to make, only the journal changes:
         // the entry finishes locally.
         // The entry keeps how the user resolved it, in the journal copy the batch carries:
@@ -1379,7 +1382,7 @@ impl Paykit {
                 entry.user_resolved = Some(resolved);
                 entry.ask_method = ask;
                 entry.end_unfunded();
-                entry.enter_stage(Stage::Finished);
+                entry.finish(paid_off_claim);
                 if ask {
                     self.learn(entry, |facts| {
                         if facts.proof.is_none() && !facts.method_failed {
@@ -1423,7 +1426,7 @@ impl Paykit {
             entry.user_resolved = Some(resolved);
             entry.ask_method = ask;
             entry.end_unfunded();
-            entry.enter_stage(Stage::Finished);
+            entry.finish(paid_off_claim);
             batch = batch.locals(self.journal_write(entry)?);
         }
         let applied = self.submit(batch).await?;

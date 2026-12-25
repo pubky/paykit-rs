@@ -5,25 +5,35 @@
 
 use std::sync::Arc;
 
+use paykit_lib::derive::natural_key;
 use paykit_sdk::rail::{Behaviour, FAKE_LONGEST_COMPLETION_MS, FAKE_PAYMENT_TIME_TOLERANCE_MS};
 use paykit_sdk::{
-    AttemptId, CommitOutcome, NotNowReason, PayOptions, PayOutcome, Paykit, PaykitConfig,
-    PaykitError, Rail, RailDeclaration, Refusal, RequestRef, RequestStatus, Resolution, Stage,
+    AppScopes, AttemptId, CommitOutcome, NotNowReason, PayOptions, PayOutcome, Paykit,
+    PaykitBackup, PaykitConfig, PaykitError, Rail, RailDeclaration, Refusal, RequestRef,
+    RequestStatus, Resolution, Stage,
 };
 use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::StateStore;
+use pubky_dispatch_client::transport::Transport;
 use pubky_dispatch_core::claims::{ClaimStatus, Outcome, RECONCILIATION_MS};
+use pubky_dispatch_core::http::ErrorCode;
 
 use super::alarm_end::{claim_shown, requested, Requested};
+use super::billing_periods::{into, pay_over_the_doubt};
 use super::{
     declare_loss, doubt_of, executions, follow_loss, kept_loss, restored,
     restored_handoff_without_a_claim, stage_of, status,
 };
 use crate::allowance_executor::ForgetfulStore;
-use crate::common::{draft, over_hold, request_from, store, World, HOUR_MS};
+use crate::common::{draft, over_hold, request_from, ReadHook, World, HOUR_MS};
+use crate::held_request::meanwhile;
 use crate::journal_rows::row;
 use crate::offline_public::uncertain_with_no_claim;
+use crate::period_payments::{
+    by_policy, by_user, early, february, january, monthly, payer_record, period_natural,
+    subscribed_to, write_payer_record,
+};
 
 /// Alice's wallet hands off its payment of a request, which the method leaves pending, and
 /// keeps no evidence of the claim. Her phone read that claim. The provider is lost, and the
@@ -39,7 +49,16 @@ async fn handed_off_then_lost_beside(
 ) -> (Paykit, Paykit, Requested, AttemptId) {
     let kept = Arc::new(ForgetfulStore::default());
     let storage = Arc::clone(&kept) as Arc<dyn StateStore>;
-    let mut wallet = w.wallet_on("wallet", storage).await;
+    let wallet = w.wallet_on("wallet", storage).await;
+    hands_off_and_loses(w, (wallet, &kept), phone_read_it).await
+}
+
+/// [`handed_off_then_lost_beside`], by `wallet` on the store `kept`.
+async fn hands_off_and_loses(
+    w: &World,
+    (mut wallet, kept): (Paykit, &ForgetfulStore),
+    phone_read_it: bool,
+) -> (Paykit, Paykit, Requested, AttemptId) {
     let mut phone = w.wallet("phone").await;
     let asked = requested(w, [&mut wallet, &mut phone]).await;
     let attempt = hands_off(w, &mut wallet, &asked.request).await;
@@ -337,6 +356,47 @@ async fn test_unclaimed_attempt_is_not_closed_as_paid_beside_an_open_one() {
     }
 }
 
+/// The phone starts its payment right after the wallet read the claim, so nothing is open when
+/// the wallet judges the user's word. The record's update goes only on the claim as it was
+/// read: nothing is written, and the next call finds the phone's payment open.
+#[tokio::test]
+async fn test_unclaimed_attempt_is_not_closed_as_paid_over_one_opened_since_the_read() {
+    let w = World::new();
+    method_cannot_tell(&w);
+    let kept = Arc::new(ForgetfulStore::default());
+    let reads = Arc::new(ReadHook::new(Arc::clone(&w.router)));
+    let mut wallet = w
+        .join_through(
+            &w.alice,
+            "wallet",
+            AppScopes::new().pay().build().unwrap(),
+            PaykitConfig::default(),
+            Arc::clone(&kept) as Arc<dyn StateStore>,
+            Arc::clone(&reads) as Arc<dyn Transport>,
+        )
+        .await;
+    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+    let (mut wallet, mut phone, asked, attempt) =
+        hands_off_and_loses(&w, (wallet, &kept), false).await;
+    w.clock
+        .set_ms(kept_loss(&wallet).await.uncertain_until_ms());
+    follow_loss(&mut phone).await;
+    wallet.receive(None).await.unwrap();
+    let request = asked.request;
+    reads.after_read("/claims/", move || {
+        meanwhile(async move {
+            waits_before_its_handoff(&mut phone, &request).await;
+        })
+    });
+    let refused = resolve(&mut wallet, &asked.obligation, attempt, Resolution::Done).await;
+    assert!(reads.fired());
+    assert!(
+        matches!(&refused, Err(PaykitError::Client(e)) if e.code() == Some(ErrorCode::Conflict)),
+        "{refused:?}"
+    );
+    refused_beside_an_open_one(&mut wallet, &asked.request, &asked.obligation, attempt).await;
+}
+
 #[tokio::test]
 async fn test_unclaimed_attempt_restored_is_not_closed_as_paid_beside_an_open_one() {
     for other in [Other::Open, Other::NotPaid, Other::Paid] {
@@ -523,12 +583,58 @@ async fn sale_of(shop: &Paykit, request: &RequestRef) -> [u8; 32] {
 /// The shop credits its sale of `request`, and `payer` receives the receipt.
 async fn receipted(w: &World, shop: &mut Paykit, payer: &mut Paykit, request: &RequestRef) {
     let sale = sale_of(shop, request).await;
-    let receipt = shop.confirm_payment(&sale).await.unwrap().unwrap();
+    credits(w, shop, payer, &sale).await;
+    assert!(payer.request(request).await.unwrap().receipt.is_some());
+}
+
+/// The shop credits the payment of `sale`, its record, and `payer` receives the receipt.
+async fn credits(w: &World, shop: &mut Paykit, payer: &mut Paykit, sale: &[u8; 32]) {
+    let receipt = shop.confirm_payment(sale).await.unwrap().unwrap();
     w.clock.advance_ms(11 * 60_000);
     payer.app_mut().invite(&w.bob_id()).await.unwrap();
     shop.app_mut().flush_message(&receipt).await.unwrap();
     payer.receive(None).await.unwrap();
-    assert!(payer.request(request).await.unwrap().receipt.is_some());
+}
+
+/// The payer's record of `request`.
+fn request_natural(request: &RequestRef) -> Vec<u8> {
+    natural_key::request_record(&request.payee, &request.request_hash)
+}
+
+/// The payer's record at `natural` as an own app that never saw the proof writes it: the
+/// payee's receipt is all it holds of the payment (Paykit wire 4.11), beside the
+/// `manual_only` of a payment made by hand, which no later write drops (Paykit wire 5.3).
+async fn holds_the_receipt_alone(w: &World, app: &mut Paykit, natural: &[u8]) {
+    let mut record = payer_record(w, app, natural).await.unwrap();
+    assert!(record.receipt.is_some() && record.proof.is_some());
+    assert!(record.manual_only);
+    record.proof = None;
+    record.status = None;
+    write_payer_record(app, natural, &record).await;
+}
+
+/// The provider is lost, and the method can't tell what became of any payment. The laptop, on
+/// `kept`, brings its records to the new service and no claim of `obligation`. Alice's wallet
+/// is restored there from `backup`.
+async fn restored_with_no_claim(
+    w: &World,
+    (laptop, kept): (&mut Paykit, &ForgetfulStore),
+    obligation: &[u8; 32],
+    backup: &PaykitBackup,
+) -> Paykit {
+    let claim = laptop.app().claim_evidence(obligation).await.unwrap();
+    if claim.is_some() {
+        kept.forget_claim(obligation);
+    }
+    method_cannot_tell(w);
+    w.clock.advance_ms(60_000);
+    declare_loss(w);
+    follow_loss(laptop).await;
+    let mut wallet = restored(w, backup).await;
+    follow_loss(&mut wallet).await;
+    wallet.receive(None).await.unwrap();
+    assert!(no_claim(&mut wallet, obligation).await);
+    wallet
 }
 
 /// The wallet is backed up with a payment in flight, which it then sees made, and its proof
@@ -558,28 +664,9 @@ async fn test_unclaimed_attempt_restored_is_finished_by_its_receipt() {
         if receipted_before {
             receipted(&w, &mut shop, &mut laptop, &request).await;
         }
-        // The laptop brings the payment's record to the new service, and no claim.
-        let claim = laptop.app().claim_evidence(&obligation).await.unwrap();
-        if claim.is_some() {
-            kept.forget_claim(&obligation);
-        }
-        method_cannot_tell(&w);
         drop(wallet);
-        w.clock.advance_ms(60_000);
-        declare_loss(&w);
-        follow_loss(&mut laptop).await;
-        let mut wallet = Paykit::restore(
-            w.env(&w.alice, store()),
-            PaykitConfig::default(),
-            &backup,
-            Arc::clone(&w.rail) as Arc<dyn Rail>,
-            w.timer(),
-        )
-        .await
-        .unwrap();
-        follow_loss(&mut wallet).await;
-        wallet.receive(None).await.unwrap();
-        assert!(no_claim(&mut wallet, &obligation).await);
+        let mut wallet =
+            restored_with_no_claim(&w, (&mut laptop, &kept), &obligation, &backup).await;
         if !receipted_before {
             assert!(told_uncertain(&mut wallet, attempt).await);
             assert_eq!(stage_of(&wallet, &attempt).await, Stage::Paying);
@@ -603,6 +690,113 @@ async fn test_unclaimed_attempt_restored_is_finished_by_its_receipt() {
         assert!(row(&wallet, &attempt).await.1["over"].is_object());
         assert_eq!(executions(&w), 1);
     }
+}
+
+/// The record holds the payee's receipt and no proof, so once the receipt has finished the
+/// attempt only the wallet's own entry says that the request is paid. The user's word that it
+/// wasn't, given before the wallet knew, starts no second payment.
+#[tokio::test]
+async fn test_unclaimed_attempt_finished_by_a_receipt_alone_is_not_paid_again() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let kept = Arc::new(ForgetfulStore::default());
+    let storage = Arc::clone(&kept) as Arc<dyn StateStore>;
+    let mut laptop = w.wallet_on("laptop", storage).await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let attempt = hands_off(&w, &mut wallet, &request).await;
+    let backup = wallet.backup().await.unwrap();
+    w.rail.settle(&attempt, true);
+    wallet.resume_payments().await.unwrap();
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    shop.receive(None).await.unwrap();
+    laptop.receive(None).await.unwrap();
+    receipted(&w, &mut shop, &mut laptop, &request).await;
+    let natural = request_natural(&request);
+    holds_the_receipt_alone(&w, &mut laptop, &natural).await;
+    drop(wallet);
+    let mut wallet = restored_with_no_claim(&w, (&mut laptop, &kept), &obligation, &backup).await;
+    let loss = kept_loss(&wallet).await;
+    wallet
+        .confirm_not_paid_before_loss(&obligation, &loss, UserConfirmed::new())
+        .await
+        .unwrap();
+    assert!(!told_uncertain(&mut wallet, attempt).await);
+    assert_eq!(stage_of(&wallet, &attempt).await, Stage::Finished);
+    let record = payer_record(&w, &wallet, &natural).await.unwrap();
+    assert!(record.receipt.is_some() && record.proof.is_none());
+
+    let options = over_hold(&wallet, &request).await;
+    let again = wallet.pay_request(&request, options).await.outcome;
+    assert_eq!(
+        again.as_ref().err().and_then(PaykitError::refusal),
+        Some(&Refusal::AlreadyPaid),
+        "{again:?}"
+    );
+    assert_eq!(executions(&w), 1);
+    assert_eq!(status(&wallet, &request).await, RequestStatus::Paid);
+}
+
+/// The same for a Billing Period paid early, which starts after the loss's window: once the
+/// user has paid the period before it over the loss's doubt, which confirms the
+/// subscription, its own turn comes, and neither the app nor the user pays it again.
+#[tokio::test]
+async fn test_unclaimed_attempt_finished_by_a_receipt_alone_is_not_paid_at_its_period() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let kept = Arc::new(ForgetfulStore::default());
+    let storage = Arc::clone(&kept) as Arc<dyn StateStore>;
+    let mut laptop = w.wallet_on("laptop", storage).await;
+    let mut shop = w.shop().await;
+    let (request, _) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
+    w.rail.next(Behaviour::Hang);
+    let paying = by_user(&mut wallet, &request, february(), early()).await;
+    let attempt = match paying.unwrap() {
+        PayOutcome::Pending { attempt_id, .. } => attempt_id,
+        other => panic!("not left pending: {other:?}"),
+    };
+    let backup = wallet.backup().await.unwrap();
+    w.rail.settle(&attempt, true);
+    wallet.resume_payments().await.unwrap();
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    shop.receive(None).await.unwrap();
+    laptop.receive(None).await.unwrap();
+    let sale = shop.payee_activity().await.unwrap()[0].periods[0].record;
+    credits(&w, &mut shop, &mut laptop, &sale).await;
+    let natural = period_natural(&request, february());
+    holds_the_receipt_alone(&w, &mut laptop, &natural).await;
+    drop(wallet);
+    let mut wallet = restored_with_no_claim(&w, (&mut laptop, &kept), &obligation, &backup).await;
+    assert!(february().starts_at >= kept_loss(&wallet).await.uncertain_until_ms());
+    assert!(!told_uncertain(&mut wallet, attempt).await);
+    assert_eq!(stage_of(&wallet, &attempt).await, Stage::Finished);
+    let record = payer_record(&w, &wallet, &natural).await.unwrap();
+    assert!(record.receipt.is_some() && record.proof.is_none());
+
+    let options = over_hold(&wallet, &request).await;
+    let paid = pay_over_the_doubt(&mut wallet, &request, january(), options).await;
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+    assert_eq!(executions(&w), 2);
+    into(&w, february());
+    wallet.receive(None).await.unwrap();
+    let automatic = by_policy(&mut wallet, &request, february()).await;
+    assert_eq!(
+        automatic.as_ref().err().and_then(PaykitError::refusal),
+        Some(&Refusal::ManualOnly),
+        "{automatic:?}"
+    );
+    let options = over_hold(&wallet, &request).await;
+    let again = by_user(&mut wallet, &request, february(), options).await;
+    assert_eq!(
+        again.as_ref().err().and_then(PaykitError::refusal),
+        Some(&Refusal::AlreadyPaid),
+        "{again:?}"
+    );
+    assert_eq!(executions(&w), 2);
+    let periods = wallet.request(&request).await.unwrap().periods;
+    let shown = periods.iter().find(|p| p.billing_period == february());
+    assert!(shown.is_some_and(|p| p.paid && p.credited), "{periods:?}");
 }
 
 /// The user pays again beside a restored handoff nothing tells of. The payee's receipt of

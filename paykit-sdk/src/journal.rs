@@ -442,9 +442,10 @@ pub(crate) struct JournalEntry {
     /// This device ended the Allowance attempt before entering the payment method.
     /// Restore clears the evidence because the original device may have continued.
     pub(crate) never_dispatched: bool,
-    /// The user resolved this handoff as paid while no claim showed it, so its
-    /// `done` went on no claim (Paykit spec 7.2, 8.4): no payment of its obligation goes
-    /// again while it is journaled, as `done` on a claim would settle it.
+    /// This handoff was paid while no claim showed it, on the user's word, whose `done` went
+    /// on no claim, or on the payee's receipt (Paykit spec 7.2, 8.4): no payment of its
+    /// obligation goes again while it is journaled, as `done` on a claim would settle it. Set
+    /// as the entry finishes ([`JournalEntry::finish`]).
     pub(crate) user_paid: bool,
     /// The attempt's transition proof, for the service and generation it was written at
     /// (Paykit spec 4, "Fresh before paying"). An entry without one is never handed off again.
@@ -1035,18 +1036,17 @@ pub(crate) struct EntryMembers {
 ///    resolution before the method's call does; never with a proof or the method's failure.
 /// 4. A failure on the claim only beside a proof; a record held only beside a proof, at
 ///    `RailPaid`, where the outcome waits for it.
-/// 5. The user's resolution, on the claim ([`JournalEntry::user_resolved`]) or off it
-///    ([`JournalEntry::user_paid`]), only at `Finished`, as the resolution finishes the entry
-///    (Paykit spec 7.3), or beside the method's proof. One
-///    writer leaves it there: the recheck of a payment the method reported failed, which
-///    opens the entry again at `RailPaid` with the proof once the method's history shows the
-///    payment made after all, the user's resolution kept beside it (Paykit spec 7.2, "What a
-///    payment method declares"). Never on an open entry without a proof, which would finish
-///    reported resolved over what the method said.
-/// 6. The user's `done` off the claim ([`JournalEntry::user_paid`]) never beside the user's
-///    resolution as failed or unknown: the same resolution writes it as done. Without a
-///    resolution beside it, which no writer leaves, it is held all the same: it can only
-///    withhold a payment, never make one.
+/// 5. The user's resolution ([`JournalEntry::user_resolved`]), and a payment made off the
+///    claim ([`JournalEntry::user_paid`]), only at `Finished`, as each finishes the entry
+///    (Paykit spec 7.2, 7.3), or beside the method's proof. One writer leaves it there: the
+///    recheck of a payment the method reported failed, which opens the entry again at
+///    `RailPaid` with the proof once the method's history shows the payment made after all,
+///    the user's resolution kept beside it (Paykit spec 7.2, "What a payment method
+///    declares"). Never on an open entry without a proof, which would finish reported
+///    resolved over what the method said.
+/// 6. A payment made off the claim ([`JournalEntry::user_paid`]) never beside the user's
+///    resolution as failed or unknown: the user's own writes it as done, and the payee's
+///    receipt finishes an entry the user hasn't resolved.
 pub(crate) fn members_hold(m: &EntryMembers) -> bool {
     let Some(stage) = m.stage else {
         return false;
@@ -1131,6 +1131,17 @@ impl JournalEntry {
             | Stage::Finished
             | Stage::Abandoned => self.clear_staged_commit(),
         }
+    }
+
+    /// Finish the entry. `paid_off_claim` says that its payment was made though no claim shows
+    /// the attempt, as the user or the payee's receipt told: the entry then keeps that itself
+    /// ([`JournalEntry::user_paid`]), in the commit that finishes it, since nothing else this
+    /// app keeps may show the obligation paid (Paykit spec 7.1, No new attempt once paid). An
+    /// attempt the claim shows `done` needs no such mark: the claim's is kept as it is read
+    /// ([`crate::state::SettledObligation`]), or written with the `done`.
+    pub(crate) fn finish(&mut self, paid_off_claim: bool) {
+        self.user_paid |= paid_off_claim;
+        self.enter_stage(Stage::Finished);
     }
 
     /// Whether the entry's stage and flags hold together as the journal's writers leave
@@ -1858,12 +1869,12 @@ impl JournalEntry {
     }
 
     /// Whether this entry alone shows its obligation paid, whatever the claim shows (Paykit spec
-    /// 7.1, No new attempt once paid; 7.2, "What a restore loses"): the user said that a
-    /// handoff no claim shows was paid, or the entry holds the method's proof. Its
-    /// outcome may have settled no claim, as after a provider loss where this app held none to
-    /// take to the new service, so the entry counts by itself once finished, and a restored
-    /// one also while its outcome is still to be written. One of this installation whose
-    /// outcome is still to be written is its payment in progress.
+    /// 7.1, No new attempt once paid; 7.2, "What a restore loses"): the user or the payee's
+    /// receipt told that a handoff no claim shows was paid, or the entry holds the method's
+    /// proof. Its outcome may have settled no claim, as after a provider loss where this app
+    /// held none to take to the new service, so the entry counts by itself once finished, and
+    /// a restored one also while its outcome is still to be written. One of this installation
+    /// whose outcome is still to be written is its payment in progress.
     pub(crate) fn shows_paid(&self) -> bool {
         self.user_paid || self.rail_proof.is_some() && (self.restored || !self.open())
     }
