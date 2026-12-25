@@ -2922,19 +2922,16 @@ impl Protocol for PaykitProtocol {
         restored
     }
 
-    /// Whether the message may go now (`PaykitProtocol::goes_now`), a first delivery only in
-    /// its turn (`DeliveryClock::goes_in_turn`).
+    /// Whether the message may go now (`PaykitProtocol::goes_now`).
     fn may_send(
         &self,
         delivery: &pubky_dispatch_client::app::DeliveryView<'_>,
     ) -> Result<bool, StoreFailure> {
-        let may_go = self.goes_now(delivery)?;
-        if delivery.resend() {
-            return Ok(may_go);
+        let goes = self.goes_now(delivery)?;
+        if !goes && !delivery.resend() {
+            self.delivery.held_back(&delivery.message().msg_id);
         }
-        Ok(self
-            .delivery
-            .goes_in_turn(&delivery.message().msg_id, may_go))
+        Ok(goes)
     }
 
     fn append_records(
