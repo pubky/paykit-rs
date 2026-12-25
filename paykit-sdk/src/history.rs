@@ -33,6 +33,7 @@ use pubky_dispatch_client::app::{
     History, HistoryRun, Initiator, KeptReason, Moved, ReceiveContext, RecordContent, RecordRead,
     RecordTarget, SharedRecord,
 };
+use pubky_dispatch_client::transport::BoxFuture;
 use pubky_dispatch_core::ident::Policy;
 
 use crate::activity::{self, ActivityTarget, Role};
@@ -425,20 +426,25 @@ impl Paykit {
     /// later than the app knows the history record, so it may have moved in between (Dispatch
     /// spec 10.4). One request to the Dispatch at most, none for a subject that isn't old, and
     /// none to the Homeserver. A Dispatch that doesn't answer leaves it untold.
-    pub(crate) async fn read_history_again(
-        &mut self,
-        target: &RecordTarget,
+    ///
+    /// Its future's type is erased: inside those of the steps that lead here the compiler gives
+    /// up on whether a host may send them between threads.
+    pub(crate) fn read_history_again<'a>(
+        &'a mut self,
+        target: &'a RecordTarget,
         date_ms: u64,
-    ) -> Result<()> {
-        if self.moved(target, date_ms).await? != (Moved::CantTell { later: true }) {
-            return Ok(());
-        }
-        let wanted = self.to_look_up(target.clone(), date_ms)?;
-        // The client reads the record at the start of the run, where it is behind. What the run
-        // would read at the Homeserver next is the host's ([`HistoryWork`]).
-        let mut run = HistoryRun::index_of(&[wanted]);
-        self.app.next_history_task(&mut run).await?;
-        Ok(())
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            if self.moved(target, date_ms).await? != (Moved::CantTell { later: true }) {
+                return Ok(());
+            }
+            let wanted = self.to_look_up(target.clone(), date_ms)?;
+            // The client reads the record at the start of the run, where it is behind. What the
+            // run would read at the Homeserver next is the host's ([`HistoryWork`]).
+            let mut run = HistoryRun::index_of(&[wanted]);
+            self.app.next_history_task(&mut run).await?;
+            Ok(())
+        })
     }
 
     /// Whether the record `held` at `target`, of the payment `entry` this app made, was moved, or
