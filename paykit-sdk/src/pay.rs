@@ -5163,8 +5163,7 @@ impl Paykit {
 
     /// The claims `claim_keys` read now, together, each with its SETTLED mark kept as
     /// [`Paykit::read_claim`] keeps it. The client reads every other claim it keeps evidence of
-    /// with them, and tells no change of one later that it took here, so those shown SETTLED
-    /// keep their marks too.
+    /// with them, and one of those shown SETTLED keeps its mark too.
     pub(crate) async fn read_claims(
         &mut self,
         claim_keys: &[[u8; 32]],

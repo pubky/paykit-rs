@@ -514,8 +514,8 @@ async fn test_reconcile_claims_requests_dont_grow_with_the_records() {
 #[tokio::test]
 async fn test_reconcile_claims_keep_the_mark_of_each_claim_the_list_shows_settled() {
     // Another own app settles a request's claim, and one the wallet has only seen, which no
-    // record of its names. The read of the list takes both, and the feed tells no change of
-    // either after it, so both marks are kept by then (Paykit spec 7.2, Kept proofs).
+    // record of its names. The read of the list shows both, and keeps the mark of each, before
+    // the feed is read again (Paykit spec 7.2, Kept proofs).
     let w = World::new();
     let phone = phone(&w).await;
     let mut wallet = w.wallet("wallet").await;
