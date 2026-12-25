@@ -723,7 +723,6 @@ impl Paykit {
                 continue;
             };
             if let Some(record) = self.bind_held(&held, side, label.as_ref()) {
-                let record = self.with_files(&held.key, record);
                 bound.push((held.key, label, record));
             }
         }

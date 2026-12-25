@@ -351,7 +351,6 @@ impl Paykit {
             let Some(record) = self.bind_held(&held, ActivitySide::Payer, None) else {
                 continue;
             };
-            let record = self.with_files(&held.key, record);
             if let Some(receipt) = self
                 .received_receipt_of(held.key, &record)
                 .await?
