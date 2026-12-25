@@ -96,10 +96,17 @@ class CheckoutMethod: ReceiptReader, @unchecked Sendable {
 
 extension NativeWallet {
     /// Read until the feed is done and every record the app's scopes read is listed (Paykit spec 6).
+    /// A message whose sender is still looked up comes with the receive after that: a flush ends
+    /// once the look-ups did. One that failed holds this up no longer.
     func finishReceive() async throws {
+        var lookedUp = false
         for _ in 0..<8 {
             let report = try await receive()
-            if !report.more && report.recordsUnlisted == nil { return }
+            if !report.more && report.recordsUnlisted == nil {
+                if report.sendersAwaited == 0 || lookedUp { return }
+                try await flush()
+                lookedUp = true
+            }
         }
         preconditionFailure("wallet did not complete its feed")
     }

@@ -53,7 +53,8 @@ func checkLists(fixture: CheckoutFixture, wallet: NativeWallet) async throws {
         try await seller.flush()
     }
     var received: [String] = []
-    // A list can wait for a record listing even after the last feed page.
+    // A list can wait for a record listing, or for its sender's look-up, even after the last
+    // feed page. A flush ends once the look-ups did.
     for _ in 0..<8 {
         let report = try await wallet.receive()
         for event in report.events {
@@ -63,6 +64,7 @@ func checkLists(fixture: CheckoutFixture, wallet: NativeWallet) async throws {
             }
         }
         if received.count >= 2 { break }
+        if report.sendersAwaited > 0 { try await wallet.flush() }
     }
     precondition(received.count == 2 && received.first == original && received.last != original)
     try await seller.shutdown()
