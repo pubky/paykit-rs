@@ -1294,6 +1294,62 @@ fn test_start_account_again_ends_an_alarm_where_nothing_is_lost() {
     run(Backend::Service, ends_an_alarm_where_nothing_is_lost);
 }
 
+/// The signer holds an alarm on records that are no longer the newest: another phone took over and
+/// is gone, or this is a copy that was put back of the device that signed on. What clearing the
+/// alarm finds there is no answer to the user's tap: the same call signs here.
+async fn past_an_alarm_on_records_left_behind<const N: usize>(
+    world: &World,
+    names: [&str; N],
+) -> TestResult {
+    for (case, id) in names.into_iter().zip(identities(world, names).await?) {
+        let (own, wallet, saved) = joined(world, &id).await?;
+        wallet.shutdown().await?;
+        let [shown, _] = published(world, &id).await?;
+        let shown = shown.ok_or("no identity.json")?;
+        publish_another(world, &id).await?;
+        let stopped = own.restore(&saved).await;
+        assert_eq!(code(&stopped).as_deref(), Some("stopped"), "{case}");
+        publish(world, &id, IDENTITY_PATH, &shown).await?;
+        let here = own.device_backup()?;
+        if case == "taken over" {
+            Installation::new(world, &id)?.take_over().await?;
+        } else {
+            own.start(Some(&saved), ORIGIN, None).await?;
+            own.with_signer(async |signer| Ok(signer.set_record_max_age(Some(86_400)).await?))
+                .await?;
+        }
+        let held = at_dispatch(world, &id).await?;
+        let stopped = here.restore(&saved).await;
+        assert_eq!(code(&stopped).as_deref(), Some("stopped"), "{case}");
+
+        let saved = (case == "put back, saved").then_some(saved);
+        let first = here.start(saved.as_deref(), ORIGIN, None).await;
+        let first = first.map_err(|error| format!("{case}: {error:?}"))?;
+        assert_ne!(first.signer_id, held.body().signer, "{case}");
+        started(world, &id, FIRST, &first.signer_id).await?;
+        here.approve(&here.ask(2).await?).await?;
+    }
+    Ok(())
+}
+
+#[test]
+fn test_start_account_again_past_an_alarm_where_another_phone_took_over() {
+    for backend in [Backend::Scripted, Backend::Service] {
+        run(backend, async |world| {
+            past_an_alarm_on_records_left_behind(world, ["taken over"]).await
+        });
+    }
+}
+
+#[test]
+fn test_start_account_again_past_an_alarm_on_a_copy_put_back() {
+    for backend in [Backend::Scripted, Backend::Service] {
+        run(backend, async |world| {
+            past_an_alarm_on_records_left_behind(world, ["put back", "put back, saved"]).await
+        });
+    }
+}
+
 /// The signer holds that alarm, no loss is given, and a start stopped before the Dispatch took
 /// it. At whichever read the next call stops, the one after it finds nothing that holds the new
 /// generation back from the Homeserver.
@@ -2089,11 +2145,13 @@ async fn signed_by_another(world: &World, id: &TestIdentity) -> TestResult<Signe
 /// The Dispatch went back to an earlier version of the account and gives no notice, while the
 /// Homeserver shows the version it had taken since. With no wallet to tell that loss, as on a
 /// new phone, the Dispatch's own answer tells it: whoever holds the identity key goes on. Where the
-/// Homeserver lost its files too, only the records of the device that signs tell it.
+/// Homeserver went back too, only the signer's backup tells it, or with neither file left the
+/// records of the device that signs.
 async fn where_the_dispatch_went_back(world: &World) -> TestResult {
     let names = [
         "new phone",
         "no backup",
+        "only the backup",
         "the device that signs",
         "only the device that signs",
     ];
@@ -2106,6 +2164,13 @@ async fn where_the_dispatch_went_back(world: &World) -> TestResult {
         started(world, &id, FIRST, &saved).await?;
         if case == "no backup" {
             world.files().remove(id.public(), SIGNER_BACKUP_PATH);
+        }
+        if case == "only the backup" {
+            // Past what a restore from it still delivers.
+            own.with_signer(async |signer| Ok(signer.set_record_max_age(Some(43_200)).await?))
+                .await?;
+            let before = serde_json::to_vec(&before)?;
+            publish(world, &id, IDENTITY_PATH, &before).await?;
         }
         let mut phone = Installation::new(world, &id)?;
         let (here, saved) = match case {

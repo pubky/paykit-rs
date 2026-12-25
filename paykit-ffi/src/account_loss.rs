@@ -82,8 +82,8 @@ impl WalletHost {
     /// answers none, `loss` is none. This then asks the identity's Dispatch, and starts the
     /// account again only where a signed answer says that it is gone: a recovery notice that is
     /// permanent, that the Dispatch no longer holds the account `identity.json` names there, or
-    /// an earlier version of the account than `identity.json` or this device's signer shows, back
-    /// to which it went. Otherwise it signs here as those two calls do, and returns what they
+    /// an earlier version of the account than `identity.json`, the signer's backup or this
+    /// device's signer shows, back to which it went. Otherwise it signs here as those two calls do, and returns what they
     /// return.
     ///
     /// It also ends an alarm that this device's signer holds, for which those two calls and the
@@ -583,19 +583,11 @@ impl StartAgain {
         lost: Option<Lost>,
         needed: bool,
     ) -> Result<Option<LocalSigner>, WalletError> {
-        if needed {
-            // An alarm from before would hold the new generation back from the Homeserver, and
-            // a provider loss is the way out of an alarm (Dispatch spec 12.6). One that still
-            // stands comes back below.
-            let _ = self.clear_held_alarms().await?;
-        }
         let mut signed = self.sign_here().await?;
         if matches!(signed, Err(SignerError::Alarm(_))) {
             // The user's tap is the confirmation an alarm waits for (Dispatch spec 4.3).
-            signed = match self.clear_held_alarms().await? {
-                Ok(()) => self.sign_here().await?,
-                Err(error) => Err(error),
-            };
+            self.clear_held_alarms().await?;
+            signed = self.sign_here().await?;
         }
         let settled = match signed {
             Ok(finished) => settle(finished).await,
@@ -639,20 +631,16 @@ impl StartAgain {
         })
     }
 
-    /// Clear the alarms this device's signer holds ([`clear_alarms`]).
-    async fn clear_held_alarms(&self) -> Result<Result<(), SignerError>, WalletError> {
+    /// Clear the alarms this device's signer holds ([`clear_alarms`]). What its records meet past
+    /// them is no answer: that another installation took over, or signed on from a copy of these
+    /// records, is for signing here to go on over.
+    async fn clear_held_alarms(&self) -> Result<(), WalletError> {
         self.store.finish_leases().await?;
-        let opened = Signer::open(self.env.clone(), keyring_of(&self.secret)?).await;
-        let cleared = match opened {
-            Ok(mut signer) => {
-                let cleared = clear_alarms(&mut signer).await;
-                let _ = signer.close().await;
-                cleared
-            }
-            Err(error) => Err(error),
-        };
-        self.store.finish_leases().await?;
-        Ok(cleared)
+        if let Ok(mut signer) = Signer::open(self.env.clone(), keyring_of(&self.secret)?).await {
+            let _ = clear_alarms(&mut signer).await;
+            let _ = signer.close().await;
+        }
+        self.store.finish_leases().await
     }
 
     /// Whether the start that failed with `error` can't be finished, so that another one is
@@ -808,9 +796,10 @@ fn generation_of(signer: &Signer) -> Result<u64, WalletError> {
     Ok(newest.map_or(0, |doc| doc.generation()))
 }
 
-/// Whether `error` is an alarm that the Dispatch's own copy raised again after it was cleared.
-/// The Dispatch signed that it no longer holds what this signer delivered there, so only a later
-/// generation goes on, as after any loss (Dispatch spec 4.3, 12.6).
+/// Whether `error` says that the Dispatch went back: its own copy raised an alarm again after that
+/// was cleared, or is behind one the Homeserver or the signer's backup shows. The Dispatch signed
+/// that it no longer holds what it had taken, so only a later generation goes on, as after any
+/// loss (Dispatch spec 4.3, 12.6).
 fn went_back(error: &SignerError) -> bool {
     matches!(
         error,
@@ -822,7 +811,7 @@ fn went_back(error: &SignerError) -> bool {
                 source: Source::Dispatch,
                 ..
             }
-        )
+        ) | SignerError::Refused(Refusal::KeyRecovery(KeyRecoveryStop::ServiceBehind { .. }))
     )
 }
 
