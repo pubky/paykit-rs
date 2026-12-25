@@ -667,3 +667,42 @@ async fn test_answer_kept_outlasts_an_absent_record_after_a_provider_loss() {
     assert!(s.pay_automatically().await.is_err());
     assert!(s.w.rail.all_pay_calls().is_empty());
 }
+
+#[tokio::test]
+async fn test_answer_kept_is_not_settled_by_a_rejection_that_ended_a_divergence() {
+    // After a provider loss, another read shows the request's record divergent, and the
+    // phone's rejection ends that before the next receive. The upload may hold the request
+    // still open, so the answer stays until the user has confirmed the record (Paykit spec 6).
+    let mut s = Setup::new().await;
+    Stop::Rejection.kept(&mut s).await;
+    let service = declare_loss(&s.w);
+    follow_loss(&mut s.wallet).await;
+    follow_loss(&mut s.phone).await;
+    s.receive().await;
+    Box::pin(s.phone.receive(None)).await.unwrap();
+    assert_eq!(s.kept_answers().await, 1);
+
+    let natural = natural_key::request_record(&s.request.payee, &s.request.request_hash);
+    let target = natural_target(&natural);
+    let record = s.wallet.app().record_key(&target).unwrap();
+    service.make_divergent([0x5a; 16], record, [7; 32]).unwrap();
+    for divergent in [true, false] {
+        if !divergent {
+            Box::pin(s.phone.reject_request(&s.request, None))
+                .await
+                .unwrap();
+        }
+        let read = s.wallet.app_mut().read_record_fresh(&target);
+        Box::pin(read).await.unwrap();
+        let held = s.wallet.app().shared_record(&record).await.unwrap();
+        assert_eq!(held.unwrap().divergent, divergent);
+    }
+    Box::pin(s.wallet.resume_payments()).await.unwrap();
+    assert_eq!(s.kept_answers().await, 1);
+    assert!(shown_paused(&s.wallet, &record).await);
+    s.receive().await;
+    assert_eq!(s.kept_answers().await, 1);
+    confirm(&mut s.wallet, &record).await.unwrap();
+    s.receive().await;
+    assert_eq!(s.kept_answers().await, 0);
+}
