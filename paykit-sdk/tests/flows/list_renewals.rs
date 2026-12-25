@@ -2,6 +2,7 @@
 //! what another copy of the app replaced or withdrew, and without one list keeping another
 //! from its turn (Paykit spec 8.4, 8.4.1; Paykit wire 4.13, Renewal).
 
+use crate::certificate::{list_for, refused, renew_for};
 use crate::common::{
     draft, endpoint, inject_raw_value, receive_and_send, request_from, share_keys, store, World,
     BOB_ORIGIN, HOUR_MS,
@@ -844,6 +845,26 @@ async fn test_list_upkeep_goes_on_after_the_counterparty_a_call_ended_it_at() {
             assert_eq!(published(&w), [1; 5]);
         }
     }
+}
+
+/// What a call left counts for the read that left it alone: one that ends before the lists, under
+/// a certificate Paykit refuses, says that nothing is left, so its host waits for the feed.
+#[tokio::test]
+async fn test_list_upkeep_left_by_a_read_ends_with_the_next_read() {
+    let w = World::new();
+    let mut shop = w.shop().await;
+    for n in 0..2 {
+        shared_with_new_contact(&w, &mut shop, &format!("contact{n}"), 1).await;
+    }
+    let scopes = refused(AppScopes::new().request().build().unwrap());
+    let old = shop.app().cert().clone();
+    let renewed = renew_for(&w, &w.bob, "shop", shop.app_id(), &scopes, 1_000);
+    shop.receive(None).await.unwrap();
+    w.clock.advance_ms(HALF_LIFETIME_MS + 1);
+    assert!(receive_while_called(&mut shop).await);
+    list_for(&w.bob, shop.app_id(), &old, &renewed);
+    assert!(!receive_while_called(&mut shop).await);
+    assert!(shop.certificate_refused().is_some());
 }
 
 /// Lists that can't be brought keep no renewal from its turn while calls wait all the time,
