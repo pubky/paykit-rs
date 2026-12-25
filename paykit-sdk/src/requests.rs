@@ -3873,7 +3873,7 @@ impl Paykit {
 
     /// [`Paykit::cancel_request`], once the records are known and the client keeps no batch
     /// of an earlier cancellation. What an error leaves of the user's cancellation of a
-    /// subscription ([`OwnCancellation`], which [`Paykit::answer_request`] writes before its
+    /// subscription ([`OwnCancellation`], which [`Paykit::record_answer`] writes before its
     /// batch):
     ///
     /// - the batch is kept, or the store can't tell: all of it, to be finished later;
