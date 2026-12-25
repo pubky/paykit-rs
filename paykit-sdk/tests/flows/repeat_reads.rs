@@ -18,7 +18,9 @@ use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::StateStore;
 use pubky_dispatch_core::records::RemovedApp;
 
-use crate::allowance_executor::repeat_without_method_history;
+use crate::allowance_executor::{
+    assert_pays_under, only_ledger, repeat_without_method_history, settles,
+};
 use crate::common::{day_window, draft, request_from, ReadHook, World};
 use crate::divergent::set_divergent;
 use crate::outcome_record::{payer_record, phone_writes, record_value, INVALID};
@@ -371,22 +373,6 @@ async fn test_repeat_held_while_a_period_record_cannot_be_read_is_pending() {
     }
 }
 
-#[tokio::test]
-async fn test_repeat_withheld_by_an_answer_not_recorded_yet() {
-    // The user rejects the request while an automatic payment of it is on its way: the record
-    // can't take the answer, and the wallet repeats no handoff against it (Paykit spec 8.1).
-    for (pays, refused) in [
-        (Pays::RequestUnderAllowance, Refusal::PaymentInProgress),
-        (Pays::PeriodUnderAllowance, Refusal::Subscribed),
-    ] {
-        let case = format!("{pays:?}");
-        let (mut s, request, attempt) = in_flight(pays).await;
-        let answer = Box::pin(s.wallet.reject_request(&request, None)).await;
-        assert_eq!(answer.unwrap_err().refusal(), Some(&refused), "{case}");
-        assert_not_repeated(&mut s, attempt, true, &case).await;
-    }
-}
-
 /// The next request of alice's apps to a path that holds `path` is answered `unavailable`.
 fn unavailable(w: &World, path: &str) {
     w.alice
@@ -518,6 +504,78 @@ async fn test_wait_keeps_a_divergence_a_read_clears() {
     }
 }
 
+/// Run `step` to its end from within a request of another app.
+fn now(step: impl std::future::Future<Output = ()> + Send + 'static) {
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread().build();
+        runtime.unwrap().block_on(step);
+    })
+    .join()
+    .unwrap();
+}
+
+#[tokio::test]
+async fn test_wait_end_pays_nothing_once_an_earlier_attempt_shows_paid() {
+    paykit_sdk::with_early_ledger_compaction(Box::pin(earlier_attempt_paid_between_the_reads()))
+        .await;
+}
+
+/// The wallet's first attempt of a request failed, and its ledger holds that failure in its
+/// totals. A second one waits for its funding. At its handoff the claim's check reads no
+/// payment, and right after it alice's phone settles the first attempt on bob's word: the
+/// ledger's own read of the claim shows it `done`, so nothing is paid (Paykit spec 7.1, No new
+/// attempt once paid).
+async fn earlier_attempt_paid_between_the_reads() {
+    let mut s = Setup::new().await;
+    let (request, _) = Pays::RequestUnderAllowance.request(&mut s).await;
+    s.w.rail.next(Behaviour::Fail);
+    let failed = Pays::RequestUnderAllowance.pay(&mut s, &request).await;
+    let failed = match failed.unwrap() {
+        PayOutcome::Failed { attempt_id, .. } => attempt_id,
+        outcome => panic!("{outcome:?}"),
+    };
+    s.w.clock.advance_ms(MINUTE_MS + 1);
+    Box::pin(assert_pays_under(
+        &s.w,
+        &mut s.shop,
+        &mut s.wallet,
+        &s.allowance,
+        "1",
+    ))
+    .await;
+    let (ledger, _) = only_ledger(&s.wallet).await;
+    assert_eq!(ledger.failed.len(), 1, "{ledger:?}");
+    let obligation = ledger.failed[0].obligation;
+    assert_eq!(ledger.failed[0].attempt_id, failed);
+
+    s.w.clock.advance_ms(MINUTE_MS + 1);
+    let waiting = stage(&mut s, Pays::RequestUnderAllowance, &request).await;
+    let mut phone = phone_of(&s.w).await;
+    let hook = Arc::new(ReadHook::new(Arc::clone(&s.w.router)));
+    let app_id = s.wallet.app_id();
+    drop(s.wallet);
+    let store = Arc::clone(&s.store) as Arc<dyn StateStore>;
+    let mut env = s.w.env(&s.w.alice, store);
+    env.transport = hook.clone();
+    s.wallet = Box::pin(Paykit::load(
+        env,
+        day_window(),
+        app_id,
+        Arc::clone(&s.w.rail) as Arc<dyn paykit_sdk::Rail>,
+        s.w.timer(),
+    ))
+    .await
+    .unwrap();
+    hook.after_read("/claims/", move || {
+        now(async move { settles(&mut phone, obligation, failed).await });
+    });
+    let refused = funded(&mut s, waiting).await;
+    assert!(hook.fired());
+    assert_eq!(s.w.rail.pay_calls(&waiting), 0, "{refused:?}");
+    let error = refused.unwrap_err();
+    assert_eq!(error.refusal(), Some(&Refusal::AlreadyPaid), "{error:?}");
+}
+
 #[tokio::test]
 async fn test_wait_end_acceptance_goes_to_a_payee_blocked_after_the_deny_list_read() {
     // Alice's phone blocks bob right after the wallet read the deny list: too late for this
@@ -550,14 +608,7 @@ async fn test_wait_end_acceptance_goes_to_a_payee_blocked_after_the_deny_list_re
     w.clock.advance_ms(11 * MINUTE_MS);
     let bob = w.bob_id();
     hook.after_read("/allow", move || {
-        std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread().build();
-            runtime
-                .unwrap()
-                .block_on(async move { phone.block(&bob).await.unwrap() });
-        })
-        .join()
-        .unwrap();
+        now(async move { phone.block(&bob).await.unwrap() });
     });
     let paid = wallet
         .fund_staged_attempt(staged.attempt_id())

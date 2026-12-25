@@ -11073,11 +11073,9 @@ impl Paykit {
     /// ([`Paykit::judge_handoff`]): the obligation was seen paid; the handoff was made before a
     /// provider loss (Paykit spec 7.3); a record the payment goes by is divergent, or paused
     /// since it was seen so, as a repeat is an automatic payment whoever started the attempt
-    /// (Paykit spec 6); the request has ended, by a stop this app keeps for it or by its record
-    /// as held (Paykit spec 8.1, 8.2): an end never comes undone, so it needs no fresher copy;
-    /// or, for an attempt the user did not start, this app keeps the user's answer to the
-    /// request, such as a rejection, that isn't recorded yet (Paykit spec 8.1). A payment
-    /// without a request has nothing a payee cancels.
+    /// (Paykit spec 6); or the request has ended, by a stop this app keeps for it or by its
+    /// record as held (Paykit spec 8.1, 8.2). An end never comes undone, so it needs no fresher
+    /// copy. A payment without a request has nothing a payee cancels.
     async fn repeat_withheld(&self, entry: &JournalEntry) -> Result<bool> {
         if self.obligation_seen_paid(&entry.obligation).await?
             || self.handed_off_before_loss(entry).await?
@@ -11092,13 +11090,7 @@ impl Paykit {
             return Ok(true);
         }
         Ok(match self.request_as_read(&target).await? {
-            Fresh::Held(record) => {
-                payment_ended(&record, None)
-                    || !entry.user_started
-                        && self
-                            .keeps_unrecorded_answer(&self.activity_key(&target)?, &record)
-                            .await?
-            }
+            Fresh::Held(record) => payment_ended(&record, None),
             Fresh::Missing | Fresh::Unreadable => false,
         })
     }

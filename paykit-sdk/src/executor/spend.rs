@@ -579,9 +579,10 @@ impl AllowanceReservation {
     }
 
     /// Refused as already paid when this Allowance's ledger lists an attempt of
-    /// `obligation` this installation has seen paid ([`Paykit::paid_seen`]). Reading the
-    /// account inventory to build the reservation keeps a payment it shows made
-    /// ([`Paykit::saw_paid`]), which may be one the claim's check, read before, didn't yet
+    /// `obligation` this installation has seen paid ([`Paykit::paid_seen`]), or one its read
+    /// of the claim shows `done` ([`ReconciledLedger::shown_done`]). Reading the account
+    /// inventory to build the reservation keeps a payment it shows made
+    /// ([`Paykit::saw_paid`]). Either may be one the claim's check, read before, didn't yet
     /// see answered paid (Paykit spec 7.1, No new attempt once paid; 7.2, "a payment reported
     /// failed may still complete").
     ///
@@ -616,7 +617,11 @@ impl AllowanceReservation {
         if attempts.is_empty() {
             return Ok(());
         }
-        if seen_paid_for(obligation, &app.paid_seen_of(&attempts).await?)? {
+        if attempts
+            .iter()
+            .any(|id| self.checked.shown_done.contains(id))
+            || seen_paid_for(obligation, &app.paid_seen_of(&attempts).await?)?
+        {
             return Err(crate::Refusal::AlreadyPaid.into());
         }
         Ok(())

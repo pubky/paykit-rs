@@ -13,6 +13,8 @@ mod resume;
 mod shown;
 mod sightings;
 
+pub(crate) use receive_read::settles;
+
 use paykit_lib::allowances::{AllowanceTerms, EntryOutcome, Ledger};
 use paykit_lib::records::AllowanceRecord;
 use paykit_sdk::{AllowanceRole, AllowanceStatus, AppScopes};
@@ -3269,7 +3271,7 @@ async fn test_allowance_payment_enforces_the_remaining_lifetime_amount() {
     assert_eq!(world.rail.all_executions().len(), 2);
 }
 
-async fn only_ledger(
+pub(crate) async fn only_ledger(
     payer: &paykit_sdk::Paykit,
 ) -> (Ledger, pubky_dispatch_core::ops::RecordVersion) {
     let records = payer
@@ -8661,7 +8663,7 @@ async fn proposal_across_a_move(establish: bool) {
     }
 }
 
-async fn assert_pays_under(
+pub(crate) async fn assert_pays_under(
     world: &World,
     shop: &mut paykit_sdk::Paykit,
     payer: &mut paykit_sdk::Paykit,

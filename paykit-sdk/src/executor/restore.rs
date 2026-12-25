@@ -43,6 +43,11 @@ pub(super) struct ReconciledLedger {
     /// may still move (Paykit spec 7.2, "a payment reported failed may still complete";
     /// 8.3, Pending holds a failure). Empty for a read without the inventory.
     pub(super) pending_at_method: Vec<paykit_lib::AttemptId>,
+    /// The attempts the ledger lists whose claim this read shows `done` with nothing signed
+    /// that verifies it: no sighting is kept of one ([`inventory_sighting`]), yet it counts
+    /// spent, and its obligation is paid no more (Paykit spec 7.1, No new attempt once paid).
+    /// Empty for a read that reads no claim.
+    pub(super) shown_done: Vec<paykit_lib::AttemptId>,
     pub(super) signers: super::checkpoint::ReservationSigners,
     pub(super) applied_proposals: Vec<String>,
     /// The attempts the accepted ledger listed that this read, its verified successor, no
@@ -1423,6 +1428,7 @@ impl Paykit {
                 signers,
                 facts,
                 pending_at_method,
+                shown_done: Vec::new(),
                 applied_proposals: applied_proposals.suffixes,
                 compaction,
                 at_initial_ledger: current.revision == approval.ledger.revision,
@@ -1992,6 +1998,11 @@ impl Paykit {
                         .is_some_and(|d| matches!(d.outcome, crate::rail::RailOutcome::Pending))
             })
             .collect();
+        let shown_done = unverified
+            .iter()
+            .filter(|(_, shown)| **shown == super::ClaimShows::ShownDone)
+            .map(|(id, _)| *id)
+            .collect();
         // The count and the outcomes copied into the ledger take the same verdicts.
         let Some(Accounting {
             counted,
@@ -2263,6 +2274,7 @@ impl Paykit {
             same_executor,
         );
         read.unkept = unkept;
+        read.shown_done = shown_done;
         Ok(Some(read))
     }
 }
