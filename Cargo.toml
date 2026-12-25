@@ -8,7 +8,7 @@ resolver = "2"
 members = ["paykit-lib", "paykit-sdk", "paykit-ffi", "paykit-router", "paykit-browser", "paykit-browser/rig/harness"]
 
 [workspace.package]
-version = "0.2.0-rc8"
+version = "0.2.0-rc9"
 edition = "2021"
 rust-version = "1.91.1"
 license = "MIT"
@@ -16,7 +16,7 @@ repository = "https://github.com/pubky/paykit-rs"
 homepage = "https://github.com/pubky/paykit-rs#readme"
 
 [workspace.dependencies]
-paykit-lib = { path = "paykit-lib", version = "=0.2.0-rc8" }
+paykit-lib = { path = "paykit-lib", version = "=0.2.0-rc9" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror = "2"
