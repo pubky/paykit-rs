@@ -11,28 +11,6 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   whatever else its certificate lists or lacks (swap spec Section 2).
 - `swap_open_payment` and `swap_commit` refuse a quote out of the bounds `swap_quote` holds
   it to (swap spec Section 5).
-- A backup restored in place, into the store of the installation it came from,
-  keeps the holds that installation was under, from an earlier restore or from
-  messages it missed. Before, only the backup's were kept, so a request the
-  installation held back could be paid without the question, and a re-send request
-  it still owed was never sent. The hold reaches as far as the later of the two
-  sides', and while the installation had one, the user is asked again about each
-  request it covers and each Allowance, also after a clean restore (Paykit spec
-  7.2).
-- A backup restored in place no longer brings back a payment attempt that ended
-  after it was taken, because no payment was started or the user resolved it.
-  Before, the attempt was in doubt again, and where the user had paid again since,
-  `Paykit::restore` refused the backup. An attempt whose end isn't sure stays in
-  doubt, beside the later payment (Paykit spec 7.2).
-- After a restore, one payment that can't go on no longer holds every other, such as
-  one the payment method can't answer for while its node syncs, or refuses to look
-  up. `reconcile` and `finish_reconcile` report it as doubtful and finish the rest,
-  and `resume_payments` tries it again and returns a reason that lasts. Before, both
-  failed with that payment's error at every try (Paykit spec 7.2).
-- A payment made after the backup, still running when the restore ends, is asked about
-  again by each later `resume_payments`, which writes its outcome and sends its proof
-  once it ends, where the payment method's history survives a restore. Before, only
-  another `reconcile` asked (Paykit spec 7.2).
 
 ## [0.2.0-rc9] - 2026-12-25
 
