@@ -441,6 +441,27 @@ async fn test_finish_reconcile_unresolved_payment_ends_and_stays_held() {
 }
 
 #[tokio::test]
+async fn test_finish_reconcile_lists_an_open_payment_of_the_backup_as_doubtful() {
+    // A payment the backup shows open, which the method still reports running: the report
+    // lists it as one that may be paid, as it lists one made after the backup.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let open = wallet.pay_request(&request, PayOptions::default()).await;
+    let attempt = pending(open.outcome);
+    let backup = wallet.backup().await.unwrap();
+    drop(wallet);
+    let mut app = restore_on(&w, &backup, store()).await;
+    app.receive(None).await.unwrap();
+    let report = finished(&mut app).await;
+    let listed: Vec<_> = report.doubtful.iter().flat_map(|d| &d.attempts).collect();
+    assert_eq!(listed, [&attempt], "{report:?}");
+}
+
+#[tokio::test]
 async fn test_finish_reconcile_payment_the_method_cannot_answer_for_holds_only_itself() {
     // Alice pays bob after her backup, and her phone is lost before the outcome is written.
     // On the new one the method can't yet say what became of that payment, as while its node

@@ -422,7 +422,7 @@ impl Paykit {
             .collect();
         let restored_uncertain: HashSet<[u8; 16]> = journal
             .iter()
-            .filter(|e| e.open() && e.restored && e.rail_proof.is_none())
+            .filter(|e| e.left_in_doubt_by_restore())
             .filter_map(|e| e.attempt().ok().map(AttemptId::to_bytes))
             .collect();
         // Whether a restore left each journaled attempt in doubt, finished ones included: the
@@ -498,9 +498,7 @@ impl Paykit {
                     continue;
                 }
                 if journaled.contains(&attempt.attempt_id) {
-                    if !history_vouches(&declaration, true)
-                        && restored_uncertain.contains(&attempt.attempt_id)
-                    {
+                    if restored_uncertain.contains(&attempt.attempt_id) {
                         doubtful.push(id);
                     }
                     continue;

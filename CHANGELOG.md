@@ -36,6 +36,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - A backup restored in place keeps the pause of each record the installation saw
   divergent, and the messages it kept over one, which wait for the user's
   confirmation (Paykit spec 6). Before, they were gone.
+- `ReconcileReport::doubtful` lists each open payment a restore left in doubt also
+  where the payment method declares that its history survives a restore.
 
 ## [0.2.0-rc9] - 2026-12-25
 
