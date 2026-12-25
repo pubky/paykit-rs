@@ -348,6 +348,7 @@ async fn reads_what_it_holds(wallet: &NativeWallet, peer: [u8; 32]) {
         divergent_records(),
         blocked_counterparties(),
         admits(peer.into()),
+        has_unjudged_message_from(peer.into()),
         own_public_endpoints(),
         restore_state(),
         recovery_required(),

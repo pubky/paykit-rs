@@ -706,10 +706,25 @@ async fn test_rejection_over_an_attempt_the_claim_held_does_not_show_is_kept() {
 async fn test_rejection_refused_over_a_record_that_cannot_be_read_again_is_kept() {
     // The acceptance under the Allowance applied, its answer was lost and its batch is
     // dropped: only the record the Dispatch holds shows it. The refusal says nothing of that
-    // record, as one for another condition of the batch does, and reading it fails.
+    // record, as one for another condition of the batch does, and reading it fails, or gets an
+    // answer that says nothing of the record and leaves the copy from before the acceptance.
+    // The client reads it once on the refusal, the wallet once more.
     let period = january();
-    for failing in [1, 2] {
-        let case = format!("failing reads: {failing}");
+    let unanswered = || Fault::Unreachable {
+        path: "/records/".into(),
+        after: 0,
+    };
+    let not_hosted = || Fault::Error {
+        path: "/records/".into(),
+        code: ErrorCode::NotFound,
+        current: pubky_dispatch_core::http::not_hosted_current(),
+    };
+    for faults in [
+        vec![unanswered()],
+        vec![unanswered(), unanswered()],
+        vec![not_hosted(), not_hosted()],
+    ] {
+        let case = format!("reads: {faults:?}");
         let mut s = Setup::lasting(true).await;
         s.lose_answer();
         s.accept_automatically().await.unwrap();
@@ -719,8 +734,8 @@ async fn test_rejection_refused_over_a_record_that_cannot_be_read_again_is_kept(
             code: ErrorCode::Conflict,
             current: serde_json::json!({}),
         });
-        for _ in 0..failing {
-            NoRecord::Unanswered.set(&s);
+        for fault in faults {
+            s.w.alice.dispatch().fail_next(fault);
         }
         let error = Stop::Rejection.send(&mut s).await.unwrap_err();
         assert!(error.kept_batch().is_none(), "{case}: {error:?}");

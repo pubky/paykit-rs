@@ -9,9 +9,11 @@ use paykit_sdk::{
     AllowanceStatus, AppScopes, HeldForUserReason, NotNowReason, PayOptions, PayOutcome, Paykit,
     PaykitError, Refusal, RequestRef, RequestStatus,
 };
-use pubky_dispatch_client::app::{AppEvent, ParkReason, UserConfirmed};
+use pubky_dispatch_client::app::{AppError, AppEvent, ParkReason, UserConfirmed};
 use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_client::error::StoreError;
 use pubky_dispatch_client::store::{client_namespace, StateStore, WriteBatch};
+use pubky_dispatch_client::testing::Fault;
 use serde_json::{json, Value};
 
 use crate::allowance_executor::{first_grant_on, repeat_without_method_history, terms};
@@ -23,16 +25,16 @@ use crate::outcome_record::payer_record;
 use crate::period_payments::{by_policy, by_user, january, monthly, request_record};
 
 /// Alice's wallet with an Allowance bob's shop accepted, and the wallet's store.
-struct Setup {
-    w: World,
-    store: Arc<FailingRecordReads>,
-    wallet: Paykit,
-    shop: Paykit,
-    allowance: [u8; 32],
+pub(crate) struct Setup {
+    pub(crate) w: World,
+    pub(crate) store: Arc<FailingRecordReads>,
+    pub(crate) wallet: Paykit,
+    pub(crate) shop: Paykit,
+    pub(crate) allowance: [u8; 32],
 }
 
 impl Setup {
-    async fn new() -> Self {
+    pub(crate) async fn new() -> Self {
         let store = Arc::new(FailingRecordReads::default());
         let (w, wallet, shop, allowance) =
             Box::pin(first_grant_on(store.clone(), day_window())).await;
@@ -140,7 +142,7 @@ impl Setup {
             .unwrap()
     }
 
-    async fn receive(&mut self) {
+    pub(crate) async fn receive(&mut self) {
         Box::pin(self.wallet.receive(None)).await.unwrap();
     }
 
@@ -235,7 +237,7 @@ impl Setup {
         self.requested(draft).await
     }
 
-    async fn cancel(&mut self, sale: &[u8; 32]) {
+    pub(crate) async fn cancel(&mut self, sale: &[u8; 32]) {
         Box::pin(self.shop.cancel_sent_request(sale, None))
             .await
             .unwrap();
@@ -364,7 +366,7 @@ fn refused_for_a_reply(error: &PaykitError) -> bool {
 
 /// What a payment pays.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Pays {
+pub(crate) enum Pays {
     /// A one-time request under the Allowance.
     RequestUnderAllowance,
     /// A one-time request the user pays.
@@ -386,7 +388,7 @@ impl Pays {
 
     /// Bob's request for this payment, accepted when it is a subscription, and the shop's
     /// record of it.
-    async fn request(self, s: &mut Setup) -> (RequestRef, [u8; 32]) {
+    pub(crate) async fn request(self, s: &mut Setup) -> (RequestRef, [u8; 32]) {
         if matches!(self, Self::RequestUnderAllowance | Self::RequestByHand) {
             return s.one_time("5").await;
         }
@@ -402,7 +404,11 @@ impl Pays {
         (request, sale)
     }
 
-    async fn pay(self, s: &mut Setup, request: &RequestRef) -> paykit_sdk::Result<PayOutcome> {
+    pub(crate) async fn pay(
+        self,
+        s: &mut Setup,
+        request: &RequestRef,
+    ) -> paykit_sdk::Result<PayOutcome> {
         let options = PayOptions::default();
         match self {
             Self::RequestUnderAllowance => s.under_allowance(request).await,
@@ -533,11 +539,163 @@ async fn test_unjudged_message_leaves_payments_by_hand_and_ends_when_harmless() 
     assert!(s.nothing_paid().await);
     let paid = Pays::RequestByHand.pay(&mut s, &by_hand).await.unwrap();
     assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
-    assert!(s.waits().await);
-    s.receive().await;
+    // The payment by hand looked bob up, and judged what waited first.
+    assert!(!s.waits().await);
     let paid = s.under_allowance(&automatic).await.unwrap();
     assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
     assert_eq!(s.w.rail.all_executions().len(), 2);
+}
+
+/// Where bob's cancellation waits when the user pays.
+#[derive(Clone, Copy, Debug)]
+enum Waits {
+    /// On the feed, for a check of its sender.
+    OnTheFeed,
+    /// In local storage, for a check of its sender.
+    Unverified,
+    /// In local storage, its sender checked, since the store failed.
+    StoreFailed,
+}
+
+#[tokio::test]
+async fn test_unjudged_cancellation_refuses_a_payment_by_hand_that_can_judge_it() {
+    for pays in [Pays::RequestByHand, Pays::PeriodByHand] {
+        for waits in [Waits::OnTheFeed, Waits::Unverified, Waits::StoreFailed] {
+            let case = format!("{pays:?}, {waits:?}");
+            let mut s = Setup::new().await;
+            let (request, sale) = pays.request(&mut s).await;
+            s.receive().await;
+            s.cancel(&sale).await;
+            match waits {
+                Waits::OnTheFeed => s.receive_unjudged().await,
+                Waits::Unverified => s.store_unjudged().await,
+                Waits::StoreFailed => {
+                    let record = s.record_of(&request);
+                    s.store_failing(&record).await;
+                }
+            }
+            let mut s = s.reload().await;
+            let error = pays.pay(&mut s, &request).await.unwrap_err();
+            assert_eq!(error.refusal(), Some(&Refusal::Cancelled), "{case}");
+            assert!(s.nothing_paid().await, "{case}");
+            let view = s.wallet.request(&request).await.unwrap();
+            assert_eq!(view.status, RequestStatus::Cancelled, "{case}");
+        }
+    }
+}
+
+/// The next batch at alice's Dispatch doesn't reach it. Her client sends it again with the
+/// next one.
+fn next_write_fails(s: &Setup) {
+    s.w.alice.dispatch().fail_next(Fault::Unreachable {
+        path: "/ops".into(),
+        after: 0,
+    });
+}
+
+#[tokio::test]
+async fn test_unjudged_cancellation_whose_write_failed_refuses_every_payment() {
+    // Bob's cancellation is kept, and its write into the request's record doesn't reach the
+    // Dispatch: in a receive before the payment, or in the read the user's payment makes. The
+    // payment sends that write again, and goes by the record it leaves.
+    let in_a_receive = [
+        Pays::RequestUnderAllowance,
+        Pays::RequestByHand,
+        Pays::PeriodByPolicy,
+        Pays::PeriodUnderAllowance,
+        Pays::PeriodByHand,
+    ]
+    .map(|pays| (pays, false));
+    let in_the_payment = [Pays::RequestByHand, Pays::PeriodByHand].map(|pays| (pays, true));
+    let mut not_refused = Vec::new();
+    for (pays, in_the_payment) in in_a_receive.into_iter().chain(in_the_payment) {
+        let case = format!("{pays:?}, in the payment: {in_the_payment}");
+        let mut s = Setup::new().await;
+        let (request, sale) = pays.request(&mut s).await;
+        s.receive().await;
+        s.cancel(&sale).await;
+        let unreached = s.w.alice.dispatch().unreached_bodies().len();
+        if in_the_payment {
+            s.receive_unjudged().await;
+            next_write_fails(&s);
+        } else {
+            next_write_fails(&s);
+            s.receive().await;
+            assert_eq!(s.kept_stops().await, 1, "{case}");
+        }
+        let paid = pays.pay(&mut s, &request).await;
+        let failed = s.w.alice.dispatch().unreached_bodies().len() - unreached;
+        assert_eq!(failed, 1, "{case}");
+        let refused = matches!(&paid, Err(error) if error.refusal() == Some(&Refusal::Cancelled));
+        if !refused || !s.nothing_paid().await {
+            not_refused.push((case, paid));
+        }
+    }
+    assert!(not_refused.is_empty(), "{not_refused:#?}");
+}
+
+#[tokio::test]
+async fn test_unjudged_cancellation_whose_write_failed_refuses_an_acceptance() {
+    let mut s = Setup::new().await;
+    let (request, sale) = s.requested(monthly()).await;
+    s.receive().await;
+    s.cancel(&sale).await;
+    next_write_fails(&s);
+    s.receive().await;
+    assert_eq!(s.kept_stops().await, 1);
+    let accepted = Box::pin(s.wallet.accept_subscription(&request)).await;
+    let error = accepted.map(drop).unwrap_err();
+    assert_eq!(error.refusal(), Some(&Refusal::Cancelled), "{error:?}");
+}
+
+#[tokio::test]
+async fn test_unjudged_messages_a_payment_read_are_told_after_a_later_step_failed() {
+    // Before the user's payment the wallet reads bob's messages, and its store then fails a
+    // step after the read. The payment ends with that, and the next receive tells of the
+    // messages once.
+    let mut s = Setup::new().await;
+    let (request, sale) = s.one_time("1").await;
+    s.receive().await;
+    s.cancel(&sale).await;
+    s.receive_unjudged().await;
+    s.store.fail_next_scan(b"se/");
+    let error = Pays::RequestByHand.pay(&mut s, &request).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            PaykitError::Client(AppError::Store(StoreError::Unavailable))
+        ),
+        "{error:?}"
+    );
+    assert!(!s.waits().await);
+    let mut told = 0;
+    for _ in 0..2 {
+        let events = s.wallet.receive(None).await.unwrap().report.events;
+        let cancellation = |event: &&AppEvent| {
+            matches!(event, AppEvent::MessageReceived { kind, .. }
+                if kind == "paykit.payment_request_cancellation")
+        };
+        told += events.iter().filter(cancellation).count();
+    }
+    assert_eq!(told, 1);
+    assert!(s.nothing_paid().await);
+}
+
+#[tokio::test]
+async fn test_unjudged_message_shows_to_the_host_of_its_sender_only() {
+    // The host asks before it starts an Allowance: no request goes for the answer.
+    let mut s = Setup::new().await;
+    let (_, sale) = s.one_time("5").await;
+    let (bob, carol) = (s.w.bob_id(), s.w.carol_id());
+    assert!(!s.wallet.has_unjudged_message_from(&bob).await.unwrap());
+    s.cancel(&sale).await;
+    s.receive_unjudged().await;
+    let from = s.w.router.log().len();
+    assert!(s.wallet.has_unjudged_message_from(&bob).await.unwrap());
+    assert!(!s.wallet.has_unjudged_message_from(&carol).await.unwrap());
+    assert_eq!(s.w.router.log().len(), from);
+    s.receive().await;
+    assert!(!s.wallet.has_unjudged_message_from(&bob).await.unwrap());
 }
 
 #[tokio::test]

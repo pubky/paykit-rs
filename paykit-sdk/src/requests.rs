@@ -2625,15 +2625,14 @@ impl Paykit {
         request: &RequestRef,
     ) -> Result<(ActivityTarget, ActivityRecord)> {
         let (target, record) = self.read_payer_request(request).await?;
-        // The kept stop refuses whatever this placement does; it is tried again later.
-        if on_heap(|| self.place_kept_cancellation(&target))
-            .await
-            .unwrap_or(false)
-        {
-            let record = self.activity(&target).await?.ok_or(Refusal::NotFound)?;
-            return Ok((target, record));
+        // The kept stop refuses whatever this placement does; it is tried again later. A
+        // placement that failed may have sent an earlier one the client kept, which puts the
+        // cancellation into the record and drops the kept stop: only the record read again
+        // shows it then.
+        match on_heap(|| self.place_kept_cancellation(&target)).await {
+            Ok(false) => Ok((target, record)),
+            Ok(true) | Err(_) => self.read_payer_request(request).await,
         }
-        Ok((target, record))
     }
 
     /// Place the cancellation kept for the request record at `target`, if one stops it, and
@@ -4204,9 +4203,11 @@ impl Paykit {
         answered
     }
 
-    /// Read the request record at `target` from the Dispatch: whether it is there now and reads.
+    /// Read the request record at `target` from the Dispatch: whether it is there now and
+    /// reads. An earlier copy the app keeps, as nothing read now replaced it, isn't it now.
     async fn read_anew(&mut self, target: &ActivityTarget) -> bool {
-        self.app.read_record(&target.record_target()).await.is_ok()
+        let read = self.app.read_record_fresh(&target.record_target()).await;
+        matches!(read, Ok(RecordRead::Fresh(_)))
             && matches!(self.request_as_read(target).await, Ok(Fresh::Held(_)))
     }
 

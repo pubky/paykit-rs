@@ -2441,11 +2441,9 @@ impl Paykit {
             |attempt| self.payment_obligation(attempt),
         );
         let journaled = self.journal_entry_on(&attempt_id, &obligation).await?;
-        let kept = self
-            .app
-            .claim_evidence(&obligation)
-            .await?
-            .map(|kept| kept.view);
+        let evidence = self.app.claim_evidence(&obligation).await?;
+        let gone = evidence.as_ref().is_some_and(|kept| kept.gone);
+        let kept = evidence.map(|kept| kept.view);
         if self.app.cert().has_permission(Permission::ClaimsWrite)
             && !receipt_repeats(&found, journaled.as_ref(), kept.as_ref(), &attempt_id)
         {
@@ -2459,7 +2457,7 @@ impl Paykit {
             // it asks for it, with no view kept, past the window or where the kept view can't
             // decide. A read the Dispatch refuses for good writes nothing on the claim.
             let service_time = self.service_time();
-            let mut view = failure_view(kept.clone(), None, service_time, &attempt_id);
+            let mut view = failure_view(kept.clone(), gone, None, service_time, &attempt_id);
             if matches!(view, FailureView::ReadDispatch) {
                 let read = self
                     .read_claim(&obligation)
@@ -2469,7 +2467,7 @@ impl Paykit {
                     Ok(read) => read,
                     Err(placed) => return Ok(placed),
                 };
-                view = failure_view(kept, Some(read), service_time, &attempt_id);
+                view = failure_view(kept, gone, Some(read), service_time, &attempt_id);
             }
             // The notice is raised at the service time the read verified, not before it.
             let service_time = self.service_time();
