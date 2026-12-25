@@ -20,7 +20,7 @@ use pubky_dispatch_client::app::{
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::testing::{AppSpec, TestSigner};
 use pubky_dispatch_core::claims::{ClaimStatus, MAX_CLAIM_AGE_MS};
-use pubky_dispatch_core::ops::{Condition, IdInputs, OpKind, RecordPut, RecordVersion};
+use pubky_dispatch_core::ops::{IdInputs, OpKind, RecordPut, RecordVersion};
 use pubky_dispatch_core::records::DAY_MS;
 use pubky_dispatch_core::sealed::SealedValue;
 
@@ -425,6 +425,11 @@ async fn test_over_a_delete_receipt_waits() {
     }
 }
 
+/// Whether `held` is a copy over a delete, one the app can't open yet too.
+fn over(held: &SharedRecord) -> bool {
+    held.deleted || held.may_be_deleted
+}
+
 /// `shop` credits the proof of `record` only once its user has seen that the payment may be
 /// credited already, under the record that was moved, and then once.
 pub(crate) async fn credited_by_hand(shop: &mut Paykit, record: &[u8; 32]) {
@@ -436,19 +441,27 @@ pub(crate) async fn credited_by_hand(shop: &mut Paykit, record: &[u8; 32]) {
         assert_eq!(error.refusal(), Some(&Refusal::MaybeCredited), "{error:?}");
     }
     let held = shop.app().shared_record(record).await.unwrap();
-    assert!(held.is_none_or(|held| held.deleted || held.content == RecordContent::Deleted));
+    assert!(held.is_none_or(|held| over(&held) || held.content == RecordContent::Deleted));
     let seen = ReceiptDetails::new().with_maybe_credited_confirmed(UserConfirmed::new());
     let receipt = shop.confirm_payment_with(record, seen).await.unwrap();
     assert!(receipt.is_some());
     let held = shop.app().shared_record(record).await.unwrap().unwrap();
-    assert!(!held.deleted && held.content.value().is_some(), "{held:?}");
+    assert!(!over(&held) && !held.not_taken, "{held:?}");
+    assert!(held.content.value().is_some(), "{held:?}");
     assert_eq!(shop.confirm_payment(record).await.unwrap(), receipt);
 }
 
 #[tokio::test]
 async fn test_over_a_delete_payees_late_proof_is_credited_only_by_hand() {
-    // A request, or a Billing Period, whose request is here or was deleted too.
-    for (recurring, request_deleted) in [(false, false), (true, false), (true, true)] {
+    // A request, or a Billing Period, whose request is here or was deleted too; and over a
+    // delete the app can't open.
+    for (recurring, request_deleted, unopened) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (false, false, true),
+        (true, false, true),
+    ] {
         let w = World::new();
         let mut wallet = w.wallet("wallet").await;
         let mut shop = w.shop().await;
@@ -467,7 +480,12 @@ async fn test_over_a_delete_payees_late_proof_is_credited_only_by_hand() {
         wallet.receive(None).await.unwrap();
         let of_request = natural_key::request_record(&request.payee, &request.request_hash);
         let request_record = target(Collection::PayeeActivity, &of_request);
-        let target = moved_away(&w.bob, &mut shop, Collection::PayeeActivity, &natural).await;
+        let side = Collection::PayeeActivity;
+        let target = if unopened {
+            deleted_unopened(&w.bob, &mut shop, side, &natural).await
+        } else {
+            moved_away(&w.bob, &mut shop, side, &natural).await
+        };
         // The copy may lack a proof written since, so it isn't shown as unpaid.
         assert_eq!(shop.payee_activity().await.unwrap().left_out, 1);
         if request_deleted {
@@ -483,7 +501,7 @@ async fn test_over_a_delete_payees_late_proof_is_credited_only_by_hand() {
         assert!(is_paid(&paid), "{paid:?}");
         for _ in 0..2 {
             shop.receive(None).await.unwrap();
-            assert!(held(&shop, &target).await.deleted, "{recurring}");
+            assert!(over(&held(&shop, &target).await), "{recurring}");
             // A one-time request's payment sends its acceptance too.
             let waiting = if recurring { 1 } else { 2 };
             assert_eq!(kept(&shop, "pr/").await.len(), waiting, "{recurring}");
