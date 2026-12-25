@@ -6,16 +6,16 @@
 use paykit_lib::AttemptId;
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
-    AppScopes, NotNowReason, PayOptions, PayOutcome, Paykit, ReconcileFinish, Refusal, RequestRef,
-    RequestStatus, SendAsk, SendStep, Sending,
+    AppScopes, NotNowReason, PayOptions, PayOutcome, Paykit, PaykitError, PeerWork,
+    ReconcileFinish, Refusal, RequestRef, RequestStatus, StepAsk,
 };
-use pubky_dispatch_client::app::{Woken, DOC_CACHE_MS};
+use pubky_dispatch_client::app::{AppError, Refusal as ClientRefusal, Woken, DOC_CACHE_MS};
 use pubky_dispatch_client::clock::Clock;
 
 use crate::common::{draft, receive_message, request_from, store, World};
 use crate::finish_reconcile::{done, pending, reported, restore_on, LeftOpen};
 use crate::period_payments::{by_policy, january, monthly};
-use crate::senders::finish;
+use crate::sends::{asking, due, finish};
 
 /// What waits for bob to be looked up.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -63,7 +63,7 @@ impl Restored {
             Waits::Receipt => {
                 w.rail.settle(&attempt, true);
                 Box::pin(wallet.resume_payments()).await.unwrap();
-                while wallet.flush().await.unwrap() {}
+                wallet.flush().await.unwrap();
                 shop.receive(None).await.unwrap();
                 shop.confirm_payment(&sale).await.unwrap().unwrap();
             }
@@ -73,12 +73,12 @@ impl Restored {
                     .unwrap();
             }
         }
-        while shop.flush().await.unwrap() {}
+        shop.flush().await.unwrap();
         drop(wallet);
         LeftOpen::ALL[2].lose(&w, &[attempt]);
         w.clock.advance_ms(DOC_CACHE_MS);
         let mut wallet = Box::pin(restore_on(&w, &backup, store())).await;
-        wallet.send_apart();
+        wallet.send_apart(true);
         Self {
             w,
             wallet,
@@ -99,29 +99,24 @@ impl Restored {
     }
 
     /// Bob's look-up, which his message waits for.
-    async fn ask(&mut self) -> SendAsk {
+    async fn ask(&mut self) -> (PeerWork, StepAsk) {
         let bob = self.w.bob_id();
         let mut bobs = None;
-        for sending in self.wallet.take_sendings() {
-            if sending.to() == bob {
-                assert!(sending.looks_up());
-                let step = self.wallet.send_step(sending).await.unwrap();
-                let SendStep::Ask(ask) = step else {
-                    panic!("he is looked up first: {step:?}");
-                };
-                bobs = Some(ask);
+        for work in self.wallet.work_due() {
+            if work.contact() == bob && work.looks_up() {
+                let ask = self.wallet.peer_step(&work, None).await.unwrap();
+                bobs = ask.map(|ask| (work, ask));
             } else {
-                finish(&mut self.wallet, sending).await;
+                finish(&mut self.wallet, &work, None).await;
             }
         }
         bobs.expect("bob is awaited")
     }
 
     /// Bob's Homeserver doesn't answer `ask`.
-    async fn fails(&mut self, ask: SendAsk) {
+    async fn fails(&mut self, (work, ask): (PeerWork, StepAsk)) {
         self.w.homeserver.set_down(true);
-        let failed: Sending = ask.ask().await;
-        finish(&mut self.wallet, failed).await;
+        finish(&mut self.wallet, &work, Some(ask.ask().await)).await;
         self.w.homeserver.set_down(false);
     }
 
@@ -179,10 +174,9 @@ async fn test_restore_unjudged_message_is_judged_before_the_reconciliation_ends(
         let mut r = Box::pin(Restored::new(waits)).await;
         r.receive().await;
         assert_eq!(r.finish().await, ReconcileFinish::Later, "{waits:?}");
-        let ask = r.ask().await;
+        let (work, ask) = r.ask().await;
         assert_eq!(r.finish().await, ReconcileFinish::Later, "{waits:?}");
-        let answered = ask.ask().await;
-        finish(&mut r.wallet, answered).await;
+        finish(&mut r.wallet, &work, Some(ask.ask().await)).await;
         assert_eq!(r.finish().await, ReconcileFinish::Later, "{waits:?}");
         assert!(r.is_woken().await);
         assert!(!r.has_receipt().await);
@@ -194,10 +188,51 @@ async fn test_restore_unjudged_message_is_judged_before_the_reconciliation_ends(
     }
 }
 
+/// Before the restore's first read nobody is looked up, nor is an answer taken that was asked
+/// for before the restore (Dispatch spec 12.4). That read notes bob again, whose message then
+/// counts.
+#[tokio::test]
+async fn test_restore_unjudged_sender_is_not_looked_up_before_the_first_read() {
+    for asked in [false, true] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        wallet.receive(None).await.unwrap();
+        wallet.send_apart(true);
+        let backup = wallet.backup().await.unwrap();
+        w.clock.advance_ms(DOC_CACHE_MS);
+        let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+        wallet.receive(None).await.unwrap();
+        let mut work = due(&wallet);
+        let mut answer = None;
+        if asked {
+            let (asking, ask) = asking(&mut wallet).await;
+            (work, answer) = (asking, Some(ask.ask().await));
+        }
+        drop(wallet);
+
+        let mut wallet = Box::pin(restore_on(&w, &backup, store())).await;
+        wallet.send_apart(true);
+        let reads = w.homeserver.identity_reads(&w.bob_id());
+        let refused = wallet.peer_step(&work, answer).await.unwrap_err();
+        assert!(matches!(
+            refused,
+            PaykitError::Client(AppError::Refused(ClientRefusal::NotNow(_)))
+        ));
+        assert_eq!(w.homeserver.identity_reads(&w.bob_id()), reads);
+        while Box::pin(wallet.receive(None)).await.unwrap().report.more {}
+        let bobs = due(&wallet);
+        finish(&mut wallet, &bobs, None).await;
+        while Box::pin(wallet.receive(None)).await.unwrap().report.more {}
+        let status = wallet.request(&request).await.unwrap().status;
+        assert_eq!(status, RequestStatus::Open);
+    }
+}
+
 /// Bob's Homeserver doesn't answer. The end of that one look-up has the wallet read again at
 /// once, and the restore goes on, whether the look-up failed before the host asked for the end
-/// or after. A payment left open stays in doubt, and no receipt shows. Nothing automatic goes to him, and carol is
-/// paid. Once he answers, his message counts.
+/// or after. A payment left open stays in doubt, and no receipt shows. Nothing automatic goes to
+/// him, and carol is paid. Once he answers, his message counts.
 #[tokio::test]
 async fn test_restore_unjudged_sender_who_does_not_answer_holds_and_settles_nothing() {
     for waits in [Waits::Receipt, Waits::Cancellation] {
@@ -244,9 +279,8 @@ async fn test_restore_unjudged_sender_who_does_not_answer_holds_and_settles_noth
             );
 
             r.receive().await;
-            let ask = r.ask().await;
-            let answered = ask.ask().await;
-            finish(&mut r.wallet, answered).await;
+            let (work, ask) = r.ask().await;
+            finish(&mut r.wallet, &work, Some(ask.ask().await)).await;
             r.receive().await;
             r.assert_not_paid_again(2).await;
             r.assert_judged(waits).await;
@@ -261,14 +295,14 @@ async fn test_restore_unjudged_receipt_keeps_a_carried_proof_held() {
     let w = World::new();
     let (mut wallet, mut shop, _, (_, proof), backup) =
         Box::pin(crate::restore_held::carried_proof(&w)).await;
-    while wallet.flush().await.unwrap() {}
+    wallet.flush().await.unwrap();
     receive_message(&mut shop, &proof).await;
     let sale = shop.payee_activity().await.unwrap()[0].record;
     shop.confirm_payment(&sale).await.unwrap().unwrap();
     drop(wallet);
     w.clock.advance_ms(DOC_CACHE_MS);
     let mut wallet = Box::pin(restore_on(&w, &backup, store())).await;
-    wallet.send_apart();
+    wallet.send_apart(true);
     let mut released = 0;
     loop {
         let read = Box::pin(wallet.receive(None)).await.unwrap();
@@ -279,9 +313,7 @@ async fn test_restore_unjudged_receipt_keeps_a_carried_proof_held() {
     }
     let held = wallet.app().restore_held_messages("paykit").await.unwrap();
     assert!(held.contains(&proof) && released == 0);
-    for sending in wallet.take_sendings() {
-        finish(&mut wallet, sending).await;
-    }
+    wallet.send_now().await.unwrap();
     loop {
         let read = Box::pin(wallet.receive(None)).await.unwrap();
         released += read.held_messages.released;

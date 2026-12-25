@@ -52,9 +52,10 @@ use paykit_lib::{
     PaymentEndpointPayload, Rate,
 };
 use pubky_dispatch_client::app::{
-    claim_conflict, AppError, ClaimAttempt, ClaimEvidence, ClaimOp, ClaimRead, DispatchCopy,
-    Initiator, KeptBatch, KeptBatchStatus, LocalWrite, ObligationDeadline, OpBatch, PeerIdentity,
-    RecordContent, Refusal as ClientRefusal, SignedMessage, UserConfirmed, REVALIDATION_MS,
+    claim_conflict, AppError, ClaimAttempt, ClaimEvidence, ClaimOp, ClaimRead, DispatchAnswer,
+    DispatchCopy, Initiator, KeptBatch, KeptBatchStatus, LocalWrite, ObligationDeadline, OpBatch,
+    PeerIdentity, RecordContent, Refusal as ClientRefusal, SignedMessage, UserConfirmed,
+    REVALIDATION_MS,
 };
 use pubky_dispatch_client::transport::BoxFuture;
 use pubky_dispatch_core::chain::TransitionProof;
@@ -3388,6 +3389,18 @@ impl Paykit {
         // (Paykit spec 7.2 step 1). Judged once: the device clock can go back, and a request
         // that skips the pause for its deadline is refused for it.
         let late = self.payment_deadline_passed(body.payment_deadline_ms(), self.now());
+        if !late && !self.deadline_passed(deadline) {
+            on_heap(|| {
+                self.look_ahead_payment(
+                    &request.payee,
+                    own_endpoints,
+                    Some(&body.destination),
+                    &options,
+                    by,
+                )
+            })
+            .await?;
+        }
         // What the client holds as `judged` names it, for the pause and for a moved record.
         let held = self.app.shared_record(&record_key).await?;
         let may_be_moved = self
@@ -4128,6 +4141,7 @@ impl Paykit {
         options.previewing = reads == Reads::Only;
         self.payment_gates(reads, Initiator::User).await?;
         let shown_amount = Named::take(options, false)?;
+        on_heap(|| self.look_ahead_payment(payee, false, None, options, Initiator::User)).await?;
         // A payment to a blocked payee is made only once the user confirms it (Paykit spec
         // 8.1; v0.1 refused any payment to a blocked peer).
         let blocked = self.denied_reading(payee, reads).await?;
@@ -7373,6 +7387,7 @@ impl Paykit {
         let identity = self
             .payee_checks_before_write(&mut entry, &carrier, by, unconfirmed)
             .await?;
+        self.end_look_up()?;
         self.activity_write_base(&self.activity_key(&record)?)
             .await?;
         let op = ClaimOp::attempt(
@@ -9570,16 +9585,10 @@ impl Paykit {
     /// is resolved only from a history that survives a restore. A repeat on an idempotent
     /// method passes every check a first handoff does.
     ///
-    /// **Messages.** What was queued before the call waits for the next [`Paykit::flush`]. What
-    /// sends the acceptances and proofs of these payments depends on the host:
-    ///
-    /// - One that sends apart ([`Paykit::send_apart`]) sends them all right after the call, with
-    ///   [`Paykit::take_sendings`]. The call waits for no counterparty but the payee of an open
-    ///   payment it repeats, whose `identity.json` and endpoints are read again.
-    /// - For another host the call itself sends those of a payment it takes a step further, and
-    ///   waits for that payee too. The proof of a payment that is over once a batch kept from an
-    ///   earlier call is applied is only queued: the next [`Paykit::flush`] sends it. So such a
-    ///   host flushes after every resume.
+    /// **Messages.** What was queued before the call waits for the next [`Paykit::flush`]. The
+    /// acceptances and proofs of these payments go right after the call, with the steps the
+    /// host makes ([`Paykit::work_due`]). The call waits for no counterparty but the payee of an
+    /// open payment it repeats, whose `identity.json` and endpoints are read again.
     ///
     /// **Journal pruning** (Paykit spec 7.1, 7.2; Dispatch spec 6.3). After every payment's own
     /// work, a resume drops the `Finished` and `Abandoned` entries past their claim's window:
@@ -9790,19 +9799,17 @@ impl Paykit {
         let after = EntryFacts::all(&journal);
         let out = resume_outcomes(&before, &after, &turns);
         self.record_payment_outcomes(&out).await?;
-        // A payment that a kept batch ended never came to its own step, which sends the proof:
-        // it goes apart here, as the others do. For another host it stays queued for a flush.
-        if self.senders.apart {
-            for outcome in &out {
-                if let PayOutcome::Paid {
-                    proof_msg_id: Some(proof),
-                    ..
-                } = outcome
-                {
-                    self.send_later(proof).await?;
-                }
+        // A payment that a kept batch ended never came to its own step, which sends the proof.
+        for outcome in &out {
+            if let PayOutcome::Paid {
+                proof_msg_id: Some(proof),
+                ..
+            } = outcome
+            {
+                self.app.flush_message_apart(proof).await?;
             }
         }
+        on_heap(|| self.leave_to_the_sends()).await?;
         // A failure stands only while what it failed at is still to do: a step's while its
         // entry is open, an owed acceptance's while the entry still owes it, a recheck's
         // lookup while the recheck still asks. A later resume meets it again. One whose work
@@ -12136,32 +12143,29 @@ impl Paykit {
             if by == Initiator::Automatic && self.unjudged_message(&entry.payee).await?.is_some() {
                 return Ok(FinalCheck::Hold);
             }
-            // Whether the Dispatch's answer confirms the document checked, and whether it learned
-            // anything at all: once finished, the answer carries the status of the newest
-            // lookup, which can hide a copy this one read, and a lookup that failed can still
-            // carry a copy or a freeze (Pubky Dispatch spec, Section 4.3).
-            let ready = self.inspect_ready_lookup(&entry.payee, |answer| {
-                (answer.confirms(&payee.doc), answer.learned_nothing())
-            });
-            let Some((confirmed_document, learned_nothing)) = ready else {
+            if !self.kept_lookup_answered(&entry.payee) {
                 // No await from these checks through to the call of the payment method.
                 let check = self.final_gates(entry, &payee, by, confirmed, kind)?;
                 return Ok(match check {
                     FinalCheck::Pay if aged => FinalCheck::AgedCopy,
                     check => check,
                 });
-            };
+            }
             if !may_take_answer || entry.destination.source()? == DestinationSource::Public {
                 return Ok(FinalCheck::Hold);
             }
-            match self.take_kept_lookup(&entry.payee).await? {
-                Ok(Some(answer)) => match fence_news(
+            // Whether an answer confirms the document checked, and whether they learned
+            // anything at all: once finished, they carry the status of the newest lookup,
+            // which can hide a copy one of them read, and a lookup that failed can still
+            // carry a copy or a freeze (Pubky Dispatch spec, Section 4.3).
+            match self.take_kept_answers(&entry.payee).await? {
+                Ok((Some(answer), taken)) => match fence_news(
                     answer.doc.signed() == payee.doc.signed(),
                     payee.dispatch_copy,
                     Answer {
                         copy: answer.dispatch_copy,
-                        learned_nothing,
-                        confirmed: confirmed_document,
+                        learned_nothing: taken.iter().all(DispatchAnswer::learned_nothing),
+                        confirmed: taken.iter().any(|taken| taken.confirms(&payee.doc)),
                     },
                     by,
                 ) {
@@ -12172,7 +12176,7 @@ impl Paykit {
                     FenceNews::None => may_take_answer = false,
                     FenceNews::Holds => return Ok(FinalCheck::Hold),
                 },
-                Ok(None) => return Ok(FinalCheck::Hold),
+                Ok((None, _)) => return Ok(FinalCheck::Hold),
                 Err(refusal) => return Ok(FinalCheck::Refused(refusal)),
             }
         }

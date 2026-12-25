@@ -1535,8 +1535,10 @@ impl Paykit {
             ActivityTarget::payer(period_key(&request.payee, &request.request_hash, &period));
         let record_key = self.activity_key(&target)?;
         let period_record_key = self.activity_key(&period_target)?;
-        let held_period = self.period_payment_base(&period_target, reads).await?;
-        // The period record shows it paid (Paykit spec 7.2).
+        // The period record held shows it paid (Paykit spec 7.2).
+        let mut held_period = self
+            .period_payment_base(&period_target, Reads::Only)
+            .await?;
         if held_period.as_ref().is_some_and(ActivityRecord::shows_paid) {
             return Err(Refusal::AlreadyPaid.into());
         }
@@ -1547,6 +1549,34 @@ impl Paykit {
             self.obligation(&request.payee, &request.request_hash, period.start_secs());
         if self.obligation_seen_paid(&obligation).await? {
             return Err(Refusal::AlreadyPaid.into());
+        }
+        let deadline = body.attempt_deadline(Some(&billing))?;
+        // Past the payment deadline by the clocks the last check before the handoff takes
+        // (Paykit spec 7.2 step 1), judged once, as for a one-time request.
+        let late = self.payment_deadline_passed(body.period_payment_deadline(&period)?, self.now());
+        // Held by the app's own state alone, so nobody is asked for it.
+        if automatic {
+            if let Some(refusal) = self.unjudged_message(&request.payee).await? {
+                return Err(refusal.into());
+            }
+        }
+        if !late && !self.deadline_passed(deadline) {
+            Box::pin(self.look_ahead_payment(
+                &request.payee,
+                own_endpoints,
+                Some(&body.destination),
+                &options,
+                by,
+            ))
+            .await?;
+        }
+        // A record not held is read only now, so that a turn that stops for the payee leaves
+        // that read to the next one.
+        if held_period.is_none() {
+            held_period = self.period_payment_base(&period_target, reads).await?;
+            if held_period.as_ref().is_some_and(ActivityRecord::shows_paid) {
+                return Err(Refusal::AlreadyPaid.into());
+            }
         }
         let funding_id = if payer == PeriodPayer::Executor {
             Some(
@@ -1585,10 +1615,6 @@ impl Paykit {
         // stops it instead, as a one-time request is: one past its deadline goes on to the
         // checks below, and one whose destination's app is no longer current, or that
         // requires an app the payee removed, is refused for that.
-        let deadline = body.attempt_deadline(Some(&billing))?;
-        // Past the payment deadline by the clocks the last check before the handoff takes
-        // (Paykit spec 7.2 step 1), judged once, as for a one-time request.
-        let late = self.payment_deadline_passed(body.period_payment_deadline(&period)?, self.now());
         // What the client holds of both, for the pauses and for a moved record: that of the
         // request decides for the period too.
         let records = [
@@ -1607,9 +1633,6 @@ impl Paykit {
                 .record_may_be_moved(&stored, Some(period), own.as_ref(), own_mark, by)
                 .await?;
         if automatic {
-            if let Some(refusal) = self.unjudged_message(&request.payee).await? {
-                return Err(refusal.into());
-            }
             for (key, held) in &records {
                 let pause = Box::pin(self.pause_held(key, held.as_ref())).await?;
                 if pause.blocks_automatic() {

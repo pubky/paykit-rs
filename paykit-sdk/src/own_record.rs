@@ -582,8 +582,7 @@ impl Paykit {
 
     /// The gate before a receive reaches the own Dispatch ([`Paykit::receive`]), and before
     /// each listing of the records (`Paykit::list_records`, and the discovery of the Private
-    /// Payment List records) and each flush of a held message (`Paykit::give_up_expired_held`):
-    /// a held change is told first, as before a signing
+    /// Payment List records): a held change is told first, as before a signing
     /// ([`Paykit::held_change_settled`]). A read can take a renewed certificate, and the
     /// client then signs Paykit's member inside that call and can't decline it (Dispatch
     /// spec 3.2, 4.2; `PaykitProtocol::member_for`), so a change held aside would be written
@@ -1552,15 +1551,17 @@ mod gate_tests {
         // certificate (`PaykitProtocol::member_for`), so a receive tells a held change before
         // its first step that reaches the own Dispatch, and a listing of the records before
         // it lists (`Paykit::held_change_settled_before_read`). Each such read in a file
-        // outside `UNGATED` has the telling earlier in its function, and so has the flush of
-        // a held message, which goes through the client's send path
-        // (`Paykit::give_up_expired_held`). The identity refreshes and the send's flush in
-        // `UNGATED` are not gated. This pins the calls named below: each one is counted per
-        // file, so a new call of one of them fails this test until it is placed. Other
-        // requests that can take a certificate, such as the lists refresh before a send, are
-        // not checked here (`Paykit::held_change_settled_before_read`).
+        // outside `UNGATED` has the telling earlier in its function. The identity refreshes
+        // and the steps of the sends in `UNGATED` are not gated. `sends.rs` has three of
+        // those: the step of a contact's look-up, which asks the own Dispatch for nothing,
+        // the step of the messages to them, and the one that tries again a message held back
+        // for a service time. Its other two are the receive's read, in a production and in a
+        // test build. This pins the calls named below: each one is counted per file, so a
+        // new call of one of them fails this test until it is placed. Other requests that can
+        // take a certificate, such as the lists refresh before a send, are not checked here
+        // (`Paykit::held_change_settled_before_read`).
         const GATE: &str = "self.held_change_settled_before_read()";
-        const UNGATED: [&str; 4] = ["outbound.rs", "pay.rs", "reports.rs", "senders.rs"];
+        const UNGATED: [&str; 3] = ["pay.rs", "reports.rs", "sends.rs"];
         const REACHES_DISPATCH: [&str; 4] = [
             ".refresh_own_identity(",
             "self.align_accepts()",
@@ -1570,8 +1571,10 @@ mod gate_tests {
         let mut counts = std::collections::BTreeMap::new();
         let mut after_gate = std::collections::BTreeSet::new();
         for (file, before) in calls_of(&[
+            "self.read_feed(",
             "self.app.receive(",
             ".receive_and_look_up(",
+            "self.app.peer_step(",
             ".refresh_identity(",
             ".refresh_own_identity(",
             ".list_collection(",
@@ -1600,13 +1603,11 @@ mod gate_tests {
         assert_eq!(after_gate.len(), REACHES_DISPATCH.len());
         let expected = std::collections::BTreeMap::from([
             ("hold.rs".to_owned(), 1),
-            ("outbound.rs".to_owned(), 1),
-            ("paykit.rs".to_owned(), 3),
+            ("paykit.rs".to_owned(), 2),
             ("pay.rs".to_owned(), 1),
             ("publish.rs".to_owned(), 1),
             ("reports.rs".to_owned(), 2),
-            ("restore_held.rs".to_owned(), 1),
-            ("senders.rs".to_owned(), 1),
+            ("sends.rs".to_owned(), 5),
         ]);
         assert_eq!(counts, expected);
     }

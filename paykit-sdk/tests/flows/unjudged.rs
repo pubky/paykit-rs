@@ -78,7 +78,7 @@ impl Setup {
     /// and bob isn't looked up yet: the report counts him as awaited, and says neither `more`
     /// nor `stopped`.
     async fn receive_awaiting_bob(&mut self) {
-        self.wallet.send_apart();
+        self.wallet.send_apart(true);
         self.w.clock.advance_ms(11 * 60_000);
         let summary = Box::pin(self.wallet.receive(None)).await.unwrap();
         let report = summary.report;

@@ -7,7 +7,7 @@ use super::{
     signer::serving,
     statement::reopen_faulty,
     swap::QID,
-    wallet::{enrolled_payer, enrolled_wallet, host, run},
+    wallet::{enrolled_payer, enrolled_wallet, host, load_app, run},
 };
 use crate::{
     fixed, wallet::settle, NativeWallet, PaymentDecision, PaymentOptions, PaymentResult,
@@ -65,7 +65,7 @@ async fn restarted(
             files: Arc::clone(&env.homeserver),
             answers: Arc::clone(answers),
         });
-        Ok(host.load_app(env, id).await?)
+        Ok(load_app(host, env, id).await?)
     });
     Ok(opened.await?)
 }
@@ -271,7 +271,7 @@ async fn on_line(
             files: Arc::clone(&env.homeserver),
             answers: Arc::new(AtomicBool::new(!line.cut.load(Ordering::SeqCst))),
         });
-        Ok(host.load_app(env, id).await?)
+        Ok(load_app(host, env, id).await?)
     });
     Ok(opened.await?)
 }
@@ -500,7 +500,7 @@ async fn payment_answers_removed(world: &World, payment: Payment) -> TestResult 
             }];
             let buyer = w.payer.identity().await?;
             w.seller.publish_list_to(buyer, list).await?;
-            while w.seller.flush().await? {}
+            w.seller.flush().await?;
             Box::pin(receive(&w.payer)).await?;
         }
         Payment::Request | Payment::UnderAllowance => {}

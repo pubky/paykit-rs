@@ -253,7 +253,7 @@ async fn late_paid_in_the_background(world: &World) -> TestResult {
     let (mut shop, request) = Box::pin(requested_by_shop(world, &wallet, draft()?)).await?;
     let attempt = Box::pin(pay_held(&wallet, &request)).await?;
     // The feed is read to its end, and nothing waits to be sent.
-    while wallet.flush().await? {}
+    wallet.flush().await?;
     receive(&wallet, 0).await?;
     let before = wallet.receive_and_look_up().await?;
     assert!(!before.more);
