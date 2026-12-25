@@ -5027,7 +5027,7 @@ impl Paykit {
 
     /// Journal `entry`, checked first as [`Paykit::journal_write`] does: only a state a
     /// resume and a restore read back is persisted.
-    async fn save(&mut self, entry: &JournalEntry) -> Result<()> {
+    pub(crate) async fn save(&mut self, entry: &JournalEntry) -> Result<()> {
         entry.check_bound(|input| self.app.blind(input))?;
         self.local_put(&key::journal(&entry.attempt()?), entry)
             .await

@@ -25,6 +25,11 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   Before, the attempt was in doubt again, and where the user had paid again since,
   `Paykit::restore` refused the backup. An attempt whose end isn't sure stays in
   doubt, beside the later payment (Paykit spec 7.2).
+- After a restore, a payment made after the backup that the payment method can't
+  answer for yet, as while its node syncs, no longer holds every other payment.
+  `reconcile` and `finish_reconcile` report it as doubtful and finish the rest,
+  and `resume_payments` asks about it again. Before, both failed with
+  `RailError::Unavailable` (Paykit spec 7.2).
 
 ## [0.2.0-rc8] - 2026-12-24
 

@@ -1173,13 +1173,19 @@ impl JournalEntry {
             || self.commit_pending && self.user_started;
         let doubt_confirmed = self.staged_doubt_confirmed.is_empty()
             || self.user_started && matches!(self.stage, Stage::Attempted | Stage::Paying);
-        // Only a reconcile's rebuilt entry, never handed off again, has no transfer bound.
+        // Only a reconcile's rebuilt entry, never handed off again, has no transfer bound. It
+        // starts at `Paying`, since its claim shows the attempt made, and holds no attempt
+        // proof there, as each entry this device handed off does.
         let bound = self.transfer_bound.is_some()
             || self.restored
-                && matches!(
-                    self.stage,
-                    Stage::RailPaid | Stage::RailFailed | Stage::AcceptanceOwed | Stage::Finished
-                );
+                && match self.stage {
+                    Stage::Recorded | Stage::Attempted | Stage::Abandoned => false,
+                    Stage::Paying => self.attempt_proof.is_none(),
+                    Stage::RailPaid
+                    | Stage::RailFailed
+                    | Stage::AcceptanceOwed
+                    | Stage::Finished => true,
+                };
         acceptance
             && !(paid_members && self.rail_proof.is_none())
             && (self.stage != Stage::AcceptanceOwed || self.acceptance_owed)
@@ -1975,8 +1981,8 @@ pub struct PaymentView {
     /// with [`crate::Paykit::repair_activity_record`].
     pub record_held: bool,
     /// The exact transferred amount bound before handoff, excluding fees. `None` when
-    /// the method could not quantify the selected transfer or the entry was rebuilt only
-    /// to report an outcome. The requested amount is never substituted for missing evidence.
+    /// the method could not quantify the selected transfer or a reconcile rebuilt the entry.
+    /// The requested amount is never substituted for missing evidence.
     pub paid: Option<PaymentAmount>,
     /// The rate used for a payment priced by a rate; `None` for another payment.
     pub rate: Option<Rate>,
@@ -3226,6 +3232,32 @@ pub(crate) mod tests {
         let read: AttemptFacts = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(read, seen);
         read.check().unwrap();
+    }
+
+    /// A payment in progress without its transfer bound is only one a reconcile rebuilt: a
+    /// restored entry with no attempt proof, which is never handed off again. One this device
+    /// handed off that lost its bound is a corrupt store.
+    #[test]
+    fn test_journal_payment_in_progress_without_a_bound_only_as_a_reconcile_rebuilds_it() {
+        let mut rebuilt = an_entry(Stage::Paying);
+        rebuilt.restored = true;
+        assert!(rebuilt.state_holds());
+        for stage in [Stage::Recorded, Stage::Attempted, Stage::Abandoned] {
+            let mut entry = rebuilt.clone();
+            entry.stage = stage;
+            assert!(!entry.state_holds(), "{stage:?}");
+        }
+        let mut made_here = rebuilt.clone();
+        made_here.restored = false;
+        assert!(!made_here.state_holds());
+        let mut handed_off = rebuilt;
+        handed_off.attempt_proof = Some(SignedDoc {
+            body: String::new(),
+            sig: String::new(),
+        });
+        assert!(!handed_off.state_holds());
+        handed_off.transfer_bound = Some(TransferBound::Asked {});
+        assert!(handed_off.state_holds());
     }
 
     /// The doubt the user confirmed is held only on a user's payment open before or at its

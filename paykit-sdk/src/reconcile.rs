@@ -8,13 +8,15 @@
 //! as any payment's outcome (Paykit spec 7.2 steps 3 and 4); one it shows failed `failed`.
 //! A Paid answer from history declared not to survive the restore stays doubtful instead.
 //! An attempt the journal doesn't hold, made after the backup a restore came from, has its
-//! entry rebuilt from the records only for an outcome that can be reported; unresolved history
-//! writes no entry. One whose destination the records can't tell, and so whose proof can't be
-//! written, stays doubtful, a reported failure too, since a payment that completed after all
-//! couldn't be reported for it. What nothing can tell stays doubtful, "may be paid", for
-//! the user: [`Paykit::resolve_attempt`] writes the user's choice (`done` basis
-//! `reconcile`, `unknown`, or `failed`). [`Paykit::finish_reconcile`] ends Paykit's part;
-//! the app stays in reconcile mode until its other protocols complete theirs.
+//! entry rebuilt from the records only for an outcome that can be reported, or where the
+//! method can't answer for now, so that a later resume asks again and every other payment
+//! goes on; any other unresolved history writes no entry. One whose destination the records
+//! can't tell, and so whose proof can't be written, stays doubtful, a reported failure too,
+//! since a payment that completed after all couldn't be reported for it. What nothing can
+//! tell stays doubtful, "may be paid", for the user: [`Paykit::resolve_attempt`] writes the
+//! user's choice (`done` basis `reconcile`, `unknown`, or `failed`).
+//! [`Paykit::finish_reconcile`] ends Paykit's part; the app stays in reconcile mode until its
+//! other protocols complete theirs.
 //!
 //! After a provider loss, a reconcile also lists each one-time request, and each Billing
 //! Period of a subscription that may have been attempted, of the payer's records still in
@@ -54,7 +56,9 @@ use crate::error::{PaykitError, Refusal, Result};
 use crate::heap::on_heap;
 use crate::hold::RestoreHold;
 use crate::journal::{Destination, JournalEntry, KeptAmount, KeptPeriod, Stage};
-use crate::pay::{history_vouches, own_deadline, stops_resume, PayOutcome, Verdict, Written};
+use crate::pay::{
+    entry_waits, history_vouches, own_deadline, stops_resume, PayOutcome, Verdict, Written,
+};
 use crate::paykit::Paykit;
 use crate::rail::{RailOutcome, RailPaid};
 use crate::records::KeptMessage;
@@ -359,7 +363,10 @@ impl Paykit {
     /// Returns [`crate::Refusal::NotNow`] while more collection pages remain or a wider
     /// certificate's scope keys are missing. Call again to continue the listing. The payer
     /// pass needs the keys to read every obligation. [`Paykit::resume_payments`] can still
-    /// finish payments already handed off. Client and rail errors propagate to the caller.
+    /// finish payments already handed off. Client and rail errors propagate to the caller, but
+    /// for a method that can't answer for one attempt now
+    /// ([`RailError::Unavailable`](crate::RailError::Unavailable)): that attempt is reported in
+    /// doubt, a later resume or reconcile asks about it again, and the rest is reconciled.
     /// The listing first tells a change of the public endpoints saved earlier and not
     /// signed: while it can't, the call ends before it lists, with the store's failure, an
     /// alarm or [`crate::Refusal::HeldForUser`] as itself, or otherwise with
@@ -514,9 +521,27 @@ impl Paykit {
                     // Every outcome written below follows this question, so the flag is set
                     // for both here, before either.
                     asked_or_written = true;
-                    let verdict = self
+                    let verdict = match self
                         .verdict(id, me, &obligation.claim_key, restored, None)
-                        .await?;
+                        .await
+                    {
+                        // The method can't tell for now, such as while its node syncs. This
+                        // attempt alone waits, in doubt, as one whose entry the backup holds
+                        // does at a resume: its entry is rebuilt, so the next resume asks
+                        // about it again. One whose entry can't be rebuilt is asked about at
+                        // the next reconcile. An entry the journal holds, finished, stays.
+                        Err(error) if entry_waits(&error) => {
+                            if open && !entry_restored.contains_key(&attempt.attempt_id) {
+                                if let RebuiltEntry::Entry(entry) =
+                                    self.rebuilt_entry(&obligation, id, restored).await?
+                                {
+                                    self.save(&entry).await?;
+                                }
+                            }
+                            Verdict::NoWord
+                        }
+                        verdict => verdict?,
+                    };
                     match verdict {
                         Verdict::Paid(RailPaid {
                             proof, paid_at_ms, ..
