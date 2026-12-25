@@ -124,7 +124,9 @@ pub(crate) fn is_paid(paid: &Paid) -> bool {
 /// else, which `paid` was refused for.
 pub(crate) fn moved_doubt(paid: &Paid) -> PayOptions {
     let doubt = doubt_of(paid);
-    assert!(doubt.may_be_moved && !doubt.unverified_history && doubt.before_loss.is_none());
+    let mut others = doubt.clone();
+    others.may_be_moved = false;
+    assert!(doubt.may_be_moved && !others.doubtful(), "{doubt:?}");
     PayOptions::default().with_may_be_paid_confirmed(doubt)
 }
 
