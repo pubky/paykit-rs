@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use paykit_lib::periods::PeriodRef;
 use paykit_sdk::{
     MessageDelivery, PayOptions, PayOutcome, PayeeStatus, Paykit, PaykitConfig, Refusal,
     RequestDraft, RequestRef, RequestStatus, SentRequest,
@@ -16,8 +17,8 @@ use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_core::enc::b64;
 use serde_json::{json, Value};
 
-use crate::common::{draft, request_from, store, FinishRestore, World, HOUR_MS};
-use crate::period_payments::{by_policy, february, january, march, monthly, requested};
+use crate::common::{draft, request_from, store, FinishRestore, World, ALICE_ORIGIN, HOUR_MS};
+use crate::period_payments::{by_policy, february, january, march, monthly, periods, requested};
 use crate::periods::period_proof;
 
 /// Alice's wallet, which hasn't invited bob: her Dispatch admits none of his messages.
@@ -678,7 +679,11 @@ async fn status(wallet: &mut Paykit, request: &RequestRef) -> RequestStatus {
 /// The cancellations `app` still marks to go again.
 async fn to_go_again(app: &Paykit) -> usize {
     let marks = app.app().protocol_scan("paykit", b"cg/").await.unwrap();
-    marks.len()
+    let owed = |(_, value): &(Vec<u8>, Vec<u8>)| {
+        let row: Value = serde_json::from_slice(value).unwrap();
+        row["d"]["owed"] == json!(true)
+    };
+    marks.iter().filter(|mark| owed(mark)).count()
 }
 
 #[tokio::test]
@@ -745,6 +750,64 @@ async fn test_cancelled_request_given_up_while_blocked_goes_again_with_the_accep
         RequestStatus::Cancelled
     );
     assert!(w.rail.all_executions().is_empty());
+}
+
+/// The proof of a payment of `period`, from alice's wallet, which hasn't read the cancellation.
+async fn paid_unread(w: &World, shop: &Paykit, request: &RequestRef, period: PeriodRef) {
+    let body = period_proof(w, shop.app_id(), period).await;
+    let refs = vec![request.request_hash];
+    let kind = "paykit.payment_proof";
+    w.inject(
+        &w.alice,
+        "wallet",
+        &w.bob,
+        &[shop.app_id()],
+        kind,
+        refs,
+        body,
+    );
+}
+
+#[tokio::test]
+async fn test_cancelled_request_sent_again_waits_for_the_payer_to_read_it() {
+    // The first cancellation is gone, and the one signed anew hasn't reached alice's app yet:
+    // it is queued while her service can't be reached, and then waits in her inbox. Her next
+    // proofs send no further one. Only once that one is gone too, 30 days after her service
+    // took it, does the next proof send another. A restored app knows the last one sent.
+    let w = World::new();
+    let mut wallet = blocking_wallet(&w).await;
+    let mut shop = w.shop().await;
+    let request = requested(&w, &mut shop, &mut wallet, monthly()).await;
+    wallet.accept_subscription(&request).await.unwrap();
+    shop.receive(None).await.unwrap();
+    cancelled_while_blocked(&w, &mut shop, &mut wallet).await;
+    let before = from_bob(&w);
+    w.router.remove(ALICE_ORIGIN);
+    for period in [january(), february()] {
+        paid_unread(&w, &shop, &request, period).await;
+        shop.receive(None).await.unwrap();
+        assert_eq!(owed(&shop).await, ["paykit.payment_request_cancellation"]);
+        assert_eq!(to_go_again(&shop).await, 0);
+    }
+    w.router.add_dispatch(ALICE_ORIGIN, w.alice.dispatch());
+    w.clock.advance_ms(HOUR_MS);
+    shop.flush().await.unwrap();
+    assert_eq!(from_bob(&w), before + 1);
+    let backup = shop.backup().await.unwrap();
+    drop(shop);
+    let mut shop = restored(&w, store(), &backup).await;
+    paid_unread(&w, &shop, &request, march()).await;
+    shop.receive(None).await.unwrap();
+    shop.flush().await.unwrap();
+    assert_eq!((from_bob(&w), to_go_again(&shop).await), (before + 1, 0));
+
+    w.clock.advance_ms(31 * 24 * HOUR_MS);
+    shop.flush().await.unwrap();
+    for _ in 0..2 {
+        paid_unread(&w, &shop, &request, periods(4)[3]).await;
+        shop.receive(None).await.unwrap();
+        assert_eq!((from_bob(&w), to_go_again(&shop).await), (before + 2, 0));
+    }
 }
 
 #[tokio::test]

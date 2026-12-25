@@ -66,7 +66,7 @@ use crate::notices::{KeptNotice, NoticeKind, SettlementSubject};
 use crate::paykit::Paykit;
 use crate::protocol::writes_payee_label;
 use crate::records::{list_target, KeptMessage};
-use crate::requests::OwnCancellation;
+use crate::requests::{CancellationAgain, OwnCancellation};
 use crate::state::{self, key, OwnBlockMark, Tx};
 
 /// Why an effect wasn't built.
@@ -1969,7 +1969,8 @@ fn payer_reply(
             if shows_cancellation_missed(cx, &bound, stored) {
                 let again =
                     key::cancellation_again(&cx.record_key(&request_target.record_target())?);
-                keep_local(cx, local(&again, &true)?);
+                let sent = state::cx_get::<CancellationAgain>(cx, &again)?.and_then(|a| a.sent);
+                keep_local(cx, local(&again, &CancellationAgain { owed: true, sent })?);
             }
             // A request can be paid from this app's list too (Paykit spec 8.4). As for a
             // payment without a request, only a sender admitted now gives evidence.
