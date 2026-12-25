@@ -4260,6 +4260,14 @@ mod admission {
 
     #[tokio::test]
     async fn test_stored_admission_drop_takes_the_place_of_a_mark_already_asked_for() {
+        for by_flush in [false, true] {
+            takes_the_place_of_a_mark_already_asked_for(by_flush).await;
+        }
+    }
+
+    /// The ask of the mark that goes is delivered by the receive that made it, or `by_flush`,
+    /// with no receive between that and the drop.
+    async fn takes_the_place_of_a_mark_already_asked_for(by_flush: bool) {
         let w = World::new();
         let storage = store();
         let mut wallet = w.wallet_on("wallet", Arc::clone(&storage)).await;
@@ -4272,7 +4280,18 @@ mod admission {
         // Bob's mark is the newest, and he was asked for all it covers.
         let at = w.clock.now_ms();
         crate::common::seed_marks_of(&mut wallet, "pd/", &[(w.bob_id(), at)]).await;
+        if by_flush {
+            w.bob.dispatch().fail_next(Fault::Error {
+                path: "/inbox".into(),
+                code: ErrorCode::Unavailable,
+                current: serde_json::Value::Null,
+            });
+        }
         wallet.receive(None).await.unwrap();
+        if by_flush {
+            assert!(asked(&wallet, &w.bob_id()).await.is_empty());
+            wallet.flush().await.unwrap();
+        }
         assert_eq!(asked(&wallet, &w.bob_id()).await, [(Some(at), None)]);
         dropped_while_waiting(&w, &mut wallet, &mut shop, storage).await;
         let others = paykit_sdk::MAX_DROPPED_MARKS - 1;

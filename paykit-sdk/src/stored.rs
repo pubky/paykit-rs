@@ -2022,19 +2022,18 @@ impl Paykit {
     /// marks retires for it. `None` while that window's loss wouldn't fit beside those kept:
     /// the drop waits (Paykit spec 8.1, "Replies before their record"; 9).
     async fn count_dropped_reply(
-        &self,
+        &mut self,
         sender: [u8; 32],
         at: u64,
     ) -> Result<Option<Vec<LocalWrite>>> {
-        let marks: Vec<_> = self
-            .local_scan::<crate::marks::DropMark>(crate::marks::MarkFamily::Replies.prefix())
-            .await?
-            .into_iter()
-            .map(|(_, mark)| mark)
-            .collect();
+        let mut marks = self.reply_marks().await?;
         let dropped = [(sender, (at, at))];
         let mut asks = std::collections::BTreeMap::new();
         if !crate::receive::marks_fit(&marks, &dropped) {
+            // A mark already asked for goes first, so an ask that a flush delivered counts
+            // before one is chosen.
+            self.reconcile_reply_asks().await?;
+            marks = self.reply_marks().await?;
             for (rest, held) in self
                 .local_scan::<crate::reply_asks::ReplyAsks>(key::REPLY_ASKS)
                 .await?
@@ -2057,6 +2056,16 @@ impl Paykit {
             writes.extend(retiring);
             writes
         }))
+    }
+
+    /// The marks of dropped replies.
+    async fn reply_marks(&self) -> Result<Vec<crate::marks::DropMark>> {
+        Ok(self
+            .local_scan::<crate::marks::DropMark>(crate::marks::MarkFamily::Replies.prefix())
+            .await?
+            .into_iter()
+            .map(|(_, mark)| mark)
+            .collect())
     }
 
     /// Whether `reply`, kept for `record`, is the proof that opens it now, outside the bounds
