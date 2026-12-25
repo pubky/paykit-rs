@@ -11,12 +11,6 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   whatever else its certificate lists or lacks (swap spec Section 2).
 - `swap_open_payment` and `swap_commit` refuse a quote out of the bounds `swap_quote` holds
   it to (swap spec Section 5).
-- New in the doubt of `Refusal::MayBePaid`: `PaymentDoubt::may_be_moved`, in the bindings
-  `PriorPaymentDoubt.may_be_moved`. The record of the payment, or of its recurring request, may
-  have been moved to the user's Homeserver with a payment in it (Paykit spec 6.1). Show it as
-  "may already be paid", as the other doubts, and pass the doubt back on the user's yes.
-- A Private Payment List older than 30 days whose record another own app deleted isn't paid from
-  until a newer list comes (Paykit spec 6.1).
 
 ## [0.2.0-rc9] - 2026-12-25
 
