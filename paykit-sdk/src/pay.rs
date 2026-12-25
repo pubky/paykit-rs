@@ -4240,6 +4240,20 @@ impl Paykit {
         // The proof carries the amount: any number of leading zeros goes here, for the reason
         // [`Paykit::unrequested_destination`] bounds the asset.
         payment.amount.value = Decimal::from_scaled(payment.amount.value.scaled());
+        // Lives as long as the payment, which then doesn't look the payee up twice.
+        let mut _judging = None;
+        // The payee's newer list, or their withdrawal of it, may wait to be judged. Nothing
+        // that waits changes what a public endpoint is paid (Paykit spec 8.1, "Messages not
+        // judged yet").
+        if matches!(payment.options.mode, PaymentMode::Private) {
+            self.payment_gates(Reads::Writing, Initiator::User).await?;
+            while let Some(judging) =
+                on_heap(|| self.judges_first(&payment.payee, false, None, &payment.options)).await?
+            {
+                _judging = Some(judging);
+                on_heap(|| self.judge_before_payment()).await?;
+            }
+        }
         let mut options = payment.options;
         let Chosen {
             destination,
@@ -7933,6 +7947,10 @@ impl Paykit {
     ///
     /// While the own `identity.json` can't be confirmed, or the method doesn't answer, no
     /// record is read and the attempt goes on waiting, for the next call or resume to end.
+    ///
+    /// Before that view, a payment of a request or a Billing Period the user started judges
+    /// what waits of the payee's, which may be their cancellation (Paykit spec 8.1, "Messages
+    /// not judged yet").
     pub(crate) async fn end_wait(&mut self, mut entry: JournalEntry) -> Result<PayOutcome> {
         let attempt_id = entry.attempt()?;
         let by = if entry.user_started {
@@ -7943,6 +7961,30 @@ impl Paykit {
         self.app
             .may_attempt(by == Initiator::Automatic)
             .map_err(may_not_attempt)?;
+        // Lives until the pay gate has judged the payee, which then doesn't look them up twice.
+        let mut judging = None;
+        if entry.user_started && entry.request_hash.is_some() {
+            let carrier = entry.kept_carrier(&self.identity())?;
+            let confirmed = entry
+                .staged_identity_confirmed()?
+                .map(|version| Confirmation::of(UserConfirmed::new(), version));
+            while let Some(judged) =
+                on_heap(|| self.judges_before_handoff(&entry.payee, &carrier, confirmed)).await?
+            {
+                judging = Some(judged);
+                on_heap(|| self.judge_before_payment()).await?;
+            }
+            if judging.is_some() {
+                // What the read applied may have ended this attempt.
+                entry = self
+                    .journal_entry(&attempt_id)
+                    .await?
+                    .ok_or(Refusal::NotFound)?;
+                if let Some(answer) = staged_answer(&entry)? {
+                    return Ok(answer);
+                }
+            }
+        }
         let read_wall_ms = self.now();
         let read_instant = web_time::Instant::now();
         let Some(claim_read) = self.read_claim(&entry.obligation).await? else {
@@ -8034,6 +8076,7 @@ impl Paykit {
                     }
                 }
             };
+        drop(judging);
         match on_heap(|| self.method_answers_wait(&entry, &claim, earlier)).await? {
             Some(WaitStop::Ended(refusal)) => {
                 return on_heap(|| self.fail_attempt(&mut entry, refusal)).await
