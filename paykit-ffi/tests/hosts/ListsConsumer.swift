@@ -50,7 +50,7 @@ func checkLists(fixture: CheckoutFixture, wallet: NativeWallet) async throws {
         original = msgId
         try await seller.sendListAgain(refusal: refusal)
         // The list is queued, and a flush sends it.
-        while try await seller.flush() {}
+        try await seller.flush()
     }
     var received: [String] = []
     // A list can wait for a record listing, or for its sender's look-up, even after the last
@@ -64,7 +64,7 @@ func checkLists(fixture: CheckoutFixture, wallet: NativeWallet) async throws {
             }
         }
         if received.count >= 2 { break }
-        if report.sendersAwaited > 0 { while try await wallet.flush() {} }
+        if report.sendersAwaited > 0 { try await wallet.flush() }
     }
     precondition(received.count == 2 && received.first == original && received.last != original)
     try await seller.shutdown()

@@ -5,7 +5,7 @@ use super::{
     refusal::categorized,
     signer,
     storage::DeviceStore,
-    wallet::{enrolled_payer, enrolled_wallet, host, run},
+    wallet::{enrolled_payer, enrolled_wallet, host, load_app, run},
 };
 use crate::{
     AllowanceResume, AllowanceRole, AllowanceStatus, CursorStatus, DispatchAlarm, HostRail,
@@ -424,7 +424,7 @@ async fn stopped_after_paying(world: &World) -> TestResult {
             let store = Arc::new(FaultStore::new(env.store.store().clone(), Fault::None));
             env.store = StoreHandle::new(store.clone());
             faults = Some(store);
-            Ok(host.load_app(env, app_id).await?)
+            Ok(load_app(&host, env, app_id).await?)
         })
         .await?;
     let store = faults.ok_or("the wallet opened without its store")?;
@@ -1144,7 +1144,7 @@ async fn unknown_alarm(world: &World) -> TestResult {
         .open_wallet(id, async |mut env| {
             let store = FaultStore::new(env.store.store().clone(), Fault::FailAfter(1));
             env.store = StoreHandle::new(Arc::new(store));
-            Ok(host.load_app(env, id).await?)
+            Ok(load_app(&host, env, id).await?)
         })
         .await?;
     assert!(payer.ledger_alarm().await?.is_none());

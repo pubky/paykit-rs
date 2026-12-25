@@ -122,9 +122,7 @@ async function finishReceive(wallet: NativeWalletInterface): Promise<void> {
       if (report.sendersAwaited === 0 || lookedUp) {
         return;
       }
-      while (await wallet.flush()) {
-        // Each flush takes a bounded part of what waits.
-      }
+      await wallet.flush();
       lookedUp = true;
     }
   }
@@ -186,9 +184,7 @@ async function stepCheckout(): Promise<string> {
   );
   const { attemptId } = decision.inner.outcome.inner;
   // The payment answers before its proof is sent.
-  while (await wallet.flush()) {
-    // The pass has messages left.
-  }
+  await wallet.flush();
   const receipt = await fixture.confirmPayment(sent);
   await finishReceive(wallet);
   const receipts = await wallet.requestReceipts(sent);

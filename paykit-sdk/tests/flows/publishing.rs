@@ -110,6 +110,7 @@ async fn test_publication_restored_withdrawal_never_admits_its_recipient() {
             paykit_sdk::AppScopes::new().pay().build().unwrap(),
         )
         .await;
+    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
     let recipient = w.alice_id();
     let backup = shop.backup().await.unwrap();
     shop.publish_list_to(recipient, offered("lno1first"))
@@ -121,7 +122,7 @@ async fn test_publication_restored_withdrawal_never_admits_its_recipient() {
     let first = ListPublicationRecord::read(held.content.value().unwrap()).unwrap();
     assert!(matches!(
         shop.app().delivery(&first.msg_id).await.unwrap(),
-        Some(Delivery::Queued { .. })
+        Some(Delivery::Accepted { .. })
     ));
     let admitted = shop.app_mut().allow_list().await.unwrap().peers;
     assert!(admitted
@@ -129,6 +130,10 @@ async fn test_publication_restored_withdrawal_never_admits_its_recipient() {
         .any(|entry| entry.pubky == recipient && entry.reply.is_some()));
     shop.app_mut().remove_reply(&recipient).await.unwrap();
     drop(shop);
+    // The restored shop can't reach the recipient yet.
+    let path = pubky_dispatch_core::records::IDENTITY_PATH;
+    let document = w.homeserver.file(recipient, path).unwrap();
+    w.homeserver.remove(recipient, path);
 
     let mut shop = Paykit::restore(
         w.env(&w.bob, store()),
@@ -155,7 +160,7 @@ async fn test_publication_restored_withdrawal_never_admits_its_recipient() {
         .peers
         .iter()
         .all(|entry| entry.reply.is_none()));
-    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+    w.homeserver.put(recipient, path, document);
     let retry = shop
         .app_mut()
         .flush_message(&withdrawal.msg_id)

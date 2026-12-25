@@ -43,7 +43,7 @@ internal suspend fun checkLists(fixture: CheckoutFixture, wallet: NativeWallet) 
                     check(shown.recipient.contentEquals(payer) && !shown.withdrawal)
                     seller.sendListAgain(refusal)
                     // The list is queued, and a flush sends it.
-                    while (seller.flush()) Unit
+                    seller.flush()
                     shown.msgId
                 }
             }
@@ -60,7 +60,7 @@ internal suspend fun checkLists(fixture: CheckoutFixture, wallet: NativeWallet) 
                 }
             }
             if (received.size >= 2) break
-            if (report.sendersAwaited > 0u) while (wallet.flush()) Unit
+            if (report.sendersAwaited > 0u) wallet.flush()
         }
         check(received.size == 2 && received.first() == original && received.last() != original)
         seller.shutdown()

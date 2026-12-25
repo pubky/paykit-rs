@@ -1814,7 +1814,7 @@ impl Paykit {
     }
 
     /// Queue `stored`, a message this app signed that a record stores, again with its signed
-    /// plaintext, and try to deliver it now ([`Paykit::send_owed_ends`]). One the client
+    /// plaintext, to be sent right after the call ([`Paykit::send_owed_ends`]). One the client
     /// refuses for good, or as not this app's own, is neither queued nor told, and isn't
     /// asked for again; a store failure is the call's error.
     pub(crate) async fn queue_stored_again(

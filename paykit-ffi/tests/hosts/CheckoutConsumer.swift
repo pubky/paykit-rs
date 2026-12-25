@@ -104,7 +104,7 @@ extension NativeWallet {
             let report = try await receive()
             if !report.more && report.recordsUnlisted == nil {
                 if report.sendersAwaited == 0 || lookedUp { return }
-                while try await flush() {}
+                try await flush()
                 lookedUp = true
             }
         }
@@ -250,7 +250,7 @@ private func restoreCheckout(
         confirmed.confirmedRefusals = [confirmation]
         let decision = try await payer.payRequest(id: original, options: confirmed)
         guard case let .outcome(.paid(attempt, _)) = decision.decision else { preconditionFailure("restored wallet did not pay the confirmed request") }
-        while try await payer.flush() {}
+        try await payer.flush()
         let signed = try await fixture.confirmPayment(request: original)
         try await payer.finishReceive()
         let receipts = try await payer.requestReceipts(id: original)
@@ -572,7 +572,7 @@ private func driveCheckout(_ recovery: CheckoutReview, restore: String? = nil) a
         try await fixture.markDivergent(appId: enrolled.appId, record: shown.record)
         reopened = try await host.load(appId: enrolled.appId)
     }
-    while try await reopened.flush() {}
+    try await reopened.flush()
     let signed = try await fixture.confirmPayment(request: request)
     try await reopened.finishReceive()
     if let shown {

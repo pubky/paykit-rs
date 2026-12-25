@@ -69,7 +69,7 @@ internal suspend fun NativeWallet.finishReceive() {
         val report = receive()
         if (!report.more && report.recordsUnlisted == null) {
             if (report.sendersAwaited == 0u || lookedUp) return
-            while (flush()) Unit
+            flush()
             lookedUp = true
         }
     }
@@ -194,7 +194,7 @@ private suspend fun restoreCheckout(
                 check(wallet.paymentOutcomes().contains(paid))
                 wallet.acknowledgePaymentOutcome(paid)
                 check(wallet.paymentOutcomes().none { it == paid })
-                while (wallet.flush()) Unit
+                wallet.flush()
                 val receipt = fixture.confirmPayment(original)
                 wallet.finishReceive()
                 val paidReceipt = wallet.requestReceipts(original).single()
@@ -406,7 +406,7 @@ private fun driveCheckout(recovery: CheckoutReview, restore: String? = null) = r
                             fixture.markDivergent(enrolled.appId, old.record)
                             payer = host.load(enrolled.appId)
                         }
-                        while (payer.flush()) Unit
+                        payer.flush()
                         val receipt = fixture.confirmPayment(request)
                         payer.finishReceive()
                         shown?.let { old ->

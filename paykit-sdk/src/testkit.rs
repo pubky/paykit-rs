@@ -210,6 +210,7 @@ impl Dispatches {
             ProtocolSpec, Router, Seeds, TestHomeserver, TestIdentity, TestSigner, START_MS,
         };
         use std::sync::Arc;
+        crate::send_before_return();
         let seeds = Seeds::default();
         let clock = Arc::new(pubky_dispatch_client::clock::TestClock::new(START_MS));
         let homeserver = Arc::new(TestHomeserver::new());

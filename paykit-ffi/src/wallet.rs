@@ -77,7 +77,7 @@ pub struct NativeWallet {
 
 impl NativeWallet {
     pub(crate) fn opened(
-        mut app: Paykit,
+        app: Paykit,
         rail: Arc<crate::HostRail>,
         transport: Arc<dyn Transport>,
         relays: crate::relay::Relays,
@@ -91,7 +91,6 @@ impl NativeWallet {
         let closing = watch::Sender::new(false);
         let (senders, turns) = Senders::new(closing.subscribe());
         let work_senders = senders.clone();
-        app.send_apart();
         let (app_id, identity) = (app.app_id(), app.identity());
         runtime::spawn(async move {
             let queues = (queue, turns);
@@ -200,8 +199,9 @@ impl NativeWallet {
         T: Sent + Send + 'static,
         F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
     {
-        self.sent(self.with_wallet(|app| noting_whom(app, call)).await?)
-            .await
+        let senders = self.senders.clone();
+        let sent = self.with_wallet(move |app| noting_the_try(app, senders, call));
+        self.sent(sent.await?).await
     }
 
     /// [`Self::send_with_wallet`] for a call that may need something of a payee.
@@ -213,20 +213,19 @@ impl NativeWallet {
             + Send
             + 'static,
     {
-        self.sent(self.with_payee(|app| noting_whom(app, call)).await?)
-            .await
+        let senders = self.senders.clone();
+        let sent = self.with_payee(move |app| noting_the_try(app, senders, call));
+        self.sent(sent.await?).await
     }
 
-    /// Wait for the try of the message `sent`, to the contact named beside it if one is due.
-    async fn sent<T: Sent>(&self, (mut sent, to): SentTo<T>) -> Result<T, WalletError> {
-        if let Some(to) = to {
-            self.senders.finish(to).await;
-            let (msg_id, delivery) = sent.message();
-            // It is queued, whatever this read says: an error here would have the host send it
-            // twice.
-            if let Ok(Some(now)) = self.message_delivery(msg_id.into()).await {
-                *delivery = now;
-            }
+    /// Wait for the try of the message `sent`.
+    async fn sent<T: Sent>(&self, (mut sent, tried): SentTry<T>) -> Result<T, WalletError> {
+        self.senders.wait_for(tried).await;
+        let (msg_id, delivery) = sent.message();
+        // It is queued, whatever this read says: an error here would have the host send it
+        // twice.
+        if let Ok(Some(now)) = self.message_delivery(msg_id.into()).await {
+            *delivery = now;
         }
         Ok(sent)
     }
@@ -262,22 +261,23 @@ impl NativeWallet {
     }
 }
 
-/// What a call sent, with the contact whose try of it is due.
-type SentTo<T> = (T, Option<[u8; 32]>);
+/// What a call sent, with the end of its message's try.
+type SentTry<T> = (T, oneshot::Receiver<()>);
 
-/// What `call` sent, with the contact whose try of it is due.
-fn noting_whom<'a, T, F>(
+/// What `call` sent, with the end of its message's try ([`Senders::tried`]).
+fn noting_the_try<'a, T, F>(
     app: &'a mut Paykit,
+    senders: Senders,
     call: F,
-) -> BoxFuture<'a, Result<SentTo<T>, WalletError>>
+) -> BoxFuture<'a, Result<SentTry<T>, WalletError>>
 where
     T: Sent + Send + 'static,
     F: for<'b> FnOnce(&'b mut Paykit) -> BoxFuture<'b, Result<T, WalletError>> + Send + 'static,
 {
     Box::pin(async move {
         let mut sent = call(app).await?;
-        let to = app.sending_to(sent.message().0);
-        Ok((sent, to))
+        let tried = senders.tried([sent.message().0.to_owned()].into());
+        Ok((sent, tried))
     })
 }
 
@@ -386,7 +386,7 @@ pub(crate) fn journaled(answer: &MethodOutcome, entry: &PaymentView) -> bool {
 }
 
 /// `call` as a command of the worker, and its answer. The sends it leaves start before the
-/// answer goes, so a caller that waits for one finds it ([`Senders::finish`]).
+/// answer goes, so a caller that waits for one finds it ([`Senders::finish_all`]).
 pub(crate) fn job<T, F>(
     senders: Senders,
     call: F,

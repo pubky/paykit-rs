@@ -5,7 +5,8 @@
 use std::sync::Arc;
 
 use paykit_sdk::{
-    AppScopes, Paykit, PaykitBackup, PaykitConfig, PaykitError, Rail, Refusal, RequestedScopes,
+    AppScopes, MessageDelivery, Paykit, PaykitBackup, PaykitConfig, PaykitError, PeerWork, Rail,
+    Refusal, RequestedScopes,
 };
 use pubky_dispatch_client::app::{AppError, AppEvent, Refusal as ClientRefusal};
 use pubky_dispatch_client::clock::Clock;
@@ -16,7 +17,8 @@ use pubky_dispatch_core::records::{AppCert, ListedApp, RenewedCert};
 use pubky_dispatch_core::scopes::Permission;
 use serde_json::json;
 
-use crate::common::{store, FinishRestore, World};
+use crate::common::{draft, store, FinishRestore, World};
+use crate::sends::finish;
 
 /// `paykit_pay` without one Dispatch permission its scopes need: the Dispatch takes such a
 /// certificate, and its app refuses it (Paykit wire 3.1).
@@ -273,13 +275,13 @@ async fn test_certificate_paykit_refuses_looks_senders_up_all_the_same() {
     list(&w, me, &old, &refused);
     wallet.receive(None).await.unwrap();
     assert!(wallet.certificate_refused().is_some());
-    wallet.send_apart();
+    wallet.send_apart(true);
     w.clock.advance_ms(pubky_dispatch_client::app::DOC_CACHE_MS);
     request_to(&w, me);
     let report = wallet.receive(None).await.unwrap().report;
     assert_eq!(report.senders_awaited, 1);
     let reads = w.homeserver.identity_reads(&w.bob_id());
-    crate::senders::finish_all(&mut wallet).await;
+    wallet.send_now().await.unwrap();
     assert_eq!(w.homeserver.identity_reads(&w.bob_id()), reads + 1);
     let report = wallet.receive(None).await.unwrap().report;
     assert_eq!(report.senders_awaited, 0);
@@ -289,36 +291,26 @@ async fn test_certificate_paykit_refuses_looks_senders_up_all_the_same() {
         .any(|event| matches!(event, AppEvent::ProtocolDeferred { .. })));
 }
 
+/// No more senders are looked up at once than the client allows. Once the first of them is, the
+/// next has its place, also when a message to that first one stays under the refused certificate.
 #[tokio::test]
 async fn test_certificate_paykit_refuses_looks_up_the_sender_past_the_places() {
-    // No more senders are looked up at once than the client allows. Once the first of them is,
-    // the next has its place, also when a message to that first one stays under the refused
-    // certificate.
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
-    let me = wallet.app_id();
-    let sold = crate::common::draft("1", w.clock.now_ms());
+    let (me, bob) = (wallet.app_id(), w.bob_id());
+    let sold = draft("1", w.clock.now_ms());
     let request = crate::common::request_from(&mut shop, w.alice_id(), sold).await;
     wallet.receive(None).await.unwrap();
-    w.bob
-        .dispatch()
-        .fail_next(pubky_dispatch_client::testing::Fault::Error {
-            path: "/inbox".into(),
-            code: pubky_dispatch_core::http::ErrorCode::Unavailable,
-            current: serde_json::Value::Null,
-        });
+    // The message to bob is noted, and the certificate changes before its turn.
+    wallet.send_apart(true);
     let unsent = wallet.reject_request(&request, None).await.unwrap();
-    // The message to bob is noted for the turn that looks bob up, and the certificate changes
-    // before that turn.
-    wallet.send_apart();
-    w.clock.advance_ms(pubky_dispatch_client::app::DOC_CACHE_MS);
-    wallet.flush().await.unwrap();
     let old = wallet.app().cert().clone();
     let refused = renew(&w, me, &refused_scopes(), 1_000);
     list(&w, me, &old, &refused);
     wallet.receive(None).await.unwrap();
     assert!(wallet.certificate_refused().is_some());
+    w.clock.advance_ms(pubky_dispatch_client::app::DOC_CACHE_MS);
     request_to(&w, me);
     let places = pubky_dispatch_client::app::PEERS_ASKED_AT_ONCE;
     for n in 0..places {
@@ -330,27 +322,56 @@ async fn test_certificate_paykit_refuses_looks_up_the_sender_past_the_places() {
     }
     let report = wallet.receive(None).await.unwrap().report;
     assert_eq!(report.senders_awaited, places + 1);
-    let mut taken = wallet.take_sendings();
-    assert_eq!(taken.len(), places);
-    let at = taken.iter().position(|sending| sending.to() == w.bob_id());
-    let mut next = Some(taken.swap_remove(at.unwrap()));
-    let mut ended = None;
-    while let Some(sending) = next.take() {
-        match wallet.send_step(sending).await {
-            Ok(paykit_sdk::SendStep::Ask(ask)) => next = Some(ask.ask().await),
-            Ok(paykit_sdk::SendStep::Again(sending)) => next = Some(sending),
-            Ok(paykit_sdk::SendStep::Done) => {}
-            Err(error) => ended = Some(error),
-        }
-    }
-    assert!(is_cert_refused(&ended.expect("bob's message was to go")));
-    assert!(matches!(
-        wallet.message_delivery(&unsent).await.unwrap(),
-        Some(paykit_sdk::MessageDelivery::Queued { .. })
-    ));
-    let last = wallet.take_sendings();
-    assert_eq!(last.len(), 1);
-    assert!(last[0].looks_up());
+
+    let (looked_up, sent): (Vec<_>, Vec<_>) =
+        wallet.work_due().into_iter().partition(PeerWork::looks_up);
+    assert_eq!(looked_up.len(), places);
+    assert!(sent.len() == 1 && sent[0].contact() == bob);
+    let refused = wallet.peer_step(&sent[0], None).await.unwrap_err();
+    assert!(is_cert_refused(&refused), "{refused:?}");
+    let delivery = wallet.message_delivery(&unsent).await.unwrap();
+    assert!(matches!(delivery, Some(MessageDelivery::Queued { .. })));
+    let bobs = looked_up.iter().find(|work| work.contact() == bob);
+    finish(&mut wallet, bobs.unwrap(), None).await;
+    let mut next = wallet.work_due();
+    next.retain(|work| !looked_up.contains(work));
+    assert!(next.len() == 1 && next[0].looks_up(), "{next:?}");
+}
+
+/// A message queued before the app took a certificate Paykit refuses stays queued, and nothing
+/// reaches its recipient's servers, though the certificate has the scope the message needs.
+#[tokio::test]
+async fn test_certificate_paykit_refuses_sends_no_message_queued_before() {
+    let w = World::new();
+    let scopes = AppScopes::new().pay().request().build().unwrap();
+    let mut wallet = w.join(&w.alice, "wallet", scopes.clone()).await;
+    let _shop = w.shop().await;
+    let me = wallet.app_id();
+    let old = wallet.app().cert().clone();
+    let refused = renew(&w, me, &refused(scopes), 1_000);
+    wallet.receive(None).await.unwrap();
+    wallet.send_apart(true);
+    let request = draft("1", w.clock.now_ms());
+    let sent = wallet.send_request(w.bob_id(), request).await.unwrap();
+    list(&w, me, &old, &refused);
+    wallet.receive(None).await.unwrap();
+    assert!(wallet.certificate_refused().is_some());
+    assert!(wallet.messages_to_send().contains(&sent.msg_id));
+
+    let (requests, reads) = (
+        w.router.log().len(),
+        w.homeserver.identity_reads(&w.bob_id()),
+    );
+    let ended = wallet.send_now().await;
+    assert_eq!(w.router.log().len(), requests);
+    assert_eq!(w.homeserver.identity_reads(&w.bob_id()), reads);
+    let is_refused = ended.as_ref().is_err_and(is_cert_refused);
+    assert!(is_refused, "{ended:?}");
+    let delivery = wallet.message_delivery(&sent.msg_id).await.unwrap();
+    assert!(
+        matches!(delivery, Some(MessageDelivery::Queued { tries: 0, .. })),
+        "{delivery:?}"
+    );
 }
 
 #[tokio::test]

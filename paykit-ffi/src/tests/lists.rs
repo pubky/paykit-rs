@@ -432,7 +432,7 @@ async fn restored_list_delivery(world: &World) -> TestResult {
     };
     assert_eq!(recipient, peer.public());
     seller.send_list_again(refusal).await?;
-    while seller.flush().await? {}
+    seller.flush().await?;
     let mut ids = Vec::new();
     for _ in 0..8 {
         let report = Box::pin(payer.receive(None)).await?.report;
@@ -467,7 +467,7 @@ async fn restored_list_delivery(world: &World) -> TestResult {
         ]
     };
     seller.publish_list_to(to(), reserved("lnbc1one")).await?;
-    while seller.flush().await? {}
+    seller.flush().await?;
     assert!(seller.lists_waiting_for_endpoints().await?.is_empty());
     let error = seller
         .publish_list_to(to(), reserved("lnbc1two"))
@@ -537,7 +537,7 @@ async fn positions_of_receives(world: &World) -> TestResult {
     let contact = world.identity("contact")?.public();
     let list = vec![endpoint("btc-lightning-bolt12", "lno1example")];
     seller.publish_list_to(contact.into(), list).await?;
-    while seller.flush().await? {}
+    seller.flush().await?;
     while seller.receive_and_look_up().await?.more {}
     let next = async || {
         let report = seller.receive_and_look_up().await?;

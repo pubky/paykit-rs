@@ -48,6 +48,7 @@ async fn setup_identity(world: &World, name: &str, origin: &str) -> TestResult<S
 }
 
 async fn signer_on(world: &World, identity: &TestIdentity, origin: &str) -> TestResult<Signer> {
+    paykit_sdk::send_before_return();
     let mut env = world.signer_env(identity, Arc::new(MemoryStore::new()))?;
     env.protocols = Protocols::new(vec![Arc::new(paykit_lib::signer::PaykitProtocol)])?;
     let keyring = world.keyring(identity)?;
@@ -88,6 +89,8 @@ async fn join(
     let wallet = tokio::spawn(Box::pin(async move {
         let mut wallet =
             Paykit::join(env, Default::default(), join, rail, Arc::new(TestTimer)).await?;
+        // The task may have moved to another thread meanwhile.
+        wallet.send_apart(false);
         wallet.receive(None).await?;
         Ok::<_, paykit_sdk::PaykitError>(wallet)
     }))

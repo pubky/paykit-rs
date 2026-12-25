@@ -84,8 +84,8 @@ pub struct WalletReceiveReport {
     pub held_cursor: Option<CursorStatus>,
     /// How many contacts have a message that waits until the wallet has looked them up. It does
     /// so by itself, apart from this call: once a message can be processed, `feed_wait` ends as
-    /// `Ready`, and the next receive brings it. An app woken only for a moment calls `flush`
-    /// until it returns false, which waits for the look-ups under way, then receives again.
+    /// `Ready`, and the next receive brings it. An app woken only for a moment calls `flush`,
+    /// which waits for the look-ups under way, then receives again.
     pub senders_awaited: u32,
     /// Dispatch events in their reported order.
     pub events: Vec<WalletEvent>,

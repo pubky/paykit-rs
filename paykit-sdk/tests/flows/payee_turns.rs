@@ -166,7 +166,7 @@ impl Payer {
     /// One whose host makes the requests of its look-ups and sends itself.
     async fn new() -> Self {
         let mut p = Self::holding_the_wallet().await;
-        p.wallet.send_apart();
+        p.wallet.send_apart(true);
         p
     }
 
@@ -233,7 +233,7 @@ impl Payer {
         let app_id = self.wallet.app_id();
         drop(self.wallet);
         let mut wallet = load(&self.w, &self.servers, &self.store, app_id).await;
-        wallet.send_apart();
+        wallet.send_apart(true);
         Self { wallet, ..self }
     }
 

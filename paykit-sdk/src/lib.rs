@@ -102,7 +102,7 @@ mod requests;
 mod resend;
 mod restore_held;
 mod send_holds;
-mod senders;
+mod sends;
 mod settlement_marks;
 mod settlements;
 mod state;
@@ -148,7 +148,8 @@ pub use paykit_lib::{
 pub use periods::{PeriodDetailsView, PeriodPrice, PeriodView};
 pub use protocol::{PaykitProtocol, HANDLED_KINDS};
 pub use pubky_dispatch_client::app::{
-    App, AppConfig, AppEnv, JoinRequest, Pause, ProtocolSet, UserConfirmed,
+    App, AppConfig, AppEnv, JoinRequest, Pause, PeerWork, ProtocolSet, StepAnswer, StepAsk,
+    UserConfirmed,
 };
 pub use publish::history::PublicationConflict;
 pub use publish::waiting::{ListWaitReason, ListWaitingForEndpoints};
@@ -169,7 +170,8 @@ pub use requests::{
     RequestRef, RequestStatus, RequestView, SentMessage, SentRequest, StoppedBy,
 };
 pub use resend::{ResendSelection, RESEND_COOLDOWN_MS};
-pub use senders::{SendAsk, SendStep, Sending};
+#[cfg(feature = "test-support")]
+pub use sends::send_before_return;
 pub use timer::Timer;
 pub use waiting::{ProofWait, WaitingProof};
 

@@ -616,7 +616,7 @@ impl Paykit {
         let mut grace_ms = None;
         if let Some(ask) = lookup.ask {
             let began_ms = identity.dispatch_lookup_ms;
-            let look_up = self.payees.keep(payee, ask, began_ms, self.senders.apart);
+            let look_up = self.payees.keep(payee, ask, began_ms, self.sends_apart());
             // The grace is the look-up's, whichever call began it: a user's call waits only
             // for what is left of it (Dispatch spec 4.3, "No added latency").
             if wanted.by == Initiator::User {
@@ -688,13 +688,13 @@ impl Paykit {
             .collect()
     }
 
-    /// The payees' Dispatch look-ups that calls began and the host hasn't got yet. A host that
-    /// sends apart ([`Paykit::send_apart`]) takes them after every call on the wallet, as it
-    /// takes the [`crate::Sending`]s, and gives each a task of its own: it makes the request
-    /// without the wallet ([`DispatchLookUp::ask`]), then has the answer taken
-    /// ([`Paykit::look_up_answered`]). So an answer that comes after the call that asked counts
-    /// for the next one, and may stop its payment, though nobody asks again (Paykit spec 4).
-    /// Any other host gets none: a look-up goes on only while a call waits for it.
+    /// The payees' Dispatch look-ups that calls began and the host hasn't got yet. The host
+    /// takes them after every call on the wallet, as it asks for the [`Paykit::work_due`], and
+    /// gives each a task of its own: it makes the request without the wallet
+    /// ([`DispatchLookUp::ask`]), then has the answer taken ([`Paykit::look_up_answered`]). So
+    /// an answer that comes after the call that asked counts for the next one, and may stop its
+    /// payment, though nobody asks again (Paykit spec 4). For a host that doesn't take them, a
+    /// look-up goes on only while a call waits for it.
     pub fn take_look_ups(&mut self) -> Vec<DispatchLookUp> {
         let running = self.payees.running.iter_mut();
         running
@@ -771,13 +771,14 @@ impl Paykit {
         !self.kept_answers(payee).is_empty()
     }
 
-    /// The answers that have come to the look-ups kept for `payee`. Where the host makes the
-    /// requests, they aren't touched here; otherwise each goes on by a look at it.
+    /// The answers that have come to the look-ups kept for `payee`. The host makes the
+    /// requests, so they aren't touched here; in a test that sends before a call returns, each
+    /// goes on by a look at it.
     fn kept_answers(&self, payee: &[u8; 32]) -> Vec<(PeerAsk, PeerAnswer)> {
         let kept = self.payees.running.iter();
         kept.filter(|kept| kept.payee == *payee)
             .filter_map(|kept| {
-                let answer = if self.senders.apart {
+                let answer = if self.sends_apart() {
                     kept.ask.answered()
                 } else {
                     kept.ask.clone().ask().now_or_never()

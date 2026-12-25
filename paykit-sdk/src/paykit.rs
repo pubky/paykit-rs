@@ -847,8 +847,8 @@ pub struct Paykit {
     /// The identity-wide notices this load has told the host of (`crate::notices`): each
     /// once per load while what it tells stands.
     pub(crate) identity_told: Vec<crate::NoticeKind>,
-    /// What the host sends apart from the calls ([`Paykit::send_apart`]).
-    pub(crate) senders: crate::senders::Senders,
+    /// What the sends apart from the calls go on with ([`Paykit::peer_step`]).
+    pub(crate) sends: crate::sends::Sends,
     /// Whether a floor raise this app owes was tried and left unwritten
     /// ([`Paykit::settle_raise_waiting`]).
     pub(crate) raise_unwritten: bool,
@@ -989,7 +989,7 @@ impl Paykit {
             held_change_untold: true,
             capability_snapshot: None,
             identity_told: Vec::new(),
-            senders: Default::default(),
+            sends: crate::sends::Sends::new(),
             raise_unwritten: false,
             failed_renewals: BTreeMap::new(),
             offers_pruned_at: None,
@@ -1853,9 +1853,8 @@ impl Paykit {
     /// (Paykit spec 9). `wait` is the long-poll wait in seconds.
     ///
     /// A message whose sender's `identity.json` was not read in the last 10 minutes waits until
-    /// it is: this call reads it, and holds the wallet for as long as the slowest of those
-    /// Homeservers takes. For a host that sends apart ([`Paykit::send_apart`]) this call waits for
-    /// none of them, and the sender's [`crate::Sending`] reads it.
+    /// it is. This call waits for none of them: the host has them read with the steps it makes
+    /// next ([`Paykit::work_due`]).
     ///
     /// A new version of a Private Payment List that is due, a renewal included, is signed,
     /// recorded and queued here, and [`Paykit::flush`] sends it: a receive waits for no
@@ -1968,8 +1967,7 @@ impl Paykit {
         // A held message's deadline waits for nothing Paykit reads: one too old is given up
         // and told before the read, whatever it finds (Paykit spec 7.2, Dispatch spec 12.4). A
         // stop of the wallet is left for the read, which returns it typed. The giving up is
-        // local; the step's flushes can reach the own Dispatch, and wait for a held change to
-        // be told (`Paykit::give_up_expired_held`).
+        // local (`Paykit::give_up_expired_held`).
         if let Err(error) = on_heap(|| self.give_up_expired_held()).await {
             if !crate::pay::stops_resume(&error) {
                 return Err(error);
@@ -2046,16 +2044,7 @@ impl Paykit {
         self.sync_continuity();
         // Until this read shows the end of the feed, one that fails or is dropped included.
         self.feed_reads.at_end = false;
-        // A host that sends apart looks the senders up in the same tasks. For any other this
-        // read does, while it holds the wallet, as its flush does for the recipients.
-        let received = if self.senders.apart {
-            Box::pin(self.app.receive(wait)).await
-        } else {
-            Box::pin(self.app.receive_and_look_up(wait)).await
-        };
-        if received.is_ok() {
-            self.note_senders_awaited();
-        }
+        let received = Box::pin(self.read_feed(wait)).await;
         self.keep_removal_known();
         // A read that ends well committed every write `observe_record` told the continuity
         // copy of; one that fails may have told one its commit never applied, so the copy
@@ -2515,24 +2504,19 @@ impl Paykit {
         }
     }
 
-    /// Try queued messages, at most four a call and within the client's time budget (Dispatch
-    /// spec 11). This is what sends the Private Payment Lists a receive queued.
+    /// Have every queued message tried once (Dispatch spec 11). This is what sends the Private
+    /// Payment Lists a receive queued. It asks no contact's server: the messages go with the
+    /// steps the host makes next ([`Paykit::work_due`]). One that can't be delivered then, as
+    /// its recipient can't be reached, stays queued for a later flush, and
+    /// [`Paykit::message_delivery`] says so.
     ///
-    /// Returns `true` while the client's pass over the outbox has messages left that it hasn't
-    /// tried ([`OutboxReport::more`](pubky_dispatch_client::app::OutboxReport::more)): call
-    /// again at once. Each pass tries every queued message once, so a host that calls while it
-    /// is `true` ends after one pass, also with messages still queued because their recipient
-    /// can't be reached. Those go with a later flush.
-    ///
-    /// For a host that sends apart ([`Paykit::send_apart`]) it asks no contact's Homeserver: a
-    /// message to a contact that has to be looked up first, or that has a [`crate::Sending`]
-    /// already, is left to [`Paykit::take_sendings`]. `false` then says that every other
-    /// message was tried; those left may still be on their way.
+    /// Call it before the app stops reading, as when it goes to the background: once nothing
+    /// is left to send, the cursor move the reads deferred goes too (Dispatch spec 8.2).
     ///
     /// # Errors
     ///
     /// The client's errors.
-    pub async fn flush(&mut self) -> Result<bool> {
+    pub async fn flush(&mut self) -> Result<()> {
         let _delivery = self.delivery_operation();
         self.lists_read_this_pass = false;
         // A flush is a pass of its own, with or without a read.
@@ -2554,11 +2538,12 @@ impl Paykit {
             let summary = on_heap(|| self.receive(None)).await?;
             self.remember_read(summary);
         }
-        let more = self.send_outbox().await?.more;
+        self.send_outbox().await?;
         // Flushing can settle a kept deletion. Its signed reply can leave only
         // once Paykit has verified the applied operation and its service result.
         on_heap(|| self.recover_pending_replies()).await?;
-        Ok(more)
+        self.sends.moves_cursor = true;
+        self.move_cursor().await
     }
 }
 
