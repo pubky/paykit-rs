@@ -1331,20 +1331,33 @@ async fn deleted_unopened(
 /// reads only the delete.
 pub(crate) async fn written_and_deleted(w: &World, shop: &mut Paykit, natural: &[u8]) {
     let target = target(Collection::PayeeActivity, natural);
-    let key = shop.app().record_key(&target).unwrap();
+    write_then_delete(&w.bob, shop, &target, natural);
+    shop.receive(None).await.unwrap();
+    assert_eq!(held(shop, &target).await.content, RecordContent::Deleted);
+}
+
+/// Another own app of `signer` writes the record `target` at `natural`, and deletes it. `app`,
+/// which names the record, reads neither.
+pub(crate) fn write_then_delete(
+    signer: &TestSigner,
+    app: &Paykit,
+    target: &RecordTarget,
+    natural: &[u8],
+) {
+    let key = app.app().record_key(target).unwrap();
     let read_scope = target.collection.policy.read_scope.as_str();
-    let mover = w.bob.identity().app_keys("mover");
-    w.bob
+    let mover = signer.identity().app_keys("mover");
+    signer
         .register_app(&mover, &AppSpec::new(&[read_scope]))
         .unwrap();
-    let collection = shop.app().collection_id(&target.collection.name);
-    let epoch = shop.app().data_epoch();
-    let scope_key = shop.app().scope_key(epoch, read_scope).unwrap();
-    let blinded_key = shop.app().naming_key().record_blind(&collection, natural);
+    let collection = app.app().collection_id(&target.collection.name);
+    let epoch = app.app().data_epoch();
+    let scope_key = app.app().scope_key(epoch, read_scope).unwrap();
+    let blinded_key = app.app().naming_key().record_blind(&collection, natural);
     for value in [b"{}".as_slice(), &[]] {
-        let own = shop.identity();
+        let own = app.identity();
         let sealed = SealedValue::seal(&scope_key, &own, epoch, read_scope, &key, value);
-        let current = w.bob.dispatch().record(&key);
+        let current = signer.dispatch().record(&key);
         let put = OpKind::RecordPut(RecordPut {
             key,
             collection,
@@ -1353,10 +1366,8 @@ pub(crate) async fn written_and_deleted(w: &World, shop: &mut Paykit, natural: &
             value_sealed: sealed.unwrap(),
             id_inputs: IdInputs { blinded_key },
         });
-        w.bob.dispatch().app_op(&mover, put).unwrap();
+        signer.dispatch().app_op(&mover, put).unwrap();
     }
-    shop.receive(None).await.unwrap();
-    assert_eq!(held(shop, &target).await.content, RecordContent::Deleted);
 }
 
 /// `signer` gives `app` the keys of its data epochs from `first` on.

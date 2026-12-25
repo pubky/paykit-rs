@@ -588,7 +588,7 @@ pub(crate) fn history_for_list_in_cx(
     let created_at = list.message().created_at_ms;
     let recovery_from = continuity.recovery_from;
     let absent =
-        crate::history::step_absent(cx, &target, held.as_ref(), created_at, recovery_from)?;
+        crate::history::step_absent(cx, &target, held.as_ref(), created_at, recovery_from, None)?;
     let told = match absent {
         Absent::Untold => ListHistory::Untold,
         absent if absent.outdates_a_list() => return Ok(ListHistory::Missing),
@@ -835,7 +835,7 @@ impl Paykit {
             .shared_record(&self.app.record_key(&target)?)
             .await?;
         let absent = self
-            .absent(&target, held.as_ref(), list.message().created_at_ms)
+            .absent(&target, held.as_ref(), list.message().created_at_ms, None)
             .await?;
         if absent.outdates_a_list() {
             return Ok(false);

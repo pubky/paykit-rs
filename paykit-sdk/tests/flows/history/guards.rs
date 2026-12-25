@@ -10,7 +10,7 @@ use super::format::Side;
 use super::mover::{json, Mover, MOVES_AFTER_MS};
 use super::payee::credits;
 use super::payer::renew_shop;
-use super::periods::{proof_of, record};
+use super::periods::{moves, proof_of, record};
 use super::{by_hand, day_0, idle, payments, read, works, Folder, NoFolder, Sent, MONTH_MS};
 use crate::common::World;
 use crate::credit_once::selling;
@@ -78,12 +78,13 @@ async fn test_history_unwritten_rejection_refuses_the_payment() {
     unwritten_stop_refuses_the_payment(false, "response", Refusal::Rejected).await;
 }
 
-/// February was paid and moved, so the shop's side has a history. No file lists January, which
-/// never had a record: the shop sends its details, and none for February. Where the Homeserver was
-/// set back to before the move, nothing lists February either, and no app sends details of it.
+/// February was paid and moved, so the shop's side has a history. January never had a record, and
+/// that of its request doesn't note it: the shop sends its details, and none for February. So it
+/// is where an app of a later version moved February without a note, and where the Homeserver was
+/// set back to before the move.
 #[tokio::test]
-async fn test_history_unlisted_period_takes_details() {
-    for set_back in [false, true] {
+async fn test_history_period_without_a_note_takes_details() {
+    for (noted, set_back) in [(true, false), (true, true), (false, false), (false, true)] {
         let (w, mut shop, mut wallet) = day_0().await;
         let (request, sale) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
         let mover = Mover::join(&w, &w.bob, "mover", Side::Payee(None), &shop);
@@ -93,7 +94,10 @@ async fn test_history_unlisted_period_takes_details() {
         read(&mut shop).await;
         credits(&mut shop, &paid.0).await;
         w.clock.set_ms(february().ends_at + MOVES_AFTER_MS);
-        mover.run(&[paid]);
+        match noted {
+            true => moves(&mover, &request, february()),
+            false => mover.run(&[paid]),
+        }
         if set_back {
             mover.set_back(None);
         }
@@ -108,11 +112,11 @@ async fn test_history_unlisted_period_takes_details() {
         for app in [&mut shop, &mut till] {
             let again = details(february(), "lnbc2invoice", until);
             let again = app.send_period_details(&sale, again).await;
-            assert!(again.is_err(), "{set_back}: {again:?}");
+            assert!(again.is_err(), "{noted} {set_back}: {again:?}");
         }
         let first = details(january(), "lnbc3invoice", until);
         let first = till.send_period_details(&sale, first).await;
-        assert_eq!(first.is_ok(), !set_back, "{first:?}");
+        assert!(first.is_ok(), "{noted} {set_back}: {first:?}");
     }
 }
 

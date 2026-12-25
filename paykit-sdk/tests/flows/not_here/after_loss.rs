@@ -22,6 +22,7 @@ use crate::credit_once::selling;
 use crate::history::idle;
 use crate::over_a_delete::credited_by_hand;
 use crate::paid_after_failure::{handed_off_with, undated};
+use crate::paid_periods::{notes, Side};
 use crate::period_payments::{by_policy, by_user, february, january, march, monthly};
 use crate::provider_loss::{declare_loss, doubt_of, executions, follow_loss, kept_loss, restored};
 use crate::stored::kept;
@@ -138,8 +139,14 @@ async fn test_not_here_after_loss_later_requests_are_in_no_doubt() {
 
 #[tokio::test]
 async fn test_not_here_after_loss_payee_keeps_the_proof_of_an_old_period() {
-    // The shop is alice's here, and hers is the loss. January is old, February isn't.
-    for (period, by_hand) in [(january(), true), (february(), false)] {
+    // The shop is alice's here, and hers is the loss. January is old, February isn't. Its request's
+    // record may be an older copy at the new service, so one without a note says nothing, and one
+    // with it that January was credited.
+    for (period, noted, by_hand) in [
+        (january(), false, true),
+        (january(), true, false),
+        (february(), false, false),
+    ] {
         let w = World::new();
         let mut shop = w.join(&w.alice, "shop", selling()).await;
         let pays = AppScopes::new().pay().build().unwrap();
@@ -150,6 +157,9 @@ async fn test_not_here_after_loss_payee_keeps_the_proof_of_an_old_period() {
         wallet.receive(None).await.unwrap();
         wallet.accept_subscription(&request).await.unwrap();
         shop.receive(None).await.unwrap();
+        if noted {
+            notes(&mut shop, Side::Payee, &request, &[period]).await;
+        }
         w.clock.set_ms(period.ends_at + 60_000);
         declare_loss(&w);
         follow_loss(&mut shop).await;
@@ -163,9 +173,11 @@ async fn test_not_here_after_loss_payee_keeps_the_proof_of_an_old_period() {
             shop.receive(None).await.unwrap();
             assert_eq!(kept(&shop, "pr/").await.len(), usize::from(by_hand));
         }
+        let shown = shop.payee_activity().await.unwrap()[0].periods[0].clone();
+        assert!(shown.paid);
+        assert_eq!((shown.credited, shown.record_unread), (noted, noted));
         if by_hand {
-            let record = shop.payee_activity().await.unwrap()[0].periods[0].record;
-            credited_by_hand(&mut shop, &record).await;
+            credited_by_hand(&mut shop, &shown.record).await;
             assert!(kept(&shop, "pr/").await.is_empty());
         }
     }

@@ -18,7 +18,7 @@ use pubky_dispatch_client::app::{
 };
 
 use super::join::join;
-use super::{occurrence_date, occurrence_target, takes_from_files};
+use super::{occurrence_date, occurrence_target, request_decides, takes_from_files};
 use crate::activity::ActivityTarget;
 use crate::error::{Refusal, Result};
 use crate::heap::on_heap;
@@ -299,19 +299,23 @@ impl Paykit {
     /// `period` (Paykit spec 6.1, "Not here" and "Here counts"), if it may have been moved for a
     /// payment by hand. After a provider loss also one from before the end of its window, whose
     /// copy at the new service may be an older one. The request's own record of a recurring
-    /// request never moves, so none is looked up (Paykit spec 6.1, "Which records move").
+    /// request never moves, so none is looked up (Paykit spec 6.1, "Which records move"), nor is a
+    /// Billing Period that one decides for ([`request_decides`]).
     async fn before_paying(
         &self,
         request: &RequestRef,
         period: Option<PeriodRef>,
     ) -> Result<Option<(ActivityTarget, Wanted)>> {
-        let Some(parent) = self.held_activity(&request.record()).await? else {
+        let at = request.record();
+        let parent_held = self.app.shared_record(&self.activity_key(&at)?).await?;
+        let Some(parent) = self.read_activity(&at, parent_held.as_ref()) else {
             return Ok(None);
         };
         let Some((stored, body)) = request_of(&parent) else {
             return Ok(None);
         };
-        if body.is_recurring() && period.is_none() {
+        let noted = |period: PeriodRef| parent.paid_periods.notes(period.start_secs());
+        if body.is_recurring() && period.is_none_or(noted) {
             return Ok(None);
         }
         let target = occurrence_target(stored, period);
@@ -319,8 +323,17 @@ impl Paykit {
         let read = self.read_activity(&target, held.as_ref());
         let date = occurrence_date(stored, period)?;
         let manual_only = read.as_ref().map(|read| read.manual_only);
+        let by_note =
+            period.and_then(|_| request_decides(&parent, parent_held.as_ref(), held.as_ref()));
         let may_be_moved = self
-            .record_may_be_moved(stored, period, held.as_ref(), manual_only, Initiator::User)
+            .record_may_be_moved(
+                stored,
+                period,
+                held.as_ref(),
+                manual_only,
+                Initiator::User,
+                by_note,
+            )
             .await?;
         if !may_be_moved && (read.is_none() || !self.before_a_loss_and_old(date).await?) {
             return Ok(None);

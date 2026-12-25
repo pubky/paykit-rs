@@ -9,6 +9,10 @@
 
 use std::sync::Arc;
 
+use paykit_lib::bodies::PaymentRequest;
+use paykit_lib::periods::PeriodRef;
+use paykit_lib::records::{ActivityRecord, ActivitySide};
+use paykit_lib::Body;
 use paykit_sdk::Paykit;
 use pubky_dispatch_client::app::RecordTarget;
 use pubky_dispatch_client::testing::{
@@ -395,6 +399,29 @@ impl Mover {
     pub(super) fn overwrite(&self, target: &RecordTarget, value: &[u8]) {
         let version = self.version(&self.key_of(target));
         self.submit(target, version, value).unwrap();
+    }
+
+    /// Note `paid` in the record at `natural` of the request whose Billing Periods they are, as an
+    /// app does before it moves the record of one.
+    pub(super) fn note(&self, natural: &[u8], paid: &[PeriodRef]) {
+        let of = match self.side {
+            Side::Payer => ActivitySide::Payer,
+            Side::Payee(_) => ActivitySide::Payee,
+        };
+        let value = self.value(&self.key(natural)).unwrap();
+        let mut record = ActivityRecord::read(&value, &self.own, of).unwrap();
+        let request = record.request.as_ref().unwrap().body().clone();
+        let Body::PaymentRequest(PaymentRequest {
+            recurrence: Some(recurrence),
+            ..
+        }) = request
+        else {
+            panic!("{request:?}");
+        };
+        for period in paid {
+            assert!(record.paid_periods.add(&recurrence, period.start_secs()));
+        }
+        self.overwrite(&self.side.record(natural), &record.to_json().unwrap());
     }
 
     /// Write the record at `key` again as it is.
