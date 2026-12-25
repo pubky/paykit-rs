@@ -2794,8 +2794,10 @@ impl Paykit {
         if kept.is_empty() || self.side_unlisted(crate::hold::RecordSide::Payer).await? {
             return Ok(());
         }
+        // Only held copies are read here. No Dispatch read can add a report between answers.
+        let mut reports = crate::divergent::WaitingReports::default();
         for (rest, answer) in kept {
-            if self.answer_settled(&answer.request()).await? {
+            if self.answer_settled(&answer.request(), &mut reports).await? {
                 self.local_delete(&format!("{}{rest}", key::ANSWERS_NOT_RECORDED))
                     .await?;
             }
@@ -2810,7 +2812,11 @@ impl Paykit {
     /// it was seen so, settles none either way: its upload may hold the request still open
     /// (Paykit spec 6). After a provider loss another own app may still upload a record that is
     /// only absent: a delete alone shows it gone then.
-    async fn answer_settled(&mut self, request: &RequestRef) -> Result<bool> {
+    async fn answer_settled(
+        &mut self,
+        request: &RequestRef,
+        reports: &mut crate::divergent::WaitingReports,
+    ) -> Result<bool> {
         let target = request.record();
         let lost = self.lost_a_provider();
         let settled = match self.request_as_read(&target).await? {
@@ -2830,7 +2836,7 @@ impl Paykit {
             return Ok(false);
         }
         let key = self.activity_key(&target)?;
-        Ok(!self.pause_at(&key).await?.blocks_automatic())
+        Ok(!reports.pause_at(self, &key).await?.blocks_automatic())
     }
 
     /// Whether the payer's records hold `request` no more: this app's copy, which lacks none

@@ -590,6 +590,43 @@ impl Pause {
     }
 }
 
+/// Reports for one pass over local records (Paykit spec 6). A Dispatch read can
+/// bring another report, so a pass ends before any such read.
+#[derive(Default)]
+pub(crate) struct WaitingReports {
+    by_record: Option<std::collections::HashMap<[u8; 32], Vec<EventId>>>,
+}
+
+impl WaitingReports {
+    /// Read once at the first judgment. Keep each record's reports in order,
+    /// in their own commits, only when the pass reaches that record.
+    async fn take_for(&mut self, wallet: &mut Paykit, record: &[u8; 32]) -> Result<()> {
+        if self.by_record.is_none() {
+            let mut reports = std::collections::HashMap::<_, Vec<_>>::new();
+            for (key, event) in wallet.waiting_reports().await? {
+                reports.entry(key).or_default().push(event);
+            }
+            self.by_record = Some(reports);
+        }
+        if let Some(events) = self.by_record.as_mut().and_then(|all| all.remove(record)) {
+            for event in events {
+                wallet.take_divergent_event(record, &event).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Paykit::pause_at`] within this pass, using the current held view.
+    pub(crate) async fn pause_at(
+        &mut self,
+        wallet: &mut Paykit,
+        record: &[u8; 32],
+    ) -> Result<Pause> {
+        self.take_for(wallet, record).await?;
+        wallet.pause_by_held(record).await
+    }
+}
+
 /// The collections whose records the load's sweep and [`Paykit::divergent_records`] look at:
 /// every collection of Paykit's (`Collection::ALL`), `allowance_ledgers` included (Paykit
 /// spec 6), but `block_floor`, whose divergence is kept and rewritten rather than paused for
@@ -1730,10 +1767,12 @@ impl Paykit {
     /// that is damaged is found when it is used.
     pub(crate) async fn sweep_divergent(&mut self) -> Result<()> {
         Box::pin(self.keep_held_floor()).await?;
+        let mut reports = WaitingReports::default();
         for collection in divergent_collections() {
             for held in self.app.records_needing_care(collection).await? {
                 if held.divergent {
-                    self.pause_of(&held).await?;
+                    reports.take_for(self, &held.key).await?;
+                    self.pause_by_view(&held).await?;
                 }
             }
         }
@@ -1820,13 +1859,17 @@ impl Paykit {
             .await?;
         let mut left = values.len();
         let mut proofs = Vec::new();
+        let mut reports = WaitingReports::default();
         for (rest, value) in values {
             if value.settlement.is_none() {
                 continue;
             }
             let held = self.app.shared_record(&value.record).await?;
             if crate::receive::holds_activity(held.as_ref())
-                || self.pause_at(&value.record).await?.kept_writes_wait()
+                || reports
+                    .pause_at(self, &value.record)
+                    .await?
+                    .kept_writes_wait()
                 || self.side_unlisted(crate::hold::RecordSide::Payee).await?
             {
                 continue;

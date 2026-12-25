@@ -740,6 +740,7 @@ pub fn store() -> Arc<dyn StateStore> {
 #[derive(Default)]
 pub struct FailingRecordReads {
     inner: MemoryStore,
+    duty_scans: std::sync::atomic::AtomicUsize,
     armed: std::sync::atomic::AtomicBool,
     /// Once set, the read of a held record that brings it to 1 fails, alone.
     countdown: std::sync::atomic::AtomicU64,
@@ -764,6 +765,12 @@ pub struct FailingRecordReads {
 }
 
 impl FailingRecordReads {
+    /// Full listings of duty events started since the last count.
+    pub fn take_duty_scans(&self) -> usize {
+        self.duty_scans
+            .swap(0, std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn limit_next_record(&self, key: &[u8; 32]) {
         *self.limited_key.lock().unwrap() =
             Some(format!("rec/{}", pubky_dispatch_core::enc::b64(key)));
@@ -903,6 +910,10 @@ impl StateStore for FailingRecordReads {
         limit: u32,
     ) -> Result<Vec<pubky_dispatch_client::store::KeyValue>, pubky_dispatch_client::error::StoreError>
     {
+        if prefix == b"duty/" && after.is_none() {
+            self.duty_scans
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         // The client lists a collection's records by their index (`recc/`), and all of them
         // by their own keys (`rec/`).
         if (prefix.starts_with(b"recc/") || prefix.starts_with(b"rec/"))

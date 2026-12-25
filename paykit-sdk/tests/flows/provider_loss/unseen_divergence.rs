@@ -28,7 +28,9 @@ use pubky_dispatch_core::enc::b64;
 use super::billing_periods::{into, pay_over_the_doubt, with_allowances_on};
 use super::floor_rewrite::{accepted_allowance, allowance, past_the_loss};
 use super::{declare_loss, follow_loss, request_target, NEXT_SECRET};
-use crate::common::{btc, draft, request_from, sign_again, store, World, HOUR_MS};
+use crate::common::{
+    btc, draft, request_from, sign_again, store, FailingRecordReads, World, HOUR_MS,
+};
 use crate::divergent::{confirm, refused_records, set_divergent, shown_paused};
 use crate::period_payments::{
     by_policy, by_user, details, february, january, monthly, natural_target, period_natural,
@@ -722,6 +724,64 @@ async fn test_unseen_divergence_list_read_once_before_the_attempt() {
     assert_eq!(log[..attempt].iter().filter(read).count(), 1, "{log:?}");
 }
 
+/// The client saw each divergence, then stopped before Paykit took the reports.
+async fn duty_scans_at_load(count: usize) -> usize {
+    let w = World::new();
+    let disk = Arc::new(FailingRecordReads::default());
+    let mut wallet = w.wallet_on("wallet", disk.clone()).await;
+    let mut shop = w.shop().await;
+    let mut targets = Vec::new();
+    for _ in 0..count {
+        let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+        targets.push(request_target(&request));
+    }
+    wallet.receive(None).await.unwrap();
+    w.clock.advance_ms(60_000);
+    let service = declare_loss(&w);
+    follow_loss(&mut wallet).await;
+    let mut records = Vec::new();
+    for target in targets {
+        let key = wallet.app().record_key(&target).unwrap();
+        service.make_divergent([0x5a; 16], key, [7; 32]).unwrap();
+        wallet.app_mut().read_record_fresh(&target).await.unwrap();
+        assert!(
+            wallet
+                .app()
+                .shared_record(&key)
+                .await
+                .unwrap()
+                .unwrap()
+                .divergent
+        );
+        records.push(key);
+    }
+    let id = wallet.app_id();
+    drop(wallet);
+    disk.take_duty_scans();
+    let wallet = w
+        .load_on_clock(&w.alice, disk.clone(), id, w.clock.clone())
+        .await;
+    let scans = disk.take_duty_scans();
+    // A divergent view alone would show a pause. Each mark must also have taken its report.
+    let marks = wallet.app().protocol_scan("paykit", b"dv/").await.unwrap();
+    assert_eq!(marks.len(), count);
+    for (_, value) in marks {
+        let mark: serde_json::Value = serde_json::from_slice(&value).unwrap();
+        assert!(mark["d"]["event"].is_string());
+    }
+    for key in records {
+        assert!(shown_paused(&wallet, &key).await);
+    }
+    scans
+}
+
+#[tokio::test]
+async fn test_load_lists_duty_events_a_fixed_number_of_times() {
+    let scans = duty_scans_at_load(3).await;
+    assert!(scans > 0);
+    assert_eq!(duty_scans_at_load(6).await, scans);
+}
+
 /// A subscription bob's shop asks for after a provider loss, which the wallet has read, with
 /// the wallet's record of it.
 async fn asked_to_subscribe() -> (Arc<ScriptedDispatch>, Paykit, Paykit, RequestRef, [u8; 32]) {
@@ -764,11 +824,25 @@ async fn test_unseen_divergence_stops_a_subscription_accepted_by_hand() {
 
 #[tokio::test]
 async fn test_unseen_divergence_subscription_no_app_uploaded_is_accepted_by_hand() {
-    // The new service doesn't hold the request's record: nothing there can be divergent, and
-    // the acceptance writes the record again.
-    let (service, mut wallet, mut shop, request, record) = asked_to_subscribe().await;
-    service.drop_record(&record).unwrap();
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = requested(&w, &mut shop, &mut wallet, monthly()).await;
+    let record = wallet.app().record_key(&request_target(&request)).unwrap();
+    assert!(w.alice.dispatch().record(&record).is_some());
+    w.clock.advance_ms(60_000);
+    let service = declare_loss(&w);
+    // The only app's evidence upload is refused. Recovery goes on (Dispatch spec 12.6).
+    service.fail_next(Fault::Error {
+        path: "/recovery/upload".into(),
+        code: pubky_dispatch_core::http::ErrorCode::Conflict,
+        current: serde_json::json!({}),
+    });
+    follow_loss(&mut wallet).await;
+    assert!(wallet.app().shared_record(&record).await.unwrap().is_some());
+    assert!(service.record(&record).is_none());
     wallet.accept_subscription(&request).await.unwrap();
+    assert!(service.record(&record).is_some());
     assert!(accepted_at(&mut shop).await);
 }
 
