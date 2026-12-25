@@ -8,7 +8,7 @@ use crate::error::{
     SWAP_QUOTE_UNANSWERED,
 };
 use crate::relay::RelayClient;
-use crate::swap::{funding_time_bounded, other_identity, reconciling, refuse_blocked, runs_swap};
+use crate::swap::{other_identity, quote_bounded, reconciling, refuse_blocked, runs_swap};
 use crate::{NativeWallet, WalletError};
 use paykit_sdk::{Paykit, PaykitError, Refusal as PaykitRefusal, IDENTITY_GRACE_MS};
 use pubky_dispatch_client::app::{
@@ -45,15 +45,6 @@ const QUOTE_LIFETIME_S: u64 = 300;
 
 /// The most bytes a quote frame takes (`specs/swap/spec.md` Section 4.2 step 0).
 const MAX_FRAME: usize = swap_protocol::frame::MAX_FRAME;
-
-/// Blocks a reverse swap leaves between the lockup's expected confirmation and the last height
-/// a first claim is broadcast at, and those that height is before the timeout
-/// (`specs/swap/spec.md` Section 5, Timeout and confirmation bounds; Section 7.1, Abort).
-const REVERSE_CLAIM_BLOCKS: u64 = 36 + 6;
-
-/// Blocks a submarine swap leaves between the lockup's expected confirmation and its timeout
-/// (`specs/swap/spec.md` Section 5, Timeout and confirmation bounds).
-const SUBMARINE_BLOCKS: u64 = 102;
 
 /// The networks an offer names (`specs/swap/spec.md` Section 3).
 const NETWORKS: [&str; 4] = ["bitcoin", "testnet", "signet", "regtest"];
@@ -288,19 +279,6 @@ fn without_invite(frame: &[u8]) -> Option<Vec<u8>> {
         .collect();
     let (before, after) = (frame.get(..=open)?, frame.get(close..)?);
     Some([before, &kept.join(&b','), space, after].concat())
-}
-
-/// The quote's bounds that need the lockup's expected confirmation, counted from the contract's
-/// height (Section 5, Timeout and confirmation bounds).
-fn leaves_time(quote: &Quote) -> bool {
-    let after_lockup = match quote.dir {
-        Dir::Reverse => REVERSE_CLAIM_BLOCKS,
-        Dir::Submarine => SUBMARINE_BLOCKS,
-    };
-    quote
-        .required_confirmations
-        .checked_add(after_lockup)
-        .is_some_and(|needed| needed <= quote.htlc_timeout_blocks)
 }
 
 fn now_ms(app: &Paykit) -> u64 {
@@ -688,12 +666,10 @@ impl NativeWallet {
         let now_s = now / 1000;
         let created_at = checked.message.created_at_ms;
         if quote.check_answers(rfq).is_err()
-            || quote.check_bounds().is_err()
-            || !leaves_time(&quote)
+            || !quote_bounded(&quote)
             || quote.valid_until <= now_s
             || created_at.abs_diff(now) > CLOCK_TOLERANCE_MS
             || quote.valid_until > (created_at / 1000).saturating_add(QUOTE_LIFETIME_S)
-            || !funding_time_bounded(&quote)
         {
             return Err(unusable());
         }

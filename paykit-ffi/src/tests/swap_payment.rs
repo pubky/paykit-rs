@@ -2438,12 +2438,17 @@ fn test_swap_payment_opens_only_what_the_quote_delivers() {
         assert!(invalid(buyer.commit("AAAAAAAAAAAAAAAAAAAAAA").await));
         assert!(buyer.wallet.payments().await?.is_empty());
 
-        // Nor is one opened for a quote whose funding time is out of bounds, however it came.
+        // Nor is one opened for a quote out of bounds, however it came: its funding time, or too
+        // many confirmations to leave the claim its blocks.
         let owner = world.identity("buyer")?.public();
         let now_ms = world.now_ms();
-        for funds_s in [0, 144 * 600 + 1] {
+        for (member, value) in [
+            ("fund_within_secs", 0),
+            ("fund_within_secs", 144 * 600 + 1),
+            ("required_confirmations", 144 - 42 + 1),
+        ] {
             let mut body = quote(Dir::Reverse, (now_ms + VALID_MS) / 1000);
-            body["fund_within_secs"] = json!(funds_s);
+            body[member] = json!(value);
             let other = record_with(&buyer.wallet, buyer.provider, owner, now_ms, body).await?;
             let other: Value = serde_json::from_str(&other)?;
             let frame = other["quote"].as_str().ok_or("quote")?.to_owned();

@@ -36,6 +36,15 @@ const WRITE_ROUNDS: usize = 8;
 /// Seconds a block takes on average.
 const BLOCK_S: u64 = 600;
 
+/// Blocks a reverse swap leaves between the lockup's expected confirmation and the last height
+/// a first claim is broadcast at, and those that height is before the timeout
+/// (`specs/swap/spec.md` Section 5, Timeout and confirmation bounds; Section 7.1, Abort).
+const REVERSE_CLAIM_BLOCKS: u64 = 36 + 6;
+
+/// Blocks a submarine swap leaves between the lockup's expected confirmation and its timeout
+/// (`specs/swap/spec.md` Section 5, Timeout and confirmation bounds).
+const SUBMARINE_BLOCKS: u64 = 102;
+
 /// A swap message these bindings queued.
 #[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
 pub struct SwapSent {
@@ -1422,13 +1431,30 @@ pub(crate) fn quote_of(frame: &str) -> Option<Chained<Quote>> {
         return None;
     }
     let quote = Chained::<Quote>::parse(&unb64(&doc.message).ok()?).ok()?;
-    quote.body.check_bounds().ok()?;
-    funding_time_bounded(&quote.body).then_some(quote)
+    quote_bounded(&quote.body).then_some(quote)
+}
+
+/// Whether the quote keeps the bounds of Section 5 that it alone shows.
+pub(crate) fn quote_bounded(quote: &Quote) -> bool {
+    quote.check_bounds().is_ok() && leaves_time(quote) && funding_time_bounded(quote)
+}
+
+/// The quote's bounds that need the lockup's expected confirmation, counted from the contract's
+/// height (Section 5, Timeout and confirmation bounds).
+fn leaves_time(quote: &Quote) -> bool {
+    let after_lockup = match quote.dir {
+        Dir::Reverse => REVERSE_CLAIM_BLOCKS,
+        Dir::Submarine => SUBMARINE_BLOCKS,
+    };
+    quote
+        .required_confirmations
+        .checked_add(after_lockup)
+        .is_some_and(|needed| needed <= quote.htlc_timeout_blocks)
 }
 
 /// Whether the quote's `fund_within_secs` is within its bounds: nothing is funded within no
 /// time, nor once the contract has timed out (Section 5, Bounds of `fund_within_secs`).
-pub(crate) fn funding_time_bounded(quote: &Quote) -> bool {
+fn funding_time_bounded(quote: &Quote) -> bool {
     (1..=quote.htlc_timeout_blocks.saturating_mul(BLOCK_S)).contains(&quote.fund_within_secs)
 }
 
