@@ -2850,13 +2850,13 @@ async fn test_one_time_rejection_while_the_records_are_not_listed_refused_as_not
         code: pubky_dispatch_core::http::ErrorCode::Unavailable,
         current: serde_json::Value::Null,
     };
-    // The client lists right after the item, the wallet's three collections, before Paykit's
+    // The client lists right after the item, the wallet's four collections, before Paykit's
     // own listing at the end of the receive, which fails.
     w.alice
         .dispatch()
         .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
             path: "records?collection".into(),
-            after: 3,
+            after: 4,
         });
     assert!(wallet
         .receive(None)
@@ -3344,13 +3344,13 @@ async fn test_one_time_cancellation_of_a_request_missing_from_a_copy_not_listed_
     w.alice.dispatch().push_missed(1, now - 1_000, now);
     let hash = [7; 32];
     let cancellation = cancel_to(&w, &[wallet.app_id()], hash);
-    // The client lists right after the item, the wallet's three collections, before Paykit's
+    // The client lists right after the item, the wallet's four collections, before Paykit's
     // own listing at the end of the receive, which fails.
     w.alice
         .dispatch()
         .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
             path: "records?collection".into(),
-            after: 3,
+            after: 4,
         });
     let got = wallet.receive(None).await.unwrap();
     assert!(got.records_unlisted.is_some(), "{got:?}");

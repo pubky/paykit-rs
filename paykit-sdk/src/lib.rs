@@ -69,6 +69,7 @@ mod extensions;
 mod feed_reads;
 mod floor;
 mod heap;
+mod history;
 mod hold;
 mod journal;
 mod loss;

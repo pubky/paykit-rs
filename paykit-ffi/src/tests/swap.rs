@@ -2,6 +2,7 @@
 
 use super::{
     method::Account,
+    periods::receive,
     public::sign_again,
     reconcile::{finish, finish_with_swap},
     signer,
@@ -134,7 +135,7 @@ async fn wallet_on(
         .accept_approval(reference.clone(), approved.identity, approved.claim)
         .await?;
     let wallet = wallet_host.complete_enrollment(reference).await?;
-    wallet.receive_and_look_up().await?;
+    receive(&wallet).await?;
     // The store lives as long as the test's world.
     std::mem::forget(root);
     Ok((wallet, id.public()))
@@ -1848,7 +1849,7 @@ async fn restored_swap_wallet(
     let restored_host = host(world, dir.path(), account);
     let restored = restored_host.restore(app_id, backup).await?;
     for _ in 0..4 {
-        restored.receive_and_look_up().await?;
+        receive(&restored).await?;
         let behind = restored
             .with_wallet(|app| Box::pin(async move { Ok(app.app().chain_gap()) }))
             .await?;
@@ -1983,7 +1984,7 @@ async fn finishes_across_a_reopen(world: &World, swap_first: bool) -> TestResult
     let reopened = restored_host.load(app_id).await?;
     assert!(reopened.restore_state().await?.reconciling);
     if !swap_first {
-        reopened.receive_and_look_up().await?;
+        receive(&reopened).await?;
         assert!(matches!(
             reopened.finish_swap_reconciliation().await?,
             ReconciliationFinish::Done { .. }
@@ -2303,7 +2304,7 @@ async fn settled_after(world: &World, change: fn(&mut Value), case: Case) -> Res
     restored_host.transport = before.clone();
     let restored_host = Arc::new(restored_host);
     let restored = restored_host.restore(app_id, backup).await?;
-    restored.receive_and_look_up().await?;
+    receive(&restored).await?;
     assert!(swap_queue(&restored).await?.0.contains(&sent.msg_id));
     if case.blocked {
         restored.block(provider.into()).await?;
@@ -2659,7 +2660,7 @@ fn test_swap_wallet_paused_with_a_queued_commit_still_loads() {
         };
         let enrolled = enrolled_wallet(world, root.path(), account, scopes, None);
         let (wallet_host, wallet, app_id, _signer) = Box::pin(enrolled).await?;
-        wallet.receive_and_look_up().await?;
+        receive(&wallet).await?;
         let backup = wallet.backup().await?;
         let provider = world.identity("provider")?.public();
         let commit = wallet
@@ -2678,8 +2679,13 @@ fn test_swap_wallet_paused_with_a_queued_commit_still_loads() {
         let copy = host(world, other.path(), account)
             .restore(app_id.clone(), backup)
             .await?;
-        while copy.receive_and_look_up().await?.more {}
-        assert!(wallet.receive_and_look_up().await?.stopped);
+        receive(&copy).await?;
+        // It lists its records first, over more than one read.
+        let mut report = wallet.receive_and_look_up().await?;
+        while report.more {
+            report = wallet.receive_and_look_up().await?;
+        }
+        assert!(report.stopped);
         wallet.shutdown().await?;
 
         let paused = wallet_host.load(app_id).await?;
@@ -3081,6 +3087,7 @@ async fn asking_on_a_failing_store(
         ..Default::default()
     };
     let (host, wallet, ..) = Box::pin(enrolled_wallet(world, root, account, scopes, None)).await?;
+    receive(&wallet).await?;
     let mut sent = Vec::new();
     for provider in providers {
         signer::serving(world, provider).await?;
@@ -3133,7 +3140,14 @@ fn test_swap_request_left_unheld_is_held_before_payments_resume() {
 #[test]
 fn test_swap_request_left_unheld_is_held_before_a_reconcile() {
     run(Backend::Scripted, async |world: &World| {
-        left_unheld(world, async |wallet| wallet.reconcile().await.map(drop)).await
+        left_unheld(world, async |wallet| loop {
+            // Called again while it goes on listing the records.
+            match wallet.reconcile().await {
+                Err(WalletError::RetryLater { failure }) if failure.code == "records_unlisted" => {}
+                done => return done.map(drop),
+            }
+        })
+        .await
     });
 }
 

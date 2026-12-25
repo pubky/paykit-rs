@@ -124,16 +124,16 @@ pub enum Refusal {
     /// refuses it, and [`crate::Paykit::pay_period`] pays it.
     #[error("Paykit spec 8.2: a recurring request is paid per Billing Period")]
     Recurring,
-    /// Whether this payment is credited already to another occurrence of the payer's can't
-    /// be told now: a record of the payee's the app holds can't be opened, or its copy of
-    /// them may lack records; or the settlement's bucket, as the Dispatch shows it, doesn't
-    /// say. One payment credits one occurrence, so nothing is credited or receipted. Tried
-    /// again once that clears; or credited when the user, shown that it may be credited
-    /// already, confirms ([`crate::ReceiptDetails::with_maybe_credited_confirmed`]). Never
-    /// for a bucket the app couldn't read for now, which is [`Refusal::DispatchUnavailable`].
-    #[error(
-        "Paykit spec 8.4: whether this payment is credited to another occurrence can't be told now"
-    )]
+    /// Whether this payment is credited already can't be told now. It may be credited to
+    /// another occurrence of the payer's: a record of the payee's the app holds can't be
+    /// opened, or its copy of them may lack records; or the settlement's bucket, as the
+    /// Dispatch shows it, doesn't say. Or its own record may have been moved to the Homeserver,
+    /// credited (Paykit spec 6.1, "A late message or payment"). One payment is credited once, so
+    /// nothing is credited or receipted. Tried again once that clears; or credited when the
+    /// user, shown that it may be credited already, confirms
+    /// ([`crate::ReceiptDetails::with_maybe_credited_confirmed`]). Never for a bucket the app
+    /// couldn't read for now, which is [`Refusal::DispatchUnavailable`].
+    #[error("Paykit spec 8.4: whether this payment is credited already can't be told now")]
     MaybeCredited,
     /// The payment method verified the payment, but its verified payment time, `paid_at_ms`,
     /// lies outside what the occurrence allows: before the request's time less the method's
