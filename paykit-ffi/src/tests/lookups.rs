@@ -14,7 +14,7 @@ use crate::{
 };
 use paykit_sdk::{AppScopes, PayOutcome, Paykit, RequestRef, LISTS_REFRESH_MS};
 use pubky_dispatch_client::{
-    app::{AppConfig, AppEvent, HomeserverReader, DOC_CACHE_MS},
+    app::{AppConfig, AppEvent, HomeserverReader, DOC_CACHE_MS, PEERS_ASKED_AT_ONCE},
     transport::{BoxFuture, TransportError},
 };
 use pubky_dispatch_core::{enc::pubky_id, records::DAY_MS};
@@ -386,7 +386,7 @@ async fn contact_lookups_hold_up_no_call(world: &World, count: usize) -> TestRes
         soon(wallet.publish_list_to(away.into(), list("lno1away"))).await?;
     }
     homes.asked(0).await;
-    let (flushing, places) = (flush(&wallet), count.min(32));
+    let (flushing, places) = (flush(&wallet), count.min(PEERS_ASKED_AT_ONCE));
     homes.asked(places).await;
 
     assert!(soon(wallet.payments()).await?.is_empty());
@@ -1279,7 +1279,7 @@ fn test_lookups_that_keep_coming_hold_no_flush_past_its_time() {
 /// More senders wrote than are looked up at once. One flush waits for them all, also for those
 /// whose look-up began only as another's ended.
 async fn flush_waits_for_the_senders_past_the_places(world: &World) -> TestResult {
-    const PLACES: usize = 32;
+    const PLACES: usize = PEERS_ASKED_AT_ONCE;
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
     let (wallet, homes, host, _) = Box::pin(opened(world, root.path(), account)).await?;
