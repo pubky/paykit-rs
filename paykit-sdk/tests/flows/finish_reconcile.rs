@@ -507,6 +507,7 @@ async fn test_finish_reconcile_payment_the_method_cannot_answer_for_holds_only_i
                 app = w
                     .load_on_clock(&w.alice, Arc::clone(&storage), id, Arc::clone(&w.clock))
                     .await;
+                app.receive(None).await.unwrap();
             }
             let asked = w.rail.lookups_asked(&attempt);
             app.resume_payments().await.unwrap();
@@ -594,7 +595,7 @@ async fn test_finish_reconcile_payment_the_method_refuses_to_look_up_holds_only_
 #[tokio::test]
 async fn test_finish_reconcile_running_payment_after_the_backup_ends_at_a_later_resume() {
     // A payment made after the backup, which the method still reports running when the restore
-    // ends. The host resumes as at every start, with no other reconcile: once the payment
+    // ends. The host reads and resumes as at every start, with no other reconcile: once the payment
     // completes, its outcome is written and its proof reaches the shop; one that failed frees
     // its request (Paykit spec 7.2, 7.3).
     for paid in [true, false] {
@@ -620,6 +621,7 @@ async fn test_finish_reconcile_running_payment_after_the_backup_ends_at_a_later_
         let mut app = w
             .load_on_clock(&w.alice, Arc::clone(&storage), id, Arc::clone(&w.clock))
             .await;
+        app.receive(None).await.unwrap();
         app.resume_payments().await.unwrap();
         let status = async |app: &Paykit| app.request(&request).await.unwrap().status;
         assert_eq!(status(&app).await, RequestStatus::MayBePaid);

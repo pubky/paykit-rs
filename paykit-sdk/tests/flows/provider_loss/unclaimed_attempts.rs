@@ -27,7 +27,7 @@ use super::{
 };
 use crate::allowance_executor::ForgetfulStore;
 use crate::common::{
-    draft, finish_listing, over_hold, request_from, store, ReadHook, World, HOUR_MS,
+    draft, finish_listing, over_hold, request_from, store, FinishRestore, ReadHook, World, HOUR_MS,
 };
 use crate::held_request::meanwhile;
 use crate::journal_rows::row;
