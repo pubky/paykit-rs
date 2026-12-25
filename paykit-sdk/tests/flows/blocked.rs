@@ -886,14 +886,33 @@ async fn test_blocked_mark_queued_request_naming_another_message_refused_as_corr
         .iter()
         .find(|m| m.kind == "paykit.payment_request")
         .unwrap();
-    point_reply_mark_at(&mut shop, &request.msg_id).await;
+    point_reply_mark_at(&mut shop, &request.msg_id, [0; 32]).await;
     let failed = shop.receive(None).await.unwrap_err();
     assert!(crate::common::is_corrupt(&failed), "{failed:?}");
     assert!(crate::common::asked(&shop, &w.alice_id()).await.is_empty());
 }
 
-/// A corrupted dropped-reply mark points at another message in the same wallet.
-async fn point_reply_mark_at(shop: &mut Paykit, msg_id: &str) {
+#[tokio::test]
+async fn test_blocked_mark_queued_request_sent_to_another_contact_refused_as_corrupt() {
+    // Alice's mark names, by its `msg_id` and hash, the request to re-send the outbox delivered
+    // to carol: it doesn't show alice asked, so the receive fails as corrupt.
+    let w = World::new();
+    let mut shop = shop_with_a_due_mark(&w).await;
+    let scopes = AppScopes::new().pay().build().unwrap();
+    let mut carol = w.join(&w.carol, "wallet", scopes).await;
+    carol.app_mut().invite(&w.bob_id()).await.unwrap();
+    let selection = paykit_sdk::ResendSelection::default().with_accepted_from_ms(0);
+    let asked = shop.request_resend(w.carol_id(), selection).await.unwrap();
+    let sent = shop.app().sent_message(&asked).await.unwrap().unwrap();
+    assert_eq!(sent.to, w.carol_id());
+    point_reply_mark_at(&mut shop, &asked, sent.plaintext.hash()).await;
+    let failed = shop.receive(None).await.unwrap_err();
+    assert!(crate::common::is_corrupt(&failed), "{failed:?}");
+}
+
+/// A corrupted dropped-reply mark points at another message in the same wallet, as one of
+/// `hash`.
+async fn point_reply_mark_at(shop: &mut Paykit, msg_id: &str, hash: [u8; 32]) {
     let (key, value) = shop
         .app()
         .protocol_scan("paykit", b"pd/")
@@ -903,7 +922,7 @@ async fn point_reply_mark_at(shop: &mut Paykit, msg_id: &str) {
     let mut mark: serde_json::Value = serde_json::from_slice(&value).unwrap();
     mark["d"]["queued"] = serde_json::json!({
         "msg_id": msg_id,
-        "hash": pubky_dispatch_core::enc::b64(&[0; 32]),
+        "hash": pubky_dispatch_core::enc::b64(&hash),
     });
     shop.app_mut()
         .protocol_commit(
@@ -934,7 +953,7 @@ async fn test_blocked_mark_cannot_flush_another_queued_message() {
         request.delivery,
         paykit_sdk::MessageDelivery::Queued { .. }
     ));
-    point_reply_mark_at(&mut shop, &request.msg_id).await;
+    point_reply_mark_at(&mut shop, &request.msg_id, [0; 32]).await;
     let before = w.alice.dispatch().entries_from(&w.bob_id());
     let result = shop.receive(None).await;
     assert_eq!(w.alice.dispatch().entries_from(&w.bob_id()), before);

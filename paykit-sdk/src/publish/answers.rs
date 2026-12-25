@@ -753,10 +753,9 @@ impl Paykit {
         }
         let accepted = self
             .app
-            .sent_to(&recipient.recipient, 0, u64::MAX)
+            .sent_message(&issue.id)
             .await?
-            .into_iter()
-            .find(|sent| sent.msg_id == issue.id && sent.plaintext.hash() == issue.hash)
+            .filter(|sent| sent.to == recipient.recipient && sent.plaintext.hash() == issue.hash)
             .map(|sent| sent.accepted_at_ms);
         if let Some(first) = accepted {
             if recipient
