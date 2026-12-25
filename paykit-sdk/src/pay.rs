@@ -3100,7 +3100,7 @@ impl Paykit {
     /// [`PaymentDoubt::before_loss`] (Paykit spec 7.3). The user must confirm that exact
     /// doubt or state it was not paid with [`Paykit::confirm_not_paid_before_loss`].
     ///
-    /// While a message of the payee waits to be judged ([`Paykit::has_unjudged_message_from`]),
+    /// While a message of the payee that may stop a payment waits to be judged,
     /// it may be their cancellation. The call then looks the payee up first, where it does so
     /// anyway, and reads the feed as [`Paykit::receive`] does, so a cancellation that can be
     /// judged now refuses the payment as [`Refusal::Cancelled`] (Paykit spec 8.1, "Messages not
@@ -12742,7 +12742,7 @@ impl Paykit {
     /// once the message is judged or no longer stored. A sender not verified yet may be named
     /// falsely, which delays what is automatic to the payee until then, and does no more.
     pub(crate) async fn unjudged_message(&mut self, payee: &[u8; 32]) -> Result<Option<Refusal>> {
-        let waits = self.has_unjudged_message_from(payee).await?;
+        let waits = self.has_message_holding_payments(payee).await?;
         Ok(
             waits.then_some(Refusal::NotNow(crate::NotNowReason::ReadAgain(
                 "Paykit spec 8.1: a message from the payee waits to be judged",
@@ -12750,10 +12750,19 @@ impl Paykit {
         )
     }
 
+    /// Whether a message that names `payee` as its sender waits before this app has judged it
+    /// and holds back every automatic payment to them (Paykit spec 8.1, "Messages not judged
+    /// yet"). Their stored Payment Request holds none: it can stop no payment.
+    pub(crate) async fn has_message_holding_payments(&mut self, payee: &[u8; 32]) -> Result<bool> {
+        Ok(self.app.has_undecided_from(payee).await? || self.stores_unkept_stop(payee).await?)
+    }
+
     /// Whether a message that names `counterparty` as its sender waits before this app has
     /// judged it, which holds back every automatic payment to them (Paykit spec 8.1, "Messages
-    /// not judged yet"). A host asks it before it starts an Allowance for them: a request that
-    /// waits, sent before the Allowance, would be paid under it once judged.
+    /// not judged yet"), or a Payment Request of theirs is stored that this app still means to
+    /// record, whatever it waits for, which holds back none. A host asks it before it starts an
+    /// Allowance for them: a request that waits, sent before the Allowance, would be paid under
+    /// it once recorded. A request given up doesn't count: it is never recorded.
     ///
     /// It asks no service and knows only the messages already read: call
     /// [`Paykit::receive`] first.
@@ -12762,8 +12771,8 @@ impl Paykit {
     ///
     /// A failure of the store.
     pub async fn has_unjudged_message_from(&mut self, counterparty: &[u8; 32]) -> Result<bool> {
-        Ok(self.app.has_undecided_from(counterparty).await?
-            || self.stores_unkept_stop(counterparty).await?)
+        Ok(self.has_message_holding_payments(counterparty).await?
+            || self.stores_request_to_record(counterparty).await?)
     }
 
     /// The last checks before the payment method's call, after a first handoff's `Paying` is

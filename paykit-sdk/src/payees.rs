@@ -523,7 +523,7 @@ impl Paykit {
     /// look-up of them.
     async fn may_judge(&mut self, payee: &[u8; 32]) -> Result<bool> {
         Ok(self.judged(payee) != Judged::AfterLookUp
-            && self.has_unjudged_message_from(payee).await?)
+            && self.has_message_holding_payments(payee).await?)
     }
 
     /// Make the payment's `look_up` of `payee`, if it makes one, for the judging to go by.
