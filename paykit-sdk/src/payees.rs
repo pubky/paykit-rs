@@ -215,14 +215,16 @@ pub(crate) struct Asked {
 enum Homeserver {
     #[default]
     NotAsked,
-    Came(PeerAnswer),
+    /// The answer to this came. It stays until the client took it, so each further step of the
+    /// look-up meets it again, and none goes by the copy held instead.
+    Came(PeerAsk),
     Taken,
 }
 
 impl Asked {
     fn came(&mut self, came: Came) {
         match came {
-            Came::Homeserver(answer) => self.homeserver = Homeserver::Came(answer),
+            Came::Homeserver(ask) => self.homeserver = Homeserver::Came(ask),
             Came::Rest { waited, records } => {
                 self.waits += usize::from(waited);
                 self.asked_records
@@ -280,7 +282,8 @@ struct RecordAsks {
 /// What [`Asks`] brought. A Dispatch's answer isn't in it: it is taken from
 /// [`Payees::running`], also when it comes after the wait.
 enum Came {
-    Homeserver(PeerAnswer),
+    /// This one was answered.
+    Homeserver(PeerAsk),
     Rest {
         waited: bool,
         records: Option<RecordReads>,
@@ -290,7 +293,10 @@ enum Came {
 impl Asks {
     async fn make(self, timer: &dyn Timer) -> Came {
         match self {
-            Self::Homeserver(ask) => Came::Homeserver(ask.ask().await),
+            Self::Homeserver(ask) => {
+                ask.clone().ask().await;
+                Came::Homeserver(ask)
+            }
             Self::Rest {
                 dispatch,
                 grace_ms,
@@ -723,15 +729,15 @@ impl Paykit {
             let now = self.now();
             self.payees.let_go(now);
         }
-        let lookup = match std::mem::take(&mut asked.homeserver) {
-            Homeserver::Came(answer) => {
-                asked.homeserver = Homeserver::Taken;
-                self.app.continue_identity_lookup(answer).await
-            }
-            Homeserver::NotAsked => self.app.begin_identity_lookup(payee, asked.repeated).await,
-            Homeserver::Taken => {
-                asked.homeserver = Homeserver::Taken;
-                self.app.begin_identity_lookup(payee, false).await
+        let came = match &asked.homeserver {
+            Homeserver::Came(ask) => ask.answered(),
+            Homeserver::NotAsked | Homeserver::Taken => None,
+        };
+        let lookup = match came {
+            Some(answer) => self.app.continue_identity_lookup(answer).await,
+            None => {
+                let anew = asked.repeated && matches!(asked.homeserver, Homeserver::NotAsked);
+                self.app.begin_identity_lookup(payee, anew).await
             }
         };
         let lookup = match lookup {
@@ -745,6 +751,7 @@ impl Paykit {
             }
         };
         asked.homeserver = match std::mem::take(&mut asked.homeserver) {
+            Homeserver::Came(_) => Homeserver::Taken,
             // A look-up anew that has no Homeserver to ask, one just found silent, began.
             Homeserver::NotAsked if asked.repeated && lookup.identity.is_some() => {
                 Homeserver::Taken

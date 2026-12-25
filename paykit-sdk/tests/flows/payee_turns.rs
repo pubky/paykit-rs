@@ -8,8 +8,9 @@ use futures_util::FutureExt;
 use paykit_lib::bodies::RequestDestination;
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
-    AppScopes, AttemptId, PayOptions, PayOutcome, PayResult, PayeeAsk, PayeeLookUp, PayeeTurn,
-    Paykit, PaykitConfig, PaymentMode, PeriodPrice, Refusal, RequestRef, Timer, IDENTITY_GRACE_MS,
+    AllowanceRole, AppScopes, AttemptId, PayOptions, PayOutcome, PayResult, PayeeAsk, PayeeLookUp,
+    PayeeTurn, Paykit, PaykitConfig, PaymentMode, PeriodPrice, Refusal, RequestRef, SentAllowance,
+    Timer, IDENTITY_GRACE_MS,
 };
 use pubky_dispatch_client::app::{AppEvent, HomeserverReader, UserConfirmed, DOC_CACHE_MS};
 use pubky_dispatch_client::clock::{Clock, TestClock};
@@ -17,7 +18,7 @@ use pubky_dispatch_client::error::TransportError;
 use pubky_dispatch_client::store::{Fault, FaultStore, StateStore};
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport};
 use pubky_dispatch_core::enc::b64;
-use pubky_dispatch_core::records::IDENTITY_PATH;
+use pubky_dispatch_core::records::{IdentityDoc, IDENTITY_PATH};
 use tokio::sync::Semaphore;
 
 use crate::common::{
@@ -520,6 +521,108 @@ async fn test_payee_turns_confirmation_is_for_the_copy_of_the_last_turn() {
     paid_once(&p.w, &done(turn));
     let held = p.wallet.app_mut().identity_of(&bob, false).await.unwrap();
     assert_eq!(held.doc.hash(), newer.doc.hash());
+}
+
+/// The next turn of a proposal of `wallet` that bob pays under an Allowance: it needs his newest
+/// `identity.json`, whatever the copy held.
+async fn proposing(
+    w: &World,
+    wallet: &mut Paykit,
+    look_up: PayeeLookUp,
+) -> PayeeTurn<paykit_sdk::Result<SentAllowance>> {
+    let bob = w.bob_id();
+    let turn = wallet.payee_turn(look_up, move |app| {
+        let terms = crate::allowances::terms();
+        Box::pin(async move {
+            app.propose_allowance(bob, AllowanceRole::Allowee, terms)
+                .await
+        })
+    });
+    turn.await
+}
+
+/// Alice's wallet with `scopes` on `store`, which holds a fresh copy of bob's `identity.json`. An
+/// app of bob's takes the proposals.
+async fn proposer(w: &World, scopes: AppScopes, store: Arc<dyn StateStore>) -> Paykit {
+    let takes = AppScopes::new().request().allowance().build().unwrap();
+    drop(w.join(&w.bob, "shop", takes).await);
+    let scopes = scopes.build().unwrap();
+    let config = PaykitConfig::default();
+    let mut wallet = w.join_with(&w.alice, "wallet", scopes, config, store).await;
+    let bob = w.bob_id();
+    wallet.app_mut().invite(&bob).await.unwrap();
+    wallet.app_mut().identity_of(&bob, true).await.unwrap();
+    wallet
+}
+
+/// The proposal made to its end from `look_up` on, by a host that makes the requests between the
+/// turns.
+async fn proposed(
+    w: &World,
+    wallet: &mut Paykit,
+    mut look_up: PayeeLookUp,
+) -> paykit_sdk::Result<SentAllowance> {
+    loop {
+        look_up = match proposing(w, wallet, look_up).await {
+            PayeeTurn::Ask(ask) => ask.ask().await,
+            PayeeTurn::Done(sent) => return sent,
+        };
+    }
+}
+
+/// The store fails as the wallet takes bob's newer `identity.json` between two turns. The call
+/// takes the same answer again and asks for it no second time: it goes by the newer document,
+/// ends with the failure of a store that goes on failing, and is refused where the answer shows
+/// an equivocation. The copy held, though read just before, never covers the answer.
+#[tokio::test]
+async fn test_payee_turns_call_meets_the_answer_the_store_did_not_take() {
+    for (goes_on, equivocates) in [(false, false), (true, false), (false, true)] {
+        let case = format!("goes on: {goes_on}, equivocates: {equivocates}");
+        let (w, faults) = (World::new(), FaultStore::new(store(), Fault::None));
+        let faults = Arc::new(faults);
+        let scopes = AppScopes::new().pay().allowance();
+        let mut wallet = proposer(&w, scopes, faults.clone()).await;
+        let bob = w.bob_id();
+        if equivocates {
+            let mut other = w.homeserver.identity_doc(&bob).unwrap().body().clone();
+            other.record_max_age = Some(30 * 86_400);
+            let other = IdentityDoc::sign(w.bob.identity().key(), other).unwrap();
+            w.homeserver.publish(&other).unwrap();
+        } else {
+            publish_newer(&w, |body| body.record_max_age = Some(30 * 86_400));
+        }
+        let reads = w.homeserver.identity_reads(&bob);
+        let PayeeTurn::Ask(ask) = proposing(&w, &mut wallet, PayeeLookUp::default()).await else {
+            panic!("the turn asks for nothing, {case}");
+        };
+        let look_up = ask.ask().await;
+        if goes_on {
+            faults.refuse_puts_as_too_large(Some(b"ident/"));
+        } else {
+            faults.fail_put_once(b"ident/");
+        }
+        let mut told = proposed(&w, &mut wallet, look_up).await;
+        assert_eq!(w.homeserver.identity_reads(&bob), reads + 1, "{case}");
+        if equivocates {
+            let refused = told.unwrap_err();
+            let why = refused.refusal();
+            assert!(
+                matches!(why, Some(Refusal::IdentityUnavailable(_))),
+                "{refused:?}"
+            );
+            continue;
+        }
+        if goes_on {
+            let failed = told.unwrap_err();
+            assert!(failed.refusal().is_none(), "{failed:?}");
+            faults.refuse_puts_as_too_large(None);
+            told = proposed(&w, &mut wallet, PayeeLookUp::default()).await;
+        }
+        told.unwrap();
+        let held = wallet.app_mut().identity_of(&bob, false).await.unwrap();
+        let newest = w.homeserver.identity_doc(&bob).unwrap();
+        assert_eq!(held.doc.hash(), newest.hash(), "{case}");
+    }
 }
 
 /// What the wallet asks for in a call: `run` with a copy of bob's `identity.json` just read, or
