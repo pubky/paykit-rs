@@ -227,9 +227,11 @@ impl NativeWallet {
     /// provider the user blocked; and with `RetryLater` (`read_again`) while the wallet can't
     /// read whether they did.
     ///
-    /// A commit repeated after its answer was lost is never refused for its quote, which may
-    /// have ended since: it is `swap_quote_used` once the record holds the commit, and
-    /// `RetryLater` while the write of an attempt's commit may still land.
+    /// A commit repeated after its answer was lost isn't refused because its quote has ended
+    /// since: it is `swap_quote_used` once the record holds the commit, and `RetryLater` while
+    /// the write of an attempt's commit may still land. The write of one that pays no attempt
+    /// is sent again first. Only where that can't be sent now is the ended quote refused: the
+    /// commit may still land, and then shows in [`Self::swap_records`].
     ///
     /// A record whose `paykit.attempt_id` names the Paykit attempt the swap pays is refused as
     /// invalid input unless [`Self::swap_open_payment`] opened that attempt for this quote and
