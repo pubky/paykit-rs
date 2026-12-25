@@ -794,8 +794,9 @@ impl std::fmt::Debug for SignedReceipt {
 impl NativeWallet {
     /// Sign a one-time or recurring request under the wallet's selling label, record and queue
     /// it together, and return: the delivery to the admitting payer goes on without the call.
-    /// Held sends create nothing. A kept batch retries automatically (Paykit spec 8.1, 8.2,
-    /// Paykit wire 4.5).
+    /// A request to a blocked payer creates nothing. While the wallet's copy of the deny list
+    /// is old or not known, the request is recorded and its message waits for a read of the
+    /// list. A kept batch retries automatically (Paykit spec 8.1, 8.2, Paykit wire 4.5).
     ///
     /// A call that fails left no request, and none goes out later, whatever its error,
     /// `Storage` included. The one exception is the code `maybe_sent` (`OutcomeUnknown`), for a

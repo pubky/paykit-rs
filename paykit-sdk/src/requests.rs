@@ -1089,10 +1089,11 @@ impl Paykit {
     /// this identity, for example with [`RequestDraft::invite_code`] (Paykit spec 1).
     /// The request is signed, and
     /// its record written in the batch that queues it, then it is sent. Nothing is signed,
-    /// written or queued while sends to `to` are held: at an app holding `paykit_contacts`, while
-    /// the copy of the deny list holds it, or while that copy isn't known, which a read of
-    /// the lists is tried for first (Paykit spec 8.1, "Blocked counterparties"). An app
-    /// without `paykit_contacts` reads no lists, and holds nothing.
+    /// written or queued at an app holding `paykit_contacts` while its copy of the deny list
+    /// shows `to` blocked. While that copy isn't known, or is 10 minutes old or more, the
+    /// request is recorded and queued all the same, and only its message waits, until a read
+    /// of the lists shows `to` not blocked (Paykit spec 8.1, "Blocked counterparties"). An
+    /// app without `paykit_contacts` reads no lists, and holds nothing.
     ///
     /// A host that stopped during the call finds the request by its Payment Reference, so it
     /// gives each order a reference of its own. It loads the app again and calls
@@ -1111,7 +1112,7 @@ impl Paykit {
     /// # Errors
     ///
     /// [`Refusal::HeldForUser`] while the deny list holds `to`, and [`Refusal::NotNow`] while
-    /// its copy isn't known, with nothing recorded or queued;
+    /// an old copy that holds it can't be read again, with nothing recorded or queued;
     /// [`Refusal::ScopeMissing`] without `paykit_request` or a label; [`Refusal::Label`];
     /// [`PaykitError::Lib`] with `Validation` for a draft that breaks Paykit wire 4.5, such
     /// as a payment deadline of the other kind of request, or both kinds;
@@ -1144,9 +1145,9 @@ impl Paykit {
         on_heap(|| self.first_read_before_writing()).await?;
         self.refresh_own()?;
         self.require_payee()?;
-        // Nothing new starts with a counterparty whose sends are held (Paykit spec 8.1,
-        // "Blocked counterparties"), refused before anything is signed, written or queued.
-        self.refuse_while_sends_held(&to).await?;
+        // Nothing new starts with a blocked counterparty (Paykit spec 8.1, "Blocked
+        // counterparties"), refused before anything is signed, written or queued.
+        self.refuse_request_while_blocked(&to).await?;
         let label = self.selling_label()?;
         // A one-time request's deadline is a time, a recurring one's a delay after each
         // period's start (Paykit wire 4.4); the writer refuses the one that doesn't match.
@@ -1245,7 +1246,9 @@ impl Paykit {
         }
         // The request is recorded and queued: whatever keeps it from being sent now leaves it
         // queued for the next flush, and the call still reports it sent, so the caller
-        // doesn't send a second request.
+        // doesn't send a second request. A deny list due for a read is read only now, when the
+        // Dispatch has just answered, since the message waits for a fresh copy.
+        let _ = Box::pin(self.refresh_lists_when_due()).await;
         Ok(SentRequest {
             delivery: self.delivered(&msg_id).await,
             msg_id,

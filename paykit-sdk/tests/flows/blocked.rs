@@ -3,8 +3,8 @@
 
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
-    AppScopes, PayOptions, PayOutcome, Paykit, PaykitConfig, RailDeclaration, Refusal, RequestRef,
-    RequestStatus, UnrequestedPayment,
+    AppScopes, MessageDelivery, PayOptions, PayOutcome, Paykit, PaykitConfig, RailDeclaration,
+    Refusal, RequestRef, RequestStatus, UnrequestedPayment,
 };
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::testing::Fault;
@@ -2930,10 +2930,11 @@ async fn test_blocked_chosen_list_keeps_its_update_and_can_withdraw_while_held()
     }
 }
 
-/// Bob's wallet holds `paykit_contacts`, and its sends to alice are then `held`: a new request to
-/// her, `recurring` or one-time, is refused, nothing recorded, queued or reaching her (Paykit
-/// spec 8.1, "Blocked counterparties"). Once alice is unblocked, or the lists read, the same
-/// request goes.
+/// Bob's wallet holds `paykit_contacts`, and its sends to alice are then `held`. While she is
+/// blocked, a new request to her, `recurring` or one-time, is refused, nothing recorded, queued
+/// or reaching her, and goes once she is unblocked. While the deny list isn't known, it is
+/// recorded and queued, and reaches her only once the list is read (Paykit spec 8.1, "Blocked
+/// counterparties").
 async fn request_held(held: Held, recurring: bool) {
     let draft = |w: &World| {
         if recurring {
@@ -2954,7 +2955,7 @@ async fn request_held(held: Held, recurring: bool) {
     match held {
         Held::Blocked => seller_wallet.block(&w.alice_id()).await.unwrap(),
         Held::Unknown => {
-            // The receive's due read fails, and so does the read the request tries first.
+            // The receive's due read fails, and so does the read the request tries.
             w.clock.advance_ms(paykit_sdk::LISTS_REFRESH_MS);
             fail_bobs_list_read(&w);
             seller_wallet.receive(None).await.unwrap();
@@ -2964,27 +2965,31 @@ async fn request_held(held: Held, recurring: bool) {
     let queued = counts.queued.load(std::sync::atomic::Ordering::SeqCst);
     let entries = w.alice.dispatch().entries_from(&w.bob_id());
 
-    let refused = seller_wallet
-        .send_request(w.alice_id(), draft(&w))
-        .await
-        .unwrap_err();
-    assert!(held.refused(&refused), "{held:?}: {refused:?}");
+    let sent = seller_wallet.send_request(w.alice_id(), draft(&w)).await;
     seller_wallet.flush().await.unwrap();
-    assert_eq!(
-        counts.queued.load(std::sync::atomic::Ordering::SeqCst),
-        queued,
-        "{held:?}"
-    );
-    assert!(
-        seller_wallet.payee_activity().await.unwrap().is_empty(),
-        "{held:?}"
-    );
     assert_eq!(w.alice.dispatch().entries_from(&w.bob_id()), entries);
-
-    if let Held::Blocked = held {
-        seller_wallet.unblock(&w.alice_id()).await.unwrap();
-    }
-    let request = request_from(&mut seller_wallet, w.alice_id(), draft(&w)).await;
+    let request = match held {
+        Held::Blocked => {
+            let refused = sent.unwrap_err();
+            assert!(held.refused(&refused), "{refused:?}");
+            assert_eq!(
+                counts.queued.load(std::sync::atomic::Ordering::SeqCst),
+                queued
+            );
+            assert!(seller_wallet.payee_activity().await.unwrap().is_empty());
+            seller_wallet.unblock(&w.alice_id()).await.unwrap();
+            request_from(&mut seller_wallet, w.alice_id(), draft(&w)).await
+        }
+        Held::Unknown => {
+            let sent = sent.unwrap();
+            let told = &sent.delivery;
+            assert!(matches!(told, MessageDelivery::Queued { .. }), "{told:?}");
+            assert_eq!(seller_wallet.payee_activity().await.unwrap().len(), 1);
+            seller_wallet.receive(None).await.unwrap();
+            seller_wallet.flush().await.unwrap();
+            sent.request.unwrap()
+        }
+    };
     assert_eq!(w.alice.dispatch().entries_from(&w.bob_id()), entries + 1);
     wallet.receive(None).await.unwrap();
     let view = wallet.request(&request).await.unwrap();
@@ -2998,7 +3003,7 @@ async fn test_blocked_request_to_a_blocked_payer_refused_with_nothing_sent() {
 }
 
 #[tokio::test]
-async fn test_blocked_request_while_the_deny_list_is_unknown_refused_with_nothing_sent() {
+async fn test_blocked_request_while_the_deny_list_is_unknown_waits_for_a_read() {
     request_held(Held::Unknown, false).await;
 }
 
@@ -3008,8 +3013,74 @@ async fn test_blocked_recurring_request_to_a_blocked_payer_refused_with_nothing_
 }
 
 #[tokio::test]
-async fn test_blocked_recurring_request_while_the_deny_list_is_unknown_refused_with_nothing_sent() {
+async fn test_blocked_recurring_request_while_the_deny_list_is_unknown_waits_for_a_read() {
     request_held(Held::Unknown, true).await;
+}
+
+/// A request made while the deny list isn't known, to alice, whom bob blocked on his other
+/// phone: it is recorded, and the read that shows the block leaves it held. It goes once she
+/// is unblocked, or is cancelled and never goes.
+#[tokio::test]
+async fn test_blocked_request_queued_before_the_list_showed_the_block_is_held() {
+    for cancelled in [false, true] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut seller_wallet = contacts_seller_wallet(&w, crate::common::store()).await;
+        let scopes = AppScopes::new().manage_contacts().build().unwrap();
+        let mut phone = w.join(&w.bob, "phone", scopes).await;
+        w.clock.advance_ms(paykit_sdk::LISTS_REFRESH_MS);
+        phone.block(&w.alice_id()).await.unwrap();
+        fail_bobs_list_read(&w);
+        let entries = w.alice.dispatch().entries_from(&w.bob_id());
+        let asked = draft("1", w.clock.now_ms());
+        let sent = seller_wallet.send_request(w.alice_id(), asked).await;
+        let sent = sent.unwrap();
+        for _ in 0..2 {
+            seller_wallet.receive(None).await.unwrap();
+            seller_wallet.flush().await.unwrap();
+        }
+        let told = seller_wallet.message_delivery(&sent.msg_id).await.unwrap();
+        assert!(
+            matches!(told, Some(MessageDelivery::Queued { .. })),
+            "{told:?}"
+        );
+        assert_eq!(w.alice.dispatch().entries_from(&w.bob_id()), entries);
+        // Another one is refused now.
+        let asked = draft("2", w.clock.now_ms());
+        let refused = seller_wallet.send_request(w.alice_id(), asked).await;
+        assert!(blocked_send(&refused.unwrap_err()));
+
+        if cancelled {
+            let record = seller_wallet.payee_activity().await.unwrap()[0].record;
+            let cancel = seller_wallet.cancel_sent_request(&record, None);
+            Box::pin(cancel).await.unwrap();
+        }
+        seller_wallet.unblock(&w.alice_id()).await.unwrap();
+        seller_wallet.receive(None).await.unwrap();
+        seller_wallet.flush().await.unwrap();
+        wallet.receive(None).await.unwrap();
+        let reached = wallet.requests().await.unwrap();
+        assert_eq!(reached.len(), usize::from(!cancelled), "{cancelled}");
+    }
+}
+
+/// An old copy of the deny list that shows alice blocked is read again before a request to her,
+/// and refuses it while that read fails: nothing is recorded.
+#[tokio::test]
+async fn test_blocked_request_over_an_old_copy_that_shows_the_block_is_refused() {
+    let w = World::new();
+    let mut seller_wallet = contacts_seller_wallet(&w, crate::common::store()).await;
+    seller_wallet.block(&w.alice_id()).await.unwrap();
+    seller_wallet.receive(None).await.unwrap();
+    w.clock.advance_ms(paykit_sdk::LISTS_REFRESH_MS);
+    fail_bobs_list_read(&w);
+    let asked = draft("1", w.clock.now_ms());
+    let refused = seller_wallet.send_request(w.alice_id(), asked).await;
+    assert!(Held::Unknown.refused(&refused.unwrap_err()));
+    let asked = draft("1", w.clock.now_ms());
+    let refused = seller_wallet.send_request(w.alice_id(), asked).await;
+    assert!(blocked_send(&refused.unwrap_err()));
+    assert!(seller_wallet.payee_activity().await.unwrap().is_empty());
 }
 
 /// Bob's wallet holds `paykit_contacts` and a subscription alice accepted, and its sends to alice

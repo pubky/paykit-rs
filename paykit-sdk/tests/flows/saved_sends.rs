@@ -397,6 +397,34 @@ async fn test_saved_sends_go_after_a_long_stall() {
     );
 }
 
+/// A stall goes on past the time the app's copy of the deny list counts: a further request is
+/// saved at once, with no read of the list, and reaches the payer once the list is read.
+#[tokio::test]
+async fn test_saved_sends_request_over_an_old_deny_list() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = Box::pin(shop(&w)).await;
+    let stall = Stall::before(&w, &w.bob, BOB_ORIGIN);
+    stall.set(ALL);
+    let (mut messages, mut batches) = (Vec::new(), Vec::new());
+    for value in ["1", "2"] {
+        let draft = draft(value, w.clock.now_ms());
+        let sent = shop.send_request(w.alice_id(), draft).await.unwrap();
+        batches.push(saved(&w, &shop, &sent.msg_id, &sent.delivery).await);
+        messages.push(sent.msg_id);
+        // Only the first is tried.
+        assert_eq!(stall.taken(), usize::from(value == "1"));
+        w.clock.advance_ms(paykit_sdk::LISTS_REFRESH_MS);
+    }
+    assert!(received(&mut wallet).await.is_empty());
+    stall.set(None);
+    send_saved(&mut shop, &batches, &messages).await;
+    assert_eq!(
+        received(&mut wallet).await,
+        ["paykit.payment_request", "paykit.payment_request"]
+    );
+}
+
 /// What was saved and can't go yet stays saved: the call that sends it fails for no such
 /// reason, and nobody is told to call it again at once. An app opened again sends it with its
 /// first receive.
