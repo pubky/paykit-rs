@@ -78,8 +78,9 @@ payer. The wallet keeps what each version offered until 30 days after the list's
 so a method needs no record of its own of which address or invoice went to which payer.
 Compare the payment with it. It is absent where the wallet knows none: a proof of a public
 endpoint, of a list another of the identity's apps shared, or one that arrives after those
-30 days. Then check that the payment went to one of the payee's own destinations (Paykit
-spec 7.2, 8.4).
+30 days, as can happen for a request to a required app or to any destination and for a
+payment without a request. Then check that the payment went to one of the payee's own
+endpoints for that identifier, earlier ones included (Paykit spec 7.2, 8.4).
 
 ## Open a wallet and pay a one-time request
 
