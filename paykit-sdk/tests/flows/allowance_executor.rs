@@ -9190,7 +9190,7 @@ impl paykit_sdk::Rail for OtherAmountRail {
         &self,
         idempotency_key: paykit_lib::AttemptId,
         maker: [u8; 16],
-    ) -> Option<paykit_sdk::rail::RailOutcome> {
+    ) -> Option<Result<paykit_sdk::rail::RailOutcome, paykit_sdk::rail::RailError>> {
         self.fake.handoff_answer(idempotency_key, maker)
     }
 

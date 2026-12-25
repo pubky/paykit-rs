@@ -813,10 +813,12 @@ paid, before the `pay_*` call returns. Every answer of the call after that,
 "sent" back. Neither does `Pending`: the call answers it when the method took
 longer than Paykit waits for it (30 seconds in the Kotlin and Swift bindings),
 when the store couldn't keep the proof, or when the proof isn't a JSON object
-Paykit can read. The attempt then stays open. An answer that came too late is
-recorded by the wallet itself. In the other cases, and after a restart, a resume
-asks the method for the payment by its attempt ID, so that lookup must report it
-paid too. The outcome comes through `payment_outcomes`.
+Paykit can read. The attempt then stays open. In those bindings the other calls
+go on while the method pays, so `payments` and `payment_outcomes` can show such a
+payment before its `pay_*` call returns, pending first. An answer that came too
+late is recorded by the wallet itself. In the other cases, and after a restart, a
+resume asks the method for the payment by its attempt ID, so that lookup must
+report it paid too. The outcome comes through `payment_outcomes`.
 
 A payment that waits before its handoff, staged with `CommitOutcome::Pending`,
 goes on only through `fund_staged_attempt`. That call reads the claim, the own
@@ -1040,6 +1042,15 @@ ask the user nothing, and ask again after a later `receive`. It asks no service 
 messages already read. The wait ends once the counterparty's servers answer and a `receive`
 judged the message. While they can't be reached, the wallet drops a message whose sender it
 couldn't check 21 days after it was accepted.
+
+The answer also counts a stored request of theirs that the wallet still means to record, whatever
+it waits for. It ends once the request is recorded or given up. A missing scope key ends the wait
+at the latest 21 days after the request was accepted. After a refused write it is about 30 days,
+longer while the wallet's records aren't listed yet or a write without an answer may still land. A
+request the wallet can't process yet, as when its storage fails, its block list isn't read or its
+own certificate is refused, waits until that is over. So hold back only the Allowances of a
+counterparty with the answer `true`. A `receive` that reports `scope_keys_awaited`, a refused
+certificate or a deferred message is no reason to hold back the Allowances of others.
 
 A wallet with `paykit_allowance` can read another app’s pending record on its
 account. `PendingAllowanceRecord::read` and `bind` check the signed parties,
@@ -1757,7 +1768,7 @@ The Kotlin and Swift wallet bindings run every wallet call on their own runtime 
 
 ### Calls into the host that take too long
 
-This is for the wallet bindings. Paykit waits for an async call into the host for a fixed time: 30 seconds for `pay`, 10 seconds for `payment`, `allowanceHistory`, `verify` and each `WalletHomeserver` call, and less than a minute for `approveGrant`. Past it the wallet call goes on or answers without that answer. Paykit never cancels the host's call: it may go on after Paykit stopped waiting, and after the wallet closed. A late answer is thrown away, except `pay`'s, which the wallet records.
+This is for the wallet bindings. Paykit waits for an async call into the host for a fixed time: 30 seconds for `pay`, 10 seconds for `payment`, `allowanceHistory`, `verify` and each `WalletHomeserver` call, and less than a minute for `approveGrant`. Past it the wallet call goes on or answers without that answer. `pay` holds up no other wallet call: the wallet serves them while the method pays, and only the payment's own call waits. Paykit never cancels the host's call: it may go on after Paykit stopped waiting, and after the wallet closed. A late answer is thrown away, except `pay`'s, which the wallet records.
 
 - **Answer a callback only when its request is really over.** Limit the request itself, never only the waiting for it. If a `put` callback gives up while its request still runs, Paykit takes that write as ended and starts the next one, and the old one can still land last.
 - **A callback may take longer than Paykit waits.** Paykit then treats the outcome as unknown, and later writes of that file wait for the call to end.

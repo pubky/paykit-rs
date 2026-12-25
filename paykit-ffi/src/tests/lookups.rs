@@ -145,7 +145,7 @@ fn copy_of(payee: &[u8; 32]) -> String {
 /// Await `call`, failing the test instead of hanging when it doesn't end. The failure names the
 /// line that waited.
 #[track_caller]
-fn soon<T>(call: impl Future<Output = T>) -> impl Future<Output = T> {
+pub(super) fn soon<T>(call: impl Future<Output = T>) -> impl Future<Output = T> {
     let step = Location::caller();
     async move {
         let ended = tokio::time::timeout(Duration::from_secs(60), call).await;

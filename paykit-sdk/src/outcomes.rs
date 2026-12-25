@@ -312,6 +312,20 @@ impl Paykit {
         Ok(out)
     }
 
+    /// The outcome kept for `attempt_id`, acknowledged or not, `None` when none is kept: for a
+    /// call that waited for the payment while the wallet went on (Paykit spec 7.2, "Installed
+    /// wallet bindings").
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error if local state cannot be read or fails key binding.
+    pub async fn payment_outcome(&self, attempt_id: &AttemptId) -> Result<Option<PayOutcome>> {
+        let kept = self
+            .local_get::<KeptPaymentOutcome>(&key::payment_outcome(attempt_id))
+            .await?;
+        Ok(kept.map(|kept| kept.outcome.into_pay_outcome(*attempt_id)))
+    }
+
     /// Record that the host has durably handled `outcome` (Paykit spec 7.2, "Installed wallet
     /// bindings").
     ///
