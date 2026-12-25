@@ -10,7 +10,7 @@ use paykit_sdk::{
     RequestStatus, UserConfirmed,
 };
 use pubky_dispatch_client::app::{AppError, AppEvent, KeptBatchStatus};
-use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_client::clock::{Clock, TestClock};
 use pubky_dispatch_client::testing::TestSigner;
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport, TransportError};
 
@@ -19,9 +19,11 @@ use crate::common::{draft, request_from, World, ALICE_ORIGIN, BOB_ORIGIN};
 use crate::periods::{january, monthly};
 
 /// A Dispatch that takes the requests whose path holds `part`, while it is set, applies nothing
-/// and never answers. It counts them.
+/// and never answers. It counts them. The others take a moment each: messages queued at one
+/// moment have no order.
 struct Stall {
     inner: Arc<dyn Transport>,
+    clock: Arc<TestClock>,
     part: Mutex<Option<&'static str>>,
     taken: Mutex<usize>,
 }
@@ -34,6 +36,7 @@ impl Transport for Stall {
                 *self.taken.lock().unwrap() += 1;
                 return Err(TransportError::Timeout);
             }
+            self.clock.advance_ms(1);
             self.inner.send(request).await
         })
     }
@@ -44,6 +47,7 @@ impl Stall {
     fn before(w: &World, signer: &TestSigner, origin: &str) -> Arc<Self> {
         let stall = Arc::new(Self {
             inner: signer.dispatch().transport(),
+            clock: Arc::clone(&w.clock),
             part: Mutex::new(None),
             taken: Mutex::new(0),
         });
@@ -68,7 +72,7 @@ const ALL: Option<&str> = Some("");
 const WRITES: Option<&str> = Some("/ops");
 
 /// The batch that saves the message `msg_id`. The next send comes a moment later, as a user's
-/// does: messages of one moment have no order.
+/// does.
 async fn batch_of(w: &World, app: &Paykit, msg_id: &str) -> [u8; 16] {
     w.clock.advance_ms(1);
     match app.message_delivery(msg_id).await.unwrap() {
@@ -130,11 +134,12 @@ pub(crate) async fn received(app: &mut Paykit) -> Vec<String> {
 }
 
 /// A payee sends two requests, cancels an earlier one and proposes an Allowance in one stall.
-/// The payer gets each request once, and the cancellation too.
+/// All of it reaches the payer once, in order.
 #[tokio::test]
 async fn test_saved_sends_of_a_payee_go_once_in_order() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
+    let scopes = AppScopes::new().pay().allowance().build().unwrap();
+    let mut wallet = Box::pin(alice_app(&w, "wallet", scopes)).await;
     let mut shop = Box::pin(shop(&w)).await;
     let earlier = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     let sale = shop.payee_activity().await.unwrap()[0].record;
@@ -174,8 +179,8 @@ async fn test_saved_sends_of_a_payee_go_once_in_order() {
             "paykit.payment_request",
             "paykit.payment_request",
             "paykit.payment_request_cancellation",
-        ],
-        "the wallet has no scope for Allowances"
+            "paykit.allowance_proposal",
+        ]
     );
     assert_eq!(
         wallet.request(&earlier).await.unwrap().status,
