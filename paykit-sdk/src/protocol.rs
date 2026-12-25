@@ -1711,6 +1711,13 @@ pub(crate) fn restore_paykit_layer(
                 }
                 continue;
             }
+            // A cancellation owed again goes at the restored app's first receive, if the payer
+            // may not have it (Paykit spec 8.1).
+            StateKey::CancellationAgain(_) => {
+                state::restored::<bool>(&key, &value, &binder).map_err(|_| unread())?;
+                writes.push(LocalWrite::Put { key, value });
+                continue;
+            }
             StateKey::SendExemption(_) => {
                 state::restored::<crate::send_holds::SendExemption>(&key, &value, &binder)
                     .map_err(|_| unread())?;
@@ -2845,6 +2852,11 @@ impl PaykitProtocol {
             }
             Ok(MessageKind::Paykit(Kind::AllowanceEnd)) => {
                 crate::allowances::may_deliver_end(delivery).map_err(view_failure)
+            }
+            Ok(MessageKind::Paykit(Kind::PrivatePaymentListRequest))
+                if crate::loss::list_request_waits(delivery).map_err(view_failure)? =>
+            {
+                Ok(false)
             }
             Ok(MessageKind::Paykit(Kind::ResendRequest)) => {
                 if !may_deliver_to_contact(delivery).map_err(view_failure)?
