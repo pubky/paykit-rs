@@ -13,7 +13,9 @@
 //! app can file a counterparty's message under another obligation, label or Allowance.
 //! Writers may write every member, with `null` for absent; readers read `null` as absent.
 
+mod paid_periods;
 mod pending;
+pub use paid_periods::{PaidPeriods, PaidRange, MAX_PAID_RANGES};
 pub use pending::PendingAllowanceRecord;
 
 use std::collections::HashSet;
@@ -565,6 +567,7 @@ static ACTIVITY_SHAPE: Shape = Shape {
         ("status", Member::Leaf),
         ("allowance_id", Member::Leaf),
         ("attempted_periods", Member::Leaf),
+        ("paid_periods", Member::Leaf),
         ("reassociations", Member::Array(&REASSOCIATION)),
         ("manual_only", Member::Leaf),
     ],
@@ -1089,6 +1092,9 @@ pub struct ActivityRecord {
     /// A payer's request record of a recurring request: the start, in Unix seconds, of every
     /// Billing Period that may have an open attempt; empty when absent.
     pub attempted_periods: Vec<u64>,
+    /// The request record of a recurring request, on either side: the Billing Periods that were
+    /// paid and whose own records may have moved; empty when absent.
+    pub paid_periods: PaidPeriods,
     /// A period record: every other period details held for the period, in the order of
     /// Paykit wire 4.9; empty when absent.
     pub earlier_details: Vec<StoredMessage>,
@@ -1170,6 +1176,8 @@ struct ActivityOut<'a> {
     allowance_id: Option<&'a str>,
     #[serde(skip_serializing_if = "<[u64]>::is_empty")]
     attempted_periods: &'a [u64],
+    #[serde(skip_serializing_if = "PaidPeriods::is_empty")]
+    paid_periods: &'a PaidPeriods,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     earlier_details: Vec<StoredOut>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1400,6 +1408,7 @@ impl ActivityRecord {
             status: None,
             allowance_id: None,
             attempted_periods: Vec::new(),
+            paid_periods: PaidPeriods::default(),
             earlier_details: Vec::new(),
             reassociations: Vec::new(),
             manual_only: false,
@@ -1577,6 +1586,7 @@ impl ActivityRecord {
                 .map(AllowanceId::parse)
                 .transpose()?,
             attempted_periods: read_attempted_periods(&obj)?,
+            paid_periods: PaidPeriods::read(&obj)?,
             earlier_details,
             reassociations: read_reassociations(&obj)?,
             manual_only,
@@ -1595,7 +1605,8 @@ impl ActivityRecord {
     /// record names among them; the `refs` that tie the
     /// messages together; `attempt_id` and `unrequested.amount`, the stored proof's;
     /// `attempted_periods`, only in a payer's request record of a recurring request,
-    /// ascending, each once, at most 16; `reassociations`, there too, beside `allowance_id`,
+    /// ascending, each once, at most 16; `paid_periods`, only in the request record of a
+    /// recurring request, of either side; `reassociations`, only in a payer's, beside `allowance_id`,
     /// each from a Billing Period start of the request; `manual_only`, only in a payer's
     /// request record or a payer's period record; and the period
     /// details ([`ActivityRecord::details`]), `period_details` the latest unless a proof names
@@ -1737,6 +1748,10 @@ impl ActivityRecord {
                 "Paykit wire 5.3: attempted_periods only in a payer's request record of a recurring request",
             )?;
         }
+        ensure(
+            self.paid_periods.is_empty() || recurring_request,
+            "Paykit wire 5.3: paid_periods only in the request record of a recurring request",
+        )?;
         if !self.reassociations.is_empty() {
             ensure(
                 self.side == ActivitySide::Payer
@@ -1894,8 +1909,8 @@ impl ActivityRecord {
     /// `earlier_details`, whose details each name their period, so the binding refuses them
     /// anywhere else), `attempt_id` and `unrequested` only in that of a payment without a request,
     /// and `allowance_id` and `reassociations` only in a payer's request record.
-    /// `attempted_periods`, `reassociations` and `manual_only` are checked with the request
-    /// they concern.
+    /// `attempted_periods`, `paid_periods`, `reassociations` and `manual_only` are checked with
+    /// the request they concern.
     ///
     /// Security: these members are unsigned. A record that carries one where its messages
     /// don't put it is invalid, so a writer can't make a record that reads as two kinds at
@@ -2171,8 +2186,8 @@ impl ActivityRecord {
     /// saw, in `period_details` or `earlier_details`; that changes or drops the
     /// `allowance_id` or an entry of `reassociations` it saw, or adds an entry not after the
     /// last it saw; that changes or drops the settlement it saw the record name, or that none
-    /// was named; or that drops a `manual_only` it saw. These hold whatever version the
-    /// write builds on, so they apply to
+    /// was named; that doesn't note a paid Billing Period it saw noted; or that drops a
+    /// `manual_only` it saw. These hold whatever version the write builds on, so they apply to
     /// a reader that holds an older one too. A later write moves `period_details` only to
     /// later details, or, when it stores the proof, to the details the proof names: both
     /// records are valid, and the later keeps every details seen.
@@ -2231,6 +2246,10 @@ impl ActivityRecord {
         ensure(
             later.reassociations.starts_with(&self.reassociations),
             "Paykit wire 5.3: a later write changes or drops a reassociation seen",
+        )?;
+        ensure(
+            later.paid_periods.keeps(&self.paid_periods),
+            "Paykit wire 5.3: a later write drops a paid period seen",
         )?;
         ensure(
             !self.manual_only || later.manual_only,
@@ -2334,8 +2353,8 @@ impl ActivityRecord {
     }
 
     /// Write the record value: every member, `null` for absent, but `allowance_id` and
-    /// `settlement_id` when absent, `manual_only` when false, and `attempted_periods`, `earlier_details`,
-    /// and `reassociations` when empty, which are left out; `msg_ids` as its
+    /// `settlement_id` when absent, `manual_only` when false, and `attempted_periods`,
+    /// `paid_periods`, `earlier_details` and `reassociations` when empty, which are left out; `msg_ids` as its
     /// canonical list, [`bounded_msg_ids`] of the stored messages and `msg_ids`; and the
     /// members it doesn't know as it read them, [`ActivityRecord::unknown`] (Paykit wire 5,
     /// 5.3). The record's rules are checked first, as a reader checks them, so the writer
@@ -2416,6 +2435,7 @@ impl ActivityRecord {
             billing_period: self.billing_period.map(|p| p.to_json()),
             allowance_id: self.allowance_id.as_ref().map(AllowanceId::as_str),
             attempted_periods: &self.attempted_periods,
+            paid_periods: &self.paid_periods,
             earlier_details: self
                 .earlier_details
                 .iter()
