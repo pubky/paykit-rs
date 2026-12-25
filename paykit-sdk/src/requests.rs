@@ -1309,7 +1309,7 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// [`crate::Refusal::AppRemoved`] in a removed app; a certificate Paykit refuses; after a
+    /// [`crate::Refusal::AppRemoved`] in a removed app; after a
     /// restore, the first read's failure or the Dispatch client's `NotNow` refusal while that
     /// read can't settle yet; a store failure or an alarm.
     pub async fn retry_delivery(&mut self, msg_id: &str) -> Result<Option<MessageDelivery>> {
@@ -1471,7 +1471,6 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// [`Refusal::CertificateRefused`] while the app's certificate fails Paykit's checks;
     /// [`Refusal::NotFound`] for a record without a proof; [`Refusal::NotNow`] for a record
     /// whose value waits for its key, and for a Billing Period's record whose request record
     /// the app holds but can't open or bind yet; [`Refusal::MaybeCredited`] while

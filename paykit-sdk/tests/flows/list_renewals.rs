@@ -2,10 +2,9 @@
 //! what another copy of the app replaced or withdrew, and without one list keeping another
 //! from its turn (Paykit spec 8.4, 8.4.1; Paykit wire 4.13, Renewal).
 
-use crate::certificate::{list_for, refused, renew_for};
 use crate::common::{
-    draft, endpoint, inject_raw_value, receive_and_send, request_from, share_keys, store, World,
-    BOB_ORIGIN, HOUR_MS,
+    draft, endpoint, inject_raw_value, receive_and_send, request_from, share_keys, store,
+    FailingRecordReads, World, BOB_ORIGIN, HOUR_MS,
 };
 use crate::publishing::{
     ask_shop, give_up_withdrawal, lists_signed_to, offered, pays, proof_naming, published,
@@ -16,11 +15,12 @@ use paykit_lib::bodies::{ListEndpoint, PRIVATE_LIST_MAX_AGE_MS};
 use paykit_lib::records::ListPublicationRecord;
 use paykit_lib::ListVersion;
 use paykit_sdk::{
-    AppScopes, PayOptions, PayOutcome, Paykit, PaykitBackup, PaykitConfig, WaitingCalls,
+    AppScopes, PayOptions, PayOutcome, Paykit, PaykitBackup, PaykitConfig, PaykitError,
+    WaitingCalls,
 };
-use pubky_dispatch_client::app::RecordApplication;
+use pubky_dispatch_client::app::{AppError, RecordApplication};
 use pubky_dispatch_client::clock::Clock;
-use pubky_dispatch_client::error::TransportError;
+use pubky_dispatch_client::error::{StoreError, TransportError};
 use pubky_dispatch_client::testing::{Fault, Router, ScriptedDispatch};
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport};
 use pubky_dispatch_core::http::ErrorCode;
@@ -847,25 +847,39 @@ async fn test_list_upkeep_goes_on_after_the_counterparty_a_call_ended_it_at() {
     }
 }
 
-/// What a call left counts for the read that left it alone: one that ends before the lists, under
-/// a certificate Paykit refuses, says that nothing is left, so its host waits for the feed.
+/// What a call left counts for the read that left it alone: once a read that fails before the
+/// lists replaced it, nothing says there is more to read at once. The next read brings it.
 #[tokio::test]
 async fn test_list_upkeep_left_by_a_read_ends_with_the_next_read() {
     let w = World::new();
-    let mut shop = w.shop().await;
+    let storage = Arc::new(FailingRecordReads::default());
+    let scopes = AppScopes::new().request().build().unwrap();
+    let config = PaykitConfig::default();
+    let mut shop = w
+        .join_with(&w.bob, "shop", scopes, config, storage.clone())
+        .await;
+    let mut lists = Vec::new();
     for n in 0..2 {
-        shared_with_new_contact(&w, &mut shop, &format!("contact{n}"), 1).await;
+        lists.push(shared_with_new_contact(&w, &mut shop, &format!("contact{n}"), 1).await);
     }
-    let scopes = refused(AppScopes::new().request().build().unwrap());
-    let old = shop.app().cert().clone();
-    let renewed = renew_for(&w, &w.bob, "shop", shop.app_id(), &scopes, 1_000);
     shop.receive(None).await.unwrap();
     w.clock.advance_ms(HALF_LIFETIME_MS + 1);
     assert!(receive_while_called(&mut shop).await);
-    list_for(&w.bob, shop.app_id(), &old, &renewed);
-    let read = shop.receive(None).await.unwrap();
-    assert!(read.certificate_refused.is_some());
-    assert!(!read.report.more && !shop.reads_on());
+    // The feed is read; the pass over the proofs' batches after it meets the failing store.
+    storage.fail_next_scan(b"p/paykit/ob/");
+    let error = shop.receive(None).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            PaykitError::Client(AppError::Store(StoreError::Unavailable))
+        ),
+        "{error}"
+    );
+    assert!(!shop.reads_on());
+    assert!(!shop.receive(None).await.unwrap().report.more);
+    for list in lists {
+        assert_eq!(w.record_writes(&w.bob, &list), 2);
+    }
 }
 
 /// Lists that can't be brought keep no renewal from its turn while calls wait all the time,
