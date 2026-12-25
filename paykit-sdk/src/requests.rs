@@ -4482,6 +4482,8 @@ impl Paykit {
                 break error;
             }
         };
+        // An earlier batch that meets a full limit is dropped and this one sent (Dispatch spec
+        // 6.4, "Full limits"), so a cancellation never sent isn't lost to one.
         let full = !never_sent(&error) && error.code() == Some(ErrorCode::QuotaExceeded);
         if !found && !full && self.local_holds(&own).await? {
             self.local_delete(&own).await?;
