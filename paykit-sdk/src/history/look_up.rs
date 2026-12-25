@@ -289,16 +289,6 @@ impl Paykit {
         Ok(())
     }
 
-    /// `record`, the one at `key`, with what the files read of it hold and it lacks, for what the
-    /// app shows of it (Paykit spec 6.1, "Joining"): a payment another own app made shows as paid
-    /// over an older copy too.
-    pub(crate) fn with_files(&self, key: &[u8; 32], mut record: ActivityRecord) -> ActivityRecord {
-        for filed in self.files_of(key) {
-            join(&mut record, filed);
-        }
-        record
-    }
-
     /// The record at `key` as each file read has it.
     fn files_of(&self, key: &[u8; 32]) -> impl Iterator<Item = &ActivityRecord> {
         let filed = self.filed.get(key).into_iter();

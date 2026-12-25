@@ -4508,10 +4508,8 @@ impl Paykit {
             }
             let target = ActivityTarget::payer(natural_key);
             if let Some(record) = self.held_activity(&target).await? {
-                let key = self.activity_key(&target)?;
-                let record = self.with_files(&key, record);
                 view.receipt = self
-                    .received_receipt_of(key, &record)
+                    .received_receipt_of(self.activity_key(&target)?, &record)
                     .await?
                     .filter(|receipt| receipt.attempt_id == view.attempt_id);
             }
