@@ -27,6 +27,8 @@ func checkPublic(fixture: CheckoutFixture, wallet: NativeWallet) async throws {
     try await wallet.flush()
     let delivery = try await wallet.messageDelivery(msgId: "00000000-0000-4000-8000-000000000000")
     precondition(delivery == nil)
+    let unknown = try await wallet.messageDeliveryAfterTry(msgId: "00000000-0000-4000-8000-000000000000")
+    precondition(unknown == nil)
 
     // A statement under the host's own label (Dispatch spec 13.2). The certificate is its signed
     // document bytes: the body and the signature, each after its length (Dispatch wire 2.2).

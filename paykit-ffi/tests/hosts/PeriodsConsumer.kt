@@ -74,7 +74,8 @@ internal suspend fun checkPeriods(fixture: CheckoutFixture, wallet: NativeWallet
     }
     val acceptance = wallet.acceptSubscription(id, null)
     check(java.util.UUID.fromString(acceptance.msgId).version() == 4)
-    check(acceptance.delivery is MessageDelivery.Accepted && wallet.messageDelivery(acceptance.msgId) == acceptance.delivery)
+    check(acceptance.delivery == MessageDelivery.Queued(tries = 0uL, lastError = null))
+    check(wallet.messageDeliveryAfterTry(acceptance.msgId) is MessageDelivery.Accepted)
     check(wallet.recurringRequests().entries.single { it.id.requestHash.contentEquals(id.requestHash) }.status ==
         RecurringRequestStatus.SUBSCRIBED)
     try {
