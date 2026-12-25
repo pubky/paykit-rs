@@ -3549,6 +3549,8 @@ enum Between {
     TheEndAndARestart,
     /// The same, and the wallet is then restored from a backup.
     TheEndAndARestore,
+    /// The Allowance's record, sealed under a data key the wallet doesn't hold yet.
+    ASealedAllowance,
 }
 
 #[tokio::test]
@@ -3585,6 +3587,14 @@ async fn test_allowances_kept_rejection_conflicts_after_the_proposals_end_and_a_
     .await;
 }
 
+#[tokio::test]
+async fn test_allowances_kept_rejection_conflicts_once_the_accepted_record_opens() {
+    Box::pin(rejection_kept_while_another_app_opens(
+        Between::ASealedAllowance,
+    ))
+    .await;
+}
+
 /// An Allowance the wallet proposed, and that another own app opened with the shop's
 /// acceptance ([`rejection_kept_beside_the_proposal`]).
 struct OpenedElsewhere {
@@ -3601,10 +3611,12 @@ struct OpenedElsewhere {
 /// The wallet keeps the shop's rejection beside the proposal it contradicts, whose acceptance
 /// it couldn't place. Another own app, which got the acceptance alone, opens the Allowance and
 /// then writes its record again for its grant, so the feed shows the first write no more: the
-/// wallet, on `store`, learns that the proposal ended before it can read the Allowance.
+/// wallet, on `store`, learns that the proposal ended before it can read the Allowance. With
+/// `sealed`, the other app writes it under a data key the wallet doesn't hold.
 async fn rejection_kept_beside_the_proposal(
     w: &World,
     store: std::sync::Arc<dyn pubky_dispatch_client::store::StateStore>,
+    sealed: bool,
 ) -> OpenedElsewhere {
     let mut shop = Box::pin(shop(w)).await;
     let scopes = || AppScopes::new().allowance_execute().build().unwrap();
@@ -3650,6 +3662,12 @@ async fn rejection_kept_beside_the_proposal(
 
     let theirs = AllowanceRecord::read(&raw(&shop, &theirs).await, &w.bob_id()).unwrap();
     let acceptance = theirs.response.unwrap();
+    if sealed {
+        w.alice.next_doc(|body| body.data_epoch += 1).unwrap();
+        crate::unrequested::store_bundle(w, exec.app_id(), &exec.app().cert().clone());
+        exec.receive(None).await.unwrap();
+        exec.receive(None).await.unwrap();
+    }
     Box::pin(place_elsewhere(w, &mut exec, &offer.record, &acceptance)).await;
     Box::pin(grant(w, &mut exec, &offer.record)).await;
     // The write that opens the Allowance, and the one with the grant.
@@ -3683,7 +3701,8 @@ async fn finds_the_rejection(wallet: &mut Paykit, record: &[u8; 32], rejection: 
 async fn rejection_kept_while_another_app_opens(between: Between) {
     let w = World::new();
     let base = crate::common::store();
-    let opened = rejection_kept_beside_the_proposal(&w, std::sync::Arc::clone(&base));
+    let sealed = between == Between::ASealedAllowance;
+    let opened = rejection_kept_beside_the_proposal(&w, std::sync::Arc::clone(&base), sealed);
     let OpenedElsewhere {
         mut wallet,
         record,
@@ -3692,7 +3711,7 @@ async fn rejection_kept_while_another_app_opens(between: Between) {
         ..
     } = Box::pin(opened).await;
     let alone = match between {
-        Between::Nothing => None,
+        Between::Nothing | Between::ASealedAllowance => None,
         Between::TheAllowance => Some(allowance),
         _ => Some(proposal),
     };
@@ -3725,6 +3744,20 @@ async fn rejection_kept_while_another_app_opens(between: Between) {
             wallet = Box::pin(restored_unreceived(&w, &backup)).await;
             Box::pin(read_restored_records(&mut wallet)).await;
         }
+        Between::ASealedAllowance => {
+            // The wallet gets only a later epoch's key, and then the one that opens the record.
+            w.alice.next_doc(|body| body.data_epoch += 1).unwrap();
+            let newest = w.alice.dispatch().identity_doc().unwrap().data_epoch();
+            let cert = wallet.app().cert().clone();
+            crate::unrequested::store_bundle_from(&w, wallet.app_id(), &cert, newest);
+            wallet.receive(None).await.unwrap();
+            wallet.receive(None).await.unwrap();
+            let held = wallet.app().shared_record(&record).await.unwrap().unwrap();
+            assert!(held.content.value().is_none(), "{:?}", held.content);
+            assert_eq!(Box::pin(kept_under(&wallet, b"cf/")).await, 0);
+            crate::unrequested::store_bundle(&w, wallet.app_id(), &cert);
+            wallet.receive(None).await.unwrap();
+        }
     }
     Box::pin(finds_the_rejection(&mut wallet, &record, &rejection)).await;
 }
@@ -3744,6 +3777,7 @@ async fn test_allowances_kept_rejection_in_a_backup_outlasts_the_end_seen_before
     } = Box::pin(rejection_kept_beside_the_proposal(
         &w,
         crate::common::store(),
+        false,
     ))
     .await;
     // The Dispatch shows neither answer again.
