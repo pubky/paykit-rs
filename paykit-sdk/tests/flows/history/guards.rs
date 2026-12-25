@@ -92,31 +92,41 @@ async fn test_history_unwritten_rejection_refuses_the_payment() {
 }
 
 /// February was paid and moved, so the shop's side has a history. No file lists January, which
-/// never had a record: the shop sends its details, and none for February.
+/// never had a record: the shop sends its details, and none for February. Where the Homeserver was
+/// set back to before the move, nothing lists February either, and no app sends details of it.
 #[tokio::test]
 async fn test_history_unlisted_period_takes_details() {
-    let (w, mut shop, mut wallet) = day_0().await;
-    let (request, sale) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
-    let mover = Mover::join(&w, &w.bob, "mover", Side::Payee(None), &shop);
-    let paid = record(&mover, &request, february());
-    let proof = proof_of(&w, &mut shop, &request, &sale, february()).await;
-    w.deliver(&w.alice, "wallet", &w.bob, &[shop.app_id()], &proof);
-    read(&mut shop).await;
-    credits(&mut shop, &paid.0).await;
-    w.clock.set_ms(february().ends_at + MOVES_AFTER_MS);
-    mover.run(&[paid]);
-    renew_shop(&w);
-    let mut till = w.join(&w.bob, "till", selling()).await;
-    // It reads the index before it is asked to send anything.
-    idle(&w, &mut till).await;
-    let until = w.clock.now_ms() + DAY_MS;
-
-    let again = details(february(), "lnbc2invoice", until);
-    let again = till.send_period_details(&sale, again).await;
-    assert!(again.is_err(), "{again:?}");
-    let first = details(january(), "lnbc3invoice", until);
-    let first = till.send_period_details(&sale, first).await;
-    assert!(first.is_ok(), "{first:?}");
+    for set_back in [false, true] {
+        let (w, mut shop, mut wallet) = day_0().await;
+        let (request, sale) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
+        let mover = Mover::join(&w, &w.bob, "mover", Side::Payee(None), &shop);
+        let paid = record(&mover, &request, february());
+        let proof = proof_of(&w, &mut shop, &request, &sale, february()).await;
+        w.deliver(&w.alice, "wallet", &w.bob, &[shop.app_id()], &proof);
+        read(&mut shop).await;
+        credits(&mut shop, &paid.0).await;
+        w.clock.set_ms(february().ends_at + MOVES_AFTER_MS);
+        mover.run(&[paid]);
+        if set_back {
+            mover.set_back(None);
+        }
+        renew_shop(&w);
+        let mut till = w.join(&w.bob, "till", selling()).await;
+        // Both read the index before they are asked to send anything.
+        for app in [&mut shop, &mut till] {
+            read(app).await;
+            idle(&w, app).await;
+        }
+        let until = w.clock.now_ms() + DAY_MS;
+        for app in [&mut shop, &mut till] {
+            let again = details(february(), "lnbc2invoice", until);
+            let again = app.send_period_details(&sale, again).await;
+            assert!(again.is_err(), "{set_back}: {again:?}");
+        }
+        let first = details(january(), "lnbc3invoice", until);
+        let first = till.send_period_details(&sale, first).await;
+        assert_eq!(first.is_ok(), !set_back, "{first:?}");
+    }
 }
 
 /// The tablet didn't get a cancellation that moved with its record, and keeps its copy over the
