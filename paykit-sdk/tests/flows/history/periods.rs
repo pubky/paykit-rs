@@ -230,6 +230,78 @@ async fn test_history_subscription_read_late_is_paid_by_itself() {
     assert_eq!(payments(&w), 1);
 }
 
+/// The request of a subscription comes again once it is old. Its record is here, so nothing
+/// changes: its periods are paid by themselves, at the wallet that accepted it and at a phone that
+/// joined only now.
+#[tokio::test]
+async fn test_history_subscription_goes_on_when_its_request_comes_again() {
+    let (w, mut shop, mut wallet) = day_0().await;
+    let (request, _) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
+    let reader = Mover::join(&w, &w.alice, "reader", Side::Payer, &wallet);
+    let natural = natural_key::request_record(&request.payee, &request.request_hash);
+    let held = reader.value(&reader.key(&natural)).unwrap();
+    let held = ActivityRecord::read(&held, &w.alice_id(), ActivitySide::Payer).unwrap();
+    let asked = held.request.unwrap().plaintext().clone();
+    w.clock.advance_ms(MONTH_MS);
+    let mut phone = w.wallet("phone").await;
+    let apps = [wallet.app_id(), phone.app_id()];
+    w.deliver(&w.bob, "shop", &w.alice, &apps, &asked);
+    for (app, period) in [(&mut wallet, february()), (&mut phone, march())] {
+        w.clock.set_ms(period.starts_at + DAY_MS);
+        read(app).await;
+        assert!(!app.request(&request).await.unwrap().manual_only);
+        let paid = by_policy(app, &request, period).await;
+        assert!(matches!(paid, Ok(PayOutcome::Paid { .. })), "{paid:?}");
+    }
+    assert_eq!(payments(&w), 2);
+}
+
+/// Bob signs a monthly subscription from january on, which can be accepted at any time.
+fn open_plan(w: &World) -> (MessagePlaintext, RequestRef) {
+    let from = rfc3339(january().starts_at);
+    let body = serde_json::json!({
+        "amount": { "asset": "btc", "value": "1" },
+        "payment_reference": "plan-1",
+        "proposal_expires_at": null,
+        "payment_endpoints": { "btc-lightning-bolt11": "lnbc1invoice" },
+        "recurrence": {
+            "every": 1, "unit": "month", "anchor": from, "starts_at": from, "ends_at": null
+        }
+    });
+    let body = body.as_object().unwrap().clone();
+    let kind = "paykit.payment_request";
+    let sent = w.sign_as(&w.bob, "shop", &w.alice, kind, Vec::new(), body);
+    let request = RequestRef {
+        payee: w.bob_id(),
+        request_hash: sent.hash(),
+    };
+    (sent, request)
+}
+
+/// Where nothing ever moved, a subscription that comes a month after its date is for its user all
+/// the same. She accepts it and pays the period that is due with no warning, and nothing is looked
+/// up; no period of it is paid by itself (Paykit spec 6.1, "A request that arrives").
+#[tokio::test]
+async fn test_history_old_subscription_is_paid_by_hand_where_nothing_ever_moved() {
+    let w = World::new();
+    let _shop = w.shop().await;
+    let own = NoFolder::of(&w);
+    let mut wallet = wallet_at(&w, "wallet", Arc::clone(&own)).await;
+    let (sent, request) = open_plan(&w);
+    w.clock.advance_ms(MONTH_MS);
+    w.deliver(&w.bob, "shop", &w.alice, &[wallet.app_id()], &sent);
+    read(&mut wallet).await;
+    assert!(wallet.request(&request).await.unwrap().manual_only);
+    wallet.accept_subscription(&request).await.unwrap();
+    let itself = by_policy(&mut wallet, &request, february()).await;
+    assert!(itself.is_err(), "{itself:?}");
+    let options = PayOptions::default();
+    let paid = by_user(&*own, &mut wallet, &request, february(), options).await;
+    assert!(matches!(paid, Ok(PayOutcome::Paid { .. })), "{paid:?}");
+    assert_eq!(payments(&w), 1);
+    assert!(!own.asked());
+}
+
 /// A subscription comes again a month on, and may be one that moved, so no period of it is paid
 /// by itself, also once its user accepted it. The period that is due then is paid by hand: with
 /// no warning where no index lists the request, and over the doubt where the wallet can't tell
@@ -242,23 +314,7 @@ async fn test_history_subscription_accepted_late_is_looked_up_for_its_periods() 
         let own = NoFolder::of(&w);
         own.says(folder);
         let mut wallet = wallet_at(&w, "wallet", Arc::clone(&own)).await;
-        let from = rfc3339(january().starts_at);
-        let body = serde_json::json!({
-            "amount": { "asset": "btc", "value": "1" },
-            "payment_reference": "plan-1",
-            "proposal_expires_at": null,
-            "payment_endpoints": { "btc-lightning-bolt11": "lnbc1invoice" },
-            "recurrence": {
-                "every": 1, "unit": "month", "anchor": from, "starts_at": from, "ends_at": null
-            }
-        });
-        let body = body.as_object().unwrap().clone();
-        let kind = "paykit.payment_request";
-        let sent = w.sign_as(&w.bob, "shop", &w.alice, kind, Vec::new(), body);
-        let request = RequestRef {
-            payee: w.bob_id(),
-            request_hash: sent.hash(),
-        };
+        let (sent, request) = open_plan(&w);
         let _mover = a_month_on(&w, &mut wallet).await;
         w.deliver(&w.bob, "shop", &w.alice, &[wallet.app_id()], &sent);
         read(&mut wallet).await;

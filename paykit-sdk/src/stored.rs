@@ -629,7 +629,7 @@ impl Paykit {
                 receipt: None,
                 allowance: None,
                 manual_only: self.came_back_from_block(&stored).await?
-                    || self.opens_over_a_move(&target, &stored).await?,
+                    || self.opens_by_hand(&target, &stored).await?,
                 periods: Vec::new(),
             });
         }
@@ -2632,14 +2632,14 @@ impl Paykit {
             tx.put(&peer, &at)?;
         }
         // A one-time request that came back after the user's block, and a request or period
-        // details whose record may have been moved, open their record paid only by hand, as at
-        // their first read (`receive.rs`).
+        // details about an old subject, open their record paid only by hand, as at their first
+        // read (`receive.rs`).
         let manual_only = match role {
             Role::Request => {
                 self.came_back_from_block(&stored).await?
-                    || self.opens_over_a_move(target, &stored).await?
+                    || self.opens_by_hand(target, &stored).await?
             }
-            Role::PeriodDetails => self.opens_over_a_move(target, &stored).await?,
+            Role::PeriodDetails => self.opens_by_hand(target, &stored).await?,
             _ => false,
         };
         let Some(entry) = self
