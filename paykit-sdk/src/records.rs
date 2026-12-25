@@ -974,7 +974,7 @@ pub(crate) fn bind_activity(
 
 /// The value and label of `record`, a `payee_activity` record the client takes, for what is
 /// kept in the commit that takes it: `None` for one not taken or flagged, a delete, and a
-/// value that doesn't read under its policy's label. The caller binds it to its key.
+/// value that doesn't read under its policy's label. A taken one is bound to its key (Paykit wire 5.3).
 pub(crate) fn observed_payee(
     record: &SharedRecord,
     own: &[u8; 32],
