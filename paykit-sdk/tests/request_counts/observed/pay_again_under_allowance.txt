@@ -14,7 +14,7 @@ totals
   virtual time: 1760 ms
   rounds: 22
   wire bytes: up 28661, down 131819
-  store calls: get 689, scan 121, commit 50, commit_if 0, acquire 0
+  store calls: get 695, scan 121, commit 50, commit_if 0, acquire 0
   store bytes: not compared: they vary from run to run
   timers armed: none
   rail calls: allowance_history, select_endpoints, transfer, transfer, transfer, pay
