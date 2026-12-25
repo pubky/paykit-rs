@@ -104,6 +104,15 @@ pub(crate) fn list_for(
 
 /// Bob's shop sends alice's `wallet` a payment request, entered at her Dispatch directly.
 fn request_to(w: &World, wallet: [u8; 16]) {
+    request_from_signer(w, &w.bob, wallet);
+}
+
+/// [`request_to`] from `signer`'s shop.
+fn request_from_signer(
+    w: &World,
+    signer: &pubky_dispatch_client::testing::TestSigner,
+    wallet: [u8; 16],
+) {
     let body = json!({
         "amount": { "asset": "btc", "value": "1" },
         "payment_reference": "order-1",
@@ -111,7 +120,7 @@ fn request_to(w: &World, wallet: [u8; 16]) {
         "payment_endpoints": { "btc-lightning-bolt11": "lnbc1invoice" }
     });
     w.inject(
-        &w.bob,
+        signer,
         "shop",
         &w.alice,
         &[wallet],
@@ -278,6 +287,70 @@ async fn test_certificate_paykit_refuses_looks_senders_up_all_the_same() {
         .events
         .iter()
         .any(|event| matches!(event, AppEvent::ProtocolDeferred { .. })));
+}
+
+#[tokio::test]
+async fn test_certificate_paykit_refuses_looks_up_the_sender_past_the_places() {
+    // No more senders are looked up at once than the client allows. Once the first of them is,
+    // the next has its place, also when a message to that first one stays under the refused
+    // certificate.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let me = wallet.app_id();
+    let sold = crate::common::draft("1", w.clock.now_ms());
+    let request = crate::common::request_from(&mut shop, w.alice_id(), sold).await;
+    wallet.receive(None).await.unwrap();
+    w.bob
+        .dispatch()
+        .fail_next(pubky_dispatch_client::testing::Fault::Error {
+            path: "/inbox".into(),
+            code: pubky_dispatch_core::http::ErrorCode::Unavailable,
+            current: serde_json::Value::Null,
+        });
+    let unsent = wallet.reject_request(&request, None).await.unwrap();
+    // The message to bob is noted for the turn that looks bob up, and the certificate changes
+    // before that turn.
+    wallet.send_apart();
+    w.clock.advance_ms(pubky_dispatch_client::app::DOC_CACHE_MS);
+    wallet.flush().await.unwrap();
+    let old = wallet.app().cert().clone();
+    let refused = renew(&w, me, &refused_scopes(), 1_000);
+    list(&w, me, &old, &refused);
+    wallet.receive(None).await.unwrap();
+    assert!(wallet.certificate_refused().is_some());
+    request_to(&w, me);
+    let places = pubky_dispatch_client::app::PEERS_ASKED_AT_ONCE;
+    for n in 0..places {
+        let name = format!("sender-{n}");
+        let sender = w.signer(&name, &format!("https://{name}.example"));
+        let scopes = AppScopes::new().request().build().unwrap();
+        w.join(&sender, "shop", scopes).await;
+        request_from_signer(&w, &sender, me);
+    }
+    let report = wallet.receive(None).await.unwrap().report;
+    assert_eq!(report.senders_awaited, places + 1);
+    let mut taken = wallet.take_sendings();
+    assert_eq!(taken.len(), places);
+    let at = taken.iter().position(|sending| sending.to() == w.bob_id());
+    let mut next = Some(taken.swap_remove(at.unwrap()));
+    let mut ended = None;
+    while let Some(sending) = next.take() {
+        match wallet.send_step(sending).await {
+            Ok(paykit_sdk::SendStep::Ask(ask)) => next = Some(ask.ask().await),
+            Ok(paykit_sdk::SendStep::Again(sending)) => next = Some(sending),
+            Ok(paykit_sdk::SendStep::Done) => {}
+            Err(error) => ended = Some(error),
+        }
+    }
+    assert!(is_cert_refused(&ended.expect("bob's message was to go")));
+    assert!(matches!(
+        wallet.message_delivery(&unsent).await.unwrap(),
+        Some(paykit_sdk::MessageDelivery::Queued { .. })
+    ));
+    let last = wallet.take_sendings();
+    assert_eq!(last.len(), 1);
+    assert!(last[0].looks_up());
 }
 
 #[tokio::test]

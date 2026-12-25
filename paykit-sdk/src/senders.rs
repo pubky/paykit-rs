@@ -324,7 +324,11 @@ impl Paykit {
             let sends = noted.is_some_and(|noted| !noted.messages.is_empty());
             return match self.sender_lookup(&to).await? {
                 Some(lookup) => Ok(SendStep::Ask(SendAsk { sending, lookup })),
-                None if sends => Err(refused),
+                None if sends => {
+                    // Its place is free for the next contact, though its messages stay.
+                    self.note_senders_awaited();
+                    Err(refused)
+                }
                 None => Ok(SendStep::Done),
             };
         }
