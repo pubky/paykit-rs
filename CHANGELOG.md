@@ -12,6 +12,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   to 5). Nothing that existed changes.
 - `swap_fail_payment` answers `swap_resolved` also for a `disputed` reverse swap whose record
   shows its lockup, since the provider may have been paid.
+- `confirm_payment` for a payment that another of the payee's own apps credited already
+  returns that receipt also where this app's own payment method can't tell of the payment,
+  as on the second till of a shop. It returned nothing before. Without a receipt that
+  verifies, the app's own method still decides (Paykit spec 6, 8.1).
 
 ## [0.2.0-rc8] - 2026-12-24
 

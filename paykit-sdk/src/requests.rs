@@ -2138,6 +2138,11 @@ impl Paykit {
     /// payer a receipt (Paykit spec 8.1 step 4, Paykit wire 4.11), recorded in the record in
     /// the batch that queues it: a credit always leaves its receipt in the record. Returns
     /// the receipt's `msg_id`, or `None` when it credits nothing ([`Paykit::verify_payment`]).
+    /// A payment credited already, by this or another own app, answers with the receipt the
+    /// record holds, also while this app's own payment method can't tell of the payment; a
+    /// receipt that doesn't verify, one of a record held as divergent, or one whose settlement
+    /// isn't the one this app's method names is answered only once this method confirms the
+    /// payment.
     /// Only a `None` whose settlement is credited to another occurrence already raises
     /// [`crate::NoticeKind::SettlementCreditedElsewhere`]; on some paths the app knows it
     /// before the method checks the proof. Any other `None` raises no notice and doesn't say
@@ -2199,17 +2204,79 @@ impl Paykit {
     ///
     /// A read that fails: nothing is credited.
     async fn read_before_credit(&mut self, record: &[u8; 32]) -> Result<()> {
-        let Some(held) = self.credit_input(record).await? else {
-            return Ok(());
+        match self.credit_base(record).await? {
+            Some((target, bound)) if bound.receipt.is_none() => {
+                self.read_before_write(&target).await
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The payee's record at `record` as a credit builds on it ([`Paykit::credit_input`]),
+    /// bound to its key: `None` when this app holds none, or can't open its value yet, which
+    /// [`Paykit::verified`] decides.
+    async fn credit_base(
+        &self,
+        record: &[u8; 32],
+    ) -> Result<Option<(ActivityTarget, ActivityRecord)>> {
+        match self.credit_input(record).await? {
+            Some(held) if !crate::hold::awaits_key(&held.content) => {
+                self.bound_payee_record(&held).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The `msg_id` of the receipt that stands in the payee's record at `record`: the payment
+    /// is credited, by this or another own app, and a repeat of its credit answers with that
+    /// receipt, whatever this app's own payment method can say of the payment now (Paykit spec
+    /// 6, "Verified receipts"; 8.1 step 4). So the second till of a shop, whose method may not
+    /// see what the first one's received, says what its list of sales says.
+    ///
+    /// `None` for a record with no receipt, and for a receipt that doesn't stand by itself:
+    /// - it doesn't verify against the proof and the signed request
+    ///   ([`Paykit::receipt_status`]);
+    /// - the record is held as divergent, as for a credit over it
+    ///   ([`crate::divergent::Pause::holds_credit`]);
+    /// - this app's method names another settlement for the proof than the record does (Paykit
+    ///   wire 5.3, Settlement credited). A method that names none, or can't say now, shows
+    ///   nothing against it.
+    ///
+    /// This never credits: without a receipt that stands, this app's own method decides
+    /// ([`Paykit::verified`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Paykit::credit_input`]; a store failure.
+    async fn standing_receipt(&mut self, record: &[u8; 32]) -> Result<Option<String>> {
+        let Some((target, bound)) = self.credit_base(record).await? else {
+            return Ok(None);
         };
-        if crate::hold::awaits_key(&held.content) {
-            return Ok(());
+        let (Some(receipt), Some(proof_stored)) = (&bound.receipt, &bound.proof) else {
+            return Ok(None);
+        };
+        let status = self.receipt_status(&bound, target.label.as_ref()).await?;
+        if status != crate::receipts::ReceiptBinding::Verified {
+            return Ok(None);
         }
-        let (target, bound) = self.bound_payee_record(&held)?;
-        if bound.receipt.is_some() {
-            return Ok(());
+        let unrequested = bound.binding()? == RecordBinding::Unrequested;
+        if self.pause_at(record).await?.holds_credit(unrequested) {
+            return Ok(None);
         }
-        self.read_before_write(&target).await
+        let recorded = bound.settlement.as_ref().and_then(RecordedSettlement::id);
+        if let (Some(recorded), Body::PaymentProof(proof)) = (recorded, proof_stored.body()) {
+            let named = self
+                .settlement_answer_of(
+                    proof_stored,
+                    &proof.payment_endpoint_identifier,
+                    &proof.proof,
+                )
+                .id();
+            if named.is_some_and(|named| named != *recorded) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(receipt.message().msg_id.clone()))
     }
 
     /// Read the record at `target` again before a write the user asked for goes over it, so
@@ -2247,6 +2314,9 @@ impl Paykit {
             self.prepare_again();
             if self.lost_a_provider() {
                 on_heap(|| self.read_before_credit(record)).await?;
+            }
+            if let Some(receipt) = on_heap(|| self.standing_receipt(record)).await? {
+                return Ok(Some(receipt));
             }
             // A failed conditional write can reveal a deletion or a changed proof.
             let Some(credit) = on_heap(|| {

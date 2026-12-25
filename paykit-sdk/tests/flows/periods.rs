@@ -6155,7 +6155,8 @@ async fn test_periods_period_with_a_refused_request_leaves_another_settlement_ju
     );
     shop.receive(None).await.unwrap();
     let period = shop.payee_activity().await.unwrap()[0].periods[0].record;
-    assert!(shop.confirm_payment(&period).await.unwrap().is_some());
+    let receipt = shop.confirm_payment(&period).await.unwrap();
+    assert!(receipt.is_some());
 
     seller_wallet.receive(None).await.unwrap();
     let collection = Collection::PayeeActivity;
@@ -6184,7 +6185,10 @@ async fn test_periods_period_with_a_refused_request_leaves_another_settlement_ju
         .await
         .unwrap();
     shop.receive(None).await.unwrap();
-    assert!(shop.confirm_payment(&period).await.is_err());
+    // January's payment can't be checked anew, and its credit counts still: the receipt
+    // verifies against the signed request the shop kept.
+    assert!(shop.verify_payment(&period).await.is_err());
+    assert_eq!(shop.confirm_payment(&period).await.unwrap(), receipt);
 
     let proof = PaymentProof {
         attempt_id: AttemptId::generate().unwrap(),

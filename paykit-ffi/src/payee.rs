@@ -869,8 +869,10 @@ impl NativeWallet {
     }
 
     /// Verify the payment, record its signed receipt and send it unless storing only. Return the
-    /// existing receipt ID on repeat, or no ID when this call credits nothing. Only a settlement
-    /// already credited to another occurrence raises the `SettlementCreditedElsewhere` notice
+    /// existing receipt ID on repeat, also when another own app credited the payment and this
+    /// app's payment method can't tell of it, or no ID when this call credits nothing. Only a
+    /// settlement already credited to another occurrence raises the
+    /// `SettlementCreditedElsewhere` notice
     /// (Paykit spec 8.1 step 4); no ID without it doesn't say why, as for `verify_payment`.
     /// A requested payment uses the request's reference (Paykit spec 8.1, Paykit wire
     /// 4.11).

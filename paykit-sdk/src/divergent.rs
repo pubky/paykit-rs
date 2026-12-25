@@ -558,6 +558,14 @@ impl Pause {
         self.blocks_by_hand() || self.credit_waits
     }
 
+    /// Whether it holds a credit over the record: as [`Pause::blocks_credit`] says, and for a
+    /// payment without a request (`unrequested`), which no user credits by hand, also while
+    /// the view shows the record divergent, whatever the user confirmed (Paykit spec 6,
+    /// "Divergent records"; 8.1 step 4).
+    pub(crate) fn holds_credit(self, unrequested: bool) -> bool {
+        self.blocks_credit() || (unrequested && self.divergent)
+    }
+
     /// A write over it that adds no stop waits for the user's confirmation: while the view
     /// shows it divergent and the user hasn't confirmed it (Paykit spec 6).
     pub(crate) fn write_waits(self) -> bool {
@@ -1599,9 +1607,7 @@ impl Paykit {
         );
         if unrequested {
             let pauses = self.pauses_at(&records).await?;
-            return Ok(!pauses
-                .iter()
-                .any(|pause| pause.divergent || pause.blocks_credit()));
+            return Ok(!pauses.iter().any(|pause| pause.holds_credit(true)));
         }
         self.refuse_where(&records, Pause::blocks_credit, true)
             .await?;
