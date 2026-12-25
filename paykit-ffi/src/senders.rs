@@ -57,7 +57,7 @@ type PassEnd = watch::Receiver<Option<Result<(), WalletError>>>;
 
 /// The pass of swap requests to a provider that was started last.
 struct LastPass {
-    /// Whether it had a turn. Until then it tries what a later flush finds queued too.
+    /// Whether it had its first turn. Until then it tries what a later flush finds queued too.
     begun: bool,
     end: PassEnd,
 }
@@ -221,26 +221,33 @@ impl Senders {
     }
 
     async fn send_swap_requests_to(&self, provider: [u8; 32]) -> Result<(), WalletError> {
-        let mut pass = swap_requests::Pass::new(provider);
+        let mut pass = None;
         loop {
             let senders = self.clone();
             let turn = self.turn(move |app| {
                 Box::pin(async move {
-                    if let Some(last) = senders.open().passes.get_mut(&provider) {
-                        last.begun = true;
-                    }
+                    let mut pass = pass.unwrap_or_else(|| senders.begin_pass(provider));
                     app.refuse_removed()?;
                     let sent = pass.send_next(app).await?;
                     Ok((pass, sent.map(|msg_id| senders.tried([msg_id].into()))))
                 })
             });
             let (now, tried) = turn.await?;
-            pass = now;
-            match tried {
-                Some(tried) => self.wait_for(tried).await,
-                None => return pass.end(),
-            }
+            let Some(tried) = tried else {
+                return now.end();
+            };
+            self.wait_for(tried).await;
+            pass = Some(now);
         }
+    }
+
+    /// Begin the pass to `provider` that was started last, in its first turn. Only then: later
+    /// the last one is the pass that waits for this one to end, and still takes flushes in.
+    fn begin_pass(&self, provider: [u8; 32]) -> swap_requests::Pass {
+        if let Some(last) = self.open().passes.get_mut(&provider) {
+            last.begun = true;
+        }
+        swap_requests::Pass::new(provider)
     }
 
     /// Ends once each of `messages` was tried, or the wallet can't go on with it. For a job of

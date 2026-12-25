@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::tests::{
-    swap::{provider_desk, QID, QID2, QID3},
+    swap::{provider_desk, NoListing, QID, QID2, QID3},
     swap_quotes::reverse,
 };
 use swap_protocol::{SwapProtocol, PROTOCOL};
@@ -114,6 +114,71 @@ async fn refused_requests_are_tried_once(world: &World) -> TestResult {
 #[test]
 fn test_lookups_refused_swap_requests_are_tried_once_by_flushes_at_once() {
     run(Backend::Scripted, refused_requests_are_tried_once);
+}
+
+/// Flushes that come between two turns of a pass share the one pass after it, as those before
+/// its second turn do: a request the provider doesn't take is tried once by each of the two.
+async fn flushes_during_a_pass_share_the_next(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let (wallet, homes, ..) = Box::pin(opened(world, root.path(), account)).await?;
+    let owner = crate::fixed(wallet.identity().await?, "identity")?;
+    let desk = provider_desk(world, owner, Arc::new(NoListing(SwapProtocol::new())));
+    let _desk = Box::pin(desk).await?;
+    let provider = world.identity("provider")?.public();
+    homes.silence(world, provider);
+    let to = pubky_id(&provider);
+    for quote in [QID, QID2, QID3] {
+        world.advance_ms(1_000);
+        soon(wallet.swap_request_status(to.clone(), quote.into())).await?;
+    }
+    world.advance_ms(1_000);
+    let listing = soon(wallet.swap_request_list(to, None, None, false)).await?;
+
+    // The first request waits for the provider's Homeserver, the second on its way.
+    let first = flush(&wallet);
+    homes.asked(1).await;
+    let mut before = Box::pin(wallet.flush());
+    assert!(!ended(&mut before).await);
+    assert!(soon(wallet.payments()).await?.is_empty());
+    world.hold_back_after(("POST", "/inbox"), "POST", "/inbox");
+    homes.gate.close();
+    held_back(world, 1).await;
+    let mut between = Box::pin(wallet.flush());
+    assert!(!ended(&mut between).await);
+    let mut also = Box::pin(wallet.flush());
+    assert!(!ended(&mut also).await);
+    assert!(soon(wallet.payments()).await?.is_empty());
+    assert!(!first.is_finished());
+    world.let_go();
+    soon(first).await??;
+    soon(before).await?;
+    soon(between).await?;
+    soon(also).await?;
+
+    let queued = wallet
+        .lend(async |app| app.app().queued_messages(PROTOCOL).await)
+        .await??;
+    let left: Vec<_> = queued.into_iter().map(|queued| queued.msg_id).collect();
+    assert_eq!(left, [listing.msg_id.as_str()]);
+    let delivery = wallet.message_delivery(listing.msg_id).await?;
+    assert!(
+        matches!(
+            delivery,
+            Some(
+                MessageDelivery::Queued { tries: 2, .. }
+                    | MessageDelivery::WaitingForAdmission { tries: 2, .. }
+            )
+        ),
+        "{delivery:?}"
+    );
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_lookups_flushes_during_a_pass_of_swap_requests_share_the_next() {
+    run(Backend::Scripted, flushes_during_a_pass_share_the_next);
 }
 
 /// A shutdown ends a call that waits for the Homeserver of a swap provider, and the read with

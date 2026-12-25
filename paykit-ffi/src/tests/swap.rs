@@ -2880,7 +2880,7 @@ fn test_swap_provider_blocked_on_another_app_gets_no_grant() {
 
 /// The protocol of a provider that takes every swap kind but `swap.list_request`, which is
 /// optional (Section 3).
-struct NoListing(SwapProtocol);
+pub(super) struct NoListing(pub(super) SwapProtocol);
 
 impl Protocol for NoListing {
     fn name(&self) -> String {

@@ -549,6 +549,17 @@ async fn ended<F: Future + Unpin>(call: &mut F) -> bool {
     looked_at(call).await.is_ready()
 }
 
+/// Wait until `count` requests are held back on their way.
+async fn held_back(world: &World, count: usize) {
+    soon(async {
+        while world.held_back_now() < count {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    assert_eq!(world.held_back_now(), count);
+}
+
 /// Wait until each of `tasks` ([`crate::senders::Senders::under_way`]) ended.
 async fn all_ended(tasks: Vec<watch::Receiver<()>>) {
     for mut task in tasks {
