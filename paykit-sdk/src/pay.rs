@@ -4562,7 +4562,7 @@ impl Paykit {
             .filter(its_own);
             // The history files are read only for one that the record here doesn't have.
             if receipt.is_none() {
-                if let Some(record) = self.shown_activity(&target, held.as_ref()).await? {
+                if let Some((record, _)) = self.shown_activity(&target, held.as_ref()).await? {
                     let shown = self.received_receipt_of(key, &record).await?;
                     receipt = shown.filter(its_own);
                 }
