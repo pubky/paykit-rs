@@ -549,7 +549,8 @@ async fn ended<F: Future + Unpin>(call: &mut F) -> bool {
     looked_at(call).await.is_ready()
 }
 
-/// Wait until each of `tasks` ([`crate::senders::Senders::under_way`]) ended.
+/// Wait until each of `tasks` ([`crate::senders::Senders::under_way`]) ended. Another call that
+/// waits for the same end may be woken a moment later: look at it with [`soon`], not once.
 async fn all_ended(tasks: Vec<watch::Receiver<()>>) {
     for mut task in tasks {
         while soon(task.changed()).await.is_ok() {}
@@ -1226,8 +1227,7 @@ async fn flush_waits_for_no_later_send(world: &World) -> TestResult {
     homes.asked(2).await;
     homes.gate.add_permits(1);
     all_ended(first).await;
-    let flushed = looked_at(&mut flushing).await;
-    assert!(matches!(flushed, Poll::Ready(Ok(()))), "{flushed:?}");
+    soon(flushing).await?;
     assert_eq!(
         homes.waiting.load(Ordering::SeqCst),
         1,
@@ -1260,7 +1260,7 @@ async fn wait_ends_with_its_time(world: &World) -> TestResult {
     assert!(!ended(&mut waiting).await);
     homes.gate.add_permits(1);
     all_ended(first).await;
-    assert!(ended(&mut waiting).await, "its time is over");
+    soon(waiting).await;
     assert_eq!(
         homes.waiting.load(Ordering::SeqCst),
         1,

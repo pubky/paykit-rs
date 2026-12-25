@@ -294,7 +294,7 @@ pub async fn keep_sighting(
     let key = format!("jf/{}", attempt.to_text());
     let mut facts = match wallet.app().protocol_get("paykit", key.as_bytes()).await {
         Ok(Some(bytes)) => serde_json::from_slice(&bytes).unwrap(),
-        _ => serde_json::json!({ "v": 9, "d": {
+        _ => serde_json::json!({ "v": 10, "d": {
             "attempt_id": attempt.to_text(), "proof": null, "paid_at_ms": null,
             "proof_msg_id": null, "method_failed": false, "failed_on_claim": false, "ask_again": false,
             "paid_seen": null, "ledger_dropped": false,
@@ -748,6 +748,7 @@ pub fn store() -> Arc<dyn StateStore> {
 #[derive(Default)]
 pub struct FailingRecordReads {
     inner: MemoryStore,
+    duty_scans: std::sync::atomic::AtomicUsize,
     armed: std::sync::atomic::AtomicBool,
     /// Once set, the read of a held record that brings it to 1 fails, alone.
     countdown: std::sync::atomic::AtomicU64,
@@ -769,9 +770,23 @@ pub struct FailingRecordReads {
     failing_record_listing: std::sync::atomic::AtomicBool,
     /// A read of this key fails once, after the given number of reads of it pass.
     failing_get: std::sync::Mutex<Option<(Vec<u8>, u32)>>,
+    /// How many scans of the payment journal, or of one obligation's part of it, were started.
+    journal_scans: std::sync::atomic::AtomicUsize,
 }
 
 impl FailingRecordReads {
+    /// Full listings of duty events started since the last count.
+    pub fn take_duty_scans(&self) -> usize {
+        self.duty_scans
+            .swap(0, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How many scans of the payment journal, whole or for one obligation, were started so far,
+    /// one read in pages as one.
+    pub fn journal_scans(&self) -> usize {
+        self.journal_scans.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub fn limit_next_record(&self, key: &[u8; 32]) {
         *self.limited_key.lock().unwrap() =
             Some(format!("rec/{}", pubky_dispatch_core::enc::b64(key)));
@@ -911,6 +926,17 @@ impl StateStore for FailingRecordReads {
         limit: u32,
     ) -> Result<Vec<pubky_dispatch_client::store::KeyValue>, pubky_dispatch_client::error::StoreError>
     {
+        if prefix == b"duty/" && after.is_none() {
+            self.duty_scans
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        // The whole journal, or the rows of one obligation's entries.
+        let of_journal = prefix == b"p/paykit/j/"
+            || prefix.starts_with(b"p/paykit/jo/") && prefix != b"p/paykit/jo/";
+        if of_journal && after.is_none() {
+            self.journal_scans
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         // The client lists a collection's records by their index (`recc/`), and all of them
         // by their own keys (`rec/`).
         if (prefix.starts_with(b"recc/") || prefix.starts_with(b"rec/"))
@@ -1383,7 +1409,7 @@ impl World {
                 (id.as_str().to_owned(), offered)
             })
             .collect();
-        let offer = serde_json::json!({ "v": 9, "d": {
+        let offer = serde_json::json!({ "v": 10, "d": {
             "recipient": self.alice_id(), "version": version, "expires": expires_at,
             "endpoints": endpoints,
         }});
@@ -1804,7 +1830,7 @@ pub async fn seed_marks(app: &mut Paykit, prefix: &str, n: usize, latest: u64) -
         let sender = [u8::try_from(i + 100).unwrap(); 32];
         let at = latest + u64::try_from(i).unwrap();
         let value = serde_json::json!({
-            "v": 9,
+            "v": 10,
             "d": {
                 "sender": pubky_dispatch_core::enc::b64(&sender),
                 "earliest_ms": at,

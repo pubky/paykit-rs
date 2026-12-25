@@ -297,14 +297,7 @@ impl Paykit {
             .checked_add(UNREQUESTED_DEADLINE_MS)
             .ok_or_else(PaykitError::corrupt)?;
         let orphan_after_s = self.config.orphan_after_s_for(&self.rail.declaration());
-        let mut record = activity::empty(ActivitySide::Payer, entry.payee);
-        record.attempt_id = Some(attempt);
-        record.unrequested = Some(crate::receive::unrequested_of(
-            &entry.destination,
-            &entry.amount.amount()?,
-        )?);
-        record.status = Some("paying".into());
-        let value = record.to_json()?;
+        let value = self.rebuilt_record(entry)?.to_json()?;
         let write = self
             .app
             .record_op(&target.record_target(), Some(&value), Vec::new())
@@ -329,7 +322,7 @@ impl Paykit {
             .entry(write)
             // The original ID and signed operations become durable together (Paykit spec 8.4).
             .keep_id_at(marker.as_bytes().to_vec())
-            .local(self.journal_write(&applied)?)
+            .locals(self.journal_write(&applied)?)
             .local(LocalWrite::Delete {
                 key: marker.into_bytes(),
             });

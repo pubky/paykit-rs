@@ -13,6 +13,8 @@ mod resume;
 mod shown;
 mod sightings;
 
+pub(crate) use receive_read::settles;
+
 use paykit_lib::allowances::{AllowanceTerms, EntryOutcome, Ledger};
 use paykit_lib::records::AllowanceRecord;
 use paykit_sdk::{AllowanceRole, AllowanceStatus, AppScopes};
@@ -4820,6 +4822,14 @@ async fn test_allowance_executor_signed_done_named_paid_without_the_records_proo
                     key: format!("j/{}", attempt.to_text()).into_bytes(),
                 },
                 pubky_dispatch_client::app::LocalWrite::Delete {
+                    key: format!(
+                        "jo/{}/{}",
+                        pubky_dispatch_core::enc::b64(&obligation),
+                        attempt.to_text()
+                    )
+                    .into_bytes(),
+                },
+                pubky_dispatch_client::app::LocalWrite::Delete {
                     key: format!("po/{}", attempt.to_text()).into_bytes(),
                 },
             ],
@@ -8669,7 +8679,7 @@ async fn proposal_across_a_move(establish: bool) {
     }
 }
 
-async fn assert_pays_under(
+pub(crate) async fn assert_pays_under(
     world: &World,
     shop: &mut paykit_sdk::Paykit,
     payer: &mut paykit_sdk::Paykit,

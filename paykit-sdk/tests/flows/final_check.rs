@@ -4264,7 +4264,7 @@ async fn resolved_then_stopped(
         attempt_id
     };
     let facts = serde_json::json!({
-        "v": 9,
+        "v": 10,
         "d": {
             "attempt_id": attempt_id.to_text(),
             "proof": null,
@@ -6859,7 +6859,7 @@ fn shop_record_under(
 }
 
 /// Serve bob's shop record under `cert` on his Homeserver.
-fn serve_shop_under(
+pub(crate) fn serve_shop_under(
     w: &World,
     cert: &pubky_dispatch_core::records::AppCert,
     updated_at: u64,
@@ -7028,7 +7028,7 @@ async fn repeat_after_an_unauthorized_record(case: Unauthorized) {
             Unauthorized::Unlisted | Unauthorized::RenewalClosed => {
                 "the sending app isn't current in the payee's identity.json"
             }
-            Unauthorized::Expired => "the sending app's listed certificate has expired",
+            Unauthorized::Expired => "the certificate the record carries has expired",
             Unauthorized::NoRequestScope => "the certificate doesn't allow this destination",
         };
         assert!(

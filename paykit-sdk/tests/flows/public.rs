@@ -6,7 +6,7 @@ use paykit_sdk::app_records::{PublicAppFailureReason, PublicPaymentList};
 use paykit_sdk::{PayOptions, PayOutcome, PayeeStatus, PaymentMode, Refusal, UnrequestedPayment};
 use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_client::clock::Clock;
-use pubky_dispatch_core::records::{app_record_path, AppRecord};
+use pubky_dispatch_core::records::{app_record_path, AppCert, AppRecord, RenewedCert};
 use serde_json::{json, Value};
 
 use crate::common::{btc, endpoint, FinishRestore, World, HOUR_MS};
@@ -223,6 +223,66 @@ async fn test_public_expired_or_stale_record_refused() {
         "{refused:?}"
     );
     assert!(w.rail.all_executions().is_empty());
+}
+
+#[tokio::test]
+async fn test_public_record_under_a_renewed_certificate_paid_only_while_open_and_unexpired() {
+    // Bob's shop still serves its record under its earlier certificate, one that lasts two
+    // hours, after his signer renewed it. The record is paid while the renewal is open and
+    // that certificate hasn't expired. Once the renewal is closed, whatever its `until`, or
+    // the certificate has expired, nothing is handed to the payment method (Paykit spec 4;
+    // Dispatch wire 3.8).
+    for (closed_in, after, refused_for) in [
+        (None, 0, None),
+        (Some(HOUR_MS), 0, Some("the sending app isn't current")),
+        (
+            None,
+            2 * HOUR_MS,
+            Some("the certificate the record carries has expired"),
+        ),
+    ] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        shop.app_mut().invite(&w.alice_id()).await.unwrap();
+        let held = w.bob.dispatch().app(&shop.app_id()).record.unwrap();
+        let held = AppRecord::verify(&held, &w.bob_id()).unwrap();
+        let now = w.clock.now_ms();
+        let mut body = held.cert().body().clone();
+        body.issued_at = now;
+        body.expires_at = now + 2 * HOUR_MS;
+        let earlier = AppCert::issue(w.bob.identity().key(), body).unwrap();
+        w.bob
+            .next_doc(|body| {
+                body.renewed.push(RenewedCert {
+                    app_id: shop.app_id(),
+                    cert: earlier.hash(),
+                    until: closed_in.map(|ms| now + ms),
+                });
+            })
+            .unwrap();
+        w.clock.advance_ms(after);
+        crate::final_check::serve_shop_under(&w, &earlier, w.clock.now_ms(), None);
+
+        let outcome = wallet.pay_without_request(public_to_bob(&w)).await.outcome;
+        let Some(rule) = refused_for else {
+            assert!(
+                matches!(outcome, Ok(PayOutcome::Paid { .. })),
+                "{outcome:?}"
+            );
+            assert_eq!(w.rail.all_executions().len(), 1);
+            continue;
+        };
+        let refused = outcome.unwrap_err();
+        assert!(
+            matches!(refused.refusal(), Some(Refusal::NoDestination(_))),
+            "{rule}: {refused:?}"
+        );
+        assert!(w.rail.all_executions().is_empty(), "{rule}");
+        assert!(wallet.payments().await.unwrap().is_empty(), "{rule}");
+        let read = read(&mut wallet, &w).await;
+        assert!(fails_with(&read, shop.app_id(), &[rule]), "{read:?}");
+    }
 }
 
 #[tokio::test]
