@@ -11,7 +11,7 @@ use paykit_lib::history::MOVED_AFTER_MS;
 use paykit_lib::periods::PeriodRef;
 use paykit_sdk::{
     MessageDelivery, PayOptions, PayOutcome, PayeeStatus, Paykit, PaykitConfig, Refusal,
-    RequestDraft, RequestRef, RequestStatus, SentRequest,
+    RequestDraft, RequestRef, RequestStatus, SentRequest, KEPT_MESSAGE_MS,
 };
 use pubky_dispatch_client::app::{AppEvent, UNDELIVERABLE_TRY_SPACING_MS};
 use pubky_dispatch_client::clock::Clock;
@@ -1046,6 +1046,8 @@ async fn test_cancelled_request_goes_again_once_for_a_stored_reply_a_restore_tel
 enum Released {
     /// Its later write is under way, unanswered.
     WriteKept,
+    /// Its later write is refused in the last hour of its 30 days, so it still waits.
+    WriteRefused,
     /// Nothing yet: the released run places it.
     NotPlaced,
     /// Nothing yet, and the period's record doesn't read: the released run keeps it as a reply.
@@ -1059,6 +1061,7 @@ async fn test_cancelled_request_goes_again_once_for_a_stored_reply_the_host_rele
     // it is read again. However it goes on, the cancellation goes again once.
     for case in [
         Released::WriteKept,
+        Released::WriteRefused,
         Released::NotPlaced,
         Released::MovesToKept,
     ] {
@@ -1078,13 +1081,21 @@ async fn test_cancelled_request_goes_again_once_for_a_stored_reply_the_host_rele
         };
         w.bob.dispatch().fail_next(unanswered());
         assert!(shop.receive(None).await.is_err(), "{case:?}");
-        w.clock.advance_ms(31 * 24 * HOUR_MS);
+        // No answer tells it from an hour before the write's 30 days end (Dispatch spec 12.5).
+        w.clock.advance_ms(KEPT_MESSAGE_MS - HOUR_MS / 2);
         base.fail_next_scan(b"se/");
         assert!(shop.receive(None).await.is_err(), "{case:?}");
-        if matches!(case, Released::WriteKept) {
-            w.bob.dispatch().fail_next(unanswered());
-            let error = shop.receive(None).await.unwrap_err();
-            assert!(error.kept_batch().is_some(), "{error:?}");
+        match case {
+            Released::WriteKept => {
+                w.bob.dispatch().fail_next(unanswered());
+                let error = shop.receive(None).await.unwrap_err();
+                assert!(error.kept_batch().is_some(), "{error:?}");
+            }
+            Released::WriteRefused => {
+                refuse_writes(&w.bob, 1);
+                shop.receive(None).await.unwrap();
+            }
+            Released::NotPlaced | Released::MovesToKept => {}
         }
         assert_eq!(kept(&shop, "se/").await.len(), 1, "{case:?}");
         let entry = shop.app_mut().parked_entries().await.unwrap().remove(0);
