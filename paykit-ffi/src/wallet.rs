@@ -244,9 +244,9 @@ impl NativeWallet {
         answered.await.map_err(|_| WalletError::Closed)?
     }
 
-    /// The answer of `work`, or `Closed` once the wallet shuts down, which ends it. `work` may
-    /// hold a handle of its own, and drops it before its answer is read: the one borrowed here
-    /// keeps the wallet open until then.
+    /// The answer of `work`, or `Closed` once the wallet shuts down, which ends it. For a task
+    /// on the bindings' runtime: in the host's own future the work would go on until the host
+    /// polls that again.
     pub(crate) async fn until_closed<T>(
         &self,
         work: impl Future<Output = Result<T, WalletError>>,

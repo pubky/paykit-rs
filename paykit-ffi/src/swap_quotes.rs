@@ -730,25 +730,27 @@ impl NativeWallet {
     /// seen signing two versions of one `identity.json`. `Closed` once the wallet is shut down,
     /// also while it waits for the provider's servers.
     pub async fn swap_offers(self: Arc<Self>, provider: String) -> Result<SwapOffers, WalletError> {
-        let wallet = self.clone();
-        let offers = crate::runtime::run_while_waited(move || async move {
-            let provider = self.may_ask(provider).await?;
-            let client = RelayClient::new(self.relays)?;
-            let found = self.offers_of(provider, &client, |_| true).await?;
-            Ok(SwapOffers {
-                incomplete: found.unread,
-                confirmed: confirmed(&found.identity),
-                offers: found
-                    .offers
-                    .into_iter()
-                    .map(|offered| SwapOffer {
-                        app_id: offered.app_id.to_vec(),
-                        offer: offered.json,
-                    })
-                    .collect(),
-            })
-        });
-        wallet.until_closed(offers).await
+        crate::runtime::run_while_waited(move || async move {
+            let offers = async {
+                let provider = self.may_ask(provider).await?;
+                let client = RelayClient::new(self.relays)?;
+                let found = self.offers_of(provider, &client, |_| true).await?;
+                Ok(SwapOffers {
+                    incomplete: found.unread,
+                    confirmed: confirmed(&found.identity),
+                    offers: found
+                        .offers
+                        .into_iter()
+                        .map(|offered| SwapOffer {
+                            app_id: offered.app_id.to_vec(),
+                            offer: offered.json,
+                        })
+                        .collect(),
+                })
+            };
+            self.until_closed(offers).await
+        })
+        .await
     }
 
     /// Ask `provider` for a quote (`specs/swap/spec.md` Section 4). The wallet reads the
@@ -778,53 +780,55 @@ impl NativeWallet {
         provider: String,
         request: SwapQuoteRequest,
     ) -> Result<SwapQuoteAnswer, WalletError> {
-        let wallet = self.clone();
-        let quote = crate::runtime::run_while_waited(move || async move {
-            let rfq = Rfq {
-                dir: if request.from == kinds::LIGHTNING {
-                    Dir::Reverse
-                } else {
-                    Dir::Submarine
-                },
-                from: request.from,
-                to: request.to,
-                amount_sat: Sats(request.amount_sat),
-                respond_by: 0,
+        crate::runtime::run_while_waited(move || async move {
+            let quote = async {
+                let rfq = Rfq {
+                    dir: if request.from == kinds::LIGHTNING {
+                        Dir::Reverse
+                    } else {
+                        Dir::Submarine
+                    },
+                    from: request.from,
+                    to: request.to,
+                    amount_sat: Sats(request.amount_sat),
+                    respond_by: 0,
+                };
+                rfq.check().map_err(|_| WalletError::invalid("request"))?;
+                if rfq.amount_sat.0 == 0 {
+                    return Err(WalletError::invalid("request"));
+                }
+                let provider = self.may_ask(provider).await?;
+                let client = RelayClient::new(self.relays)?;
+                let takes = |offered: &Offered| offered.takes(&rfq);
+                let found = self.offers_of(provider, &client, takes).await?;
+                let mut answer = Err(own_failure(SWAP_NOT_OFFERED));
+                if !found.offers.is_empty()
+                    && !confirmed(&found.identity)
+                    && !request.unconfirmed_identity_confirmed
+                {
+                    return Err(PaykitError::Refused(PaykitRefusal::IdentityUnconfirmed).into());
+                }
+                for offered in found.offers {
+                    let asked = self.sign_rfq(provider, rfq.clone()).await?;
+                    // Asking the app before it took its time.
+                    if !fresh(&found.identity, &*found.clock) {
+                        return Err(unanswered());
+                    }
+                    if !live(&offered.record, &found.identity.doc, found.clock.now_ms()) {
+                        continue;
+                    }
+                    answer = ask(&client, offered.url, asked.frame.clone()).await;
+                    // Another of its apps may answer where this one doesn't.
+                    match answer {
+                        Err(WalletError::RetryLater { .. }) => {}
+                        answer => return self.check_answer(provider, &rfq, &asked, answer?).await,
+                    }
+                }
+                answer.and(Err(unanswered()))
             };
-            rfq.check().map_err(|_| WalletError::invalid("request"))?;
-            if rfq.amount_sat.0 == 0 {
-                return Err(WalletError::invalid("request"));
-            }
-            let provider = self.may_ask(provider).await?;
-            let client = RelayClient::new(self.relays)?;
-            let takes = |offered: &Offered| offered.takes(&rfq);
-            let found = self.offers_of(provider, &client, takes).await?;
-            let mut answer = Err(own_failure(SWAP_NOT_OFFERED));
-            if !found.offers.is_empty()
-                && !confirmed(&found.identity)
-                && !request.unconfirmed_identity_confirmed
-            {
-                return Err(PaykitError::Refused(PaykitRefusal::IdentityUnconfirmed).into());
-            }
-            for offered in found.offers {
-                let asked = self.sign_rfq(provider, rfq.clone()).await?;
-                // Asking the app before it took its time.
-                if !fresh(&found.identity, &*found.clock) {
-                    return Err(unanswered());
-                }
-                if !live(&offered.record, &found.identity.doc, found.clock.now_ms()) {
-                    continue;
-                }
-                answer = ask(&client, offered.url, asked.frame.clone()).await;
-                // Another of its apps may answer where this one doesn't.
-                match answer {
-                    Err(WalletError::RetryLater { .. }) => {}
-                    answer => return self.check_answer(provider, &rfq, &asked, answer?).await,
-                }
-            }
-            answer.and(Err(unanswered()))
-        });
-        wallet.until_closed(quote).await
+            self.until_closed(quote).await
+        })
+        .await
     }
 }
 

@@ -2,10 +2,13 @@
 //! asks a provider's servers.
 
 use super::*;
+use crate::runtime::in_callback;
 use crate::tests::{
+    host_calls::first_poll,
     swap::{provider_desk, NoListing, QID, QID2, QID3},
     swap_quotes::reverse,
 };
+use pubky_dispatch_harness::parties::Asking;
 use swap_protocol::{SwapProtocol, PROTOCOL};
 
 /// Three status requests of `wallet` to `provider`, whose Homeserver is silent: the first two
@@ -219,5 +222,70 @@ fn test_lookups_of_a_swap_quote_end_with_a_shutdown() {
             tokio::spawn(wallet.swap_quote(provider, reverse()))
         };
         shutdown_ends(world, quote).await
+    });
+}
+
+/// A caller that polls its call once and then stands still, without letting go of it, as in an
+/// app the system paused. A shutdown still ends the call's work: it reads the record of the
+/// provider's first app, and asks for the second one's no more.
+async fn shutdown_ends_a_call_nobody_polls<T, F>(
+    world: &World,
+    ask: impl Fn(Arc<NativeWallet>, String) -> F,
+) -> TestResult
+where
+    F: Future<Output = Result<T, WalletError>>,
+{
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let (wallet, homes, ..) = Box::pin(opened(world, root.path(), account)).await?;
+    let provider = world.identity("provider")?;
+    let mut signer = serving(world, "provider").await?;
+    for app in ["desk", "counter"] {
+        let asking = Asking::for_scope(world.app_keys(&provider, app)?, "swap_provide")?;
+        let reviewed = signer.review(asking.request.signed(), &asking.auth)?;
+        Box::pin(signer.approve(reviewed)).await?;
+    }
+    homes.silence(world, provider.public());
+
+    let provider = pubky_id(&provider.public());
+    let mut call = Box::pin(ask(wallet.clone(), provider.clone()));
+    assert!(first_poll(call.as_mut()).is_pending());
+    homes.asked(1).await;
+    homes.gate.add_permits(1);
+    homes.asked(2).await;
+    let handles = Arc::strong_count(&wallet);
+    soon(wallet.shutdown()).await?;
+    homes.gate.close();
+    // The work holds a handle of its own to its end.
+    soon(async {
+        while Arc::strong_count(&wallet) == handles {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    homes.asked(2).await;
+    assert!(matches!(soon(call).await, Err(WalletError::Closed)));
+    // Inside a synchronous host callback it is refused as such, also once the wallet is closed.
+    let reentrant = in_callback(|| first_poll(ask(wallet.clone(), provider)));
+    assert!(matches!(
+        reentrant,
+        Poll::Ready(Err(WalletError::Reentrant))
+    ));
+    Ok(())
+}
+
+#[test]
+fn test_lookups_of_swap_offers_nobody_polls_end_with_a_shutdown() {
+    run(Backend::Scripted, async |world: &World| {
+        let offers = |wallet: Arc<NativeWallet>, provider| wallet.swap_offers(provider);
+        shutdown_ends_a_call_nobody_polls(world, offers).await
+    });
+}
+
+#[test]
+fn test_lookups_of_a_swap_quote_nobody_polls_end_with_a_shutdown() {
+    run(Backend::Scripted, async |world: &World| {
+        let quote = |wallet: Arc<NativeWallet>, provider| wallet.swap_quote(provider, reverse());
+        shutdown_ends_a_call_nobody_polls(world, quote).await
     });
 }

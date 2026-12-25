@@ -404,7 +404,9 @@ pub trait PaymentMethod: Send + Sync {
     /// own `pay` call for the ID runs, up to four times the pay limit. After that it asks, and
     /// takes null as no answer for as long as the call hasn't returned: the call may still
     /// submit. So a `pay` that never returns, for an ID answered null, keeps that payment open
-    /// until the process ends. After a restart null counts again.
+    /// until the process ends. After a restart null counts again. Null or `Failed` is no answer
+    /// either when the call returned while it was looked up: it may be older than what the call
+    /// answered.
     async fn payment(&self, attempt_id: String) -> Result<Option<MethodOutcome>, MethodError>;
     /// Complete account-wide handoff inventory, including manual, failed and pending attempts. A
     /// list: the complete history, for a host that supplies one, empty only for proven empty
@@ -432,8 +434,11 @@ pub trait PaymentMethod: Send + Sync {
     /// `payment` answers for every installation that uses its App ID (a wallet sharing its App
     /// ID across installations answers for all of them, or supplies this history). Otherwise null holds automatic payment. An error never falls
     /// back to `payment`. A list that lacks an attempt whose `pay` hasn't
-    /// returned yet isn't complete: Paykit takes it as no answer until the list has the attempt
-    /// or the call returns.
+    /// returned yet, or shows it failed, isn't complete: Paykit takes it as no answer until the
+    /// list has the attempt as pending or paid, or the call returns. The same goes for an attempt
+    /// whose `pay` answered paid after Paykit stopped waiting for it, if Paykit asked for the
+    /// list before the wallet that made the payment had recorded it. Both hold for the payments
+    /// of all the payer's wallets in this process.
     async fn allowance_history(
         &self,
         payer: Vec<u8>,
@@ -513,6 +518,13 @@ impl HostRail {
     #[cfg(any(test, feature = "test-wallet"))]
     pub(crate) fn with_pay_limit(mut self, limit: std::time::Duration) -> Self {
         self.pay_limit = limit;
+        self
+    }
+
+    /// Keep the payments in flight in `flights`, as every host of one process does.
+    #[cfg(test)]
+    pub(crate) fn with_flights(mut self, flights: crate::flights::Flights) -> Self {
+        self.flights = flights;
         self
     }
 
@@ -663,7 +675,7 @@ impl Rail for HostRail {
             let app = crate::wallet::current_app();
             match self
                 .flights
-                .handoff(attempt, app, pay, self.pay_limit)
+                .handoff(attempt, app, p.payer, pay, self.pay_limit)
                 .await
             {
                 Waited::Answered(answer) => answer?.into_rail(),
@@ -696,6 +708,7 @@ impl Rail for HostRail {
             // the method's answer to the handoff, given only by `handoff_answer`, and is no
             // word of its history (Paykit spec 7.2).
             let running = self.flights.running(&attempt);
+            let paid = self.flights.kept_paid(&attempt);
             let method = self.method.clone();
             let asked = attempt.clone();
             let lookup = async move { method.payment(asked).await };
@@ -705,9 +718,13 @@ impl Rail for HostRail {
             // `Failed`, is withheld, so the payment isn't taken for one never made:
             // `handoff_answer` gives the kept `Paid` to the next step. `Pending` passes, as
             // the SDK keeps from it that the history listed the attempt, which is then never
-            // handed off again (Paykit spec 7.2).
+            // handed off again (Paykit spec 7.2). The wallet that paid can record the answer,
+            // or leave, before the read is in, and nothing is kept then: a `Paid` kept as the
+            // read began counts too, and so does a call that ended since.
             if matches!(listed, None | Some(MethodOutcome::Failed))
-                && self.flights.kept_paid(&attempt)
+                && (paid
+                    || self.flights.kept_paid(&attempt)
+                    || (running && !self.flights.running(&attempt)))
             {
                 return Err(RailError::Unavailable(
                     "the host's pay answered while its history was read".into(),
@@ -717,7 +734,7 @@ impl Rail for HostRail {
                 // A call that hasn't returned may have been frozen with the app before the host
                 // saved the attempt, and may still submit it: an empty lookup is no word that
                 // the payment was never made.
-                if running {
+                if running || self.flights.running(&attempt) {
                     return Err(RailError::Unavailable(
                         "the host's pay for this attempt hasn't returned, and its lookup \
                          doesn't know the attempt"
@@ -765,18 +782,29 @@ impl Rail for HostRail {
         payer: [u8; 32],
     ) -> BoxFuture<'_, Result<Option<Vec<AllowanceHandoff>>, RailError>> {
         Box::pin(async move {
-            let running = self.flights.running_of(crate::wallet::current_app());
+            // Read as complete, a list that lacks a payment says that it never went out, and one
+            // that shows it failed that it took nothing: either could free what the payment took
+            // of an Allowance (Paykit spec 8.3). So neither counts for a payment whose `pay`
+            // hasn't returned, or whose `Paid` is kept, when the host is asked or once it has
+            // answered: the list may be older, as in `payment`.
+            let mut owed = self.flights.owed_by_history(&payer);
             let method = self.method.clone();
             let lookup = async move { method.allowance_history(payer.to_vec()).await };
             let Some(history) = bounded(self.lookup_limit, lookup).await? else {
                 return Ok(None);
             };
-            // Read as complete, a list that lacks a payment still being made would say that it
-            // never went out, as an empty lookup would (`payment`).
-            let listed = |attempt: &String| history.iter().any(|h| h.attempt_id == *attempt);
-            if !running.iter().all(listed) {
+            owed.extend(self.flights.owed_by_history(&payer));
+            let missed = |attempt: &String| {
+                let listed = history.iter().find(|h| h.attempt_id == *attempt);
+                matches!(
+                    listed.map(|h| &h.outcome),
+                    None | Some(MethodOutcome::Failed)
+                )
+            };
+            if owed.iter().any(missed) {
                 return Err(RailError::Unavailable(
-                    "the host's history lacks a payment whose pay hasn't returned".into(),
+                    "the host's history lacks a payment its pay was called for, or shows it failed"
+                        .into(),
                 ));
             }
             let all = history
