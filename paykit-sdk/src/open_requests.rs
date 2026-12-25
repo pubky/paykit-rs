@@ -1753,10 +1753,11 @@ mod tests {
             .is_none());
         let mut request = ActivityRecord::new(ActivitySide::Payer, bob.id());
         request.request = Some(daily.clone());
-        let seen = request.seen().unwrap().to_json().unwrap();
-        assert!(period_entry(&alice.id(), &key_of, &seen, &request_key)
+        let value = request.to_json().unwrap();
+        assert!(period_entry(&alice.id(), &key_of, &value, &request_key)
             .unwrap()
             .is_none());
+        let seen = request.seen().unwrap().to_json().unwrap();
         // Both admission paths read the period's claim: with the request record not listing
         // it, and with the request record gone.
         let as_key = |start: u64| {
