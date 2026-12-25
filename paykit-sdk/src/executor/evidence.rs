@@ -972,7 +972,6 @@ mod tests {
             writer: [3; 16],
         };
         let read = |authenticated, version, written_at_ms, writer| SharedRecord {
-            may_be_deleted: false,
             deleted: false,
             key: [0; 32],
             collection: String::new(),
@@ -985,6 +984,7 @@ mod tests {
             doubtful: false,
             flagged: false,
             not_taken: false,
+            may_be_deleted: false,
             different_write_at_held_version: false,
             divergent: false,
         };

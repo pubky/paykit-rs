@@ -228,7 +228,9 @@ before it can list anything. The other three are of one destination and its
 amount: a preview refuses them as input (`Refusal::Usage`; bindings: invalid
 input). `MayBePaid` without a `doubt` can't be confirmed. Where the payment
 method showed an earlier payment running only while this one was prepared, the
-next preview or payment carries the doubt.
+next preview or payment carries the doubt. A doubt with `may_be_moved` set is of an
+old payment whose record may have been moved to the user's Homeserver
+(Paykit spec 6.1): show the same warning.
 
 A blocked payee's destinations are listed because the user may pay it without
 unblocking it, once shown that it is blocked (Paykit spec 8.1). A host that
@@ -1013,6 +1015,15 @@ ask the user nothing, and ask again after a later `receive`. It asks no service 
 messages already read. The wait ends once the counterparty's servers answer and a `receive`
 judged the message. While they can't be reached, the wallet drops a message whose sender it
 couldn't check 21 days after it was accepted.
+
+The answer also counts a stored request of theirs that the wallet still means to record, whatever
+it waits for. It ends once the request is recorded or given up. A missing scope key ends the wait
+at the latest 21 days after the request was accepted. After a refused write it is about 30 days,
+longer while the wallet's records aren't listed yet or a write without an answer may still land. A
+request the wallet can't process yet, as when its storage fails, its block list isn't read or its
+own certificate is refused, waits until that is over. So hold back only the Allowances of a
+counterparty with the answer `true`. A `receive` that reports `scope_keys_awaited`, a refused
+certificate or a deferred message is no reason to hold back the Allowances of others.
 
 A wallet with `paykit_allowance` can read another app’s pending record on its
 account. `PendingAllowanceRecord::read` and `bind` check the signed parties,

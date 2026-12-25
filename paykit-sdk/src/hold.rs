@@ -525,9 +525,9 @@ pub(crate) enum KeysAwaited {
 /// A side of the shared records, by the collections it reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RecordSide {
-    /// `payer_activity`, `payment_lists` and `block_floor`.
+    /// `payer_activity`, `payment_lists`, `block_floor` and `payer_history`.
     Payer,
-    /// `payee_activity`, every label's.
+    /// `payee_activity` and `payee_history`, every label's, and `settlements`.
     Payee,
     /// Pending proposals, accepted Allowances and their spending ledgers (Paykit spec 8.1, "Records not listed yet";
     /// Paykit spec 8.3).
@@ -547,9 +547,11 @@ impl RecordSide {
         let proposals = crate::activity::family(Collection::AllowanceProposals);
         let allowances = crate::activity::family(Collection::Allowances);
         let ledgers = crate::activity::family(Collection::AllowanceLedgers);
+        let payer_history = crate::activity::family(Collection::PayerHistory);
+        let payee_history = crate::activity::family(Collection::PayeeHistory);
         match self {
-            Self::Payer => vec![payer, lists, floor],
-            Self::Payee => vec![payee, settlements],
+            Self::Payer => vec![payer, lists, floor, payer_history],
+            Self::Payee => vec![payee, settlements, payee_history],
             Self::Allowances => vec![proposals, allowances, ledgers],
             Self::All => vec![
                 payer,
@@ -560,6 +562,8 @@ impl RecordSide {
                 allowances,
                 ledgers,
                 settlements,
+                payer_history,
+                payee_history,
             ],
         }
     }

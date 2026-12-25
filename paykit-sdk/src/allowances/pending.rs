@@ -1692,7 +1692,6 @@ mod tests {
     /// A pending record whose value waits for its scope key.
     fn sealed_record() -> SharedRecord {
         SharedRecord {
-            may_be_deleted: false,
             deleted: false,
             key: [4; 32],
             collection: Collection::AllowanceProposals.name().into(),
@@ -1705,6 +1704,7 @@ mod tests {
             doubtful: false,
             flagged: false,
             not_taken: false,
+            may_be_deleted: false,
             different_write_at_held_version: false,
             divergent: false,
         }

@@ -195,9 +195,17 @@ hash(lp(\"pubky-dispatch/v1/policy\", read_scope, u64(n), write_scope_1, ..., wr
 hashed_bytes_hex being the bytes hashed: the fixed policy of each collection, by its canonical \
 name, a permanent policy appending two more parts, \"permanent\" and u64(generation), \
 zero for a null generation, and, last, \
-paykit.payee_activity's policy for a request labelled shop1.";
+the policies of paykit.payee_activity and paykit.payee_history for requests labelled shop1.";
 
-/// `policies`: each collection's fixed policy, and `paykit.payee_activity`'s under the label
+/// The collections of `policies` with a policy per label.
+const LABELLED: [Collection; 2] = [Collection::PayeeActivity, Collection::PayeeHistory];
+
+/// The name of the `policies` case of `collection` under the label `shop1`.
+fn labelled_name(collection: Collection) -> String {
+    format!("{} of a request labelled {SHOP1}", collection.name())
+}
+
+/// `policies`: each collection's fixed policy, and those of [`LABELLED`] under the label
 /// `shop1`.
 fn policies() -> Value {
     let shop1 = Label::parse(SHOP1).unwrap();
@@ -205,13 +213,7 @@ fn policies() -> Value {
         .iter()
         .map(|c| (c.name().to_owned(), c.fixed_policy()))
         .collect();
-    named.push((
-        format!(
-            "{} of a request labelled {SHOP1}",
-            Collection::PayeeActivity.name()
-        ),
-        Collection::PayeeActivity.policy(Some(&shop1)),
-    ));
+    named.extend(LABELLED.map(|c| (labelled_name(c), c.policy(Some(&shop1)))));
     let cases: Vec<Value> = named
         .iter()
         .map(|(name, policy)| {
@@ -270,12 +272,16 @@ fn policies() -> Value {
 fn check_policies(v: &Value) {
     let shop1 = Label::parse(SHOP1).unwrap();
     let cases = arr(&v["policies"], "cases");
-    assert_eq!(cases.len(), Collection::ALL.len() + 1);
+    assert_eq!(cases.len(), Collection::ALL.len() + LABELLED.len());
     for case in cases {
         let name = st(case, "name");
         let policy = match Collection::from_name(name) {
             Some(c) => c.fixed_policy(),
-            None => Collection::PayeeActivity.policy(Some(&shop1)),
+            None => LABELLED
+                .into_iter()
+                .find(|c| labelled_name(*c) == name)
+                .unwrap()
+                .policy(Some(&shop1)),
         };
         assert_eq!(
             case.get("create_scope").and_then(Value::as_str),
@@ -416,6 +422,27 @@ fn record_keys(keys: &Keys) -> Value {
             Collection::PayeeActivity,
             bob,
             natural_key::request_record(&bob, &labelled),
+            Some(&shop1),
+        ),
+        (
+            "payer_history record",
+            Collection::PayerHistory,
+            alice,
+            natural_key::history(&alice),
+            None,
+        ),
+        (
+            "payee_history record",
+            Collection::PayeeHistory,
+            bob,
+            natural_key::history(&bob),
+            None,
+        ),
+        (
+            "payee_history record of the label shop1",
+            Collection::PayeeHistory,
+            bob,
+            natural_key::history(&bob),
             Some(&shop1),
         ),
     ];
