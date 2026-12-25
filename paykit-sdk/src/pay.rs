@@ -11911,6 +11911,15 @@ impl Paykit {
             || WaitClaim::renewed(kind).is_some()
             || entry.billing_period.is_some()
             || self.lost_a_provider();
+        if by == Initiator::Automatic && entry.billing_period.is_some() {
+            if let Some(request) = &entry.request {
+                let request = request.stored(&self.identity())?;
+                if let Err(error) = on_heap(|| self.tell_if_over(&request)).await {
+                    unless_stop(error)?;
+                    return Ok(Some(FinalCheck::Hold));
+                }
+            }
+        }
         let mut records = self.allowance_records(entry)?;
         if reads_records {
             records.extend(self.records_that_pause(entry)?);

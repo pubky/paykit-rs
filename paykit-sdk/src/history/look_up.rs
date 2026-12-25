@@ -482,8 +482,12 @@ impl Paykit {
     pub(crate) async fn subscription_may_be_over(&self, request: &StoredMessage) -> Result<bool> {
         let date = occurrence_date(request, None)?;
         let target = occurrence_target(request, None);
+        let key = self.activity_key(&target)?;
+        if let Some(over) = self.told.is_over(self.protocol.delivery.current(), &key) {
+            return Ok(over);
+        }
         // Listed when it was looked up, whatever became of that part of the index since.
-        if self.filed.contains_key(&self.activity_key(&target)?) {
+        if self.filed.contains_key(&key) {
             return Ok(true);
         }
         Ok(match self.moved(&target.record_target(), date).await? {
@@ -491,6 +495,29 @@ impl Paykit {
             Moved::Listed(_) => true,
             Moved::CantTell { later } => later,
         })
+    }
+
+    /// Have the host's call go by one answer of [`Paykit::subscription_may_be_over`] to its end,
+    /// before an automatic payment of a Billing Period of `request`. The handoff reads the
+    /// request's record again, later than the app knows the history record, and could never tell
+    /// then. Without a provider loss after the request there is nothing to ask.
+    pub(crate) async fn tell_if_over(&mut self, request: &StoredMessage) -> Result<()> {
+        let date = occurrence_date(request, None)?;
+        if !self.lost_a_provider() || !self.dated_before_a_loss(date).await? {
+            return Ok(());
+        }
+        let target = occurrence_target(request, None);
+        let (call, key) = (
+            self.protocol.delivery.current(),
+            self.activity_key(&target)?,
+        );
+        if self.told.is_over(call, &key).is_none() {
+            self.read_history_again(&target.record_target(), date)
+                .await?;
+            let over = self.subscription_may_be_over(request).await?;
+            self.told.keep_over(call, key, over);
+        }
+        Ok(())
     }
 }
 

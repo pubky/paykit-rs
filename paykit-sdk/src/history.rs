@@ -367,6 +367,9 @@ pub(crate) struct Told {
     /// The call, as its delivery operation is numbered.
     call: Option<u64>,
     records: BTreeMap<[u8; 32], Moved>,
+    /// Whether the subscriptions with these request records may be over
+    /// ([`Paykit::subscription_may_be_over`]).
+    over: BTreeMap<[u8; 32], bool>,
 }
 
 impl Told {
@@ -376,11 +379,27 @@ impl Told {
     }
 
     fn keep(&mut self, call: Option<u64>, record: [u8; 32], moved: Moved) {
-        if call != self.call {
-            self.records.clear();
-            self.call = call;
-        }
+        self.begin(call);
         self.records.insert(record, moved);
+    }
+
+    fn is_over(&self, call: Option<u64>, record: &[u8; 32]) -> Option<bool> {
+        call.filter(|_| call == self.call)
+            .and_then(|_| self.over.get(record).copied())
+    }
+
+    fn keep_over(&mut self, call: Option<u64>, record: [u8; 32], over: bool) {
+        self.begin(call);
+        self.over.insert(record, over);
+    }
+
+    fn begin(&mut self, call: Option<u64>) {
+        if call != self.call {
+            *self = Self {
+                call,
+                ..Self::default()
+            };
+        }
     }
 }
 

@@ -166,30 +166,35 @@ async fn test_billing_periods_after_a_loss_resume_never_repeats_a_consented_hand
 #[tokio::test]
 async fn test_billing_periods_confirmed_after_a_loss_resume_repeats_a_later_one() {
     // An automatic payment of a later period whose answer never came is an ordinary one: a
-    // resume repeats it as the same attempt.
-    let w = World::new();
-    repeatable_calls(&w);
-    let mut shop = w.shop().await;
-    let mut wallet = w
-        .wallet_with("wallet", store(), crate::common::day_window())
-        .await;
-    let (request, _) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
-    w.clock.advance_ms(60_000);
-    declare_loss(&w);
-    follow_loss(&mut wallet).await;
-    idle(&w, &mut wallet).await;
-    let paid = pay_over_the_doubt(&mut wallet, &request, january(), PayOptions::default()).await;
-    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
-    into(&w, february());
-    wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let pending = by_policy(&mut wallet, &request, february()).await.unwrap();
-    let PayOutcome::Pending { attempt_id, .. } = pending else {
-        panic!("not in flight: {pending:?}");
-    };
-    w.clock.advance_ms(60_000);
-    wallet.resume_payments().await.unwrap();
-    assert_eq!(w.rail.pay_calls(&attempt_id), 2);
+    // resume repeats it as the same attempt. So it does in March, when the request is old and
+    // its record could have been moved: the reads before the handoff change nothing about that.
+    for period in [february(), march()] {
+        let w = World::new();
+        repeatable_calls(&w);
+        let mut shop = w.shop().await;
+        let mut wallet = w
+            .wallet_with("wallet", store(), crate::common::day_window())
+            .await;
+        let (request, _) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
+        w.clock.advance_ms(60_000);
+        declare_loss(&w);
+        follow_loss(&mut wallet).await;
+        idle(&w, &mut wallet).await;
+        let paid =
+            pay_over_the_doubt(&mut wallet, &request, january(), PayOptions::default()).await;
+        assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+        into(&w, period);
+        wallet.receive(None).await.unwrap();
+        w.rail.next(Behaviour::Hang);
+        let pending = by_policy(&mut wallet, &request, period).await.unwrap();
+        let PayOutcome::Pending { attempt_id, .. } = pending else {
+            panic!("not in flight: {pending:?}");
+        };
+        assert_eq!(w.rail.pay_calls(&attempt_id), 1, "{period:?}");
+        w.clock.advance_ms(60_000);
+        wallet.resume_payments().await.unwrap();
+        assert_eq!(w.rail.pay_calls(&attempt_id), 2, "{period:?}");
+    }
 }
 
 #[tokio::test]
