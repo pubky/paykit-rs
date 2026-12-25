@@ -12,7 +12,7 @@ use super::{
     by_hand, by_hand_over, day_0, doubt, idle, payments, pays_by_itself, read, Folder, NoFolder,
     Sent, MONTH_MS,
 };
-use crate::common::{FinishRestore, World};
+use crate::common::World;
 use crate::provider_loss::{declare_loss, follow_loss};
 
 /// The payer's record of `sent` as the Dispatch holds it, changed by `change`.
