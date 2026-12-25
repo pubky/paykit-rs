@@ -474,6 +474,51 @@ async fn test_credit_once_record_that_opens_but_does_not_read_holds_other_credit
 }
 
 #[tokio::test]
+async fn test_credit_once_record_under_another_key_holds_other_credits() {
+    record_under_another_key(false).await;
+}
+
+#[tokio::test]
+async fn test_credit_once_unread_record_stays_listed_under_a_value_of_another_key() {
+    record_under_another_key(true).await;
+}
+
+/// A value that reads, but stands under a key its content doesn't derive to, is a write no
+/// app takes (Paykit wire 5.3): the record there stays in doubt, so another settlement waits
+/// for the user (Paykit spec 8.1 step 4). With `unreadable_first` it is written over a value
+/// that doesn't read, which stays listed.
+async fn record_under_another_key(unreadable_first: bool) {
+    let w = World::new();
+    let mut shop = shop_on(&w, store()).await;
+    let mut wallet = w.wallet("wallet").await;
+    let (_, sale) = paid_request(&w, &mut shop, &mut wallet, SECOND_ON, THIRD).await;
+    let (_, other) = paid_request(&w, &mut shop, &mut wallet, SECOND_ON, OTHER).await;
+    let misbound = serde_json::to_vec(&value_of(&shop, &sale).await).unwrap();
+    let elsewhere = natural_key::request_record(&w.bob_id(), &[0x99; 32]);
+    let target = payee_target(Collection::PayeeActivity, &elsewhere);
+    if unreadable_first {
+        inject_raw_value(&w.bob, "shop", &mut shop, &target, br#"{"v":2}"#).await;
+        shop.receive(None).await.unwrap();
+    }
+    inject_raw_value(&w.bob, "shop", &mut shop, &target, &misbound).await;
+    shop.receive(None).await.unwrap();
+    for refused in [
+        shop.verify_payment(&other).await.map(|_| ()),
+        shop.confirm_payment(&other).await.map(|_| ()),
+    ] {
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.refusal(), Some(&Refusal::MaybeCredited));
+    }
+    let name = Collection::PayeeActivity.name();
+    let needing = shop.app().records_needing_care(name).await.unwrap();
+    assert_eq!(needing.len(), 1);
+    assert_eq!(
+        rows(&shop, "ur/").await.len(),
+        usize::from(unreadable_first)
+    );
+}
+
+#[tokio::test]
 async fn test_credit_once_record_seen_divergent_holds_the_next_credit_of_its_payer() {
     // Another sale of the payer is seen divergent: the next credit of the payer waits for the
     // user, and that of another payer doesn't (Paykit spec 6, "Divergent records").
