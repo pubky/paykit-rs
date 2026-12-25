@@ -32,6 +32,8 @@ use crate::period_payments::{
 };
 use crate::provider_loss::{declare_loss, follow_loss};
 
+mod full_limits;
+
 const DAY_MS: u64 = 24 * 60 * 60_000;
 
 /// Alice's wallet with an Allowance bob's shop accepted, her phone, and a request of bob's

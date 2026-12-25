@@ -1423,30 +1423,32 @@ async fn test_stored_stale_timestamp_note_kept_past_its_window_then_written() {
 }
 
 #[tokio::test]
-async fn test_stored_quota_exceeded_kept_write_waits_and_lands_once_room_frees() {
-    // The account is full: the client keeps the write's batch to send again once room frees.
-    // Past the window the message waits, uncounted, as long as the batch is held, and lands
-    // with it. At the next receive the account is still full: the client's read sends the
-    // kept batch again, it stays kept, and the message, held, isn't written again.
-    let w = World::new();
-    let (mut wallet, _) = stored_receipt_aged(&w, paykit_sdk::KEPT_MESSAGE_MS).await;
-    answer_next_write(&w.alice, ErrorCode::QuotaExceeded);
-    wallet.receive(None).await.unwrap();
-    assert_eq!(kept(&wallet, "se/").await.len(), 1);
-    assert_eq!(kept(&wallet, "hw/").await.len(), 1);
-    assert!(wallet.notices().await.unwrap().is_empty());
-    answer_next_write(&w.alice, ErrorCode::QuotaExceeded);
-    wallet.receive(None).await.unwrap();
-    assert_eq!(kept(&wallet, "se/").await.len(), 1);
-    assert_eq!(kept(&wallet, "hw/").await.len(), 1);
-    assert!(wallet.notices().await.unwrap().is_empty());
-    w.clock.advance_ms(11 * 60_000);
-    for _ in 0..3 {
+async fn test_stored_quota_exceeded_write_tried_again_until_its_window() {
+    // The account is full: the client keeps nothing of the write. The message stays, is
+    // written again at each receive, and lands once room frees. Past its 30 days the first
+    // refusal gives it up, as any other does (Paykit spec 8.1, Stored entries).
+    for past in [false, true] {
+        let w = World::new();
+        let aged = if past {
+            paykit_sdk::KEPT_MESSAGE_MS
+        } else {
+            DAY_MS
+        };
+        let (mut wallet, _) = stored_receipt_aged(&w, aged).await;
+        for _ in 0..if past { 1 } else { 2 } {
+            answer_next_write(&w.alice, ErrorCode::QuotaExceeded);
+            wallet.receive(None).await.unwrap();
+            assert!(kept(&wallet, "hw/").await.is_empty(), "past: {past}");
+            assert_eq!(kept(&wallet, "se/").await.is_empty(), past);
+        }
         wallet.receive(None).await.unwrap();
+        assert!(kept(&wallet, "se/").await.is_empty(), "past: {past}");
+        let notices = wallet.notices().await.unwrap();
+        assert_eq!(notices.len(), usize::from(past), "{notices:?}");
+        assert!(notices
+            .iter()
+            .all(|notice| notice.kind == paykit_sdk::NoticeKind::MessageGivenUp));
     }
-    assert!(kept(&wallet, "se/").await.is_empty());
-    assert!(kept(&wallet, "hw/").await.is_empty());
-    assert!(wallet.notices().await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1467,13 +1469,13 @@ async fn test_stored_bare_conflict_given_up_past_its_window() {
 
 #[tokio::test]
 async fn test_stored_dropped_batch_past_the_window_given_up_on_the_record() {
-    // Past its 30 days the write's batch is kept on a full account, so the message waits.
+    // Past its 30 days the write's batch is kept to go again, so the message waits.
     // The client then drops the batch, its resend refused for good: nothing is established,
     // so the record decides. The record doesn't hold the message, and its write is refused
     // again: it is given up, the host told (Paykit spec 8.1, Stored entries, Kept batch).
     let w = World::new();
     let (mut wallet, _) = stored_receipt_aged(&w, paykit_sdk::KEPT_MESSAGE_MS).await;
-    answer_next_write(&w.alice, ErrorCode::QuotaExceeded);
+    answer_next_write(&w.alice, ErrorCode::StaleTimestamp);
     wallet.receive(None).await.unwrap();
     assert_eq!(kept(&wallet, "hw/").await.len(), 1);
     assert!(wallet.notices().await.unwrap().is_empty());
@@ -1489,7 +1491,7 @@ async fn test_stored_dropped_batch_past_the_window_given_up_on_the_record() {
 
 #[tokio::test]
 async fn test_stored_dropped_batch_with_the_effect_in_the_record_placed() {
-    // Past its 30 days the wallet's write of bob's stored request is kept on a full account.
+    // Past its 30 days the wallet's write of bob's stored request is kept to go again.
     // Alice's other wallet writes the request's record meanwhile. The client then drops the
     // kept batch: nothing is established by it, so the record decides, and the record holds
     // the request: it is placed, not given up, nothing told, its marker gone.
@@ -1506,7 +1508,7 @@ async fn test_stored_dropped_batch_with_the_effect_in_the_record_placed() {
     );
     w.clock.advance_ms(paykit_sdk::KEPT_MESSAGE_MS);
     wallet.app_mut().receive_and_look_up(None).await.unwrap();
-    answer_next_write(&w.alice, ErrorCode::QuotaExceeded);
+    answer_next_write(&w.alice, ErrorCode::StaleTimestamp);
     wallet.receive(None).await.unwrap();
     assert_eq!(kept(&wallet, "hw/").await.len(), 1);
     // The other wallet writes the record by its own path.
@@ -1553,12 +1555,12 @@ async fn test_stored_marker_of_no_kept_batch_swept_at_the_receive() {
 
 #[tokio::test]
 async fn test_stored_marker_goes_with_a_batch_the_client_drops() {
-    // The write's batch is kept on a full account, then its resend is refused for good and
+    // The write's batch is kept to go again, then its resend is refused for good and
     // the client drops it: nothing of it can land. Its marker goes, and the message is
     // written by a later try, no marker left.
     let w = World::new();
     let (mut wallet, _) = stored_receipt_aged(&w, paykit_sdk::KEPT_MESSAGE_MS).await;
-    answer_next_write(&w.alice, ErrorCode::QuotaExceeded);
+    answer_next_write(&w.alice, ErrorCode::StaleTimestamp);
     wallet.receive(None).await.unwrap();
     assert_eq!(kept(&wallet, "hw/").await.len(), 1);
     answer_next_write(&w.alice, ErrorCode::PermissionMissing);
@@ -1616,7 +1618,7 @@ async fn test_stored_write_behind_an_earlier_kept_batch_given_up_at_its_window()
     w.clock.advance_ms(paykit_sdk::KEPT_MESSAGE_MS);
     wallet.app_mut().receive_and_look_up(None).await.unwrap();
     answer_next_write(&w.alice, ErrorCode::RateLimited);
-    answer_next_write(&w.alice, ErrorCode::QuotaExceeded);
+    answer_next_write(&w.alice, ErrorCode::StaleTimestamp);
     wallet.receive(None).await.unwrap();
     assert_eq!(kept(&wallet, "se/").await.len(), 1);
     assert_eq!(kept(&wallet, "hw/").await.len(), 1);
@@ -1686,14 +1688,9 @@ async fn kept_request_keeps_its_cancellation(code: ErrorCode) {
 
 #[tokio::test]
 async fn test_stored_request_kept_by_the_client_keeps_its_cancellation() {
-    kept_request_keeps_its_cancellation(ErrorCode::RateLimited).await;
-}
-
-#[tokio::test]
-async fn test_stored_request_kept_over_quota_keeps_its_cancellation() {
-    // The account full past both bounds: the request waits with its cancellation, and lands
-    // under it once room frees.
-    kept_request_keeps_its_cancellation(ErrorCode::QuotaExceeded).await;
+    for code in [ErrorCode::RateLimited, ErrorCode::StaleTimestamp] {
+        kept_request_keeps_its_cancellation(code).await;
+    }
 }
 
 #[tokio::test]
