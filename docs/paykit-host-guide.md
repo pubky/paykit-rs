@@ -463,10 +463,8 @@ it: `set_public_endpoint`, `remove_public_endpoint`, `set_public_endpoints` and
 `update_own_record`. A request, a payment, a contact or a block never waits for
 this read. The refusal lasts while the feed has entries not read yet, a read stops,
 or a listing of the app's shared records is still owed or waits for a scope key.
-A read that stops under a certificate Paykit refuses returns
-`Refusal::CertificateRefused` instead, and one stopped for good, such as by the
-app's removal, returns the client's refusal: neither waits as
-`NotNowReason::RecordReadOwed`. The reads an edit makes
+A read stopped for good, such as by the app's removal, returns the client's
+refusal instead of `NotNowReason::RecordReadOwed`. The reads an edit makes
 hand their events and effects to the host only in the summary of the next
 `receive`, so after an edit of the app record, call `receive` before dropping
 the wallet.
@@ -571,8 +569,27 @@ client's `NotNow`. No receive ends a wait for a renewal the app refused, whether
 `identity.json` lists it or the record at the Dispatch is under it: the calls
 above then answer `NotNowReason::RecordRenewalRefused` (`RetryLater` in the
 bindings) until the signer issues a certificate the app runs with, or the host
-registers the protocol the app lacks. The user has nothing to do. Keep the
-change pending and make it again once the cause clears.
+registers the protocol the app lacks. Keep the change pending and make it again
+once the cause clears.
+
+`AppEvent::CertificateRefused` (`WalletEventData::Account { event:
+AccountEvent::CertificateRefused { issued_at, refusal } }` in the bindings)
+tells of such a renewal, once: it lacks a scope or a permission that the app's
+Paykit scopes need, another protocol of the app refuses it, or it holds a scope
+no protocol of the app owns; `refusal` says which (Paykit spec 3.2). The app
+never takes it. It goes on receiving, sending and paying under the certificate
+it holds until that one expires, or until the signer closes it, as a renewal that
+removes a scope or a permission does at once (Dispatch spec 3.2). From then on a
+payment answers `Refusal::NotCurrent`, with nothing written or paid; an attempt
+that waits for its funding ends `failed` when it is funded, with the same refusal
+inside `Refusal::AttemptFailed`. An app whose shared records aren't all listed
+yet, as after a restore, waits for the next renewal with its payments and
+messages, as above. Show that the app needs an updated approval from
+the signer app, and acknowledge the event. The first `receive` after the signer
+issued a certificate the app runs with takes it, with no other call. Until then
+`App::record_waits_for_renewal` goes on saying so in Rust, also after the event
+is acknowledged and after a restart: a host with no user in front of it, such as
+a shop's server, asks that one.
 
 `RecordBaseUnread` is information: acknowledge it like any other event and ask
 the user nothing. When the entry doesn't verify, the receive that reaches the
@@ -1542,9 +1559,9 @@ These three are not kept after the call returns. A crash before the host handles
 
 ### Withdrawing public endpoints and paying offline
 
-To stop offering public endpoints, call `set_public_endpoints` with an empty set while publication is on, and check the result. `Published` means the Homeserver holds the record without them. After a load, a withdrawal waits for a read to the end of the feed, as "Publish a public endpoint" says: a removal signs the whole record too, so it builds on the record it reads afresh. While that read is owed, the call is refused with `NotNowReason::RecordReadOwed`: the call makes the reads itself, so call `receive` and withdraw again later. The refusal lasts while the feed has entries not read yet, a read stops, or a listing of the app's shared records is still owed or waits for a scope key. A read that stops under a certificate Paykit refuses returns `Refusal::CertificateRefused` instead, and one stopped for good, such as by the app's removal, returns the client's refusal. While every read stops, the withdrawal can't go through this device. For any other result, check that the withdrawal is visible before going further. Turn `publishes_record` off only if the app should stop publishing its record on the Homeserver altogether; it still gives its app record to the Dispatch. Until the withdrawal is visible, the old endpoints expire, or the app is revoked, a payer can still pay the endpoints it read before.
+To stop offering public endpoints, call `set_public_endpoints` with an empty set while publication is on, and check the result. `Published` means the Homeserver holds the record without them. After a load, a withdrawal waits for a read to the end of the feed, as "Publish a public endpoint" says: a removal signs the whole record too, so it builds on the record it reads afresh. While that read is owed, the call is refused with `NotNowReason::RecordReadOwed`: the call makes the reads itself, so call `receive` and withdraw again later. The refusal lasts while the feed has entries not read yet, a read stops, or a listing of the app's shared records is still owed or waits for a scope key. A read stopped for good, such as by the app's removal, returns the client's refusal instead. While every read stops, the withdrawal can't go through this device. For any other result, check that the withdrawal is visible before going further. Turn `publishes_record` off only if the app should stop publishing its record on the Homeserver altogether; it still gives its app record to the Dispatch. Until the withdrawal is visible, the old endpoints expire, or the app is revoked, a payer can still pay the endpoints it read before.
 
-With the own Dispatch unreachable, `pay_without_request` can still pay a reusable public endpoint the user picked explicitly, with `PaymentMode::Public` and, in the payment's options, the endpoint's app as `list_app`, its identifier as `endpoint` and the payload hash the user reviewed as `expected_payload_hash`. It needs the app's own identity document confirmed within the last 60 seconds, a copy of the deny list read within the last 10 minutes, and the payee's identity checked. Once the Dispatch is back, call `resume_payments`: it records the payment the method made offline, and never sends that payment again.
+With the own Dispatch unreachable, `pay_without_request` can still pay a reusable public endpoint the user picked explicitly, with `PaymentMode::Public` and, in the payment's options, the endpoint's app as `list_app`, its identifier as `endpoint` and the payload hash the user reviewed as `expected_payload_hash`. It needs the app's own identity document confirmed within the last 60 seconds, an own certificate that hasn't expired, a copy of the deny list read within the last 10 minutes, and the payee's identity checked. Once the Dispatch is back, call `resume_payments`: it records the payment the method made offline, and never sends that payment again.
 
 ### Reply grants and push
 
@@ -2101,7 +2118,6 @@ The method declares `payment_time_tolerance_ms` with its declaration. The payee 
 | `Refusal::Usage` | Correct the supplied API input, such as a payment under an Allowance asked of an app that isn't its executor. |
 | `Refusal::MessageTooLarge` | Shorten what the call was given, such as a request's metadata, endpoints or rates, a reason, a receipt's metadata, or the asset of a payment without a request (at most 64 bytes), and make the call again. Nothing was written or sent. |
 | `Refusal::RecordHeld` | A payer record with payment history lost to deletion permanently holds that obligation. For a temporarily unreadable record, resume when it can be read or repaired. |
-| `Refusal::CertificateRefused` | Seek a suitable certificate from the signer and keep Paykit actions paused meanwhile. |
 | `Refusal::DispatchUnavailable` | Show the own Dispatch as unavailable and keep payment actions waiting. From a payment, directly or as an `AttemptFailed` cause, it means nothing was paid, not a payment in flight: retry the payment once the Dispatch answers. If the retry is refused with `PaymentInProgress`, call `Paykit::resume_payments` and retry once the earlier attempt is resolved; the resume records it failed when the Dispatch takes that write. From `verify_payment` or `confirm_payment` it means nothing was credited: keep the order open and call again once the Dispatch answers. |
 | `Refusal::Blocked` | Show that the contact is blocked and offer to unblock them. |
 | `Refusal::Divergent` | Show the returned records and the exact confirmation asked for. Run receive while the record still has writes waiting. A credit refused this way is released only by confirming, with `confirm_divergent`, the records this refusal returns (`may_hold_credit`): a record confirmed as `divergent_records()` lists it doesn't count for a credit, and one still owed that confirmation may be missing from that list. Then ask for the credit again. |
@@ -2176,14 +2192,14 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `not_current` | `Refusal::NotCurrent` | `Recovery` | Refresh authority and reconcile the attempt under the current provider and certificate. |
 | `app_removed` | `Refusal::AppRemoved`, from every call that needs the approval | `NeedsUser` | The user removed this app in the signer app. Say so once and offer to connect again: "After the signer removed this app" has the steps. |
 | `record_held` | `Refusal::RecordHeld` | `NeedsUser` | One request's payer record is held: it doesn't read, or can't be rebuilt. Show it for that request; other requests go on, and nothing retries it. It goes on once the record reads again; having it written again needs a call these bindings don't offer yet. A record whose payment history was lost to a delete holds that obligation for good, and the refusal doesn't yet say which of the two it is. |
-| `certificate_refused` | `Refusal::CertificateRefused`, `AppRefusal::Certificate` | `Recovery` | Get a suitable certificate from the signer; keep Paykit actions paused. |
+| `certificate_refused` | `AppRefusal::Certificate` | `Recovery` | The certificate of an approval or a backup lacks a scope or a permission one of the app's protocols needs, or holds a scope none of them owns. Nothing was written: get a suitable certificate from the signer. |
 | `records_unlisted` | `NotNowReason::RecordsUnlisted` | `RetryLater` | Make the call `retry` names again; it continues the listing. |
 | `records_not_listed` | `NotNowReason::RecordsNotListed` | `RetryLater` | `receive`, which lists the shared records, then call again. |
 | `scope_keys_awaited` | `NotNowReason::ScopeKeysAwaited` | `RetryLater` | The signer stores the certificate's keys when it is next online; tell the user if it stays. |
 | `value_awaits_key` | `NotNowReason::ValueAwaitsKey` | `RetryLater` | The signer stores the record's keys when it is next online; call again then. Only what this record holds waits, such as one request: everything else goes on. |
 | `floor_unreadable` | `NotNowReason::FloorUnreadable` | `RetryLater` | The block floor can't be read now: the payer's records not listed yet, a key awaited, a kept floor write, or the Dispatch not answering. A later `receive` clears it with no one acting. Until then one-time requests are paid only by hand. |
 | `endpoint_change_untold` | `NotNowReason::EndpointChangeUntold` | `RetryLater` | A change of the public endpoints saved earlier and not signed couldn't be told yet, for a reason other than a store failure, an alarm or a reload the store asks for, which come as themselves. Nothing of the app record is signed until it is. A call tries the telling before it reads and can end on it when it is a `receive`, when it makes a restore's first read (every write that waits for that read does, a `block` included), when it lists the app's shared records, such as `reconcile`, and when it proposes an Allowance. Such a call reads nothing at the Dispatch until the change is told, unless the client itself stopped the app, or the app left or is gone, which its read then reports. The next `receive`, or the next of those calls or of the calls that sign, tries again with no one acting. |
-| `record_read_owed` | `NotNowReason::RecordReadOwed` | `RetryLater` | The first edit of the app record after a load waits for a read to the end of the feed, since another device of the app may have signed a newer record (Dispatch spec 4.2, Paykit spec 4). Only `setPublicEndpoint`, `removePublicEndpoint`, `setPublicEndpoints` and `updateOwnRecord` answer it, after up to four reads of their own: wrap no call in a `receive` and a repeat for it. Keep the edit and make it again after a later `receive`. The refusal lasts while the feed has entries not read yet, a read stops, or a listing of the app's shared records is still owed or waits for a scope key. It also lasts while the record's base is unread ("Publish a public endpoint"), but under a renewed certificate the app refused the calls answer `record_renewal_refused`, since only the signer ends that. A read that stops under a refused certificate, or for good, such as at the app's removal, returns `certificate_refused` or the client's refusal, such as `gone`, instead. |
+| `record_read_owed` | `NotNowReason::RecordReadOwed` | `RetryLater` | The first edit of the app record after a load waits for a read to the end of the feed, since another device of the app may have signed a newer record (Dispatch spec 4.2, Paykit spec 4). Only `setPublicEndpoint`, `removePublicEndpoint`, `setPublicEndpoints` and `updateOwnRecord` answer it, after up to four reads of their own: wrap no call in a `receive` and a repeat for it. Keep the edit and make it again after a later `receive`. The refusal lasts while the feed has entries not read yet, a read stops, or a listing of the app's shared records is still owed or waits for a scope key. It also lasts while the record's base is unread ("Publish a public endpoint"), but under a renewed certificate the app refused the calls answer `record_renewal_refused`, since only the signer ends that. A read that stops for good, such as at the app's removal, returns the client's refusal, such as `gone`, instead. |
 | `record_renewal_refused` | `NotNowReason::RecordRenewalRefused` | `RetryLater` | The app refused the renewed certificate its signer issued last, so its own record can't change until the signer's next renewal. Only the record waits: payments, messages and `receive` go on, except after a restore whose first read waits too ("Publish a public endpoint"). Only `setPublicEndpoint`, `removePublicEndpoint`, `setPublicEndpoints` and `updateOwnRecord` answer it. The user has nothing to do: keep the edit, and make it again after a `receive` that takes a later renewal (`AccountEvent.CertificateTaken`). A `receive` alone doesn't end it. |
 | `floor_raise_waiting` | `NotNowReason::FloorRaiseWaiting` | `RetryLater` | A block floor raise left unwritten waits before it is tried again: call again later. |
 | `no_service_time` | `NotNowReason::NoServiceTime` | `RetryLater` | `receive`, which verifies a service time, then call again. |
@@ -2200,7 +2216,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `counterparty_blocked` | `HeldForUserReason::CounterpartyBlocked` | `NeedsUser` | The deny list holds the counterparty: the user unblocks it, then call again. |
 | `held_from_automatic` | `HeldForUserReason::HeldFromAutomatic` | `NeedsUser` | A block or a pause holds the request from automatic payment: the user unblocks or confirms the record, or pays it by hand. So does the user's own rejection or cancellation of the request that isn't recorded: the user answers it again, accepts it, pays it or cancels it. |
 | `held_for_user` | a `HeldForUserReason` the bindings don't know | `NeedsUser` | Show `reason()` to the user. |
-| `attempt_check` | `HeldForUserReason::AttemptCheck` | `NeedsUser` | Inside `attempt_failed`: a check before money moved failed and nothing was paid. A new payment is the user's decision once the check can pass, for a certificate expiring soon after the signer renews it. |
+| `attempt_check` | `HeldForUserReason::AttemptCheck` | `NeedsUser` | Inside `attempt_failed`, or by itself from a payment made while the own Dispatch is unreachable: a check before money moved failed and nothing was paid. A new payment is the user's decision once the check can pass, for a certificate expiring soon after the signer renews it. |
 | `reload_required` | `HeldForUserReason::ReloadRequired` | `NeedsUser` | The host reloads the wallet before editing its record. Show nothing. |
 | `dispatch_client_hold` | `HeldForUserReason::DispatchClient`, from a swap commit or the opening of a swap's payment while the wallet reconciles too | `NeedsUser` | The Dispatch client holds the attempt. The bindings carry no subtype: tell the user the wallet holds payments for now, finish a reconciliation or a display read the host started, and check the device clock; then make the call again. |
 | `held_unresolved` | `HeldForUserReason::Unresolved` | `NeedsUser` | A hold on one request, publication or delivery that no wait clears as far as the wallet can tell: show `reason()`. |

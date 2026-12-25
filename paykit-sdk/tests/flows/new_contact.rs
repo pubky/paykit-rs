@@ -2,7 +2,6 @@
 //! contact"): it goes once the own Dispatch applied the addition, is tried once, and neither
 //! holds anything up nor shows.
 
-use crate::certificate::{list_for, refused, renew_for};
 use crate::common::{asked as windows, draft, store, World, ALICE_ORIGIN, BOB_ORIGIN};
 use crate::publishing::contacts_shop;
 use crate::sends::{asked, due, finish, nobody, queue, received};
@@ -424,27 +423,6 @@ async fn test_new_contact_with_an_unresolved_recovery_request_is_not_asked() {
     let writes = [write];
     let commit = shop.app_mut().protocol_commit("paykit", &writes);
     commit.await.unwrap();
-    shop.send_apart(true);
-    shop.keep_peer(&w.alice_id()).await.unwrap();
-    assert!(shop.app().admits(&w.alice_id()).await.unwrap());
-    assert_eq!(queued(&shop).await, [""; 0]);
-}
-
-/// Under a certificate Paykit refuses, the contact is added and no ask is signed (Paykit wire
-/// 3.1).
-#[tokio::test]
-async fn test_new_contact_under_a_refused_certificate_is_not_asked() {
-    let w = World::new();
-    let (mut shop, _seller) = both(&w).await;
-    let (app_id, old) = (shop.app_id(), shop.app().cert().clone());
-    // Without `reply.add`, the last one: the Dispatch still takes the addition.
-    let scopes = AppScopes::new().request().manage_contacts();
-    let scopes = refused(scopes.build().unwrap());
-    let renewed = renew_for(&w, &w.bob, "shop", app_id, &scopes, 1_000);
-    shop.receive(None).await.unwrap();
-    list_for(&w.bob, app_id, &old, &renewed);
-    shop.receive(None).await.unwrap();
-    assert!(shop.certificate_refused().is_some());
     shop.send_apart(true);
     shop.keep_peer(&w.alice_id()).await.unwrap();
     assert!(shop.app().admits(&w.alice_id()).await.unwrap());

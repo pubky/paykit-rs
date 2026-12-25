@@ -101,12 +101,13 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// The first read's failure, or the Dispatch client's, such as without
-    /// `paykit_manage_contacts`. An addition the client keeps unanswered is its error too: the
-    /// contact is asked once a later call of this load learns that it was applied.
+    /// [`crate::Refusal::ScopeMissing`] without `paykit_manage_contacts`; the first read's
+    /// failure, or the Dispatch client's. An addition the client keeps unanswered is its error
+    /// too: the contact is asked once a later call of this load learns that it was applied.
     pub async fn keep_peer(&mut self, contact: &[u8; 32]) -> Result<()> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
+        self.require_manage_contacts()?;
         Box::pin(self.first_read_before_writing()).await?;
         // Nothing of a contact admitted already was refused.
         let added = matches!(self.app.admits(contact).await, Ok(false));
