@@ -56,6 +56,7 @@ use serde_json::{Map, Value};
 
 use crate::activity::{self, KeptSide, SideTag};
 use crate::allowances::ConsentEntry;
+use crate::allowances::UsersEnd;
 use crate::hold::RestoreHold;
 use crate::marks::{DropMark, KeyWaitMark, QueuedRequest};
 use crate::notices::KeptNotice;
@@ -510,8 +511,7 @@ pub(crate) fn may_deliver_to_contact(
     delivery: &pubky_dispatch_client::app::DeliveryView<'_>,
 ) -> crate::error::Result<bool> {
     let cert = delivery.cert();
-    if check_own_certificate(cert).is_err()
-        || !receive::reads_lists(cert.scopes())
+    if !receive::reads_lists(cert.scopes())
         || check_sender_scopes(delivery.message(), cert.scopes()).is_err()
     {
         return Ok(false);
@@ -1880,6 +1880,14 @@ pub(crate) fn restore_paykit_layer(
                 state::restored::<[u8; 16]>(&key, &value, &binder).map_err(|_| unread())?;
                 continue;
             }
+            // Written again by the restored app until the Allowance record shows the Allowance
+            // ended, once listed ([`crate::Paykit::finish_users_ends`]). The batch that
+            // carried it, if any, isn't restored.
+            StateKey::UsersEnd(_) => {
+                state::restored::<UsersEnd>(&key, &value, &binder).map_err(|_| unread())?;
+                writes.push(LocalWrite::Put { key, value });
+                continue;
+            }
             StateKey::GrantBatch(_) => {
                 // The client omits unresolved batches on restore, so a first grant kept in
                 // one is not carried: the restored app reads the grant from the record.
@@ -2631,8 +2639,9 @@ pub(crate) fn restore_paykit_layer(
 /// - every stop it keeps: a payee's cancellation not yet placed in its request record
 ///   (Paykit spec 8.1), a counterparty's Allowance end not yet placed in its record
 ///   (Paykit spec 8.3), its user's cancellation of a subscription, not recorded yet
-///   (Paykit spec 8.2), and its user's rejection, or cancellation of a one-time request, not
-///   recorded yet (Paykit spec 8.1);
+///   (Paykit spec 8.2), its user's end of an Allowance, not recorded yet (Paykit spec 8.3),
+///   and its user's rejection, or cancellation of a one-time request, not recorded yet
+///   (Paykit spec 8.1);
 /// - every Allowance it removed from its consent list, which stays removed for good (the
 ///   consent list, Paykit spec 8.3);
 /// - every answer it holds back, a rejection or a cancellation, marked restored as the
@@ -2667,6 +2676,7 @@ fn keep_installation_stops(
         key::ALLOWANCE_ENDS,
         key::OWN_CANCELLATIONS,
         key::ANSWERS_NOT_RECORDED,
+        key::USERS_ENDS,
     ] {
         for (at, value) in restoring
             .previous_local_scan(prefix.as_bytes())
@@ -2679,6 +2689,7 @@ fn keep_installation_stops(
                 key::ANSWERS_NOT_RECORDED => {
                     state::restored::<AnswerNotRecorded>(&at, &value, binder).map(drop)
                 }
+                key::USERS_ENDS => state::restored::<UsersEnd>(&at, &value, binder).map(drop),
                 _ => state::restored::<KeptMessage>(&at, &value, binder).map(drop),
             }
             .map_err(|_| "the installation holds a kept stop that doesn't verify")?;
@@ -2828,12 +2839,10 @@ impl PaykitProtocol {
         delivery: &pubky_dispatch_client::app::DeliveryView<'_>,
     ) -> Result<bool, StoreFailure> {
         self.held_inventory.observe(delivery);
-        // Nothing goes under a certificate Paykit refuses, or one that no longer sends the
-        // kind, before any rule of the kind's own (Paykit spec 3.1 to 3.3, 7.2, 9).
-        let cert = delivery.cert();
-        if check_own_certificate(cert).is_err()
-            || paykit_lib::kinds::check_sender_scopes(delivery.message(), cert.scopes()).is_err()
-        {
+        // Nothing goes under a certificate that no longer sends the kind, before any rule of
+        // the kind's own (Paykit spec 3.1 to 3.3, 7.2, 9).
+        let scopes = delivery.cert().scopes();
+        if paykit_lib::kinds::check_sender_scopes(delivery.message(), scopes).is_err() {
             return Ok(false);
         }
         let kind = MessageKind::parse(&delivery.message().kind);
@@ -2899,21 +2908,29 @@ impl Protocol for PaykitProtocol {
         BACKUP_NAME.to_owned()
     }
 
+    /// The app's own certificate by Paykit's rule: no scope or permission its Paykit scopes
+    /// require is missing (Paykit spec 3.2, Paykit wire 3.1). The client asks before a join or
+    /// a restore writes anything, at a load, and before it takes a renewal, whichever way it
+    /// found it: a renewal refused is never taken, and the app goes on under the certificate
+    /// it holds, for as long as that one counts. Only what still waits for the listing of the
+    /// shared records, as after a restore, waits for the next renewal (Dispatch spec 4.2,
+    /// 12.4). So the app's certificate always passes, and no Paykit step asks again.
+    ///
+    /// A load asks too, so a version that required more of a scope (Paykit spec 3.2, "Later
+    /// versions") couldn't open an app whose signer hasn't renewed it yet.
+    fn check_own_certificate(&self, cert: &AppCert) -> Result<(), String> {
+        check_own_certificate(cert).map_err(|error| error.to_string())
+    }
+
     /// Paykit's layer is its whole local state, as the client's default writes it; a
-    /// restore checks the certificate it installs, and checks and marks the journal in the
-    /// layer, before anything is written.
+    /// restore checks and marks the journal in the layer, before anything is written.
     fn restore_layer(
         &self,
         layer: Option<&ProtocolLayer>,
         restoring: &RestoreContext<'_>,
     ) -> Result<Vec<LocalWrite>, String> {
-        // The certificate the restore installs passes Paykit's checks as every other does
-        // (Paykit wire 3.1). Checked here, before the restore's one commit, a backup whose
-        // certificate the Dispatch takes and Paykit refuses writes nothing.
         // Each call leaves its own answer: a store failure only when one refused this call.
         self.take_restore_store_failure();
-        check_own_certificate(restoring.cert())
-            .map_err(|error| format!("the backup's certificate: {error}"))?;
         let restoring = Restoring::new(restoring);
         let restored = restore_paykit_layer(
             layer,
@@ -2990,12 +3007,6 @@ impl Protocol for PaykitProtocol {
         sender: &AppCert,
         own: &AppCert,
     ) -> Result<(), String> {
-        // Under an own certificate Paykit refuses, such as a renewal's the Dispatch took, the
-        // message isn't judged by it: the receive step holds the entry until a certificate
-        // that passes replaces it, and this check runs again then (Paykit wire 3.1).
-        if check_own_certificate(own).is_err() {
-            return Ok(());
-        }
         // The Err is the bare rule: the Dispatch puts the error kind in front of it itself
         // (Dispatch wire 5.1 check 8), so an `Invalid` gives back only its rule.
         PaykitKindRules::for_certificate(own)
@@ -3035,13 +3046,8 @@ impl Protocol for PaykitProtocol {
         crate::own_record::member_under(member, ask, cert, self.publishes_record())
     }
 
-    /// The kinds this SDK handles that the certificate's scopes receive (Dispatch spec 3.4):
-    /// none for an own certificate Paykit refuses (Paykit wire 3.1), such as a
-    /// renewal's that the Dispatch took.
+    /// The kinds this SDK handles that the certificate's scopes receive (Dispatch spec 3.4).
     fn accepts(&self, cert: &AppCert) -> Vec<String> {
-        if check_own_certificate(cert).is_err() {
-            return Vec::new();
-        }
         let mut kinds: Vec<String> = HANDLED_KINDS
             .iter()
             .filter(|kind| holds_role(cert.scopes(), kind.recipients()))
@@ -4375,7 +4381,7 @@ mod receive_tests {
         ));
         // A payee app's scopes need `lists.read` and `reply.add` (Paykit wire 3.1). Another
         // app's messages go to it by its scopes alone; as its own certificate, one without
-        // them accepts nothing, and one with `claims.read` beside them is taken.
+        // them is refused, and one with `claims.read` beside them is taken.
         let missing = Party::with_permissions(
             "bob",
             "shop",
@@ -4396,15 +4402,15 @@ mod receive_tests {
             assert!(p.receives("paykit.payment_proof", &app.cert));
             assert!(!p.receives("paykit.payment_request", &app.cert));
         }
-        assert!(p.accepts(&missing.cert).is_empty());
-        assert!(!p.accepts(&extra.cert).is_empty());
+        assert!(p.check_own_certificate(&missing.cert).is_err());
+        assert_eq!(p.check_own_certificate(&extra.cert), Ok(()));
         let valid = Party::new(
             "bob",
             "shop",
             &["paykit_request", "paykit_settlements", "paykit_contacts"],
         );
         assert!(p.receives("paykit.payment_proof", &valid.cert));
-        assert!(!p.accepts(&valid.cert).is_empty());
+        assert_eq!(p.check_own_certificate(&valid.cert), Ok(()));
     }
 
     #[test]
@@ -4422,7 +4428,7 @@ mod receive_tests {
         let pay_only = Party::new("alice", "phone", &["paykit_pay"]);
         let p = protocol_of(&wallet);
         assert!(p.receives("paykit.payment_request", &pay_only.cert));
-        assert!(p.accepts(&pay_only.cert).is_empty());
+        assert!(p.check_own_certificate(&pay_only.cert).is_err());
         let proof = Message::new(
             "paykit.payment_proof",
             pubky_dispatch_core::message::Sender::of_app(pay_only.id(), &pay_only.keys),
@@ -5454,6 +5460,40 @@ mod receive_tests {
         let mut partial: serde_json::Value = serde_json::from_slice(&value).unwrap();
         partial["d"].as_object_mut().unwrap().remove("request_hash");
         assert!(!restores(&at, &serde_json::to_vec(&partial).unwrap()));
+    }
+
+    /// The user's end of an Allowance with bob, not recorded yet, binds to the record of that
+    /// Allowance alone, never of another one with bob, and only whole.
+    #[test]
+    fn test_protocol_restore_binds_the_users_end_to_its_record() {
+        let alice = Party::new("alice", "wallet", &["paykit_allowance", "paykit_contacts"]);
+        let bob = Party::new("bob", "shop", &["paykit_allowance", "paykit_contacts"]);
+        let of = |byte: u8| UsersEnd {
+            counterparty: bob.id(),
+            allowance_id: format!("00000000-0000-4000-8000-0000000000{byte:02}"),
+            msg_id: "00000000-0000-4000-8000-000000000001".into(),
+        };
+        let at = |end: &UsersEnd| key::users_end(&fake_key(&alice, &end.target().unwrap()));
+        let value = state::encode(&of(4)).unwrap();
+        let restores = |at: &str, value: &[u8]| restores::<UsersEnd>(&alice, at.as_bytes(), value);
+        assert!(restores(&at(&of(4)), &value));
+        assert!(!restores(&at(&of(5)), &value));
+        assert!(!restores(
+            &key::owed_end(&fake_key(&alice, &of(4).target().unwrap())),
+            &value
+        ));
+        let whole: serde_json::Value = serde_json::from_slice(&value).unwrap();
+        for member in ["counterparty", "allowance_id", "msg_id"] {
+            let mut partial = whole.clone();
+            partial["d"].as_object_mut().unwrap().remove(member);
+            assert!(!restores(
+                &at(&of(4)),
+                &serde_json::to_vec(&partial).unwrap()
+            ));
+        }
+        let mut other = whole;
+        other["d"]["msg_id"] = "not-a-msg-id".into();
+        assert!(!restores(&at(&of(4)), &serde_json::to_vec(&other).unwrap()));
     }
 
     /// The user's rejection of bob's request `[4; 32]`, not recorded yet, binds to the record

@@ -1051,12 +1051,8 @@ async fn test_mixed_protocols_keyed_approval_checks_paykit_before_writes() {
         register,
     )
     .await;
-    assert!(matches!(
-        result,
-        Err(paykit_sdk::PaykitError::Refused(
-            paykit_sdk::Refusal::CertificateRefused(_)
-        ))
-    ));
+    let error = result.unwrap_err();
+    assert!(crate::certificate::is_cert_refused(&error), "{error:?}");
     assert_eq!(fault.commits(), 0);
     assert_eq!(w.alice.dispatch().tip_seq(), tip);
 }
