@@ -789,7 +789,7 @@ pub struct Paykit {
     pub(crate) clock: Arc<dyn Clock>,
     /// What the history files hold of the records looked up since the app was opened, by record
     /// key ([`crate::HistoryWork`]). In memory only.
-    pub(crate) filed: BTreeMap<[u8; 32], Vec<paykit_lib::records::ActivityRecord>>,
+    pub(crate) filed: BTreeMap<[u8; 32], crate::history::Filed>,
     /// What the history record, read again, says of the records that the call under way asked
     /// about ([`Paykit::read_history_again`]). In memory only.
     pub(crate) told: crate::history::Told,

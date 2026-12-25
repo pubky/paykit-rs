@@ -12,7 +12,6 @@ mod payer;
 mod periods;
 mod random;
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use paykit_lib::derive::natural_key;
@@ -27,7 +26,7 @@ use pubky_dispatch_core::records::DAY_MS;
 use serde_json::json;
 
 use crate::common::{store, World};
-use format::Side;
+use format::{Kind, Side};
 use mover::{Dated, Mover};
 
 /// How old a subject has to be before a record of it may have moved.
@@ -140,7 +139,8 @@ enum Folder {
 struct NoFolder {
     homeserver: Arc<TestHomeserver>,
     says: Mutex<Folder>,
-    asked: AtomicBool,
+    /// What the app asked for in the folders.
+    asked: Mutex<Vec<String>>,
 }
 
 impl NoFolder {
@@ -149,7 +149,7 @@ impl NoFolder {
         Arc::new(Self {
             homeserver: Arc::clone(&w.homeserver),
             says: Mutex::new(Folder::NotApproved),
-            asked: AtomicBool::new(false),
+            asked: Mutex::default(),
         })
     }
 
@@ -160,7 +160,17 @@ impl NoFolder {
 
     /// Whether the app ever asked for a file in one of the folders.
     fn asked(&self) -> bool {
-        self.asked.load(Ordering::SeqCst)
+        !self.asked.lock().unwrap().is_empty()
+    }
+
+    /// How often it asked for a file with records of `side`.
+    fn files_asked(&self, side: &Side) -> usize {
+        let folder = side.folder(Kind::Records);
+        let asked = self.asked.lock().unwrap();
+        asked
+            .iter()
+            .filter(|path| path.starts_with(&folder))
+            .count()
     }
 }
 
@@ -175,7 +185,7 @@ impl NoFolder {
         if !path.contains("/history/") {
             return there(&self.homeserver);
         }
-        self.asked.store(true, Ordering::SeqCst);
+        self.asked.lock().unwrap().push(path.to_owned());
         let folder = *self.says.lock().unwrap();
         match folder {
             Folder::NotApproved => Box::pin(async { Err(TransportError::Refused("403".into())) }),

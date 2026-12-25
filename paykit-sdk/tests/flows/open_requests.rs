@@ -20,7 +20,7 @@ use crate::common::{
 
 /// Bob's shop sends alice's `wallet` `n` one-time requests, each its own, as its inbox
 /// accepts them now.
-fn requests(w: &World, wallet: &Paykit, n: usize, tag: &str) {
+pub(crate) fn requests(w: &World, wallet: &Paykit, n: usize, tag: &str) {
     requests_from(w, &w.bob, wallet, n, tag);
 }
 
@@ -89,7 +89,7 @@ async fn recorded(wallet: &Paykit) -> usize {
 }
 
 /// The notices of requests not recorded the wallet holds.
-async fn told(wallet: &Paykit) -> Vec<paykit_sdk::Notice> {
+pub(crate) async fn told(wallet: &Paykit) -> Vec<paykit_sdk::Notice> {
     wallet
         .notices()
         .await

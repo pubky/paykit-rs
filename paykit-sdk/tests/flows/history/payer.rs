@@ -9,10 +9,11 @@ use paykit_lib::records::{ActivityRecord, ActivitySide};
 use paykit_lib::{AttemptId, PaymentEndpointPayload};
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
-    PayOptions, PayOutcome, Paykit, PaykitBackup, PaykitConfig, Rail, Refusal, RequestStatus,
-    UnrequestedPayment,
+    AppScopes, PayOptions, PayOutcome, Paykit, PaykitBackup, PaykitConfig, Rail, Refusal,
+    RequestStatus, UnrequestedPayment, MAX_OPEN_REQUESTS_PER_SENDER,
 };
 use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_client::store::StateStore;
 use pubky_dispatch_client::testing::TestSigner;
 use pubky_dispatch_core::message::MessagePlaintext;
 use pubky_dispatch_core::records::DAY_MS;
@@ -25,8 +26,9 @@ use super::{
 };
 use crate::allowance_executor::first_grant;
 use crate::common::{
-    btc, draft, endpoint, list_version, request_from, store, FinishRestore, World,
+    btc, draft, endpoint, list_version, request_from, store, FinishRestore, ListsStore, World,
 };
+use crate::open_requests::{requests, told};
 use crate::over_a_delete::receipt_naming;
 use crate::stored::kept;
 
@@ -237,6 +239,97 @@ async fn test_history_request_sent_again_opens_its_record_from_the_copy() {
     assert!(!pays_by_itself(&mut wallet, &sent.request).await);
     doubt(by_hand(&w, &mut wallet, &sent.request).await);
     assert_eq!(payments(&w), 0);
+}
+
+/// What keeps a request from opening a record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeptOut {
+    /// Its sender is flagged.
+    Flagged,
+    /// Its sender has as many open requests as the wallet takes.
+    Full,
+    Nothing,
+}
+
+/// A request sent again over a copy whose record is deleted is judged as any that opens its
+/// record: by the spam rule, and by the bound on open requests, in which it counts from then on
+/// (Paykit spec 8.1, "Requests not yet accepted"; Paykit wire 4.1).
+#[tokio::test]
+async fn test_history_request_sent_again_is_judged_as_any_that_opens_its_record() {
+    for kept_out in [KeptOut::Flagged, KeptOut::Full, KeptOut::Nothing] {
+        let (w, _shop, first) = day_0().await;
+        let lists = Arc::new(ListsStore::default());
+        let scopes = AppScopes::new().pay().contacts().build().unwrap();
+        let store = Arc::clone(&lists) as Arc<dyn StateStore>;
+        let config = PaykitConfig::default();
+        let mut wallet = w.join_with(&w.alice, "phone", scopes, config, store).await;
+        wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+        let sent = Sent::new(&w, "unpaid", None);
+        sent.comes_to(&w, &mut wallet).await;
+        let mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &first);
+        w.clock.advance_ms(MONTH_MS);
+        let record = sent.payer_record(&mover);
+        mover.run(&[record]);
+        read(&mut wallet).await;
+        let bound = MAX_OPEN_REQUESTS_PER_SENDER;
+        match kept_out {
+            KeptOut::Flagged => lists.flag(&w.bob_id()),
+            KeptOut::Full => requests(&w, &wallet, bound, "new"),
+            KeptOut::Nothing => {}
+        }
+        sent.comes_to(&w, &mut wallet).await;
+        let opened = mover.holds(&record.0);
+        assert_eq!(opened, kept_out == KeptOut::Nothing, "{kept_out:?}");
+        let told_of = told(&wallet).await.len();
+        assert_eq!(told_of, usize::from(kept_out == KeptOut::Full));
+        if opened {
+            requests(&w, &wallet, bound - 1, "new");
+            read(&mut wallet).await;
+            assert!(told(&wallet).await.is_empty());
+            requests(&w, &wallet, 1, "last");
+            read(&mut wallet).await;
+            assert_eq!(told(&wallet).await.len(), 1);
+        }
+    }
+}
+
+/// A request whose copy shows it paid, or rejected, is sent again. Its record is opened with all
+/// that the copy holds, so nobody can pay it, also while no file can be read (Paykit spec 6.1, "A
+/// copy over a delete" and "A request that arrives").
+#[tokio::test]
+async fn test_history_request_sent_again_stays_paid_or_rejected() {
+    for (paid, holds, refusal) in [
+        (true, "proof", Refusal::AlreadyPaid),
+        (false, "response", Refusal::Rejected),
+    ] {
+        let w = World::new();
+        let _shop = w.shop().await;
+        let own = NoFolder::of(&w);
+        let mut wallet = wallet_at(&w, "wallet", Arc::clone(&own)).await;
+        let sent = Sent::new(&w, "answered", None);
+        sent.comes_to(&w, &mut wallet).await;
+        if paid {
+            let options = PayOptions::default();
+            let paid = by_hand_over(&*own, &mut wallet, &sent.request, options).await;
+            paid.unwrap();
+        } else {
+            let rejected = wallet.reject_request(&sent.request, None).await;
+            rejected.unwrap();
+        }
+        let mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
+        w.clock.advance_ms(MONTH_MS);
+        let record = sent.payer_record(&mover);
+        mover.run(&[record]);
+        read(&mut wallet).await;
+        sent.comes_to(&w, &mut wallet).await;
+        let held = json(&mover.value(&record.0).unwrap());
+        assert!(!held[holds].is_null(), "{holds}");
+        assert_eq!(held["manual_only"], true, "{holds}");
+        let options = PayOptions::default();
+        let again = by_hand_over(&*own, &mut wallet, &sent.request, options).await;
+        assert_eq!(again, Err(refusal));
+        assert_eq!(payments(&w), u64::from(paid));
+    }
 }
 
 /// A settled claim says that the request is paid, whatever became of its file.

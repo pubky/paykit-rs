@@ -262,9 +262,11 @@ pub(crate) fn effect(
                 return note_peer(cx, &sender, stored);
             }
             // Only the creation of a request record is limited (Paykit spec 8.1, "Requests
-            // not yet accepted"): never a write over a record the app holds.
-            let opens = !holds_activity(held.as_ref());
-            let here = activity_bytes(held.as_ref()).is_some();
+            // not yet accepted"): never a write over a record the app holds. One of which it
+            // keeps a copy over the delete isn't at the Dispatch: the write creates it again.
+            let again = held.as_ref().is_some_and(|held| held.deleted);
+            let opens = again || !holds_activity(held.as_ref());
+            let here = !again && activity_bytes(held.as_ref()).is_some();
             if here || admits_new_state(cx, &sender, &scopes, stored)? {
                 let record_key = cx.record_key(&target.record_target())?;
                 if opens && !crate::open_requests::step_admits(cx, stored, &record_key)? {
@@ -1300,6 +1302,11 @@ fn place_with(
     let opens_again = role == Role::Request && held.as_ref().is_some_and(|held| held.deleted);
     if !placed && !opens_again {
         return Ok(());
+    }
+    if opens_again {
+        // The bound on open requests counts it by when it came this time (Paykit spec 8.1,
+        // "Requests not yet accepted").
+        record.request = Some(stored.clone());
     }
     if manual_only && !reads {
         record.manual_only = true;

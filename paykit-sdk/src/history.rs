@@ -17,8 +17,10 @@
 //! A copy the app keeps over a delete ([`SharedRecord::deleted`]) is such a record too
 //! ([`over_a_delete`]).
 
+mod join;
 mod look_up;
 
+pub(crate) use look_up::Filed;
 pub use look_up::{HistoryStep, HistoryStepAnswer, HistoryWork};
 
 use std::collections::BTreeMap;
@@ -178,6 +180,13 @@ pub(crate) fn over_a_delete(mut record: ActivityRecord, held: &SharedRecord) -> 
 /// Paykit treats them alike.
 pub(crate) fn is_over_a_delete(held: &SharedRecord) -> bool {
     held.deleted || held.may_be_deleted
+}
+
+/// Whether the app may write what a history file holds into the record it holds `held` of (Paykit
+/// spec 6.1, "Joining"): only into a record at the Dispatch, never over a write there that it
+/// didn't take or doesn't know, which may hold what the app then never sees.
+fn takes_from_files(held: &SharedRecord) -> bool {
+    !is_over_a_delete(held) && !held.not_taken && !held.different_write_at_held_version
 }
 
 /// Whether the app read a delete of the record it holds `held` of: with a copy it keeps
@@ -835,6 +844,19 @@ mod tests {
             assert!(!from_the_start(Some(&held), Some(false)));
         }
         assert!(!from_the_start(None, Some(false)));
+    }
+
+    #[test]
+    fn test_history_files_join_no_record_that_is_deleted_or_under_an_unknown_write() {
+        assert!(takes_from_files(&held_value()));
+        let unknown = SharedRecord {
+            different_write_at_held_version: true,
+            ..held_value()
+        };
+        for held in [unknown, under_a_write_not_taken()] {
+            assert!(!takes_from_files(&held));
+        }
+        assert!(!read_deletes().iter().skip(1).any(takes_from_files));
     }
 
     #[test]

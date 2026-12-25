@@ -7,6 +7,8 @@
 //! wasn't read is one the app can't tell of. The host reads them in steps, each without the
 //! wallet, so no other call waits for the Homeserver.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use paykit_lib::history::old;
 use paykit_lib::periods::PeriodRef;
 use paykit_lib::records::{ActivityRecord, StoredMessage};
@@ -15,8 +17,9 @@ use pubky_dispatch_client::app::{
     LookUpRead, Moved, OpBatch, RecordTarget, Wanted,
 };
 
-use super::{is_over_a_delete, occurrence_date, occurrence_target};
-use crate::activity::{self, ActivityTarget, Role};
+use super::join::{join, join_stops};
+use super::{occurrence_date, occurrence_target, takes_from_files};
+use crate::activity::ActivityTarget;
 use crate::error::{Refusal, Result};
 use crate::heap::on_heap;
 use crate::paykit::Paykit;
@@ -53,9 +56,22 @@ enum Stage {
     Begin,
     /// The index first: which files there are to read.
     Index(Box<HistoryRun>),
-    /// The files with the records of these targets.
-    Files(Vec<ActivityTarget>),
+    /// The files with the records of these targets, each with those that the index lists it in.
+    /// What was read is written back afterwards.
+    Files(Vec<(ActivityTarget, Vec<[u8; 32]>)>),
     Done,
+}
+
+/// What was read of one record in the history files, in memory only.
+pub(crate) struct Filed {
+    target: ActivityTarget,
+    /// The files that the index listed it in when they were last read.
+    files: BTreeSet<[u8; 32]>,
+    /// The record as each file has it, by its value there. What a file once showed stays.
+    records: BTreeMap<Vec<u8>, ActivityRecord>,
+    /// Whether nobody can tell what one of `files` held: it isn't there, or has something else at
+    /// the record's key. That takes nothing from what the others hold.
+    untold: bool,
 }
 
 /// One step of a [`HistoryWork`], for [`HistoryStep::run`].
@@ -138,25 +154,43 @@ impl Paykit {
                 }
             };
         }
-        let Stage::Index(run) = &mut work.stage else {
+        if let Stage::Index(run) = &mut work.stage {
+            if let Some(task) = self.app.next_history_task(run).await? {
+                return Ok(Some(HistoryStep(Step::Index(Box::new(task)))));
+            }
             work.stage = Stage::Done;
-            return Ok(None);
-        };
-        if let Some(task) = self.app.next_history_task(run).await? {
-            return Ok(Some(HistoryStep(Step::Index(Box::new(task)))));
+            let wanted = match &work.about {
+                About::Idle => self.subscriptions_before_a_loss().await?,
+                About::Act(request, period) => self.before_acting(request, *period).await?,
+            };
+            let mut reading = Vec::with_capacity(wanted.len());
+            for (target, wanted) in &wanted {
+                let record = target.record_target();
+                let files = match self.moved(&record, wanted.dated_ms).await? {
+                    Moved::Listed(files) => files,
+                    _ => Vec::new(),
+                };
+                reading.push((target.clone(), files));
+            }
+            let wanted: Vec<_> = wanted.into_iter().map(|(_, wanted)| wanted).collect();
+            let files = self.app.look_up(&wanted).await?;
+            work.stage = Stage::Files(reading);
+            if !files.is_local() {
+                return Ok(Some(HistoryStep(Step::Files(files))));
+            }
         }
-        work.stage = Stage::Done;
-        let wanted = match &work.about {
-            About::Idle => self.subscriptions_before_a_loss().await?,
-            About::Act(request, period) => self.before_acting(request, *period).await?,
-        };
-        let (targets, wanted): (Vec<_>, Vec<_>) = wanted.into_iter().unzip();
-        let files = self.app.look_up(&wanted).await?;
-        if files.is_local() {
-            return Ok(None);
+        // Everything read is in memory by now, so a write that fails loses nothing of it.
+        if let Stage::Files(read) = std::mem::replace(&mut work.stage, Stage::Done) {
+            let read: Vec<_> = match work.about {
+                // What an earlier write didn't place is tried again.
+                About::Idle => self.filed.values().map(|f| f.target.clone()).collect(),
+                About::Act(..) => read.into_iter().map(|(target, _)| target).collect(),
+            };
+            for target in &read {
+                self.join_filed(target).await?;
+            }
         }
-        work.stage = Stage::Files(targets);
-        Ok(Some(HistoryStep(Step::Files(files))))
+        Ok(None)
     }
 
     /// Take what came of a step. A Homeserver that doesn't answer is no error: what it would have
@@ -182,13 +216,17 @@ impl Paykit {
             (Answer::Index(answer), Stage::Index(run)) => {
                 self.app.finish_history_task(run, *answer).await?;
             }
-            (Answer::Files(read), Stage::Files(targets)) => {
-                let targets = std::mem::take(targets);
-                work.stage = Stage::Done;
+            (Answer::Files(read), Stage::Files(reading)) => {
                 let found = self.app.finish_look_up(read).await?;
-                for (target, found) in targets.into_iter().zip(found) {
-                    if let Found::Values(values) = found {
-                        self.take_filed(&target, &values).await?;
+                for ((target, files), found) in reading.iter().zip(found) {
+                    match found {
+                        Found::Values(values) => self.take_filed(target, files, values, false)?,
+                        Found::NotListed => self.take_filed(target, files, Vec::new(), false)?,
+                        // Reading these files again would say no more.
+                        Found::CantTell { later: false } => {
+                            self.take_filed(target, files, Vec::new(), true)?;
+                        }
+                        Found::NoHistory | Found::CantTell { later: true } => {}
                     }
                 }
             }
@@ -198,53 +236,97 @@ impl Paykit {
         Ok(())
     }
 
-    /// Keep what the files hold of the record at `target`, for the call the user makes next, and
-    /// write what the record at the Dispatch lacks of it. A value this app can't take as a
-    /// record of that key leaves it one the app can't tell of.
-    async fn take_filed(&mut self, target: &ActivityTarget, values: &[Vec<u8>]) -> Result<()> {
+    /// Keep what the index's `files` hold of the record at `target`, `values`, for the call the user
+    /// makes next. Each that is a record of that key counts, whatever another file has there
+    /// (Paykit spec 6.1, "Joining"). Any other leaves the app unable to tell, as `untold` says of
+    /// a file that isn't there.
+    fn take_filed(
+        &mut self,
+        target: &ActivityTarget,
+        files: &[[u8; 32]],
+        values: Vec<Vec<u8>>,
+        mut untold: bool,
+    ) -> Result<()> {
+        if files.is_empty() {
+            return Ok(());
+        }
         let key = self.activity_key(target)?;
         let (side, label) = (target.side.side(), target.label());
-        let filed: Option<Vec<ActivityRecord>> = values
-            .iter()
-            .map(|value| self.bind_value(value, side, label.as_ref(), &key))
-            .collect();
-        let Some(filed) = filed else {
-            return Ok(());
-        };
-        self.filed.insert(key, filed);
-        self.join_filed(target).await
+        let mut read = Vec::with_capacity(values.len());
+        for value in values {
+            match self.bind_value(&value, side, label.as_ref(), &key) {
+                Some(record) => read.push((value, record)),
+                None => untold = true,
+            }
+        }
+        let filed = self.filed.entry(key).or_insert_with(|| Filed {
+            target: target.clone(),
+            files: BTreeSet::new(),
+            records: BTreeMap::new(),
+            untold,
+        });
+        filed.files = files.iter().copied().collect();
+        filed.records.extend(read);
+        filed.untold = untold;
+        Ok(())
     }
 
-    /// Write into the record at `target`, where it is at the Dispatch, the messages and the
-    /// `manual_only` that the files read of it hold and it lacks (Paykit spec 6.1, "Joining").
+    /// Write into the record at `target`, where it is at the Dispatch, what the files read of it
+    /// hold and it lacks (Paykit spec 6.1, "Joining"). While its upload may hold what nobody has
+    /// seen, only a stop is written, and the rest once its user confirmed it (Paykit spec 6,
+    /// "Divergent records").
     async fn join_filed(&mut self, target: &ActivityTarget) -> Result<()> {
         let key = self.activity_key(target)?;
         let held = self.app.shared_record(&key).await?;
-        if held.as_ref().is_none_or(is_over_a_delete) {
-            return Ok(());
-        }
-        let Some(record) = self.read_activity(target, held.as_ref()) else {
+        let Some(held) = held.filter(takes_from_files) else {
             return Ok(());
         };
-        let mut joined = record.clone();
-        for filed in self.filed.get(&key).into_iter().flatten() {
-            join(&mut joined, filed);
-        }
-        let value = joined.to_json()?;
-        if value == record.to_json()? {
+        let Some(record) = self.read_activity(target, Some(&held)) else {
             return Ok(());
+        };
+        let Some(mut joined) = self.with_files(&key, &record, join) else {
+            return Ok(());
+        };
+        // Every own write takes the record's view first (`divergent.rs`).
+        if Box::pin(self.pause_of(&held)).await?.adds_no_stop_waits() {
+            let Some(stopped) = self.with_files(&key, &record, join_stops) else {
+                return Ok(());
+            };
+            joined = stopped;
         }
-        if let Some(held) = self.activity_write_base(&key).await? {
-            // Every own write takes the record's view first (`divergent.rs`).
-            Box::pin(self.pause_of(&held)).await?;
-        }
+        // Messages that can't be in one record leave it as it is.
+        let Ok(value) = joined.to_json() else {
+            return Ok(());
+        };
         let entry = self
             .app
             .record_op(&target.record_target(), Some(&value), Vec::new())
             .await?;
         let batch = OpBatch::for_protocol(crate::protocol::BACKUP_NAME).entry(entry);
+        // One that isn't placed now is tried again the next time the app is idle.
         submitted(self.submit(batch).await)?;
         Ok(())
+    }
+
+    /// `record`, the one at `key`, with what `join` takes into it from the files read. `None` where
+    /// it takes nothing.
+    fn with_files(
+        &self,
+        key: &[u8; 32],
+        record: &ActivityRecord,
+        join: fn(&mut ActivityRecord, &ActivityRecord) -> bool,
+    ) -> Option<ActivityRecord> {
+        let mut joined = record.clone();
+        let mut took = false;
+        for filed in self
+            .filed
+            .get(key)
+            .into_iter()
+            .flat_map(|f| f.records.values())
+        {
+            took |= join(&mut joined, filed);
+        }
+        took.then_some(joined)
     }
 
     /// The payer's records to look up before the user pays or accepts `request`, or pays its
@@ -300,13 +382,24 @@ impl Paykit {
             }
             let date = occurrence_date(stored, None)?;
             let target = occurrence_target(stored, None);
-            if self.before_a_loss_and_old(date).await?
-                && !self.filed.contains_key(&self.activity_key(&target)?)
-            {
+            if self.before_a_loss_and_old(date).await? && !self.was_read(&target, date).await? {
                 wanted.push(self.wanted(target, date)?);
             }
         }
         Ok(wanted)
+    }
+
+    /// Whether the files that the index lists the record at `target`, dated `dated_ms`, in were read
+    /// since the app was opened. A file never changes, so none is read again, whatever it gave.
+    async fn was_read(&self, target: &ActivityTarget, dated_ms: u64) -> Result<bool> {
+        let Some(filed) = self.filed.get(&self.activity_key(target)?) else {
+            return Ok(false);
+        };
+        let moved = self.moved(&target.record_target(), dated_ms).await?;
+        let Moved::Listed(files) = moved else {
+            return Ok(false);
+        };
+        Ok(filed.files == files.into_iter().collect())
     }
 
     fn wanted(&self, target: ActivityTarget, dated_ms: u64) -> Result<(ActivityTarget, Wanted)> {
@@ -343,7 +436,12 @@ impl Paykit {
     ) -> Result<()> {
         let parent = self.activity_key(&occurrence_target(request, None))?;
         let own = self.activity_key(&occurrence_target(request, period))?;
-        let filed = |key| self.filed.get(key).into_iter().flatten();
+        let filed = |key| {
+            self.filed
+                .get(key)
+                .into_iter()
+                .flat_map(|f| f.records.values())
+        };
         if filed(&own).any(ActivityRecord::shows_paid) {
             return Err(Refusal::AlreadyPaid.into());
         }
@@ -366,9 +464,12 @@ impl Paykit {
         let target = occurrence_target(request, None);
         if let Some(filed) = self.filed.get(&self.activity_key(&target)?) {
             // The record here has these from then on, unless they couldn't be written.
-            return Ok(filed
-                .iter()
-                .any(|filed| stopped(filed) || filed.manual_only));
+            if filed.records.values().any(|f| stopped(f) || f.manual_only) {
+                return Ok(true);
+            }
+            if !filed.untold {
+                return Ok(false);
+            }
         }
         Ok(match self.moved(&target.record_target(), date).await? {
             Moved::NoHistory | Moved::NotListed => false,
@@ -382,16 +483,4 @@ impl Paykit {
 /// Whether `record` shows its request rejected or cancelled.
 fn stopped(record: &ActivityRecord) -> bool {
     rejected(record) || cancelled(record)
-}
-
-/// Take into `record` what `filed`, the same record in a history file, holds and it lacks
-/// (Paykit spec 6.1, "Joining"): each message whose role is empty here, and `manual_only`. Of
-/// two different messages of one role `record` keeps its own.
-fn join(record: &mut ActivityRecord, filed: &ActivityRecord) {
-    for (_, message) in filed.stored() {
-        if let Some(role) = Role::of(message.body()) {
-            activity::place(record, role, message.clone());
-        }
-    }
-    record.manual_only |= filed.manual_only;
 }
