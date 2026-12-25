@@ -348,6 +348,10 @@ pub struct AllowanceView {
     pub acceptance_created_at_ms: Option<u64>,
     /// The state derived from the messages and local stops (Paykit spec 8.3).
     pub status: AllowanceStatus,
+    /// Whether the user ended the Allowance in this app and the end isn't recorded yet: the
+    /// status is `Ended` and nothing is paid under it, and the app records the end by itself
+    /// later (Paykit spec 8.3, Ending).
+    pub end_not_recorded: bool,
     /// The executor App ID named by the verified current grant, if any (Paykit spec 8.3).
     pub executor_app_id: Option<Vec<u8>>,
     /// Whether this app holds current consent (Paykit spec 8.3).
@@ -381,6 +385,7 @@ impl From<sdk::AllowanceView> for AllowanceView {
             terms: view.terms.map(Into::into),
             acceptance_created_at_ms: view.acceptance_created_at_ms,
             status: view.status.into(),
+            end_not_recorded: view.end_not_recorded,
             executor_app_id: view.executor_app_id.map(Into::into),
             consented: view.consented,
             confirmation_needed: view.confirmation_needed,
