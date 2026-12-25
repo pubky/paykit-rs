@@ -25,7 +25,7 @@ use crate::marks::{DropMark, MarkFamily};
 use crate::pay::Handoff;
 use crate::records::KeptMessage;
 use crate::state::key;
-use crate::stored::BoundNote;
+use crate::stored::{parked_message, BoundNote};
 use crate::{AllowanceRole, AllowanceStatus, AllowanceView, Paykit, Refusal, Result};
 
 /// The original grant the atomic opening claim and ledger write were conditioned on.
@@ -949,17 +949,19 @@ impl Paykit {
         if self
             .executor_replies_pending(record, payee, &view.allowance_id, false)
             .await?
-            || self.executor_reply_stored(payee, false).await?
+            || self
+                .executor_reply_stored(payee, &view.allowance_id, false)
+                .await?
         {
             // A reply's mark can outlive its delivery: shown, not waited on.
             return Err(execution_held("a reply to the Allowance waits to be written").into());
         }
-        let target = ledger_target(payee, &view.allowance_id);
+        let ledger = self
+            .app
+            .record_key(&ledger_target(payee, &view.allowance_id))?;
+        Box::pin(self.take_waiting_reports(&[*record, ledger])).await?;
         if self.pause_at(record).await?.blocks_automatic()
-            || self
-                .pause_at(&self.app.record_key(&target)?)
-                .await?
-                .blocks_automatic()
+            || self.pause_at(&ledger).await?.blocks_automatic()
         {
             return Err(Refusal::HeldForUser(crate::HeldForUserReason::HeldFromAutomatic).into());
         }
@@ -1064,7 +1066,10 @@ impl Paykit {
             return Ok(true);
         }
         // Only a receive or a retry changes the entries stored, and none runs before the call.
-        if self.executor_reply_stored(&entry.payee, repeat).await? {
+        if self
+            .executor_reply_stored(&entry.payee, &id, repeat)
+            .await?
+        {
             return Ok(true);
         }
         if !renewed {
@@ -1251,17 +1256,36 @@ impl Paykit {
     }
 
     /// [`Paykit::executor_replies_pending`] for the entries the client stored and hasn't
-    /// admitted: one that doesn't read, or `peer`'s whose kind isn't told, holds too.
-    async fn executor_reply_stored(&mut self, peer: &[u8; 32], repeat: bool) -> Result<bool> {
+    /// admitted: one of `peer`'s whose Allowance or kind can't be told holds too.
+    ///
+    /// Every caller asks [`Paykit::unjudged_message`] first, which holds for a message of
+    /// `peer` whose sender couldn't be checked or that doesn't read (Paykit spec 8.1,
+    /// "Messages not judged yet").
+    async fn executor_reply_stored(
+        &mut self,
+        peer: &[u8; 32],
+        id: &AllowanceId,
+        repeat: bool,
+    ) -> Result<bool> {
+        let own = self.identity();
         for info in self.app.parked_entries().await? {
+            // One of `peer`'s that doesn't read holds in `unjudged_message` already.
             if !info.readable {
-                return Ok(true);
+                continue;
             }
             let Some(parked) = self.app.parked_entry(info.stored_id).await? else {
                 continue;
             };
-            if parked.sender == *peer
-                && parked.message.as_ref().is_none_or(|m| {
+            if parked.sender != *peer {
+                continue;
+            }
+            let waits = match parked_message(&parked, &own) {
+                Some(message) => {
+                    named_allowance(message.body()) == Some(id)
+                        && holds_executor(message.body().kind(), repeat)
+                }
+                // Which Allowance it names can't be told: any may be the one.
+                None => parked.message.as_ref().is_none_or(|m| {
                     [
                         Kind::AllowanceProposal,
                         Kind::AllowanceAcceptance,
@@ -1270,8 +1294,9 @@ impl Paykit {
                     ]
                     .into_iter()
                     .any(|kind| m.kind == kind.as_str() && holds_executor(kind, repeat))
-                })
-            {
+                }),
+            };
+            if waits {
                 return Ok(true);
             }
         }

@@ -539,6 +539,11 @@ impl RestoredPublications {
     }
 
     pub(crate) fn writes(mut self) -> Result<Vec<LocalWrite>> {
+        let paid_within =
+            |(at, held): (_, &answers::Answers)| held.paid_within(self.floors.get(at));
+        if !self.answers.iter().all(paid_within) {
+            return Err(crate::PaykitError::corrupt());
+        }
         let mut writes = Vec::new();
         for (key, value) in self.offers {
             writes.push(LocalWrite::Put { key, value });
@@ -2210,6 +2215,29 @@ mod tests {
             assert_eq!(both([&before, &after]), kept);
             assert_eq!(both([&after, &before]), kept);
         }
+    }
+
+    #[test]
+    fn test_publication_restore_refuses_a_payment_to_a_version_never_signed() {
+        let binder = state::Binder::unblinded([8; 32]);
+        // Version {1, 2}.
+        let signed = super::withdrawal::tests::issue(Payable::Until(0));
+        let at = key::list_reservation(&signed.recipient);
+        let restores = |paid: Option<u64>, reserved: bool| {
+            let mut restored = RestoredPublications::default();
+            let mut recipient = ListRecipient::restored(signed.recipient).unwrap();
+            recipient.answers = answers::tests::paid_through(paid);
+            restored.recipient(recipient).unwrap();
+            if reserved {
+                let stored = state::encode(&signed).unwrap();
+                restored.applied(at.as_bytes(), &stored, &binder).unwrap();
+            }
+            restored.writes().is_ok()
+        };
+        assert!(restores(None, false) && restores(None, true));
+        assert!(restores(Some(1), true) && restores(Some(2), true));
+        assert!(!restores(Some(3), true));
+        assert!(!restores(Some(1), false));
     }
 
     #[test]
