@@ -1186,6 +1186,7 @@ async fn test_final_check_late_public_lookup_rechecks_the_selected_endpoint() {
                     Arc::clone(&w.clock),
                 )
                 .await;
+            payer.take_feed_as_read();
             let resumed = payer.resume_payments().await.unwrap();
             assert!(w.rail.all_executions().is_empty(), "{resumed:?}");
             assert!(
@@ -1263,6 +1264,7 @@ async fn test_final_check_resume_late_answer_removing_the_app_not_paid() {
         &slow,
     )
     .await;
+    wallet.take_feed_as_read();
     let resumed = wallet.resume_payments().await.unwrap();
     assert!(
         matches!(resumed.as_slice(), [PayOutcome::Pending { .. }]),
@@ -1289,6 +1291,7 @@ async fn test_final_check_recovery_late_answer_removing_the_app_not_paid() {
         &slow,
     )
     .await;
+    wallet.take_feed_as_read();
     let resumed = wallet.resume_payments().await.unwrap();
     assert!(
         matches!(resumed.as_slice(), [PayOutcome::Pending { .. }]),
@@ -1374,6 +1377,7 @@ async fn test_final_check_resume_payee_copy_aged_during_the_own_read_not_paid() 
     .await;
     let observed = observe_payee(&w, &mut wallet).await;
     w.clock.set_ms(observed + 10 * 60_000 - 1_000);
+    wallet.take_feed_as_read();
     let resumed = wallet.resume_payments().await.unwrap();
     assert!(
         matches!(resumed.as_slice(), [PayOutcome::Pending { .. }]),
@@ -1401,6 +1405,7 @@ async fn test_final_check_recovery_payee_copy_aged_during_the_own_read_not_paid(
     .await;
     let observed = observe_payee(&w, &mut wallet).await;
     w.clock.set_ms(observed + 10 * 60_000 - 1_000);
+    wallet.take_feed_as_read();
     let resumed = wallet.resume_payments().await.unwrap();
     assert!(
         matches!(resumed.as_slice(), [PayOutcome::Pending { .. }]),
@@ -1463,6 +1468,7 @@ async fn test_final_check_repeat_retention_ending_during_the_lookup_not_paid() {
         &slow,
     )
     .await;
+    wallet.take_feed_as_read();
     let resumed = wallet.resume_payments().await.unwrap();
     assert!(
         matches!(resumed.as_slice(), [PayOutcome::Uncertain { .. }]),
@@ -1549,6 +1555,7 @@ async fn test_final_check_resume_late_equivocation_not_paid() {
     )
     .await;
     // A repeat may follow a handoff that paid: it stays "may be paid".
+    wallet.take_feed_as_read();
     let resumed = wallet.resume_payments().await.unwrap();
     assert!(
         matches!(resumed.as_slice(), [PayOutcome::Uncertain { .. }]),
@@ -1575,6 +1582,7 @@ async fn test_final_check_recovery_late_equivocation_not_paid() {
         &slow,
     )
     .await;
+    wallet.take_feed_as_read();
     let resumed = wallet.resume_payments().await.unwrap();
     assert!(
         matches!(resumed.as_slice(), [PayOutcome::Uncertain { .. }]),
@@ -1615,6 +1623,7 @@ async fn test_final_check_repeat_on_an_own_identity_read_that_errs_refused() {
         b"{\"body\":\"x\",\"sig\":\"y\"}".to_vec(),
     );
     // The repeat is refused for that entry alone, which is left pending for the next resume.
+    wallet.take_feed_as_read();
     let resumed = wallet.resume_payments().await.unwrap();
     assert!(
         matches!(
@@ -2354,6 +2363,7 @@ async fn test_repeat_too_close_to_the_orphan_age_not_made() {
             Arc::clone(&w.clock),
         )
         .await;
+    wallet.take_feed_as_read();
     let resumed = wallet.resume_payments().await.unwrap();
     assert!(
         matches!(resumed.as_slice(), [PayOutcome::Uncertain { .. }]),
@@ -5612,6 +5622,7 @@ async fn test_handoff_window_repeat_past_the_payment_deadline_not_made() {
             Arc::clone(&w.clock),
         )
         .await;
+    wallet.take_feed_as_read();
     let resumed = wallet.resume_payments().await.unwrap();
     assert!(
         matches!(resumed.as_slice(), [PayOutcome::Uncertain { attempt_id: id, .. }] if *id == attempt_id),
@@ -5635,6 +5646,7 @@ async fn test_handoff_window_repeat_before_the_payment_deadline_made_once() {
             Arc::clone(&w.clock),
         )
         .await;
+    wallet.take_feed_as_read();
     let resumed = wallet.resume_payments().await.unwrap();
     assert!(
         matches!(resumed.as_slice(), [PayOutcome::Paid { attempt_id: id, .. }] if *id == attempt_id),
@@ -6514,6 +6526,7 @@ async fn test_final_check_repeat_held_on_own_identity_keeps_a_shorter_deadline()
     let sooner = w.clock.now_ms() + 2 * 60_000;
     crate::public::publish(&w, shop_endpoint(), Some(sooner));
     reads.arm(false);
+    payer.take_feed_as_read();
     let resumed = payer.resume_payments().await.unwrap();
     assert!(
         matches!(resumed.as_slice(), [PayOutcome::Pending { attempt_id: left, .. }] if *left == attempt_id),
@@ -6526,6 +6539,7 @@ async fn test_final_check_repeat_held_on_own_identity_keeps_a_shorter_deadline()
     w.clock.advance_ms(1_000);
     crate::public::publish(&w, shop_endpoint(), Some(t0 + 2 * DAY_MS));
     w.clock.set_ms(sooner + 1_000);
+    payer.take_feed_as_read();
     let resumed = payer.resume_payments().await.unwrap();
     assert_eq!(w.rail.pay_calls(&attempt_id), 1, "{resumed:?}");
     assert!(
@@ -6637,12 +6651,14 @@ async fn repeat_after_a_passed_deadline(during_the_write: bool) {
             crate::public::publish_app_at(&w, "shop", shop_endpoint(), now - 2_000, Some(sooner));
             sooner
         };
+        payer.take_feed_as_read();
         let resumed = payer.resume_payments().await.unwrap();
         assert_eq!(w.rail.pay_calls(&attempt_id), 1, "{resumed:?}");
         drop(payer);
         let mut payer = on_reads(&w, &store, app_id, &reads).await;
         w.clock.set_ms(sooner.max(now) + 1_000);
         crate::public::publish(&w, shop_endpoint(), Some(t0 + 2 * DAY_MS));
+        payer.take_feed_as_read();
         let resumed = payer.resume_payments().await.unwrap();
         assert_eq!(
             w.rail.pay_calls(&attempt_id),
@@ -6802,6 +6818,7 @@ async fn repeat_after_an_unusable_answer(answer: UnusableAnswer) {
             crate::public::publish_app_at(&w, "shop", member, now, Some(sooner));
         }
     }
+    payer.take_feed_as_read();
     let resumed = payer.resume_payments().await.unwrap();
     assert_eq!(w.rail.pay_calls(&attempt_id), 1, "{answer:?}: {resumed:?}");
     // The read's own failure, not the deadline of the record held.
@@ -7043,6 +7060,7 @@ async fn repeat_after_an_unauthorized_record(case: Unauthorized) {
             "{case:?}: {reason}"
         );
         w.clock.advance_ms(10_000);
+        payer.take_feed_as_read();
         let resumed = payer.resume_payments().await.unwrap();
         assert_eq!(w.rail.pay_calls(&attempt_id), 1, "{case:?}: {resumed:?}");
         w.clock.set_ms(sooner + 1_000);

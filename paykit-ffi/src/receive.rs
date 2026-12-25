@@ -159,7 +159,9 @@ impl NativeWallet {
             Box::pin(async move { Ok((app.app().feed_wait(seconds), app.reads_on())) })
         });
         let (wait, reads_on) = wait.await?;
-        if reads_on {
+        // A wait that would ask the Dispatch nothing says itself what the host does next: a call
+        // made since the read may have paused or stopped the app.
+        if reads_on && wait.seconds() > 0 {
             return Ok(FeedWake::Ready);
         }
         let pace = self.pace.clone();

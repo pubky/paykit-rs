@@ -1420,11 +1420,17 @@ async fn test_unread_feed_holds_after_a_load_and_after_a_read_that_failed() {
     assert!(refused_unread(&error), "{error:?}");
     s.receive().await;
 
+    // The read before left more: the one that fails takes that back, so the host pauses.
+    for _ in 0..2 {
+        s.sends_another().await;
+    }
+    s.receive_one().await;
     s.w.alice.dispatch().fail_next(Fault::Unreachable {
         path: "/feed".into(),
         after: 0,
     });
     Box::pin(s.wallet.receive(None)).await.unwrap_err();
+    assert!(!s.wallet.reads_on());
     let error = s.under_allowance(&request).await.unwrap_err();
     assert!(refused_unread(&error), "{error:?}");
     assert!(s.nothing_paid().await);
@@ -1465,8 +1471,8 @@ async fn test_unread_cancellation_withholds_the_repeat_of_a_payment_by_hand() {
     for pays in [Pays::RequestByHand, Pays::PeriodByHand] {
         let mut s = Setup::new().await;
         let (request, sale) = pays.request(&mut s).await;
-        s.receive().await;
         let attempt = s.in_flight(pays, &request).await;
+        s.receive().await;
         s.sends_another().await;
         s.cancel(&sale).await;
         s.receive_one().await;
