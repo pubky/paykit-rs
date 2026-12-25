@@ -1043,6 +1043,14 @@ automatic payments, so nothing is paid under it by itself: `consented` is
 `false`, `confirmation_needed` is `true`, and the user can confirm it
 (`Paykit::confirm_allowance_executor`) or end it (`Paykit::end_allowance`).
 
+The Dispatch can refuse an answer or a withdrawal, such as for a full limit
+(`quota_exceeded`). Either the call fails with that error, or the wallet had kept
+the write without an answer and it is refused when it goes again:
+`Paykit::message_delivery` then shows `MessageDelivery::Failed`. Either way
+nothing was recorded or sent, the Allowance still shows as `Proposed`, and the
+wallet doesn't try again by itself. The user can give the same answer or the
+other one once the cause is gone.
+
 On explicit acceptance, each party records the signed proposal and answer and
 removes its current pending proposal together. The payer’s write also creates
 the empty spending ledger bound to that answer. The payer wallet needs
