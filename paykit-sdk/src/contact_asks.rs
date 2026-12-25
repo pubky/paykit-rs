@@ -6,7 +6,13 @@
 //! Nothing waits for it: it isn't among the messages a host waits for
 //! ([`Paykit::messages_to_send`]), and it goes only while no other message is queued for the
 //! contact. It is tried once and withdrawn if that try isn't accepted, with nothing told or
-//! kept.
+//! kept. A try whose answer was dropped was one too.
+//!
+//! Known limits: 16 contacts added at once whose servers don't answer take half of the places
+//! for messages to contacts that answered, until their requests reach their limit. A backup
+//! made while an ask waits carries it, so an outbox full to its limit may leave a later message
+//! out. Two own apps that add the same contact before either read of the other's addition each
+//! ask once.
 //!
 //! Only this load knows which may still go. The entry kept with the message
 //! ([`QueuedStop::is_contact_ask`]) says what it is, so one found after a restart or a restore
@@ -39,6 +45,8 @@ pub(crate) struct ContactAsks {
     asks: BTreeMap<[u8; 32], Ask>,
     /// The additions the client keeps unanswered, by their batch.
     unanswered: BTreeMap<[u8; 32], [u8; 16]>,
+    /// The asks that ended, whose acceptance the client may still report.
+    ended: BTreeSet<String>,
 }
 
 #[derive(Debug)]
@@ -46,6 +54,8 @@ struct Ask {
     msg_id: String,
     /// It was left to the sends, and nothing else came to wait for the contact since.
     going: bool,
+    /// A request of its try was given to the host, and its answer wasn't taken yet.
+    out: bool,
 }
 
 /// The message ID of the ask the step under way may send, for the protocol's delivery hook.
@@ -107,7 +117,7 @@ impl Paykit {
             self.sends.contact_asks.unanswered.remove(contact);
             self.observe_service_time();
             // The contact is added, whatever becomes of the ask.
-            let _ = Box::pin(self.queue_contact_ask(*contact)).await;
+            let _ = Box::pin(self.queue_contact_ask(*contact, None)).await;
         }
         self.tend_contact_asks().await;
         Ok(())
@@ -117,8 +127,8 @@ impl Paykit {
     /// and have the asks that wait for a place go. No failure is the caller's: what couldn't be
     /// done is done at a later call, or never.
     pub(crate) async fn tend_contact_asks(&mut self) {
-        let ContactAsks { asks, unanswered } = &self.sends.contact_asks;
-        if asks.is_empty() && unanswered.is_empty() {
+        let contact_asks = &self.sends.contact_asks;
+        if contact_asks.asks.is_empty() && contact_asks.unanswered.is_empty() {
             return;
         }
         for (contact, batch) in self.sends.contact_asks.unanswered.clone() {
@@ -128,11 +138,12 @@ impl Paykit {
             };
             self.sends.contact_asks.unanswered.remove(&contact);
             // The user may have removed the contact again since.
-            if matches!(status, Some(KeptBatchStatus::Applied { .. }))
-                && self.admits(&contact).await.unwrap_or(false)
-            {
+            let Some(KeptBatchStatus::Applied { applied_at_ms, .. }) = status else {
+                continue;
+            };
+            if self.admits(&contact).await.unwrap_or(false) {
                 self.observe_service_time();
-                let _ = Box::pin(self.queue_contact_ask(contact)).await;
+                let _ = Box::pin(self.queue_contact_ask(contact, Some(applied_at_ms))).await;
             }
         }
         self.settle_contact_asks().await;
@@ -141,12 +152,19 @@ impl Paykit {
 
     /// Queue the ask to `contact`, just added, under the rules of a recovery request (Paykit
     /// spec 9). It names the service time of the answer that showed the addition, so it selects
-    /// nothing the inbox accepted before.
-    async fn queue_contact_ask(&mut self, contact: [u8; 32]) -> Result<()> {
+    /// nothing the inbox accepted before. The client doesn't keep that time of an addition it
+    /// saw applied by itself, only when it did by the device clock (`applied_at_ms`): the
+    /// earlier of that and the service time known now stands for it.
+    async fn queue_contact_ask(
+        &mut self,
+        contact: [u8; 32],
+        applied_at_ms: Option<u64>,
+    ) -> Result<()> {
         self.refresh_own()?;
-        let Some(at_ms) = self.service_time() else {
+        let Some(known_ms) = self.service_time() else {
             return Ok(());
         };
+        let at_ms = applied_at_ms.map_or(known_ms, |applied| applied.min(known_ms));
         if self.sends.contact_asks.asks.contains_key(&contact) || self.asks_held(&contact).await? {
             return Ok(());
         }
@@ -169,6 +187,7 @@ impl Paykit {
         let ask = Ask {
             msg_id,
             going: false,
+            out: false,
         };
         self.sends.contact_asks.asks.insert(contact, ask);
         Ok(())
@@ -228,16 +247,22 @@ impl Paykit {
         if let Some(ask) = self.sends.contact_asks.asks.remove(contact) {
             // One it can't withdraw now is held back, and withdrawn at the next receive.
             let _ = self.withdraw_contact_ask(&ask.msg_id).await;
+            self.sends.contact_asks.ended.insert(ask.msg_id);
         }
     }
 
     /// Before a step of `work`: let the ask to that contact go in it, unless another message is
-    /// queued for them by now, which goes first.
-    pub(crate) async fn judge_contact_ask(&mut self, work: &PeerWork) {
+    /// queued for them by now, which goes first. `opens`: the step has no answer to take, so an
+    /// ask still out had its one try, whose answer was dropped, and ends.
+    pub(crate) async fn judge_contact_ask(&mut self, work: &PeerWork, opens: bool) {
         if work.looks_up() {
             return;
         }
         let contact = work.contact();
+        let asks = &self.sends.contact_asks.asks;
+        if opens && asks.get(&contact).is_some_and(|ask| ask.out) {
+            self.end_contact_ask(&contact).await;
+        }
         let alone = self.asks_new_contact(work)
             && (self.messages_to_send().is_empty()
                 || matches!(self.contacts_with_messages().await, Ok(others) if !others.contains(&contact)));
@@ -247,6 +272,19 @@ impl Paykit {
             goes = alone.then(|| ask.msg_id.clone());
         }
         self.protocol.contact_ask.set(goes);
+    }
+
+    /// After a step of `work` that did not fail: whether it gave a request, which is the ask's
+    /// if that may go.
+    pub(crate) fn note_contact_ask(&mut self, work: &PeerWork, gave_request: bool) {
+        if let Some(ask) = self.sends.contact_asks.asks.get_mut(&work.contact()) {
+            ask.out = gave_request && ask.going;
+        }
+    }
+
+    /// Whether `msg_id` is an ask of this load that ended.
+    pub(crate) fn is_ended_contact_ask(&self, msg_id: &str) -> bool {
+        self.sends.contact_asks.ended.contains(msg_id)
     }
 
     /// The contacts a message is queued for, the asks aside.

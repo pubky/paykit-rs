@@ -1286,10 +1286,14 @@ impl Paykit {
 
     /// The events of `events` the host is shown: all but the ends of deliveries a
     /// cancellation gave up and of asks to new contacts ([`Paykit::ends_untold`]), as taken,
-    /// or as they will be.
+    /// or as they will be, and the acceptances of such asks.
     pub(crate) async fn shown_events(&self, events: Vec<AppEvent>) -> Result<Vec<AppEvent>> {
         let mut shown = Vec::with_capacity(events.len());
         for event in events {
+            if matches!(&event, AppEvent::MessageAccepted { msg_id, .. } if self.is_ended_contact_ask(msg_id))
+            {
+                continue;
+            }
             let show = match (first_delivery_end(&event), event.id()) {
                 (Some(_), Some(id)) => match self.local_get(&key::taken(&id)).await? {
                     // Also once Paykit acknowledged it, when it has no owner any more.

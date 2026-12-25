@@ -103,7 +103,8 @@ impl Paykit {
     /// stays queued (Paykit spec 8.1, "Messages already queued").
     ///
     /// Dropping what a step gave, as a task that is cancelled or panics does, loses no message:
-    /// the work is due again. An answer given to another loaded [`Paykit`], such as the same app
+    /// the work is due again, but for an ask to a newly added contact, which has one try
+    /// ([`Paykit::keep_peer`]). An answer given to another loaded [`Paykit`], such as the same app
     /// closed and loaded again meanwhile, changes nothing there.
     ///
     /// A Rust host gives each contact a task, which holds the wallet only for the steps:
@@ -154,8 +155,11 @@ impl Paykit {
         work: &PeerWork,
         answer: Option<StepAnswer>,
     ) -> Result<Option<StepAsk>> {
-        self.judge_contact_ask(work).await;
+        self.judge_contact_ask(work, answer.is_none()).await;
         let step = Box::pin(self.peer_step_inner(work, answer)).await;
+        if let Ok(ask) = &step {
+            self.note_contact_ask(work, ask.is_some());
+        }
         if step.is_err() {
             // A wallet that can't go on would try the same over and over.
             self.app.put_off(work);

@@ -36,12 +36,14 @@ async fn queued(app: &Paykit) -> Vec<String> {
     queued.into_iter().map(|message| message.kind).collect()
 }
 
-/// Whether `events` tell of a message given up.
-fn given_up(events: &[AppEvent]) -> bool {
+/// Whether `events` tell how the delivery of a message ended.
+fn tell_an_end(events: &[AppEvent]) -> bool {
     events.iter().any(|event| {
         matches!(
             event,
-            AppEvent::MessageUndelivered { .. } | AppEvent::DeliveryUnknown { .. }
+            AppEvent::MessageAccepted { .. }
+                | AppEvent::MessageUndelivered { .. }
+                | AppEvent::DeliveryUnknown { .. }
         )
     })
 }
@@ -51,9 +53,9 @@ async fn assert_gone(w: &World, app: &mut Paykit) {
     assert_eq!(queued(app).await, [""; 0]);
     let from = w.router.log().len();
     let read = app.receive(None).await.unwrap().report;
-    assert!(!given_up(&read.events), "{:?}", read.events);
+    assert!(!tell_an_end(&read.events), "{:?}", read.events);
     app.flush().await.unwrap();
-    assert!(!given_up(&app.unacknowledged_events().await.unwrap()));
+    assert!(!tell_an_end(&app.unacknowledged_events().await.unwrap()));
     assert!(app.notices().await.unwrap().is_empty());
     assert_eq!(asked(w, from, ALICE_ORIGIN), 0);
 }
@@ -150,16 +152,21 @@ async fn test_new_contact_added_again_after_a_lost_answer_is_asked_once() {
     shop.keep_peer(&w.alice_id()).await.unwrap_err();
     // The client's own read, after which Paykit has no turn of its own.
     shop.app_mut().receive(None).await.unwrap();
+    let at = Some(w.clock.now_ms());
     assert!(shop.app().admits(&w.alice_id()).await.unwrap());
     assert!(windows(&shop, &w.alice_id()).await.is_empty());
+    // The ask names the time of that read, not of the later answer to another addition.
+    w.clock.advance_ms(1_000);
+    shop.keep_peer(&nobody(&w, "another")).await.unwrap();
     for _ in 0..2 {
         shop.keep_peer(&w.alice_id()).await.unwrap();
-        assert_eq!(windows(&shop, &w.alice_id()).await.len(), 1);
+        assert_eq!(windows(&shop, &w.alice_id()).await, [(at, at)]);
     }
     assert_eq!(queued(&shop).await, [""; 0]);
 }
 
-/// The ask names the service time of the answer to the addition, twice.
+/// The ask names the service time of the answer to the addition, twice. The host isn't told that
+/// it was accepted.
 #[tokio::test]
 async fn test_new_contact_ask_names_the_time_of_the_addition() {
     let w = World::new();
@@ -168,7 +175,7 @@ async fn test_new_contact_ask_names_the_time_of_the_addition() {
     let at = shop.app().highest_service_time();
     assert!(at.is_some());
     assert_eq!(windows(&shop, &w.alice_id()).await, [(at, at)]);
-    assert_eq!(queued(&shop).await, [""; 0]);
+    assert_gone(&w, &mut shop).await;
 }
 
 /// An addition without an answer sends no ask, whether it didn't reach the own Dispatch or only
@@ -239,6 +246,25 @@ async fn test_new_contact_ask_is_tried_once() {
     }
 }
 
+/// An ask whose request went out had its one try, also when the host drops the answer.
+#[tokio::test]
+async fn test_new_contact_ask_whose_answer_is_dropped_is_not_tried_again() {
+    let w = World::new();
+    let (mut shop, _seller) = both(&w).await;
+    shop.send_apart(true);
+    shop.keep_peer(&w.alice_id()).await.unwrap();
+    let from = w.router.log().len();
+    let (work, mut answer) = (due(&shop), None);
+    while asked(&w, from, "/inbox") == 0 {
+        let ask = shop.peer_step(&work, answer).await.unwrap().unwrap();
+        answer = Some(ask.ask().await);
+    }
+    drop(answer);
+    shop.send_now().await.unwrap();
+    assert_eq!(asked(&w, from, "/inbox"), 1);
+    assert_gone(&w, &mut shop).await;
+}
+
 /// A contact that can't be found costs one look-up.
 #[tokio::test]
 async fn test_new_contact_without_a_server_is_looked_up_once() {
@@ -283,7 +309,7 @@ async fn test_new_contact_ask_does_not_outlive_its_load() {
         for _ in 0..3 {
             let summary = shop.receive(None).await.unwrap();
             let (read, held) = (summary.report, summary.held_messages);
-            assert!(!given_up(&read.events), "{:?}", read.events);
+            assert!(!tell_an_end(&read.events), "{:?}", read.events);
             assert_eq!((held.withdrawn, held.still_held), (0, Some(0)));
         }
         assert_gone(&w, &mut shop).await;
