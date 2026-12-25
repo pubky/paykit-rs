@@ -228,7 +228,9 @@ before it can list anything. The other three are of one destination and its
 amount: a preview refuses them as input (`Refusal::Usage`; bindings: invalid
 input). `MayBePaid` without a `doubt` can't be confirmed. Where the payment
 method showed an earlier payment running only while this one was prepared, the
-next preview or payment carries the doubt.
+next preview or payment carries the doubt. A doubt with `may_be_moved` set is of an
+old payment whose record may have been moved to the user's Homeserver
+(Paykit spec 6.1): show the same warning.
 
 A blocked payee's destinations are listed because the user may pay it without
 unblocking it, once shown that it is blocked (Paykit spec 8.1). A host that
@@ -1884,7 +1886,7 @@ After the loss, each wallet holding `paykit_pay` that followed it rewrites the i
 
 ### Records shown divergent
 
-A shared record the Dispatch shows divergent pauses the payments, credits and ordinary writes that depend on it; a cancellation or a rejection can still be written. `divergent_records` lists them: show each, and pass each observation the user confirms to `confirm_divergent`. While `writes_waiting` is set, keep calling `receive`. For a credit, confirm the observation the credit's own refusal returns. Automatic payment waits until the record is no longer divergent. A divergent block floor isn't listed: a wallet holding `paykit_pay` rewrites it at its next receive, and a one-time request created before the rewritten floor is paid only by hand.
+A shared record the Dispatch shows divergent pauses the payments, credits and ordinary writes that depend on it; a cancellation or a rejection can still be written. `divergent_records` lists them: show each, and pass each observation the user confirms to `confirm_divergent`. While `writes_waiting` is set, keep calling `receive`. For a credit, confirm the observation the credit's own refusal returns. Automatic payment waits until the record is no longer divergent. A pending Allowance proposal shown divergent is left out of `allowances`, holds back no other proposal, and shows there again once the user confirms it. It isn't accepted while it is divergent: the user rejects or withdraws it, and either side can propose again. A divergent block floor isn't listed: a wallet holding `paykit_pay` rewrites it at its next receive, and a one-time request created before the rewritten floor is paid only by hand.
 
 ### Replacing the signer
 

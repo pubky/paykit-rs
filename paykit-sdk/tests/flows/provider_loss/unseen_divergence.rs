@@ -9,11 +9,12 @@ use std::sync::Arc;
 
 use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
+use paykit_lib::history::MOVED_AFTER_MS;
 use paykit_lib::periods::PeriodRef;
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
-    CommitOutcome, PayOptions, PayOutcome, PayeeStatus, Paykit, PaykitError, Refusal, RequestRef,
-    UnrequestedPayment,
+    AppScopes, CommitOutcome, PayOptions, PayOutcome, PayeeStatus, Paykit, PaykitError,
+    ReceiptDetails, Refusal, RequestRef, UnrequestedPayment,
 };
 use pubky_dispatch_client::app::{
     AppError, AppEvent, Collection as DispatchCollection, KeptReason, RecordRead, RecordTarget,
@@ -32,13 +33,16 @@ use super::{declare_loss, follow_loss, request_target, NEXT_SECRET};
 use crate::common::{
     btc, draft, request_from, sign_again, store, FailingRecordReads, ReadHook, World, HOUR_MS,
 };
-use crate::credit_once::EarlierAnswer;
-use crate::divergent::{confirm, refused_records, set_divergent, set_divergent_for, shown_paused};
+use crate::credit_once::{selling, EarlierAnswer};
+use crate::divergent::{
+    confirm, confirm_refused, refused_records, set_divergent, set_divergent_for, shown_paused,
+};
+use crate::over_a_delete::{moved_away, moved_away_by};
 use crate::period_payments::{
     by_policy, by_user, details, february, january, monthly, natural_target, period_natural,
     requested, subscribed_to,
 };
-use crate::periods::writes_value;
+use crate::periods::{period_proof, writes_value};
 use crate::single_use_lists::reserved;
 
 /// A wallet that has followed a provider loss, with something of bob's shop to pay.
@@ -1120,6 +1124,90 @@ async fn test_unseen_divergence_stops_the_users_done() {
         confirm(&mut after.wallet, &record).await.unwrap();
         done(&mut after.wallet).await.unwrap();
     }
+}
+
+/// The user of alice's shop, whose identity has lost a provider, credits a late proof of bob's
+/// January by hand. Another own app deleted the record of his subscription, whose copy the shop
+/// keeps, and with `period_deleted` that of January; without it January is old, and its record
+/// isn't here. The credit writes the request's record back beside the Billing Period's, so an
+/// upload that conflicts with it waits for the user first (Paykit spec 6, 6.1).
+async fn stops_the_credit_that_writes_a_request_back(period_deleted: bool) {
+    let w = World::new();
+    let mut shop = w.join(&w.alice, "shop", selling()).await;
+    let pays = AppScopes::new().pay().build().unwrap();
+    let mut wallet = w.join(&w.bob, "wallet", pays).await;
+    wallet.app_mut().invite(&w.alice_id()).await.unwrap();
+    shop.app_mut().invite(&w.bob_id()).await.unwrap();
+    let request = request_from(&mut shop, w.bob_id(), monthly()).await;
+    wallet.receive(None).await.unwrap();
+    wallet.accept_subscription(&request).await.unwrap();
+    shop.receive(None).await.unwrap();
+    let side = Collection::PayeeActivity;
+    if period_deleted {
+        let sale = shop.payee_activity().await.unwrap()[0].record;
+        let first = details(january(), "lnbc1invoice", january().ends_at);
+        shop.send_period_details(&sale, first).await.unwrap();
+        let natural = period_natural(&request, january());
+        moved_away(&w.alice, &mut shop, side, &natural).await;
+    }
+    let natural = natural_key::request_record(&request.payee, &request.request_hash);
+    let of_request = moved_away_by("laptop", &w.alice, &mut shop, side, &natural).await;
+    let of_request = shop.app().record_key(&of_request).unwrap();
+    if !period_deleted {
+        w.clock.set_ms(january().ends_at + HOUR_MS);
+    }
+    let service = declare_loss(&w);
+    follow_loss(&mut shop).await;
+    if !period_deleted {
+        w.clock.set_ms(january().ends_at + MOVED_AFTER_MS);
+        shop.receive(None).await.unwrap();
+    }
+    shop.app_mut().invite(&w.bob_id()).await.unwrap();
+    let body = period_proof(&w, shop.app_id(), january()).await;
+    let (kind, refs) = ("paykit.payment_proof", vec![request.request_hash]);
+    let proof = w.sign_as(&w.bob, "wallet", &w.alice, kind, refs, body);
+    let keys = w.bob.identity().app_keys("wallet");
+    let cert = w.bob.dispatch().app(&keys.app_id_bytes()).cert.unwrap();
+    service
+        .send_plaintext(w.bob_id(), &cert, &proof, &[shop.app_id()])
+        .unwrap();
+    shop.receive(None).await.unwrap();
+    let january = shop.payee_activity().await.unwrap()[0].periods[0].record;
+    // The proof waits for the user, with the record deleted or not here.
+    let held = shop.app().shared_record(&january).await.unwrap();
+    assert_eq!(
+        held.map(|held| held.deleted),
+        period_deleted.then_some(true)
+    );
+
+    service
+        .make_divergent([0x5a; 16], of_request, [7; 32])
+        .unwrap();
+    let seen = || ReceiptDetails::new().with_maybe_credited_confirmed(UserConfirmed::new());
+    let from = w.router.log().len();
+    let refused = shop.confirm_payment_with(&january, seen()).await;
+    let refused = refused.expect_err("the request's record is divergent");
+    assert_eq!(refused_records(&refused), vec![(of_request, true, true)]);
+    let log = w.router.log().split_off(from);
+    assert!(!log.iter().any(|line| line.contains("/ops")), "{log:?}");
+
+    confirm_refused(&mut shop, &refused).await;
+    let receipt = shop.confirm_payment_with(&january, seen()).await.unwrap();
+    assert!(receipt.is_some());
+    for record in [january, of_request] {
+        let held = shop.app().shared_record(&record).await.unwrap().unwrap();
+        assert!(!held.deleted && held.content.value().is_some(), "{held:?}");
+    }
+}
+
+#[tokio::test]
+async fn test_unseen_divergence_of_a_deleted_request_stops_the_credit_of_a_deleted_period() {
+    stops_the_credit_that_writes_a_request_back(true).await;
+}
+
+#[tokio::test]
+async fn test_unseen_divergence_of_a_deleted_request_stops_the_credit_of_an_old_period_not_here() {
+    stops_the_credit_that_writes_a_request_back(false).await;
 }
 
 #[tokio::test]

@@ -950,21 +950,33 @@ fn test_lookups_of_unreached_contacts_have_places_of_their_own() {
 }
 
 /// Lookups that fail at once, or panic in the host, end: each flush makes one for each contact,
-/// and no other call makes any.
+/// a panicked one maybe a second, and no other call makes any.
 async fn lookups_that_fail_at_once_end(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
     let (wallet, homes, _, _) = Box::pin(opened(world, root.path(), account)).await?;
     homes.gate.close();
-    for to in silent_contacts(world, &homes, 47)? {
-        soon(wallet.publish_list_to(to.into(), list("lno1away"))).await?;
+    let contacts = silent_contacts(world, &homes, 47)?;
+    for to in &contacts {
+        soon(wallet.publish_list_to((*to).into(), list("lno1away"))).await?;
     }
-    for (flushes, panics) in [(1, false), (2, true), (3, false)] {
+    for panics in [false, true, false] {
         homes.panics.store(panics, Ordering::SeqCst);
+        let before = homes.asked.lock().unwrap().len();
         soon(wallet.flush()).await?;
         while soon(wallet.receive()).await?.more {}
         soon(wallet.payments()).await?;
-        homes.asked(47 * flushes).await;
+        all_ended(wallet.senders.under_way()).await;
+        let made = homes.asked.lock().unwrap()[before..].to_vec();
+        assert!(contacts.iter().all(|to| made.contains(to)));
+        // A panicked request is due again until its task put it off: a call that finishes
+        // meanwhile may start a second one, which does no harm.
+        let most = contacts.len() * if panics { 2 } else { 1 };
+        assert!(
+            made.len() <= most,
+            "{} requests, panics: {panics}",
+            made.len()
+        );
     }
     wallet.shutdown().await?;
     Ok(())
