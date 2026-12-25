@@ -2830,11 +2830,13 @@ async fn test_acceptance_never_sent_for_an_unsubmitted_payment_another_app_resol
 }
 
 #[tokio::test]
-async fn test_acceptance_never_sent_for_an_unsubmitted_payment_the_user_resolves_done() {
+async fn test_acceptance_never_sent_for_an_unsubmitted_payment_its_user_marks_paid() {
+    // This app never called the method, so its user can't mark the payment paid here (Paykit
+    // spec 7.2). A resume ends it, with nothing paid and no acceptance sent.
     let w = World::new();
     let (store, mut wallet, attempt_id) = stopped_unsubmitted(&w).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
-    wallet
+    let refused = wallet
         .resolve_attempt(
             &obligation,
             attempt_id,
@@ -2842,7 +2844,12 @@ async fn test_acceptance_never_sent_for_an_unsubmitted_payment_the_user_resolves
             pubky_dispatch_client::app::UserConfirmed::new(),
         )
         .await
-        .unwrap();
+        .unwrap_err();
+    assert!(
+        matches!(refused.refusal(), Some(paykit_sdk::Refusal::Usage(_))),
+        "{refused:?}"
+    );
+    wallet.resume_payments().await.unwrap();
     assert_eq!(
         wallet.payments().await.unwrap()[0].stage,
         paykit_sdk::Stage::Finished
@@ -4246,7 +4253,7 @@ async fn resolved_then_stopped(
         attempt_id
     };
     let facts = serde_json::json!({
-        "v": 9,
+        "v": 10,
         "d": {
             "attempt_id": attempt_id.to_text(),
             "proof": null,
@@ -5419,9 +5426,8 @@ async fn test_final_check_allowance_ended_or_payee_blocked_around_its_reads() {
         for before in [true, false] {
             let w = World::new();
             let store = Arc::new(HookedStore::default());
-            let reads = Arc::new(crate::common::ReadHook::new(Arc::clone(&w.router)));
             let (mut wallet, request, key) =
-                Box::pin(executor_on(&w, &store, reads.clone(), None)).await;
+                Box::pin(executor_on(&w, &store, w.router.clone(), None)).await;
             let (mut manager, bob) = (Box::pin(manager(&w)).await, w.bob_id());
             let hook: Hook = Box::new(move || {
                 std::thread::spawn(move || {
@@ -5434,8 +5440,8 @@ async fn test_final_check_allowance_ended_or_payee_blocked_around_its_reads() {
                 .unwrap();
             });
             if before {
-                // The claim is read once the batch's reservation is, and before the pass.
-                store.on_attempted(Box::new(move || reads.after_read("/claims/", hook)));
+                // Nothing is read between the batch and the pass.
+                store.on_attempted(hook);
             } else {
                 store.on_paying(hook);
             }
@@ -6834,7 +6840,7 @@ fn shop_record_under(
 }
 
 /// Serve bob's shop record under `cert` on his Homeserver.
-fn serve_shop_under(
+pub(crate) fn serve_shop_under(
     w: &World,
     cert: &pubky_dispatch_core::records::AppCert,
     updated_at: u64,
@@ -7003,7 +7009,7 @@ async fn repeat_after_an_unauthorized_record(case: Unauthorized) {
             Unauthorized::Unlisted | Unauthorized::RenewalClosed => {
                 "the sending app isn't current in the payee's identity.json"
             }
-            Unauthorized::Expired => "the sending app's listed certificate has expired",
+            Unauthorized::Expired => "the certificate the record carries has expired",
             Unauthorized::NoRequestScope => "the certificate doesn't allow this destination",
         };
         assert!(

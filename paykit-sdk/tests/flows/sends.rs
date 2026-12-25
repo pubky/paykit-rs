@@ -6,7 +6,7 @@ use crate::cancelled_request::uninviting_wallet;
 use crate::common::{
     draft, over_hold, request_from, store, World, ALICE_ORIGIN, BOB_ORIGIN, HOUR_MS,
 };
-use crate::publishing::contacts_shop;
+use crate::publishing::{contacts_shop, lists_signed_to, offered, pays, queued, version};
 use paykit_sdk::{
     AppScopes, MessageDelivery, PayOutcome, Paykit, PaykitConfig, PaykitError, PeerWork,
     RequestRef, ResendSelection, StepAnswer, StepAsk, LISTS_REFRESH_MS,
@@ -136,6 +136,61 @@ async fn test_sends_two_messages_to_a_contact_go_in_order_past_a_flush() {
     assert_eq!(asked(&w, from, "/inbox"), 2);
     assert_eq!(w.homeserver.identity_reads(&to), reads + 1);
     assert_eq!(received(&mut wallet).await, [first, second]);
+}
+
+/// The user withdraws a list while it is being sent. Where the contact's Dispatch took it and
+/// the answer is lost, the contact may hold it, so an empty version follows and ends the offer.
+/// One request earlier the list hasn't left: it is taken back, and the contact gets nothing
+/// (Paykit spec 8.4, "Withdrawing a list").
+#[tokio::test]
+async fn test_sends_list_withdrawn_on_its_way_is_followed_by_an_empty_one_once_it_left() {
+    let mut before_it_leaves = 0;
+    for left in [true, false] {
+        let w = World::new();
+        let (mut shop, mut wallet) = apart(&w).await;
+        let to = wallet.identity();
+        shop.publish_list_to(to, offered("lno1first"))
+            .await
+            .unwrap();
+        w.alice.dispatch().fail_next(Fault::LoseAnswer {
+            path: "/inbox".into(),
+        });
+        let from = w.router.log().len();
+        let (work, mut ask) = asking(&mut shop).await;
+        let mut answered = 0;
+        let answer = loop {
+            let answer = ask.ask().await;
+            answered += 1;
+            if asked(&w, from, "/inbox") == 1 || !left && answered == before_it_leaves {
+                break answer;
+            }
+            ask = shop.peer_step(&work, Some(answer)).await.unwrap().unwrap();
+        };
+        assert_eq!(asked(&w, from, "/inbox"), usize::from(left));
+        if left {
+            before_it_leaves = answered - 1;
+        }
+        shop.withdraw_list_from(to).await.unwrap();
+        assert_eq!(queued(&shop).await, usize::from(left));
+        finish(&mut shop, &work, Some(answer)).await;
+        shop.flush().await.unwrap();
+        shop.send_now().await.unwrap();
+        shop.receive(None).await.unwrap();
+        shop.flush().await.unwrap();
+        shop.send_now().await.unwrap();
+
+        let read = wallet.receive(None).await.unwrap().report;
+        let lists = read.events.iter().filter(|event| {
+            matches!(event, AppEvent::MessageReceived { kind, .. }
+                if kind == paykit_lib::Kind::PrivatePaymentList.as_str())
+        });
+        assert_eq!(lists.count(), if left { 2 } else { 0 });
+        let withdrawal = [(version(2), Vec::new())];
+        let expected = if left { &withdrawal[..] } else { &[] };
+        assert_eq!(lists_signed_to(&shop, &to).await, expected);
+        assert_eq!(asked(&w, from, "/inbox"), if left { 2 } else { 0 });
+        assert!(!pays(&w, &mut wallet).await, "left {left}");
+    }
 }
 
 /// Contacts whose lookup fails at once, as while the device is offline, take two steps and one

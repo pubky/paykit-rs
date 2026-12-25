@@ -284,10 +284,16 @@ jobs:
               -Pbindings="$OUT/checkout/kotlin" -PnativeLibraryDir="$OUT/checkout/lib" \
               -PcheckoutTest=true run 2>&1 | tee -a "$OUT/consumers.log"
           done
+      - name: Set up Android NDK
+        id: setup-ndk
+        uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1.6.0
+        with:
+          ndk-version: r28c
       - name: Build the test wallet for Android
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: |
-          # The runner image's own variables are not in the workflow's env context.
-          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_ROOT}"
           cargo install cargo-ndk --version 4.1.2 --locked
           # The profile and cdylib-only build of paykit-ffi/build_android.sh, so the emulator runs
           # what the AAR ships.

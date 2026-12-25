@@ -43,7 +43,7 @@
 use paykit_lib::identifiers::SettlementId;
 use paykit_lib::records::StoredMessage;
 use paykit_lib::{Body, PaymentAmount, PaymentEndpointIdentifier};
-use pubky_dispatch_client::app::RecordContent;
+use pubky_dispatch_client::app::{RecordContent, SharedRecord};
 use serde::{Deserialize, Serialize};
 
 use crate::activity::{ActivityTarget, Role};
@@ -373,9 +373,13 @@ enum StandingEntry {
     /// A different write at its held version: counted for no one, whatever its value says,
     /// as by every reader of a record's value; the credit's own check decides on it.
     Disputed,
-    /// A value this app can't open, or a delete, which is never taken (Paykit spec 6): its
-    /// credit can't be told.
+    /// A value this app can't open, or a delete with a later write the app didn't take or
+    /// with another upload: its credit can't be told.
     Unknown,
+    /// A delete the app took: it says nothing of other payments. A record moves only once the
+    /// app that moves it has seen its settlement's mark (Paykit spec 6.1, "Which records
+    /// move"), and every credit reads that mark.
+    Moved,
     /// A value to read and bind.
     Read,
 }
@@ -390,12 +394,15 @@ pub(crate) fn says_nothing(error: &PaykitError) -> bool {
     matches!(error, PaykitError::Refused(_) | PaykitError::Lib(_))
 }
 
-fn standing_entry(different_write: bool, content: &RecordContent) -> StandingEntry {
-    if different_write {
+fn standing_entry(held: &SharedRecord) -> StandingEntry {
+    if held.different_write_at_held_version {
         return StandingEntry::Disputed;
     }
-    match content {
+    match held.content {
         RecordContent::Value(_) => StandingEntry::Read,
+        RecordContent::Deleted if !held.flagged && !held.not_taken && !held.divergent => {
+            StandingEntry::Moved
+        }
         _ => StandingEntry::Unknown,
     }
 }
@@ -648,7 +655,7 @@ impl Paykit {
             else {
                 continue;
             };
-            match standing_entry(held.different_write_at_held_version, &held.content) {
+            match standing_entry(&held) {
                 StandingEntry::Disputed => {
                     standing.disputed.push(held.key);
                     continue;
@@ -657,6 +664,7 @@ impl Paykit {
                     standing.unknown.push(held.key);
                     continue;
                 }
+                StandingEntry::Moved => continue,
                 StandingEntry::Read => {}
             }
             let bound = match self.bound_payee_record(&held) {
@@ -708,9 +716,7 @@ impl Paykit {
     /// open, whose version isn't proven, whose latest write wasn't taken or that have
     /// divergent uploads, and those whose value opens but doesn't read
     /// ([`ShortList::UnreadRecords`]). None in ordinary use.
-    pub(crate) async fn records_in_doubt(
-        &self,
-    ) -> Result<Vec<pubky_dispatch_client::app::SharedRecord>> {
+    pub(crate) async fn records_in_doubt(&self) -> Result<Vec<SharedRecord>> {
         let mut records = self
             .app
             .records_needing_care(paykit_lib::collections::Collection::PayeeActivity.name())
@@ -1219,11 +1225,33 @@ impl Paykit {
 
 #[cfg(test)]
 mod tests {
-    use super::{standing_entry, RecordContent, StandingEntry};
+    use pubky_dispatch_client::app::Unopened;
+
+    use super::{standing_entry, RecordContent, SharedRecord, StandingEntry};
+    use paykit_lib::collections::Collection;
+
+    fn holding(content: RecordContent) -> SharedRecord {
+        SharedRecord {
+            key: [4; 32],
+            collection: Collection::PayeeActivity.name().into(),
+            policy: Collection::PayeeActivity.fixed_policy(),
+            version: pubky_dispatch_core::ops::RecordVersion::new(1, 2),
+            authenticated: true,
+            writer: [5; 16],
+            written_at_ms: None,
+            content,
+            doubtful: false,
+            flagged: false,
+            not_taken: false,
+            may_be_deleted: false,
+            deleted: false,
+            different_write_at_held_version: false,
+            divergent: false,
+        }
+    }
 
     #[test]
     fn test_settlement_standing_different_write_credits_no_one() {
-        use pubky_dispatch_client::app::Unopened;
         // A record holding a different write at its held version is counted for no one,
         // whatever its value or a delete says (Paykit spec 6; Dispatch spec 8.2).
         for content in [
@@ -1231,25 +1259,46 @@ mod tests {
             RecordContent::Deleted,
             RecordContent::Unreadable(Unopened::Refused),
         ] {
-            assert_eq!(standing_entry(true, &content), StandingEntry::Disputed);
+            let held = SharedRecord {
+                different_write_at_held_version: true,
+                ..holding(content)
+            };
+            assert_eq!(standing_entry(&held), StandingEntry::Disputed);
         }
     }
 
     #[test]
     fn test_settlement_standing_entry_without_a_different_write() {
-        use pubky_dispatch_client::app::Unopened;
-        assert_eq!(
-            standing_entry(false, &RecordContent::Value(b"{}".to_vec())),
-            StandingEntry::Read
-        );
-        assert_eq!(
-            standing_entry(false, &RecordContent::Deleted),
-            StandingEntry::Unknown
-        );
-        assert_eq!(
-            standing_entry(false, &RecordContent::Unreadable(Unopened::Refused)),
-            StandingEntry::Unknown
-        );
+        for (content, entry) in [
+            (RecordContent::Value(b"{}".to_vec()), StandingEntry::Read),
+            (
+                RecordContent::Unreadable(Unopened::Refused),
+                StandingEntry::Unknown,
+            ),
+        ] {
+            assert_eq!(standing_entry(&holding(content)), entry);
+        }
+    }
+
+    #[test]
+    fn test_settlement_standing_delete_alone_is_no_doubt() {
+        // A record moves with its settlement marked, so its delete holds no other credit. A
+        // write after it that the app didn't take may hold one again, and so may another
+        // upload.
+        for (flagged, not_taken, divergent, entry) in [
+            (false, false, false, StandingEntry::Moved),
+            (true, false, false, StandingEntry::Unknown),
+            (false, true, false, StandingEntry::Unknown),
+            (false, false, true, StandingEntry::Unknown),
+        ] {
+            let held = SharedRecord {
+                flagged,
+                not_taken,
+                divergent,
+                ..holding(RecordContent::Deleted)
+            };
+            assert_eq!(standing_entry(&held), entry, "{held:?}");
+        }
     }
 
     #[test]

@@ -8,7 +8,8 @@ use crate::error::{
 };
 use crate::swap::{
     disputed, fresh, fresh_at, funding_deadline_ms, funding_evidence, later, other_identity,
-    quote_of, reconciling, refuse_blocked, refused_now, runs_swap, target, write_record,
+    quote_of, reconciling, refuse_blocked, refused_now, runs_swap, target, too_far_ahead,
+    write_record,
 };
 use crate::swap_requests::{deleted, may_lack, pair_doubted, trusted_record};
 use crate::{
@@ -227,7 +228,10 @@ impl NativeWallet {
                     return Err(own_failure(SWAP_QUOTE_USED));
                 }
                 let now_ms = service_time(app)?;
-                if now_ms >= quote.body.valid_until.saturating_mul(1000) {
+                // The horizon counts from `valid_until`.
+                if now_ms >= quote.body.valid_until.saturating_mul(1000)
+                    || too_far_ahead(&quote.body, now_ms)
+                {
                     return Err(WalletError::invalid("quote"));
                 }
                 let horizon = horizon_s(&quote.body, now_ms, &rail.declaration());
@@ -708,7 +712,7 @@ pub(crate) fn fundable(record: &SwapRecord) -> bool {
         && record.final_at.is_none()
 }
 
-fn service_time(app: &Paykit) -> Result<u64, WalletError> {
+pub(crate) fn service_time(app: &Paykit) -> Result<u64, WalletError> {
     verified(app.app().highest_service_time())
 }
 

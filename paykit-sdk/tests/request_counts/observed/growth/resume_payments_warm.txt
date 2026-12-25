@@ -1,0 +1,81 @@
+# Growth with history of one action (request_counts/growth.rs): written by
+# `cargo test -p paykit-sdk --test request_counts`. Update it only for an intended
+# change, with PAYKIT_WRITE_REQUEST_COUNTS=1, and explain the change in the pull
+# request.
+
+action: resume_payments_warm
+what: the wallet resumes its payments, none of them open, after a resume before
+counted up to: user_sees_result
+history: N = 2, 8N = 16 items
+
+axis: records
+  history: records held: another seller sends the wallet and the shop each the items in requests, which they receive and leave open
+  requests: 0 at N, 0 at 8N
+  rounds: 0 at N, 0 at 8N
+  store calls: 23 at N, 23 at 8N
+  entries read or scanned: 12 at N, 12 at 8N
+  store bytes scanned: 1160 at N, 1160 at 8N
+  reads by key family (calls; entries; bytes):
+    loss: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    opq/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/hm: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/jo/: 3 at N, 3 at 8N; 6 at N, 6 at 8N; 786 at N, 786 at 8N
+    p/paykit/kc/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/lc: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 829 at N, 829 at 8N
+    p/paykit/ml: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/nl: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/nt/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/po/: 1 at N, 1 at 8N; 2 at N, 2 at 8N; 374 at N, 374 at 8N
+    p/paykit/ps/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/sv: 3 at N, 3 at 8N; 3 at N, 3 at 8N; 78 at N, 78 at 8N
+    p/paykit/uc/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/us/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+  verdict: flat
+
+axis: messages
+  history: messages sent in the last 30 days: another seller sends the wallet and the shop each the items in requests, which they receive and reject
+  requests: 0 at N, 0 at 8N
+  rounds: 0 at N, 0 at 8N
+  store calls: 23 at N, 23 at 8N
+  entries read or scanned: 12 at N, 12 at 8N
+  store bytes scanned: 1160 at N, 1160 at 8N
+  reads by key family (calls; entries; bytes):
+    loss: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    opq/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/hm: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/jo/: 3 at N, 3 at 8N; 6 at N, 6 at 8N; 786 at N, 786 at 8N
+    p/paykit/kc/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/lc: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 829 at N, 829 at 8N
+    p/paykit/ml: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/nl: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/nt/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/po/: 1 at N, 1 at 8N; 2 at N, 2 at 8N; 374 at N, 374 at 8N
+    p/paykit/ps/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/sv: 3 at N, 3 at 8N; 3 at N, 3 at 8N; 78 at N, 78 at 8N
+    p/paykit/uc/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/us/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+  verdict: flat
+
+axis: journal
+  history: payment journal entries: the wallet and the shop each pay the items in requests of another seller
+  requests: 0 at N, 0 at 8N
+  rounds: 0 at N, 0 at 8N
+  store calls: 23 at N, 23 at 8N
+  entries read or scanned: 20 at N, 76 at 8N
+  store bytes scanned: 2320 at N, 10440 at 8N
+  reads by key family (calls; entries; bytes):
+    loss: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    opq/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/hm: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/jo/: 3 at N, 3 at 8N; 12 at N, 54 at 8N; 1572 at N, 7074 at 8N
+    p/paykit/kc/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/lc: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 829 at N, 829 at 8N
+    p/paykit/ml: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/nl: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/nt/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/po/: 1 at N, 1 at 8N; 4 at N, 18 at 8N; 748 at N, 3366 at 8N
+    p/paykit/ps/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/sv: 3 at N, 3 at 8N; 3 at N, 3 at 8N; 78 at N, 78 at 8N
+    p/paykit/uc/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/us/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+  verdict: slope of 0.0 store calls, 4.0 entries and 580.0 bytes scanned per item added

@@ -42,6 +42,7 @@ use tokio::{
 mod payee;
 mod resume;
 mod silent;
+mod swaps;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -102,6 +103,15 @@ impl Homes {
         world.advance_ms(DOC_CACHE_MS);
     }
 
+    /// As [`Self::silence`], and the Dispatch of `identity` gives out no copy of its
+    /// `identity.json` either until [`World::let_go`]. For a payee just paid: the payment leaves
+    /// a look-up there that begins at any time after it, and a copy it brings is as fresh as
+    /// one of the Homeserver (Dispatch spec 4.3), which then isn't asked.
+    fn silence_with_dispatch(&self, world: &World, identity: [u8; 32]) {
+        world.hold_back("GET", &copy_of(&identity));
+        self.silence(world, identity);
+    }
+
     /// Wait until the silent Homeservers were asked `times` in all.
     #[track_caller]
     fn asked(&self, times: usize) -> impl Future<Output = ()> + '_ {
@@ -122,6 +132,11 @@ impl Homes {
             }
         })
     }
+}
+
+/// The request of a payee's Dispatch for its copy of their `identity.json`.
+fn copy_of(payee: &[u8; 32]) -> String {
+    format!("/{}/identity", pubky_id(payee))
 }
 
 /// Await `call`, failing the test instead of hanging when it doesn't end. The failure names the
@@ -548,7 +563,19 @@ async fn ended<F: Future + Unpin>(call: &mut F) -> bool {
     looked_at(call).await.is_ready()
 }
 
-/// Wait until each of `tasks` ([`crate::senders::Senders::under_way`]) ended.
+/// Wait until `count` requests are held back on their way.
+async fn held_back(world: &World, count: usize) {
+    soon(async {
+        while world.held_back_now() < count {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    assert_eq!(world.held_back_now(), count);
+}
+
+/// Wait until each of `tasks` ([`crate::senders::Senders::under_way`]) ended. Another call that
+/// waits for the same end may be woken a moment later: look at it with [`soon`], not once.
 async fn all_ended(tasks: Vec<watch::Receiver<()>>) {
     for mut task in tasks {
         while soon(task.changed()).await.is_ok() {}
@@ -750,10 +777,11 @@ async fn payment_waits_for_no_lookup(world: &World) -> TestResult {
     account.park.store(true, Ordering::SeqCst);
     let pay_slowly = async |seller: &mut Paykit, reference: &str| {
         homes.silent.lock().unwrap().clear();
+        world.let_go();
         let request = Box::pin(requested(seller, &wallet, reference)).await?;
         let paying = tokio::spawn(pay(wallet.clone(), request));
         soon(account.entered.notified()).await;
-        homes.silence(world, seller.identity());
+        homes.silence_with_dispatch(world, seller.identity());
         account.finish.notify_one();
         TestResult::Ok(soon(paying).await?)
     };
@@ -1225,8 +1253,7 @@ async fn flush_waits_for_no_later_send(world: &World) -> TestResult {
     homes.asked(2).await;
     homes.gate.add_permits(1);
     all_ended(first).await;
-    let flushed = looked_at(&mut flushing).await;
-    assert!(matches!(flushed, Poll::Ready(Ok(()))), "{flushed:?}");
+    soon(flushing).await?;
     assert_eq!(
         homes.waiting.load(Ordering::SeqCst),
         1,
@@ -1259,7 +1286,7 @@ async fn wait_ends_with_its_time(world: &World) -> TestResult {
     assert!(!ended(&mut waiting).await);
     homes.gate.add_permits(1);
     all_ended(first).await;
-    assert!(ended(&mut waiting).await, "its time is over");
+    soon(waiting).await;
     assert_eq!(
         homes.waiting.load(Ordering::SeqCst),
         1,

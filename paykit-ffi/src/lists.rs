@@ -313,6 +313,8 @@ impl NativeWallet {
 
     /// Stop sharing the list with this recipient (Paykit spec 8.4.1). The next
     /// [`NativeWallet::flush`] sends the withdrawal, as in [`NativeWallet::publish_list_to`].
+    /// Lists still queued are taken back, and when none has ever left the app, there is
+    /// nothing to send.
     pub async fn withdraw_list_from(&self, recipient: Vec<u8>) -> Result<(), WalletError> {
         let recipient = fixed(recipient, "recipient")?;
         self.queue_list(ListCall::Withdraw { recipient }).await

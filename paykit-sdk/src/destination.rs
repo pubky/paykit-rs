@@ -22,7 +22,9 @@
 //! cannot reach an app holding only a labelled selling scope. It is used only until the
 //! earlier of its `expires_at` and its `updated_at` plus the identity's record age limit,
 //! and not while its `updated_at` is
-//! ahead of the payer's clock (Paykit spec 4, Paykit wire 3.2).
+//! ahead of the payer's clock (Paykit spec 4, Paykit wire 3.2). The certificate it carries
+//! must make the app current now, listed or under a renewal still open, and not have expired
+//! either way (Dispatch wire 3.8, checks 3 and 5).
 //!
 //! A removed app's destinations are ignored, even if its messages or its record are still
 //! held (Paykit spec 4).
@@ -57,7 +59,7 @@ use paykit_lib::Body;
 use pubky_dispatch_client::app::{
     DispatchCopy, Initiator, MayAct, PeerIdentity, UserConfirmed, DOC_CACHE_MS,
 };
-use pubky_dispatch_core::records::{AppCert, AppRecord, IdentityDoc, Standing};
+use pubky_dispatch_core::records::{AppCert, AppRecord, AppRecordBody, IdentityDoc, Standing};
 use serde::{Deserialize, Serialize};
 
 use crate::app_records::PublicAppFailureReason;
@@ -530,25 +532,6 @@ pub(crate) enum Carrier {
     Record(Box<AppRecord>),
 }
 
-impl Carrier {
-    /// The certificate the carrier came with.
-    fn cert(&self) -> &AppCert {
-        match self {
-            Self::Message(message) => message.cert(),
-            Self::Record(record) => record.cert(),
-        }
-    }
-
-    /// When the certificate must count: when the inbox accepted the message, or now for a
-    /// record, read now.
-    fn counts_at(&self, now: u64) -> u64 {
-        match self {
-            Self::Message(message) => message.accepted_at().unwrap_or(now),
-            Self::Record(_) => now,
-        }
-    }
-}
-
 /// The clocks a destination's expiry is judged by (Paykit spec 7.2, check the destination):
 /// the device clock, and the highest service time the app has verified for its own account
 /// at its current service. A destination has expired once its expiry is at or before the
@@ -922,10 +905,10 @@ impl ReadLimits {
 
     /// Whether these limits are no looser than `kept`'s own, the record they were kept
     /// for: they only ever bring its limits sooner.
-    pub(crate) fn within(self, kept: &AppRecord) -> bool {
-        self.updated_at <= kept.updated_at()
+    pub(crate) fn within(self, kept: &AppRecordBody) -> bool {
+        self.updated_at <= kept.updated_at
             && kept
-                .expires_at()
+                .expires_at
                 .is_none_or(|at| self.expires_at.is_some_and(|limit| limit <= at))
     }
 }
@@ -977,10 +960,12 @@ fn known(expired: Option<String>, refusal: Refusal) -> Refusal {
 }
 
 /// The app `app_id` that sent the carrier, or whose record it is, is current in the payee's
-/// `identity.json`, with a certificate that allows the destination and, when listed, hasn't
-/// expired. Nothing else of the certificate counts (Paykit wire 3.1). Requests and period
-/// details may come from a labelled selling app. A list or public record requires plain
-/// `paykit_request`. The record stays within the identity's age limit (Paykit spec 4).
+/// `identity.json`, with a certificate that allows the destination. A message's certificate
+/// counts at the time its inbox accepted it, and hasn't expired when listed; a record's is
+/// judged as it stands now ([`record_speaks`]). Nothing else of the certificate counts
+/// (Paykit wire 3.1). Requests and period details may come from a labelled selling app. A
+/// list or public record requires plain `paykit_request`. The record stays within the
+/// identity's age limit (Paykit spec 4).
 pub(crate) fn current(
     doc: &IdentityDoc,
     app_id: &[u8; 16],
@@ -988,7 +973,6 @@ pub(crate) fn current(
     clocks: Clocks,
 ) -> std::result::Result<(), String> {
     let now = clocks.device;
-    let cert = carrier.cert();
     let message = match carrier {
         Carrier::Message(message) => message,
         Carrier::Record(record) => {
@@ -1005,15 +989,23 @@ pub(crate) fn current(
             return Ok(());
         }
     };
+    let cert = message.cert();
     let allowed = check_sender_scopes(message.message(), cert.scopes()).is_ok()
         && acts_as_payee(cert.scopes());
-    current_app(doc, app_id, cert, allowed, carrier.counts_at(now), now)
+    let accepted_at = message.accepted_at().unwrap_or(now);
+    message_app(doc, app_id, cert, allowed, accepted_at, now)
 }
 
+const NOT_ALLOWED: &str = "Paykit spec 4: the certificate doesn't allow this destination";
+const NOT_CURRENT: &str =
+    "Paykit spec 4: the sending app isn't current in the payee's identity.json";
+
 /// `record`, of the app `app_id`, may speak for the payee whatever its time (Paykit spec 4,
-/// Paykit wire 3.1): its certificate allows public endpoints (plain `paykit_request`), and is
-/// the app's in `doc` at `now`, listed and not expired or still within a renewal. Every check
-/// of a record used ([`current`]) but its time limits.
+/// Paykit wire 3.1): its certificate allows public endpoints (plain `paykit_request`), hasn't
+/// expired at `now`, listed or renewed, and makes the app current now in `doc` (Dispatch wire
+/// 3.8, checks 3 and 5): listed, or under a renewal still open. A closed renewal's `until`
+/// lets earlier messages count, never a record. Every check of a record used ([`current`])
+/// but its time limits.
 pub(crate) fn record_speaks(
     doc: &IdentityDoc,
     app_id: &[u8; 16],
@@ -1021,14 +1013,16 @@ pub(crate) fn record_speaks(
     now: u64,
 ) -> std::result::Result<(), String> {
     let cert = record.cert();
-    current_app(
-        doc,
-        app_id,
-        cert,
-        holds(cert.scopes(), &PaykitScope::Request),
-        now,
-        now,
-    )
+    if !holds(cert.scopes(), &PaykitScope::Request) {
+        return Err(NOT_ALLOWED.into());
+    }
+    if cert.expired_at(now) {
+        return Err("Paykit spec 4: the certificate the record carries has expired".into());
+    }
+    if !doc.current_now(app_id, &cert.hash()) {
+        return Err(NOT_CURRENT.into());
+    }
+    Ok(())
 }
 
 /// A rates-only Period Details message can be signed by a different payee app than
@@ -1039,7 +1033,7 @@ pub(crate) fn current_rate_source(
     now: u64,
 ) -> std::result::Result<(), String> {
     let cert = details.cert();
-    current_app(
+    message_app(
         doc,
         &details.message().from.app_id,
         cert,
@@ -1049,25 +1043,26 @@ pub(crate) fn current_rate_source(
     )
 }
 
-fn current_app(
+/// The app `app_id` that sent a message under `cert` is listed in `doc`, and `cert` counts
+/// for a message accepted at `accepted_at`, and hasn't expired at `now` when it is the listed
+/// one (Paykit spec 4; Dispatch wire 3.8, check 5).
+fn message_app(
     doc: &IdentityDoc,
     app_id: &[u8; 16],
     cert: &AppCert,
     allowed: bool,
-    at: u64,
+    accepted_at: u64,
     now: u64,
 ) -> std::result::Result<(), String> {
     if !allowed {
-        return Err("Paykit spec 4: the certificate doesn't allow this destination".into());
+        return Err(NOT_ALLOWED.into());
     }
     let standing = doc.standing(app_id, &cert.hash());
     if standing == Standing::Listed && cert.expired_at(now) {
         return Err("Paykit spec 4: the sending app's listed certificate has expired".into());
     }
-    if doc.listed_cert(app_id).is_none() || !standing.counts_at(at) {
-        return Err(
-            "Paykit spec 4: the sending app isn't current in the payee's identity.json".into(),
-        );
+    if doc.listed_cert(app_id).is_none() || !standing.counts_at(accepted_at) {
+        return Err(NOT_CURRENT.into());
     }
     Ok(())
 }
@@ -1075,7 +1070,7 @@ fn current_app(
 #[cfg(test)]
 mod tests {
     use paykit_lib::{PaymentEndpointIdentifier, PaymentEndpointPayload};
-    use pubky_dispatch_core::records::{IdentityBody, RemovedApp};
+    use pubky_dispatch_core::records::{IdentityBody, RemovedApp, RenewedCert};
     use serde_json::json;
 
     use super::*;
@@ -1181,6 +1176,71 @@ mod tests {
         assert!(refused.contains("doesn't allow"), "{refused}");
     }
 
+    /// `party`'s `identity.json` after a renewal of its app: another certificate is listed,
+    /// and `party`'s own is renewed until `until`, open when `None` (Dispatch wire 3.8).
+    fn renewed_doc(party: &Party, until: Option<u64>) -> IdentityDoc {
+        let mut body = party.doc(&[party]).body().clone();
+        body.version += 1;
+        body.apps[0].cert = [9; 32];
+        body.renewed.push(RenewedCert {
+            app_id: party.app_id(),
+            cert: party.cert.hash(),
+            until,
+        });
+        IdentityDoc::sign(&party.key, body).unwrap()
+    }
+
+    #[test]
+    fn test_destination_record_under_a_closed_renewal_refused_before_its_until() {
+        let (_, bob) = parties();
+        let carrier = Carrier::Record(Box::new(timed_record(&bob, NOW, None)));
+        // More than the 5-minute clock tolerance ahead, where a message still counts.
+        for until in [NOW + 6 * 60_000, NOW + 3_600_000] {
+            let doc = renewed_doc(&bob, Some(until));
+            assert!(doc.counts_at(&bob.app_id(), &bob.cert.hash(), NOW));
+            let refused = current(&doc, &bob.app_id(), &carrier, NOW).unwrap_err();
+            assert!(refused.contains("isn't current"), "{until}: {refused}");
+        }
+    }
+
+    #[test]
+    fn test_destination_record_under_an_expired_renewed_certificate_refused() {
+        let (_, bob) = parties();
+        let expiry = bob.cert.expires_at();
+        let carrier = Carrier::Record(Box::new(timed_record(&bob, expiry - 60_000, None)));
+        let doc = renewed_doc(&bob, None);
+        let refused = current(&doc, &bob.app_id(), &carrier, expiry).unwrap_err();
+        assert!(refused.contains("has expired"), "{refused}");
+    }
+
+    #[test]
+    fn test_destination_record_under_an_open_renewal_used_until_its_certificate_expires() {
+        let (_, bob) = parties();
+        let expiry = bob.cert.expires_at();
+        let carrier = Carrier::Record(Box::new(timed_record(&bob, expiry - 60_000, None)));
+        let doc = renewed_doc(&bob, None);
+        assert_eq!(current(&doc, &bob.app_id(), &carrier, expiry - 1), Ok(()));
+    }
+
+    #[test]
+    fn test_destination_message_before_a_closed_renewal_still_counts() {
+        let (alice, bob) = parties();
+        let request = bob.message(&alice, "paykit.payment_request", vec![], request_body());
+        assert_eq!(request.accepted_at(), Some(NOW));
+        let carrier = Carrier::Message(Box::new(request));
+        let tolerance = 5 * 60_000;
+        // Judged long after the renewal closed, by the time the inbox accepted the message.
+        let later = NOW + 3_600_000;
+        let judged = |until| {
+            let doc = renewed_doc(&bob, Some(until));
+            current(&doc, &bob.app_id(), &carrier, later)
+        };
+        assert_eq!(judged(NOW + tolerance + 1), Ok(()));
+        // Accepted no more than the tolerance before `until`.
+        let refused = judged(NOW + tolerance).unwrap_err();
+        assert!(refused.contains("isn't current"), "{refused}");
+    }
+
     #[test]
     fn test_destination_read_limits_within_the_kept_record_only() {
         let (_, bob) = parties();
@@ -1189,7 +1249,7 @@ mod tests {
             expires_at: Some(NOW + 600_000),
             updated_at: NOW - 60_000,
         };
-        assert!(sooner.within(&kept));
+        assert!(sooner.within(kept.body()));
         // A later deadline, a later `updated_at`, or none where the kept record signs one,
         // would loosen the kept record's own.
         for looser in [
@@ -1206,7 +1266,7 @@ mod tests {
                 ..sooner
             },
         ] {
-            assert!(!looser.within(&kept), "{looser:?}");
+            assert!(!looser.within(kept.body()), "{looser:?}");
         }
         // A kept record that signs no deadline takes limits without one.
         let open = timed_record(&bob, NOW, None);
@@ -1214,7 +1274,7 @@ mod tests {
             expires_at: None,
             ..sooner
         }
-        .within(&open));
+        .within(open.body()));
     }
 
     #[test]

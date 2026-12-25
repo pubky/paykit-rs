@@ -664,6 +664,118 @@ async fn carried_list(in_place: bool) {
     receive_message(&mut wallet, &fresh).await;
 }
 
+/// Bob's shop, restored with a list for alice it still owed, onto its own store if `in_place`,
+/// and the list's `msg_id`. The rest of its feed keeps the list undecided for one receive more.
+async fn undecided_carried_list(w: &World, in_place: bool) -> (Paykit, String) {
+    use pubky_dispatch_client::app::{AppConfig, FEED_PAGES_PER_READ};
+
+    let storage = store();
+    let mut shop = shop_on(w, storage.clone()).await;
+    let to = w.alice_id();
+    shop.app_mut().hold_queued(&to).await.unwrap();
+    shop.publish_list_to(to, publishing::offered("lno1first"))
+        .await
+        .unwrap();
+    let queued = shop.app().queued_messages("paykit").await.unwrap();
+    let [original] = queued.as_slice() else {
+        panic!("expected the list alone: {queued:?}")
+    };
+    let original = original.msg_id.clone();
+    shop.app_mut().release_queued(&to).await.unwrap();
+    let backup = shop.backup().await.unwrap();
+    drop(shop);
+    let config = PaykitConfig::default().with_app(AppConfig {
+        page_size: 1,
+        ..Default::default()
+    });
+    let target = if in_place { storage } else { store() };
+    let mut shop = Box::pin(Paykit::restore(
+        w.env(&w.bob, target),
+        config,
+        &backup,
+        w.rail.clone(),
+        w.timer(),
+    ))
+    .await
+    .unwrap();
+    read_restored_client(&mut shop).await;
+    for _ in 0..=FEED_PAGES_PER_READ {
+        w.inject(
+            &w.alice,
+            "wallet",
+            &w.bob,
+            &[shop.app_id()],
+            "chat.item",
+            Vec::new(),
+            Default::default(),
+        );
+    }
+
+    let read = shop.receive(None).await.unwrap();
+    assert!(read.report.more && read.records_unlisted.is_none());
+    assert_eq!(read.held_messages.still_held, Some(u32::from(!in_place)));
+    assert_eq!(held(&shop, &original).await, !in_place);
+    let queued = shop.app().queued_messages("paykit").await.unwrap();
+    assert_eq!(queued.len(), 2, "the list and its withdrawal: {queued:?}");
+    (shop, original)
+}
+
+/// The receive of `shop` that reads its feed to the end ends `count` lists, the carried one
+/// `original` among them, and the host is told of that one once.
+async fn carried_list_told(shop: &mut Paykit, original: &str, count: u32) {
+    let mut read = shop.receive(None).await.unwrap();
+    let mut reads = 1;
+    // Alice's entries are judged only by a read that follows the one of her `identity.json`.
+    while read.report.more || shop.app().awaits_first_answers() {
+        assert_eq!(read.held_messages.withdrawn, 0, "{read:?}");
+        reads += 1;
+        assert!(reads <= 5, "{read:?}");
+        read = shop.receive(None).await.unwrap();
+    }
+    let ended = read.held_messages;
+    assert_eq!(ended.withdrawn, count, "{ended:?}");
+    assert!(!held(shop, original).await);
+    let next = shop.receive(None).await.unwrap();
+    let told = next.report.events.iter().filter(
+        |event| matches!(event, AppEvent::DeliveryUnknown { msg_id, .. } if msg_id == original),
+    );
+    assert_eq!(told.count(), 1);
+}
+
+/// The fresh withdrawal can go while the rest of the feed keeps the carried list undecided. It
+/// doesn't take that list back: the list stays held, and the host is told once it is withdrawn
+/// (Paykit spec 7.2).
+#[tokio::test]
+async fn test_restore_held_list_is_told_after_its_withdrawal_went() {
+    let w = World::new();
+    let _wallet = w.wallet("wallet").await;
+    let (mut shop, original) = Box::pin(undecided_carried_list(&w, false)).await;
+    carried_list_told(&mut shop, &original, 1).await;
+}
+
+/// The host shares a list again and withdraws it before the carried one is decided. Its
+/// withdrawal leaves that one to the restore, whether the restore holds it or, with the store
+/// owing it too, doesn't (Paykit spec 7.2).
+#[tokio::test]
+async fn test_restore_held_list_is_told_after_the_host_withdrew_a_newer_one() {
+    for in_place in [false, true] {
+        let w = World::new();
+        let _wallet = w.wallet("wallet").await;
+        let (mut shop, original) = Box::pin(undecided_carried_list(&w, in_place)).await;
+        shop.publish_list_to(w.alice_id(), publishing::offered("lno1again"))
+            .await
+            .unwrap();
+        shop.withdraw_list_from(w.alice_id()).await.unwrap();
+        let queued = shop.app().queued_messages("paykit").await.unwrap();
+        assert!(
+            queued.iter().any(|q| q.msg_id == original),
+            "in place {in_place}: {queued:?}"
+        );
+        // The withdrawal the restore owed is replaced since, and ends with it.
+        carried_list_told(&mut shop, &original, 2).await;
+    }
+}
+
 async fn sent_list(shop: &Paykit, to: &[u8; 32]) -> (String, PrivatePaymentList) {
     let sent = shop.app().sent_to(to, 0, u64::MAX).await.unwrap();
     let lists: Vec<_> = sent

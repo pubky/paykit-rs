@@ -64,7 +64,9 @@ pub struct OneTimeRequest {
     /// Who stopped the request, when it is `Rejected`, always by the payer, or `Cancelled`
     /// (Paykit spec 8.1), never which of that side's apps. Absent otherwise.
     pub stopped_by: Option<crate::StoppedBy>,
-    /// The original restored hold. Pass it back only after showing the risk of cancellation.
+    /// The original restored hold. Pass it back only after showing the risk of cancellation:
+    /// in `PaymentOptions.confirmed_refusals`, or to `confirm_possibly_cancelled` for a payment
+    /// already started.
     pub held: Option<Arc<PaymentRefusal>>,
     /// A formerly blocked request can be paid only after an explicit user action. So can one
     /// that may be an old request sent again after a restore or a `missed` item (Paykit spec
@@ -111,8 +113,8 @@ pub enum OneTimeRequestStatus {
     Expired,
     /// Held after a restore or a `missed` item: the payee may have cancelled it since the backup,
     /// or among the entries the service deleted, and it is paid only once the user has seen that
-    /// (Paykit spec 7.2, `PayOptions::possibly_cancelled_confirmed`,
-    /// `Paykit::confirm_possibly_cancelled`).
+    /// (Paykit spec 7.2): pass `held` back in `PaymentOptions.confirmed_refusals`, or to
+    /// `confirm_possibly_cancelled` for a payment already started.
     Held,
     /// Received, but its record couldn't be written: the Dispatch refused the write for good, such
     /// as over a quota (Dispatch spec 8.2).
@@ -211,6 +213,11 @@ pub struct PaymentOptions {
     /// payment is refused with `destination_changed` too, whether or not it pays another one.
     #[uniffi(default = None)]
     pub expected_amount: Option<Amount>,
+    /// The user explicitly chose to pay the Billing Period before it starts (Paykit spec 8.2):
+    /// without it, `pay_period` and `period_destination_preview` refuse such a period as
+    /// `NeedsUser` with `period_not_started`. It changes nothing for any other payment.
+    #[uniffi(default = false)]
+    pub early_payment_confirmed: bool,
 }
 impl TryFrom<PaymentOptions> for PayOptions {
     type Error = WalletError;
@@ -276,6 +283,9 @@ fn pay_options(o: PaymentOptions) -> Result<PayOptions, WalletError> {
     }
     if o.unconfirmed_identity_confirmed {
         p.unconfirmed_identity_confirmed = Some(UserConfirmed::new())
+    }
+    if o.early_payment_confirmed {
+        p.early_payment_confirmed = Some(UserConfirmed::new())
     }
     for confirmed in o.confirmed_refusals {
         match &confirmed.0 {
@@ -569,6 +579,37 @@ impl NativeWallet {
         let request = id.try_into()?;
         self.with_wallet(move |app| {
             Box::pin(async move { Ok(app.cancel_request(&request, reason).await?) })
+        })
+        .await
+    }
+    /// The user has seen that the payee may have cancelled the request since the backup this
+    /// wallet was restored from, or among messages it missed, and lets a payment already
+    /// started go on (Paykit spec 7.2). `held` is the refusal the user was shown: `held` of the
+    /// one-time or recurring request, or the `refusal` of a `held_after_restore` failure. Then
+    /// call `resume_payments`, or `swap_fund_payment` again for a swap that waits for its
+    /// funding. A payment not started yet needs no call: it takes the same refusal in
+    /// `PaymentOptions.confirmed_refusals`.
+    ///
+    /// It never overrides a cancellation this wallet knows of, and messages missed later hold
+    /// the request again. When the hold isn't the one the user saw any more, the call is
+    /// refused as `NeedsUser` with `held_after_restore` and the hold to show now, and nothing
+    /// is confirmed. Any other refusal is invalid input.
+    pub async fn confirm_possibly_cancelled(
+        &self,
+        id: RequestId,
+        held: Arc<PaymentRefusal>,
+    ) -> Result<(), WalletError> {
+        let request = id.try_into()?;
+        let Refusal::HeldAfterRestore { held } = &held.0 else {
+            return Err(WalletError::invalid("held"));
+        };
+        let held = (**held).clone();
+        self.with_wallet(move |app| {
+            Box::pin(async move {
+                Ok(app
+                    .confirm_possibly_cancelled(&request, &held, UserConfirmed::new())
+                    .await?)
+            })
         })
         .await
     }

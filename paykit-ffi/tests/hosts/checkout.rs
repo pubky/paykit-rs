@@ -402,8 +402,9 @@ impl CheckoutFixture {
         crate::runtime::run(move || async move {
             let mut seller = self.seller.lock().await;
             let draft = invoice().map_err(paykit_sdk::PaykitError::from)?;
-            Ok(Box::pin(seller.send_request(self.buyer, draft))
-                .await?
+            let sent = Box::pin(seller.send_request(self.buyer, draft)).await?;
+            Box::pin(shop_sends(&mut seller)).await?;
+            Ok(sent
                 .request
                 .ok_or(WalletError::invalid("signed test checkout"))?
                 .into())
@@ -423,8 +424,9 @@ impl CheckoutFixture {
                 .map_err(paykit_sdk::PaykitError::from)?
                 .with_recurrence(terms);
             let mut seller = self.seller.lock().await;
-            Ok(Box::pin(seller.send_request(self.buyer, draft))
-                .await?
+            let sent = Box::pin(seller.send_request(self.buyer, draft)).await?;
+            Box::pin(shop_sends(&mut seller)).await?;
+            Ok(sent
                 .request
                 .ok_or(WalletError::invalid("signed recurring checkout"))?
                 .into())
@@ -465,9 +467,9 @@ impl CheckoutFixture {
                         && request.payee == self.payee
                 });
             let entry = found.ok_or(WalletError::invalid("original payer proof"))?;
-            Box::pin(seller.confirm_payment(&entry.record))
-                .await?
-                .ok_or(WalletError::invalid("original seller receipt"))
+            let receipt = Box::pin(seller.confirm_payment(&entry.record)).await?;
+            Box::pin(shop_sends(&mut seller)).await?;
+            receipt.ok_or(WalletError::invalid("original seller receipt"))
         })
         .await
     }
@@ -481,6 +483,7 @@ impl CheckoutFixture {
             let outcome = Box::pin(seller.pay_request(&request, Default::default()))
                 .await
                 .outcome?;
+            Box::pin(shop_sends(&mut seller)).await?;
             shop_paid(outcome)
         })
         .await
@@ -504,6 +507,7 @@ impl CheckoutFixture {
             let outcome = Box::pin(seller.pay_period(&request, &period, Default::default()))
                 .await
                 .outcome?;
+            Box::pin(shop_sends(&mut seller)).await?;
             shop_paid(outcome)
         })
         .await
@@ -552,6 +556,7 @@ impl CheckoutFixture {
                 }
                 crate::AllowanceRole::Other => return Err(WalletError::invalid("role")),
             };
+            Box::pin(shop_sends(&mut seller)).await?;
             Ok(sent.allowance_id.as_str().into())
         })
         .await
@@ -738,14 +743,34 @@ impl AppApprovalFixture {
     }
 }
 
+/// Make the requests the shop's calls left, as its host would: its messages, and the look-ups
+/// of the senders it met ([`Paykit::work_due`]).
+async fn shop_sends(seller: &mut Paykit) -> Result<(), WalletError> {
+    while let Some(work) = seller.work_due().first().cloned() {
+        let mut ask = seller.peer_step(&work, None).await?;
+        while let Some(asked) = ask {
+            let answer = asked.ask().await;
+            ask = seller.peer_step(&work, Some(answer)).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Read the shop's feed until it is done and every record its scopes read is listed
-/// (Paykit spec 6).
+/// (Paykit spec 6). A message whose sender is still looked up comes with the read after that.
 async fn shop_listed(seller: &mut Paykit) -> Result<(), WalletError> {
+    let mut looked_up = false;
     for _ in 0..8 {
         let summary = Box::pin(seller.receive(None)).await?;
-        if !summary.report.more && summary.records_unlisted.is_none() {
+        let awaited = !seller.work_due().is_empty();
+        Box::pin(shop_sends(seller)).await?;
+        if summary.report.more || summary.records_unlisted.is_some() {
+            continue;
+        }
+        if !awaited || looked_up {
             return Ok(());
         }
+        looked_up = true;
     }
     Err(WalletError::invalid("test shop listing"))
 }
@@ -1037,16 +1062,20 @@ async fn show_divergent(
         })
         .ok_or(StoreError::Corrupt)?;
     let list = format!("rcare/{collection}");
-    let row = format!("{list}/{name}");
-    let version = pubky_dispatch_client::app::SCHEMA_VERSION;
-    let none = serde_json::json!({ "v": version, "d": null }).to_string();
+    let listed = format!("{list}/{name}");
+    let row = |value: serde_json::Value| {
+        let version = pubky_dispatch_client::app::SCHEMA_VERSION;
+        serde_json::json!({ "v": version, "d": value })
+            .to_string()
+            .into_bytes()
+    };
     session
         .put(
             format!("rcdiv/{name}").as_bytes(),
-            none.clone().into_bytes(),
+            row(serde_json::Value::Null),
         )
         .await?;
-    if session.get(row.as_bytes()).await?.is_some() {
+    if session.get(listed.as_bytes()).await?.is_some() {
         return Ok(());
     }
     let count = match session.get(list.as_bytes()).await? {
@@ -1056,11 +1085,10 @@ async fn show_divergent(
             .and_then(|count| count["d"].as_u64())
             .ok_or(StoreError::Corrupt)?,
     };
-    session.put(row.as_bytes(), none.into_bytes()).await?;
-    let count = serde_json::json!({ "v": version, "d": count + 1 });
     session
-        .put(list.as_bytes(), count.to_string().into_bytes())
-        .await
+        .put(listed.as_bytes(), row(serde_json::Value::Null))
+        .await?;
+    session.put(list.as_bytes(), row((count + 1).into())).await
 }
 
 /// A wallet error whose SDK refusal quotes `text`, as one quoting the Dispatch's own message

@@ -14,9 +14,9 @@ use crate::swap_payment::settled;
 use crate::swap_requests::may_lack;
 use crate::{
     swap_payment_outcome, NativeWallet, PaymentDecision, PaymentEntry, PaymentOptions,
-    PaymentOutcome, PaymentStage, SwapFacts, SwapFunding, SwapHeldKind, SwapLockup, SwapPayment,
-    SwapPaymentOutcome, SwapRecordRead, SwapSent, SwapSpend, SwapWrite, WalletError, WalletHost,
-    WalletScopes,
+    PaymentOutcome, PaymentRefusal, PaymentStage, SwapFacts, SwapFunding, SwapHeldKind, SwapLockup,
+    SwapPayment, SwapPaymentOutcome, SwapRecordRead, SwapSent, SwapSpend, SwapWrite, WalletError,
+    WalletHost, WalletScopes,
 };
 use paykit_lib::{
     Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
@@ -779,6 +779,87 @@ fn test_swap_payment_held_before_its_handoff_is_not_called_funded() {
             ended(buyer.fund(world, &attempt).await)?,
             ("funded", "paid")
         );
+        Ok(())
+    });
+}
+
+/// Put the request on hold as messages missed until now do (Paykit spec 7.2). Each `epoch` is
+/// another hold.
+async fn hold(world: &World, wallet: &NativeWallet, epoch: u8) -> TestResult {
+    let kept = |key: &str, data: Value| LocalWrite::Put {
+        key: key.into(),
+        value: json!({ "v": 10, "d": data }).to_string().into_bytes(),
+    };
+    let writes = [
+        kept("he", json!(b64(&[epoch; 16]))),
+        kept("mh", json!({ "bound_ms": world.now_ms() })),
+    ];
+    wallet
+        .lend(async move |app| app.app_mut().protocol_commit("paykit", &writes).await)
+        .await??;
+    Ok(())
+}
+
+/// The refusal a result that needs the user carries with `code`.
+fn refused<T>(result: Result<T, WalletError>, code: &str) -> Res<Arc<PaymentRefusal>> {
+    match result {
+        Err(WalletError::NeedsUser { failure }) if failure.code() == code => {
+            Ok(failure.refusal().ok_or("no refusal")?)
+        }
+        Err(error) => Err(format!("{error:?} instead of {code}").into()),
+        Ok(_) => Err(format!("no {code}").into()),
+    }
+}
+
+#[test]
+fn test_swap_payment_held_as_possibly_cancelled_goes_on_once_confirmed() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.contracted(world).await?;
+        let id = crate::RequestId::from(buyer.request);
+        let confirm = |held| buyer.wallet.confirm_possibly_cancelled(id.clone(), held);
+        hold(world, &buyer.wallet, 1).await?;
+        let first = refused(buyer.fund(world, &attempt).await, "held_after_restore")?;
+        let listed = buyer.wallet.requests().await?.entries;
+        assert!(listed.iter().any(|request| request.held.is_some()));
+
+        // A payment confirmed anew doesn't let the one already started go on.
+        let options = PaymentOptions {
+            confirmed_refusals: vec![first.clone()],
+            ..PaymentOptions::default()
+        };
+        let again = buyer.wallet.pay_request(id.clone(), options).await?;
+        assert!(matches!(again.decision, PaymentDecision::Error { .. }));
+        refused(buyer.fund(world, &attempt).await, "held_after_restore")?;
+
+        // More was missed since the user was asked: nothing is confirmed by the earlier answer.
+        hold(world, &buyer.wallet, 2).await?;
+        let second = refused(confirm(first).await, "held_after_restore")?;
+        refused(buyer.fund(world, &attempt).await, "held_after_restore")?;
+        assert_eq!(buyer.account.calls.load(Ordering::SeqCst), 0);
+        assert!(buyer.payment(&attempt).await?.commit_pending);
+
+        confirm(second).await?;
+        assert_eq!(
+            ended(buyer.fund(world, &attempt).await)?,
+            ("funded", "paid")
+        );
+        assert_eq!(buyer.account.calls.load(Ordering::SeqCst), 1);
+        Ok(())
+    });
+}
+
+#[test]
+fn test_request_possibly_cancelled_takes_no_other_refusal() {
+    let other = Arc::new(PaymentRefusal(paykit_sdk::Refusal::PeriodNotStarted));
+    run(Backend::Scripted, async move |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let id = crate::RequestId::from(buyer.request);
+        let confirmed = buyer
+            .wallet
+            .confirm_possibly_cancelled(id, other.clone())
+            .await;
+        assert!(matches!(confirmed, Err(WalletError::InvalidInput { field }) if field == "held"));
         Ok(())
     });
 }
@@ -2438,10 +2519,34 @@ fn test_swap_payment_opens_only_what_the_quote_delivers() {
         assert!(invalid(buyer.commit("AAAAAAAAAAAAAAAAAAAAAA").await));
         assert!(buyer.wallet.payments().await?.is_empty());
 
-        // A quote that delivers another amount ends the attempt with nothing paid: a reverse
-        // one that leaves the claim no fee.
+        // Nor is one opened for a quote out of bounds, however it came: its funding time, or too
+        // many confirmations to leave the claim its blocks, or more
+        // than 300 seconds to run.
         let owner = world.identity("buyer")?.public();
         let now_ms = world.now_ms();
+        for (member, value) in [
+            ("fund_within_secs", 0),
+            ("fund_within_secs", 144 * 600 + 1),
+            ("required_confirmations", 144 - 42 + 1),
+            ("valid_until", now_ms / 1000 + 301),
+        ] {
+            let mut body = quote(Dir::Reverse, (now_ms + VALID_MS) / 1000);
+            body[member] = json!(value);
+            let other = record_with(&buyer.wallet, buyer.provider, owner, now_ms, body).await?;
+            let other: Value = serde_json::from_str(&other)?;
+            let frame = other["quote"].as_str().ok_or("quote")?.to_owned();
+            assert!(invalid(open(frame, buyer.request()).await));
+        }
+        // Nor for one signed further ahead than the clock tolerance.
+        let ahead_ms = now_ms + 360_000;
+        let body = quote(Dir::Reverse, (ahead_ms + VALID_MS) / 1000);
+        let other = record_with(&buyer.wallet, buyer.provider, owner, ahead_ms, body).await?;
+        let other: Value = serde_json::from_str(&other)?;
+        let frame = other["quote"].as_str().ok_or("quote")?.to_owned();
+        assert!(invalid(open(frame, buyer.request()).await));
+
+        // A quote that delivers another amount ends the attempt with nothing paid: a reverse
+        // one that leaves the claim no fee.
         let mut body = quote(Dir::Reverse, (now_ms + VALID_MS) / 1000);
         body["amount_sat"] = json!("20000");
         body["total_sat"] = json!("20708");

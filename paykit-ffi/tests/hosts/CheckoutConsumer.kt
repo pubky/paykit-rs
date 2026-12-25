@@ -429,6 +429,7 @@ private fun driveCheckout(recovery: CheckoutReview, restore: String? = null) = r
                             it.messageId == receipt && it.attemptId == original.attemptId && it.paymentReference == "checkout-7" &&
                                 it.payee.contentEquals(request.payee) && it.requestHash.contentEquals(request.requestHash)
                         })
+                        check(payer.receipts().single().messageId == receipt)
                         check(payer.payments().single().receipt?.messageId == receipt && method.calls.get() == 1)
                         payer.shutdown()
                     }

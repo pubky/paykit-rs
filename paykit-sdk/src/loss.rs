@@ -608,26 +608,16 @@ pub(crate) fn history_for_list_in_cx(
 }
 
 /// Whether what is dated `date_ms` is from before the end of the residual window of the newest
-/// provider loss (Paykit spec 7.3). `known` is the newest whose window the app knows, and `start`
-/// the first generation after every loss it knows of ([`first_generation_after`]): with a loss
-/// whose window it doesn't know, every date is. An unproved stretch of the chain is no loss.
+/// provider loss, the clock tolerance included ([`LossBoundary::occurrence_uncertain`]; Paykit
+/// spec 6, "Continuous history", and 7.3). `known` is the newest whose window the app knows, and
+/// `start` the first generation after every loss it knows of ([`first_generation_after`]): with a
+/// loss whose window it doesn't know, every date is. An unproved stretch of the chain is no loss.
 fn before_a_loss(known: Option<&LossBoundary>, start: Option<u64>, date_ms: u64) -> bool {
     start.is_some_and(|start| {
         known
-            .filter(|loss| loss.generation >= start && loss.declared_at_ms != 0)
-            .is_none_or(|loss| date_ms < loss.uncertain_until_ms)
+            .filter(|loss| loss.generation >= start)
+            .is_none_or(|loss| loss.occurrence_uncertain(Some(date_ms)))
     })
-}
-
-/// The first generation after the newest of the provider losses that began the generations
-/// `known` and `recorded` and of the one that lost the generation `lost` (`recovery_from`).
-fn first_generation_after(
-    known: Option<u64>,
-    recorded: Option<u64>,
-    lost: Option<u64>,
-) -> Option<u64> {
-    let named = lost.map(|lost| lost.saturating_add(1));
-    known.max(recorded).max(named)
 }
 
 /// [`Paykit::dated_before_a_loss`] in the receive step, with `identity.json`'s `recovery_from`.
@@ -639,8 +629,14 @@ pub(crate) fn step_dated_before_a_loss(
     let kept = state::cx_get::<LossBoundary>(cx, key::LOSS_BOUNDARY)?;
     let recorded = state::cx_get::<u64>(cx, key::LOSS_RECORDED)?;
     let known = kept.as_ref().map(|loss| loss.generation);
-    let start = first_generation_after(known, recorded, recovery_from);
+    let start = first_generation_after(known.max(recorded), recovery_from);
     Ok(before_a_loss(kept.as_ref(), start, date_ms))
+}
+
+/// The first generation after the newest of the provider loss that began the generation
+/// `recorded` and the one that lost the generation `lost` (`recovery_from`).
+fn first_generation_after(recorded: Option<u64>, lost: Option<u64>) -> Option<u64> {
+    recorded.max(lost.map(|lost| lost.saturating_add(1)))
 }
 
 impl Paykit {
@@ -830,24 +826,15 @@ impl Paykit {
     /// newest provider loss this app knows of ([`before_a_loss`]).
     pub(crate) async fn dated_before_a_loss(&self, date_ms: u64) -> Result<bool> {
         let known = self.settlement_loss().await?;
-        let start = self.history_start().await?;
+        let recorded = self.local_get::<u64>(key::LOSS_RECORDED).await?;
+        let recorded = known.as_ref().map(|loss| loss.generation).max(recorded);
+        let start = first_generation_after(recorded, self.app.own_identity().body().recovery_from);
         Ok(before_a_loss(known.as_ref(), start, date_ms))
     }
 
     /// The newest declared loss known to this wallet or its current service.
     pub(crate) async fn settlement_loss(&self) -> Result<Option<LossBoundary>> {
         Ok(self.real_decisive_loss().await?.map(|loss| loss.boundary))
-    }
-
-    /// The first generation of the history the followed service answers for: the one the
-    /// newest provider loss this app knows of began, kept and followed or not covered yet, as
-    /// [`Paykit::loss_state`] counts them. `None` where it knows of no loss.
-    pub(crate) async fn history_start(&self) -> Result<Option<u64>> {
-        Ok(first_generation_after(
-            self.settlement_loss().await?.map(|loss| loss.generation),
-            self.local_get::<u64>(key::LOSS_RECORDED).await?,
-            self.app.own_identity().body().recovery_from,
-        ))
     }
 
     /// The Private Payment Lists from before the newest provider loss this app knows of. An
@@ -857,7 +844,7 @@ impl Paykit {
     pub(crate) async fn lists_before_loss(&self) -> Result<ListsBeforeLoss> {
         let recorded = self.local_get::<u64>(key::LOSS_RECORDED).await?;
         let lost = self.app.own_identity().body().recovery_from;
-        let Some(start) = first_generation_after(None, recorded, lost) else {
+        let Some(start) = first_generation_after(recorded, lost) else {
             return Ok(ListsBeforeLoss::None);
         };
         Ok(match self.settlement_loss().await? {
@@ -1068,28 +1055,28 @@ mod tests {
 
     #[test]
     fn test_loss_history_starts_after_the_newest_loss_covered_or_not() {
-        assert_eq!(first_generation_after(None, None, None), None);
-        assert_eq!(first_generation_after(Some(3), None, Some(2)), Some(3));
-        // A newer loss than the one the app keeps a window of counts too: one recorded only,
-        // and one only the own `identity.json` names.
-        assert_eq!(first_generation_after(Some(3), Some(5), Some(2)), Some(5));
-        assert_eq!(first_generation_after(Some(3), Some(3), Some(4)), Some(5));
-        assert_eq!(first_generation_after(None, None, Some(1)), Some(2));
+        assert_eq!(first_generation_after(None, None), None);
+        // One recorded only, and one only the own `identity.json` names.
+        assert_eq!(first_generation_after(Some(5), Some(2)), Some(5));
+        assert_eq!(first_generation_after(Some(3), Some(4)), Some(5));
+        assert_eq!(first_generation_after(None, Some(1)), Some(2));
     }
 
     #[test]
     fn test_loss_dates_before_it_until_its_window_ends() {
+        // The dates are signed by a clock that may be off by the tolerance.
+        const PAST: u64 = UNTIL + CLOCK_TOLERANCE_MS;
         let loss = boundary();
         let started = Some(loss.generation);
         for (known, start, date, before) in [
             // No loss, also while a stretch of the chain is unproved.
             (None, None, 0, false),
             (Some(&loss), started, 0, true),
-            (Some(&loss), started, UNTIL - 1, true),
-            (Some(&loss), started, UNTIL, false),
+            (Some(&loss), started, PAST - 1, true),
+            (Some(&loss), started, PAST, false),
             // One whose window isn't known: any date may be from before it.
-            (None, started, UNTIL, true),
-            (Some(&loss), Some(loss.generation + 1), UNTIL, true),
+            (None, started, PAST, true),
+            (Some(&loss), Some(loss.generation + 1), PAST, true),
         ] {
             assert_eq!(
                 before_a_loss(known, start, date),
@@ -1101,7 +1088,7 @@ mod tests {
             declared_at_ms: 0,
             ..loss
         };
-        assert!(before_a_loss(Some(&undated), started, UNTIL));
+        assert!(before_a_loss(Some(&undated), started, PAST));
     }
 
     #[test]

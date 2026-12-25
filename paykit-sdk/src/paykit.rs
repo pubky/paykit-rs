@@ -733,6 +733,15 @@ fn key_epochs_awaited(events: &[AppEvent]) -> Vec<u64> {
     epochs
 }
 
+/// The `msg_id`s of the messages `report` tells as received.
+fn applied(report: &ReceiveReport) -> Vec<String> {
+    let received = |event: &AppEvent| match event {
+        AppEvent::MessageReceived { msg_id, .. } => Some(msg_id.clone()),
+        _ => None,
+    };
+    report.events.iter().filter_map(received).collect()
+}
+
 /// Whether `events` hold the client's `AccountGone` (Dispatch spec 12.7).
 fn account_gone(events: &[AppEvent]) -> bool {
     events
@@ -1948,20 +1957,64 @@ impl Paykit {
     }
 
     async fn receive_inner(&mut self, wait: Option<u32>) -> Result<ReceiveSummary> {
-        self.refuse_removed()?;
-        self.lists_read_this_pass = false;
-        self.read_stopped = false;
         // The method is asked once per proof in this receive, by every pass and judgement in
         // it. Its answers are forgotten when the receive ends, by the guard, even one dropped
         // midway.
         let _answers = self.begin_method_answers(true);
+        self.begin_read()?;
         let read = on_heap(|| self.read_before_effects(wait)).await?;
+        self.refuse_removal_read(&read).await?;
+        on_heap(|| self.after_read(read)).await
+    }
+
+    /// The receive a payment the user starts makes before it is planned
+    /// ([`Paykit::judge_before_payment`]). Its summary goes to the host with the next receive.
+    /// Where a step after the client's read fails, what the read brought still does, since no
+    /// later read brings it and the payment doesn't fail for it.
+    pub(crate) async fn receive_for_payment(&mut self) -> Result<()> {
+        let _answers = self.begin_method_answers(true);
+        self.begin_read()?;
+        let read = on_heap(|| self.read_before_effects(None)).await?;
+        self.refuse_removal_read(&read).await?;
+        let (mut report, paused_before) = (read.report.clone(), read.paused_before.clone());
+        let error = match on_heap(|| self.after_read(read)).await {
+            Ok(summary) => {
+                self.remember_read(summary);
+                return Ok(());
+            }
+            Err(error) => error,
+        };
+        if let (Ok(events), Ok(divergent)) = (
+            on_heap(|| self.shown_events(report.events)).await,
+            on_heap(|| self.newly_paused(&paused_before)).await,
+        ) {
+            report.events = events;
+            self.remember_read(ReceiveSummary {
+                applied: applied(&report),
+                report,
+                divergent,
+                ..ReceiveSummary::default()
+            });
+        }
+        Err(error)
+    }
+
+    /// What a receive starts its read with.
+    fn begin_read(&mut self) -> Result<()> {
+        self.refuse_removed()?;
+        self.lists_read_this_pass = false;
+        self.read_stopped = false;
+        Ok(())
+    }
+
+    /// Refuse to go on after a read that shows this app removed.
+    async fn refuse_removal_read(&mut self, read: &ReadResult) -> Result<()> {
         let refused = |event: &AppEvent| matches!(event, AppEvent::Removed);
         if read.report.events.iter().any(refused) {
             let _ = on_heap(|| self.confirm_removed()).await;
             self.refuse_removed()?;
         }
-        on_heap(|| self.after_read(read)).await
+        Ok(())
     }
 
     /// Complete the client's read before a caller's already-recorded block is sent.
@@ -2091,6 +2144,7 @@ impl Paykit {
                 self.keep_settled_mark(claim_key, None).await?;
             }
         }
+        on_heap(|| self.keep_settled_marks_since_loss()).await?;
         // Taken at the generation the read ended at, which may be of a provider loss it
         // followed (Dispatch spec 12.6). Its end is looked for only where something waits for
         // it, since telling it reads the store.
@@ -2286,17 +2340,9 @@ impl Paykit {
             || self.first_read_pending()
             || self.floor_write_is_kept().await?
         {
-            let applied = report
-                .events
-                .iter()
-                .filter_map(|event| match event {
-                    AppEvent::MessageReceived { msg_id, .. } => Some(msg_id.clone()),
-                    _ => None,
-                })
-                .collect();
             return Ok(ReceiveSummary {
+                applied: applied(&report),
                 report,
-                applied,
                 held_messages: on_heap(|| self.held_messages_now((0, 0))).await,
                 records_unlisted: self
                     .unlisted()
@@ -2439,17 +2485,11 @@ impl Paykit {
         on_heap(|| self.update_listing(&mut listing)).await?;
         on_heap(|| self.place_allowance_stops(&listing)).await?;
         on_heap(|| self.send_owed_ends()).await?;
+        on_heap(|| self.send_cancellations_again()).await?;
         on_heap(|| self.confirm_consents_again()).await?;
         on_heap(|| self.sweep_consents()).await?;
         on_heap(|| self.sweep_notice_targets()).await?;
-        let applied = report
-            .events
-            .iter()
-            .filter_map(|event| match event {
-                AppEvent::MessageReceived { msg_id, .. } => Some(msg_id.clone()),
-                _ => None,
-            })
-            .collect();
+        let applied = applied(&report);
         on_heap(|| self.repair_settlement_buckets()).await?;
         let answered = on_heap(|| self.answer_kept_resends()).await?;
         // Held messages are decided once Paykit's own first read is complete, after this

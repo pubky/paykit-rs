@@ -4,6 +4,7 @@ mod after_loss;
 mod cancelled;
 mod ending;
 mod enrolled;
+mod held_copies;
 mod own_lookups;
 mod pending;
 mod receive_read;
@@ -11,6 +12,8 @@ mod refusals;
 mod resume;
 mod shown;
 mod sightings;
+
+pub(crate) use receive_read::settles;
 
 use paykit_lib::allowances::{AllowanceTerms, EntryOutcome, Ledger};
 use paykit_lib::records::AllowanceRecord;
@@ -2582,38 +2585,6 @@ async fn test_executor_pays_the_period_of_its_accepted_subscription() {
 }
 
 #[tokio::test]
-async fn test_executor_refuses_a_request_outside_its_allowance_as_not_automatic() {
-    // A one-time request priced by conversion doesn't qualify under an Allowance: final for
-    // automatic payment, which no wait changes; the user may still pay it by hand (Paykit
-    // spec 8.3).
-    use paykit_lib::bodies::Conversion;
-    use paykit_lib::{Asset, Decimal, Rate};
-
-    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
-    world.rail.set_history_payer(payer.identity());
-    let rate = Rate::new(Asset::new("btc").unwrap(), Decimal::new("2").unwrap()).unwrap();
-    let request = Box::pin(request_from(
-        &mut shop,
-        payer.identity(),
-        draft("1", world.clock.now_ms()).with_conversion(Conversion::Fixed(vec![rate])),
-    ))
-    .await;
-    Box::pin(payer.receive(None)).await.unwrap();
-    let refused = Box::pin(payer.pay_under_allowance(&request, &key))
-        .await
-        .outcome
-        .unwrap_err();
-    assert!(
-        matches!(
-            refused.refusal(),
-            Some(paykit_sdk::Refusal::NotAutomatic(why)) if why.contains("does not qualify")
-        ),
-        "{refused:?}"
-    );
-    assert!(world.rail.all_executions().is_empty());
-}
-
-#[tokio::test]
 async fn test_funded_subscription_checks_the_deny_list_and_refuses_a_rate_priced_period() {
     use paykit_lib::bodies::Conversion;
     use paykit_lib::periods::{AnchoredRule, PeriodRef, Recurrence, Unit};
@@ -3268,7 +3239,7 @@ async fn test_allowance_payment_enforces_the_remaining_lifetime_amount() {
     assert_eq!(world.rail.all_executions().len(), 2);
 }
 
-async fn only_ledger(
+pub(crate) async fn only_ledger(
     payer: &paykit_sdk::Paykit,
 ) -> (Ledger, pubky_dispatch_core::ops::RecordVersion) {
     let records = payer
@@ -4817,6 +4788,14 @@ async fn test_allowance_executor_signed_done_named_paid_without_the_records_proo
                 },
                 pubky_dispatch_client::app::LocalWrite::Delete {
                     key: format!("j/{}", attempt.to_text()).into_bytes(),
+                },
+                pubky_dispatch_client::app::LocalWrite::Delete {
+                    key: format!(
+                        "jo/{}/{}",
+                        pubky_dispatch_core::enc::b64(&obligation),
+                        attempt.to_text()
+                    )
+                    .into_bytes(),
                 },
                 pubky_dispatch_client::app::LocalWrite::Delete {
                     key: format!("po/{}", attempt.to_text()).into_bytes(),
@@ -8663,7 +8642,7 @@ async fn proposal_across_a_move(establish: bool) {
     }
 }
 
-async fn assert_pays_under(
+pub(crate) async fn assert_pays_under(
     world: &World,
     shop: &mut paykit_sdk::Paykit,
     payer: &mut paykit_sdk::Paykit,

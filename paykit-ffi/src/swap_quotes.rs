@@ -8,7 +8,9 @@ use crate::error::{
     SWAP_QUOTE_UNANSWERED,
 };
 use crate::relay::RelayClient;
-use crate::swap::{other_identity, reconciling, refuse_blocked, runs_swap};
+use crate::swap::{
+    lasts_no_longer, other_identity, quote_bounded, reconciling, refuse_blocked, runs_swap,
+};
 use crate::{NativeWallet, WalletError};
 use paykit_sdk::{Paykit, PaykitError, Refusal as PaykitRefusal, IDENTITY_GRACE_MS};
 use pubky_dispatch_client::app::{
@@ -30,7 +32,6 @@ use serde_json::{Map, Value};
 use std::collections::{hash_map::Entry, HashMap};
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
-use swap_protocol::client::check_certificate;
 use swap_protocol::frame::{authenticate_frame, FrameDoc, Reader, FRAME_KIND, FRAME_LABEL};
 use swap_protocol::kinds::{self, Dir, Kind, Quote, Refusal, Rfq, Sats};
 use swap_protocol::PROTOCOL;
@@ -40,24 +41,8 @@ use tokio::task::JoinSet;
 /// the clock tolerance added, since the provider judges it by its own clock.
 const ANSWER_LIMIT: Duration = Duration::from_secs(30);
 
-/// The longest a quote lasts, in seconds (`specs/swap/spec.md` Section 7.1 step 1), from the
-/// provider's signed `created_at`: `valid_until` is a time of the provider's clock.
-const QUOTE_LIFETIME_S: u64 = 300;
-
-/// Seconds a block takes on average.
-const BLOCK_S: u64 = 600;
-
 /// The most bytes a quote frame takes (`specs/swap/spec.md` Section 4.2 step 0).
 const MAX_FRAME: usize = swap_protocol::frame::MAX_FRAME;
-
-/// Blocks a reverse swap leaves between the lockup's expected confirmation and the last height
-/// a first claim is broadcast at, and those that height is before the timeout
-/// (`specs/swap/spec.md` Section 5, Timeout and confirmation bounds; Section 7.1, Abort).
-const REVERSE_CLAIM_BLOCKS: u64 = 36 + 6;
-
-/// Blocks a submarine swap leaves between the lockup's expected confirmation and its timeout
-/// (`specs/swap/spec.md` Section 5, Timeout and confirmation bounds).
-const SUBMARINE_BLOCKS: u64 = 102;
 
 /// The networks an offer names (`specs/swap/spec.md` Section 3).
 const NETWORKS: [&str; 4] = ["bitcoin", "testnet", "signet", "regtest"];
@@ -245,11 +230,10 @@ fn verified(provider: &[u8; 32], app_id: &[u8; 16], bytes: &[u8], now: u64) -> O
     (record.body().app_id == *app_id && !record.is_ahead(now)).then_some(record)
 }
 
-/// Whether `record` offers swaps at `now`: it is live, and its certificate provides swaps and
-/// holds the permissions that takes (Section 2).
+/// Whether `record` offers swaps at `now`: it is live, and its certificate provides swaps.
+/// Nothing else the certificate lists or lacks counts (Section 2).
 fn usable(record: &AppRecord, doc: &IdentityDoc, now: u64) -> bool {
-    let cert = record.cert();
-    cert.holds_scope("swap_provide") && check_certificate(cert).is_ok() && live(record, doc, now)
+    record.cert().holds_scope("swap_provide") && live(record, doc, now)
 }
 
 /// Whether `record` may still be acted on at `now`: its certificate is current and it is within
@@ -293,19 +277,6 @@ fn without_invite(frame: &[u8]) -> Option<Vec<u8>> {
         .collect();
     let (before, after) = (frame.get(..=open)?, frame.get(close..)?);
     Some([before, &kept.join(&b','), space, after].concat())
-}
-
-/// The quote's bounds that need the lockup's expected confirmation, counted from the contract's
-/// height (Section 5, Timeout and confirmation bounds).
-fn leaves_time(quote: &Quote) -> bool {
-    let after_lockup = match quote.dir {
-        Dir::Reverse => REVERSE_CLAIM_BLOCKS,
-        Dir::Submarine => SUBMARINE_BLOCKS,
-    };
-    quote
-        .required_confirmations
-        .checked_add(after_lockup)
-        .is_some_and(|needed| needed <= quote.htlc_timeout_blocks)
 }
 
 fn now_ms(app: &Paykit) -> u64 {
@@ -693,14 +664,10 @@ impl NativeWallet {
         let now_s = now / 1000;
         let created_at = checked.message.created_at_ms;
         if quote.check_answers(rfq).is_err()
-            || quote.check_bounds().is_err()
-            || !leaves_time(&quote)
+            || !quote_bounded(&quote)
             || quote.valid_until <= now_s
             || created_at.abs_diff(now) > CLOCK_TOLERANCE_MS
-            || quote.valid_until > (created_at / 1000).saturating_add(QUOTE_LIFETIME_S)
-            // Nothing can be funded within no time, nor once the contract has timed out.
-            || !(1..=quote.htlc_timeout_blocks.saturating_mul(BLOCK_S))
-                .contains(&quote.fund_within_secs)
+            || !lasts_no_longer(&quote, created_at)
         {
             return Err(unusable());
         }
@@ -760,24 +727,28 @@ impl NativeWallet {
     ///
     /// `RetryLater` (`swap_quote_unanswered`) when it found no offer and a record, or a current
     /// `identity.json`, couldn't be read. `Permanent` (`swap_provider_equivocated`) for a provider
-    /// seen signing two versions of one `identity.json`.
+    /// seen signing two versions of one `identity.json`. `Closed` once the wallet is shut down,
+    /// also while it waits for the provider's servers.
     pub async fn swap_offers(self: Arc<Self>, provider: String) -> Result<SwapOffers, WalletError> {
         crate::runtime::run_while_waited(move || async move {
-            let provider = self.may_ask(provider).await?;
-            let client = RelayClient::new(self.relays)?;
-            let found = self.offers_of(provider, &client, |_| true).await?;
-            Ok(SwapOffers {
-                incomplete: found.unread,
-                confirmed: confirmed(&found.identity),
-                offers: found
-                    .offers
-                    .into_iter()
-                    .map(|offered| SwapOffer {
-                        app_id: offered.app_id.to_vec(),
-                        offer: offered.json,
-                    })
-                    .collect(),
-            })
+            let offers = async {
+                let provider = self.may_ask(provider).await?;
+                let client = RelayClient::new(self.relays)?;
+                let found = self.offers_of(provider, &client, |_| true).await?;
+                Ok(SwapOffers {
+                    incomplete: found.unread,
+                    confirmed: confirmed(&found.identity),
+                    offers: found
+                        .offers
+                        .into_iter()
+                        .map(|offered| SwapOffer {
+                            app_id: offered.app_id.to_vec(),
+                            offer: offered.json,
+                        })
+                        .collect(),
+                })
+            };
+            self.until_closed(offers).await
         })
         .await
     }
@@ -792,7 +763,8 @@ impl NativeWallet {
     /// Several providers can be asked at once: the wallet takes other calls while it waits for a
     /// provider's quote, its Homeserver and its Dispatch. An app of the provider has 30 seconds to
     /// answer, then the next one that offers the swap is asked. A caller that stops waiting ends
-    /// the request, though the provider may have got it.
+    /// the request, though the provider may have got it, and so does
+    /// [`NativeWallet::shutdown`], with [`WalletError::Closed`].
     ///
     /// Refused as invalid input for a request that isn't a swap edge or has no amount; with
     /// `swap_provider_equivocated` for a provider seen signing two versions of one
@@ -809,49 +781,52 @@ impl NativeWallet {
         request: SwapQuoteRequest,
     ) -> Result<SwapQuoteAnswer, WalletError> {
         crate::runtime::run_while_waited(move || async move {
-            let rfq = Rfq {
-                dir: if request.from == kinds::LIGHTNING {
-                    Dir::Reverse
-                } else {
-                    Dir::Submarine
-                },
-                from: request.from,
-                to: request.to,
-                amount_sat: Sats(request.amount_sat),
-                respond_by: 0,
+            let quote = async {
+                let rfq = Rfq {
+                    dir: if request.from == kinds::LIGHTNING {
+                        Dir::Reverse
+                    } else {
+                        Dir::Submarine
+                    },
+                    from: request.from,
+                    to: request.to,
+                    amount_sat: Sats(request.amount_sat),
+                    respond_by: 0,
+                };
+                rfq.check().map_err(|_| WalletError::invalid("request"))?;
+                if rfq.amount_sat.0 == 0 {
+                    return Err(WalletError::invalid("request"));
+                }
+                let provider = self.may_ask(provider).await?;
+                let client = RelayClient::new(self.relays)?;
+                let takes = |offered: &Offered| offered.takes(&rfq);
+                let found = self.offers_of(provider, &client, takes).await?;
+                let mut answer = Err(own_failure(SWAP_NOT_OFFERED));
+                if !found.offers.is_empty()
+                    && !confirmed(&found.identity)
+                    && !request.unconfirmed_identity_confirmed
+                {
+                    return Err(PaykitError::Refused(PaykitRefusal::IdentityUnconfirmed).into());
+                }
+                for offered in found.offers {
+                    let asked = self.sign_rfq(provider, rfq.clone()).await?;
+                    // Asking the app before it took its time.
+                    if !fresh(&found.identity, &*found.clock) {
+                        return Err(unanswered());
+                    }
+                    if !live(&offered.record, &found.identity.doc, found.clock.now_ms()) {
+                        continue;
+                    }
+                    answer = ask(&client, offered.url, asked.frame.clone()).await;
+                    // Another of its apps may answer where this one doesn't.
+                    match answer {
+                        Err(WalletError::RetryLater { .. }) => {}
+                        answer => return self.check_answer(provider, &rfq, &asked, answer?).await,
+                    }
+                }
+                answer.and(Err(unanswered()))
             };
-            rfq.check().map_err(|_| WalletError::invalid("request"))?;
-            if rfq.amount_sat.0 == 0 {
-                return Err(WalletError::invalid("request"));
-            }
-            let provider = self.may_ask(provider).await?;
-            let client = RelayClient::new(self.relays)?;
-            let takes = |offered: &Offered| offered.takes(&rfq);
-            let found = self.offers_of(provider, &client, takes).await?;
-            let mut answer = Err(own_failure(SWAP_NOT_OFFERED));
-            if !found.offers.is_empty()
-                && !confirmed(&found.identity)
-                && !request.unconfirmed_identity_confirmed
-            {
-                return Err(PaykitError::Refused(PaykitRefusal::IdentityUnconfirmed).into());
-            }
-            for offered in found.offers {
-                let asked = self.sign_rfq(provider, rfq.clone()).await?;
-                // Asking the app before it took its time.
-                if !fresh(&found.identity, &*found.clock) {
-                    return Err(unanswered());
-                }
-                if !live(&offered.record, &found.identity.doc, found.clock.now_ms()) {
-                    continue;
-                }
-                answer = ask(&client, offered.url, asked.frame.clone()).await;
-                // Another of its apps may answer where this one doesn't.
-                match answer {
-                    Err(WalletError::RetryLater { .. }) => {}
-                    answer => return self.check_answer(provider, &rfq, &asked, answer?).await,
-                }
-            }
-            answer.and(Err(unanswered()))
+            self.until_closed(quote).await
         })
         .await
     }
