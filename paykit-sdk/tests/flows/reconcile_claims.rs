@@ -531,6 +531,35 @@ async fn test_reconcile_claims_requests_dont_grow_with_the_records() {
     }
 }
 
+#[tokio::test]
+async fn test_reconcile_claims_keep_the_mark_of_each_claim_the_list_shows_settled() {
+    // Another own app settles a request's claim, and one the wallet has only seen, which no
+    // record of its names. The read of the list shows both, and keeps the mark of each, before
+    // the feed is read again (Paykit spec 7.2, Kept proofs).
+    let w = World::new();
+    let phone = phone(&w).await;
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), long_draft(&w)).await;
+    wallet.receive(None).await.unwrap();
+    wallet.reconcile().await.unwrap();
+    let deadline = w.clock.now_ms() + 30 * DAY_MS;
+    let claims = [claim_of(&wallet, &request), [0x5a; 32]];
+    for claim in claims {
+        leave(&w, &phone, claim, Left::Open, deadline);
+        wallet.app_mut().read_claim(&claim).await.unwrap().unwrap();
+        let settled = done(claim, 1, [claim[0]; 16]);
+        w.alice.dispatch().app_op(&phone, settled.kind()).unwrap();
+    }
+    let from = w.router.log().len();
+    wallet.reconcile().await.unwrap();
+    assert_eq!(claim_reads(&w, from), (1, 0));
+    for claim in claims {
+        let mark = held(&wallet, &format!("so/{}", b64(&claim))).await;
+        assert!(mark.is_some(), "{claim:?}");
+    }
+}
+
 /// The doubt `app` keeps of the payment `running` ([`left_running`]), kept of `attempt` on
 /// `claim` too, which no payer record names. Returns its key.
 async fn doubt_beside(
@@ -595,8 +624,8 @@ async fn test_reconcile_claims_a_doubt_outside_the_records_ends_with_its_claim()
 #[tokio::test]
 async fn test_reconcile_claims_a_doubt_stays_where_the_list_didnt_reach_its_claim() {
     // The time budget ends before the claim of a running payment's doubt is read, on which
-    // another app wrote since this one read it. That says nothing about the claim: it is read
-    // by itself, and shows the attempt `unknown`.
+    // another app wrote since this one read its feed, so that the list can't answer for it.
+    // That says nothing about the claim: it is read by itself, and shows the attempt `unknown`.
     let w = World::new();
     let storage = store();
     let (mut app, requests) = every_kind(&w, &storage).await;
@@ -613,14 +642,15 @@ async fn test_reconcile_claims_a_doubt_stays_where_the_list_didnt_reach_its_clai
     at.app_op(&phone, opened.kind()).unwrap();
     app.app_mut().read_claim(&claim).await.unwrap().unwrap();
     w.clock.advance_ms(61_000);
-    at.app_op(&phone, ClaimOp::unknown(claim, 1, attempt).kind())
-        .unwrap();
     let mut claims = vec![claim];
     claims.extend(requests[OWN_DONE..].iter().map(|r| claim_of(&app, r)));
     let app_id = app.app_id();
     drop(app);
 
     let mut app = loaded(&w, &storage, app_id, true).await;
+    app.receive(None).await.unwrap();
+    at.app_op(&phone, ClaimOp::unknown(claim, 1, attempt).kind())
+        .unwrap();
     name_another_page(&at, &claims);
     let from = w.router.log().len();
     app.reconcile().await.unwrap();

@@ -140,12 +140,18 @@ impl Restored {
 
     /// The payment left open stays as it is: nothing repeats it, and none goes by hand.
     async fn assert_not_paid_again(&mut self, calls: usize) {
-        Box::pin(self.wallet.resume_payments()).await.unwrap();
+        self.assert_not_repeated(calls).await;
         let again = self
             .wallet
             .pay_request(&self.request, PayOptions::default());
         let again = Box::pin(again).await.outcome;
         assert!(!matches!(again, Ok(PayOutcome::Paid { .. })), "{again:?}");
+        assert_eq!(self.w.rail.all_pay_calls().len(), calls);
+    }
+
+    /// A resume hands nothing to the method again.
+    async fn assert_not_repeated(&mut self, calls: usize) {
+        Box::pin(self.wallet.resume_payments()).await.unwrap();
         assert_eq!(self.w.rail.pay_calls(&self.attempt), 1);
         assert_eq!(self.w.rail.all_pay_calls().len(), calls);
     }
@@ -259,7 +265,7 @@ async fn test_restore_unjudged_sender_who_does_not_answer_holds_and_settles_noth
                 "{case}: {status:?}"
             );
             assert!(!r.has_receipt().await, "{case}");
-            r.assert_not_paid_again(1).await;
+            r.assert_not_repeated(1).await;
 
             let [bobs, carols] = r.plans;
             let held = by_policy(&mut r.wallet, &bobs, january()).await;

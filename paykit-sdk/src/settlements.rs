@@ -15,7 +15,7 @@ use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ops::{Condition, RecordVersion};
 
 use crate::activity::ActivityTarget;
-use crate::error::{PaykitError, Refusal, Result};
+use crate::error::{Refusal, Result};
 use crate::notices::SettlementSubject;
 use crate::paykit::Paykit;
 
@@ -208,7 +208,9 @@ impl Paykit {
                 // written over it, by hand or not: it is decided again at a later read
                 // (Paykit spec 8.1 step 4).
                 if let RecordRead::Kept { reason, .. } = &read {
-                    if let Some(error) = bucket_unread(reason) {
+                    // A write the app doesn't take, or none, tells nothing of the credit: the
+                    // settlement may be credited already (Paykit spec 8.1 step 4).
+                    if let Some(error) = crate::requests::unread(reason) {
                         return Err(error);
                     }
                 }
@@ -392,17 +394,6 @@ impl Paykit {
             self.local_delete(key).await?;
         }
         Ok(())
-    }
-}
-
-/// The error of a bucket's read that says nothing of the bucket now: it failed, its answer
-/// was overtaken by the write the app holds (Dispatch spec 10.3), or its reason is one a later
-/// client names. `None` where the Dispatch shows a write the app doesn't take, or none, as the
-/// settlement may then be credited already (Paykit spec 8.1 step 4).
-fn bucket_unread(reason: &KeptReason) -> Option<PaykitError> {
-    match reason {
-        KeptReason::Refused | KeptReason::Older(_) | KeptReason::NotFound => None,
-        _ => Some(crate::requests::says_nothing_now(reason)),
     }
 }
 

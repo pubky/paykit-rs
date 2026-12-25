@@ -12,15 +12,16 @@
 //!   period details and a Billing Period's proof into the period record, once the request
 //!   record they are checked against is held.
 //!   Meanwhile a Private Payment List is held over its record (`lh/`), the newer kept, and
-//!   placed as any held list is ([`Paykit::place_held_lists`]); a
-//!   request is shown unrecorded ([`crate::RequestStatus::Unrecorded`]). A payee's
-//!   cancellation needs nothing here: its stop is kept with the cursor move, with no write
-//!   at the Dispatch (`kc/`, Paykit spec 8.1). An Allowance proposal or answer is tried
-//!   against its `allowances` record. An acceptance that would fill the empty `response`
-//!   stays unplaced (Paykit spec 8.3.1). An end is kept as the stop at once (`ae/`, Paykit
-//!   spec 8.3). A later write has the effects the message has at its first read, in the
-//!   batch that writes it: a receipt's on its claim and in the journal, the notice "marked
-//!   failed, was paid" included (`receive::receipt_settles`), and a request's or a list's
+//!   placed as any held list is ([`Paykit::place_held_lists`]); a request is shown unrecorded
+//!   ([`crate::RequestStatus::Unrecorded`]). An Allowance proposal or answer is tried against
+//!   its `allowances` record. An acceptance that would fill the empty `response` stays
+//!   unplaced (Paykit spec 8.3.1). A payee's cancellation (`kc/`, Paykit spec 8.1) and an
+//!   Allowance's end (`ae/`, Paykit spec 8.3) are kept as the stop at once, as the receive
+//!   step keeps them, whether or not the app holds the record they name: the stop is placed
+//!   in its record, or goes, as any kept stop is, and the entry has nothing more to wait for.
+//!   A later write has the effects the message has at its first read, in the batch that
+//!   writes it: a receipt's on its claim and in the journal, the notice "marked failed, was
+//!   paid" included (`receive::receipt_settles`), and a request's or a list's
 //!   note of its sender (`receive::peer_note`). Once written, the stored entry is forgotten,
 //!   its message staying processed. One not written within [`crate::KEPT_MESSAGE_MS`] of its
 //!   acceptance, such as a reply whose record never comes, is given up: its note goes, its
@@ -164,15 +165,16 @@ pub(crate) fn submitted<T>(result: std::result::Result<T, AppError>) -> Result<P
 /// 8.1, Stored entries). A Dispatch that doesn't answer, a wallet-wide stop and a failure that
 /// isn't the Dispatch's answer are the error (`receive::claim_read_after`).
 fn claim_read_for_write(
-    read: std::result::Result<Option<pubky_dispatch_core::claims::ClaimView>, AppError>,
+    read: Result<Option<pubky_dispatch_core::claims::ClaimView>>,
 ) -> Result<std::result::Result<DispatchClaim, Placed>> {
     match read {
         Ok(view) => Ok(Ok(DispatchClaim::Read(view))),
-        Err(error) => match crate::receive::claim_read_after(&error) {
+        Err(PaykitError::Client(error)) => match crate::receive::claim_read_after(&error) {
             crate::receive::ClaimReadAfter::Refused => Ok(Ok(DispatchClaim::Refused)),
             crate::receive::ClaimReadAfter::ReadAgain => Ok(Err(Placed::Not)),
             crate::receive::ClaimReadAfter::Error => Err(error.into()),
         },
+        Err(error) => Err(error),
     }
 }
 
@@ -408,8 +410,9 @@ enum Place {
     /// An Allowance proposal or answer to place in its record later. An acceptance that
     /// would fill the empty `response` stays unplaced (Paykit spec 8.3.1).
     Allowance,
-    /// An Allowance's end, kept as the stop at once, unless one is kept already.
-    Stop(Option<(String, KeptMessage)>),
+    /// Nowhere from here: a stop, kept as one in the commit that kept its note
+    /// ([`Paykit::stop_to_keep`]).
+    Stop,
     /// Into a period record of a request whose record of this side the app doesn't hold yet:
     /// which period record is decided once it does (Paykit spec 8.2).
     AwaitsRequest(crate::hold::RecordSide),
@@ -420,6 +423,14 @@ enum Place {
     AwaitsWrite,
     /// Period details whose storing can't be decided yet ([`PeriodPlace::Undecided`]).
     Undecided,
+}
+
+/// What a cancellation cancels for this app ([`Paykit::cancels`]).
+struct Cancels {
+    /// A payee's, of a request this identity pays: kept as its stop.
+    of_payee: bool,
+    /// A payer's, of a request this identity sent: written into the payee's record.
+    of_payer: bool,
 }
 
 /// Where a message naming a request whose record is held goes ([`Paykit::period_destination`]).
@@ -500,13 +511,27 @@ impl Paykit {
     /// stopped already as every payment reads it: by the record this app holds, or by a stop it
     /// keeps for the record (Paykit spec 8.1, 8.3). True as well for a cancellation that stops
     /// no payment of this identity, whatever becomes of it: a payer's, of a request this
-    /// identity sent, or one from an app that can't cancel the request held (Paykit spec 3.4).
+    /// identity sent, or one from an app that can't cancel the request held (Paykit spec 3.4);
+    /// for an `allowance_end` at an app without `paykit_allowance`, which pays under none, or
+    /// of another proposal than the Allowance held has (Paykit wire 4.16);
+    /// and for one past its 30 days of a request the payer's records don't hold, whose kept
+    /// stop has gone as any does by then ([`Paykit::place_kept_cancellations`]).
     async fn keeps_stop_of(&mut self, stop: &StoredMessage) -> Result<bool> {
         if let Some(id) = crate::allowances::named_allowance(stop.body()) {
+            if !self.holds("paykit_allowance") {
+                return Ok(true);
+            }
             let target = crate::allowances::allowance_target(&stop.sender(), id);
             let record = self.app.record_key(&target)?;
-            return Ok(Box::pin(self.stopped_as(&record)).await?.is_some()
-                || Box::pin(self.allowance_stopped(&record)).await?);
+            if Box::pin(self.stopped_as(&record)).await?.is_some()
+                || Box::pin(self.allowance_stopped(&record)).await?
+            {
+                return Ok(true);
+            }
+            let held = Box::pin(self.held_allowance(&record)).await?;
+            return Ok(
+                held.is_some_and(|held| stop.message().refs.first() != Some(&held.proposal.hash()))
+            );
         }
         if !crate::requests::payee_cancels(stop) {
             return Ok(true);
@@ -525,12 +550,15 @@ impl Paykit {
             natural_key::request_record(&self.identity(), &request),
             stop.body().label(),
         );
-        let sale = self.held_activity(&sale).await?;
-        if sale
-            .as_ref()
-            .and_then(crate::requests::request_of)
-            .is_some()
-        {
+        if self.holds_request(&sale).await? {
+            return Ok(true);
+        }
+        let named = RequestRef {
+            payee: stop.sender(),
+            request_hash: request,
+        };
+        let past = |at| past_window(at, self.service_time());
+        if stop.accepted_at().is_some_and(past) && self.request_gone(&named).await? {
             return Ok(true);
         }
         let kept = self.kept_stop_copies(&target).await?;
@@ -850,7 +878,7 @@ impl Paykit {
             .local_get::<bool>(&key::left_out(&entry.sender, &stored.message().msg_id))
             .await?
             .is_some();
-        match self.place_of(&stored, entry.seq).await? {
+        match self.place_of(&stored).await? {
             None => return Ok(false),
             // Held as a list whose record doesn't read is held at its first read, and its
             // sender noted with the hold, as there.
@@ -861,18 +889,22 @@ impl Paykit {
                 let (peer, at) = crate::receive::peer_note(&entry.sender, &stored);
                 tx.put(&peer, &at)?;
             }
-            Some(Place::Stop(Some((held, kept)))) => {
-                tx.put(&held, &kept)?;
-            }
             Some(
                 Place::Record { .. }
                 | Place::Allowance
-                | Place::Stop(None)
+                | Place::Stop
                 | Place::AwaitsRequest(_)
                 | Place::Taken
                 | Place::AwaitsWrite
                 | Place::Undecided,
             ) => {}
+        }
+        let position = pubky_dispatch_client::app::FeedPosition {
+            generation: entry.generation,
+            seq: entry.seq,
+        };
+        if let Some((held, kept)) = self.stop_to_keep(&stored, position).await? {
+            tx.put(&held, &kept)?;
         }
         let note = StoredNote {
             stored_id,
@@ -885,13 +917,7 @@ impl Paykit {
                     | Body::AllowanceAcceptance(_)
                     | Body::AllowanceRejection(_)
             ) {
-                KeptMessage::taken_at(
-                    &stored,
-                    pubky_dispatch_client::app::FeedPosition {
-                        generation: entry.generation,
-                        seq: entry.seq,
-                    },
-                )
+                KeptMessage::taken_at(&stored, position)
             } else {
                 KeptMessage::taken(&stored, entry.seq)
             },
@@ -905,8 +931,8 @@ impl Paykit {
     /// `kind` (Paykit spec 7.2: a held decision waits for it). Its place is one of them; or
     /// an Allowance's or its proposal's at one of them; or, for activity records, not
     /// decided yet (`place_of` gives an undecided place only to a request's messages, so
-    /// never to an Allowance's record); or a payee's cancellation this app doesn't place
-    /// itself, matched by the request it names to the payer's record.
+    /// never to an Allowance's record); or a cancellation kept as a stop, or that this app
+    /// doesn't place, matched by the request it names to the payer's record.
     pub(crate) async fn unplaced_note_in(
         &self,
         bound: &BoundNote,
@@ -917,46 +943,143 @@ impl Paykit {
         if bound.note.placed {
             return Ok(false);
         }
-        let seq = bound.note.message.order()?.1;
         let sender = bound.message.sender();
-        Ok(match self.place_of(&bound.message, seq).await? {
+        Ok(match self.place_of(&bound.message).await? {
             Some(Place::Record { target, .. }) => records.contains(&self.activity_key(&target)?),
-            Some(Place::Allowance | Place::Stop(_)) => {
-                let Some(id) = crate::allowances::named_allowance(bound.message.body()) else {
-                    return Ok(true);
-                };
-                let mut named = false;
-                for collection in [Collection::Allowances, Collection::AllowanceProposals] {
-                    let target =
-                        crate::allowances::allowance_record_target(collection, &sender, id);
-                    named |= records.contains(&self.app.record_key(&target)?);
-                }
-                named
-            }
             Some(Place::AwaitsRequest(_) | Place::AwaitsWrite | Place::Undecided) => {
                 kind == Records::Activity
             }
             Some(Place::List(_) | Place::Taken) => false,
-            None => match (bound.message.body(), bound.message.message().refs.first()) {
-                (Body::PaymentRequestCancellation(_), Some(request))
-                    if kind == Records::Activity =>
-                {
-                    let payer =
-                        ActivityTarget::payer(natural_key::request_record(&sender, request));
-                    records.contains(&self.activity_key(&payer)?)
+            Some(Place::Allowance | Place::Stop) | None => {
+                let message = &bound.message;
+                match (message.body(), message.message().refs.first()) {
+                    (Body::PaymentRequestCancellation(_), Some(request)) => {
+                        let payer =
+                            ActivityTarget::payer(natural_key::request_record(&sender, request));
+                        kind == Records::Activity && records.contains(&self.activity_key(&payer)?)
+                    }
+                    (body, _) => {
+                        let Some(id) = crate::allowances::named_allowance(body) else {
+                            return Ok(false);
+                        };
+                        let mut named = false;
+                        for collection in [Collection::Allowances, Collection::AllowanceProposals] {
+                            let target =
+                                crate::allowances::allowance_record_target(collection, &sender, id);
+                            named |= records.contains(&self.app.record_key(&target)?);
+                        }
+                        named
+                    }
                 }
-                _ => false,
-            },
+            }
         })
+    }
+
+    /// The stop to keep of `stored`, read at `position`: its key and copy, as the receive step
+    /// keeps them, or `None` for a message that stops nothing here and for one kept already.
+    /// Kept whether or not the app holds the record it names, and without the spam rule and
+    /// the bounds of a stop for a record not held, which the receive step gates: a stop only
+    /// refuses payments, goes with its 30 days like any of those, and counts at the next stop
+    /// received ([`crate::receive::make_room_for_stop`]).
+    async fn stop_to_keep(
+        &self,
+        stored: &StoredMessage,
+        position: pubky_dispatch_client::app::FeedPosition,
+    ) -> Result<Option<(String, KeptMessage)>> {
+        let at = match (stored.body(), stored.message().refs.first()) {
+            (Body::PaymentRequestCancellation(_), Some(request))
+                if self.cancels(stored, request).await?.of_payee =>
+            {
+                let payer =
+                    ActivityTarget::payer(natural_key::request_record(&stored.sender(), request));
+                key::kept_cancellation(
+                    &self.activity_key(&payer)?,
+                    &stored.cert().hash(),
+                    position.generation,
+                )
+            }
+            (Body::AllowanceEnd(end), _) if self.holds("paykit_allowance") => {
+                let target =
+                    crate::allowances::allowance_target(&stored.sender(), &end.allowance_id);
+                key::allowance_end(&self.app.record_key(&target)?, &stored.message().msg_id)
+            }
+            _ => return Ok(None),
+        };
+        // Of two cancellations one certificate signed, the one its inbox accepted first stays.
+        let kept = KeptMessage::taken_at(stored, position);
+        let earlier = match self.local_get::<KeptMessage>(&at).await? {
+            Some(held) => held.order()? <= kept.order()?,
+            None => false,
+        };
+        Ok((!earlier).then_some((at, kept)))
+    }
+
+    /// Keep the stop of `stored`, whose entry `note` names, unless it is kept already.
+    async fn keep_stop_of_entry(
+        &mut self,
+        note: &StoredNote,
+        stored: &StoredMessage,
+    ) -> Result<()> {
+        let Some(entry) = self.app.parked_entry(note.stored_id).await? else {
+            return Ok(());
+        };
+        let position = pubky_dispatch_client::app::FeedPosition {
+            generation: entry.generation,
+            seq: entry.seq,
+        };
+        if let Some((held, kept)) = self.stop_to_keep(stored, position).await? {
+            self.local_put(&held, &kept).await?;
+        }
+        Ok(())
+    }
+
+    /// What `stored`, a cancellation naming `request`, cancels here, as the receive step
+    /// decides it (Paykit spec 3.3, 3.4): a cancellation that may be of either side is of the
+    /// one whose record holds the request, the payer's first, and of both while neither does.
+    async fn cancels(&self, stored: &StoredMessage, request: &[u8; 32]) -> Result<Cancels> {
+        let label = stored.body().label();
+        let mut cancels = Cancels {
+            of_payee: self.holds("paykit_pay") && crate::requests::payee_cancels(stored),
+            of_payer: crate::protocol::writes_payee_label(&self.scopes(), label)
+                && paykit_lib::kinds::may_send(
+                    Kind::PaymentRequestCancellation,
+                    paykit_lib::kinds::Side::Payer,
+                    stored.cert().scopes(),
+                    label,
+                ),
+        };
+        if cancels.of_payee && cancels.of_payer {
+            let bought = natural_key::request_record(&stored.sender(), request);
+            let sold = natural_key::request_record(&self.identity(), request);
+            if self.holds_request(&ActivityTarget::payer(bought)).await? {
+                cancels.of_payer = false;
+            } else if self
+                .holds_request(&ActivityTarget::payee(sold, label))
+                .await?
+            {
+                cancels.of_payee = false;
+            }
+        }
+        Ok(cancels)
+    }
+
+    /// Whether the record this app holds at `target` holds its signed request.
+    async fn holds_request(&self, target: &ActivityTarget) -> Result<bool> {
+        let held = self.held_activity(target).await?;
+        Ok(held
+            .as_ref()
+            .and_then(crate::requests::request_of)
+            .is_some())
     }
 
     /// Where `stored` goes for this app: a request into the payer's request record; a
     /// payer's reply into the payee's record of the request it names, under its label; a
     /// proof of a payment without a request into the payee's record of its settlement,
     /// which it opens only once it may (`Paykit::may_open`, Paykit spec 8.4); a receipt into the payer's record; a list held
-    /// over its record, unless a list as new is held. `None` for a kind no record of this
+    /// over its record, unless a list as new is held; a stop nowhere more, once it is kept
+    /// ([`Paykit::stop_to_keep`]). `None` for a kind no record of this
     /// app's holds, or one its scopes don't write.
-    async fn place_of(&self, stored: &StoredMessage, seq: u64) -> Result<Option<Place>> {
+    async fn place_of(&self, stored: &StoredMessage) -> Result<Option<Place>> {
         let own = self.identity();
         let sender = stored.sender();
         let scopes = self.scopes();
@@ -1009,9 +1132,20 @@ impl Paykit {
                     true,
                 )
             }
+            Body::PaymentRequestCancellation(_) => {
+                let Some(request) = first else {
+                    return Ok(None);
+                };
+                let cancels = self.cancels(stored, &request).await?;
+                let sale = if cancels.of_payer {
+                    Box::pin(self.period_place(stored, &request)).await?
+                } else {
+                    None
+                };
+                sale.or(cancels.of_payee.then_some(Place::Stop))
+            }
             Body::PaymentRequestAcceptance(_)
             | Body::PaymentRequestRejection(_)
-            | Body::PaymentRequestCancellation(_)
             | Body::PaymentProof(_) => {
                 let label = stored.body().label().cloned();
                 match first {
@@ -1053,32 +1187,10 @@ impl Paykit {
             {
                 Some(Place::Allowance)
             }
-            // An end's stop is kept at once over a record the app holds, as the receive step
-            // keeps it. One for an Allowance not held, absent or deleted, is new state that
-            // the spam rule and the bounds gate in the receive step, which no duty event's
-            // entry runs again: it is no message any record of this app's holds here, so the
-            // event stays for the host, which can release the entry, as for a payee's
-            // cancellation of a request not held.
-            Body::AllowanceEnd(reply) if self.holds("paykit_allowance") => {
-                let target = crate::allowances::allowance_target(&sender, &reply.allowance_id);
-                let record = self.app.record_key(&target)?;
-                let content = self
-                    .app
-                    .shared_record(&record)
-                    .await?
-                    .map(|held| held.content);
-                if !crate::receive::holds_record(content.as_ref()) {
-                    return Ok(None);
-                }
-                let stop = key::allowance_end(&record, &stored.message().msg_id);
-                let kept = self.local_get::<KeptMessage>(&stop).await?.is_some();
-                // With the feed `seq` its entry was read at, which orders it in the pool the
-                // kept cancellations and the ends share (`records::KeptOrder`), as the
-                // receive step keeps it.
-                Some(Place::Stop(
-                    (!kept).then(|| (stop, KeptMessage::taken(stored, seq))),
-                ))
-            }
+            Body::AllowanceEnd(_) if self.holds("paykit_allowance") => Some(Place::Stop),
+            // An app without the scope, such as one renewed without it, keeps no Allowance
+            // the end could stop, and the receive step does nothing with one either.
+            Body::AllowanceEnd(_) => Some(Place::Taken),
             _ => None,
         })
     }
@@ -1279,7 +1391,7 @@ impl Paykit {
                 if self.undeclared(&note_key, &stored).await? {
                     continue;
                 }
-                let place = self.place_of(&stored, order.1).await?;
+                let place = self.place_of(&stored).await?;
                 // The entry's step was refused with all its effects, what a proof says of a
                 // list included: told now, also while the proof waits. A proof that names no
                 // settlement says nothing.
@@ -1287,10 +1399,16 @@ impl Paykit {
                     Box::pin(self.note_kept_proof(&stored)).await?;
                 }
                 let placed = match place {
-                    Some(Place::List(hold)) | Some(Place::Stop(hold)) => {
+                    Some(Place::List(hold)) => {
                         if let Some((held, kept)) = hold {
                             self.local_put(&held, &kept).await?;
                         }
+                        Placed::Done
+                    }
+                    // Not kept with its note where the app's certificate then didn't let it
+                    // stop anything here: one renewed with a wider scope keeps it now.
+                    Some(Place::Stop) => {
+                        self.keep_stop_of_entry(&note, &stored).await?;
                         Placed::Done
                     }
                     Some(Place::Allowance) => {
@@ -1981,7 +2099,8 @@ impl Paykit {
     /// it keeps any receipt batch this app recorded for the proof's record, the record read
     /// from the proof's kept copy, or any at all when no kept copy names it (or the marker's
     /// key names no proof). The client answers for one batch ID at a time and lists none, so
-    /// the batch IDs this app recorded itself are the narrowest set to ask about.
+    /// the batch IDs this app recorded itself are the narrowest set to ask about. One that
+    /// doesn't read names no batch, so the client may still keep its.
     pub(crate) async fn receipt_batch_may_be_kept(
         &self,
         proof: Option<(&[u8; 32], &str)>,
@@ -2002,9 +2121,12 @@ impl Paykit {
             None => key::RECEIPT_BATCHES.to_owned(),
         };
         for (_, batch) in self
-            .local_scan_readable::<crate::receipt_delivery::ReceiptBatch>(&prefix)
+            .local_scan_or_damaged::<crate::receipt_delivery::ReceiptBatch>(&prefix)
             .await?
         {
+            let Some(batch) = batch else {
+                return Ok(true);
+            };
             if matches!(
                 self.app.kept_batch(batch.id()).await?,
                 Some(pubky_dispatch_client::app::KeptBatchStatus::Kept { .. })
@@ -2346,11 +2468,9 @@ impl Paykit {
             |attempt| self.payment_obligation(attempt),
         );
         let journaled = self.journal_entry_on(&attempt_id, &obligation).await?;
-        let kept = self
-            .app
-            .claim_evidence(&obligation)
-            .await?
-            .map(|kept| kept.view);
+        let evidence = self.app.claim_evidence(&obligation).await?;
+        let gone = evidence.as_ref().is_some_and(|kept| kept.gone);
+        let kept = evidence.map(|kept| kept.view);
         if self.app.cert().has_permission(Permission::ClaimsWrite)
             && !receipt_repeats(&found, journaled.as_ref(), kept.as_ref(), &attempt_id)
         {
@@ -2364,10 +2484,9 @@ impl Paykit {
             // it asks for it, with no view kept, past the window or where the kept view can't
             // decide. A read the Dispatch refuses for good writes nothing on the claim.
             let service_time = self.service_time();
-            let mut view = failure_view(kept.clone(), None, service_time, &attempt_id);
+            let mut view = failure_view(kept.clone(), gone, None, service_time, &attempt_id);
             if matches!(view, FailureView::ReadDispatch) {
                 let read = self
-                    .app
                     .read_claim(&obligation)
                     .await
                     .map(|read| read.map(|read| read.view));
@@ -2375,7 +2494,7 @@ impl Paykit {
                     Ok(read) => read,
                     Err(placed) => return Ok(placed),
                 };
-                view = failure_view(kept, Some(read), service_time, &attempt_id);
+                view = failure_view(kept, gone, Some(read), service_time, &attempt_id);
             }
             // The notice is raised at the service time the read verified, not before it.
             let service_time = self.service_time();
@@ -2407,7 +2526,7 @@ impl Paykit {
             }
             if let Some(entry) = settles.received {
                 entry.check_bound(|input| self.app.blind(input))?;
-                tx.put(&key::journal(&attempt_id), &entry)?;
+                tx.journal(&entry)?;
             }
         }
         if !writes {
@@ -2655,7 +2774,7 @@ pub(crate) mod tests {
     fn test_stored_receipt_claim_read_decides_its_write() {
         use pubky_dispatch_core::http::ErrorCode;
         let answered = |code: ErrorCode| {
-            Err(AppError::Dispatch(
+            Err(PaykitError::Client(AppError::Dispatch(
                 pubky_dispatch_client::error::ClientError::Dispatch {
                     status: code.status(),
                     code,
@@ -2665,7 +2784,7 @@ pub(crate) mod tests {
                     retry_after: None,
                     head_present: false,
                 },
-            ))
+            )))
         };
         // A later read may pass: not written now, read again within the 30 days.
         assert_eq!(
@@ -3061,109 +3180,137 @@ pub(crate) mod tests {
         (kept, held)
     }
 
-    /// The entry at `stored_id` reads as a message that verifies for this app, and goes into
-    /// no record of this app's: the reason `note_stored` keeps no note for it.
-    async fn verifies_with_no_place(wallet: &mut Paykit, stored_id: u64) {
-        let entry = wallet.app.parked_entry(stored_id).await.unwrap().unwrap();
-        let stored = parked_message(&entry, &wallet.identity())
-            .expect("the parked entry reads and verifies");
-        assert!(Box::pin(wallet.place_of(&stored, entry.seq))
-            .await
-            .unwrap()
-            .is_none());
+    /// How many stops the wallet keeps beside its records, of either family.
+    async fn stops(wallet: &Paykit) -> usize {
+        let mut kept = 0;
+        for family in [key::KEPT_CANCELLATIONS, key::ALLOWANCE_ENDS] {
+            kept += wallet
+                .local_scan::<KeptMessage>(family)
+                .await
+                .unwrap()
+                .len();
+        }
+        kept
     }
 
-    /// A payee's cancellation of a request the payer does not hold, stored at a pay-only
-    /// payer, goes into no record of this app's: no note is kept, so a restore-held stop over
-    /// the payer's record of the request never waits for it (Paykit spec 7.2).
+    /// A counterparty's stop that names what the app holds no record of, stored for good, is
+    /// kept as the stop in the commit that notes it, so a restore-held stop over that record
+    /// waits for it, and its entry goes at the next placement (Paykit spec 8.1, 8.3).
     #[tokio::test]
-    async fn test_stored_payee_cancellation_not_taken_keeps_no_note() {
+    async fn test_stored_stop_of_no_record_held_is_kept_and_its_entry_forgotten() {
+        use crate::restore_held::Records;
         use paykit_lib::kinds::Kind;
         let request = [1; 32];
-        let (mut wallet, bob, stored_id, _) = Box::pin(parked_at_wallet(
+        let id = paykit_lib::AllowanceId::generate().unwrap();
+        let end = paykit_lib::bodies::AllowanceReply {
+            allowance_id: id.clone(),
+            executor_app_id: None,
+        };
+        let end = end.to_body(Kind::AllowanceEnd).unwrap();
+        for (kind, refs, body) in [
+            (
+                Kind::PaymentRequestCancellation,
+                vec![request],
+                serde_json::Map::new(),
+            ),
+            (Kind::AllowanceEnd, vec![request, [2; 32]], end),
+        ] {
+            let (mut wallet, bob, stored_id, _) = Box::pin(parked_at_wallet(
+                crate::AppScopes::new().pay().allowance().build().unwrap(),
+                crate::AppScopes::new()
+                    .request()
+                    .allowance()
+                    .build()
+                    .unwrap(),
+                kind,
+                refs,
+                body,
+            ))
+            .await;
+            let (record, records) = if kind == Kind::AllowanceEnd {
+                let target = crate::allowances::allowance_target(&bob, &id);
+                (wallet.app.record_key(&target).unwrap(), Records::Allowance)
+            } else {
+                let payer = ActivityTarget::payer(natural_key::request_record(&bob, &request));
+                (wallet.activity_key(&payer).unwrap(), Records::Activity)
+            };
+            assert!(
+                wallet.app.shared_record(&record).await.unwrap().is_none(),
+                "{kind:?}"
+            );
+            assert!(wallet.stores_unkept_stop(&bob).await.unwrap(), "{kind:?}");
+            let noted = Box::pin(note_committed(&mut wallet, stored_id)).await;
+            assert_eq!(noted, (true, true), "{kind:?}");
+            assert_eq!(stops(&wallet).await, 1, "{kind:?}");
+            assert!(!wallet.stores_unkept_stop(&bob).await.unwrap(), "{kind:?}");
+            let waits = wallet.unplaced_for(&[record], &bob, records).await.unwrap();
+            assert!(waits, "{kind:?}");
+            Box::pin(wallet.place_stored(None)).await.unwrap();
+            assert!(no_notes(&wallet).await, "{kind:?}");
+            assert!(
+                wallet.app_mut().parked_entries().await.unwrap().is_empty(),
+                "{kind:?}"
+            );
+            assert_eq!(stops(&wallet).await, 1, "{kind:?}");
+        }
+    }
+
+    /// Of two cancellations of one request its inbox accepted under one certificate, the app
+    /// keeps the one accepted first, whichever is stored (Paykit spec 8.1).
+    #[tokio::test]
+    async fn test_stored_payee_cancellation_leaves_an_earlier_kept_one() {
+        use paykit_lib::kinds::Kind;
+        let (mut wallet, _, stored_id, _) = Box::pin(parked_at_wallet(
             crate::AppScopes::new().pay().build().unwrap(),
             crate::AppScopes::new().request().build().unwrap(),
             Kind::PaymentRequestCancellation,
-            vec![request],
+            vec![[1; 32]],
             serde_json::Map::new(),
         ))
         .await;
-        Box::pin(verifies_with_no_place(&mut wallet, stored_id)).await;
-        let mut tx = Tx::default();
-        assert!(!Box::pin(wallet.note_stored(stored_id, &mut tx))
-            .await
-            .unwrap());
-        // What it staged is committed, so the store shows what it kept.
-        wallet.local_commit(tx).await.unwrap();
-        assert!(no_notes(&wallet).await);
-        assert!(wallet
-            .local_scan::<KeptMessage>(key::KEPT_CANCELLATIONS)
-            .await
-            .unwrap()
-            .is_empty());
-        let payer = ActivityTarget::payer(natural_key::request_record(&bob, &request));
-        let record = wallet.activity_key(&payer).unwrap();
-        assert!(!wallet
-            .unplaced_for(&[record], &bob, crate::restore_held::Records::Activity)
-            .await
-            .unwrap());
+        let entry = wallet.app.parked_entry(stored_id).await.unwrap().unwrap();
+        let stored = parked_message(&entry, &wallet.identity()).unwrap();
+        for (seq, keeps) in [(entry.seq, true), (entry.seq + 1, false)] {
+            let position = pubky_dispatch_client::app::FeedPosition {
+                generation: entry.generation,
+                seq,
+            };
+            let kept = wallet.stop_to_keep(&stored, position).await.unwrap();
+            assert_eq!(kept.is_some(), keeps, "{seq}");
+            if let Some((at, kept)) = kept {
+                wallet.local_put(&at, &kept).await.unwrap();
+            }
+        }
+        assert_eq!(stops(&wallet).await, 1);
     }
 
-    /// An Allowance's end, stored at an app that holds no record of that Allowance, is new
-    /// state the receive step's gates decide, so it is no stop kept here: no note and no
-    /// kept end, and a restore-held stop over the Allowance's record never waits for it
-    /// (Paykit spec 7.2).
+    /// An Allowance's end at an app without `paykit_allowance`, which keeps no Allowance, is
+    /// taken with no effect, as the receive step takes one.
     #[tokio::test]
-    async fn test_stored_allowance_end_for_an_allowance_not_held_keeps_no_note() {
+    async fn test_stored_allowance_end_at_an_app_without_the_scope_is_taken() {
+        use crate::testkit::Party;
         use paykit_lib::kinds::Kind;
-        let id = paykit_lib::AllowanceId::generate().unwrap();
-        let body = paykit_lib::bodies::AllowanceReply {
-            allowance_id: id.clone(),
+        let w = crate::testkit::Dispatches::new();
+        let pays = crate::AppScopes::new().pay().build().unwrap();
+        let wallet = Box::pin(w.join(&w.alice, "wallet", pays)).await;
+        let end = paykit_lib::bodies::AllowanceReply {
+            allowance_id: paykit_lib::AllowanceId::generate().unwrap(),
             executor_app_id: None,
-        }
-        .to_body(Kind::AllowanceEnd)
-        .unwrap();
-        let (mut wallet, bob, stored_id, _) = Box::pin(parked_at_wallet(
-            crate::AppScopes::new().pay().allowance().build().unwrap(),
-            crate::AppScopes::new()
-                .request()
-                .allowance()
-                .build()
-                .unwrap(),
-            Kind::AllowanceEnd,
+        };
+        let stored = Party::new("bob", "shop", &["paykit_request", "paykit_allowance"]).message(
+            &Party::new("alice", "wallet", &["paykit_pay"]),
+            Kind::AllowanceEnd.as_str(),
             vec![[1; 32], [2; 32]],
-            body,
-        ))
-        .await;
-        // No record of the Allowance is held, which is why `place_of` gives it no place.
-        let target = crate::allowances::allowance_target(&bob, &id);
-        let record = wallet.app.record_key(&target).unwrap();
-        assert!(!crate::receive::holds_record(
-            wallet
-                .app
-                .shared_record(&record)
-                .await
-                .unwrap()
-                .map(|held| held.content)
-                .as_ref()
-        ));
-        Box::pin(verifies_with_no_place(&mut wallet, stored_id)).await;
-        let mut tx = Tx::default();
-        assert!(!Box::pin(wallet.note_stored(stored_id, &mut tx))
-            .await
-            .unwrap());
-        // What it staged is committed, so the store shows what it kept.
-        wallet.local_commit(tx).await.unwrap();
-        assert!(no_notes(&wallet).await);
-        assert!(wallet
-            .local_scan::<KeptMessage>(key::ALLOWANCE_ENDS)
-            .await
-            .unwrap()
-            .is_empty());
-        assert!(!wallet
-            .unplaced_for(&[record], &bob, crate::restore_held::Records::Allowance)
-            .await
-            .unwrap());
+            end.to_body(Kind::AllowanceEnd).unwrap(),
+        );
+        let place = Box::pin(wallet.place_of(&stored)).await.unwrap();
+        assert!(matches!(place, Some(Place::Taken)));
+        let position = pubky_dispatch_client::app::FeedPosition {
+            generation: 1,
+            seq: 1,
+        };
+        let kept = wallet.stop_to_keep(&stored, position).await.unwrap();
+        assert!(kept.is_none());
     }
 
     /// Bob's proof of a payment without a request, parked at alice's wallet, which holds

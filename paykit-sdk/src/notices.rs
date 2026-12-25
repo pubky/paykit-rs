@@ -1521,6 +1521,32 @@ impl Paykit {
         }
         Ok(())
     }
+
+    /// The attempts whose [`NoticeKind::HeldWithoutPay`] notice is kept, acknowledged or not,
+    /// from one read of the notices. Each counts whether or not it reads: whoever acts on one
+    /// reads it whole.
+    ///
+    /// # Errors
+    ///
+    /// A store failure, including a corrupt store if a key doesn't decode.
+    pub(crate) async fn held_without_pay_notices(&self) -> Result<Vec<AttemptId>> {
+        let kept = self
+            .local_scan_or_damaged::<KeptNotice>(key::NOTICES)
+            .await?;
+        Ok(kept
+            .into_iter()
+            .filter_map(|(id, _)| {
+                let key = format!("{}{id}", key::NOTICES);
+                match StateKey::parse(key.as_bytes()) {
+                    Some(StateKey::Notice {
+                        attempt,
+                        kind: NoticeKind::HeldWithoutPay,
+                    }) => Some(attempt),
+                    _ => None,
+                }
+            })
+            .collect())
+    }
 }
 
 #[cfg(test)]

@@ -233,10 +233,12 @@ pub(crate) type AskSettled<'a> =
 pub(crate) type StatesPayer<'a> = &'a dyn Fn(&paykit_lib::PaymentEndpointIdentifier) -> bool;
 
 /// The writes `stored`, a message that passed check 10, causes, added to `cx` (module docs).
+/// `conflict` is what the Dispatch answered when it refused the step's last batch.
 pub(crate) fn effect(
     cx: &mut ReceiveContext<'_>,
     stored: &StoredMessage,
     position: pubky_dispatch_client::app::FeedPosition,
+    conflict: Option<&Value>,
     continuity: crate::loss::Continuity,
     settled: AskSettled<'_>,
     states_payer: StatesPayer<'_>,
@@ -448,6 +450,7 @@ pub(crate) fn effect(
                 stored,
                 position,
                 receipt.attempt_id,
+                shows_no_claim(conflict),
                 continuity.recovery_from,
             )?;
         }
@@ -2142,8 +2145,8 @@ fn keep_reply_at(
 /// `failed` was written (Paykit spec 7.2). A stored entry's receipt written later
 /// (`Paykit::place_receipt`) decides the same.
 ///
-/// Over a payer record that isn't here, but was moved or may have been, only what the app's own
-/// journal knows is settled, and the receipt is kept as a reply ([`receipt_not_here`]).
+/// Over a payer record that isn't here, but was moved or may have been, the receipt is kept as a
+/// reply ([`receipt_not_here`]).
 ///
 /// A payer record held whose value doesn't open for good, or doesn't read, decides nothing
 /// about the receipt, and a receipt taken with no effect could leave the attempt open or
@@ -2162,6 +2165,7 @@ fn receipt_effect(
     stored: &StoredMessage,
     position: FeedPosition,
     attempt_id: AttemptId,
+    claim_gone: bool,
     recovery_from: Option<u64>,
 ) -> Result<(), Fail> {
     let seq = position.seq;
@@ -2288,15 +2292,46 @@ fn receipt_effect(
     let kept_view = cx.claim_view(&obligation)?;
     let claims_write = claims_write
         && !receipt_repeats(&found, journaled.as_ref(), kept_view.as_ref(), &attempt_id);
-    // Decided before the receipt's own write is queued, so a receipt given up is in no record.
-    let read = if claims_write {
-        match receipt_claim_read(cx, stored, &obligation)? {
-            ReceiptRead::Decides(read) => read,
-            ReceiptRead::GivenUp => return Ok(()),
-        }
+    // A claim the app keeps no view of is read from the Dispatch first, so the receipt
+    // settles it in the cursor's batch (Dispatch spec 10.2 row 3).
+    let fetched = if claims_write {
+        cx.dispatch_claim(&obligation)
     } else {
         None
     };
+    let read = match fetched {
+        Some(ClaimFetch::Read(read)) => Some(DispatchClaim::Read(Some(read.view.clone()))),
+        Some(ClaimFetch::Absent | ClaimFetch::DeletedAfterFinish(_)) => {
+            Some(DispatchClaim::Read(None))
+        }
+        // Refused for good: no later read by this app passes, such as without `claims.read`.
+        Some(ClaimFetch::Refused(code))
+            if pubky_dispatch_core::http::ErrorCode::parse(code)
+                .is_some_and(claim_read_refused_for_good) =>
+        {
+            Some(DispatchClaim::Refused)
+        }
+        // An answer a later read may pass says nothing of the claim, and neither does a code
+        // or a fetch outcome this version doesn't know: the entry is held and reads the claim
+        // again, for at most its 30 days, then given up, the host told (`hold_entry_for`;
+        // Paykit spec 8.1). The client refuses for good, before this sees them, a read
+        // answered `409 conflict`, `stale_epoch`, `stale_generation`, `stale_key`,
+        // `not_current`, `cert_expired` or `stale_identity`; it holds the entry itself on the
+        // others a later read may pass. Decided before the receipt's own write is queued, so a
+        // receipt given up is in no record.
+        Some(_) => {
+            return hold_entry_for(
+                cx,
+                stored,
+                crate::notices::GivenUpOrigin::ClaimUnread,
+                "receipt claim unread",
+            );
+        }
+        None => None,
+    };
+    if let Some(DispatchClaim::Read(Some(view))) = &read {
+        keep_settled_mark(cx, view, position.generation)?;
+    }
     match placement {
         Some(ReceiptPlacement::Period(updated)) => {
             cx.put_record(
@@ -2326,29 +2361,54 @@ fn receipt_effect(
         parent.as_ref().unwrap_or(&record),
         journaled.as_ref(),
     );
-    let claim = ReceiptClaim {
+    let service_time = cx.highest_service_time();
+    // The context's view doesn't say whether the claim is gone, which a `done` written by it
+    // finds out: the Dispatch refuses it showing no claim (`claim_gone`).
+    let views = failure_view(kept_view, claim_gone, read, service_time, &attempt_id);
+    let (view, kept) = match views {
+        FailureView::View(views) => (views.current, views.kept),
+        FailureView::ReadDispatch => return Err(Fail::Need(vec![Need::Claim(obligation)])),
+    };
+    let settles = receipt_settles(&ReceiptClaim {
         stored,
         attempt_id,
         obligation,
         deadline,
-        view: None,
-        kept: None,
-        service_time: cx.highest_service_time(),
+        view: view.as_ref(),
+        kept: kept.as_ref(),
+        service_time,
         journaled,
         first_receipt: found.first_receipt,
-    };
-    settle_receipt(cx, claim, kept_view, read, conditions)
+    })?;
+    if let Some((op, deadline)) = settles.claim {
+        cx.claim(op, conditions, deadline)?;
+    }
+    if let Some(late) = settles.notice {
+        let notice = key::notice(&attempt_id, NoticeKind::PaidAfterFailed);
+        // A notice kept already is read whole and bound to its key, as `Paykit::kept_notice`
+        // reads it.
+        if state::cx_get::<KeptNotice>(cx, &notice)?.is_none() {
+            keep_local(cx, local(&notice, &late)?);
+        }
+    }
+    if let Some(entry) = settles.received {
+        entry
+            .check_bound(|input| cx.blind(input))
+            .map_err(|_| Fail::corrupt())?;
+        for write in state::journal_puts(&entry).map_err(|_| Fail::corrupt())? {
+            keep_local(cx, write);
+        }
+    }
+    Ok(())
 }
 
 /// A receipt whose payer's record isn't here: the app read its delete, or it may have been
-/// moved. Only the record shows whether the receipt names its proof, so the receipt is kept as
-/// a reply before it (Paykit spec 6.1, "A late message or payment").
+/// moved. It is kept as a reply before that record, which alone shows whether it names its proof
+/// (Paykit spec 6.1, "A late message or payment"), and settles nothing meanwhile.
 ///
-/// What this app's own journal knows waits for no record: an attempt of its own that the
-/// method showed paid once its claim said `failed`, settled by the receipt of the payee it
-/// paid, or told its user, as over the record (Paykit spec 7.2). Such a receipt is kept
-/// whatever the spam rule says of its sender, and so is one a copy of the record names the
-/// sender of (`named`). Any other is new state, which that rule gates (Paykit wire 4.1).
+/// One that the app's own journal knows ([`is_receipt_of`]) is kept whatever the spam rule says of
+/// its sender, and so is one a copy of the record names the sender of (`named`). Any other is new
+/// state, which that rule gates (Paykit wire 4.1).
 fn receipt_not_here(
     cx: &mut ReceiveContext<'_>,
     target: &ActivityTarget,
@@ -2358,33 +2418,11 @@ fn receipt_not_here(
     named: bool,
 ) -> Result<(), Fail> {
     let obligation = receipt_obligation(cx, stored, &attempt_id);
-    let waits_for_it = |entry: &JournalEntry| {
-        entry.failed_on_claim && entry.payee == stored.sender() && entry.obligation == obligation
-    };
-    let Some(entry) = receipt_entry(cx, &attempt_id)?.filter(waits_for_it) else {
-        let scopes = cx.cert().scopes().to_vec();
-        if !named && !admits_new_state(cx, &stored.sender(), &scopes, stored)? {
-            return Ok(());
-        }
-        return keep_reply(cx, target, stored, position);
-    };
-    if cx.cert().has_permission(Permission::ClaimsWrite) {
-        let kept_view = cx.claim_view(&obligation)?;
-        let ReceiptRead::Decides(read) = receipt_claim_read(cx, stored, &obligation)? else {
-            return Ok(());
-        };
-        let claim = ReceiptClaim {
-            stored,
-            attempt_id,
-            obligation,
-            deadline: crate::pay::own_deadline(entry.deadline),
-            view: None,
-            kept: None,
-            service_time: cx.highest_service_time(),
-            journaled: Some(entry),
-            first_receipt: false,
-        };
-        settle_receipt(cx, claim, kept_view, read, Vec::new())?;
+    let own = receipt_entry(cx, &attempt_id)?
+        .is_some_and(|entry| is_receipt_of(stored, &entry, &obligation));
+    let scopes = cx.cert().scopes().to_vec();
+    if !named && !own && !admits_new_state(cx, &stored.sender(), &scopes, stored)? {
+        return Ok(());
     }
     keep_reply(cx, target, stored, position)
 }
@@ -2418,94 +2456,29 @@ fn receipt_entry(
         .map_err(|_| Fail::corrupt())
 }
 
-/// What the read of the claim a receipt settles leaves ([`receipt_claim_read`]).
-enum ReceiptRead {
-    /// The receipt is decided on the Dispatch's answer, or, with none, on the view the app keeps.
-    Decides(Option<DispatchClaim>),
-    /// The receipt was given up, its host told.
-    GivenUp,
+/// Whether `receipt`, which is about the claim `claim`, names the payment made of `entry`: it is
+/// its payee's, and of its request and Billing Period, which the claim names, or, without a
+/// request, of its attempt. It doesn't say that the receipt confirms the proof sent.
+fn is_receipt_of(receipt: &StoredMessage, entry: &JournalEntry, claim: &[u8; 32]) -> bool {
+    entry.payee == receipt.sender() && entry.obligation == *claim && entry.proof_msg_id.is_some()
 }
 
-/// The claim `obligation` that the receipt `stored` settles, read from the Dispatch if the app
-/// keeps no view of it, so the receipt settles it in the cursor's batch (Dispatch spec 10.2
-/// row 3).
-fn receipt_claim_read(
+/// Keep the SETTLED mark of a claim the client read for the step, where `view` shows it SETTLED,
+/// as [`Paykit::read_claim`] does of its own reads: the client tells no change of it.
+fn keep_settled_mark(
     cx: &mut ReceiveContext<'_>,
-    stored: &StoredMessage,
-    obligation: &[u8; 32],
-) -> Result<ReceiptRead, Fail> {
-    Ok(ReceiptRead::Decides(match cx.dispatch_claim(obligation) {
-        Some(ClaimFetch::Read(read)) => Some(DispatchClaim::Read(Some(read.view.clone()))),
-        Some(ClaimFetch::Absent | ClaimFetch::DeletedAfterFinish(_)) => {
-            Some(DispatchClaim::Read(None))
-        }
-        // Refused for good: no later read by this app passes, such as without `claims.read`.
-        Some(ClaimFetch::Refused(code))
-            if pubky_dispatch_core::http::ErrorCode::parse(code)
-                .is_some_and(claim_read_refused_for_good) =>
-        {
-            Some(DispatchClaim::Refused)
-        }
-        // An answer a later read may pass says nothing of the claim, and neither does a code
-        // or a fetch outcome this version doesn't know: the entry is held and reads the claim
-        // again, for at most its 30 days, then given up, the host told (`hold_entry_for`;
-        // Paykit spec 8.1). The client refuses for good, before this sees them, a read
-        // answered `409 conflict`, `stale_epoch`, `stale_generation`, `stale_key`,
-        // `not_current`, `cert_expired` or `stale_identity`; it holds the entry itself on the
-        // others a later read may pass.
-        Some(_) => {
-            hold_entry_for(
-                cx,
-                stored,
-                crate::notices::GivenUpOrigin::ClaimUnread,
-                "receipt claim unread",
-            )?;
-            return Ok(ReceiptRead::GivenUp);
-        }
-        None => None,
-    }))
-}
-
-/// Write what the receipt in `claim` settles ([`receipt_settles`]), decided on `kept_view`, the
-/// view the app keeps, or `read`, the Dispatch's answer, its claim operation under
-/// `conditions`.
-fn settle_receipt(
-    cx: &mut ReceiveContext<'_>,
-    claim: ReceiptClaim<'_>,
-    kept_view: Option<ClaimView>,
-    read: Option<DispatchClaim>,
-    conditions: Vec<pubky_dispatch_core::ops::Condition>,
+    view: &ClaimView,
+    generation: u64,
 ) -> Result<(), Fail> {
-    let attempt_id = claim.attempt_id;
-    let views = failure_view(kept_view, read, claim.service_time, &attempt_id);
-    let (view, kept) = match views {
-        FailureView::View(views) => (views.current, views.kept),
-        FailureView::ReadDispatch => {
-            return Err(Fail::Need(vec![Need::Claim(claim.obligation)]));
-        }
+    let Some(seen) = state::SettledObligation::from_view(view, generation) else {
+        return Ok(());
     };
-    let settles = receipt_settles(&ReceiptClaim {
-        view: view.as_ref(),
-        kept: kept.as_ref(),
-        ..claim
-    })?;
-    if let Some((op, deadline)) = settles.claim {
-        cx.claim(op, conditions, deadline)?;
-    }
-    if let Some(late) = settles.notice {
-        let notice = key::notice(&attempt_id, NoticeKind::PaidAfterFailed);
-        // A notice kept already is read whole and bound to its key, as `Paykit::kept_notice`
-        // reads it.
-        if state::cx_get::<KeptNotice>(cx, &notice)?.is_none() {
-            keep_local(cx, local(&notice, &late)?);
-        }
-    }
-    if let Some(entry) = settles.received {
-        entry
-            .check_bound(|input| cx.blind(input))
-            .map_err(|_| Fail::corrupt())?;
-        keep_local(cx, local(&key::journal(&attempt_id), &entry)?);
-    }
+    let slot = key::settled_obligation(&view.claim_key);
+    let mark = match state::cx_get::<state::SettledObligation>(cx, &slot)? {
+        Some(kept) => kept.merge(seen),
+        None => seen,
+    };
+    keep_local(cx, local(&slot, &mark)?);
     Ok(())
 }
 
@@ -2673,10 +2646,12 @@ pub(crate) enum FailureView {
 /// (`Paykit::place_receipt`). The Dispatch's answer, `read`, which the caller fetches once
 /// this asks for it, decides whenever it is there. Without it the view the app keeps,
 /// `kept`, decides while its pinned deadline plus the reconciliation window is after
-/// `service_time`, the highest service time verified: the Dispatch holds the claim through
-/// that window, and a `done` written on a view that has moved on meets a different step and
-/// is answered `409 conflict`, after which the client reads the claim again (Dispatch spec
-/// 6.3, 10.2). Past the window, or with no view kept, only the Dispatch's answer shows
+/// `service_time`, the highest service time verified. A provider loss can leave the claim
+/// gone even then. Only a view seen SETTLED still counts in that case, as in
+/// [`crate::pay::counted_view`] (Dispatch spec 12.6). Otherwise the Dispatch holds the claim
+/// through that window. A `done` at a step that has moved on meets `409 conflict`,
+/// after which the client reads the claim again (Dispatch spec 6.3, 10.2).
+/// Past the window, or with no view kept, only the Dispatch's answer shows
 /// whether it still holds the claim: the time alone never shows it gone, since a claim with
 /// an open or `unknown` attempt is never deleted by age and the others go only when the
 /// service's own time base allows (Dispatch spec 6.3; Dispatch wire 7.3). The kept view
@@ -2686,6 +2661,7 @@ pub(crate) enum FailureView {
 /// view still shows the failure the notice needs in both cases.
 pub(crate) fn failure_view(
     kept: Option<ClaimView>,
+    gone: bool,
     read: Option<DispatchClaim>,
     service_time: Option<u64>,
     attempt: &AttemptId,
@@ -2698,7 +2674,9 @@ pub(crate) fn failure_view(
             current: None,
             kept,
         })),
-        (Some(view), None) if !past_window(&view, service_time) && kept_decides(&view, attempt) => {
+        (Some(view), None)
+            if !past_window(&view, service_time) && kept_decides(&view, gone, attempt) =>
+        {
             FailureView::View(Box::new(ClaimViews {
                 current: Some(view.clone()),
                 kept: Some(view),
@@ -2708,16 +2686,25 @@ pub(crate) fn failure_view(
     }
 }
 
+/// Whether `conflict`, the `current` of a `409 conflict` on a claim, shows that the Dispatch
+/// holds none (Dispatch wire 7.6).
+fn shows_no_claim(conflict: Option<&Value>) -> bool {
+    conflict
+        .and_then(|current| current.get("claim"))
+        .is_some_and(Value::is_null)
+}
+
 /// Whether the kept view `view` decides a receipt for `attempt` without the Dispatch's
-/// answer: it shows the attempt, on a claim not SETTLED, where the receipt writes `done`,
-/// which meets `409 conflict` if the claim has moved on; or on a SETTLED claim, done or
-/// failed, which no later entry changes (Dispatch spec 10.2). A view without the attempt,
-/// or SETTLED with it still open or `unknown`, may be behind an entry the receipt needs.
-fn kept_decides(view: &ClaimView, attempt: &AttemptId) -> bool {
+/// answer: it shows the attempt on a claim neither gone nor SETTLED, where the receipt
+/// writes `done`, which meets `409 conflict` if the claim has moved on, or on a SETTLED
+/// claim, done or failed, which no later entry changes (Dispatch spec 10.2). A view
+/// without the attempt, or SETTLED with it still open or `unknown`, may be behind an
+/// entry the receipt needs.
+fn kept_decides(view: &ClaimView, gone: bool, attempt: &AttemptId) -> bool {
     view.attempt(&attempt.to_bytes())
         .is_some_and(|shown| match view.status {
             ClaimStatus::Settled => matches!(shown.outcome, Outcome::Done | Outcome::Failed),
-            ClaimStatus::Free | ClaimStatus::Attempting => true,
+            ClaimStatus::Free | ClaimStatus::Attempting => !gone,
         })
 }
 
@@ -6243,6 +6230,7 @@ mod tests {
             let read = Some(DispatchClaim::Read(Some(view.clone())));
             let views = failure_view(
                 Some(view),
+                false,
                 read,
                 Some(PAST_WINDOW),
                 &AttemptId::from_bytes([1; 16]),
@@ -6258,6 +6246,33 @@ mod tests {
         }
     }
 
+    /// The journal shows the payment a receipt names by its payee, its claim and the proof sent:
+    /// for a payment without a request the claim names no payee.
+    #[test]
+    fn test_receive_receipt_names_an_own_payment_by_payee_claim_and_proof() {
+        let (receipt, _) = receipt_and_claim("failed");
+        let made = JournalEntry {
+            payee: receipt.sender(),
+            obligation: [7; 32],
+            proof_msg_id: Some("proof".into()),
+            ..crate::journal::tests::paying([5; 32], [4; 32])
+        };
+        assert!(is_receipt_of(&receipt, &made, &[7; 32]));
+        assert!(!is_receipt_of(&receipt, &made, &[8; 32]));
+        for other in [
+            JournalEntry {
+                payee: [5; 32],
+                ..made.clone()
+            },
+            JournalEntry {
+                proof_msg_id: None,
+                ..made.clone()
+            },
+        ] {
+            assert!(!is_receipt_of(&receipt, &other, &[7; 32]));
+        }
+    }
+
     /// Once the Dispatch holds no claim, the receipt writes nothing on it, and the app that
     /// keeps a view showing the attempt failed tells the user it was paid.
     #[test]
@@ -6265,6 +6280,7 @@ mod tests {
         let (receipt, view) = receipt_and_claim("failed");
         let views = failure_view(
             Some(view),
+            false,
             Some(DispatchClaim::Read(None)),
             Some(PAST_WINDOW),
             &AttemptId::from_bytes([1; 16]),
@@ -6281,6 +6297,7 @@ mod tests {
         let (_, view) = receipt_and_claim("failed");
         let views = failure_view(
             Some(view),
+            false,
             None,
             Some(PAST_WINDOW),
             &AttemptId::from_bytes([1; 16]),
@@ -6296,6 +6313,7 @@ mod tests {
         let inside = crate::testkit::NOW + RECONCILIATION_MS - 1;
         let views = failure_view(
             Some(view),
+            false,
             None,
             Some(inside),
             &AttemptId::from_bytes([1; 16]),
@@ -6313,6 +6331,34 @@ mod tests {
         (receipt, view)
     }
 
+    #[test]
+    fn test_receive_receipt_inside_the_window_of_a_gone_claim() {
+        let at = crate::testkit::NOW;
+        let attempt = AttemptId::from_bytes([1; 16]);
+        let (receipt, view) = receipt_and_claim("open");
+        let current = failure_view(Some(view.clone()), false, None, Some(at), &attempt);
+        assert!(settles_on(&receipt, current, at).claim.is_some());
+
+        let gone = failure_view(Some(view.clone()), true, None, Some(at), &attempt);
+        assert!(matches!(gone, FailureView::ReadDispatch), "{gone:?}");
+        let absent = failure_view(
+            Some(view),
+            true,
+            Some(DispatchClaim::Read(None)),
+            Some(at),
+            &attempt,
+        );
+        let settles = settles_on(&receipt, absent, at);
+        assert!(settles.claim.is_none());
+        assert_eq!(settles.notice.unwrap().kind, NoticeKind::PaidAfterFailed);
+
+        let (receipt, settled) = settled_by_second();
+        let gone = failure_view(Some(settled), true, None, Some(at), &attempt);
+        let settles = settles_on(&receipt, gone, at);
+        assert!(settles.claim.is_none());
+        assert_eq!(settles.notice.unwrap().kind, NoticeKind::PaidAfterFailed);
+    }
+
     /// On a claim SETTLED that shows the named attempt failed, the receipt writes nothing on
     /// the claim and the user is told a payment marked failed was paid, inside the window as
     /// past it.
@@ -6322,7 +6368,13 @@ mod tests {
         for at in [inside, PAST_WINDOW] {
             let (receipt, view) = settled_by_second();
             let read = Some(DispatchClaim::Read(Some(view.clone())));
-            let views = failure_view(Some(view), read, Some(at), &AttemptId::from_bytes([1; 16]));
+            let views = failure_view(
+                Some(view),
+                false,
+                read,
+                Some(at),
+                &AttemptId::from_bytes([1; 16]),
+            );
             let settles = settles_on(&receipt, views, at);
             assert!(settles.claim.is_none(), "{at}: wrote on a settled claim");
             assert!(settles.received.is_none(), "{at}: changed the journal");
@@ -6337,6 +6389,7 @@ mod tests {
         let (receipt, view) = settled_by_second();
         let views = failure_view(
             Some(view),
+            false,
             None,
             Some(crate::testkit::NOW),
             &AttemptId::from_bytes([2; 16]),
@@ -6352,6 +6405,7 @@ mod tests {
         let (receipt, view) = settled_by_second();
         let views = failure_view(
             Some(view),
+            false,
             None,
             Some(crate::testkit::NOW),
             &AttemptId::from_bytes([1; 16]),
@@ -6369,7 +6423,7 @@ mod tests {
         let inside = crate::testkit::NOW + RECONCILIATION_MS - 1;
         let (_, view) = receipt_and_claim("failed");
         let unknown_attempt = AttemptId::from_bytes([9; 16]);
-        let views = failure_view(Some(view), None, Some(inside), &unknown_attempt);
+        let views = failure_view(Some(view), false, None, Some(inside), &unknown_attempt);
         assert!(matches!(views, FailureView::ReadDispatch), "{views:?}");
         for outcome in ["open", "unknown"] {
             let (_, mut view) = receipt_and_claim("done");
@@ -6380,7 +6434,7 @@ mod tests {
                 Outcome::Unknown
             };
             let named = AttemptId::from_bytes([1; 16]);
-            let views = failure_view(Some(view), None, Some(inside), &named);
+            let views = failure_view(Some(view), false, None, Some(inside), &named);
             assert!(
                 matches!(views, FailureView::ReadDispatch),
                 "{outcome}: {views:?}"
@@ -6395,6 +6449,7 @@ mod tests {
         let (receipt, view) = receipt_and_claim("failed");
         let views = failure_view(
             Some(view),
+            false,
             Some(DispatchClaim::Refused),
             Some(PAST_WINDOW),
             &AttemptId::from_bytes([1; 16]),

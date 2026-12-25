@@ -1002,7 +1002,7 @@ async fn test_settled_mark_goes_with_a_done_on_another_apps_attempt() {
     assert!(!holds(&other, &mark).await);
     other.receive(None).await.unwrap();
     assert_eq!(
-        crate::local_state::held_json(&other, &mark).await["d"]["deletable_from_ms"],
+        crate::local_state::held_json(&other, &mark).await["d"]["deletable_from_ms"]["1"],
         json!(pinned + pubky_dispatch_core::claims::RECONCILIATION_MS)
     );
 }

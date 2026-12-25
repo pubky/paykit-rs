@@ -258,6 +258,14 @@ async fn commit_and_record(world: &World) -> TestResult {
         Err(WalletError::InvalidInput { .. })
     ));
     assert!(wallet.swap_records().await?.records.is_empty());
+    // Nor is a quote signed further ahead than the clock tolerance committed to.
+    let ahead = crate::tests::swap::record(&wallet, provider, owner, now_ms + 360_000).await?;
+    assert!(matches!(
+        wallet
+            .swap_commit(pubky_id(&provider), commit_body(), ahead, None)
+            .await,
+        Err(WalletError::InvalidInput { .. })
+    ));
     // A record before its commit holds nothing that follows it, and when its quote was checked.
     for (member, value) in [
         ("funding_started", json!(true)),
