@@ -675,10 +675,20 @@ async fn test_allowance_after_loss_divergence_first_shown_by_the_plan_stops_the_
 
 #[tokio::test]
 async fn test_allowance_after_loss_divergent_ledger_waits_once_its_view_clears() {
-    // The ledger is seen divergent, then a newer write of another own app, with more spent,
-    // clears the view. Its user hasn't confirmed the record, so nothing is offered or written,
-    // also for figures shown before; once confirmed, the resume is offered with the higher
-    // figures (Paykit spec 6; 8.3, After provider loss, Records).
+    Box::pin(ledger_waits_once_its_view_clears(true)).await;
+}
+
+#[tokio::test]
+async fn test_allowance_after_loss_ledger_seen_divergent_between_receives_waits() {
+    Box::pin(ledger_waits_once_its_view_clears(false)).await;
+}
+
+/// The ledger is seen divergent, then a newer write of another own app, with more spent,
+/// clears the view, each `received` or in a read between two receives. Its user hasn't
+/// confirmed the record, so nothing is offered or written, also for figures shown before; once
+/// confirmed, the resume is offered with the higher figures (Paykit spec 6; 8.3, After provider
+/// loss, Records).
+async fn ledger_waits_once_its_view_clears(received: bool) {
     let limit = limited_terms(Some("10"), json!([]));
     let (w, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), limit)).await;
     let scopes = AppScopes::new().allowance_execute().build().unwrap();
@@ -698,13 +708,22 @@ async fn test_allowance_after_loss_divergent_ledger_waits_once_its_view_clears()
     more.count = 1;
     let more = more.to_json().unwrap();
     service.make_divergent([0x5a; 16], ledger, [1; 32]).unwrap();
-    Box::pin(payer.receive(None)).await.unwrap();
-    Box::pin(phone.receive(None)).await.unwrap();
-    Box::pin(writes_under(&mut phone, &allowance, &target, &more)).await;
-    Box::pin(payer.receive(None)).await.unwrap();
-    let held = payer.app().shared_record(&ledger).await.unwrap().unwrap();
-    assert!(!held.divergent);
-    assert!(crate::divergent::shown_paused(&payer, &ledger).await);
+    for divergent in [true, false] {
+        if !divergent {
+            Box::pin(phone.receive(None)).await.unwrap();
+            Box::pin(writes_under(&mut phone, &allowance, &target, &more)).await;
+        }
+        if received {
+            Box::pin(payer.receive(None)).await.unwrap();
+        } else {
+            let read = payer.app_mut().read_record_fresh(&target);
+            Box::pin(read).await.unwrap();
+        }
+        let held = payer.app().shared_record(&ledger).await.unwrap().unwrap();
+        assert_eq!(held.divergent, divergent);
+    }
+    let paused = crate::divergent::shown_paused(&payer, &ledger).await;
+    assert_eq!(paused, received);
 
     let before = Box::pin(confirmed(&payer, &key)).await;
     let resume = Box::pin(payer.allowance_resume(&key)).await;
@@ -720,6 +739,7 @@ async fn test_allowance_after_loss_divergent_ledger_waits_once_its_view_clears()
     }
     assert_eq!(Box::pin(confirmed(&payer, &key)).await, before);
     assert_eq!(held_value(&payer, &target).await, more);
+    assert!(crate::divergent::shown_paused(&payer, &ledger).await);
 
     Box::pin(crate::divergent::confirm(&mut payer, &ledger))
         .await

@@ -215,6 +215,10 @@ async fn test_provider_loss_credit_waits_for_a_divergence_it_is_the_first_to_rea
         let service = declare_loss(&w);
         let until = follow_loss(&mut shop).await;
         past_the_window(&w, until);
+        // The new service takes the buyer's messages, and the buyer learns of it.
+        shop.app_mut().invite(&w.bob_id()).await.unwrap();
+        let buyers = buyer.app_mut();
+        buyers.identity_of(&w.alice_id(), true).await.unwrap();
         let ([one, ..], ..) = settlements(&shop);
         let record = pays(&w, &mut shop, &mut buyer, how, one).await;
         // A read that fails is the call's error, with nothing credited.
