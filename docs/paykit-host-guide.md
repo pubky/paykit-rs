@@ -381,10 +381,13 @@ When `reject_request`, or `cancel_request` of a one-time request, fails and the 
 `kept_batch()` names a batch, don't call it again: the wallet sends that batch by itself.
 Until the request record shows the answer, `manual_only` is set, and this wallet neither
 pays nor accepts the request automatically. If the Dispatch refuses the batch, the request
-stays so: the user rejects or cancels it again, or pays or accepts it after all. When the
-wallet had just accepted a subscription under an Allowance, the rejection comes too late:
-the subscription shows as accepted, its Billing Periods are paid only by hand, and the user
-ends it with `cancel_request`.
+stays so: the user rejects or cancels it again, or pays or accepts it after all.
+
+An answer can come after the wallet's own automatic step. A payment under an Allowance that
+wasn't handed off yet, such as a staged one, ends `failed`: `Refusal::PaymentInProgress` is
+the call's error, and `manual_only` is set as above. A subscription accepted under an
+Allowance stays accepted: `Refusal::Subscribed` is the error, its Billing Periods are paid
+only by hand, and the user ends it with `cancel_request`.
 
 ## Publish a public endpoint
 

@@ -906,12 +906,11 @@ pub(crate) struct ListReads {
     hold: crate::hold::HoldReads,
     denied: Option<std::collections::HashSet<[u8; 32]>>,
     floor: Option<crate::floor::FloorReads>,
-    answers_not_recorded: Option<AnswersNotRecorded>,
+    /// The record keys of the requests with an [`AnswerNotRecorded`], for a read of several;
+    /// without it, one request's is read by its key.
+    answers_not_recorded: Option<std::collections::HashSet<[u8; 32]>>,
     payments: Option<OwnPayments>,
 }
-
-/// The record keys of the requests with an [`AnswerNotRecorded`] kept.
-type AnswersNotRecorded = std::collections::HashSet<[u8; 32]>;
 
 /// What this app keeps of its payments, for [`ListReads`].
 struct OwnPayments {
@@ -2629,68 +2628,100 @@ impl Paykit {
 
     /// Whether this app keeps an [`AnswerNotRecorded`] of the request in `record`, held at
     /// `record_key`, that the record doesn't settle: only the user pays or accepts the
-    /// request then. The answers kept are read into `kept` once, when first needed: a list read
-    /// shares them across its records.
+    /// request then.
     pub(crate) async fn keeps_unrecorded_answer(
         &self,
-        kept: &mut Option<AnswersNotRecorded>,
         record_key: &[u8; 32],
         record: &ActivityRecord,
     ) -> Result<bool> {
         if settles_unrecorded_answer(record) {
             return Ok(false);
         }
-        if kept.is_none() {
-            let mut answers = AnswersNotRecorded::new();
-            for (_, answer) in self
-                .local_scan::<AnswerNotRecorded>(key::ANSWERS_NOT_RECORDED)
-                .await?
-            {
-                answers.insert(self.activity_key(&answer.request().record())?);
-            }
-            *kept = Some(answers);
-        }
-        Ok(kept
-            .as_ref()
-            .is_none_or(|answers| answers.contains(record_key)))
+        let at = key::answer_not_recorded(record_key);
+        Ok(self.local_get::<AnswerNotRecorded>(&at).await?.is_some())
     }
 
-    /// Whether an automatic write of this app's own stands on the request at `target`, such as
-    /// one kept without an answer that applied just before the user's answer was refused: an
-    /// attempt of `obligation` before its handoff, or its acceptance under an Allowance. The
-    /// answer is then kept: that attempt ends `failed`, and nothing more is paid automatically
-    /// (Paykit spec 8.1, "An answer not recorded yet").
+    /// The record keys of the requests this app keeps an [`AnswerNotRecorded`] of.
+    async fn answers_not_recorded(&self) -> Result<std::collections::HashSet<[u8; 32]>> {
+        self.local_scan::<AnswerNotRecorded>(key::ANSWERS_NOT_RECORDED)
+            .await?
+            .into_iter()
+            .map(|(_, answer)| self.activity_key(&answer.request().record()))
+            .collect()
+    }
+
+    /// Keep the user's answer to `request` as an [`AnswerNotRecorded`]. Gives its key when
+    /// this call wrote it, and `None` when an earlier one had.
+    async fn keep_unrecorded_answer(&mut self, request: &RequestRef) -> Result<Option<String>> {
+        let at = key::answer_not_recorded(&self.activity_key(&request.record())?);
+        if self.local_get::<AnswerNotRecorded>(&at).await?.is_some() {
+            return Ok(None);
+        }
+        let own = AnswerNotRecorded {
+            payee: request.payee,
+            request_hash: request.request_hash,
+        };
+        self.local_put(&at, &own).await?;
+        Ok(Some(at))
+    }
+
+    /// Whether an automatic write of this app's own stands on `request`, such as one kept
+    /// without an answer that applied just before the user's answer was refused: for a
+    /// one-time request, an attempt before its handoff; for a recurring one, its acceptance
+    /// under an Allowance. The answer is then kept: the attempt ends `failed`, and nothing
+    /// more is paid automatically (Paykit spec 8.1, "An answer not recorded yet").
     async fn automatic_write_went_first(
         &self,
-        target: &ActivityTarget,
-        obligation: &[u8; 32],
+        request: &RequestRef,
+        recurring: bool,
     ) -> Result<bool> {
-        let accepted = self.held_activity(target).await?.is_some_and(|record| {
+        if !recurring {
+            let obligation = self.obligation(&request.payee, &request.request_hash, 0);
+            return self.automatic_attempt_waits(&obligation).await;
+        }
+        let record = self.held_activity(&request.record()).await?;
+        Ok(record.is_some_and(|record| {
             record.allowance_id.is_some()
                 && acceptance(&record)
                     .is_some_and(|a| a.plaintext().sender_app_id() == self.app_id())
-        });
-        Ok(accepted || self.automatic_attempt_waits(obligation).await?)
+        }))
     }
 
-    /// Drop every [`AnswerNotRecorded`] that the request record this app holds settles
-    /// ([`settles_unrecorded_answer`]), and every one whose request is gone.
+    /// Drop every [`AnswerNotRecorded`] that is settled ([`Paykit::answer_settled`]). None is
+    /// while this app's copy may lack records of the payer's (Paykit spec 8.1, "Records not
+    /// listed yet").
     async fn drop_settled_answers(&mut self) -> Result<()> {
-        for (rest, answer) in self
+        let kept = self
             .local_scan::<AnswerNotRecorded>(key::ANSWERS_NOT_RECORDED)
-            .await?
-        {
-            let request = answer.request();
-            let settled = match self.held_activity(&request.record()).await? {
-                Some(record) => settles_unrecorded_answer(&record),
-                None => self.request_gone(&request).await?,
-            };
-            if settled {
+            .await?;
+        if kept.is_empty() || self.side_unlisted(crate::hold::RecordSide::Payer).await? {
+            return Ok(());
+        }
+        for (rest, answer) in kept {
+            if self.answer_settled(&answer.request()).await? {
                 self.local_delete(&format!("{}{rest}", key::ANSWERS_NOT_RECORDED))
                     .await?;
             }
         }
         Ok(())
+    }
+
+    /// Whether the record of `request`, as last read, settles an [`AnswerNotRecorded`] of it:
+    /// by what it shows ([`settles_unrecorded_answer`]), never on a copy that is divergent or
+    /// that a payment couldn't go by ([`Paykit::request_as_read`]), or by being gone. After a
+    /// provider loss another own app may still upload a record that is only absent: a delete
+    /// alone shows it gone then.
+    async fn answer_settled(&self, request: &RequestRef) -> Result<bool> {
+        let target = request.record();
+        match self.request_as_read(&target).await? {
+            Fresh::Held(record) => Ok(settles_unrecorded_answer(&record)
+                && !self
+                    .pause_seen(&self.activity_key(&target)?)
+                    .await?
+                    .blocks_automatic()),
+            Fresh::Missing if self.lost_a_provider() => Ok(false),
+            Fresh::Missing | Fresh::Unreadable => self.request_gone(request).await,
+        }
     }
 
     /// Whether the payer's records hold `request` no more: this app's copy, which lacks none
@@ -2920,7 +2951,10 @@ impl Paykit {
                 .filter(|(held, _)| collection.policy_label(&held.policy) == Some(None))
                 .map(|(held, record)| (held.key, None, record.clone())),
         )?;
-        let mut reads = ListReads::default();
+        let mut reads = ListReads {
+            answers_not_recorded: Some(self.answers_not_recorded().await?),
+            ..ListReads::default()
+        };
         let mut out = Vec::new();
         for (held, record) in &bound {
             let held_periods = periods.remove(&held.key).unwrap_or_default();
@@ -3113,13 +3147,12 @@ impl Paykit {
             || (open
                 && (self.floor_holds_with(&mut reads.floor, stored).await?
                     || self.left_to_the_user_with(&mut reads.hold, record).await?
-                    || self
-                        .keeps_unrecorded_answer(
-                            &mut reads.answers_not_recorded,
-                            &record_key,
-                            record,
-                        )
-                        .await?));
+                    || match &reads.answers_not_recorded {
+                        Some(kept) => {
+                            kept.contains(&record_key) && !settles_unrecorded_answer(record)
+                        }
+                        None => self.keeps_unrecorded_answer(&record_key, record).await?,
+                    }));
         // Divergent shows on its own field whatever the status, so a request held after a
         // restore or blocked shows that too; the status says so only when nothing else holds
         // the request.
@@ -3640,8 +3673,8 @@ impl Paykit {
     /// can't, so that this one never went: make that call again.
     ///
     /// After any other error nothing was recorded and the request is as it was, unless this
-    /// app paid or accepted it under an Allowance just before: a payment not handed off yet
-    /// ends `failed`, and the request is left to the user the same way. A subscription
+    /// app pays or accepted it under an Allowance: a payment not handed off yet ends
+    /// `failed`, and the request is left to the user the same way. A subscription
     /// accepted so stays accepted, its Billing Periods paid only by hand, until the user
     /// cancels it.
     ///
@@ -3957,7 +3990,36 @@ impl Paykit {
         Ok(SentMessage { msg_id, delivery })
     }
 
+    /// Answer `request` ([`Paykit::record_answer`]). A rejection, or a one-time request's
+    /// cancellation, refused for what an automatic write of this app's own left on the request
+    /// is kept, before its batch was built too ([`Paykit::automatic_write_went_first`]).
     async fn answer_request(
+        &mut self,
+        request: &RequestRef,
+        answer: Answer,
+        reason: Option<String>,
+        options: AcceptOptions,
+        allowance: Option<&[u8; 32]>,
+    ) -> Result<(String, Option<MessageDelivery>)> {
+        let answered =
+            on_heap(|| self.record_answer(request, answer, reason, options, allowance)).await;
+        if let Err(PaykitError::Refused(
+            Refusal::Subscribed | Refusal::PaymentInProgress | Refusal::MayBePaid { .. },
+        )) = &answered
+        {
+            let recurring = self.held_as_recurring(&request.record()).await?;
+            if answer.is_kept(recurring)
+                && self.automatic_write_went_first(request, recurring).await?
+            {
+                self.keep_unrecorded_answer(request).await?;
+            }
+        }
+        answered
+    }
+
+    /// Record the answer in the request record and queue its message, in one batch: the ID of
+    /// the message, with its delivery unless it is held.
+    async fn record_answer(
         &mut self,
         request: &RequestRef,
         answer: Answer,
@@ -4049,10 +4111,7 @@ impl Paykit {
             if self.pause_at(&request_key).await?.blocks_automatic() {
                 return Err(crate::pay::AutomaticHold::Paused.refusal().into());
             }
-            if self
-                .keeps_unrecorded_answer(&mut None, &request_key, &record)
-                .await?
-            {
+            if self.keeps_unrecorded_answer(&request_key, &record).await? {
                 return Err(
                     Refusal::HeldForUser(crate::HeldForUserReason::HeldFromAutomatic).into(),
                 );
@@ -4189,17 +4248,9 @@ impl Paykit {
         // and gone in the commit that applies it ([`AnswerNotRecorded`]). `answer_written` is
         // its key when this call wrote it.
         let mut answer_written = None;
-        if answer == Answer::Reject || answer == Answer::Cancel && !recurring {
-            let at = key::answer_not_recorded(&self.activity_key(&target)?);
-            tx.delete(&at);
-            if !self.local_holds(&at).await? {
-                let own = AnswerNotRecorded {
-                    payee: request.payee,
-                    request_hash: request.request_hash,
-                };
-                self.local_put(&at, &own).await?;
-                answer_written = Some(at);
-            }
+        if answer.is_kept(recurring) {
+            tx.delete(&key::answer_not_recorded(&self.activity_key(&target)?));
+            answer_written = self.keep_unrecorded_answer(request).await?;
         }
         let written = if let Some((funding, original)) = funding {
             record.allowance_id = Some(funding.id.clone());
@@ -4251,10 +4302,7 @@ impl Paykit {
                 let refused = !may_still_apply(&error)
                     && !matches!(error, PaykitError::Client(AppError::Ahead { .. }));
                 if let Some(at) = answer_written.filter(|_| refused) {
-                    if !self
-                        .automatic_write_went_first(&target, &obligation)
-                        .await?
-                    {
+                    if !self.automatic_write_went_first(request, recurring).await? {
                         self.local_delete(&at).await?;
                     }
                 }
@@ -4323,6 +4371,18 @@ enum Answer {
     Reject,
     /// A payer's cancellation.
     Cancel,
+}
+
+impl Answer {
+    /// Whether it is kept as an [`AnswerNotRecorded`] of a request, `recurring` or one-time:
+    /// a subscription's cancellation is an [`OwnCancellation`] instead.
+    fn is_kept(self, recurring: bool) -> bool {
+        match self {
+            Self::Accept => false,
+            Self::Reject => true,
+            Self::Cancel => !recurring,
+        }
+    }
 }
 
 /// What the payee's other records say of a settlement ([`Paykit::other_credit`]).
@@ -4867,6 +4927,85 @@ mod stop_order_tests {
     /// Two valid stops of one request, from two of the payee's apps, accepted in the same
     /// millisecond: the one the inbox took first, by its intake `seq`, is placed, whichever
     /// app's key sorts first (Paykit spec 8.1: kept messages in inbox acceptance order).
+    /// Alice's wallet with a one-time request it received.
+    async fn asked(w: &Dispatches) -> (Paykit, RequestRef) {
+        let scopes = crate::AppScopes::new().pay().build().unwrap();
+        let mut wallet = w.join(&w.alice, "wallet", scopes).await;
+        let bob = w.bob.identity().public();
+        wallet.app_mut().invite(&bob).await.unwrap();
+        let scopes = crate::AppScopes::new().request().build().unwrap();
+        let mut shop = w.join(&w.bob, "shop", scopes).await;
+        let mut endpoints = std::collections::BTreeMap::new();
+        endpoints.insert(
+            PaymentEndpointIdentifier::new("btc-lightning-bolt11").unwrap(),
+            PaymentEndpointPayload::new("lnbc1invoice").unwrap(),
+        );
+        let amount = PaymentAmount {
+            value: Decimal::new("1").unwrap(),
+            asset: Asset::new("btc").unwrap(),
+        };
+        let draft = RequestDraft::new(
+            amount,
+            PaymentReference::new("order-1").unwrap(),
+            RequestDestination::Endpoints(endpoints),
+        );
+        let alice = w.alice.identity().public();
+        let sent = shop.send_request(alice, draft).await.unwrap();
+        wallet.receive(None).await.unwrap();
+        (wallet, sent.request.unwrap())
+    }
+
+    #[tokio::test]
+    async fn test_requests_answer_not_recorded_settled_only_by_a_current_copy() {
+        // The record shows the request rejected, but the copy may lack records, and settles
+        // nothing until a listing (Paykit spec 8.1, "Records not listed yet"). Nor does the
+        // copy of a record the Dispatch no longer holds.
+        let w = Dispatches::new();
+        let (mut wallet, request) = asked(&w).await;
+        wallet.reject_request(&request, None).await.unwrap();
+        let at = wallet.keep_unrecorded_answer(&request).await.unwrap();
+        let at = at.expect("none was kept");
+        let mut tx = Tx::default();
+        tx.put(key::MISSED_UNLISTED, &true).unwrap();
+        wallet.local_commit(tx).await.unwrap();
+        wallet.place_kept_cancellations().await.unwrap();
+        assert!(wallet.local_holds(&at).await.unwrap());
+        wallet.local_delete(key::MISSED_UNLISTED).await.unwrap();
+        wallet.place_kept_cancellations().await.unwrap();
+        assert!(!wallet.local_holds(&at).await.unwrap());
+        wallet.keep_unrecorded_answer(&request).await.unwrap();
+        let record = wallet.activity_key(&request.record()).unwrap();
+        w.alice.dispatch().drop_record(&record).unwrap();
+        wallet.fresh_request(&request.record()).await.unwrap();
+        assert!(wallet.record_gone(&record).await.unwrap());
+        wallet.place_kept_cancellations().await.unwrap();
+        assert!(wallet.local_holds(&at).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_requests_answer_over_a_damaged_kept_one_fails() {
+        let w = Dispatches::new();
+        let (mut wallet, request) = asked(&w).await;
+        let record = wallet.activity_key(&request.record()).unwrap();
+        let mut tx = Tx::default();
+        tx.put(&key::answer_not_recorded(&record), &true).unwrap();
+        wallet.local_commit(tx).await.unwrap();
+        for answered in [
+            wallet.reject_request(&request, None).await,
+            wallet.cancel_request(&request, None).await,
+        ] {
+            assert!(
+                matches!(
+                    answered,
+                    Err(PaykitError::Client(AppError::Store(StoreError::Corrupt)))
+                ),
+                "{answered:?}"
+            );
+        }
+        let held = wallet.held_activity(&request.record()).await.unwrap();
+        assert!(held.unwrap().response.is_none());
+    }
+
     #[tokio::test]
     async fn test_requests_stops_in_one_millisecond_placed_in_intake_order() {
         let w = Dispatches::new();

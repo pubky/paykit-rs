@@ -3339,9 +3339,7 @@ impl Paykit {
             // The user's rejection or cancellation, not recorded yet, leaves the payment to the
             // user (Paykit spec 8.1, "An answer not recorded yet").
             if self.floor_settled(&stored).await?
-                || self
-                    .keeps_unrecorded_answer(&mut None, &request_key, &record)
-                    .await?
+                || self.keeps_unrecorded_answer(&request_key, &record).await?
             {
                 return Err(
                     Refusal::HeldForUser(crate::HeldForUserReason::HeldFromAutomatic).into(),
@@ -11309,7 +11307,7 @@ impl Paykit {
     /// Whether the identity has lost a provider: an upload can then conflict with a record and
     /// leave its version as it is, so only a read shows it divergent (Paykit spec 6, Divergent
     /// records; Dispatch spec 12.6).
-    fn lost_a_provider(&self) -> bool {
+    pub(crate) fn lost_a_provider(&self) -> bool {
         self.app.own_identity().body().recovery_from.is_some()
     }
 
@@ -11626,7 +11624,8 @@ impl Paykit {
     /// Allowance has ended or expired, an automatic Billing Period's automatic window has
     /// passed, or the request record or the payment's own record, read again, holds a
     /// payment, a rejection, a cancellation or, for an attempt the user did not start,
-    /// `manual_only`, or the app keeps a cancellation of the request (Paykit spec 8.1, 8.2,
+    /// `manual_only`, or the app keeps a cancellation of the request or, for an attempt the
+    /// user did not start, the user's answer to it not recorded yet (Paykit spec 8.1, 8.2,
     /// 8.3). Every stop that ends the wait is judged before a hold is returned.
     /// [`WaitStop::Held`] while a record isn't there or doesn't read, or a hold placed after a
     /// restore or a `missed` item holds the request and the user hasn't confirmed it since:
@@ -11889,6 +11888,9 @@ impl Paykit {
             return ended(held_from_automatic());
         }
         let key = self.activity_key(target)?;
+        if !entry.user_started && self.keeps_unrecorded_answer(&key, &record).await? {
+            return ended(held_from_automatic());
+        }
         let reads = &mut judged.reads;
         if judged.held.is_none() && self.held_with(reads, &key, &record).await? {
             judged.held = Some(Refusal::HeldAfterRestore {
