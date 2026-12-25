@@ -95,9 +95,11 @@ func checkPeriods(fixture: CheckoutFixture, wallet: NativeWallet, method: Checko
         precondition(field == "recurrence")
     }
     let acceptance = try await wallet.acceptSubscription(id: id, options: nil)
-    let recorded = try await wallet.messageDelivery(msgId: acceptance.msgId)
-    guard case .accepted = acceptance.delivery, UUID(uuidString: acceptance.msgId) != nil,
-          recorded == acceptance.delivery else { preconditionFailure("acceptance was not delivered") }
+    precondition(acceptance.delivery == .queued(tries: 0, lastError: nil))
+    let delivery = try await wallet.messageDeliveryAfterTry(msgId: acceptance.msgId)
+    guard case .accepted? = delivery, UUID(uuidString: acceptance.msgId) != nil else {
+        preconditionFailure("acceptance was not delivered")
+    }
     let subscribed = try await listed()
     precondition(subscribed.status == .subscribed)
     do {
