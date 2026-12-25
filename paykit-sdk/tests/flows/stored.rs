@@ -4333,9 +4333,10 @@ mod admission {
             let request = AppScopes::new().request().build().unwrap();
             let mut shops = vec![w.shop().await, w.join(&w.carol, "shop", request).await];
             shops.truncate(drops);
-            // Every mark is held, each with an ask that can't be delivered.
-            let at = w.clock.now_ms();
-            let held = seed_marks(&mut wallet, "pd/", marks, at).await;
+            // Every mark is held, each from before the drops and with an ask that can't be
+            // delivered.
+            let first = w.clock.now_ms() - 1000;
+            let held = seed_marks(&mut wallet, "pd/", marks, first).await;
             wallet.receive(None).await.unwrap();
             dropped_while_waiting(&w, &mut wallet, &mut shops, shared).await;
 
