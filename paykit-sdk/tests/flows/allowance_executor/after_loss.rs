@@ -567,8 +567,8 @@ async fn test_allowance_after_loss_divergent_ledger_waits_for_its_user() {
 #[tokio::test]
 async fn test_allowance_seen_divergent_at_the_handoff_stays_paused_once_its_view_clears() {
     // The read before the handoff shows the Allowance's record divergent, or the app holds its
-    // ledger's so once that read is answered. The payment is held, and a newer view doesn't end the pause: its
-    // user confirms the record first (Paykit spec 6, Divergent records; 8.3).
+    // ledger's so once that read is answered. The payment is held, and a newer view doesn't end
+    // the pause: its user confirms the record first (Paykit spec 6, Divergent records; 8.3).
     for of_ledger in [false, true] {
         let stages = Arc::new(StageStore::default());
         let disk: Arc<dyn StateStore> = stages.clone();
