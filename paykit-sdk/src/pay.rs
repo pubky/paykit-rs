@@ -33,7 +33,7 @@ mod shown;
 pub use shown::ShownDestination;
 pub(crate) use shown::{Named, Planned, Reads};
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 
 use paykit_lib::bodies::{
@@ -52,10 +52,10 @@ use paykit_lib::{
     PaymentEndpointPayload, Rate,
 };
 use pubky_dispatch_client::app::{
-    claim_conflict, AppError, ClaimAttempt, ClaimEvidence, ClaimOp, ClaimRead, DispatchCopy,
-    Initiator, KeptBatch, KeptBatchDrop, KeptBatchStatus, LocalWrite, ObligationDeadline, OpBatch,
-    PeerIdentity, RecordContent, Refusal as ClientRefusal, SignedMessage, UserConfirmed,
-    REVALIDATION_MS,
+    claim_conflict, AppError, ClaimAttempt, ClaimEvidence, ClaimLookup, ClaimOp, ClaimRead,
+    DispatchCopy, Initiator, KeptBatch, KeptBatchDrop, KeptBatchStatus, LocalWrite,
+    ObligationDeadline, OpBatch, PeerIdentity, RecordContent, RecordRead, Refusal as ClientRefusal,
+    SignedMessage, UserConfirmed, REVALIDATION_MS,
 };
 use pubky_dispatch_client::transport::BoxFuture;
 use pubky_dispatch_core::chain::TransitionProof;
@@ -85,7 +85,8 @@ use crate::rail::{
 };
 use crate::records::{list_target, KeptMessage};
 use crate::requests::{
-    cancelled, payment_ended, rejected, request_of, unreadable_request, Fresh, RequestRef,
+    cancelled, payment_ended, read_failure, rejected, request_of, unreadable_request, Fresh,
+    RequestRef,
 };
 use crate::state::{self, key};
 
@@ -4172,13 +4173,13 @@ impl Paykit {
         .first;
         let attempt_id = AttemptId::generate()?;
         let obligation = self.payment_obligation(&attempt_id);
-        let deadline = match self.app.read_claim(&obligation).await {
+        let deadline = match self.read_claim(&obligation).await {
             Ok(_) => Some(
                 self.recent_service_time(&obligation)
                     .await?
                     .saturating_add(UNREQUESTED_DEADLINE_MS),
             ),
-            Err(error) if dispatch_unavailable(&error) => {
+            Err(PaykitError::Client(error)) if dispatch_unavailable(&error) => {
                 if commit.is_some()
                     || !matches!(options.mode, PaymentMode::Public(_))
                     || options.endpoint.as_ref() != Some(&destination.endpoint_id()?)
@@ -4190,7 +4191,7 @@ impl Paykit {
                 }
                 None
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(error),
         };
         let own = self.identity();
         let natural = natural_key::payer_payment_record(&own, &attempt_id);
@@ -5126,9 +5127,10 @@ impl Paykit {
     /// later shown FREE or gone stays paid. Nothing is written where neither shows the claim
     /// SETTLED, so no mark stands without a settled claim behind it.
     ///
-    /// `read` is the claim as the Dispatch followed now has just shown it, if it was read. Only
-    /// it says, once a restore dropped the client's evidence, that this service held the claim
-    /// SETTLED where the proof kept is still a lost one's ([`Paykit::settled_before_a_loss`]).
+    /// `read` is the claim as the Dispatch followed now has just shown it, if it was read, which
+    /// counts also where the client kept another view. The mark names the generation followed
+    /// then, since only it says, once a restore dropped the client's evidence, that this service
+    /// held the claim SETTLED ([`crate::state::SettledObligation::rolled_back`]).
     pub(crate) async fn keep_settled_mark(
         &mut self,
         claim_key: &[u8; 32],
@@ -5142,7 +5144,7 @@ impl Paykit {
             .claim_evidence(claim_key)
             .await?
             .as_ref()
-            .and_then(crate::state::SettledObligation::from_evidence);
+            .and_then(|kept| crate::state::SettledObligation::from_evidence(kept, generation));
         let Some(seen) = crate::state::SettledObligation::merge_opt(shown, kept) else {
             return Ok(());
         };
@@ -5150,27 +5152,93 @@ impl Paykit {
         let existing = self
             .local_get::<crate::state::SettledObligation>(&slot)
             .await?;
-        let merged =
-            crate::state::SettledObligation::merge_opt(existing, Some(seen)).unwrap_or(seen);
-        if existing != Some(merged) {
+        let merged = match existing.clone() {
+            Some(existing) => existing.merge(seen),
+            None => seen,
+        };
+        if existing.as_ref() != Some(&merged) {
             self.local_put(&slot, &merged).await?;
         }
         Ok(())
     }
 
-    /// The claim `claim_key` read now, with its SETTLED mark kept where the answer shows it
-    /// SETTLED ([`Paykit::keep_settled_mark`]).
-    pub(crate) async fn read_claim_and_keep_mark(
-        &mut self,
-        claim_key: &[u8; 32],
-    ) -> Result<Option<ClaimRead>> {
-        let read = self.app.read_claim(claim_key).await?;
-        if let Some(read) = &read {
-            if read.view.status == ClaimStatus::Settled {
-                self.keep_settled_mark(claim_key, Some(&read.view)).await?;
+    /// Keep in each SETTLED mark from before the newest provider loss that a service since showed
+    /// its claim SETTLED too ([`Paykit::keep_settled_mark`]). The client tells no change of a
+    /// claim that one shows just as the lost one did, such as from another app's upload
+    /// (Dispatch spec 12.6 step 3). An app whose identity names no loss reads nothing.
+    ///
+    /// A mark waits for this only while the client keeps the lost service's SETTLED view of the
+    /// claim: of any other claim it tells every sighting. Once none waits, the app notes the
+    /// loss it is done with, and reads only that note from then on, until a newer loss.
+    pub(crate) async fn keep_settled_marks_since_loss(&mut self) -> Result<()> {
+        let followed = self.app.cursor().generation;
+        let lost = self.app.own_identity().body().recovery_from;
+        let Some(lost) = lost.filter(|lost| *lost < followed) else {
+            return Ok(());
+        };
+        if self.local_get::<u64>(key::SETTLED_SINCE_LOSS).await? == Some(lost) {
+            return Ok(());
+        }
+        let now = self.service_time();
+        let mut waiting = false;
+        for (key, mark) in self
+            .local_scan::<crate::state::SettledObligation>(key::SETTLED_OBLIGATION)
+            .await?
+        {
+            // Past its bounds the mark raises no alarm, and the same view shown since gives no
+            // later one.
+            if mark.shown_after(lost) || mark.deletable_after(None, now) {
+                continue;
+            }
+            let claim_key = pubky_dispatch_core::enc::unb64_array::<32>(&key)
+                .map_err(|_| PaykitError::corrupt())?;
+            match self.app.claim_evidence(&claim_key).await? {
+                Some(kept) if kept.view_lost => {
+                    waiting |= kept.view.status == ClaimStatus::Settled;
+                }
+                Some(_) => self.keep_settled_mark(&claim_key, None).await?,
+                None => {}
             }
         }
+        if !waiting {
+            self.local_put(key::SETTLED_SINCE_LOSS, &lost).await?;
+        }
+        Ok(())
+    }
+
+    /// The claim `claim_key` read now, with its SETTLED mark kept where the answer shows it
+    /// SETTLED ([`Paykit::keep_settled_mark`]). Paykit reads an obligation's claim only here and
+    /// in [`Paykit::read_claims`], so none it saw SETTLED goes without its mark.
+    pub(crate) async fn read_claim(&mut self, claim_key: &[u8; 32]) -> Result<Option<ClaimRead>> {
+        let read = self.app.read_claim(claim_key).await?;
+        if let Some(read) = &read {
+            self.keep_mark_of_read(claim_key, read).await?;
+        }
         Ok(read)
+    }
+
+    /// The claims `claim_keys` read now, together, each with its SETTLED mark kept as
+    /// [`Paykit::read_claim`] keeps it. The client reads every other claim it keeps evidence of
+    /// with them, and one of those shown SETTLED keeps its mark too.
+    pub(crate) async fn read_claims(
+        &mut self,
+        claim_keys: &[[u8; 32]],
+    ) -> Result<BTreeMap<[u8; 32], ClaimLookup>> {
+        let claims = self.app.read_claims(claim_keys).await?;
+        for (claim_key, lookup) in &claims {
+            if let ClaimLookup::Found { read, .. } = lookup {
+                self.keep_mark_of_read(claim_key, read).await?;
+            }
+        }
+        Ok(claims)
+    }
+
+    /// Keep the SETTLED mark of `claim_key` where `read`, its claim just read, shows it SETTLED.
+    async fn keep_mark_of_read(&mut self, claim_key: &[u8; 32], read: &ClaimRead) -> Result<()> {
+        if read.view.status == ClaimStatus::Settled {
+            on_heap(|| self.keep_settled_mark(claim_key, Some(&read.view))).await?;
+        }
+        Ok(())
     }
 
     /// The write of `obligation`'s SETTLED mark that goes in the batch carrying its `done`,
@@ -5189,38 +5257,19 @@ impl Paykit {
         let generation = self.app.cursor().generation;
         let at_done = state::SettledObligation::at_done(deadline, self.service_time(), generation);
         let held = self.local_get::<state::SettledObligation>(&slot).await?;
-        let mark = state::SettledObligation::merge_opt(held, Some(at_done)).unwrap_or(at_done);
+        let mark = match held {
+            Some(held) => held.merge(at_done),
+            None => at_done,
+        };
         state::local_put(&slot, &mark)
-    }
-
-    /// Whether the SETTLED claim `kept` shows is known to come from a service lost since, so
-    /// that a FREE view of it isn't a rollback by the service followed now, which never held
-    /// it (Dispatch spec 10.1, 12.6): the service that showed the view is lost, and a proof of
-    /// its own shows the claim settled. Without a proof the loss of the claim raises the alarm.
-    ///
-    /// The obligation's `mark` can still know more than the client's evidence, which a restore
-    /// doesn't keep. After one the app may read the lost service again, before it follows the
-    /// loss, though it had seen the claim SETTLED at the next one: a FREE view there is that
-    /// one's rollback. So no sighting in the mark may be of the history the app follows now
-    /// ([`Paykit::history_start`]).
-    async fn settled_before_a_loss(
-        &self,
-        kept: Option<&ClaimEvidence>,
-        mark: crate::state::SettledObligation,
-    ) -> Result<bool> {
-        if !kept.is_some_and(|kept| kept.view_lost && kept.settled_proof.is_some()) {
-            return Ok(false);
-        }
-        let start = self.history_start().await?;
-        let seen = mark.settled_at_generation;
-        Ok(start.is_some_and(|start| seen.is_some_and(|seen| seen < start)))
     }
 
     /// The claim to attempt at, after its checks (Paykit spec 7.1, 7.2, 7.3): a
     /// SETTLED claim is paid, including kept SETTLED claim evidence when the service shows
     /// FREE or no claim (Paykit spec 7.2, Kept proofs; Dispatch spec 6.3; Dispatch wire 6.8),
-    /// raising a rollback alarm if a FREE view appears before the kept tombstone's deletion
-    /// bound, unless a service lost since settled it ([`Paykit::settled_before_a_loss`]);
+    /// raising a rollback alarm if a FREE view, or none, appears before the kept tombstone's
+    /// deletion bound, unless a service lost since settled it
+    /// ([`crate::state::SettledObligation::rolled_back`]);
     /// another open attempt is another wallet's; a pinned deadline other than this app's may
     /// already be paid, with no confirmation passing it. Otherwise the doubt,
     /// `earlier`'s with the claim's and a provider loss's for `request`, or its Billing Period
@@ -5244,62 +5293,30 @@ impl Paykit {
         by: Initiator,
     ) -> Result<(Option<ClaimView>, Vec<AttemptId>)> {
         const SETTLED_CLAIM_ROLLBACK: &str =
-            "Paykit spec 7.2: claim shown FREE while kept SETTLED evidence is within its retention";
-        // Snapshot both Paykit's durable settled-obligation mark and Dispatch's kept claim
-        // evidence before `read_claim` so a recreated FREE claim at step >= a kept proofless
-        // SETTLED tombstone view cannot overwrite it before we check it (Paykit spec 7.2, Kept
-        // proofs; Dispatch spec 6.3; Dispatch wire 6.8).
-        let kept_settled = self
+            "Paykit spec 7.2: claim shown FREE or missing within the retention of its SETTLED mark";
+        // The mark is kept from the client's evidence before the read, so a recreated FREE claim
+        // at step >= a kept proofless SETTLED tombstone view cannot overwrite that before it is
+        // checked (Paykit spec 7.2, Kept proofs; Dispatch spec 6.3; Dispatch wire 6.8).
+        self.keep_settled_mark(obligation, None).await?;
+        let settled = self
             .local_get::<crate::state::SettledObligation>(&key::settled_obligation(obligation))
             .await?;
-        let before_evidence = self.app.claim_evidence(obligation).await?;
-        let view = self.app.read_claim(obligation).await?.map(|read| read.view);
-        if let Some(view) = &view {
-            if view.status == ClaimStatus::Settled {
-                let fresh_evidence = self.app.claim_evidence(obligation).await?;
-                let settled = crate::state::SettledObligation::merge_opt(
-                    kept_settled,
-                    crate::state::SettledObligation::merge_opt(
-                        before_evidence
-                            .as_ref()
-                            .and_then(crate::state::SettledObligation::from_evidence),
-                        crate::state::SettledObligation::merge_opt(
-                            fresh_evidence
-                                .as_ref()
-                                .and_then(crate::state::SettledObligation::from_evidence),
-                            crate::state::SettledObligation::from_view(
-                                view,
-                                self.app.cursor().generation,
-                            ),
-                        ),
-                    ),
-                );
-                if let Some(settled) = settled {
-                    if kept_settled != Some(settled) {
-                        self.local_put(&key::settled_obligation(obligation), &settled)
-                            .await?;
-                    }
-                }
-                return Err(Refusal::AlreadyPaid.into());
-            }
+        let view = self.read_claim(obligation).await?.map(|read| read.view);
+        if view
+            .as_ref()
+            .is_some_and(|view| view.status == ClaimStatus::Settled)
+        {
+            return Err(Refusal::AlreadyPaid.into());
         }
-        let settled = crate::state::SettledObligation::merge_opt(
-            kept_settled,
-            before_evidence
-                .as_ref()
-                .and_then(crate::state::SettledObligation::from_evidence),
-        );
         if let Some(settled) = settled {
-            if kept_settled != Some(settled) {
-                self.local_put(&key::settled_obligation(obligation), &settled)
-                    .await?;
-            }
-            if view.is_some()
-                && !settled.deletable(self.service_time())
-                && !self
-                    .settled_before_a_loss(before_evidence.as_ref(), settled)
-                    .await?
-            {
+            // The mark says which service showed the claim SETTLED: a restore keeps it, and not
+            // the client's evidence.
+            if settled.rolled_back(
+                self.app.cursor().generation,
+                self.app.own_identity().body().recovery_from,
+                self.service_time(),
+                view.is_some(),
+            ) {
                 let alarm = self
                     .app
                     .raise_rollback(crate::protocol::BACKUP_NAME, SETTLED_CLAIM_ROLLBACK)
@@ -7421,6 +7438,9 @@ impl Paykit {
                 let key = self
                     .app
                     .record_key(&list_target(&list.payee, &list.app_id))?;
+                if entry.destination.single_use && self.lost_a_provider() {
+                    on_heap(|| self.read_list_before_attempt(key, &list, version, by)).await?;
+                }
                 conditions.push(self.list_condition(key, &list, version).await?);
                 entry.destination.single_use.then_some(list)
             }
@@ -7792,7 +7812,7 @@ impl Paykit {
             .map_err(may_not_attempt)?;
         let read_wall_ms = self.now();
         let read_instant = web_time::Instant::now();
-        let Some(claim_read) = self.app.read_claim(&entry.obligation).await? else {
+        let Some(claim_read) = self.read_claim(&entry.obligation).await? else {
             return Err(Refusal::MayBePaid {
                 reason: "Paykit spec 7.2: the staged attempt's claim is no longer present".into(),
                 doubt: None,
@@ -8075,7 +8095,7 @@ impl Paykit {
         if let Some(seen) = recent(self.service_time(), self.now()) {
             return Ok(seen);
         }
-        self.app.read_claim(obligation).await?;
+        self.read_claim(obligation).await?;
         self.service_time().ok_or_else(|| {
             Refusal::NotNow(crate::NotNowReason::NoServiceTime(
                 "Dispatch spec 10.1: no service time verified",
@@ -8941,7 +8961,7 @@ impl Paykit {
         let attempt_id = entry.attempt()?;
         let attempt = attempt_id.to_bytes();
         let target = ActivityTarget::payer(entry.natural_key.clone());
-        for _ in 0..OUTCOME_TRIES {
+        for tried in 0..OUTCOME_TRIES {
             // A batch kept from before may have been applied since: it finished the entry.
             // Read bound to its key and to the entry's claim: a value of another attempt or
             // claim at its key is a corrupt store, never this payment finished.
@@ -9075,7 +9095,10 @@ impl Paykit {
                 );
             }
             if step.is_some() {
-                batch = on_heap(|| self.executor_outcome(entry, paid, batch)).await?;
+                // The Allowance and its ledger as held at the first try, read again after a
+                // `409 conflict`. A repair has one try only, so it reads them.
+                let held = tried == 0 && !overwrite;
+                batch = on_heap(|| self.executor_outcome(entry, paid, held, batch)).await?;
                 // The ledger's read may have seen the payment made: no failure goes over it.
                 if !paid && self.paid_seen(&entry.attempt()?).await?.is_some() {
                     return Ok(Written::PaidSeen);
@@ -9438,7 +9461,7 @@ impl Paykit {
     /// claim doesn't hold the attempt.
     async fn attempt_state(&mut self, entry: &JournalEntry) -> Result<Option<(u64, Outcome)>> {
         let attempt = entry.attempt()?.to_bytes();
-        let Some(read) = self.app.read_claim(&entry.obligation).await? else {
+        let Some(read) = self.read_claim(&entry.obligation).await? else {
             return Ok(None);
         };
         Ok(read
@@ -10008,7 +10031,7 @@ impl Paykit {
                 // The wait is judged on the claim read now, as a renewed view would be
                 // (Paykit spec 7.2 step 1, "Waiting before the handoff").
                 let read_instant = web_time::Instant::now();
-                let claim = self.app.read_claim(&entry.obligation).await?;
+                let claim = self.read_claim(&entry.obligation).await?;
                 let attempt = entry.attempt()?.to_bytes();
                 let shown = claim.as_ref().and_then(|read| {
                     read.view
@@ -10953,7 +10976,7 @@ impl Paykit {
             // answered: their sum later never falls short of service time, the read's own
             // time included.
             let read_started = web_time::Instant::now();
-            let Some(claim) = self.app.read_claim(&entry.obligation).await? else {
+            let Some(claim) = self.read_claim(&entry.obligation).await? else {
                 return Ok(Some(PayOutcome::Uncertain { attempt_id }));
             };
             let read_at = (self.service_time().unwrap_or(0), read_started);
@@ -11209,17 +11232,7 @@ impl Paykit {
     /// no newer view of one clears it before the user confirms it (Paykit spec 6).
     async fn keep_divergence(&mut self, entry: &JournalEntry) -> Result<()> {
         let records = self.records_that_pause(entry)?;
-        self.keep_divergence_at(&records).await
-    }
-
-    /// [`Paykit::keep_divergence`], of `records`, one that the client has reported and no
-    /// receive has taken yet included ([`Paykit::take_waiting_reports`]).
-    async fn keep_divergence_at(&mut self, records: &[[u8; 32]]) -> Result<()> {
-        on_heap(|| self.take_waiting_reports(records)).await?;
-        for record in records {
-            on_heap(|| self.pause_at(record)).await?;
-        }
-        Ok(())
+        on_heap(|| self.pauses_at(&records)).await.map(|_| ())
     }
 
     async fn divergent_pauses(
@@ -11400,6 +11413,43 @@ impl Paykit {
         Ok(())
     }
 
+    /// Read the `payment_lists` record at `key` that an attempt to a single-use endpoint of
+    /// `list`, selected at `version`, writes over to mark the endpoint used, for an identity
+    /// that has lost a provider: as [`Paykit::read_period_before_attempt`] does a Billing
+    /// Period's records. An endpoint of a list the Dispatch no longer holds as selected, such
+    /// as one used or withdrawn since, isn't paid (Paykit spec 8.4).
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Divergent`]; [`PaykitError::Conflict`] for another list, or none, there now;
+    /// a read that fails. Nothing of the attempt is written.
+    async fn read_list_before_attempt(
+        &mut self,
+        key: [u8; 32],
+        list: &PaymentListRecord,
+        version: RecordVersion,
+        by: Initiator,
+    ) -> Result<()> {
+        let target = list_target(&list.payee, &list.app_id);
+        let read = on_heap(|| self.app.read_record_fresh(&target)).await;
+        let records = [key];
+        on_heap(|| self.refuse_payment_over(&records, by)).await?;
+        match read? {
+            RecordRead::Fresh(_) if self.holds_list_as_read(&key, list, version).await? => {
+                return Ok(())
+            }
+            RecordRead::Kept { reason, .. } => {
+                if let Some(error) = read_failure(&reason) {
+                    return Err(error);
+                }
+            }
+            _ => {}
+        }
+        Err(PaykitError::Conflict(
+            "Paykit spec 7.2: the payee's list changed while planning its payment".into(),
+        ))
+    }
+
     /// The one pass of the payer's own records before a handoff of `entry` (Paykit spec 14,
     /// "Payment checks"): each that applies is read from the Dispatch once, freshly, after the
     /// attempt's batch and any wait have ended and, for a first handoff, before `Paying` is
@@ -11447,13 +11497,13 @@ impl Paykit {
         if reads_records {
             records.extend(self.records_that_pause(entry)?);
         }
-        self.keep_divergence_at(&records).await?;
+        on_heap(|| self.pauses_at(&records)).await?;
         // Behind `dyn`: the reads nest deep, and the compiler limits how deep a future it
         // checks for `Send` may be.
         let read: BoxFuture<'_, Result<Option<FinalCheck>>> =
             on_heap(|| self.records_read_for_handoff(entry, by, kind, reads_records));
         let read = read.await;
-        let kept = self.keep_divergence_at(&records).await;
+        let kept = on_heap(|| self.pauses_at(&records)).await;
         let stop = read?;
         kept?;
         Ok(stop)
@@ -14706,6 +14756,39 @@ pub(crate) struct KeptSighting {
 /// An attempt is conditioned on the request record as its plan judged it, never on a version
 /// read since (Paykit spec 7.2 step 1, 8.1, 8.2 "Ending").
 #[cfg(test)]
+mod claim_read_tests {
+    /// The crate asks the client for claims in two places, [`super::Paykit::read_claim`] and
+    /// [`super::Paykit::read_claims`], which keep the SETTLED mark of what they show: no other
+    /// read can leave it out (Paykit spec 7.2, Kept proofs).
+    #[test]
+    fn test_claim_read_asks_the_client_only_where_the_settled_mark_is_kept() {
+        let of_the_client = [
+            concat!("app", ".read_claim"),
+            concat!("app_mut()", ".read_claim"),
+        ];
+        let mut found = Vec::new();
+        let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                // Without its white space, so a call over several lines is found too.
+                let text = std::fs::read_to_string(&path).unwrap();
+                let text: String = text.split_whitespace().collect();
+                for read in of_the_client {
+                    let name = path.file_name().unwrap().to_string_lossy();
+                    found.extend(text.matches(read).map(|_| name.to_string()));
+                }
+            }
+        }
+        assert_eq!(found, ["pay.rs", "pay.rs"]);
+    }
+}
+
+#[cfg(test)]
 mod judged_plan_tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
@@ -14789,7 +14872,7 @@ mod judged_plan_tests {
         async fn attempts(&mut self, start: u64) -> usize {
             let (payee, hash) = (self.request.payee, self.request.request_hash);
             let key = self.wallet.obligation(&payee, &hash, start);
-            let read = self.wallet.app.read_claim(&key).await.unwrap();
+            let read = self.wallet.read_claim(&key).await.unwrap();
             read.map_or(0, |read| read.view.attempts.len())
         }
     }
@@ -14888,7 +14971,7 @@ mod judged_plan_tests {
             assert_eq!(entry.stage, Stage::Attempted);
 
             let by = Self::BY;
-            let claim = r.wallet.app.read_claim(&entry.obligation).await.unwrap();
+            let claim = r.wallet.read_claim(&entry.obligation).await.unwrap();
             let carrier = entry.kept_carrier(&r.wallet.identity()).unwrap();
             let view = claim.unwrap().view;
             let payee = Box::pin(

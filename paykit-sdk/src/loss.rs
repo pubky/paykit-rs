@@ -585,15 +585,10 @@ pub(crate) fn continuous_history_for_list_in_cx(
     Ok(!boundary.uncertain(Some(list)))
 }
 
-/// The first generation after the newest of the provider losses that began the generations
-/// `known` and `recorded` and of the one that lost the generation `lost` (`recovery_from`).
-fn first_generation_after(
-    known: Option<u64>,
-    recorded: Option<u64>,
-    lost: Option<u64>,
-) -> Option<u64> {
-    let named = lost.map(|lost| lost.saturating_add(1));
-    known.max(recorded).max(named)
+/// The first generation after the newest of the provider loss that began the generation
+/// `recorded` and the one that lost the generation `lost` (`recovery_from`).
+fn first_generation_after(recorded: Option<u64>, lost: Option<u64>) -> Option<u64> {
+    recorded.max(lost.map(|lost| lost.saturating_add(1)))
 }
 
 impl Paykit {
@@ -772,17 +767,6 @@ impl Paykit {
         Ok(self.real_decisive_loss().await?.map(|loss| loss.boundary))
     }
 
-    /// The first generation of the history the followed service answers for: the one the
-    /// newest provider loss this app knows of began, kept and followed or not covered yet, as
-    /// [`Paykit::loss_state`] counts them. `None` where it knows of no loss.
-    pub(crate) async fn history_start(&self) -> Result<Option<u64>> {
-        Ok(first_generation_after(
-            self.settlement_loss().await?.map(|loss| loss.generation),
-            self.local_get::<u64>(key::LOSS_RECORDED).await?,
-            self.app.own_identity().body().recovery_from,
-        ))
-    }
-
     /// The Private Payment Lists from before the newest provider loss this app knows of. An
     /// unproved stretch of the chain alone makes none one of them: their records are the
     /// service's current ones. Every loss is named by the newest own `identity.json` or
@@ -790,7 +774,7 @@ impl Paykit {
     pub(crate) async fn lists_before_loss(&self) -> Result<ListsBeforeLoss> {
         let recorded = self.local_get::<u64>(key::LOSS_RECORDED).await?;
         let lost = self.app.own_identity().body().recovery_from;
-        let Some(start) = first_generation_after(None, recorded, lost) else {
+        let Some(start) = first_generation_after(recorded, lost) else {
             return Ok(ListsBeforeLoss::None);
         };
         Ok(match self.settlement_loss().await? {
@@ -990,13 +974,11 @@ mod tests {
 
     #[test]
     fn test_loss_history_starts_after_the_newest_loss_covered_or_not() {
-        assert_eq!(first_generation_after(None, None, None), None);
-        assert_eq!(first_generation_after(Some(3), None, Some(2)), Some(3));
-        // A newer loss than the one the app keeps a window of counts too: one recorded only,
-        // and one only the own `identity.json` names.
-        assert_eq!(first_generation_after(Some(3), Some(5), Some(2)), Some(5));
-        assert_eq!(first_generation_after(Some(3), Some(3), Some(4)), Some(5));
-        assert_eq!(first_generation_after(None, None, Some(1)), Some(2));
+        assert_eq!(first_generation_after(None, None), None);
+        // One recorded only, and one only the own `identity.json` names.
+        assert_eq!(first_generation_after(Some(5), Some(2)), Some(5));
+        assert_eq!(first_generation_after(Some(3), Some(4)), Some(5));
+        assert_eq!(first_generation_after(None, Some(1)), Some(2));
     }
 
     #[test]

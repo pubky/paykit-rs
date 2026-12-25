@@ -165,15 +165,16 @@ pub(crate) fn submitted<T>(result: std::result::Result<T, AppError>) -> Result<P
 /// 8.1, Stored entries). A Dispatch that doesn't answer, a wallet-wide stop and a failure that
 /// isn't the Dispatch's answer are the error (`receive::claim_read_after`).
 fn claim_read_for_write(
-    read: std::result::Result<Option<pubky_dispatch_core::claims::ClaimView>, AppError>,
+    read: Result<Option<pubky_dispatch_core::claims::ClaimView>>,
 ) -> Result<std::result::Result<DispatchClaim, Placed>> {
     match read {
         Ok(view) => Ok(Ok(DispatchClaim::Read(view))),
-        Err(error) => match crate::receive::claim_read_after(&error) {
+        Err(PaykitError::Client(error)) => match crate::receive::claim_read_after(&error) {
             crate::receive::ClaimReadAfter::Refused => Ok(Ok(DispatchClaim::Refused)),
             crate::receive::ClaimReadAfter::ReadAgain => Ok(Err(Placed::Not)),
             crate::receive::ClaimReadAfter::Error => Err(error.into()),
         },
+        Err(error) => Err(error),
     }
 }
 
@@ -2461,7 +2462,6 @@ impl Paykit {
             let mut view = failure_view(kept.clone(), None, service_time, &attempt_id);
             if matches!(view, FailureView::ReadDispatch) {
                 let read = self
-                    .app
                     .read_claim(&obligation)
                     .await
                     .map(|read| read.map(|read| read.view));
@@ -2741,7 +2741,7 @@ pub(crate) mod tests {
     fn test_stored_receipt_claim_read_decides_its_write() {
         use pubky_dispatch_core::http::ErrorCode;
         let answered = |code: ErrorCode| {
-            Err(AppError::Dispatch(
+            Err(PaykitError::Client(AppError::Dispatch(
                 pubky_dispatch_client::error::ClientError::Dispatch {
                     status: code.status(),
                     code,
@@ -2751,7 +2751,7 @@ pub(crate) mod tests {
                     retry_after: None,
                     head_present: false,
                 },
-            ))
+            )))
         };
         // A later read may pass: not written now, read again within the 30 days.
         assert_eq!(

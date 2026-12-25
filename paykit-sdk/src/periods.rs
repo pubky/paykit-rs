@@ -39,6 +39,7 @@ use pubky_dispatch_core::ops::{Condition, OpKind};
 use crate::activity::{ActivityTarget, Role};
 use crate::app_records::PublicAppFailure;
 use crate::destination::Clocks;
+use crate::divergent::Pause;
 use crate::error::{PaykitError, Refusal, Result};
 use crate::executor::AllowanceReservation;
 use crate::heap::on_heap;
@@ -53,7 +54,8 @@ use crate::receipts::{period_request_target, received_receipt, ReceivedReceipt};
 use crate::records::{conflict, KeptMessage, WrittenWith};
 use crate::requests::{
     accepted, cancelled, expiry_deadline, payment_ended, payment_history_lost, read_failure,
-    refuse_blocked_acceptance, rejected, request_of, MessageDelivery, RequestRef, SentMessage,
+    refuse_blocked_acceptance, rejected, request_of, says_nothing_now, MessageDelivery, RequestRef,
+    SentMessage,
 };
 
 /// How many times a payee's write of period details is built again after its record changed
@@ -940,14 +942,16 @@ impl Paykit {
             match self.app.read_record_fresh(&into.record_target()).await? {
                 RecordRead::Fresh(_)
                 | RecordRead::Kept {
-                    reason:
-                        KeptReason::NotFound | KeptReason::Older(_) | KeptReason::Overtaken { .. },
+                    reason: KeptReason::NotFound | KeptReason::Older(_),
                     ..
                 } => {}
                 RecordRead::Kept {
-                    reason: reason @ (KeptReason::Unreachable(_) | KeptReason::Inconclusive),
+                    reason:
+                        reason @ (KeptReason::Unreachable(_)
+                        | KeptReason::Inconclusive
+                        | KeptReason::Overtaken { .. }),
                     ..
-                } => return Err(read_failure(&reason).unwrap_or_else(period_record_unread)),
+                } => return Err(says_nothing_now(&reason)),
                 _ => return Err(period_record_unread()),
             }
             let held = self.app.shared_record(&self.activity_key(&into)?).await?;
@@ -1575,17 +1579,15 @@ impl Paykit {
             if let Some(refusal) = self.unjudged_message(&request.payee).await? {
                 return Err(refusal.into());
             }
-            for key in [record_key, period_record_key] {
-                if Box::pin(self.pause_at(&key)).await?.blocks_automatic() {
-                    return Err(self.divergent_refusal(key).await?);
-                }
+            let keys = [record_key, period_record_key];
+            let pauses = Box::pin(self.pauses_at(&keys)).await?;
+            if let Some(at) = pauses.into_iter().position(Pause::blocks_automatic) {
+                return Err(self.divergent_refusal(keys[at]).await?);
             }
         } else {
             // Both are read also past a deadline: what is seen divergent now stays paused.
-            let mut paused = false;
-            for key in [record_key, period_record_key] {
-                paused |= Box::pin(self.pause_at(&key)).await?.blocks_by_hand();
-            }
+            let pauses = Box::pin(self.pauses_at(&[record_key, period_record_key])).await?;
+            let paused = pauses.into_iter().any(Pause::blocks_by_hand);
             if paused && !late && !self.deadline_passed(deadline) {
                 Box::pin(self.refuse_unpayable_request(
                     &request.payee,
@@ -2148,10 +2150,7 @@ impl Paykit {
         let mut conditions = Vec::new();
         for listed in &record.attempted_periods {
             let claim_key = self.obligation(&request.payee, &request.request_hash, *listed);
-            let view = self
-                .read_claim_and_keep_mark(&claim_key)
-                .await?
-                .map(|read| read.view);
+            let view = self.read_claim(&claim_key).await?.map(|read| read.view);
             if let Some(step) = finished_step(view.as_ref()) {
                 finished.push(*listed);
                 conditions.push(Condition::ClaimStep { claim_key, step });

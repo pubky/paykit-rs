@@ -9,17 +9,20 @@
 //! app's or this app's own, is observed ([`observe`]), and each request record that counts is
 //! indexed by the window of [`WINDOW_MS`] its request's inbox acceptance falls in
 //! (`oc/<window>/<record key>`). A judgement at an acceptance time reads only the windows it
-//! can count, so a wallet's other records are never scanned. The index only shows that there
-//! is room: once it shows a count reached, each record it names in the windows judged is
-//! read again through the record the app holds, and one the app no longer holds, can't read,
-//! or that no longer counts is unindexed before the count is judged again. So an entry never
-//! refuses a request after its record is gone, after a provider loss included. A restore
-//! keeps none of the index, in place too, where the client clears the protocol's state before
-//! writing the layer; its listing, which comes before any request is judged (Paykit spec 8.1,
-//! "Records not listed yet"), observes every record again. The Allowances under which the
-//! user is the Allower are indexed the same way (`oa/<record key>`), and so are the payer
-//! Billing Period records, under their request's record key (`pb/<request record
-//! key>/<start>`), both read only once a count is reached.
+//! can count, so a wallet's other records are never scanned. A request the user paid or
+//! accepted ends the count of its sender's earlier ones too: the same observation keeps the
+//! latest acceptance time of such a request, one entry per sender (`op/<sender>`), read only
+//! once a count is reached. An absent entry says no such request is known, and an entry only
+//! ever makes room. The index only shows that there is room: once it shows a count reached,
+//! each record it names in the windows judged is read again through the record the app holds,
+//! and one the app no longer holds, can't read, or that no longer counts is unindexed before
+//! the count is judged again. So an entry never refuses a request after its record is gone,
+//! after a provider loss included. A restore keeps none of the index, in place too, where the
+//! client clears the protocol's state before writing the layer; its listing, which comes
+//! before any request is judged (Paykit spec 8.1, "Records not listed yet"), observes every
+//! record again. The Allowances under which the user is the Allower are indexed the same way
+//! (`oa/<record key>`), and so are the payer Billing Period records, under their request's
+//! record key (`pb/<request record key>/<start>`), both read only once a count is reached.
 //!
 //! The rule itself is [`judge`]; the receive step ([`step_admits`]) and a stored entry's later
 //! write ([`Paykit::admits_stored_request`]) gather what it reads from their own context.
@@ -43,7 +46,7 @@ use serde::{Deserialize, Serialize};
 use crate::activity::ActivityTarget;
 use crate::notices::KeptNotice;
 use crate::paykit::Paykit;
-use crate::protocol::{store_failure, view_failure};
+use crate::protocol::{step_failure, store_failure, view_failure};
 use crate::receive::{keep_local, Fail};
 use crate::state::{self, key, OwnBlockMark, StateKey};
 
@@ -112,6 +115,13 @@ impl AllowerOf {
     }
 }
 
+/// The index entry of a request record: its key, its request, and whether it counts.
+struct Indexed {
+    key: String,
+    request: Counted,
+    counts: bool,
+}
+
 /// The window of the index an acceptance time falls in.
 pub(crate) fn window_of(accepted_at_ms: u64) -> u64 {
     accepted_at_ms / WINDOW_MS
@@ -140,20 +150,34 @@ fn scan_prefixes(at: u64, service: Option<u64>) -> Vec<String> {
 /// (Paykit spec 8.1).
 pub(crate) fn counted(record: &ActivityRecord) -> Option<Counted> {
     let request = record.request.as_ref()?;
-    if record.request_hash.is_some() || record.proof.is_some() {
-        return None;
-    }
-    let accepted_by_user = record.response.as_ref().is_some_and(|response| {
-        matches!(response.body(), Body::PaymentRequestAcceptance(_))
-            && record.allowance_id.is_none()
-    });
-    if accepted_by_user {
+    if record.request_hash.is_some() || paid_or_accepted(record) {
         return None;
     }
     Some(Counted {
         sender: record.counterparty,
         accepted_at_ms: request.accepted_at()?,
     })
+}
+
+/// Whether a request record holds a proof, or an acceptance by the user: one under an
+/// Allowance names it (`allowance_id`) and doesn't show the user accepted. Such a request
+/// ends its own count and that of its sender's earlier requests (Paykit spec 8.1, "A sender
+/// the user pays").
+fn paid_or_accepted(record: &ActivityRecord) -> bool {
+    record.proof.is_some()
+        || (record.allowance_id.is_none()
+            && record.response.as_ref().is_some_and(|response| {
+                matches!(response.body(), Body::PaymentRequestAcceptance(_))
+            }))
+}
+
+/// Whether `entry` still counts beside `paid`, the acceptance time of the latest request of
+/// each sender the user paid or accepted: a request accepted no later than that one doesn't
+/// (Paykit spec 8.1, "A sender the user pays"). Both times are the inbox's own, so neither
+/// the sender nor a device clock moves them.
+fn counts_beside(entry: &Counted, paid: &BTreeMap<[u8; 32], u64>) -> bool {
+    paid.get(&entry.sender)
+        .is_none_or(|paid| entry.accepted_at_ms > *paid)
 }
 
 /// The counted requests of a judgement at `at`, by sender, leaving out the record being
@@ -514,23 +538,38 @@ pub(crate) fn observe(
             None => None,
         };
         // A replaced value indexed in another window leaves the old entry.
-        if let Some(Some((old, _))) = previous
+        if let Some(Some(old)) = previous
             .map(|v| request_entry(&own, &key_of, v, &record.key))
             .transpose()?
         {
-            if now.as_ref().is_none_or(|(key, _)| *key != old) {
+            if now.as_ref().is_none_or(|now| now.key != old.key) {
                 writes.push(LocalWrite::Delete {
-                    key: old.into_bytes(),
+                    key: old.key.into_bytes(),
                 });
             }
         }
-        if let Some((key, entry)) = now {
-            writes.push(match entry {
-                Some(entry) => state::local_put(&key, &entry).map_err(view_failure)?,
-                None => LocalWrite::Delete {
+        if let Some(Indexed {
+            key,
+            request,
+            counts,
+        }) = now
+        {
+            if counts {
+                writes.push(state::local_put(&key, &request).map_err(view_failure)?);
+            } else {
+                writes.push(LocalWrite::Delete {
                     key: key.into_bytes(),
-                },
-            });
+                });
+                // Records are observed in any order, a listing's by key, so the entry only
+                // goes up.
+                let paid = key::paid_sender(&request.sender);
+                let kept = state::cx_get::<u64>(cx, &paid).map_err(step_failure)?;
+                if kept.is_none_or(|kept| kept < request.accepted_at_ms) {
+                    writes.push(
+                        state::local_put(&paid, &request.accepted_at_ms).map_err(view_failure)?,
+                    );
+                }
+            }
         }
         // A payer Billing Period record is indexed under its request's record key, so the
         // limit reads the periods it shows attempted after the request record stops listing
@@ -576,15 +615,15 @@ pub(crate) fn observe(
     Ok(Vec::new())
 }
 
-/// The index key of the request record `record`, holding `value`, and its entry while it
-/// counts: `None` for a value that isn't a request record bound to that key, or whose
-/// request has no acceptance time, which never counts.
+/// The index entry of the request record `record`, holding `value`, and whether it counts:
+/// `None` for a value that isn't a request record bound to that key, or whose request has no
+/// acceptance time, which never counts.
 fn request_entry(
     own: &[u8; 32],
     key_of: &KeyOf<'_>,
     value: &[u8],
     record: &[u8; 32],
-) -> Result<Option<(String, Option<Counted>)>, StoreFailure> {
+) -> Result<Option<Indexed>, StoreFailure> {
     let Ok(activity) = ActivityRecord::read(value, own, ActivitySide::Payer) else {
         return Ok(None);
     };
@@ -601,10 +640,14 @@ fn request_entry(
     let Some(at) = request.accepted_at() else {
         return Ok(None);
     };
-    Ok(Some((
-        key::open_request(window_of(at), record),
-        counted(&activity),
-    )))
+    Ok(Some(Indexed {
+        key: key::open_request(window_of(at), record),
+        request: Counted {
+            sender: activity.counterparty,
+            accepted_at_ms: at,
+        },
+        counts: counted(&activity).is_some(),
+    }))
 }
 
 /// The index key of the payer Billing Period record at `record`, holding `value`: under the
@@ -717,7 +760,9 @@ fn held_counted(
     let Some(value) = held.content.value() else {
         return Ok(None);
     };
-    Ok(request_entry(own, key_of, value, record)?.and_then(|(_, counted)| counted))
+    Ok(request_entry(own, key_of, value, record)?
+        .filter(|entry| entry.counts)
+        .map(|entry| entry.request))
 }
 
 /// The Allowance held at `record` under which the user is the Allower, read again from the
@@ -794,11 +839,22 @@ pub(crate) fn step_admits(
         return Ok(true);
     }
     // A count is reached by the index: each record it names is read again, and one the app
-    // no longer holds, can't read or that no longer counts is unindexed.
+    // no longer holds, can't read or that no longer counts is unindexed. One its sender's
+    // later paid request covers never counts again, and is unindexed unread.
     let own = cx.identity();
+    let mut paid = BTreeMap::new();
+    for counted in Counts::of(&quick, at, record).senders() {
+        if let Some(latest) = state::cx_get::<u64>(cx, &key::paid_sender(counted))? {
+            paid.insert(*counted, latest);
+        }
+    }
     let mut confirmed = Vec::new();
     let mut unindexed = Vec::new();
-    for (name, held, _) in indexed {
+    for (name, held, entry) in indexed {
+        if !counts_beside(&entry, &paid) {
+            unindexed.push(name);
+            continue;
+        }
         let fresh = {
             let key_of = |target: &RecordTarget| cx.record_key(target);
             held_counted(&own, &key_of, cx.record_at(&held)?.as_ref(), &held)
@@ -1054,9 +1110,21 @@ impl Paykit {
         }
         let own = self.identity();
         let key_of = |target: &RecordTarget| self.app.record_key(target);
+        let mut paid = BTreeMap::new();
+        for counted in Counts::of(&quick, at, record).senders() {
+            if let Some(latest) = self.local_get::<u64>(&key::paid_sender(counted)).await? {
+                paid.insert(*counted, latest);
+            }
+        }
         let mut confirmed = Vec::new();
         let mut unindexed = Vec::new();
-        for (name, held, _) in indexed {
+        for (name, held, entry) in indexed {
+            if !counts_beside(&entry, &paid) {
+                unindexed.push(LocalWrite::Delete {
+                    key: name.into_bytes(),
+                });
+                continue;
+            }
             let record_held = self.app.shared_record(&held).await?;
             match held_counted(&own, &key_of, record_held.as_ref(), &held).map_err(store_error)? {
                 Some(entry) => confirmed.push((held, entry)),
@@ -1363,6 +1431,20 @@ mod tests {
         assert!(read.contains(&key::open_requests_in(window_of(at - WINDOW_MS + 1))));
         assert!(read.contains(&key::open_requests_in(window_of(at + WINDOW_MS))));
         assert!(!read.contains(&key::open_requests_in(window_of(at - 2 * WINDOW_MS))));
+    }
+
+    #[test]
+    fn test_open_requests_accepted_no_later_than_a_paid_one_never_counts() {
+        let paid = BTreeMap::from([([1; 32], AT)]);
+        let entry = |sender, accepted_at_ms| Counted {
+            sender,
+            accepted_at_ms,
+        };
+        assert!(!counts_beside(&entry([1; 32], AT - 1), &paid));
+        assert!(!counts_beside(&entry([1; 32], AT), &paid));
+        assert!(counts_beside(&entry([1; 32], AT + 1), &paid));
+        // Another sender's requests, none of which was paid, count.
+        assert!(counts_beside(&entry([2; 32], AT - 1), &paid));
     }
 
     fn request(party: &Party, to: &Party, accepted_at: Option<u64>) -> StoredMessage {

@@ -4,6 +4,7 @@ mod after_loss;
 mod cancelled;
 mod ending;
 mod enrolled;
+mod held_copies;
 mod own_lookups;
 mod pending;
 mod receive_read;
