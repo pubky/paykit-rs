@@ -1305,7 +1305,7 @@ impl Paykit {
     /// read of this load got a feed page: it lists before that page, so later reads don't
     /// ask the store.
     pub(crate) async fn first_listing_owed(&self) -> Result<Option<ListedUnder>> {
-        let owed = !self.feed_reads().first_read_done && self.app.listing_owed().await?;
+        let owed = !self.feed_reads().page_read && self.app.listing_owed().await?;
         Ok(owed.then(|| self.listed_under()))
     }
 
