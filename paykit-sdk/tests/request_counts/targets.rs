@@ -719,9 +719,9 @@ const PAY_LATER_PERIOD_BY_HAND: Row = Row {
     target: PAY_PERIOD_UNDER_ALLOWANCE.target,
 };
 
-/// As [`PAY_LATER_PERIOD_BY_HAND`], for a period old enough that its record may have been moved
-/// to the Homeserver, by a wallet whose feed is behind: one more read, of the history record,
-/// tells whether any was (Paykit spec 6.1, "Not here").
+/// As [`PAY_LATER_PERIOD_BY_HAND`], for a period old enough that its record could have been moved
+/// to the Homeserver. No read more: the request's record doesn't note the period, so it wasn't
+/// (Paykit spec 6.1, "Not here").
 const PAY_OLD_PERIOD_BY_HAND: Row = Row {
     action: "pay_old_period_by_hand",
     cite: "Paykit spec 14, Payment checks; 6.1",
