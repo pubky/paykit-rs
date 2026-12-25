@@ -22,7 +22,7 @@ use super::payee::{credits, credits_no_more};
 use super::payer::renew_shop;
 use super::{
     a_month_on, day_0, doubt, idle, idle_at, payments, read, wallet_at, works, Folder, NoFolder,
-    MONTH_MS,
+    Sent, MONTH_MS,
 };
 use crate::common::{FinishRestore, World};
 use crate::credit_once::selling;
@@ -154,6 +154,41 @@ async fn test_history_loss_moved_period_is_never_paid_again() {
     let refused = by_hand.unwrap_err().refusal().cloned();
     assert_eq!(refused, Some(Refusal::AlreadyPaid));
     assert_eq!(payments(&w), 1);
+}
+
+/// The same, but the Homeserver was set back as well, to an index from before January moved, or to
+/// nothing. The user sees that January may be paid, before and after the tablet read the folder.
+#[tokio::test]
+async fn test_history_loss_folder_set_back_leaves_a_paid_period_in_doubt() {
+    for older_index in [true, false] {
+        let (w, mut shop, mut wallet) = day_0().await;
+        let mut tablet = w.wallet("tablet").await;
+        let (request, _) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
+        read(&mut tablet).await;
+        let paid = by_policy(&mut wallet, &request, january()).await;
+        assert!(matches!(paid, Ok(PayOutcome::Paid { .. })), "{paid:?}");
+        let other = Sent::new(&w, "other", Some(w.clock.now_ms() + DAY_MS));
+        other.comes_to(&w, &mut wallet).await;
+        let mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
+        w.clock.set_ms(january().ends_at + MOVES_AFTER_MS);
+        mover.run(&[other.payer_record(&mover)]);
+        let before = mover.root().filter(|_| older_index);
+        mover.run(&[record(&mover, &request, january())]);
+        mover.set_back(before);
+        drop(wallet);
+        declare_loss(&w);
+        follow_loss(&mut tablet).await;
+        for _ in 0..2 {
+            let itself = by_policy(&mut tablet, &request, january()).await;
+            assert!(itself.is_err(), "{itself:?}");
+            let options = PayOptions::default();
+            let by_hand = by_user(&*w.homeserver, &mut tablet, &request, january(), options);
+            let seen = doubt_of(&by_hand.await);
+            assert!(seen.before_loss.is_some(), "{older_index}");
+            idle(&w, &mut tablet).await;
+        }
+        assert_eq!(payments(&w), 1);
+    }
 }
 
 /// Nobody paid January, which has no deadline. Where no index lists it the user pays it with no

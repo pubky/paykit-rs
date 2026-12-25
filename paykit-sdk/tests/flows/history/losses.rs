@@ -13,7 +13,7 @@ use pubky_dispatch_client::testing::ScriptedDispatch;
 use pubky_dispatch_core::message::MessagePlaintext;
 use pubky_dispatch_core::records::{RemovedApp, DAY_MS};
 
-use super::format::Side;
+use super::format::{Kind, Name, Side};
 use super::mover::{Mover, MOVES_AFTER_MS};
 use super::payee::{credits, credits_no_more, shown, Sale};
 use super::{
@@ -73,6 +73,8 @@ struct Paid {
     tablet: Paykit,
     mover: Mover,
     sent: Sent,
+    /// The index before that move, if there was one.
+    before: Option<Name>,
 }
 
 /// `known`: an earlier record moved before the tablet went off, so it has a history record.
@@ -92,6 +94,7 @@ async fn paid(known: bool) -> Paid {
     read(&mut tablet).await;
     by_hand(&w, &mut wallet, &sent.request).await.unwrap();
     w.clock.advance_ms(MONTH_MS);
+    let before = mover.root();
     mover.run(&[sent.payer_record(&mover)]);
     read(&mut wallet).await;
     Paid {
@@ -100,6 +103,7 @@ async fn paid(known: bool) -> Paid {
         tablet,
         mover,
         sent,
+        before,
     }
 }
 
@@ -155,6 +159,90 @@ async fn test_history_loss_with_no_app_left_forgets_no_payment() {
     let mut later = joins(&w, &next, "later", paying()).await;
     comes_after_the_loss(&w, &next, "shop", &mut later, &sent.plaintext).await;
     pays_nothing(&w, &mut later, &sent).await;
+}
+
+/// What the user's Homeserver has after it was set back as well.
+#[derive(Clone, Copy, Debug)]
+enum SetBack {
+    /// Nothing.
+    Nothing,
+    /// An index from before the last move.
+    Older,
+    /// The files of the last move, with no root that leads to them.
+    NoRoot,
+}
+
+/// The Homeserver was set back as well, and nothing there says any more that the request moved.
+/// That doesn't make it unpaid: the loss's doubt stays, for the tablet's older copy, and for a
+/// wallet that joins after the loss and gets the request again.
+#[tokio::test]
+async fn test_history_loss_folder_set_back_leaves_a_paid_request_in_doubt() {
+    for set_back in [SetBack::Nothing, SetBack::Older, SetBack::NoRoot] {
+        for has_copy in [true, false] {
+            let Paid {
+                w,
+                wallet,
+                tablet,
+                mover,
+                sent,
+                before,
+            } = paid(matches!(set_back, SetBack::Older)).await;
+            drop(wallet);
+            match set_back {
+                SetBack::Nothing | SetBack::Older => mover.set_back(before),
+                SetBack::NoRoot => mover.lose(Kind::Root, &mover.root().unwrap()),
+            }
+            let paid_before = payments(&w);
+            let next = declare_loss(&w);
+            let mut app = tablet;
+            if has_copy {
+                follow_loss(&mut app).await;
+            } else {
+                app = joins(&w, &next, "later", paying()).await;
+                comes_after_the_loss(&w, &next, "shop", &mut app, &sent.plaintext).await;
+            }
+            // Before it read the folder, and after.
+            for _ in 0..2 {
+                assert!(!pays_by_itself(&mut app, &sent.request).await);
+                let seen = doubt(by_hand(&w, &mut app, &sent.request).await);
+                assert!(seen.before_loss.is_some(), "{set_back:?} {has_copy}");
+                idle(&w, &mut app).await;
+            }
+            assert_eq!(payments(&w), paid_before);
+        }
+    }
+}
+
+/// The same for alice's shop. Bob's payment was credited, and its record moved. The tablet has the
+/// request as unpaid, and gets the proof again: it credits it only where its user says so.
+#[tokio::test]
+async fn test_history_loss_folder_set_back_credits_no_proof_by_itself() {
+    let w = World::new();
+    let mut shop = w.join(&w.alice, "shop", selling()).await;
+    let mut tablet = w.join(&w.alice, "tablet", selling()).await;
+    let _wallet = w.join(&w.bob, "wallet", paying()).await;
+    let mover = Mover::join(&w, &w.alice, "mover", Side::Payee(None), &shop);
+    let sale = Sale::new(&w, &mut shop).await;
+    read(&mut tablet).await;
+    let record = sale.record(&mover);
+    let proof = sale.paid(&w, &shop, 1).await;
+    w.deliver(&w.bob, "wallet", &w.alice, &[shop.app_id()], &proof);
+    read(&mut shop).await;
+    credits(&mut shop, &record.0).await;
+    w.clock.advance_ms(MONTH_MS);
+    mover.run(&[record]);
+    drop(shop);
+    mover.set_back(None);
+    let next = declare_loss(&w);
+    follow_loss(&mut tablet).await;
+    comes_after_the_loss(&w, &next, "wallet", &mut tablet, &proof).await;
+    for _ in 0..2 {
+        let credited = tablet.confirm_payment(&record.0).await;
+        let refused = credited.unwrap_err().refusal().cloned();
+        assert_eq!(refused, Some(Refusal::MaybeCredited));
+        assert_eq!(shown(&tablet).await[&record.0], PayeeStatus::ProofReceived);
+        idle(&w, &mut tablet).await;
+    }
 }
 
 /// The history record that comes back names an index from before the request moved: every root
@@ -288,6 +376,7 @@ async fn test_history_loss_history_record_of_a_replaced_app_still_counts() {
         tablet,
         mover,
         sent,
+        ..
     } = paid(false).await;
     drop(tablet);
     w.clock.advance_ms(DAY_MS);

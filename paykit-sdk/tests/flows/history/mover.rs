@@ -470,6 +470,29 @@ impl Mover {
             .remove(self.own, &self.side.path(kind, name));
     }
 
+    /// The Homeserver is set back to when the index was `to`, or to when there was none: what the
+    /// current one has beyond it is gone.
+    pub(super) fn set_back(&self, to: Option<Name>) {
+        let now = self.root().unwrap();
+        let (pages, files) = to.map_or_else(Default::default, |root| self.index_at(&root));
+        let (pages_now, files_now) = self.index_at(&now);
+        self.lose(Kind::Root, &now);
+        for page in pages_now.iter().filter(|page| !pages.contains(page)) {
+            self.lose(Kind::Page, page);
+        }
+        for file in files_now.iter().filter(|file| !files.contains(file)) {
+            self.lose(Kind::Records, file);
+        }
+    }
+
+    /// The pages of the index at `root`, and the files they name.
+    fn index_at(&self, root: &Name) -> (Vec<Name>, Vec<Name>) {
+        let pages = self.pages(root);
+        let listed = pages.iter().flat_map(|page| self.listed(page));
+        let files = listed.map(|listed| listed.file).collect();
+        (pages, files)
+    }
+
     /// The plaintext of the file `name`, `None` where it isn't there or isn't what it is named.
     fn read(&self, kind: Kind, name: &Name) -> Option<Vec<u8>> {
         let path = self.side.path(kind, name);
