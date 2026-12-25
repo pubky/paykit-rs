@@ -108,11 +108,17 @@ jobs:
         with:
           gradle-version: "9.9.0"
           cache-disabled: true
+      - name: Set up Android NDK
+        id: setup-ndk
+        uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1.6.0
+        with:
+          ndk-version: r28c
       - name: Build the release AAR
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: |
           set -eu
-          # The runner image's own Android SDK and NDK, as the Kotlin host job uses them.
-          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_ROOT}"
           cargo install cargo-ndk --version 4.1.2 --locked
           paykit-ffi/build_android.sh
       - name: Publish to GitHub Packages
