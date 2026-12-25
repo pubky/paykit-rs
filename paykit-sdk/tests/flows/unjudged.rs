@@ -9,8 +9,9 @@ use paykit_sdk::{
     AllowanceStatus, AppScopes, HeldForUserReason, NotNowReason, PayOptions, PayOutcome, Paykit,
     PaykitError, Refusal, RequestRef, RequestStatus,
 };
-use pubky_dispatch_client::app::{AppEvent, ParkReason, UserConfirmed};
+use pubky_dispatch_client::app::{AppError, AppEvent, ParkReason, UserConfirmed};
 use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_client::error::StoreError;
 use pubky_dispatch_client::store::{client_namespace, StateStore, WriteBatch};
 use serde_json::{json, Value};
 
@@ -575,6 +576,39 @@ async fn test_unjudged_cancellation_refuses_a_payment_by_hand_that_can_judge_it(
             assert_eq!(view.status, RequestStatus::Cancelled, "{case}");
         }
     }
+}
+
+#[tokio::test]
+async fn test_unjudged_messages_a_payment_read_are_told_after_a_later_step_failed() {
+    // Before the user's payment the wallet reads bob's messages, and its store then fails a
+    // step after the read. The payment ends with that, and the next receive tells of the
+    // messages once.
+    let mut s = Setup::new().await;
+    let (request, sale) = s.one_time("1").await;
+    s.receive().await;
+    s.cancel(&sale).await;
+    s.receive_unjudged().await;
+    s.store.fail_next_scan(b"se/");
+    let error = Pays::RequestByHand.pay(&mut s, &request).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            PaykitError::Client(AppError::Store(StoreError::Unavailable))
+        ),
+        "{error:?}"
+    );
+    assert!(!s.waits().await);
+    let mut told = 0;
+    for _ in 0..2 {
+        let events = s.wallet.receive(None).await.unwrap().report.events;
+        let cancellation = |event: &&AppEvent| {
+            matches!(event, AppEvent::MessageReceived { kind, .. }
+                if kind == "paykit.payment_request_cancellation")
+        };
+        told += events.iter().filter(cancellation).count();
+    }
+    assert_eq!(told, 1);
+    assert!(s.nothing_paid().await);
 }
 
 #[tokio::test]
