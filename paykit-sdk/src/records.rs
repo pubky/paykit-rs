@@ -621,8 +621,12 @@ impl Paykit {
         let placed = if reflect_only {
             activity::reflect(&mut record, &stored)
         } else {
-            activity::place(&mut record, role, stored)
+            activity::place(&mut record, role, stored.clone())
         };
+        if activity::shows_duplicate_payment(target, &record, &stored) {
+            let subject = crate::SettlementSubject::DuplicateProof { record: key };
+            Box::pin(self.raise_settlement_notice(subject, counterparty)).await?;
+        }
         if !placed {
             return Ok(None);
         }
@@ -1546,7 +1550,7 @@ mod own_message_tests {
         assert!(
             withdrawal.contains(".queue_signed_with(crate::protocol::BACKUP_NAME, signed, &local)")
         );
-        let answer = body(allowances, "answer_allowance");
+        let answer = body(allowances, "record_users_end");
         assert!(answer.contains("self.own_copy(&signed)"));
         assert!(answer.contains("let mut queue = vec![signed];"));
         assert!(answer.contains(".submit_with_record(&target, &next, queue, locals, None)"));

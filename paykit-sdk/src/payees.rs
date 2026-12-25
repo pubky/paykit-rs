@@ -32,7 +32,7 @@ use pubky_dispatch_core::records::app_record_path;
 
 use crate::activity::ActivityTarget;
 use crate::app_records::{PublicRead, RecordReads};
-use crate::destination::{not_taken, Confirmation, Need, IDENTITY_GRACE_MS};
+use crate::destination::{not_taken, Carrier, Confirmation, Need, IDENTITY_GRACE_MS};
 use crate::error::{PaykitError, Refusal, Result};
 use crate::heap::on_heap;
 use crate::pay::{stops_resume, PayOptions, PaymentMode};
@@ -456,14 +456,18 @@ impl Paykit {
         if self.payee_turn_open().is_none() {
             return Ok(());
         }
-        self.look_up_for_payment(payee, own_endpoints, destination, options, by)
+        let look_up = self
+            .payment_look_up(payee, own_endpoints, destination, options, by)
             .await?;
+        if let Some((wanted, confirmed)) = look_up {
+            let _ = self.payee_identity_with(wanted, confirmed).await?;
+        }
         Ok(())
     }
 
-    /// Whether a payment for a request or a Billing Period the user starts first has
-    /// [`Paykit::judge_before_payment`] judge a waiting message of `payee`, which may cancel
-    /// what is paid, and is then planned anew (Paykit spec 8.1, "Messages not judged yet"). The
+    /// Whether a payment the user starts first has [`Paykit::judge_before_payment`] judge a
+    /// waiting message of `payee`, which may cancel what is paid or replace the list it is
+    /// paid from, and is then planned anew (Paykit spec 8.1, "Messages not judged yet"). The
     /// payee is then looked up here as the payment does anyway, so that the judging can go by
     /// the answer. With nothing of theirs waiting, no request is made.
     ///
@@ -476,10 +480,50 @@ impl Paykit {
         destination: Option<&RequestDestination>,
         options: &PayOptions,
     ) -> Result<Option<Judging>> {
-        let earlier = self.judged(payee);
-        if earlier == Judged::AfterLookUp || !self.has_unjudged_message_from(payee).await? {
+        if !self.may_judge(payee).await? {
             return Ok(None);
         }
+        let look_up = self
+            .payment_look_up(payee, own_endpoints, destination, options, Initiator::User)
+            .await?;
+        self.judges_after(payee, look_up).await
+    }
+
+    /// [`Paykit::judges_first`] for an attempt of the user's to `payee` that waits before its
+    /// handoff: its look-up is the one the checks before the handoff make of `carrier`.
+    pub(crate) async fn judges_before_handoff(
+        &mut self,
+        payee: &[u8; 32],
+        carrier: &Carrier,
+        confirmed: Option<Confirmation>,
+    ) -> Result<Option<Judging>> {
+        if !self.may_judge(payee).await? {
+            return Ok(None);
+        }
+        let wanted = Wanted {
+            payee: *payee,
+            need: Need::of(carrier),
+            by: Initiator::User,
+            records: Records::None,
+        };
+        self.judges_after(payee, Some((wanted, confirmed))).await
+    }
+
+    /// Whether a message of `payee` waits that the payment under way hasn't judged after its
+    /// look-up of them.
+    async fn may_judge(&mut self, payee: &[u8; 32]) -> Result<bool> {
+        Ok(self.judged(payee) != Judged::AfterLookUp
+            && self.has_message_holding_payments(payee).await?)
+    }
+
+    /// Make the payment's `look_up` of `payee`, if it makes one, for the judging to go by.
+    /// `None` when the payment judged as much already.
+    async fn judges_after(
+        &mut self,
+        payee: &[u8; 32],
+        look_up: Option<(Wanted, Option<Confirmation>)>,
+    ) -> Result<Option<Judging>> {
+        let earlier = self.judged(payee);
         let mark = match self
             .judging(payee)
             .and_then(|judging| judging.mark.upgrade())
@@ -496,13 +540,12 @@ impl Paykit {
                 mark
             }
         };
-        let looked_up = self
-            .look_up_for_payment(payee, own_endpoints, destination, options, Initiator::User)
-            .await?;
-        let now = if looked_up {
-            Judged::AfterLookUp
-        } else {
-            Judged::WithoutLookUp
+        let now = match look_up {
+            Some((wanted, confirmed)) => {
+                let _ = self.payee_identity_with(wanted, confirmed).await?;
+                Judged::AfterLookUp
+            }
+            None => Judged::WithoutLookUp,
         };
         if now == earlier {
             return Ok(None);
@@ -526,15 +569,16 @@ impl Paykit {
         }
     }
 
-    /// Whether the payment looks `payee` up, which was done then, with or without an answer.
-    async fn look_up_for_payment(
-        &mut self,
+    /// The look-up of `payee` a payment with `options` makes, and the user's confirmation it
+    /// goes by. `None` when it makes none.
+    async fn payment_look_up(
+        &self,
         payee: &[u8; 32],
         own_endpoints: bool,
         destination: Option<&RequestDestination>,
         options: &PayOptions,
         by: Initiator,
-    ) -> Result<bool> {
+    ) -> Result<Option<(Wanted, Option<Confirmation>)>> {
         let app = match destination {
             Some(RequestDestination::RequiredApp(app)) => Some(*app),
             _ => options.list_app,
@@ -546,7 +590,7 @@ impl Paykit {
             (Need::FreshCopy, Records::None)
         };
         if !public && !own_endpoints && !self.holds_a_list_of(payee).await? {
-            return Ok(false);
+            return Ok(None);
         }
         let wanted = Wanted {
             payee: *payee,
@@ -555,10 +599,7 @@ impl Paykit {
             records,
         };
         let confirmed = options.unconfirmed_identity_confirmed;
-        let _ = self
-            .payee_identity_with(wanted, confirmed.map(Confirmation::any))
-            .await?;
-        Ok(true)
+        Ok(Some((wanted, confirmed.map(Confirmation::any))))
     }
 
     /// Look up what the payment of `request`, of its Billing Period `period`, or without a

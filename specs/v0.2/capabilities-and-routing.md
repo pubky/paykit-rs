@@ -729,7 +729,8 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
        disputed record with a contract, as above, and `Unavailable` on any other. It never answers
        `Ok(None)` or `RailError::Refused` there: the attempt stays open. A resume keeps the entry
        for later and finishes the rest; a reconcile that asks about an attempt outside the journal
-       stops with the error and runs again later.
+       keeps that attempt in doubt, shown as one that may already be paid, asks about it again at
+       a later resume, and finishes the rest.
      - **Reverse:** `Paid` once the claim transaction output paying the payee's exact address and
        amount has 6 confirmations, the depth at which the swap's own claim writes `done`
        (swap spec Section 6), so a reorg can't undo a settlement Paykit already marked

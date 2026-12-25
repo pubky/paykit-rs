@@ -318,7 +318,10 @@ function cppKeywordNames(source) {
 // nothing, and loading the package throws. This step makes the C++ read the
 // key TypeScript writes: it escapes the keywords below in the
 // `getProperty(rt, "...")` form ubrn writes, and refuses the bindings if a
-// keyword is a string literal in any other form.
+// keyword is a string literal in any other form. ubrn formats the C++ with
+// clang-format where it is installed, which breaks a long literal, such as a
+// function's exported name, into pieces that C++ joins. So a piece is judged
+// as part of its whole literal, never as a key of its own.
 const TS_KEYWORDS = new Set(
   `break case catch class const continue debugger default delete do else enum
   export extends false finally for function if import in instanceof new null
@@ -328,14 +331,20 @@ const TS_KEYWORDS = new Set(
   )
 );
 const PROPERTY_LOOKUP = 'getProperty(rt, ';
+const STRING = String.raw`"(?:\\.|[^"\\\n])*"`;
+const PIECES_OR_NOT_CODE = new RegExp(
+  String.raw`${STRING}(?:\s+${STRING})+|${NOT_CODE.source}`,
+  'g'
+);
 
 function cppPropertyKeys(source) {
-  return source.replace(NOT_CODE, (text, index) => {
-    const key = /^"(\w+)"$/.exec(text)?.[1];
+  return source.replace(PIECES_OR_NOT_CODE, (text, index) => {
+    const joined = text.replace(/"\s+"/g, '');
+    const key = /^"(\w+)"$/.exec(joined)?.[1];
     if (key === undefined || !TS_KEYWORDS.has(key)) {
       return text;
     }
-    if (!source.slice(0, index).endsWith(PROPERTY_LOOKUP)) {
+    if (text !== joined || !source.slice(0, index).endsWith(PROPERTY_LOOKUP)) {
       throw new Error(
         `TypeScript keyword "${key}" outside a property lookup at line ${lineAt(source, index)}`
       );

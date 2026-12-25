@@ -74,7 +74,8 @@ internal suspend fun checkPeriods(fixture: CheckoutFixture, wallet: NativeWallet
     }
     val acceptance = wallet.acceptSubscription(id, null)
     check(java.util.UUID.fromString(acceptance.msgId).version() == 4)
-    check(acceptance.delivery is MessageDelivery.Accepted && wallet.messageDelivery(acceptance.msgId) == acceptance.delivery)
+    check(acceptance.delivery == MessageDelivery.Queued(tries = 0uL, lastError = null))
+    check(wallet.messageDeliveryAfterTry(acceptance.msgId) is MessageDelivery.Accepted)
     check(wallet.recurringRequests().entries.single { it.id.requestHash.contentEquals(id.requestHash) }.status ==
         RecurringRequestStatus.SUBSCRIBED)
     try {
@@ -108,4 +109,14 @@ private suspend fun checkPeriodPayment(wallet: NativeWallet, id: RequestId, peri
     val paid = wallet.payPeriod(id, period, approved)
     check((paid.decision as PaymentDecision.Outcome).outcome is PaymentOutcome.Paid)
     check(method.calls.get() == calls + 1)
+    // The next period is shown before it starts only for a user who chose to pay it early.
+    val next = BillingPeriod(period.endsAt, period.endsAt + 86_400_000uL)
+    try {
+        wallet.periodDestinationPreview(id, next, options)
+        error("showed a period that hasn't started")
+    } catch (error: WalletException.NeedsUser) {
+        error.failure.use { check(it.code() == "period_not_started") }
+    }
+    val early = wallet.periodDestinationPreview(id, next, options.copy(earlyPaymentConfirmed = true)).single()
+    check(early.payload == "lnbc1checkout")
 }

@@ -10,17 +10,6 @@ use paykit_lib::{
 use pubky_dispatch_client::app::Publication;
 use pubky_dispatch_signer::UserConfirmed;
 
-/// Wait until `count` requests are held back on their way.
-async fn held_back(world: &World, count: usize) {
-    soon(async {
-        while world.held_back_now() < count {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await;
-    assert_eq!(world.held_back_now(), count);
-}
-
 /// `seller` offers a public endpoint.
 async fn offers_publicly(seller: &mut Paykit) -> TestResult {
     let identifier = PaymentEndpointIdentifier::new("btc-lightning-bolt11")?;
@@ -91,7 +80,8 @@ async fn subscribed(
         .with_recurrence(schedule);
     let request = Box::pin(received_request(seller, wallet, draft)).await?;
     let accepted = wallet.accept_subscription(request.clone(), Some(AcceptOptions::default()));
-    soon(Box::pin(accepted)).await?;
+    let accepted = soon(Box::pin(accepted)).await?;
+    soon(delivered(wallet, accepted.msg_id)).await?;
     Ok((request, PeriodRef::from(first).into()))
 }
 
