@@ -1262,7 +1262,8 @@ impl Stored for crate::restore_held::HeldPass {
 impl sealed::Sealed for bool {}
 
 /// A mark, which every writer sets `true`; a taken event's is `false` while the host isn't
-/// shown the event (`Paykit::shown_events`).
+/// shown the event (`Paykit::shown_events`), and an approval of automatic payments is once
+/// its user took it back (`Paykit::take_back_execution_approval`).
 impl Stored for bool {
     fn bind(&self, _: &str, family: &StateKey, _: &Binder<'_>) -> Result<()> {
         match family {
@@ -1275,7 +1276,6 @@ impl Stored for bool {
             | StateKey::HoldConfirmed { .. }
             | StateKey::HoldConfirmedBefore { .. }
             | StateKey::RestoreConsent(_)
-            | StateKey::ExecutionApproval { .. }
             | StateKey::RestoreApproval(_)
             | StateKey::NotPaidBeforeLoss(_)
             | StateKey::SubscriptionConfirmed(_)
@@ -1290,7 +1290,7 @@ impl Stored for bool {
             {
                 Ok(())
             }
-            StateKey::Taken(_) => Ok(()),
+            StateKey::Taken(_) | StateKey::ExecutionApproval { .. } => Ok(()),
             _ => corrupt(),
         }
     }
@@ -3004,6 +3004,7 @@ impl Stored for crate::allowances::PreparedPendingReply {
         let StateKey::PendingReply {
             record,
             reply: hash,
+            application,
         } = family
         else {
             return corrupt();
@@ -3025,6 +3026,7 @@ impl Stored for crate::allowances::PreparedPendingReply {
         }
         if self.source.record_version().is_none()
             || reply.hash() != *hash
+            || self.application != *application
             || !self.seals.last().is_some_and(|s| s.looks_like_delete())
             || !self.seals.iter().enumerate().all(|(index, s)| {
                 let valid = s
@@ -3414,8 +3416,17 @@ pub(crate) mod key {
         format!("{PENDING_REPLIES}{}/", b64(record))
     }
 
-    pub(crate) fn pending_reply(record: &[u8; 32], reply: &[u8; 32]) -> String {
-        format!("{}{}", pending_replies(record), b64(reply))
+    pub(crate) fn pending_reply(
+        record: &[u8; 32],
+        reply: &[u8; 32],
+        application: &[u8; 32],
+    ) -> String {
+        format!(
+            "{}{}/{}",
+            pending_replies(record),
+            b64(reply),
+            b64(application)
+        )
     }
 
     pub(crate) fn applied_reply(hash: &[u8; 32]) -> String {
@@ -3775,7 +3786,8 @@ pub(crate) mod key {
     }
 
     /// `xa/<record key>/<hold identifier>`: the user approved automatic execution of the
-    /// Allowance at `record_key` under that hold (`he`), or `none` before any hold.
+    /// Allowance at `record_key` under that hold (`he`), or `none` before any hold; `false`
+    /// once they rejected or withdrew its proposal after that.
     pub(crate) fn execution_approval(
         record_key: &[u8; 32],
         hold: Option<&crate::hold::HoldEpoch>,
@@ -4314,10 +4326,12 @@ pub(crate) enum StateKey {
     PendingConflict([u8; 32]),
     /// A bounded unresolved conflict at a permanent or pending Allowance key.
     AllowanceEvidence([u8; 32]),
-    /// An original reply prepared for this canonical Allowance key.
+    /// An original reply prepared for this canonical Allowance key, under the commitment of
+    /// its prepared writes.
     PendingReply {
         record: [u8; 32],
         reply: [u8; 32],
+        application: [u8; 32],
     },
     /// A signed reply whose exact proposal deletion was applied.
     AppliedReply([u8; 32]),
@@ -4619,10 +4633,12 @@ impl StateKey {
                     "ax" => Self::AllowanceEvidence(b64_32(rest)?),
                     "pc" => Self::PendingConflict(b64_32(rest)?),
                     "ap" => {
-                        let (record, reply) = rest.split_once('/')?;
+                        let (record, rest) = rest.split_once('/')?;
+                        let (reply, application) = rest.split_once('/')?;
                         Self::PendingReply {
                             record: b64_32(record)?,
                             reply: b64_32(reply)?,
+                            application: b64_32(application)?,
                         }
                     }
                     "ao" => Self::OriginalAllowance(b64_32(rest)?),
@@ -6286,10 +6302,11 @@ mod tests {
                 StateKey::PendingRetirement(pubky),
             ),
             (
-                key::pending_reply(&pubky, &pubky),
+                key::pending_reply(&pubky, &pubky, &[4; 32]),
                 StateKey::PendingReply {
                     record: pubky,
                     reply: pubky,
+                    application: [4; 32],
                 },
             ),
             (key::applied_reply(&pubky), StateKey::AppliedReply(pubky)),

@@ -167,7 +167,8 @@ pub struct AllowanceView {
     /// [`Paykit::confirm_allowance_executor`] (Paykit spec 8.3).
     pub consented: bool,
     /// The user must confirm this Allowance again before this app pays under it, after a
-    /// `missed` item, or a restore until it is judged clean or the user confirms: true
+    /// `missed` item, a restore until it is judged clean or the user confirms, or where the
+    /// user rejected or withdrew the proposal and its acceptance applied all the same: true
     /// exactly when the Allowance's own state refuses a payment under it with
     /// [`crate::Refusal::AllowanceConfirmationNeeded`], which
     /// [`Paykit::confirm_allowance_executor`] lifts. So the host can ask the user from the
@@ -2368,7 +2369,7 @@ impl Paykit {
         // Each proposer keeps its own create in the service generation that applies it.
         tx.put(
             &key::original_allowance(&record_key),
-            &OriginalAllowance::new(
+            &OriginalAllowance::proposed(
                 to,
                 record.proposal(),
                 self.app.own_identity().generation(),
@@ -2501,18 +2502,10 @@ impl Paykit {
             {
                 continue;
             }
-            if self
-                .local_get::<PreparedPendingReply>(&key::pending_reply(
-                    &origin.record,
-                    &origin.message_hash,
-                ))
-                .await?
-                .is_some_and(|prepared| {
-                    prepared
-                        .message
-                        .stored(&origin.counterparty)
-                        .is_ok_and(|signed| signed.hash() == origin.message_hash)
-                })
+            let prepared = self.prepared_answers(&origin.record).await?;
+            if prepared
+                .iter()
+                .any(|answer| answer.signed.hash() == origin.message_hash)
             {
                 continue;
             }
@@ -2661,7 +2654,14 @@ impl Paykit {
         let from_record =
             kind == Kind::AllowanceEnd && on_heap(|| self.held_allowance(record)).await?.is_some();
         if !from_record {
-            if let Some(msg_id) = on_heap(|| self.resume_pending_answer(record, kind)).await? {
+            // The user's no to automatic payments counts from here on, also where this answer
+            // is refused because an earlier acceptance is on its way or applied already.
+            if kind != Kind::AllowanceAcceptance {
+                on_heap(|| self.take_back_execution_approval(record)).await?;
+            }
+            let resumed =
+                on_heap(|| self.resume_pending_answer(record, kind, execution.as_ref())).await?;
+            if let Some(msg_id) = resumed {
                 return Ok(msg_id);
             }
             if let Some((selected, _)) = on_heap(|| self.pending_by_allowance_key(record)).await? {

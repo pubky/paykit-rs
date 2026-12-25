@@ -823,7 +823,7 @@ impl Paykit {
         Ok(self
             .local_get::<bool>(&key::execution_approval(record, hold.as_ref()))
             .await?
-            .is_some())
+            .unwrap_or_default())
     }
 
     /// Whether the request record at `record_key`, `record`, is held after a restore or a

@@ -1432,7 +1432,7 @@ impl Paykit {
             proposal,
             reply,
             &mut writes,
-            None,
+            false,
             &mut retained,
         ))
         .await?;
@@ -1574,6 +1574,10 @@ impl Paykit {
     }
 }
 
+/// A backup's prepared answers, each at its Allowance's key, its message's hash and the
+/// commitment of its writes.
+type PreparedReplies = BTreeMap<([u8; 32], [u8; 32], [u8; 32]), super::PreparedPendingReply>;
+
 /// Install the later live stop from an in-place restore and retain the original Q if
 /// its placement was still owed. A fresh installation has no destination state to merge.
 pub(crate) fn restore_conflicts(
@@ -1583,7 +1587,7 @@ pub(crate) fn restore_conflicts(
         BTreeMap<[u8; 32], PendingConflict>,
         BTreeMap<[u8; 32], super::ConflictEvidence>,
     ),
-    mut prepared: BTreeMap<([u8; 32], [u8; 32]), super::PreparedPendingReply>,
+    mut prepared: PreparedReplies,
     mut retirements: BTreeMap<[u8; 32], PendingRetirement>,
     mut replies: BTreeMap<String, KeptMessage>,
     writes: &mut Vec<LocalWrite>,
@@ -1659,13 +1663,17 @@ pub(crate) fn restore_conflicts(
     };
     for (at, value) in restoring.previous_local_scan(key::PENDING_REPLIES.as_bytes())? {
         let kept = state::restored::<super::PreparedPendingReply>(&at, &value, binder)?;
-        let Some(StateKey::PendingReply { record, reply }) = StateKey::parse(&at) else {
+        let Some(StateKey::PendingReply {
+            record,
+            reply,
+            application,
+        }) = StateKey::parse(&at)
+        else {
             return Err(PaykitError::corrupt());
         };
         let signed = kept.message.stored(&kept.peer)?;
-        if let Some(older) = prepared.get(&(record, reply)) {
-            if older.application != kept.application
-                || older.source != kept.source
+        if let Some(older) = prepared.get(&(record, reply, application)) {
+            if older.source != kept.source
                 || older.seals != kept.seals
                 || older.fenced_reply(binder.identity())? != kept.fenced_reply(binder.identity())?
             {
@@ -1688,21 +1696,20 @@ pub(crate) fn restore_conflicts(
                 value,
             });
         }
-        prepared.insert((record, reply), kept);
+        prepared.insert((record, reply, application), kept);
     }
-    let mut live = std::collections::BTreeSet::new();
-    for ((record, hash), answer) in prepared {
+    // Each prepared answer of both copies is kept. One the user gave or prepared after the
+    // other copy was made stands beside the earlier, which may still apply: the one whose
+    // writes applied is sent, and settles the others (Paykit spec 8.3.1). One the
+    // installation settled so stays settled.
+    let applied = super::delivery::applied_before_restore(restoring, binder)?;
+    for ((record, hash, application), answer) in prepared {
         let signed = answer.message.stored(&answer.peer)?;
-        let id = named_allowance(signed.body()).ok_or_else(PaykitError::corrupt)?;
-        let target = allowance_record_target(Collection::AllowanceProposals, &answer.peer, id);
-        let pending = binder.record_key(&target)?;
-        // A later lifetime can have its own answer while the earlier one still awaits
-        // its exact deletion proof. Two different choices for one live lifetime cannot.
-        if !retired(&pending, answer.source) && !live.insert(record) {
-            return Err(PaykitError::corrupt());
+        if applied.iter().any(|a| a.overtook(&signed, answer.source)) {
+            continue;
         }
         writes.push(state::local_put(
-            &key::pending_reply(&record, &hash),
+            &key::pending_reply(&record, &hash, &application),
             &answer,
         )?);
     }

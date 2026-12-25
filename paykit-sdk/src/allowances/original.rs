@@ -2,8 +2,8 @@
 //! Only the approving payer keeps the original application for its first grant (wire 5.9).
 
 use super::{
-    allowance_record_target, allowance_target, application, named_allowance, Body, Paykit,
-    StoredMessage,
+    allowance_record_target, allowance_target, application, named_allowance, AppliedReply, Body,
+    Paykit, StoredMessage,
 };
 use crate::divergent::SeenVersion;
 use crate::error::{PaykitError, Refusal, Result};
@@ -46,7 +46,10 @@ pub(crate) struct OriginalAllowanceApplication {
 pub(crate) struct OriginalAllowance {
     #[serde(with = "serde_b64")]
     peer: [u8; 32],
-    decision: KeptMessage,
+    /// This app's signed proposal, when it proposed. An app that accepts the counterparty's
+    /// proposal keeps its acceptance with each opening ([`Opening::accepted`]).
+    #[serde(deserialize_with = "Option::deserialize")]
+    proposal: Option<KeptMessage>,
     confirmed_for_execution: bool,
     generation: u64,
     /// Commitment to this app's original pending create, when it proposed.
@@ -59,12 +62,22 @@ pub(crate) struct OriginalAllowance {
     settlement: Option<Box<LossSettlement>>,
     #[serde(deserialize_with = "Option::deserialize")]
     rejected: Option<RejectedProposal>,
-    opening: Option<Opening>,
+    /// The writes prepared to open the Allowance, each kept as it was first prepared under
+    /// its own commitment: writes that can't be sent again are prepared anew beside them,
+    /// since the earlier may still apply (Paykit spec 8.3.1). All name the version of the
+    /// proposal they answer, so the Dispatch applies one at most: once one is found applied,
+    /// it alone is kept, and once the proposal is written again, those before go. Writes that
+    /// can be sent again as they are sealed are, so beside the first, only a change of the data
+    /// epoch or the service adds one.
+    openings: Vec<Opening>,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Opening {
+    /// The acceptance, where this app signed it; `None` for the counterparty's.
+    #[serde(deserialize_with = "Option::deserialize")]
+    accepted: Option<KeptMessage>,
     selected: KeptOp,
     version: SeenVersion,
     /// The exact installed application in its canonical Dispatch wire encoding when the
@@ -78,25 +91,111 @@ struct Opening {
     applied: Option<[KeptOp; 3]>,
 }
 
+impl Opening {
+    /// Whether `other` is this opening, as each was prepared, applied or not.
+    fn same_prepared(&self, other: &Self) -> bool {
+        self.application == other.application
+            && self.reply == other.reply
+            && self.selected == other.selected
+            && self.version == other.version
+            && self.current_revision == other.current_revision
+            && self.seals == other.seals
+    }
+}
+
 impl OriginalAllowance {
-    pub(super) fn new(
+    /// The approval this app gives with its own `proposal`.
+    pub(super) fn proposed(
         peer: [u8; 32],
-        signed: &StoredMessage,
+        proposal: &StoredMessage,
         generation: u64,
         confirmed: bool,
     ) -> Self {
         Self {
-            peer,
-            decision: KeptMessage::of(signed),
+            proposal: Some(KeptMessage::of(proposal)),
             confirmed_for_execution: confirmed,
+            ..Self::accepting(peer, generation)
+        }
+    }
+
+    /// The approval this app gives by accepting a proposal of `peer`, before its first opening.
+    fn accepting(peer: [u8; 32], generation: u64) -> Self {
+        Self {
+            peer,
+            proposal: None,
+            confirmed_for_execution: true,
             generation,
             create: None,
             create_receipt: None,
             reported_after_loss: None,
             settlement: None,
             rejected: None,
-            opening: None,
+            openings: Vec::new(),
         }
+    }
+
+    /// This app's own signed proposal.
+    fn proposal(&self) -> Result<StoredMessage> {
+        self.proposal
+            .as_ref()
+            .ok_or_else(PaykitError::corrupt)?
+            .stored(&self.peer)
+    }
+
+    /// The signed decision `opening` rests on: this app's proposal, or its acceptance.
+    fn decision(&self, opening: &Opening) -> Result<StoredMessage> {
+        match &opening.accepted {
+            Some(accepted) => accepted.stored(&self.peer),
+            None => self.proposal(),
+        }
+    }
+
+    /// The Allowance ID this app's own proposal or its first acceptance names.
+    fn allowance_id(&self) -> Result<AllowanceId> {
+        let signed = match self.openings.first() {
+            Some(opening) => self.decision(opening)?,
+            None => self.proposal()?,
+        };
+        named_allowance(signed.body())
+            .cloned()
+            .ok_or_else(PaykitError::corrupt)
+    }
+
+    /// Whether this app only prepared to accept a proposal, and its write at `source`, deleted
+    /// since by another answer, was the last any opening here was prepared for: none can apply.
+    pub(super) fn never_opens(&self, source: SeenVersion) -> bool {
+        self.proposal.is_none()
+            && self
+                .openings
+                .iter()
+                .all(|o| o.applied.is_none() && o.version <= source)
+    }
+
+    /// Leave out the openings of acceptances that another answer `applied` instead of. Returns
+    /// whether anything is left to keep.
+    fn leave_out_overtaken(&mut self, applied: &[AppliedReply]) -> Result<bool> {
+        let peer = self.peer;
+        let mut left = Vec::new();
+        for opening in std::mem::take(&mut self.openings) {
+            let overtaken = match &opening.accepted {
+                Some(accepted) if opening.applied.is_none() => {
+                    let accepted = accepted.stored(&peer)?;
+                    applied
+                        .iter()
+                        .any(|answer| answer.overtook(&accepted, opening.version))
+                }
+                _ => false,
+            };
+            if !overtaken {
+                left.push(opening);
+            }
+        }
+        self.openings = left;
+        Ok(self.proposal.is_some() || !self.openings.is_empty())
+    }
+
+    fn applied_opening(&self) -> Option<&Opening> {
+        self.openings.iter().find(|o| o.applied.is_some())
     }
 
     /// The counterparty and Allowance ID of an Allowance this app approved for automatic
@@ -105,52 +204,62 @@ impl OriginalAllowance {
         if !self.confirmed_for_execution {
             return Ok(None);
         }
-        let decision = self.decision.stored(&self.peer)?;
-        let id = named_allowance(decision.body()).ok_or_else(PaykitError::corrupt)?;
-        Ok(Some((self.peer, id.clone())))
+        Ok(Some((self.peer, self.allowance_id()?)))
     }
 
     /// Whether the acceptance that opened the Allowance was captured here, which a
     /// confirmation needs to grant it ([`Paykit::applied_original_approval`]).
     pub(crate) fn opened(&self) -> bool {
-        self.opening.is_some()
+        !self.openings.is_empty()
     }
 
     pub(crate) fn check(&self, record: &[u8; 32], binder: &Binder<'_>) -> Result<()> {
-        let decision = self.decision.stored(&self.peer)?;
-        let id = named_allowance(decision.body()).ok_or_else(PaykitError::corrupt)?;
-        if self.generation == 0
-            || decision.sender() != *binder.identity()
-            || decision.accepted_at().is_some()
-            || Some(decision.cert().app_id()) != binder.app_id()
-            || binder.record_key(&allowance_target(&self.peer, id))? != *record
+        let id = &self.allowance_id()?;
+        if self.generation == 0 || binder.record_key(&allowance_target(&self.peer, id))? != *record
         {
             return Err(PaykitError::corrupt());
         }
-        let matches_choice = match decision.body() {
-            Body::AllowanceProposal(p) => {
-                self.create.is_some()
-                    && match p.proposer_role {
-                        ProposerRole::Allower => {
-                            self.confirmed_for_execution && p.allower_generation == self.generation
-                        }
-                        ProposerRole::Allowee => {
-                            !self.confirmed_for_execution && self.opening.is_none()
-                        }
-                    }
-            }
-            Body::AllowanceAcceptance(_) => {
-                self.confirmed_for_execution
-                    && self.create.is_none()
-                    && self.rejected.is_none()
-                    && self
-                        .opening
-                        .as_ref()
-                        .is_some_and(|o| o.reply == decision.hash())
-            }
-            _ => false,
+        let signed_here = |decision: &StoredMessage| {
+            decision.sender() == *binder.identity()
+                && decision.accepted_at().is_none()
+                && Some(decision.cert().app_id()) == binder.app_id()
+                && named_allowance(decision.body()) == Some(id)
         };
-        if !matches_choice || !self.pending_lifetimes_are_ordered() {
+        let matches_choice = if self.proposal.is_some() {
+            let proposal = self.proposal()?;
+            let Body::AllowanceProposal(p) = proposal.body() else {
+                return Err(PaykitError::corrupt());
+            };
+            signed_here(&proposal)
+                && self.create.is_some()
+                && self.openings.iter().all(|o| o.accepted.is_none())
+                && match p.proposer_role {
+                    ProposerRole::Allower => {
+                        self.confirmed_for_execution && p.allower_generation == self.generation
+                    }
+                    ProposerRole::Allowee => {
+                        !self.confirmed_for_execution && self.openings.is_empty()
+                    }
+                }
+        } else {
+            for opening in &self.openings {
+                let accepted = opening.accepted.as_ref().ok_or_else(PaykitError::corrupt)?;
+                let accepted = accepted.stored(&self.peer)?;
+                if !matches!(accepted.body(), Body::AllowanceAcceptance(_))
+                    || !signed_here(&accepted)
+                    || accepted.hash() != opening.reply
+                {
+                    return Err(PaykitError::corrupt());
+                }
+            }
+            self.confirmed_for_execution && self.create.is_none() && self.rejected.is_none()
+        };
+        let mut prepared = std::collections::BTreeSet::new();
+        if !matches_choice
+            || !self.pending_lifetimes_are_ordered()
+            || !self.openings.iter().all(|o| prepared.insert(o.application))
+            || (self.applied_opening().is_some() && self.openings.len() != 1)
+        {
             return Err(PaykitError::corrupt());
         }
         if self.reported_after_loss.is_some()
@@ -171,12 +280,13 @@ impl OriginalAllowance {
         }
         if let Some(settlement) = &self.settlement {
             let target = allowance_record_target(Collection::AllowanceProposals, &self.peer, id);
-            settlement.check(self, &decision, record, &binder.record_key(&target)?)?;
+            let proposal = self.proposal()?;
+            settlement.check(self, &proposal, record, &binder.record_key(&target)?)?;
         }
         if let Some(rejected) = &self.rejected {
-            rejected.check_answer(&decision)?;
+            rejected.check_answer(&self.proposal()?)?;
         }
-        if let Some(o) = &self.opening {
+        for o in &self.openings {
             if o.current_revision
                 .as_deref()
                 .is_some_and(|v| ApplicationRef::parse(v).is_err())
@@ -197,51 +307,64 @@ impl OriginalAllowance {
     }
 
     pub(super) fn awaiting_application(&self) -> bool {
-        self.opening.as_ref().is_some_and(|o| o.applied.is_none()) || self.needs_rejection_proof()
+        (self.opened() && self.applied_opening().is_none()) || self.needs_rejection_proof()
     }
 
     /// Match this app's signing key and its commitment to the guarded deletion
-    /// or all three ordered acceptance operations.
+    /// or all three ordered acceptance operations. No other opening can then apply: each
+    /// creates the same record.
     fn capture_application(
         &mut self,
         app: &App,
         confirmed: &application::AppliedApplications,
     ) -> Result<bool> {
-        let Some(opening) = &mut self.opening else {
+        if self.openings.is_empty() {
             return Ok(self.needs_rejection_proof() && self.capture_rejection(confirmed));
-        };
-        if opening.applied.is_some() {
+        }
+        if self.applied_opening().is_some() {
             return Ok(false);
         }
-        let signer = self.decision.stored(&self.peer)?.cert().signing_key();
-        let applied = confirmed.reply(app, signer, opening.application, &opening.seals);
-        let Some(batch) = applied else {
-            return Ok(false);
-        };
-        let [a, l, d] = batch.members.as_slice() else {
-            return Err(PaykitError::corrupt());
-        };
-        opening.applied = Some([a.clone(), l.clone(), d.clone()]);
-        Ok(true)
+        // The newest first: what applied is matched to its own sealing before one it could
+        // have been sealed again from.
+        for opening in self.openings.iter().rev() {
+            let signer = self.decision(opening)?.cert().signing_key();
+            let applied = confirmed.reply(app, signer, opening.application, &opening.seals);
+            let Some(batch) = applied else {
+                continue;
+            };
+            let [a, l, d] = batch.members.as_slice() else {
+                return Err(PaykitError::corrupt());
+            };
+            self.openings = vec![Opening {
+                applied: Some([a.clone(), l.clone(), d.clone()]),
+                ..opening.clone()
+            }];
+            return Ok(true);
+        }
+        Ok(false)
     }
 
-    pub(super) fn retains_application(&self, commitment: &[u8; 32], members: &[KeptOp]) -> bool {
-        self.opening.as_ref().is_some_and(|opening| {
-            &opening.application == commitment
-                && opening
-                    .applied
-                    .as_ref()
-                    .is_some_and(|a| a.as_slice() == members)
-        })
+    pub(super) fn retains_application(&self, members: &[KeptOp]) -> bool {
+        self.applied_opening()
+            .and_then(|opening| opening.applied.as_ref())
+            .is_some_and(|applied| applied.as_slice() == members)
     }
 
+    /// Take what `newer`, the installation's own copy, holds beside this one, a backup's.
+    /// The openings of both are kept, each once: either copy can hold one prepared after the
+    /// other was made, and whichever applied opened the Allowance.
     fn merge(&mut self, newer: Self) -> Result<()> {
+        let proposed = |original: &Self| {
+            let signed = original.proposal.as_ref();
+            signed
+                .map(|p| p.stored(&original.peer).map(|p| p.hash()))
+                .transpose()
+        };
         if self.peer != newer.peer
             || self.generation != newer.generation
             || self.create != newer.create
             || self.confirmed_for_execution != newer.confirmed_for_execution
-            || self.decision.stored(&self.peer)?.hash()
-                != newer.decision.stored(&newer.peer)?.hash()
+            || proposed(self)? != proposed(&newer)?
         {
             return Err(PaykitError::corrupt());
         }
@@ -258,17 +381,32 @@ impl OriginalAllowance {
         }
         self.merge_settlement(newer.settlement)?;
         self.merge_rejection(newer.rejected)?;
-        match (&mut self.opening, newer.opening) {
-            (Some(a), Some(mut b)) => {
-                let applied = b.applied.take();
-                let previous = a.applied.take();
-                if a != &b || previous.is_some() && applied.is_some() && previous != applied {
-                    return Err(PaykitError::corrupt());
+        for opening in newer.openings {
+            let known = self
+                .openings
+                .iter_mut()
+                .find(|known| known.application == opening.application);
+            match known {
+                Some(known) => {
+                    if !known.same_prepared(&opening)
+                        || matches!((&known.applied, &opening.applied), (Some(a), Some(b)) if a != b)
+                    {
+                        return Err(PaykitError::corrupt());
+                    }
+                    known.applied = known.applied.take().or(opening.applied);
                 }
-                a.applied = previous.or(applied);
+                None => self.openings.push(opening),
             }
-            (None, b) => self.opening = b,
-            _ => (),
+        }
+        if let Some(applied) = self.applied_opening().cloned() {
+            if self
+                .openings
+                .iter()
+                .any(|o| o.applied.is_some() && o.applied != applied.applied)
+            {
+                return Err(PaykitError::corrupt());
+            }
+            self.openings = vec![applied];
         }
         if !self.pending_lifetimes_are_ordered() {
             return Err(PaykitError::corrupt());
@@ -298,7 +436,11 @@ pub(crate) fn restore_originals(
             kept.insert(record, saved);
         }
     }
-    for (record, value) in kept {
+    let applied = super::delivery::applied_before_restore(restoring, binder)?;
+    for (record, mut value) in kept {
+        if !value.leave_out_overtaken(&applied)? {
+            continue;
+        }
         value.check(&record, binder)?;
         writes.push(state::local_put(&key::original_allowance(&record), &value)?);
     }
@@ -315,15 +457,17 @@ fn unconfirmed() -> PaykitError {
 
 impl Paykit {
     /// Store the original choice and selected signed proposal before submitting A/L/D.
-    /// Retry reuses that exact application. A sibling, a different proposal or an older
-    /// local choice cannot replace it.
+    /// Retry reuses that exact application where its writes can still be sent as they were
+    /// sealed. Otherwise the same acceptance is prepared anew beside it, and whichever applies
+    /// opened the Allowance ([`OriginalAllowance::openings`]). A sibling, a different proposal
+    /// or an older local choice cannot replace it.
     pub(super) async fn keep_original_selection(
         &mut self,
         selected: &SharedRecord,
         proposal: &StoredMessage,
         reply: &StoredMessage,
         operations: &mut [application::RecordWrite],
-        confirmed: Option<bool>,
+        confirmed: bool,
         tx: &mut Tx,
     ) -> Result<()> {
         if operations.len() != 3 {
@@ -332,9 +476,9 @@ impl Paykit {
         let Body::AllowanceProposal(p) = proposal.body() else {
             return Err(PaykitError::corrupt());
         };
-        let (peer, decision) = match p.proposer_role {
-            ProposerRole::Allower => (reply.sender(), proposal),
-            ProposerRole::Allowee => (proposal.sender(), reply),
+        let (peer, decision, accepted) = match p.proposer_role {
+            ProposerRole::Allower => (reply.sender(), proposal, None),
+            ProposerRole::Allowee => (proposal.sender(), reply, Some(KeptMessage::of(reply))),
         };
         let id = &p.allowance_id;
         let record = self.app.record_key(&allowance_target(&peer, id))?;
@@ -347,25 +491,24 @@ impl Paykit {
         }
         let mut approval = match self.local_get::<OriginalAllowance>(&at).await? {
             Some(held) => held,
-            None if p.proposer_role == ProposerRole::Allowee => {
-                let confirmed = confirmed.ok_or_else(unconfirmed)?;
-                if confirmed {
-                    // Written in an immediate local commit, the approval counts under the
-                    // hold it is given under: once a later hold replaces that one, it
-                    // authorizes no grant.
-                    tx.put(
-                        &key::execution_approval(&record, self.current_hold().await?.as_ref()),
-                        &true,
-                    )?;
-                }
-                OriginalAllowance::new(peer, decision, p.allower_generation, confirmed)
+            None if accepted.is_some() && confirmed => {
+                OriginalAllowance::accepting(peer, p.allower_generation)
             }
             None => return Err(unconfirmed()),
         };
-        if approval.peer != peer
-            || approval.generation != p.allower_generation
-            || approval.decision.stored(&peer)?.hash() != decision.hash()
-        {
+        if accepted.is_some() && confirmed {
+            // Written in an immediate local commit, the approval counts under the hold it is
+            // given under: once a later hold replaces that one, it authorizes no grant.
+            tx.put(
+                &key::execution_approval(&record, self.current_hold().await?.as_ref()),
+                &true,
+            )?;
+        }
+        let same_choice = match &approval.proposal {
+            Some(kept) => accepted.is_none() && kept.stored(&peer)?.hash() == proposal.hash(),
+            None => accepted.is_some(),
+        };
+        if approval.peer != peer || approval.generation != p.allower_generation || !same_choice {
             return Err(unconfirmed());
         }
         let pending = allowance_record_target(Collection::AllowanceProposals, &peer, id);
@@ -441,32 +584,53 @@ impl Paykit {
             .then(|| revision.to_json())
             .transpose()
             .map_err(|_| unconfirmed())?;
-        if let Some(previous) = &approval.opening {
-            if previous.selected != evidence
-                || previous.current_revision != current_revision
-                || previous.reply != reply.hash()
-                || previous.applied.is_some()
+        // One acceptance of one proposal, whoever signed it: a signed write names no time
+        // after which it can't apply, so another acceptance waits until the proposal is
+        // written again.
+        let seen = SeenVersion::from(version);
+        if approval.openings.iter().any(|previous| {
+            previous.applied.is_some()
+                || (previous.version == seen && previous.reply != reply.hash())
+        }) {
+            return Err(unconfirmed());
+        }
+        // The deletion each opening ends with names the version it was prepared for: once the
+        // proposal stands at another, and no Allowance is open, none of an earlier one can
+        // apply any more.
+        approval
+            .openings
+            .retain(|previous| previous.version == seen);
+        let generation = self.app.own_identity().generation();
+        let commitment = |operations: &[application::RecordWrite]| {
+            application::prepared_application(own, self.app_id(), generation, operations)
+        };
+        let mut application = commitment(operations)?;
+        for previous in &approval.openings {
+            if previous.reply == reply.hash()
+                && previous.application != application
+                && application::restore_seals(
+                    &self.app,
+                    operations,
+                    &previous.seals,
+                    previous.application,
+                )?
             {
-                return Err(unconfirmed());
+                application = previous.application;
+                break;
             }
-            application::restore_seals(
-                &self.app,
-                operations,
-                &previous.seals,
-                previous.application,
-            )?;
-        } else {
-            approval.opening = Some(Opening {
+        }
+        if !approval
+            .openings
+            .iter()
+            .any(|o| o.application == application)
+        {
+            approval.openings.push(Opening {
+                accepted,
                 selected: evidence,
-                version: version.into(),
+                version: seen,
                 current_revision,
                 reply: reply.hash(),
-                application: application::prepared_application(
-                    own,
-                    self.app_id(),
-                    self.app.own_identity().generation(),
-                    operations,
-                )?,
+                application,
                 seals: application::seals(operations)?,
                 applied: None,
             });
@@ -510,7 +674,7 @@ impl Paykit {
                 return Ok(None);
             }
         }
-        Ok(approval.opening.is_some().then_some(approval))
+        Ok(approval.opened().then_some(approval))
     }
 
     /// The original application of the Allowance at `record`, once
@@ -522,13 +686,14 @@ impl Paykit {
         let Some(approval) = self
             .local_get::<OriginalAllowance>(&key::original_allowance(record))
             .await?
-            .filter(|approval| approval.opening.is_some() && !approval.awaiting_application())
         else {
             return Ok(None);
         };
-        let decision = approval.decision.stored(&approval.peer)?;
+        let Some(opening) = approval.applied_opening().cloned() else {
+            return Ok(None);
+        };
+        let decision = approval.decision(&opening)?;
         let id = named_allowance(decision.body()).ok_or_else(PaykitError::corrupt)?;
-        let opening = approval.opening.ok_or_else(PaykitError::corrupt)?;
         let [permanent, ledger, deletion] = opening.applied.ok_or_else(PaykitError::corrupt)?;
         let key = self.app.record_key(&allowance_record_target(
             Collection::AllowanceProposals,

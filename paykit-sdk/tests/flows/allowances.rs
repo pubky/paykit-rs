@@ -6491,7 +6491,7 @@ async fn test_seller_withdrawal_after_a_late_acceptance_uses_its_own_create() {
         seller.app().own_identity().generation()
     );
     assert_eq!(saved["confirmed_for_execution"], false);
-    assert!(saved["opening"].is_null());
+    assert!(saved["openings"][0].is_null());
     assert_eq!(saved["rejected"]["withdrawal"], "Unrequested");
 
     // The payer opens a later copy. The original seller still has its own confirmed deletion.
@@ -15766,10 +15766,10 @@ async fn test_original_payer_reopens_the_selected_proposal_and_sends_the_same_pr
     let first = Box::pin(original_approval(&payer, &record)).await;
     assert_eq!(first["confirmed_for_execution"], true);
     assert_eq!(
-        serde_json::from_value::<KeptOp>(first["opening"]["selected"].clone()).unwrap(),
+        serde_json::from_value::<KeptOp>(first["openings"][0]["selected"].clone()).unwrap(),
         selected
     );
-    assert!(first["opening"]["applied"].is_null());
+    assert!(first["openings"][0]["applied"].is_null());
     assert!(payer.app().shared_record(&record).await.unwrap().is_none());
     assert_eq!(
         Box::pin(taken(&mut shop, "paykit.allowance_acceptance")).await,
@@ -15789,11 +15789,15 @@ async fn test_original_payer_reopens_the_selected_proposal_and_sends_the_same_pr
     let id = Box::pin(payer.accept_allowance(&record)).await.unwrap();
     let after = Box::pin(original_approval(&payer, &record)).await;
     assert_eq!(
-        after["opening"]["application"],
-        first["opening"]["application"]
+        after["openings"][0]["application"],
+        first["openings"][0]["application"]
     );
-    assert_eq!(after["decision"], first["decision"]);
-    let writes: [KeptOp; 3] = serde_json::from_value(after["opening"]["applied"].clone()).unwrap();
+    assert_eq!(
+        after["openings"][0]["accepted"],
+        first["openings"][0]["accepted"]
+    );
+    let writes: [KeptOp; 3] =
+        serde_json::from_value(after["openings"][0]["applied"].clone()).unwrap();
     for (family, kept) in [
         paykit_lib::Collection::Allowances,
         paykit_lib::Collection::AllowanceLedgers,
@@ -16053,7 +16057,7 @@ async fn counterparty_ends_its_acceptance(timing: EndTiming) {
             1
         );
         assert!(!Box::pin(keeps(&payer, b"pr/", &answer)).await);
-        assert!(Box::pin(original_approval(&payer, &sent.record)).await["opening"].is_null());
+        assert!(Box::pin(original_approval(&payer, &sent.record)).await["openings"][0].is_null());
         assert!(payer
             .app()
             .shared_record(&sent.record)
@@ -16187,7 +16191,7 @@ async fn recover_incoming_acceptance(resume: ResumeOriginal) {
         .unwrap()
         .unwrap();
     let approval = Box::pin(original_approval(&payer, &offer.record)).await;
-    assert!(approval["opening"].is_object() && approval["opening"]["applied"].is_null());
+    assert!(approval["openings"][0].is_object() && approval["openings"][0]["applied"].is_null());
     assert!(payer
         .app()
         .shared_record(&offer.record)
@@ -16280,9 +16284,9 @@ async fn recover_incoming_acceptance(resume: ResumeOriginal) {
         }
     }
     let captured = Box::pin(original_approval(&payer, &offer.record)).await;
-    assert_eq!(captured["decision"], approval["decision"]);
+    assert_eq!(captured["proposal"], approval["proposal"]);
     assert_eq!(
-        serde_json::from_value::<[KeptOp; 3]>(captured["opening"]["applied"].clone()).unwrap(),
+        serde_json::from_value::<[KeptOp; 3]>(captured["openings"][0]["applied"].clone()).unwrap(),
         members
     );
     payer.receive(None).await.unwrap();
@@ -16625,14 +16629,14 @@ async fn test_pending_unanswered_acceptance_after_restore_observes_the_original_
     let held = Box::pin(original_approval(&restored, &pending)).await;
     assert_eq!(
         serde_json::from_value::<pubky_dispatch_client::app::KeptOp>(
-            held["opening"]["selected"].clone()
+            held["openings"][0]["selected"].clone()
         )
         .unwrap(),
         selected
     );
     assert_eq!(held["confirmed_for_execution"], true);
     let local: [pubky_dispatch_client::app::KeptOp; 3] =
-        serde_json::from_value(held["opening"]["applied"].clone()).unwrap();
+        serde_json::from_value(held["openings"][0]["applied"].clone()).unwrap();
     let own = restored.identity();
     let app_id = restored.app_id();
     let keys: Vec<_> = collections

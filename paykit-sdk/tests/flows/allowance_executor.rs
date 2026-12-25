@@ -1,6 +1,7 @@
 //! The approving app's first grant from its retained original acceptance.
 
 mod after_loss;
+mod answered_anew;
 mod cancelled;
 mod ending;
 mod enrolled;
@@ -6489,6 +6490,18 @@ async fn test_executor_first_grant_after_an_acceptance_sealed_again_at_a_new_dat
         matches!(paid.outcome, Ok(paykit_sdk::PayOutcome::Paid { .. })),
         "{paid:?}"
     );
+}
+
+/// Move alice's data epoch on, with the new epoch's key stored for `app`, and let it read.
+async fn next_data_epoch(world: &World, app: &mut paykit_sdk::Paykit) {
+    world.alice.next_doc(|doc| doc.data_epoch += 1).unwrap();
+    let cert = app.app().cert().clone();
+    crate::unrequested::store_bundle(world, app.app_id(), &cert);
+    for _ in 0..2 {
+        Box::pin(app.receive(None)).await.unwrap();
+    }
+    let newest = world.alice.dispatch().identity_doc().unwrap().data_epoch();
+    assert_eq!(app.app().own_identity().data_epoch(), newest);
 }
 
 async fn resume_seller_proposal(lose_answer: bool) {

@@ -22,10 +22,13 @@ use pubky_dispatch_core::enc::serde_b64;
 use pubky_dispatch_core::ops::{Condition, OpKind, RecordVersion};
 use pubky_dispatch_core::sealed::SealedValue;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-/// An original, signed answer the user already chose for this pending record. Kept before
-/// submission, so a restart while settlement is unknown cannot prepare a second answer.
+/// An original, signed answer the user already chose for this pending record, with the writes
+/// prepared for it. Kept before submission and never changed, each under the commitment of its
+/// writes: until the Dispatch shows what applied, any of them may have (Paykit spec 8.3.1). The
+/// same answer is prepared anew only once none of its rows can be sent as it is sealed, so
+/// beside the first, only a change of the data epoch, the service or the proposal adds one.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PreparedPendingReply {
@@ -36,7 +39,8 @@ pub(crate) struct PreparedPendingReply {
     #[serde(with = "serde_b64")]
     pub(crate) application: [u8; 32],
     pub(crate) source: crate::divergent::SeenVersion,
-    /// Only the Dispatch may carry an unanswered submission across a provider change.
+    /// The generation the writes were prepared in. A withdrawal after a provider loss is
+    /// resumed in that one alone.
     pub(crate) prepared_in: u64,
     pub(crate) seals: Vec<SealedValue>,
     /// The received acceptance authorizing this generated pre-loss withdrawal.
@@ -58,6 +62,15 @@ impl PreparedPendingReply {
             EndCause::User
         }
     }
+}
+
+/// One kept answer of this app ([`Paykit::prepared_answers`]).
+pub(super) struct PreparedAnswer {
+    /// Its key.
+    row: String,
+    /// The answer as signed.
+    pub(super) signed: StoredMessage,
+    intent: PreparedPendingReply,
 }
 
 /// An unplaced signed proposal still belongs to the current pending lifetime
@@ -561,7 +574,12 @@ impl Paykit {
                 on_heap(|| self.withdraw_rejected_proposal(&at, approval)).await?;
             }
         }
+        let mut settled = BTreeSet::new();
         for (at, intent) in intents {
+            // Another row of the same answer, or of the same proposal, settled this one.
+            if settled.contains(&format!("{}{at}", key::PENDING_REPLIES)) {
+                continue;
+            }
             let msg = intent.message.stored(&intent.peer)?;
             let id = super::named_allowance(msg.body()).ok_or_else(PaykitError::corrupt)?;
             let pending = allowance_record_target(Collection::AllowanceProposals, &intent.peer, id);
@@ -589,22 +607,26 @@ impl Paykit {
                 None
             };
             let applied = applied.or(saved.as_ref());
-            let mut writes = vec![LocalWrite::Delete {
-                key: format!("{}{at}", key::PENDING_REPLIES).into_bytes(),
-            }];
+            let record = self.app.record_key(&allowance_target(&intent.peer, id))?;
+            let rows = self
+                .settled_rows(&record, &msg, applied.map(|_| intent.source))
+                .await?;
+            let mut writes: Vec<_> = rows
+                .iter()
+                .map(|row| LocalWrite::Delete {
+                    key: row.clone().into_bytes(),
+                })
+                .collect();
             let queued = if let Some(batch) = applied {
-                if batch.members.len() == 3 {
-                    let approval = self.app.record_key(&allowance_target(&intent.peer, id))?;
-                    if !self
-                        .local_get::<super::OriginalAllowance>(&key::original_allowance(&approval))
+                if batch.members.len() == 3
+                    && !self
+                        .local_get::<super::OriginalAllowance>(&key::original_allowance(&record))
                         .await?
-                        .is_some_and(|a| a.retains_application(&intent.application, &batch.members))
-                    {
-                        continue;
-                    }
+                        .is_some_and(|a| a.retains_application(&batch.members))
+                {
+                    continue;
                 }
                 if intent.fenced_acceptance.is_some() {
-                    let record = self.app.record_key(&allowance_target(&intent.peer, id))?;
                     let Some(protected) =
                         on_heap(|| self.capture_loss_deletion(&record, &intent, batch)).await?
                     else {
@@ -638,9 +660,11 @@ impl Paykit {
                         pubky_dispatch_client::app::Delivery::Kept { .. }
                         | pubky_dispatch_client::app::Delivery::Queued { .. },
                     ) => continue,
+                    _ if on_heap(|| self.held_write_kept(&msg)).await? => continue,
                     _ => None,
                 }
             };
+            settled.extend(rows);
             let Some((msg_id, version)) = queued else {
                 let msg_id = &msg.message().msg_id;
                 let notice_key = key::message_notice(&intent.peer, msg_id);
@@ -677,43 +701,64 @@ impl Paykit {
 
     /// Resume the previously signed reply before interpreting a missing or changed record.
     /// The submitter's batch or outbox retains the original message while its answer is owed.
+    ///
+    /// An answer is signed once: given again, it is the same message, whose writes are
+    /// prepared anew where the earlier ones can't be sent as they are
+    /// ([`Paykit::retry_prepared_answer`]). A different one waits while an earlier one is on
+    /// its way, and is otherwise signed beside it (`None`). The first to apply is the answer
+    /// ([`Paykit::recover_pending_applications`]).
     pub(super) async fn resume_pending_answer(
         &mut self,
         key: &[u8; 32],
         kind: Kind,
+        execution: Option<&crate::UserConfirmed>,
     ) -> Result<Option<String>> {
-        let mut active = None;
-        for (_, intent) in self
-            .local_scan::<PreparedPendingReply>(&key::pending_replies(key))
-            .await?
-        {
-            let signed = intent.message.stored(&intent.peer)?;
-            let id = super::named_allowance(signed.body()).ok_or_else(PaykitError::corrupt)?;
-            let target = allowance_record_target(Collection::AllowanceProposals, &intent.peer, id);
+        let mut same = Vec::new();
+        let mut others = Vec::new();
+        for answer in self.prepared_answers(key).await? {
+            let id =
+                super::named_allowance(answer.signed.body()).ok_or_else(PaykitError::corrupt)?;
+            let peer = &answer.intent.peer;
+            let target = allowance_record_target(Collection::AllowanceProposals, peer, id);
             let pending = self.app.record_key(&target)?;
             if self
                 .local_get::<super::PendingRetirement>(&key::pending_retirement(&pending))
                 .await?
-                .is_some_and(|end| end.retires(intent.source))
+                .is_some_and(|end| end.retires(answer.intent.source))
             {
                 continue;
             }
             if self.unresolved_allowance(&pending).await? || self.unresolved_allowance(key).await? {
                 return Err(not_current());
             }
-            if active.replace(intent).is_some() {
-                return Err(not_current());
+            if answer.signed.body().kind() == kind {
+                same.push(answer);
+            } else {
+                others.push(answer);
             }
         }
-        let Some(intent) = active else {
+        for other in &others {
+            if other.intent.fenced_acceptance.is_some()
+                || on_heap(|| self.answer_on_its_way(&other.signed)).await?
+            {
+                return Err(Refusal::HeldForUser(crate::HeldForUserReason::Unresolved(
+                    "an earlier answer to this proposal is awaiting settlement",
+                ))
+                .into());
+            }
+        }
+        // A second message of one kind is signed only once the first was given up.
+        let Some(previous) = same
+            .iter()
+            .map(|answer| &answer.signed)
+            .max_by_key(|signed| signed.message().created_at_ms)
+            .cloned()
+        else {
             return Ok(None);
         };
-        let previous = intent.message.stored(&intent.peer)?;
-        if previous.body().kind() != kind {
-            return Err(Refusal::HeldForUser(crate::HeldForUserReason::Unresolved(
-                "an earlier answer to this proposal is awaiting settlement",
-            ))
-            .into());
+        same.retain(|answer| answer.signed.hash() == previous.hash());
+        if execution.is_some() {
+            on_heap(|| self.approve_opening_again(key)).await?;
         }
         let msg_id = &previous.message().msg_id;
         // A failed try leaves an answer already queued, or kept to be, on its way.
@@ -729,39 +774,61 @@ impl Paykit {
                 pubky_dispatch_client::app::Delivery::Kept { .. }
                 | pubky_dispatch_client::app::Delivery::Queued { .. }
                 | pubky_dispatch_client::app::Delivery::Accepted { .. },
-            ) => Ok(Some(msg_id.clone())),
-            None => {
-                Box::pin(self.retry_prepared_answer(key, &intent)).await?;
-                Ok(Some(msg_id.clone()))
+            ) => return Ok(Some(msg_id.clone())),
+            None => (),
+            // Its delivery failed after its writes applied, or the batch that would have
+            // queued it was dropped. Every write of it deletes the proposal, so where that
+            // still stands, it can be answered.
+            Some(_) => {
+                let stands = on_heap(|| self.pending_by_allowance_key(key)).await?;
+                if stands.is_none() || same.iter().any(|a| a.intent.fenced_acceptance.is_some()) {
+                    return Err(Refusal::HeldForUser(
+                        crate::HeldForUserReason::AnswerOutcomeUnknown,
+                    )
+                    .into());
+                }
             }
-            _ => Err(Refusal::HeldForUser(crate::HeldForUserReason::AnswerOutcomeUnknown).into()),
         }
+        if !on_heap(|| self.held_write_kept(&previous)).await? {
+            on_heap(|| self.retry_prepared_answer(key, &previous, execution)).await?;
+        }
+        Ok(Some(msg_id.clone()))
     }
 
-    /// Resume a signed original that has no outbox item. A successful delete is reconciled
-    /// first. Otherwise only the exact sealed write against the same application may run.
+    /// Whether `answer` may still apply or be delivered with nothing more done: the client
+    /// keeps a batch of its writes, or holds the message.
+    async fn answer_on_its_way(&mut self, answer: &StoredMessage) -> Result<bool> {
+        Ok(self.held_write_kept(answer).await?
+            || matches!(
+                self.app.delivery(&answer.message().msg_id).await?,
+                Some(
+                    pubky_dispatch_client::app::Delivery::Kept { .. }
+                        | pubky_dispatch_client::app::Delivery::Queued { .. }
+                        | pubky_dispatch_client::app::Delivery::Accepted { .. }
+                )
+            ))
+    }
+
+    /// Resume the signed `original` that has no outbox item. A successful delete is reconciled
+    /// first. Its writes go exactly as they were sealed while they still can, against the same
+    /// application. Once they can't, as after a change of the data epoch, they are prepared
+    /// anew beside the earlier ones, which may yet apply: a batch whose outcome isn't known
+    /// here can have reached the Dispatch (Paykit spec 8.3.1).
     async fn retry_prepared_answer(
         &mut self,
         key: &[u8; 32],
-        intent: &PreparedPendingReply,
+        original: &StoredMessage,
+        execution: Option<&crate::UserConfirmed>,
     ) -> Result<()> {
         Box::pin(self.recover_pending_replies()).await?;
-        let original = intent.message.stored(&intent.peer)?;
-        if self
-            .app
-            .delivery(&original.message().msg_id)
-            .await?
-            .is_some()
-        {
+        if self.answer_on_its_way(original).await? {
             return Ok(());
         }
         // Reconciliation can finish an undeliverable original and record its give-up.
         // Such an answer cannot be submitted again, even if the proposal reappears.
-        if self
-            .local_get::<PreparedPendingReply>(&key::pending_reply(key, &original.hash()))
-            .await?
-            .is_none()
-        {
+        let mut prepared = self.prepared_answers(key).await?;
+        prepared.retain(|answer| answer.signed.hash() == original.hash());
+        if prepared.is_empty() {
             return Err(not_current());
         }
         let Some((selected, _)) = self.pending_by_allowance_key(key).await? else {
@@ -771,16 +838,20 @@ impl Paykit {
         let (pending, permanent, mut delete) =
             Box::pin(self.checked_pending_answer(&selected, kind)).await?;
         if permanent != *key
-            || self.app.own_identity().generation() != intent.prepared_in
-            || selected.version != intent.source.record_version()
             || original.message().refs != [pending.proposal().hash()]
             || original.cert().signing_key() != self.app.cert().signing_key()
         {
             return Err(not_current());
         }
-        if let Some(q) = &intent.fenced_acceptance {
+        let fenced = prepared
+            .iter()
+            .find_map(|a| Some((&a.intent, a.intent.fenced_acceptance.as_ref()?)));
+        if let Some((intent, q)) = fenced {
             let reply = q.stored(&self.identity())?;
-            if !self.allowance_end_send_permitted(&intent.peer).await? {
+            if self.app.own_identity().generation() != intent.prepared_in
+                || selected.version != intent.source.record_version()
+                || !self.allowance_end_send_permitted(&intent.peer).await?
+            {
                 return Err(not_current());
             }
             let selected =
@@ -789,33 +860,161 @@ impl Paykit {
                     .ok_or_else(not_current)?;
             selected.bind_deletion(&mut delete)?;
         }
-        let mut operations = self.answer_writes(&pending, &original, delete).await?;
-        let mut retained = state::Tx::default();
+        let mut operations = self.answer_writes(&pending, original, delete).await?;
+        let mut as_sealed = false;
+        for PreparedAnswer { intent, .. } in &prepared {
+            as_sealed = application::restore_seals(
+                &self.app,
+                &mut operations,
+                &intent.seals,
+                intent.application,
+            )?;
+            if as_sealed {
+                break;
+            }
+        }
+        if !as_sealed && fenced.is_some() {
+            // The settlement after a provider loss names this one write.
+            return Err(Refusal::HeldForUser(crate::HeldForUserReason::Unresolved(
+                "the original Allowance write is not current",
+            ))
+            .into());
+        }
+        let mut prepare = state::Tx::default();
         Box::pin(self.keep_original_selection(
             &selected,
             pending.proposal(),
-            &original,
+            original,
             &mut operations,
-            None,
-            &mut retained,
+            execution.is_some(),
+            &mut prepare,
         ))
         .await?;
-        self.local_commit(retained).await?;
-        application::restore_seals(
-            &self.app,
-            &mut operations,
-            &intent.seals,
-            intent.application,
-        )?;
+        if !as_sealed {
+            let anew = self.prepared_reply(&selected, original, &operations, None)?;
+            prepare.put(
+                &key::pending_reply(key, &original.hash(), &anew.application),
+                &anew,
+            )?;
+        }
+        self.local_commit(prepare).await?;
         let mut batch = OpBatch::for_protocol(crate::protocol::BACKUP_NAME);
         for op in operations {
             batch = batch.entry(op);
         }
-        match self.submit(batch).await {
+        // The message isn't queued with this batch, so the client names the batch it keeps at
+        // the answer's marker (`crate::stored::holding`): it is on its way until that ends.
+        match self.submit_holding(batch, original).await {
             Ok(_) => Box::pin(self.recover_pending_replies()).await,
             Err(error) if error.kept_batch().is_some() => Ok(()),
             Err(error) => Err(error.into()),
         }
+    }
+
+    /// The row that keeps `reply` with the writes prepared for it against `selected`.
+    fn prepared_reply(
+        &self,
+        selected: &SharedRecord,
+        reply: &StoredMessage,
+        operations: &[application::RecordWrite],
+        fenced: Option<&StoredMessage>,
+    ) -> Result<PreparedPendingReply> {
+        let generation = self.app.own_identity().generation();
+        Ok(PreparedPendingReply {
+            peer: reply.message().to,
+            message: KeptMessage::of(reply),
+            application: application::prepared_application(
+                self.identity(),
+                self.app_id(),
+                generation,
+                operations,
+            )?,
+            source: selected.version.into(),
+            prepared_in: generation,
+            fenced_acceptance: fenced.map(KeptMessage::of),
+            seals: application::seals(operations)?,
+        })
+    }
+
+    /// The user rejects or withdraws the proposal of the Allowance at `record`: an approval
+    /// of automatic payments given with an earlier answer, or with the proposal, counts no
+    /// more, whatever becomes of this one. Should an acceptance apply all the same, nothing is
+    /// paid under the Allowance by itself until the user confirms it. Kept as `false`, which
+    /// a restore in place from an older backup takes over.
+    pub(super) async fn take_back_execution_approval(&mut self, record: &[u8; 32]) -> Result<()> {
+        let restored = key::restore_approval(record);
+        if !self.execution_approved(record).await?
+            && self.local_get::<bool>(&restored).await?.is_none()
+        {
+            return Ok(());
+        }
+        let hold = self.current_hold().await?;
+        let mut tx = state::Tx::default();
+        tx.put(&key::execution_approval(record, hold.as_ref()), &false)?
+            .delete(&restored);
+        self.local_commit(tx).await
+    }
+
+    /// The payer accepts the Allowance at `record` again, for automatic payments, while its
+    /// earlier acceptance is kept: their last word counts.
+    async fn approve_opening_again(&mut self, record: &[u8; 32]) -> Result<()> {
+        if self.execution_approved(record).await?
+            || !self
+                .local_get::<super::OriginalAllowance>(&key::original_allowance(record))
+                .await?
+                .is_some_and(|original| original.opened())
+        {
+            return Ok(());
+        }
+        let hold = self.current_hold().await?;
+        self.local_put(&key::execution_approval(record, hold.as_ref()), &true)
+            .await
+    }
+
+    /// Every answer of this app kept for the Allowance at `record`, a row for each sealing of
+    /// its writes. None of them counts over another here: the one whose writes the Dispatch
+    /// applied does ([`application::AppliedApplications::reply`]).
+    pub(super) async fn prepared_answers(&self, record: &[u8; 32]) -> Result<Vec<PreparedAnswer>> {
+        let prefix = key::pending_replies(record);
+        self.local_scan::<PreparedPendingReply>(&prefix)
+            .await?
+            .into_iter()
+            .map(|(rest, intent)| {
+                Ok(PreparedAnswer {
+                    row: format!("{prefix}{rest}"),
+                    signed: intent.message.stored(&intent.peer)?,
+                    intent,
+                })
+            })
+            .collect()
+    }
+
+    /// The rows that end with `answer` for the Allowance at `record`: its own, and once it
+    /// `applied`, those of every other answer prepared for the same write of the proposal.
+    /// That write is deleted now, so none of them can apply. The openings prepared for an
+    /// acceptance go with them where it wasn't an acceptance that applied.
+    async fn settled_rows(
+        &self,
+        record: &[u8; 32],
+        answer: &StoredMessage,
+        applied: Option<crate::divergent::SeenVersion>,
+    ) -> Result<Vec<String>> {
+        let kept = self.prepared_answers(record).await?.into_iter();
+        let mut rows: Vec<_> = kept
+            .filter(|a| applied == Some(a.intent.source) || a.signed.hash() == answer.hash())
+            .map(|a| a.row)
+            .collect();
+        let original = key::original_allowance(record);
+        if let Some(source) = applied {
+            if self
+                .local_get::<super::OriginalAllowance>(&original)
+                .await?
+                .is_some_and(|kept| kept.never_opens(source))
+            {
+                rows.push(original);
+            }
+        }
+        Ok(rows)
     }
 
     /// Select the original pending write and recheck every condition that authorizes this answer.
@@ -930,10 +1129,8 @@ impl Paykit {
         acceptance: &StoredMessage,
         original: super::original::LiveOriginal,
     ) -> Result<bool> {
-        let intents = self
-            .local_scan::<PreparedPendingReply>(&key::pending_replies(record))
-            .await?;
-        let id = match intents.as_slice() {
+        let kept = self.prepared_answers(record).await?;
+        let id = match kept.as_slice() {
             [] => Some(
                 Box::pin(self.answer_pending(
                     selected,
@@ -943,8 +1140,8 @@ impl Paykit {
                 ))
                 .await?,
             ),
-            [(_, intent)] if intent.fenced_reply(&self.identity())? == Some(acceptance.hash()) => {
-                Box::pin(self.resume_pending_answer(record, Kind::AllowanceEnd)).await?
+            [one] if one.intent.fenced_reply(&self.identity())? == Some(acceptance.hash()) => {
+                Box::pin(self.resume_pending_answer(record, Kind::AllowanceEnd, None)).await?
             }
             _ => None,
         };
@@ -969,7 +1166,6 @@ impl Paykit {
         execution: Option<crate::UserConfirmed>,
         fenced: Option<(&StoredMessage, super::original::LiveOriginal)>,
     ) -> Result<String> {
-        let own = self.identity();
         let (pending, permanent_key, mut delete) =
             on_heap(|| self.checked_pending_answer(selected, kind)).await?;
         if let Some((_, original)) = &fenced {
@@ -997,7 +1193,6 @@ impl Paykit {
         .to_body(kind)?;
         let reply = self.sign(*peer, kind, vec![p.hash()], body)?;
         let q = self.own_copy(&reply)?;
-        let intent_key = key::pending_reply(&permanent_key, &q.hash());
         let mut operations = on_heap(|| self.answer_writes(&pending, &q, delete)).await?;
         let mut prepare = state::Tx::default();
         on_heap(|| {
@@ -1006,35 +1201,22 @@ impl Paykit {
                 p,
                 &q,
                 &mut operations,
-                Some(execution.is_some()),
+                execution.is_some(),
                 &mut prepare,
             )
         })
         .await?;
-        let application = application::prepared_application(
-            own,
-            self.app_id(),
-            self.app.own_identity().generation(),
-            &operations,
-        )?;
-        let seals = application::seals(&operations)?;
+        let intent =
+            self.prepared_reply(selected, &q, &operations, fenced.as_ref().map(|f| f.0))?;
+        let application = intent.application;
+        let source = intent.source;
+        let intent_key = key::pending_reply(&permanent_key, &q.hash(), &application);
         let mut batch = OpBatch::for_protocol(crate::protocol::BACKUP_NAME);
         for operation in operations {
             batch = batch.entry(operation);
         }
         let msg_id = reply.msg_id().to_owned();
-        prepare.put(
-            &intent_key,
-            &PreparedPendingReply {
-                peer: *peer,
-                message: KeptMessage::of(&q),
-                application,
-                source: selected.version.into(),
-                prepared_in: self.app.own_identity().generation(),
-                fenced_acceptance: fenced.as_ref().map(|(q, _)| KeptMessage::of(q)),
-                seals,
-            },
-        )?;
+        prepare.put(&intent_key, &intent)?;
         let is_fenced = fenced.is_some();
         if let Some((acceptance, create)) = fenced {
             on_heap(|| {
@@ -1095,7 +1277,9 @@ impl Paykit {
                         &key::applied_reply(&q.hash()),
                         &AppliedReply::new(&q, RecordVersion::new(at.generation, at.seq)),
                     )?;
-                    writes.delete(&intent_key);
+                    for row in self.settled_rows(&permanent_key, &q, Some(source)).await? {
+                        writes.delete(&row);
+                    }
                     self.local_commit(writes).await?;
                 }
                 if !is_fenced {

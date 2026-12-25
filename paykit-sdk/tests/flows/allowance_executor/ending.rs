@@ -176,7 +176,15 @@ async fn beside_an_earlier_answer(
             .record;
         Box::pin(shop.accept_allowance(&offer)).await.unwrap();
         Box::pin(payer.receive(None)).await.unwrap();
-        Box::pin(payer.resume_allowance_executor(&sent.record))
+        // Withdrawing took back the approval given with the proposal: the Allowance opened by
+        // bob's acceptance is granted only once its user confirms it.
+        let refused = Box::pin(payer.resume_allowance_executor(&sent.record))
+            .await
+            .unwrap_err();
+        let Some(Refusal::AllowanceConfirmationNeeded { hold }) = refused.refusal() else {
+            panic!("{refused}")
+        };
+        Box::pin(payer.confirm_allowance_executor(hold, UserConfirmed::new()))
             .await
             .unwrap();
         sent.record
