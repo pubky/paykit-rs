@@ -79,9 +79,9 @@ pub struct WalletReceiveReport {
     /// Whether processing stopped at an input that still needs attention.
     pub stopped: bool,
     /// Whether more feed or inventory work remains, or Private Payment Lists still to publish,
-    /// also where the receive ended for a call that waited: receive again at once. While it says
-    /// this or `stopped`, a cancellation may still lie unread, and an automatic payment then
-    /// answers `read_again`.
+    /// also where the receive ended for a call that waited: receive again at once. With this or
+    /// `stopped` set, a cancellation may still lie unread. While one may, an automatic payment
+    /// answers `read_again`. With only lists left, automatic payments go on.
     pub more: bool,
     /// The authenticated status of the restored cursor, when being reconciled.
     pub held_cursor: Option<CursorStatus>,

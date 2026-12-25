@@ -3495,10 +3495,7 @@ impl Paykit {
             if matches!(floor, crate::floor::SharedFloor::Rewrite(_)) {
                 return Err(AutomaticHold::Floor(floor).refusal().into());
             }
-            if let Some(refusal) = self
-                .unjudged_message(&request.payee, Initiator::Automatic)
-                .await?
-            {
+            if let Some(refusal) = self.unjudged_message(&request.payee).await? {
                 return Err(refusal.into());
             }
         }
@@ -11466,10 +11463,7 @@ impl Paykit {
         let records = self.records_that_pause(&entry)?;
         on_heap(|| self.pauses_at(&records)).await?;
         if paid_beside(&earlier, &entry)
-            || self
-                .unjudged_message(&entry.payee, entry.started_by())
-                .await?
-                .is_some()
+            || self.unjudged_message(&entry.payee).await?.is_some()
             || self.repeat_withheld(&entry, None).await?
         {
             return Ok(Some(PayOutcome::Uncertain { attempt_id }));
@@ -11962,11 +11956,7 @@ impl Paykit {
         }
         let mut deny_list_at = None;
         if automatic {
-            if self
-                .unjudged_message(&entry.payee, entry.started_by())
-                .await?
-                .is_some()
-            {
+            if self.unjudged_message(&entry.payee).await?.is_some() {
                 return Ok(Some(withheld(kind)));
             }
             let held = on_heap(|| self.read_allowance_for_handoff(entry, kind)).await;
@@ -12672,22 +12662,17 @@ impl Paykit {
     /// is never refused for it: a payment for a request or a Billing Period judges the message
     /// first ([`Paykit::judges_first`]), any other payment goes on as if nothing waited.
     ///
-    /// A first handoff or a plan `by` the app also waits, whoever its payee, until a read of
-    /// this load got to the end of the feed: a read that failed, stopped or left more may have
-    /// left a stop there, and nothing tells whose. The repeat of a payment the user started
-    /// doesn't wait for that.
+    /// Each of them also waits, whoever its payee, until a read of this load got to the end of
+    /// the feed: a read that failed, stopped or left more may have left a stop there, and
+    /// nothing tells whose.
     ///
     /// Answered from this app's own state, asking no service. The refusal is temporary: it ends
     /// once the message is judged or no longer stored. A sender not verified yet may be named
     /// falsely, which delays what is automatic to the payee until then, and does no more.
-    pub(crate) async fn unjudged_message(
-        &mut self,
-        payee: &[u8; 32],
-        by: Initiator,
-    ) -> Result<Option<Refusal>> {
+    pub(crate) async fn unjudged_message(&mut self, payee: &[u8; 32]) -> Result<Option<Refusal>> {
         let why = if self.has_unjudged_message_from(payee).await? {
             "Paykit spec 8.1: a message from the payee waits to be judged"
-        } else if by == Initiator::Automatic && !self.feed_reads().all_read {
+        } else if !self.feed_reads().all_read {
             "Paykit spec 8.1: the feed isn't read to its end, and a cancellation may wait there"
         } else {
             return Ok(None);
@@ -12739,12 +12724,7 @@ impl Paykit {
             };
             // Asked from the app's own state at this last check too, whatever the pass found
             // (Paykit spec 8.1, "Messages not judged yet").
-            if by == Initiator::Automatic
-                && self
-                    .unjudged_message(&entry.payee, entry.started_by())
-                    .await?
-                    .is_some()
-            {
+            if by == Initiator::Automatic && self.unjudged_message(&entry.payee).await?.is_some() {
                 return Ok(withheld(kind));
             }
             if !self.kept_lookup_answered(&entry.payee) {

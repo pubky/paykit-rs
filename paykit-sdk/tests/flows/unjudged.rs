@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use paykit_lib::records::AllowanceRecord;
+use paykit_lib::AttemptId;
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
     AllowanceStatus, AppScopes, HeldForUserReason, NotNowReason, PayOptions, PayOutcome, Paykit,
@@ -402,6 +403,29 @@ impl Setup {
     }
 
     /// Whether nothing was ever asked of the payment method and no payment was opened.
+    /// A payment of `request` left in flight at an idempotent method without history, which a
+    /// resume repeats.
+    async fn in_flight(&mut self, pays: Pays, request: &RequestRef) -> AttemptId {
+        self.w.rail.next(Behaviour::Hang);
+        let first = pays.pay(self, request).await.unwrap();
+        assert!(matches!(first, PayOutcome::Pending { .. }), "{first:?}");
+        let attempt = first.attempt_id();
+        self.w.rail.forget_history(&attempt);
+        repeat_without_method_history(&self.w);
+        attempt
+    }
+
+    /// A resume reports `attempt` as it stands and doesn't repeat it.
+    async fn repeat_withheld(&mut self, attempt: &AttemptId) {
+        let resumed = Box::pin(self.wallet.resume_payments()).await.unwrap();
+        assert!(
+            matches!(resumed.as_slice(), [PayOutcome::Uncertain { attempt_id }]
+                if attempt_id == attempt),
+            "{resumed:?}"
+        );
+        assert_eq!(self.w.rail.pay_calls(attempt), 1);
+    }
+
     async fn nothing_paid(&self) -> bool {
         self.w.rail.all_pay_calls().is_empty() && self.wallet.payments().await.unwrap().is_empty()
     }
@@ -858,12 +882,7 @@ async fn test_unjudged_message_withholds_every_repeat_until_it_is_judged() {
             let case = format!("{pays:?} {waiting:?}");
             let mut s = Setup::new().await;
             let (request, sale) = pays.request(&mut s).await;
-            s.w.rail.next(Behaviour::Hang);
-            let first = pays.pay(&mut s, &request).await.unwrap();
-            assert!(matches!(first, PayOutcome::Pending { .. }), "{first:?}");
-            let attempt = first.attempt_id();
-            s.w.rail.forget_history(&attempt);
-            repeat_without_method_history(&s.w);
+            let attempt = s.in_flight(pays, &request).await;
             match waiting {
                 Waiting::Cancellation => s.cancel(&sale).await,
                 Waiting::Harmless => {
@@ -1416,9 +1435,10 @@ async fn test_unread_feed_holds_after_a_load_and_after_a_read_that_failed() {
 }
 
 #[tokio::test]
-async fn test_unread_feed_withholds_the_repeat_of_an_automatic_payment_alone() {
+async fn test_unread_feed_withholds_every_repeat_until_it_is_read() {
     // A handoff left in flight at an idempotent method without history, as an app that ended
-    // leaves it. What the user started goes on before the first read of the load.
+    // leaves it. A repeat is automatic whoever started the payment, so none goes before the
+    // first read of the load gets to the end of the feed.
     for pays in [
         Pays::RequestUnderAllowance,
         Pays::RequestByHand,
@@ -1426,30 +1446,39 @@ async fn test_unread_feed_withholds_the_repeat_of_an_automatic_payment_alone() {
         Pays::PeriodUnderAllowance,
         Pays::PeriodByHand,
     ] {
-        let by_hand = !Pays::AUTOMATIC.contains(&pays);
         let mut s = Setup::new().await;
         let (request, _) = pays.request(&mut s).await;
-        s.w.rail.next(Behaviour::Hang);
-        let first = pays.pay(&mut s, &request).await.unwrap();
-        let attempt = first.attempt_id();
-        s.w.rail.forget_history(&attempt);
-        repeat_without_method_history(&s.w);
+        let attempt = s.in_flight(pays, &request).await;
         let mut s = s.reload().await;
-
-        let resumed = Box::pin(s.wallet.resume_payments()).await.unwrap();
-        if by_hand {
-            assert_eq!(s.w.rail.pay_calls(&attempt), 2, "{pays:?}");
-            continue;
-        }
-        assert!(
-            matches!(resumed.as_slice(), [PayOutcome::Uncertain { .. }]),
-            "{pays:?}: {resumed:?}"
-        );
-        assert_eq!(s.w.rail.pay_calls(&attempt), 1, "{pays:?}");
+        s.repeat_withheld(&attempt).await;
         s.receive().await;
         Box::pin(s.wallet.resume_payments()).await.unwrap();
         assert_eq!(s.w.rail.pay_calls(&attempt), 2, "{pays:?}");
         assert_eq!(s.w.rail.executions(&attempt), 1, "{pays:?}");
+    }
+}
+
+#[tokio::test]
+async fn test_unread_cancellation_withholds_the_repeat_of_a_payment_by_hand() {
+    // The read ended for a call that waited, before it came to bob's cancellation. Once read,
+    // the cancellation itself withholds the repeat (Paykit spec 8.1).
+    for pays in [Pays::RequestByHand, Pays::PeriodByHand] {
+        let mut s = Setup::new().await;
+        let (request, sale) = pays.request(&mut s).await;
+        s.receive().await;
+        let attempt = s.in_flight(pays, &request).await;
+        s.sends_another().await;
+        s.cancel(&sale).await;
+        s.receive_one().await;
+        assert!(!s.waits().await);
+        s.repeat_withheld(&attempt).await;
+        let record = request_record(&s.w, &s.wallet, &request).await;
+        assert!(record.cancellation.is_none(), "{pays:?}");
+
+        s.read_on().await;
+        let record = request_record(&s.w, &s.wallet, &request).await;
+        assert!(record.cancellation.is_some(), "{pays:?}");
+        s.repeat_withheld(&attempt).await;
     }
 }
 

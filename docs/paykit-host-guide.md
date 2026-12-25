@@ -1328,9 +1328,9 @@ was loaded has read the feed to its end: one that failed, or whose report says `
 `stopped`, may have left a cancellation unread. While it says `more`, read on, then make the
 payment again. While it says `stopped`, or reports `AppEvent::ListingWaitsForKey`, reading
 again changes nothing: automatic payments wait until what the report names is dealt with, so
-show that to the user, as for any stopped read. `resume_payments` reports an automatic payment
-it doesn't repeat for this as `Uncertain`: call it again once the feed is read. What the user
-started, a repeat included, doesn't wait for this.
+show that to the user, as for any stopped read. A payment the user starts doesn't wait for
+this. A repeat by `resume_payments` does, whoever started the payment: it is reported as
+`Uncertain`, so call `resume_payments` again once the feed is read.
 
 ### Cancelling a subscription
 
@@ -1401,7 +1401,7 @@ Call it (Dispatch spec 11):
 - before the app goes to the background;
 - otherwise from time to time, with growing pauses.
 
-Call `resumePayments` at every app start, after a `receive` whose report says neither `more` nor `stopped`: before that it repeats no automatic payment. Call it too when the payment method reports the outcome of a payment, also of one it had reported failed, and after a payment call that ended without a definite outcome. Otherwise call it only while `payments()` lists a payment whose stage is neither `Finished` nor `Abandoned`: when the app returns to the foreground, when it gets its network back, and in between with growing pauses. Don't call it after every `receive`: it goes through every payment the wallet keeps. Make one call at a time, and `flush` after it: the resume sends only the messages of the payments it finishes.
+Call `resumePayments` at every app start, after a `receive` whose report says neither `more` nor `stopped`: before that it repeats no payment. Call it too when the payment method reports the outcome of a payment, also of one it had reported failed, and after a payment call that ended without a definite outcome. Otherwise call it only while `payments()` lists a payment whose stage is neither `Finished` nor `Abandoned`: when the app returns to the foreground, when it gets its network back, and in between with growing pauses. Don't call it after every `receive`: it goes through every payment the wallet keeps. Make one call at a time, and `flush` after it: the resume sends only the messages of the payments it finishes.
 
 Don't call `flush` after a feed wait or a `receive` that brought nothing: each flush looks up again every contact that can't be reached. What a `receive` queues by itself, such as the renewal of a list, moves the `sequence` that the next `receive` reports, and goes with the flush after that one.
 

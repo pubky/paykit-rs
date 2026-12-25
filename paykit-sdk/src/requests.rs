@@ -4519,10 +4519,7 @@ impl Paykit {
             }
             // An acceptance under an Allowance waits as a payment under it does (Paykit spec
             // 8.2). Only a receive changes the answer, and none runs before the batch.
-            if let Some(refusal) = self
-                .unjudged_message(&request.payee, Initiator::Automatic)
-                .await?
-            {
+            if let Some(refusal) = self.unjudged_message(&request.payee).await? {
                 return Err(refusal.into());
             }
             let conditions = self.app.record_condition(&request_key).await?;
