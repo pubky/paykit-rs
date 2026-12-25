@@ -209,21 +209,13 @@ pub(crate) fn step_absent(
 ) -> std::result::Result<Absent, Fail> {
     let old = old(date_ms, 0, cx.highest_service_time());
     let moved = match history_of(&cx.identity(), target) {
-        Some((record, side)) if old => {
+        Some((_, side)) if old => {
             if crate::receive::side_may_lack(cx, side)? {
                 Moved::CantTell { later: true }
-            } else if cx.record(&record)?.is_none()
-                && !crate::loss::step_dated_before_a_loss(cx, date_ms)?
-            {
-                Moved::NoHistory
             } else {
                 let RecordTarget { collection, .. } = target;
-                cx.moved(
-                    &collection.name,
-                    &collection.policy,
-                    &cx.record_key(target)?,
-                    date_ms,
-                )?
+                let key = cx.record_key(target)?;
+                cx.moved(&collection.name, &collection.policy, &key, date_ms)?
             }
         }
         _ => Moved::NoHistory,
@@ -307,23 +299,16 @@ impl Paykit {
     /// What the index on the device says of the record at `target`, its subject dated `date_ms`:
     /// [`Moved::NoHistory`] where it can't have been moved, its subject not being old. A copy of
     /// the side's records that may lack the history record can't tell, nor can one without it
-    /// after a provider loss, for a subject from before the end of the loss's window, until the
-    /// app found the folder empty (Paykit spec 6.1, "Histories"). A later subject's record can
-    /// only have been moved at the new service, which then shows a history record.
+    /// after a provider loss, until the app found the folder empty (Paykit spec 6.1,
+    /// "Histories").
     async fn moved(&self, target: &RecordTarget, date_ms: u64) -> Result<Moved> {
-        let Some((record, side)) = history_of(&self.identity(), target)
+        let Some((_, side)) = history_of(&self.identity(), target)
             .filter(|_| old(date_ms, self.now(), self.service_time()))
         else {
             return Ok(Moved::NoHistory);
         };
         if self.side_unlisted(side).await? {
             return Ok(Moved::CantTell { later: true });
-        }
-        let history = self.app.record_key(&record)?;
-        if self.app.shared_record(&history).await?.is_none()
-            && !self.dated_before_a_loss(date_ms).await?
-        {
-            return Ok(Moved::NoHistory);
         }
         let RecordTarget { collection, .. } = target;
         let key = self.app.record_key(target)?;

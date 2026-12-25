@@ -590,24 +590,6 @@ pub(crate) fn continuous_history_for_list_in_cx(
     Ok(!boundary.uncertain(Some(list)))
 }
 
-/// [`Paykit::dated_before_a_loss`] in the receive step, for an identity with a provider loss
-/// or without one.
-pub(crate) fn step_dated_before_a_loss(
-    cx: &ReceiveContext<'_>,
-    date_ms: u64,
-) -> std::result::Result<bool, crate::receive::Fail> {
-    let kept = state::cx_get::<LossBoundary>(cx, key::LOSS_BOUNDARY)?;
-    let recorded = state::cx_get::<u64>(cx, key::LOSS_RECORDED)?;
-    Ok(match kept {
-        Some(kept) if recorded.is_none_or(|lost| lost <= kept.generation) => {
-            kept.declared_at_ms == 0 || date_ms < kept.uncertain_until_ms
-        }
-        // One whose window isn't kept yet, or none at all: whether there was a loss, and with
-        // it a history record that is gone, the client says.
-        _ => true,
-    })
-}
-
 /// The first generation after the newest of the provider losses that began the generations
 /// `known` and `recorded` and of the one that lost the generation `lost` (`recovery_from`).
 fn first_generation_after(
