@@ -57,7 +57,7 @@ use paykit_lib::Body;
 use pubky_dispatch_client::app::{
     DispatchCopy, Initiator, MayAct, PeerIdentity, UserConfirmed, DOC_CACHE_MS,
 };
-use pubky_dispatch_core::records::{AppCert, AppRecord, IdentityDoc, Standing};
+use pubky_dispatch_core::records::{AppCert, AppRecord, AppRecordBody, IdentityDoc, Standing};
 use serde::{Deserialize, Serialize};
 
 use crate::app_records::PublicAppFailureReason;
@@ -922,10 +922,10 @@ impl ReadLimits {
 
     /// Whether these limits are no looser than `kept`'s own, the record they were kept
     /// for: they only ever bring its limits sooner.
-    pub(crate) fn within(self, kept: &AppRecord) -> bool {
-        self.updated_at <= kept.updated_at()
+    pub(crate) fn within(self, kept: &AppRecordBody) -> bool {
+        self.updated_at <= kept.updated_at
             && kept
-                .expires_at()
+                .expires_at
                 .is_none_or(|at| self.expires_at.is_some_and(|limit| limit <= at))
     }
 }
@@ -1189,7 +1189,7 @@ mod tests {
             expires_at: Some(NOW + 600_000),
             updated_at: NOW - 60_000,
         };
-        assert!(sooner.within(&kept));
+        assert!(sooner.within(kept.body()));
         // A later deadline, a later `updated_at`, or none where the kept record signs one,
         // would loosen the kept record's own.
         for looser in [
@@ -1206,7 +1206,7 @@ mod tests {
                 ..sooner
             },
         ] {
-            assert!(!looser.within(&kept), "{looser:?}");
+            assert!(!looser.within(kept.body()), "{looser:?}");
         }
         // A kept record that signs no deadline takes limits without one.
         let open = timed_record(&bob, NOW, None);
@@ -1214,7 +1214,7 @@ mod tests {
             expires_at: None,
             ..sooner
         }
-        .within(&open));
+        .within(open.body()));
     }
 
     #[test]
