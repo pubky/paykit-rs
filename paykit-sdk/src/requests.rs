@@ -871,14 +871,24 @@ fn first_kept_stop(
 
 /// The values a list read of the requests shares across its records, each read once when
 /// first needed: the hold's own values, the copy of the deny list, the block floor with the
-/// raise owed, and what this app keeps of its own payments. Nothing is written between the
-/// reads, as the list reads take `&self`.
+/// raise owed, what this app keeps of its own payments, and the cancellations it keeps.
+/// Nothing is written between the reads, as the list reads take `&self`.
 #[derive(Default)]
 pub(crate) struct ListReads {
     hold: crate::hold::HoldReads,
     denied: Option<std::collections::HashSet<[u8; 32]>>,
     floor: Option<crate::floor::FloorReads>,
     payments: Option<OwnPayments>,
+    /// Given by a list of every request; one request alone is looked up by itself.
+    stops: Option<KeptStops>,
+}
+
+/// The cancellations this app keeps that no record shows yet, for [`ListReads`].
+struct KeptStops {
+    /// The payees' ([`Paykit::kept_stop_copies`]).
+    payees: crate::state::ByRecord<KeptMessage>,
+    /// The user's own of subscriptions ([`Paykit::own_cancellation_kept`]).
+    own: crate::state::ByRecord<OwnCancellation>,
 }
 
 /// What this app keeps of its payments, for [`ListReads`].
@@ -2642,13 +2652,62 @@ impl Paykit {
     ) -> Result<Option<StoredMessage>> {
         // No kept copy stops nothing, whatever the record holds: it is read only for copies.
         let copies = self.kept_stop_copies(target).await?;
+        self.stop_among(target, copies.into_values().collect())
+            .await
+    }
+
+    /// Of `copies`, every one kept for the request record at `target`, the one that stops it
+    /// ([`Paykit::kept_stop_message`]).
+    async fn stop_among(
+        &self,
+        target: &ActivityTarget,
+        copies: Vec<(ReceivedAt, StoredMessage)>,
+    ) -> Result<Option<StoredMessage>> {
         if copies.is_empty() {
             return Ok(None);
         }
         let record = self.held_activity(target).await?;
-        first_kept_stop(copies.into_values(), record.as_ref(), |a, b| {
+        first_kept_stop(copies.into_iter(), record.as_ref(), |a, b| {
             self.app.received_order(a, b)
         })
+    }
+
+    /// Every cancellation kept as a stop, read once for a list of the requests.
+    async fn kept_stops(&self) -> Result<KeptStops> {
+        Ok(KeptStops {
+            payees: self.local_by_record(key::KEPT_CANCELLATIONS).await?,
+            own: self.local_by_record(key::OWN_CANCELLATIONS).await?,
+        })
+    }
+
+    /// [`Paykit::kept_stop_message`], from `stops` where a list read them.
+    async fn kept_stop_message_with(
+        &self,
+        stops: Option<&KeptStops>,
+        target: &ActivityTarget,
+    ) -> Result<Option<StoredMessage>> {
+        let Some(stops) = stops else {
+            return self.kept_stop_message(target).await;
+        };
+        let own = self.identity();
+        let copies = stops.payees.of(&self.activity_key(target)?)?;
+        let copies = copies
+            .into_iter()
+            .map(|kept| Ok((kept.received_at()?, kept.stored(&own)?)))
+            .collect::<Result<_>>()?;
+        self.stop_among(target, copies).await
+    }
+
+    /// [`Paykit::own_cancellation_kept`], from `stops` where a list read them.
+    async fn own_cancellation_kept_with(
+        &self,
+        stops: Option<&KeptStops>,
+        target: &ActivityTarget,
+    ) -> Result<bool> {
+        match stops {
+            Some(stops) => Ok(!stops.own.of(&self.activity_key(target)?)?.is_empty()),
+            None => self.own_cancellation_kept(target).await,
+        }
     }
 
     /// Every cancellation kept as a stop of the request record at `target`, by its key, each
@@ -2794,7 +2853,10 @@ impl Paykit {
                 .filter(|(held, _)| collection.policy_label(&held.policy) == Some(None))
                 .map(|(held, record)| (held.key, None, record.clone())),
         )?;
-        let mut reads = ListReads::default();
+        let mut reads = ListReads {
+            stops: Some(self.kept_stops().await?),
+            ..ListReads::default()
+        };
         let mut out = Vec::new();
         for (held, record) in &bound {
             let held_periods = periods.remove(&held.key).unwrap_or_default();
@@ -2954,12 +3016,15 @@ impl Paykit {
         let kept_stop = if cancelled(record) {
             None
         } else {
-            self.kept_stop_message(&target).await?
+            self.kept_stop_message_with(reads.stops.as_ref(), &target)
+                .await?
         };
         if live(&status) && kept_stop.is_some()
             || request.is_recurring()
                 && (live(&status) || status == RequestStatus::Expired)
-                && self.own_cancellation_kept(&target).await?
+                && self
+                    .own_cancellation_kept_with(reads.stops.as_ref(), &target)
+                    .await?
         {
             status = RequestStatus::Cancelled;
         }
