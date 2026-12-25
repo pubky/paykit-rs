@@ -10851,12 +10851,12 @@ impl Paykit {
 
     /// Resolve an attempt whose payment may have been handed off (Paykit spec 7.2, "What a
     /// payment method declares"), on the method's verdict ([`Paykit::verdict`]): a payment
-    /// made or not made resolves it, one still running is reported so, and a doubt stays "may
-    /// be paid". Only with no word and no doubt is an idempotent method asked again, within
-    /// its retention, for an entry no restore left in doubt, while the claim still shows this
-    /// app's attempt open; anything else stays "may be paid" (Paykit spec 7.2, No second
-    /// execution). `None` when the claim shows the attempt resolved already, by the user or by
-    /// evidence: the entry is finished, with no outcome of its own.
+    /// made or not made resolves it, and one still running is reported so. Otherwise the claim
+    /// resolves it where it shows the attempt resolved already, by the user or by evidence:
+    /// the entry is finished, with no outcome of its own, and this is `None`. Only with no word
+    /// and no doubt is an idempotent method asked again, within its retention, for an entry no
+    /// restore left in doubt, while the claim still shows this app's attempt open; anything
+    /// else stays "may be paid" (Paykit spec 7.2, No second execution; 7.3).
     pub(crate) async fn resolve_handed_off(
         &mut self,
         mut entry: JournalEntry,
@@ -10882,94 +10882,104 @@ impl Paykit {
                 RailOutcome::Failed
             }
             // No second execution of a payment that may have been made (Paykit spec 7.2).
-            Verdict::Doubt => return Ok(Some(PayOutcome::Uncertain { attempt_id })),
-            Verdict::NoWord => return self.repeat_or_wait(entry, &declaration).await,
+            Verdict::Doubt => return self.end_repeat_or_wait(entry, &declaration, false).await,
+            Verdict::NoWord => return self.end_repeat_or_wait(entry, &declaration, true).await,
         };
         self.take_outcome(&mut entry, outcome, None).await.map(Some)
     }
 
-    /// An attempt the method gave no word about and no doubt is kept for
-    /// ([`Verdict::NoWord`]): an idempotent method is asked again within its retention, for
-    /// an entry no restore left in doubt, whose handoff the method's history never listed
-    /// ([`AttemptFacts::history_listed`]), while the claim still shows this app's attempt open;
-    /// anything else stays "may be paid" (Paykit spec 7.2, No second execution).
-    async fn repeat_or_wait(
+    /// An attempt the method's word doesn't resolve ([`Verdict::Doubt`], [`Verdict::NoWord`]).
+    /// The claim is read, and ends it where it shows the attempt resolved already. Where it
+    /// still shows this app's attempt open, and the method gave no word and left no doubt
+    /// (`may_repeat`), an idempotent method is asked again within its retention, for a handoff
+    /// its history never listed ([`AttemptFacts::history_listed`]). Anything else stays "may be
+    /// paid" (Paykit spec 7.2, No second execution; 7.3).
+    async fn end_repeat_or_wait(
         &mut self,
         mut entry: JournalEntry,
         declaration: &RailDeclaration,
+        may_repeat: bool,
     ) -> Result<Option<PayOutcome>> {
         let attempt_id = entry.attempt()?;
-        let now = self.now();
-        let within = |retention: Option<u64>| retained(retention, entry.journaled_at_ms, now);
+        // The claim of an entry a restore left in doubt was read just before
+        // ([`Paykit::resume_entry`]), and its handoff is never repeated.
+        if entry.restored {
+            return Ok(Some(PayOutcome::Uncertain { attempt_id }));
+        }
         let listed = self
             .attempt_facts(&attempt_id)
             .await?
             .is_some_and(|facts| facts.history_listed);
-        if !entry.restored
+        let repeats = may_repeat
             && !listed
             && declaration.idempotent
-            && within(declaration.idempotency_retention_ms)
-        {
-            // A repeat may execute money: only while the claim still shows this app's own
-            // attempt open. One resolved meanwhile is never carried out again, and one in
-            // doubt (`unknown`, or gone from the claim) stays so (Paykit spec 7.2, 7.3).
-            // The monotonic clock before the read, with the service time verified once it is
-            // answered: their sum later never falls short of service time, the read's own
-            // time included.
-            let read_started = web_time::Instant::now();
-            let Some(claim) = self.app.read_claim(&entry.obligation).await? else {
-                return Ok(Some(PayOutcome::Uncertain { attempt_id }));
-            };
-            let read_at = (self.service_time().unwrap_or(0), read_started);
-            let claim = claim.view;
-            let me = self.app_id();
-            let held = claim
-                .attempt(&attempt_id.to_bytes())
-                .filter(|a| a.owner == me);
-            // The attempt's age and orphan window, for the bound on a repeat (Dispatch spec
-            // 10.2); unused unless the attempt is open.
-            let (opened_at_ms, orphan_after_s) =
-                held.map_or((0, 0), |a| (a.opened_at, a.orphan_after));
-            match held.map(|a| a.outcome) {
-                Some(Outcome::Open) => entry.step = Some(claim.step),
-                Some(outcome @ (Outcome::Done | Outcome::Failed)) => {
-                    on_heap(|| self.finish_resolved(&mut entry, outcome)).await?;
-                    return Ok(None);
-                }
-                Some(Outcome::Unknown) | None => {
-                    return Ok(Some(PayOutcome::Uncertain { attempt_id }))
-                }
-            }
-            // The user decided to pay at the first handoff: a request the payee cancelled
-            // since, or one this app keeps a stop for, isn't paid again. The repeat is
-            // withheld and nothing is written: the first handoff may have paid, so the
-            // attempt stays open and "may be paid", never `failed`, until the method's
-            // history or a receipt tells (Paykit spec 7.2, 8.1).
-            if self.earlier_attempts_withhold(&entry, &claim).await?
-                || self.repeat_withheld(&entry).await?
-            {
+            && retained(
+                declaration.idempotency_retention_ms,
+                entry.journaled_at_ms,
+                self.now(),
+            );
+        // The monotonic clock before the read, with the service time verified once it is
+        // answered: their sum later never falls short of service time, the read's own time
+        // included.
+        let read_started = web_time::Instant::now();
+        let claim = match self.app.read_claim(&entry.obligation).await {
+            Ok(Some(claim)) => claim,
+            Ok(None) => return Ok(Some(PayOutcome::Uncertain { attempt_id })),
+            // Nothing but the read was to be done: the doubt stands, for a later resume.
+            Err(error) if !repeats => {
+                unless_stop(error)?;
                 return Ok(Some(PayOutcome::Uncertain { attempt_id }));
             }
-            let doc = match self.repeat_held(&mut entry, &claim).await? {
-                Ok(doc) => doc,
-                Err(held) => return Ok(Some(held)),
-            };
-            // The retention is judged again by the final payment check and the fence, after
-            // the last await and just before the call: the checks awaited the network meanwhile.
-            let repeat = Handoff::Repeat {
-                idempotency_retention_ms: declaration.idempotency_retention_ms,
-                opened_at_ms,
-                orphan_after_s,
-                longest_completion_ms: declaration.longest_completion_ms,
-                read_at,
-            };
-            return on_heap(|| {
-                self.handoff(entry, doc, Initiator::Automatic, None, repeat, None, None)
-            })
-            .await
-            .map(Some);
+            Err(error) => return Err(error.into()),
+        };
+        let read_at = (self.service_time().unwrap_or(0), read_started);
+        let claim = claim.view;
+        let me = self.app_id();
+        let held = claim
+            .attempt(&attempt_id.to_bytes())
+            .filter(|a| a.owner == me);
+        // The attempt's age and orphan window, for the bound on a repeat (Dispatch spec 10.2);
+        // unused unless the attempt is open.
+        let (opened_at_ms, orphan_after_s) = held.map_or((0, 0), |a| (a.opened_at, a.orphan_after));
+        // A repeat may execute money: only while the claim still shows this app's own attempt
+        // open. One resolved meanwhile is never carried out again, and one in doubt (`unknown`,
+        // or gone from the claim) stays so (Paykit spec 7.2, 7.3).
+        match held.map(|a| a.outcome) {
+            Some(Outcome::Open) if repeats => entry.step = Some(claim.step),
+            Some(outcome @ (Outcome::Done | Outcome::Failed)) => {
+                on_heap(|| self.finish_resolved(&mut entry, outcome)).await?;
+                return Ok(None);
+            }
+            Some(Outcome::Open | Outcome::Unknown) | None => {
+                return Ok(Some(PayOutcome::Uncertain { attempt_id }))
+            }
         }
-        Ok(Some(PayOutcome::Uncertain { attempt_id }))
+        // The user decided to pay at the first handoff: a request the payee cancelled since,
+        // or one this app keeps a stop for, isn't paid again. The repeat is withheld and
+        // nothing is written: the first handoff may have paid, so the attempt stays open and
+        // "may be paid", never `failed`, until the method's history or a receipt tells (Paykit
+        // spec 7.2, 8.1).
+        if self.earlier_attempts_withhold(&entry, &claim).await?
+            || self.repeat_withheld(&entry).await?
+        {
+            return Ok(Some(PayOutcome::Uncertain { attempt_id }));
+        }
+        let doc = match self.repeat_held(&mut entry, &claim).await? {
+            Ok(doc) => doc,
+            Err(held) => return Ok(Some(held)),
+        };
+        // The retention is judged again by the final payment check and the fence, after the
+        // last await and just before the call: the checks awaited the network meanwhile.
+        let repeat = Handoff::Repeat {
+            idempotency_retention_ms: declaration.idempotency_retention_ms,
+            opened_at_ms,
+            orphan_after_s,
+            longest_completion_ms: declaration.longest_completion_ms,
+            read_at,
+        };
+        on_heap(|| self.handoff(entry, doc, Initiator::Automatic, None, repeat, None, None))
+            .await
+            .map(Some)
     }
 
     /// Whether a provider loss leaves `entry`'s one-time request, or its Billing Period
