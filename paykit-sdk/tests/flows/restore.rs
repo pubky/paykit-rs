@@ -2328,7 +2328,7 @@ fn is_over(payments: &[paykit_sdk::PaymentView], attempt: paykit_lib::AttemptId)
 }
 
 /// `backup` restored over the installation in `storage`.
-async fn restored_over(
+pub(crate) async fn restored_over(
     w: &World,
     backup: &PaykitBackup,
     storage: Arc<dyn StateStore>,
