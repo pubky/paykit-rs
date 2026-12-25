@@ -141,6 +141,79 @@ pub(super) struct AppliedApplications {
     pub(super) undated_creates: BTreeMap<([u8; 32], [u8; 32]), KeptOp>,
 }
 
+impl AppliedApplications {
+    /// The applied batch of the writes `signer` prepared with `seals` and committed to in
+    /// `commitment`. When the Dispatch refuses a batch over a newer data epoch, the client
+    /// seals the same values again and sends it once more (Pubky Dispatch spec, Sections 3.5
+    /// and 6.4), so what applied can hold other seals than the commitment: it is the batch
+    /// prepared where it matches in everything else, and each write holds the same value
+    /// sealed at a newer epoch.
+    pub(super) fn reply(
+        &self,
+        app: &App,
+        signer: [u8; 32],
+        commitment: [u8; 32],
+        seals: &[SealedValue],
+    ) -> Option<&ConfirmedReply> {
+        self.replies.get(&(signer, commitment)).or_else(|| {
+            self.replies
+                .iter()
+                .filter(|((by, _), _)| *by == signer)
+                .map(|(_, batch)| batch)
+                .find(|batch| sealed_again(app, &batch.members, seals, commitment))
+        })
+    }
+}
+
+/// Whether `members`, a verified applied batch of this app, are the writes `commitment` was
+/// made for with `seals`, sealed again ([`AppliedApplications::reply`]).
+fn sealed_again(
+    app: &App,
+    members: &[KeptOp],
+    seals: &[SealedValue],
+    commitment: [u8; 32],
+) -> bool {
+    if members.len() != seals.len() {
+        return false;
+    }
+    let own = app.identity();
+    let open = |key: &[u8; 32], sealed: &SealedValue| {
+        let scope = app.scope_key(sealed.data_epoch, &sealed.scope)?;
+        sealed.open(&scope, &own, key).ok()
+    };
+    let mut bytes = Vec::with_capacity(32 * members.len());
+    for (member, seal) in members.iter().zip(seals) {
+        let Ok(op) = SignedOp::peek(&member.op) else {
+            return false;
+        };
+        let body = op.body();
+        let OpKind::RecordPut(put) = &body.kind else {
+            return false;
+        };
+        let applied = open(&put.key, &put.value_sealed);
+        if put.value_sealed.data_epoch <= seal.data_epoch
+            || applied.is_none()
+            || applied != open(&put.key, seal)
+        {
+            return false;
+        }
+        let mut prepared = put.clone();
+        prepared.value_sealed = seal.clone();
+        let Ok(digest) = prepared_member(
+            own,
+            app.app_id(),
+            body.generation,
+            body.batch.count,
+            &body.conditions,
+            &OpKind::RecordPut(prepared),
+        ) else {
+            return false;
+        };
+        bytes.extend(digest);
+    }
+    hash(&bytes) == commitment
+}
+
 pub(super) fn applied_applications(
     held: Vec<KeptOp>,
     doc: &IdentityDoc,
