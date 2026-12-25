@@ -9,9 +9,9 @@
 //!
 //! - it verifies as the Dispatch's app record for the payee (Dispatch wire 3.2), and its
 //!   `app_id` is the one of the path it was read from;
-//! - the app is current in the payee's `identity.json` with the certificate the record
-//!   carries, which allows `paykit_request`, and a listed certificate hasn't expired (Paykit spec
-//!   4);
+//! - the certificate the record carries allows `paykit_request`, hasn't expired, and makes the
+//!   app current now in the payee's `identity.json`: listed, or under a renewal still open
+//!   (Paykit spec 4; Dispatch wire 3.8, checks 3 and 5);
 //! - its Paykit member reads ([`PaykitMember::read`], Paykit wire 3.2);
 //! - it is within its lifetime: before the earlier of any finite `expires_at` and its `updated_at`
 //!   plus the identity's `record_max_age`, and its `updated_at` isn't ahead of the payer's
