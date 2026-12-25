@@ -115,12 +115,13 @@ impl Subscribed {
 
     /// The store damages the user's cancellation the wallet keeps. Returns it as it was.
     async fn damages_its_cancellation(&mut self) -> (Vec<u8>, Vec<u8>) {
-        let kept = self.wallet.app().protocol_scan("paykit", b"uc/").await;
-        let mut kept = kept.unwrap();
-        let own = kept.pop().unwrap();
-        self.keeps_its_cancellation((own.0.clone(), b"{}".to_vec()))
+        let record = record_key(&self.wallet, &self.request, Read::Subscription);
+        let key = format!("uc/{}", pubky_dispatch_core::enc::b64(&record));
+        let value = crate::local_state::held(&self.wallet, &key).await.unwrap();
+        let key = key.into_bytes();
+        self.keeps_its_cancellation((key.clone(), b"{}".to_vec()))
             .await;
-        own
+        (key, value)
     }
 
     /// The store holds `kept`, the key and value of the user's cancellation.

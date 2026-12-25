@@ -1527,7 +1527,7 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// A store failure.
+    /// A store failure, including a corrupt store if a key doesn't decode.
     pub(crate) async fn notice_ids(&self) -> Result<std::collections::HashSet<String>> {
         let kept = self
             .local_scan_or_damaged::<KeptNotice>(key::NOTICES)

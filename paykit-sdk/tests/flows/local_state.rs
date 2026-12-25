@@ -87,6 +87,27 @@ pub(crate) async fn delete(app: &mut Paykit, key: &str) {
         .unwrap();
 }
 
+/// Move the only stop under `prefix` to an unreadable key under the same record.
+pub(crate) async fn damage_stop_key(app: &mut Paykit, prefix: &[u8]) {
+    let kept = app.app().protocol_scan("paykit", prefix).await.unwrap();
+    let [(key, value)] = &kept[..] else {
+        panic!("expected one kept stop");
+    };
+    let mut damaged = key.clone();
+    damaged.push(0xff);
+    let writes = [
+        LocalWrite::Delete { key: key.clone() },
+        LocalWrite::Put {
+            key: damaged,
+            value: value.clone(),
+        },
+    ];
+    app.app_mut()
+        .protocol_commit("paykit", &writes)
+        .await
+        .unwrap();
+}
+
 /// The keys of Paykit's state under `prefix`.
 async fn keys(app: &Paykit, prefix: &str) -> Vec<String> {
     app.app()

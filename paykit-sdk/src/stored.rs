@@ -1970,7 +1970,8 @@ impl Paykit {
     /// it keeps any receipt batch this app recorded for the proof's record, the record read
     /// from the proof's kept copy, or any at all when no kept copy names it (or the marker's
     /// key names no proof). The client answers for one batch ID at a time and lists none, so
-    /// the batch IDs this app recorded itself are the narrowest set to ask about.
+    /// the batch IDs this app recorded itself are the narrowest set to ask about. A missing
+    /// hint widens the search. An undecodable receipt batch key must not release the hold.
     pub(crate) async fn receipt_batch_may_be_kept(
         &self,
         proof: Option<(&[u8; 32], &str)>,
@@ -1990,9 +1991,11 @@ impl Paykit {
             Some(record) => format!("{}{record}/", key::RECEIPT_BATCHES),
             None => key::RECEIPT_BATCHES.to_owned(),
         };
-        for (_, batch) in self
-            .local_scan_readable::<crate::receipt_delivery::ReceiptBatch>(&prefix)
+        for batch in self
+            .local_scan_or_damaged::<crate::receipt_delivery::ReceiptBatch>(&prefix)
             .await?
+            .into_iter()
+            .filter_map(|(_, batch)| batch)
         {
             if matches!(
                 self.app.kept_batch(batch.id()).await?,
