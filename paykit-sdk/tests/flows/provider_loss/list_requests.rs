@@ -4,17 +4,20 @@
 
 use std::sync::Arc;
 
-use paykit_lib::bodies::RequestDestination;
+use paykit_lib::bodies::{PrivatePaymentListRequest, RequestDestination};
 use paykit_sdk::{PayOutcome, Paykit};
+use pubky_dispatch_client::app::{OutgoingMessage, DOC_CACHE_MS};
 use pubky_dispatch_client::clock::{Clock, TestClock};
 use pubky_dispatch_client::store::StateStore;
-use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
+use pubky_dispatch_client::testing::START_MS;
+use pubky_dispatch_core::records::{CLOCK_TOLERANCE_MS, DAY_MS};
 
 use super::{declare_loss, follow_loss, restored};
 use crate::common::{receive_and_send, store, World, BOB_ORIGIN, HOUR_MS};
-use crate::destinations::{asked_for_a_list, held_versions};
+use crate::destinations::{held_versions, list_requests_taken};
+use crate::local_state::{put, versioned};
 use crate::period_payments::{by_policy, january, monthly, subscribed_to};
-use crate::publishing::{pays, published, version};
+use crate::publishing::{lists_signed_to, offered, pays, published, version};
 use crate::request_destination::list_until;
 use crate::single_use_lists::reserved;
 
@@ -36,8 +39,8 @@ async fn asks_from_after_a_loss(w: &World, wallet: &mut Paykit) -> u64 {
 }
 
 /// `wallet` finds nothing to pay bob from until `from_ms`, however often it tries, and the shop
-/// gets no list request. At `from_ms` it gets one, though the wallet tried nothing again, and
-/// no second one when it does.
+/// gets no list request. At `from_ms` it gets exactly one, though the wallet tried nothing
+/// again, and no second one when it does.
 async fn asks_first_at(w: &World, wallet: &mut Paykit, shop: &mut Paykit, from_ms: u64, why: &str) {
     for at_ms in [w.clock.now_ms(), from_ms - 1] {
         w.clock.set_ms(at_ms);
@@ -45,14 +48,14 @@ async fn asks_first_at(w: &World, wallet: &mut Paykit, shop: &mut Paykit, from_m
             assert!(!pays(w, wallet).await, "{why} {at_ms}");
             receive_and_send(wallet).await;
         }
-        assert!(!asked_for_a_list(shop).await, "{why} {at_ms}");
+        assert_eq!(list_requests_taken(shop).await, 0, "{why} {at_ms}");
     }
     w.clock.set_ms(from_ms);
     receive_and_send(wallet).await;
-    assert!(asked_for_a_list(shop).await, "{why}");
+    assert_eq!(list_requests_taken(shop).await, 1, "{why}");
     assert!(!pays(w, wallet).await, "{why}");
     receive_and_send(wallet).await;
-    assert!(!asked_for_a_list(shop).await, "{why}");
+    assert_eq!(list_requests_taken(shop).await, 0, "{why}");
 }
 
 /// Why the wallet has no list to pay from.
@@ -102,23 +105,89 @@ async fn test_list_request_waits_for_the_end_of_a_loss_whatever_the_reason() {
                 asks_first_at(&w, &mut wallet, &mut shop, from_ms, &why).await;
             } else {
                 assert!(!pays(&w, &mut wallet).await, "{why}");
-                assert!(asked_for_a_list(&mut shop).await, "{why}");
+                assert_eq!(list_requests_taken(&mut shop).await, 1, "{why}");
             }
         }
     }
 }
 
+/// A request still queued at the loss is the one that goes, whether the wallet tries to pay
+/// again before its end or not. The next one goes a day after it was asked.
 #[tokio::test]
 async fn test_list_request_queued_before_a_loss_waits_for_its_end() {
+    for tried_meanwhile in [true, false] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = shop_on(&w, store(), &wallet).await;
+        // Bob's service can't be reached, so the request is still queued at the loss.
+        w.router.remove(BOB_ORIGIN);
+        let asked_ms = w.clock.now_ms();
+        assert!(!pays(&w, &mut wallet).await);
+        let from_ms = asks_from_after_a_loss(&w, &mut wallet).await;
+        w.router.add_dispatch(BOB_ORIGIN, w.bob.dispatch());
+        if tried_meanwhile {
+            asks_first_at(&w, &mut wallet, &mut shop, from_ms, "queued before").await;
+        } else {
+            w.clock.set_ms(from_ms);
+            receive_and_send(&mut wallet).await;
+            assert_eq!(list_requests_taken(&mut shop).await, 1);
+        }
+        for (at_ms, requests) in [(asked_ms + DAY_MS - 1, 0), (asked_ms + DAY_MS, 1)] {
+            w.clock.set_ms(at_ms);
+            receive_and_send(&mut wallet).await;
+            assert!(!pays(&w, &mut wallet).await);
+            assert_eq!(list_requests_taken(&mut shop).await, requests, "{at_ms}");
+        }
+    }
+}
+
+/// The wallet's clock jumps ahead between its last read of the service time and the send. Only
+/// a time its service told it ends the wait, so the request still goes no earlier.
+#[tokio::test]
+async fn test_list_request_waits_whatever_the_device_clock_says() {
     let w = World::new();
+    let kept = store();
+    let mut wallet = w.wallet_on("wallet", Arc::clone(&kept)).await;
+    let mut shop = shop_on(&w, store(), &wallet).await;
+    let from_ms = asks_from_after_a_loss(&w, &mut wallet).await;
+    let app_id = wallet.app_id();
+    drop(wallet);
+    let read_ms = from_ms - 60_000;
+    w.clock.set_ms(read_ms);
+    let device = w.device_clock(read_ms);
+    let mut wallet = w
+        .load_on_clock(&w.alice, kept, app_id, Arc::clone(&device))
+        .await;
+    // As in a host: the call leaves the request to the sends after it.
+    wallet.send_apart(true);
+    assert!(!pays(&w, &mut wallet).await);
+    assert!(!wallet.work_due().is_empty());
+    device.set_ms(from_ms + 60_000);
+    wallet.send_now().await.unwrap();
+    assert_eq!(list_requests_taken(&mut shop).await, 0);
+    wallet.send_apart(false);
+    w.clock.set_ms(from_ms);
+    receive_and_send(&mut wallet).await;
+    assert_eq!(list_requests_taken(&mut shop).await, 1);
+}
+
+/// Bob's service, which dates the requests it accepts, is behind by all of the tolerance. A
+/// request that went after the loss's end is still one from after the loss.
+#[tokio::test]
+async fn test_list_request_after_a_loss_counts_though_the_payees_service_is_behind() {
+    let clock = Arc::new(TestClock::new(START_MS));
+    let bobs = Arc::new(TestClock::new(START_MS));
+    let w = World::on_clocks(clock, Arc::clone(&bobs));
     let mut wallet = w.wallet("wallet").await;
     let mut shop = shop_on(&w, store(), &wallet).await;
-    // Bob's service can't be reached, so the request is still queued at the loss.
-    w.router.remove(BOB_ORIGIN);
-    assert!(!pays(&w, &mut wallet).await);
     let from_ms = asks_from_after_a_loss(&w, &mut wallet).await;
-    w.router.add_dispatch(BOB_ORIGIN, w.bob.dispatch());
-    asks_first_at(&w, &mut wallet, &mut shop, from_ms, "queued before").await;
+    w.clock.set_ms(from_ms);
+    bobs.set_ms(from_ms - CLOCK_TOLERANCE_MS);
+    for requests in [1, 0] {
+        assert!(!pays(&w, &mut wallet).await);
+        receive_and_send(&mut wallet).await;
+        assert_eq!(list_requests_taken(&mut shop).await, requests);
+    }
 }
 
 /// The answer to a request from before the loss may have been lost with the service, so it
@@ -130,17 +199,17 @@ async fn test_list_request_sent_before_a_loss_holds_none_back_after_it() {
         let mut wallet = w.wallet("wallet").await;
         let mut shop = shop_on(&w, store(), &wallet).await;
         assert!(!pays(&w, &mut wallet).await);
-        assert!(asked_for_a_list(&mut shop).await);
+        assert_eq!(list_requests_taken(&mut shop).await, 1);
         let from_ms = asks_from_after_a_loss(&w, &mut wallet).await;
         if tried_meanwhile {
             asks_first_at(&w, &mut wallet, &mut shop, from_ms, "sent before").await;
         } else {
             w.clock.set_ms(from_ms);
             receive_and_send(&mut wallet).await;
-            assert!(!asked_for_a_list(&mut shop).await);
-            for asks in [true, false] {
+            assert_eq!(list_requests_taken(&mut shop).await, 0);
+            for requests in [1, 0] {
                 assert!(!pays(&w, &mut wallet).await);
-                assert_eq!(asked_for_a_list(&mut shop).await, asks);
+                assert_eq!(list_requests_taken(&mut shop).await, requests);
             }
         }
     }
@@ -176,7 +245,7 @@ async fn test_list_request_answered_by_an_older_list_goes_again_naming_it() {
     receive_and_send(&mut wallet).await;
     assert!(!pays(&w, &mut wallet).await);
     receive_and_send(&mut wallet).await;
-    assert!(asked_for_a_list(&mut shop).await);
+    assert_eq!(list_requests_taken(&mut shop).await, 1);
     let mut asked = held_versions(&w, &wallet).await;
     asked.sort();
     assert_eq!(asked, [None, Some(version(2))]);
@@ -188,17 +257,77 @@ async fn test_list_request_answered_by_an_older_list_goes_again_naming_it() {
     assert!(pays(&w, &mut wallet).await);
 }
 
+/// While the wallet doesn't know the window of the loss, one request waits, also after one
+/// that went before the loss. It goes once the window is known and over.
 #[tokio::test]
 async fn test_list_request_waits_while_the_window_of_the_loss_is_unknown() {
+    for sent_before in [false, true] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = shop_on(&w, store(), &wallet).await;
+        if sent_before {
+            assert!(!pays(&w, &mut wallet).await);
+            assert_eq!(list_requests_taken(&mut shop).await, 1);
+        }
+        let recorded = versioned(&wallet, serde_json::json!(2)).await;
+        put(&mut wallet, "rl", &recorded).await;
+        for _ in 0..2 {
+            assert!(!pays(&w, &mut wallet).await);
+            receive_and_send(&mut wallet).await;
+            assert_eq!(list_requests_taken(&mut shop).await, 0, "{sent_before}");
+            w.clock.advance_ms(2 * HOUR_MS);
+        }
+        let (declared_ms, over_ms) = (w.clock.now_ms(), w.clock.now_ms() + HOUR_MS);
+        let window = serde_json::json!({
+            "generation": 2,
+            "declared_at_ms": declared_ms,
+            "uncertain_until_ms": over_ms,
+        });
+        let window = versioned(&wallet, window).await;
+        put(&mut wallet, "pl", &window).await;
+        let from_ms = over_ms + 2 * CLOCK_TOLERANCE_MS;
+        let why = format!("window unknown, {sent_before}");
+        asks_first_at(&w, &mut wallet, &mut shop, from_ms, &why).await;
+    }
+}
+
+/// A request that names no app and one that names the shop's can both be queued, when the
+/// wallet's first list comes between them. The shop answers both with one newer version.
+#[tokio::test]
+async fn test_list_request_naming_no_app_and_one_naming_it_bring_one_version() {
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut shop = shop_on(&w, store(), &wallet).await;
-    let recorded = crate::local_state::versioned(&wallet, serde_json::json!(2)).await;
-    crate::local_state::put(&mut wallet, "rl", &recorded).await;
+    let (payer, app_id) = (wallet.identity(), shop.app_id());
+    let from_ms = asks_from_after_a_loss(&w, &mut wallet).await;
+    assert!(!pays(&w, &mut wallet).await);
+    // The invitation was lost with the service, which the shop looks for again after this.
+    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+    w.clock.advance_ms(DOC_CACHE_MS + 1);
+    assert!(w.clock.now_ms() < from_ms);
+    shop.publish_list_to(payer, offered("lno1offer"))
+        .await
+        .unwrap();
+    assert_eq!(lists_signed_to(&shop, &payer).await.len(), 1);
+    wallet.receive(None).await.unwrap();
+    // As an automatic payment would: by hand, the reusable endpoint can be paid.
+    let naming_it = PrivatePaymentListRequest {
+        app_id: Some(app_id),
+        held_version: Some(version(1)),
+    };
+    let kind = paykit_lib::Kind::PrivatePaymentListRequest.as_str();
+    let body = naming_it.to_body().unwrap();
+    let message = OutgoingMessage::new(shop.identity(), kind, body);
+    wallet.app_mut().queue(message).await.unwrap();
+
+    w.clock.set_ms(from_ms);
+    receive_and_send(&mut wallet).await;
+    assert_eq!(list_requests_taken(&mut shop).await, 2);
     for _ in 0..2 {
-        assert!(!pays(&w, &mut wallet).await);
-        receive_and_send(&mut wallet).await;
-        assert!(!asked_for_a_list(&mut shop).await);
+        receive_and_send(&mut shop).await;
+        let signed = lists_signed_to(&shop, &payer).await;
+        let versions: Vec<_> = signed.into_iter().map(|(version, _)| version).collect();
+        assert_eq!(versions, [version(1), version(2)]);
         w.clock.advance_ms(2 * HOUR_MS);
     }
 }

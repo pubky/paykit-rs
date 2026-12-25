@@ -602,12 +602,9 @@ fn first_generation_after(recorded: Option<u64>, lost: Option<u64>) -> Option<u6
 /// Whether a `private_payment_list_request` waits, queued, for the end of a provider loss this
 /// app knows of (Paykit spec 8.4, "No usable list"): the list that answered it now would be
 /// from before the loss too ([`ListsBeforeLoss`]), and a payee sends only one on the payer's
-/// word. It waits too while the app doesn't know the loss's window. `observed` is the service
-/// time this delivery operation observed.
-pub(crate) fn list_request_waits(
-    delivery: &DeliveryView<'_>,
-    observed: Option<u64>,
-) -> Result<bool> {
+/// word. It waits too while the app doesn't know the loss's window. Only a service time the app
+/// verified ends the wait: one aged by the device clock is early if that clock jumps ahead.
+pub(crate) fn list_request_waits(delivery: &DeliveryView<'_>) -> Result<bool> {
     let recorded = state::delivery_get::<u64>(delivery, key::LOSS_RECORDED)?;
     let Some(start) = first_generation_after(recorded, delivery.recovery_from()) else {
         return Ok(false);
@@ -615,8 +612,8 @@ pub(crate) fn list_request_waits(
     let from_ms = state::delivery_get::<LossBoundary>(delivery, key::LOSS_BOUNDARY)?
         .filter(|loss| loss.generation >= start)
         .and_then(|loss| loss.lists_asked_from_ms());
-    let now = observed.max(state::delivery_get::<u64>(delivery, key::SERVICE_TIME)?);
-    Ok(from_ms.is_none_or(|from_ms| now.is_none_or(|now| now < from_ms)))
+    let verified_ms = state::delivery_get::<u64>(delivery, key::SERVICE_TIME)?;
+    Ok(from_ms.is_none_or(|from_ms| verified_ms.is_none_or(|at_ms| at_ms < from_ms)))
 }
 
 impl Paykit {
@@ -812,11 +809,13 @@ impl Paykit {
     }
 
     /// From which service time this app asks for lists after the newest provider loss it knows of
-    /// ([`LossBoundary::lists_asked_from_ms`]); 0 without a loss, or while its window is unknown.
-    pub(crate) async fn lists_asked_from_ms(&self) -> Result<u64> {
+    /// ([`LossBoundary::lists_asked_from_ms`]): 0 without a loss, and `None` while its window is
+    /// unknown.
+    pub(crate) async fn lists_asked_from_ms(&self) -> Result<Option<u64>> {
         Ok(match self.lists_before_loss().await? {
-            ListsBeforeLoss::Before(loss) => loss.lists_asked_from_ms().unwrap_or(0),
-            ListsBeforeLoss::None | ListsBeforeLoss::Every => 0,
+            ListsBeforeLoss::None => Some(0),
+            ListsBeforeLoss::Before(loss) => loss.lists_asked_from_ms(),
+            ListsBeforeLoss::Every => None,
         })
     }
 

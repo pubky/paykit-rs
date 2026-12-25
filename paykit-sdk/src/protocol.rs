@@ -2849,7 +2849,7 @@ impl PaykitProtocol {
                 crate::allowances::may_deliver_end(delivery).map_err(view_failure)
             }
             Ok(MessageKind::Paykit(Kind::PrivatePaymentListRequest))
-                if crate::loss::list_request_waits(delivery, observed).map_err(view_failure)? =>
+                if crate::loss::list_request_waits(delivery).map_err(view_failure)? =>
             {
                 Ok(false)
             }
