@@ -234,11 +234,11 @@ impl NativeWallet {
                 }
                 let now_ms = service_time(app)?;
                 // The horizon counts from `valid_until`, which this bounds.
-                if !takes_quote(&quote.body, created_at, now_ms) {
-                    // Only a new attempt needs a quote to take: one that waits keeps its answer.
-                    if !waits_already(app, &payment, &quote).await? {
-                        return Err(WalletError::invalid("quote"));
-                    }
+                let takes = takes_quote(&quote.body, created_at, now_ms);
+                // Only a new attempt needs a quote to take: one that waits keeps its answer. The
+                // payment call finds the one of a request itself, but not one without a request.
+                let looks = !takes || matches!(payment, Opening::WithoutRequest(_));
+                if looks && waits_already(app, &payment, &quote).await? {
                     let error = PaykitError::from(Refusal::PaymentInProgress).into();
                     return Ok(SwapOpening {
                         result: PaymentResult {
@@ -247,6 +247,9 @@ impl NativeWallet {
                         },
                         attempt: None,
                     });
+                }
+                if !takes {
+                    return Err(WalletError::invalid("quote"));
                 }
                 let horizon = horizon_s(&quote.body, now_ms, &rail.declaration());
                 let opened = Arc::new(Mutex::new(None));
@@ -1021,6 +1024,8 @@ fn contract_quote(app: &Paykit, record: &SwapRecord) -> Result<Quote, WalletErro
         let quote = quote_of(record.quote.as_deref()?)?;
         let commit = Chained::<Commit>::parse(&json(record.commit.as_ref())?).ok()?;
         let contract = Chained::<Contract>::parse(&json(record.contract.as_ref())?).ok()?;
+        // A quote read back is judged by no bound ([`quote_of`]), but one to pay by is.
+        quote.body.check_bounds().ok()?;
         kinds::check_contract(&contract, &commit, &quote).ok()?;
         (record.commit.as_ref()?.app_id == own.app_id_text() && commit.from == own.identity)
             .then_some(quote.body)
