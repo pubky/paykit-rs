@@ -4900,8 +4900,8 @@ impl Paykit {
         let _delivery = self.delivery_operation();
         self.refresh_own()?;
         // Without the scope nothing may count before a restore's first read, which may bring
-        // the scope: a mark would have that read drop the messages of a sender the user may
-        // not block here, and would stay if the read fails.
+        // the scope: a mark would stay if that read fails, and the next ones would drop the
+        // messages of a sender the user may not block here.
         if self.require_manage_contacts().is_err() {
             Box::pin(self.first_read_before_writing()).await?;
             self.refresh_own()?;
@@ -5110,7 +5110,12 @@ impl Paykit {
         let blocked = async {
             if first_read.is_some() {
                 self.refresh_own()?;
-                self.require_first_read()?;
+                // While the first read is still owed, the block waits and stays counted, but not
+                // without the scope: this app could no longer lift it, so that refusal takes
+                // it back below.
+                if self.require_manage_contacts().is_ok() {
+                    self.require_first_read()?;
+                }
             }
             let mut tx = Tx::default();
             match self.deny_at_dispatch(pubky).await {

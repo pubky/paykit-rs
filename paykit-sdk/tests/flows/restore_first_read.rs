@@ -1027,6 +1027,17 @@ async fn restored_wallet(
     backed_up: paykit_sdk::AppScopes,
     renewed: Option<paykit_sdk::AppScopes>,
 ) -> (Paykit, Arc<ScriptedIdentityReads>) {
+    restored_wallet_with(w, backed_up, renewed, true).await
+}
+
+/// [`restored_wallet`], the signer having stored the keys of the renewed scopes or not yet
+/// (`keys`).
+async fn restored_wallet_with(
+    w: &World,
+    backed_up: paykit_sdk::AppScopes,
+    renewed: Option<paykit_sdk::AppScopes>,
+    keys: bool,
+) -> (Paykit, Arc<ScriptedIdentityReads>) {
     use crate::{blocked::with_every_permission, certificate};
     let mut wallet = w
         .join(&w.alice, "wallet", with_every_permission(backed_up))
@@ -1039,7 +1050,9 @@ async fn restored_wallet(
     if let Some(scopes) = renewed {
         let renewed = certificate::renew(w, app_id, &with_every_permission(scopes), 1_000);
         certificate::list(w, app_id, &held, &renewed);
-        certificate::store_bundle_for(&w.alice, app_id, &renewed);
+        if keys {
+            certificate::store_bundle_for(&w.alice, app_id, &renewed);
+        }
     }
     let reads = Arc::new(ScriptedIdentityReads::new(
         Arc::clone(&w.homeserver),
@@ -1084,6 +1097,21 @@ async fn test_restore_first_read_contact_changes_need_the_scope_of_the_renewed_c
         let lists = wallet.app_mut().allow_list().await.unwrap();
         assert!(lists.deny.is_empty());
     }
+}
+
+#[tokio::test]
+async fn test_restore_first_read_still_owed_without_the_scope_leaves_no_block() {
+    // The renewal the first read takes drops `paykit_manage_contacts` and adds a scope whose
+    // key hasn't come, so that read isn't done. The block is refused for the scope and taken
+    // back all the same, since this app could no longer lift it (Paykit spec 3.1, 8.1).
+    let scopes = paykit_sdk::AppScopes::new;
+    let w = World::new();
+    let (backed_up, renewed) = (scopes().pay().manage_contacts(), scopes().pay().request());
+    let (mut wallet, _) = restored_wallet_with(&w, backed_up, Some(renewed), false).await;
+    let error = wallet.block(&w.bob_id()).await.unwrap_err();
+    assert_eq!(wallet.app().restore_held_cursor(), None);
+    assert!(manage_contacts_missing(&error), "{error:?}");
+    assert!(wallet.blocked_counterparties().await.unwrap().is_empty());
 }
 
 /// The renewals the next receive tells of, after the calls that made the first read.
@@ -1156,11 +1184,13 @@ async fn test_restore_first_read_that_fails_past_a_renewal_keeps_its_report() {
 #[tokio::test]
 async fn test_restore_first_read_that_fails_without_the_scope_leaves_no_block() {
     // The certificate has no `paykit_manage_contacts`, and the first read fails: the block
-    // wasn't marked before it, so the refusal of the next try leaves bob as he was (Paykit
-    // spec 3.1, 8.1).
+    // wasn't marked before it, so the refusal of the next try leaves bob as he was, and the
+    // request of his that waits in the inbox is taken as any other (Paykit spec 3.1, 8.1).
     let pay = paykit_sdk::AppScopes::new().pay();
     let w = World::new();
     let (mut wallet, reads) = restored_wallet(&w, pay, None).await;
+    let mut shop = w.shop().await;
+    request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     reads.then(w.alice_id(), 0, true);
     let error = wallet.block(&w.bob_id()).await.unwrap_err();
     assert!(
@@ -1171,20 +1201,6 @@ async fn test_restore_first_read_that_fails_without_the_scope_leaves_no_block() 
     let error = wallet.block(&w.bob_id()).await.unwrap_err();
     assert!(manage_contacts_missing(&error), "{error:?}");
     assert!(wallet.blocked_counterparties().await.unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn test_restore_first_read_without_the_scope_keeps_a_waiting_request() {
-    // Bob's request waits in the inbox when the restored app, whose certificate has no
-    // `paykit_manage_contacts`, is asked to block him: the read before the refusal takes the
-    // request as any other (Paykit spec 3.1, 8.1).
-    let pay = paykit_sdk::AppScopes::new().pay();
-    let w = World::new();
-    let (mut wallet, _) = restored_wallet(&w, pay, None).await;
-    let mut shop = w.shop().await;
-    request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    let error = wallet.block(&w.bob_id()).await.unwrap_err();
-    assert!(manage_contacts_missing(&error), "{error:?}");
     wallet.receive(None).await.unwrap();
     assert_eq!(wallet.spam_count(&w.bob_id()).await.unwrap(), 0);
     assert_eq!(wallet.requests().await.unwrap().len(), 1);
