@@ -11,21 +11,21 @@ what: the wallet, backed up holding an open request, is restored from that backu
 latency: 80 ms per request
 
 totals
-  requests: 15
-  requests by callee: own-dispatch 14, peer-dispatch 0, own-homeserver 1, peer-homeserver 0
+  requests: 17
+  requests by callee: own-dispatch 16, peer-dispatch 0, own-homeserver 1, peer-homeserver 0
   requests still open at the end: 0
-  virtual time: 1200 ms
-  rounds: 15
-  wire bytes: up 980, down 31518
-  store calls: get 223, scan 145, commit 37, commit_if 0, acquire 0
-  store bytes: read 88273, scanned 2995, written 245919
+  virtual time: 1360 ms
+  rounds: 17
+  wire bytes: up 980, down 31466
+  store calls: get 228, scan 147, commit 39, commit_if 0, acquire 0
+  store bytes: read 88026, scanned 2995, written 249019
   timers armed: none
   rail calls: none
 
 marks
   start: 0 ms, rounds 0, requests 0
-  user_sees_result: 1200 ms, rounds 15, requests 15
-  background_done: 1200 ms, rounds 15, requests 15
+  user_sees_result: 1360 ms, rounds 17, requests 17
+  background_done: 1360 ms, rounds 17, requests 17
 
 store bytes scanned by key family
   chain/: 0
@@ -100,16 +100,18 @@ calls in order
   round 2, 80 ms | wallet -> own-dispatch GET /v1/{payer}/allow [get_allow] -> 200, up 0, down 253
   round 3, 160 ms | wallet -> own-dispatch GET /v1/{payer}/directory [directory] -> 200, up 0, down 3302
   round 4, 240 ms | wallet -> own-dispatch POST /v1/{payer}/ops [ops] -> 200, up 934, down 1038
-  round 5, 320 ms | wallet -> own-dispatch GET /v1/{payer}/records?collection&limit [list_records] -> 200, up 0, down 6773
+  round 5, 320 ms | wallet -> own-dispatch GET /v1/{payer}/records?collection&limit [list_records] -> 200, up 0, down 6733
   round 6, 400 ms | wallet -> own-dispatch GET /v1/{payer}/directory [directory] -> 200, up 0, down 3302
   round 7, 480 ms | wallet -> own-dispatch GET /v1/{payer}/records?collection&limit [list_records] -> 200, up 0, down 34
   round 8, 560 ms | wallet -> own-dispatch GET /v1/{payer}/records?collection&limit [list_records] -> 200, up 0, down 34
-  round 9, 640 ms | wallet -> own-dispatch GET /v1/{payer}/allow [get_allow] -> 200, up 0, down 253
-  round 10, 720 ms | wallet -> own-dispatch GET /v1/{payer}/feed?after&limit [feed] -> 200, up 0, down 8613
-  round 11, 800 ms | wallet -> own-dispatch POST /v1/{payer}/ops [ops] -> 200, up 46, down 217
-  round 12, 880 ms | wallet -> own-dispatch GET /v1/{payer}/records?collection&limit [list_records] -> 200, up 0, down 6773
-  round 13, 960 ms | wallet -> own-dispatch GET /v1/{payer}/records?collection&limit [list_records] -> 200, up 0, down 34
+  round 9, 640 ms | wallet -> own-dispatch GET /v1/{payer}/records?collection&limit [list_records] -> 200, up 0, down 34
+  round 10, 720 ms | wallet -> own-dispatch GET /v1/{payer}/allow [get_allow] -> 200, up 0, down 253
+  round 11, 800 ms | wallet -> own-dispatch GET /v1/{payer}/feed?after&limit [feed] -> 200, up 0, down 8573
+  round 12, 880 ms | wallet -> own-dispatch POST /v1/{payer}/ops [ops] -> 200, up 46, down 217
+  round 13, 960 ms | wallet -> own-dispatch GET /v1/{payer}/records?collection&limit [list_records] -> 200, up 0, down 6733
   round 14, 1040 ms | wallet -> own-dispatch GET /v1/{payer}/records?collection&limit [list_records] -> 200, up 0, down 34
-  round 15, 1120 ms | wallet -> own-dispatch GET /v1/{payer}/claims/{id1} [get_claim] -> 404, up 0, down 53
-  1200 ms | mark user_sees_result
-  1200 ms | mark background_done
+  round 15, 1120 ms | wallet -> own-dispatch GET /v1/{payer}/records?collection&limit [list_records] -> 200, up 0, down 34
+  round 16, 1200 ms | wallet -> own-dispatch GET /v1/{payer}/records?collection&limit [list_records] -> 200, up 0, down 34
+  round 17, 1280 ms | wallet -> own-dispatch GET /v1/{payer}/claims/{id1} [get_claim] -> 404, up 0, down 53
+  1360 ms | mark user_sees_result
+  1360 ms | mark background_done
