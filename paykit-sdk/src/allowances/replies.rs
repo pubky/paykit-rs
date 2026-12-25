@@ -124,6 +124,15 @@ impl PendingRetirement {
     }
 }
 
+/// What `reply`, not applied now to the pending proposal `selected`, comes to.
+fn waiting_reply(selected: &SharedRecord, reply: &StoredMessage) -> PendingReply {
+    if matches!(reply.body(), Body::AllowanceAcceptance(_)) {
+        PendingReply::Waits(Some(selected.version.into()))
+    } else {
+        PendingReply::Undecided
+    }
+}
+
 enum Opposed {
     Found(Box<PendingConflict>),
     Rejected([u8; 32]),
@@ -1159,9 +1168,27 @@ impl Paykit {
         Ok(true)
     }
 
+    /// [`Paykit::write_pending_reply`], where a refusal is this reply's alone and leaves it
+    /// waiting within its 30 days ([`crate::stored::refused_alone`]). The approving wallet
+    /// refuses an acceptance whose original approval it no longer holds, as after a restore
+    /// from a backup older than its proposal: the user withdraws the proposal, or the
+    /// acceptance is given up with the host's notice (Paykit spec 8.3.1).
+    async fn apply_pending_reply(
+        &mut self,
+        target: &pubky_dispatch_client::app::RecordTarget,
+        selected: &SharedRecord,
+        proposal: &StoredMessage,
+        reply: &StoredMessage,
+        evidence: &KeptMessage,
+    ) -> Result<PendingReply> {
+        let applied =
+            Box::pin(self.write_pending_reply(target, selected, proposal, reply, evidence)).await;
+        crate::stored::refused_alone(applied, waiting_reply(selected, reply))
+    }
+
     /// Apply the first eligible reply to the exact current proposal. A rejection deletes
     /// that proposal. An acceptance also opens the permanent pair and the payer's ledger.
-    async fn apply_pending_reply(
+    async fn write_pending_reply(
         &mut self,
         target: &pubky_dispatch_client::app::RecordTarget,
         selected: &SharedRecord,
@@ -1177,13 +1204,7 @@ impl Paykit {
         let own = self.identity();
         let position = evidence.position().ok_or_else(PaykitError::corrupt)?;
         let accepting = matches!(reply.body(), Body::AllowanceAcceptance(_));
-        let waiting = || {
-            if accepting {
-                PendingReply::Waits(Some(selected.version.into()))
-            } else {
-                PendingReply::Undecided
-            }
-        };
+        let waiting = || waiting_reply(selected, reply);
         // While the client keeps a batch of this answer's write, which may still land, it is
         // neither written again, which would keep another batch behind it, nor given up
         // (Paykit spec 8.1, Stored entries, Kept batch).

@@ -3051,6 +3051,76 @@ async fn test_allowances_restore_withdraws_an_undelivered_proposal() {
 }
 
 #[tokio::test]
+async fn test_allowances_acceptance_of_a_proposal_newer_than_the_backup_stops_no_read() {
+    // The wallet has one accepted Allowance, is backed up, and then offers a second one. Bob
+    // accepts that one and ends the first. Restored, the wallet no longer holds the approval
+    // the second was offered under, so it opens no Allowance on the acceptance. That is about
+    // the acceptance alone: every read passes, bob's end goes into its record, and the user
+    // withdraws the offer (Paykit spec 8.1, "Stored entries"; 8.3.1).
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    let mut wallet = Box::pin(paying_wallet(&w)).await;
+    let first = Box::pin(offered_and_accepted(&w, &mut wallet, &mut shop)).await;
+    wallet.receive(None).await.unwrap();
+    assert_eq!(
+        wallet.allowance(&first.record).await.unwrap().status,
+        AllowanceStatus::Accepted
+    );
+    let backup = wallet.backup().await.unwrap();
+    let second = Box::pin(offered_and_accepted(&w, &mut wallet, &mut shop)).await;
+    let ended = shop
+        .allowances()
+        .await
+        .unwrap()
+        .iter()
+        .find(|view| view.allowance_id == first.allowance_id)
+        .unwrap()
+        .record;
+    shop.end_allowance(&ended).await.unwrap();
+    drop(wallet);
+    let mut restored = Box::pin(restored_unreceived(&w, &backup)).await;
+    Box::pin(read_restored_records(&mut restored)).await;
+    for _ in 0..2 {
+        restored.receive(None).await.unwrap();
+        w.clock.advance_ms(HOUR_MS);
+    }
+    assert!(Box::pin(value(&restored, &first.record)).await["end"].is_object());
+    assert_eq!(
+        restored.allowance(&second.record).await.unwrap().status,
+        AllowanceStatus::Proposed
+    );
+    restored.end_allowance(&second.record).await.unwrap();
+    restored.receive(None).await.unwrap();
+    let pending = pending_key(&restored, &w.bob_id(), &second.allowance_id);
+    assert!(Box::pin(held_deleted(&restored, &pending)).await);
+}
+
+/// An Allowance the paying `wallet` offers bob's `shop`, which accepts it. The wallet hasn't
+/// read the acceptance.
+async fn offered_and_accepted(
+    w: &World,
+    wallet: &mut Paykit,
+    shop: &mut Paykit,
+) -> paykit_sdk::SentAllowance {
+    let sent = wallet
+        .propose_executable_allowance(w.bob_id(), terms(), UserConfirmed::new())
+        .await
+        .unwrap();
+    shop.receive(None).await.unwrap();
+    let theirs = shop
+        .allowances()
+        .await
+        .unwrap()
+        .iter()
+        .find(|view| view.allowance_id == sent.allowance_id)
+        .unwrap()
+        .record;
+    shop.accept_allowance(&theirs).await.unwrap();
+    shop.flush().await.unwrap();
+    sent
+}
+
+#[tokio::test]
 async fn test_allowances_missed_item_hold_ends_once_the_record_shows_a_stop() {
     // After a `missed` item the phone's consent waits to be confirmed again; once the
     // record shows the Allowance ended, the entry is removed for good (Paykit spec 8.3). The
