@@ -14,7 +14,7 @@ totals
   virtual time: 560 ms
   rounds: 7
   wire bytes: up 7621, down 10514
-  store calls: get 221, scan 92, commit 14, commit_if 0, acquire 0
+  store calls: get 222, scan 93, commit 14, commit_if 0, acquire 0
   store bytes: not compared: they vary from run to run
   timers armed: none
   rail calls: none
@@ -77,6 +77,7 @@ store bytes scanned by key family
   p/paykit/se/: not compared: they vary from run to run
   p/paykit/uc/: not compared: they vary from run to run
   p/paykit/ud/: not compared: they vary from run to run
+  p/paykit/ue/: not compared: they vary from run to run
   p/paykit/us/: not compared: they vary from run to run
   proct/: not compared: they vary from run to run
   rcread/: not compared: they vary from run to run
