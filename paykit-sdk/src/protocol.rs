@@ -55,6 +55,7 @@ use serde_json::{Map, Value};
 
 use crate::activity::{self, KeptSide, SideTag};
 use crate::allowances::ConsentEntry;
+use crate::allowances::UsersEnd;
 use crate::hold::RestoreHold;
 use crate::marks::{DropMark, KeyWaitMark, QueuedRequest};
 use crate::notices::KeptNotice;
@@ -1869,6 +1870,14 @@ pub(crate) fn restore_paykit_layer(
                 state::restored::<[u8; 16]>(&key, &value, &binder).map_err(|_| unread())?;
                 continue;
             }
+            // Written again by the restored app until the Allowance record shows the Allowance
+            // ended, once listed ([`crate::Paykit::finish_users_ends`]). The batch that
+            // carried it, if any, isn't restored.
+            StateKey::UsersEnd(_) => {
+                state::restored::<UsersEnd>(&key, &value, &binder).map_err(|_| unread())?;
+                writes.push(LocalWrite::Put { key, value });
+                continue;
+            }
             StateKey::GrantBatch(_) => {
                 // The client omits unresolved batches on restore, so a first grant kept in
                 // one is not carried: the restored app reads the grant from the record.
@@ -2622,8 +2631,9 @@ pub(crate) fn restore_paykit_layer(
 /// - every stop it keeps: a payee's cancellation not yet placed in its request record
 ///   (Paykit spec 8.1), a counterparty's Allowance end not yet placed in its record
 ///   (Paykit spec 8.3), its user's cancellation of a subscription, not recorded yet
-///   (Paykit spec 8.2), and its user's rejection, or cancellation of a one-time request, not
-///   recorded yet (Paykit spec 8.1);
+///   (Paykit spec 8.2), its user's end of an Allowance, not recorded yet (Paykit spec 8.3),
+///   and its user's rejection, or cancellation of a one-time request, not recorded yet
+///   (Paykit spec 8.1);
 /// - every Allowance it removed from its consent list, which stays removed for good (the
 ///   consent list, Paykit spec 8.3);
 /// - every answer it holds back, a rejection or a cancellation, marked restored as the
@@ -2658,6 +2668,7 @@ fn keep_installation_stops(
         key::ALLOWANCE_ENDS,
         key::OWN_CANCELLATIONS,
         key::ANSWERS_NOT_RECORDED,
+        key::USERS_ENDS,
     ] {
         for (at, value) in restoring
             .previous_local_scan(prefix.as_bytes())
@@ -2670,6 +2681,7 @@ fn keep_installation_stops(
                 key::ANSWERS_NOT_RECORDED => {
                     state::restored::<AnswerNotRecorded>(&at, &value, binder).map(drop)
                 }
+                key::USERS_ENDS => state::restored::<UsersEnd>(&at, &value, binder).map(drop),
                 _ => state::restored::<KeptMessage>(&at, &value, binder).map(drop),
             }
             .map_err(|_| "the installation holds a kept stop that doesn't verify")?;
@@ -5442,6 +5454,40 @@ mod receive_tests {
         let mut partial: serde_json::Value = serde_json::from_slice(&value).unwrap();
         partial["d"].as_object_mut().unwrap().remove("request_hash");
         assert!(!restores(&at, &serde_json::to_vec(&partial).unwrap()));
+    }
+
+    /// The user's end of an Allowance with bob, not recorded yet, binds to the record of that
+    /// Allowance alone, never of another one with bob, and only whole.
+    #[test]
+    fn test_protocol_restore_binds_the_users_end_to_its_record() {
+        let alice = Party::new("alice", "wallet", &["paykit_allowance", "paykit_contacts"]);
+        let bob = Party::new("bob", "shop", &["paykit_allowance", "paykit_contacts"]);
+        let of = |byte: u8| UsersEnd {
+            counterparty: bob.id(),
+            allowance_id: format!("00000000-0000-4000-8000-0000000000{byte:02}"),
+            msg_id: "00000000-0000-4000-8000-000000000001".into(),
+        };
+        let at = |end: &UsersEnd| key::users_end(&fake_key(&alice, &end.target().unwrap()));
+        let value = state::encode(&of(4)).unwrap();
+        let restores = |at: &str, value: &[u8]| restores::<UsersEnd>(&alice, at.as_bytes(), value);
+        assert!(restores(&at(&of(4)), &value));
+        assert!(!restores(&at(&of(5)), &value));
+        assert!(!restores(
+            &key::owed_end(&fake_key(&alice, &of(4).target().unwrap())),
+            &value
+        ));
+        let whole: serde_json::Value = serde_json::from_slice(&value).unwrap();
+        for member in ["counterparty", "allowance_id", "msg_id"] {
+            let mut partial = whole.clone();
+            partial["d"].as_object_mut().unwrap().remove(member);
+            assert!(!restores(
+                &at(&of(4)),
+                &serde_json::to_vec(&partial).unwrap()
+            ));
+        }
+        let mut other = whole;
+        other["d"]["msg_id"] = "not-a-msg-id".into();
+        assert!(!restores(&at(&of(4)), &serde_json::to_vec(&other).unwrap()));
     }
 
     /// The user's rejection of bob's request `[4; 32]`, not recorded yet, binds to the record

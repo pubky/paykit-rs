@@ -1,0 +1,484 @@
+//! The user's end of an Allowance whose write isn't recorded: its batch gets no answer and is
+//! refused or dropped later, or the app stops first. The Allowance stays ended for the app,
+//! nothing is paid under it, and the app records the end by itself (Paykit spec 8.3, "Ending").
+
+use std::sync::Arc;
+
+use paykit_lib::records::AllowanceRecord;
+use paykit_lib::Collection;
+use paykit_sdk::{
+    AllowanceStatus, AppScopes, CommitOutcome, ExecutorDecision, ExecutorPayOptions, PayOutcome,
+    Paykit, PaykitBackup, PaykitConfig, Rail, ReceiveSummary, Refusal, RequestRef,
+};
+use pubky_dispatch_client::app::{AppEvent, RecordTarget, UserConfirmed, KEPT_BATCH_ANSWER_MS};
+use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
+use pubky_dispatch_client::testing::Fault;
+
+use super::{finish_restored_reconciliation, first_grant_in, pays_under, terms};
+use crate::common::{draft, finish_listing, request_from, store, World};
+
+/// Alice's wallet with an Allowance bob's shop accepted, which it executes, her phone, and an
+/// open request of bob's the wallet could pay under it.
+struct Setup {
+    w: World,
+    store: Arc<dyn StateStore>,
+    wallet: Paykit,
+    phone: Paykit,
+    shop: Paykit,
+    key: [u8; 32],
+    request: RequestRef,
+}
+
+/// What becomes of a batch that got no answer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fate {
+    /// The phone wrote the Allowance record meanwhile: `409 conflict`.
+    Conflict,
+    /// The identity's data epoch changed, as when an app is removed: `409 stale_epoch`.
+    StaleEpoch,
+    /// No answer came for 30 days: the client drops it.
+    Dropped,
+}
+
+impl Fate {
+    const ALL: [Self; 3] = [Self::Conflict, Self::StaleEpoch, Self::Dropped];
+}
+
+impl Setup {
+    async fn new() -> Self {
+        let store = store();
+        let granted = Box::pin(first_grant_in(store.clone(), terms())).await;
+        let (w, mut wallet, mut shop, key) = granted;
+        w.rail.set_history_payer(wallet.identity());
+        let scopes = AppScopes::new().allowance_execute().build().unwrap();
+        let mut phone = Box::pin(w.join(&w.alice, "phone", scopes)).await;
+        let mut asked = draft("1", w.clock.now_ms());
+        asked.proposal_expires_at_ms = None;
+        let request = Box::pin(request_from(&mut shop, w.alice_id(), asked)).await;
+        Box::pin(wallet.receive(None)).await.unwrap();
+        Box::pin(phone.receive(None)).await.unwrap();
+        Self {
+            w,
+            store,
+            wallet,
+            phone,
+            shop,
+            key,
+            request,
+        }
+    }
+
+    /// The next batch to alice's Dispatch is taken, not applied and never answered.
+    fn unanswered(&self) {
+        self.w.alice.dispatch().fail_next(Fault::Unanswered {
+            path: "/ops".into(),
+            after: 0,
+        });
+    }
+
+    /// The wallet's user ends the Allowance and the batch gets no answer: the client keeps it.
+    async fn ends_unanswered(&mut self) -> String {
+        self.unanswered();
+        Box::pin(self.wallet.end_allowance(&self.key))
+            .await
+            .unwrap()
+    }
+
+    /// The batch kept of that end, sent again, meets `fate`.
+    async fn meets(&mut self, fate: Fate) {
+        match fate {
+            Fate::Conflict => writes_again(&mut self.phone, &self.key).await,
+            Fate::StaleEpoch => {
+                self.w.alice.next_doc(|doc| doc.data_epoch += 1).unwrap();
+                for app in [&self.wallet, &self.phone] {
+                    let cert = app.app().cert().clone();
+                    crate::unrequested::store_bundle(&self.w, app.app_id(), &cert);
+                }
+            }
+            Fate::Dropped => self.w.clock.advance_ms(KEPT_BATCH_ANSWER_MS),
+        }
+        Box::pin(self.wallet.flush()).await.unwrap();
+    }
+
+    /// The end of the Allowance's record, as `app` holds it: its `msg_id`.
+    async fn recorded(&self, app: &Paykit) -> Option<String> {
+        let held = record(app, &self.key).await;
+        held.end.map(|end| end.message().msg_id.clone())
+    }
+
+    /// How many of the user's ends the wallet keeps that no record shows.
+    async fn kept(&self) -> usize {
+        let kept = self.wallet.app().protocol_scan("paykit", b"ue/").await;
+        kept.unwrap().len()
+    }
+
+    /// The request isn't paid under the Allowance: it ended.
+    async fn pays_nothing(&mut self, case: &str) {
+        let paid = Box::pin(self.wallet.pay_under_allowance(&self.request, &self.key)).await;
+        let refused = paid.outcome.unwrap_err();
+        assert_eq!(
+            refused.refusal(),
+            Some(&Refusal::AllowanceEnded),
+            "{case}: {refused:?}"
+        );
+        assert!(self.w.rail.all_pay_calls().is_empty(), "{case}");
+    }
+
+    /// The host sees the Allowance ended, and the end `not_recorded` or not, in the list too.
+    async fn shows(&self, not_recorded: bool, case: &str) {
+        let view = self.wallet.allowance(&self.key).await.unwrap();
+        assert_eq!(view.status, AllowanceStatus::Ended, "{case}");
+        assert!(!view.consented && !view.confirmation_needed, "{case}");
+        assert_eq!(view.end_not_recorded, not_recorded, "{case}");
+        let listed = self.wallet.allowances().await.unwrap().entries;
+        assert!(listed.contains(&view), "{case}: {listed:?}");
+        assert_eq!(self.kept().await, usize::from(not_recorded), "{case}");
+    }
+
+    /// The wallet's next receive records the end, the shop gets it once, and nothing more goes.
+    async fn records_once(&mut self, case: &str) {
+        Box::pin(self.wallet.receive(None)).await.unwrap();
+        self.shows(false, case).await;
+        let end = self.recorded(&self.wallet).await;
+        assert!(end.is_some(), "{case}");
+        let mut ends = 0;
+        for _ in 0..3 {
+            Box::pin(self.wallet.receive(None)).await.unwrap();
+            Box::pin(self.wallet.flush()).await.unwrap();
+            let read = Box::pin(self.shop.receive(None)).await.unwrap();
+            ends += count(&read, "paykit.allowance_end");
+        }
+        assert_eq!(ends, 1, "{case}");
+        assert_eq!(self.recorded(&self.wallet).await, end, "{case}");
+        let theirs = self.shop.allowances().await.unwrap().entries;
+        assert_eq!(theirs[0].status, AllowanceStatus::Ended, "{case}");
+        self.pays_nothing(case).await;
+    }
+
+    /// The wallet, loaded again from `store`.
+    async fn load(&self, store: Arc<dyn StateStore>, app_id: [u8; 16]) -> Paykit {
+        let clock = Arc::clone(&self.w.clock);
+        let load = self.w.load_on_clock(&self.w.alice, store, app_id, clock);
+        Box::pin(load).await
+    }
+
+    async fn reload(mut self) -> Self {
+        let app_id = self.wallet.app_id();
+        let wallet = self.load(self.store.clone(), app_id).await;
+        self.wallet = wallet;
+        self
+    }
+
+    /// The wallet, restored from `backup` over its own store or into a fresh one.
+    async fn restore(mut self, in_place: bool, backup: &PaykitBackup) -> Self {
+        if !in_place {
+            self.store = store();
+        }
+        self.wallet = Box::pin(Paykit::restore(
+            self.w.env(&self.w.alice, self.store.clone()),
+            PaykitConfig::default(),
+            backup,
+            Arc::clone(&self.w.rail) as Arc<dyn Rail>,
+            self.w.timer(),
+        ))
+        .await
+        .unwrap();
+        self
+    }
+
+    /// A payment of the request under the Allowance, left waiting before its handoff.
+    async fn stage(&mut self) -> paykit_lib::AttemptId {
+        let staged = Box::pin(self.wallet.pay_under_allowance_staged(
+            &self.request,
+            &self.key,
+            |_ctx| async { ExecutorDecision::Allow(ExecutorPayOptions::default()) },
+            |_staged| async { CommitOutcome::Pending },
+        ))
+        .await
+        .outcome
+        .unwrap();
+        assert!(matches!(staged, PayOutcome::Pending { .. }), "{staged:?}");
+        staged.attempt_id()
+    }
+}
+
+/// The record of the Allowance `id` with bob.
+fn target(w: &World, id: &paykit_lib::AllowanceId) -> RecordTarget {
+    let family = Collection::Allowances;
+    RecordTarget::new(
+        pubky_dispatch_client::app::Collection::new(family.name(), family.fixed_policy()),
+        &paykit_lib::derive::natural_key::allowance(&w.bob_id(), id),
+    )
+}
+
+/// The Allowance record at `key`, as `app` holds it.
+async fn record(app: &Paykit, key: &[u8; 32]) -> AllowanceRecord {
+    let held = app.app().shared_record(key).await.unwrap().unwrap();
+    AllowanceRecord::read(held.content.value().unwrap(), &app.identity()).unwrap()
+}
+
+/// `app` writes the Allowance record at `key` again, its value the same.
+async fn writes_again(app: &mut Paykit, key: &[u8; 32]) {
+    let held = app.app().shared_record(key).await.unwrap().unwrap();
+    let value = held.content.value().unwrap().to_vec();
+    let record = AllowanceRecord::read(&value, &app.identity()).unwrap();
+    let family = Collection::Allowances;
+    let target = RecordTarget::new(
+        pubky_dispatch_client::app::Collection::new(family.name(), family.fixed_policy()),
+        &paykit_lib::derive::natural_key::allowance(&record.counterparty, &record.allowance_id),
+    );
+    Box::pin(crate::periods::writes_value(app, &target, &value)).await;
+}
+
+/// How many messages of `kind` a receive took.
+fn count(read: &ReceiveSummary, kind: &str) -> usize {
+    let taken = |event: &&AppEvent| matches!(event, AppEvent::MessageReceived { kind: taken, .. } if taken == kind);
+    read.report.events.iter().filter(taken).count()
+}
+
+#[tokio::test]
+async fn test_allowance_end_whose_batch_is_lost_pays_nothing_and_is_recorded() {
+    // Nothing is paid after the batch is gone, before any receive and after a restart, and the
+    // next receive records the end with nothing asked of the user.
+    for fate in Fate::ALL {
+        for reload in [false, true] {
+            let case = format!("{fate:?}, reload: {reload}");
+            let mut s = Setup::new().await;
+            s.ends_unanswered().await;
+            s.pays_nothing(&case).await;
+            s.meets(fate).await;
+            if reload {
+                s = s.reload().await;
+            }
+            s.pays_nothing(&case).await;
+            assert_eq!(s.recorded(&s.wallet).await, None, "{case}");
+            s.shows(true, &case).await;
+            s.records_once(&case).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_allowance_end_whose_batch_is_lost_hands_off_no_waiting_payment() {
+    // Nor is it while the client still keeps the end's batch, whose answer never came.
+    for fate in Fate::ALL.map(Some).into_iter().chain([None]) {
+        let case = format!("{fate:?}");
+        let mut s = Setup::new().await;
+        let attempt = s.stage().await;
+        s.ends_unanswered().await;
+        if let Some(fate) = fate {
+            s.meets(fate).await;
+        }
+        let funded = Box::pin(s.wallet.fund_staged_attempt(attempt)).await;
+        assert!(
+            !matches!(funded, Ok(PayOutcome::Paid { .. })),
+            "{case}: {funded:?}"
+        );
+        assert!(s.w.rail.all_pay_calls().is_empty(), "{case}");
+        Box::pin(s.wallet.resume_payments()).await.unwrap();
+        assert!(s.w.rail.all_pay_calls().is_empty(), "{case}");
+        // The resume records the end too.
+        s.shows(false, &case).await;
+    }
+}
+
+#[tokio::test]
+async fn test_allowance_end_kept_is_recorded_when_its_batch_goes() {
+    // The batch goes again and applies: the end it carries is the one recorded, and calling
+    // again meanwhile answers with that end and writes no other.
+    let mut s = Setup::new().await;
+    let sent = s.ends_unanswered().await;
+    s.shows(true, "kept").await;
+    let again = Box::pin(s.wallet.end_allowance(&s.key)).await;
+    if let Ok(again) = &again {
+        assert_eq!(*again, sent);
+    }
+    Box::pin(s.wallet.flush()).await.unwrap();
+    assert_eq!(s.recorded(&s.wallet).await, Some(sent));
+    s.records_once("applied").await;
+}
+
+#[tokio::test]
+async fn test_allowance_end_whose_batch_is_lost_can_be_tried_again_by_its_user() {
+    for fate in Fate::ALL {
+        let case = format!("{fate:?}");
+        let mut s = Setup::new().await;
+        s.ends_unanswered().await;
+        s.meets(fate).await;
+        let end = Box::pin(s.wallet.end_allowance(&s.key)).await.unwrap();
+        assert_eq!(s.recorded(&s.wallet).await, Some(end), "{case}");
+        s.records_once(&case).await;
+        let ended = Box::pin(s.wallet.end_allowance(&s.key)).await.unwrap_err();
+        assert_eq!(ended.refusal(), Some(&Refusal::AllowanceEnded), "{case}");
+    }
+}
+
+#[tokio::test]
+async fn test_allowance_end_not_recorded_outlasts_a_restore() {
+    // From the backup made meanwhile, in place or fresh, and over the installation's own copy
+    // when the backup is older than the end. The batch isn't restored.
+    for (in_place, older) in [(false, false), (true, false), (true, true)] {
+        let case = format!("in place: {in_place}, older: {older}");
+        let mut s = Setup::new().await;
+        let before = s.wallet.backup().await.unwrap();
+        s.ends_unanswered().await;
+        s.meets(Fate::Conflict).await;
+        let meanwhile = s.wallet.backup().await.unwrap();
+        s = s
+            .restore(in_place, if older { &before } else { &meanwhile })
+            .await;
+        assert_eq!(s.kept().await, 1, "{case}");
+        Box::pin(finish_listing(&mut s.wallet)).await;
+        Box::pin(finish_restored_reconciliation(&mut s.wallet)).await;
+        let view = s.wallet.allowance(&s.key).await.unwrap();
+        if view.confirmation_needed {
+            let confirmed = UserConfirmed::new();
+            Box::pin(s.wallet.confirm_allowance_executor(&view.hold, confirmed))
+                .await
+                .unwrap();
+        }
+        s.pays_nothing(&case).await;
+        s.records_once(&case).await;
+    }
+}
+
+#[tokio::test]
+async fn test_allowance_end_not_recorded_goes_once_another_app_ended_it() {
+    // The phone ends the Allowance while the wallet's batch is kept: that end is the one
+    // recorded and sent, and the wallet writes none.
+    let mut s = Setup::new().await;
+    let mine = s.ends_unanswered().await;
+    let theirs = Box::pin(s.phone.end_allowance(&s.key)).await.unwrap();
+    Box::pin(s.wallet.flush()).await.unwrap();
+    s.pays_nothing("refused").await;
+    s.records_once("the phone's").await;
+    assert_ne!(mine, theirs);
+    assert_eq!(s.recorded(&s.wallet).await, Some(theirs));
+}
+
+#[tokio::test]
+async fn test_allowance_end_not_recorded_tells_the_executor_once() {
+    // The user ends the Allowance on the phone, which isn't its executor: once the end is
+    // recorded, the wallet, which is, gets one notice.
+    let mut s = Setup::new().await;
+    s.unanswered();
+    Box::pin(s.phone.end_allowance(&s.key)).await.unwrap();
+    writes_again(&mut s.wallet, &s.key).await;
+    Box::pin(s.phone.flush()).await.unwrap();
+    assert_eq!(s.recorded(&s.phone).await, None);
+    let view = s.phone.allowance(&s.key).await.unwrap();
+    assert!(view.end_not_recorded && view.status == AllowanceStatus::Ended);
+    let mut notices = 0;
+    for _ in 0..3 {
+        Box::pin(s.phone.receive(None)).await.unwrap();
+        Box::pin(s.phone.flush()).await.unwrap();
+        let read = Box::pin(s.wallet.receive(None)).await.unwrap();
+        notices += count(&read, "paykit.executor_notice");
+    }
+    assert_eq!(notices, 1);
+    let view = s.phone.allowance(&s.key).await.unwrap();
+    assert!(!view.end_not_recorded && view.status == AllowanceStatus::Ended);
+    s.pays_nothing("the wallet").await;
+}
+
+#[tokio::test]
+async fn test_allowance_end_not_recorded_leaves_a_later_allowance_with_the_same_counterparty() {
+    // The user agrees on a new Allowance with bob after ending the first, or before: the late
+    // write of the end goes to the first one's record alone.
+    for ends_first in [true, false] {
+        let case = format!("ends first: {ends_first}");
+        let mut s = Setup::new().await;
+        let first = record(&s.wallet, &s.key).await.allowance_id;
+        if ends_first {
+            s.ends_unanswered().await;
+            s.meets(Fate::Conflict).await;
+            s.shows(true, &case).await;
+        }
+        let (bob, confirmed) = (s.w.bob_id(), UserConfirmed::new());
+        let proposed = s
+            .wallet
+            .propose_executable_allowance(bob, terms(), confirmed);
+        let proposed = Box::pin(proposed).await.unwrap();
+        let new = proposed.record;
+        assert_ne!(new, s.key);
+        if !ends_first {
+            s.ends_unanswered().await;
+            s.meets(Fate::Conflict).await;
+            s.shows(true, &case).await;
+        }
+        Box::pin(s.shop.receive(None)).await.unwrap();
+        let offers = s.shop.allowances().await.unwrap().entries;
+        let offer = offers
+            .iter()
+            .find(|offer| offer.allowance_id == proposed.allowance_id)
+            .unwrap();
+        Box::pin(s.shop.accept_allowance(&offer.record))
+            .await
+            .unwrap();
+        Box::pin(s.wallet.receive(None)).await.unwrap();
+        s.shows(false, &case).await;
+        let ended = record(&s.wallet, &s.key).await;
+        assert_eq!(ended.allowance_id, first);
+        assert_eq!(
+            s.wallet.app().record_key(&target(&s.w, &first)).unwrap(),
+            s.key
+        );
+        let end = ended.end.unwrap();
+        assert_eq!(end.message().refs[0], ended.proposal.hash());
+        let running = record(&s.wallet, &new).await;
+        assert_eq!(running.allowance_id, proposed.allowance_id);
+        assert!(running.end.is_none() && running.conflicted.is_none());
+        Box::pin(s.wallet.resume_allowance_executor(&new))
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            Box::pin(s.wallet.receive(None)).await.unwrap();
+            Box::pin(s.shop.receive(None)).await.unwrap();
+        }
+        let view = s.wallet.allowance(&new).await.unwrap();
+        assert_eq!(view.status, AllowanceStatus::Accepted);
+        assert!(view.consented && !view.end_not_recorded);
+        s.pays_nothing("under the first").await;
+        let paid = Box::pin(pays_under(&s.w, &mut s.shop, &mut s.wallet, &new, "1")).await;
+        assert!(
+            matches!(paid.outcome, Ok(PayOutcome::Paid { .. })),
+            "{paid:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_allowance_end_cut_off_pays_nothing_and_is_recorded() {
+    // The process stops before or after a commit of the call. From the one that keeps the end
+    // on, nothing is paid under the Allowance once the wallet runs again, and it records the
+    // end at its next receive.
+    let mut kept = 0;
+    for stop in [
+        StoreFault::StopAfter as fn(u64) -> StoreFault,
+        StoreFault::StopBefore,
+    ] {
+        for n in 1.. {
+            assert!(n < 64, "the call never finished");
+            let mut s = Setup::new().await;
+            let app_id = s.wallet.app_id();
+            let faulty = Arc::new(FaultStore::new(s.store.clone(), stop(n)));
+            let mut stopping = s.load(faulty.clone(), app_id).await;
+            let _ = Box::pin(stopping.end_allowance(&s.key)).await;
+            drop(stopping);
+            if !faulty.stopped() {
+                break;
+            }
+            s = s.reload().await;
+            if s.kept().await == 0 {
+                continue;
+            }
+            kept += 1;
+            let case = format!("stopped at {n}");
+            s.pays_nothing(&case).await;
+            s.shows(true, &case).await;
+            s.records_once(&case).await;
+        }
+    }
+    assert!(kept > 2, "{kept}");
+}
