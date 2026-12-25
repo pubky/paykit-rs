@@ -89,9 +89,12 @@ impl Paykit {
         Ok(seen)
     }
 
+    /// Decide the credit of the settlement `id`, paid at the verified time `paid_at`, to the
+    /// occurrence of `activity`, from a fresh read of its bucket.
     pub(crate) async fn settlement_credit(
         &mut self,
         id: &[u8],
+        paid_at: u64,
         activity: &ActivityTarget,
         payer: [u8; 32],
         binding: RecordBinding,
@@ -136,11 +139,15 @@ impl Paykit {
             RecordBinding::Unrequested => OccurrenceKind::PaymentWithoutRequest,
         };
         let occurrence = occurrence_tag(self.app.naming_key(), &activity.natural_key);
+        // The mark's day is that of the credit, or of the payment where the method dates it
+        // later, so it is never before either (Paykit wire 5.7).
+        let dated = paid_at.max(self.service_time().unwrap_or(0));
         let decide = |current| {
             SettlementBucket::decide_credit(
                 &tag,
                 kind,
                 occurrence,
+                dated,
                 &self.identity(),
                 self.app.naming_key(),
                 current,
@@ -155,7 +162,7 @@ impl Paykit {
             }
         }
         let bucket = match decision {
-            CreditDecision::Marked(mark) if mark.kind == kind && mark.occurrence == occurrence => {
+            CreditDecision::Marked(mark) if mark.names(kind, &occurrence) => {
                 return Ok(SettlementCredit::SameOccurrence)
             }
             CreditDecision::Marked(_) => return Ok(SettlementCredit::AlreadyCredited),
@@ -374,12 +381,7 @@ impl Paykit {
 fn bucket_unread(reason: &KeptReason) -> Option<PaykitError> {
     match reason {
         KeptReason::Refused | KeptReason::Older(_) | KeptReason::NotFound => None,
-        _ => Some(crate::requests::read_failure(reason).unwrap_or_else(|| {
-            Refusal::DispatchUnavailable(
-                "its answer says nothing of the settlement's bucket now".into(),
-            )
-            .into()
-        })),
+        _ => Some(crate::requests::says_nothing_now(reason)),
     }
 }
 
@@ -484,6 +486,9 @@ mod tests {
         }
     }
 
+    /// The time every mark is dated: 1 January 2026.
+    const DATED_MS: u64 = 1_767_225_600_000;
+
     #[test]
     fn test_distinct_occurrences_compare_one_settlement_bucket() {
         let own = [21; 32];
@@ -520,6 +525,7 @@ mod tests {
             &other,
             kind,
             [0; 8],
+            DATED_MS,
             &own,
             &naming,
             CurrentBucket::Absent,
@@ -531,8 +537,10 @@ mod tests {
         };
         let initial = initial.to_json().unwrap();
         let decide = |occurrence, current| {
-            SettlementBucket::decide_credit(&tag, kind, occurrence, &own, &naming, current, &seen)
-                .unwrap()
+            SettlementBucket::decide_credit(
+                &tag, kind, occurrence, DATED_MS, &own, &naming, current, &seen,
+            )
+            .unwrap()
         };
         for (version, current) in [
             (RecordVersion::NONE, CurrentBucket::Absent),
@@ -586,6 +594,7 @@ mod tests {
                     &tag,
                     kind,
                     requests[1],
+                    DATED_MS,
                     &own,
                     &naming,
                     CurrentBucket::Opened {
@@ -595,7 +604,7 @@ mod tests {
                     &seen
                 )
                 .unwrap(),
-                CreditDecision::Marked(SettlementMark::new(&tag, kind, requests[0]))
+                CreditDecision::Marked(SettlementMark::new(&tag, kind, requests[0], DATED_MS))
             );
             let restored = Condition::RecordCurrent {
                 key,

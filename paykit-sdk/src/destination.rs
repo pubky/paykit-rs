@@ -1772,7 +1772,7 @@ mod tests {
         Party::with_permissions(
             "bob",
             "shop",
-            &[scope, "paykit_future", "paykit_ext:cap", "paykit_prune"],
+            &[scope, "paykit_future", "paykit_ext:cap"],
             &pubky_dispatch_core::scopes::Permission::ALL,
         )
     }

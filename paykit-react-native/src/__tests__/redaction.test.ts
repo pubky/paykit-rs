@@ -185,9 +185,9 @@ describe('redaction of lifted wallet values', () => {
   test('test_redaction_leaves_public_types_readable', () => {
     const info = lifted(
       FfiConverterTypeEnrollmentInfo,
-      EnrollmentInfo.create({ appId: bytes('app'), appRecordPath: SECRET })
+      EnrollmentInfo.create({ appId: bytes('app'), capabilities: SECRET })
     ).value;
-    expect(Object.keys(info)).toEqual(['appId', 'appRecordPath']);
+    expect(Object.keys(info)).toEqual(['appId', 'capabilities']);
     expect(inspect(info)).toContain(SECRET);
 
     const homeserver = lifted(

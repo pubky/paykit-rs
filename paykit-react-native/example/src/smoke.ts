@@ -137,14 +137,15 @@ async function stepCheckout(): Promise<string> {
   const reference = filled(16, 23);
   const secret = filled(32, 9);
   const owner = new WalletEnrollment(store);
-  const info = await owner.beginEnrollment(reference);
+  const scopes = WalletScopes.create({ pay: true });
+  const info = await owner.beginEnrollment(reference, scopes);
   const request = await owner.prepareEnrollment(
     reference,
     'wallet.example',
     filled(32, 8),
-    `${info.appRecordPath}:rw`,
+    info.capabilities,
     secret,
-    WalletScopes.create({ pay: true })
+    scopes
   );
   await owner.acceptApproval(
     reference,
@@ -229,9 +230,10 @@ async function stepApproveApp(): Promise<string> {
   const clientKey = filled(32, 8);
   const signIn = filled(32, 9);
   const owner = new WalletEnrollment(store);
-  const info = await owner.beginEnrollment(reference);
+  const scopes = WalletScopes.create({ pay: true });
+  const info = await owner.beginEnrollment(reference, scopes);
   const capabilities = [
-    `${info.appRecordPath}:rw`,
+    info.capabilities,
     '/pub/pubky.app/files/:rw',
     '/priv/social/v1/_migrated.json:r',
   ].join(',');
@@ -241,7 +243,7 @@ async function stepApproveApp(): Promise<string> {
     clientKey,
     capabilities,
     signIn,
-    WalletScopes.create({ pay: true })
+    scopes
   );
   const own = await host.approveOwnEnrollment(
     identity,

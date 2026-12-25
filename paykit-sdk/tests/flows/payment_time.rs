@@ -6,7 +6,7 @@ use paykit_sdk::rail::{Behaviour, FAKE_LONGEST_COMPLETION_MS};
 use paykit_sdk::{PayOptions, PayOutcome, PayeeStatus, RailDeclaration, Refusal, RequestDraft};
 use pubky_dispatch_client::clock::Clock;
 
-use crate::common::{draft, request_from, World};
+use crate::common::{draft, request_from, World, HOUR_MS};
 
 /// A one-time request created now, `deadline_after_ms` giving it a payment deadline that long
 /// after its creation, is paid through a payment left in flight, and the method then settles
@@ -225,4 +225,40 @@ async fn test_payment_time_billing_period_evidence_before_the_request_is_not_cre
         }),
         "{refused:?}"
     );
+}
+
+/// The day of the only settlement mark in the bucket of the settlement `record` credits.
+async fn marked_day(shop: &paykit_sdk::Paykit, record: &[u8; 32]) -> u16 {
+    use paykit_lib::derive::{settlement_bucket, settlement_tag};
+    use paykit_lib::records::SettlementBucket;
+    let naming = shop.app().naming_key();
+    let paid = shop.app().shared_record(record).await.unwrap().unwrap();
+    let paid: serde_json::Value = serde_json::from_slice(paid.content.value().unwrap()).unwrap();
+    let id = pubky_dispatch_core::enc::unb64(paid["settlement_id"].as_str().unwrap()).unwrap();
+    let number = settlement_bucket(&settlement_tag(naming, &id));
+    let key = SettlementBucket::record_key(number, &shop.identity(), naming).unwrap();
+    let held = shop.app().shared_record(&key).await.unwrap().unwrap();
+    let value = held.content.value().unwrap();
+    let bucket = SettlementBucket::bind(value, number, &shop.identity(), naming, &key).unwrap();
+    let [mark] = bucket.marks() else {
+        panic!("one mark: {:?}", bucket.marks())
+    };
+    mark.day
+}
+
+/// A settlement mark's day is that of the later of the payment's verified time and the credit
+/// (Paykit wire 5.7).
+#[tokio::test]
+async fn test_payment_time_mark_has_the_later_day_of_payment_and_credit() {
+    let day = |ms: u64| u16::try_from(ms / (24 * HOUR_MS)).unwrap();
+    // (the evidence's time after the request, the credit's after the proof)
+    for (paid_after, credited_after) in [(0, 30 * HOUR_MS), (30 * HOUR_MS, 0)] {
+        let offset = i64::try_from(paid_after).unwrap();
+        let (w, mut shop, record, paid_at) = paid_dated(0, Some(48 * HOUR_MS), offset).await;
+        w.clock.advance_ms(credited_after);
+        assert!(shop.confirm_payment(&record).await.unwrap().is_some());
+        let later = paid_at.max(w.clock.now_ms());
+        assert_ne!(day(later), day(paid_at.min(w.clock.now_ms())));
+        assert_eq!(marked_day(&shop, &record).await, day(later));
+    }
 }
