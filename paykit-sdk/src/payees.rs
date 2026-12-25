@@ -860,8 +860,12 @@ impl Paykit {
     /// ([`DispatchLookUp::ask`]), then has the answer taken ([`Paykit::look_up_answered`]). So
     /// an answer that comes after the call that asked counts for the next one, and may stop its
     /// payment, though nobody asks again (Paykit spec 4). For a host that doesn't take them, a
-    /// look-up goes on only while a call waits for it.
+    /// look-up goes on only while a call waits for it. A removed app asks nobody, so there are
+    /// none for its host (Dispatch spec 12.2).
     pub fn take_look_ups(&mut self) -> Vec<DispatchLookUp> {
+        if self.app_removed() {
+            return Vec::new();
+        }
         let running = self.payees.running.iter_mut();
         running
             .filter_map(|kept| std::mem::take(&mut kept.due).then(|| kept.look_up()))

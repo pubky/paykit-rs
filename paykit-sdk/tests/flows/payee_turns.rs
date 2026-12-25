@@ -1247,6 +1247,21 @@ async fn test_payee_turns_removed_app_takes_no_late_answer() {
     }
 }
 
+/// The user's signer removed the wallet before the host took a look-up of bob: the host gets none.
+#[tokio::test]
+async fn test_payee_turns_removed_app_gives_no_look_up_out() {
+    for removed in [false, true] {
+        let mut p = Payer::new().await;
+        p.previewed().await;
+        if removed {
+            remove(&p.w, p.wallet.app_id());
+            p.wallet.receive(None).await.unwrap_err();
+            assert!(p.wallet.app_removed());
+        }
+        assert_eq!(p.wallet.take_look_ups().len(), usize::from(!removed));
+    }
+}
+
 /// The user's signer removed the wallet between two turns of a payment. The next turn takes no
 /// answer and asks bob for nothing more: the payment answers the removal. So does a look-up
 /// that begins after it.
