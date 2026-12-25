@@ -566,10 +566,14 @@ impl Paykit {
             let id = super::named_allowance(msg.body()).ok_or_else(PaykitError::corrupt)?;
             let pending = allowance_record_target(Collection::AllowanceProposals, &intent.peer, id);
             let pending_key = self.app.record_key(&pending)?;
-            let applied = confirmed
-                .replies
-                .get(&(msg.cert().signing_key(), intent.application))
-                .filter(|batch| batch.pending_key == pending_key);
+            let signer = msg.cert().signing_key();
+            // A withdrawal after a provider loss keeps its proof with the settlement, which
+            // knows the deletion by its first seal alone.
+            let applied = match &intent.fenced_acceptance {
+                Some(_) => confirmed.replies.get(&(signer, intent.application)),
+                None => confirmed.reply(&self.app, signer, intent.application, &intent.seals),
+            }
+            .filter(|batch| batch.pending_key == pending_key);
             let saved = if applied.is_none() && intent.fenced_acceptance.is_some() {
                 let record = self.app.record_key(&allowance_target(&intent.peer, id))?;
                 match self

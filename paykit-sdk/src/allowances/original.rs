@@ -10,7 +10,7 @@ use crate::error::{PaykitError, Refusal, Result};
 use crate::records::KeptMessage;
 use crate::state::{self, key, Binder, StateKey, Tx};
 use paykit_lib::{bodies::ProposerRole, AllowanceId, Collection};
-use pubky_dispatch_client::app::{KeptOp, LocalWrite, RecordApplication, SharedRecord};
+use pubky_dispatch_client::app::{App, KeptOp, LocalWrite, RecordApplication, SharedRecord};
 use pubky_dispatch_core::chain::TransitionProof;
 use pubky_dispatch_core::enc::serde_b64;
 use pubky_dispatch_core::ops::{Condition, OpKind, RecordVersion, SignedOp};
@@ -204,6 +204,7 @@ impl OriginalAllowance {
     /// or all three ordered acceptance operations.
     fn capture_application(
         &mut self,
+        app: &App,
         confirmed: &application::AppliedApplications,
     ) -> Result<bool> {
         let Some(opening) = &mut self.opening else {
@@ -213,7 +214,8 @@ impl OriginalAllowance {
             return Ok(false);
         }
         let signer = self.decision.stored(&self.peer)?.cert().signing_key();
-        let Some(batch) = confirmed.replies.get(&(signer, opening.application)) else {
+        let applied = confirmed.reply(app, signer, opening.application, &opening.seals);
+        let Some(batch) = applied else {
             return Ok(false);
         };
         let [a, l, d] = batch.members.as_slice() else {
@@ -482,7 +484,7 @@ impl Paykit {
         approval: &mut OriginalAllowance,
         confirmed: &application::AppliedApplications,
     ) -> Result<bool> {
-        if !approval.capture_application(confirmed)? {
+        if !approval.capture_application(&self.app, confirmed)? {
             return Ok(false);
         }
         self.local_put(at, approval).await?;

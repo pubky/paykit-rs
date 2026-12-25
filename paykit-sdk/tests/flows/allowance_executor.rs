@@ -6471,6 +6471,50 @@ async fn test_reopened_payer_incorporates_the_same_unanswered_grant() {
     Box::pin(resume_seller_proposal(true)).await;
 }
 
+#[tokio::test]
+async fn test_executor_first_grant_after_an_acceptance_sealed_again_at_a_new_data_epoch() {
+    // The payer approves an Allowance while the data epoch moves on: the Dispatch refuses the
+    // acceptance's batch, and the client seals the same writes again and sends them once more
+    // (Pubky Dispatch spec, Sections 3.5 and 6.4). It is still the acceptance the user
+    // approved, so the app gives the Allowance its first grant and pays under it (Paykit spec
+    // 8.3, Paykit wire 5.9).
+    let world = World::new();
+    let scopes = AppScopes::new().allowance_execute().build().unwrap();
+    let mut payer = Box::pin(world.join(&world.alice, "payments", scopes)).await;
+    let seller = AppScopes::new().allowance().request().build().unwrap();
+    let mut shop = Box::pin(world.join(&world.bob, "shop", seller)).await;
+    payer.app_mut().invite(&shop.identity()).await.unwrap();
+    shop.app_mut().invite(&payer.identity()).await.unwrap();
+    Box::pin(shop.propose_allowance(payer.identity(), AllowanceRole::Allowee, terms()))
+        .await
+        .unwrap();
+    Box::pin(payer.receive(None)).await.unwrap();
+    let key = payer.allowances().await.unwrap().entries[0].record;
+
+    let held = payer.app().own_identity().data_epoch();
+    world.alice.next_doc(|doc| doc.data_epoch += 1).unwrap();
+    let cert = payer.app().cert().clone();
+    crate::unrequested::store_bundle(&world, payer.app_id(), &cert);
+    assert_eq!(payer.app().own_identity().data_epoch(), held);
+    Box::pin(payer.accept_executable_allowance(&key, UserConfirmed::new()))
+        .await
+        .unwrap();
+    assert_eq!(payer.app().own_identity().data_epoch(), held + 1);
+
+    Box::pin(shop.receive(None)).await.unwrap();
+    Box::pin(payer.resume_allowance_executor(&key))
+        .await
+        .unwrap();
+    let accepted = payer.allowance(&key).await.unwrap();
+    assert_eq!(accepted.status, AllowanceStatus::Accepted);
+    assert_eq!(accepted.executor_app_id, Some(payer.app_id()));
+    let paid = Box::pin(pays_under(&world, &mut shop, &mut payer, &key, "1")).await;
+    assert!(
+        matches!(paid.outcome, Ok(paykit_sdk::PayOutcome::Paid { .. })),
+        "{paid:?}"
+    );
+}
+
 async fn resume_seller_proposal(lose_answer: bool) {
     use crate::common::store;
     use paykit_sdk::{Paykit, PaykitConfig, Rail};
