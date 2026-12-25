@@ -3105,6 +3105,7 @@ async fn test_restore_layer_state_that_doesnt_verify_or_read_writes_nothing() {
             "payee": pubky_dispatch_core::enc::b64(&payee),
             "app_id": null,
             "held_version": null,
+            "msg_id": uuid,
             "asked_at_ms": 1,
         })
     };

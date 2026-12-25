@@ -596,6 +596,8 @@ private func driveCheckout(_ recovery: CheckoutReview, restore: String? = nil) a
         precondition(!drained.contains { $0.writesWaiting })
     }
     let receipts = try await reopened.requestReceipts(id: request)
+    let every = try await reopened.receipts()
+    precondition(every.map(\.messageId) == [signed])
     let final = try await reopened.payments()
     precondition(receipts.count == 1 && receipts[0].messageId == signed && receipts[0].attemptId == entries[0].attemptId)
     precondition(receipts[0].payee == request.payee && receipts[0].requestHash == request.requestHash)

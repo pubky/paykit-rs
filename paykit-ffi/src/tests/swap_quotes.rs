@@ -265,7 +265,7 @@ impl Provider {
     }
 }
 
-fn reverse() -> SwapQuoteRequest {
+pub(super) fn reverse() -> SwapQuoteRequest {
     SwapQuoteRequest {
         from: "btc-lightning-bolt11".into(),
         to: "btc-regtest-p2wpkh".into(),
@@ -830,6 +830,31 @@ fn test_swap_quote_of_a_slow_provider_holds_up_no_other_call() {
         assert_eq!(provider.times_asked(), 0);
         world.let_go();
         assert!(matches!(asking.await??, SwapQuoteAnswer::Quoted { .. }));
+        Ok(())
+    });
+}
+
+/// A call on the wallet's only handle holds the wallet to its end, and brings its answer.
+#[test]
+fn test_swap_offers_on_the_only_handle_bring_their_answer() {
+    run(Backend::Scripted, async |world: &World| {
+        let (wallet, owner) = wallet(world, "asker", true).await?;
+        let provider = Provider::start(world, owner).await?;
+        assert_eq!(Arc::strong_count(&wallet), 1);
+        let offers = wallet.swap_offers(provider.id()).await?;
+        assert_eq!(offers.offers.len(), 1);
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_quote_on_the_only_handle_brings_its_answer() {
+    run(Backend::Scripted, async |world: &World| {
+        let (wallet, owner) = wallet(world, "asker", true).await?;
+        let provider = Provider::start(world, owner).await?;
+        assert_eq!(Arc::strong_count(&wallet), 1);
+        let answer = wallet.swap_quote(provider.id(), reverse()).await?;
+        assert!(matches!(answer, SwapQuoteAnswer::Quoted { .. }));
         Ok(())
     });
 }
