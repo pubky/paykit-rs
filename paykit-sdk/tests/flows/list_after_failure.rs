@@ -17,9 +17,11 @@ use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_core::claims::{ClaimStatus, Outcome};
+use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
 
 use crate::common::{
-    btc, draft, endpoint, list_version, request_from, single_use_payload, store, World,
+    btc, draft, endpoint, list_version, receive_and_send, request_from, single_use_payload, store,
+    World,
 };
 use crate::destinations::list_requests_sent;
 use crate::finish_reconcile::finish_after_refusals;
@@ -962,7 +964,8 @@ async fn test_list_after_failure_running_again_with_no_claim_is_shown_to_confirm
     // Past the method's retention the recheck asks no more about the failed attempt, and this
     // app keeps nothing of its claim, so after a provider loss no claim lists it. The method
     // then shows it running as the list it used is judged: the next payment shows that doubt,
-    // and once the user confirms it, bob is asked for a newer list to pay it from.
+    // and once the user confirms it, bob is asked for a newer list to pay it from, which goes
+    // at the end of the loss.
     let w = World::new();
     w.rail.set_endpoint_identifiers(vec![endpoint(ONCHAIN)]);
     let kept = Arc::new(crate::allowance_executor::ForgetfulStore::default());
@@ -989,7 +992,7 @@ async fn test_list_after_failure_running_again_with_no_claim_is_shown_to_confirm
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     kept.forget_claim(&obligation);
     crate::provider_loss::declare_loss(&w);
-    crate::provider_loss::follow_loss(&mut wallet).await;
+    let over_ms = crate::provider_loss::follow_loss(&mut wallet).await;
     let claim = wallet.app_mut().read_claim(&obligation).await.unwrap();
     assert!(claim.is_none());
 
@@ -1016,6 +1019,9 @@ async fn test_list_after_failure_running_again_with_no_claim_is_shown_to_confirm
     let refused = asked.pay(&mut wallet, &request, confirmed).await;
     let refused = refused.unwrap_err();
     assert!(waits(&refused), "{refused:?}");
+    assert!(list_requests_sent(&w, &wallet).await.is_empty());
+    w.clock.set_ms(over_ms + 2 * CLOCK_TOLERANCE_MS);
+    receive_and_send(&mut wallet).await;
     assert_eq!(list_requests_sent(&w, &wallet).await.len(), 1);
 }
 
