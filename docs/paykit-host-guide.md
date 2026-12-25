@@ -1283,7 +1283,10 @@ every time. `first` returns an error only when the first period is out of range,
 only when the last one is, so a Rust host checks both before using either. The `periods` of
 either view list only the periods that already have a record, and the payer's also one
 attempted with no record the app can read while it is or may be paid (`PeriodView::paid`,
-`PeriodView::may_be_paid`). `may_be_paid` is set while a payment of the period is being made,
+`PeriodView::may_be_paid`). Both also list a paid period whose record moved to the user's
+Homeserver, as long as the app holds nothing of what that record held
+(`PeriodView::record_unread`, `recordUnread` in the bindings): show it as paid, with its
+receipt and details as not readable now, never as a receipt still to come. `may_be_paid` is set while a payment of the period is being made,
 by this wallet or another own one, and while its outcome isn't known.
 `PeriodView::being_paid_here` is set beside it while this wallet is paying the period itself:
 show a payment in progress then, not a doubt.

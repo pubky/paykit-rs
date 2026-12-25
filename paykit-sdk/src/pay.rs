@@ -2444,7 +2444,7 @@ pub(crate) enum Handoff {
 
 /// What ended the one-time request `record` holds, if anything did: its payment, a rejection
 /// or a cancellation (Paykit spec 8.1).
-fn request_ended(record: &ActivityRecord) -> Option<Refusal> {
+pub(crate) fn request_ended(record: &ActivityRecord) -> Option<Refusal> {
     if record.shows_paid() {
         Some(Refusal::AlreadyPaid)
     } else if rejected(record) {
@@ -2452,6 +2452,13 @@ fn request_ended(record: &ActivityRecord) -> Option<Refusal> {
     } else {
         cancelled(record).then_some(Refusal::Cancelled)
     }
+}
+
+/// Whether `record`, its request's or its own, notes the Billing Period `entry` pays as paid
+/// (Paykit spec 6.1, "Paid periods"). Only a recurring request's record notes any.
+fn notes_period_of(entry: &JournalEntry, record: &ActivityRecord) -> Result<bool> {
+    let period = entry.period()?;
+    Ok(period.is_some_and(|period| record.paid_periods.notes(period.start_secs())))
 }
 
 /// Whether a handoff of `entry` is the first of a Billing Period paid by hand that ends no
@@ -3565,7 +3572,14 @@ impl Paykit {
         // What the client holds as `judged` names it, for the pause and for a moved record.
         let held = self.app.shared_record(&record_key).await?;
         let may_be_moved = self
-            .record_may_be_moved(&stored, None, held.as_ref(), Some(record.manual_only), by)
+            .record_may_be_moved(
+                &stored,
+                None,
+                held.as_ref(),
+                Some(record.manual_only),
+                by,
+                false,
+            )
             .await?;
         let pause = match &held {
             Some(held) => on_heap(|| self.pause_of(held)).await?,
@@ -11658,7 +11672,7 @@ impl Paykit {
             return Ok(true);
         }
         Ok(match self.request_as_read(&target).await? {
-            Fresh::Held(record) => payment_ended(&record, None),
+            Fresh::Held(record) => payment_ended(&record, None) || notes_period_of(entry, &record)?,
             Fresh::Missing | Fresh::Unreadable => false,
         })
     }
@@ -12133,7 +12147,10 @@ impl Paykit {
             let own = ActivityTarget::payer(entry.natural_key.clone());
             for (record, crossing) in [(&parent, crossing_payee(entry, kind)), (&own, None)] {
                 match self.held_period_activity(record).await {
-                    Ok(Some(record)) if !payment_ended(&record, crossing) => {}
+                    // The request's record may note the period as paid (Paykit spec 6.1).
+                    Ok(Some(record))
+                        if !payment_ended(&record, crossing)
+                            && !notes_period_of(entry, &record)? => {}
                     Ok(_) | Err(PaykitError::Refused(_)) => return Ok(Some(withheld(kind))),
                     Err(error) => return Err(error),
                 }
@@ -12606,7 +12623,7 @@ impl Paykit {
                 )));
             return Ok(None);
         };
-        if record.shows_paid() {
+        if record.shows_paid() || notes_period_of(entry, &record)? {
             return ended(Refusal::AlreadyPaid);
         } else if rejected(&record) {
             return ended(Refusal::Rejected);

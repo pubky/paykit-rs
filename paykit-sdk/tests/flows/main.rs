@@ -61,6 +61,7 @@ mod over_a_delete;
 mod own_identity;
 mod own_record;
 mod paid_after_failure;
+mod paid_periods;
 mod paid_twice;
 mod payee_turns;
 mod payment_time;

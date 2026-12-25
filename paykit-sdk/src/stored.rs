@@ -80,6 +80,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::activity::{ActivityTarget, Role};
 use crate::error::{PaykitError, Result};
+use crate::heap::on_heap;
 use crate::notices::{KeptNotice, NoticeKind, StoredHandle};
 use crate::paykit::Paykit;
 use crate::publish::FirstDelivery;
@@ -430,6 +431,8 @@ enum Place {
     /// Nowhere: taken with no effect, such as period details the payer doesn't store
     /// ([`crate::periods::stores_details`]).
     Taken,
+    /// Nowhere: a proof of a Billing Period credited already ([`PeriodPlace::Credited`]).
+    Credited(ActivityTarget),
     /// The record cannot take the message yet. The message stays within its normal window.
     AwaitsWrite,
     /// Period details whose storing can't be decided yet ([`PeriodPlace::Undecided`]).
@@ -455,6 +458,10 @@ pub(crate) enum PeriodPlace {
     /// Period details the payer doesn't store ([`crate::periods::stores_details`]): taken
     /// with no effect.
     Taken,
+    /// A proof of the Billing Period at this place, which the request's record notes as credited
+    /// and whose own record isn't here: it credits nothing again
+    /// ([`Paykit::take_proof_of_noted`]).
+    Credited(ActivityTarget),
     /// The record cannot take the message yet. Its signed write is disputed or the
     /// proof names period details the record doesn't hold ([`crate::receive::awaits_named_details`]).
     AwaitsWrite,
@@ -906,6 +913,7 @@ impl Paykit {
                 | Place::Stop
                 | Place::AwaitsRequest(_)
                 | Place::Taken
+                | Place::Credited(_)
                 | Place::AwaitsWrite
                 | Place::Undecided,
             ) => {}
@@ -960,7 +968,7 @@ impl Paykit {
             Some(Place::AwaitsRequest(_) | Place::AwaitsWrite | Place::Undecided) => {
                 kind == Records::Activity
             }
-            Some(Place::List(_) | Place::Taken) => false,
+            Some(Place::List(_) | Place::Taken | Place::Credited(_)) => false,
             Some(Place::Allowance | Place::Stop) | None => {
                 let message = &bound.message;
                 match (message.body(), message.message().refs.first()) {
@@ -1249,6 +1257,7 @@ impl Paykit {
                 }),
                 PeriodPlace::Invalid => None,
                 PeriodPlace::Taken => Some(Place::Taken),
+                PeriodPlace::Credited(period) => Some(Place::Credited(period)),
                 PeriodPlace::AwaitsWrite => Some(Place::AwaitsWrite),
                 PeriodPlace::Undecided => Some(Place::Undecided),
             },
@@ -1326,6 +1335,10 @@ impl Paykit {
             }
         }
         if into != *target {
+            let payee = into.side.side() == paykit_lib::records::ActivitySide::Payee;
+            if payee && self.noted_and_not_here(record, &into, stored).await? {
+                return Ok(PeriodPlace::Credited(into));
+            }
             let period = self.held_activity(&into).await?;
             if crate::receive::awaits_named_details(period.as_ref(), into.side.side(), stored) {
                 return Ok(PeriodPlace::AwaitsWrite);
@@ -1333,9 +1346,9 @@ impl Paykit {
             // The period may have been credited under a record that was moved: its proof waits,
             // and never opens another (Paykit spec 6.1, "Not here").
             if period.is_none()
-                && into.side.side() == paykit_lib::records::ActivitySide::Payee
+                && payee
                 && self
-                    .may_be_moved(&into.record_target(), stored, record.request.as_ref())
+                    .period_may_be_moved(target, &into, stored, record.request.as_ref())
                     .await?
             {
                 return Ok(PeriodPlace::AwaitsWrite);
@@ -1345,6 +1358,22 @@ impl Paykit {
             creates: into != *target,
             into,
         })
+    }
+
+    /// Whether a stored entry's message can be judged now: not while the note its request's record
+    /// may hold can't be read ([`Paykit::request_to_judge_by`]).
+    async fn judges_by_the_note(&mut self, stored: &StoredMessage) -> Result<bool> {
+        let (Body::PaymentProof(_) | Body::PaymentPeriodDetails(_), Some(request)) =
+            (stored.body(), stored.message().refs.first().copied())
+        else {
+            return Ok(true);
+        };
+        let parent = crate::receive::kept_request_target(&self.identity(), stored, &request);
+        let Some(record) = self.held_activity(&parent).await? else {
+            return Ok(true);
+        };
+        let judged = self.request_to_judge_by(&parent, record, stored, &request);
+        Ok(judged.await?.is_some())
     }
 
     /// Write every kept message whose record can take it now, each as a later write of the
@@ -1402,11 +1431,17 @@ impl Paykit {
                 if self.undeclared(&note_key, &stored).await? {
                     continue;
                 }
-                let place = self.place_of(&stored).await?;
+                let place = match on_heap(|| self.judges_by_the_note(&stored)).await? {
+                    true => self.place_of(&stored).await?,
+                    false => Some(Place::Undecided),
+                };
                 // The entry's step was refused with all its effects, what a proof says of a
                 // list included: told now, also while the proof waits. A proof that names no
                 // settlement says nothing.
-                if matches!(place, Some(Place::Record { .. } | Place::AwaitsWrite)) {
+                if matches!(
+                    place,
+                    Some(Place::Record { .. } | Place::Credited(_) | Place::AwaitsWrite)
+                ) {
                     Box::pin(self.note_kept_proof(&stored)).await?;
                 }
                 let placed = match place {
@@ -1492,6 +1527,9 @@ impl Paykit {
                         Placed::Waits
                     }
                     Some(Place::AwaitsWrite) => Placed::Not,
+                    Some(Place::Credited(period)) => {
+                        on_heap(|| self.take_proof_of_noted(&period, &stored)).await?
+                    }
                     // Not decided yet: it waits, never given up meanwhile.
                     Some(Place::Undecided) => Placed::Waits,
                     None => Placed::Not,
@@ -2642,13 +2680,26 @@ impl Paykit {
             Role::PeriodDetails => self.opens_by_hand(target, &stored).await?,
             _ => false,
         };
+        // A proof opens a Billing Period's record only over the request's record it was judged by:
+        // one written since may note the period (Paykit spec 6.1, "Not here").
+        let conditions = match (role, stored.message().refs.first()) {
+            (Role::Proof, Some(request)) if self.held_activity(target).await?.is_none() => {
+                let parent =
+                    crate::receive::kept_request_target(&self.identity(), &stored, request);
+                match parent == *target {
+                    true => Vec::new(),
+                    false => vec![self.judged_record(&parent).await?],
+                }
+            }
+            _ => Vec::new(),
+        };
         let Some(entry) = self
             .placed_write_with(
                 target,
                 sender,
                 role,
                 stored,
-                Vec::new(),
+                conditions,
                 &[],
                 manual_only,
                 reflect_only,

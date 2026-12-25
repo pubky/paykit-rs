@@ -24,11 +24,11 @@ use crate::allowances::write_record;
 use crate::common::{
     as_listed, draft, list_version, reconcile_listed, refuse_writes, FinishRestore, World,
 };
-use crate::over_a_delete::credited_by_hand;
+use crate::over_a_delete::{credited_by_hand, written_and_deleted};
 use crate::paid_after_failure::{handed_off_with, undated};
 use crate::period_payments::{
-    by_policy, by_user, details, february, january, march, monthly, period_record, request_record,
-    subscribed_to, write_payer_record,
+    by_policy, by_user, details, february, january, march, monthly, period_natural, period_record,
+    request_record, subscribed_to, write_payer_record,
 };
 use crate::periods::period_proof;
 use crate::provider_loss::{declare_loss, doubt_of, executions, follow_loss, restored};
@@ -501,52 +501,20 @@ async fn test_not_here_later_periods_are_paid_as_ever() {
     assert!(is_paid(&paid), "{paid:?}");
 }
 
-/// The subscriptions whose January these tests judge on day 75: whether records of the payer's
-/// were moved, whether January's deadline is still ahead, and whether it may already be paid.
-const OLD_JANUARY: [(bool, bool, bool); 3] = [
-    (true, false, true),
-    (true, true, false),
-    (false, false, false),
-];
-
-fn old_january(deadline_ahead: bool) -> RequestDraft {
-    if deadline_ahead {
-        monthly().with_period_deadline_s(80 * DAY_MS / 1000)
-    } else {
-        monthly()
-    }
-}
-
 #[tokio::test]
-async fn test_not_here_old_period_is_paid_over_the_doubt() {
-    for (moved, deadline_ahead, doubtful) in OLD_JANUARY {
+async fn test_not_here_old_period_its_request_does_not_note_is_in_no_doubt() {
+    // Another own app attempted January, whose record isn't here. Had it been paid and moved, the
+    // request's record would note it.
+    for moved in [true, false] {
         let w = World::new();
-        let draft = old_january(deadline_ahead);
-        let (mut wallet, _shop, request, _) = on_day_75_of(&w, draft, moved, false).await;
-        let mut paid = by_user(&mut wallet, &request, january(), PayOptions::default()).await;
-        if doubtful {
-            let over = moved_doubt(&paid);
-            paid = by_user(&mut wallet, &request, january(), over).await;
-        }
-        assert!(is_paid(&paid), "{moved} {deadline_ahead}: {paid:?}");
-    }
-}
-
-#[tokio::test]
-async fn test_not_here_old_attempted_period_is_shown_as_maybe_paid() {
-    for (moved, deadline_ahead, doubtful) in OLD_JANUARY {
-        let w = World::new();
-        let draft = old_january(deadline_ahead);
-        let (mut wallet, _shop, request, _) = on_day_75_of(&w, draft, moved, false).await;
-        // Another own app attempted January; its record isn't here.
+        let (mut wallet, _shop, request, _) = on_day_75(&w, moved, false).await;
         let mut record = request_record(&w, &wallet, &request).await;
         record.attempted_periods = vec![january().start_secs()];
         let natural = natural_key::request_record(&request.payee, &request.request_hash);
         write_payer_record(&mut wallet, &natural, &record).await;
-        let shown = as_listed(&wallet, &request).await;
-        let maybe: Vec<_> = shown.periods.iter().map(|p| p.may_be_paid).collect();
-        let expected = if doubtful { vec![true] } else { vec![] };
-        assert_eq!(maybe, expected, "{moved} {deadline_ahead}");
+        assert!(as_listed(&wallet, &request).await.periods.is_empty());
+        let paid = by_user(&mut wallet, &request, january(), PayOptions::default()).await;
+        assert!(is_paid(&paid), "{moved}: {paid:?}");
     }
 }
 
@@ -568,32 +536,10 @@ async fn test_not_here_details_of_an_old_period_open_it_for_payment_by_hand() {
         wallet.receive(None).await.unwrap();
         let record = period_record(&w, &wallet, &request, january()).await;
         assert!(record.unwrap().manual_only, "{moved} {later}");
-        let mut paid = by_user(&mut wallet, &request, january(), PayOptions::default()).await;
-        if moved {
-            let over = moved_doubt(&paid);
-            paid = by_user(&mut wallet, &request, january(), over).await;
-        }
+        // The request's record doesn't note it, so there is no doubt to pay it over.
+        let paid = by_user(&mut wallet, &request, january(), PayOptions::default()).await;
         assert!(is_paid(&paid), "{paid:?}");
     }
-}
-
-#[tokio::test]
-async fn test_not_here_payee_sends_no_details_for_an_old_period() {
-    let w = World::new();
-    let (_wallet, mut shop, _, sale) = on_day_75(&w, false, true).await;
-    let until = w.clock.now_ms() + DAY_MS;
-    let refused = shop
-        .send_period_details(&sale, details(january(), "lnbc1january", until))
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(refused.refusal(), Some(Refusal::HeldForUser(_))),
-        "{refused:?}"
-    );
-    // A period that isn't old takes them.
-    shop.send_period_details(&sale, details(february(), "lnbc1february", until))
-        .await
-        .unwrap();
 }
 
 /// How many Billing Periods `shop` shows of its one subscription, and how many proofs it keeps
@@ -605,26 +551,16 @@ async fn periods_and_kept(shop: &Paykit) -> (usize, usize) {
 }
 
 #[tokio::test]
-async fn test_not_here_payee_credits_the_proof_of_an_old_period_only_by_hand() {
+async fn test_not_here_payee_credits_the_proof_of_an_old_period_its_request_does_not_note() {
     for moved in [true, false] {
         let w = World::new();
         let (mut wallet, mut shop, request, _) = on_day_75(&w, false, moved).await;
         let paid = by_user(&mut wallet, &request, january(), PayOptions::default()).await;
         assert!(is_paid(&paid), "{paid:?}");
-        // Again at the next receive, whose later write judges it the same.
-        for _ in 0..2 {
-            shop.receive(None).await.unwrap();
-            // Shown for its user to credit, and still kept.
-            let kept = usize::from(moved);
-            assert_eq!(periods_and_kept(&shop).await, (1, kept), "{moved}");
-        }
+        shop.receive(None).await.unwrap();
+        assert_eq!(periods_and_kept(&shop).await, (1, 0), "{moved}");
         let record = shop.payee_activity().await.unwrap()[0].periods[0].record;
-        if moved {
-            credited_by_hand(&mut shop, &record).await;
-            assert_eq!(periods_and_kept(&shop).await, (1, 0));
-        } else {
-            assert!(shop.confirm_payment(&record).await.unwrap().is_some());
-        }
+        assert!(shop.confirm_payment(&record).await.unwrap().is_some());
     }
 }
 
@@ -632,6 +568,8 @@ async fn test_not_here_payee_credits_the_proof_of_an_old_period_only_by_hand() {
 async fn test_not_here_payee_credits_by_hand_only_the_payers_own_valid_proof() {
     let w = World::new();
     let (_wallet, mut shop, request, _) = on_day_75(&w, false, true).await;
+    // An own app deleted January's record, and no note says that it was credited.
+    written_and_deleted(&w, &mut shop, &period_natural(&request, january())).await;
     let pays = AppScopes::new().pay().build().unwrap();
     let _carol = w.join(&w.carol, "wallet", pays).await;
     let body = period_proof(&w, shop.app_id(), january()).await;
@@ -702,7 +640,7 @@ async fn test_not_here_payee_keeps_nothing_of_a_payment_credited_before_its_move
             let settlement = crate::waiting_proofs::settlement_of(&w, attempt).await;
             let endpoint = crate::common::endpoint("btc-lightning-bolt12");
             let natural = natural_key::payee_payment_record(&endpoint, &settlement);
-            crate::over_a_delete::written_and_deleted(&w, &mut shop, &natural).await;
+            written_and_deleted(&w, &mut shop, &natural).await;
         }
         if marked {
             crate::waiting_proofs::mark_credited(&w, &mut shop, attempt).await;

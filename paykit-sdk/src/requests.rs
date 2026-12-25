@@ -1402,7 +1402,10 @@ impl Paykit {
                 .filter_map(|one| Some((one.key, one.held.as_ref()?)))
                 .collect();
         let mut out = Vec::new();
-        for PayeeRecord { key, record, .. } in &bound {
+        for PayeeRecord {
+            key, label, record, ..
+        } in &bound
+        {
             // A period record is shown with its request's.
             if record.request.is_none()
                 && record
@@ -1412,8 +1415,14 @@ impl Paykit {
                 continue;
             }
             let mut view = payee_view(*key, record, None);
-            if let Some(children) = periods.remove(key) {
-                view.periods = crate::periods::period_views(&children, record);
+            let children = periods.remove(key).unwrap_or_default();
+            view.periods = crate::periods::period_views(&children, record);
+            if let Some((request, _)) = request_of(record) {
+                let (own, hash) = (self.identity(), request.hash());
+                crate::periods::show_noted(&mut view.periods, record, |period| {
+                    let natural = natural_key::period_record(&own, &hash, period.start_secs());
+                    self.activity_key(&ActivityTarget::payee(natural, label.as_ref()))
+                })?;
             }
             // Shown divergent when its record, or one of its period records, is paused or
             // its latest view divergent (Paykit spec 6).
@@ -1682,6 +1691,19 @@ impl Paykit {
             true => on_heap(|| self.credit_by_hand(record)).await?,
             false => None,
         };
+        // Over a delete, only the request's record read after it shows whether the period was
+        // credited (Paykit spec 6.1, "Not here"). The proof is then taken at the next receive.
+        if let Some(one) = by_hand.as_ref().filter(|_| deleted) {
+            let parent = self.payee_period_parent(&one.target, &one.activity);
+            let named = one.kept.stored.body().billing_period().copied();
+            if let (Some(parent), Some(named)) = (parent, named) {
+                let read = on_heap(|| self.read_note_after_delete(&parent, &one.target, named));
+                let read = read.await?;
+                if read.is_some_and(|now| now.paid_periods.notes(named.start_secs())) {
+                    return Ok(None);
+                }
+            }
+        }
         let may_be_moved = deleted || by_hand.is_some();
         // A record not open yet is opened by this credit, at version 0, from its earliest
         // waiting proof that may open it, the receipt and the mark in the same batch (Paykit
@@ -1904,6 +1926,22 @@ impl Paykit {
             crate::rail::Settled::NotNow => return Ok(None),
             crate::rail::Settled::NoSettlement => None,
         };
+        // The period is credited by the note in its request's record, under a record that moved:
+        // this one, opened since, gets no second credit (Paykit spec 6.1, "Paid periods").
+        let noted = match (&request_record, &binding) {
+            (Some(parent), RecordBinding::Period { billing_period, .. }) => {
+                parent.paid_periods.notes(billing_period.start_secs())
+            }
+            _ => false,
+        };
+        if noted && bound.receipt.is_none() {
+            let settlement = settlement_id.map_or(
+                crate::rail::Settled::NoSettlement,
+                crate::rail::Settled::Named,
+            );
+            on_heap(|| self.tell_second_payment(&target, settlement, bound.counterparty)).await?;
+            return Ok(None);
+        }
         // A payment without a request is credited only as the settlement its record names,
         // and only when this app's own method names that one: another own app that recorded a
         // false one gives it no credit (Paykit spec 8.1 step 4).
@@ -3515,6 +3553,11 @@ impl Paykit {
         for period in &mut periods {
             period.allowance = paid_under.get(&period.record).copied().flatten();
         }
+        let period_target =
+            |start: u64| ActivityTarget::payer(natural_key::period_record(&payee, &hash, start));
+        crate::periods::show_noted(&mut periods, record, |period| {
+            self.activity_key(&period_target(period.start_secs()))
+        })?;
         // A period with no record the app can read is shown while it is or may be paid. The
         // request record lists it from its attempt on, until another period's attempt finds its
         // claim with no open one (Paykit spec 8.2, "Attempted periods"). The journal names each
@@ -3530,14 +3573,14 @@ impl Paykit {
         for start in attempted {
             let recurrence = request.recurrence.as_ref();
             if let Some(period) = recurrence.and_then(|r| r.by_start_secs(start).ok().flatten()) {
-                let natural = natural_key::period_record(&payee, &hash, start);
-                let key = self.activity_key(&ActivityTarget::payer(natural))?;
+                let key = self.activity_key(&period_target(start))?;
                 periods.push(PeriodView::unrecorded(key, period.into()));
             }
         }
         // The record of a recurring request that may have been moved puts each of its periods in
         // doubt ([`Paykit::record_may_be_moved`]); an old one-time request opened again over the
         // place of one is itself in doubt (Paykit spec 6.1, "Not here").
+        let request_held = held;
         let may_be_moved = self
             .record_may_be_moved(
                 stored,
@@ -3545,6 +3588,7 @@ impl Paykit {
                 held,
                 Some(record.manual_only),
                 Initiator::User,
+                false,
             )
             .await?;
         for period in periods.iter_mut().filter(|period| !period.paid) {
@@ -3570,6 +3614,7 @@ impl Paykit {
             if status.is_none() {
                 let held = self.app.shared_record(&period.record).await?;
                 let marked = own.map(|own| own.manual_only);
+                let by_note = crate::history::note_decides(request_held, held.as_ref());
                 period.may_be_paid = may_be_moved
                     || self
                         .record_may_be_moved(
@@ -3578,6 +3623,7 @@ impl Paykit {
                             held.as_ref(),
                             marked,
                             Initiator::User,
+                            by_note,
                         )
                         .await?;
             }
