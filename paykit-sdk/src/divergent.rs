@@ -1611,7 +1611,7 @@ impl Paykit {
     /// over them (`dw/`), those the client's view shows divergent, and those a report says
     /// were, which no receive has taken yet ([`Paykit::waiting_reports`]). `None` for one that
     /// doesn't open or bind. A failure to read one is the call's error.
-    async fn payee_records_that_may_pause(&self) -> Result<Vec<([u8; 32], Option<[u8; 32]>)>> {
+    async fn payee_records_that_may_pause(&mut self) -> Result<Vec<([u8; 32], Option<[u8; 32]>)>> {
         let payee = Collection::PayeeActivity.name();
         let marked = self.divergent_marks().await?;
         let written = self
@@ -1701,7 +1701,7 @@ impl Paykit {
     /// The client's reports that a record was seen divergent which no receive has taken yet:
     /// the record and the event. Nothing is read for an identity that has lost no provider:
     /// only an upload after a loss makes a record divergent (Dispatch spec 12.6).
-    async fn waiting_reports(&self) -> Result<Vec<([u8; 32], EventId)>> {
+    async fn waiting_reports(&mut self) -> Result<Vec<([u8; 32], EventId)>> {
         if !self.lost_a_provider() {
             return Ok(Vec::new());
         }
