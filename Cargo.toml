@@ -8,7 +8,7 @@ resolver = "2"
 members = ["paykit-lib", "paykit-sdk", "paykit-ffi", "paykit-router", "paykit-browser", "paykit-browser/rig/harness"]
 
 [workspace.package]
-version = "0.2.0-rc8"
+version = "0.2.0-rc9"
 edition = "2021"
 rust-version = "1.91.1"
 license = "MIT"
@@ -16,7 +16,7 @@ repository = "https://github.com/pubky/paykit-rs"
 homepage = "https://github.com/pubky/paykit-rs#readme"
 
 [workspace.dependencies]
-paykit-lib = { path = "paykit-lib", version = "=0.2.0-rc8" }
+paykit-lib = { path = "paykit-lib", version = "=0.2.0-rc9" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror = "2"
@@ -30,19 +30,9 @@ pubky-dispatch-harness = { git = "https://github.com/pubky/pubky-dispatch", rev 
 # The service, for tests only: the limits a test Dispatch runs with.
 pubky-dispatch = { git = "https://github.com/pubky/pubky-dispatch", rev = "395f2cd9d9fa62addb8c56f6039c95c64e8bd009" }
 # The `swap` protocol, a sibling of Paykit on the Dispatch (`specs/swap/spec.md`), pinned to a
-# commit on the main branch of coreyphillips/pubky-swap. That commit pins an earlier Dispatch
-# revision; the patch below gives it the one above, so there is one copy of the Dispatch crates.
-swap-protocol = { git = "https://github.com/coreyphillips/pubky-swap", rev = "cb402615439bee4431ba04a0382f9e0328328a6f" }
-
-# The Dispatch revision above for every crate that depends on the Dispatch, `swap-protocol`
-# included. A patch must name another address than the one it replaces. Remove this once
-# `swap-protocol` is pinned to a commit with the same Dispatch revision.
-[patch."https://github.com/pubky/pubky-dispatch"]
-pubky-dispatch-core = { git = "https://www.github.com/pubky/pubky-dispatch", rev = "395f2cd9d9fa62addb8c56f6039c95c64e8bd009" }
-pubky-dispatch-client = { git = "https://www.github.com/pubky/pubky-dispatch", rev = "395f2cd9d9fa62addb8c56f6039c95c64e8bd009" }
-pubky-dispatch-signer = { git = "https://www.github.com/pubky/pubky-dispatch", rev = "395f2cd9d9fa62addb8c56f6039c95c64e8bd009" }
-pubky-dispatch-harness = { git = "https://www.github.com/pubky/pubky-dispatch", rev = "395f2cd9d9fa62addb8c56f6039c95c64e8bd009" }
-pubky-dispatch = { git = "https://www.github.com/pubky/pubky-dispatch", rev = "395f2cd9d9fa62addb8c56f6039c95c64e8bd009" }
+# commit of coreyphillips/pubky-swap that pins the same Dispatch revision, so there is one copy of
+# the Dispatch crates. Move both together.
+swap-protocol = { git = "https://github.com/coreyphillips/pubky-swap", rev = "c48c65cb7830e29434c7fdd7f6c3fdec09e4f4bd" }
 
 [patch.crates-io]
 rustls-platform-verifier-android = { path = "vendor/rustls-platform-verifier-android" }

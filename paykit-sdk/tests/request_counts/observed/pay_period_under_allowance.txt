@@ -35,7 +35,7 @@ store bytes scanned by key family
   p/paykit/bk/: not compared: they vary from run to run
   p/paykit/bw/: not compared: they vary from run to run
   p/paykit/dw/: not compared: they vary from run to run
-  p/paykit/j/: not compared: they vary from run to run
+  p/paykit/jo/: not compared: they vary from run to run
   p/paykit/kc/: not compared: they vary from run to run
   p/paykit/lb/: not compared: they vary from run to run
   p/paykit/lw/: not compared: they vary from run to run

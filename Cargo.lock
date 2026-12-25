@@ -2110,7 +2110,7 @@ checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 
 [[package]]
 name = "paykit-browser"
-version = "0.2.0-rc8"
+version = "0.2.0-rc9"
 dependencies = [
  "chacha20poly1305 0.10.1",
  "futures-channel",
@@ -2135,7 +2135,7 @@ dependencies = [
 
 [[package]]
 name = "paykit-browser-harness"
-version = "0.2.0-rc8"
+version = "0.2.0-rc9"
 dependencies = [
  "js-sys",
  "paykit-browser",
@@ -2151,7 +2151,7 @@ dependencies = [
 
 [[package]]
 name = "paykit-ffi"
-version = "0.2.0-rc8"
+version = "0.2.0-rc9"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2180,7 +2180,7 @@ dependencies = [
 
 [[package]]
 name = "paykit-lib"
-version = "0.2.0-rc8"
+version = "0.2.0-rc9"
 dependencies = [
  "paykit-lib",
  "proc-macro2",
@@ -2193,7 +2193,7 @@ dependencies = [
 
 [[package]]
 name = "paykit-router"
-version = "0.2.0-rc8"
+version = "0.2.0-rc9"
 dependencies = [
  "bitcoin",
  "lightning-invoice",
@@ -2205,7 +2205,7 @@ dependencies = [
 
 [[package]]
 name = "paykit-sdk"
-version = "0.2.0-rc8"
+version = "0.2.0-rc9"
 dependencies = [
  "futures-util",
  "paykit-lib",
@@ -2362,7 +2362,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch"
 version = "0.1.0"
-source = "git+https://www.github.com/pubky/pubky-dispatch?rev=395f2cd9d9fa62addb8c56f6039c95c64e8bd009#395f2cd9d9fa62addb8c56f6039c95c64e8bd009"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=395f2cd9d9fa62addb8c56f6039c95c64e8bd009#395f2cd9d9fa62addb8c56f6039c95c64e8bd009"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2394,7 +2394,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-client"
 version = "0.1.0"
-source = "git+https://www.github.com/pubky/pubky-dispatch?rev=395f2cd9d9fa62addb8c56f6039c95c64e8bd009#395f2cd9d9fa62addb8c56f6039c95c64e8bd009"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=395f2cd9d9fa62addb8c56f6039c95c64e8bd009#395f2cd9d9fa62addb8c56f6039c95c64e8bd009"
 dependencies = [
  "blake3",
  "bytes",
@@ -2422,7 +2422,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-core"
 version = "0.1.0"
-source = "git+https://www.github.com/pubky/pubky-dispatch?rev=395f2cd9d9fa62addb8c56f6039c95c64e8bd009#395f2cd9d9fa62addb8c56f6039c95c64e8bd009"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=395f2cd9d9fa62addb8c56f6039c95c64e8bd009#395f2cd9d9fa62addb8c56f6039c95c64e8bd009"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -2441,7 +2441,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-harness"
 version = "0.1.0"
-source = "git+https://www.github.com/pubky/pubky-dispatch?rev=395f2cd9d9fa62addb8c56f6039c95c64e8bd009#395f2cd9d9fa62addb8c56f6039c95c64e8bd009"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=395f2cd9d9fa62addb8c56f6039c95c64e8bd009#395f2cd9d9fa62addb8c56f6039c95c64e8bd009"
 dependencies = [
  "axum",
  "futures-util",
@@ -2460,7 +2460,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-signer"
 version = "0.1.0"
-source = "git+https://www.github.com/pubky/pubky-dispatch?rev=395f2cd9d9fa62addb8c56f6039c95c64e8bd009#395f2cd9d9fa62addb8c56f6039c95c64e8bd009"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=395f2cd9d9fa62addb8c56f6039c95c64e8bd009#395f2cd9d9fa62addb8c56f6039c95c64e8bd009"
 dependencies = [
  "pubky-dispatch-client",
  "pubky-dispatch-core",
@@ -3542,7 +3542,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "swap-protocol"
 version = "0.1.0"
-source = "git+https://github.com/coreyphillips/pubky-swap?rev=cb402615439bee4431ba04a0382f9e0328328a6f#cb402615439bee4431ba04a0382f9e0328328a6f"
+source = "git+https://github.com/coreyphillips/pubky-swap?rev=c48c65cb7830e29434c7fdd7f6c3fdec09e4f4bd#c48c65cb7830e29434c7fdd7f6c3fdec09e4f4bd"
 dependencies = [
  "pubky-dispatch-client",
  "pubky-dispatch-core",
