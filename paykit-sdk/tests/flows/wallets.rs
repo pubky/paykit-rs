@@ -295,7 +295,8 @@ async fn attempt_answered_past_the_deadline(crossing: Crossing) -> paykit_sdk::P
                         Outcome::Open
                     },
                     opened_at: now,
-                    orphan_after: 86_400,
+                    // Longer than the wait before the answer: only `orphaned` says so here.
+                    orphan_after: 7 * 86_400,
                     orphaned,
                     possibly_duplicate: false,
                     duplicate: false,

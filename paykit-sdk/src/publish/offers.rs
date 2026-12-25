@@ -52,6 +52,13 @@ impl ListOffer {
         Ok(())
     }
 
+    /// Whether the endpoint `id` it offered can be paid only once.
+    pub(super) fn single_use(&self, id: &PaymentEndpointIdentifier) -> bool {
+        self.endpoints
+            .get(id.as_str())
+            .is_some_and(|endpoint| endpoint.single_use)
+    }
+
     /// Whether the app no longer keeps this offer at the service time `now`.
     fn gone(&self, now: u64) -> bool {
         now >= self.expires.saturating_add(PRIVATE_LIST_MAX_AGE_MS)

@@ -39,6 +39,7 @@ use serde_json::{Map, Value};
 use crate::activity::{self, ActivityTarget, Role, SideTag};
 use crate::error::{PaykitError, Refusal, Result};
 use crate::paykit::Paykit;
+use crate::state::key;
 
 /// The pending write prepared from an inbox proposal while its signed withdrawal was already held.
 #[derive(Clone, Serialize, Deserialize)]
@@ -476,6 +477,16 @@ impl Paykit {
         usable_activity(self.app.shared_record(key).await?)
     }
 
+    /// Whether the Dispatch held no record at `key` when the app last read it: the copy the
+    /// app may still hold is then of a record gone since.
+    pub(crate) async fn record_gone(&self, key: &[u8; 32]) -> Result<bool> {
+        let gone = Condition::RecordVersion {
+            key: *key,
+            version: RecordVersion::NONE,
+        };
+        Ok(self.app.record_condition(key).await? == gone)
+    }
+
     /// The activity record the app holds at `target`, bound to its key (Paykit wire 5.3);
     /// `None` when it holds none, or one that doesn't bind.
     pub(crate) async fn held_activity(
@@ -663,6 +674,24 @@ impl Paykit {
         Ok(out)
     }
 
+    /// Whether the app holds a list of `payee`'s: in its record, or held or kept over it. The
+    /// choice of a list then judges it against the payee's `identity.json` (Paykit spec 8.4).
+    pub(crate) async fn holds_a_list_of(&self, payee: &[u8; 32]) -> Result<bool> {
+        if !self.lists_read_of(payee).await?.is_empty()
+            || !self.lists_kept_over(payee).await?.is_empty()
+        {
+            return Ok(true);
+        }
+        let own = self.identity();
+        let held = self
+            .local_scan_readable::<KeptMessage>(key::HELD_LISTS)
+            .await?;
+        Ok(held
+            .iter()
+            .filter_map(|(_, kept)| kept.stored(&own).ok())
+            .any(|stored| stored.sender() == *payee))
+    }
+
     /// The condition on the `payment_lists` record at `key` that its current write is still
     /// the one `list` was read from, at `version` ([`Paykit::lists_read_of`]).
     ///
@@ -684,19 +713,32 @@ impl Paykit {
         list: &PaymentListRecord,
         version: RecordVersion,
     ) -> Result<Condition> {
-        let held = self.app.shared_record(&key).await?;
-        let read = held
-            .filter(|held| builds_on_write_at(held, version))
-            .and_then(|held| PaymentListRecord::read(held.content.value()?, &self.identity()).ok());
-        if let Some(read) = read {
+        if self.holds_list_as_read(&key, list, version).await? {
             let current = self.app.record_condition(&key).await?;
             if matches!(current, Condition::RecordCurrent { key: at, deleted: false, .. } if at == key)
-                && read.to_json()? == list.to_json()?
             {
                 return Ok(current);
             }
         }
         Ok(Condition::RecordVersion { key, version })
+    }
+
+    /// Whether the app still holds `list` at `key` as it read it, at `version`, and builds on
+    /// that very write.
+    pub(crate) async fn holds_list_as_read(
+        &self,
+        key: &[u8; 32],
+        list: &PaymentListRecord,
+        version: RecordVersion,
+    ) -> Result<bool> {
+        let held = self.app.shared_record(key).await?;
+        let read = held
+            .filter(|held| builds_on_write_at(held, version))
+            .and_then(|held| PaymentListRecord::read(held.content.value()?, &self.identity()).ok());
+        Ok(match read {
+            Some(read) => read.to_json()? == list.to_json()?,
+            None => false,
+        })
     }
 
     /// Sign `body` once as a message of `kind` to `to`, keeping nothing and sending nothing
@@ -964,7 +1006,7 @@ pub(crate) fn bind_activity(
 
 /// The value and label of `record`, a `payee_activity` record the client takes, for what is
 /// kept in the commit that takes it: `None` for one not taken or flagged, a delete, and a
-/// value that doesn't read under its policy's label. The caller binds it to its key.
+/// value that doesn't read under its policy's label. A taken one is bound to its key (Paykit wire 5.3).
 pub(crate) fn observed_payee(
     record: &SharedRecord,
     own: &[u8; 32],
@@ -1133,6 +1175,8 @@ mod list_condition_tests {
     fn test_list_condition_names_only_the_write_the_list_was_read_from() {
         let version = RecordVersion::new(1, 2);
         let held = SharedRecord {
+            may_be_deleted: false,
+            deleted: false,
             key: [4; 32],
             collection: Collection::PaymentLists.name().into(),
             policy: Collection::PaymentLists.fixed_policy(),
@@ -1456,7 +1500,7 @@ mod own_message_tests {
         let request = body(text("requests.rs"), "send_request_inner");
         assert!(request.contains("self.own_copy(&signed)"));
         assert!(request.contains(".queue(signed)"));
-        let answer = body(text("requests.rs"), "answer_request");
+        let answer = body(text("requests.rs"), "record_answer");
         assert!(answer.contains("self.own_copy(&signed)"));
         assert!(answer.contains("self.queue_activity_write(signed, &target, Some(write),"));
         let receipt = body(text("requests.rs"), "confirm_payment_with_inner");

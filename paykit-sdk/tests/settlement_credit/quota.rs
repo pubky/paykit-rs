@@ -303,14 +303,11 @@ async fn confirm_after_quota(world: &World, fail_notice: bool) -> TestResult {
         naming,
         &natural_key::request_record(&merchant, &winner.request_hash),
     );
-    assert_eq!(
-        bucket.marks(),
-        &[SettlementMark::new(
-            &tag,
-            OccurrenceKind::OneTimeRequest,
-            occurrence
-        )]
-    );
+    let [mark] = bucket.marks() else {
+        return Err("expected one settlement mark".into());
+    };
+    assert_eq!(mark.settlement, mark_settlement_tag(&tag));
+    assert!(mark.names(OccurrenceKind::OneTimeRequest, &occurrence));
     let stored = receipt_hash(&wallets.seller_wallet, &winning_key, ActivitySide::Payee).await?;
     buyer.receive(None).await?;
     other.receive(None).await?;

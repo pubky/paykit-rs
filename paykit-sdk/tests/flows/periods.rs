@@ -85,7 +85,11 @@ async fn requested(w: &World, shop: &mut Paykit, wallet: &mut Paykit) -> Request
 
 /// Alice's wallet accepts bob's monthly request, and the shop reads the acceptance. Returns
 /// the request and the shop's record of it.
-async fn subscribed(w: &World, shop: &mut Paykit, wallet: &mut Paykit) -> (RequestRef, [u8; 32]) {
+pub(crate) async fn subscribed(
+    w: &World,
+    shop: &mut Paykit,
+    wallet: &mut Paykit,
+) -> (RequestRef, [u8; 32]) {
     let request = requested(w, shop, wallet).await;
     wallet.accept_subscription(&request).await.unwrap();
     shop.receive(None).await.unwrap();
@@ -2829,6 +2833,29 @@ async fn check_prior_settlement(same_settlement: bool) {
 }
 
 #[tokio::test]
+async fn test_periods_send_details_keeps_the_dispatch_refusal_of_the_period_read() {
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let (request, sale) = subscribed(&w, &mut shop, &mut wallet).await;
+    let key = shop.app().record_key(&payee_period(&request)).unwrap();
+    let code = pubky_dispatch_core::http::ErrorCode::PermissionMissing;
+    w.bob.dispatch().fail_next(Fault::Error {
+        path: format!("/records/{}", pubky_dispatch_core::enc::b64(&key)),
+        code,
+        current: serde_json::Value::Null,
+    });
+    let details = january_details(w.clock.now_ms() + DAY_MS);
+    let error = shop
+        .send_period_details(&sale, details.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Some(code), "{error:?}");
+    assert!(w.bob.dispatch().record(&key).is_none());
+    shop.send_period_details(&sale, details).await.unwrap();
+}
+
+#[tokio::test]
 async fn test_periods_send_details_over_an_answer_from_before_the_record_refused_for_now() {
     // The Dispatch answers for the shop's period record as it stood before the record, which
     // says nothing of it now: the details wait for a later read, as while the Dispatch doesn't
@@ -4809,7 +4836,7 @@ async fn details_dropped_for_the_bounds(
         inject_details(&w, &[wallet.app_id()], request.request_hash, off);
     }
     if blocked {
-        wallet.app_mut().receive(None).await.unwrap();
+        wallet.app_mut().receive_and_look_up(None).await.unwrap();
         wallet.block(&w.bob_id()).await.unwrap();
     }
     let dropped = more + 1 > paykit_sdk::MAX_KEPT_REPLIES_PER_SENDER;
@@ -5653,7 +5680,7 @@ async fn test_periods_retention_rejects_a_signed_receipt_for_a_different_period_
 }
 
 /// Alice's payment to the fixed invoice with the proof and receipt signed by both apps.
-async fn signed_period_payment(
+pub(crate) async fn signed_period_payment(
     w: &World,
     shop: &Paykit,
     wallet: &Paykit,

@@ -85,7 +85,7 @@ async fn produced(w: &World, family: Family) -> (Paykit, Arc<dyn StateStore>, Ve
             let now = w.clock.now_ms();
             w.alice.dispatch().push_missed(1, now - 1_000, now);
             // Run the real callback, leaving its checkpoints for the SDK's next pass.
-            wallet.app_mut().receive(None).await.unwrap();
+            wallet.app_mut().receive_and_look_up(None).await.unwrap();
             if matches!(family, Family::MissedHold) {
                 wallet.receive(None).await.unwrap();
                 assert_eq!(wallet.requests().await.unwrap().len(), 1);
@@ -451,7 +451,7 @@ async fn test_recovery_state_restore_regenerates_old_checkpoints() {
     let (mut wallet, _, _, _) = Box::pin(produced(&w, Family::RestoreHold)).await;
     let now = w.clock.now_ms();
     w.alice.dispatch().push_missed(1, now - 1_000, now);
-    wallet.app_mut().receive(None).await.unwrap();
+    wallet.app_mut().receive_and_look_up(None).await.unwrap();
     let missed = wallet
         .app()
         .protocol_get("paykit", b"mh")
@@ -831,7 +831,7 @@ async fn checkpoint_own_request(w: &World) -> (Paykit, Arc<dyn StateStore>, Stor
 async fn test_recovery_checkpoint_empty_waiting_after_reload_refused() {
     let w = World::new();
     let (mut shop, storage, original) = Box::pin(checkpoint_own_request(&w)).await;
-    let value = json!({"v": 8, "d": {"waiting": [], "restored_at_ms": w.clock.now_ms()}});
+    let value = json!({"v": 9, "d": {"waiting": [], "restored_at_ms": w.clock.now_ms()}});
     let bad = checkpoint_put(&mut shop, b"ro", &value).await;
     let mut shop = checkpoint_reload(&w, shop, storage).await;
     let error = shop

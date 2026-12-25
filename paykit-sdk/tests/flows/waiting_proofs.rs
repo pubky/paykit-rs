@@ -348,7 +348,7 @@ async fn test_waiting_proofs_settlement_never_named_is_given_up_at_its_window() 
     paid(&w, &mut wallet, &mut shop).await;
     shop.receive(None).await.unwrap();
     w.clock.advance_ms(paykit_sdk::KEPT_MESSAGE_MS);
-    shop.app_mut().receive(None).await.unwrap();
+    shop.app_mut().receive_and_look_up(None).await.unwrap();
     shop.receive(None).await.unwrap();
     let notices = shop.notices().await.unwrap();
     assert!(
@@ -582,10 +582,17 @@ async fn assert_no_credit_notice(shop: &Paykit, case: &str) {
     );
 }
 
-/// Fill the shop's settlement bucket of `attempt`'s payment with 9,000 marks of other
+/// Fill the shop's settlement bucket of `attempt`'s payment with 8,500 marks of other
 /// settlements: the bucket can take no new mark (Paykit wire 5.7).
 async fn fill_bucket(w: &World, shop: &mut Paykit, attempt: paykit_lib::AttemptId) {
-    write_bucket(w, shop, attempt, None, 9000).await;
+    write_bucket(
+        w,
+        shop,
+        attempt,
+        None,
+        paykit_lib::records::MAX_SETTLEMENT_MARKS,
+    )
+    .await;
 }
 
 /// Write the shop's settlement bucket of `attempt`'s payment, a bucket of its own
@@ -629,15 +636,17 @@ async fn write_bucket(
         }
         marks.push(SettlementMark {
             settlement,
-            kind: OccurrenceKind::OneTimeRequest,
+            kind: OccurrenceKind::OneTimeRequest.code(),
             occurrence: [0; 8],
+            day: 0,
         });
     }
     if let Some((kind, occurrence)) = marked {
         marks.push(SettlementMark {
             settlement: mark_settlement_tag(&tag),
-            kind,
+            kind: kind.code(),
             occurrence,
+            day: 0,
         });
     }
     let mut marks: Vec<_> = marks.iter().map(SettlementMark::to_bytes).collect();
@@ -666,7 +675,7 @@ async fn write_bucket(
 
 #[tokio::test]
 async fn test_waiting_proofs_unrequested_full_bucket_raises_no_notice() {
-    // The settlement's bucket holds 9,000 marks of other settlements. The credit of a
+    // The settlement's bucket holds 8,500 marks of other settlements. The credit of a
     // payment without a request credits nothing, keeps no receipt and asks the user
     // nothing, also when the user confirms a credit without a mark (Paykit spec 8.1 step 4;
     // Paykit wire 5.7).
@@ -1698,7 +1707,7 @@ async fn proof_over_a_copy_behind(w: &World) -> Paykit {
             "paykit",
             &[pubky_dispatch_client::app::LocalWrite::Put {
                 key: b"lf".to_vec(),
-                value: serde_json::to_vec(&serde_json::json!({ "v": 8, "d": true })).unwrap(),
+                value: serde_json::to_vec(&serde_json::json!({ "v": 9, "d": true })).unwrap(),
             }],
         )
         .await
@@ -1998,7 +2007,7 @@ async fn test_waiting_proofs_lists_told_holds_an_opening() {
             "paykit",
             &[pubky_dispatch_client::app::LocalWrite::Put {
                 key: b"lt".to_vec(),
-                value: serde_json::to_vec(&serde_json::json!({ "v": 8, "d": 1u64 })).unwrap(),
+                value: serde_json::to_vec(&serde_json::json!({ "v": 9, "d": 1u64 })).unwrap(),
             }],
         )
         .await
@@ -2474,37 +2483,13 @@ async fn test_waiting_proofs_retained_credit_refuses_a_copy_on_another_endpoint(
     assert_eq!(retained[0].record, only.record);
 }
 
-/// A shop whose state store counts the reads of the retained receipts, and alice's proof
-/// waiting there, which may open its record.
-async fn counting_shop_with_alice_waiting(
-    w: &World,
-) -> (
-    Paykit,
-    std::sync::Arc<crate::common::FailingRecordReads>,
-    WaitingProofOf,
-) {
-    let mut wallet = w.wallet("wallet").await;
-    let store = std::sync::Arc::new(crate::common::FailingRecordReads::default());
-    let mut shop = w
-        .join_with(
-            &w.bob,
-            "shop",
-            AppScopes::new().request().build().unwrap(),
-            Default::default(),
-            std::sync::Arc::clone(&store)
-                as std::sync::Arc<dyn pubky_dispatch_client::store::StateStore>,
-        )
-        .await;
-    let waiting = alice_may_open(w, &mut wallet, &mut shop).await;
-    (shop, store, waiting)
-}
-
 #[tokio::test]
-async fn test_waiting_proofs_confirm_with_a_conflict_reads_the_retained_receipts_again() {
-    // A confirmation whose write meets a conflict prepares its credit again from nothing:
-    // the retained receipts are read once for each attempt, twice in all.
+async fn test_waiting_proofs_confirm_with_a_conflict_credits_once() {
+    // A confirmation whose write meets a conflict prepares its credit again from nothing.
     let w = World::new();
-    let (mut shop, store, (_, alice)) = counting_shop_with_alice_waiting(&w).await;
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let (_, alice) = alice_may_open(&w, &mut wallet, &mut shop).await;
     w.bob
         .dispatch()
         .fail_next(pubky_dispatch_client::testing::Fault::Error {
@@ -2512,9 +2497,8 @@ async fn test_waiting_proofs_confirm_with_a_conflict_reads_the_retained_receipts
             code: pubky_dispatch_core::http::ErrorCode::Conflict,
             current: serde_json::Value::Null,
         });
-    let before = store.retained_scans();
     assert!(shop.confirm_payment(&alice.record).await.unwrap().is_some());
-    assert_eq!(store.retained_scans() - before, 2);
+    assert_eq!(shop.retained_payee_receipts().await.unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -2642,17 +2626,6 @@ async fn test_waiting_proofs_unreadable_opening_marker_of_a_kept_batch_holds() {
             .any(|s| s.payer == w.alice_id() && s.record == alice.record),
         "{sales:?}"
     );
-}
-
-#[tokio::test]
-async fn test_waiting_proofs_confirm_without_a_conflict_reads_the_retained_receipts_once() {
-    // One confirmation of a waiting proof that meets no conflict reads the settlement's
-    // standing, and with it the retained receipts, once.
-    let w = World::new();
-    let (mut shop, store, (_, alice)) = counting_shop_with_alice_waiting(&w).await;
-    let before = store.retained_scans();
-    assert!(shop.confirm_payment(&alice.record).await.unwrap().is_some());
-    assert_eq!(store.retained_scans() - before, 1);
 }
 
 #[tokio::test]

@@ -51,11 +51,11 @@ internal suspend fun checkPayee(fixture: CheckoutFixture, wallet: NativeWallet) 
         val reference = ByteArray(16) { 31 }
         val secret = ByteArray(32) { 9 }
         val info = WalletEnrollment(store).use { owner ->
-            val enrolled = owner.beginEnrollment(reference)
             val scopes = WalletScopes(pay = true, request = true, contacts = true, manageContacts = true,
                 extensions = listOf("paykit-cap"))
+            val enrolled = owner.beginEnrollment(reference, scopes)
             val original = owner.prepareEnrollment(reference, "wallet.example", ByteArray(32) { 8 },
-                enrolled.appRecordPath + ":rw", secret, scopes)
+                enrolled.capabilities, secret, scopes)
             owner.acceptApproval(reference, checkout.identity(), checkout.approve(original.signedRequest, secret))
             enrolled
         }
@@ -74,7 +74,8 @@ internal suspend fun checkPayee(fixture: CheckoutFixture, wallet: NativeWallet) 
             }
 
             // An unreadable retained receipt fails the entire list (Paykit spec 6).
-            val app = info.appRecordPath.substringAfterLast('/').removeSuffix(".json")
+            // The store's namespace names the app as the app's record does, the first capability.
+            val app = info.capabilities.substringBefore(".json").substringAfterLast('/')
             val encoder = Base64.getEncoder()
             val key = encoder.encodeToString("p/paykit/rc/unreadable".toByteArray())
             val value = encoder.encodeToString("{}".toByteArray())
@@ -119,7 +120,7 @@ private suspend fun checkSentRequest(fixture: CheckoutFixture, wallet: NativeWal
         acceptedFromMs = fixture.nowMs(), acceptedUntilMs = fixture.nowMs(), requestHashes = listOf(id.requestHash),
     ))
     check(UUID.fromString(resend).version() == 4 && resend != cancellation)
-    while (wallet.flush()) Unit
+    wallet.flush()
     check(wallet.messageDelivery(resend) is MessageDelivery.Accepted)
 
     // The shop pays a second request; the wallet verifies the proof and issues its receipt (Paykit spec 8.1).
@@ -175,6 +176,7 @@ private suspend fun checkPayContact(fixture: CheckoutFixture, wallet: NativeWall
     check(method.handed.size == handed)
     val paid = wallet.payWithoutRequest(payee, amount, approved)
     check((paid.decision as PaymentDecision.Outcome).outcome is PaymentOutcome.Paid)
+    check(paid.publicFailures.isEmpty())
     check(method.handed.drop(handed) == listOf(destination.payload))
 }
 

@@ -15,7 +15,9 @@ use std::time::Duration;
 
 use paykit_lib::bodies::RequestDestination;
 use paykit_lib::collections::Collection;
-use paykit_lib::derive::{natural_key, occurrence_tag, settlement_bucket, settlement_tag};
+use paykit_lib::derive::{
+    mark_settlement_tag, natural_key, occurrence_tag, settlement_bucket, settlement_tag,
+};
 use paykit_lib::identifiers::{
     PaymentEndpointIdentifier, PaymentEndpointPayload, PaymentReference,
 };
@@ -48,6 +50,7 @@ async fn setup_identity(world: &World, name: &str, origin: &str) -> TestResult<S
 }
 
 async fn signer_on(world: &World, identity: &TestIdentity, origin: &str) -> TestResult<Signer> {
+    paykit_sdk::send_before_return();
     let mut env = world.signer_env(identity, Arc::new(MemoryStore::new()))?;
     env.protocols = Protocols::new(vec![Arc::new(paykit_lib::signer::PaykitProtocol)])?;
     let keyring = world.keyring(identity)?;
@@ -88,6 +91,8 @@ async fn join(
     let wallet = tokio::spawn(Box::pin(async move {
         let mut wallet =
             Paykit::join(env, Default::default(), join, rail, Arc::new(TestTimer)).await?;
+        // The task may have moved to another thread meanwhile.
+        wallet.send_apart(false);
         wallet.receive(None).await?;
         Ok::<_, paykit_sdk::PaykitError>(wallet)
     }))
@@ -392,8 +397,11 @@ async fn competing_seller_wallets(world: &World) -> TestResult {
             naming,
             &natural_key::request_record(&reader.identity(), &winner.request_hash),
         );
-        let mark = SettlementMark::new(&tag, OccurrenceKind::OneTimeRequest, occurrence);
-        assert_eq!(view.marks(), &[mark]);
+        let [mark] = view.marks() else {
+            return Err("expected one settlement mark".into());
+        };
+        assert_eq!(mark.settlement, mark_settlement_tag(&tag));
+        assert!(mark.names(OccurrenceKind::OneTimeRequest, &occurrence));
         let retained = format!(
             "sm/{}/{}",
             pubky_dispatch_core::enc::b64(&key),
@@ -713,9 +721,9 @@ async fn two_transactions(world: &World) -> TestResult {
         let natural =
             natural_key::request_record(&wallets.seller_wallet.identity(), &winner.request_hash);
         let winner_tag = occurrence_tag(wallets.seller_wallet.app().naming_key(), &natural);
-        credited.push(SettlementMark::new(
-            &tag,
-            OccurrenceKind::OneTimeRequest,
+        credited.push((
+            mark_settlement_tag(&tag),
+            OccurrenceKind::OneTimeRequest.code(),
             winner_tag,
         ));
         credited.sort();
@@ -733,7 +741,12 @@ async fn two_transactions(world: &World) -> TestResult {
                 seller_wallet.app().naming_key(),
                 &key,
             )?;
-            assert_eq!(bucket.marks(), credited.as_slice());
+            let held: Vec<_> = bucket
+                .marks()
+                .iter()
+                .map(|mark| (mark.settlement, mark.kind, mark.occurrence))
+                .collect();
+            assert_eq!(held, credited);
         }
         assert_eq!(
             wallets.rail.all_executions().values().sum::<u64>(),
@@ -792,17 +805,20 @@ async fn stored_receipt_over_full_bucket(world: &World) -> TestResult {
     let number = settlement_bucket(&tag);
     let mut bytes = Vec::new();
     let mut n = 0u64;
-    while bytes.len() < 9000 * paykit_lib::records::SETTLEMENT_MARK_LEN {
+    while bytes.len()
+        < paykit_lib::records::MAX_SETTLEMENT_MARKS * paykit_lib::records::SETTLEMENT_MARK_LEN
+    {
         let mut settlement = [0; 12];
         settlement[4..].copy_from_slice(&n.to_be_bytes());
         n += 1;
-        if settlement == paykit_lib::derive::mark_settlement_tag(&tag) {
+        if settlement == mark_settlement_tag(&tag) {
             continue;
         }
         let mark = SettlementMark {
             settlement,
-            kind: OccurrenceKind::OneTimeRequest,
+            kind: OccurrenceKind::OneTimeRequest.code(),
             occurrence: [0; 8],
+            day: 0,
         };
         bytes.extend_from_slice(&mark.to_bytes());
     }
@@ -1403,11 +1419,11 @@ async fn credit_after_loss(world: &World, when: SettlementTime) -> TestResult {
     assert!(bucket
         .marks()
         .iter()
-        .any(|mark| mark.settlement == paykit_lib::derive::mark_settlement_tag(&original.1)));
+        .any(|mark| mark.settlement == mark_settlement_tag(&original.1)));
     assert!(bucket
         .marks()
         .iter()
-        .any(|mark| mark.settlement == paykit_lib::derive::mark_settlement_tag(&distinct.1)));
+        .any(|mark| mark.settlement == mark_settlement_tag(&distinct.1)));
     assert_eq!(seller.confirm_payment(&occurrence).await?, Some(receipt));
     assert_eq!(
         seller_wallets.rail.all_executions().values().sum::<u64>(),
@@ -1550,6 +1566,13 @@ async fn test_restored_receipt_delivery_after_a_recovered_request_was_cancelled(
 }
 
 #[tokio::test]
+async fn test_restored_receipt_matches_the_current_write_of_its_unanswered_batch() -> TestResult {
+    // The shop's write proves it issued the receipt. Another copy may have finished
+    // delivery since the backup (Paykit spec 7.2, "What a restore loses").
+    receipt_after_recovery(ReceiptHistory::CurrentWrite).await
+}
+
+#[tokio::test]
 async fn test_restored_receipt_waits_when_its_original_application_was_unavailable() -> TestResult {
     receipt_after_recovery(ReceiptHistory::Unavailable).await
 }
@@ -1567,6 +1590,7 @@ async fn test_restored_receipt_after_the_writers_removal_cutoff_is_held() -> Tes
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReceiptHistory {
     Original,
+    CurrentWrite,
     Unavailable,
     AtRemoval,
     AfterRemoval,
@@ -1577,20 +1601,14 @@ async fn receipt_after_recovery(history: ReceiptHistory) -> TestResult {
         let Some(world) = World::start(backend)? else {
             continue;
         };
-        let result = Box::pin(restored_receipt_delivery_after_cancellation(
-            &world, history,
-        ))
-        .await;
+        let result = Box::pin(restored_receipt_delivery(&world, history)).await;
         world.close().await?;
         result?;
     }
     Ok(())
 }
 
-async fn restored_receipt_delivery_after_cancellation(
-    world: &World,
-    history: ReceiptHistory,
-) -> TestResult {
+async fn restored_receipt_delivery(world: &World, history: ReceiptHistory) -> TestResult {
     use paykit_lib::records::{ActivityRecord, ActivitySide};
     use paykit_sdk::NoticeKind;
 
@@ -1614,7 +1632,10 @@ async fn restored_receipt_delivery_after_cancellation(
     .await?;
     let shop_id = seller_wallets.seller_wallet.app_id();
     world.lose_answer("POST", "/ops");
-    if history == ReceiptHistory::Unavailable {
+    if matches!(
+        history,
+        ReceiptHistory::CurrentWrite | ReceiptHistory::Unavailable
+    ) {
         world.unreachable(
             "GET",
             &format!("/records/{}", pubky_dispatch_core::enc::b64(&key)),
@@ -1696,29 +1717,33 @@ async fn restored_receipt_delivery_after_cancellation(
         );
         return Ok(());
     }
-    Box::pin(declare_shop_loss(world, Box::new(signer))).await?;
-    Box::pin(follow_recovered_shop(&mut peer)).await?;
-    peer.cancel_sent_request(&key, None).await?;
-    let successor = peer
-        .app()
-        .shared_record(&key)
-        .await?
-        .ok_or("missing cancellation")?;
-    assert!(successor.authenticated && successor.version.generation > first.version.generation);
-    assert_eq!(successor.writer, peer.app_id());
-    let current = ActivityRecord::read(
-        successor.content.value().ok_or("unreadable cancellation")?,
-        &peer.identity(),
-        ActivitySide::Payee,
-    )?;
-    assert!(current.cancellation.is_some());
-    assert_eq!(
-        current
-            .receipt
-            .ok_or("cancellation lost the receipt")?
-            .hash(),
-        original.hash
-    );
+    if history == ReceiptHistory::CurrentWrite {
+        assert_eq!(first.writer, shop_id);
+    } else {
+        Box::pin(declare_shop_loss(world, Box::new(signer))).await?;
+        Box::pin(follow_recovered_shop(&mut peer)).await?;
+        peer.cancel_sent_request(&key, None).await?;
+        let successor = peer
+            .app()
+            .shared_record(&key)
+            .await?
+            .ok_or("missing cancellation")?;
+        assert!(successor.authenticated && successor.version.generation > first.version.generation);
+        assert_eq!(successor.writer, peer.app_id());
+        let current = ActivityRecord::read(
+            successor.content.value().ok_or("unreadable cancellation")?,
+            &peer.identity(),
+            ActivitySide::Payee,
+        )?;
+        assert!(current.cancellation.is_some());
+        assert_eq!(
+            current
+                .receipt
+                .ok_or("cancellation lost the receipt")?
+                .hash(),
+            original.hash
+        );
+    }
     let store = Arc::new(MemoryStore::new());
     let mut restored = Box::pin(Paykit::restore(
         world.app_env(store.clone()),
@@ -1728,7 +1753,16 @@ async fn restored_receipt_delivery_after_cancellation(
         Arc::new(TestTimer),
     ))
     .await?;
-    Box::pin(follow_recovered_shop(&mut restored)).await?;
+    if history == ReceiptHistory::CurrentWrite {
+        let markers = restored.app().protocol_scan("paykit", b"ir/").await?;
+        let [(_, id)] = markers.as_slice() else {
+            return Err("expected the unanswered original marker".into());
+        };
+        assert_eq!(id.as_slice(), kept);
+        restored.receive(None).await?;
+    } else {
+        Box::pin(follow_recovered_shop(&mut restored)).await?;
+    }
     let unresolved: Vec<_> = restored
         .notices()
         .await?

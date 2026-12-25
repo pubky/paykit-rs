@@ -491,7 +491,7 @@ impl Paykit {
 
     /// Preserve the verified deletion or the three acceptance writes. Only the
     /// latter can supply an original approval to the executor.
-    pub(super) async fn applied_original_approval(
+    pub(crate) async fn applied_original_approval(
         &mut self,
         record: &[u8; 32],
     ) -> Result<Option<OriginalAllowance>> {
@@ -510,11 +510,18 @@ impl Paykit {
         }
         Ok(approval.opening.is_some().then_some(approval))
     }
+
+    /// The original application of the Allowance at `record`, once
+    /// [`Paykit::applied_original_approval`] has kept it; `None` until then.
     pub(crate) async fn original_allowance_application(
-        &mut self,
+        &self,
         record: &[u8; 32],
     ) -> Result<Option<OriginalAllowanceApplication>> {
-        let Some(approval) = self.applied_original_approval(record).await? else {
+        let Some(approval) = self
+            .local_get::<OriginalAllowance>(&key::original_allowance(record))
+            .await?
+            .filter(|approval| approval.opening.is_some() && !approval.awaiting_application())
+        else {
             return Ok(None);
         };
         let decision = approval.decision.stored(&approval.peer)?;

@@ -4,6 +4,7 @@ mod after_loss;
 mod cancelled;
 mod ending;
 mod enrolled;
+mod held_copies;
 mod own_lookups;
 mod pending;
 mod receive_read;
@@ -11,6 +12,8 @@ mod refusals;
 mod resume;
 mod shown;
 mod sightings;
+
+pub(crate) use receive_read::settles;
 
 use paykit_lib::allowances::{AllowanceTerms, EntryOutcome, Ledger};
 use paykit_lib::records::AllowanceRecord;
@@ -56,7 +59,7 @@ async fn applied_put(
         .expect("signed record write and applied service proof")
 }
 
-fn terms() -> AllowanceTerms {
+pub(crate) fn terms() -> AllowanceTerms {
     AllowanceTerms::from_json(&json!({
         "asset": "btc", "lifetime_amount_limit": "100", "period_limits": [],
         "per_payment_amount": null, "active_from": null, "expires_at": null,
@@ -2431,6 +2434,26 @@ pub(super) async fn attempt_after_withdrawal(
 }
 
 #[tokio::test]
+async fn test_executor_prices_a_billing_period_when_accepting_a_subscription() {
+    use crate::period_payments::{monthly, requested};
+    use paykit_sdk::{EndpointSource, PaidFor};
+
+    let mut terms = terms();
+    terms.allowed_payment_endpoint_identifiers =
+        Some(vec![crate::common::endpoint("btc-lightning-bolt11")]);
+    let (w, mut payer, mut shop, key) =
+        Box::pin(first_grant_in(crate::common::store(), terms)).await;
+    let request = Box::pin(requested(&w, &mut shop, &mut payer, monthly())).await;
+    Box::pin(payer.accept_subscription_under_allowance(&request, &key))
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::destinations::handed_for(&w),
+        [(EndpointSource::Request, PaidFor::BillingPeriod)]
+    );
+}
+
+#[tokio::test]
 async fn test_executor_pays_the_period_of_its_accepted_subscription() {
     use paykit_lib::periods::{AnchoredRule, PeriodRef, Recurrence, Unit};
     use paykit_sdk::{PeriodPrice, ReceiptsOf, Refusal};
@@ -3248,7 +3271,7 @@ async fn test_allowance_payment_enforces_the_remaining_lifetime_amount() {
     assert_eq!(world.rail.all_executions().len(), 2);
 }
 
-async fn only_ledger(
+pub(crate) async fn only_ledger(
     payer: &paykit_sdk::Paykit,
 ) -> (Ledger, pubky_dispatch_core::ops::RecordVersion) {
     let records = payer
@@ -8291,6 +8314,9 @@ async fn test_executor_restore_of_a_backup_from_before_the_grant_across_a_change
     .await;
     drop(payer);
     let mut restored = Box::pin(restored_on_a_new_device(&world, &backup)).await;
+    // The service key changed since the backup, so the first receive after the restore ends
+    // with the lists unread; the next one reads them.
+    restored.receive(None).await.unwrap();
     // Nothing establishes the grant here: confirming and resuming are held, and nothing is
     // paid. The user can still end the Allowance.
     assert!(!restored.allowance(&key).await.unwrap().consented);
@@ -8640,7 +8666,7 @@ async fn proposal_across_a_move(establish: bool) {
     }
 }
 
-async fn assert_pays_under(
+pub(crate) async fn assert_pays_under(
     world: &World,
     shop: &mut paykit_sdk::Paykit,
     payer: &mut paykit_sdk::Paykit,

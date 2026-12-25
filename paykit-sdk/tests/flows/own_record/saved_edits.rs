@@ -822,6 +822,7 @@ async fn test_own_record_edit_after_a_reload_reads_on_to_the_end_of_the_feed() {
     // (Dispatch spec 4.2, Paykit spec 4).
     let w = World::new();
     let (mut first, recorded) = reloaded_behind_reads(&w, 2).await;
+    crate::common::look_up(&mut first, w.alice_id()).await;
     offers_a_over_the_newer_b(&mut first, &recorded).await;
 }
 
@@ -1049,7 +1050,7 @@ fn digest(endpoints: &[(&str, &str)]) -> [u8; 32] {
 /// digests, withdrawing `withdrawn`, as one a crash left behind.
 async fn keep_ask(shop: &mut Paykit, endpoints: [u8; 32], base: [u8; 32], withdrawn: &[&str]) {
     // The SDK's local record: its version, then the value.
-    let value = serde_json::json!({ "v": 8, "d": {
+    let value = serde_json::json!({ "v": 9, "d": {
         "endpoints": pubky_dispatch_core::enc::b64(&endpoints),
         "base": pubky_dispatch_core::enc::b64(&base),
         "classes": { "withdrawn": withdrawn, "offered": [], "changed": [] },
@@ -1616,9 +1617,9 @@ async fn test_own_record_renewal_through_the_clients_own_read_while_untold_signs
     let old = shop.app().cert().clone();
     let scopes = AppScopes::new().request().build().unwrap();
     let renewed = crate::certificate::renew_for(&w, &w.bob, "shop", app_id, &scopes, 1_000);
-    shop.app_mut().receive(None).await.unwrap();
+    shop.app_mut().receive_and_look_up(None).await.unwrap();
     crate::certificate::list_for(&w.bob, app_id, &old, &renewed);
-    shop.app_mut().receive(None).await.unwrap();
+    shop.app_mut().receive_and_look_up(None).await.unwrap();
     assert_eq!(shop.app().cert().hash(), renewed.hash());
     assert_eq!(super::held(&shop, w.bob_id()).cert().hash(), renewed.hash());
     assert_eq!(signed_endpoints(&shop), signed);
@@ -1763,7 +1764,13 @@ async fn test_own_record_receive_of_a_removed_app_while_untold_tells_the_removal
         .unwrap();
     let faulty = Arc::new(FaultStore::new(kept, Fault::None));
     let (mut shop, _) = load_untold(&w, &faulty, app_id).await;
-    assert!(shop.app_mut().receive(None).await.unwrap().stopped);
+    assert!(
+        shop.app_mut()
+            .receive_and_look_up(None)
+            .await
+            .unwrap()
+            .stopped
+    );
     // The client now refuses the telling's local calls as gone.
     assert!(matches!(
         shop.app_mut().held_record_edit("paykit").await,

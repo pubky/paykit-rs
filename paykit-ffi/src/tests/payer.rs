@@ -165,7 +165,7 @@ fn only(
 
 async fn received(wallet: &NativeWallet) -> TestResult {
     for _ in 0..8 {
-        if !Box::pin(wallet.receive()).await?.more {
+        if !Box::pin(wallet.receive_and_look_up()).await?.more {
             return Ok(());
         }
     }

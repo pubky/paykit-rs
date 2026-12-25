@@ -190,6 +190,7 @@ pub(crate) struct Dispatches {
     pub(crate) clock: std::sync::Arc<pubky_dispatch_client::clock::TestClock>,
     pub(crate) alice: pubky_dispatch_client::testing::TestSigner,
     pub(crate) bob: pubky_dispatch_client::testing::TestSigner,
+    pub(crate) homeserver: std::sync::Arc<pubky_dispatch_client::testing::TestHomeserver>,
     router: std::sync::Arc<pubky_dispatch_client::testing::Router>,
 }
 
@@ -198,8 +199,8 @@ struct ClockTimer(std::sync::Arc<pubky_dispatch_client::clock::TestClock>);
 
 impl crate::Timer for ClockTimer {
     fn sleep(&self, ms: u64) -> pubky_dispatch_client::transport::BoxFuture<'static, ()> {
-        self.0.advance_ms(ms);
-        Box::pin(async {})
+        let clock = std::sync::Arc::clone(&self.0);
+        Box::pin(async move { clock.advance_ms(ms) })
     }
 }
 
@@ -209,6 +210,7 @@ impl Dispatches {
             ProtocolSpec, Router, Seeds, TestHomeserver, TestIdentity, TestSigner, START_MS,
         };
         use std::sync::Arc;
+        crate::send_before_return();
         let seeds = Seeds::default();
         let clock = Arc::new(pubky_dispatch_client::clock::TestClock::new(START_MS));
         let homeserver = Arc::new(TestHomeserver::new());
@@ -245,6 +247,7 @@ impl Dispatches {
             clock,
             alice,
             bob,
+            homeserver,
             router,
         }
     }
@@ -281,6 +284,30 @@ impl Dispatches {
         .unwrap();
         app.receive(None).await.unwrap();
         app
+    }
+
+    /// Another installation of `app`, one of `signer`'s apps, restored from its backup on a
+    /// store of its own, with the payment method of `app`.
+    pub(crate) async fn restored(
+        &self,
+        signer: &pubky_dispatch_client::testing::TestSigner,
+        app: &mut crate::Paykit,
+    ) -> crate::Paykit {
+        use std::sync::Arc;
+        let backup = Box::pin(app.backup()).await.unwrap();
+        let env = signer.env_with(
+            Arc::new(pubky_dispatch_client::store::MemoryStore::new()),
+            Arc::clone(&self.router) as Arc<dyn pubky_dispatch_client::transport::Transport>,
+        );
+        let timer = Arc::new(ClockTimer(Arc::clone(&self.clock)));
+        let rail = Arc::clone(&app.rail);
+        let restore = crate::Paykit::restore(env, Default::default(), &backup, rail, timer);
+        Box::pin(restore).await.unwrap()
+    }
+
+    /// Every request sent, as `"METHOD origin path"`, in order.
+    pub(crate) fn log(&self) -> Vec<String> {
+        self.router.log()
     }
 
     /// A batch `app`, one of alice's apps holding `paykit_manage_contacts`, makes and the

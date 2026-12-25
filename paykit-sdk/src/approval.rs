@@ -6,8 +6,9 @@
 //! `paykit_pay` and `paykit_contacts`, and `paykit_manage_contacts` for `paykit_contacts`. A
 //! certificate holds `paykit_request` or labelled selling scopes, never both.
 
-use paykit_lib::scopes::{check_requested_scopes, permissions_for, ExtensionPrefix};
+use paykit_lib::scopes::{check_requested_scopes, paykit_scopes, permissions_for, ExtensionPrefix};
 use paykit_lib::Label;
+use pubky_dispatch_core::records::app_record_path;
 use pubky_dispatch_core::scopes::Permission;
 
 use crate::error::Result;
@@ -37,6 +38,22 @@ impl RequestedScopes {
             scopes,
             permissions,
         }
+    }
+
+    /// The Homeserver capabilities the app `app_id` asks for with these scopes: its app
+    /// record, then the folder of each scope that has one
+    /// ([`paykit_lib::PaykitScope::homeserver_folder`]), each `path:rw`, joined by `,` (Paykit
+    /// spec 3.4, Dispatch wire 3.9 step 3). Both the sign-in link and the app request carry
+    /// them. An app that needs further paths adds them after these.
+    pub fn capabilities(&self, app_id: &[u8; 16]) -> String {
+        let folders = paykit_scopes(&self.scopes)
+            .into_iter()
+            .filter_map(|scope| scope.homeserver_folder());
+        std::iter::once(app_record_path(app_id))
+            .chain(folders)
+            .map(|path| format!("{path}:rw"))
+            .collect::<Vec<_>>()
+            .join(",")
     }
 }
 
@@ -160,6 +177,41 @@ mod tests {
                 Permission::ReplyAdd
             ]
         );
+    }
+
+    #[test]
+    fn test_approval_capabilities_are_the_record_and_the_folders_of_the_scopes() {
+        let app_id = [7; 16];
+        let record = app_record_path(&app_id);
+        let shop1 = Label::parse("shop1").unwrap();
+        for (scopes, folders) in [
+            (AppScopes::new().contacts(), &[][..]),
+            (AppScopes::new().pay(), &["/priv/paykit/v1/payer/"]),
+            (
+                AppScopes::new().pay().request(),
+                &[
+                    "/priv/paykit/v1/payer/",
+                    "/priv/paykit/v1/payee/",
+                    "/priv/paykit/v1/settlements/",
+                ],
+            ),
+            (
+                AppScopes::new().request_label(&shop1),
+                &[
+                    "/priv/paykit/v1/payee/labels/shop1/",
+                    "/priv/paykit/v1/settlements/",
+                ],
+            ),
+        ] {
+            let caps = scopes.build().unwrap().capabilities(&app_id);
+            let mut expected = format!("{record}:rw");
+            for folder in folders {
+                expected.push_str(&format!(",{folder}:rw"));
+            }
+            assert_eq!(caps, expected);
+            let further = pubky_dispatch_core::records::check_caps(&caps, &app_id).unwrap();
+            assert_eq!(further.len(), folders.len());
+        }
     }
 
     #[test]

@@ -171,6 +171,23 @@ impl NativeWallet {
         .await
     }
 
+    /// Check locally whether a message that names `counterparty` as its sender waits to be
+    /// judged, which holds back every automatic payment to them (Paykit spec 8.1, "Messages not
+    /// judged yet"). Ask it before starting an Allowance for them: a request that waits, sent
+    /// before the Allowance, would be paid under it once judged. It asks no service and knows
+    /// only the messages already read: call `receive` first. A `true` asks the user nothing
+    /// and ends with a later `receive`.
+    pub async fn has_unjudged_message_from(
+        &self,
+        counterparty: Vec<u8>,
+    ) -> Result<bool, WalletError> {
+        let identity = fixed(counterparty, "counterparty identity")?;
+        self.read_wallet(move |app| {
+            Box::pin(async move { Ok(app.has_unjudged_message_from(&identity).await?) })
+        })
+        .await
+    }
+
     /// Check locally whether `peer` is currently admitted (kept or holding a reply grant) and
     /// not denied under Paykit's effective block state, including pending local blocks and
     /// provider-loss deny entries (Dispatch spec 7; Paykit spec 8.1).

@@ -97,7 +97,16 @@ impl From<StorageError> for StoreError {
 pub trait WalletStore: Send + Sync {
     /// Read the exact key, returning null only when it is absent.
     fn get(&self, namespace: String, key: Vec<u8>) -> Result<Option<Vec<u8>>, StorageError>;
-    /// Read at most the requested number of matching keys in ascending byte order.
+    /// Read at most the requested number of keys that start with the prefix, in ascending
+    /// byte order, only those after `after` when it is given.
+    ///
+    /// A call must cost by what it returns, not by what the store holds: Paykit searches by
+    /// prefix several times in most calls, and the store grows with every payment. In a SQL
+    /// store, compare the key column itself with a range, on an index over the namespace and
+    /// the key: at least the prefix, and below the next prefix, which is the prefix with its
+    /// last byte below 0xFF raised by one and any bytes after it dropped. With no such byte
+    /// there is no upper bound. Never compare a function of the key, such as `substr` or
+    /// `hex`: the database then reads every key of the namespace.
     fn scan(
         &self,
         namespace: String,

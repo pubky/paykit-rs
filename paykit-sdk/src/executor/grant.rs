@@ -16,6 +16,7 @@ use super::checkpoint::{ledger_target, ExecutorCheckpoint, ExecutorHistory, Gran
 use super::evidence::AppliedRecord;
 use super::spend::{standing, Standing};
 use crate::allowances::{allowance_target, Consent, ConsentEntry};
+use crate::divergent::Pause;
 use crate::state::{self, key, Tx};
 use crate::{AllowanceRole, AllowanceStatus, Paykit, Refusal, Result};
 
@@ -46,6 +47,27 @@ impl Paykit {
             .into_iter()
             .find_map(|op| Some((AppliedRecord::current(&self.app, target, &record, &op)?, op)))
             .ok_or_else(|| held().into())
+    }
+
+    /// The record at `target` as the last read of it left the copy held, with no request;
+    /// `None` for one this app has no evidence of, or that isn't the Dispatch's current write
+    /// ([`AppliedRecord::current`]).
+    pub(super) async fn executor_record_as_read(
+        &self,
+        target: &RecordTarget,
+    ) -> Result<Option<AppliedRecord>> {
+        let key = self.app.record_key(target)?;
+        let Some(held) = self.app.shared_record(&key).await? else {
+            return Ok(None);
+        };
+        if self.record_gone(&key).await? {
+            return Ok(None);
+        }
+        let evidence = self.app.shared_evidence().await?;
+        Ok(evidence
+            .ops
+            .iter()
+            .find_map(|op| AppliedRecord::current(&self.app, target, &held, op)))
     }
 
     /// [`Self::current_executor_record`], with the position of the signed head the read was
@@ -330,6 +352,7 @@ impl Paykit {
         }
         let allow = allowance_target(&view.counterparty, &view.allowance_id);
         let led = ledger_target(&view.counterparty, &view.allowance_id);
+        let ledger_key = self.app.record_key(&led)?;
         let (a, _) = self.current_executor_record(&allow).await?;
         let (l, _) = self.current_executor_record(&led).await?;
         Box::pin(self.still_standing(record)).await?;
@@ -343,17 +366,16 @@ impl Paykit {
         .ok_or_else(held)?;
         if a.revision != opening.permanent.revision
             || l.revision != opening.ledger.revision
-            || self.pause_at(record).await?.blocks_automatic()
             || self
-                .pause_at(&self.app.record_key(&led)?)
+                .pauses_at(&[*record, ledger_key])
                 .await?
-                .blocks_automatic()
+                .into_iter()
+                .any(Pause::blocks_automatic)
         {
             return Err(held().into());
         }
         let own = self.identity();
         let mut next = AllowanceRecord::bind(&a.value, &own, self.app.naming_key(), record)?;
-        let ledger_key = self.app.record_key(&led)?;
         let Body::AllowanceProposal(proposal) = next.proposal.body() else {
             return Err(held().into());
         };

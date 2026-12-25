@@ -52,12 +52,12 @@ func checkPayee(fixture: CheckoutFixture, wallet: NativeWallet) async throws {
     let reference = Data(repeating: 31, count: 16)
     let secret = Data(repeating: 9, count: 32)
     let owner = WalletEnrollment(store: store)
-    let info = try await owner.beginEnrollment(reference: reference)
     let scopes = WalletScopes(pay: true, request: true, contacts: true, manageContacts: true,
                               extensions: ["paykit-cap"])
+    let info = try await owner.beginEnrollment(reference: reference, scopes: scopes)
     let original = try await owner.prepareEnrollment(
         reference: reference, clientId: "wallet.example", clientKey: Data(repeating: 8, count: 32),
-        capabilities: info.appRecordPath + ":rw", authSecret: secret, scopes: scopes
+        capabilities: info.capabilities, authSecret: secret, scopes: scopes
     )
     let approval = try await checkout.approve(request: original.signedRequest, secret: secret)
     try await owner.acceptApproval(reference: reference, identity: checkout.identity(), claim: approval)
@@ -75,7 +75,8 @@ func checkPayee(fixture: CheckoutFixture, wallet: NativeWallet) async throws {
     try await seller.shutdown()
 
     // An unreadable retained receipt fails the entire list (Paykit spec 6).
-    let app = URL(fileURLWithPath: info.appRecordPath).deletingPathExtension().lastPathComponent
+    // The store's namespace names the app as the app's record does, the first capability.
+    let app = info.capabilities.components(separatedBy: ".json")[0].components(separatedBy: "/").last!
     let key = Data("p/paykit/rc/unreadable".utf8).base64EncodedString()
     let value = Data("{}".utf8).base64EncodedString()
     store.reopen(namespace: "client/\(app)", entries: ["\(key) \(value)"])
@@ -119,7 +120,7 @@ private func checkSentRequest(fixture: CheckoutFixture, wallet: NativeWallet, dr
                                     requestHashes: [id.requestHash])
     let resend = try await wallet.requestResend(counterparty: peer, selection: selection)
     precondition(UUID(uuidString: resend) != nil && resend != cancellation)
-    while try await wallet.flush() {}
+    try await wallet.flush()
     let resent = try await wallet.messageDelivery(msgId: resend)
     guard case .accepted? = resent else { preconditionFailure("resend request was not delivered") }
 
@@ -205,6 +206,7 @@ private func checkPayContact(fixture: CheckoutFixture, wallet: NativeWallet, met
     precondition(refusal.code() == "public_endpoint_changed" && method.handed.count == handed)
     let paid = try await wallet.payWithoutRequest(payee: payee, amount: amount, options: approved(destination.payloadHash))
     guard case .outcome(.paid) = paid.decision else { preconditionFailure("the contact was not paid") }
+    precondition(paid.publicFailures.isEmpty)
     precondition(Array(method.handed.dropFirst(handed)) == [destination.payload])
 }
 

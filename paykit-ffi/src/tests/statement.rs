@@ -4,7 +4,7 @@ use super::{
     method::Account,
     payee::invalid,
     refusal::categorized,
-    wallet::{enrolled_payer, run},
+    wallet::{enrolled_payer, load_app, run},
 };
 use crate::{fixed, NativeWallet, StorageError, WalletError, WalletHost};
 use pubky_dispatch_client::{
@@ -195,7 +195,7 @@ async fn removed(world: &World) -> TestResult {
     wallet.sign_statement(LABEL.into(), fields()).await?;
     let id: [u8; 16] = fixed(id, "app id")?;
     Box::pin(signer.revoke(id, None, UserConfirmed::shown_and_confirmed())).await?;
-    refused_as_removed(Box::pin(wallet.receive()).await)?;
+    refused_as_removed(Box::pin(wallet.receive_and_look_up()).await)?;
     refused_as_removed(wallet.sign_statement(LABEL.into(), fields()).await)?;
     wallet.shutdown().await?;
     Ok(())
@@ -250,7 +250,7 @@ pub(super) async fn reopen_faulty(
             let store = Arc::new(FaultStore::new(env.store.store().clone(), fault));
             *slot.lock().unwrap() = Some(Arc::clone(&store));
             env.store = StoreHandle::new(store);
-            Ok(host.load_app(env, id).await?)
+            Ok(load_app(host, env, id).await?)
         })
         .await?;
     let store = slot.lock().unwrap().take().ok_or("no store was opened")?;
@@ -260,7 +260,7 @@ pub(super) async fn reopen_faulty(
 /// Receive until the commit that `store` answers as unknown.
 pub(super) async fn receive_until_unknown(wallet: &NativeWallet) -> TestResult {
     for _ in 0..8 {
-        match Box::pin(wallet.receive()).await {
+        match Box::pin(wallet.receive_and_look_up()).await {
             Ok(report) => assert!(!report.stopped, "the commit was not answered as unknown"),
             Err(WalletError::Storage {
                 failure: StorageError::Unknown,

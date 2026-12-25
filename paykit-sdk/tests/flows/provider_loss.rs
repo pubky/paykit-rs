@@ -6,8 +6,11 @@ mod alarm_end;
 mod billing_periods;
 mod credit;
 mod floor_rewrite;
+mod gone_claims;
 mod held_list;
 mod notice;
+mod settled_mark;
+mod unseen_divergence;
 
 use std::sync::Arc;
 
@@ -300,6 +303,72 @@ async fn competing_activity_writes(
     CompetingWrites { records, applied }
 }
 
+/// Alice's app `seller`, called `name`, credits `record` by hand, but the write never reaches
+/// her Dispatch, which is then lost. The seller uploads the signed write to the next one with
+/// nothing that proves its version.
+pub(crate) async fn receipt_recovered_without_a_proof(
+    w: &World,
+    seller: &mut Paykit,
+    name: &str,
+    record: &[u8; 32],
+) {
+    use pubky_dispatch_client::client::answers::{RecoveryUpload, UploadedOp};
+    use pubky_dispatch_client::client::{Credentials, DispatchClient};
+    use pubky_dispatch_client::testing::Fault;
+    use pubky_dispatch_core::ops::{Entry, OpKind, OpsRequest, SignedOp};
+    w.alice.dispatch().fail_next(Fault::Unreachable {
+        path: "/ops".into(),
+        after: 0,
+    });
+    let credit = crate::credit_once::all_confirmed();
+    seller
+        .confirm_payment_with(record, credit)
+        .await
+        .unwrap_err();
+    let missed = w.alice.dispatch().unreached_bodies().pop().unwrap();
+    let cert = seller.app().cert().clone();
+    let op = OpsRequest::parse(&missed)
+        .unwrap()
+        .entries
+        .into_iter()
+        .find_map(|entry| {
+            let Entry::Signed(op) = entry else {
+                return None;
+            };
+            let verified = SignedOp::verify_with_cert(&op, &cert, &w.alice_id()).unwrap();
+            matches!(&verified.body().kind, OpKind::RecordPut(write) if write.key == *record)
+                .then_some(op)
+        })
+        .unwrap();
+    let lost = seller.app().own_identity().signed().clone();
+    let next = declare_loss_of(w, ALICE_ORIGIN, NEXT_SECRET);
+    seller.app_mut().refresh_identity().await.unwrap();
+    seller.app_mut().follow_provider().await.unwrap();
+    let client = DispatchClient::new(
+        DISPATCH_ORIGIN,
+        w.alice_id(),
+        Credentials::App {
+            identity: w.alice_id(),
+            keys: w.alice.identity().app_keys(name),
+            cert: cert.clone(),
+        },
+        Some(next.service_key()),
+        w.router.clone(),
+        w.clock.clone(),
+    )
+    .unwrap();
+    let upload = RecoveryUpload {
+        lost_identity: Some(lost),
+        records: vec![UploadedOp {
+            op,
+            cert: cert.signed().clone(),
+            proof: None,
+        }],
+        ..Default::default()
+    };
+    client.recovery_upload(&upload, true).await.unwrap();
+}
+
 async fn recover_competing_writes(
     w: &World,
     wallet: &mut Paykit,
@@ -360,7 +429,7 @@ async fn test_provider_loss_activity_with_another_write_at_its_version_survives_
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     // The receive step has opened the one-time request and queued its floor check.
     // The host has not yet run the SDK pass that acts on that obligation.
-    wallet.app_mut().receive(None).await.unwrap();
+    wallet.app_mut().receive_and_look_up(None).await.unwrap();
     let owed_floor = wallet.app().protocol_scan("paykit", b"fo/").await.unwrap();
     assert_eq!(owed_floor.len(), 1);
     let target = request_target(&request);
@@ -996,7 +1065,7 @@ async fn test_provider_loss_disputed_subscription_classifies_replies_by_its_sign
                 .msg_id;
             next.send_plaintext(w.carol_id(), guest.app().cert(), &reply, &[shop.app_id()])
                 .unwrap();
-            let read = shop.app_mut().receive(None).await.unwrap();
+            let read = shop.app_mut().receive_and_look_up(None).await.unwrap();
             let kept = shop.app().protocol_scan("paykit", b"pr/").await.unwrap();
             assert_eq!(
                 kept.iter().any(|(key, _)| key.ends_with(id.as_bytes())),
@@ -1413,7 +1482,7 @@ async fn test_provider_loss_kept_and_stored_details_wait_for_each_disputed_recor
             .msg_id;
         next.send_plaintext(w.bob_id(), shop.app().cert(), &message, &[wallet.app_id()])
             .unwrap();
-        wallet.app_mut().receive(None).await.unwrap();
+        wallet.app_mut().receive_and_look_up(None).await.unwrap();
         // The details wait for the user's confirmation of the divergent record, held on the
         // feed, never written into the period record (Paykit spec 6); the notices below show
         // they are given up, not dropped, once they are 30 days old.
@@ -1467,6 +1536,7 @@ async fn test_provider_loss_kept_and_stored_details_wait_for_each_disputed_recor
         // The January record no longer takes these details. While its write is
         // disputed the original entries still have to be given up with their IDs.
         w.clock.advance_ms(paykit_sdk::KEPT_MESSAGE_MS);
+        crate::common::look_up(&mut wallet, w.bob_id()).await;
         wallet.receive(None).await.unwrap();
         let notices = wallet.notices().await.unwrap();
         for msg_id in [&parked, &id] {
@@ -2435,6 +2505,74 @@ async fn test_provider_loss_request_created_inside_the_residual_window_is_paid_o
         .unwrap();
     assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
     assert_eq!(executions(&w), 1);
+}
+
+#[tokio::test]
+async fn test_provider_loss_a_payment_by_hand_reads_its_request_record_before_paying() {
+    // An upload can conflict with a record and leave its version as it is, so a payment by
+    // hand of an identity that lost a provider reads its request's record, once, before
+    // `Paying`: divergent by then, it holds the payment; divergent after, it is too late for
+    // it. Nothing is asked once `Paying` is journaled (Paykit spec 6; 14, "Payment checks").
+    use crate::period_payments::StageStore;
+    for (diverges_at, calls) in [("", 1), ("attempted", 0), ("paying", 1)] {
+        let w = World::new();
+        let disk = Arc::new(StageStore::default());
+        let mut wallet = w.wallet_on("wallet", disk.clone()).await;
+        let mut shop = w.shop().await;
+        // An earlier request of bob's, which the loss's steps carry to the new service.
+        request_from(&mut shop, w.alice_id(), draft("2", w.clock.now_ms())).await;
+        wallet.receive(None).await.unwrap();
+        w.clock.advance_ms(60_000);
+        let next = declare_loss(&w);
+        // Past the time a request may have been paid at the lost service.
+        let created = follow_loss(&mut wallet).await + crate::common::HOUR_MS;
+        w.clock.advance_ms(created.saturating_sub(w.clock.now_ms()));
+        let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+        wallet.receive(None).await.unwrap();
+        let app = wallet.app_id();
+        let key = wallet.app().record_key(&request_target(&request)).unwrap();
+        // The payment stays on its way, so no write of its outcome follows the call.
+        w.rail.next(paykit_sdk::rail::Behaviour::Hang);
+        let (marks, seen) = std::sync::mpsc::channel();
+        let router = Arc::clone(&w.router);
+        let at = move |stage: &str| {
+            marks.send(router.log().len()).unwrap();
+            if stage == diverges_at {
+                next.make_divergent(app, key, [7; 32]).unwrap();
+            }
+        };
+        let stages = disk.clone();
+        disk.on_stage("attempted", move || {
+            at("attempted");
+            stages.on_stage("paying", move || at("paying"));
+        });
+        let outcome = wallet
+            .pay_request(&request, PayOptions::default())
+            .await
+            .outcome
+            .unwrap();
+        assert!(
+            matches!(outcome, PayOutcome::Pending { .. }),
+            "{diverges_at}: {outcome:?}"
+        );
+        assert_eq!(
+            w.rail.pay_calls(&outcome.attempt_id()),
+            calls,
+            "{diverges_at}"
+        );
+        let log = w.router.log();
+        let attempted = seen.try_recv().unwrap();
+        let paying = seen.try_recv().unwrap_or(log.len());
+        assert_eq!(paying == log.len(), calls == 0, "{diverges_at}");
+        let path = format!("/records/{}", pubky_dispatch_core::enc::b64(&key));
+        let reads = &log[attempted..paying];
+        assert!(
+            matches!(reads, [read] if read.starts_with("GET") && read.contains(&path)),
+            "{diverges_at}: {reads:?}"
+        );
+        let to_bob = |line: &String| line.contains(" https://bob-dispatch.");
+        assert!(log[paying..].iter().all(to_bob), "{:?}", &log[paying..]);
+    }
 }
 
 #[tokio::test]
@@ -4656,7 +4794,7 @@ async fn test_provider_loss_statement_never_carried_to_a_loss_only_recorded() {
             "paykit",
             &[pubky_dispatch_client::app::LocalWrite::Put {
                 key: b"rl".to_vec(),
-                value: br#"{"v":8,"d":3}"#.to_vec(),
+                value: br#"{"v":9,"d":3}"#.to_vec(),
             }],
         )
         .await

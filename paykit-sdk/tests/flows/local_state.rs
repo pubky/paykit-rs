@@ -64,6 +64,16 @@ pub(crate) async fn put(app: &mut Paykit, key: &str, value: &Value) {
         .unwrap();
 }
 
+/// `value` in the form Paykit keeps its values in, with the version those `app` holds carry.
+pub(crate) async fn versioned(app: &Paykit, value: Value) -> Value {
+    let kept = app.app().protocol_scan("paykit", b"").await.unwrap();
+    let version = kept.iter().find_map(|(_, bytes)| {
+        let kept: Value = serde_json::from_slice(bytes).ok()?;
+        kept.get("v").cloned()
+    });
+    json!({ "v": version.unwrap(), "d": value })
+}
+
 /// Delete `key` of Paykit's state.
 pub(crate) async fn delete(app: &mut Paykit, key: &str) {
     app.app_mut()
@@ -1240,7 +1250,7 @@ async fn test_local_state_notice_handle_of_another_entry_forgets_nothing() {
 }
 
 /// A list of bob's shop at `version`, kept as a held list is.
-fn shop_list_at(w: &World, version: paykit_lib::ListVersion) -> Value {
+pub(crate) fn shop_list_at(w: &World, version: paykit_lib::ListVersion) -> Value {
     kept(kept_message(
         w,
         "shop",
@@ -1312,7 +1322,7 @@ async fn test_local_state_receive_same_version_hold_list_merges_missing_history(
     phone.app_mut().deny(&[6u8; 32]).await.unwrap();
     let mut saw_gap = false;
     for _ in 0..4 {
-        let report = wallet.app_mut().receive(None).await.unwrap();
+        let report = wallet.app_mut().receive_and_look_up(None).await.unwrap();
         if report
             .events
             .iter()
