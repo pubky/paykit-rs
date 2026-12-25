@@ -2666,11 +2666,12 @@ impl Paykit {
     /// ([`Paykit::own_cancellation_kept`]), or another answer of theirs that no record
     /// settled ([`Paykit::keeps_unrecorded_answer`]). The one rule every automatic payment
     /// and acceptance asks: a new attempt, one that waits before its handoff, and a repeat
-    /// (Paykit spec 8.1, 8.2).
+    /// (Paykit spec 8.1, 8.2). `record` is `None` where the record isn't there or can't be
+    /// read, which settles nothing.
     pub(crate) async fn user_stopped(
         &self,
         target: &ActivityTarget,
-        record: &ActivityRecord,
+        record: Option<&ActivityRecord>,
     ) -> Result<bool> {
         Ok(self.own_cancellation_kept(target).await?
             || self
@@ -2678,15 +2679,15 @@ impl Paykit {
                 .await?)
     }
 
-    /// Whether this app keeps an [`AnswerNotRecorded`] of the request in `record`, held at
-    /// `record_key`, that the record doesn't settle: only the user pays or accepts the
-    /// request then.
+    /// Whether this app keeps an [`AnswerNotRecorded`] of the request held at `record_key`
+    /// that its `record`, if any, doesn't settle: only the user pays or accepts the request
+    /// then.
     async fn keeps_unrecorded_answer(
         &self,
         record_key: &[u8; 32],
-        record: &ActivityRecord,
+        record: Option<&ActivityRecord>,
     ) -> Result<bool> {
-        if settles_unrecorded_answer(record) {
+        if record.is_some_and(settles_unrecorded_answer) {
             return Ok(false);
         }
         let at = key::answer_not_recorded(record_key);
@@ -3192,19 +3193,21 @@ impl Paykit {
         if live(&status) && self.denied_with(&mut reads.denied, &payee).await? {
             status = RequestStatus::Blocked;
         }
-        // The record's mark, or, for a request still open, the block floor (`crate::floor`),
-        // what a restore or a `missed` item leaves to the user (`crate::hold`), or the user's
-        // answer not recorded yet: no automatic attempt is made on it either way.
+        // The record's mark, or, for a request still open, the block floor (`crate::floor`) or
+        // what a restore or a `missed` item leaves to the user (`crate::hold`): no automatic
+        // attempt is made on it either way. The user's answer not recorded yet counts as the
+        // record's mark does, also while an attempt it stopped is still to end.
         let manual_only = record.manual_only
             || (open
                 && (self.floor_holds_with(&mut reads.floor, stored).await?
-                    || self.left_to_the_user_with(&mut reads.hold, record).await?
-                    || match &reads.answers_not_recorded {
-                        Some(kept) => {
-                            kept.contains(&record_key) && !settles_unrecorded_answer(record)
-                        }
-                        None => self.keeps_unrecorded_answer(&record_key, record).await?,
-                    }));
+                    || self.left_to_the_user_with(&mut reads.hold, record).await?))
+            || match &reads.answers_not_recorded {
+                Some(kept) => kept.contains(&record_key) && !settles_unrecorded_answer(record),
+                None => {
+                    self.keeps_unrecorded_answer(&record_key, Some(record))
+                        .await?
+                }
+            };
         // Divergent shows on its own field whatever the status, so a request held after a
         // restore or blocked shows that too; the status says so only when nothing else holds
         // the request.
@@ -4056,7 +4059,10 @@ impl Paykit {
         let answered =
             on_heap(|| self.record_answer(request, answer, reason, options, allowance)).await;
         if let Err(PaykitError::Refused(
-            Refusal::Subscribed | Refusal::PaymentInProgress | Refusal::MayBePaid { .. },
+            Refusal::Subscribed
+            | Refusal::AlreadyAccepted
+            | Refusal::PaymentInProgress
+            | Refusal::MayBePaid { .. },
         )) = &answered
         {
             let recurring = self.held_as_recurring(&request.record()).await?;
@@ -4163,7 +4169,7 @@ impl Paykit {
             if self.pause_at(&request_key).await?.blocks_automatic() {
                 return Err(crate::pay::AutomaticHold::Paused.refusal().into());
             }
-            if self.user_stopped(&target, &record).await? {
+            if self.user_stopped(&target, Some(&record)).await? {
                 return Err(
                     Refusal::HeldForUser(crate::HeldForUserReason::HeldFromAutomatic).into(),
                 );

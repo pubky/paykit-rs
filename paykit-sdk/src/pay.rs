@@ -3334,7 +3334,9 @@ impl Paykit {
         if by == Initiator::Automatic {
             // The user's rejection or cancellation, not recorded yet, leaves the payment to the
             // user (Paykit spec 8.1, "An answer not recorded yet").
-            if self.floor_settled(&stored).await? || self.user_stopped(&target, &record).await? {
+            if self.floor_settled(&stored).await?
+                || self.user_stopped(&target, Some(&record)).await?
+            {
                 return Err(
                     Refusal::HeldForUser(crate::HeldForUserReason::HeldFromAutomatic).into(),
                 );
@@ -11098,7 +11100,7 @@ impl Paykit {
             || rejected(fresh)
             || (!entry.user_started
                 && (fresh.manual_only
-                    || self.user_stopped(target, fresh).await?
+                    || self.user_stopped(target, Some(fresh)).await?
                     || self.left_to_the_user_with(&mut reads, fresh).await?))
             || self.held_with(&mut reads, &key, fresh).await?
             || self.divergent_withholds(entry).await?)
@@ -11842,22 +11844,28 @@ impl Paykit {
         let of_request = entry.request_record()?.as_ref() == Some(&target.natural_key);
         let held_from_automatic =
             || Refusal::HeldForUser(crate::HeldForUserReason::HeldFromAutomatic);
-        let floor_holds = judged.floor_holds && of_request;
+        // What this app keeps that leaves the request to the user for good: the floor past it,
+        // or the user's stop that no record settles.
+        let mut left_to_user = judged.floor_holds && of_request;
+        if of_request && !entry.user_started && !left_to_user {
+            let record = read.as_ref().ok().and_then(Option::as_ref);
+            left_to_user = self.user_stopped(target, record).await?;
+        }
         let read = match read {
+            // A read that fails can't lift it: only a wallet-wide stop is returned (Paykit
+            // spec 7.2). Nothing was handed off, so the attempt may end.
+            Err(error) if left_to_user => {
+                unless_stop(error)?;
+                return ended(held_from_automatic());
+            }
             Err(PaykitError::Refused(refusal)) if entry.billing_period.is_some() => {
                 judged.held.get_or_insert(refusal);
                 return Ok(None);
             }
-            // A read that fails can't lift the floor kept past the request: only a
-            // wallet-wide stop is returned (Paykit spec 7.2).
-            Err(error) if floor_holds && entry.billing_period.is_none() => {
-                unless_stop(error)?;
-                return ended(held_from_automatic());
-            }
             read => read?,
         };
         let Some(record) = read else {
-            if floor_holds {
+            if left_to_user {
                 return ended(held_from_automatic());
             }
             judged
@@ -11881,13 +11889,10 @@ impl Paykit {
         if !of_request {
             return Ok(None);
         }
-        if floor_holds {
+        if left_to_user {
             return ended(held_from_automatic());
         }
         let key = self.activity_key(target)?;
-        if !entry.user_started && self.user_stopped(target, &record).await? {
-            return ended(held_from_automatic());
-        }
         let reads = &mut judged.reads;
         if judged.held.is_none() && self.held_with(reads, &key, &record).await? {
             judged.held = Some(Refusal::HeldAfterRestore {
