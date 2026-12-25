@@ -11355,7 +11355,8 @@ impl Paykit {
     ) -> Result<()> {
         let target = list_target(&list.payee, &list.app_id);
         let read = on_heap(|| self.app.read_record_fresh(&target)).await;
-        on_heap(|| self.refuse_payment_over(&[key], by)).await?;
+        let records = [key];
+        on_heap(|| self.refuse_payment_over(&records, by)).await?;
         match read? {
             RecordRead::Fresh(_) if self.holds_list_as_read(&key, list, version).await? => {
                 return Ok(())
