@@ -306,6 +306,7 @@ fn test_device_store_finds_a_prefix_by_a_range_of_the_key() {
             "{plan}"
         );
     }
+    drop(db);
 
     let prefix = b"a/".to_vec();
     store
