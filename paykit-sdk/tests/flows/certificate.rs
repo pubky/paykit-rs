@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use paykit_sdk::{
-    AppScopes, MessageDelivery, Paykit, PaykitBackup, PaykitConfig, PaykitError, Rail, Refusal,
-    RequestedScopes,
+    AppScopes, MessageDelivery, Paykit, PaykitBackup, PaykitConfig, PaykitError, PeerWork, Rail,
+    Refusal, RequestedScopes,
 };
 use pubky_dispatch_client::app::{AppError, AppEvent, Refusal as ClientRefusal};
 use pubky_dispatch_client::clock::Clock;
@@ -18,6 +18,7 @@ use pubky_dispatch_core::scopes::Permission;
 use serde_json::json;
 
 use crate::common::{draft, store, FinishRestore, World};
+use crate::sends::finish;
 
 /// `paykit_pay` without one Dispatch permission its scopes need: the Dispatch takes such a
 /// certificate, and its app refuses it (Paykit wire 3.1).
@@ -105,6 +106,15 @@ pub(crate) fn list_for(
 
 /// Bob's shop sends alice's `wallet` a payment request, entered at her Dispatch directly.
 fn request_to(w: &World, wallet: [u8; 16]) {
+    request_from_signer(w, &w.bob, wallet);
+}
+
+/// [`request_to`] from `signer`'s shop.
+fn request_from_signer(
+    w: &World,
+    signer: &pubky_dispatch_client::testing::TestSigner,
+    wallet: [u8; 16],
+) {
     let body = json!({
         "amount": { "asset": "btc", "value": "1" },
         "payment_reference": "order-1",
@@ -112,7 +122,7 @@ fn request_to(w: &World, wallet: [u8; 16]) {
         "payment_endpoints": { "btc-lightning-bolt11": "lnbc1invoice" }
     });
     w.inject(
-        &w.bob,
+        signer,
         "shop",
         &w.alice,
         &[wallet],
@@ -279,6 +289,53 @@ async fn test_certificate_paykit_refuses_looks_senders_up_all_the_same() {
         .events
         .iter()
         .any(|event| matches!(event, AppEvent::ProtocolDeferred { .. })));
+}
+
+/// No more senders are looked up at once than the client allows. Once the first of them is, the
+/// next has its place, also when a message to that first one stays under the refused certificate.
+#[tokio::test]
+async fn test_certificate_paykit_refuses_looks_up_the_sender_past_the_places() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let (me, bob) = (wallet.app_id(), w.bob_id());
+    let sold = draft("1", w.clock.now_ms());
+    let request = crate::common::request_from(&mut shop, w.alice_id(), sold).await;
+    wallet.receive(None).await.unwrap();
+    // The message to bob is noted, and the certificate changes before its turn.
+    wallet.send_apart(true);
+    let unsent = wallet.reject_request(&request, None).await.unwrap();
+    let old = wallet.app().cert().clone();
+    let refused = renew(&w, me, &refused_scopes(), 1_000);
+    list(&w, me, &old, &refused);
+    wallet.receive(None).await.unwrap();
+    assert!(wallet.certificate_refused().is_some());
+    w.clock.advance_ms(pubky_dispatch_client::app::DOC_CACHE_MS);
+    request_to(&w, me);
+    let places = pubky_dispatch_client::app::PEERS_ASKED_AT_ONCE;
+    for n in 0..places {
+        let name = format!("sender-{n}");
+        let sender = w.signer(&name, &format!("https://{name}.example"));
+        let scopes = AppScopes::new().request().build().unwrap();
+        w.join(&sender, "shop", scopes).await;
+        request_from_signer(&w, &sender, me);
+    }
+    let report = wallet.receive(None).await.unwrap().report;
+    assert_eq!(report.senders_awaited, places + 1);
+
+    let (looked_up, sent): (Vec<_>, Vec<_>) =
+        wallet.work_due().into_iter().partition(PeerWork::looks_up);
+    assert_eq!(looked_up.len(), places);
+    assert!(sent.len() == 1 && sent[0].contact() == bob);
+    let refused = wallet.peer_step(&sent[0], None).await.unwrap_err();
+    assert!(is_cert_refused(&refused), "{refused:?}");
+    let delivery = wallet.message_delivery(&unsent).await.unwrap();
+    assert!(matches!(delivery, Some(MessageDelivery::Queued { .. })));
+    let bobs = looked_up.iter().find(|work| work.contact() == bob);
+    finish(&mut wallet, bobs.unwrap(), None).await;
+    let mut next = wallet.work_due();
+    next.retain(|work| !looked_up.contains(work));
+    assert!(next.len() == 1 && next[0].looks_up(), "{next:?}");
 }
 
 /// A message queued before the app took a certificate Paykit refuses stays queued, and nothing
