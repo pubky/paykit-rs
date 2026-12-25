@@ -1709,12 +1709,12 @@ async fn test_replies_kept_past_30_days_refused_by_the_dispatch_given_up_with_th
 }
 
 #[tokio::test]
-async fn test_replies_kept_past_30_days_over_quota_wait_only_while_held() {
-    // As the write-fails test, but the write placing the first reply is refused for room
-    // (`429 quota_exceeded`), 31 days after their acceptance. The client keeps that batch to
+async fn test_replies_kept_past_30_days_wait_only_while_held() {
+    // As the write-fails test, but the write placing the first reply is refused for its
+    // timestamp, 31 days after their acceptance. The client keeps that batch to
     // send again, so the first reply may still land and waits. The second reply's write waits
     // behind that batch, nothing of it sent or kept, so it is given up at its 30 days (Paykit
-    // spec 8.1). Once room frees, the first lands.
+    // spec 8.1). Once it is taken, the first lands.
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
@@ -1728,7 +1728,7 @@ async fn test_replies_kept_past_30_days_over_quota_wait_only_while_held() {
     for _ in 0..2 {
         w.bob.dispatch().fail_next(Fault::Error {
             path: "/ops".into(),
-            code: ErrorCode::QuotaExceeded,
+            code: ErrorCode::StaleTimestamp,
             current: serde_json::Value::Null,
         });
     }

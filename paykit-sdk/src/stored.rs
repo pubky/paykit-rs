@@ -2637,9 +2637,9 @@ impl Paykit {
     /// message's later-write marker ([`holding`]). The marker lives exactly as long as the
     /// client keeps the batch, at every outcome:
     /// - applied: the batch's own local write removes it, in the batch's commit;
-    /// - kept, to send again (a quota refusal, a Dispatch that didn't answer): it stays;
-    /// - refused for good (a conflict, too large, a permission missing) or dropped unsent:
-    ///   it goes here, in its own commit, once the client says the batch is dropped
+    /// - kept, to send again (a Dispatch that didn't answer): it stays;
+    /// - refused for good (a conflict, too large, a permission missing, a full limit) or dropped
+    ///   unsent: it goes here, in its own commit, once the client says the batch is dropped
     ///   ([`Paykit::retire_refused_receipt_batch`]);
     /// - refused before the client kept anything: no marker was written.
     ///

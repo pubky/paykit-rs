@@ -228,6 +228,15 @@ impl Subscribed {
         });
     }
 
+    /// The next batch to alice's Dispatch meets a full limit.
+    fn limit_is_full(&self) {
+        self.w.alice.dispatch().fail_next(Fault::Error {
+            path: "/ops".into(),
+            code: ErrorCode::QuotaExceeded,
+            current: serde_json::json!({ "limit": "storage" }),
+        });
+    }
+
     /// The phone writes the request record again, its value the same, so a batch kept before
     /// is refused and nothing the record holds refuses a payment.
     async fn phone_writes(&mut self) {
@@ -1506,6 +1515,38 @@ async fn test_subscription_cancellation_stops_trying_after_three_conflicts() {
         s.phone = back.try_recv().unwrap();
         assert!(matches!(error, PaykitError::Conflict(_)), "{error:?}");
         s.was_not_cancelled(held).await;
+    }
+}
+
+#[tokio::test]
+async fn test_subscription_cancellation_refused_for_a_full_limit_goes_once_there_is_room() {
+    // Refused in its own call, or once a batch kept without an answer goes again: nothing is
+    // paid while the limit is full, and the cancellation is recorded by itself after.
+    for kept_first in [false, true] {
+        let mut s = subscribed().await;
+        if kept_first {
+            s.cancels_with_no_answer().await;
+            s.limit_is_full();
+            s.limit_is_full();
+        } else {
+            s.limit_is_full();
+            let reason = Some(REASON.to_owned());
+            let error = s.wallet.cancel_request(&s.request, reason).await;
+            let error = error.unwrap_err();
+            assert_eq!(error.code(), Some(ErrorCode::QuotaExceeded), "{error:?}");
+            assert_eq!(error.kept_batch(), None);
+        }
+        assert_eq!(unanswered(&s.wallet).await.len(), 1);
+        s.refuses_every_payment().await;
+        if kept_first {
+            s.wallet.receive(None).await.unwrap();
+            assert_eq!(unanswered(&s.wallet).await.len(), 1);
+            s.refuses_every_payment().await;
+        }
+        s.wallet.receive(None).await.unwrap();
+        s.is_cancelled(&s.wallet).await;
+        s.refuses_every_payment().await;
+        s.shop_is_told(false).await;
     }
 }
 

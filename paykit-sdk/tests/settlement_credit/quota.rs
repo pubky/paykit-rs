@@ -2,7 +2,7 @@
 
 use super::*;
 use paykit_lib::records::{ActivityRecord, ActivitySide};
-use pubky_dispatch_client::app::{Collection as DispatchCollection, KeptBatchStatus, RecordTarget};
+use pubky_dispatch_client::app::{Collection as DispatchCollection, RecordTarget};
 use std::sync::Mutex;
 
 #[tokio::test]
@@ -11,8 +11,7 @@ async fn test_settlement_credit_after_a_record_quota_refusal_keeps_one_receipt()
 }
 
 #[tokio::test]
-async fn test_a_failed_bucket_notice_reports_the_warning_and_keeps_the_original_receipt(
-) -> TestResult {
+async fn test_a_failed_bucket_notice_reports_the_warning_and_the_credit_waits() -> TestResult {
     quota_case(true).await
 }
 
@@ -152,14 +151,12 @@ async fn confirm_after_quota(world: &World, fail_notice: bool) -> TestResult {
         refused.code(),
         Some(pubky_dispatch_core::http::ErrorCode::QuotaExceeded)
     );
-    let original = refused
-        .kept_batch()
-        .ok_or("missing original merchant batch")?;
+    assert_eq!(refused.kept_batch(), None);
     if fail_notice {
         assert!(
             matches!(&refused, paykit_sdk::PaykitError::SettlementNoticeUnavailable {
             bucket, submission, storage,
-        } if *bucket == number && submission.kept_batch() == Some(original)
+        } if *bucket == number && submission.kept_batch().is_none()
             && matches!(storage.as_ref(), paykit_sdk::PaykitError::Client(
                 pubky_dispatch_client::app::AppError::Store(pubky_dispatch_client::StoreError::Unavailable))))
         );
@@ -174,29 +171,14 @@ async fn confirm_after_quota(world: &World, fail_notice: bool) -> TestResult {
         ))
         .await?;
     }
-    assert!(matches!(
-        wallets.labelled.app().kept_batch(original).await?,
-        Some(KeptBatchStatus::Kept { wire_batch_id, sent_at_ms: Some(_) }) if wire_batch_id == original
-    ));
-    let markers = wallets
-        .labelled
-        .app()
-        .protocol_scan("paykit", b"ri/")
-        .await?;
-    let [(marker, batch)] = markers.as_slice() else {
-        return Err("expected the original receipt delivery marker".into());
-    };
-    assert_eq!(batch.as_slice(), original);
-    let messages = wallets.labelled.app().queued_messages("paykit").await?;
-    let receipt = messages
+    // Nothing of the refused credit is left.
+    let labelled = wallets.labelled.app();
+    assert!(labelled.protocol_scan("paykit", b"ri/").await?.is_empty());
+    let messages = labelled.queued_messages("paykit").await?;
+    assert!(messages
         .iter()
-        .find(|item| item.kept_batch == Some(original))
-        .ok_or("missing the original batch's receipt delivery")?;
-    assert_eq!(receipt.kind, paykit_lib::Kind::PaymentReceipt.as_str());
-    assert_eq!(receipt.to, other.identity());
-    assert!(marker.ends_with(receipt.msg_id.as_bytes()));
+        .all(|item| item.kind != paykit_lib::Kind::PaymentReceipt.as_str()));
 
-    let original_receipt = receipt.msg_id.clone();
     let warnings = wallets.labelled.notices().await?;
     let warning_id = if fail_notice {
         assert!(warnings.is_empty());
@@ -231,24 +213,19 @@ async fn confirm_after_quota(world: &World, fail_notice: bool) -> TestResult {
         .delete_record(&unused_target, vec![])
         .await?;
     if fail_notice {
-        // The same original marked batch can now finish with its intended receipt.
+        // The next call decides the credit again, with its mark and receipt.
         wallets.labelled.receive(None).await?;
-        assert!(matches!(
-            wallets.labelled.app().kept_batch(original).await?,
-            Some(KeptBatchStatus::Applied { .. })
-        ));
-        assert_eq!(
-            wallets.labelled.confirm_payment(&losing_key).await?,
-            Some(original_receipt.clone())
-        );
+        let credited = wallets.labelled.confirm_payment(&losing_key).await?;
+        let credited = credited.ok_or("missing the receipt")?;
+        assert!(wallets.labelled.app().shared_record(&key).await?.is_some());
         let signed = receipt_hash(&wallets.labelled, &losing_key, ActivitySide::Payee).await?;
         wallets.labelled.flush().await?;
         other.receive(None).await?;
         let receipts = other.receipts(ReceiptsOf::Request(loser)).await?;
         let [received] = receipts.as_slice() else {
-            return Err("expected the original merchant receipt".into());
+            return Err("expected one merchant receipt".into());
         };
-        assert_eq!(received.msg_id, original_receipt);
+        assert_eq!(received.msg_id, credited);
         assert_eq!(
             receipt_hash(&other, &received.record, ActivitySide::Payer).await?,
             signed
