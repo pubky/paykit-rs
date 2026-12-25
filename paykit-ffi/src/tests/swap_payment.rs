@@ -26,7 +26,7 @@ use paykit_lib::{
 use paykit_sdk::{Paykit, RequestDestination, RequestDraft, RequestRef};
 use pubky_dispatch_client::app::{LocalWrite, RecordContent, RecordTarget, SharedRecord};
 use pubky_dispatch_core::enc::{b64, hash, pubky_id, unb64};
-use pubky_dispatch_core::message::{Message, Sender};
+use pubky_dispatch_core::message::{message_hash, Message, Sender};
 use pubky_dispatch_core::time::rfc3339;
 use pubky_dispatch_harness::{Backend, World};
 use serde_json::{json, Value};
@@ -325,6 +325,28 @@ impl Buyer {
     async fn put(&self, change: impl FnOnce(&mut Value)) -> TestResult {
         let mut record = serde_json::to_value(self.read().await?)?;
         change(&mut record);
+        self.put_value(serde_json::to_vec(&record)?).await
+    }
+
+    /// Puts a quote of `body` in the place of the recorded one, with the commit and the
+    /// contract made over it.
+    async fn requote(&self, world: &World, body: Value) -> TestResult {
+        let owner = world.identity("buyer")?.public();
+        let now_ms = world.now_ms();
+        let other = record_with(&self.wallet, self.provider, owner, now_ms, body).await?;
+        let other: Value = serde_json::from_str(&other)?;
+        let quote = quote_of(other["quote"].as_str().ok_or("quote")?).ok_or("quote")?;
+        let mut record = serde_json::to_value(self.read().await?)?;
+        record["quote"] = other["quote"].clone();
+        let mut answered = quote.hash;
+        for kept in ["commit", "contract"] {
+            let json = unb64(record[kept]["msg"].as_str().ok_or("message")?)?;
+            let mut message = Message::parse(&json, &[])?;
+            message.refs = vec![answered];
+            let json = message.to_json()?;
+            answered = message_hash(&json);
+            record[kept]["msg"] = json!(b64(&json));
+        }
         self.put_value(serde_json::to_vec(&record)?).await
     }
 
@@ -791,6 +813,38 @@ const OUT_OF_BOUNDS: [(&str, u64); 3] = [
     ("required_confirmations", 0),
     ("htlc_timeout_blocks", 71),
 ];
+
+/// Before its funding deadline a contract is funded only while its quote is within the bounds a
+/// wallet pays by (swap spec Section 5): over any other, nothing is handed over.
+#[test]
+fn test_swap_payment_funds_no_contract_over_a_quote_out_of_bounds() {
+    for (member, value, funded) in [
+        ("htlc_timeout_blocks", 144, true),
+        ("htlc_timeout_blocks", 71, false),
+        ("required_confirmations", 0, false),
+    ] {
+        run(Backend::Scripted, async move |world: &World| {
+            let buyer = buyer(world, Dir::Reverse).await?;
+            let attempt = buyer.contracted(world).await?;
+            let mut body = quote(Dir::Reverse, (world.now_ms() + VALID_MS) / 1000);
+            body[member] = json!(value);
+            buyer.requote(world, body).await?;
+            let answer = buyer.fund(world, &attempt).await;
+            if funded {
+                assert_eq!(ended(answer)?, ("funded", "paid"));
+                return Ok(());
+            }
+            assert!(
+                matches!(&answer, Err(WalletError::InvalidInput { field }) if field == "contract")
+            );
+            assert!(!buyer.read().await?.funding_started);
+            assert!(buyer.payment(&attempt).await?.commit_pending);
+            world.advance_ms(FUND_MS);
+            assert_eq!(ended(buyer.fail(&attempt).await)?, ("unfunded", "failed"));
+            buyer.assert_never_paid(&attempt).await
+        });
+    }
+}
 
 #[test]
 fn test_swap_payment_with_a_contract_ends_whatever_its_quote() {
