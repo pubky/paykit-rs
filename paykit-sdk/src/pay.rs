@@ -11150,17 +11150,7 @@ impl Paykit {
     /// no newer view of one clears it before the user confirms it (Paykit spec 6).
     async fn keep_divergence(&mut self, entry: &JournalEntry) -> Result<()> {
         let records = self.records_that_pause(entry)?;
-        self.keep_divergence_at(&records).await
-    }
-
-    /// [`Paykit::keep_divergence`], of `records`, one that the client has reported and no
-    /// receive has taken yet included ([`Paykit::take_waiting_reports`]).
-    async fn keep_divergence_at(&mut self, records: &[[u8; 32]]) -> Result<()> {
-        on_heap(|| self.take_waiting_reports(records)).await?;
-        for record in records {
-            on_heap(|| self.pause_at(record)).await?;
-        }
-        Ok(())
+        on_heap(|| self.pauses_at(&records)).await.map(|_| ())
     }
 
     async fn divergent_pauses(
@@ -11388,13 +11378,13 @@ impl Paykit {
         if reads_records {
             records.extend(self.records_that_pause(entry)?);
         }
-        self.keep_divergence_at(&records).await?;
+        on_heap(|| self.pauses_at(&records)).await?;
         // Behind `dyn`: the reads nest deep, and the compiler limits how deep a future it
         // checks for `Send` may be.
         let read: BoxFuture<'_, Result<Option<FinalCheck>>> =
             on_heap(|| self.records_read_for_handoff(entry, by, kind, reads_records));
         let read = read.await;
-        let kept = self.keep_divergence_at(&records).await;
+        let kept = on_heap(|| self.pauses_at(&records)).await;
         let stop = read?;
         kept?;
         Ok(stop)
