@@ -2897,8 +2897,8 @@ pub(crate) fn own_deadline(deadline: Option<u64>) -> ObligationDeadline {
 }
 
 /// A `private_payment_list_request` asked of a payee's app (`lq/<payee>[/<app>]`, Paykit
-/// spec 8.4): whom it asked, the version it named, and when. The payee and app repeat the
-/// key's, so a restore binds the value to its key.
+/// spec 8.4): whom it asked, the version it named, and from when it could go. The payee and
+/// app repeat the key's, so a restore binds the value to its key.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ListAsk {
@@ -7140,7 +7140,10 @@ impl Paykit {
     /// outstanding, and not asked again, until a day has passed: the payee can't be forced to
     /// answer, and a request it dropped is asked once more after that, so a payer waits at
     /// most a day for one more chance. The request is queued before its mark is kept: a crash
-    /// between the two asks again, rather than never.
+    /// between the two asks again, rather than never. After a provider loss it stays queued
+    /// until a list can count as from after it ([`crate::loss::list_request_waits`]). Its mark
+    /// tells that time, when it goes, and a mark from before it holds no request back: the
+    /// answer may have been lost with the service.
     // Each list held, installed, other and paused is a separate input the asks are judged
     // on; bundling them would hide which one a caller leaves out.
     #[allow(clippy::too_many_arguments)]
@@ -7171,7 +7174,9 @@ impl Paykit {
                 .chain(others.iter().map(|app| (Some(*app), held_of(*app))))
                 .collect(),
         };
-        let now = self.now();
+        let from_ms = self.lists_asked_from_ms().await?;
+        // When a request queued now goes.
+        let goes_ms = self.now().max(from_ms);
         let mut due = Vec::with_capacity(asks.len());
         for (app_id, held_version) in asks {
             let mark = key::list_ask(payee, app_id.as_ref());
@@ -7181,8 +7186,8 @@ impl Paykit {
                 // A mark ahead of the clock (restored, or the clock set back) is due, as a
                 // lists read is: it never holds the next request back for longer than a day.
                 if asked.held_version == held_version
-                    && asked.asked_at_ms <= now
-                    && now - asked.asked_at_ms < DAY_MS
+                    && (from_ms..=goes_ms).contains(&asked.asked_at_ms)
+                    && goes_ms - asked.asked_at_ms < DAY_MS
                 {
                     continue;
                 }
@@ -7232,7 +7237,7 @@ impl Paykit {
                     payee: *payee,
                     app_id,
                     held_version,
-                    asked_at_ms: now,
+                    asked_at_ms: goes_ms,
                 },
             )
             .await?;

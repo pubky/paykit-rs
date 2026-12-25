@@ -244,7 +244,8 @@ pub enum Refusal {
     /// beside one used up, or, for the first two, beside one expired, whose newer list may
     /// serve ([`crate::Rail::select_endpoints`]). The app asked the payee for its current list with a
     /// `paykit.private_payment_list_request`; the payee can't be forced to answer, so the
-    /// user is told the app is waiting for the payee's list. The user may choose to pay to
+    /// user is told the app is waiting for the payee's list. For a while after a provider loss
+    /// that request stays queued ([`crate::Paykit::flush`]). The user may choose to pay to
     /// the payee's public endpoints instead ([`crate::PaymentMode::Public`]); the app never
     /// switches on its own. A list in [`crate::Paykit::held_lists`] waits too, because its
     /// record was deleted, doesn't read, or is absent: no held list's record is created over
