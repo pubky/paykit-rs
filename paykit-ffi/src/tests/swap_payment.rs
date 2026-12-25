@@ -2439,13 +2439,14 @@ fn test_swap_payment_opens_only_what_the_quote_delivers() {
         assert!(buyer.wallet.payments().await?.is_empty());
 
         // Nor is one opened for a quote out of bounds, however it came: its funding time, or too
-        // many confirmations to leave the claim its blocks.
+        // many confirmations to leave the claim its blocks, or an end too far away.
         let owner = world.identity("buyer")?.public();
         let now_ms = world.now_ms();
         for (member, value) in [
             ("fund_within_secs", 0),
             ("fund_within_secs", 144 * 600 + 1),
             ("required_confirmations", 144 - 42 + 1),
+            ("valid_until", now_ms / 1000 + 300 + 300 + 60),
         ] {
             let mut body = quote(Dir::Reverse, (now_ms + VALID_MS) / 1000);
             body[member] = json!(value);

@@ -41,7 +41,7 @@ const ANSWER_LIMIT: Duration = Duration::from_secs(30);
 
 /// The longest a quote lasts, in seconds (`specs/swap/spec.md` Section 7.1 step 1), from the
 /// provider's signed `created_at`: `valid_until` is a time of the provider's clock.
-const QUOTE_LIFETIME_S: u64 = 300;
+pub(crate) const QUOTE_LIFETIME_S: u64 = 300;
 
 /// The most bytes a quote frame takes (`specs/swap/spec.md` Section 4.2 step 0).
 const MAX_FRAME: usize = swap_protocol::frame::MAX_FRAME;
