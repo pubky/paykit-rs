@@ -2253,13 +2253,18 @@ async fn test_open_requests_stored_request_written_once_the_count_is_ended_by_a_
     let (mut wallet, mut other, request) =
         stored_request(&w, MAX_OPEN_REQUESTS_PER_SENDER, store()).await;
     // The other app pays one of the 128 it holds, all accepted at one time: none of them
-    // counts any more.
+    // counts any more. It records a later one, with which the 127 unpaid would reach the
+    // count.
     let held = other.requests().await.unwrap().into_iter().next().unwrap();
     other
         .pay_request(&held.request, PayOptions::default())
         .await
         .outcome
         .unwrap();
+    w.clock.advance_ms(1);
+    requests(&w, &other, 1, "later");
+    other.receive(None).await.unwrap();
+    assert_eq!(recorded(&other).await, MAX_OPEN_REQUESTS_PER_SENDER + 1);
     wallet.receive(None).await.unwrap();
     assert!(holds_request(&wallet, &request).await);
     assert!(told(&wallet).await.is_empty());
