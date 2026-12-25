@@ -1605,17 +1605,18 @@ impl Paykit {
         &self.app
     }
 
-    /// The client's app, mutable, for what Paykit doesn't wrap, such as contacts and invite
-    /// codes. Calls made through it bypass Paykit's gates: a host that flushes the client's
-    /// outbox itself sends what is queued in it. After a restore, the host must run [`Paykit::receive`], or [`Paykit::read_first_after_restore`],
+    /// The client's app, mutable, for what Paykit doesn't wrap, such as invite codes; to change
+    /// contacts, [`Paykit::manage_contacts`] gives it. Calls made through it bypass Paykit's
+    /// gates: a host that flushes the client's outbox itself sends what is queued in it. After a
+    /// restore, the host must run [`Paykit::receive`], or [`Paykit::read_first_after_restore`],
     /// before such calls, and [`Paykit::refuse_removed`] before each one; Paykit's outgoing
-    /// methods do both themselves (Dispatch spec 12.2, 12.4). Calls through it bypass
-    /// Paykit's gates, the telling of a held endpoint change and the decisions on messages
-    /// held at a restore included: sign or clear Paykit's member, and release or withdraw
-    /// Paykit's held messages, only through Paykit. A host holds a counterparty
-    /// (`hold_queued`), not one of Paykit's messages (`hold_message`): a host's hold of one
-    /// of Paykit's messages does not keep it queued in every case. The host guide section
-    /// "Messages held at restore" gives the rule (Paykit spec 7.2, 8.1).
+    /// methods do both themselves (Dispatch spec 12.2, 12.4). Calls through it bypass Paykit's
+    /// gates, the telling of a held endpoint change and the decisions on messages held at a
+    /// restore included: sign or clear Paykit's member, and release or withdraw Paykit's held
+    /// messages, only through Paykit. A host holds a counterparty (`hold_queued`), not one of
+    /// Paykit's messages (`hold_message`): a host's hold of one of Paykit's messages does not keep
+    /// it queued in every case. The host guide section "Messages held at restore" gives the rule
+    /// (Paykit spec 7.2, 8.1).
     pub fn app_mut(&mut self) -> &mut App {
         &mut self.app
     }
@@ -1687,14 +1688,8 @@ impl Paykit {
     /// Refuse a change of the contacts or the deny list in an app without
     /// `paykit_manage_contacts`, the scope that allows it (Paykit spec 3.1). `lists.manage`
     /// alone doesn't: the certificate may hold it for another protocol's scope, which
-    /// authorizes nothing in Paykit (Paykit spec 3.2). [`Paykit::block`] and
-    /// [`Paykit::unblock`] ask this themselves; a host asks it before the client's calls that
-    /// change contacts for Paykit, such as [`App::keep_peer`].
-    ///
-    /// # Errors
-    ///
-    /// [`Refusal::ScopeMissing`].
-    pub fn require_manage_contacts(&self) -> Result<()> {
+    /// authorizes nothing in Paykit (Paykit spec 3.2).
+    pub(crate) fn require_manage_contacts(&self) -> Result<()> {
         if self.holds(MANAGE_CONTACTS) {
             Ok(())
         } else {
