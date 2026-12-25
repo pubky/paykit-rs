@@ -2,15 +2,18 @@
 //! counter read again tells what goes in its place (Paykit spec 8.4.1, "A batch the client no
 //! longer keeps").
 
+use crate::blocked::renew_with_keys;
 use crate::common::{
     first_client_read, inject_raw_value, receive_and_send, share_keys, store, ReadHook, World,
     HOUR_MS,
 };
 use crate::list_renewals::{break_counter, follow, moved};
 use crate::publishing::{
-    give_up_withdrawal, lists_signed_to, offered, pays, target, version, Endpoints,
-    HALF_LIFETIME_MS,
+    give_up_withdrawal, list_notices, lists_signed_to, offered, pays, target, unknown_list,
+    version, Endpoints, HALF_LIFETIME_MS,
 };
+use paykit_lib::bodies::PRIVATE_LIST_MAX_AGE_MS;
+use paykit_lib::records::ListPublicationRecord;
 use paykit_lib::ListVersion;
 use paykit_sdk::{
     AppScopes, HeldForUserReason, NotNowReason, Paykit, PaykitBackup, PaykitConfig, PaykitError,
@@ -164,6 +167,16 @@ impl Fixture {
         let mut sent = lists_signed_to(&self.shop, &self.payer).await;
         sent.retain(|(at, _)| Some(*at) > self.shared);
         sent
+    }
+
+    /// The counter of the current generation, as the shop holds it.
+    async fn counter(&self) -> u64 {
+        let app = self.shop.app();
+        let at = target(&self.shop, &self.payer, app.own_identity().generation());
+        let held = app.shared_record(&app.record_key(&at).unwrap()).await;
+        let held = held.unwrap().unwrap();
+        let counter = ListPublicationRecord::read(held.content.value().unwrap()).unwrap();
+        counter.counter
     }
 
     async fn receives(&mut self, times: usize) {
@@ -557,4 +570,208 @@ async fn test_undecided_renewal_after_a_move_goes_only_as_the_newest_version() {
         let payable = (!withdrawn).then_some("lno1shared");
         assert_eq!(f.paid().await.as_deref(), payable);
     }
+}
+
+/// The original never left the shop, so a withdrawal that takes its place ends only the lists
+/// before it. Those have expired by then: one that never arrived isn't sent again, and one of
+/// unknown delivery asks nothing of the user.
+#[tokio::test]
+async fn test_undecided_withdrawal_is_over_once_the_lists_before_it_expired() {
+    for renewed in [true, false] {
+        for unknown in [true, false] {
+            let mut f = if renewed {
+                Fixture::renewal_unanswered(true).await
+            } else {
+                let mut f = Fixture::shared().await;
+                f.lose_next(true);
+                f.shop.withdraw_list_from(f.payer).await.unwrap_err();
+                f
+            };
+            f.outlast_the_batch().await;
+            let payer = f.payer;
+            if unknown {
+                unknown_list(&f.w, &mut f.shop, payer, async |shop| {
+                    shop.withdraw_list_from(payer).await.unwrap();
+                })
+                .await;
+            } else {
+                give_up_withdrawal(&mut f.shop, payer).await;
+            }
+            assert_eq!(f.counter().await, 3);
+            for _ in 0..3 {
+                f.w.clock.advance_ms(24 * HOUR_MS);
+                f.receives(1).await;
+            }
+            let case = format!("renewed {renewed}, unknown {unknown}");
+            assert_eq!(f.counter().await, 3, "{case}");
+            assert!(list_notices(&f.shop).await.is_empty(), "{case}");
+            f.shop.withdraw_list_from(payer).await.expect(&case);
+        }
+    }
+}
+
+/// How the list that takes the original's place comes about.
+#[derive(Clone, Copy, Debug)]
+enum InPlaceOf {
+    FirstList,
+    Renewal,
+    RenewalBeforeAMove,
+}
+
+/// The list that takes the original's place says when a later withdrawal is over, as one after
+/// an ordinary list does: once it expired.
+#[tokio::test]
+async fn test_undecided_list_replaced_bounds_a_later_withdrawal() {
+    for original in [
+        InPlaceOf::FirstList,
+        InPlaceOf::Renewal,
+        InPlaceOf::RenewalBeforeAMove,
+    ] {
+        let mut f = if matches!(original, InPlaceOf::FirstList) {
+            let mut f = Fixture::new().await;
+            f.lose_next(true);
+            let set = offered("lno1first");
+            f.shop.publish_list_to(f.payer, set).await.unwrap_err();
+            f
+        } else {
+            Fixture::renewal_unanswered(true).await
+        };
+        f.outlast_the_batch().await;
+        if matches!(original, InPlaceOf::RenewalBeforeAMove) {
+            let service = Arc::clone(f.w.bob.dispatch());
+            moved(&f.w, &service, 2);
+            follow(&mut f.shop).await;
+        }
+        f.receives(2).await;
+        assert_eq!(f.sent().await.len(), 1, "{original:?}");
+        give_up_withdrawal(&mut f.shop, f.payer).await;
+        let withdrawn = f.counter().await;
+        f.w.clock.advance_ms(PRIVATE_LIST_MAX_AGE_MS + HOUR_MS);
+        f.receives(2).await;
+        assert_eq!(f.counter().await, withdrawn, "{original:?}");
+    }
+}
+
+/// The payer can hold nothing where its only list never left the shop: a withdrawal sends
+/// nothing, and a list chosen later goes above the original.
+#[tokio::test]
+async fn test_undecided_first_list_withdrawn_sends_nothing() {
+    for applied in [true, false] {
+        let mut f = Fixture::new().await;
+        f.lose_next(applied);
+        let set = offered("lno1first");
+        f.shop.publish_list_to(f.payer, set).await.unwrap_err();
+        f.outlast_the_batch().await;
+        f.shop.withdraw_list_from(f.payer).await.unwrap();
+        f.receives(2).await;
+        assert_eq!(f.writes(), usize::from(applied));
+        assert!(f.sent().await.is_empty());
+
+        let set = offered("lno1later");
+        f.shop.publish_list_to(f.payer, set).await.unwrap();
+        f.receives(1).await;
+        let next = 1 + u64::from(applied);
+        assert_eq!(f.sent().await, [list(next, "lno1later")]);
+        assert!(undecided(&f.shop).await.is_empty());
+        assert_eq!(f.paid().await.as_deref(), Some("lno1later"));
+    }
+}
+
+/// The shop's own phone went on after the backup and sent the original, which outlives the
+/// list before it. The restored phone can't tell, so its withdrawal goes until it arrives.
+#[tokio::test]
+async fn test_undecided_original_another_phone_may_have_sent_is_withdrawn_until_it_arrives() {
+    let mut f = Fixture::renewal_unanswered(true).await;
+    let backup = f.shop.backup().await.unwrap();
+    f.receives(2).await;
+    assert_eq!(f.sent().await, [list(2, "lno1shared")]);
+    f.buyer.receive(None).await.unwrap();
+    let through = f.router();
+    let mut other = f.restored(&backup, through).await;
+    assert_eq!(undecided(&other).await.len(), 1);
+    give_up_withdrawal(&mut other, f.payer).await;
+    assert_eq!(f.writes(), 3);
+    // The first list has expired, and the renewed one hasn't.
+    f.w.clock.advance_ms(HALF_LIFETIME_MS + 24 * HOUR_MS);
+    assert_eq!(f.paid().await.as_deref(), Some("lno1shared"));
+    receive_and_send(&mut other).await;
+    assert_eq!(f.writes(), 4);
+    assert_eq!(f.paid().await, None);
+}
+
+/// Another phone's list lies between the shop's last one and the original, and the shop doesn't
+/// know when it expires: its withdrawal goes until it arrives.
+#[tokio::test]
+async fn test_undecided_original_above_another_phones_list_is_withdrawn_until_it_arrives() {
+    let mut f = Fixture::shared().await;
+    let backup = f.shop.backup().await.unwrap();
+    let through = f.router();
+    let mut other = f.restored(&backup, through).await;
+    receive_and_send(&mut other).await;
+    let theirs = offered("lno1theirs");
+    other.publish_list_to(f.payer, theirs).await.unwrap();
+    assert_eq!(f.writes(), 3);
+    f.lose_next(true);
+    let changed = offered("lno1changed");
+    f.shop.publish_list_to(f.payer, changed).await.unwrap_err();
+    assert_eq!(f.writes(), 4);
+    f.outlast_the_batch().await;
+    give_up_withdrawal(&mut f.shop, f.payer).await;
+    assert_eq!(f.counter().await, 5);
+    f.w.clock.advance_ms(24 * HOUR_MS);
+    f.receives(1).await;
+    assert_eq!(f.counter().await, 6);
+}
+
+/// The Dispatch refuses the read of the original's counter for good, which waiting doesn't
+/// change: the host is told so, and the original stays for a read that is answered.
+#[tokio::test]
+async fn test_undecided_list_whose_counter_read_is_refused_is_held() {
+    for after_a_move in [false, true] {
+        let mut f = Fixture::renewal_unanswered(true).await;
+        f.outlast_the_batch().await;
+        let mut service = Arc::clone(f.w.bob.dispatch());
+        if after_a_move {
+            service = moved(&f.w, &service, 2);
+            follow(&mut f.shop).await;
+        }
+        service.fail_next(Fault::Error {
+            path: format!("records/{}", pubky_dispatch_core::enc::b64(&f.key)),
+            code: ErrorCode::PermissionMissing,
+            current: serde_json::Value::Null,
+        });
+        let changed = offered("lno1changed");
+        let refused = f.shop.publish_list_to(f.payer, changed).await.unwrap_err();
+        assert!(
+            matches!(
+                refused.refusal(),
+                Some(Refusal::HeldForUser(HeldForUserReason::Unresolved(_)))
+            ),
+            "{after_a_move}: {refused:?}"
+        );
+        assert_eq!(undecided(&f.shop).await.len(), 1, "{after_a_move}");
+        f.receives(2).await;
+        let next = if after_a_move {
+            ListVersion::new(2, 1).unwrap()
+        } else {
+            version(3)
+        };
+        let changed = vec!["lno1changed".to_owned()];
+        assert_eq!(f.sent().await, [(next, changed)]);
+        assert!(undecided(&f.shop).await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn test_undecided_list_without_the_request_scope_names_the_scope() {
+    let mut f = Fixture::renewal_unanswered(true).await;
+    f.outlast_the_batch().await;
+    let scopes = AppScopes::new().contacts().build().unwrap();
+    renew_with_keys(&f.w, &f.w.bob, "shop", &mut f.shop, scopes, 1_000).await;
+    let refused = f.shop.withdraw_list_from(f.payer).await.unwrap_err();
+    assert!(
+        matches!(refused.refusal(), Some(Refusal::ScopeMissing(scope)) if scope == "paykit_request"),
+        "{refused:?}"
+    );
+    assert_eq!(undecided(&f.shop).await.len(), 1);
 }
