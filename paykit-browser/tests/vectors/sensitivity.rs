@@ -61,35 +61,32 @@ conformance_test! {
 }
 
 conformance_test! {
-    /// `identifiers.json` policies: `paykit.payee_activity`'s policy under the label `shop1`
-    /// and its fixed policy each hash to their file's hash, and the two hashes differ (Paykit
-    /// wire 5.1, Dispatch wire 1.5).
+    /// `identifiers.json` policies: the policies of `paykit.payee_activity` and
+    /// `paykit.payee_history` under the label `shop1` and their fixed ones each hash to their
+    /// file's hash, and each two hashes differ (Paykit wire 5.1, Dispatch wire 1.5).
     fn test_policy_hash_changes_with_label() {
         refuse_while_writing();
-        let cases = arr(&built_in_file("identifiers.json")["policies"], "cases");
-        let fixed: Vec<&str> = cases
-            .iter()
-            .filter(|case| st(case, "name") == Collection::PayeeActivity.name())
-            .map(|case| st(case, "policy_hash"))
-            .collect();
-        // The labelled policy is the one case that names no collection.
-        let labelled: Vec<&str> = cases
-            .iter()
-            .filter(|case| Collection::from_name(st(case, "name")).is_none())
-            .map(|case| st(case, "policy_hash"))
-            .collect();
-        assert_eq!(fixed.len(), 1, "paykit.payee_activity's fixed policy");
-        assert_eq!(labelled.len(), 1, "the labelled policy");
         let shop1 = Label::parse(SHOP1).expect("the label shop1");
-        let hash_of = |label: Option<&Label>| {
-            b64(&Collection::PayeeActivity
-                .policy(label)
-                .hash()
-                .expect("a policy hash"))
-        };
-        assert_eq!(hash_of(None), fixed[0]);
-        assert_eq!(hash_of(Some(&shop1)), labelled[0]);
-        assert_ne!(fixed[0], labelled[0]);
+        for collection in [Collection::PayeeActivity, Collection::PayeeHistory] {
+            let hash_in_file = |name: &str| {
+                let cases = arr(&built_in_file("identifiers.json")["policies"], "cases");
+                let named: Vec<String> = cases
+                    .iter()
+                    .filter(|case| st(case, "name") == name)
+                    .map(|case| st(case, "policy_hash").to_owned())
+                    .collect();
+                assert_eq!(named.len(), 1, "{name}");
+                named[0].clone()
+            };
+            let hash_of =
+                |label: Option<&Label>| b64(&collection.policy(label).hash().expect("a policy hash"));
+            let name = collection.name();
+            let fixed = hash_in_file(name);
+            let labelled = hash_in_file(&format!("{name} of a request labelled {SHOP1}"));
+            assert_eq!(hash_of(None), fixed);
+            assert_eq!(hash_of(Some(&shop1)), labelled);
+            assert_ne!(fixed, labelled);
+        }
     }
 }
 
