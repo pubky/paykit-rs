@@ -13,15 +13,15 @@ use paykit_lib::records::{ActivityRecord, ActivitySide};
 use paykit_lib::AttemptId;
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
-    HeldForUserReason, NoticeKind, PayOptions, PayOutcome, PayeeStatus, Paykit, PaykitError,
-    ReceiptDetails, Refusal, RequestStatus, Resolution, Stage, UserConfirmed,
+    HeldForUserReason, Notice, NoticeKind, PayOptions, PayOutcome, PayeeStatus, Paykit,
+    PaykitError, ReceiptDetails, Refusal, RequestStatus, Resolution, Stage, UserConfirmed,
 };
 use pubky_dispatch_client::app::{
     Collection as DispatchCollection, OpBatch, RecordContent, RecordTarget, SharedRecord,
 };
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::testing::{AppSpec, TestSigner};
-use pubky_dispatch_core::claims::{ClaimStatus, Outcome, MAX_CLAIM_AGE_MS};
+use pubky_dispatch_core::claims::{ClaimStatus, ClaimView, Outcome, MAX_CLAIM_AGE_MS};
 use pubky_dispatch_core::ops::{IdInputs, OpKind, RecordPut, RecordVersion};
 use pubky_dispatch_core::records::DAY_MS;
 use pubky_dispatch_core::sealed::SealedValue;
@@ -441,10 +441,65 @@ enum Went {
     Forgotten,
 }
 
+/// What a receipt whose record isn't here leaves as it was: the claim, the app's own entry of
+/// the payment, the notices, the record, and the money.
+#[derive(Debug, PartialEq)]
+struct Unsettled {
+    claim: ClaimView,
+    entry: serde_json::Value,
+    notices: Vec<Notice>,
+    record: Option<RecordContent>,
+    executions: u64,
+}
+
+impl Unsettled {
+    /// As `wallet` has it for its payment `attempt`, whose record is at `target`: the method
+    /// made it, and its claim still says `failed`.
+    async fn of(
+        w: &World,
+        wallet: &mut Paykit,
+        attempt: &AttemptId,
+        target: &RecordTarget,
+    ) -> Self {
+        let obligation = wallet.payments().await.unwrap()[0].obligation;
+        let claim = wallet.app_mut().read_claim(&obligation).await.unwrap();
+        let claim = claim.unwrap().view;
+        assert_eq!(claim.status, ClaimStatus::Free);
+        let outcome = claim.attempt(&attempt.to_bytes()).unwrap().outcome;
+        assert_eq!(outcome, Outcome::Failed);
+        let entry = crate::local_state::journal(attempt);
+        let entry = crate::local_state::held_json(wallet, &entry).await;
+        assert_eq!(entry["d"]["failed_on_claim"], true);
+        let notices = wallet.notices().await.unwrap();
+        assert!(notices
+            .iter()
+            .all(|n| n.kind != NoticeKind::PaidAfterFailed));
+        let key = wallet.app().record_key(target).unwrap();
+        let record = wallet.app().shared_record(&key).await.unwrap();
+        assert!(record
+            .as_ref()
+            .is_none_or(|held| over(held) || held.content == RecordContent::Deleted));
+        Self {
+            claim,
+            entry,
+            notices,
+            record: record.map(|held| held.content),
+            executions: executions(w),
+        }
+    }
+}
+
+/// The hash of the last message `wallet` sent bob: the proof of its payment.
+async fn proof_sent(w: &World, wallet: &Paykit) -> [u8; 32] {
+    let sent = wallet.app().sent_to(&w.bob_id(), 0, u64::MAX).await;
+    sent.unwrap().pop().unwrap().plaintext.hash()
+}
+
 /// The method said that a payment failed, and made it after its record had moved. The payee's
-/// receipt settles the claim, which still says `failed`, and is kept for the record.
+/// receipt is kept for the record and settles nothing, since nothing here checks that it
+/// confirms the proof that was sent (Paykit spec 7.3).
 #[tokio::test]
-async fn test_over_a_delete_receipt_settles_the_claim_of_a_payment_marked_failed() {
+async fn test_over_a_delete_receipt_of_a_payment_marked_failed_is_only_kept() {
     for went in [
         Went::CopyKept,
         Went::Unopened,
@@ -481,38 +536,32 @@ async fn test_over_a_delete_receipt_settles_the_claim_of_a_payment_marked_failed
         w.rail.complete_after_failure(&attempt);
         let paid = wallet.resume_payments().await.unwrap();
         assert!(matches!(paid[..], [PayOutcome::Paid { .. }]), "{paid:?}");
-        let made = executions(&w);
-        let obligation = wallet.payments().await.unwrap()[0].obligation;
-        let claim = wallet.app_mut().read_claim(&obligation).await.unwrap();
-        assert!(claim.unwrap().view.status != ClaimStatus::Settled);
         shop.receive(None).await.unwrap();
-        // One for another request settles nothing, and holds nothing up.
-        let refs = vec![[8; 32], [9; 32]];
+        wallet.receive(None).await.unwrap();
+        let before = Unsettled::of(&w, &mut wallet, &attempt, &target).await;
+        // One for another request.
+        receipt_naming(&w, &w.bob, &wallet, attempt, vec![[8; 32], [9; 32]]);
+        wallet.receive(None).await.unwrap();
+        let after = Unsettled::of(&w, &mut wallet, &attempt, &target).await;
+        assert_eq!(after, before, "{went:?}");
+        let waiting = kept(&wallet, "pr/").await.len();
+        // One for another proof than the one sent.
+        let refs = vec![[8; 32], request.request_hash];
         receipt_naming(&w, &w.bob, &wallet, attempt, refs);
         wallet.receive(None).await.unwrap();
-        let claim = wallet.app_mut().read_claim(&obligation).await.unwrap();
-        assert!(claim.unwrap().view.status != ClaimStatus::Settled);
-        let waiting = kept(&wallet, "pr/").await.len();
+        let after = Unsettled::of(&w, &mut wallet, &attempt, &target).await;
+        assert_eq!(after, before, "{went:?}");
+        assert_eq!(kept(&wallet, "pr/").await.len(), waiting + 1, "{went:?}");
+        // The shop's own, which names the proof that was sent.
         let sale = shop.payee_activity().await.unwrap()[0].record;
         assert!(shop.confirm_payment(&sale).await.unwrap().is_some());
         for _ in 0..2 {
             wallet.receive(None).await.unwrap();
+            let after = Unsettled::of(&w, &mut wallet, &attempt, &target).await;
+            assert_eq!(after, before, "{went:?}");
             let kept = kept(&wallet, "pr/").await.len();
-            assert_eq!(kept, waiting + 1, "{went:?}");
+            assert_eq!(kept, waiting + 2, "{went:?}");
         }
-        let claim = wallet.app_mut().read_claim(&obligation).await.unwrap();
-        let claim = claim.unwrap().view;
-        assert_eq!(claim.status, ClaimStatus::Settled, "{went:?}");
-        let outcome = claim.attempt(&attempt.to_bytes()).unwrap().outcome;
-        assert_eq!(outcome, Outcome::Done, "{went:?}");
-        let entry = crate::local_state::journal(&attempt);
-        let entry = crate::local_state::held_json(&wallet, &entry).await;
-        assert_ne!(entry["d"]["failed_on_claim"], true, "{went:?}");
-        // Nothing was written into the record.
-        let content = wallet.app().record_key(&target).unwrap();
-        let content = wallet.app().shared_record(&content).await.unwrap();
-        assert!(content.is_none_or(|held| over(&held) || held.content == RecordContent::Deleted));
-        assert_eq!(executions(&w), made);
     }
 }
 
@@ -543,8 +592,8 @@ fn receipt_naming(
     );
 }
 
-/// A receipt of a payment without a request names the attempt alone. Without the record, the
-/// app's own journal says whose it is: one from someone else settles nothing.
+/// A receipt of a payment without a request names the attempt alone. Without the record it is
+/// kept and settles nothing, whoever it is from and whatever proof it names (Paykit spec 7.3).
 #[tokio::test]
 async fn test_over_a_delete_receipt_from_someone_else_settles_nothing() {
     let w = World::new();
@@ -564,7 +613,7 @@ async fn test_over_a_delete_receipt_from_someone_else_settles_nothing() {
     wallet.resume_payments().await.unwrap();
     let backup = wallet.backup().await.unwrap();
     let natural = natural_key::payer_payment_record(&w.alice_id(), &attempt);
-    moved_away(&w.alice, &mut wallet, Collection::PayerActivity, &natural).await;
+    let target = moved_away(&w.alice, &mut wallet, Collection::PayerActivity, &natural).await;
     drop(wallet);
     let mut wallet = crate::provider_loss::restored(&w, &backup).await;
     reconcile_listed(&mut wallet).await;
@@ -572,15 +621,19 @@ async fn test_over_a_delete_receipt_from_someone_else_settles_nothing() {
     w.rail.complete_after_failure(&attempt);
     let paid = wallet.resume_payments().await.unwrap();
     assert!(matches!(paid[..], [PayOutcome::Paid { .. }]), "{paid:?}");
-    let obligation = wallet.payments().await.unwrap()[0].obligation;
-    for (payee, settled) in [(&w.carol, false), (&w.bob, true)] {
-        receipt_naming(&w, payee, &wallet, attempt, vec![[8; 32]]);
+    wallet.receive(None).await.unwrap();
+    let before = Unsettled::of(&w, &mut wallet, &attempt, &target).await;
+    let sent = proof_sent(&w, &wallet).await;
+    for (at, (payee, proof)) in [(&w.carol, sent), (&w.bob, [8; 32]), (&w.bob, sent)]
+        .into_iter()
+        .enumerate()
+    {
+        receipt_naming(&w, payee, &wallet, attempt, vec![proof]);
         wallet.receive(None).await.unwrap();
-        let claim = wallet.app_mut().read_claim(&obligation).await.unwrap();
-        let status = claim.unwrap().view.status;
-        assert_eq!(status == ClaimStatus::Settled, settled);
+        let after = Unsettled::of(&w, &mut wallet, &attempt, &target).await;
+        assert_eq!(after, before);
+        assert_eq!(kept(&wallet, "pr/").await.len(), at + 1);
     }
-    assert_eq!(kept(&wallet, "pr/").await.len(), 2);
 }
 
 /// A receipt for a payment that the app has no record of is kept once records were moved, and
