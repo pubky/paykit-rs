@@ -17,8 +17,8 @@ use pubky_dispatch_core::claims::{ClaimStatus, Outcome, RECONCILIATION_MS};
 
 use super::alarm_end::{claim_shown, requested, Requested};
 use super::{
-    declare_loss, doubt_of, executions, follow_loss, kept_loss, restored_handoff_without_a_claim,
-    stage_of, status,
+    declare_loss, doubt_of, executions, follow_loss, kept_loss, restored,
+    restored_handoff_without_a_claim, stage_of, status,
 };
 use crate::allowance_executor::ForgetfulStore;
 use crate::common::{draft, over_hold, request_from, store, World, HOUR_MS};
@@ -288,57 +288,57 @@ async fn refused_beside_an_open_one(
 
 /// After the window the phone, which knows of no claim, starts to pay the request too. The
 /// user's word that the wallet's attempt was paid would leave that one going, so it counts
-/// only once it ended, also when it paid. That it wasn't paid says nothing of the phone's.
+/// only once it ended, also when it paid. That it wasn't paid says nothing of the phone's. The
+/// wallet made the attempt itself, or was `restored` since.
+async fn closed_beside_the_phones(restored_since: bool, other: Other) {
+    let w = World::new();
+    method_cannot_tell(&w);
+    let (mut wallet, mut phone, asked, attempt) = handed_off_then_lost_beside(&w, false).await;
+    w.clock
+        .set_ms(kept_loss(&wallet).await.uncertain_until_ms());
+    if restored_since {
+        let backup = wallet.backup().await.unwrap();
+        drop(wallet);
+        wallet = restored(&w, &backup).await;
+        wallet.receive(None).await.unwrap();
+        wallet.reconcile().await.unwrap();
+    }
+    assert_eq!(wallet.payments().await.unwrap()[0].restored, restored_since);
+    follow_loss(&mut phone).await;
+    let waiting = waits_before_its_handoff(&mut phone, &asked.request).await;
+    refused_beside_an_open_one(&mut wallet, &asked.request, &asked.obligation, attempt).await;
+    ends(&mut phone, waiting, other).await;
+    wallet.receive(None).await.unwrap();
+    let said = match other {
+        Other::Open => Resolution::Failed,
+        _ => Resolution::Done,
+    };
+    let resolved = resolve(&mut wallet, &asked.obligation, attempt, said).await;
+    assert!(resolved.is_ok(), "{other:?}: {resolved:?}");
+    assert_eq!(stage_of(&wallet, &attempt).await, Stage::Finished);
+    let shown = claim_shown(&mut wallet, &asked).await.0;
+    assert_eq!(
+        shown,
+        match other {
+            Other::Open => ClaimStatus::Attempting,
+            Other::NotPaid => ClaimStatus::Free,
+            Other::Paid => ClaimStatus::Settled,
+        }
+    );
+    assert_eq!(executions(&w), 1 + u64::from(other == Other::Paid));
+}
+
 #[tokio::test]
 async fn test_unclaimed_attempt_is_not_closed_as_paid_beside_an_open_one() {
     for other in [Other::Open, Other::NotPaid, Other::Paid] {
-        let w = World::new();
-        method_cannot_tell(&w);
-        let (mut wallet, mut phone, asked, attempt) = handed_off_then_lost_beside(&w, false).await;
-        w.clock
-            .set_ms(kept_loss(&wallet).await.uncertain_until_ms());
-        follow_loss(&mut phone).await;
-        let waiting = waits_before_its_handoff(&mut phone, &asked.request).await;
-        refused_beside_an_open_one(&mut wallet, &asked.request, &asked.obligation, attempt).await;
-        ends(&mut phone, waiting, other).await;
-        wallet.receive(None).await.unwrap();
-        let said = match other {
-            Other::Open => Resolution::Failed,
-            _ => Resolution::Done,
-        };
-        let resolved = resolve(&mut wallet, &asked.obligation, attempt, said).await;
-        assert!(resolved.is_ok(), "{other:?}: {resolved:?}");
-        assert_eq!(stage_of(&wallet, &attempt).await, Stage::Finished);
-        let shown = claim_shown(&mut wallet, &asked).await.0;
-        assert_eq!(
-            shown,
-            match other {
-                Other::Open => ClaimStatus::Attempting,
-                Other::NotPaid => ClaimStatus::Free,
-                Other::Paid => ClaimStatus::Settled,
-            }
-        );
-        assert_eq!(executions(&w), 1 + u64::from(other == Other::Paid));
+        closed_beside_the_phones(false, other).await;
     }
 }
 
-/// The same for a handoff a restore brought back, beside one of a phone added since.
 #[tokio::test]
 async fn test_unclaimed_attempt_restored_is_not_closed_as_paid_beside_an_open_one() {
-    for other in [Other::NotPaid, Other::Paid] {
-        let (w, mut wallet, _shop, request, first) = restored_handoff_without_a_claim(false).await;
-        let obligation = wallet.payments().await.unwrap()[0].obligation;
-        let mut phone = w.wallet("phone").await;
-        phone.receive(None).await.unwrap();
-        let waiting = waits_before_its_handoff(&mut phone, &request).await;
-        refused_beside_an_open_one(&mut wallet, &request, &obligation, first).await;
-        ends(&mut phone, waiting, other).await;
-        wallet.receive(None).await.unwrap();
-        let resolved = resolve(&mut wallet, &obligation, first, Resolution::Done).await;
-        assert!(resolved.is_ok(), "{other:?}: {resolved:?}");
-        assert_eq!(stage_of(&wallet, &first).await, Stage::Finished);
-        assert_eq!(status(&wallet, &request).await, RequestStatus::Paid);
-        assert_eq!(executions(&w), 1 + u64::from(other == Other::Paid));
+    for other in [Other::Open, Other::NotPaid, Other::Paid] {
+        closed_beside_the_phones(true, other).await;
     }
 }
 
