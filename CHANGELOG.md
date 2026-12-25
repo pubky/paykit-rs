@@ -12,6 +12,12 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   to 5). Nothing that existed changes.
 - `swap_fail_payment` answers `swap_resolved` also for a `disputed` reverse swap whose record
   shows its lockup, since the provider may have been paid.
+- New in the doubt of `Refusal::MayBePaid`: `PaymentDoubt::may_be_moved`, in the bindings
+  `PriorPaymentDoubt.may_be_moved`. The record of the payment, or of its recurring request, may
+  have been moved to the user's Homeserver with a payment in it (Paykit spec 6.1). Show it as
+  "may already be paid", as the other doubts, and pass the doubt back on the user's yes.
+- A Private Payment List older than 30 days whose record another own app deleted isn't paid from
+  until a newer list comes (Paykit spec 6.1).
 
 ## [0.2.0-rc8] - 2026-12-24
 
