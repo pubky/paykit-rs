@@ -1186,6 +1186,7 @@ async fn test_final_check_late_public_lookup_rechecks_the_selected_endpoint() {
                     Arc::clone(&w.clock),
                 )
                 .await;
+            payer.take_feed_as_read();
             let resumed = payer.resume_payments().await.unwrap();
             assert!(w.rail.all_executions().is_empty(), "{resumed:?}");
             assert!(
@@ -1467,6 +1468,7 @@ async fn test_final_check_repeat_retention_ending_during_the_lookup_not_paid() {
         &slow,
     )
     .await;
+    wallet.take_feed_as_read();
     let resumed = wallet.resume_payments().await.unwrap();
     assert!(
         matches!(resumed.as_slice(), [PayOutcome::Uncertain { .. }]),
@@ -1553,6 +1555,7 @@ async fn test_final_check_resume_late_equivocation_not_paid() {
     )
     .await;
     // A repeat may follow a handoff that paid: it stays "may be paid".
+    wallet.take_feed_as_read();
     let resumed = wallet.resume_payments().await.unwrap();
     assert!(
         matches!(resumed.as_slice(), [PayOutcome::Uncertain { .. }]),
@@ -1579,6 +1582,7 @@ async fn test_final_check_recovery_late_equivocation_not_paid() {
         &slow,
     )
     .await;
+    wallet.take_feed_as_read();
     let resumed = wallet.resume_payments().await.unwrap();
     assert!(
         matches!(resumed.as_slice(), [PayOutcome::Uncertain { .. }]),
@@ -2359,6 +2363,7 @@ async fn test_repeat_too_close_to_the_orphan_age_not_made() {
             Arc::clone(&w.clock),
         )
         .await;
+    wallet.take_feed_as_read();
     let resumed = wallet.resume_payments().await.unwrap();
     assert!(
         matches!(resumed.as_slice(), [PayOutcome::Uncertain { .. }]),
@@ -5617,6 +5622,7 @@ async fn test_handoff_window_repeat_past_the_payment_deadline_not_made() {
             Arc::clone(&w.clock),
         )
         .await;
+    wallet.take_feed_as_read();
     let resumed = wallet.resume_payments().await.unwrap();
     assert!(
         matches!(resumed.as_slice(), [PayOutcome::Uncertain { attempt_id: id, .. }] if *id == attempt_id),
@@ -6533,6 +6539,7 @@ async fn test_final_check_repeat_held_on_own_identity_keeps_a_shorter_deadline()
     w.clock.advance_ms(1_000);
     crate::public::publish(&w, shop_endpoint(), Some(t0 + 2 * DAY_MS));
     w.clock.set_ms(sooner + 1_000);
+    payer.take_feed_as_read();
     let resumed = payer.resume_payments().await.unwrap();
     assert_eq!(w.rail.pay_calls(&attempt_id), 1, "{resumed:?}");
     assert!(
@@ -6644,12 +6651,14 @@ async fn repeat_after_a_passed_deadline(during_the_write: bool) {
             crate::public::publish_app_at(&w, "shop", shop_endpoint(), now - 2_000, Some(sooner));
             sooner
         };
+        payer.take_feed_as_read();
         let resumed = payer.resume_payments().await.unwrap();
         assert_eq!(w.rail.pay_calls(&attempt_id), 1, "{resumed:?}");
         drop(payer);
         let mut payer = on_reads(&w, &store, app_id, &reads).await;
         w.clock.set_ms(sooner.max(now) + 1_000);
         crate::public::publish(&w, shop_endpoint(), Some(t0 + 2 * DAY_MS));
+        payer.take_feed_as_read();
         let resumed = payer.resume_payments().await.unwrap();
         assert_eq!(
             w.rail.pay_calls(&attempt_id),
