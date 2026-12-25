@@ -1421,7 +1421,9 @@ impl Paykit {
     }
 
     /// What the record at `record` allows, as its mark and view stand, writing nothing: for
-    /// the views.
+    /// the views, and for a check that follows one of [`Paykit::pause_at`] in the same step. It
+    /// takes no waiting report, which needs a write: what decides on the record alone asks
+    /// [`Paykit::pause_at`].
     pub(crate) async fn pause_seen(&self, record: &[u8; 32]) -> Result<Pause> {
         let (marked, view) = self.mark_and_view(record).await?;
         self.pause_with(record, &marked, view.as_ref()).await

@@ -2774,21 +2774,27 @@ impl Paykit {
     }
 
     /// Whether the record of `request`, as last read, settles an [`AnswerNotRecorded`] of it:
-    /// by what it shows ([`settles_unrecorded_answer`]), never on a copy that is divergent or
-    /// that a payment couldn't go by ([`Paykit::request_as_read`]), or by being gone. After a
-    /// provider loss another own app may still upload a record that is only absent: a delete
-    /// alone shows it gone then.
-    async fn answer_settled(&self, request: &RequestRef) -> Result<bool> {
+    /// by what it shows ([`settles_unrecorded_answer`]), never on a copy that a payment couldn't
+    /// go by ([`Paykit::request_as_read`]), or by being gone. A record that is divergent, or
+    /// paused since it was seen so, settles none either way: its upload may hold the request
+    /// still open (Paykit spec 6). After a provider loss another own app may still upload a
+    /// record that is only absent: a delete alone shows it gone then.
+    async fn answer_settled(&mut self, request: &RequestRef) -> Result<bool> {
         let target = request.record();
-        match self.request_as_read(&target).await? {
-            Fresh::Held(record) => Ok(settles_unrecorded_answer(&record)
-                && !self
-                    .pause_seen(&self.activity_key(&target)?)
-                    .await?
-                    .blocks_automatic()),
-            Fresh::Missing if self.lost_a_provider() => Ok(false),
-            Fresh::Missing | Fresh::Unreadable => self.request_gone(request).await,
+        let settled = match self.request_as_read(&target).await? {
+            Fresh::Held(record) => settles_unrecorded_answer(&record),
+            // Only an upload after a loss makes a record divergent (Dispatch spec 12.6).
+            Fresh::Missing | Fresh::Unreadable if !self.lost_a_provider() => {
+                return self.request_gone(request).await;
+            }
+            Fresh::Missing => false,
+            Fresh::Unreadable => self.request_gone(request).await?,
+        };
+        if !settled {
+            return Ok(false);
         }
+        let key = self.activity_key(&target)?;
+        Ok(!self.pause_at(&key).await?.blocks_automatic())
     }
 
     /// Whether the payer's records hold `request` no more: this app's copy, which lacks none
