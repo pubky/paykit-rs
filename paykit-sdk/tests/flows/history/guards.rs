@@ -48,20 +48,7 @@ async fn unwritten_stop_refuses_the_payment(by_payee: bool, stop: &str, refusal:
     let (w, _shop, mut wallet) = day_0().await;
     let sent = Sent::new(&w, "stopped", None);
     sent.comes_to(&w, &mut wallet).await;
-    if by_payee {
-        w.inject(
-            &w.bob,
-            "shop",
-            &w.alice,
-            &[wallet.app_id()],
-            "paykit.payment_request_cancellation",
-            vec![sent.request.request_hash],
-            serde_json::Map::new(),
-        );
-        read(&mut wallet).await;
-    } else {
-        wallet.reject_request(&sent.request, None).await.unwrap();
-    }
+    sent.stop(&w, &mut wallet, by_payee).await;
     let mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
     w.clock.advance_ms(MONTH_MS);
     let moved = sent.payer_record(&mover);

@@ -69,7 +69,7 @@ async fn held(app: &Paykit, target: &RecordTarget) -> SharedRecord {
 
 /// Another own app of `signer`'s deletes the record `app` holds at `natural`, and `app` reads
 /// the delete.
-async fn moved_away(
+pub(crate) async fn moved_away(
     signer: &TestSigner,
     app: &mut Paykit,
     collection: Collection,
@@ -79,7 +79,7 @@ async fn moved_away(
 }
 
 /// [`moved_away`], by the own app named `mover`, which the identity doesn't have yet.
-async fn moved_away_by(
+pub(crate) async fn moved_away_by(
     mover: &str,
     signer: &TestSigner,
     app: &mut Paykit,

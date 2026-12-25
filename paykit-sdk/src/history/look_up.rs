@@ -161,11 +161,11 @@ impl Paykit {
                 }
                 About::Pay(request, period) => {
                     if let Some((target, wanted)) = self.before_paying(request, *period).await? {
+                        // Also with nothing to read, which makes no request: what the app
+                        // has of the record already comes with the answer.
                         let files = self.app.look_up(&[wanted]).await?;
                         work.stage = Stage::Files(target);
-                        if !files.is_local() {
-                            return Ok(Some(HistoryStep(Step::Files(files))));
-                        }
+                        return Ok(Some(HistoryStep(Step::Files(files))));
                     }
                 }
             }

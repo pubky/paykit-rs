@@ -8,9 +8,7 @@ use crate::error::{
     SWAP_QUOTE_UNANSWERED,
 };
 use crate::relay::RelayClient;
-use crate::swap::{
-    lasts_no_longer, other_identity, quote_bounded, reconciling, refuse_blocked, runs_swap,
-};
+use crate::swap::{other_identity, reconciling, refuse_blocked, runs_swap, takes_quote};
 use crate::{NativeWallet, WalletError};
 use paykit_sdk::{Paykit, PaykitError, Refusal as PaykitRefusal, IDENTITY_GRACE_MS};
 use pubky_dispatch_client::app::{
@@ -661,14 +659,8 @@ impl NativeWallet {
             });
         }
         let quote: Quote = serde_json::from_value(body.clone()).map_err(|_| unusable())?;
-        let now_s = now / 1000;
         let created_at = checked.message.created_at_ms;
-        if quote.check_answers(rfq).is_err()
-            || !quote_bounded(&quote)
-            || quote.valid_until <= now_s
-            || created_at.abs_diff(now) > CLOCK_TOLERANCE_MS
-            || !lasts_no_longer(&quote, created_at)
-        {
+        if quote.check_answers(rfq).is_err() || !takes_quote(&quote, created_at, now) {
             return Err(unusable());
         }
         // The record keeps the frame as it came, which `swap.list` returns it as, but for its

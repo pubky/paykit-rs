@@ -7,20 +7,20 @@ use crate::error::{
     own_failure, SWAP_NOT_FUNDABLE, SWAP_QUOTE_USED, SWAP_RECORD_UNREADABLE, SWAP_RESOLVED,
 };
 use crate::swap::{
-    disputed, fresh, fresh_at, funding_deadline_ms, funding_evidence, later, other_identity,
-    quote_of, reconciling, refuse_blocked, refused_now, runs_swap, target, too_far_ahead,
-    write_record,
+    disputed, fresh_at, funding_deadline_ms, funding_evidence, has_record, later, other_identity,
+    quote_of, reconciling, refuse_blocked, refused_now, runs_swap, signed_quote, takes_quote,
+    target, write_record,
 };
 use crate::swap_requests::{deleted, may_lack, pair_doubted, trusted_record};
 use crate::{
-    fixed, Amount, BillingPeriod, NativeWallet, PaymentOptions, PaymentOutcome, PaymentResult,
-    RequestId, SwapWrite, WalletError,
+    fixed, Amount, BillingPeriod, NativeWallet, PaymentDecision, PaymentOptions, PaymentOutcome,
+    PaymentResult, RequestId, SwapWrite, WalletError,
 };
 use paykit_lib::{periods::PeriodRef, AttemptId, PaymentAmount};
 use paykit_sdk::{
     orphan_floor_s, CommitOutcome, HistoryWork, NotNowReason, PayOptions, PayOutcome, Paykit,
-    PaymentView, Rail, RailDeclaration, RequestRef, Stage, StagedAttempt, UnrequestedPayment,
-    PRE_HANDOFF_BUDGET_MS,
+    PaykitError, PaymentView, Rail, RailDeclaration, Refusal, RequestRef, Stage, StagedAttempt,
+    UnrequestedPayment, PRE_HANDOFF_BUDGET_MS,
 };
 use pubky_dispatch_client::app::{
     KeptBatchDrop, KeptBatchStatus, LocalWrite, RecordContent, SharedRecord,
@@ -190,16 +190,24 @@ impl NativeWallet {
     /// a crash, `payments` lists an attempt that still waits with `commit_pending`; one no
     /// commit was made for is ended with `swap_fail_payment`.
     ///
-    /// Refused as invalid input for a quote that doesn't read, isn't for this wallet or has
-    /// expired; with `dispatch_client_hold` while the wallet reconciles; with `swap_quote_used`
-    /// when a record for the quote exists, which may be of a commit whose answer was lost; with
-    /// `counterparty_blocked` for a provider the user blocked.
+    /// Refused as invalid input for a quote that doesn't read or isn't for this wallet, and for
+    /// one [`Self::swap_quote`] wouldn't answer: one that has ended, that lasts more than 300
+    /// seconds from its `created_at` or was signed more than 5 minutes from the service's time,
+    /// or whose timeout, confirmations or `fund_within_secs` are out of bounds
+    /// (`specs/swap/spec.md` Section 5); with `dispatch_client_hold` while the wallet
+    /// reconciles; with `swap_quote_used` when a record for the quote exists, which may be of a
+    /// commit whose answer was lost; with `counterparty_blocked` for a provider the user blocked.
+    ///
+    /// While an attempt opened for the request, or for the quote, still waits for its swap, an
+    /// ended quote isn't refused: `result` holds `payment_in_progress`, as for a repeat before
+    /// the quote ended, and `payments` lists the attempt.
     pub async fn swap_open_payment(
         &self,
         quote: String,
         payment: SwapPayment,
     ) -> Result<SwapOpening, WalletError> {
-        let quote = quote_of(&quote).ok_or_else(|| WalletError::invalid("quote"))?;
+        let quote = signed_quote(&quote).ok_or_else(|| WalletError::invalid("quote"))?;
+        let (quote, created_at) = quote;
         let payment = Opening::new(payment, &quote.body.to)?;
         let rail = self.rail();
         self.once_looked_up(payment.to_look_up(), move |app| {
@@ -221,18 +229,24 @@ impl NativeWallet {
                 }
                 refuse_blocked(app, &provider).await?;
                 // The read also verifies the service's time the horizon counts from.
-                if fresh(app, &target(&provider, &quote.body.quote_id)?)
-                    .await?
-                    .is_some_and(|held| !deleted(&held))
-                {
+                if has_record(app, &target(&provider, &quote.body.quote_id)?).await? {
                     return Err(own_failure(SWAP_QUOTE_USED));
                 }
                 let now_ms = service_time(app)?;
-                // The horizon counts from `valid_until`.
-                if now_ms >= quote.body.valid_until.saturating_mul(1000)
-                    || too_far_ahead(&quote.body, now_ms)
-                {
-                    return Err(WalletError::invalid("quote"));
+                // The horizon counts from `valid_until`, which this bounds.
+                if !takes_quote(&quote.body, created_at, now_ms) {
+                    // Only a new attempt needs a quote to take: one that waits keeps its answer.
+                    if !waits_already(app, &payment, &quote).await? {
+                        return Err(WalletError::invalid("quote"));
+                    }
+                    let error = PaykitError::from(Refusal::PaymentInProgress).into();
+                    return Ok(SwapOpening {
+                        result: PaymentResult {
+                            decision: PaymentDecision::Error { error },
+                            public_failures: Vec::new(),
+                        },
+                        attempt: None,
+                    });
                 }
                 let horizon = horizon_s(&quote.body, now_ms, &rail.declaration());
                 let opened = Arc::new(Mutex::new(None));
@@ -748,6 +762,32 @@ async fn payment(app: &Paykit, attempt: &AttemptId) -> Result<PaymentView, Walle
         .ok_or_else(|| WalletError::invalid("attempt_id"))
 }
 
+/// Whether an attempt waits for its swap already: one of the request or period `payment`
+/// names, or one opened for `quote`, which is all that names a payment without a request.
+async fn waits_already(
+    app: &Paykit,
+    payment: &Opening,
+    quote: &Chained<Quote>,
+) -> Result<bool, WalletError> {
+    let (payee, request, period, _) = payment.pays();
+    let hash = b64(&quote.hash);
+    for view in app.payments().await? {
+        if !view.commit_pending {
+            continue;
+        }
+        let same = request.is_some_and(|id| {
+            view.payee == *payee
+                && view.request_hash == Some(id.request_hash)
+                && view.billing_period.as_ref() == period
+        });
+        let linked = link_of(app, &view.attempt_id).await?;
+        if same || linked.is_some_and(|link| link.quote == hash) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn resolved(attempt: &AttemptId) -> PaymentOutcome {
     PaymentOutcome::Resolved {
         attempt_id: attempt.to_text(),
@@ -1100,14 +1140,19 @@ pub(crate) async fn commit_marker(
     if committed(app, &attempt).await?.is_some() {
         return Err(own_failure(SWAP_QUOTE_USED));
     }
-    let key = marker_key(&attempt);
+    Ok(Some(attempt))
+}
+
+/// Free the mark of an earlier batch the Dispatch refused, checked by [`commit_marker`]: the
+/// next one needs the place.
+pub(crate) async fn free_marker(app: &mut Paykit, attempt: &AttemptId) -> Result<(), WalletError> {
+    let key = marker_key(attempt);
     if app.app().protocol_get(PROTOCOL, &key).await?.is_some() {
-        // An earlier batch the Dispatch refused: the next one needs the place.
         app.app_mut()
             .protocol_commit(PROTOCOL, &[LocalWrite::Delete { key }])
             .await?;
     }
-    Ok(Some(attempt))
+    Ok(())
 }
 
 /// Fail an attempt that waits, `reason` proven.

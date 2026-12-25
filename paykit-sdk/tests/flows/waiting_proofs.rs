@@ -1517,10 +1517,8 @@ enum Stop {
 fn shape(read: &Result<paykit_sdk::ReceiveSummary, paykit_sdk::PaykitError>) -> String {
     match read {
         Ok(summary) => format!(
-            "ok stopped={} gone={} refused={}",
-            summary.report.stopped,
-            summary.account_gone,
-            summary.certificate_refused.is_some()
+            "ok stopped={} gone={}",
+            summary.report.stopped, summary.account_gone
         ),
         Err(error) => format!(
             "err {:?} {:?}",

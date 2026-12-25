@@ -208,7 +208,7 @@ async fn silent_dispatches_hold_up_no_call(world: &World, count: usize) -> TestR
         assert_eq!(soon(wallet.payments()).await?.len(), paid + 1);
         soon(wallet.resume_payments()).await?;
         let sent = soon(ask(&wallet, peer, route)).await??;
-        assert!(matches!(sent.delivery, MessageDelivery::Accepted { .. }));
+        soon(delivered(&wallet, sent.msg_id)).await?;
         received(&mut payer, "paykit.payment_request", 1).await?;
 
         assert!(!flushing.is_finished());
@@ -310,7 +310,7 @@ async fn gone_contacts_end_a_flush(world: &World) -> TestResult {
             if (cancelled, route, asked) == (false, 0, 32) {
                 let began = world.now_ms();
                 let sent = soon(ask(&wallet, peer, "meanwhile")).await??;
-                assert!(matches!(sent.delivery, MessageDelivery::Accepted { .. }));
+                soon(delivered(&wallet, sent.msg_id)).await?;
                 soon(wallet.publish_list_to(peer.into(), list("lno1peer"))).await?;
                 let _going_on = flush(&wallet);
                 received(&mut payer, "paykit.private_payment_list", 1).await?;
