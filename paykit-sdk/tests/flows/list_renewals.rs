@@ -1216,3 +1216,37 @@ async fn test_list_renewals_refuse_an_unresolved_publication_key_that_names_none
     let error = shop.receive(None).await.unwrap_err();
     assert!(crate::local_state::corrupt(&error), "{error:?}");
 }
+
+#[tokio::test]
+async fn test_list_renewals_refuse_an_unresolved_publication_to_the_own_identity() {
+    // No list goes to the own identity, so the key of an unresolved one that names it is a
+    // corrupt store. The same key naming another identity stops nothing (Paykit spec 8.4.1).
+    for own in [true, false] {
+        let w = World::new();
+        let mut shop = w.shop().await;
+        let payer = w.alice_id();
+        shop.app_mut().invite(&payer).await.unwrap();
+        shop.publish_list_to(payer, offered("lno1offer"))
+            .await
+            .unwrap();
+        shop.receive(None).await.unwrap();
+        let recipient = if own { w.bob_id() } else { w.carol_id() };
+        let b64 = pubky_dispatch_core::enc::b64;
+        let key = format!("lp/{}/{:020}/{}", b64(&recipient), 1, b64(&[7; 32]));
+        let put = pubky_dispatch_client::app::LocalWrite::Put {
+            key: key.into_bytes(),
+            value: vec![7; 16],
+        };
+        shop.app_mut()
+            .protocol_commit("paykit", &[put])
+            .await
+            .unwrap();
+        let read = shop.receive(None).await;
+        if own {
+            let error = read.unwrap_err();
+            assert!(crate::local_state::corrupt(&error), "{error:?}");
+        } else {
+            read.unwrap();
+        }
+    }
+}

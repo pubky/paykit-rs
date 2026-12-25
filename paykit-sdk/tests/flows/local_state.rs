@@ -1738,6 +1738,32 @@ async fn test_local_state_unreadable_held_list_stops_only_its_own_records_list()
 }
 
 #[tokio::test]
+async fn test_local_state_held_list_key_that_names_no_record_stops_a_payment_by_list() {
+    // A held list lies under a key that lost its end. It may replace any list, the shop's
+    // among them, so no list is paid to until it is gone (Paykit wire 5.4).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    w.list_to_alice(&mut shop, &[wallet.app_id()], list_version(1, 1))
+        .await;
+    wallet.receive(None).await.unwrap();
+    let record = wallet
+        .app()
+        .record_key(&lists_of(&w, &shop.app_id()))
+        .unwrap();
+    let cut = format!("lh/{}", &b64(&record)[..20]);
+    put(&mut wallet, &cut, &json!("damaged")).await;
+    let payment = || UnrequestedPayment::new(w.bob_id(), crate::common::btc("1"));
+    let refused = wallet.pay_without_request(payment()).await.outcome;
+    let refused = refused.unwrap_err();
+    assert!(corrupt(&refused), "{refused:?}");
+    assert!(w.rail.all_executions().is_empty());
+    delete(&mut wallet, &cut).await;
+    let paid = wallet.pay_without_request(payment()).await.outcome.unwrap();
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+}
+
+#[tokio::test]
 async fn test_local_state_list_held_over_a_divergent_record_refused_as_divergent() {
     // A newer list of bob's is held over his payment_lists record, which is divergent: the
     // held list waits for the user to confirm the record, so the payment is refused naming

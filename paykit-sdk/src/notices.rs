@@ -1528,7 +1528,7 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// A store failure, including a corrupt store if a key doesn't decode.
+    /// A store failure, including a corrupt store if a key names nothing.
     pub(crate) async fn held_without_pay_notices(&self) -> Result<Vec<AttemptId>> {
         let kept = self
             .local_scan_or_damaged::<KeptNotice>(key::NOTICES)

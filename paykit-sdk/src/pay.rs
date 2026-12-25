@@ -6289,7 +6289,8 @@ impl Paykit {
         // pause counts.
         let mut paused_held: Vec<([u8; 16], ListVersion, [u8; 32])> = Vec::new();
         // A held list that doesn't read may replace the list of the record it is held over:
-        // that list isn't paid to below, and no other payee's payment stops. One kept under
+        // that list isn't paid to below, and no other payee's payment stops. A key that names
+        // no record could be any list's, so nothing is paid by list over it. One kept under
         // another record's key gives no hint: placing it reports it (Paykit wire 5.4).
         let mut held_unread: Vec<String> = Vec::new();
         for (rest, kept) in self
