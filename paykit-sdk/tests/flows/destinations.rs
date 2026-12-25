@@ -353,22 +353,28 @@ async fn test_destinations_check_after_the_attempt_writes_failed_and_says_so() {
         std::sync::Arc::clone(&w.homeserver),
         std::sync::Arc::clone(&w.clock),
     ));
-    let mut wallet = w
-        .load_with_homeserver(
-            &w.alice,
-            std::sync::Arc::clone(&base),
-            app_id,
-            std::sync::Arc::clone(&reads)
-                as std::sync::Arc<dyn pubky_dispatch_client::app::HomeserverReader>,
-        )
-        .await;
+    let slow = std::sync::Arc::new(crate::common::SlowOps::new(std::sync::Arc::clone(
+        &w.router,
+    )));
+    let mut env = w.env(&w.alice, base);
+    env.transport = std::sync::Arc::clone(&slow)
+        as std::sync::Arc<dyn pubky_dispatch_client::transport::Transport>;
+    env.homeserver = std::sync::Arc::clone(&reads)
+        as std::sync::Arc<dyn pubky_dispatch_client::app::HomeserverReader>;
+    let mut wallet = paykit_sdk::Paykit::load(
+        env,
+        paykit_sdk::PaykitConfig::default(),
+        app_id,
+        std::sync::Arc::clone(&w.rail) as std::sync::Arc<dyn paykit_sdk::Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
     wallet.receive(None).await.unwrap();
-    // The payer's copy of bob's identity.json is old: the check before the attempt reads it
-    // again, and that read takes 61 s. The own identity.json, confirmed just before it, is
-    // then too old at the check after the attempt, and reading it again fails.
-    w.clock.advance_ms(11 * 60_000);
+    // The answer to the attempt takes 61 s. The own identity.json, confirmed beside the claim,
+    // is then too old at the check after the attempt, and reading it again fails.
+    slow.delay_next(std::sync::Arc::clone(&w.clock), 61_000);
     reads.then(w.alice_id(), 0, false);
-    reads.then(w.bob_id(), 61_000, false);
     reads.then(w.alice_id(), 0, true);
     let refused = wallet
         .pay_request(&request, PayOptions::default())
@@ -1396,14 +1402,20 @@ pub(crate) async fn list_requests_sent(
 
 /// Whether `shop` receives a `paykit.private_payment_list_request` at its next read.
 pub(crate) async fn asked_for_a_list(shop: &mut paykit_sdk::Paykit) -> bool {
+    list_requests_taken(shop).await > 0
+}
+
+/// How many list requests `shop` receives at its next read.
+pub(crate) async fn list_requests_taken(shop: &mut paykit_sdk::Paykit) -> usize {
     let got = shop.receive(None).await.unwrap();
-    got.report.events.iter().any(|e| {
+    let asks = got.report.events.iter().filter(|e| {
         matches!(
             e,
             pubky_dispatch_client::app::AppEvent::MessageReceived { kind, .. }
                 if kind == "paykit.private_payment_list_request"
         )
-    })
+    });
+    asks.count()
 }
 
 #[tokio::test]

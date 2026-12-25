@@ -43,7 +43,7 @@ fn refused<T>(result: Result<T, WalletError>, case: &str, code: &str) -> TestRes
 
 pub(super) async fn receive(wallet: &NativeWallet, generation: u64) -> TestResult {
     for _ in 0..12 {
-        let page = wallet.receive().await?;
+        let page = wallet.receive_and_look_up().await?;
         if page.generation >= generation
             && !page.stopped
             && !page.more
@@ -61,7 +61,7 @@ pub(super) async fn finish(wallet: &NativeWallet) -> TestResult {
         match wallet.finish_reconciliation().await? {
             ReconciliationFinish::Done { .. } => return Ok(()),
             ReconciliationFinish::Later => {
-                wallet.receive().await?;
+                wallet.receive_and_look_up().await?;
             }
         }
     }
@@ -651,7 +651,7 @@ async fn late_answer_after_restore(world: &World, in_flight: bool) -> TestResult
     else {
         return Err("expected the payment pending past the wallet's wait".into());
     };
-    let flights = crate::flights::Flights::process();
+    let flights = &account.flights;
     flights.set_in_flight(&attempt_id, in_flight);
     let backup = wallet.backup().await?;
     wallet.shutdown().await?;
@@ -719,7 +719,7 @@ async fn another_copy_took_over(world: &World) -> TestResult {
     assert_eq!(copy.paused().await?, None);
 
     assert_eq!(wallet.paused().await?, None);
-    assert!(wallet.receive().await?.stopped);
+    assert!(wallet.receive_and_look_up().await?.stopped);
     let pause = wallet
         .paused()
         .await?
@@ -728,7 +728,7 @@ async fn another_copy_took_over(world: &World) -> TestResult {
     let wallet = host.load(id.clone()).await?;
     assert_eq!(wallet.paused().await?, Some(pause));
     for refused in [
-        wallet.receive().await.err(),
+        wallet.receive_and_look_up().await.err(),
         wallet.backup().await.err(),
         wallet.flush().await.err(),
     ] {
@@ -813,7 +813,7 @@ async fn late_failed_answer(world: &World, running_history: bool, charged: bool)
     else {
         return Err("expected the payment pending past the wallet's wait".into());
     };
-    let flights = crate::flights::Flights::process();
+    let flights = &account.flights;
     if running_history {
         // Past the in-flight window: the host's own lookup answers, and shows it running.
         flights.set_in_flight(&attempt_id, false);
@@ -946,7 +946,7 @@ async fn late_paid_for_a_closed_maker(world: &World) -> TestResult {
     .await?;
     signer.claim_delivered(&approval.request).await?;
     // The maker's `pay` answers late: paid. Its wallet is closed, so the answer stays kept.
-    let flights = crate::flights::Flights::process();
+    let flights = &account.flights;
     let maker: crate::flights::AppId = crate::fixed(id, "app id")?;
     account.park.store(false, Ordering::SeqCst);
     account.finish.notify_one();

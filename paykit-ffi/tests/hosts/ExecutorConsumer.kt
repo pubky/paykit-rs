@@ -69,9 +69,9 @@ internal suspend fun checkExecutor(fixture: CheckoutFixture, wallet: NativeWalle
         val secret = ByteArray(32) { 9 }
         val scopes = WalletScopes(pay = true, allowance = true, allowanceExecute = true, manageContacts = true)
         WalletEnrollment(store).use { owner ->
-            val info = owner.beginEnrollment(reference)
+            val info = owner.beginEnrollment(reference, scopes)
             val original = owner.prepareEnrollment(reference, "wallet.example", ByteArray(32) { 8 },
-                info.appRecordPath + ":rw", secret, scopes)
+                info.capabilities, secret, scopes)
             owner.acceptApproval(reference, checkout.identity(), checkout.approve(original.signedRequest, secret))
         }
         checkout.host().use { host ->

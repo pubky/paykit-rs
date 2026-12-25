@@ -256,24 +256,25 @@ impl Paykit {
     /// records are listed and their scope keys held, and nothing stops the app (Paykit
     /// spec 7.2, Dispatch spec 12.4). It is asked only after a read Paykit made, once that
     /// read's stops were placed, so another protocol's read never decides a Paykit message;
-    /// what that read can't yet show waits: more pages, a listing owed by Paykit's marks, a
-    /// scope key not held. The client reports more work while it owes a listing by its own
+    /// what that read can't yet show waits: more pages, a message whose sender is still to be
+    /// asked ([`Paykit::senders_all_asked`]), a listing owed by Paykit's marks, a scope key not
+    /// held. The client reports more work while it owes a listing by its own
     /// measure, such as an upload over its record marks, so `more` covers that one.
     pub(crate) fn held_decisions_open(&self, report: &ReceiveReport, listing: &Listing) -> bool {
         !report.stopped
-            && self.certificate_refused().is_none()
             && self.app.recovery_required().is_none()
             && self.app.alarm().is_none()
             && !report.more
+            && self.senders_all_asked()
             && listing.unlisted(self.app.cert()).is_none()
             && self.holds_scope_keys()
     }
 
     /// Give up each held Paykit message past its deadline, telling the host, whatever the
     /// gate: the deadline doesn't wait for Paykit's first read. One past the 30 days from
-    /// its `created_at` is withdrawn (`within_window`); the client gives up one
-    /// past its own replay deadline at a flush. A non-stop error makes the step best
-    /// effort, tried again at the next call; a stop of the wallet is returned, typed.
+    /// its `created_at` is withdrawn (`within_window`), and the client gives up one past its
+    /// own replay deadline. Local. A non-stop error makes the step best effort, tried again at
+    /// the next call; a stop of the wallet is returned, typed.
     pub(crate) async fn give_up_expired_held(&mut self) -> Result<()> {
         let queued = match on_heap(|| self.carried_lists_owed()).await {
             Ok(Some(queued)) => queued,
@@ -303,21 +304,6 @@ impl Paykit {
         if let Err(error) = listed {
             crate::pay::unless_stop(error)?;
         }
-        // The flush of a held message goes through the client's send path, where an answer of
-        // the own Dispatch can take a renewed certificate, under which the client signs the
-        // app record (Dispatch spec 3.2, 4.2). A held message isn't sent, but every call into
-        // that path comes after the telling, so no change there can sign the app record
-        // around it. So a change of it held aside is told first
-        // (`Paykit::held_change_settled_before_read`), and while it can't be, no held message
-        // is flushed in this pass: those past their window are still withdrawn, which is
-        // local, and the others are flushed by the pass after the telling; the outbox flush of
-        // `send_outbox` that follows this step doesn't wait for it, one of the sends Paykit
-        // doesn't gate (Paykit spec 4, "Changes saved and not yet signed"). The telling's
-        // error isn't returned here: the gate before a receive's read returns it, and an
-        // outbox flush's own result stays.
-        let told = Box::pin(self.held_change_settled_before_read())
-            .await
-            .is_ok();
         let mut ended = false;
         for q in queued
             .iter()
@@ -333,21 +319,13 @@ impl Paykit {
                 .get(&q.msg_id)
                 .and_then(Option::as_ref)
                 .is_some_and(|original| !within_window(original, self.service_time()));
-            // A held message isn't tried: the flush only gives it up once it is too old. A
-            // stopped client gives up nothing, and delivers nothing, until it can act.
+            // Both are local. A stopped client gives up nothing until it can act.
             let given_up = if past {
                 // Its window ended it, not evidence: a pending notice of an earlier pass
                 // stands, and is shown once the message is gone (`show_pending_stops`).
                 self.app.withdraw_message(BACKUP_NAME, &q.msg_id).await
-            } else if told {
-                self.app.flush_message(&q.msg_id).await.map(|delivery| {
-                    !matches!(
-                        delivery,
-                        Some(pubky_dispatch_client::app::Delivery::Queued { .. })
-                    )
-                })
             } else {
-                Ok(false)
+                self.given_up_if_too_old(&q.msg_id).await
             };
             match given_up {
                 Ok(gone) => ended |= gone,
@@ -365,6 +343,17 @@ impl Paykit {
             }
         }
         Ok(())
+    }
+
+    /// Have the client give the held message `msg_id` up if it is past its own replay
+    /// deadline. Whether its delivery ended.
+    async fn given_up_if_too_old(
+        &mut self,
+        msg_id: &str,
+    ) -> std::result::Result<bool, pubky_dispatch_client::app::AppError> {
+        // Held, it isn't noted to be sent.
+        self.app.flush_message_apart(msg_id).await?;
+        Ok(self.app.outbox_delivery(msg_id).await?.is_none())
     }
 
     /// Record what each carried list owes before anything can expire it: its recipient's
@@ -902,8 +891,8 @@ impl Paykit {
     /// counterparties): seen divergent and not confirmed since, or with messages kept over
     /// it still to be written, it waits. Once its user confirmed it, the view the user
     /// confirmed is decided on, divergent or not.
-    pub(crate) async fn held_record_paused(&self, key: &[u8; 32]) -> Result<bool> {
-        let pause = self.pause_seen(key).await?;
+    pub(crate) async fn held_record_paused(&mut self, key: &[u8; 32]) -> Result<bool> {
+        let pause = self.pause_at(key).await?;
         Ok(pause.paused || pause.writes_waiting)
     }
 
@@ -1037,7 +1026,7 @@ mod tests {
                     .dispatch()
                     .send_plaintext(bob, cert, message.plaintext(), &[app.app_id()])
                     .unwrap_or_else(|e| panic!("{prefix} delivery: {e}"));
-                Box::pin(app.app_mut().receive(None))
+                Box::pin(app.app_mut().receive_and_look_up(None))
                     .await
                     .unwrap_or_else(|e| panic!("{prefix} receive: {e}"));
                 seq

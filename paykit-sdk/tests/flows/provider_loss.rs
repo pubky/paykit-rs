@@ -8,7 +8,9 @@ mod credit;
 mod floor_rewrite;
 mod gone_claims;
 mod held_list;
+mod list_requests;
 mod notice;
+mod settled_mark;
 mod unseen_divergence;
 
 use std::sync::Arc;
@@ -302,6 +304,72 @@ async fn competing_activity_writes(
     CompetingWrites { records, applied }
 }
 
+/// Alice's app `seller`, called `name`, credits `record` by hand, but the write never reaches
+/// her Dispatch, which is then lost. The seller uploads the signed write to the next one with
+/// nothing that proves its version.
+pub(crate) async fn receipt_recovered_without_a_proof(
+    w: &World,
+    seller: &mut Paykit,
+    name: &str,
+    record: &[u8; 32],
+) {
+    use pubky_dispatch_client::client::answers::{RecoveryUpload, UploadedOp};
+    use pubky_dispatch_client::client::{Credentials, DispatchClient};
+    use pubky_dispatch_client::testing::Fault;
+    use pubky_dispatch_core::ops::{Entry, OpKind, OpsRequest, SignedOp};
+    w.alice.dispatch().fail_next(Fault::Unreachable {
+        path: "/ops".into(),
+        after: 0,
+    });
+    let credit = crate::credit_once::all_confirmed();
+    seller
+        .confirm_payment_with(record, credit)
+        .await
+        .unwrap_err();
+    let missed = w.alice.dispatch().unreached_bodies().pop().unwrap();
+    let cert = seller.app().cert().clone();
+    let op = OpsRequest::parse(&missed)
+        .unwrap()
+        .entries
+        .into_iter()
+        .find_map(|entry| {
+            let Entry::Signed(op) = entry else {
+                return None;
+            };
+            let verified = SignedOp::verify_with_cert(&op, &cert, &w.alice_id()).unwrap();
+            matches!(&verified.body().kind, OpKind::RecordPut(write) if write.key == *record)
+                .then_some(op)
+        })
+        .unwrap();
+    let lost = seller.app().own_identity().signed().clone();
+    let next = declare_loss_of(w, ALICE_ORIGIN, NEXT_SECRET);
+    seller.app_mut().refresh_identity().await.unwrap();
+    seller.app_mut().follow_provider().await.unwrap();
+    let client = DispatchClient::new(
+        DISPATCH_ORIGIN,
+        w.alice_id(),
+        Credentials::App {
+            identity: w.alice_id(),
+            keys: w.alice.identity().app_keys(name),
+            cert: cert.clone(),
+        },
+        Some(next.service_key()),
+        w.router.clone(),
+        w.clock.clone(),
+    )
+    .unwrap();
+    let upload = RecoveryUpload {
+        lost_identity: Some(lost),
+        records: vec![UploadedOp {
+            op,
+            cert: cert.signed().clone(),
+            proof: None,
+        }],
+        ..Default::default()
+    };
+    client.recovery_upload(&upload, true).await.unwrap();
+}
+
 async fn recover_competing_writes(
     w: &World,
     wallet: &mut Paykit,
@@ -362,7 +430,7 @@ async fn test_provider_loss_activity_with_another_write_at_its_version_survives_
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     // The receive step has opened the one-time request and queued its floor check.
     // The host has not yet run the SDK pass that acts on that obligation.
-    wallet.app_mut().receive(None).await.unwrap();
+    wallet.app_mut().receive_and_look_up(None).await.unwrap();
     let owed_floor = wallet.app().protocol_scan("paykit", b"fo/").await.unwrap();
     assert_eq!(owed_floor.len(), 1);
     let target = request_target(&request);
@@ -998,7 +1066,7 @@ async fn test_provider_loss_disputed_subscription_classifies_replies_by_its_sign
                 .msg_id;
             next.send_plaintext(w.carol_id(), guest.app().cert(), &reply, &[shop.app_id()])
                 .unwrap();
-            let read = shop.app_mut().receive(None).await.unwrap();
+            let read = shop.app_mut().receive_and_look_up(None).await.unwrap();
             let kept = shop.app().protocol_scan("paykit", b"pr/").await.unwrap();
             assert_eq!(
                 kept.iter().any(|(key, _)| key.ends_with(id.as_bytes())),
@@ -1415,7 +1483,7 @@ async fn test_provider_loss_kept_and_stored_details_wait_for_each_disputed_recor
             .msg_id;
         next.send_plaintext(w.bob_id(), shop.app().cert(), &message, &[wallet.app_id()])
             .unwrap();
-        wallet.app_mut().receive(None).await.unwrap();
+        wallet.app_mut().receive_and_look_up(None).await.unwrap();
         // The details wait for the user's confirmation of the divergent record, held on the
         // feed, never written into the period record (Paykit spec 6); the notices below show
         // they are given up, not dropped, once they are 30 days old.
@@ -1469,6 +1537,7 @@ async fn test_provider_loss_kept_and_stored_details_wait_for_each_disputed_recor
         // The January record no longer takes these details. While its write is
         // disputed the original entries still have to be given up with their IDs.
         w.clock.advance_ms(paykit_sdk::KEPT_MESSAGE_MS);
+        crate::common::look_up(&mut wallet, w.bob_id()).await;
         wallet.receive(None).await.unwrap();
         let notices = wallet.notices().await.unwrap();
         for msg_id in [&parked, &id] {
@@ -1839,7 +1908,7 @@ async fn sale_status(shop: &Paykit, record: &[u8; 32]) -> paykit_sdk::PayeeStatu
 }
 
 /// Every payment the method carried out, repeats included.
-fn executions(w: &World) -> u64 {
+pub(crate) fn executions(w: &World) -> u64 {
     w.rail.all_executions().values().sum()
 }
 
@@ -1996,7 +2065,7 @@ async fn test_provider_loss_automatic_payment_of_an_obligation_from_before_is_re
 
 /// Alice's wallet restored from `backup` on a store of its own, the device the backup came
 /// from gone.
-async fn restored(w: &World, backup: &PaykitBackup) -> Paykit {
+pub(crate) async fn restored(w: &World, backup: &PaykitBackup) -> Paykit {
     Paykit::restore(
         w.env(&w.alice, store()),
         PaykitConfig::default(),
@@ -4064,6 +4133,16 @@ async fn loss_with_an_owed_deny_entry_after(
     w: &World,
     interrupted: bool,
 ) -> (Paykit, Paykit, RequestRef) {
+    let phone = paykit_sdk::AppScopes::new().pay().build().unwrap();
+    loss_with_an_owed_deny_entry_for(w, interrupted, phone).await
+}
+
+/// [`loss_with_an_owed_deny_entry_after`], the phone approved for `phone`.
+async fn loss_with_an_owed_deny_entry_for(
+    w: &World,
+    interrupted: bool,
+    phone: paykit_sdk::RequestedScopes,
+) -> (Paykit, Paykit, RequestRef) {
     let mut wallet = w
         .join(
             &w.alice,
@@ -4075,13 +4154,7 @@ async fn loss_with_an_owed_deny_entry_after(
                 .unwrap(),
         )
         .await;
-    let mut phone = w
-        .join(
-            &w.alice,
-            "phone",
-            paykit_sdk::AppScopes::new().pay().build().unwrap(),
-        )
-        .await;
+    let mut phone = w.join(&w.alice, "phone", phone).await;
     wallet.app_mut().invite(&w.bob_id()).await.unwrap();
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
@@ -4248,6 +4321,28 @@ async fn test_provider_loss_unblock_with_lists_read_alone_raises_the_floor_first
         "{owed:?}"
     );
     assert!(block_floor(&phone).await >= before && before.is_some());
+}
+
+#[tokio::test]
+async fn test_provider_loss_unblock_refused_under_another_protocols_lists_manage() {
+    // The phone holds `lists.manage`, as another protocol's scope brings it, and no
+    // `paykit_manage_contacts`: the client would remove bob's entry at the service instead of
+    // leaving it out of the upload, which Paykit may not ask for (Paykit spec 3.2).
+    use pubky_dispatch_core::scopes::Permission;
+    let w = World::new();
+    let mut scopes = paykit_sdk::AppScopes::new().pay().build().unwrap();
+    assert!(!scopes.permissions.contains(&Permission::ListsManage));
+    scopes.permissions = Permission::ALL.to_vec();
+    let (_wallet, mut phone, _request) = loss_with_an_owed_deny_entry_for(&w, false, scopes).await;
+    let refused = phone.unblock(&w.bob_id()).await.unwrap_err();
+    assert!(
+        matches!(refused.refusal(), Some(Refusal::ScopeMissing(scope))
+            if scope == "paykit_manage_contacts"),
+        "{refused:?}"
+    );
+    assert_lists_step_owes_bob(&w, &phone).await;
+    let (copy, _) = deny_copy(&phone).await;
+    assert!(copy.contains(&w.bob_id()), "{copy:?}");
 }
 
 #[tokio::test]
@@ -4726,7 +4821,7 @@ async fn test_provider_loss_statement_never_carried_to_a_loss_only_recorded() {
             "paykit",
             &[pubky_dispatch_client::app::LocalWrite::Put {
                 key: b"rl".to_vec(),
-                value: br#"{"v":9,"d":3}"#.to_vec(),
+                value: br#"{"v":10,"d":3}"#.to_vec(),
             }],
         )
         .await

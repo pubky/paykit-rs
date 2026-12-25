@@ -79,6 +79,109 @@ async fn test_unrequested_payment_paid_proven_and_receipted() {
     assert_eq!(shop.payee_activity().await.unwrap().len(), 2);
 }
 
+/// The transfer a refusal of `wallet`'s payment of `value` to bob's Lightning endpoint shows.
+async fn transfer_shown(w: &World, wallet: &mut Paykit, value: &str) -> paykit_sdk::TransferQuote {
+    let refused = wallet
+        .pay_without_request(to_bob(w, value, "btc-lightning-bolt12"))
+        .await
+        .outcome
+        .unwrap_err();
+    let Some(Refusal::Transfer { quote, .. }) = refused.refusal() else {
+        panic!("{refused:?}");
+    };
+    (**quote).clone()
+}
+
+/// The amounts `app`'s one payment without a request states: its record's, and its stored
+/// proof's.
+async fn stated_amounts(app: &Paykit) -> (serde_json::Value, serde_json::Value) {
+    let records = app.app().records_of("paykit.payer_activity").await.unwrap();
+    let [record] = records.as_slice() else {
+        panic!("one payment");
+    };
+    let value: serde_json::Value = serde_json::from_slice(record.content.value().unwrap()).unwrap();
+    let proof =
+        pubky_dispatch_core::enc::unb64(value["proof"]["plaintext"]["json"].as_str().unwrap());
+    let proof: serde_json::Value = serde_json::from_slice(&proof.unwrap()).unwrap();
+    (
+        value["unrequested"]["amount"].clone(),
+        proof["body"]["amount"].clone(),
+    )
+}
+
+#[tokio::test]
+async fn test_unrequested_confirmed_transfer_is_the_amount_proven_and_receipted() {
+    // The user enters 0.001 btc, bob's endpoint fixes 0.0012, and the user confirms that
+    // transfer. The payment's record and its proof state the 0.0012 that moved, so bob's
+    // method confirms the payment and its receipt comes back, also when the method's answer
+    // was lost and its history showed the payment later (Paykit wire 4.10, 5.3).
+    for answered in [true, false] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        let fixed = lightning("lno1fixed?amount=0.0012");
+        w.list_to_alice_with(&mut shop, &[wallet.app_id()], list_version(1, 1), fixed)
+            .await;
+        wallet.receive(None).await.unwrap();
+        let quote = transfer_shown(&w, &mut wallet, "0.001").await;
+        assert_eq!(quote.amount, btc("0.001"));
+        assert_eq!(quote.transfer.amount, Some(btc("0.0012")));
+        if !answered {
+            w.rail.next(paykit_sdk::rail::Behaviour::LoseAnswer);
+        }
+        let mut confirmed = to_bob(&w, "0.001", "btc-lightning-bolt12");
+        confirmed.options = confirmed.options.with_transfer_confirmed(quote);
+        let outcome = wallet.pay_without_request(confirmed).await.outcome.unwrap();
+        if !answered {
+            assert!(matches!(outcome, PayOutcome::Pending { .. }), "{outcome:?}");
+            wallet.resume_payments().await.unwrap();
+        }
+        let paid = wallet.payments().await.unwrap().remove(0);
+        assert_eq!(paid.stage, paykit_sdk::Stage::Finished);
+        assert_eq!(paid.amount, btc("0.001"));
+        assert_eq!(paid.paid, Some(btc("0.0012")));
+        assert_eq!(w.rail.paid_amount(&paid.attempt_id), paid.paid);
+        let stated = serde_json::json!({ "value": "0.0012", "asset": "btc" });
+        assert_eq!(
+            stated_amounts(&wallet).await,
+            (stated.clone(), stated),
+            "answered: {answered}"
+        );
+
+        wallet.flush().await.unwrap();
+        shop.receive(None).await.unwrap();
+        shop.receive(None).await.unwrap();
+        let sale = shop.payee_activity().await.unwrap()[0].clone();
+        assert_eq!(sale.amount, Some(btc("0.0012")));
+        assert!(shop.confirm_payment(&sale.record).await.unwrap().is_some());
+        wallet.receive(None).await.unwrap();
+        assert!(wallet.payments().await.unwrap()[0].receipt.is_some());
+    }
+}
+
+#[tokio::test]
+async fn test_unrequested_transfer_of_unknown_amount_states_the_amount_asked() {
+    // The method can't tell what bob's endpoint transfers, and the user pays it anyway: the
+    // record and the proof state the amount the method was asked for (Paykit spec 7.2 step 1,
+    // wire 4.10).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let unknown = lightning("lno1fixed?amount=unknown");
+    w.list_to_alice_with(&mut shop, &[wallet.app_id()], list_version(1, 1), unknown)
+        .await;
+    wallet.receive(None).await.unwrap();
+    let quote = transfer_shown(&w, &mut wallet, "0.001").await;
+    assert_eq!(quote.transfer.amount, None);
+    let mut confirmed = to_bob(&w, "0.001", "btc-lightning-bolt12");
+    confirmed.options = confirmed.options.with_transfer_confirmed(quote);
+    let outcome = wallet.pay_without_request(confirmed).await.outcome.unwrap();
+    assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
+    assert_eq!(wallet.payments().await.unwrap()[0].paid, None);
+    let stated = serde_json::json!({ "value": "0.001", "asset": "btc" });
+    assert_eq!(stated_amounts(&wallet).await, (stated.clone(), stated));
+}
+
 #[tokio::test]
 async fn test_unrequested_single_use_endpoint_used_once() {
     let w = World::new();
@@ -1419,6 +1522,92 @@ async fn test_unrequested_reusable_endpoint_of_a_version_used_elsewhere_not_paid
     assert_eq!(w.rail.all_executions().len(), 1);
 }
 
+#[tokio::test]
+async fn test_unrequested_list_read_again_once_its_version_check_fails() {
+    // The wallet pays the list's single-use endpoint, which consumes the version, while the
+    // phone still holds the list unmarked. The phone's payment fails the list record's
+    // version check and reads the record again, so its next try finds the list used up and
+    // asks for a newer one, with no sync between (Paykit spec 7.2 step 1).
+    for id in ["btc-bitcoin-p2wpkh", "btc-lightning-bolt12"] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut phone = w.wallet("phone").await;
+        let mut shop = w.shop().await;
+        let apps = [wallet.app_id(), phone.app_id()];
+        w.list_to_alice(&mut shop, &apps, list_version(1, 1)).await;
+        wallet.receive(None).await.unwrap();
+        phone.receive(None).await.unwrap();
+        let paid = wallet
+            .pay_without_request(to_bob(&w, "0.0015", "btc-bitcoin-p2wpkh"))
+            .await
+            .outcome
+            .unwrap();
+        assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+
+        let raced = phone.pay_without_request(to_bob(&w, "0.0015", id)).await;
+        let raced = raced.outcome.unwrap_err();
+        assert!(
+            matches!(raced, paykit_sdk::PaykitError::Conflict(_)),
+            "{raced:?}"
+        );
+        let again = phone.pay_without_request(to_bob(&w, "0.0015", id)).await;
+        let again = again.outcome.unwrap_err();
+        assert!(
+            matches!(again.refusal(), Some(Refusal::WaitingForList { .. })),
+            "{id}: {again:?}"
+        );
+        assert_eq!(w.rail.all_executions().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn test_unrequested_newer_list_paid_after_the_older_ones_version_check_fails() {
+    // The phone took bob's newer list, which the wallet hasn't read. The wallet's payment to
+    // the older one fails its version check, and its next try pays the newer list, with no
+    // sync between: a request's payment does the same (Paykit spec 7.2 step 1).
+    for requested in [false, true] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut phone = w.wallet("phone").await;
+        let mut shop = w.shop().await;
+        let apps = [wallet.app_id(), phone.app_id()];
+        w.list_to_alice(&mut shop, &apps, list_version(1, 1)).await;
+        let mut any = crate::common::draft("1", w.clock.now_ms());
+        any.destination = paykit_lib::bodies::RequestDestination::Any;
+        let request = crate::common::request_from(&mut shop, w.alice_id(), any).await;
+        wallet.receive(None).await.unwrap();
+        w.clock.advance_ms(1000);
+        w.list_to_alice(&mut shop, &[phone.app_id()], list_version(1, 2))
+            .await;
+        phone.receive(None).await.unwrap();
+
+        let id = "btc-bitcoin-p2wpkh";
+        let mut outcomes = Vec::new();
+        for _ in 0..2 {
+            let options = PayOptions::default().with_endpoint(endpoint(id));
+            let paid = if requested {
+                wallet.pay_request(&request, options).await
+            } else {
+                wallet.pay_without_request(to_bob(&w, "1", id)).await
+            };
+            outcomes.push(paid.outcome);
+        }
+        let paid = outcomes.pop().unwrap();
+        let raced = outcomes.pop().unwrap().unwrap_err();
+        assert!(
+            matches!(raced, paykit_sdk::PaykitError::Conflict(_)),
+            "{raced:?}"
+        );
+        let attempt = paid.unwrap().attempt_id();
+        assert_eq!(
+            w.rail.paid_payload(&attempt),
+            Some(single_use_payload(list_version(1, 2))),
+            "requested: {requested}"
+        );
+        assert_eq!(w.rail.all_executions().len(), 1);
+    }
+}
+
 /// The `payment_lists` record of bob's shop list, in alice's switch.
 fn shop_list_target(w: &World, shop: &Paykit) -> pubky_dispatch_client::app::RecordTarget {
     payment_list_target(&w.bob_id(), &shop.app_id())
@@ -1959,12 +2148,19 @@ async fn test_unrequested_proof_of_a_settlement_seen_not_credited_again_after_lo
     )
     .unwrap();
     shop.receive(None).await.unwrap();
+    // The settlement's mark names this payment, whose record may have been moved before the loss:
+    // it is credited already, and its proof opens no record and isn't kept (Paykit spec 6.1).
+    assert!(shop.app().shared_record(&key).await.unwrap().is_none());
+    assert!(crate::stored::kept(&shop, "pr/").await.is_empty());
     let confirmed = ReceiptDetails::new().with_maybe_credited_confirmed(UserConfirmed::new());
-    assert_eq!(shop.confirm_payment(&key).await.unwrap(), None);
-    assert_eq!(
-        shop.confirm_payment_with(&key, confirmed).await.unwrap(),
-        None
-    );
+    for refused in [
+        shop.confirm_payment(&key).await.unwrap_err(),
+        shop.confirm_payment_with(&key, confirmed)
+            .await
+            .unwrap_err(),
+    ] {
+        assert_eq!(refused.refusal(), Some(&Refusal::NotFound));
+    }
     let retained = shop.retained_payee_receipts().await.unwrap();
     assert_eq!(retained.len(), 1);
     assert_eq!(retained[0].receipt.message().msg_id, first_receipt);

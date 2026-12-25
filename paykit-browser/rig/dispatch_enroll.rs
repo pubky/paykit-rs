@@ -480,8 +480,8 @@ mod native {
     }
 
     /// The auth request an app's request is bound to: the one the scripted signer uses
-    /// (`TestSigner::approve`), asking for the app's own record path only. Paykit adds no
-    /// grant paths, so the signer finds these capabilities exact (Dispatch wire 3.9 step 3).
+    /// (`TestSigner::approve`), asking for the app's own record path only (Dispatch wire 3.9
+    /// step 3). An app needs no folder of its roles to join and to pay (Paykit spec 3.4).
     fn auth_request(keys: &AppKeys) -> AuthRequest {
         AuthRequest {
             client_id: "app.example".into(),

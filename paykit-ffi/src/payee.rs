@@ -318,12 +318,13 @@ impl TryFrom<RequestDraft> for sdk::RequestDraft {
     }
 }
 
-/// The signed request and its delivery state (Paykit spec 8.1, Dispatch spec 11).
+/// The signed request, queued for delivery (Paykit spec 8.1, Dispatch spec 11).
 #[derive(uniffi::Record)]
 pub struct SentRequest {
     /// The signed request's message ID (Dispatch wire 5.1).
     pub msg_id: String,
-    /// Where delivery stands (Dispatch spec 11).
+    /// `Queued`, or `Kept` while its batch waits to be accepted. What becomes of the message,
+    /// [`NativeWallet::message_delivery_after_try`] tells (Dispatch spec 11).
     pub delivery: MessageDelivery,
     /// The request whose record is written in the batch that queues it (Paykit spec 8.1).
     pub request: Option<RequestId>,
@@ -336,12 +337,6 @@ impl From<sdk::SentRequest> for SentRequest {
             delivery: sent.delivery.into(),
             request: sent.request.map(Into::into),
         }
-    }
-}
-
-impl crate::senders::Sent for SentRequest {
-    fn message(&mut self) -> (&str, &mut MessageDelivery) {
-        (&self.msg_id, &mut self.delivery)
     }
 }
 
@@ -798,8 +793,9 @@ impl std::fmt::Debug for SignedReceipt {
 #[uniffi::export]
 impl NativeWallet {
     /// Sign a one-time or recurring request under the wallet's selling label, record and queue
-    /// it together, then deliver it to the admitting payer. Held sends create nothing. A kept
-    /// batch retries automatically (Paykit spec 8.1, 8.2, Paykit wire 4.5).
+    /// it together, and return: the delivery to the admitting payer goes on without the call.
+    /// Held sends create nothing. A kept batch retries automatically (Paykit spec 8.1, 8.2,
+    /// Paykit wire 4.5).
     ///
     /// A call that fails left no request, and none goes out later, whatever its error,
     /// `Storage` included. The one exception is the code `maybe_sent` (`OutcomeUnknown`), for a
@@ -816,7 +812,7 @@ impl NativeWallet {
     ) -> Result<SentRequest, WalletError> {
         let to = fixed(to, "to")?;
         let draft = draft.try_into()?;
-        self.send_with_wallet(move |app| {
+        self.with_wallet(move |app| {
             Box::pin(async move { Ok(app.send_request(to, draft).await?.into()) })
         })
         .await
@@ -852,8 +848,8 @@ impl NativeWallet {
     /// receipt may credit this occurrence already.
     ///
     /// `confirm_payment` runs every check this call runs, so either can fail with
-    /// `maybe_credited` and `settlement_bucket_full` (`NeedsUser`), `credit_history_lost` and
-    /// `payment_time_outside` (`Permanent`), and `record_unreadable` (`NeedsUser`), or with
+    /// `maybe_credited`, `settlement_bucket_full` and `record_unreadable` (`NeedsUser`) and
+    /// `payment_time_outside` (`Permanent`), or with
     /// `dispatch_unavailable` (`RetryLater`) while the settlement's bucket can't be read for
     /// now, with no notice: call again once the Dispatch answers (Paykit spec 8.1 step 4). A time
     /// from this call doesn't promise a credit: `confirm_payment` can also fail with
@@ -869,15 +865,16 @@ impl NativeWallet {
     }
 
     /// Verify the payment, record its signed receipt and send it unless storing only. Return the
-    /// existing receipt ID on repeat, or no ID when this call credits nothing. Only a settlement
-    /// already credited to another occurrence raises the `SettlementCreditedElsewhere` notice
+    /// existing receipt ID on repeat, also when another own app credited the payment and this
+    /// app's payment method can't tell of it, or no ID when this call credits nothing. Only a
+    /// settlement already credited to another occurrence raises the
+    /// `SettlementCreditedElsewhere` notice
     /// (Paykit spec 8.1 step 4); no ID without it doesn't say why, as for `verify_payment`.
     /// A requested payment uses the request's reference (Paykit spec 8.1, Paykit wire
     /// 4.11).
     ///
-    /// It can fail with `maybe_credited` and `settlement_bucket_full` (`NeedsUser`),
-    /// `credit_history_lost` and `payment_time_outside` (`Permanent`), and `record_unreadable`
-    /// (`NeedsUser`), as `verify_payment` does, and with `dispatch_unavailable` (`RetryLater`),
+    /// It can fail with `maybe_credited`, `settlement_bucket_full` and `record_unreadable`
+    /// (`NeedsUser`) and `payment_time_outside` (`Permanent`), as `verify_payment` does, and with `dispatch_unavailable` (`RetryLater`),
     /// whatever the user confirmed, while the settlement's bucket can't be read for now: nothing
     /// is credited, and the same call decides again later. It can also fail with `divergent` (`NeedsUser`)
     /// while this record, or another of the same payer, is held as divergent. A payment without
@@ -911,7 +908,8 @@ impl NativeWallet {
     /// Cancel the sent request and return the cancellation's message ID. It goes to the payer's
     /// paying apps without a label. A crossing proof still counts (Paykit spec 3.4, 8.1, Paykit wire 4.8).
     /// A request still waiting to be delivered never goes, and the cancellation isn't sent when no
-    /// try of the request can have reached the payer.
+    /// try of the request can have reached the payer. A subscription's cancellation that the payer
+    /// never got goes again once the payer accepts or pays after all.
     pub async fn cancel_sent_request(
         &self,
         record: Vec<u8>,

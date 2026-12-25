@@ -20,8 +20,8 @@ internal fun driveConsumers() = runBlocking {
                 val reference = ByteArray(16) { 31 }
                 val secret = ByteArray(32) { 9 }
                 WalletEnrollment(store).use { owner ->
-                    val info = owner.beginEnrollment(reference)
-                    val original = owner.prepareEnrollment(reference, "wallet.example", ByteArray(32) { 8 }, info.appRecordPath + ":rw", secret, scopes)
+                    val info = owner.beginEnrollment(reference, scopes)
+                    val original = owner.prepareEnrollment(reference, "wallet.example", ByteArray(32) { 8 }, info.capabilities, secret, scopes)
                     owner.acceptApproval(reference, fixture.identity(), fixture.approve(original.signedRequest, secret))
                 }
                 fixture.host().use { host ->

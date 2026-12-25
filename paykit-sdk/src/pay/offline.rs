@@ -45,6 +45,9 @@ impl Paykit {
                 true,
             )
             .await??;
+        self.end_look_up()?;
+        self.own_certificate_current()?;
+        self.own_certificate_lasts(self.now())?;
         entry.offline = Some(OfflineRecording::AwaitingRecording);
         entry.keep_carrier(&carrier);
         self.save(&entry).await?;
@@ -79,6 +82,19 @@ impl Paykit {
         self.told_after_the_call(&entry, told).await
     }
 
+    /// The own certificate hasn't expired by the latest service time known without a read, as
+    /// at every handoff (Paykit spec 7.2 step 1, "Handoff window"): the payee takes no proof
+    /// signed under an expired one, and the Dispatch records no payment under it (Dispatch
+    /// spec 3.2).
+    fn own_certificate_lasts(&self, now: u64) -> std::result::Result<(), Refusal> {
+        if self.cert_expires_at_handoff(now, None) {
+            return Err(Refusal::HeldForUser(
+                crate::HeldForUserReason::AttemptCheck(CERT_EXPIRES_BEFORE_HANDOFF),
+            ));
+        }
+        Ok(())
+    }
+
     async fn offline_handoff_check(
         &mut self,
         entry: &JournalEntry,
@@ -98,7 +114,7 @@ impl Paykit {
             Some(mark) => Some(self.own_change(&mark).await?),
             None => None,
         };
-        let lookup_answered = self.inspect_ready_lookup(&entry.payee, |_| ()).is_some();
+        let lookup_answered = self.kept_lookup_answered(&entry.payee);
         self.require_pay()?;
         self.transfer_holds(entry, peer, false)??;
         self.app.may_attempt(false).map_err(may_not_attempt)?;
@@ -142,8 +158,8 @@ impl Paykit {
             )
             .into());
         }
-        self.own_identity_lists_app(now)
-            .map_err(Refusal::NotCurrent)?;
+        self.own_certificate_current()?;
+        self.own_certificate_lasts(now)?;
         self.destination_valid(
             &entry.payee,
             &entry.destination,
@@ -203,7 +219,7 @@ impl Paykit {
     ) -> Result<bool> {
         let attempt = entry.attempt()?;
         let marker = key::offline_batch(&attempt);
-        let claim = self.app.read_claim(&entry.obligation).await?;
+        let claim = self.read_claim(&entry.obligation).await?;
         let target = ActivityTarget::payer(entry.natural_key.clone());
         // A checked missing-claim answer can outlive the service's retention. A
         // previously checked view may still establish that the original attempt
@@ -250,12 +266,7 @@ impl Paykit {
             entry.step = None;
             return Ok(true);
         }
-        let restored_without_history = entry.restored
-            && !matches!(
-                entry.offline,
-                Some(OfflineRecording::AwaitingRecordingUninterrupted)
-            );
-        if restored_without_history || claim.is_some() || self.app.reconcile_mode() {
+        if !entry.awaits_first_recording() || claim.is_some() || self.app.reconcile_mode() {
             return Ok(false);
         }
         if let Some(id) = self.local_get::<[u8; 16]>(&marker).await? {
@@ -296,14 +307,7 @@ impl Paykit {
             .checked_add(UNREQUESTED_DEADLINE_MS)
             .ok_or_else(PaykitError::corrupt)?;
         let orphan_after_s = self.config.orphan_after_s_for(&self.rail.declaration());
-        let mut record = activity::empty(ActivitySide::Payer, entry.payee);
-        record.attempt_id = Some(attempt);
-        record.unrequested = Some(crate::receive::unrequested_of(
-            &entry.destination,
-            &entry.amount.amount()?,
-        )?);
-        record.status = Some("paying".into());
-        let value = record.to_json()?;
+        let value = self.rebuilt_record(entry)?.to_json()?;
         let write = self
             .app
             .record_op(&target.record_target(), Some(&value), Vec::new())
@@ -328,7 +332,7 @@ impl Paykit {
             .entry(write)
             // The original ID and signed operations become durable together (Paykit spec 8.4).
             .keep_id_at(marker.as_bytes().to_vec())
-            .local(self.journal_write(&applied)?)
+            .locals(self.journal_write(&applied)?)
             .local(LocalWrite::Delete {
                 key: marker.into_bytes(),
             });

@@ -27,6 +27,29 @@ pub(super) fn create(path: &Path, schema: &str) {
     db.execute_batch(schema).unwrap();
 }
 
+/// The first key after every key that starts with `prefix`; `None` when no key is.
+fn next_prefix(prefix: &[u8]) -> Option<Vec<u8>> {
+    let last = prefix.iter().rposition(|byte| *byte < 0xFF)?;
+    let mut next = prefix[..=last].to_vec();
+    next[last] += 1;
+    Some(next)
+}
+
+/// The rows of namespace `?1` whose keys start with a prefix, as a range of the key itself,
+/// so the index finds them: from `?2`, that key left out when `after` it, and below `?3`,
+/// null when `open`, with nothing past the prefix.
+fn in_prefix(after: bool, open: bool) -> String {
+    let from = if after { ">" } else { ">=" };
+    let to = if open { "?3 IS NULL" } else { "k<?3" };
+    format!("ns=?1 AND k{from}?2 AND {to}")
+}
+
+/// The search of [`DeviceStore`], its limit at `?4`.
+fn scan_sql(after: bool, open: bool) -> String {
+    let rows = in_prefix(after, open);
+    format!("SELECT k,v FROM wallet WHERE {rows} ORDER BY k LIMIT ?4")
+}
+
 /// Device files opened independently by each host instance.
 pub(super) struct DeviceStore {
     root: PathBuf,
@@ -101,6 +124,30 @@ impl DeviceStore {
         db.execute_batch(statement).unwrap();
     }
 
+    /// Refuse each write whose value holds `text`, or accept them all again.
+    pub(super) fn refuse_values_with(root: &Path, text: Option<&str>) {
+        let statement = match text {
+            Some(text) => format!(
+                "CREATE TRIGGER refuse_value BEFORE INSERT ON wallet
+                 WHEN instr(CAST(new.v AS TEXT), '{text}') > 0
+                 BEGIN SELECT RAISE(ABORT, 'write refused'); END;"
+            ),
+            None => "DROP TRIGGER refuse_value".into(),
+        };
+        connect(&root.join("wallet.sqlite"))
+            .execute_batch(&statement)
+            .unwrap();
+    }
+    /// Every stored value that holds `text`.
+    pub(super) fn values_with(root: &Path, text: &str) -> Vec<String> {
+        let db = connect(&root.join("wallet.sqlite"));
+        let mut query = db
+            .prepare("SELECT CAST(v AS TEXT) FROM wallet WHERE instr(CAST(v AS TEXT), ?1) > 0")
+            .unwrap();
+        let values = query.query_map([text], |row| row.get(0)).unwrap();
+        values.collect::<Result<_, _>>().unwrap()
+    }
+
     /// A call that panicked leaves no transaction open, so the connection goes on.
     fn db(&self) -> MutexGuard<'_, Connection> {
         self.db.lock().unwrap_or_else(PoisonError::into_inner)
@@ -125,10 +172,24 @@ impl DeviceStore {
         let tx = db.transaction().map_err(|_| StorageError::Unavailable)?;
         for w in writes {
             match w {
-                StoreWrite::Put{key,value} => tx.execute("INSERT OR REPLACE INTO wallet VALUES(?1,?2,?3)",params![namespace,key,value]),
-                StoreWrite::Delete{key} => tx.execute("DELETE FROM wallet WHERE ns=?1 AND k=?2",params![namespace,key]),
-                StoreWrite::DeletePrefix{prefix} => tx.execute("DELETE FROM wallet WHERE ns=?1 AND (length(?2)=0 OR substr(k,1,length(?2))=?2)",params![namespace,prefix]),
-            }.map_err(|_|StorageError::Unavailable)?;
+                StoreWrite::Put { key, value } => tx.execute(
+                    "INSERT OR REPLACE INTO wallet VALUES(?1,?2,?3)",
+                    params![namespace, key, value],
+                ),
+                StoreWrite::Delete { key } => tx.execute(
+                    "DELETE FROM wallet WHERE ns=?1 AND k=?2",
+                    params![namespace, key],
+                ),
+                StoreWrite::DeletePrefix { prefix } => {
+                    let end = next_prefix(&prefix);
+                    let rows = in_prefix(false, end.is_none());
+                    tx.execute(
+                        &format!("DELETE FROM wallet WHERE {rows}"),
+                        params![namespace, prefix, end],
+                    )
+                }
+            }
+            .map_err(|_| StorageError::Unavailable)?;
         }
         tx.commit().map_err(|_| StorageError::Unknown)
     }
@@ -152,9 +213,13 @@ impl WalletStore for DeviceStore {
         limit: u32,
     ) -> Result<Vec<StoreEntry>, StorageError> {
         let db = self.db();
-        let mut q=db.prepare("SELECT k,v FROM wallet WHERE ns=?1 AND (?2 IS NULL OR k>?2) AND (length(?3)=0 OR substr(k,1,length(?3))=?3) ORDER BY k LIMIT ?4").unwrap();
+        let end = next_prefix(&prefix);
+        let after = after.filter(|after| *after >= prefix);
+        let sql = scan_sql(after.is_some(), end.is_none());
+        let from = after.unwrap_or(prefix);
+        let mut q = db.prepare(&sql).unwrap();
         let rows = q
-            .query_map(params![namespace, after, prefix, limit], |r| {
+            .query_map(params![namespace, from, end, limit], |r| {
                 Ok(StoreEntry {
                     key: r.get(0)?,
                     value: r.get(1)?,
@@ -178,6 +243,9 @@ impl WalletStore for DeviceStore {
         if self.root.join("hold-release").exists() {
             return Err(StorageError::Unavailable);
         }
+        while self.root.join("slow-release").exists() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         let mut locks = self.leases.lock().unwrap();
         if let Some((id, file)) = locks.get(&namespace) {
             if id == &owner {
@@ -200,6 +268,83 @@ impl WalletStore for DeviceStore {
         self.apply(&namespace, writes)?;
         Ok(true)
     }
+}
+
+#[test]
+fn test_device_store_finds_a_prefix_by_a_range_of_the_key() {
+    let root = tempfile::tempdir().unwrap();
+    let store = DeviceStore::open(root.path());
+    let keys: [&[u8]; 9] = [
+        b"",
+        b"a",
+        b"a/",
+        b"a/1",
+        b"a/\xFF",
+        b"a0",
+        b"\xFE\xFF",
+        b"\xFF",
+        b"\xFF\xFF1",
+    ];
+    let put = |ns: &str| {
+        let row = |key: &&[u8]| StoreWrite::Put {
+            key: key.to_vec(),
+            value: vec![1],
+        };
+        store.apply(ns, keys.iter().map(row).collect()).unwrap();
+    };
+    put("one");
+    put("two");
+    let found = |ns: &str, prefix: &[u8], after: Option<&[u8]>, limit| -> Vec<Vec<u8>> {
+        let after = after.map(<[u8]>::to_vec);
+        let rows = store.scan(ns.into(), prefix.to_vec(), after, limit);
+        rows.unwrap().into_iter().map(|row| row.key).collect()
+    };
+    for prefix in keys.into_iter().chain([&b"b"[..], b"\xFF\xFF"]) {
+        for after in std::iter::once(None).chain(keys.map(Some)) {
+            let expected: Vec<_> = keys
+                .iter()
+                .filter(|key| key.starts_with(prefix) && after.is_none_or(|after| **key > after))
+                .map(|key| key.to_vec())
+                .collect();
+            let all = found("one", prefix, after, 100);
+            assert_eq!(all, expected, "{prefix:?} after {after:?}");
+            let first = found("one", prefix, after, 1);
+            assert_eq!(first, expected[..expected.len().min(1)]);
+        }
+    }
+
+    // The index finds the range: neither bound is left to a look at every row.
+    let db = store.db();
+    for (after, open) in [(false, false), (true, false), (false, true), (true, true)] {
+        let plan: String = db
+            .query_row(
+                &format!("EXPLAIN QUERY PLAN {}", scan_sql(after, open)),
+                params!["one", b"a/", b"a0", 1],
+                |row| row.get("detail"),
+            )
+            .unwrap();
+        let range = if open {
+            "(ns=? AND k>?)"
+        } else {
+            "(ns=? AND k>? AND k<?)"
+        };
+        assert!(
+            plan.starts_with("SEARCH") && plan.ends_with(range),
+            "{plan}"
+        );
+    }
+    drop(db);
+
+    let prefix = b"a/".to_vec();
+    store
+        .apply("one", vec![StoreWrite::DeletePrefix { prefix }])
+        .unwrap();
+    let kept = keys.into_iter().filter(|key| !key.starts_with(b"a/"));
+    assert_eq!(
+        found("one", b"", None, 100),
+        kept.map(<[u8]>::to_vec).collect::<Vec<_>>()
+    );
+    assert_eq!(found("two", b"", None, 100).len(), keys.len());
 }
 
 /// A reader with a transaction open on the store's file doesn't make a commit fail: the commit

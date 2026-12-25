@@ -1,15 +1,18 @@
 use crate::flights::{AppId, Flights, Wake};
-use crate::senders::{Senders, Sent};
+use crate::senders::Senders;
 use crate::{
     fixed, runtime, MethodOutcome, PaymentDecision, PaymentResult, WalletError, WalletHost,
 };
-use paykit_sdk::{AppEnv, Paykit, PaykitError, PaykitProtocol, PaymentView, Stage};
+use paykit_sdk::{
+    AppEnv, PayeeLookUp, PayeeTurn, Paykit, PaykitError, PaykitProtocol, PaymentView, Stage,
+};
 use pubky_dispatch_client::app::{
     AppError, LeaveMode, LeaveReport, Protocol, ProtocolSet, Refusal, UserConfirmed,
 };
 use pubky_dispatch_client::store::StoreHandle;
 use pubky_dispatch_client::transport::{BoxFuture, Transport};
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -42,10 +45,12 @@ type SeenRecords = HashMap<([u8; 32], [u8; 16]), (u64, [u8; 32])>;
 /// The wallet's worker, a task on the bindings' runtime, owns the SDK value and runs one
 /// call at a time in the order the calls arrive. A host thread only waits for the answer.
 /// A host that stops waiting (a cancelled coroutine, a dropped future) stops only its wait:
-/// the call runs to its end, and its effect is in the store for the next read.
+/// the call runs to its end, and its effect is in the store for the next read. Only a call
+/// that still waits for a payee's servers, before it wrote anything, ends there.
 ///
 /// A call queues its messages, and each contact's go on their own, so a contact that can't be
-/// reached holds up neither the call nor a message to another ([`NativeWallet::flush`]).
+/// reached holds up neither the call nor a message to another ([`NativeWallet::flush`]). A
+/// preview or a payment asks the payee's servers while the worker is free for other calls.
 #[derive(uniffi::Object)]
 pub struct NativeWallet {
     /// Fixed while the wallet is open, so read once, at the opening.
@@ -73,7 +78,7 @@ pub struct NativeWallet {
 
 impl NativeWallet {
     pub(crate) fn opened(
-        mut app: Paykit,
+        app: Paykit,
         rail: Arc<crate::HostRail>,
         transport: Arc<dyn Transport>,
         relays: crate::relay::Relays,
@@ -87,7 +92,6 @@ impl NativeWallet {
         let closing = watch::Sender::new(false);
         let (senders, turns) = Senders::new(closing.subscribe());
         let work_senders = senders.clone();
-        app.send_apart();
         let (app_id, identity) = (app.app_id(), app.identity());
         runtime::spawn(async move {
             let queues = (queue, turns);
@@ -130,16 +134,46 @@ impl NativeWallet {
         self.run(call, true).await
     }
 
-    /// [`Self::with_wallet`] for a payment. The refusal of a removed app is the payment's
+    /// [`Self::with_wallet`] for a call that may need something of a payee: the call runs anew
+    /// after each time their servers were asked, which the worker doesn't wait for, and only
+    /// its last turn writes ([`Paykit::payee_turn`]).
+    pub(crate) async fn with_payee<T, F>(&self, call: F) -> Result<T, WalletError>
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<T, WalletError>>
+            + Clone
+            + Send
+            + 'static,
+    {
+        let mut look_up = PayeeLookUp::default();
+        loop {
+            let call = call.clone();
+            let turn = self.with_wallet(move |app| {
+                Box::pin(async move {
+                    match app.payee_turn(look_up, call).await {
+                        PayeeTurn::Ask(ask) => Ok(PayeeTurn::Ask(ask)),
+                        PayeeTurn::Done(told) => told.map(PayeeTurn::Done),
+                    }
+                })
+            });
+            look_up = match turn.await? {
+                PayeeTurn::Ask(ask) => self.senders.ask_payee(ask).await?,
+                PayeeTurn::Done(told) => return Ok(told),
+            };
+        }
+    }
+
+    /// [`Self::with_payee`] for a payment. The refusal of a removed app is the payment's
     /// answer, as every refusal of the SDK is, whether this call found the removal or an
     /// earlier one did.
     pub(crate) async fn pay_with_wallet<F>(&self, call: F) -> Result<PaymentResult, WalletError>
     where
         F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<PaymentResult, WalletError>>
+            + Clone
             + Send
             + 'static,
     {
-        match self.with_wallet(call).await {
+        match self.with_payee(call).await {
             Err(error) if error.is_app_removed() => Ok(PaymentResult {
                 decision: PaymentDecision::Error { error },
                 public_failures: Vec::new(),
@@ -158,34 +192,6 @@ impl NativeWallet {
         self.run(call, false).await
     }
 
-    /// [`Self::with_wallet`] for a call that sends one message and answers how that went: it
-    /// waits for the message's try, for which the other calls don't. The message stays queued
-    /// if the caller stops waiting or the wallet closes.
-    pub(crate) async fn send_with_wallet<T, F>(&self, call: F) -> Result<T, WalletError>
-    where
-        T: Sent + Send + 'static,
-        F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
-    {
-        let sent = self.with_wallet(|app| {
-            Box::pin(async move {
-                let mut sent = call(app).await?;
-                let to = app.sending_to(sent.message().0);
-                Ok((sent, to))
-            })
-        });
-        let (mut sent, to) = sent.await?;
-        if let Some(to) = to {
-            self.senders.finish(to).await;
-            let (msg_id, delivery) = sent.message();
-            // It is queued, whatever this read says: an error here would have the host send it
-            // twice.
-            if let Ok(Some(now)) = self.message_delivery(msg_id.into()).await {
-                *delivery = now;
-            }
-        }
-        Ok(sent)
-    }
-
     async fn run<T, F>(&self, call: F, needs_approval: bool) -> Result<T, WalletError>
     where
         T: Send + 'static,
@@ -197,6 +203,21 @@ impl NativeWallet {
             .send(Command::Run(job))
             .map_err(|_| WalletError::Closed)?;
         answered.await.map_err(|_| WalletError::Closed)?
+    }
+
+    /// The answer of `work`, or `Closed` once the wallet shuts down, which ends it. For a task
+    /// on the bindings' runtime: in the host's own future the work would go on until the host
+    /// polls that again.
+    pub(crate) async fn until_closed<T>(
+        &self,
+        work: impl Future<Output = Result<T, WalletError>>,
+    ) -> Result<T, WalletError> {
+        let mut closing = self.closing.subscribe();
+        tokio::select! {
+            biased;
+            _ = closing.wait_for(|closing| *closing) => Err(WalletError::Closed),
+            done = work => done,
+        }
     }
 
     /// Lend the SDK value to a test that needs it with borrowed state of its own.
@@ -322,7 +343,7 @@ pub(crate) fn journaled(answer: &MethodOutcome, entry: &PaymentView) -> bool {
 }
 
 /// `call` as a command of the worker, and its answer. The sends it leaves start before the
-/// answer goes, so a caller that waits for one finds it ([`Senders::finish`]).
+/// answer goes, so a caller that waits for one finds it ([`Senders::finish_all`]).
 pub(crate) fn job<T, F>(
     senders: Senders,
     call: F,
@@ -557,12 +578,12 @@ impl NativeWallet {
     ///
     /// Whatever it answered, the wallet is closed and does nothing any more: it stopped every
     /// call, a [`NativeWallet::feed_wait`] and the leave included, and released its store.
-    /// Delete the store and the keys. Only a `Pending` can come a moment before the release: with
-    /// a limit near 0, from a second call that asks for less time than the first one still has,
-    /// or while a call of the host's own store holds it up. [`NativeWallet::shutdown`] then
-    /// returns once the store is released. A call the host was already given, such as `pay`,
-    /// runs to its own end and its answer is not used. Nothing is kept or tried again later. The
-    /// App ID is never approved again: signing in again is a new enrollment.
+    /// Only a `Pending` can come a moment before the release: with a limit near 0, from a second
+    /// call that asks for less time than the first one still has, or while a call of the host's
+    /// own store holds it up. So call [`NativeWallet::shutdown`], which returns once the store
+    /// is released, and then delete the store and the keys. A call the host was already given,
+    /// such as `pay`, runs to its own end and its answer is not used. Nothing is kept or tried
+    /// again later. The App ID is never approved again: signing in again is a new enrollment.
     ///
     /// A wallet that another copy of the app took over from ([`Self::paused`]), also when this
     /// call is what finds it out, leaves on this device alone and answers `TakenOver`: the App
@@ -702,10 +723,12 @@ impl WalletHost {
 /// Paykit and the `swap` protocol beside it, the set of an app enrolled with `swap`
 /// (`specs/swap/spec.md` Section 2).
 pub(crate) fn with_swap(paykit: Arc<PaykitProtocol>) -> Result<ProtocolSet, AppError> {
-    ProtocolSet::new(vec![
-        paykit as Arc<dyn Protocol>,
-        Arc::new(swap_protocol::SwapProtocol::owner(paykit_permissions)),
-    ])
+    ProtocolSet::new(vec![paykit as Arc<dyn Protocol>, Arc::new(wallet_swap())])
+}
+
+/// The `swap` protocol as a wallet runs it (`specs/swap/spec.md` Section 2).
+pub(crate) fn wallet_swap() -> swap_protocol::SwapProtocol {
+    swap_protocol::SwapProtocol::owner(paykit_permissions)
 }
 
 /// The Dispatch permissions Paykit's `scopes` need, for the swap protocol's check that a

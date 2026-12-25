@@ -95,9 +95,11 @@ func checkPeriods(fixture: CheckoutFixture, wallet: NativeWallet, method: Checko
         precondition(field == "recurrence")
     }
     let acceptance = try await wallet.acceptSubscription(id: id, options: nil)
-    let recorded = try await wallet.messageDelivery(msgId: acceptance.msgId)
-    guard case .accepted = acceptance.delivery, UUID(uuidString: acceptance.msgId) != nil,
-          recorded == acceptance.delivery else { preconditionFailure("acceptance was not delivered") }
+    precondition(acceptance.delivery == .queued(tries: 0, lastError: nil))
+    let delivery = try await wallet.messageDeliveryAfterTry(msgId: acceptance.msgId)
+    guard case .accepted? = delivery, UUID(uuidString: acceptance.msgId) != nil else {
+        preconditionFailure("acceptance was not delivered")
+    }
     let subscribed = try await listed()
     precondition(subscribed.status == .subscribed)
     do {
@@ -116,10 +118,11 @@ func checkPeriods(fixture: CheckoutFixture, wallet: NativeWallet, method: Checko
 private func checkPeriodPayment(wallet: NativeWallet, id: RequestId, period: BillingPeriod,
                                 method: CheckoutMethod) async throws {
     try await wallet.finishReceive()
-    func options(endpoint: String? = nil, listApp: Data? = nil, hash: Data? = nil, shown: Amount? = nil) -> PaymentOptions {
+    func options(endpoint: String? = nil, listApp: Data? = nil, hash: Data? = nil, shown: Amount? = nil,
+                 early: Bool = false) -> PaymentOptions {
         PaymentOptions(endpoint: endpoint, listApp: listApp, publicEndpointsConfirmed: false,
                        unconfirmedIdentityConfirmed: false, confirmedRefusals: [],
-                       expectedPayloadHash: hash, expectedAmount: shown)
+                       expectedPayloadHash: hash, expectedAmount: shown, earlyPaymentConfirmed: early)
     }
     let calls = method.calls
     let listed = try await wallet.periodDestinationPreview(id: id, period: period, options: options())
@@ -139,4 +142,14 @@ private func checkPeriodPayment(wallet: NativeWallet, id: RequestId, period: Bil
     let paid = try await wallet.payPeriod(id: id, period: period, options: approved(destination.payloadHash))
     guard case .outcome(.paid) = paid.decision else { preconditionFailure("the period was not paid") }
     precondition(method.calls == calls + 1)
+    // The next period is shown before it starts only for a user who chose to pay it early.
+    let next = BillingPeriod(startsAt: period.endsAt, endsAt: period.endsAt + 86_400_000)
+    do {
+        _ = try await wallet.periodDestinationPreview(id: id, period: next, options: options())
+        preconditionFailure("showed a period that hasn't started")
+    } catch WalletError.NeedsUser(let failure) {
+        precondition(failure.code() == "period_not_started")
+    }
+    let early = try await wallet.periodDestinationPreview(id: id, period: next, options: options(early: true))
+    precondition(early.count == 1 && early[0].payload == "lnbc1checkout")
 }

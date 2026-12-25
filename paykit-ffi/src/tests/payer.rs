@@ -165,7 +165,7 @@ fn only(
 
 async fn received(wallet: &NativeWallet) -> TestResult {
     for _ in 0..8 {
-        if !Box::pin(wallet.receive()).await?.more {
+        if !Box::pin(wallet.receive_and_look_up()).await?.more {
             return Ok(());
         }
     }
@@ -942,6 +942,104 @@ async fn pays_the_second_previewed_destination(world: &World) -> TestResult {
     assert!(recorded_paid(entry));
     payer.shutdown().await?;
     Ok(())
+}
+
+/// The receipt of a payment without a request is read with every other one, in the wallet that
+/// paid and in another of the identity's wallets, which has no such payment of its own and
+/// answers only once it has listed the records (Paykit spec 6, 8.4).
+async fn reads_the_receipt_of_an_unrequested_payment(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Account::open(root.path(), world.clock().clone()).stating_payers();
+    let account = Arc::new(account);
+    *account.payer_answer.lock().unwrap() = Some(true);
+    let (host, payer, _, mut signer) =
+        Box::pin(enrolled_payer(world, root.path(), account.clone())).await?;
+    let (shop, mut seller) =
+        Box::pin(configured_shop_seller(world, &host, Default::default())).await?;
+    let buyer = world.identity("buyer")?;
+    Box::pin(receive(&mut seller)).await?;
+    seller.app_mut().allow_connect(&buyer.public()).await?;
+    Box::pin(received(&payer)).await?;
+    payer.allow_connect(shop.public().into()).await?;
+    let shop_id: Vec<u8> = shop.public().into();
+    let list = BTreeMap::from([(
+        PaymentEndpointIdentifier::new(IDENTIFIER)?,
+        paykit_lib::bodies::ListEndpoint {
+            payload: PaymentEndpointPayload::new("lnbc1unrequested")?,
+            single_use: false,
+        },
+    )]);
+    Box::pin(seller.publish_list_to(buyer.public(), list)).await?;
+    Box::pin(received(&payer)).await?;
+    let result = payer
+        .pay_without_request(shop_id.clone(), btc("0.001"), PaymentOptions::default())
+        .await?;
+    let attempt = paid(result)?;
+    assert!(payer.receipts().await?.is_empty());
+    super::finish_sends(&payer).await?;
+    Box::pin(receive(&mut seller)).await?;
+    let sales = seller.payee_activity().await?;
+    let [sale] = &sales[..] else {
+        return Err("expected one sale".into());
+    };
+    let message = Box::pin(seller.confirm_payment(&sale.record))
+        .await?
+        .ok_or("missing receipt")?;
+    Box::pin(seller.flush()).await?;
+    Box::pin(received(&payer)).await?;
+
+    let shown = |receipts: Vec<crate::Receipt>| -> TestResult {
+        let [receipt] = receipts.as_slice() else {
+            return Err("expected one receipt".into());
+        };
+        assert_eq!(receipt.message_id, message);
+        assert_eq!(receipt.attempt_id, attempt);
+        assert_eq!(receipt.payee, shop_id);
+        assert!(receipt.request_hash.is_none() && receipt.period.is_none());
+        Ok(())
+    };
+    shown(payer.receipts().await?)?;
+    let other_request = crate::RequestId {
+        payee: shop_id.clone(),
+        request_hash: vec![0; 32],
+    };
+    assert!(payer.request_receipts(other_request).await?.is_empty());
+
+    let scopes = AppScopes::new().pay().build()?;
+    let names = scopes.scopes.iter().map(String::as_str).collect::<Vec<_>>();
+    let asking = Asking::for_scopes(world.app_keys(&buyer, "laptop")?, &names)?;
+    let review = signer.review(asking.request.signed(), &asking.auth)?;
+    let approval = Box::pin(signer.approve(review)).await?;
+    let laptop = Box::pin(Paykit::join(
+        world.app_env(Arc::new(MemoryStore::new())),
+        Default::default(),
+        asking.join_request(buyer.public(), &approval)?,
+        payer.rail(),
+        Arc::new(RuntimeTimer),
+    ))
+    .await?;
+    signer.claim_delivered(&approval.request).await?;
+    let laptop = NativeWallet::opened(
+        laptop,
+        payer.rail(),
+        world.transport(),
+        crate::relay::Relays::Loopback,
+        None,
+    )?;
+    refused(laptop.receipts().await, "retry_later", "records_not_listed")?;
+    super::periods::receive(&laptop).await?;
+    assert!(laptop.payments().await?.is_empty());
+    shown(laptop.receipts().await?)?;
+    laptop.shutdown().await?;
+    payer.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_payer_reads_the_receipt_of_an_unrequested_payment_in_another_wallet() {
+    for backend in [Backend::Scripted, Backend::Service] {
+        run(backend, reads_the_receipt_of_an_unrequested_payment);
+    }
 }
 
 #[test]

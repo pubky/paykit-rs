@@ -2,9 +2,12 @@
 
 use crate::{NativeWallet, WalletError};
 use paykit_lib::{PaymentEndpointIdentifier, PaymentEndpointPayload};
-use pubky_dispatch_client::{app::Publication, transport::TransportError};
+use pubky_dispatch_client::{
+    app::{Publication, DEFAULT_CALL_BUDGET_MS},
+    transport::TransportError,
+};
 use pubky_dispatch_core::http::ErrorCode;
-use std::{collections::BTreeMap, fmt};
+use std::{collections::BTreeMap, fmt, time::Duration};
 
 /// A public Payment Endpoint in the app's signed record (Paykit spec 4).
 #[derive(Clone, PartialEq, Eq, uniffi::Record)]
@@ -289,29 +292,26 @@ impl NativeWallet {
             .await
     }
 
-    /// Try queued outbox messages again (Dispatch spec 11), such as the Private Payment Lists a
-    /// receive queued. In a wallet that runs `swap`, each
-    /// swap request waiting for its reply grant gets it first (`specs/swap/spec.md` Section
-    /// 4.4); one whose grant can't be written now, or that isn't delivered, waits for the next
-    /// flush, which checks it again. The messages and the swap requests have a time budget each,
-    /// 20 seconds, after which no further one is started; what is left goes at the next flush.
-    /// The call that ends the pass also tells the Dispatch how far the wallet has read, where
-    /// it doesn't know yet; a Dispatch that can't be told now doesn't fail the call.
+    /// Try every queued outbox message again (Dispatch spec 11), such as the Private Payment
+    /// Lists a receive queued, each once. In a wallet that runs `swap`, each swap request
+    /// waiting for its reply grant gets it first (`specs/swap/spec.md` Section 4.4); one whose
+    /// grant can't be written now, or that isn't delivered, waits for the next flush, which
+    /// checks it again. The requests to one provider go one after the other: beside another
+    /// flush this one waits until that one's were tried. Where a request to the provider was
+    /// waiting when this flush began, it then tries those that still wait, but after one that
+    /// isn't delivered no other of its kind.
     ///
-    /// One call tries at most four of the messages. It returns true while messages are left that
-    /// this pass over the queue hasn't tried: call it again at once, letting other calls go in
-    /// between. A pass tries each message once, so calling while it is true ends after one pass,
-    /// also with messages still queued. The call that ends the pass sends the swap requests, the
-    /// least tried first. They don't count in what it returns: each such call tries them again,
-    /// so a loop that waited for them might never end.
+    /// A message that isn't delivered, as when its recipient can't be reached, is no error: it
+    /// stays queued, and [`NativeWallet::message_delivery`] says so.
     ///
-    /// The wallet looks a recipient up on its Homeserver before it sends, which takes seconds
-    /// for one that can't be reached. No other call and no message to another recipient waits
-    /// for that. Only this call does, before it returns false: every send of the wallet under
-    /// way by then has ended, those of earlier calls such as a payment's proof included. So call
-    /// it before the app goes to the background or shuts the wallet down. The sends go on for a
-    /// host that stops waiting.
-    pub async fn flush(&self) -> Result<bool, WalletError> {
+    /// The wallet asks the recipients' servers, which takes long for one that doesn't answer.
+    /// No other call and no message to another recipient waits for that. Only this call does:
+    /// when it returns, every message queued before it was tried, every send of the wallet under
+    /// way by then has ended, those of earlier calls such as a payment's proof included, and so
+    /// has every look-up a received message waits for, those that had to wait for a place
+    /// included unless 20 seconds went by. So call it before the app goes to the background or
+    /// shuts the wallet down. The sends go on for a host that stops waiting.
+    pub async fn flush(&self) -> Result<(), WalletError> {
         let senders = self.senders.clone();
         let turn = self.with_wallet(move |app| {
             Box::pin(async move {
@@ -319,27 +319,26 @@ impl NativeWallet {
                 let swap = crate::swap_requests::ready_outbox(app).await?;
                 // It reads the lists when they are due, so a provider blocked on another own
                 // app is known before a grant, and sends a grant kept earlier again.
-                let more = app.flush().await?;
-                let swaps = if swap && !more {
+                app.flush().await?;
+                let swaps = if swap {
                     Some(senders.send_swap_requests(app).await?)
                 } else {
                     None
                 };
-                Ok((more, swaps))
+                Ok((senders.tried(app.messages_to_send()), swaps))
             })
         });
-        let (more, swaps) = turn.await?;
-        if more {
-            return Ok(true);
-        }
-        self.senders.finish_all().await;
+        let (tried, swaps) = turn.await?;
+        self.senders.wait_for(tried).await?;
+        let budget = Duration::from_millis(DEFAULT_CALL_BUDGET_MS);
+        self.senders.finish_all(budget).await;
         if let Some(swaps) = swaps {
             swaps.finish().await?;
         }
         if *self.closing.borrow() {
             return Err(WalletError::Closed);
         }
-        Ok(false)
+        Ok(())
     }
 
     /// Read the delivery retained for a message ID, or none if the client keeps no entry, including
@@ -352,5 +351,27 @@ impl NativeWallet {
             Box::pin(async move { Ok(app.message_delivery(&msg_id).await?.map(Into::into)) })
         })
         .await
+    }
+
+    /// [`NativeWallet::message_delivery`] once the message's try has ended, for a host that
+    /// shows what became of a message it just sent. The wallet begins that try as soon as the
+    /// sending call has answered; what is still queued after it is tried again by a later
+    /// [`NativeWallet::flush`].
+    ///
+    /// While a try is due or under way the call waits for it, with no time limit of its own: a
+    /// contact's servers may take long to answer. Otherwise it answers at once, as for a message
+    /// accepted or failed already, one tried before, one whose batch is still kept, one the
+    /// wallet holds back, or an ID it keeps nothing of. A host may stop waiting at any point:
+    /// the message goes all the same. Once the wallet shuts down or leaves, the call fails with
+    /// `Closed`.
+    pub async fn message_delivery_after_try(
+        &self,
+        msg_id: String,
+    ) -> Result<Option<MessageDelivery>, WalletError> {
+        let (senders, message) = (self.senders.clone(), msg_id.clone());
+        let tried =
+            self.read_wallet(move |_| Box::pin(async move { Ok(senders.tried([message].into())) }));
+        self.senders.wait_for(tried.await?).await?;
+        self.message_delivery(msg_id).await
     }
 }

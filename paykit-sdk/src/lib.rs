@@ -68,6 +68,7 @@ mod extensions;
 mod feed_reads;
 mod floor;
 mod heap;
+mod history;
 mod hold;
 mod journal;
 mod loss;
@@ -78,6 +79,7 @@ mod outbound;
 mod outcomes;
 pub mod own_record;
 mod pay;
+mod payees;
 mod paykit;
 mod periods;
 mod protocol;
@@ -101,9 +103,10 @@ mod requests;
 mod resend;
 mod restore_held;
 mod send_holds;
-mod senders;
+mod sends;
 mod settlement_marks;
 mod settlements;
+mod short_list;
 mod state;
 mod stored;
 #[cfg(test)]
@@ -134,6 +137,7 @@ pub use pay::{
     ExecutorPayOptions, PayOptions, PayOutcome, PayResult, PaymentDoubt, PaymentMode,
     ShownDestination, StagedAttempt, TransferQuote, UnrequestedPayment, UNREQUESTED_DEADLINE_MS,
 };
+pub use payees::{DispatchLookUp, PayeeAsk, PayeeLookUp, PayeeTurn};
 pub use paykit::{
     orphan_floor_s, HeldMessages, Paykit, PaykitBackup, PaykitConfig, ReceiveSummary,
     DEFAULT_RESEND_BUDGET, PRE_HANDOFF_BUDGET_MS,
@@ -146,7 +150,8 @@ pub use paykit_lib::{
 pub use periods::{PeriodDetailsView, PeriodPrice, PeriodView};
 pub use protocol::{PaykitProtocol, HANDLED_KINDS};
 pub use pubky_dispatch_client::app::{
-    App, AppConfig, AppEnv, JoinRequest, Pause, ProtocolSet, UserConfirmed,
+    App, AppConfig, AppEnv, JoinRequest, Pause, PeerWork, ProtocolSet, StepAnswer, StepAsk,
+    UserConfirmed,
 };
 pub use publish::history::PublicationConflict;
 pub use publish::waiting::{ListWaitReason, ListWaitingForEndpoints};
@@ -167,7 +172,8 @@ pub use requests::{
     RequestRef, RequestStatus, RequestView, SentMessage, SentRequest, StoppedBy,
 };
 pub use resend::{ResendSelection, RESEND_COOLDOWN_MS};
-pub use senders::{SendAsk, SendStep, Sending};
+#[cfg(feature = "test-support")]
+pub use sends::send_before_return;
 pub use timer::Timer;
 pub use waiting::{ProofWait, WaitingProof};
 

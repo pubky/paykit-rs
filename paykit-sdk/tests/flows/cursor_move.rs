@@ -55,7 +55,7 @@ async fn deferred<T>(
     wallet.app_mut().invite(&w.bob_id()).await.unwrap();
     let request = request_from(&mut shop, w.alice_id(), draft("0.0004", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    while wallet.flush().await.unwrap() {}
+    wallet.flush().await.unwrap();
     let kept = before_again(&mut wallet).await;
     send_request_again(w, &mut shop, &request).await;
     let held = held_at(w, &wallet);
@@ -69,11 +69,11 @@ async fn test_flush_sends_a_deferred_cursor_move() {
     let w = World::new();
     let (mut wallet, counted, ()) = deferred(&w, async |_| ()).await;
     let held = held_at(&w, &wallet);
-    assert!(!wallet.flush().await.unwrap());
+    wallet.flush().await.unwrap();
     assert!(held_at(&w, &wallet) > held);
     // With no move owed any more, a flush asks nothing.
     let sent = counted.requests.load(Ordering::SeqCst);
-    assert!(!wallet.flush().await.unwrap());
+    wallet.flush().await.unwrap();
     assert_eq!(counted.requests.load(Ordering::SeqCst), sent);
 }
 
@@ -86,9 +86,9 @@ async fn test_flush_keeps_a_cursor_move_it_cannot_send_owed() {
         path: "/ops".into(),
         after: 0,
     });
-    assert!(!wallet.flush().await.unwrap());
+    wallet.flush().await.unwrap();
     assert_eq!(held_at(&w, &wallet), held);
-    assert!(!wallet.flush().await.unwrap());
+    wallet.flush().await.unwrap();
     assert!(held_at(&w, &wallet) > held);
 }
 
@@ -111,7 +111,7 @@ async fn test_flush_shows_a_later_restore_how_far_the_wallet_read() {
     // shows that the wallet read past it (Dispatch spec 12.4, "The held cursor").
     let w = World::new();
     let (mut wallet, _, backup) = deferred(&w, async |wallet| wallet.backup().await.unwrap()).await;
-    assert!(!wallet.flush().await.unwrap());
+    wallet.flush().await.unwrap();
     drop(wallet);
     let mut restored = Paykit::restore(
         w.env(&w.alice, store()),

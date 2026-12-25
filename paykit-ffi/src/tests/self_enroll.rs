@@ -56,11 +56,18 @@ async fn self_enrollment_roundtrip(world: &World) -> TestResult {
     let wallet_host = host(world, root.path(), account);
     let enrollment = WalletEnrollment::new(Arc::new(DeviceStore::open(root.path())));
     let reference = vec![42; 16];
-    let info = enrollment.begin_enrollment(reference.clone()).await?;
+    let scopes = WalletScopes {
+        pay: true,
+        manage_contacts: true,
+        ..Default::default()
+    };
+    let info = enrollment
+        .begin_enrollment(reference.clone(), scopes.clone())
+        .await?;
     let auth = AuthRequest {
         client_id: "bitkit.example".into(),
         client_key: [7; 32],
-        caps: format!("{}:rw,{}", info.app_record_path, super::FURTHER_PATHS),
+        caps: format!("{},{}", info.capabilities, super::FURTHER_PATHS),
         secret: [13; 32],
     };
     let request = enrollment
@@ -70,11 +77,7 @@ async fn self_enrollment_roundtrip(world: &World) -> TestResult {
             auth.client_key.into(),
             auth.caps.clone(),
             auth.secret.into(),
-            WalletScopes {
-                pay: true,
-                manage_contacts: true,
-                ..Default::default()
-            },
+            scopes,
         )
         .await?;
 
@@ -199,7 +202,7 @@ async fn self_enrollment_roundtrip(world: &World) -> TestResult {
     let wallet = wallet_host.complete_enrollment(reference).await?;
     assert_eq!(wallet.identity().await?, id.public().to_vec());
     assert_eq!(wallet.app_id().await?, info.app_id);
-    wallet.receive().await?;
+    wallet.receive_and_look_up().await?;
     // A wallet without `swap` has no swap reconciliation to finish.
     assert!(matches!(
         wallet.finish_swap_reconciliation().await,
@@ -226,11 +229,18 @@ async fn self_enrollment_with_swap_joins_and_reloads(world: &World) -> TestResul
     let wallet_host = host(world, root.path(), account);
     let enrollment = WalletEnrollment::new(Arc::new(DeviceStore::open(root.path())));
     let reference = vec![43; 16];
-    let info = enrollment.begin_enrollment(reference.clone()).await?;
+    let scopes = WalletScopes {
+        pay: true,
+        swap: true,
+        ..Default::default()
+    };
+    let info = enrollment
+        .begin_enrollment(reference.clone(), scopes.clone())
+        .await?;
     let auth = AuthRequest {
         client_id: "bitkit.example".into(),
         client_key: [7; 32],
-        caps: format!("{}:rw", info.app_record_path),
+        caps: info.capabilities,
         secret: [13; 32],
     };
     let request = enrollment
@@ -240,11 +250,7 @@ async fn self_enrollment_with_swap_joins_and_reloads(world: &World) -> TestResul
             auth.client_key.into(),
             auth.caps.clone(),
             auth.secret.into(),
-            WalletScopes {
-                pay: true,
-                swap: true,
-                ..Default::default()
-            },
+            scopes,
         )
         .await?;
     let approved = wallet_host
@@ -267,7 +273,7 @@ async fn self_enrollment_with_swap_joins_and_reloads(world: &World) -> TestResul
         .await?;
     assert!(scopes.iter().any(|scope| scope == "swap"));
     assert!(!scopes.iter().any(|scope| scope == "swap_provide"));
-    wallet.receive().await?;
+    wallet.receive_and_look_up().await?;
     let app_id = wallet.app_id().await?;
     wallet.shutdown().await?;
 
@@ -278,7 +284,7 @@ async fn self_enrollment_with_swap_joins_and_reloads(world: &World) -> TestResul
             .with_wallet(|app| Box::pin(async move { Ok(app.app().protocols().contains("swap")) }))
             .await?
     );
-    wallet.receive().await?;
+    wallet.receive_and_look_up().await?;
     // A swap commit and a status request still owed at the backup.
     let provider = world.identity("provider")?.public();
     let commit = wallet
@@ -327,7 +333,7 @@ async fn self_enrollment_with_swap_joins_and_reloads(world: &World) -> TestResul
         .await?;
     assert!(scopes.iter().any(|scope| scope == "swap"));
     assert!(swap_registered);
-    restored.receive().await?;
+    restored.receive_and_look_up().await?;
     // Reconcile mode ends once Paykit and `swap` have both ended it (Dispatch spec 12.4).
     let mut remaining = 8;
     loop {
@@ -413,12 +419,12 @@ async fn self_enrollment_with_swap_joins_and_reloads(world: &World) -> TestResul
     );
     restored.shutdown().await?;
     let reloaded = restored_host.load(app_id).await?;
-    reloaded.receive().await?;
+    reloaded.receive_and_look_up().await?;
 
     // A duty for the whole app is owed to `swap` too, and acknowledging it acknowledges it
     // for both protocols.
     Box::pin(world.set_account_missing(origin, &id, true)).await?;
-    let report = Box::pin(reloaded.receive()).await?;
+    let report = Box::pin(reloaded.receive_and_look_up()).await?;
     let duty = report
         .events
         .iter()
@@ -592,11 +598,13 @@ async fn self_enrollment_rejects_bad_scopes_and_caps_before_enrolling(world: &Wo
     // A subsequent valid request enrolls cleanly as a fresh identity (no FirstAccountPresent).
     let enrollment = WalletEnrollment::new(Arc::new(DeviceStore::open(root.path())));
     let reference = vec![51; 16];
-    let info = enrollment.begin_enrollment(reference.clone()).await?;
+    let info = enrollment
+        .begin_enrollment(reference.clone(), super::paying())
+        .await?;
     let auth = AuthRequest {
         client_id: "bitkit.example".into(),
         client_key: [5; 32],
-        caps: format!("{}:rw", info.app_record_path),
+        caps: info.capabilities,
         secret: [6; 32],
     };
     let request = enrollment
@@ -606,10 +614,7 @@ async fn self_enrollment_rejects_bad_scopes_and_caps_before_enrolling(world: &Wo
             auth.client_key.into(),
             auth.caps.clone(),
             auth.secret.into(),
-            WalletScopes {
-                pay: true,
-                ..Default::default()
-            },
+            super::paying(),
         )
         .await?;
     let approved = wallet_host
@@ -643,11 +648,13 @@ async fn self_enrollment_requires_authenticated_priv_reads(world: &World) -> Tes
     let wallet_host = session_checked_host(world, root.path(), account, allow_priv_reads.clone());
     let enrollment = WalletEnrollment::new(Arc::new(DeviceStore::open(root.path())));
     let reference = vec![61; 16];
-    let info = enrollment.begin_enrollment(reference.clone()).await?;
+    let info = enrollment
+        .begin_enrollment(reference.clone(), super::paying())
+        .await?;
     let auth = AuthRequest {
         client_id: "bitkit.example".into(),
         client_key: [8; 32],
-        caps: format!("{}:rw", info.app_record_path),
+        caps: info.capabilities,
         secret: [9; 32],
     };
     let request = enrollment
@@ -657,10 +664,7 @@ async fn self_enrollment_requires_authenticated_priv_reads(world: &World) -> Tes
             auth.client_key.into(),
             auth.caps.clone(),
             auth.secret.into(),
-            WalletScopes {
-                pay: true,
-                ..Default::default()
-            },
+            super::paying(),
         )
         .await?;
 
@@ -717,11 +721,13 @@ async fn self_enrollment_restores_existing_account_from_fresh_store(world: &Worl
     let host_a = host(world, dir_a.path(), account_a);
     let enroll_a = WalletEnrollment::new(Arc::new(DeviceStore::open(dir_a.path())));
     let ref_a = vec![71; 16];
-    let info_a = enroll_a.begin_enrollment(ref_a.clone()).await?;
+    let info_a = enroll_a
+        .begin_enrollment(ref_a.clone(), super::paying())
+        .await?;
     let auth_a = AuthRequest {
         client_id: "bitkit-a.example".into(),
         client_key: [11; 32],
-        caps: format!("{}:rw", info_a.app_record_path),
+        caps: info_a.capabilities,
         secret: [12; 32],
     };
     let req_a = enroll_a
@@ -731,10 +737,7 @@ async fn self_enrollment_restores_existing_account_from_fresh_store(world: &Worl
             auth_a.client_key.into(),
             auth_a.caps.clone(),
             auth_a.secret.into(),
-            WalletScopes {
-                pay: true,
-                ..Default::default()
-            },
+            super::paying(),
         )
         .await?;
     let approved_a = host_a
@@ -761,11 +764,13 @@ async fn self_enrollment_restores_existing_account_from_fresh_store(world: &Worl
     let host_b = host(world, dir_b.path(), account_b);
     let enroll_b = WalletEnrollment::new(Arc::new(DeviceStore::open(dir_b.path())));
     let ref_b = vec![72; 16];
-    let info_b = enroll_b.begin_enrollment(ref_b.clone()).await?;
+    let info_b = enroll_b
+        .begin_enrollment(ref_b.clone(), super::paying())
+        .await?;
     let auth_b = AuthRequest {
         client_id: "bitkit-b.example".into(),
         client_key: [21; 32],
-        caps: format!("{}:rw", info_b.app_record_path),
+        caps: info_b.capabilities,
         secret: [22; 32],
     };
     let req_b = enroll_b
@@ -775,10 +780,7 @@ async fn self_enrollment_restores_existing_account_from_fresh_store(world: &Worl
             auth_b.client_key.into(),
             auth_b.caps.clone(),
             auth_b.secret.into(),
-            WalletScopes {
-                pay: true,
-                ..Default::default()
-            },
+            super::paying(),
         )
         .await?;
     assert!(matches!(
@@ -862,11 +864,13 @@ async fn self_enrollment_restores_existing_account_from_fresh_store(world: &Worl
     host_c.restore_own_signer(secret.into(), signer_b).await?;
     let enroll_c = WalletEnrollment::new(Arc::new(DeviceStore::open(dir_c.path())));
     let ref_c = vec![73; 16];
-    let info_c = enroll_c.begin_enrollment(ref_c.clone()).await?;
+    let info_c = enroll_c
+        .begin_enrollment(ref_c.clone(), super::paying())
+        .await?;
     let auth_c = AuthRequest {
         client_id: "bitkit-c.example".into(),
         client_key: [31; 32],
-        caps: format!("{}:rw", info_c.app_record_path),
+        caps: info_c.capabilities,
         secret: [32; 32],
     };
     let req_c = enroll_c
@@ -876,10 +880,7 @@ async fn self_enrollment_restores_existing_account_from_fresh_store(world: &Worl
             auth_c.client_key.into(),
             auth_c.caps.clone(),
             auth_c.secret.into(),
-            WalletScopes {
-                pay: true,
-                ..Default::default()
-            },
+            super::paying(),
         )
         .await?;
     let approved_c = host_c
@@ -947,11 +948,19 @@ impl<'a> Installation<'a> {
 
     async fn ask(&self, number: u8) -> TestResult<Asked> {
         let reference = vec![number; 16];
-        let info = self.enrollment.begin_enrollment(reference.clone()).await?;
+        let scopes = WalletScopes {
+            pay: true,
+            manage_contacts: true,
+            ..Default::default()
+        };
+        let info = self
+            .enrollment
+            .begin_enrollment(reference.clone(), scopes.clone())
+            .await?;
         let auth = AuthRequest {
             client_id: "wallet.example".into(),
             client_key: [number; 32],
-            caps: format!("{}:rw", info.app_record_path),
+            caps: info.capabilities,
             secret: [number; 32],
         };
         let request = self
@@ -962,11 +971,7 @@ impl<'a> Installation<'a> {
                 auth.client_key.into(),
                 auth.caps.clone(),
                 auth.secret.into(),
-                WalletScopes {
-                    pay: true,
-                    manage_contacts: true,
-                    ..Default::default()
-                },
+                scopes,
             )
             .await?;
         Ok(Asked {
@@ -1188,7 +1193,7 @@ async fn self_enrollment_superseded_installation(world: &World) -> TestResult {
         assert!(published(world, &id).await? == files);
     }
     let wallet = first.host.load(app_id).await?;
-    wallet.receive().await?;
+    wallet.receive_and_look_up().await?;
     let peer = world.identity("friend")?.public();
     wallet.keep_peer(peer.into()).await?;
     assert!(wallet.admits(peer.into()).await?);
@@ -1270,7 +1275,7 @@ async fn self_enrollment_empty_store_after_a_take_over(world: &World) -> TestRes
 
     fresh.take_over().await?;
     let wallet = fresh.join(asked).await?;
-    wallet.receive().await?;
+    wallet.receive_and_look_up().await?;
     let peer = world.identity("friend")?.public();
     wallet.keep_peer(peer.into()).await?;
     assert!(wallet.admits(peer.into()).await?);
@@ -1292,7 +1297,7 @@ async fn self_enrollment_empty_store_after_a_take_over(world: &World) -> TestRes
         .removed
         .iter()
         .any(|app| app.app_id == other_app));
-    wallet.receive().await?;
+    wallet.receive_and_look_up().await?;
     assert!(wallet.admits(peer.into()).await?);
     wallet.shutdown().await?;
     Ok(())
@@ -1734,7 +1739,7 @@ async fn self_enrollment_damaged_records(world: &World) -> TestResult {
         assert_eq!(again.records_replaced, replaced);
     }
     let wallet = first.host.load(app_id).await?;
-    wallet.receive().await?;
+    wallet.receive_and_look_up().await?;
     wallet.shutdown().await?;
     first.join(asked).await?.shutdown().await?;
 

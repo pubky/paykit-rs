@@ -172,8 +172,9 @@ impl Paykit {
         Ok(undecided)
     }
 
-    /// Only a native definitive refusal in uninterrupted history, or the original
-    /// verified applied operation, resolves a submitted preparation (Paykit spec 8.3).
+    /// Only a native definitive refusal in uninterrupted history, the verified applied
+    /// write of the proposal, or another verified write in the only place it could apply at
+    /// resolves a submitted preparation (Paykit spec 8.3).
     /// The preparations named in `resolved` are taken as resolved already: a resume read
     /// matched them to the version it keeps, and the confirmation deletes them in the commit
     /// that keeps it, so the read of the checkpoint that commit keeps leaves them out
@@ -197,7 +198,7 @@ impl Paykit {
             .into_iter()
             .collect();
         let mut applied = AppliedProposals::default();
-        let mut applied_batches = std::collections::HashSet::new();
+        let mut applied_writes = std::collections::HashSet::new();
         let mut discarded = state::Tx::default();
         for (digest, proposal) in proposals {
             let suffix = format!("{}/{}", b64(record), digest);
@@ -219,44 +220,68 @@ impl Paykit {
                     if !same_history {
                         return Ok(None);
                     }
-                    // An imported marker can name the installed wallet's accepted
-                    // application even after the service has advanced. The caller
-                    // verifies that continuation before committing this cleanup.
-                    if let Some(write) = [current, &installed.application]
-                        .into_iter()
-                        .find(|w| w.op.body().batch.id == id)
-                    {
-                        let ledger = Ledger::from_json(&proposal.result)?;
-                        let target = ledger_target(&ledger.counterparty, &ledger.allowance_id);
-                        if !applied_batches.insert(id)
-                            || write.op.body().app_id != Some(self.app_id())
-                            || !write.cert.holds_scope("paykit_allowance_execute")
-                            || !write.op.body().conditions.contains(grant)
-                            || !matches!(grant, Condition::RecordCurrent { revision: r, .. } if *r == revision)
+                    let ledger = Ledger::from_json(&proposal.result)?;
+                    let target = ledger_target(&ledger.counterparty, &ledger.allowance_id);
+                    // Staging retained the verified base. A signed write of this proposal
+                    // still pins its exact revision after key retirement (Dispatch spec 4.3).
+                    let base = AppliedRecord::established(&self.app, &target, &proposal.before);
+                    let after_base =
+                        |write: &AppliedRecord| base.as_ref().is_some_and(|b| write.follows(b));
+                    let is_proposed = |write: &AppliedRecord| {
+                        write.op.body().app_id == Some(self.app_id())
+                            && write.cert.holds_scope("paykit_allowance_execute")
+                            && write.op.body().conditions.contains(grant)
+                            && matches!(grant, Condition::RecordCurrent { revision: r, .. } if *r == revision)
                             // Written at the grant's generation or a later one of the
                             // same history: an orderly change or a cooperative move carries
                             // the grant it is conditioned on (Pubky Dispatch spec, Section 12.5).
-                            || write.revision.generation < revision.generation
-                            || write.value != proposal.result
-                            // Staging retained the verified base. The signed write must still
-                            // pin its exact revision after key retirement (Dispatch spec 4.3).
-                            || AppliedRecord::established(&self.app, &target, &proposal.before)
-                                .is_none_or(|base| !write.follows(&base))
-                        {
+                            && write.revision.generation >= revision.generation
+                            && write.value == proposal.result
+                            && after_base(write)
+                    };
+                    // An imported marker can name the installed wallet's accepted
+                    // application even after the service has advanced. The caller
+                    // verifies that continuation before committing this cleanup.
+                    let writes = [current, &installed.application];
+                    let write = if let Some(named) =
+                        writes.into_iter().find(|w| w.op.body().batch.id == id)
+                    {
+                        if !is_proposed(named) {
+                            return Ok(None);
+                        }
+                        Some(named)
+                    } else {
+                        let status = self.app.kept_batch(id).await?;
+                        let refused = matches!(
+                            status,
+                            Some(KeptBatchStatus::Dropped {
+                                reason: KeptBatchDrop::Refused { .. } | KeptBatchDrop::Unsent,
+                                ..
+                            })
+                        );
+                        // A batch the client signs again, as one unsent at a change of the
+                        // identity's Dispatch, is kept under its first ID and applied under
+                        // another (Pubky Dispatch spec, Section 12.5). What applied tells it:
+                        // the proposal's own value, written on its base under its grant.
+                        let applied = writes.into_iter().find(|w| !refused && is_proposed(w));
+                        // Where another write took the place after the base, the only one the
+                        // proposal could apply at, it didn't apply, and can't any more. One
+                        // still kept waits for its answer.
+                        let displaced = !matches!(status, Some(KeptBatchStatus::Kept { .. }))
+                            && writes.into_iter().any(after_base);
+                        if applied.is_none() && !refused && !displaced {
+                            return Ok(None);
+                        }
+                        applied
+                    };
+                    if let Some(write) = write {
+                        if !applied_writes.insert(write.revision) {
                             return Ok(None);
                         }
                         if write.revision == current.revision {
                             applied.current_standalone = Some(proposal.standalone);
                         }
                         matched = true;
-                    } else if !matches!(
-                        self.app.kept_batch(id).await?,
-                        Some(KeptBatchStatus::Dropped {
-                            reason: KeptBatchDrop::Refused { .. } | KeptBatchDrop::Unsent,
-                            ..
-                        })
-                    ) {
-                        return Ok(None);
                     }
                 }
             }

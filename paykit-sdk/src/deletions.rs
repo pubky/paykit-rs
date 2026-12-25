@@ -1,8 +1,9 @@
-//! Retain a payee's verified receipts and their credit restriction (Paykit spec 6, "Verified
-//! receipts").
+//! Retain a payee's verified receipts (Paykit spec 6, "Verified receipts").
 
+mod lookup;
 mod restore;
 
+pub(crate) use lookup::ReceiptsOf;
 pub(crate) use restore::RestoredReceipts;
 
 use paykit_lib::collections::Collection;
@@ -10,7 +11,7 @@ use paykit_lib::identifiers::SettlementId;
 use paykit_lib::records::{ActivityRecord, ActivitySide, RecordBinding};
 use paykit_lib::Label;
 use pubky_dispatch_client::app::{LocalWrite, ReceiveContext, RecordObservation, StoreFailure};
-use pubky_dispatch_core::enc::{serde_b64, serde_b64_vec};
+use pubky_dispatch_core::enc::{serde_b64, serde_text};
 use serde::{Deserialize, Serialize};
 
 use crate::activity::ActivityTarget;
@@ -19,10 +20,13 @@ use crate::paykit::Paykit;
 use crate::receipts::{receipt_binding, ReceiptBinding};
 use crate::receive::Fail;
 use crate::state::{self, key};
+use crate::waiting::says_nothing;
 
-/// A signed receipt and the material needed to check its original occurrence, at the key its
-/// record had: the signed messages and the settlement the record names give it, whatever the
-/// payment method can answer (Paykit wire 5.3, Settlement credited).
+/// A signed receipt and what it was credited for, at the key its record had: the signed
+/// messages and the settlement the record names give it, whatever the payment method can
+/// answer (Paykit wire 5.3, Settlement credited), and the settlement the method named. The
+/// request a Billing Period's receipt is checked against is kept once for all of them
+/// ([`RequestEvidence`]).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReceiptEvidence {
@@ -30,30 +34,37 @@ pub(crate) struct ReceiptEvidence {
     record: [u8; 32],
     #[serde(with = "serde_b64")]
     hash: [u8; 32],
-    #[serde(with = "serde_b64_vec")]
+    #[serde(with = "serde_text")]
     value: Vec<u8>,
     #[serde(deserialize_with = "Option::deserialize")]
     label: Option<String>,
-    #[serde(with = "serde_b64_vec")]
-    parent: Vec<u8>,
+    /// The settlement this app's payment method named for the proof, from the first time it
+    /// named one: nothing it says later takes it away (Paykit spec 8.1 step 4).
+    #[serde(with = "lookup::named_settlement")]
+    named: Option<SettlementId>,
 }
 
 impl ReceiptEvidence {
+    /// The receipt `activity`, the payee's record at `record`, holds, if it may be a credit:
+    /// a Billing Period's is judged against its request when it is used
+    /// ([`Paykit::receipt_status`]), whichever of the two records comes first.
     fn of(
         record: [u8; 32],
         activity: &ActivityRecord,
         label: Option<&Label>,
-        parent: Vec<u8>,
     ) -> Result<Option<Self>> {
         let (Some(_), Some(receipt)) = (&activity.proof, &activity.receipt) else {
             return Ok(None);
         };
+        if receipt_binding(activity, None) == ReceiptBinding::Invalid {
+            return Ok(None);
+        }
         Ok(Some(Self {
             record,
             hash: receipt.hash(),
             value: Self::signed_roles(activity)?,
             label: label.map(|l| l.as_str().to_owned()),
-            parent,
+            named: None,
         }))
     }
 
@@ -80,61 +91,92 @@ impl ReceiptEvidence {
         key::retained_receipt(&self.hash)
     }
 
+    fn label(&self) -> Result<Option<Label>> {
+        Ok(self.label.as_deref().map(Label::parse).transpose()?)
+    }
+
     /// Check in full the evidence kept at `key`, and give its signed roles as the check read
     /// them.
     pub(crate) fn checked(&self, key: &str, binder: &state::Binder<'_>) -> Result<ActivityRecord> {
         if key != self.key() {
             return Err(PaykitError::corrupt());
         }
-        let label = self.label.as_deref().map(Label::parse).transpose()?;
-        let activity = binder.payee_activity(&self.value)?;
-        activity.check_label(label.as_ref())?;
-        let natural_key = activity.natural_key(binder.identity())?;
-        let target = ActivityTarget::payee(natural_key, label.as_ref());
-        if binder.record_key(&target.record_target())? != self.record
-            || activity.proof.is_none()
+        let activity = signed_copy(&self.value, self.label.as_deref(), &self.record, binder)?;
+        if activity.proof.is_none()
             || activity.receipt.as_ref().map(|r| r.hash()) != Some(self.hash)
             || self.value != Self::signed_roles(&activity)?
         {
             return Err(PaykitError::corrupt());
         }
-        if !self.parent.is_empty() {
-            let parent = binder.payee_activity(&self.parent)?;
-            parent.check_label(label.as_ref())?;
-            if !matches!(activity.binding()?, RecordBinding::Period { .. })
-                || receipt_binding(&activity, Some(&parent)) != ReceiptBinding::Verified
-                || self.parent != signed_request(&parent)?
-            {
-                return Err(PaykitError::corrupt());
-            }
+        Ok(activity)
+    }
+}
+
+/// The signed request of a recurring request, by the key of its request record: what the
+/// receipts of its Billing Periods are checked against, also once that record no longer opens
+/// or is gone (Paykit spec 6, "Verified receipts"; 8.1 step 4). The key names the request by
+/// its hash, so there is one for good.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RequestEvidence {
+    #[serde(with = "serde_text")]
+    value: Vec<u8>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    label: Option<String>,
+}
+
+impl RequestEvidence {
+    /// The request `activity`, a payee's record, holds, if it recurs.
+    fn of(activity: &ActivityRecord, label: Option<&Label>) -> Result<Option<Self>> {
+        if !matches!(activity.binding(), Ok(RecordBinding::Request { .. }))
+            || crate::requests::request_of(activity)
+                .is_none_or(|(_, request)| request.recurrence.is_none())
+        {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            value: Self::signed_request(activity)?,
+            label: label.map(|l| l.as_str().to_owned()),
+        }))
+    }
+
+    fn signed_request(activity: &ActivityRecord) -> Result<Vec<u8>> {
+        let mut signed = ActivityRecord::new(ActivitySide::Payee, activity.counterparty);
+        signed.request.clone_from(&activity.request);
+        Ok(signed.to_json()?)
+    }
+
+    /// Check in full the request kept of `record`, and give the record as the check read it.
+    pub(crate) fn checked(
+        &self,
+        record: &[u8; 32],
+        binder: &state::Binder<'_>,
+    ) -> Result<ActivityRecord> {
+        let activity = signed_copy(&self.value, self.label.as_deref(), record, binder)?;
+        if self.value != Self::signed_request(&activity)? {
+            return Err(PaykitError::corrupt());
         }
         Ok(activity)
     }
-
-    /// Take the signed request another copy of the same receipt holds, when this one has
-    /// none. The rest of the first copy kept stays, the settlement its record named too.
-    fn supplement(&mut self, other: Self) {
-        if self.parent.is_empty() && self.record == other.record && self.value == other.value {
-            self.parent = other.parent;
-        }
-    }
 }
 
-/// A deletion restriction in current signed activity, without an observation of
-/// the deleting operation itself.
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct CreditHold {
-    #[serde(with = "serde_b64")]
-    pub(crate) record: [u8; 32],
-    #[serde(with = "serde_b64")]
-    marker: [u8; 32],
-}
-
-impl CreditHold {
-    pub(crate) fn key(&self) -> String {
-        key::credit_hold(&self.record)
+/// The payee's record whose signed messages `value` keeps, read and checked in full, at the
+/// key `record` it had.
+fn signed_copy(
+    value: &[u8],
+    label: Option<&str>,
+    record: &[u8; 32],
+    binder: &state::Binder<'_>,
+) -> Result<ActivityRecord> {
+    let label = label.map(Label::parse).transpose()?;
+    let activity = binder.payee_activity(value)?;
+    activity.check_label(label.as_ref())?;
+    let natural_key = activity.natural_key(binder.identity())?;
+    let target = ActivityTarget::payee(natural_key, label.as_ref());
+    if binder.record_key(&target.record_target())? != *record {
+        return Err(PaykitError::corrupt());
     }
+    Ok(activity)
 }
 
 /// What the verified receipts a payee app retained say of an occurrence's credit
@@ -193,8 +235,7 @@ impl RetainedScan {
 
 /// A retained receipt (`rc/`) as one read of them holds it, bound to its key and its signed
 /// messages checked, how its receipt binds to its request not judged yet
-/// ([`Paykit::retained_index`]).
-#[derive(Clone)]
+/// ([`Paykit::retained_status`]).
 pub(crate) struct RetainedEntry {
     pub(crate) evidence: ReceiptEvidence,
     /// Its signed roles, as its check read them.
@@ -208,6 +249,12 @@ impl RetainedEntry {
     }
 }
 
+/// A signed request kept (`rq/`), with its record as the check of it read it.
+pub(crate) struct KeptRequest {
+    pub(crate) evidence: RequestEvidence,
+    pub(crate) activity: ActivityRecord,
+}
+
 /// A signed receipt retained for the payee's payment history (Paykit spec 6).
 #[derive(Clone, Debug)]
 pub struct RetainedPayeeReceipt {
@@ -215,20 +262,6 @@ pub struct RetainedPayeeReceipt {
     pub record: [u8; 32],
     /// The original verified receipt signed by the payee.
     pub receipt: paykit_lib::records::StoredMessage,
-}
-
-fn period_parent(
-    own: &[u8; 32],
-    record: &ActivityRecord,
-    label: Option<&Label>,
-) -> Option<ActivityTarget> {
-    crate::receipts::period_request_target(record, own, label)
-}
-
-fn signed_request(parent: &ActivityRecord) -> Result<Vec<u8>> {
-    let mut signed = ActivityRecord::new(ActivitySide::Payee, parent.counterparty);
-    signed.request.clone_from(&parent.request);
-    Ok(signed.to_json()?)
 }
 
 fn usable(r: &pubky_dispatch_client::app::SharedRecord, label: Option<&Label>) -> bool {
@@ -239,167 +272,113 @@ fn usable(r: &pubky_dispatch_client::app::SharedRecord, label: Option<&Label>) -
         && r.policy == Collection::PayeeActivity.policy(label)
 }
 
-/// Durably retain a verified receipt whenever a payee app issues or observes one in
-/// `paykit.payee_activity` (Paykit spec 6, "Verified receipts"; Paykit wire 5).
+/// Durably retain a payee's signed receipt whenever a payee app issues or observes one in
+/// `paykit.payee_activity`, and the signed request of a recurring request (Paykit spec 6,
+/// "Verified receipts"; Paykit wire 5).
 ///
-/// Does no local-store reads when the record carries no receipt, and rejects a Billing Period
-/// receipt whose signed request does not match its period boundaries.
+/// Does no local-store reads for a record that carries neither.
+///
+/// The same writes make the receipt findable by its settlements and its record
+/// ([`lookup::index_in_step`]); `answer` asks this app's method which settlement the record's
+/// proof names.
 pub(crate) fn observe_receipt(
     observation: &RecordObservation<'_>,
     activity: &ActivityRecord,
     label: Option<&Label>,
     cx: &ReceiveContext<'_>,
+    answer: impl FnOnce() -> crate::rail::Settled,
 ) -> std::result::Result<Vec<LocalWrite>, StoreFailure> {
-    if activity.proof.is_none() || activity.receipt.is_none() {
+    let record = observation.record.key;
+    let request = RequestEvidence::of(activity, label).map_err(crate::protocol::view_failure)?;
+    let receipt =
+        ReceiptEvidence::of(record, activity, label).map_err(crate::protocol::view_failure)?;
+    if request.is_none() && receipt.is_none() {
         return Ok(Vec::new());
     }
-    let own = cx.identity();
-    let Ok(natural_key) = activity.natural_key(&own) else {
+    let Ok(natural_key) = activity.natural_key(&cx.identity()) else {
         return Ok(Vec::new());
     };
     let target = ActivityTarget::payee(natural_key, label);
-    if cx.record_key(&target.record_target()).ok() != Some(observation.record.key) {
+    if cx.record_key(&target.record_target()).ok() != Some(record) {
         return Ok(Vec::new());
     }
-    let parent_bytes = if let Some(parent_target) = period_parent(&own, activity, label) {
-        let parent_key = cx
-            .record_key(&parent_target.record_target())
-            .map_err(|_| crate::protocol::view_failure(PaykitError::corrupt()))?;
-        let parent = cx
-            .record(&parent_target.record_target())
-            .map_err(|_| crate::protocol::view_failure(PaykitError::corrupt()))?
-            .filter(|r| usable(r, label))
-            .and_then(|r| {
-                r.content.value().and_then(|v| {
-                    crate::records::bind_activity(
-                        v,
-                        &own,
-                        ActivitySide::Payee,
-                        label,
-                        &parent_key,
-                        |t| cx.record_key(t).ok(),
-                    )
-                })
-            });
-        match receipt_binding(activity, parent.as_ref()) {
-            ReceiptBinding::Verified => match parent {
-                Some(parent) => signed_request(&parent).map_err(crate::protocol::view_failure)?,
-                None => return Ok(Vec::new()),
-            },
-            ReceiptBinding::MissingRequest => Vec::new(),
-            ReceiptBinding::Invalid => return Ok(Vec::new()),
-        }
-    } else if receipt_binding(activity, None) == ReceiptBinding::Verified {
-        Vec::new()
-    } else {
-        return Ok(Vec::new());
+    let corrupt = |fail| match fail {
+        Fail::Store(store) => store,
+        _ => crate::protocol::view_failure(PaykitError::corrupt()),
     };
-    let Some(evidence) = ReceiptEvidence::of(observation.record.key, activity, label, parent_bytes)
-        .map_err(crate::protocol::view_failure)?
-    else {
-        return Ok(Vec::new());
+    let mut writes = Vec::new();
+    if let Some(request) = request {
+        let key = key::kept_request(&record);
+        if !state::cx_holds(cx, &key).map_err(corrupt)? {
+            writes.push(state::local_put(&key, &request).map_err(crate::protocol::view_failure)?);
+        }
+    }
+    let Some(evidence) = receipt else {
+        return Ok(writes);
     };
     let storage_key = evidence.key();
-    let existing =
-        state::cx_get::<ReceiptEvidence>(cx, &storage_key).map_err(|fail| match fail {
-            Fail::Store(store) => store,
-            _ => crate::protocol::view_failure(PaykitError::corrupt()),
-        })?;
-    let merged = match existing {
-        Some(mut held) => {
-            let before = held.clone();
-            held.supplement(evidence);
-            if held == before {
-                return Ok(Vec::new());
-            }
-            held
-        }
-        None => evidence,
-    };
-    let write = state::local_put(&storage_key, &merged).map_err(crate::protocol::view_failure)?;
-    Ok(vec![write])
+    let kept = state::cx_get::<ReceiptEvidence>(cx, &storage_key).map_err(corrupt)?;
+    let mut evidence = kept.clone().unwrap_or(evidence);
+    writes.extend(lookup::index_in_step(cx, &mut evidence, activity, answer).map_err(corrupt)?);
+    if kept.as_ref() != Some(&evidence) {
+        writes.push(
+            state::local_put(&storage_key, &evidence).map_err(crate::protocol::view_failure)?,
+        );
+    }
+    Ok(writes)
 }
 
 impl Paykit {
-    pub(crate) async fn payee_deletion_held(&self, record: &[u8; 32]) -> Result<bool> {
-        Ok(self
-            .local_get::<CreditHold>(&key::credit_hold(record))
-            .await?
-            .is_some())
-    }
-
-    /// The signed roles of `evidence`, a receipt retained, as `activity` read them, checked
-    /// again: how its receipt binds, with the signed request kept with it or held live.
-    async fn receipt_status(
+    /// How the receipt of `activity`, a payee's record under `label`, binds: a Billing
+    /// Period's to the signed request kept of its request record, or, while the app took
+    /// none, to the one a noted request record holds (Paykit spec 8.1 step 4).
+    pub(crate) async fn receipt_status(
         &self,
-        evidence: &ReceiptEvidence,
         activity: &ActivityRecord,
+        label: Option<&Label>,
     ) -> Result<ReceiptBinding> {
-        let label = evidence.label.as_deref().map(Label::parse).transpose()?;
-        let read = |bytes: &[u8], key: &[u8; 32]| {
-            crate::records::bind_activity(
-                bytes,
-                &self.identity(),
-                ActivitySide::Payee,
-                label.as_ref(),
-                key,
-                |t| self.app.record_key(t).ok(),
-            )
+        let own = self.identity();
+        let Some(target) = crate::receipts::period_request_target(activity, &own, label) else {
+            return Ok(receipt_binding(activity, None));
         };
-        let parent = if let Some(target) = period_parent(&self.identity(), activity, label.as_ref())
-        {
-            let k = self.activity_key(&target)?;
-            match read(&evidence.parent, &k) {
-                Some(parent) => Some(parent),
-                None => self
-                    .app
-                    .shared_record(&k)
-                    .await?
-                    .filter(|r| usable(r, label.as_ref()))
-                    .and_then(|r| r.content.value().and_then(|v| read(v, &k))),
-            }
-        } else {
-            None
+        let record = self.activity_key(&target)?;
+        let kept = self
+            .local_get::<KeptRequest>(&key::kept_request(&record))
+            .await?;
+        let request = match kept {
+            Some(KeptRequest { activity, .. }) => Some(activity),
+            None => self
+                .app
+                .shared_record(&record)
+                .await?
+                .filter(|held| usable(held, label))
+                .and_then(|held| {
+                    crate::records::bind_activity(
+                        held.content.value()?,
+                        &own,
+                        ActivitySide::Payee,
+                        label,
+                        &record,
+                        |t| self.app.record_key(t).ok(),
+                    )
+                }),
         };
-        Ok(receipt_binding(activity, parent.as_ref()))
+        Ok(receipt_binding(activity, request.as_ref()))
     }
 
-    /// Every receipt this app retained (`rc/`), each read and checked once for one answer of
-    /// who a settlement is credited to: each is matched to the settlement or the occurrence
-    /// asked about first, and only then is how its receipt binds judged
-    /// ([`Paykit::retained_status`]).
+    /// Check `entry`, found by what is asked: how its receipt binds, read only. `None` when its
+    /// own check is refused ([`says_nothing`]): such a receipt says nothing, as a live record
+    /// whose check is refused.
     ///
     /// # Errors
     ///
-    /// A store failure, and the refusal of a value that doesn't read or bind to its key: no
-    /// settlement is answered for while one is damaged.
-    pub(crate) async fn retained_index(&self) -> Result<Vec<RetainedEntry>> {
-        if let Some(kept) = self.kept_retained() {
-            return Ok(kept);
-        }
-        let index: Vec<RetainedEntry> = self
-            .local_scan(key::RETAINED_RECEIPTS)
-            .await?
-            .into_iter()
-            .map(|(_, entry)| entry)
-            .collect();
-        self.keep_retained(&index);
-        Ok(index)
-    }
-
-    /// Check `entry`, already matched to what is asked: how its receipt binds, read only.
-    /// `None` when its own check is refused (`says_nothing`): such a receipt says nothing, as
-    /// a live record whose check is refused.
-    ///
-    /// # Errors
-    ///
-    /// A store failure, or any error `says_nothing` doesn't take as the receipt's own.
+    /// A store failure, or any error [`says_nothing`] doesn't take as the receipt's own.
     pub(crate) async fn retained_status(
         &self,
         entry: &RetainedEntry,
-        says_nothing: fn(&PaykitError) -> bool,
     ) -> Result<Option<ReceiptBinding>> {
-        match self.receipt_status(&entry.evidence, &entry.activity).await {
+        let label = entry.evidence.label()?;
+        match self.receipt_status(&entry.activity, label.as_ref()).await {
             Ok(status) => Ok(Some(status)),
             Err(error) if says_nothing(&error) => Ok(None),
             Err(error) => Err(error),
@@ -417,11 +396,10 @@ impl Paykit {
     }
 
     /// Which occurrence a verified receipt credits: `record`'s own, retained by this app, or
-    /// another, held live or retained, by `standing`, the settlement's one answer of who it
-    /// is credited to ([`Paykit::standing_with`]) (Paykit spec 6, "Verified receipts",
-    /// and 8.1 step 4). The retained receipts are `index`, read once with the standing; each
-    /// is matched to `record` before it is checked, and one whose own check is refused says
-    /// nothing. A receipt of `record` wins over another occurrence's.
+    /// another, by `standing`, the settlement's one answer of who it is credited to
+    /// ([`Paykit::standing_of`]) (Paykit spec 6, "Verified receipts", and 8.1 step 4). A
+    /// receipt whose own check is refused says nothing. One of `record` wins over another
+    /// occurrence's.
     ///
     /// # Errors
     ///
@@ -430,25 +408,20 @@ impl Paykit {
     pub(crate) async fn retained_credit(
         &self,
         record: &[u8; 32],
-        already_shown: Option<[u8; 32]>,
-        index: &[RetainedEntry],
         standing: &crate::waiting::Standing,
-        says_nothing: fn(&PaykitError) -> bool,
     ) -> Result<RetainedCredit> {
         let mut scan = RetainedScan::default();
-        for entry in index {
-            if Some(entry.evidence.hash) == already_shown || entry.record() != *record {
-                continue;
-            }
-            let Some(status) = self.retained_status(entry, says_nothing).await? else {
+        for entry in self.receipts_of_record(record).await? {
+            let Some(status) = self.retained_status(&entry).await? else {
                 continue;
             };
             if let Some(credit) = scan.add(true, status) {
                 return Ok(credit);
             }
         }
-        // Another occurrence's credit of the settlement, retained or live, and a retained
-        // receipt of it whose signed request is unavailable, from the settlement's standing.
+        // Another occurrence's credit of the settlement, retained or live, and a receipt of
+        // it, in either place, whose signed request is unavailable, from the settlement's
+        // standing.
         if standing.credited.iter().any(|(other, _)| other != record) {
             scan.add(false, ReceiptBinding::Verified);
         }
@@ -474,7 +447,7 @@ impl Paykit {
         for (_, RetainedEntry { evidence, activity }) in
             self.local_scan(key::RETAINED_RECEIPTS).await?
         {
-            let label = evidence.label.as_deref().map(Label::parse).transpose()?;
+            let label = evidence.label()?;
             if !self
                 .app
                 .cert()
@@ -482,7 +455,7 @@ impl Paykit {
             {
                 continue;
             }
-            if self.receipt_status(&evidence, &activity).await? != ReceiptBinding::Verified {
+            if self.receipt_status(&activity, label.as_ref()).await? != ReceiptBinding::Verified {
                 continue;
             }
             if let Some(receipt) = activity.receipt {

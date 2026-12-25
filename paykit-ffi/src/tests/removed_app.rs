@@ -1,13 +1,14 @@
 //! An app the identity's signer removed, as a host sees it (Dispatch spec 12.2).
 
 use super::{
+    delivered,
     method::Account,
     periods::{receive, Wallets},
     refusal::categorized,
     signer::serving,
     statement::reopen_faulty,
     swap::QID,
-    wallet::{enrolled_payer, enrolled_wallet, host, run},
+    wallet::{enrolled_payer, enrolled_wallet, host, load_app, run},
 };
 use crate::{
     fixed, wallet::settle, NativeWallet, PaymentDecision, PaymentOptions, PaymentResult,
@@ -65,7 +66,7 @@ async fn restarted(
             files: Arc::clone(&env.homeserver),
             answers: Arc::clone(answers),
         });
-        Ok(host.load_app(env, id).await?)
+        Ok(load_app(host, env, id).await?)
     });
     Ok(opened.await?)
 }
@@ -87,7 +88,7 @@ async fn session_revoked_too(world: &World) -> TestResult {
         Box::pin(enrolled_payer(world, root.path(), account)).await?;
     let answers = Arc::new(AtomicBool::new(true));
     let mut wallet = restarted(&host, wallet, &answers).await?;
-    Box::pin(wallet.receive()).await?;
+    Box::pin(wallet.receive_and_look_up()).await?;
 
     // The signer removes the app, publishes that, and revokes the app's session with it. A
     // reader that needs the session hides the proof, however often the wallet reads, also
@@ -97,7 +98,7 @@ async fn session_revoked_too(world: &World) -> TestResult {
     answers.store(false, Ordering::SeqCst);
     for _ in 0..2 {
         for _ in 0..3 {
-            let read = Box::pin(wallet.receive()).await;
+            let read = Box::pin(wallet.receive_and_look_up()).await;
             told(read, "recovery", "dispatch_not_current");
         }
         wallet = restarted(&host, wallet, &answers).await?;
@@ -107,12 +108,13 @@ async fn session_revoked_too(world: &World) -> TestResult {
     // on every call does, also after a restart with no Homeserver at all.
     answers.store(true, Ordering::SeqCst);
     told(
-        Box::pin(wallet.receive()).await,
+        Box::pin(wallet.receive_and_look_up()).await,
         "needs_user",
         "app_removed",
     );
     // It stays the answer once the client itself is gone, as after a read of its own.
-    let client = Box::pin(wallet.lend(async |app| app.app_mut().receive(None).await)).await??;
+    let client =
+        Box::pin(wallet.lend(async |app| app.app_mut().receive_and_look_up(None).await)).await??;
     assert!(client.stopped);
     let gone = wallet
         .lend(async |app| app.app_mut().flush_cursor().await)
@@ -123,7 +125,7 @@ async fn session_revoked_too(world: &World) -> TestResult {
     );
     for _ in 0..2 {
         told(
-            Box::pin(wallet.receive()).await,
+            Box::pin(wallet.receive_and_look_up()).await,
             "needs_user",
             "app_removed",
         );
@@ -131,12 +133,20 @@ async fn session_revoked_too(world: &World) -> TestResult {
     answers.store(false, Ordering::SeqCst);
     wallet = restarted(&host, wallet, &answers).await?;
     told(
-        Box::pin(wallet.receive()).await,
+        Box::pin(wallet.receive_and_look_up()).await,
         "needs_user",
         "app_removed",
     );
     let peer = world.identity("blocked-peer")?.public();
-    told(wallet.block(peer.into()).await, "needs_user", "app_removed");
+    // Told first, though this wallet never held `paykit_manage_contacts`.
+    for refused in [
+        wallet.block(peer.into()).await,
+        wallet.keep_peer(peer.into()).await,
+        wallet.remove_kept_peer(peer.into()).await,
+        wallet.remove_reply(peer.into()).await,
+    ] {
+        told(refused, "needs_user", "app_removed");
+    }
     told(
         wallet
             .sign_statement("example/v1/link".into(), vec![vec![1]])
@@ -165,7 +175,7 @@ async fn block_first(world: &World) -> TestResult {
     };
     let (_, wallet, id, mut signer) =
         Box::pin(enrolled_wallet(world, root.path(), account, scopes, None)).await?;
-    Box::pin(wallet.receive()).await?;
+    Box::pin(wallet.receive_and_look_up()).await?;
     let id = fixed(id, "app id")?;
     let peer = world.identity("blocked-peer")?.public();
     Box::pin(signer.revoke(id, None, UserConfirmed::shown_and_confirmed())).await?;
@@ -270,7 +280,7 @@ async fn on_line(
             files: Arc::clone(&env.homeserver),
             answers: Arc::new(AtomicBool::new(!line.cut.load(Ordering::SeqCst))),
         });
-        Ok(host.load_app(env, id).await?)
+        Ok(load_app(host, env, id).await?)
     });
     Ok(opened.await?)
 }
@@ -339,6 +349,7 @@ async fn reads_what_it_holds(wallet: &NativeWallet, peer: [u8; 32]) {
         recurring_requests(),
         payee_activity(),
         message_delivery("unknown".into()),
+        message_delivery_after_try("unknown".into()),
         notices(),
         allowances(),
         held_lists(),
@@ -347,6 +358,7 @@ async fn reads_what_it_holds(wallet: &NativeWallet, peer: [u8; 32]) {
         divergent_records(),
         blocked_counterparties(),
         admits(peer.into()),
+        has_unjudged_message_from(peer.into()),
         own_public_endpoints(),
         restore_state(),
         recovery_required(),
@@ -438,7 +450,7 @@ async fn mark_unknown(world: &World) -> TestResult {
     let (host, wallet, id, mut signer) =
         Box::pin(enrolled_wallet(world, root.path(), account, scopes, None)).await?;
     let (wallet, store) = reopen_faulty(&host, wallet, Fault::None).await?;
-    Box::pin(wallet.receive()).await?;
+    Box::pin(wallet.receive_and_look_up()).await?;
     let id = fixed(id, "app id")?;
     let peer = world.identity("blocked-peer")?.public();
     Box::pin(signer.revoke(id, None, UserConfirmed::shown_and_confirmed())).await?;
@@ -484,12 +496,14 @@ async fn payment_answers_removed(world: &World, payment: Payment) -> TestResult 
     let allowance = w.allowance().await?.to_vec();
     match payment {
         Payment::Period | Payment::PeriodAutomatically => {
-            w.payer.accept_subscription(recurring.clone(), None).await?;
+            w.subscribe(&recurring).await?;
         }
         Payment::PeriodUnderAllowance => {
-            w.payer
+            let accepted = w
+                .payer
                 .accept_subscription_under_allowance(recurring.clone(), allowance.clone())
                 .await?;
+            delivered(&w.payer, accepted.msg_id).await?;
         }
         Payment::WithoutRequest => {
             let list = vec![PrivateListEndpoint {
@@ -499,7 +513,7 @@ async fn payment_answers_removed(world: &World, payment: Payment) -> TestResult 
             }];
             let buyer = w.payer.identity().await?;
             w.seller.publish_list_to(buyer, list).await?;
-            while w.seller.flush().await? {}
+            w.seller.flush().await?;
             Box::pin(receive(&w.payer)).await?;
         }
         Payment::Request | Payment::UnderAllowance => {}
@@ -599,7 +613,7 @@ async fn tidies_up(world: &World) -> TestResult {
     let id = fixed(id, "app id")?;
     Box::pin(signer.revoke(id, None, UserConfirmed::shown_and_confirmed())).await?;
     told(
-        Box::pin(wallet.receive()).await,
+        Box::pin(wallet.receive_and_look_up()).await,
         "needs_user",
         "app_removed",
     );
@@ -612,7 +626,8 @@ async fn tidies_up(world: &World) -> TestResult {
     assert!(settled);
 
     // The client is gone too and gives up no message. The request is let go all the same.
-    let client = Box::pin(wallet.lend(async |app| app.app_mut().receive(None).await)).await??;
+    let client =
+        Box::pin(wallet.lend(async |app| app.app_mut().receive_and_look_up(None).await)).await??;
     assert!(client.stopped);
     assert_eq!(wallet.swap_held().await?.len(), 1);
     wallet.swap_release(asked.hash).await?;

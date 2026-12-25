@@ -78,8 +78,9 @@ private suspend fun checkoutFromMain(directory: File) {
         val reference = ByteArray(16) { 23 }
         val secret = ByteArray(32) { 9 }
         WalletEnrollment(store).use { owner ->
-            val info = owner.beginEnrollment(reference)
-            val request = owner.prepareEnrollment(reference, "wallet.example", ByteArray(32) { 8 }, info.appRecordPath + ":rw", secret, WalletScopes(pay = true))
+            val scopes = WalletScopes(pay = true)
+            val info = owner.beginEnrollment(reference, scopes)
+            val request = owner.prepareEnrollment(reference, "wallet.example", ByteArray(32) { 8 }, info.capabilities, secret, scopes)
             owner.acceptApproval(reference, fixture.identity(), fixture.approve(request.signedRequest, secret))
         }
         fixture.host().use { host ->
@@ -90,7 +91,7 @@ private suspend fun checkoutFromMain(directory: File) {
                 wallet.finishReceive()
                 val result = wallet.payRequest(sent, PaymentOptions(null, null, false, false, emptyList()))
                 val paid = (result.decision as PaymentDecision.Outcome).outcome as PaymentOutcome.Paid
-                while (wallet.flush()) Unit
+                wallet.flush()
                 val receipt = fixture.confirmPayment(sent)
                 wallet.finishReceive()
                 check(wallet.requestReceipts(sent).single().let { it.messageId == receipt && it.attemptId == paid.attemptId })

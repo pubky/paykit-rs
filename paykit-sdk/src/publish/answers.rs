@@ -114,7 +114,7 @@ pub(super) enum Reply {
 #[derive(Clone, Copy)]
 struct Newest {
     version: ListVersion,
-    /// It expired, or the client gave it up before it was seen to arrive: it never goes again.
+    /// It expired, or the client gave up its first delivery: it never goes again.
     spent: bool,
     /// A newer version may go now.
     replaceable: bool,
@@ -137,7 +137,7 @@ impl Newest {
 }
 
 impl ListReservation {
-    fn version(&self) -> Result<ListVersion> {
+    pub(super) fn version(&self) -> Result<ListVersion> {
         Ok(ListVersion::new(self.generation, self.counter)?)
     }
 
@@ -288,7 +288,8 @@ impl Answers {
     /// What `issue`, the version signed last, leaves to the requests at the service time `now`.
     fn newest(&self, issue: &ListReservation, now: u64) -> Result<Newest> {
         let expired = now >= issue.expires;
-        let given_up = issue.delivery != FirstDelivery::Open && self.first(issue).is_none();
+        // Also once a message of the counterparty showed that it arrived after all.
+        let given_up = issue.delivery != FirstDelivery::Open;
         Ok(Newest {
             version: issue.version()?,
             spent: expired || given_up,
@@ -797,7 +798,7 @@ impl Paykit {
         self.own_identity_confirmed(false).await??;
         let generation = self.app.own_identity().generation();
         if self
-            .repeated_base(issue, generation, report)
+            .repeated_base(&issue.recipient, issue.version()?, generation, report)
             .await?
             .is_none()
         {
@@ -972,13 +973,13 @@ pub(super) mod tests {
         assert!(answers.repeats(&list, 2 * DAY).unwrap());
         assert!(answers.prepare_repeat(&list, 2 * DAY, None, None).unwrap());
         assert!(answers.hints.is_empty());
-        // One that expired, or was given up before it arrived, never goes again.
+        // One that expired or was given up never goes again.
         answers.clear_requests();
         answers.note(hint(Some(4), 2), Some(version(5)));
         assert!(!answers.repeats(&list, 31 * DAY).unwrap());
         assert_eq!(answers.owes_newer(&list, 31 * DAY).unwrap(), Some(false));
-        list.delivery = FirstDelivery::Undelivered;
-        assert!(answers.repeats(&list, 2 * DAY).unwrap());
+        list.delivery = FirstDelivery::Unknown;
+        assert!(!answers.repeats(&list, 2 * DAY).unwrap());
         answers.arrived = None;
         assert!(!answers.repeats(&list, 2 * DAY).unwrap());
         assert_eq!(answers.owes_newer(&list, 2 * DAY).unwrap(), Some(false));

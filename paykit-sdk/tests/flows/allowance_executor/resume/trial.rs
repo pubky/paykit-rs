@@ -1,6 +1,6 @@
 //! The read of the checkpoint a resume confirmation would keep, beside a complete history
 //! (Paykit spec 8.3, Resuming on confirmation): it judges by the rule every later read
-//! judges by, keeps nothing, and is read at the same head and service time as the offer.
+//! judges by, keeps no judgement, and is read at the same head and service time as the offer.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -166,14 +166,15 @@ async fn two_payments(world: &World, payer: &mut Paykit, shop: &mut Paykit, key:
 }
 
 #[tokio::test]
-async fn test_allowance_resume_trial_keeps_nothing_and_waits_for_the_payer_proofs() {
+async fn test_allowance_resume_trial_keeps_no_judgement_and_waits_for_the_payer_proofs() {
     // A restore with a complete history resumes as the same executor; the original
     // installation then pays twice, past what this copy can follow, and this copy hasn't
     // received those payments' proofs yet. The read of the checkpoint a confirmation would
     // keep judges as every later read does: a settled payment the payer record doesn't
-    // corroborate yet leaves usage unknown, so nothing is offered, and the read keeps
-    // nothing. Once the proofs are received, the offer is made, again keeping nothing, and
-    // the read after the confirmation establishes usage (Paykit spec 8.3, Resuming the same
+    // corroborate yet leaves usage unknown, so nothing is offered, and the read keeps only
+    // the marks of the two claims it read SETTLED, as any read of a claim does (Paykit spec
+    // 7.2, Kept proofs). Once the proofs are received, the offer is made, keeping nothing more,
+    // and the read after the confirmation establishes usage (Paykit spec 8.3, Resuming the same
     // executor: "It reconciles each handoff with the ledger and claims using its obligation,
     // attempt, Allowance, asset and transfer amount"; Resuming on confirmation).
     let (world, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), terms())).await;
@@ -188,11 +189,9 @@ async fn test_allowance_resume_trial_keeps_nothing_and_waits_for_the_payer_proof
 
     let before = kept_state(&restored).await;
     let first = Box::pin(restored.allowance_resume(&key)).await.unwrap();
-    assert_eq!(
-        changed(&before, &kept_state(&restored).await),
-        Vec::<String>::new(),
-        "{first:?}"
-    );
+    let kept = changed(&before, &kept_state(&restored).await);
+    let marks = kept.iter().filter(|key| key.starts_with("so/")).count();
+    assert_eq!((kept.len(), marks), (2, 2), "{kept:?}, {first:?}");
     assert_eq!(
         first,
         AllowanceResume::NotOffered(ResumeUnavailable::UsageNotEstablished)
@@ -761,11 +760,14 @@ async fn test_allowance_resume_counted_failure_read_once_its_claim_is_deleted() 
             .await
             .unwrap();
     }
+    // The request was attempted, and no proof shows it paid: with its claim deleted by age it
+    // may already be paid (Paykit spec 7.2, "A claim deleted by age").
     let again = Box::pin(restored.pay_under_allowance(&request, &key)).await;
     assert!(
         matches!(
             again.outcome.as_ref().map_err(|e| e.refusal()),
-            Err(Some(paykit_sdk::Refusal::NotAutomatic(_)))
+            Err(Some(paykit_sdk::Refusal::MayBePaid { doubt: Some(doubt), .. }))
+                if doubt.claim_deleted_by_age
         ),
         "{again:?}"
     );

@@ -203,6 +203,10 @@ pub(crate) fn judge_append(
         || !state::bound_view_scan::<KeptMessage>(d.local(), &key::allowance_ends(&a_key), &binder)
             .map_err(view_failure)?
             .is_empty()
+        // The user's end not recorded yet: once it is, an acceptance still queued is withdrawn.
+        || state::delivery_get::<super::UsersEnd>(d, &key::users_end(&a_key))
+            .map_err(view_failure)?
+            .is_some()
         || (p.is_some() && a.is_some())
     {
         return Ok(Hold);
@@ -459,6 +463,7 @@ mod tests {
         content: RecordContent,
     ) -> pubky_dispatch_client::app::SharedRecord {
         pubky_dispatch_client::app::SharedRecord {
+            deleted: false,
             key,
             collection: target.collection.name.clone(),
             policy: target.collection.policy.clone(),
@@ -469,6 +474,7 @@ mod tests {
             content,
             doubtful: false,
             not_taken: false,
+            may_be_deleted: false,
             flagged: false,
             divergent: false,
             different_write_at_held_version: false,

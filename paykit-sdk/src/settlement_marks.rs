@@ -153,7 +153,7 @@ impl BucketObservation<'_> {
 }
 
 fn notice_write(subject: SettlementSubject, at: u64) -> Result<(String, LocalWrite)> {
-    let name = format!("{}{}", key::SETTLEMENT_NOTICES, subject.path());
+    let name = subject.key();
     let put = state::local_put(&name, &KeptNotice::settlement(subject, None, at))?;
     Ok((name, put))
 }
@@ -248,7 +248,7 @@ fn seen(number: u16, saved: Vec<(String, ObservedMark)>) -> Result<SeenMarks> {
     let marks = saved
         .into_iter()
         .map(|(_, saved)| SettlementMark::from_bytes(&saved.mark))
-        .collect::<paykit_lib::Result<_>>()?;
+        .collect();
     Ok(SeenMarks::from_retained(number, marks)?)
 }
 

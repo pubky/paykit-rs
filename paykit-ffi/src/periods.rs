@@ -244,7 +244,7 @@ impl TryFrom<AcceptOptions> for paykit_sdk::AcceptOptions {
 }
 
 /// The price authorized by the wallet's own recurring-payment policy (Paykit spec 7.2, 8.2).
-#[derive(uniffi::Enum)]
+#[derive(Clone, uniffi::Enum)]
 pub enum PeriodPriceChoice {
     /// Pay in the requested asset at the requested amount (Paykit spec 8.2).
     RequestedAmount,
@@ -391,13 +391,14 @@ pub fn billing_period_at(
     Ok(period.map(|period| PeriodRef::from(period).into()))
 }
 
-/// A signed message and where its delivery stands. A kept batch goes at the wallet's next
-/// write or read, so calling again would send a second message (Dispatch spec 11).
+/// A signed message, queued for delivery. A kept batch goes at the wallet's next write or
+/// read, so calling again would send a second message (Dispatch spec 11).
 #[derive(uniffi::Record)]
 pub struct SentMessage {
     /// The signed message's ID (Dispatch wire 5.1).
     pub msg_id: String,
-    /// Where delivery stands (Dispatch spec 11).
+    /// `Queued`, or `Kept` while its batch waits to be accepted. What becomes of the message,
+    /// [`NativeWallet::message_delivery_after_try`] tells (Dispatch spec 11).
     pub delivery: MessageDelivery,
 }
 
@@ -407,12 +408,6 @@ impl From<paykit_sdk::SentMessage> for SentMessage {
             msg_id: sent.msg_id,
             delivery: sent.delivery.into(),
         }
-    }
-}
-
-impl crate::senders::Sent for SentMessage {
-    fn message(&mut self) -> (&str, &mut MessageDelivery) {
-        (&self.msg_id, &mut self.delivery)
     }
 }
 
@@ -463,9 +458,9 @@ impl NativeWallet {
     }
 
     /// Record and queue the payee's details for an eligible unpaid period of an accepted
-    /// subscription. Each message stays valid until its own expiry. Return the message and
-    /// its delivery, which is kept when the batch waits for the next write or read (Paykit
-    /// spec 8.2, Paykit wire 4.9).
+    /// subscription. Each message stays valid until its own expiry. Return the message once it
+    /// is queued, or kept when its batch waits for the next write or read (Paykit spec 8.2,
+    /// Paykit wire 4.9).
     pub async fn send_period_details(
         &self,
         record: Vec<u8>,
@@ -473,15 +468,15 @@ impl NativeWallet {
     ) -> Result<SentMessage, WalletError> {
         let record = fixed(record, "request record")?;
         let details = details.try_into()?;
-        self.send_with_wallet(move |app| {
+        self.with_wallet(move |app| {
             Box::pin(async move { Ok(app.send_period_details(&record, details).await?.into()) })
         })
         .await
     }
 
-    /// Record and send acceptance within the proposal's expiry, returning the message and its
-    /// delivery. Held and blocked requests require the user's exact confirmation. Each period
-    /// is paid separately (Paykit spec 7.2, 8.1, 8.2).
+    /// Record and queue acceptance within the proposal's expiry, and return the message without
+    /// waiting for its delivery. Held and blocked requests require the user's exact
+    /// confirmation. Each period is paid separately (Paykit spec 7.2, 8.1, 8.2).
     pub async fn accept_subscription(
         &self,
         id: RequestId,
@@ -489,7 +484,7 @@ impl NativeWallet {
     ) -> Result<SentMessage, WalletError> {
         let request = id.try_into()?;
         let options = options.map(TryInto::try_into).transpose()?;
-        self.send_with_wallet(move |app| {
+        self.with_wallet(move |app| {
             Box::pin(async move {
                 let sent = match options {
                     Some(options) => app.accept_subscription_with(&request, options).await?,
@@ -501,9 +496,9 @@ impl NativeWallet {
         .await
     }
 
-    /// Record the acceptance and its approved Allowance together and return the message and
-    /// its delivery. Each period still requires eligibility and available budget (Paykit spec
-    /// 8.2, 8.3).
+    /// Record the acceptance and its approved Allowance together, queue it and return the
+    /// message without waiting for its delivery. Each period still requires eligibility and
+    /// available budget (Paykit spec 8.2, 8.3).
     pub async fn accept_subscription_under_allowance(
         &self,
         id: RequestId,
@@ -511,7 +506,7 @@ impl NativeWallet {
     ) -> Result<SentMessage, WalletError> {
         let request = id.try_into()?;
         let allowance = fixed(allowance, "allowance")?;
-        self.send_with_wallet(move |app| {
+        self.with_wallet(move |app| {
             Box::pin(async move {
                 Ok(app
                     .accept_subscription_under_allowance(&request, &allowance)
@@ -552,7 +547,7 @@ impl NativeWallet {
         let request = id.try_into()?;
         let period = period.try_into()?;
         let rail = self.rail();
-        self.with_wallet(move |app| {
+        self.with_payee(move |app| {
             Box::pin(async move {
                 // Refused as the payment would be, on Paykit's thread like every callback.
                 if !rail.has_lookup() {

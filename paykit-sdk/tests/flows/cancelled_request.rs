@@ -1,14 +1,15 @@
 //! A request its payee cancelled while it still waited to be delivered: it never goes, on any
 //! path, and the host is told nothing of its delivery (Paykit spec 8.1, "Cancelled before
-//! delivery").
+//! delivery"). And a subscription whose payer never got the cancellation: it goes again once
+//! the payer acts on the subscription (8.1, "Messages that cross").
 
 use std::sync::Arc;
 
 use paykit_sdk::{
-    MessageDelivery, PayOptions, PayOutcome, PayeeStatus, Paykit, PaykitConfig, RequestDraft,
-    RequestStatus, SentRequest,
+    MessageDelivery, PayOptions, PayOutcome, PayeeStatus, Paykit, PaykitConfig, Refusal,
+    RequestDraft, RequestRef, RequestStatus, SentRequest,
 };
-use pubky_dispatch_client::app::AppEvent;
+use pubky_dispatch_client::app::{AppEvent, UNDELIVERABLE_TRY_SPACING_MS};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::StateStore;
 use pubky_dispatch_client::testing::Fault;
@@ -16,6 +17,8 @@ use pubky_dispatch_core::enc::b64;
 use serde_json::{json, Value};
 
 use crate::common::{draft, request_from, store, FinishRestore, World, HOUR_MS};
+use crate::period_payments::{by_policy, february, january, march, monthly, requested};
+use crate::periods::period_proof;
 
 /// Alice's wallet, which hasn't invited bob: her Dispatch admits none of his messages.
 pub(crate) async fn uninviting_wallet(w: &World) -> Paykit {
@@ -168,7 +171,7 @@ async fn test_cancelled_request_never_goes_once_another_own_apps_cancellation_is
         let (record, _) = only(&till).await;
         till.cancel_sent_request(&record, None).await.unwrap();
         if through_client {
-            shop.app_mut().receive(None).await.unwrap();
+            shop.app_mut().receive_and_look_up(None).await.unwrap();
             assert_eq!(owed(&shop).await, ["paykit.payment_request"]);
         } else {
             shop.receive(None).await.unwrap();
@@ -266,7 +269,7 @@ async fn test_cancelled_request_never_goes_from_its_own_kept_batch() {
             after: 0,
         });
         if through_client {
-            shop.app_mut().receive(None).await.unwrap();
+            shop.app_mut().receive_and_look_up(None).await.unwrap();
         } else {
             shop.receive(None).await.unwrap();
         }
@@ -320,7 +323,7 @@ async fn test_cancelled_request_never_sends_its_period_details_from_a_kept_batch
             after: 0,
         });
         if through_client {
-            shop.app_mut().receive(None).await.unwrap();
+            shop.app_mut().receive_and_look_up(None).await.unwrap();
         } else {
             shop.receive(None).await.unwrap();
         }
@@ -628,4 +631,173 @@ async fn test_cancelled_request_never_goes_once_the_answer_to_its_cancellation_i
     admitted_late(&w, &mut wallet, &mut shop).await;
     assert_eq!(only(&shop).await.1, PayeeStatus::Cancelled);
     assert!(wallet.requests().await.unwrap().is_empty());
+}
+
+/// Alice's wallet, which invites bob and may block him: it holds `paykit_manage_contacts` too.
+async fn blocking_wallet(w: &World) -> Paykit {
+    let scopes = paykit_sdk::AppScopes::new().pay().manage_contacts();
+    let mut wallet = w.join(&w.alice, "wallet", scopes.build().unwrap()).await;
+    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+    wallet
+}
+
+/// Alice blocks bob, whose `shop` then cancels the only request it sent her. Her Dispatch
+/// refuses the cancellation for 31 days, so the shop's app gives it up; then she unblocks him.
+/// Returns the shop's record of the request.
+async fn cancelled_while_blocked(w: &World, shop: &mut Paykit, wallet: &mut Paykit) -> [u8; 32] {
+    let (record, _) = only(shop).await;
+    wallet.block(&w.bob_id()).await.unwrap();
+    let cancellation = shop.cancel_sent_request(&record, None).await.unwrap();
+    for _ in 0..4 {
+        let delivery = shop.message_delivery(&cancellation).await.unwrap();
+        assert!(
+            matches!(delivery, Some(MessageDelivery::WaitingForAdmission { .. })),
+            "{delivery:?}"
+        );
+        w.clock
+            .advance_ms(UNDELIVERABLE_TRY_SPACING_MS + 6 * HOUR_MS);
+        shop.flush().await.unwrap();
+    }
+    assert_eq!(shop.message_delivery(&cancellation).await.unwrap(), None);
+    wallet.unblock(&w.bob_id()).await.unwrap();
+    wallet.receive(None).await.unwrap();
+    record
+}
+
+/// How many messages alice's Dispatch took from bob.
+fn from_bob(w: &World) -> usize {
+    w.alice.dispatch().entries_from(&w.bob_id())
+}
+
+/// The status of `request` at `wallet` once it read what came.
+async fn status(wallet: &mut Paykit, request: &RequestRef) -> RequestStatus {
+    wallet.receive(None).await.unwrap();
+    wallet.request(request).await.unwrap().status
+}
+
+/// The cancellations `app` still marks to go again.
+async fn to_go_again(app: &Paykit) -> usize {
+    let marks = app.app().protocol_scan("paykit", b"cg/").await.unwrap();
+    marks.len()
+}
+
+#[tokio::test]
+async fn test_cancelled_request_given_up_while_blocked_goes_again_with_the_next_proof() {
+    // Alice pays bob's shop each month. While she has him blocked he cancels, and his app gives
+    // the cancellation up. After she unblocks him the subscription goes on, so February is paid.
+    // Its proof is credited as any, and shows the shop's app that she never got the
+    // cancellation: it goes again, and March isn't paid.
+    let w = World::new();
+    let mut wallet = blocking_wallet(&w).await;
+    let mut shop = w.shop().await;
+    let request = requested(&w, &mut shop, &mut wallet, monthly()).await;
+    wallet.accept_subscription(&request).await.unwrap();
+    shop.receive(None).await.unwrap();
+    let sale = cancelled_while_blocked(&w, &mut shop, &mut wallet).await;
+    assert_ne!(
+        status(&mut wallet, &request).await,
+        RequestStatus::Cancelled
+    );
+    w.clock.advance_ms(HOUR_MS);
+
+    let paid = by_policy(&mut wallet, &request, february()).await.unwrap();
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+    let before = from_bob(&w);
+    shop.receive(None).await.unwrap();
+    assert_eq!(from_bob(&w), before + 1);
+    assert_eq!(to_go_again(&shop).await, 0);
+    let entry = shop.payee_activity().await.unwrap()[0].clone();
+    assert_eq!((entry.record, entry.status), (sale, PayeeStatus::Cancelled));
+    let period = entry.periods[0].record;
+    assert!(shop.confirm_payment(&period).await.unwrap().is_some());
+    assert_eq!(
+        status(&mut wallet, &request).await,
+        RequestStatus::Cancelled
+    );
+
+    let next = march().starts_at + HOUR_MS - w.clock.now_ms();
+    w.clock.advance_ms(next);
+    let refused = by_policy(&mut wallet, &request, march()).await.unwrap_err();
+    assert_eq!(refused.refusal(), Some(&Refusal::Cancelled), "{refused:?}");
+    assert_eq!(w.rail.all_executions().len(), 1);
+}
+
+#[tokio::test]
+async fn test_cancelled_request_given_up_while_blocked_goes_again_with_the_acceptance() {
+    // The labelled shop cancels a subscription alice hasn't answered, and gives the
+    // cancellation up. She accepts it after she unblocks bob: the cancellation goes again
+    // before anything is paid.
+    let w = World::new();
+    let mut wallet = blocking_wallet(&w).await;
+    let mut shop = w.labelled_shop("shop", "shop1").await;
+    let open = monthly().with_proposal_expires_at_ms(w.clock.now_ms() + 60 * 24 * HOUR_MS);
+    let request = requested(&w, &mut shop, &mut wallet, open).await;
+    cancelled_while_blocked(&w, &mut shop, &mut wallet).await;
+    wallet.accept_subscription(&request).await.unwrap();
+    let before = from_bob(&w);
+    // Once for the acceptance: the next read sends nothing more.
+    for _ in 0..2 {
+        shop.receive(None).await.unwrap();
+        assert_eq!(from_bob(&w), before + 1);
+    }
+    assert_eq!(
+        status(&mut wallet, &request).await,
+        RequestStatus::Cancelled
+    );
+    assert!(w.rail.all_executions().is_empty());
+}
+
+#[tokio::test]
+async fn test_cancelled_request_delivered_doesnt_go_again() {
+    // Alice's proof of January crosses the cancellation, which her Dispatch took: she reads it
+    // there. Neither the app that cancelled nor bob's other till sends it again.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let mut till = seller(&w, "till", store()).await;
+    let request = requested(&w, &mut shop, &mut wallet, monthly()).await;
+    wallet.accept_subscription(&request).await.unwrap();
+    shop.receive(None).await.unwrap();
+    let (record, _) = only(&shop).await;
+    shop.cancel_sent_request(&record, None).await.unwrap();
+    till.receive(None).await.unwrap();
+    let body = period_proof(&w, shop.app_id(), january()).await;
+    w.inject(
+        &w.alice,
+        "wallet",
+        &w.bob,
+        &[shop.app_id(), till.app_id()],
+        "paykit.payment_proof",
+        vec![request.request_hash],
+        body,
+    );
+    let before = from_bob(&w);
+    for app in [&mut shop, &mut till] {
+        app.receive(None).await.unwrap();
+        app.flush().await.unwrap();
+        assert_eq!(only(app).await.1, PayeeStatus::Cancelled);
+        assert_eq!(to_go_again(app).await, 0);
+    }
+    assert_eq!(from_bob(&w), before);
+}
+
+#[tokio::test]
+async fn test_cancelled_request_paid_once_doesnt_go_again() {
+    // The proof and the acceptance of a one-time request come with its only payment: nothing is
+    // left for the lost cancellation to stop.
+    let w = World::new();
+    let mut wallet = blocking_wallet(&w).await;
+    let mut shop = w.shop().await;
+    let now = w.clock.now_ms();
+    let once = draft("1", now).with_proposal_expires_at_ms(now + 60 * 24 * HOUR_MS);
+    let request = requested(&w, &mut shop, &mut wallet, once).await;
+    cancelled_while_blocked(&w, &mut shop, &mut wallet).await;
+    let paid = wallet.pay_request(&request, PayOptions::default()).await;
+    let paid = paid.outcome.unwrap();
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+    let before = from_bob(&w);
+    shop.receive(None).await.unwrap();
+    shop.flush().await.unwrap();
+    assert_eq!(only(&shop).await.1, PayeeStatus::ProofReceived);
+    assert_eq!(from_bob(&w), before);
 }

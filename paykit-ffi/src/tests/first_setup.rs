@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     self_enroll::map_signer_error, SelfEnrollmentApproval, WalletEnrollment, WalletError,
-    WalletFailure, WalletHost, WalletScopes,
+    WalletFailure, WalletHost,
 };
 use pubky_dispatch_client::{
     testing::{Fault, ScriptedDispatch},
@@ -48,8 +48,10 @@ impl Wallet {
             Arc::into_inner(host(world, root.path(), account)).ok_or("the host is shared")?;
         host.transport = transport.clone();
         let enrollment = WalletEnrollment::new(host.store.clone());
-        let begun = enrollment.begin_enrollment(REFERENCE.into()).await?;
-        let caps = format!("{}:rw", begun.app_record_path);
+        let caps = enrollment
+            .begin_enrollment(REFERENCE.into(), super::paying())
+            .await?
+            .capabilities;
         let request = enrollment
             .prepare_enrollment(
                 REFERENCE.into(),
@@ -57,10 +59,7 @@ impl Wallet {
                 [8; 32].into(),
                 caps.clone(),
                 [9; 32].into(),
-                WalletScopes {
-                    pay: true,
-                    ..Default::default()
-                },
+                super::paying(),
             )
             .await?
             .signed_request;

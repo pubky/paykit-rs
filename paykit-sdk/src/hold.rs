@@ -525,9 +525,9 @@ pub(crate) enum KeysAwaited {
 /// A side of the shared records, by the collections it reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RecordSide {
-    /// `payer_activity`, `payment_lists` and `block_floor`.
+    /// `payer_activity`, `payment_lists`, `block_floor` and `payer_history`.
     Payer,
-    /// `payee_activity`, every label's.
+    /// `payee_activity` and `payee_history`, every label's, and `settlements`.
     Payee,
     /// Pending proposals, accepted Allowances and their spending ledgers (Paykit spec 8.1, "Records not listed yet";
     /// Paykit spec 8.3).
@@ -547,9 +547,11 @@ impl RecordSide {
         let proposals = crate::activity::family(Collection::AllowanceProposals);
         let allowances = crate::activity::family(Collection::Allowances);
         let ledgers = crate::activity::family(Collection::AllowanceLedgers);
+        let payer_history = crate::activity::family(Collection::PayerHistory);
+        let payee_history = crate::activity::family(Collection::PayeeHistory);
         match self {
-            Self::Payer => vec![payer, lists, floor],
-            Self::Payee => vec![payee, settlements],
+            Self::Payer => vec![payer, lists, floor, payer_history],
+            Self::Payee => vec![payee, settlements, payee_history],
             Self::Allowances => vec![proposals, allowances, ledgers],
             Self::All => vec![
                 payer,
@@ -560,6 +562,8 @@ impl RecordSide {
                 allowances,
                 ledgers,
                 settlements,
+                payer_history,
+                payee_history,
             ],
         }
     }
@@ -711,20 +715,19 @@ impl Paykit {
         Ok(self.listing().await?.unlisted(self.app.cert()))
     }
 
-    /// [`side_unlisted`] for `side`, from what the store holds. Under a certificate Paykit
-    /// refuses too: with none kept as listed under, as after a join, the copy may be empty,
-    /// and a call that only reads is refused rather than answer from it.
+    /// [`side_unlisted`] for `side`, from what the store holds. With no certificate kept as
+    /// listed under, as after a join, the copy may be empty, and a call that only reads is
+    /// refused rather than answer from it.
     pub(crate) async fn side_unlisted(&self, side: RecordSide) -> Result<bool> {
         Ok(self.listing().await?.side_unlisted(side, self.app.cert()))
     }
 
     /// The certificate the records were last listed under, when the one held now leaves
-    /// them unlisted ([`side_unlisted`]). With none kept, as after a join or a restore, a
-    /// certificate that passes now leaves every side unlisted: its records are listed once.
+    /// them unlisted ([`side_unlisted`]). With none kept, as after a join or a restore, every
+    /// side is unlisted: its records are listed once.
     async fn unlisted_since(&self) -> Result<Option<Option<AppCert>>> {
         match self.listed_cert().await? {
-            None if self.certificate_refused().is_none() => Ok(Some(None)),
-            None => Ok(None),
+            None => Ok(Some(None)),
             Some(listed) => {
                 Ok(
                     side_unlisted(RecordSide::All, false, Some(&listed), self.app.cert())
@@ -1263,9 +1266,10 @@ impl Paykit {
     /// commit: a crash before it leaves the records to be listed again. Refused while a wider certificate's scope
     /// keys are missing ([`Paykit::refuse_while_scope_keys_missing`]): a listing before them
     /// keeps values the app can't open, and keeping the certificate then would mark them
-    /// listed for good. Every listing of the shared collections comes here, except the
-    /// discovery of the Private Payment List records in `Paykit::tend_private_lists`, which
-    /// tells a held change itself. The listing reads the own
+    /// listed for good. Every listing of the shared collections Paykit makes comes here,
+    /// except the discovery of the Private Payment List records in
+    /// `Paykit::tend_private_lists`, which tells a held change itself. The client's first one
+    /// is taken without another ([`Paykit::records_listed`]). The listing reads the own
     /// directory, which can take a renewed certificate, and the client then signs Paykit's
     /// member (Dispatch spec 3.2, 4.2), so a held change is told first, as before a
     /// receive's read ([`Paykit::held_change_settled_before_read`]).
@@ -1293,23 +1297,50 @@ impl Paykit {
         self.local_commit(tx).await
     }
 
+    /// The hash of the certificate the client's first listing is made under, `None` when it
+    /// owes none, or once a read of this load got a feed page: it lists before that page, so
+    /// later reads don't ask the store.
+    pub(crate) async fn first_listing_owed(&self) -> Result<Option<[u8; 32]>> {
+        let owed = !self.feed_reads().page_read && self.app.listing_owed().await?;
+        Ok(owed.then(|| self.app.cert().hash()))
+    }
+
     /// Clear the restore's mark once the client finishes its owed listing with the scope
     /// keys held before and after the read. A read may use its page budget before then.
     /// A certificate taken during the read and a missed item received after its listing
     /// each require their own listing.
-    pub(crate) async fn records_listed(&mut self, keys_held_before: bool) -> Result<()> {
+    ///
+    /// The client's listing is also the records' first one ([`Unlisted::FirstListing`]) when
+    /// it was owed before the read under the certificate still held, whose hash is `first`:
+    /// that certificate is kept as the one listed under, in the same commit. The client
+    /// starts a listing anew under another certificate, so one that took several reads was
+    /// made under this one too (Dispatch spec 8.3). The service generation isn't compared:
+    /// a move or a provider loss leaves the certificate kept before it in place as well.
+    pub(crate) async fn records_listed(
+        &mut self,
+        keys_held_before: bool,
+        first: Option<[u8; 32]>,
+    ) -> Result<()> {
         if !keys_held_before || !self.holds_scope_keys() {
             return Ok(());
         }
-        if self
+        let restored = self
             .local_get::<bool>(key::RECORDS_UNLISTED)
             .await?
-            .is_some()
-            && !self.app.listing_owed().await?
-        {
-            self.local_delete(key::RECORDS_UNLISTED).await?;
+            .is_some();
+        let first = first.is_some_and(|cert| cert == self.app.cert().hash());
+        if !(restored || first) || self.app.listing_owed().await? {
+            return Ok(());
         }
-        Ok(())
+        let mut tx = Tx::default();
+        if restored {
+            tx.delete(key::RECORDS_UNLISTED);
+        }
+        // A `missed` item's mark stays, and asks for a listing whatever certificate is kept.
+        if first && self.listing().await?.cert.is_none() {
+            tx.put(key::LISTED_CERT, self.app.cert().signed())?;
+        }
+        self.local_commit(tx).await
     }
 
     /// At a receive, under another certificate than the one the records were listed under,
@@ -1786,7 +1817,7 @@ impl Paykit {
     }
 
     /// Queue `stored`, a message this app signed that a record stores, again with its signed
-    /// plaintext, and try to deliver it now ([`Paykit::send_owed_ends`]). One the client
+    /// plaintext, to be sent right after the call ([`Paykit::send_owed_ends`]). One the client
     /// refuses for good, or as not this app's own, is neither queued nor told, and isn't
     /// asked for again; a store failure is the call's error.
     pub(crate) async fn queue_stored_again(

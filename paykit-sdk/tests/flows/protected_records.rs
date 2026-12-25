@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex};
 use paykit_lib::allowances::AllowanceTerms;
 use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
-use paykit_lib::scopes::PRUNE;
 use paykit_lib::{Asset, Decimal, Label, PaymentEndpointPayload};
 use paykit_sdk::{
     AppScopes, HeldForUserReason, PayOptions, PayOutcome, Paykit, PaykitConfig, Rail,
@@ -31,9 +30,11 @@ use crate::common::{
 
 /// All ten Paykit collection names (Paykit spec 6, Paykit wire 5.1) that must never appear
 /// on the Dispatch wire (Dispatch spec 13.3).
-const ALL_COLLECTION_NAMES: [&str; 10] = [
+const ALL_COLLECTION_NAMES: [&str; 12] = [
     "paykit.payer_activity",
     "paykit.payee_activity",
+    "paykit.payer_history",
+    "paykit.payee_history",
     "paykit.payment_lists",
     "paykit.private_list_publications",
     "paykit.recovery_uploads",
@@ -44,11 +45,13 @@ const ALL_COLLECTION_NAMES: [&str; 10] = [
     "paykit.allowance_ledgers",
 ];
 
-/// Unprefixed suffixes of the ten Paykit collections; checking these too ensures neither the
+/// Unprefixed suffixes of the twelve Paykit collections; checking these too ensures neither the
 /// full `paykit.<name>` nor its suffix leaks onto the Dispatch wire.
-const BARE_COLLECTION_SUFFIXES: [&str; 10] = [
+const BARE_COLLECTION_SUFFIXES: [&str; 12] = [
     "payer_activity",
     "payee_activity",
+    "payer_history",
+    "payee_history",
     "payment_lists",
     "private_list_publications",
     "recovery_uploads",
@@ -173,22 +176,21 @@ impl Transport for StripProofTransport {
     }
 }
 
-/// Out-of-band signer-approved app holding `paykit_prune` (which no Paykit app ever requests,
-/// Paykit spec 3.1) submitting a proved delete (`record.put` with sealed empty plaintext) for
-/// `target` at its current version.
+/// Another own app, holding `target`'s write scope and none of this version's rules, submits a
+/// proved delete (`record.put` with sealed empty plaintext) of it at its current version.
 pub(crate) async fn inject_proved_delete(
     signer: &TestSigner,
     reader: &Paykit,
     target: &RecordTarget,
     natural_key: &[u8],
-    pruner_name: &str,
+    deleter_name: &str,
 ) {
     let key = reader.app().record_key(target).unwrap();
     let held = reader.app().shared_record(&key).await.unwrap().unwrap();
-    let pruner_keys = signer.identity().app_keys(pruner_name);
+    let deleter_keys = signer.identity().app_keys(deleter_name);
     let read_scope = target.collection.policy.read_scope.as_str();
     signer
-        .register_app(&pruner_keys, &AppSpec::new(&[read_scope, PRUNE]))
+        .register_app(&deleter_keys, &AppSpec::new(&[read_scope]))
         .unwrap();
     let collection = reader.app().collection_id(&target.collection.name);
     let identity = reader.identity();
@@ -208,7 +210,7 @@ pub(crate) async fn inject_proved_delete(
         value_sealed,
         id_inputs: IdInputs { blinded_key },
     });
-    signer.dispatch().app_op(&pruner_keys, op).unwrap();
+    signer.dispatch().app_op(&deleter_keys, op).unwrap();
 }
 
 /// The opened value `app` holds at `target`.
@@ -275,16 +277,16 @@ pub(crate) async fn assert_local_write_refused(
     assert_eq!(w.record_writes(signer, &key), writes);
 }
 
-/// Assert that local delete is refused with `Usage` and an authorized out-of-band delete
-/// (writer holding `paykit_prune`) is refused by the v0.2 reader without raising
-/// `Alarm::Rollback`: the verified copy stays intact, the writer is flagged, and a follow-up
-/// write over the refused version succeeds (Paykit spec 6, Dispatch spec 10.3).
+/// Assert that local delete is refused with `Usage`, and that a delete by another own app
+/// holding the write scope, which the service takes, isn't taken by the reader and raises no
+/// `Alarm::Rollback`: the verified copy stays, and a follow-up write over the refused version
+/// succeeds (Paykit spec 6, Dispatch spec 10.3).
 async fn assert_protected_record_guards(
     signer: &TestSigner,
     wallet: &mut Paykit,
     target: &RecordTarget,
     natural_key: &[u8],
-    pruner_name: &str,
+    deleter_name: &str,
 ) {
     let key = wallet.app().record_key(target).unwrap();
     let before = wallet.app().shared_record(&key).await.unwrap().unwrap();
@@ -294,7 +296,7 @@ async fn assert_protected_record_guards(
         .expect("verified value before delete")
         .to_vec();
 
-    // Local delete APIs are refused up front by `PaykitProtocol::delete_forbidden`.
+    // The records leave the Dispatch only through their history (`PaykitProtocol::history_of`).
     assert!(matches!(
         wallet
             .app_mut()
@@ -312,22 +314,15 @@ async fn assert_protected_record_guards(
         AppError::Refused(ClientRefusal::Usage(_))
     ));
 
-    // Inject a proved delete from an out-of-band writer holding `paykit_prune`.
-    inject_proved_delete(signer, wallet, target, natural_key, pruner_name).await;
-
-    // The service accepted the delete under `paykit_prune` (Dispatch spec 10.3), so the v0.2
-    // reader refuses it without raising `Alarm::Rollback`, keeps its verified copy, flags the
-    // writer, and follows the refused delete's version so a successor write succeeds cleanly.
+    // The service takes the delete, as its writer holds the write scope (Dispatch spec 10.3).
+    // The reader keeps its verified copy, raises no alarm, and follows the delete's version,
+    // so a successor write succeeds cleanly.
+    inject_proved_delete(signer, wallet, target, natural_key, deleter_name).await;
     wallet.receive(None).await.unwrap();
     assert_eq!(
         wallet.app().alarm(),
         None,
-        "authorized delete under paykit_prune must not raise Alarm::Rollback for {}",
-        target.collection.name
-    );
-    assert!(
-        !wallet.app().flagged_writes().await.unwrap().is_empty(),
-        "expected writer flagged for refused delete in {}",
+        "a delete its writer may make must not raise Alarm::Rollback for {}",
         target.collection.name
     );
     let after = wallet.app().shared_record(&key).await.unwrap().unwrap();
@@ -346,9 +341,9 @@ async fn assert_protected_record_guards(
 #[tokio::test]
 async fn test_protected_records_refuse_local_and_authorized_delete_without_alarm() {
     // Protected collections (`paykit.payer_activity`, `paykit.payee_activity` plain and
-    // labelled, and `paykit.payment_lists`) refuse local delete and refuse an out-of-band
-    // `paykit_prune` delete without raising `Alarm::Rollback`, keeping the verified copy and
-    // flagging the writer (Paykit spec 6, Paykit wire 5.1, Dispatch spec 10.3).
+    // labelled, and `paykit.payment_lists`) refuse local delete, and a reader takes no delete
+    // by an own app holding the write scope: it raises no `Alarm::Rollback` and keeps the
+    // verified copy (Paykit spec 6, Paykit wire 5.1, Dispatch spec 10.3).
 
     // 1. `payer_activity`
     {
@@ -365,7 +360,7 @@ async fn test_protected_records_refuse_local_and_authorized_delete_without_alarm
             ),
             &natural,
         );
-        assert_protected_record_guards(&w.alice, &mut wallet, &target, &natural, "pruner-payer")
+        assert_protected_record_guards(&w.alice, &mut wallet, &target, &natural, "deleter-payer")
             .await;
     }
 
@@ -383,7 +378,7 @@ async fn test_protected_records_refuse_local_and_authorized_delete_without_alarm
             ),
             &natural,
         );
-        assert_protected_record_guards(&w.bob, &mut shop, &target, &natural, "pruner-payee").await;
+        assert_protected_record_guards(&w.bob, &mut shop, &target, &natural, "deleter-payee").await;
     }
 
     // 3. `payee_activity` (labelled `paykit_request:shop1`)
@@ -409,7 +404,7 @@ async fn test_protected_records_refuse_local_and_authorized_delete_without_alarm
             ),
             &natural,
         );
-        assert_protected_record_guards(&w.bob, &mut shop, &target, &natural, "pruner-labelled")
+        assert_protected_record_guards(&w.bob, &mut shop, &target, &natural, "deleter-labelled")
             .await;
     }
 
@@ -433,7 +428,7 @@ async fn test_protected_records_refuse_local_and_authorized_delete_without_alarm
             ),
             &natural,
         );
-        assert_protected_record_guards(&w.alice, &mut wallet, &target, &natural, "pruner-list")
+        assert_protected_record_guards(&w.alice, &mut wallet, &target, &natural, "deleter-list")
             .await;
     }
 }
@@ -907,7 +902,7 @@ async fn test_protected_unrequested_record_without_its_key_member_refused() {
 }
 
 #[tokio::test]
-async fn test_protected_records_alarm_on_proved_delete_without_prune_scope() {
+async fn test_protected_records_alarm_on_proved_delete_without_the_write_scope() {
     use pubky_dispatch_core::chain::{
         item_hash, ChainEnvelope, ItemType, ProofBody, ProofState, Stub, TransitionProof,
     };
@@ -916,7 +911,7 @@ async fn test_protected_records_alarm_on_proved_delete_without_prune_scope() {
 
     /// Transport wrapper that rewrites a deleted `GET /records/{key}` answer to carry a
     /// service-signed proved delete signed by `rogue_op` (whose writer's certificate lacks
-    /// `paykit_prune`, violating Dispatch spec 10.3) and re-signs the HTTP response.
+    /// `paykit_pay`, violating Dispatch spec 10.3) and re-signs the HTTP response.
     struct UnauthorizedDeleteTransport {
         inner: Arc<dyn Transport>,
         service_secret: [u8; 32],
@@ -1051,15 +1046,21 @@ async fn test_protected_records_alarm_on_proved_delete_without_prune_scope() {
         }
     }
 
-    // A proved delete by a writer whose certificate does not grant `paykit_prune` violates
+    // A proved delete by a writer whose certificate does not grant `paykit_pay` violates
     // Dispatch spec 10.3: the reader raises `Alarm::Rollback` and keeps its verified copy
-    // (Paykit spec 6, "A delete is never taken").
+    // (Paykit spec 6).
     let w = World::new();
     let base = store();
     let mut wallet = w.wallet_on("wallet", Arc::clone(&base)).await;
     let wallet_id = wallet.app_id();
     let mut shop = w.shop().await;
-    let rogue = w.wallet("rogue").await;
+    let rogue = w
+        .join(
+            &w.alice,
+            "rogue",
+            AppScopes::new().contacts().build().unwrap(),
+        )
+        .await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
     let natural = natural_key::request_record(&w.bob_id(), &request.request_hash);
@@ -1078,7 +1079,7 @@ async fn test_protected_records_alarm_on_proved_delete_without_prune_scope() {
         .expect("verified value before unauthorized delete")
         .to_vec();
 
-    // Sign a delete op with `rogue` (which holds `paykit_pay`, not `paykit_prune`).
+    // Sign a delete op with `rogue`, which holds `paykit_contacts` alone.
     let rogue_keys = w.alice.identity().app_keys("rogue");
     let read_scope = target.collection.policy.read_scope.as_str();
     let collection = wallet.app().collection_id(&target.collection.name);
@@ -1114,7 +1115,7 @@ async fn test_protected_records_alarm_on_proved_delete_without_prune_scope() {
     .unwrap();
     // Put a real deleted version on the service so `GET /records/{key}` returns a valid
     // deleted record skeleton, then rewrite its op/writer/proof to attribute it to `rogue`.
-    inject_proved_delete(&w.alice, &wallet, &target, &natural, "pruner-tmp").await;
+    inject_proved_delete(&w.alice, &wallet, &target, &natural, "deleter-tmp").await;
     drop(wallet);
 
     let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -1144,7 +1145,7 @@ async fn test_protected_records_alarm_on_proved_delete_without_prune_scope() {
         .unwrap_err();
     assert!(
         matches!(err, AppError::Alarm(Alarm::Rollback { .. })),
-        "expected rollback alarm for unauthorized delete without paykit_prune, got {err:?}"
+        "expected rollback alarm for a delete without paykit_pay, got {err:?}"
     );
     assert!(matches!(wallet.app().alarm(), Some(Alarm::Rollback { .. })));
     let after = wallet.app().shared_record(&key).await.unwrap().unwrap();
@@ -1153,10 +1154,10 @@ async fn test_protected_records_alarm_on_proved_delete_without_prune_scope() {
 }
 
 #[tokio::test]
-async fn test_protected_unproved_delete_refused_without_alarm() {
-    // An unproved delete returned without a transition proof is refused without raising
-    // `Alarm::Rollback`: the verified copy stays intact and the signing writer is flagged
-    // (Paykit spec 6, Dispatch spec 8.2, 10.3).
+async fn test_protected_unproved_delete_leaves_the_copy_without_alarm() {
+    // A delete of a request record returned without a transition proof leaves the app its
+    // verified copy, as a proved one does: no `Alarm::Rollback`, and no own app shown as
+    // faulty (Paykit spec 6, "A delete leaves the copy").
     let w = World::new();
     let base = store();
     let wallet = w.wallet_on("wallet", Arc::clone(&base)).await;
@@ -1190,22 +1191,23 @@ async fn test_protected_unproved_delete_refused_without_alarm() {
     let key = wallet.app().record_key(&target).unwrap();
     let before = wallet.app().shared_record(&key).await.unwrap().unwrap();
 
-    inject_proved_delete(&w.alice, &wallet, &target, &natural, "pruner-unproved").await;
+    inject_proved_delete(&w.alice, &wallet, &target, &natural, "deleter-unproved").await;
     armed.store(true, std::sync::atomic::Ordering::SeqCst);
     let read = wallet.app_mut().read_record_fresh(&target).await.unwrap();
     assert!(
         matches!(
             read,
             RecordRead::Kept {
-                reason: KeptReason::Refused,
+                reason: KeptReason::NotFound,
                 ..
             }
         ),
-        "unproved delete should be refused while keeping the verified copy: {read:?}"
+        "an unproved delete should leave the verified copy: {read:?}"
     );
     assert_eq!(wallet.app().alarm(), None);
-    assert_eq!(wallet.app().flagged_writes().await.unwrap().len(), 1);
+    assert!(wallet.app().flagged_writes().await.unwrap().is_empty());
     let after = wallet.app().shared_record(&key).await.unwrap().unwrap();
+    assert!(after.deleted);
     assert_eq!(after.content, before.content);
 }
 
@@ -1273,7 +1275,7 @@ async fn test_protected_continuity_unverified_holds_list_on_intake_without_loss(
     // client itself durably commits `chain.gap` alongside the checkpoint.
     let mut saw_gap = false;
     for _ in 0..4 {
-        let report = wallet.app_mut().receive(None).await.unwrap();
+        let report = wallet.app_mut().receive_and_look_up(None).await.unwrap();
         if report
             .events
             .iter()
@@ -1342,7 +1344,7 @@ async fn test_protected_continuity_unverified_holds_list_on_intake_without_loss(
     // Finishing reconciliation clears `chain.gap`, but the list held *during* the unproved gap
     // stays held until the user explicitly confirms it (`confirm_held_list`) or a newer list
     // arrives on a continuous history (Paykit spec 6, "Missing history").
-    reloaded.reconcile().await.unwrap();
+    crate::common::reconcile_listed(&mut reloaded).await;
     reloaded.finish_restore().await.unwrap();
     assert!(!reloaded.app().chain_gap());
     assert!(!reloaded.app().reconcile_mode());
@@ -2049,7 +2051,7 @@ async fn test_protected_chain_gap_with_real_loss_reports_real_boundary_and_refus
     );
 
     // Finishing reconciliation clears `chain_gap` and allows confirming against `real_loss`.
-    wallet.reconcile().await.unwrap();
+    crate::common::reconcile_listed(&mut wallet).await;
     wallet.finish_restore().await.unwrap();
     assert!(!wallet.app().chain_gap());
     wallet
@@ -2266,14 +2268,12 @@ async fn test_protected_provider_move_chain_gap_holds_list_in_same_receive() {
 }
 
 #[tokio::test]
-async fn test_protected_disappeared_live_records_held_under_missing_history() {
+async fn test_protected_disappeared_live_records_count_as_deleted() {
     // Paykit spec 6, "A record that disappears": when a held live `payment_lists` or
     // `payer_activity` record is reported absent by the service with no delete and no covering
-    // provider loss, the app keeps its held copy and holds the key under Missing history:
-    // - A newer incoming Private Payment List is held rather than written at `{0, 0}` over the
-    //   old copy's `used` marks; explicit `confirm_held_list` places it while retaining known
-    //   `used` marks.
-    // - `pay_request` on the disappeared `payer_activity` record refuses rather than treating
+    // provider loss, its delete is one the service forgot, and the app keeps its held copy:
+    // - A newer incoming Private Payment List is written over the delete.
+    // - `reject_request` on the disappeared `payer_activity` record refuses rather than treating
     //   the disappeared record as never written (`Fresh::Missing`).
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
@@ -2338,8 +2338,7 @@ async fn test_protected_disappeared_live_records_held_under_missing_history() {
         }
     ));
 
-    // Deliver a newer list from Bob: `list_effect` must hold it rather than rebuilding at
-    // `{0, 0}` on top of the disappeared record.
+    // Deliver a newer list from Bob: it takes the place of the deleted one.
     w.list_to_alice(
         &mut shop,
         &[wallet.app_id()],
@@ -2348,19 +2347,6 @@ async fn test_protected_disappeared_live_records_held_under_missing_history() {
     .await;
     wallet.receive(None).await.unwrap();
     wallet.receive(None).await.unwrap();
-    assert!(
-        w.alice.dispatch().record(&list_key).is_none(),
-        "newer list over a disappeared payment_lists record must not auto-write at {{0, 0}}"
-    );
-    let held = wallet.held_lists().await.unwrap();
-    assert_eq!(held.len(), 1);
-    assert_eq!(held[0].version, paykit_lib::ListVersion::new(1, 2).unwrap());
-
-    // Explicit `confirm_held_list` recreates the record with the confirmed list and clears hold.
-    wallet
-        .confirm_held_list(&held[0], UserConfirmed::new())
-        .await
-        .unwrap();
     assert!(wallet.held_lists().await.unwrap().is_empty());
     assert!(w.alice.dispatch().record(&list_key).is_some());
 

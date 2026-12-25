@@ -161,15 +161,32 @@ impl Paykit {
         let Some(current) = self.app.current_collection(&family, report).await? else {
             return Ok(Err(unlisted()));
         };
+        // A member that is only divergent counts as its current write says, which the app
+        // takes as any other (Paykit spec 6): a conflicting upload is of the same key, so of
+        // the same counterparty and Allowance ID, and changes no count. The view stays
+        // divergent until someone writes the record again, so waiting would hold every
+        // proposal with every counterparty over this one.
+        let mut live = current.live;
+        let mut unsettled = Vec::new();
+        for key in &current.uncertain_keys {
+            match self.app.shared_record(key).await? {
+                Some(held) if solely_divergent(&held) => {
+                    if held.content.value().is_some()
+                        && held.policy == Collection::AllowanceProposals.fixed_policy()
+                    {
+                        live.push(held);
+                    }
+                }
+                held => unsettled.push(held),
+            }
+        }
         // Members not verified yet, which a decision on every value waits for. Where the
         // current value of each of them needs nothing but a scope key the app doesn't hold
         // yet, the key is what is awaited (Dispatch spec 3.5); any other is read again.
-        if !current.uncertain_keys.is_empty() {
-            let mut await_keys = true;
-            for key in &current.uncertain_keys {
-                let held = self.app.shared_record(key).await?;
-                await_keys &= held.as_ref().is_some_and(solely_awaits_key);
-            }
+        if !unsettled.is_empty() {
+            let await_keys = unsettled
+                .iter()
+                .all(|held| held.as_ref().is_some_and(solely_awaits_key));
             return Ok(Err(Refusal::NotNow(if await_keys {
                 crate::NotNowReason::ValueAwaitsKey
             } else {
@@ -177,8 +194,8 @@ impl Paykit {
             })));
         }
         let mut count = 0;
-        for held in current.live {
-            let proposal = match self.selected_pending(&held) {
+        for held in live {
+            let proposal = match self.pending_where(&held, super::replies::qualified_confirmed) {
                 Ok((proposal, _)) => proposal,
                 Err(error @ PaykitError::Client(_)) => return Err(error),
                 // A proposal that doesn't read keeps the count unknown until it is answered,
@@ -313,6 +330,28 @@ impl Paykit {
         &self,
         held: &SharedRecord,
     ) -> Result<(PendingAllowanceRecord, RecordTarget)> {
+        self.pending_where(held, super::replies::qualified_at)
+    }
+
+    /// As [`Paykit::selected_pending`], for the user's view of the proposal and the user's
+    /// rejection, withdrawal or discard of it: also a record shown divergent, once the user
+    /// has confirmed it in this app ([`Paykit::confirm_divergent`], Paykit spec 6).
+    async fn confirmed_pending(
+        &self,
+        held: &SharedRecord,
+    ) -> Result<(PendingAllowanceRecord, RecordTarget)> {
+        if held.divergent && !self.pause_seen(&held.key).await?.write_waits() {
+            return self.pending_where(held, super::replies::qualified_confirmed);
+        }
+        self.selected_pending(held)
+    }
+
+    /// The pending proposal of `held` and its target, where `qualified` takes the record.
+    fn pending_where(
+        &self,
+        held: &SharedRecord,
+        qualified: fn(&SharedRecord, &RecordTarget, &[u8; 32]) -> bool,
+    ) -> Result<(PendingAllowanceRecord, RecordTarget)> {
         let own = self.identity();
         let value = held.content.value().ok_or_else(not_current)?;
         let pending = PendingAllowanceRecord::read(value, &own)?;
@@ -322,7 +361,7 @@ impl Paykit {
             pending.allowance_id(),
         );
         let key = self.app.record_key(&target)?;
-        if !super::replies::qualified_at(held, &target, &key) {
+        if !qualified(held, &target, &key) {
             return Err(not_current());
         }
         Ok((pending, target))
@@ -364,7 +403,7 @@ impl Paykit {
             if matches!(held.content, RecordContent::Deleted) {
                 continue;
             }
-            let Ok((pending, target)) = self.selected_pending(&held) else {
+            let Ok((pending, target)) = self.confirmed_pending(&held).await else {
                 unresolved = true;
                 continue;
             };
@@ -385,7 +424,12 @@ impl Paykit {
     /// Project a verified pending proposal at its canonical Allowance key. A retained
     /// conflict still shows the original terms until its pending lifetime ends. The records
     /// no view shows are told beside the views ([`PendingViews`]).
-    pub(super) async fn pending_views(&self, wanted: Option<&[u8; 32]>) -> Result<PendingViews> {
+    /// `stops` holds the stops where a list read them.
+    pub(super) async fn pending_views(
+        &self,
+        wanted: Option<&[u8; 32]>,
+        stops: Option<&super::AllowanceStops>,
+    ) -> Result<PendingViews> {
         let mut by_key = BTreeMap::new();
         for (_, stop) in self
             .local_scan::<PendingConflict>(key::PENDING_CONFLICTS)
@@ -408,7 +452,7 @@ impl Paykit {
             if by_key.contains_key(&held.key) || matches!(held.content, RecordContent::Deleted) {
                 continue;
             }
-            match self.selected_pending(&held) {
+            match self.confirmed_pending(&held).await {
                 Ok((pending, _)) => {
                     let conflicted = pending.conflicted().is_some();
                     by_key.insert(held.key, (pending, conflicted));
@@ -429,14 +473,14 @@ impl Paykit {
             let unresolved = self.unresolved_allowance(&pending_key).await?
                 || self.unresolved_allowance(&permanent).await?;
             let status = if conflicted
-                || self.conflict_kept(&permanent).await?
+                || self.conflict_kept_with(stops, &permanent).await?
                 || (!unresolved
                     && self
                         .competing_proposal_owed(&pending, &pending_key, &permanent)
                         .await?)
             {
                 AllowanceStatus::Conflicted
-            } else if self.allowance_stopped(&permanent).await? {
+            } else if self.allowance_stopped_with(stops, &permanent).await? {
                 AllowanceStatus::Ended
             } else {
                 AllowanceStatus::Proposed
@@ -522,10 +566,14 @@ impl Paykit {
             let id = super::named_allowance(msg.body()).ok_or_else(PaykitError::corrupt)?;
             let pending = allowance_record_target(Collection::AllowanceProposals, &intent.peer, id);
             let pending_key = self.app.record_key(&pending)?;
-            let applied = confirmed
-                .replies
-                .get(&(msg.cert().signing_key(), intent.application))
-                .filter(|batch| batch.pending_key == pending_key);
+            let signer = msg.cert().signing_key();
+            // A withdrawal after a provider loss keeps its proof with the settlement, which
+            // knows the deletion by its first seal alone.
+            let applied = match &intent.fenced_acceptance {
+                Some(_) => confirmed.replies.get(&(signer, intent.application)),
+                None => confirmed.reply(&self.app, signer, intent.application, &intent.seals),
+            }
+            .filter(|batch| batch.pending_key == pending_key);
             let saved = if applied.is_none() && intent.fenced_acceptance.is_some() {
                 let record = self.app.record_key(&allowance_target(&intent.peer, id))?;
                 match self
@@ -776,14 +824,25 @@ impl Paykit {
         selected: &SharedRecord,
         kind: Kind,
     ) -> Result<(PendingAllowanceRecord, [u8; 32], (Vec<Condition>, OpKind))> {
-        let (chosen, target) = self.selected_pending(selected)?;
+        // An acceptance opens an Allowance on the proposal, and takes no divergent record. A
+        // rejection or a withdrawal closes it, also over one its user has confirmed.
+        let accepting = kind == Kind::AllowanceAcceptance;
+        let (chosen, target) = if accepting {
+            self.selected_pending(selected)?
+        } else {
+            self.confirmed_pending(selected).await?
+        };
         let id = chosen.allowance_id();
         let peer = chosen.counterparty();
         let condition = self.app.record_condition(&selected.key).await?;
         let RecordRead::Fresh(held) = self.app.read_record_fresh(&target).await? else {
             return Err(not_current());
         };
-        let (pending, _) = self.selected_pending(&held)?;
+        let (pending, _) = if accepting {
+            self.selected_pending(&held)?
+        } else {
+            self.confirmed_pending(&held).await?
+        };
         if held.content != selected.content
             || self.app.record_condition(&held.key).await? != condition
         {
@@ -821,7 +880,7 @@ impl Paykit {
             self.refuse_while_sends_held(peer).await?;
         }
         let mut conditions = vec![condition];
-        if kind == Kind::AllowanceAcceptance {
+        if accepting {
             self.refuse_while_paused(&[selected.key]).await?;
         } else {
             conditions.push(absent(permanent_key));
@@ -1366,7 +1425,7 @@ impl Paykit {
         let RecordRead::Fresh(held) = self.app.read_record_fresh(&target).await? else {
             return Err(not_current());
         };
-        let (current, _) = self.selected_pending(&held)?;
+        let (current, _) = self.confirmed_pending(&held).await?;
         if held.content != selected.content
             || self.app.record_condition(&held.key).await? != condition
         {
@@ -1419,14 +1478,23 @@ impl Paykit {
 /// app doesn't hold yet. A newer write the client follows without taking it, or one it
 /// flagged, leaves the member unverified for another reason, and the value held under it
 /// is an older one: the signer's key wouldn't settle that, a later read does.
-fn solely_awaits_key(held: &pubky_dispatch_client::app::SharedRecord) -> bool {
-    crate::hold::awaits_key(&held.content)
-        && held.authenticated
+fn solely_awaits_key(held: &SharedRecord) -> bool {
+    crate::hold::awaits_key(&held.content) && !held.divergent && undisputed(held)
+}
+
+/// Whether nothing but its divergence leaves the record's current write unverified: the app
+/// took it, holds its value or its delete, and has nothing in doubt about it.
+fn solely_divergent(held: &SharedRecord) -> bool {
+    held.divergent && !matches!(held.content, RecordContent::Unreadable(_)) && undisputed(held)
+}
+
+/// Whether the app took the write it holds, whatever its content and view.
+fn undisputed(held: &SharedRecord) -> bool {
+    held.authenticated
         && !held.doubtful
         && !held.flagged
         && !held.not_taken
         && !held.different_write_at_held_version
-        && !held.divergent
 }
 
 #[cfg(test)]
@@ -1438,6 +1506,7 @@ mod tests {
     /// A pending record whose value waits for its scope key.
     fn sealed_record() -> SharedRecord {
         SharedRecord {
+            deleted: false,
             key: [4; 32],
             collection: Collection::AllowanceProposals.name().into(),
             policy: Collection::AllowanceProposals.fixed_policy(),
@@ -1449,6 +1518,7 @@ mod tests {
             doubtful: false,
             flagged: false,
             not_taken: false,
+            may_be_deleted: false,
             different_write_at_held_version: false,
             divergent: false,
         }

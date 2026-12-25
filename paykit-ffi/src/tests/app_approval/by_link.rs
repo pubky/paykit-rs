@@ -146,7 +146,7 @@ async fn approves_once(world: &World) -> TestResult {
 
     // The wallet is open all along.
     assert_eq!(rig.approve(&app).await?, AppApprovalOutcome::Completed);
-    rig.own.wallet.receive().await?;
+    rig.own.wallet.receive_and_look_up().await?;
     let (client_id, caps) = (books.auth.client_id.clone(), books.auth.caps.clone());
     let asked = [(link.clone(), client_id, caps)];
     assert_eq!(*rig.grants.asked.lock().unwrap(), asked);
@@ -733,7 +733,7 @@ async fn signer_calls_take_turns(world: &World) -> TestResult {
         async {
             // The grant is being made: the wallet goes on, and the other calls wait.
             rig.grants.begun().await;
-            rig.own.wallet.receive().await.unwrap();
+            rig.own.wallet.receive_and_look_up().await.unwrap();
             drop(held);
         }
     );

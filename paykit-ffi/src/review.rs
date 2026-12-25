@@ -75,6 +75,13 @@ pub struct PriorPaymentDoubt {
     pub before_loss: Option<ProviderLossBoundary>,
     /// Whether history continuity or the provider-loss boundary is unverified.
     pub unverified_history: bool,
+    /// Whether the record of this payment, or of its recurring request, may have been moved to
+    /// the user's Homeserver with a payment in it.
+    pub may_be_moved: bool,
+    /// This has no deadline and is old enough that the Dispatch may have deleted an earlier
+    /// claim of it: another of the user's apps may have settled it as paid without a proof,
+    /// and nothing would show it any more.
+    pub claim_deleted_by_age: bool,
 }
 /// The SDK refusal, including the exact quote, restored obligation or other evidence for review.
 #[derive(uniffi::Enum)]
@@ -200,8 +207,6 @@ pub enum RefusalKind {
         /// The 32-byte record key of the Allowance to confirm.
         record: Vec<u8>,
     },
-    /// A payee activity record lost credit history to a delete.
-    CreditHistoryLost,
     /// The obligation is paid: its claim is SETTLED, or its record holds the proof of a payment
     /// (Paykit spec 7.2).
     AlreadyPaid,
@@ -307,8 +312,6 @@ pub enum RefusalKind {
     /// A payment action is held by its record. If the payer's payment history was lost to
     /// deletion, the obligation stays held and the user cannot confirm another payment.
     RecordHeld,
-    /// Paykit refused the app's certificate.
-    CertificateRefused,
     /// The wallet's own Dispatch service did not answer.
     DispatchUnavailable,
     /// A native case that this binding does not recognize.
@@ -346,6 +349,8 @@ impl PaymentRefusal {
                         .before_loss
                         .map(|loss| ProviderLossBoundary::for_payment(d.obligation, loss)),
                     unverified_history: d.unverified_history,
+                    may_be_moved: d.may_be_moved,
+                    claim_deleted_by_age: d.claim_deleted_by_age,
                 }),
             },
             Refusal::LossChanged { decisive } => D::LossChanged {
@@ -402,7 +407,6 @@ impl PaymentRefusal {
             Refusal::AllowanceConfirmationNeeded { hold } => D::AllowanceConfirmationNeeded {
                 record: hold.record().into(),
             },
-            Refusal::CreditHistoryLost => D::CreditHistoryLost,
             Refusal::AlreadyPaid => D::AlreadyPaid,
             Refusal::BeingHandledByOtherWallet => D::BeingHandledByOtherWallet,
             Refusal::DeadlinePassed => D::DeadlinePassed,
@@ -447,7 +451,6 @@ impl PaymentRefusal {
             Refusal::Usage(_) => D::Usage,
             Refusal::MessageTooLarge { .. } => D::MessageTooLarge,
             Refusal::RecordHeld(_) => D::RecordHeld,
-            Refusal::CertificateRefused(_) => D::CertificateRefused,
             Refusal::DispatchUnavailable(_) => D::DispatchUnavailable,
             _ => D::Unknown,
         }
@@ -545,9 +548,8 @@ pub enum NotNowKind {
     /// The first edit of the app record after a load waits for a read to the end of the
     /// feed. The edit makes the reads itself: receive and make the edit again later. This
     /// lasts while the feed has entries not read yet, a read stops, or a listing of the app's
-    /// shared records is still owed or waits for a scope key. A read that stops under a
-    /// certificate Paykit refuses, or for good, such as at the app's removal, returns that
-    /// refusal instead.
+    /// shared records is still owed or waits for a scope key. A read stopped for good, such
+    /// as at the app's removal, returns that refusal instead.
     RecordReadOwed,
     /// The app refused the renewed certificate its signer issued last: only the app record
     /// waits, for the signer's next renewal. Show nothing and keep the edit; make it again once

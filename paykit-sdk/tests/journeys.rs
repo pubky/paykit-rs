@@ -319,6 +319,7 @@ async fn finish_reconciling(app: &mut Paykit) -> TestResult<ReconcileReport> {
 
 /// The environment of an app on `world`, with its own store.
 fn app_env(world: &World, store: Arc<MemoryStore>) -> AppEnv {
+    paykit_sdk::send_before_return();
     let mut env = world.app_env(store);
     env.transport = on_backend(world, env.transport);
     env

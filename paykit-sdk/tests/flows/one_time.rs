@@ -1069,6 +1069,68 @@ async fn test_one_time_kept_stop_reads_its_record_again_only_with_a_kept_copy() 
 }
 
 #[tokio::test]
+async fn test_one_time_list_refuses_an_unreadable_cancellation_key() {
+    let w = World::new();
+    let (mut wallet, request) = cancelled_unplaced(&w, crate::common::store()).await;
+    record_uncancelled(&wallet, &request).await;
+    assert_eq!(
+        wallet.requests().await.unwrap()[0].status,
+        RequestStatus::Cancelled
+    );
+    crate::local_state::damage_stop_key(&mut wallet, b"kc/").await;
+    let error = wallet.request(&request).await.unwrap_err();
+    assert!(crate::local_state::corrupt(&error), "{error:?}");
+    let error = wallet.requests().await.unwrap_err();
+    assert!(crate::local_state::corrupt(&error), "{error:?}");
+}
+
+#[tokio::test]
+async fn test_one_time_kept_stop_in_a_list_is_its_own_requests_alone() {
+    // A list shows each request as the request alone is shown, the kept stop on its own.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let stopped = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    let record = shop.payee_activity().await.unwrap()[0].record;
+    let open = request_from(&mut shop, w.alice_id(), draft("2", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    shop.cancel_sent_request(&record, None).await.unwrap();
+    refuse_batches(&w, 1);
+    wallet.receive(None).await.unwrap();
+    record_uncancelled(&wallet, &stopped).await;
+    let shown = wallet.requests().await.unwrap();
+    assert_eq!(shown.len(), 2);
+    for (request, status) in [
+        (stopped, RequestStatus::Cancelled),
+        (open, RequestStatus::Open),
+    ] {
+        let alone = wallet.request(&request).await.unwrap();
+        assert_eq!(alone.status, status);
+        assert!(shown.entries.contains(&alone), "{shown:?}");
+    }
+
+    // A kept copy that doesn't read says nothing of another record's request, and is a
+    // corrupt store for its own.
+    let kept = wallet.app().protocol_scan("paykit", b"kc/").await.unwrap();
+    let [(key, _)] = &kept[..] else {
+        panic!("one kept copy: {kept:?}");
+    };
+    let key = String::from_utf8(key.clone()).unwrap();
+    let own = pubky_dispatch_core::enc::b64(&wallet.request(&stopped).await.unwrap().record);
+    let other = key.replace(&own, &pubky_dispatch_core::enc::b64(&[3; 32]));
+    assert_ne!(other, key);
+    let damaged = serde_json::json!({});
+    crate::local_state::put(&mut wallet, &other, &damaged).await;
+    assert_eq!(wallet.requests().await.unwrap(), shown);
+    crate::local_state::put(&mut wallet, &key, &damaged).await;
+    let error = wallet.requests().await.unwrap_err();
+    assert!(crate::local_state::corrupt(&error), "{error:?}");
+    let error = wallet.request(&stopped).await.unwrap_err();
+    assert!(crate::local_state::corrupt(&error), "{error:?}");
+    wallet.request(&open).await.unwrap();
+}
+
+#[tokio::test]
 async fn test_one_time_kept_stop_refuses_a_first_payment_it_couldnt_place() {
     let w = World::new();
     let (mut wallet, request) = cancelled_unplaced(&w, crate::common::store()).await;
@@ -2788,13 +2850,13 @@ async fn test_one_time_rejection_while_the_records_are_not_listed_refused_as_not
         code: pubky_dispatch_core::http::ErrorCode::Unavailable,
         current: serde_json::Value::Null,
     };
-    // The client lists right after the item, the wallet's three collections, before Paykit's
+    // The client lists right after the item, the wallet's four collections, before Paykit's
     // own listing at the end of the receive, which fails.
     w.alice
         .dispatch()
         .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
             path: "records?collection".into(),
-            after: 3,
+            after: 4,
         });
     assert!(wallet
         .receive(None)
@@ -3282,13 +3344,13 @@ async fn test_one_time_cancellation_of_a_request_missing_from_a_copy_not_listed_
     w.alice.dispatch().push_missed(1, now - 1_000, now);
     let hash = [7; 32];
     let cancellation = cancel_to(&w, &[wallet.app_id()], hash);
-    // The client lists right after the item, the wallet's three collections, before Paykit's
+    // The client lists right after the item, the wallet's four collections, before Paykit's
     // own listing at the end of the receive, which fails.
     w.alice
         .dispatch()
         .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
             path: "records?collection".into(),
-            after: 3,
+            after: 4,
         });
     let got = wallet.receive(None).await.unwrap();
     assert!(got.records_unlisted.is_some(), "{got:?}");

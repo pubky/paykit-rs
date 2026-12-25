@@ -2,11 +2,7 @@
 use super::*;
 use paykit_lib::allowances::AllowanceTerms;
 use paykit_sdk::{AllowanceRole, AllowanceStatus, NoticeKind, Refusal};
-use pubky_dispatch_client::app::{
-    AppEvent, KeptReason, RecordApplication, RecordRead, UserConfirmed,
-};
-use pubky_dispatch_core::chain::TransitionProof;
-use pubky_dispatch_core::ops::{OpKind, SignedOp};
+use pubky_dispatch_client::app::{AppEvent, RecordApplication, UserConfirmed};
 
 /// Run one step of a wallet as a task of its own on the test's local set, then take the
 /// wallet back. The step's poll starts from the runtime, so the send path it drives runs
@@ -864,6 +860,7 @@ async fn receive_fenced_acceptance(
     } else {
         None
     };
+    let mut applied = None;
     if matches!(
         case,
         RecoveredProposal::Interrupted | RecoveredProposal::UploadWithoutProof
@@ -886,6 +883,9 @@ async fn receive_fenced_acceptance(
             ))
             .await?,
         );
+        in_task!(payer.receive(None))?;
+        // The service may forget the deletion once the flush moved the cursor past it.
+        applied = payer.app_mut().read_record_application(&target).await?;
         Box::pin(finish_restored_withdrawal(&mut payer)).await?;
     }
     assert!(payer
@@ -903,60 +903,27 @@ async fn receive_fenced_acceptance(
         assert!(key.ends_with(pubky_dispatch_core::enc::b64(&end.plaintext.hash()).as_bytes()));
     }
     let end = end.msg_id.clone();
-    // The restored app's flush sent its cursor past the delete (Dispatch spec 8.2), so the
-    // Dispatch may have forgotten the record: the app keeps its copy and the signed write.
-    let forgotten = if case == RecoveredProposal::Interrupted {
-        match payer.app_mut().read_record_fresh(&target).await? {
-            RecordRead::Kept {
-                record: Some(record),
-                reason: KeptReason::NotFound,
-            } => Some(record),
-            _ => None,
-        }
-    } else {
-        None
-    };
-    let (deleted, deletion, generation) = if let Some(record) = forgotten {
-        let cert = payer.app().cert().clone();
-        let identity = payer.identity();
-        let service = payer.app().own_identity().body().inbox.service_key;
-        let (deletion, at) = payer
-            .app()
-            .shared_evidence()
-            .await?
-            .ops
-            .into_iter()
-            .find_map(|kept| {
-                let op = SignedOp::verify_with_cert(&kept.op, &cert, &identity).ok()?;
-                let proof =
-                    TransitionProof::verify(kept.proof.as_ref()?, &service, &identity).ok()?;
-                proof.check_binds(&op).ok()?;
-                let at = proof.record_revision().ok()?;
-                matches!(&op.body().kind, OpKind::RecordPut(put) if put.key == pending_key)
-                    .then_some((kept, at))
-                    .filter(|(_, at)| at.seq == record.version.version)
-            })
-            .ok_or("missing the signed deletion")?;
-        (record, deletion, at.generation)
-    } else {
-        let RecordApplication {
-            record,
-            application,
-            evidence,
-            ..
-        } = payer
-            .app_mut()
-            .read_record_application(&target)
-            .await?
-            .ok_or("missing applied pending deletion")?;
-        (record, evidence, application.generation)
-    };
-    assert_eq!(generation, payer.app().own_identity().generation());
+    if applied.is_none() {
+        applied = payer.app_mut().read_record_application(&target).await?;
+    }
+    let RecordApplication {
+        record: deleted,
+        application: at,
+        evidence: deletion,
+        ..
+    } = applied.ok_or("missing applied pending deletion")?;
     assert!(deleted.authenticated && deletion.proof.is_some() && deleted.content.value().is_none());
-    let op = SignedOp::verify_with_cert(&deletion.op, payer.app().cert(), &payer.identity())?;
+    assert_eq!(at.generation, payer.app().own_identity().generation());
+    let op = pubky_dispatch_core::ops::SignedOp::verify_with_cert(
+        &deletion.op,
+        payer.app().cert(),
+        &payer.identity(),
+    )?;
     assert!(op.body().conditions.contains(&selection));
-    assert!(matches!(&op.body().kind, OpKind::RecordPut(put)
-        if put.key == pending_key && put.expected_version == expected_version));
+    assert!(
+        matches!(&op.body().kind, pubky_dispatch_core::ops::OpKind::RecordPut(put)
+        if put.key == pending_key && put.expected_version == expected_version)
+    );
     Ok(Some(Box::new(Withdrawn {
         case,
         rail,
@@ -1194,7 +1161,7 @@ async fn receive_return_without_tombstone(
     let (mut payer, payer_store) = Box::pin(restore_without_cached_records(w, payer, rail)).await?;
     for _ in 0..8 {
         assert!(payer.app().shared_record(pending_key).await?.is_none());
-        let read = Box::pin(payer.app_mut().receive(None)).await?;
+        let read = Box::pin(payer.app_mut().receive_and_look_up(None)).await?;
         if read
             .events
             .iter()

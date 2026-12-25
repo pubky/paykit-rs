@@ -539,7 +539,7 @@ async fn wallet_with_queued_ask(
     // (Paykit spec 9; Dispatch wire 7.4.4).
     if bounded {
         let mut phone = w.wallet("departing").await;
-        wallet.app_mut().receive(None).await.unwrap();
+        wallet.app_mut().receive_and_look_up(None).await.unwrap();
         w.clock.advance_ms(1_000);
         phone
             .app_mut()
@@ -550,7 +550,7 @@ async fn wallet_with_queued_ask(
             .unwrap();
         let seq = w.alice.dispatch().push_unreadable(w.bob_id(), now);
         // Stop after the client has durably called the protocol, before Paykit sends its ask.
-        let report = wallet.app_mut().receive(None).await.unwrap();
+        let report = wallet.app_mut().receive_and_look_up(None).await.unwrap();
         assert!(
             report.events.iter().any(|event| matches!(event,
             AppEvent::Unreadable { seq: read, resend_asked: true } if *read == seq)),
@@ -1349,7 +1349,7 @@ async fn test_stored_refused_note_given_up_past_its_window() {
     w.clock.advance_ms(paykit_sdk::KEPT_MESSAGE_MS);
     // Past its window, its later write is refused again: the client's own read first takes
     // what is due at the Dispatch, so the refusal meets the later write.
-    wallet.app_mut().receive(None).await.unwrap();
+    wallet.app_mut().receive_and_look_up(None).await.unwrap();
     refuse_writes(&w.alice, 1);
     wallet.receive(None).await.unwrap();
     // Given up: its note goes, its entry stays stored for the host, who is told.
@@ -1368,6 +1368,66 @@ async fn test_stored_refused_note_given_up_past_its_window() {
     assert!(wallet.app_mut().parked_entries().await.unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn test_stored_request_counts_as_waiting_until_recorded_or_given_up() {
+    // Before a new Allowance for bob the host asks whether anything of his waits: his stored
+    // request does while its record write is still to come, and no longer once it is written,
+    // nor once it is given up, although its entry then stays stored.
+    for given_up in [false, true] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        let bob = w.bob_id();
+        let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+        refuse_writes(&w.alice, 2);
+        // The client's read alone: the wallet hasn't taken its word of the refusal yet.
+        wallet.app_mut().receive(None).await.unwrap();
+        assert!(kept(&wallet, "se/").await.is_empty());
+        assert!(wallet.has_unjudged_message_from(&bob).await.unwrap());
+        wallet.receive(None).await.unwrap();
+        assert_eq!(kept(&wallet, "se/").await.len(), 1);
+        assert!(wallet.has_unjudged_message_from(&bob).await.unwrap());
+        if given_up {
+            w.clock.advance_ms(paykit_sdk::KEPT_MESSAGE_MS);
+            wallet.app_mut().receive_and_look_up(None).await.unwrap();
+            assert!(wallet.has_unjudged_message_from(&bob).await.unwrap());
+            refuse_writes(&w.alice, 1);
+        }
+        wallet.receive(None).await.unwrap();
+        let stored = wallet.app_mut().parked_entries().await.unwrap();
+        assert_eq!(stored.len(), usize::from(given_up));
+        let notices = wallet.notices().await.unwrap();
+        assert_eq!(notices.len(), usize::from(given_up), "{notices:?}");
+        for notice in &notices {
+            assert_eq!(notice.kind, paykit_sdk::NoticeKind::MessageGivenUp);
+            assert_eq!(notice.request_hash, Some(request.request_hash));
+        }
+        assert!(!wallet.has_unjudged_message_from(&bob).await.unwrap());
+    }
+}
+
+#[tokio::test]
+async fn test_stored_request_counts_as_waiting_once_its_entry_is_forgotten() {
+    // The host has the client forget the entry; the wallet still keeps the request, and
+    // records it at a later receive.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let bob = w.bob_id();
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    refuse_writes(&w.alice, 2);
+    wallet.receive(None).await.unwrap();
+    let entry = wallet.app_mut().parked_entries().await.unwrap().remove(0);
+    let forgotten = wallet.app_mut().forget_parked(entry.stored_id, &entry.hash);
+    forgotten.await.unwrap();
+    assert!(wallet.app_mut().parked_entries().await.unwrap().is_empty());
+    assert!(wallet.has_unjudged_message_from(&bob).await.unwrap());
+    wallet.receive(None).await.unwrap();
+    let recorded = wallet.request(&request).await.unwrap();
+    assert_eq!(recorded.status, RequestStatus::Open);
+    assert!(!wallet.has_unjudged_message_from(&bob).await.unwrap());
+}
+
 /// The wallet's verified receipt for bob's request, stored with its note (`se/`) after its
 /// intake and first later write were refused, then `past` after its acceptance with the
 /// client's own read made: the next later write of it is the next batch at alice's dispatch.
@@ -1381,7 +1441,7 @@ async fn stored_receipt_aged(w: &World, past: u64) -> (Paykit, paykit_sdk::Reque
     wallet.receive(None).await.unwrap();
     assert_eq!(kept(&wallet, "se/").await.len(), 1);
     w.clock.advance_ms(past);
-    wallet.app_mut().receive(None).await.unwrap();
+    wallet.app_mut().receive_and_look_up(None).await.unwrap();
     (wallet, request)
 }
 
@@ -1505,7 +1565,7 @@ async fn test_stored_dropped_batch_with_the_effect_in_the_record_placed() {
         RequestStatus::Unrecorded
     );
     w.clock.advance_ms(paykit_sdk::KEPT_MESSAGE_MS);
-    wallet.app_mut().receive(None).await.unwrap();
+    wallet.app_mut().receive_and_look_up(None).await.unwrap();
     answer_next_write(&w.alice, ErrorCode::QuotaExceeded);
     wallet.receive(None).await.unwrap();
     assert_eq!(kept(&wallet, "hw/").await.len(), 1);
@@ -1562,7 +1622,7 @@ async fn test_stored_marker_goes_with_a_batch_the_client_drops() {
     wallet.receive(None).await.unwrap();
     assert_eq!(kept(&wallet, "hw/").await.len(), 1);
     answer_next_write(&w.alice, ErrorCode::PermissionMissing);
-    let _ = wallet.app_mut().receive(None).await;
+    let _ = wallet.app_mut().receive_and_look_up(None).await;
     wallet.receive(None).await.unwrap();
     wallet.receive(None).await.unwrap();
     assert!(kept(&wallet, "hw/").await.is_empty());
@@ -1614,7 +1674,7 @@ async fn test_stored_write_behind_an_earlier_kept_batch_given_up_at_its_window()
     wallet.receive(None).await.unwrap();
     assert_eq!(kept(&wallet, "se/").await.len(), 2);
     w.clock.advance_ms(paykit_sdk::KEPT_MESSAGE_MS);
-    wallet.app_mut().receive(None).await.unwrap();
+    wallet.app_mut().receive_and_look_up(None).await.unwrap();
     answer_next_write(&w.alice, ErrorCode::RateLimited);
     answer_next_write(&w.alice, ErrorCode::QuotaExceeded);
     wallet.receive(None).await.unwrap();
@@ -1665,7 +1725,7 @@ async fn kept_request_keeps_its_cancellation(code: ErrorCode) {
     // Past the bound at which any message is given up but one whose batch the client keeps.
     w.clock
         .advance_ms(paykit_sdk::KEPT_MESSAGE_MS.saturating_mul(2));
-    wallet.app_mut().receive(None).await.unwrap();
+    wallet.app_mut().receive_and_look_up(None).await.unwrap();
     answer_next_write(&w.alice, code);
     wallet.receive(None).await.unwrap();
     assert_eq!(kept(&wallet, "kc/").await.len(), 1);
@@ -1724,7 +1784,7 @@ async fn test_stored_write_kept_after_a_preflight_failure_waits_and_lands() {
     wallet.receive(None).await.unwrap();
     assert_eq!(kept(&wallet, "se/").await.len(), 1);
     w.clock.advance_ms(paykit_sdk::KEPT_MESSAGE_MS);
-    wallet.app_mut().receive(None).await.unwrap();
+    wallet.app_mut().receive_and_look_up(None).await.unwrap();
     // Right after the receive's last read before the write, the held service time ages past
     // a day, so the write's first send reads it again, and that read is refused. That last
     // read is of the lists, after the receive's own: the deny list gap the client told
@@ -1796,7 +1856,7 @@ async fn test_stored_given_up_notice_kept_while_its_entry_cant_be_forgotten() {
     w.clock.advance_ms(paykit_sdk::KEPT_MESSAGE_MS);
     // Past its window, its later write is refused again: the client's own read first takes
     // what is due at the Dispatch, so the refusal meets the later write.
-    wallet.app_mut().receive(None).await.unwrap();
+    wallet.app_mut().receive_and_look_up(None).await.unwrap();
     refuse_writes(&w.alice, 1);
     wallet.receive(None).await.unwrap();
     let notices = wallet.notices().await.unwrap();
@@ -1825,7 +1885,7 @@ pub(crate) async fn given_up(w: &World) -> (paykit_sdk::Paykit, paykit_sdk::Noti
     w.clock.advance_ms(paykit_sdk::KEPT_MESSAGE_MS);
     // Past its window, its later write is refused again: the client's own read first takes
     // what is due at the Dispatch, so the refusal meets the later write.
-    wallet.app_mut().receive(None).await.unwrap();
+    wallet.app_mut().receive_and_look_up(None).await.unwrap();
     refuse_writes(&w.alice, 1);
     wallet.receive(None).await.unwrap();
     // Given up: the kept copy goes in the commit that tells the host.
@@ -1889,7 +1949,7 @@ async fn test_stored_note_past_its_window_kept_when_its_write_errs() {
             "paykit",
             &[pubky_dispatch_client::app::LocalWrite::Put {
                 key: format!("j/{}", attempt_id.to_text()).into_bytes(),
-                value: br#"{"v":9,"d":{}}"#.to_vec(),
+                value: br#"{"v":10,"d":{}}"#.to_vec(),
             }],
         )
         .await
@@ -1942,7 +2002,7 @@ async fn test_stored_note_past_its_window_kept_when_the_dispatch_doesnt_answer()
     refuse_writes(&w.alice, 2);
     wallet.receive(None).await.unwrap();
     w.clock.advance_ms(paykit_sdk::KEPT_MESSAGE_MS);
-    wallet.app_mut().receive(None).await.unwrap();
+    wallet.app_mut().receive_and_look_up(None).await.unwrap();
     w.alice.dispatch().fail_next(Fault::Unreachable {
         path: "/ops".into(),
         after: 0,
@@ -2382,7 +2442,7 @@ async fn given_up_signed(w: &World) -> (Paykit, GivenUp) {
     refuse_writes(&w.alice, 2);
     wallet.receive(None).await.unwrap();
     w.clock.advance_ms(paykit_sdk::KEPT_MESSAGE_MS);
-    wallet.app_mut().receive(None).await.unwrap();
+    wallet.app_mut().receive_and_look_up(None).await.unwrap();
     refuse_writes(&w.alice, 1);
     wallet.receive(None).await.unwrap();
     let notice = wallet.notices().await.unwrap().remove(0);
@@ -3296,8 +3356,8 @@ async fn receipts_kept_over_unread(
         );
     }
     // Consume the inputs before SDK upkeep so the host can still block the first ask.
-    wallet.app_mut().receive(None).await.unwrap();
-    wallet.app_mut().receive(None).await.unwrap();
+    wallet.app_mut().receive_and_look_up(None).await.unwrap();
+    wallet.app_mut().receive_and_look_up(None).await.unwrap();
     assert_eq!(outcome_of(&mut wallet, attempt_id).await, Outcome::Open);
     KeptOverUnread {
         w,
@@ -3458,7 +3518,7 @@ async fn test_stored_receipt_dropped_payee_blocked_asked_only_once_unblocked() {
 async fn seed_reply_mark(w: &World, app: &mut Paykit, sender: &[u8; 32]) -> u64 {
     let at = w.clock.now_ms();
     let value = serde_json::json!({
-        "v": 9,
+        "v": 10,
         "d": {
             "sender": pubky_dispatch_core::enc::b64(sender),
             "earliest_ms": at,
@@ -3740,8 +3800,8 @@ async fn test_stored_key_drop_duty_requires_its_owner_and_survives_reload() {
     let (_, epoch, at) = waiting_for_the_current_key(&w, &mut wallet, &mut shop).await;
     w.clock
         .set_ms(at + pubky_dispatch_client::app::MAX_UNVERIFIED_AGE_MS + DAY_MS);
-    wallet.app_mut().receive(None).await.unwrap();
-    wallet.app_mut().receive(None).await.unwrap();
+    wallet.app_mut().receive_and_look_up(None).await.unwrap();
+    wallet.app_mut().receive_and_look_up(None).await.unwrap();
     let events = wallet
         .app_mut()
         .unacknowledged_events_for("paykit")
@@ -3940,7 +4000,7 @@ mod admission {
             Arc::clone(&calls),
         )
         .await;
-        let report = wallet.app_mut().receive(None).await.unwrap();
+        let report = wallet.app_mut().receive_and_look_up(None).await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         let stored_id = report
             .events
@@ -4025,8 +4085,8 @@ mod admission {
         // A verified service time, not the host clock alone, expires the real custody.
         w.clock
             .set_ms(accepted_at + pubky_dispatch_client::app::MAX_UNVERIFIED_AGE_MS + DAY_MS);
-        wallet.app_mut().receive(None).await.unwrap();
-        wallet.app_mut().receive(None).await.unwrap();
+        wallet.app_mut().receive_and_look_up(None).await.unwrap();
+        wallet.app_mut().receive_and_look_up(None).await.unwrap();
         let duties = wallet
             .app_mut()
             .unacknowledged_events_for("paykit")
@@ -4070,7 +4130,7 @@ mod admission {
         // admission drop. The request and the refused effect are both genuine producers.
         let later = request_from(&mut shop, w.alice_id(), draft("3", w.clock.now_ms())).await;
         refuse_writes(&w.alice, 1);
-        wallet.app_mut().receive(None).await.unwrap();
+        wallet.app_mut().receive_and_look_up(None).await.unwrap();
         let duties = wallet
             .app_mut()
             .unacknowledged_events_for("paykit")
