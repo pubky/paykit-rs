@@ -3,6 +3,7 @@
 use paykit_lib::allowances::{
     check_limits, EntryOutcome, Ledger, LedgerEntry, LimitKind, TermsRefusal,
 };
+use paykit_lib::collections::Collection;
 use paykit_lib::kinds::Kind;
 use paykit_lib::records::ActivityRecord;
 use paykit_lib::{AllowanceId, PaymentEndpointIdentifier};
@@ -819,6 +820,34 @@ impl Paykit {
             .executor_base(&key, LedgerRead::Applied(revision))
             .await?
             .is_some())
+    }
+
+    /// Whether this app opened `attempt` on `obligation` by hand, though its request goes
+    /// under an Allowance: read from the attempt's own signed opening, which the claim shows
+    /// and which names no Allowance's record. A record it names that this app doesn't hold may
+    /// be one, so it isn't by hand then. A payment by hand counts under no Allowance: its
+    /// outcome and its proof need no reservation.
+    pub(crate) async fn restored_by_hand(
+        &mut self,
+        obligation: &[u8; 32],
+        attempt: paykit_lib::AttemptId,
+    ) -> Result<bool> {
+        let Some(read) = self.read_claim(obligation).await? else {
+            return Ok(false);
+        };
+        let evidence = self.app.shared_evidence().await?;
+        let Some(named) = evidence.ops.iter().find_map(|op| {
+            super::evidence::named_by_opening(&self.app, op, obligation, attempt, &read)
+        }) else {
+            return Ok(false);
+        };
+        for key in named {
+            let held = self.app.shared_record(&key).await?;
+            if held.is_none_or(|held| held.collection == Collection::Allowances.name()) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Recover the original Allowance of an own paid attempt from its accepted
