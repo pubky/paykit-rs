@@ -8147,13 +8147,16 @@ impl Paykit {
     /// [`Refusal::IdentityUnavailable`] when it can't be confirmed now; [`Refusal::AppRemoved`]
     /// when it removes this app; [`Refusal::NotCurrent`] when the identity moved to another
     /// generation or closed the certificate this app holds, either of which a
-    /// [`Paykit::receive`] follows first; the alarm a copy raises; a store failure.
+    /// [`Paykit::receive`] follows first, or when that certificate expired; the alarm a copy raises; a store failure.
     pub async fn confirm_own_identity(&mut self) -> Result<()> {
         self.own_identity_confirmed(false).await??;
         self.refresh_own()?;
         let doc = self.app.own_identity();
+        let now = self.now().max(self.service_time().unwrap_or(0));
         let why = if doc.generation() != self.app.cursor().generation {
             "Dispatch spec 12.5: the identity moved to another generation"
+        } else if self.app.cert().expired_at(now) {
+            "Dispatch spec 3.2: the app's certificate expired"
         } else if !doc.current_now(&self.app_id(), &self.app.cert().hash()) {
             "Dispatch spec 3.2: the app's certificate is closed"
         } else {

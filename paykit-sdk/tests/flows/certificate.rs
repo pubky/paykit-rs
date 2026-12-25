@@ -4768,3 +4768,17 @@ async fn test_certificate_closed_confirms_no_own_identity() {
         "{error:?}"
     );
 }
+
+#[tokio::test]
+async fn test_certificate_expired_confirms_no_own_identity() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    wallet.confirm_own_identity().await.unwrap();
+    let left = wallet.app().cert().expires_at() - w.clock.now_ms();
+    w.clock.advance_ms(left + 1_000);
+    let error = wallet.confirm_own_identity().await.unwrap_err();
+    assert!(
+        matches!(error.refusal(), Some(Refusal::NotCurrent(_))),
+        "{error:?}"
+    );
+}

@@ -317,12 +317,10 @@ async fn ready(
     quote_id: &str,
 ) -> Result<([u8; 32], [u8; 32]), WalletError> {
     app.app_mut().pending_duty_events().await?;
-    runs_swap(app)?;
-    // A paused copy of the app holds nothing: the copy that goes on does (Section 9.2).
-    if app.app().pause().is_some() {
-        return Err(AppError::from(Refusal::Paused).into());
-    }
+    may_act(app)?;
     app.read_first_after_restore().await?;
+    // That read may have paused this copy, or taken a renewal without `swap`.
+    may_act(app)?;
     // A claim write whose answer was lost is settled first, so the claim read next shows it with
     // what this app keeps of it.
     app.app_mut().send_kept_batches().await?;
@@ -330,6 +328,16 @@ async fn ready(
     let quote = uuid_bytes(quote_id).ok_or_else(|| WalletError::invalid("quote_id"))?;
     let key = app.app().blind(&collection::claim_input(&provider, &quote));
     Ok((provider, key))
+}
+
+/// Refuse a wallet that doesn't run `swap`, and a paused copy of the app, which holds nothing: the
+/// copy that goes on does (Section 9.2).
+fn may_act(app: &Paykit) -> Result<(), WalletError> {
+    runs_swap(app)?;
+    if app.app().pause().is_some() {
+        return Err(AppError::from(Refusal::Paused).into());
+    }
+    Ok(())
 }
 
 async fn record(
@@ -346,6 +354,8 @@ async fn record(
 /// 60 seconds (Section 6, "Fresh identity first").
 async fn may_attempt(app: &mut Paykit, user_confirmed: bool) -> Result<(), WalletError> {
     app.confirm_own_identity().await?;
+    // The read may have taken a renewal without `swap`.
+    may_act(app)?;
     app.app()
         .may_attempt(!user_confirmed)
         .map_err(AppError::from)?;

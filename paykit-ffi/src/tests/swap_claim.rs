@@ -14,11 +14,12 @@ use crate::{
     NativeWallet, SwapClaimClosed, SwapClaimEnd, SwapClaimState, SwapClaimTaken, SwapWrite,
     WalletHost, WalletScopes,
 };
+use paykit_sdk::RequestedScopes;
 use pubky_dispatch_client::app::{ClaimOp, ObligationDeadline, OpBatch};
 use pubky_dispatch_core::claims::{Basis, EntryKind, Outcome};
 use pubky_dispatch_core::enc::pubky_id;
 use pubky_dispatch_harness::{Backend, World};
-use pubky_dispatch_signer::{Signer, UserConfirmed};
+use pubky_dispatch_signer::{CertChange, Signer, UserConfirmed};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use swap_protocol::{collection, kinds::uuid_bytes};
@@ -305,6 +306,31 @@ fn test_swap_claim_is_not_held_by_a_removed_app() {
         world.advance_ms(61_000);
         assert!(wallet.take(900, false, false).await.is_err());
         assert!(wallet.take(900, false, true).await.is_err());
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_claim_is_not_held_once_a_renewal_takes_swap_away() {
+    run(Backend::Scripted, async |world: &World| {
+        let (wallet, _, app_id, mut signer) = enrolled(world).await?;
+        assert_eq!(wallet.take(900, false, false).await?, SwapClaimTaken::Held);
+        let id: [u8; 16] = app_id.try_into().map_err(|_| "app id")?;
+        let scopes = RequestedScopes::try_from(WalletScopes {
+            pay: true,
+            ..Default::default()
+        })?;
+        let change = CertChange {
+            scopes: Some(scopes.scopes),
+            expires_at: None,
+        };
+        Box::pin(signer.renew(id, change)).await?;
+        world.advance_ms(61_000);
+        // The renewal is first met by the take's own read, then by a receive.
+        assert!(wallet.take(900, true, true).await.is_err());
+        wallet.wallet.receive_and_look_up().await?;
+        assert!(wallet.take(900, true, true).await.is_err());
+        assert!(wallet.close(spend(true), true).await.is_err());
         Ok(())
     });
 }
