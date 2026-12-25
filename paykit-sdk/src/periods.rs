@@ -377,7 +377,7 @@ fn period_view(
 
 /// The period records that belong to the signed request in `parent`, in period order.
 pub(crate) fn period_views(
-    held: Vec<([u8; 32], ActivityRecord)>,
+    held: &[([u8; 32], ActivityRecord)],
     parent: &ActivityRecord,
 ) -> Vec<PeriodView> {
     let mut views: Vec<PeriodView> = held
@@ -1682,6 +1682,7 @@ impl Paykit {
         let (claim, doubt_confirmed) = self
             .claim_reading(
                 &obligation,
+                held_period.as_ref(),
                 &stored,
                 Some(period),
                 deadline,

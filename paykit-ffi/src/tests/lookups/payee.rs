@@ -10,11 +10,6 @@ use paykit_lib::{
 use pubky_dispatch_client::app::Publication;
 use pubky_dispatch_signer::UserConfirmed;
 
-/// The request of a payee's Dispatch for its copy of their `identity.json`.
-fn copy_of(payee: &[u8; 32]) -> String {
-    format!("/{}/identity", pubky_id(payee))
-}
-
 /// `seller` offers a public endpoint.
 async fn offers_publicly(seller: &mut Paykit) -> TestResult {
     let identifier = PaymentEndpointIdentifier::new("btc-lightning-bolt11")?;
