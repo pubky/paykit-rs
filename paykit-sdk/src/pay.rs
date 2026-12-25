@@ -8144,10 +8144,21 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// [`Refusal::IdentityUnavailable`] when it can't be confirmed now; the alarm a copy raises;
-    /// a store failure.
+    /// [`Refusal::IdentityUnavailable`] when it can't be confirmed now; [`Refusal::AppRemoved`]
+    /// when it removes this app; [`Refusal::NotCurrent`] when the read shows the identity moved
+    /// to another generation, which a [`Paykit::receive`] follows first; the alarm a copy
+    /// raises; a store failure.
     pub async fn confirm_own_identity(&mut self) -> Result<()> {
-        Ok(self.own_identity_confirmed(false).await??)
+        let generation = self.app.own_identity().generation();
+        self.own_identity_confirmed(false).await??;
+        self.refresh_own()?;
+        if self.app.own_identity().generation() != generation {
+            return Err(Refusal::NotCurrent(
+                "Dispatch spec 12.5: the identity moved to another generation".into(),
+            )
+            .into());
+        }
+        Ok(())
     }
 
     /// The own `identity.json` revalidated in the last [`REVALIDATION_MS`] (Paykit spec 4,

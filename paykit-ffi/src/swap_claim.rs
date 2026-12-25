@@ -195,9 +195,7 @@ impl NativeWallet {
                         || swap.record.observed.claim_txid.is_some();
                     let left = timeout.saturating_sub(tip_height);
                     if held {
-                        app.app()
-                            .may_attempt(!user_confirmed)
-                            .map_err(AppError::from)?;
+                        may_attempt(app, user_confirmed).await?;
                         let unsent = !public && !claim.maybe_broadcast;
                         let late = swap.record.dir == Dir::Reverse && left <= CLAIM_ABORT_MARGIN;
                         return Ok(if unsent && late {
@@ -247,7 +245,8 @@ impl NativeWallet {
                 for _ in 0..ROUNDS {
                     let claim = Shown::read(app, key).await?;
                     let state = claim.state();
-                    if claim.view().is_some_and(settled) || state == SwapClaimState::Settled {
+                    // A claim settled at a lost provider may be open again at this one.
+                    if claim.view().map_or(claim.settled, settled) {
                         return Ok(SwapClaimClosed::Closed);
                     }
                     let batch = if let Some((evidence, own)) = spent {
@@ -257,8 +256,10 @@ impl NativeWallet {
                                 (batch(), claim.step(), at.attempt_id, open)
                             }
                             None => {
-                                let swap = record(app, &provider, &quote_id).await?;
-                                if !user_confirmed && (claim.doubt.doubtful() || in_doubt(&swap)) {
+                                if !user_confirmed
+                                    && (claim.doubt.doubtful()
+                                        || in_doubt(&record(app, &provider, &quote_id).await?))
+                                {
                                     return Ok(SwapClaimClosed::NeedsUser);
                                 }
                                 let (batch, attempt) =
@@ -322,6 +323,9 @@ async fn ready(
         return Err(AppError::from(Refusal::Paused).into());
     }
     app.read_first_after_restore().await?;
+    // A claim write whose answer was lost is settled first, so the claim read next shows it with
+    // what this app keeps of it.
+    app.app_mut().send_kept_batches().await?;
     let provider = pubky_key(provider).map_err(|_| WalletError::invalid("provider"))?;
     let quote = uuid_bytes(quote_id).ok_or_else(|| WalletError::invalid("quote_id"))?;
     let key = app.app().blind(&collection::claim_input(&provider, &quote));
@@ -336,6 +340,16 @@ async fn record(
     let read = read_now(app, provider, quote_id).await?;
     let (swap, _) = read.ok_or_else(|| later("the swap's record can't be relied on now"))?;
     Ok(swap)
+}
+
+/// Whether the app may act on its own attempt now, on an `identity.json` confirmed in the last
+/// 60 seconds (Section 6, "Fresh identity first").
+async fn may_attempt(app: &mut Paykit, user_confirmed: bool) -> Result<(), WalletError> {
+    app.confirm_own_identity().await?;
+    app.app()
+        .may_attempt(!user_confirmed)
+        .map_err(AppError::from)?;
+    Ok(())
 }
 
 fn batch() -> OpBatch {
@@ -533,10 +547,7 @@ impl Shown {
         user_confirmed: bool,
         app: &mut Paykit,
     ) -> Result<(OpBatch, [u8; 16]), WalletError> {
-        app.app()
-            .may_attempt(!user_confirmed)
-            .map_err(AppError::from)?;
-        app.confirm_own_identity().await?;
+        may_attempt(app, user_confirmed).await?;
         let mut step = self.step();
         let mut batch = batch();
         for orphan in self.open() {
