@@ -701,8 +701,9 @@ removed from the consent list, an answer held back, a block not yet in the deny
 list, the newest payee records seen, the pause over a divergent record and the
 messages kept over it, a list held over an unreadable record, and
 each attempt's payment-method proof or failure (`jf/`). An attempt that ended
-there after the backup, since no payment was started or the user resolved it, stays
-ended; an end that isn't sure stays in doubt. Those method facts are
+there after the backup, since no payment was started, the user resolved it or the
+payee's receipt showed it paid, stays ended; an end that isn't sure stays in doubt.
+Those method facts are
 merged with the backup's and laid over every restored journal entry, so a backup
 entry still `Paying` whose installation already learned the proof is restored as
 paid and the restored app finishes writing `done` and sending the proof; for the
