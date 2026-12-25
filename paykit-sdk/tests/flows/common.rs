@@ -748,6 +748,7 @@ pub fn store() -> Arc<dyn StateStore> {
 #[derive(Default)]
 pub struct FailingRecordReads {
     inner: MemoryStore,
+    duty_scans: std::sync::atomic::AtomicUsize,
     armed: std::sync::atomic::AtomicBool,
     /// Once set, the read of a held record that brings it to 1 fails, alone.
     countdown: std::sync::atomic::AtomicU64,
@@ -774,6 +775,12 @@ pub struct FailingRecordReads {
 }
 
 impl FailingRecordReads {
+    /// Full listings of duty events started since the last count.
+    pub fn take_duty_scans(&self) -> usize {
+        self.duty_scans
+            .swap(0, std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// How many scans of the payment journal were started so far, one read in pages as one.
     pub fn journal_scans(&self) -> usize {
         self.journal_scans.load(std::sync::atomic::Ordering::SeqCst)
@@ -918,6 +925,10 @@ impl StateStore for FailingRecordReads {
         limit: u32,
     ) -> Result<Vec<pubky_dispatch_client::store::KeyValue>, pubky_dispatch_client::error::StoreError>
     {
+        if prefix == b"duty/" && after.is_none() {
+            self.duty_scans
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if prefix == b"p/paykit/j/" && after.is_none() {
             self.journal_scans
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
