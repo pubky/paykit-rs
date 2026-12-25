@@ -6,8 +6,7 @@
 #
 # Every pubky-dispatch package (pubky-dispatch and pubky-dispatch-*) must come from
 # git+https://github.com/pubky/pubky-dispatch?rev=<commit>#<commit>, all at one commit; otherwise
-# it fails, since the pin is then not one commit. The host may be www.github.com, the address the
-# patch in the workspace Cargo.toml names. --version also fails when the lock holds no
+# it fails, since the pin is then not one commit. --version also fails when the lock holds no
 # pubky-dispatch package, or more than one. LOCK defaults to the workspace Cargo.lock.
 
 set -euo pipefail
@@ -47,14 +46,14 @@ packages=$(awk '
 rev=""
 version=""
 while read -r name package_version source; do
-  pattern='^git\+https://(www\.)?github\.com/pubky/pubky-dispatch\?rev=([0-9a-f]{40})#([0-9a-f]{40})$'
-  if ! [[ "$source" =~ $pattern ]] || [[ "${BASH_REMATCH[2]}" != "${BASH_REMATCH[3]}" ]]; then
+  pattern='^git\+https://github\.com/pubky/pubky-dispatch\?rev=([0-9a-f]{40})#([0-9a-f]{40})$'
+  if ! [[ "$source" =~ $pattern ]] || [[ "${BASH_REMATCH[1]}" != "${BASH_REMATCH[2]}" ]]; then
     die "$name in $lock is not pinned to one commit of github.com/pubky/pubky-dispatch: ${source:-no source}"
   fi
-  if [[ -n "$rev" && "$rev" != "${BASH_REMATCH[2]}" ]]; then
-    die "the pubky-dispatch packages in $lock are pinned to more than one commit: $rev, ${BASH_REMATCH[2]}"
+  if [[ -n "$rev" && "$rev" != "${BASH_REMATCH[1]}" ]]; then
+    die "the pubky-dispatch packages in $lock are pinned to more than one commit: $rev, ${BASH_REMATCH[1]}"
   fi
-  rev=${BASH_REMATCH[2]}
+  rev=${BASH_REMATCH[1]}
   if [[ "$name" == "pubky-dispatch" ]]; then
     [[ -z "$version" ]] || die "more than one pubky-dispatch package in $lock"
     version=$package_version
