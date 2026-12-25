@@ -309,8 +309,6 @@ pub enum RefusalKind {
     /// A payment action is held by its record. If the payer's payment history was lost to
     /// deletion, the obligation stays held and the user cannot confirm another payment.
     RecordHeld,
-    /// Paykit refused the app's certificate.
-    CertificateRefused,
     /// The wallet's own Dispatch service did not answer.
     DispatchUnavailable,
     /// A native case that this binding does not recognize.
@@ -449,7 +447,6 @@ impl PaymentRefusal {
             Refusal::Usage(_) => D::Usage,
             Refusal::MessageTooLarge { .. } => D::MessageTooLarge,
             Refusal::RecordHeld(_) => D::RecordHeld,
-            Refusal::CertificateRefused(_) => D::CertificateRefused,
             Refusal::DispatchUnavailable(_) => D::DispatchUnavailable,
             _ => D::Unknown,
         }
@@ -547,9 +544,8 @@ pub enum NotNowKind {
     /// The first edit of the app record after a load waits for a read to the end of the
     /// feed. The edit makes the reads itself: receive and make the edit again later. This
     /// lasts while the feed has entries not read yet, a read stops, or a listing of the app's
-    /// shared records is still owed or waits for a scope key. A read that stops under a
-    /// certificate Paykit refuses, or for good, such as at the app's removal, returns that
-    /// refusal instead.
+    /// shared records is still owed or waits for a scope key. A read stopped for good, such
+    /// as at the app's removal, returns that refusal instead.
     RecordReadOwed,
     /// The app refused the renewed certificate its signer issued last: only the app record
     /// waits, for the signer's next renewal. Show nothing and keep the edit; make it again once

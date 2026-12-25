@@ -112,8 +112,8 @@ pub enum AllowanceStatus {
     Accepted,
     /// Rejected by the proposal's recipient.
     Rejected,
-    /// Ended by either side, or withdrawn by its proposer; or this app keeps the
-    /// counterparty's end, not yet in the record.
+    /// Ended by either side, or withdrawn by its proposer; or this app keeps an end not yet in
+    /// the record: the counterparty's, or its user's ([`AllowanceView::end_not_recorded`]).
     Ended,
     /// Conflicted: a second, different proposal under its Allowance ID, or a second,
     /// different response to its proposal, came, so neither binds and nothing is paid or
@@ -157,6 +157,13 @@ pub struct AllowanceView {
     pub acceptance_created_at_ms: Option<u64>,
     /// Where it stands.
     pub status: AllowanceStatus,
+    /// Whether the user ended the Allowance in this app and the end isn't recorded yet
+    /// ([`Paykit::end_allowance`]): the status is [`AllowanceStatus::Ended`] and this app pays
+    /// and accepts nothing under it, but neither the counterparty nor the identity's other
+    /// apps know. The app records and sends the end by itself at a later receive or resume,
+    /// so the host shows that it is still to be recorded and asks nothing (Paykit spec 8.3,
+    /// "Ending").
+    pub end_not_recorded: bool,
     /// The executor app the record's current grant names, if it holds one that verifies.
     pub executor_app_id: Option<[u8; 16]>,
     /// Whether this app holds current consent. Once the first executor grant has applied,
@@ -391,6 +398,38 @@ pub(crate) struct OwedEnd {
     #[serde(with = "serde_b64")]
     pub(crate) record: [u8; 32],
     pub(crate) msg_id: String,
+}
+
+/// The user's end of an accepted Allowance, not recorded yet (`ue/<record key>`; Paykit spec
+/// 8.3, "Ending"): kept before the batch that records it is submitted, and gone in the commit
+/// that applies it. Whatever cuts the call off or becomes of its batch, a refusal and a batch
+/// the client drops included, the Allowance stays ended for this app until its record shows
+/// it so ([`Paykit::finish_users_ends`]). It names one Allowance, so a later one with the same
+/// counterparty, which has an ID and a record of its own, isn't stopped by it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct UsersEnd {
+    #[serde(with = "serde_b64")]
+    pub(crate) counterparty: [u8; 32],
+    pub(crate) allowance_id: String,
+    /// The `msg_id` of the end last signed for it, whose batch the client may still keep
+    /// ([`key::end_batch`]).
+    pub(crate) msg_id: String,
+}
+
+impl UsersEnd {
+    /// The Allowance record it ends.
+    pub(crate) fn target(&self) -> Result<RecordTarget> {
+        let id = AllowanceId::parse(&self.allowance_id).map_err(|_| PaykitError::corrupt())?;
+        Ok(allowance_target(&self.counterparty, &id))
+    }
+}
+
+/// What [`Paykit::record_users_end`] queued with the record it wrote: the end, and the
+/// `executor_notice`s that go with it.
+struct RecordedEnd {
+    msg_id: String,
+    notices: Vec<String>,
 }
 
 /// Why this app signed an Allowance end (Paykit spec 8.1, 8.3).
@@ -783,13 +822,15 @@ pub(crate) fn accepted_unstopped(record: &AllowanceRecord) -> bool {
 
 /// What this app keeps of the Allowance at `record`, whose counterparty is `counterparty`,
 /// that its record may not show yet, as either path reads it ([`stopped_in`],
-/// [`Paykit::stopped_here`]): whether a conflicting message is kept as its stop (`cf/`),
+/// [`Paykit::stopped_here`]): whether its user ended it, not recorded yet (`ue/`); whether a
+/// conflicting message is kept as its stop (`cf/`),
 /// judged against the record when it was kept; the ends kept as its stop (`ae/`); the
 /// conflict evidence held over the record or its proposal's (`ax/`), each with whether it
 /// stands for inputs not kept beside it; and every message it keeps that may stop it: the
 /// replies kept to write (`pr/`) and the counterparty's stored entries not yet placed
 /// (`se/`).
 pub(crate) struct KeptStops {
+    pub(crate) users_end: bool,
     pub(crate) conflict: bool,
     pub(crate) ends: Vec<StoredMessage>,
     pub(crate) evidence: Vec<(StoredMessage, bool)>,
@@ -797,10 +838,12 @@ pub(crate) struct KeptStops {
 }
 
 /// The stops [`Paykit::allowance_stopped`] and [`Paykit::conflict_kept`] look up, read once
-/// for a list of the Allowances: the ends kept (`ae/`) and the conflicting messages (`cf/`).
+/// for a list of the Allowances: the counterparties' ends kept (`ae/`), the user's (`ue/`) and
+/// the conflicting messages (`cf/`).
 /// A payment looks its own Allowance's up by itself, never here.
 struct AllowanceStops {
     ends: state::ByRecord<KeptMessage>,
+    users_ends: state::ByRecord<UsersEnd>,
     conflicts: state::ByRecord<KeptMessage>,
 }
 
@@ -810,7 +853,8 @@ struct AllowanceStops {
 /// Against a record it holds, a kept message stops the Allowance only as Paykit wire 4.16
 /// makes it one of this Allowance's ([`stops_held`]): a message for another proposal, or one
 /// a recipient drops, stops nothing. Conflict evidence standing for inputs not kept beside
-/// it stops it whatever its own message is, as those inputs aren't known. With no record
+/// it stops it whatever its own message is, as those inputs aren't known, and so does its
+/// user's end, which names this record. With no record
 /// it can read, any end or evidence kept for the record stops it, and so does
 /// `counterparty`'s rejection of that Allowance, by the record key `key_of` derives.
 pub(crate) fn stop_kept(
@@ -825,7 +869,8 @@ pub(crate) fn stop_kept(
         Some(held) => stops_held(held, own, counterparty, message),
         None => true,
     };
-    kept.conflict
+    kept.users_end
+        || kept.conflict
         || kept.ends.iter().any(stops)
         || kept
             .evidence
@@ -922,6 +967,7 @@ pub(crate) fn stopped_in(
         ))?);
     }
     let mut kept = KeptStops {
+        users_end: state::cx_get::<UsersEnd>(cx, &key::users_end(record))?.is_some(),
         conflict: state::cx_get::<KeptMessage>(cx, &key::conflict(record))?.is_some(),
         ends: Vec::new(),
         evidence: Vec::new(),
@@ -961,8 +1007,8 @@ pub(crate) fn stopped_in(
     ))
 }
 
-/// The status the record shows, `stopped` when this app keeps the counterparty's end,
-/// `conflict` when it keeps a conflicting message as the stop. A conflict shows over all
+/// The status the record shows, `stopped` when this app keeps an end, the counterparty's or its
+/// user's, `conflict` when it keeps a conflicting message as the stop. A conflict shows over all
 /// else, for good; the record's own end or rejection shows over a kept end, which may yet
 /// prove not to be this Allowance's.
 fn status(record: &AllowanceRecord, stopped: bool, conflict: bool) -> AllowanceStatus {
@@ -2085,9 +2131,20 @@ impl Paykit {
         }
     }
 
-    /// Whether this app keeps the counterparty's end of the Allowance at `record` as its
-    /// stop.
+    /// Whether this app keeps an end of the Allowance at `record` as its stop: its user's, not
+    /// recorded yet, or the counterparty's.
     pub(crate) async fn allowance_stopped(&self, record: &[u8; 32]) -> Result<bool> {
+        Ok(Box::pin(self.users_end(record)).await?.is_some()
+            || Box::pin(self.counterparty_ended(record)).await?)
+    }
+
+    /// Its user's end of the Allowance at `record`, while it isn't recorded yet.
+    async fn users_end(&self, record: &[u8; 32]) -> Result<Option<UsersEnd>> {
+        self.local_get::<UsersEnd>(&key::users_end(record)).await
+    }
+
+    /// Whether this app keeps the counterparty's end of the Allowance at `record`.
+    async fn counterparty_ended(&self, record: &[u8; 32]) -> Result<bool> {
         // Each read bound to its key, as a restore reads it (`state::Stored`).
         Ok(
             !Box::pin(self.local_scan::<KeptMessage>(&key::allowance_ends(record)))
@@ -2117,6 +2174,7 @@ impl Paykit {
             ))?);
         }
         let mut kept = KeptStops {
+            users_end: Box::pin(self.users_end(record)).await?.is_some(),
             conflict: Box::pin(self.conflict_kept(record)).await?,
             ends: Vec::new(),
             evidence: Vec::new(),
@@ -2174,7 +2232,9 @@ impl Paykit {
         record: &[u8; 32],
     ) -> Result<bool> {
         match stops {
-            Some(stops) => Ok(!stops.ends.of(record)?.is_empty()),
+            Some(stops) => {
+                Ok(!stops.ends.of(record)?.is_empty() || !stops.users_ends.of(record)?.is_empty())
+            }
             None => Box::pin(self.allowance_stopped(record)).await,
         }
     }
@@ -2619,6 +2679,14 @@ impl Paykit {
     /// ([`AllowanceStatus::AwaitingConflictCheck`]). An accepted one ends from its own record
     /// alone, whether or not the pending proposals this app holds can be read.
     ///
+    /// The end of an accepted one is kept before it is written. From then on this app pays
+    /// and accepts nothing under the Allowance, whether this answers or fails and whatever
+    /// becomes of the write later, a restart and a restored backup included. Until it is
+    /// recorded the view shows [`AllowanceStatus::Ended`] with
+    /// [`AllowanceView::end_not_recorded`], and the app writes it again at each later receive
+    /// and resume. So after a failure of the write the host reads the view: it asks the user
+    /// for nothing, and calling this again only tries the write now.
+    ///
     /// # Errors
     ///
     /// [`Refusal::NotFound`], also for a record held as deleted; [`Refusal::AllowanceEnded`]
@@ -2668,40 +2736,84 @@ impl Paykit {
                 return on_heap(|| self.answer_pending(&selected, kind, execution, None)).await;
             }
         }
+        if kind == Kind::AllowanceEnd {
+            // The client still keeps the batch of an earlier call's end: it goes again by itself.
+            if let Some(kept) = on_heap(|| self.users_end(record)).await? {
+                if on_heap(|| self.end_batch_kept(&kept.msg_id)).await? {
+                    return Ok(kept.msg_id);
+                }
+            }
+            let ended = on_heap(|| self.record_users_end(record)).await?;
+            on_heap(|| self.delivered(&ended.msg_id)).await;
+            // A notice not delivered now goes with the next flush.
+            for notice in ended.notices {
+                let _ = on_heap(|| self.send_message(&notice)).await;
+            }
+            return Ok(ended.msg_id);
+        }
+        let held = on_heap(|| self.allowance_not_stopped(record)).await?;
+        if on_heap(|| self.users_end(record)).await?.is_some() {
+            return Err(Refusal::AllowanceEnded.into());
+        }
+        // Evidence that may still establish a conflict holds an answer, never an end, which
+        // only stops payment. The check may never settle, as when the earlier lifetime can't
+        // be established: shown, not waited on.
+        if on_heap(|| self.unresolved_for_allowance(record, &held)).await? {
+            return Err(Refusal::HeldForUser(crate::HeldForUserReason::Unresolved(
+                "Allowance conflict check pending",
+            ))
+            .into());
+        }
+        // Answered already, by this app or another own app: the record says how (Paykit spec
+        // 8.3, one response).
+        Err(if acceptance(&held).is_some() {
+            Refusal::AlreadyAccepted
+        } else if rejected(&held) {
+            Refusal::Rejected
+        } else {
+            Refusal::Usage("there is no pending proposal to answer".into())
+        }
+        .into())
+    }
+
+    /// The Allowance at `record` as this app holds it, refused once its record or a stop of the
+    /// counterparty's kept for it shows it conflicted or ended. The user's own end, not
+    /// recorded yet, doesn't refuse it: that one is still to be written.
+    async fn allowance_not_stopped(&self, record: &[u8; 32]) -> Result<AllowanceRecord> {
+        let held = self
+            .held_allowance(record)
+            .await?
+            .ok_or(Refusal::NotFound)?;
+        // Nothing is sent for a conflicted Allowance (Paykit spec 8.3, "Conflicted").
+        if held.conflicted.is_some() || self.conflict_kept(record).await? {
+            return Err(Refusal::AllowanceConflicted.into());
+        }
+        if held.end.is_some() || self.counterparty_ended(record).await? {
+            return Err(Refusal::AllowanceEnded.into());
+        }
+        Ok(held)
+    }
+
+    /// Whether the client still keeps the batch that carries this app's end `msg_id`, to send
+    /// it again ([`key::end_batch`]).
+    async fn end_batch_kept(&self, msg_id: &str) -> Result<bool> {
+        let Some(id) = self.local_get::<[u8; 16]>(&key::end_batch(msg_id)).await? else {
+            return Ok(false);
+        };
+        Ok(matches!(
+            self.app.kept_batch(id).await?,
+            Some(pubky_dispatch_client::app::KeptBatchStatus::Kept { .. })
+        ))
+    }
+
+    /// Record the user's end of the accepted Allowance at `record`, with the `executor_notice`
+    /// it sends, in one batch that queues both (Paykit spec 8.3, "Ending"). The end is kept
+    /// first ([`UsersEnd`]) and goes only in the commit that applies the batch, so no failure
+    /// here lifts it. Nothing is delivered here.
+    async fn record_users_end(&mut self, record: &[u8; 32]) -> Result<RecordedEnd> {
         let mut tries = 0;
         loop {
-            let held = self
-                .held_allowance(record)
-                .await?
-                .ok_or(Refusal::NotFound)?;
-            // Nothing is sent for a conflicted Allowance (Paykit spec 8.3, "Conflicted").
-            if held.conflicted.is_some() || on_heap(|| self.conflict_kept(record)).await? {
-                return Err(Refusal::AllowanceConflicted.into());
-            }
-            if held.end.is_some() || on_heap(|| self.allowance_stopped(record)).await? {
-                return Err(Refusal::AllowanceEnded.into());
-            }
-            if kind != Kind::AllowanceEnd {
-                // Evidence that may still establish a conflict holds an answer, never an end,
-                // which only stops payment. The check may never settle, as when the earlier
-                // lifetime can't be established: shown, not waited on.
-                if on_heap(|| self.unresolved_for_allowance(record, &held)).await? {
-                    return Err(Refusal::HeldForUser(crate::HeldForUserReason::Unresolved(
-                        "Allowance conflict check pending",
-                    ))
-                    .into());
-                }
-                // Answered already, by this app or another own app: the record says how
-                // (Paykit spec 8.3, one response).
-                return Err(if acceptance(&held).is_some() {
-                    Refusal::AlreadyAccepted
-                } else if rejected(&held) {
-                    Refusal::Rejected
-                } else {
-                    Refusal::Usage("there is no pending proposal to answer".into())
-                }
-                .into());
-            }
+            let held = Box::pin(self.allowance_not_stopped(record)).await?;
             let accepted = acceptance(&held).ok_or_else(|| {
                 if rejected(&held) {
                     Refusal::Rejected
@@ -2716,8 +2828,8 @@ impl Paykit {
                 allowance_id: held.allowance_id.clone(),
                 executor_app_id: None,
             }
-            .to_body(kind)?;
-            let signed = self.sign(held.counterparty, kind, refs, body)?;
+            .to_body(Kind::AllowanceEnd)?;
+            let signed = self.sign(held.counterparty, Kind::AllowanceEnd, refs, body)?;
             let msg_id = signed.msg_id().to_owned();
             let stored = self.own_copy(&signed)?;
             let origin = EndOrigin::of(
@@ -2732,27 +2844,31 @@ impl Paykit {
             if !reflects_stored(&next, &msg_id) {
                 return Err(PaykitError::corrupt());
             }
-            let mut locals = Vec::new();
-            // A backup omits unresolved batches. Keep the signed end's origin before
-            // the service can apply the record write and its answer can be lost.
-            Box::pin(self.local_put(&key::end_origin(&msg_id), &origin)).await?;
+            // The user's end and the signed end's origin are kept before the batch goes: its
+            // answer can be lost, it can be refused later, and a backup omits it.
+            let kept_at = key::users_end(record);
+            let kept = UsersEnd {
+                counterparty: held.counterparty,
+                allowance_id: held.allowance_id.as_str().to_owned(),
+                msg_id: msg_id.clone(),
+            };
+            let mut tx = state::Tx::default();
+            tx.put(&key::end_origin(&msg_id), &origin)?;
+            tx.put(&kept_at, &kept)?;
+            self.local_commit(tx).await?;
+            let mut locals = vec![LocalWrite::Delete {
+                key: kept_at.into_bytes(),
+            }];
             let mut queue = vec![signed];
             self.end_notice(&held, record, &mut queue, &mut locals)?;
             let target = allowance_target(&held.counterparty, &held.allowance_id);
-            let notices: Vec<String> = queue
+            let notices = queue
                 .iter()
                 .skip(1)
                 .map(|m| m.msg_id().to_owned())
                 .collect();
             match on_heap(|| self.submit_with_record(&target, &next, queue, locals, None)).await {
-                Ok(()) => {
-                    on_heap(|| self.delivered(&msg_id)).await;
-                    // A notice not delivered now goes with the next flush.
-                    for notice in notices {
-                        let _ = on_heap(|| self.send_message(&notice)).await;
-                    }
-                    return Ok(msg_id);
-                }
+                Ok(()) => return Ok(RecordedEnd { msg_id, notices }),
                 Err(error) if error.code() == Some(ErrorCode::Conflict) => {
                     tries += 1;
                     if tries >= WRITE_TRIES {
@@ -2762,6 +2878,46 @@ impl Paykit {
                 Err(error) => return Err(error),
             }
         }
+    }
+
+    /// Finish the user's ends of Allowances not recorded yet ([`UsersEnd`]; Paykit spec 8.3,
+    /// "Ending"), after each receive and at a resume, with nothing asked of the user. While
+    /// the client keeps the batch of one, or this app holds no record of its Allowance that
+    /// reads, it waits. Then the record decides, whatever became of the batch: one that shows
+    /// an end or a conflict drops it, unless the record is divergent or paused since it was
+    /// seen so, as its upload may hold the Allowance still open (Paykit spec 6); any other
+    /// takes the end again. One that can't be written now stays for the next run, and until
+    /// then nothing is paid under the Allowance ([`Paykit::allowance_stopped`]).
+    pub(crate) async fn finish_users_ends(&mut self) -> Result<()> {
+        if !self.holds("paykit_allowance") {
+            return Ok(());
+        }
+        let kept = self.local_scan::<UsersEnd>(key::USERS_ENDS).await?;
+        if kept.is_empty()
+            || Box::pin(self.scope_keys_awaited()).await?.is_some()
+            || self.side_unlisted(RecordSide::Allowances).await?
+        {
+            return Ok(());
+        }
+        for (_, end) in kept {
+            if self.end_batch_kept(&end.msg_id).await? {
+                continue;
+            }
+            let record = self.app.record_key(&end.target()?)?;
+            let Some(held) = Box::pin(self.held_allowance(&record)).await? else {
+                continue;
+            };
+            if held.end.is_some() || held.conflicted.is_some() {
+                if !self.pause_at(&record).await?.blocks_automatic() {
+                    self.local_delete(&key::users_end(&record)).await?;
+                }
+                continue;
+            }
+            if let Err(error) = Box::pin(self.record_users_end(&record)).await {
+                crate::pay::unless_stop(error)?;
+            }
+        }
+        Ok(())
     }
 
     /// Write `next` at `target` and queue `queue`, with `locals`, in one batch: the
@@ -2837,6 +2993,14 @@ impl Paykit {
     ) -> Result<()> {
         let before = Box::pin(self.held_allowance(&self.app.record_key(target)?)).await?;
         let mut queued: Vec<String> = queue.iter().map(|m| m.msg_id().to_owned()).collect();
+        // This app's own end the batch records, queued with it or owed: the client saves the ID
+        // of the batch beside it while it keeps one, and removes it as the batch applies.
+        let end = owed.map(|owed| owed.msg_id.clone()).or_else(|| {
+            queue
+                .iter()
+                .find(|message| message.kind() == Kind::AllowanceEnd.as_str())
+                .map(|message| message.msg_id().to_owned())
+        });
         // A crossing end owed while sends are held counts as queued: its mark goes in this
         // batch, and its message goes from the record later ([`Paykit::send_owed_ends`]).
         if let Some(owed) = owed {
@@ -2857,8 +3021,8 @@ impl Paykit {
         let mut batch = OpBatch::for_protocol(crate::protocol::BACKUP_NAME)
             .entry(write)
             .locals(locals);
-        if let Some(owed) = owed {
-            let marker = key::end_batch(&owed.msg_id).into_bytes();
+        if let Some(end) = end {
+            let marker = key::end_batch(&end).into_bytes();
             batch = batch
                 .keep_id_at(marker.clone())
                 .local(LocalWrite::Delete { key: marker });
@@ -2950,6 +3114,7 @@ impl Paykit {
         Box::pin(self.refuse_while_unlisted()).await?;
         let stops = AllowanceStops {
             ends: Box::pin(self.local_by_record(key::ALLOWANCE_ENDS)).await?,
+            users_ends: Box::pin(self.local_by_record(key::USERS_ENDS)).await?,
             conflicts: Box::pin(self.local_by_record(key::CONFLICTS)).await?,
         };
         let stops = Some(&stops);
@@ -3124,6 +3289,7 @@ impl Paykit {
             terms,
             acceptance_created_at_ms: None,
             status: AllowanceStatus::Conflicted,
+            end_not_recorded: false,
             executor_app_id: None,
             consented: false,
             confirmation_needed: false,
@@ -3150,6 +3316,12 @@ impl Paykit {
         let unresolved = !stopped(status) && self.unresolved_for_allowance(&record, held).await?;
         let status = shown_status(status, unresolved);
         let mut view = Box::pin(self.proposal_view(record, &held.proposal, status)).await?;
+        view.end_not_recorded = status == AllowanceStatus::Ended
+            && held.end.is_none()
+            && match stops {
+                Some(stops) => !stops.users_ends.of(&record)?.is_empty(),
+                None => Box::pin(self.users_end(&record)).await?.is_some(),
+            };
         view.acceptance_created_at_ms = acceptance(held).map(|q| q.message().created_at_ms);
         view.executor_app_id = held
             .current_grant(&self.identity())
@@ -3209,6 +3381,7 @@ impl Paykit {
             terms: Some(proposal.terms.clone()),
             acceptance_created_at_ms: None,
             status,
+            end_not_recorded: false,
             executor_app_id: None,
             consented: false,
             confirmation_needed: false,
@@ -4822,6 +4995,7 @@ mod kept_stop_tests {
         messages: Vec<StoredMessage>,
     ) -> KeptStops {
         KeptStops {
+            users_end: false,
             conflict: false,
             ends,
             evidence,

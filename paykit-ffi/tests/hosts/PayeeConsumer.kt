@@ -100,7 +100,10 @@ private suspend fun checkSentRequest(fixture: CheckoutFixture, wallet: NativeWal
     val id = checkNotNull(sent.request)
     check(id.payee.contentEquals(fixture.identity()) && id.requestHash.size == 32)
     check(UUID.fromString(sent.msgId).version() == 4)
-    check(sent.delivery == wallet.messageDelivery(sent.msgId))
+    // The call answered before the message's try, and this one waits for it.
+    check(sent.delivery == MessageDelivery.Queued(tries = 0uL, lastError = null))
+    val delivery = wallet.messageDeliveryAfterTry(sent.msgId)
+    check(delivery is MessageDelivery.Accepted && wallet.messageDelivery(sent.msgId) == delivery)
     val row = wallet.payeeActivity().entries.single { it.requestHash?.contentEquals(id.requestHash) == true }
     check(row.record.size == 32 && row.payer.contentEquals(peer) && row.amount == draft.amount)
     check(row.status == PayeeStatus.REQUESTED && row.attemptId == null && row.label == null)
@@ -125,7 +128,9 @@ private suspend fun checkSentRequest(fixture: CheckoutFixture, wallet: NativeWal
 
     // The shop pays a second request; the wallet verifies the proof and issues its receipt (Paykit spec 8.1).
     wallet.allowConnect(peer)
-    val paid = checkNotNull(wallet.sendRequest(peer, draft).request)
+    val second = wallet.sendRequest(peer, draft)
+    val paid = checkNotNull(second.request)
+    wallet.messageDeliveryAfterTry(second.msgId)
     fixture.payRequest(paid)
     wallet.finishReceive()
     val proven = wallet.payeeActivity().entries.single { it.requestHash?.contentEquals(paid.requestHash) == true }
@@ -140,7 +145,9 @@ private suspend fun checkSentRequest(fixture: CheckoutFixture, wallet: NativeWal
     // and confirms it (Paykit spec 8.2).
     val start = fixture.nowMs()
     val rule = Recurrence(every = 1uL, unit = RecurrenceUnit.DAY, anchor = start, startsAt = start, endsAt = null)
-    val recurring = checkNotNull(wallet.sendRequest(peer, draft.copy(recurrence = rule)).request)
+    val third = wallet.sendRequest(peer, draft.copy(recurrence = rule))
+    val recurring = checkNotNull(third.request)
+    wallet.messageDeliveryAfterTry(third.msgId)
     val period = BillingPeriod(startsAt = start, endsAt = start + 86_400_000uL)
     fixture.payPeriod(recurring, period)
     wallet.finishReceive()

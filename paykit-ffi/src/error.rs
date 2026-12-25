@@ -543,7 +543,6 @@ pub(crate) fn refusal_category(kind: &crate::RefusalKind) -> (Category, &'static
         // It reads again or is written again, or, with its payment history lost to a delete,
         // holds that obligation for good; the refusal doesn't say which yet.
         K::RecordHeld => (NeedsUser, "record_held"),
-        K::CertificateRefused => (Recovery, "certificate_refused"),
     }
 }
 

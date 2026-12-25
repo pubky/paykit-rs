@@ -80,7 +80,8 @@ async fn subscribed(
         .with_recurrence(schedule);
     let request = Box::pin(received_request(seller, wallet, draft)).await?;
     let accepted = wallet.accept_subscription(request.clone(), Some(AcceptOptions::default()));
-    soon(Box::pin(accepted)).await?;
+    let accepted = soon(Box::pin(accepted)).await?;
+    soon(delivered(wallet, accepted.msg_id)).await?;
     Ok((request, PeriodRef::from(first).into()))
 }
 
