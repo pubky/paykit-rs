@@ -12,6 +12,7 @@ use pubky_dispatch_core::records::DAY_MS;
 
 use super::format::Side;
 use super::mover::{json, Mover, MOVES_AFTER_MS};
+use super::payer::a_year_on;
 use super::periods::{by_user, confirmed_by_january};
 use super::{
     by_hand, day_0, doubt, idle, payments, pays_by_itself, read, wallet_at, works, Folder,
@@ -43,8 +44,7 @@ async fn test_history_file_without_a_record_of_its_key_leaves_the_doubt() {
     mover.overwrite(&target, br#"{"v":1}"#);
     w.clock.advance_ms(MONTH_MS);
     mover.run(&[sent.payer_record(&mover)]);
-    let mut later = w.wallet("later").await;
-    sent.comes_to(&w, &mut later).await;
+    let mut later = a_year_on(&w, &sent).await;
     doubt(by_hand(&w, &mut later, &sent.request).await);
     assert_eq!(payments(&w), 1);
 }

@@ -268,18 +268,21 @@ impl Mover {
         self.put(Kind::Root, &format::root(&Root { pages, lost_before }))
     }
 
-    /// The page that lists the record at `key` is lost, and an app goes on without it: it writes a
-    /// root of the other pages that says since when the index is whole again.
+    /// The page that lists the record at `key` is lost, and an app goes on without it when it
+    /// moves its next record, here one of nobody's: its root names the other pages, and says
+    /// since when the index is whole again.
     pub(super) fn lose_part(&self, key: &[u8; 32], now_ms: u64) {
         let begun = self.begin(&[]);
         let lists = |page: &Name| self.listed(page).iter().any(|file| file.has(key));
-        let (lost, left): (Vec<Name>, Vec<Name>) = self
+        let (lost, mut left): (Vec<Name>, Vec<Name>) = self
             .pages(&begun.roots[0])
             .into_iter()
             .partition(|page| lists(page));
         for page in &lost {
             self.lose(Kind::Page, page);
         }
+        let next = [Listed::new([0; 32], &[[0; 32]])];
+        left.push(self.put(Kind::Page, &format::page(&next)));
         let root = Root {
             pages: left,
             lost_before: Some(rfc3339(now_ms)),
@@ -327,6 +330,25 @@ impl Mover {
     ) -> Result<(), ScriptError> {
         let blinded_key = self.held(key).unwrap().blinded_key;
         let put = self.activity_put(key, version, blinded_key, b"");
+        self.write_record(conditions, put)
+    }
+
+    /// Make the write `put` on `conditions`. The write it goes over is named by its application
+    /// as well: one that came back after a provider loss isn't known by its version alone
+    /// (Dispatch wire 6.2).
+    fn write_record(
+        &self,
+        mut conditions: Vec<Condition>,
+        put: RecordPut,
+    ) -> Result<(), ScriptError> {
+        let held = self.dispatch.record(&put.key);
+        if let Some(held) = held.filter(|held| held.state.version == put.expected_version) {
+            conditions.push(Condition::RecordCurrent {
+                key: put.key,
+                revision: held.revision,
+                deleted: held.state.deleted,
+            });
+        }
         self.dispatch
             .app_op_if(&self.keys, conditions, OpKind::RecordPut(put))
             .map(|_| ())
@@ -380,9 +402,7 @@ impl Mover {
         let held = self.held(key).unwrap();
         let value = held.value.unwrap();
         let put = self.activity_put(key, held.version, held.blinded_key, &value);
-        self.dispatch
-            .app_op(&self.keys, OpKind::RecordPut(put))
-            .unwrap();
+        self.write_record(Vec::new(), put).unwrap();
     }
 
     /// Write `value` as the history record, readable or not.
@@ -407,9 +427,7 @@ impl Mover {
             value_sealed: self.sealed(&key, value),
             id_inputs: IdInputs { blinded_key },
         };
-        self.dispatch
-            .app_op(&self.keys, OpKind::RecordPut(put))
-            .map(|_| ())
+        self.write_record(Vec::new(), put)
     }
 
     /// `value` sealed for `place`; an empty one is a delete.

@@ -73,8 +73,13 @@ impl Sent {
 
     /// It comes to alice's `wallet` now, the first time or again, and the wallet reads it.
     async fn comes_to(&self, w: &World, wallet: &mut Paykit) {
-        let targets = [wallet.app_id()];
-        w.deliver(&w.bob, "shop", &w.alice, &targets, &self.plaintext);
+        // Under the shop's renewed certificate, if it has one: its first may have run out.
+        let shop = w.bob.identity().app_keys("shop").app_id_bytes();
+        let shop = w.bob.dispatch().app(&shop);
+        let cert = shop.renewed.or(shop.cert).unwrap();
+        let (to, targets) = (w.alice.dispatch(), [wallet.app_id()]);
+        to.send_plaintext(w.bob_id(), &cert, &self.plaintext, &targets)
+            .unwrap();
         read(wallet).await;
     }
 
@@ -102,7 +107,7 @@ async fn read(app: &mut Paykit) {
 }
 
 /// The host is idle: `app` does what it has to do at the user's Homeserver.
-async fn idle(w: &World, app: &mut Paykit) {
+pub(crate) async fn idle(w: &World, app: &mut Paykit) {
     idle_at(&*w.homeserver, app).await;
 }
 

@@ -102,10 +102,10 @@ async fn paid(known: bool) -> Paid {
 async fn pays_nothing(w: &World, app: &mut Paykit, sent: &Sent) {
     let before = payments(w);
     assert!(!pays_by_itself(app, &sent.request).await);
-    assert!(by_hand(&w, app, &sent.request).await.is_err());
+    assert!(by_hand(w, app, &sent.request).await.is_err());
     idle(w, app).await;
     assert!(!pays_by_itself(app, &sent.request).await);
-    let again = by_hand(&w, app, &sent.request).await;
+    let again = by_hand(w, app, &sent.request).await;
     assert_eq!(again, Err(Refusal::AlreadyPaid));
     assert_eq!(payments(w), before);
 }
@@ -147,7 +147,6 @@ async fn test_history_loss_with_no_app_left_forgets_no_payment() {
     drop((wallet, tablet));
     let next = declare_loss(&w);
     let mut later = joins(&w, &next, "later", paying()).await;
-    follow_loss(&mut later).await;
     comes_after_the_loss(&w, &next, "shop", &mut later, &sent.plaintext).await;
     pays_nothing(&w, &mut later, &sent).await;
 }

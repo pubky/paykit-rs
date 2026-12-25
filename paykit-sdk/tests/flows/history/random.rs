@@ -214,6 +214,8 @@ async fn test_history_no_order_pays_a_request_twice() {
                 }
                 11 => {
                     let backup = all.devices[on].backup.clone();
+                    // A restore needs the user's `identity.json`.
+                    all.w.homeserver.set_down(false);
                     let mut app = restored(&all.w, &all.w.alice, &backup).await;
                     read(&mut app).await;
                     app.finish_restore().await.unwrap();

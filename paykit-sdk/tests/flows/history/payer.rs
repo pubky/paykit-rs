@@ -32,7 +32,7 @@ const HOUR_MS: u64 = 3_600_000;
 
 /// `sent` comes again more than a year on, to a wallet that alice joined just then. The service
 /// has forgotten its claim: that takes 400 days from its last entry (Dispatch spec 6.3).
-async fn a_year_on(w: &World, sent: &Sent) -> Paykit {
+pub(super) async fn a_year_on(w: &World, sent: &Sent) -> Paykit {
     w.clock.set_ms(sent.at_ms + 400 * DAY_MS + MONTH_MS);
     renew_shop(w);
     let mut later = w.wallet("later").await;
