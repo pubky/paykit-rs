@@ -1,22 +1,24 @@
-//! Reconcile positive receipt evidence and restrictions at an in-place restore.
-use std::collections::{btree_map::Entry, BTreeMap};
+//! Reconcile positive receipt evidence at a restore.
+use std::collections::btree_map::{BTreeMap, Entry};
 
-use super::{
-    period_parent, receipt_binding, signed_request, CreditHold, ReceiptBinding, ReceiptEvidence,
-};
+use super::lookup::{index_restored, ReceiptsOf};
+use super::{KeptRequest, ReceiptEvidence, RequestEvidence, RetainedEntry};
 use crate::error::{PaykitError, Result};
-use crate::state;
+use crate::short_list::ShortList;
+use crate::state::{self, key, Tx};
 use paykit_lib::collections::Collection;
 use paykit_lib::records::{ActivityRecord, ActivitySide};
-use paykit_lib::Label;
 use pubky_dispatch_client::app::LocalWrite;
 
-/// Positive credit evidence and restrictions selected before the atomic restore.
+/// Positive credit evidence selected before the atomic restore.
 /// Imported notice assertions never strengthen the previous installation's facts.
 #[derive(Default)]
 pub(crate) struct RestoredReceipts {
     receipts: BTreeMap<String, ReceiptEvidence>,
-    holds: BTreeMap<String, CreditHold>,
+    /// The signed requests kept for the receipts of their Billing Periods, by their key.
+    requests: BTreeMap<String, RequestEvidence>,
+    /// What finds them ([`index_restored`]), built again rather than taken from either copy.
+    found_by: BTreeMap<String, ReceiptsOf>,
 }
 
 impl RestoredReceipts {
@@ -29,26 +31,38 @@ impl RestoredReceipts {
     ) -> Result<()> {
         match family {
             state::StateKey::RetainedReceipt(..) => {
-                self.receipt(state::restored::<ReceiptEvidence>(key, value, binder)?);
+                let kept = state::restored::<RetainedEntry>(key, value, binder)?;
+                self.receipt(kept.evidence, &kept.activity);
             }
-            state::StateKey::CreditHold(_) => {
-                let h = state::restored::<CreditHold>(key, value, binder)?;
-                self.holds.entry(h.key()).or_insert(h);
+            state::StateKey::KeptRequest(record) => {
+                let kept = state::restored::<KeptRequest>(key, value, binder)?;
+                self.request(record, kept.evidence);
             }
             _ => return Err(PaykitError::corrupt()),
         }
         Ok(())
     }
 
-    /// Keep `r`, or, where the same signed receipt is kept already, its signed request only:
-    /// the previous installation's are taken first, so its copy stays.
-    fn receipt(&mut self, r: ReceiptEvidence) {
-        match self.receipts.entry(r.key()) {
-            Entry::Vacant(v) => {
-                v.insert(r);
+    /// Keep `r`, or, where the same signed receipt is kept already, only the settlement the
+    /// method named for it, if that copy has none: the previous installation's are taken
+    /// first, so its copy stays. `activity` is the copy of its record it comes from. What is
+    /// kept is what its rows name, as when a receipt is observed: its own record, and beside
+    /// its settlements the one `activity` names.
+    fn receipt(&mut self, r: ReceiptEvidence, activity: &ActivityRecord) {
+        let kept = match self.receipts.entry(r.key()) {
+            Entry::Occupied(kept) => {
+                let kept = kept.into_mut();
+                kept.named = kept.named.take().or(r.named);
+                kept
             }
-            Entry::Occupied(mut o) => o.get_mut().supplement(r),
-        }
+            Entry::Vacant(free) => free.insert(r),
+        };
+        index_restored(&mut self.found_by, kept, activity);
+    }
+
+    /// Keep the signed request `r` of `record`, one for good.
+    fn request(&mut self, record: &[u8; 32], r: RequestEvidence) {
+        self.requests.entry(key::kept_request(record)).or_insert(r);
     }
 
     pub(crate) fn previous_activity(
@@ -57,7 +71,6 @@ impl RestoredReceipts {
         binder: &state::Binder<'_>,
     ) -> Result<()> {
         let own = restoring.identity();
-        let mut periods = BTreeMap::<_, Vec<_>>::new();
         for held in restoring.previous_records_of(Collection::PayeeActivity.name()) {
             let held = held?;
             let Some(label) = Collection::PayeeActivity.policy_label(&held.policy) else {
@@ -82,72 +95,30 @@ impl RestoredReceipts {
             if binder.record_key(&target.record_target())? != held.key {
                 continue;
             }
-            let Some(e) = ReceiptEvidence::of(held.key, &activity, label.as_ref(), Vec::new())?
-            else {
-                continue;
-            };
-            if let Some(target) = period_parent(&own, &activity, label.as_ref()) {
-                let k = binder.record_key(&target.record_target())?;
-                periods.entry(k).or_default().push((e, activity));
-            } else if receipt_binding(&activity, None) == ReceiptBinding::Verified {
-                self.receipt(e);
+            if let Some(request) = RequestEvidence::of(&activity, label.as_ref())? {
+                self.request(&held.key, request);
             }
-        }
-        if !periods.is_empty() {
-            // Check only the signed parents of the period receipts encountered above.
-            // No other contents of the previous collection enter the selected layer.
-            for held in restoring.previous_records_of(Collection::PayeeActivity.name()) {
-                let held = held?;
-                let Some(value) = held.content.value() else {
-                    continue;
-                };
-                let Some(waiting) = periods.remove(&held.key) else {
-                    continue;
-                };
-                for (mut e, activity) in waiting {
-                    let label = e.label.as_deref().map(Label::parse).transpose()?;
-                    let parent = (held.policy == Collection::PayeeActivity.policy(label.as_ref()))
-                        .then(|| {
-                            crate::records::bind_activity(
-                                value,
-                                &own,
-                                ActivitySide::Payee,
-                                label.as_ref(),
-                                &held.key,
-                                |t| binder.record_key(t).ok(),
-                            )
-                        })
-                        .flatten();
-                    match receipt_binding(&activity, parent.as_ref()) {
-                        ReceiptBinding::Verified => {
-                            if let Some(parent) = parent {
-                                e.parent = signed_request(&parent)?;
-                            }
-                            self.receipt(e);
-                        }
-                        ReceiptBinding::MissingRequest => self.receipt(e),
-                        ReceiptBinding::Invalid => {}
-                    }
-                }
-            }
-            // These signed pairs still restrict a second credit of the same settlement.
-            // They can only be shown once the original signed request verifies their period.
-            for (e, _) in periods.into_values().flatten() {
-                self.receipt(e);
+            if let Some(receipt) = ReceiptEvidence::of(held.key, &activity, label.as_ref())? {
+                self.receipt(receipt, &activity);
             }
         }
         Ok(())
     }
 
     pub(crate) fn writes(self) -> Result<Vec<LocalWrite>> {
-        self.receipts
-            .into_iter()
-            .map(|(k, v)| state::local_put(&k, &v))
-            .chain(
-                self.holds
-                    .into_iter()
-                    .map(|(k, v)| state::local_put(&k, &v)),
-            )
-            .collect()
+        let mut tx = Tx::default();
+        let unnamed = self.receipts.values().filter(|kept| kept.named.is_none());
+        let unnamed: Vec<_> = unnamed.map(|kept| kept.hash).collect();
+        ShortList::UnnamedReceipts.install(&unnamed, &mut tx)?;
+        for (key, receipt) in &self.receipts {
+            tx.put(key, receipt)?;
+        }
+        for (key, request) in &self.requests {
+            tx.put(key, request)?;
+        }
+        for (key, row) in &self.found_by {
+            tx.put(key, row)?;
+        }
+        Ok(tx.into_writes())
     }
 }

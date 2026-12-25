@@ -62,7 +62,8 @@ use crate::pay::ListAsk;
 use crate::rail::Rail;
 use crate::receive::{self, Fail, QueuedAnswer};
 use crate::records::KeptMessage;
-use crate::requests::OwnCancellation;
+use crate::requests::{AnswerNotRecorded, OwnCancellation};
+use crate::short_list::ShortList;
 use crate::state::{self, key, StateKey};
 
 /// The reason this app's client keeps for a later `block_floor` write it refused because it
@@ -286,11 +287,11 @@ impl PaykitProtocol {
     }
 
     /// What the payment method says of the settlement `proof` names, the proof of `stored`, the
-    /// message a receive step takes: a step asks about no other proof. An answer the receive
-    /// holds already is taken, and one asked here is kept for its passes after the read, so a
-    /// lookup that fails after one that named its settlement never reads as "names none"
-    /// (Paykit spec 8.4, "Opened once verified"; Paykit wire 1.5). A protocol without a rail
-    /// ([`PaykitProtocol::new`]) names a settlement for no proof.
+    /// message a receive step takes or a record it takes holds: a step asks about no other
+    /// proof. An answer the receive holds already is taken, and one asked here is kept for its
+    /// passes after the read, so a lookup that fails after one that named its settlement never
+    /// reads as "names none" (Paykit spec 8.4, "Opened once verified"; Paykit wire 1.5). A
+    /// protocol without a rail ([`PaykitProtocol::new`]) names a settlement for no proof.
     fn step_settled(
         &self,
         stored: &StoredMessage,
@@ -306,6 +307,24 @@ impl PaykitProtocol {
         let answer = crate::rail::settled(rail, &proof.payment_endpoint_identifier, &proof.proof);
         self.answers.keep_settlement(message, &answer);
         answer
+    }
+
+    /// [`PaykitProtocol::step_settled`] for the proof `activity`, a payee's record a step
+    /// takes, holds. One without a proof names none.
+    fn settled_by_proof_of(
+        &self,
+        activity: &paykit_lib::records::ActivityRecord,
+    ) -> crate::rail::Settled {
+        match activity
+            .proof
+            .as_ref()
+            .map(|stored| (stored, stored.body()))
+        {
+            Some((stored, paykit_lib::Body::PaymentProof(proof))) => {
+                self.step_settled(stored, proof)
+            }
+            _ => crate::rail::Settled::NoSettlement,
+        }
     }
 
     /// Set the own identity and certificate, after a join, a load or a renewal.
@@ -942,7 +961,7 @@ pub(crate) fn restore_paykit_layer(
         delivery_notices.insert(key, notice);
     }
     let mut history = crate::deletions::RestoredReceipts::default();
-    for prefix in [key::RETAINED_RECEIPTS, key::CREDIT_HOLDS] {
+    for prefix in [key::RETAINED_RECEIPTS, key::KEPT_REQUESTS] {
         let previous = restoring
             .previous_local_scan(prefix.as_bytes())
             .map_err(|_| "the installation's payee history cannot be read")?;
@@ -1456,6 +1475,13 @@ pub(crate) fn restore_paykit_layer(
                 writes.push(LocalWrite::Put { key, value });
                 continue;
             }
+            // What finds the kept receipts is built again from them (`deletions/lookup.rs`),
+            // and the restore's listing takes every record again, so notes again one that
+            // doesn't read.
+            StateKey::ReceiptsOfSettlement(_)
+            | StateKey::ReceiptsOfRecord(_)
+            | StateKey::ShortList(_)
+            | StateKey::ShortListed(..) => continue,
             // The index of the limit on requests not yet accepted is the records': the
             // restore's listing, which comes before any request is judged, observes every
             // record again (`open_requests.rs`).
@@ -1711,6 +1737,14 @@ pub(crate) fn restore_paykit_layer(
                 writes.push(LocalWrite::Put { key, value });
                 continue;
             }
+            // Judged by the request record too, once listed
+            // ([`crate::Paykit::drop_settled_answers`]).
+            StateKey::AnswerNotRecorded(_) => {
+                state::restored::<AnswerNotRecorded>(&key, &value, &binder)
+                    .map_err(|_| unread())?;
+                writes.push(LocalWrite::Put { key, value });
+                continue;
+            }
             StateKey::PendingRetirement(record) => {
                 let end =
                     state::restored::<crate::allowances::PendingRetirement>(&key, &value, &binder)
@@ -1951,7 +1985,7 @@ pub(crate) fn restore_paykit_layer(
                 settlement_marks.insert(key, value);
                 continue;
             }
-            family @ (StateKey::RetainedReceipt(..) | StateKey::CreditHold(_)) => {
+            family @ (StateKey::RetainedReceipt(..) | StateKey::KeptRequest(_)) => {
                 history
                     .local(&key, &value, &family, &binder)
                     .map_err(|err| {
@@ -2584,8 +2618,9 @@ pub(crate) fn restore_paykit_layer(
 ///
 /// - every stop it keeps: a payee's cancellation not yet placed in its request record
 ///   (Paykit spec 8.1), a counterparty's Allowance end not yet placed in its record
-///   (Paykit spec 8.3) and its user's cancellation of a subscription, not recorded yet
-///   (Paykit spec 8.2);
+///   (Paykit spec 8.3), its user's cancellation of a subscription, not recorded yet
+///   (Paykit spec 8.2), and its user's rejection, or cancellation of a one-time request, not
+///   recorded yet (Paykit spec 8.1);
 /// - every Allowance it removed from its consent list, which stays removed for good (the
 ///   consent list, Paykit spec 8.3);
 /// - every answer it holds back, a rejection or a cancellation, marked restored as the
@@ -2615,16 +2650,24 @@ fn keep_installation_stops(
             .iter()
             .any(|w| matches!(w, LocalWrite::Put { key, .. } if key.as_slice() == at))
     };
-    let cancellations = key::OWN_CANCELLATIONS;
-    for prefix in [key::KEPT_CANCELLATIONS, key::ALLOWANCE_ENDS, cancellations] {
+    for prefix in [
+        key::KEPT_CANCELLATIONS,
+        key::ALLOWANCE_ENDS,
+        key::OWN_CANCELLATIONS,
+        key::ANSWERS_NOT_RECORDED,
+    ] {
         for (at, value) in restoring
             .previous_local_scan(prefix.as_bytes())
             .map_err(|_| "the installation's kept stops cannot be read")?
         {
-            if prefix == cancellations {
-                state::restored::<OwnCancellation>(&at, &value, binder).map(drop)
-            } else {
-                state::restored::<KeptMessage>(&at, &value, binder).map(drop)
+            match prefix {
+                key::OWN_CANCELLATIONS => {
+                    state::restored::<OwnCancellation>(&at, &value, binder).map(drop)
+                }
+                key::ANSWERS_NOT_RECORDED => {
+                    state::restored::<AnswerNotRecorded>(&at, &value, binder).map(drop)
+                }
+                _ => state::restored::<KeptMessage>(&at, &value, binder).map(drop),
             }
             .map_err(|_| "the installation holds a kept stop that doesn't verify")?;
             if !written(writes, &at) {
@@ -3334,13 +3377,26 @@ impl Protocol for PaykitProtocol {
             return crate::open_requests::observe(observation, context);
         }
         if observation.record.collection == Collection::PayeeActivity.name() {
-            let Some((activity, label)) =
-                crate::records::observed_payee(observation.record, &context.identity())
-            else {
-                return Ok(Vec::new());
+            let read = crate::records::observed_payee(observation.record, &context.identity());
+            // A record in doubt is found by the client's own list of those needing care
+            // ([`Paykit::records_in_doubt`]); one that opens but doesn't read, only by this one.
+            let mut noted = state::Tx::default();
+            if !observation.record.flagged && !observation.record.not_taken {
+                ShortList::UnreadRecords
+                    .set_in_step(context, &observation.record.key, read.is_none(), &mut noted)
+                    .map_err(step_failure)?;
+            }
+            let mut writes = noted.into_writes();
+            let Some((activity, label)) = read else {
+                return Ok(writes);
             };
-            let mut writes =
-                crate::deletions::observe_receipt(observation, &activity, label.as_ref(), context)?;
+            writes.extend(crate::deletions::observe_receipt(
+                observation,
+                &activity,
+                label.as_ref(),
+                context,
+                || self.settled_by_proof_of(&activity),
+            )?);
             writes.extend(crate::send_holds::observe_cancelled(
                 observation,
                 &activity,
@@ -5366,6 +5422,30 @@ mod receive_tests {
         assert!(restores(&at, &value));
         assert!(!restores(&key::own_cancellation(&[9; 32]), &value));
         assert!(!restores(&key::owed_end(&record), &value));
+        let mut partial: serde_json::Value = serde_json::from_slice(&value).unwrap();
+        partial["d"].as_object_mut().unwrap().remove("request_hash");
+        assert!(!restores(&at, &serde_json::to_vec(&partial).unwrap()));
+    }
+
+    /// The user's rejection of bob's request `[4; 32]`, not recorded yet, binds to the record
+    /// of that request alone, and only whole.
+    #[test]
+    fn test_protocol_restore_binds_an_answer_not_recorded_to_its_record() {
+        let alice = Party::new("alice", "wallet", &["paykit_pay", "paykit_contacts"]);
+        let bob = Party::new("bob", "shop", &["paykit_request", "paykit_settlements"]);
+        let stop = AnswerNotRecorded {
+            payee: bob.id(),
+            request_hash: [4; 32],
+        };
+        let value = state::encode(&stop).unwrap();
+        let target = ActivityTarget::payer(natural_key::request_record(&bob.id(), &[4; 32]));
+        let record = fake_key(&alice, &target.record_target());
+        let at = key::answer_not_recorded(&record);
+        let restores =
+            |at: &str, value: &[u8]| restores::<AnswerNotRecorded>(&alice, at.as_bytes(), value);
+        assert!(restores(&at, &value));
+        assert!(!restores(&key::answer_not_recorded(&[9; 32]), &value));
+        assert!(!restores(&key::own_cancellation(&record), &value));
         let mut partial: serde_json::Value = serde_json::from_slice(&value).unwrap();
         partial["d"].as_object_mut().unwrap().remove("request_hash");
         assert!(!restores(&at, &serde_json::to_vec(&partial).unwrap()));
