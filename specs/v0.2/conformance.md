@@ -580,6 +580,17 @@ A payer app makes no automatic payment to a payee, by its own policy or under an
 
 A payer app sends at most one response, an acceptance or a rejection, to a request, and only while the request record holds neither a response nor a cancellation: after an acceptance it may cancel, after a rejection it neither accepts nor cancels, and after a cancellation it sends no response; it judges this from the request record, so a response another own app recorded counts, and sends none while its copy may lack that record or can't open it (Section 8.1, Rejecting and cancelling).
 
+### An answer not recorded yet
+
+The app that took its user's rejection, or cancellation of a one-time request, pays and accepts nothing automatically on that request until the request record settles it (Section 8.1, Rejecting and cancelling). Required runtime case: the user of an executor rejects a one-time request that the Allowance covers, the batch gets no answer, another own app then writes the request record, and the kept batch is refused.
+
+- The executor makes no automatic payment of the request, whether or not it read its feed since, after a restart, and after a restore from a backup made meanwhile.
+- The request stays open and is shown as one paid only by hand. Its user can pay it or reject it again, and either one settles the kept answer once it is recorded.
+- An automatic attempt whose own batch had no answer yet, and which applies just before the rejection's batch goes, so that the rejection is refused over the claim, whether before its call ends or later, is never handed off and is written `failed`.
+- The same holds for the cancellation of a one-time request, and for the rejection of a recurring request, which the executor doesn't accept meanwhile.
+- An automatic acceptance of a recurring request whose own batch had no answer yet, and which applies just before the rejection's batch goes, so that the rejection is refused, whether before its call ends or later, doesn't settle the rejection: the executor pays no Billing Period of it automatically until its user cancels the subscription. An acceptance by hand settles it.
+- A rejection refused before its call ends, with no automatic attempt or acceptance of the app's own ahead of it, keeps nothing: the user is told, and the request is paid automatically as before.
+
 ### Cancelling a subscription while a payment is under way
 
 A payer's cancellation of a recurring request goes also while a listed Billing Period has an open or `unknown` attempt, no attempt built before it applies after it, and an attempt it crosses is resolved as any other (Section 8.1, Messages that cross; Section 8.2, Attempted periods and Ending; wire 4.8, 5.3). Required cases, each pair one that goes and one that doesn't:
@@ -642,6 +653,19 @@ Also exercise ordinary admission without an invitation and refusal when the send
 
 Every queued delivery and re-send is judged by the current per-message send rule before transmission, including retries, generic flush, payment resume, kept-batch resolution, reload and restore; blocked or unknown recipients retain the held kinds, including automatic Allowance ends for crossing withdrawals, while eligible user-initiated ends, other permitted stopping and payment-outcome messages and list withdrawals remain deliverable; a confirmed blocked subscription acceptance requires its exact durable confirmation and a fresh known deny decision for its original delivery only; durable origin evidence, role and effect, durable holds, failed hold updates, replay expiry and release after an unblock follow Section 8.1, Messages already queued.
 
+### Newly added contact
+
+When the user adds a contact in this app, the app sends the contact one `resend_request`, tries it once, and nothing waits for it (Section 9).
+
+Required runtime cases:
+
+- The contact's app sent a request before the user added the contact, and this identity's Dispatch refused it. After the user adds the contact, the request arrives with the next sending pass of the contact's app, however long its retry would still have waited.
+- The ask goes only once this identity's Dispatch has applied the addition. While the addition is kept without an answer, none is sent; an app that is closed before it learns of the answer sends none.
+- `accepted_from` and `accepted_until` of the ask are equal and are the service time of the answer to the addition. The contact's app sends nothing again that this identity's inbox had accepted before that time.
+- The contact's Dispatch refuses the ask, or doesn't answer: adding the contact succeeds all the same, and the ask is withdrawn after that one try. No possible delivery is recorded for it, the host is told of none, and nothing is reconciled after a restart or a restore (Section 9, Deliveries of unknown outcome).
+- The kept peers come from a restore, or another own app added the contact: this app sends none.
+- The deny list holds the contact, or the app doesn't know its copy yet: none is sent (Section 3.1, Outbound authorization).
+
 ## Private lists, restore and handoff
 
 ### List request limits
@@ -652,6 +676,7 @@ Required runtime cases for how often a newer version goes:
 
 - *Payments that show:* a counterparty that pays a single-use endpoint of each version it gets, ten times within one hour, each payment confirmed by the payee's payment method, gets a newer version after each, without a wait. The same holds for payments of a request, of a Billing Period and without a request, and with a payment method that doesn't state who paid; a proof of the last kind is credited to nobody and shown to nobody.
 - *On its word:* a request naming the newest version gets a newer one, and a request naming that one is held. It is answered at the first receive after the method confirms a payment to either version, whether the proof of it came before the newest version went or after, or after the newest version expires. A newer version sent for another reason, or after the newest expired, answers it, and the next request gets one on its word again. With a first request that names none, the version it was about is the newest one then.
+- *A payment counts once:* a counterparty pays a single-use endpoint of one version, the client gives up each version sent after it, and proofs of that payment and requests naming that version come again and again. The payment brings one newer version and the counterparty's word one more, and then none goes until a payment to a newer version shows, the newest version expires or the app sends another list for another reason.
 - *Proofs kept:* of many proofs naming one single-use endpoint of the newest version, none confirmed, only the latest is kept and asked about, a real one after false ones included. A proof goes with its version. One kept before a block of its sender is asked about again after the unblock.
 - *Several payer apps:* two own apps of the payer that ask naming the same version get one newer version in all, the second the same message again.
 - *Unknown outcome:* a payer whose attempt on a version's single-use endpoint is in doubt asks, gets a version with other payloads, and pays that one.
