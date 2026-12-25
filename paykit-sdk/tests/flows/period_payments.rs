@@ -1253,6 +1253,73 @@ async fn done_without_a_proof(before: PaidBefore, gone: bool) {
 }
 
 #[tokio::test]
+async fn test_period_payments_never_started_not_marked_paid_after_another_answer() {
+    // January's attempt is made and stops before its handoff, as another own app blocked bob.
+    // The user leaves it unknown, or says it wasn't paid. This app knows that it never called
+    // the method, so it refuses the user's "paid" afterwards too, and january can be paid
+    // (Paykit spec 7.2, 7.3).
+    for first in [
+        paykit_sdk::Resolution::Unknown,
+        paykit_sdk::Resolution::Failed,
+    ] {
+        let w = World::new();
+        let mut shop = w.shop().await;
+        let pays = paykit_sdk::AppScopes::new().pay().build().unwrap();
+        let mut wallet = w
+            .join_with(&w.alice, "wallet", pays, PaykitConfig::default(), store())
+            .await;
+        wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+        let scopes = paykit_sdk::AppScopes::new().pay().manage_contacts();
+        let mut manager = w.join(&w.alice, "manager", scopes.build().unwrap()).await;
+        let (request, _) = subscribed(&w, &mut shop, &mut wallet).await;
+        manager.block(&w.bob_id()).await.unwrap();
+        let held = by_policy(&mut wallet, &request, january()).await.unwrap();
+        assert!(matches!(held, PayOutcome::Pending { .. }), "{held:?}");
+        let attempt = held.attempt_id();
+        let payment = wallet.payments().await.unwrap().remove(0);
+        assert_eq!(payment.stage, paykit_sdk::Stage::Attempted);
+        assert!(!payment.commit_pending);
+        let obligation = payment.obligation;
+        w.clock.advance_ms(4201 * 1000);
+
+        wallet
+            .resolve_attempt(&obligation, attempt, first, UserConfirmed::new())
+            .await
+            .unwrap();
+        let payment = wallet.payments().await.unwrap().remove(0);
+        assert_eq!(payment.stage, paykit_sdk::Stage::Finished, "{first:?}");
+        assert!(payment.never_started, "{first:?}");
+        let done = paykit_sdk::Resolution::Done;
+        let refused = wallet
+            .resolve_attempt(&obligation, attempt, done, UserConfirmed::new())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(refusal(&refused), Refusal::Usage(_)),
+            "{first:?}: {refused:?}"
+        );
+        let claim = wallet.app_mut().read_claim(&obligation).await.unwrap();
+        assert_eq!(claim.unwrap().view.status, ClaimStatus::Free, "{first:?}");
+        assert!(w.rail.all_pay_calls().is_empty());
+
+        manager.unblock(&w.bob_id()).await.unwrap();
+        wallet.receive(None).await.unwrap();
+        let mut paid = by_user(&mut wallet, &request, january(), PayOptions::default()).await;
+        if first == paykit_sdk::Resolution::Unknown {
+            let doubt = doubt_of(&paid);
+            assert_eq!(doubt.unknown, [attempt]);
+            let over = PayOptions::default().with_may_be_paid_confirmed(doubt);
+            paid = by_user(&mut wallet, &request, january(), over).await;
+        }
+        assert!(
+            matches!(paid, Ok(PayOutcome::Paid { .. })),
+            "{first:?}: {paid:?}"
+        );
+        assert_eq!(w.rail.all_pay_calls().len(), 1, "{first:?}");
+    }
+}
+
+#[tokio::test]
 async fn test_period_payments_users_done_over_another_apps_write_reads_again() {
     // Another own app writes january's record after the phone read it: the user's `done`,
     // conditioned on the record held, reads it again and goes (Paykit spec 7.2 step 3).

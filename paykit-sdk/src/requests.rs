@@ -3213,11 +3213,12 @@ impl Paykit {
         let payee = record.counterparty;
         let hash = stored.hash();
         let mut paid_under = std::collections::HashMap::new();
+        let mut period_records = std::collections::HashMap::new();
         for (key, period) in &periods {
             paid_under.insert(*key, self.paid_under(period)?);
+            period_records.insert(*key, period);
         }
-        let period_records = periods;
-        let mut periods = crate::periods::period_views(&period_records, record);
+        let mut periods = crate::periods::period_views(&periods, record);
         for period in &mut periods {
             period.allowance = paid_under.get(&period.record).copied().flatten();
         }
@@ -3246,8 +3247,7 @@ impl Paykit {
             let obligation = self.obligation(&payee, &hash, named.start_secs());
             let kept = self.app.claim_evidence(&obligation).await?;
             let view = kept.and_then(counted_view);
-            let own = period_records.iter().find(|(key, _)| *key == period.record);
-            let own = own.map(|(_, record)| record);
+            let own = period_records.get(&period.record).copied();
             let status =
                 self.payment_status(&obligation, view, own, Some(stored), Some(named), reads);
             let status = Box::pin(status).await?;

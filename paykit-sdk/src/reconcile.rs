@@ -1032,8 +1032,8 @@ impl Paykit {
     /// `unknown` is refused. An offline payment not recorded yet gets no record from `done`
     /// either: a proof the method shows later is still recorded and sent;
     /// [`Refusal::Usage`] for `done` on an own attempt this app knows no payment started for,
-    /// such as one that still waits before its handoff: it goes on or ends `failed` (Paykit
-    /// spec 7.2); [`Refusal::AlreadyPaid`] for
+    /// such as one that still waits before its handoff, also once it was resolved `unknown`:
+    /// it goes on or ends `failed` (Paykit spec 7.2); [`Refusal::AlreadyPaid`] for
     /// `failed` or `unknown` on an own attempt the method reported paid, and for `failed` on
     /// any attempt this installation saw paid; [`Refusal::RecordHeld`] for a
     /// `done` whose record can't be updated, with nothing written; [`PaykitError::Conflict`]
@@ -1372,7 +1372,11 @@ impl Paykit {
             // if the batch never applies (Paykit spec 7.2, "Waiting before the handoff"). A
             // restored entry may have been funded by the original device after its backup:
             // it stays as it is, for the history to settle ([`Paykit::end_wait_unfunded`]).
+            let never_started = entry.never_started();
             self.end_wait_unfunded(entry).await?;
+            // Known never to have started, it keeps that as it ends, also where the user
+            // resolved it `unknown`: a `done` on it later is refused all the same.
+            entry.failed_before_call |= never_started;
             if resolution == Resolution::Failed {
                 entry.end_before_the_call();
             }

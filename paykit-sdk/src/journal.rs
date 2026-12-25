@@ -475,10 +475,11 @@ pub(crate) struct JournalEntry {
     /// "What a payment method declares").
     pub(crate) failed_on_claim: bool,
     /// No payment started for this attempt (Paykit spec 7.2): this app wrote `failed` on the
-    /// claim while it was still before the payment method's call, or the method refused its
-    /// first call, which says nothing was and nothing will be submitted. Set in the journal
-    /// copy the failed outcome's own batch carries, so the entry holds it however that batch
-    /// came to apply, and on the `RailFailed` entry a refusal leaves.
+    /// claim while it was still before the payment method's call, the user resolved it there
+    /// as `failed` or `unknown`, or the method refused its first call, which says nothing was
+    /// and nothing will be submitted. Set in the journal copy the outcome's own batch carries,
+    /// so the entry holds it however that batch came to apply, and on the `RailFailed` entry a
+    /// refusal leaves.
     pub(crate) failed_before_call: bool,
     /// How the user resolved this attempt ([`crate::Resolution`]), on its claim or, for a
     /// handoff no claim shows, off it (Paykit spec 7.3). Set in the journal copy the
@@ -1030,8 +1031,8 @@ pub(crate) struct EntryMembers {
 /// 2. The method's failure only at `RailFailed` or `Finished`, never beside its proof: the
 ///    recheck clears it before it journals a proof.
 /// 3. "No payment started" ([`JournalEntry::failed_before_call`]) only at `RailFailed`, as a
-///    refused first call leaves it, or `Finished`, as this app's own `failed` before the
-///    method's call does; never with a proof or the method's failure.
+///    refused first call leaves it, or `Finished`, as this app's own `failed` or the user's
+///    resolution before the method's call does; never with a proof or the method's failure.
 /// 4. A failure on the claim only beside a proof; a record held only beside a proof, at
 ///    `RailPaid`, where the outcome waits for it.
 /// 5. The user's resolution, on the claim ([`JournalEntry::user_resolved`]) or off it
