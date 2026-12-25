@@ -4542,8 +4542,9 @@ impl Paykit {
 
     /// Refuse a store where a payment or a resume would miss an entry of `journal`, the whole
     /// of it as a reconcile reads it: one without a row, or whose row says it is over while it
-    /// isn't settled ([`state::JournalRow`]). An entry's row is written in its own commit, so
-    /// only a damaged store holds one.
+    /// isn't settled ([`state::JournalRow`]). Refuse one with a row whose entry is gone too: the
+    /// payment it stood for would be missed. An entry's row is written and deleted in its own
+    /// commit, so only a damaged store holds either.
     pub(crate) async fn check_journal_rows(&self, journal: &[JournalEntry]) -> Result<()> {
         let rows: HashMap<_, _> = self
             .journal_rows()
@@ -4557,6 +4558,10 @@ impl Paykit {
                 Some(state::JournalRow::Over { .. }) if entry.settled() => {}
                 Some(state::JournalRow::Over { .. }) | None => return Err(PaykitError::corrupt()),
             }
+        }
+        // Every entry has its own row by now, so one row more has no entry.
+        if rows.len() != journal.len() {
+            return Err(PaykitError::corrupt());
         }
         Ok(())
     }
