@@ -552,18 +552,6 @@ impl Paykit {
             .collect()
     }
 
-    pub(crate) async fn retain_publication_ids(
-        &mut self,
-        key: &PublicationKey,
-        ids: &PublicationIds,
-    ) -> Result<()> {
-        let write = key.write(ids)?;
-        self.app
-            .protocol_commit(crate::protocol::BACKUP_NAME, &[write])
-            .await?;
-        Ok(())
-    }
-
     /// Commit `tx` on its own, in one store commit.
     pub(crate) async fn local_commit(&mut self, tx: Tx) -> Result<()> {
         if tx.writes.is_empty() {
@@ -2129,7 +2117,7 @@ impl StoredEntry {
         )
     }
 
-    /// Whether the user resolved this restored handoff as paid with no claim to show it
+    /// Whether the user resolved this handoff as paid with no claim to show it
     /// ([`JournalEntry::user_paid`]): a mark the method's word never changes.
     pub(crate) fn user_paid(&self) -> bool {
         self.0.user_paid

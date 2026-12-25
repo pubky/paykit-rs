@@ -10,22 +10,6 @@ use paykit_lib::{
 use pubky_dispatch_client::app::Publication;
 use pubky_dispatch_signer::UserConfirmed;
 
-/// The request of a payee's Dispatch for its copy of their `identity.json`.
-fn copy_of(payee: &[u8; 32]) -> String {
-    format!("/{}/identity", pubky_id(payee))
-}
-
-/// Wait until `count` requests are held back on their way.
-async fn held_back(world: &World, count: usize) {
-    soon(async {
-        while world.held_back_now() < count {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await;
-    assert_eq!(world.held_back_now(), count);
-}
-
 /// `seller` offers a public endpoint.
 async fn offers_publicly(seller: &mut Paykit) -> TestResult {
     let identifier = PaymentEndpointIdentifier::new("btc-lightning-bolt11")?;

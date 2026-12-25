@@ -64,8 +64,20 @@ pub(super) struct Account {
     /// `pay` waits for `finish` before it answers. Set from the start on an account opened
     /// with [`Account::open_held`].
     pub park: AtomicBool,
+    /// `pay` waits for `finish` before it records or charges anything, as one the system froze
+    /// with the app.
+    pub freeze: AtomicBool,
     /// `pay` charges nothing and answers that the payment failed, definitively.
     pub fail_pay: AtomicBool,
+    /// The verified time every `Paid` answer carries.
+    pub paid_at_ms: std::sync::Mutex<Option<u64>>,
+    /// The record of calls the hosts over this account share, as those of one process do. Each
+    /// test has its own, since other tests pay as the same identity, whose history has to hold
+    /// them all.
+    pub flights: crate::flights::Flights,
+    /// The next lookup lets the parked `pay` answer, waits until that late answer is kept, and
+    /// answers this: what the history held before the answer.
+    pub answers_in_lookup: std::sync::Mutex<Option<Option<MethodOutcome>>>,
     /// Notified once `pay` has recorded the payment. A test that races it against the payment
     /// call lists it first in a `biased` select, so a stored notification wins when both are
     /// ready, as when the test task gets no time until the wallet's wait has passed.
@@ -125,7 +137,11 @@ impl Account {
             lookup_pending: AtomicBool::new(false),
             lookup_silent: AtomicBool::new(false),
             park: AtomicBool::new(false),
+            freeze: AtomicBool::new(false),
             fail_pay: AtomicBool::new(false),
+            paid_at_ms: std::sync::Mutex::new(None),
+            flights: Default::default(),
+            answers_in_lookup: std::sync::Mutex::new(None),
             entered: Notify::new(),
             finish: Notify::new(),
             proof_members: std::sync::Mutex::new(String::new()),
@@ -219,6 +235,7 @@ impl Account {
             Self::endpoints_at(self.pays, self.states_payer),
         )
         .with_pay_limit(self.pay_limit)
+        .with_flights(self.flights.clone())
     }
     /// A rail over this account whose lookups last for good but whose history doesn't
     /// survive a restore: the method an Allowance resume after a restore serves (Paykit spec
@@ -232,6 +249,7 @@ impl Account {
             Self::endpoints_at(self.pays, self.states_payer),
         )
         .with_pay_limit(self.pay_limit)
+        .with_flights(self.flights.clone())
     }
     /// A rail over this account declared without a history.
     pub fn rail_without_history(self: &Arc<Self>) -> HostRail {
@@ -241,6 +259,7 @@ impl Account {
             Self::endpoints_at(self.pays, self.states_payer),
         )
         .with_pay_limit(self.pay_limit)
+        .with_flights(self.flights.clone())
     }
     /// Record a charge for `attempt` in the account, as a payment the host completed outside
     /// the call that answers late: its lookup then shows it paid.
@@ -263,7 +282,7 @@ impl Account {
         let members = self.proof_members.lock().unwrap().clone();
         MethodOutcome::Paid {
             proof_json: format!(r#"{{"payment":"{id}"{members}}}"#).into_bytes(),
-            paid_at_ms: None,
+            paid_at_ms: *self.paid_at_ms.lock().unwrap(),
         }
     }
 }
@@ -309,6 +328,9 @@ impl PaymentMethod for Account {
         self.calls.fetch_add(1, Ordering::SeqCst);
         *self.last_context.lock().unwrap() = (p.user_started, p.allowance_record_key);
         *self.paid_parties.lock().unwrap() = Some((p.payer, p.payee));
+        if self.freeze.load(Ordering::SeqCst) {
+            self.finish.notified().await;
+        }
         if self.fail_pay.load(Ordering::SeqCst) {
             self.entered.notify_one();
             if self.park.load(Ordering::SeqCst) {
@@ -342,6 +364,20 @@ impl PaymentMethod for Account {
     }
     async fn payment(&self, id: String) -> Result<Option<MethodOutcome>, MethodError> {
         self.lookups.fetch_add(1, Ordering::SeqCst);
+        let before_the_answer = self.answers_in_lookup.lock().unwrap().take();
+        if let Some(listed) = before_the_answer {
+            self.park.store(false, Ordering::SeqCst);
+            self.finish.notify_one();
+            for _ in 0..1000 {
+                if self.flights.late(&id).is_some() {
+                    return Ok(listed);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            return Err(MethodError::Unknown {
+                reason: "the held payment never answered".into(),
+            });
+        }
         if self.lookup_pending.load(Ordering::SeqCst) {
             return Ok(Some(MethodOutcome::Pending));
         }
