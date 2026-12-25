@@ -138,6 +138,28 @@ async fn test_sends_two_messages_to_a_contact_go_in_order_past_a_flush() {
     assert_eq!(received(&mut wallet).await, [first, second]);
 }
 
+/// An app opened again knows no service time yet, so its first flush holds the queued messages
+/// until it read one. They go in the order they were queued all the same.
+#[tokio::test]
+async fn test_sends_messages_that_waited_for_the_time_go_in_order() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let store = store();
+    let mut shop = contacts_shop(&w, Arc::clone(&store)).await;
+    shop.send_apart(true);
+    let mut sent = Vec::new();
+    for value in ["1", "2", "3", "4", "5"] {
+        sent.push(queue(&w, &mut shop, wallet.identity(), value).await);
+        w.clock.advance_ms(1);
+    }
+    let id = shop.app_id();
+    drop(shop);
+    let clock = Arc::clone(&w.clock);
+    let mut shop = w.load_on_clock(&w.bob, store, id, clock).await;
+    shop.flush().await.unwrap();
+    assert_eq!(received(&mut wallet).await, sent);
+}
+
 /// The user withdraws a list while it is being sent. Where the contact's Dispatch took it and
 /// the answer is lost, the contact may hold it, so an empty version follows and ends the offer.
 /// One request earlier the list hasn't left: it is taken back, and the contact gets nothing

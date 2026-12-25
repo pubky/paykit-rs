@@ -192,7 +192,14 @@ impl Paykit {
         Box::pin(self.carried_lists_owed()).await?;
         Box::pin(self.give_up_expired_held()).await?;
         Box::pin(self.note_service_time()).await?;
-        Ok(Box::pin(self.app.send_kept_batches()).await?)
+        let known = self.service_time();
+        let left = Box::pin(self.app.send_kept_batches()).await?;
+        // An answer to one of them brings the time their messages go on, as the answer to a
+        // call's own write does ([`Paykit::submit`]).
+        if self.service_time() > known {
+            self.observe_service_time();
+        }
+        Ok(left)
     }
 
     /// Whether a call since the last [`Paykit::send_kept`] saved its write behind earlier ones
