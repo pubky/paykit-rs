@@ -498,7 +498,7 @@ pub(crate) struct ReadResult {
     keys_held_before: bool,
     /// The client's first listing as it was owed before this read
     /// ([`Paykit::first_listing_owed`]).
-    first_listing: Option<crate::hold::ListedUnder>,
+    first_listing: Option<[u8; 32]>,
     blocks_after_read: bool,
     /// Whether the record's `accepts` wasn't brought up to date before this read, since the
     /// first edit of the record made it while its read was still owed (`crate::own_record`).

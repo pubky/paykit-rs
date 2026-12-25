@@ -669,13 +669,6 @@ impl Listing {
     }
 }
 
-/// The certificate and the service generation a listing is made under.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ListedUnder {
-    cert: [u8; 32],
-    generation: u64,
-}
-
 impl Paykit {
     /// The certificate the shared records were last listed under (`p/lc`), if one is kept.
     async fn listed_cert(&self) -> Result<Option<AppCert>> {
@@ -1301,20 +1294,12 @@ impl Paykit {
         self.local_commit(tx).await
     }
 
-    /// What the client's first listing is made under, `None` when it owes none, or once a
-    /// read of this load got a feed page: it lists before that page, so later reads don't
-    /// ask the store.
-    pub(crate) async fn first_listing_owed(&self) -> Result<Option<ListedUnder>> {
+    /// The hash of the certificate the client's first listing is made under, `None` when it
+    /// owes none, or once a read of this load got a feed page: it lists before that page, so
+    /// later reads don't ask the store.
+    pub(crate) async fn first_listing_owed(&self) -> Result<Option<[u8; 32]>> {
         let owed = !self.feed_reads().page_read && self.app.listing_owed().await?;
-        Ok(owed.then(|| self.listed_under()))
-    }
-
-    /// What a listing made now is made under.
-    fn listed_under(&self) -> ListedUnder {
-        ListedUnder {
-            cert: self.app.cert().hash(),
-            generation: self.app.cursor().generation,
-        }
+        Ok(owed.then(|| self.app.cert().hash()))
     }
 
     /// Clear the restore's mark once the client finishes its owed listing with the scope
@@ -1323,14 +1308,15 @@ impl Paykit {
     /// each require their own listing.
     ///
     /// The client's listing is also the records' first one ([`Unlisted::FirstListing`]) when
-    /// it was owed before the read, as `first` says, under the certificate and at the service
-    /// generation still held: the certificate is kept as the one listed under, in the same
-    /// commit. The client starts a listing anew under another certificate or generation, so
-    /// one that took several reads was made under these too (Dispatch spec 8.3, 12.6).
+    /// it was owed before the read under the certificate still held, whose hash is `first`:
+    /// that certificate is kept as the one listed under, in the same commit. The client
+    /// starts a listing anew under another certificate, so one that took several reads was
+    /// made under this one too (Dispatch spec 8.3). The service generation isn't compared:
+    /// a move or a provider loss leaves the certificate kept before it in place as well.
     pub(crate) async fn records_listed(
         &mut self,
         keys_held_before: bool,
-        first: Option<ListedUnder>,
+        first: Option<[u8; 32]>,
     ) -> Result<()> {
         if !keys_held_before || !self.holds_scope_keys() {
             return Ok(());
@@ -1339,7 +1325,7 @@ impl Paykit {
             .local_get::<bool>(key::RECORDS_UNLISTED)
             .await?
             .is_some();
-        let first = first.is_some_and(|under| under == self.listed_under());
+        let first = first.is_some_and(|cert| cert == self.app.cert().hash());
         if !(restored || first) || self.app.listing_owed().await? {
             return Ok(());
         }
@@ -1347,11 +1333,9 @@ impl Paykit {
         if restored {
             tx.delete(key::RECORDS_UNLISTED);
         }
-        if first {
-            let listing = self.listing().await?;
-            if !listing.missed && listing.cert.is_none() {
-                tx.put(key::LISTED_CERT, self.app.cert().signed())?;
-            }
+        // A `missed` item's mark stays, and asks for a listing whatever certificate is kept.
+        if first && self.listing().await?.cert.is_none() {
+            tx.put(key::LISTED_CERT, self.app.cert().signed())?;
         }
         self.local_commit(tx).await
     }

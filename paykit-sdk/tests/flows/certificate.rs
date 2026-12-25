@@ -2348,10 +2348,10 @@ async fn test_certificate_join_takes_the_clients_first_listing_without_another()
     }
 }
 
-/// A transport to the world's services that runs `act` just before the first feed request: so
-/// what it does comes after the client's first listing, in the same read.
+/// The route to a service that runs `act` just before the first feed request: so what it does
+/// comes after the client's first listing, in the same read.
 struct BeforeFirstFeed {
-    inner: Arc<pubky_dispatch_client::testing::Router>,
+    inner: Arc<dyn pubky_dispatch_client::transport::Transport>,
     act: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
@@ -2371,8 +2371,17 @@ impl pubky_dispatch_client::transport::Transport for BeforeFirstFeed {
                 act();
             }
         }
-        Box::pin(async move { self.inner.send(request).await })
+        self.inner.send(request)
     }
+}
+
+/// Run `act` in the wallet's next read, between its listing and its first feed page.
+fn before_first_feed(w: &World, act: impl FnOnce() + Send + 'static) {
+    let route = BeforeFirstFeed {
+        inner: w.alice.dispatch().transport(),
+        act: std::sync::Mutex::new(Some(Box::new(act))),
+    };
+    w.router.add(w.alice.origin(), Arc::new(route));
 }
 
 #[tokio::test]
@@ -2381,23 +2390,14 @@ async fn test_certificate_join_lists_again_under_a_certificate_the_read_took() {
     // listing was made under the certificate before, so Paykit makes its own.
     use crate::common::ALICE_ORIGIN;
     let w = Arc::new(World::new());
-    let base = store();
-    let wallet = joined_unread(&w, Arc::clone(&base), AppScopes::new().pay().request()).await;
+    let mut wallet = joined_unread(&w, store(), AppScopes::new().pay().request()).await;
     let me = wallet.app_id();
     let old = wallet.app().cert().clone();
-    drop(wallet);
     let reduced = renew(&w, me, &AppScopes::new().pay().build().unwrap(), 1_000);
-    let publish = {
-        let (w, old, reduced) = (Arc::clone(&w), old.clone(), reduced.clone());
-        move || list(&w, me, &old, &reduced)
-    };
-    let transport = Arc::new(BeforeFirstFeed {
-        inner: Arc::clone(&w.router),
-        act: std::sync::Mutex::new(Some(Box::new(publish))),
-    });
-    let mut wallet = w
-        .load_with_transport(&w.alice, Arc::clone(&base), me, transport)
-        .await;
+    {
+        let (world, old, reduced) = (Arc::clone(&w), old.clone(), reduced.clone());
+        before_first_feed(&w, move || list(&world, me, &old, &reduced));
+    }
     let before = w.router.log().len();
     let summary = wallet.receive(None).await.unwrap();
     assert_eq!(wallet.app().cert().hash(), reduced.hash(), "{summary:?}");
@@ -2405,6 +2405,37 @@ async fn test_certificate_join_lists_again_under_a_certificate_the_read_took() {
     assert_eq!(
         listings_since(&w, ALICE_ORIGIN, before),
         client_listing_requests(&old) + client_listing_requests(&reduced)
+    );
+}
+
+#[tokio::test]
+async fn test_certificate_join_lists_again_at_a_service_the_read_followed() {
+    // The client finishes its first listing, and the first page of the same read shows that
+    // the service was lost: the read goes on at the new one, and nothing listed before it is
+    // taken as Paykit's first listing.
+    use crate::provider_loss::declare_loss;
+    use pubky_dispatch_client::testing::DISPATCH_ORIGIN;
+    let w = Arc::new(World::new());
+    let mut wallet = joined_unread(&w, store(), AppScopes::new().pay()).await;
+    let generation = wallet.app().cursor().generation;
+    {
+        let world = Arc::clone(&w);
+        before_first_feed(&w, move || {
+            let _next = declare_loss(&world);
+            let doc = world.homeserver.identity_doc(&world.alice_id()).unwrap();
+            world.alice.dispatch().deliver_identity(&doc).unwrap();
+        });
+    }
+    let before = w.router.log().len();
+    wallet.receive(None).await.unwrap();
+    assert!(wallet.app().cursor().generation > generation);
+    assert!(!wallet.app().listing_owed().await.unwrap());
+    assert!(!listed_kept(&wallet).await);
+    wallet.receive(None).await.unwrap();
+    assert!(listed_kept(&wallet).await);
+    assert_eq!(
+        listings_since(&w, DISPATCH_ORIGIN, before),
+        client_listing_requests(wallet.app().cert())
     );
 }
 
