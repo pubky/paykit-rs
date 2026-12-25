@@ -345,3 +345,21 @@ impl Senders {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_senders_wait_for_a_try_fails_once_the_wallet_closes() {
+        let closing = watch::Sender::new(false);
+        let (senders, _turns) = Senders::new(closing.subscribe());
+        let (told, tried) = oneshot::channel();
+        told.send(()).unwrap();
+        assert!(senders.wait_for(tried).await.is_ok());
+        let tried = senders.tried(["message".to_owned()].into());
+        closing.send_replace(true);
+        let ended = senders.wait_for(tried).await;
+        assert!(matches!(ended, Err(WalletError::Closed)), "{ended:?}");
+    }
+}
