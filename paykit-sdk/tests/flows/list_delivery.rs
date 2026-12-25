@@ -76,6 +76,7 @@ async fn test_list_delivery_receive_waits_for_no_contact_that_cannot_be_reached(
     let contacts = unreachable(&w, &mut shop, 12).await;
     let before = reads(&w, &contacts);
     assert!(before.iter().all(|reads| *reads > 0), "a host's call tries");
+    let shared = shop.app().queued_messages("paykit").await.unwrap();
     // The lists are queued, then their renewals are due as well.
     for elapsed in [0, HOUR_MS, HALF_LIFETIME_MS] {
         w.clock.advance_ms(elapsed);
@@ -84,13 +85,15 @@ async fn test_list_delivery_receive_waits_for_no_contact_that_cannot_be_reached(
         assert_eq!(w.clock.now_ms(), began, "the receive waited for a contact");
         assert_eq!(reads(&w, &contacts), before);
     }
-    // Each renewal was recorded and queued beside the list it replaces.
+    // Each renewal was recorded and queued in the place of the list before it.
     let queued = shop.app().queued_messages("paykit").await.unwrap();
     for to in &contacts {
-        assert_eq!(queued.iter().filter(|queued| queued.to == *to).count(), 2);
+        assert_eq!(queued.iter().filter(|queued| queued.to == *to).count(), 1);
     }
-    // A replaced list is never tried, so a pass is no longer for it: twelve tries, one for
-    // each contact.
+    assert!(shared
+        .iter()
+        .all(|list| queued.iter().all(|queued| queued.msg_id != list.msg_id)));
+    // Twelve tries, one for each contact.
     for left in [true, true, false] {
         assert_eq!(shop.flush().await.unwrap(), left);
     }
