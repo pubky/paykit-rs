@@ -369,10 +369,7 @@ impl Paykit {
             Moved::NoHistory | Moved::NotListed => false,
             // Only the record of a stopped or ended one moves.
             Moved::Listed(_) => true,
-            Moved::CantTell => {
-                let (_, wanted) = self.wanted(target, date)?;
-                self.app.may_tell_later(&wanted).await?
-            }
+            Moved::CantTell { later } => later,
         })
     }
 }

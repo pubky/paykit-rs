@@ -79,7 +79,7 @@ impl Absent {
             _ if deleted => Self::Deleted,
             Moved::NoHistory => Self::New,
             Moved::NotListed => Self::NotListed,
-            Moved::Listed(_) | Moved::CantTell => Self::MayBeMoved,
+            Moved::Listed(_) | Moved::CantTell { .. } => Self::MayBeMoved,
         }
     }
 
@@ -177,7 +177,7 @@ pub(crate) fn step_absent(
     let moved = match history_of(&cx.identity(), target) {
         Some((record, side)) if old(date_ms, 0, cx.highest_service_time()) => {
             if crate::receive::side_may_lack(cx, side)? {
-                Moved::CantTell
+                Moved::CantTell { later: true }
             } else if cx.record(&record)?.is_none()
                 && !crate::loss::step_dated_before_a_loss(cx, date_ms)?
             {
@@ -279,7 +279,7 @@ impl Paykit {
             return Ok(Moved::NoHistory);
         };
         if self.side_unlisted(side).await? {
-            return Ok(Moved::CantTell);
+            return Ok(Moved::CantTell { later: true });
         }
         let history = self.app.record_key(&record)?;
         if self.app.shared_record(&history).await?.is_none()
@@ -561,7 +561,8 @@ mod tests {
             (Moved::NoHistory, Absent::New),
             (Moved::NotListed, Absent::NotListed),
             (Moved::Listed(vec![[1; 32]]), Absent::MayBeMoved),
-            (Moved::CantTell, Absent::MayBeMoved),
+            (Moved::CantTell { later: true }, Absent::MayBeMoved),
+            (Moved::CantTell { later: false }, Absent::MayBeMoved),
         ] {
             assert_eq!(Absent::of(false, &moved), absent);
             // A delete that was read says that there was a record, whatever the index says.
