@@ -809,6 +809,14 @@ Applies to Section 8.4.1.
 - *Steps:* withdraw a list, then finish the app's own upload while another app's upload never comes.
 - *Required:* the withdrawal waits for the app's own upload only, then takes counter 1 at the new generation's key, and the recipient takes it over every list of the earlier generation.
 
+### `private_list_withdrawal_stops_a_waiting_payment`
+
+Applies to Sections 7.2 (Waiting before the handoff, No second execution) and 8.4 (Withdrawing a list).
+
+- *Setup:* payer app P holds a list of payee app S with a reusable and a single-use endpoint, and pays through a method that is idempotent on the attempt ID and keeps no history. P's `attempt` for a payment to that list is written.
+- *Steps:* (a) The attempt waits before its handoff. S withdraws the list, P receives the empty version, and P is told to go on, or resumes. (b) As (a), but P can only hold the empty version aside, since its `payment_lists` record doesn't read. (c) P called the method, which said nothing. S withdraws the list, P receives the empty version and resumes. (d) As (a) and (c), but S sends a newer list that isn't empty instead: with the same payload, with another payload for that endpoint, or without that endpoint. (e) As (a), but P hasn't received the empty version.
+- *Required:* (a) and (b) P calls no payment method and writes `failed`, and S sees no acceptance. (c) P makes no second call and leaves the attempt open as possibly paid, writing neither `done` nor `failed`. (d) P goes on, to the payload its attempt was made to. (e) P may go on: it makes no read of the list for this.
+
 ### `private_list_pair_receiver_and_bounds`
 
 Applies to Section 8.4.1; wire 4.13 and 5.8.
