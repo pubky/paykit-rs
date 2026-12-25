@@ -551,14 +551,14 @@ pub(crate) fn missed(w: &World) {
 }
 
 /// Fail Paykit's own listing at the end of the next receive, after a `missed` item: the
-/// client's listing after the item, of the wallet's three collections, goes through first. A
+/// client's listing after the item, of the wallet's four collections, goes through first. A
 /// listing that fails inside the client's read fails the read.
 fn fail_paykit_listing(w: &World) {
     w.alice
         .dispatch()
         .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
             path: "records?collection".into(),
-            after: 3,
+            after: 4,
         });
 }
 

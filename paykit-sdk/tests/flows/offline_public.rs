@@ -1302,7 +1302,8 @@ async fn test_offline_public_retention_ending_during_the_lookup_stays_open() {
 
 /// An offline payment whose answer was lost, by a method that keeps no history: uncertain at
 /// every resume, connected again or not, with no claim that shows it.
-async fn uncertain_with_no_claim() -> (World, paykit_sdk::Paykit, paykit_sdk::PaymentView) {
+pub(crate) async fn uncertain_with_no_claim() -> (World, paykit_sdk::Paykit, paykit_sdk::PaymentView)
+{
     let world = World::new();
     world.rail.set_declaration(paykit_sdk::RailDeclaration::new(
         paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,

@@ -38,7 +38,7 @@ use paykit_lib::records::{
 use paykit_lib::scopes::{acts_as_payee, check_own_certificate, PaykitScope, ScopeName};
 use paykit_lib::{Label, PaykitKindRules};
 use pubky_dispatch_client::app::{
-    decode_local_state, Collection as DispatchCollection, Effect, LocalView, LocalWrite,
+    decode_local_state, Collection as DispatchCollection, Effect, History, LocalView, LocalWrite,
     LossActions, MissedEntries, OpaqueRule, Outcome, Protocol, ProtocolLayer, ProviderLoss,
     PutBack, ReceiveContext, ReceivedMessage, RecordDeletion, RecordExpiry, RecordMarkContext,
     ResendNeeded, RestoreContext, StoreFailure, WriteBase,
@@ -46,6 +46,7 @@ use pubky_dispatch_client::app::{
 use pubky_dispatch_client::app::{AppBackup, AppError, DenyListChange, DenyListGap, SharedRecord};
 use pubky_dispatch_client::error::StoreError;
 use pubky_dispatch_core::enc::{serde_b64, unb64_array};
+use pubky_dispatch_core::ident::Policy;
 use pubky_dispatch_core::message::{Message, MessagePlaintext};
 use pubky_dispatch_core::receive::KindRules;
 use pubky_dispatch_core::records::{AppCert, AppRecord};
@@ -2110,10 +2111,10 @@ pub(crate) fn restore_paykit_layer(
             state::restored::<state::StoredEntry>(&key, &value, &binder).map_err(|_| bad())?;
         // An in-place restore where the installation holds this attempt too keeps what only
         // the installation's journal entry holds, which no facts record carries: an end that
-        // stands over the backup's copy ([`JournalEntry::stands_over`]), and an offline
-        // payment this installation never submitted a recording batch for, whose
-        // uninterrupted history still lets it record its first attempt (Paykit spec 8.4,
-        // "Without the dispatch").
+        // stands over the backup's copy ([`JournalEntry::stands_over`]), such as that the
+        // payment was made with no claim to show it, and an offline payment this installation
+        // never submitted a recording batch for, whose uninterrupted history still lets it
+        // record its first attempt (Paykit spec 8.4, "Without the dispatch").
         if installed_journal
             .get(&attempt)
             .is_some_and(|copy| copy.obligation() != stored.obligation())
@@ -3520,6 +3521,9 @@ impl Protocol for PaykitProtocol {
                     "Paykit wire 5.3: an activity record that belongs at another key"
                 }
                 Collection::BlockFloor => "Paykit wire 5.6: a block floor at another key",
+                Collection::PayerHistory | Collection::PayeeHistory => {
+                    "Paykit wire 5.11: a history record at another key"
+                }
                 _ => "Paykit wire 5.4: a record that belongs at another key",
             }
             .into())
@@ -3573,11 +3577,10 @@ impl Protocol for PaykitProtocol {
         }
     }
 
-    fn delete_forbidden(&self, collection: &str) -> bool {
-        matches!(
-            Collection::from_name(collection),
-            Some(Collection::PayerActivity | Collection::PayeeActivity | Collection::PaymentLists)
-        )
+    /// `None` too until the protocol knows its own identity, which the history record's key
+    /// names: the client takes no write of a record before that.
+    fn history_of(&self, collection: &str, policy: &Policy) -> Option<History> {
+        crate::history::history(&self.own()?.identity, collection, policy)
     }
 
     fn record_put_back(
@@ -3587,8 +3590,9 @@ impl Protocol for PaykitProtocol {
     ) -> Result<Option<PutBack>, StoreFailure> {
         // `block_floor` is permanent (Paykit wire 5.1, 5.6): the client refuses a delete of it,
         // so none comes here.
-        // The client takes no delete of an activity or `payment_lists` record
-        // (`delete_forbidden`), so none of these comes here either: nothing is put back.
+        // Over a delete of an activity or `payment_lists` record the client keeps its copy
+        // (`history_of`; Paykit spec 6.1, "A copy over a delete"), so none of these comes here
+        // either: nothing is put back.
         let _ = (deletion, cx);
         Ok(None)
     }
@@ -3600,14 +3604,8 @@ impl Protocol for PaykitProtocol {
     /// doesn't read is refused too. A delete isn't such a write. A write built on the
     /// version this app holds is judged as by a reader holding it, which also refuses a
     /// reassociation at or before a period it attempted (Paykit wire 5.3 "Seen Allowance").
-    /// The version is judged by the mark of what the app saw. The client refuses every
-    /// delete of an activity or `payment_lists` record that it is asked to make or reads now
-    /// (`delete_forbidden`; Paykit spec 6), but a copy written before
-    /// deletes were refused can still hold one deleted. For activity records the client
-    /// counts a create over a record it holds deleted as built on what it holds, so such a
-    /// write is judged against the mark from before the delete: stricter than the wire
-    /// format's reader holding the version built on, which a delete leaves with no attempted
-    /// period.
+    /// The version is judged by the mark of what the app saw, also for a write over a delete:
+    /// it holds everything the app saw before the record was moved.
     fn record_regression(
         &self,
         collection: &str,
