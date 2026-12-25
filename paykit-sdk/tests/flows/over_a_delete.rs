@@ -911,6 +911,86 @@ async fn test_over_a_delete_unopened_pays_nothing_automatically() {
     }
 }
 
+/// An app that never held the record has no copy the delete could be over: it holds a value it
+/// can't open. That may be a payment or a delete, so nothing is paid on it, by hand either, and no
+/// message about it is taken in. Once the key comes it reads the delete, takes in what waited, and
+/// pays by hand alone, over the doubt.
+#[tokio::test]
+async fn test_over_a_delete_unopened_in_an_app_without_a_copy_waits_for_the_key() {
+    for recurring in [false, true] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut laptop = w.wallet("laptop").await;
+        let mut shop = w.shop().await;
+        let (sent, once) = signed(&w, one_time(&w));
+        let (request, natural) = if recurring {
+            let (request, _) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
+            finish_listing(&mut laptop).await;
+            let mut period = ActivityRecord::new(ActivitySide::Payer, request.payee);
+            period.request_hash = Some(request.request_hash);
+            period.billing_period = Some(january());
+            let natural = period_natural(&request, january());
+            write_payer_record(&mut wallet, &natural, &period).await;
+            (request, natural)
+        } else {
+            shop.app_mut().invite(&w.alice_id()).await.unwrap();
+            w.deliver(&w.bob, "shop", &w.alice, &[wallet.app_id()], &sent);
+            wallet.receive(None).await.unwrap();
+            w.clock.advance_ms(MOVED_AFTER_MS);
+            let natural = natural_key::request_record(&once.payee, &once.request_hash);
+            (once, natural)
+        };
+        moved_some(&mut wallet, Collection::PayerHistory).await;
+        let activity = Collection::PayerActivity;
+        let target = deleted_unopened(&w.alice, &mut wallet, activity, &natural).await;
+        let epoch = w.alice.dispatch().identity_doc().unwrap().data_epoch();
+        keys_from(&w.alice, &laptop, epoch);
+        if !recurring {
+            // The shop sends it again.
+            w.deliver(&w.bob, "shop", &w.alice, &[laptop.app_id()], &sent);
+        }
+        for _ in 0..2 {
+            laptop.receive(None).await.unwrap();
+        }
+        let unopened = held(&laptop, &target).await;
+        let content = &unopened.content;
+        assert!(
+            matches!(content, RecordContent::Unreadable(_)),
+            "{content:?}"
+        );
+        assert!(!unopened.not_taken && !unopened.may_be_deleted);
+        let options = PayOptions::default;
+        if recurring {
+            let automatic = by_policy(&mut laptop, &request, january()).await;
+            let by_hand = by_user(&mut laptop, &request, january(), options()).await;
+            for paid in [automatic, by_hand] {
+                let refused = paid.as_ref().err().and_then(PaykitError::refusal);
+                let waits = Refusal::NotNow(paykit_sdk::NotNowReason::ValueAwaitsKey);
+                assert_eq!(refused, Some(&waits), "{paid:?}");
+            }
+        } else {
+            assert!(laptop.requests().await.unwrap().is_empty());
+            assert!(pay(&mut laptop, &request, options()).await.is_err());
+        }
+        assert_eq!(executions(&w), 0);
+
+        keys_from(&w.alice, &laptop, 1);
+        laptop.receive(None).await.unwrap();
+        let paid = if recurring {
+            let automatic = by_policy(&mut laptop, &request, january()).await;
+            moved_doubt(&automatic);
+            assert_eq!(held(&laptop, &target).await.content, RecordContent::Deleted);
+            by_user(&mut laptop, &request, january(), options()).await
+        } else {
+            // The request that waited opens the record again.
+            assert!(as_listed(&laptop, &request).await.manual_only);
+            pay(&mut laptop, &request, options()).await
+        };
+        moved_doubt(&paid);
+        assert_eq!(executions(&w), 0);
+    }
+}
+
 /// What the app receives behind a delete it can't open is kept, and nothing written. Once the key
 /// comes the delete is one as any other, and the message goes into the record once that is back.
 /// Where the key never comes it is given up after its 30 days, the host told, but a cancellation
