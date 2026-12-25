@@ -16,6 +16,30 @@ use std::collections::{HashMap, HashSet};
 
 use super::ReservationClaim;
 
+/// The records whose exact application this app's own opening of the attempt `id` on
+/// `obligation` names, where `kept` is that opening as `read` shows it. A payment under an
+/// Allowance names the Allowance's record, for its grant (Paykit spec 8.3, Executor).
+pub(super) fn named_by_opening(
+    app: &App,
+    kept: &KeptOp,
+    obligation: &[u8; 32],
+    id: AttemptId,
+    read: &pubky_dispatch_client::app::ClaimRead,
+) -> Option<Vec<[u8; 32]>> {
+    let applied = AppliedOperation::applied(app, kept, Purpose::Evidence)?;
+    applied.opened(&app.app_id(), obligation, id, read)?;
+    let conditions = &applied.op.body().conditions;
+    Some(
+        conditions
+            .iter()
+            .filter_map(|condition| match condition {
+                Condition::RecordCurrent { key, .. } => Some(*key),
+                _ => None,
+            })
+            .collect(),
+    )
+}
+
 /// What an applied operation is verified for ([`AppliedOperation::applied`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Purpose {
@@ -112,6 +136,39 @@ impl AppliedOperation {
             return None;
         }
         Some(Self { op, proof, cert })
+    }
+
+    /// The attempt `id` as `read` shows it on the claim of `obligation`, where this operation
+    /// is `writer`'s opening of it, undisputed (Paykit spec 8.3).
+    fn opened<'a>(
+        &self,
+        writer: &[u8; 16],
+        obligation: &[u8; 32],
+        id: paykit_lib::AttemptId,
+        read: &'a pubky_dispatch_client::app::ClaimRead,
+    ) -> Option<&'a pubky_dispatch_core::claims::AttemptView> {
+        let b = self.op.body();
+        let OpKind::Claim(fields) = &b.kind else {
+            return None;
+        };
+        let claim = fields.check().ok()?;
+        let opened = read.view.attempt(&claim.attempt_id)?;
+        if fields.kind != ClaimType::Attempt
+            || b.app_id != Some(*writer)
+            || opened.opened_at != self.proof.envelope().server_time
+            || opened.owner != *writer
+            || &claim.claim_key != obligation
+            || &read.view.claim_key != obligation
+            || read.view.rebuilt
+            || read.view.divergent
+            || opened.duplicate
+            || opened.possibly_duplicate
+            || paykit_lib::AttemptId::from_bytes(claim.attempt_id) != id
+        {
+            return None;
+        }
+        check_attempt_proof(&self.proof, &claim, writer, b.generation).ok()?;
+        Some(opened)
     }
 
     /// Verify the original authorization, named target, signed value and resulting state.
@@ -782,13 +839,8 @@ impl AppliedRecord {
                 .then_some(applied)
         })?;
         let b = applied.op.body();
-        let OpKind::Claim(fields) = &b.kind else {
-            return None;
-        };
         let writer = self.op.body().app_id?;
-        let claim = fields.check().ok()?;
         let at = applied.proof.envelope().server_time;
-        let opened = read.view.attempt(&claim.attempt_id)?;
         let bound = match accepted_under {
             Some((grant, earliest)) => {
                 b.conditions.contains(grant) && earliest <= at && at <= self.at_ms
@@ -800,22 +852,10 @@ impl AppliedRecord {
                     && self.revision.seq.abs_diff(applied.proof.envelope().seq) < b.batch.count
             }
         };
-        if fields.kind != ClaimType::Attempt
-            || b.app_id != Some(writer)
-            || !bound
-            || opened.opened_at != at
-            || opened.owner != writer
-            || &claim.claim_key != obligation
-            || &read.view.claim_key != obligation
-            || read.view.rebuilt
-            || read.view.divergent
-            || opened.duplicate
-            || opened.possibly_duplicate
-            || paykit_lib::AttemptId::from_bytes(claim.attempt_id) != id
-        {
+        if !bound {
             return None;
         }
-        check_attempt_proof(&applied.proof, &claim, &writer, b.generation).ok()?;
+        let opened = applied.opened(&writer, obligation, id, read)?;
         let state = match opened.outcome {
             Outcome::Open => ClaimState::Open,
             Outcome::Done => ClaimState::Done,
@@ -826,7 +866,7 @@ impl AppliedRecord {
         };
         Some((
             ReservationClaim {
-                obligation: claim.claim_key,
+                obligation: *obligation,
                 state,
             },
             applied.proof.envelope().seq,

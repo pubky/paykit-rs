@@ -146,7 +146,7 @@ async fn requested(w: &World, payer: &mut Paykit, shop: &mut Paykit, amount: &st
 }
 
 /// An hourly subscription from the shop, received.
-async fn subscription(
+pub(super) async fn subscription(
     w: &World,
     shop: &mut Paykit,
     payer: &mut Paykit,
