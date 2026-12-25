@@ -1420,8 +1420,26 @@ async fn test_unread_feed_holds_after_a_load_and_after_a_read_that_failed() {
     assert!(refused_unread(&error), "{error:?}");
     s.receive().await;
 
-    // The read before left more: the one that fails takes that back, so the host pauses.
-    for _ in 0..2 {
+    s.w.alice.dispatch().fail_next(Fault::Unreachable {
+        path: "/feed".into(),
+        after: 0,
+    });
+    Box::pin(s.wallet.receive(None)).await.unwrap_err();
+    let error = s.under_allowance(&request).await.unwrap_err();
+    assert!(refused_unread(&error), "{error:?}");
+    assert!(s.nothing_paid().await);
+
+    s.receive().await;
+    let paid = s.under_allowance(&request).await.unwrap();
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+}
+
+/// After a read that fails, no wait for the feed ends at once for what the read before it left:
+/// the host pauses first.
+#[tokio::test]
+async fn test_reads_on_only_after_a_read_that_ended_well() {
+    let mut s = Setup::new().await;
+    for _ in 0..3 {
         s.sends_another().await;
     }
     s.receive_one().await;
@@ -1431,13 +1449,25 @@ async fn test_unread_feed_holds_after_a_load_and_after_a_read_that_failed() {
     });
     Box::pin(s.wallet.receive(None)).await.unwrap_err();
     assert!(!s.wallet.reads_on());
-    let error = s.under_allowance(&request).await.unwrap_err();
-    assert!(refused_unread(&error), "{error:?}");
-    assert!(s.nothing_paid().await);
 
-    s.receive().await;
-    let paid = s.under_allowance(&request).await.unwrap();
-    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+    // One that reads a message for a call that waits, leaves the last one, and then fails at
+    // the wallet's own store.
+    s.store.fail_next_scan(b"p/paykit/ob/");
+    let calls = WaitingCalls::default();
+    let call = calls.add();
+    let read = Box::pin(s.wallet.receive_until_called(&calls)).await;
+    let error = read.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            PaykitError::Client(AppError::Store(StoreError::Unavailable))
+        ),
+        "{error}"
+    );
+    assert!(!s.wallet.reads_on());
+    drop(call);
+    let read = Box::pin(s.wallet.receive(None)).await.unwrap();
+    assert!(!read.applied.is_empty(), "the last message was left");
 }
 
 #[tokio::test]
