@@ -580,8 +580,9 @@ pub struct HeldMessages {
 pub struct ReceiveSummary {
     /// The client's report of the feed read. Once the receive has returned, the host may
     /// acknowledge its duty events for Paykit up to the last one the report shows, and
-    /// app-wide only once every other protocol each is for has handled it
-    /// ([`Paykit::receive`]).
+    /// app-wide only once every other protocol each is for has handled it. With as many
+    /// notices of lost messages unacknowledged as the SDK keeps, it first acknowledges those
+    /// and receives again ([`Paykit::receive`], "Acknowledging duty events").
     /// A received message's entry receipt identifies any invitation redeemed for that
     /// delivery. This service observation does not authorize a payment or replace the
     /// signed request and its seller-scope checks.

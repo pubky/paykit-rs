@@ -4319,6 +4319,7 @@ impl Paykit {
             held.push((kept.order()?, rest, kept));
         }
         held.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        let mut asks_read = false;
         for (order, rest, kept) in held {
             // Read bound to its key, as a restore reads it: a message that fails it is a
             // corrupt store, so the receive fails rather than drop, give up or place it.
@@ -4477,7 +4478,14 @@ impl Paykit {
                         .shared_record(&record_key)
                         .await?
                         .ok_or_else(crate::error::PaykitError::corrupt)?;
-                    Box::pin(self.keep_over_paused(&held, &reply, order, &kept_key)).await?;
+                    Box::pin(self.keep_over_paused(
+                        &held,
+                        &reply,
+                        order,
+                        &kept_key,
+                        &mut asks_read,
+                    ))
+                    .await?;
                     continue;
                 }
                 // A receipt goes into the payer's record it names, which now reads, and a

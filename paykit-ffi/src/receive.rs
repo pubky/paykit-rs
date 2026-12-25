@@ -237,6 +237,9 @@ impl NativeWallet {
     /// A wallet that runs `swap` acknowledges that protocol's duties through the same event,
     /// in one commit: its receive reports and `unacknowledged_events` list them beside
     /// Paykit's, and an unacknowledged duty stays kept in the store and its backups.
+    /// A `StoredEntryDropped` for admission that is still unacknowledged after that receive
+    /// isn't counted yet: acknowledge the `DroppedMessagesLost` notices and receive again
+    /// first, since once its duty is acknowledged the message is never counted.
     pub async fn acknowledge_events(&self, through: Vec<u8>) -> Result<(), WalletError> {
         let id = EventId::from_bytes(&through).map_err(|_| WalletError::invalid("event id"))?;
         self.read_wallet(move |app| {
