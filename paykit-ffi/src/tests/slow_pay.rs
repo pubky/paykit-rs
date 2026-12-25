@@ -261,6 +261,7 @@ async fn not_paid_while_other_calls_met_it(world: &World, how: NotPaid) -> TestR
     let outcome = told(paying.call).await?;
     assert!(matches!(outcome, PaymentOutcome::Failed { attempt_id, .. } if attempt_id == attempt));
     if how != NotPaid::Failed {
+        soon(wallet.resume_payments()).await?;
         assert_eq!(account.lookups.load(Ordering::SeqCst), 0);
     }
 

@@ -484,10 +484,13 @@ impl NativeWallet {
                 }
             })
         });
-        Ok(match funding.await? {
-            (SwapFunding::Funded { .. }, Some(outcome)) => SwapFunding::Funded { outcome },
-            (funding, _) => funding,
-        })
+        match funding.await? {
+            (SwapFunding::Funded { .. }, Some(outcome @ PaymentOutcome::Failed { .. })) => {
+                self.failed_late(attempt, outcome).await
+            }
+            (SwapFunding::Funded { .. }, Some(outcome)) => Ok(SwapFunding::Funded { outcome }),
+            (funding, _) => Ok(funding),
+        }
     }
 
     /// End the wait of `attempt_id` with nothing funded, on proof read from the Dispatch
@@ -575,6 +578,28 @@ impl NativeWallet {
                         .await;
                 }
                 Err(later("the provider may still answer the commit"))
+            })
+        })
+        .await
+    }
+}
+
+impl NativeWallet {
+    /// The answer for `attempt`, handed to the payment method and recorded `failed` once the
+    /// wallet had gone on: as [`Self::swap_fund_payment`] answers the same said at once.
+    async fn failed_late(
+        &self,
+        attempt: AttemptId,
+        outcome: PaymentOutcome,
+    ) -> Result<SwapFunding, WalletError> {
+        self.with_wallet(move |app| {
+            Box::pin(async move {
+                let link = ready(app, &attempt).await?;
+                let view = payment(app, &attempt).await?;
+                if !view.never_started {
+                    return Ok(SwapFunding::Funded { outcome });
+                }
+                ended(app, &attempt, link.as_ref(), told(&view, outcome)).await
             })
         })
         .await

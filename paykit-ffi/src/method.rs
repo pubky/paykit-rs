@@ -671,15 +671,9 @@ impl Rail for HostRail {
                         .into(),
                 ));
             }
-            // The method said itself that it never had this payment, and never will: its history
-            // has no other word, so it isn't asked (Paykit spec 7.2, Installed wallet
-            // bindings).
-            if self.flights.refused(&attempt) {
-                return Ok(Some(RailOutcome::Failed));
-            }
-            // Otherwise the host's lookup answers, never the late answer of its own `pay`: that
-            // one is the method's answer to the handoff, given only by `handoff_answer`, and is
-            // no word of its history (Paykit spec 7.2).
+            // The host's lookup answers, never the late answer of its own `pay`: that one is
+            // the method's answer to the handoff, given only by `handoff_answer`, and is no
+            // word of its history (Paykit spec 7.2).
             let method = self.method.clone();
             let lookup = async move { method.payment(attempt).await };
             bounded(self.lookup_limit, lookup)
@@ -696,19 +690,28 @@ impl Rail for HostRail {
     /// and another own wallet in this process checking the attempt before a new payment of
     /// its obligation, which a late `Paid` stops (Paykit spec 7.1, No new attempt once paid).
     /// Reading it never removes it: only the maker's settle lets it go, once the maker's
-    /// journal records the attempt (`wallet::settle`, `Flights::recorded`), or, for a kept
-    /// `Failed`, a new handoff of the attempt by the maker, whose own answer replaces it; a new
+    /// journal records the attempt (`wallet::settle`, `Flights::recorded`), or, for any but a
+    /// kept `Paid`, a new handoff of the attempt by the maker, whose own answer replaces it; a new
     /// handoff by the maker is answered with a kept `Paid` instead of a second `pay`. One kept
     /// for another maker, or one whose `pay` runs again, is not given here. While the host's
     /// `pay` runs, its own answer is `Pending`.
-    fn handoff_answer(&self, id: AttemptId, maker: [u8; 16]) -> Option<RailOutcome> {
+    fn handoff_answer(
+        &self,
+        id: AttemptId,
+        maker: [u8; 16],
+    ) -> Option<Result<RailOutcome, RailError>> {
         let attempt = id.to_text();
         // The host's `pay` still running is the handoff's own answer: pending, which its late
         // answer ends.
         if self.flights.in_flight(&attempt) {
-            return Some(RailOutcome::Pending);
+            return Some(Ok(RailOutcome::Pending));
         }
-        self.flights.own_late(&attempt, &maker)?.into_rail().ok()
+        let answer = self.flights.own_late(&attempt, &maker)?;
+        Some(
+            answer
+                .map_err(Into::into)
+                .and_then(MethodOutcome::into_rail),
+        )
     }
 
     /// The host's `pay` for this attempt still running is the handoff being made: its history

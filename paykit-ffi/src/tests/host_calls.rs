@@ -187,7 +187,7 @@ async fn test_host_calls_running_pay_stops_counting_as_in_flight() {
     ));
     assert!(matches!(
         rail.handoff_answer(id, [0; 16]),
-        Some(paykit_sdk::RailOutcome::Pending)
+        Some(Ok(paykit_sdk::RailOutcome::Pending))
     ));
     // At its bound the host's lookup decides, as the method contract makes it authoritative:
     // the host is asked, and this one doesn't answer within the lookup's own limit.
@@ -535,17 +535,17 @@ fn test_host_calls_wallet_reopens_beside_a_write_still_running() {
 }
 
 /// What a `pay` answering after its limit leaves kept for the wallet to record.
-async fn kept_after_limit(app: Option<[u8; 16]>, answer: MethodOutcome) -> Option<MethodOutcome> {
+async fn kept_after_limit(
+    app: Option<[u8; 16]>,
+    answer: Result<MethodOutcome, MethodError>,
+    first: bool,
+) -> Option<Result<MethodOutcome, MethodError>> {
     use crate::flights::{Flights, Waited};
     let flights = Flights::default();
     let limit = std::time::Duration::from_secs(1);
-    let (answered, pay) = tokio::sync::oneshot::channel::<MethodOutcome>();
-    let pay = async move {
-        pay.await.map_err(|_| MethodError::Unknown {
-            reason: "gone".into(),
-        })
-    };
-    let waited = within(flights.handoff("late-attempt".into(), app, pay, limit, false)).await;
+    let (answered, pay) = tokio::sync::oneshot::channel();
+    let pay = async move { pay.await.unwrap() };
+    let waited = within(flights.handoff("late-attempt".into(), app, pay, limit, first)).await;
     assert!(matches!(waited, Waited::StillRunning));
     let _ = answered.send(answer);
     for _ in 0..100 {
@@ -561,20 +561,29 @@ async fn test_host_calls_late_answer_kept_only_when_definitive_and_readable() {
         proof_json: br#"{"payment":"late-attempt"}"#.to_vec(),
         paid_at_ms: None,
     };
-    assert!(kept_after_limit(wallet, paid()).await.is_some());
-    assert!(kept_after_limit(wallet, MethodOutcome::Failed)
-        .await
-        .is_some());
-    // The host's lookup decides after anything else.
-    assert!(kept_after_limit(wallet, MethodOutcome::Pending)
-        .await
-        .is_none());
+    let refused = || {
+        Err(MethodError::NotSubmitted {
+            reason: "refused".into(),
+        })
+    };
+    let unknown = Err(MethodError::Unknown {
+        reason: "gone".into(),
+    });
+    let kept = async |answer, first| kept_after_limit(wallet, answer, first).await.is_some();
+    assert!(kept(Ok(paid()), true).await);
+    assert!(kept(Ok(MethodOutcome::Failed), true).await);
+    assert!(kept(refused(), true).await);
+    // A repeat's refusal says nothing of the handoff before it. The host's lookup decides
+    // after it, as after anything else.
+    assert!(!kept(refused(), false).await);
+    assert!(!kept(unknown, true).await);
+    assert!(!kept(Ok(MethodOutcome::Pending), true).await);
     let unreadable = MethodOutcome::Paid {
         proof_json: b"not json".to_vec(),
         paid_at_ms: None,
     };
-    assert!(kept_after_limit(wallet, unreadable).await.is_none());
-    assert!(kept_after_limit(None, paid()).await.is_none());
+    assert!(!kept(Ok(unreadable), true).await);
+    assert!(kept_after_limit(None, Ok(paid()), true).await.is_none());
 }
 
 #[tokio::test(start_paused = true)]
@@ -600,7 +609,7 @@ async fn test_host_calls_payments_in_flight_are_shared_by_every_host() {
     ));
     assert!(matches!(
         second.handoff_answer(id, [0; 16]),
-        Some(paykit_sdk::RailOutcome::Pending)
+        Some(Ok(paykit_sdk::RailOutcome::Pending))
     ));
 }
 
@@ -749,7 +758,7 @@ async fn test_host_calls_kept_failed_answer_leaves_the_lookup_to_the_host() {
     let (host, rail) = rail_with_kept(attempt, MethodOutcome::Failed).await;
     *host.lookup.lock().unwrap() = Some(paid_answer(&attempt.to_text()));
     let own = rail.handoff_answer(attempt, WALLET);
-    assert_eq!(own, Some(paykit_sdk::RailOutcome::Failed));
+    assert_eq!(own, Some(Ok(paykit_sdk::RailOutcome::Failed)));
     assert!(matches!(
         within(rail.payment_by(attempt, WALLET)).await,
         Ok(Some(paykit_sdk::RailOutcome::Paid(_)))
@@ -787,7 +796,7 @@ async fn test_host_calls_kept_paid_answer_needs_no_host_lookup() {
     let attempt = AttemptId::from_bytes([12; 16]);
     let (host, rail) = rail_with_kept(attempt, paid_answer(&attempt.to_text())).await;
     let own = rail.handoff_answer(attempt, WALLET);
-    assert!(matches!(own, Some(paykit_sdk::RailOutcome::Paid(_))));
+    assert!(matches!(own, Some(Ok(paykit_sdk::RailOutcome::Paid(_)))));
     assert_eq!(host.lookups.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
@@ -803,7 +812,7 @@ async fn test_host_calls_kept_answer_answers_only_its_own_handoff() {
     let asked = |id: AttemptId, maker: [u8; 16]| rail.handoff_answer(id, maker);
     assert_eq!(
         asked(attempt, WALLET),
-        Some(paykit_sdk::RailOutcome::Failed)
+        Some(Ok(paykit_sdk::RailOutcome::Failed))
     );
     assert_eq!(asked(other, WALLET), None);
     assert_eq!(asked(attempt, [2; 16]), None);
@@ -870,11 +879,11 @@ async fn test_host_calls_repeat_handoff_answers_with_a_kept_paid() {
     assert!(!ran);
     assert!(matches!(
         rail.flights().late(&attempt.to_text()),
-        Some(MethodOutcome::Paid { .. })
+        Some(Ok(MethodOutcome::Paid { .. }))
     ));
     assert!(matches!(
         rail.handoff_answer(attempt, WALLET),
-        Some(paykit_sdk::RailOutcome::Paid(_))
+        Some(Ok(paykit_sdk::RailOutcome::Paid(_)))
     ));
     assert_eq!(host.lookups.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
@@ -935,7 +944,7 @@ async fn test_host_calls_repeat_handoff_of_another_wallet_leaves_the_kept_answer
         assert!(ran);
         assert!(matches!(
             rail.handoff_answer(attempt, WALLET),
-            Some(paykit_sdk::RailOutcome::Paid(_))
+            Some(Ok(paykit_sdk::RailOutcome::Paid(_)))
         ));
     }
 }

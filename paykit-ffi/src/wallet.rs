@@ -1,4 +1,4 @@
-use crate::flights::{AppId, Flights, StillPaying, Wake};
+use crate::flights::{Answer, AppId, Flights, StillPaying, Wake};
 use crate::senders::{Senders, Sent, Turn};
 use crate::{
     fixed, runtime, MethodOutcome, PaymentDecision, PaymentOutcome, PaymentResult, WalletError,
@@ -411,8 +411,8 @@ const SETTLE_RETRY_CAP: Duration = Duration::from_secs(60);
 /// Any outcome this settle computes stays durably recorded in Paykit's local state until the
 /// host reads and acknowledges it (`payment_outcomes` / `acknowledge_payment_outcome`, Paykit
 /// spec 7.2). A kept answer is let go only once the journal holds what it says ([`journaled`])
-/// or the resume let the payment go, past the time the journal keeps it, and a kept `Failed`
-/// also when the attempt is handed off again (a kept `Paid` answers that handoff and stays).
+/// or the resume let the payment go, past the time the journal keeps it, and any but a
+/// kept `Paid` also when the attempt is handed off again (a kept `Paid` answers that handoff and stays).
 /// Until then it stays kept. Returns whether the settle is done. It isn't, and is retried, after
 /// a resume that stopped early, on a lookup or a store write, with or without kept answers, and
 /// while the wallet can't record an answer, as without `paykit_pay`. It is for a payment the
@@ -465,12 +465,12 @@ fn records_no_more(app: &Paykit) -> bool {
 }
 
 /// Whether `entry` holds what the kept `answer` says of its attempt: for a paid one, its proof,
-/// which a payment finished by the user's word lacks; for a failed one, that the attempt no
-/// longer pays. An entry before its handoff holds no answer yet: a restore brought it back, and
+/// which a payment finished by the user's word lacks; for a failed or refused one, that the
+/// attempt no longer pays. An entry before its handoff holds no answer yet: a restore brought it back, and
 /// the resume couldn't look at it (Paykit spec 7.2).
-pub(crate) fn journaled(answer: &MethodOutcome, entry: &PaymentView) -> bool {
+pub(crate) fn journaled(answer: &Answer, entry: &PaymentView) -> bool {
     match answer {
-        MethodOutcome::Paid { .. } => entry.paid_by_method,
+        Ok(MethodOutcome::Paid { .. }) => entry.paid_by_method,
         _ => !matches!(
             entry.stage,
             Stage::Recorded | Stage::Attempted | Stage::Paying

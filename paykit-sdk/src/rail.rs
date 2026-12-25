@@ -770,17 +770,28 @@ pub trait Rail: Send + Sync {
     /// read from its history (Paykit spec 7.2).
     ///
     /// The SDK asks this before any lookup of the attempt. `None` sends the SDK to
-    /// [`Rail::payment_by`], whose answer it reads as history. `Some` is the method's own
+    /// [`Rail::payment_by`], whose answer it reads as history. `Some(Ok(_))` is the method's own
     /// answer: only a `Paid` ends the question; after a `Pending` or a `Failed`, a method that
     /// declares a history ([`RailDeclaration::history`]) is still asked there, for a payment
     /// completed or running since, and the stronger answer stands, `Paid` over `Pending` over
-    /// `Failed` (Paykit spec 7.1, 7.2). A method's own answer to a handoff is definitive even for an attempt
+    /// `Failed` (Paykit spec 7.1, 7.2). `Some(Err(_))` with [`RailError::Refused`] says that the
+    /// method refused the attempt's first handoff, so nothing was and nothing will be submitted:
+    /// it is recorded as [`Rail::pay`]'s own refusal is, with no payment started, and the
+    /// history isn't asked, unless the payment was seen made or running, over which a refusal
+    /// stands no more than a `Failed` does. A method never gives a repeat's refusal here: it
+    /// says nothing of the handoff before it. Any other error is no answer.
+    ///
+    /// A method's own answer to a handoff is definitive even for an attempt
     /// a restore left in doubt, while its history is not when it doesn't survive a restore of
     /// the paying device ([`RailDeclaration::history_survives_restore`]; Dispatch spec 12.4).
     /// The default, `None`, reads every answer as history, so a method that keeps no answer of
     /// its own needs nothing here. A `Rail` that wraps another forwards this too, or the inner
     /// method's own answers read as history.
-    fn handoff_answer(&self, idempotency_key: AttemptId, maker: [u8; 16]) -> Option<RailOutcome> {
+    fn handoff_answer(
+        &self,
+        idempotency_key: AttemptId,
+        maker: [u8; 16],
+    ) -> Option<Result<RailOutcome, RailError>> {
         let _ = (idempotency_key, maker);
         None
     }

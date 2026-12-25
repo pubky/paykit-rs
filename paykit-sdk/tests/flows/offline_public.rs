@@ -1106,6 +1106,23 @@ async fn test_offline_public_restored_kept_failed_answer_reads_pending_history()
     restored_kept_failed_answer(false).await;
 }
 
+/// The method's late refusal of an offline handoff ends it, with no payment started and no
+/// look at its history (Paykit spec 7.2).
+#[tokio::test]
+async fn test_offline_public_late_refusal_ends_the_handoff() {
+    let (world, mut restored, id) = restored_open_attempt_with_history(true).await;
+    world.rail.set_lookup_unavailable(&id, true);
+    world.rail.keep_handoff_refusal(&id);
+    let outcomes = restored.resume_payments().await.unwrap();
+    assert!(
+        matches!(outcomes.as_slice(), [PayOutcome::Failed { attempt_id, .. }] if *attempt_id == id),
+        "{outcomes:?}"
+    );
+    let payment = restored.payments().await.unwrap().remove(0);
+    assert_eq!(payment.stage, Stage::Finished, "{payment:?}");
+    assert!(payment.never_started, "{payment:?}");
+}
+
 /// The method's own `Failed` for a restored offline handoff whose history showed it running,
 /// then no longer lists it: the own answer the running payment already stood over is no
 /// evidence it wasn't made, nor is the history's silence, so the entry stays open and "may be

@@ -124,7 +124,7 @@ async fn settled(wallet: &NativeWallet, app: &AppId) -> TestResult<bool> {
 fn keeps_paid(attempt: &str) -> bool {
     matches!(
         Flights::process().late(attempt),
-        Some(MethodOutcome::Paid { .. })
+        Some(Ok(MethodOutcome::Paid { .. }))
     )
 }
 
@@ -681,7 +681,7 @@ async fn late_failed_by_stage(world: &World) -> TestResult {
     ] {
         let mut entry = entry.clone();
         entry.stage = stage;
-        let recorded = journaled(&MethodOutcome::Failed, &entry);
+        let recorded = journaled(&Ok(MethodOutcome::Failed), &entry);
         assert_eq!(recorded, over, "{stage:?}");
     }
     answer(&account, &attempt).await?;
