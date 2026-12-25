@@ -651,7 +651,7 @@ async fn late_answer_after_restore(world: &World, in_flight: bool) -> TestResult
     else {
         return Err("expected the payment pending past the wallet's wait".into());
     };
-    let flights = crate::flights::Flights::process();
+    let flights = &account.flights;
     flights.set_in_flight(&attempt_id, in_flight);
     let backup = wallet.backup().await?;
     wallet.shutdown().await?;
@@ -813,7 +813,7 @@ async fn late_failed_answer(world: &World, running_history: bool, charged: bool)
     else {
         return Err("expected the payment pending past the wallet's wait".into());
     };
-    let flights = crate::flights::Flights::process();
+    let flights = &account.flights;
     if running_history {
         // Past the in-flight window: the host's own lookup answers, and shows it running.
         flights.set_in_flight(&attempt_id, false);
@@ -946,7 +946,7 @@ async fn late_paid_for_a_closed_maker(world: &World) -> TestResult {
     .await?;
     signer.claim_delivered(&approval.request).await?;
     // The maker's `pay` answers late: paid. Its wallet is closed, so the answer stays kept.
-    let flights = crate::flights::Flights::process();
+    let flights = &account.flights;
     let maker: crate::flights::AppId = crate::fixed(id, "app id")?;
     account.park.store(false, Ordering::SeqCst);
     account.finish.notify_one();

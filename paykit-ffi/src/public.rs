@@ -296,7 +296,9 @@ impl NativeWallet {
     /// Lists a receive queued, each once. In a wallet that runs `swap`, each swap request
     /// waiting for its reply grant gets it first (`specs/swap/spec.md` Section 4.4); one whose
     /// grant can't be written now, or that isn't delivered, waits for the next flush, which
-    /// checks it again.
+    /// checks it again. The requests to one provider go one after the other: beside another
+    /// flush this one waits until that one's were tried. Where a request to the provider was
+    /// waiting when this flush began, it then tries those that still wait.
     ///
     /// A message that isn't delivered, as when its recipient can't be reached, is no error: it
     /// stays queued, and [`NativeWallet::message_delivery`] says so.
