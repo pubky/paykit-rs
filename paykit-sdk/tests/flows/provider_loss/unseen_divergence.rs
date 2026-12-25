@@ -1118,7 +1118,16 @@ async fn test_unseen_divergence_stops_the_users_done() {
         let log = after.w.router.log().split_off(from);
         assert!(!log.iter().any(|line| line.contains("/ops")), "{log:?}");
         confirm(&mut after.wallet, &record).await.unwrap();
-        done(&mut after.wallet).await.unwrap();
+        let resolved = done(&mut after.wallet).await;
+        if period {
+            // The period still needs the signed proof of the attempt.
+            assert!(matches!(
+                resolved.unwrap_err().refusal(),
+                Some(Refusal::RecordHeld(_))
+            ));
+        } else {
+            resolved.unwrap();
+        }
     }
 }
 
