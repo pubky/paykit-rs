@@ -55,7 +55,6 @@ use serde_json::{Map, Value};
 
 use crate::activity::{self, KeptSide, SideTag};
 use crate::allowances::ConsentEntry;
-use crate::hold::RestoreHold;
 use crate::marks::{DropMark, KeyWaitMark, QueuedRequest};
 use crate::notices::KeptNotice;
 use crate::pay::ListAsk;
@@ -111,6 +110,18 @@ pub(crate) struct QueuedAsk {
     pub(crate) queued: Option<QueuedRequest>,
 }
 
+impl QueuedAsk {
+    /// One ask covering `self` and `other`, of one sender from one time: up to the later end,
+    /// with none where either has none.
+    pub(crate) fn covering(mut self, other: Self) -> Self {
+        self.until_ms = self
+            .until_ms
+            .zip(other.until_ms)
+            .map(|(one, more)| one.max(more));
+        self
+    }
+}
+
 /// A `missed` item's mark (`p/mi/<from>`): the time its re-sends ask from, and the
 /// counterparties asked already for it, kept while a record whose counterparty it may still
 /// have to ask is sealed under a scope key the app doesn't hold yet (`resend.rs`).
@@ -120,6 +131,15 @@ pub(crate) struct MissedItemMark {
     pub(crate) from_ms: u64,
     /// In increasing order, each once.
     pub(crate) asked: Vec<[u8; 32]>,
+}
+
+impl MissedItemMark {
+    /// One mark covering `self` and `other`, the same item's on two sides of a restore: only
+    /// a counterparty both asked counts as asked.
+    pub(crate) fn covering(mut self, other: Self) -> Self {
+        self.asked.retain(|sender| other.asked.contains(sender));
+        self
+    }
 }
 
 /// The own app, as the protocol's callbacks need it.
@@ -979,23 +999,8 @@ pub(crate) fn restore_paykit_layer(
     if keys.len() != state.len() {
         return Err("Paykit's local state in the backup repeats a key".into());
     }
-    let before = state
-        .iter()
-        .find(|(key, _)| key.as_slice() == key::RESTORE_HOLD.as_bytes())
-        .map(|(key, value)| state::restored::<RestoreHold>(key, value, &binder))
-        .transpose()
-        .map_err(|_| String::from("the backup's restore hold cannot be read"))?;
-    // The hold identifier the backup's confirmations and approvals for execution are
-    // matched to: one given under an older identifier counted for nothing there, and carries
-    // nothing here.
-    let backup_epoch = state
-        .iter()
-        .find(|(key, _)| key.as_slice() == key::HOLD_EPOCH.as_bytes())
-        .map(|(key, value)| state::restored::<crate::hold::HoldEpoch>(key, value, &binder))
-        .transpose()
-        .map_err(|_| String::from("the backup's hold identifier cannot be read"))?;
-    let mut approvals = std::collections::BTreeSet::new();
-    let mut confirmed_before = std::collections::BTreeSet::new();
+    // The holds of both sides, with the answers the backup's user gave to its own.
+    let holds = crate::hold::RestoredHolds::read(restoring, &binder, &state)?;
     let mut executor_history = std::collections::BTreeMap::new();
     for (key, value) in restoring
         .previous_local_scan(key::EXECUTOR_CHECKPOINTS.as_bytes())
@@ -1390,43 +1395,23 @@ pub(crate) fn restore_paykit_layer(
         bounded.count(&family)?;
         let attempt = match family {
             StateKey::ReplyAsks { .. } | StateKey::DroppedLost { .. } => continue, // Merged and bounded together above.
-            StateKey::RestoreHold => continue, // Validated above before reading its confirmations.
-            StateKey::MissedHold => {
-                state::restored::<crate::hold::MissedHold>(&key, &value, &binder)
-                    .map_err(|_| unread())?;
-                writes.push(LocalWrite::Put { key, value });
-                continue;
-            }
-            StateKey::MissedEndUnknown | StateKey::MissedConsents => {
-                state::restored::<bool>(&key, &value, &binder).map_err(|_| unread())?;
-                writes.push(LocalWrite::Put { key, value });
-                continue;
-            }
-            // A confirmation of an earlier hold cannot also confirm a later restore.
-            StateKey::HoldConfirmed { record, epoch }
-            | StateKey::HoldConfirmedBefore { record, epoch } => {
-                state::restored::<bool>(&key, &value, &binder).map_err(|_| unread())?;
-                if backup_epoch.as_ref().map(crate::hold::HoldEpoch::as_bytes) == Some(&epoch)
-                    && (matches!(family, StateKey::HoldConfirmed { .. })
-                        || !before.as_ref().is_some_and(RestoreHold::in_force))
-                {
-                    confirmed_before.insert(record);
-                }
-                continue;
-            }
-            StateKey::RestoreConsent(_) | StateKey::RestoreApproval(_) => {
-                state::restored::<bool>(&key, &value, &binder).map_err(|_| unread())?;
-                continue;
-            }
-            StateKey::ExecutionApproval { record, hold } => {
-                state::restored::<bool>(&key, &value, &binder).map_err(|_| unread())?;
-                if hold.as_ref() == backup_epoch.as_ref().map(crate::hold::HoldEpoch::as_bytes) {
-                    approvals.insert(record);
-                }
-                continue;
-            }
-            // So do the marks of records not yet listed and of the payer pass owed: this
-            // restore sets its own.
+            // The holds, what they owe and the answers to them were read above, on both sides,
+            // and are written together below.
+            StateKey::RestoreHold
+            | StateKey::HoldEpoch
+            | StateKey::MissedHold
+            | StateKey::MissedEndUnknown
+            | StateKey::MissedConsents
+            | StateKey::MissedItem { .. }
+            | StateKey::Ask { .. }
+            | StateKey::BlockedWidening(_)
+            | StateKey::HoldConfirmed { .. }
+            | StateKey::HoldConfirmedBefore { .. }
+            | StateKey::RestoreConsent(_)
+            | StateKey::RestoreApproval(_)
+            | StateKey::ExecutionApproval { .. } => continue,
+            // The marks of records not yet listed and of the payer pass owed aren't the
+            // backup's to give: this restore sets its own.
             // The certificate last listed under is the backup's own: this restore sets it to
             // the restored one, which its listing covers.
             // A stored entry's note is the client's entry's: the client tells of the entries it
@@ -1435,8 +1420,7 @@ pub(crate) fn restore_paykit_layer(
             // carries, under the same IDs in place or new ones elsewhere, and taking an event
             // again changes nothing: a dropped entry's time is already in its sender's mark,
             // which asks on its own cadence (`marks.rs`).
-            StateKey::HoldEpoch
-            | StateKey::RecordsUnlisted
+            StateKey::RecordsUnlisted
             | StateKey::MissedUnlisted
             | StateKey::PayerPassOwed
             | StateKey::AppRemoved
@@ -1638,22 +1622,12 @@ pub(crate) fn restore_paykit_layer(
                 }
                 continue;
             }
-            StateKey::Ask { .. } => {
-                state::restored::<QueuedAsk>(&key, &value, &binder).map_err(|_| unread())?;
-                writes.push(LocalWrite::Put { key, value });
-                continue;
-            }
             StateKey::Answer { .. } => {
                 state::restored::<QueuedAnswer>(&key, &value, &binder).map_err(|_| {
                     String::from(
                         "Paykit spec 9: a queued resend_request in the backup doesn't verify",
                     )
                 })?;
-                writes.push(LocalWrite::Put { key, value });
-                continue;
-            }
-            StateKey::MissedItem { .. } => {
-                state::restored::<MissedItemMark>(&key, &value, &binder).map_err(|_| unread())?;
                 writes.push(LocalWrite::Put { key, value });
                 continue;
             }
@@ -1820,11 +1794,13 @@ pub(crate) fn restore_paykit_layer(
             StateKey::Consent(record_key) => {
                 // The backup may predate an end: every Allowance on the consent list is
                 // confirmed by the user again before the executor pays under it (Paykit spec
-                // 8.3, "After a restore"). A removal stays for good.
+                // 8.3, "After a restore"), but for a clean restore, which gives back what the
+                // backup's user had confirmed, where that answer stands. A removal stays for
+                // good.
                 let entry =
                     state::restored::<ConsentEntry>(&key, &value, &binder).map_err(|_| unread())?;
                 let again = entry.consent.confirm_again();
-                if again != entry.consent {
+                if again != entry.consent && holds.answers_stand() {
                     writes.push(
                         state::local_put(&key::restore_consent(&record_key), &true)
                             .map_err(|_| unread())?,
@@ -2043,12 +2019,6 @@ pub(crate) fn restore_paykit_layer(
             // times identify the original window. The number of notices remains bounded.
             StateKey::LostOwed { .. } => {
                 state::restored::<crate::marks::LostOwed>(&key, &value, &binder)
-                    .map_err(|_| unread())?;
-                writes.push(LocalWrite::Put { key, value });
-                continue;
-            }
-            StateKey::BlockedWidening(_) => {
-                state::restored::<crate::marks::MissedWidening>(&key, &value, &binder)
                     .map_err(|_| unread())?;
                 writes.push(LocalWrite::Put { key, value });
                 continue;
@@ -2487,32 +2457,7 @@ pub(crate) fn restore_paykit_layer(
     {
         return Err("Paykit's local state in the backup doesn't read".into());
     }
-    let restore_hold = RestoreHold::of(cursor_time_ms, before.as_ref());
-    let epoch = crate::hold::HoldEpoch::new()
-        .map_err(|_| String::from("the restore's hold identifier can't be created"))?;
-    // A carried confirmation holds this restore's identifier, so a later hold ends it.
-    for record in confirmed_before {
-        writes.push(
-            state::local_put(&key::hold_confirmed_before(&record, &epoch), &true)
-                .map_err(|_| String::from("the restored request confirmation cannot be written"))?,
-        );
-    }
-    writes.push(
-        state::local_put(key::HOLD_EPOCH, &epoch)
-            .map_err(|_| String::from("the restore's hold identifier can't be written"))?,
-    );
-    // A carried approval waits for the restore's verdict: a clean one makes it the current
-    // hold's approval, and one that isn't clean drops it, so its Allowance is held until the
-    // user confirms again, as every first grant needs the current hold's approval.
-    for record in approvals {
-        writes.push(
-            state::local_put(&key::restore_approval(&record), &true)
-                .map_err(|_| String::from("the restored approval cannot be written"))?,
-        );
-    }
-    let hold = state::local_put(key::RESTORE_HOLD, &restore_hold)
-        .map_err(|_| String::from("the restore's hold can't be written"))?;
-    writes.push(hold);
+    writes.extend(holds.writes(cursor_time_ms)?);
     // The client's copy of the shared records is empty until they are listed again: until
     // then a record's absence means nothing (`Paykit::records_known`).
     let unlisted = state::local_put(key::RECORDS_UNLISTED, &true)

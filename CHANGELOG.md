@@ -12,6 +12,14 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   to 5). Nothing that existed changes.
 - `swap_fail_payment` answers `swap_resolved` also for a `disputed` reverse swap whose record
   shows its lockup, since the provider may have been paid.
+- A backup restored in place, into the store of the installation it came from,
+  keeps the holds that installation was under, from an earlier restore or from
+  messages it missed. Before, only the backup's were kept, so a request the
+  installation held back could be paid without the question, and a re-send request
+  it still owed was never sent. The hold reaches as far as the later of the two
+  sides', and while the installation had one, the user is asked again about each
+  request it covers and each Allowance, also after a clean restore (Paykit spec
+  7.2).
 
 ## [0.2.0-rc8] - 2026-12-24
 

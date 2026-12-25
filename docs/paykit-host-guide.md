@@ -698,6 +698,13 @@ installation's store is damaged or its kept proof or payment time for an attempt
 disagrees with the backup's so that `Paykit::restore` refuses it, restore into a
 new, empty store instead: that restore reads nothing of the old installation.
 
+It also keeps the holds that installation was under, from an earlier restore or
+from messages it missed, with the re-send requests they still owe. The restored
+app's hold then reaches as far as the later of the two sides', and no answer given
+before the restore counts: each request it covers and each Allowance on the consent
+list waits until the user lets it go on again, also after a clean restore (Paykit
+spec 7.2).
+
 Every restore, in place or into a new store, installs the seen marks the backup
 carries in place of the store's own (Dispatch spec 12.4 "Seen marks"). When some
 were left out, the restore reports `AppEvent::SeenMarksIncomplete` once for each

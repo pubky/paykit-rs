@@ -1934,6 +1934,52 @@ async fn test_allowances_clean_restore_keeps_consent_and_removals() {
     Box::pin(restored_consent(true)).await;
 }
 
+#[tokio::test]
+async fn test_allowances_clean_restore_in_place_of_a_hold_asks_consent_again() {
+    // An executor loses entries of its inbox, so its Allowances wait for the user. A backup
+    // that holds the consent and knows of no loss is then restored in place and is clean:
+    // that answer was given before the restore, so the Allowance still waits. The same backup
+    // restored into a fresh store keeps its consent (Paykit spec 7.2; 8.3, "After a
+    // restore").
+    let w = World::new();
+    let (_shop, _wallet, mut exec, _phone, _, mine) = Box::pin(executed(&w)).await;
+    let backup = exec.backup().await.unwrap();
+    drop(exec);
+    let restore = async |backup: &paykit_sdk::PaykitBackup, storage| {
+        let mut restored = Box::pin(Paykit::restore(
+            w.env(&w.alice, storage),
+            paykit_sdk::PaykitConfig::default(),
+            backup,
+            std::sync::Arc::clone(&w.rail) as std::sync::Arc<dyn paykit_sdk::Rail>,
+            w.timer(),
+        ))
+        .await
+        .unwrap();
+        Box::pin(read_restored_records(&mut restored)).await;
+        assert_eq!(
+            restored.app().restore_held_cursor(),
+            Some(pubky_dispatch_client::app::HeldCursor::Clean)
+        );
+        restored
+    };
+    let storage = crate::common::store();
+    let mut last = Box::pin(restore(&backup, storage.clone())).await;
+    assert!(last.allowance(&mine).await.unwrap().consented);
+    crate::restore_hold::missed(&w);
+    last.receive(None).await.unwrap();
+    assert!(!last.allowance(&mine).await.unwrap().consented);
+    for (storage, consented) in [(storage, false), (crate::common::store(), true)] {
+        let later = crate::common::read_as_far(&backup, &last.backup().await.unwrap());
+        drop(last);
+        last = Box::pin(restore(&later, storage)).await;
+        assert_eq!(
+            Box::pin(consent_entry(&last, &mine)).await,
+            Some(json!({ "held": { "confirm_again": !consented } }))
+        );
+        assert_eq!(last.allowance(&mine).await.unwrap().consented, consented);
+    }
+}
+
 async fn restored_consent(clean: bool) {
     let w = World::new();
     let (_shop, mut wallet, mut exec, _phone, _, mine) = Box::pin(executed(&w)).await;

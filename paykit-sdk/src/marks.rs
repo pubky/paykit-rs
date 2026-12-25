@@ -116,6 +116,30 @@ pub(crate) struct MissedWidening {
     pub(crate) deny: Option<Vec<[u8; 32]>>,
 }
 
+impl MissedWidening {
+    /// One widening covering `self` and `other`, the same item's on two sides of a restore:
+    /// every window either still owes, for every counterparty the list either side read
+    /// holds. Where neither side read a list, both hold the item's one window.
+    pub(crate) fn covering(mut self, other: Self) -> Self {
+        self.deny = match (self.deny.take(), other.deny) {
+            (None, None) => return self,
+            (Some(mut deny), Some(more)) => {
+                deny.extend(more);
+                deny.sort_unstable();
+                deny.dedup();
+                Some(deny)
+            }
+            (one, more) => one.or(more),
+        };
+        for window in other.windows {
+            if !self.windows.contains(&window) {
+                self.windows.push(window);
+            }
+        }
+        self
+    }
+}
+
 /// The first list read after a restore, used if the restore requires a block window.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

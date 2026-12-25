@@ -739,14 +739,22 @@ async fn test_mark_state_callback_asks_reload_restore_and_send() {
             ))
             .await
             .unwrap();
-            assert_eq!(
-                restored
-                    .app()
-                    .protocol_scan("paykit", b"ask/")
-                    .await
-                    .unwrap(),
-                held
-            );
+            // The restored ask goes anew: it names no request signed before the restore.
+            let anew: Vec<_> = held
+                .iter()
+                .map(|(key, value)| {
+                    let mut ask: serde_json::Value = serde_json::from_slice(value).unwrap();
+                    ask["d"]["queued"] = serde_json::Value::Null;
+                    (key.clone(), ask)
+                })
+                .collect();
+            let kept = restored.app().protocol_scan("paykit", b"ask/").await;
+            let kept: Vec<(Vec<u8>, serde_json::Value)> = kept
+                .unwrap()
+                .into_iter()
+                .map(|(key, value)| (key, serde_json::from_slice(&value).unwrap()))
+                .collect();
+            assert_eq!(kept, anew);
             drop(restored);
             wallet.unblock(&w.bob_id()).await.unwrap();
             wallet.receive(None).await.unwrap();

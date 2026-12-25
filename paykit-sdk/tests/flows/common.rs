@@ -207,6 +207,23 @@ pub fn taken_again(backup: &paykit_sdk::PaykitBackup) -> paykit_sdk::PaykitBacku
     paykit_sdk::PaykitBackup::from_bytes(&serde_json::to_vec(&later).unwrap()).unwrap()
 }
 
+/// `backup` as another copy of the app takes it, which read as far as the app `at` is a backup
+/// of and noted nothing on the way: Paykit's state is `backup`'s, the client's is `at`'s.
+/// Restored, over that app or into a fresh store, it is clean: the service's cursor isn't past
+/// its position (Dispatch spec 12.4, "The held cursor").
+pub fn read_as_far(
+    backup: &paykit_sdk::PaykitBackup,
+    at: &paykit_sdk::PaykitBackup,
+) -> paykit_sdk::PaykitBackup {
+    let value = |backup: &paykit_sdk::PaykitBackup| -> serde_json::Value {
+        serde_json::from_slice(&backup.to_bytes().unwrap()).unwrap()
+    };
+    let mut later = value(at);
+    later["layers"] = value(backup)["layers"].take();
+    later["taken_ms"] = (later["taken_ms"].as_u64().unwrap() + 1).into();
+    paykit_sdk::PaykitBackup::from_bytes(&serde_json::to_vec(&later).unwrap()).unwrap()
+}
+
 /// Deliver the first collection page of each bounded read from before a newer directory.
 pub fn delay_listing_pages(signer: &TestSigner, earlier: u64) {
     use pubky_dispatch_client::app::{Protocol, LISTING_PAGES_PER_READ};
