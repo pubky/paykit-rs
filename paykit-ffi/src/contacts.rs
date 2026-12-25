@@ -198,46 +198,44 @@ impl NativeWallet {
             .await
     }
 
-    /// Explicitly keep `peer` on the allow list (`allow.put` with reason `kept`, requires
-    /// `paykit_manage_contacts` / `lists.manage`; Dispatch spec 7). A restored wallet completes
-    /// its required first read before writing (Dispatch spec 12.4).
+    /// Explicitly keep `peer` on the allow list (`allow.put` with reason `kept`; Dispatch spec
+    /// 7). Fails with `NeedsUser` and the code `scope_missing` without `paykit_manage_contacts`
+    /// (Paykit spec 3.1). A restored wallet completes its required first read before writing
+    /// (Dispatch spec 12.4).
     pub async fn keep_peer(&self, peer: Vec<u8>) -> Result<(), WalletError> {
         let identity = fixed(peer, "peer identity")?;
         self.with_wallet(move |app| {
-            Box::pin(async move {
-                app.read_first_after_restore().await?;
-                Ok(app.app_mut().keep_peer(&identity).await?)
-            })
+            Box::pin(async move { Ok(app.manage_contacts().await?.keep_peer(&identity).await?) })
         })
         .await
     }
 
     /// Remove the explicit `kept` admission reason for `peer` (`allow.delete` with reason
-    /// `kept`, requires `paykit_manage_contacts` / `lists.manage`; Dispatch spec 7). Any
-    /// reply grant the peer holds stays until removed with `remove_reply`. A restored wallet
-    /// completes its required first read before writing (Dispatch spec 12.4).
+    /// `kept`; Dispatch spec 7). Any reply grant the peer holds stays until removed with
+    /// `remove_reply`. Needs `paykit_manage_contacts` and completes a restored wallet's first
+    /// read, as `keep_peer` does.
     pub async fn remove_kept_peer(&self, peer: Vec<u8>) -> Result<(), WalletError> {
         let identity = fixed(peer, "peer identity")?;
         self.with_wallet(move |app| {
             Box::pin(async move {
-                app.read_first_after_restore().await?;
-                Ok(app.app_mut().remove_kept_peer(&identity).await?)
+                Ok(app
+                    .manage_contacts()
+                    .await?
+                    .remove_kept_peer(&identity)
+                    .await?)
             })
         })
         .await
     }
 
-    /// Remove the `reply` grant for `peer` (`allow.delete` with reason `reply`, requires
-    /// `paykit_manage_contacts` / `lists.manage`; Dispatch spec 7). Any explicit `kept` reason
-    /// the peer holds stays until removed with `remove_kept_peer`. A restored wallet completes
-    /// its required first read before writing (Dispatch spec 12.4).
+    /// Remove the `reply` grant for `peer` (`allow.delete` with reason `reply`; Dispatch spec
+    /// 7). Any explicit `kept` reason the peer holds stays until removed with
+    /// `remove_kept_peer`. Needs `paykit_manage_contacts` and completes a restored wallet's
+    /// first read, as `keep_peer` does.
     pub async fn remove_reply(&self, peer: Vec<u8>) -> Result<(), WalletError> {
         let identity = fixed(peer, "peer identity")?;
         self.with_wallet(move |app| {
-            Box::pin(async move {
-                app.read_first_after_restore().await?;
-                Ok(app.app_mut().remove_reply(&identity).await?)
-            })
+            Box::pin(async move { Ok(app.manage_contacts().await?.remove_reply(&identity).await?) })
         })
         .await
     }

@@ -54,7 +54,7 @@ use paykit_lib::{
 };
 use pubky_dispatch_client::app::{
     claim_conflict, AppError, ClaimAttempt, ClaimEvidence, ClaimLookup, ClaimOp, ClaimRead,
-    DispatchAnswer, DispatchCopy, IdentityRefresh, Initiator, KeptBatch, KeptBatchDrop,
+    Delivery, DispatchAnswer, DispatchCopy, IdentityRefresh, Initiator, KeptBatch, KeptBatchDrop,
     KeptBatchStatus, LocalWrite, ObligationDeadline, OpBatch, PeerIdentity, RecordContent,
     RecordRead, Refusal as ClientRefusal, SignedMessage, UserConfirmed, REVALIDATION_MS,
 };
@@ -896,6 +896,9 @@ pub(crate) enum Held {
     Client(ClientRefusal),
     /// The own `identity.json` isn't confirmed in the last 60 s (check 4).
     OwnIdentity(Refusal),
+    /// The own `identity.json` removes this app, or names another generation or service than
+    /// the attempt's (checks 5 and 6): this app writes nothing more of the attempt.
+    NoWrite(Refusal),
     /// Any other check.
     Check(Refusal),
 }
@@ -1453,7 +1456,7 @@ fn first_handoff_hold(held: Held) -> FirstHold {
             FirstHold::Fail(attempt_not_now(&refusal))
         }
         Held::Client(refusal) => FirstHold::Return(held_back(refusal)),
-        Held::Check(refusal @ Refusal::NotCurrent(_)) => FirstHold::Return(refusal.into()),
+        Held::NoWrite(refusal) => FirstHold::Return(refusal.into()),
         Held::OwnIdentity(refusal) | Held::Check(refusal) => FirstHold::Fail(refusal),
     }
 }
@@ -1498,7 +1501,7 @@ fn repeat_hold(held: Held, attempt_id: AttemptId) -> Result<PayOutcome> {
         Held::Client(refusal) => Err(held_back(refusal)),
         // A destination refused, an attempt the claim or the identity no longer backs: "may
         // be paid", for a receipt or the user.
-        Held::Check(_) => Ok(PayOutcome::Uncertain { attempt_id }),
+        Held::NoWrite(_) | Held::Check(_) => Ok(PayOutcome::Uncertain { attempt_id }),
     }
 }
 
@@ -1691,7 +1694,6 @@ fn refusal_waits(refusal: &Refusal) -> bool {
         | Refusal::Usage(_)
         | Refusal::MessageTooLarge { .. }
         | Refusal::RecordHeld(_)
-        | Refusal::CertificateRefused(_)
         | Refusal::Blocked { .. }
         | Refusal::Divergent { .. } => false,
     }
@@ -2615,6 +2617,11 @@ fn wait_targets(entry: &JournalEntry) -> Result<Vec<ActivityTarget>> {
 const PAST_HANDOFF_WINDOW: &str =
     "Dispatch spec 10.2: the waiting attempt is past its handoff window";
 
+/// Why nothing is handed off once the app's own certificate has expired by the time it would
+/// go (Paykit spec 7.2 step 1; Dispatch spec 3.2).
+const CERT_EXPIRES_BEFORE_HANDOFF: &str =
+    "Dispatch spec 3.2: the app's certificate expires before the handoff";
+
 /// Whether the payment method still keeps what it keeps for `retention` (`None` for good)
 /// of a handoff journaled at `journaled_at_ms`, at the device clock `now` (Paykit spec 7.2,
 /// "What a payment method declares"): its age counts from the journaling, and the retention
@@ -2955,9 +2962,10 @@ pub(crate) fn own_deadline(deadline: Option<u64>) -> ObligationDeadline {
     }
 }
 
-/// A `private_payment_list_request` asked of a payee's app (`lq/<payee>[/<app>]`, Paykit
-/// spec 8.4): whom it asked, the version it named, and when. The payee and app repeat the
-/// key's, so a restore binds the value to its key.
+/// The last `private_payment_list_request` asked of a payee's app (`lq/<payee>[/<app>]`,
+/// Paykit spec 8.4): whom it asked, the version it named, its `msg_id`, by which the outbox
+/// tells whether it went and when, and when it was asked, by the device clock. The payee and
+/// app repeat the key's, so a restore binds the value to its key.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ListAsk {
@@ -2967,6 +2975,7 @@ pub(crate) struct ListAsk {
     pub(crate) app_id: Option<[u8; 16]>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub(crate) held_version: Option<ListVersion>,
+    pub(crate) msg_id: String,
     pub(crate) asked_at_ms: u64,
 }
 
@@ -3340,9 +3349,10 @@ impl Paykit {
 
     /// What holds back a payment started by `by`, before anything of it is read (Paykit spec
     /// 7.2, 7.3): an alarm, an app that left, a restore's first read or listing still owed, a
-    /// missing scope, reconcile mode and a payer pass a reconcile owes. A payment makes the
-    /// reads owed first. They can write, so with [`Reads::Only`] a preview is refused until they
-    /// are made, as a quote is.
+    /// missing scope, reconcile mode, a payer pass a reconcile owes and an own certificate its
+    /// signer closed ([`Paykit::own_certificate_current`]), which is asked again once the
+    /// payment has read the own `identity.json`. A payment makes the reads owed first. They can
+    /// write, so with [`Reads::Only`] a preview is refused until they are made, as a quote is.
     pub(crate) async fn payment_gates(&mut self, reads: Reads, by: Initiator) -> Result<()> {
         self.refuse_held_back()?;
         self.refresh_own()?;
@@ -3358,6 +3368,7 @@ impl Paykit {
         self.app
             .may_attempt(by == Initiator::Automatic)
             .map_err(may_not_attempt)?;
+        self.own_certificate_current()?;
         self.refuse_while_payer_pass_owed().await
     }
 
@@ -4304,6 +4315,20 @@ impl Paykit {
         // The proof carries the amount: any number of leading zeros goes here, for the reason
         // [`Paykit::unrequested_destination`] bounds the asset.
         payment.amount.value = Decimal::from_scaled(payment.amount.value.scaled());
+        // Lives as long as the payment, which then doesn't look the payee up twice.
+        let mut _judging = None;
+        // The payee's newer list, or their withdrawal of it, may wait to be judged. Nothing
+        // that waits changes what a public endpoint is paid (Paykit spec 8.1, "Messages not
+        // judged yet").
+        if matches!(payment.options.mode, PaymentMode::Private) {
+            self.payment_gates(Reads::Writing, Initiator::User).await?;
+            while let Some(judging) =
+                on_heap(|| self.judges_first(&payment.payee, false, None, &payment.options)).await?
+            {
+                _judging = Some(judging);
+                on_heap(|| self.judge_before_payment()).await?;
+            }
+        }
         let mut options = payment.options;
         let Chosen {
             destination,
@@ -7319,11 +7344,10 @@ impl Paykit {
     /// app of the payee's with no list held that counts, naming the pair `installed` holds of
     /// it if any, or one request naming no app when none is held. An app in `paused`, whose
     /// record is paused, is never asked, and while one is, no request names no app (Paykit
-    /// spec 8.4, wire 4.14). A request already asked of the same app at the same held version is
-    /// outstanding, and not asked again, until a day has passed: the payee can't be forced to
-    /// answer, and a request it dropped is asked once more after that, so a payer waits at
-    /// most a day for one more chance. The request is queued before its mark is kept: a crash
-    /// between the two asks again, rather than never.
+    /// spec 8.4, wire 4.14). No app is asked while a request to it is outstanding
+    /// ([`Paykit::list_ask_outstanding`]). A request is queued with its mark in one commit.
+    /// After a provider loss it stays queued until a list can count as from after the loss
+    /// ([`crate::loss::list_request_waits`]).
     // Each list held, installed, other and paused is a separate input the asks are judged
     // on; bundling them would hide which one a caller leaves out.
     #[allow(clippy::too_many_arguments)]
@@ -7354,19 +7378,13 @@ impl Paykit {
                 .chain(others.iter().map(|app| (Some(*app), held_of(*app))))
                 .collect(),
         };
-        let now = self.now();
         let mut due = Vec::with_capacity(asks.len());
         for (app_id, held_version) in asks {
             let mark = key::list_ask(payee, app_id.as_ref());
             // Read bound to its key: a mark naming another payee or app than its key is a
             // corrupt store (`state::Stored`).
             if let Some(asked) = self.local_get::<ListAsk>(&mark).await? {
-                // A mark ahead of the clock (restored, or the clock set back) is due, as a
-                // lists read is: it never holds the next request back for longer than a day.
-                if asked.held_version == held_version
-                    && asked.asked_at_ms <= now
-                    && now - asked.asked_at_ms < DAY_MS
-                {
+                if self.list_ask_outstanding(&asked, held_version).await? {
                     continue;
                 }
             }
@@ -7405,20 +7423,20 @@ impl Paykit {
                     None,
                 )?,
             )?;
-            let msg_id = self
-                .app
-                .queue_signed_with(crate::protocol::BACKUP_NAME, signed, &[kept])
-                .await?;
-            self.local_put(
+            let asked = state::local_put(
                 &mark,
                 &ListAsk {
                     payee: *payee,
                     app_id,
                     held_version,
-                    asked_at_ms: now,
+                    msg_id: signed.msg_id().to_owned(),
+                    asked_at_ms: self.now(),
                 },
-            )
-            .await?;
+            )?;
+            let msg_id = self
+                .app
+                .queue_signed_with(crate::protocol::BACKUP_NAME, signed, &[kept, asked])
+                .await?;
             // Queued, the request goes at the next flush if this one fails: the refusal still
             // tells the user the app waits for the payee.
             if let Err(error) = self.send_message(&msg_id).await {
@@ -7426,6 +7444,38 @@ impl Paykit {
             }
         }
         Ok(())
+    }
+
+    /// Whether the request `asked` tells of is outstanding, so its app isn't asked again, now
+    /// naming `held_version` (Paykit spec 8.4, "No usable list"). While it is queued it is,
+    /// whichever version it names. After that it is until a day has passed since it was asked,
+    /// for the version it named: the payee can't be forced to answer, and may have dropped it.
+    /// One that went before a provider loss isn't: its answer may have been lost with the
+    /// service.
+    ///
+    /// The day is the device clock's at both ends. What went before the loss is told by the
+    /// time the payee's service accepted it at, which may be behind the own service's by the
+    /// clock tolerance. A request the outbox doesn't know, as after a restore, goes by when it
+    /// was asked: a wrong device clock then costs one more request, or the rest of the day.
+    async fn list_ask_outstanding(
+        &self,
+        asked: &ListAsk,
+        held_version: Option<ListVersion>,
+    ) -> Result<bool> {
+        let went_ms = match self.app.delivery(&asked.msg_id).await? {
+            Some(Delivery::Queued { .. } | Delivery::Kept { .. }) => return Ok(true),
+            Some(Delivery::Accepted { accepted_at_ms }) => accepted_at_ms,
+            _ => asked.asked_at_ms,
+        };
+        let after_loss = self
+            .lists_asked_from_ms()
+            .await?
+            .is_some_and(|from_ms| went_ms.saturating_add(CLOCK_TOLERANCE_MS) >= from_ms);
+        // A mark ahead of the clock (restored, or the clock set back) is due, as a lists read
+        // is: it never holds the next request back for longer than a day.
+        let since_ms = self.now().checked_sub(asked.asked_at_ms);
+        let today = since_ms.is_some_and(|since_ms| since_ms < DAY_MS);
+        Ok(after_loss && asked.held_version == held_version && today)
     }
 
     /// The transfer check (Paykit spec 7.2 step 1): the method transfers exactly the amount
@@ -7776,8 +7826,10 @@ impl Paykit {
         // that is 60 s ago. After the reads above and before any write: what follows builds
         // the batch from this app's own store.
         self.own_identity_confirmed(false).await??;
-        // Either read may have shown this app removed, or renewed its certificate.
+        // Either read may have shown this app removed, renewed its certificate, or closed the
+        // one it holds. Every attempt passes here, before its batch is built.
         self.refresh_own()?;
+        self.own_certificate_current()?;
         if let Some(under) = &allowance {
             conditions.push(under.grant());
         }
@@ -8117,6 +8169,10 @@ impl Paykit {
     ///
     /// While the own `identity.json` can't be confirmed, or the method doesn't answer, no
     /// record is read and the attempt goes on waiting, for the next call or resume to end.
+    ///
+    /// Before that view, a payment of a request or a Billing Period the user started judges
+    /// what waits of the payee's, which may be their cancellation (Paykit spec 8.1, "Messages
+    /// not judged yet").
     pub(crate) async fn end_wait(&mut self, mut entry: JournalEntry) -> Result<PayOutcome> {
         let attempt_id = entry.attempt()?;
         let by = if entry.user_started {
@@ -8127,6 +8183,30 @@ impl Paykit {
         self.app
             .may_attempt(by == Initiator::Automatic)
             .map_err(may_not_attempt)?;
+        // Lives until the pay gate has judged the payee, which then doesn't look them up twice.
+        let mut judging = None;
+        if entry.user_started && entry.request_hash.is_some() {
+            let carrier = entry.kept_carrier(&self.identity())?;
+            let confirmed = entry
+                .staged_identity_confirmed()?
+                .map(|version| Confirmation::of(UserConfirmed::new(), version));
+            while let Some(judged) =
+                on_heap(|| self.judges_before_handoff(&entry.payee, &carrier, confirmed)).await?
+            {
+                judging = Some(judged);
+                on_heap(|| self.judge_before_payment()).await?;
+            }
+            if judging.is_some() {
+                // What the read applied may have ended this attempt.
+                entry = self
+                    .journal_entry(&attempt_id)
+                    .await?
+                    .ok_or(Refusal::NotFound)?;
+                if let Some(answer) = staged_answer(&entry)? {
+                    return Ok(answer);
+                }
+            }
+        }
         let read_wall_ms = self.now();
         let read_instant = web_time::Instant::now();
         let Some(claim_read) = self.read_claim(&entry.obligation).await? else {
@@ -8218,6 +8298,7 @@ impl Paykit {
                     }
                 }
             };
+        drop(judging);
         match on_heap(|| self.method_answers_wait(&entry, &claim, earlier)).await? {
             Some(WaitStop::Ended(refusal)) => {
                 return on_heap(|| self.fail_attempt(&mut entry, refusal)).await
@@ -9649,7 +9730,8 @@ impl Paykit {
         if let Some(proof) = proof {
             if let PaidProof::New(proof) = proof {
                 let proof = self.own_copy(proof)?;
-                if activity::names_details_not_held(&record, &proof) {
+                // Only a proof the record stores needs its details there.
+                if record.proof.is_none() && activity::names_details_not_held(&record, &proof) {
                     let details = entry
                         .selected_period_details(&self.identity())?
                         .ok_or_else(PaykitError::corrupt)?;
@@ -9662,7 +9744,8 @@ impl Paykit {
             }
             if entry.billing_period.is_some() {
                 // The claim can expire. The payer must then be able to bind the
-                // period at this key and find the proof of the payment just recorded.
+                // period at this key and find the proof of the payment just recorded, or
+                // the one of another payment of the period, which stays in its place.
                 let value = record.to_json()?;
                 let bound = crate::records::bind_activity(
                     &value,
@@ -9672,11 +9755,12 @@ impl Paykit {
                     &key,
                     |target| self.app.record_key(target).ok(),
                 );
-                if !bound
-                    .as_ref()
-                    .and_then(|r| r.proof.as_ref())
-                    .is_some_and(|stored| stored.hash() == proof.hash())
-                {
+                let attempt = entry.attempt()?;
+                if !bound.as_ref().is_some_and(|bound| {
+                    let stored = bound.proof.as_ref().map(StoredMessage::hash);
+                    stored == Some(proof.hash())
+                        || activity::holds_proof_of_another_attempt(bound, attempt)
+                }) {
                     return Ok(OutcomeRecord::Held);
                 }
                 if !changed && matches!(proof, PaidProof::Original(_)) {
@@ -9858,7 +9942,11 @@ impl Paykit {
         ))
     }
 
-    /// The proof (Paykit spec 7.2 step 4, Paykit wire 4.10), signed for the outcome's batch.
+    /// The proof (Paykit spec 7.2 step 4, Paykit wire 4.10), signed for the outcome's batch. A
+    /// Billing Period's record that holds a proof of this attempt already supplies it, or, where
+    /// that proof says otherwise than the journal, `None`: the outcome waits. A proof of another
+    /// attempt there is another payment's, and this one's is signed and sent as well, as for a
+    /// one-time request (Paykit spec 6, "One message per role").
     async fn outcome_proof(
         &self,
         entry: &JournalEntry,
@@ -9866,18 +9954,20 @@ impl Paykit {
     ) -> Result<Option<PaidProof>> {
         let (proof, refs) = self.payment_proof_fields(entry)?;
         if entry.billing_period.is_some() {
-            if let Some(record) = self.held_activity(target).await? {
-                if let Some(original) = record.proof {
-                    let matches = matches_paid_proof(
-                        &original,
-                        self.identity(),
-                        self.app_id(),
-                        entry.payee,
-                        &refs,
-                        &proof,
-                    );
-                    return Ok(matches.then(|| PaidProof::Original(Box::new(original))));
-                }
+            let held = self.held_activity(target).await?;
+            let own = held.filter(|record| {
+                !activity::holds_proof_of_another_attempt(record, proof.attempt_id)
+            });
+            if let Some(original) = own.and_then(|record| record.proof) {
+                let matches = matches_paid_proof(
+                    &original,
+                    self.identity(),
+                    self.app_id(),
+                    entry.payee,
+                    &refs,
+                    &proof,
+                );
+                return Ok(matches.then(|| PaidProof::Original(Box::new(original))));
             }
         }
         let body = proof.to_body(refs.len())?;
@@ -12685,10 +12775,7 @@ impl Paykit {
 
     /// Whether a repeat made now completes, at the method's longest, before its attempt is
     /// orphaned (Dispatch spec 10.2): `now + longest_completion_ms < opened_at + orphan_after`,
-    /// on the service clock. Service time now is taken late: the latest of the highest
-    /// service time verified, the device clock plus the clock tolerance, and the service
-    /// time verified at the claim read plus the monotonic time since (`read_at`), which a
-    /// device clock set back meanwhile can't shorten. Past it another
+    /// on the service clock ([`Paykit::service_time_at_handoff`]). Past it another
     /// own app may soon resolve the attempt, `unknown` or `failed` with the user's
     /// confirmation (rows 5 and 6), while the repeat's payment could still run, so it isn't
     /// made, and the attempt stays "may be paid" as past the idempotency retention.
@@ -12703,32 +12790,35 @@ impl Paykit {
         orphan_after_s: u64,
         longest_completion_ms: u64,
     ) -> bool {
-        let (read_service_ms, read_instant) = read_at;
-        let since_read = u64::try_from(read_instant.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let service_now = self
-            .service_time()
-            .unwrap_or(0)
-            .max(now.saturating_add(CLOCK_TOLERANCE_MS))
-            .max(read_service_ms.saturating_add(since_read));
+        let service_now = self.service_time_at_handoff(now, Some(read_at));
         let orphaned_at = opened_at_ms.saturating_add(orphan_after_s.saturating_mul(1000));
         service_now.saturating_add(longest_completion_ms) < orphaned_at
     }
 
-    /// Whether the app's own certificate has expired by the service time a handoff goes at
-    /// now: the highest of the service time verified, the device clock `now` and the claim's
-    /// read at `read_at` plus what has passed since, each with the clock tolerance (Paykit
-    /// spec 7.2 step 1, Dispatch spec 3.2).
-    fn cert_expires_at_handoff(&self, now: u64, read_at: (u64, web_time::Instant)) -> bool {
-        let (read_service_ms, read_instant) = read_at;
-        let since_read = u64::try_from(read_instant.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let service_now = self
-            .service_time()
+    /// The service time a handoff goes at now, taken late: the highest of the service time
+    /// verified, the device clock `now` plus the clock tolerance, and, on a claim read at
+    /// `read_at`, that read's service time plus the monotonic time since, which a device clock
+    /// set back meanwhile can't shorten. A handoff without the Dispatch has no such read
+    /// (Paykit spec 8.4, "Without the dispatch").
+    fn service_time_at_handoff(&self, now: u64, read_at: Option<(u64, web_time::Instant)>) -> u64 {
+        let read_ms = read_at.map_or(0, |(service_ms, read)| {
+            let since_read = u64::try_from(read.elapsed().as_millis()).unwrap_or(u64::MAX);
+            service_ms.saturating_add(since_read)
+        });
+        self.service_time()
             .unwrap_or(0)
             .max(now.saturating_add(CLOCK_TOLERANCE_MS))
-            .max(read_service_ms.saturating_add(since_read));
-        self.app
-            .cert()
-            .expired_at(service_now.saturating_add(CLOCK_TOLERANCE_MS))
+            .max(read_ms)
+    }
+
+    /// Whether the app's own certificate has expired by the service time a handoff goes at
+    /// now ([`Paykit::service_time_at_handoff`]), with the clock tolerance (Paykit spec 7.2
+    /// step 1, "Handoff window"; Dispatch spec 3.2).
+    fn cert_expires_at_handoff(&self, now: u64, read_at: Option<(u64, web_time::Instant)>) -> bool {
+        self.app.cert().expired_at(
+            self.service_time_at_handoff(now, read_at)
+                .saturating_add(CLOCK_TOLERANCE_MS),
+        )
     }
 
     /// A first handoff's attempt is still within the pre-handoff budget
@@ -12886,7 +12976,7 @@ impl Paykit {
                     opened_at_ms,
                     orphan_after_s,
                     longest_completion_ms,
-                ) || self.cert_expires_at_handoff(now, read_at)
+                ) || self.cert_expires_at_handoff(now, Some(read_at))
                 {
                     return Ok(FinalCheck::Lapsed);
                 }
@@ -12910,11 +13000,9 @@ impl Paykit {
                             crate::HeldForUserReason::AttemptCheck(PAST_HANDOFF_WINDOW),
                         )));
                     }
-                    if self.cert_expires_at_handoff(now, read_at) {
+                    if self.cert_expires_at_handoff(now, Some(read_at)) {
                         return Ok(FinalCheck::Refused(Refusal::HeldForUser(
-                            crate::HeldForUserReason::AttemptCheck(
-                                "Dispatch spec 3.2: the app's certificate expires before funding",
-                            ),
+                            crate::HeldForUserReason::AttemptCheck(CERT_EXPIRES_BEFORE_HANDOFF),
                         )));
                     }
                 }
@@ -12970,10 +13058,15 @@ impl Paykit {
         };
         // An alarm or a pause raised during any await holds the payment back (Dispatch spec
         // 3.6, 10.1).
-        let clear_but_the_copy = may_attempt
-            && destination
-            && own_fresh
-            && self.own_identity_authorizes(entry, now).is_ok();
+        let authorized = match self.own_identity_authorizes(entry) {
+            Ok(()) => true,
+            // A first handoff submitted nothing: its attempt ends, as at the pay gate.
+            Err(Held::Check(refusal)) if matches!(kind, Handoff::First { .. }) => {
+                return Ok(FinalCheck::Refused(refusal));
+            }
+            Err(_) => false,
+        };
+        let clear_but_the_copy = may_attempt && destination && own_fresh && authorized;
         Ok(if !clear_but_the_copy {
             FinalCheck::Hold
         } else if self.payee_source_current(&carrier, payee, by, confirmed, now) {
@@ -13029,14 +13122,15 @@ impl Paykit {
     ///    `identity.json`, for the initiator (Paykit spec 4, 7.2; Dispatch spec 4.3);
     /// 4. the own `identity.json` is confirmed in the last 60 s, read again first with
     ///    `refresh`, judged on the clock after the read (Paykit spec 4);
-    /// 5. that copy lists this app, not removed, with the certificate it holds counting now
-    ///    (Paykit spec 4, Dispatch spec 3.2);
+    /// 5. that copy lists this app, not removed, and the certificate it holds is current now
+    ///    ([`Paykit::own_certificate_current`]);
     /// 6. that copy names the generation the attempt was written at, and the service whose
     ///    key signed the attempt's transition proof (Paykit spec 4, "Fresh before paying";
     ///    Dispatch spec 12.5, 12.6).
     ///
     /// `Err` inside holds the first refusal, as [`Held::Client`] for 1, [`Held::OwnIdentity`]
-    /// for 4, and [`Refusal::NotCurrent`] for 5 and 6.
+    /// for 4, and [`Refusal::NotCurrent`] for 5 and 6, as [`Held::NoWrite`] for 6 and for a
+    /// removed app.
     pub(crate) async fn pay_gate(
         &mut self,
         entry: &mut JournalEntry,
@@ -13096,35 +13190,46 @@ impl Paykit {
         if let Err(refusal) = self.current_rate_details(entry, &doc)? {
             return Ok(Err(Held::Check(refusal)));
         }
-        if let Err(why) = self.own_identity_authorizes(entry, self.now()) {
-            return Ok(Err(Held::Check(Refusal::NotCurrent(why))));
+        if let Err(held) = self.own_identity_authorizes(entry) {
+            return Ok(Err(held));
         }
         Ok(Ok(doc))
     }
 
-    fn own_identity_lists_app(&self, now: u64) -> std::result::Result<(), String> {
+    /// The certificate this app holds makes it current now by the own `identity.json` held:
+    /// listed there, or in a renewal still open (Paykit spec 4; Dispatch wire 3.8, "Current
+    /// now"). No clock is asked: one its signer closed, as a reduction does at once, is
+    /// current nowhere, and its `until` dates only the messages accepted before (Dispatch spec
+    /// 3.2). An app holds such a certificate while it leaves the renewal that closed it, whose
+    /// certificate fails Paykit's checks (Paykit spec 3.2).
+    fn own_certificate_current(&self) -> std::result::Result<(), Refusal> {
         let doc = self.app.own_identity();
-        let me = self.app_id();
-        let cert = self.app.cert().hash();
-        if doc.lists_removed(&me)
-            || doc.listed_cert(&me).is_none()
-            || !doc.counts_at(&me, &cert, now)
-        {
-            return Err(
-                "Paykit spec 4: the own identity.json doesn't list this app with its certificate"
-                    .into(),
-            );
+        if doc.current_now(&self.app_id(), &self.app.cert().hash()) {
+            return Ok(());
         }
-        Ok(())
+        Err(Refusal::NotCurrent(
+            "Paykit spec 4: the own identity.json doesn't list this app with its certificate"
+                .into(),
+        ))
     }
 
     /// Checks 5 and 6 of [`Paykit::pay_gate`], on the own `identity.json` held.
-    fn own_identity_authorizes(
-        &self,
-        entry: &JournalEntry,
-        now: u64,
-    ) -> std::result::Result<(), String> {
-        self.own_identity_lists_app(now)?;
+    fn own_identity_authorizes(&self, entry: &JournalEntry) -> std::result::Result<(), Held> {
+        // Check 6 first: an attempt of another generation or service is left alone whatever
+        // became of the certificate.
+        self.attempt_served_here(entry)
+            .map_err(|why| Held::NoWrite(Refusal::NotCurrent(why)))?;
+        self.own_certificate_current().map_err(|refusal| {
+            if self.app_removed() {
+                Held::NoWrite(refusal)
+            } else {
+                Held::Check(refusal)
+            }
+        })
+    }
+
+    /// Check 6 of [`Paykit::pay_gate`], on the own `identity.json` held.
+    fn attempt_served_here(&self, entry: &JournalEntry) -> std::result::Result<(), String> {
         let doc = self.app.own_identity();
         let Some(signed) = &entry.attempt_proof else {
             return Err("Paykit spec 4: the attempt's proof isn't kept".into());
@@ -14812,6 +14917,7 @@ mod tests {
             payee: [3; 32],
             app_id: None,
             held_version: None,
+            msg_id: "123e4567-e89b-42d3-a456-426614174000".into(),
             asked_at_ms: 7,
         })
         .unwrap()
@@ -14856,6 +14962,7 @@ mod tests {
                 payee: [3; 32],
                 app_id,
                 held_version,
+                msg_id: "123e4567-e89b-42d3-a456-426614174000".into(),
                 asked_at_ms: 7,
             };
             let bytes = serde_json::to_vec(&value).unwrap();
@@ -14864,6 +14971,7 @@ mod tests {
             for (member, duplicate) in [
                 ("app_id", "null"),
                 ("held_version", "null"),
+                ("msg_id", "\"\""),
                 ("asked_at_ms", "7"),
             ] {
                 let twice = raw.replacen("{", &format!("{{\"{member}\":{duplicate},"), 1);
@@ -14873,13 +14981,14 @@ mod tests {
         for (member, bad) in [
             ("app_id", serde_json::json!("not-an-array")),
             ("held_version", serde_json::json!(-1)),
+            ("msg_id", serde_json::Value::Null),
             ("asked_at_ms", serde_json::Value::Null),
         ] {
             let mut value = discovery_ask();
             value[member] = bad;
             assert!(serde_json::from_value::<ListAsk>(value).is_err());
         }
-        for member in ["payee", "asked_at_ms"] {
+        for member in ["payee", "msg_id", "asked_at_ms"] {
             let mut value = discovery_ask();
             value.as_object_mut().unwrap().remove(member).unwrap();
             assert!(serde_json::from_value::<ListAsk>(value).is_err());
@@ -15590,6 +15699,90 @@ mod judged_plan_tests {
             "{ended:?}"
         );
         assert_eq!(stage, Stage::Finished);
+    }
+
+    /// The payment whose wallet reads, once `Paying` is journaled, a renewal Paykit refuses
+    /// that closes the certificate it holds (Dispatch spec 3.2), with the identity `moved` to
+    /// the next generation or not.
+    async fn closed_while_paying(moved: bool) -> Paying {
+        use pubky_dispatch_client::testing::{issue_cert, AppSpec};
+        use pubky_dispatch_core::records::{Inbox, ListedApp, RenewedCert, ServiceKeyEntry};
+        let mut p = Box::pin(Paying::new()).await;
+        assert_eq!(p.fence().await, FinalCheck::Pay);
+        let (alice, now) = (&p.r.w.alice, p.r.w.clock.now_ms());
+        let (app_id, held) = (p.r.wallet.app_id(), p.r.wallet.app.cert().hash());
+        let mut scopes = AppScopes::new().pay().build().unwrap();
+        scopes.permissions.pop().unwrap();
+        let names: Vec<&str> = scopes.scopes.iter().map(String::as_str).collect();
+        let spec = AppSpec::new(&names).with_permissions(&scopes.permissions);
+        let keys = alice.identity().app_keys("wallet");
+        let renewed = issue_cert(alice.identity().key(), &keys, &spec, now).unwrap();
+        let stored = OpKind::CertPut {
+            target_app_id: app_id,
+            cert: renewed.signed().clone(),
+        };
+        alice.dispatch().signer_op(stored).unwrap();
+        let closing = |body: &mut pubky_dispatch_core::records::IdentityBody| {
+            body.apps.retain(|listed| listed.app_id != app_id);
+            let cert = renewed.hash();
+            body.apps.push(ListedApp { app_id, cert });
+            body.renewed.push(RenewedCert {
+                app_id,
+                cert: held,
+                until: Some(now + CLOCK_TOLERANCE_MS),
+            });
+            if moved {
+                body.service_keys.push(ServiceKeyEntry {
+                    generation: body.generation,
+                    key: body.inbox.service_key,
+                });
+                body.generation += 1;
+                let service = alice.dispatch().change_key_into([74; 32]);
+                body.inbox = Inbox::new(alice.origin(), service.service_key());
+            }
+        };
+        alice.sign_next(closing).unwrap();
+        p.r.wallet.app.refresh_identity().await.unwrap();
+        assert_eq!(p.r.wallet.app.cert().hash(), held);
+        p
+    }
+
+    #[tokio::test]
+    async fn test_pay_period_certificate_closed_at_the_last_check_fails_the_attempt() {
+        // The method isn't called, and the attempt is written `failed` (Paykit spec 4, 7.2
+        // step 1).
+        let mut p = Box::pin(closed_while_paying(false)).await;
+        let stopped = p.fence().await;
+        assert!(
+            matches!(stopped, FinalCheck::Refused(Refusal::NotCurrent(_))),
+            "{stopped:?}"
+        );
+        let (ended, stage) = p.end(stopped).await;
+        assert!(
+            matches!(&ended, Err(PaykitError::Refused(Refusal::AttemptFailed(why)))
+                if matches!(**why, Refusal::NotCurrent(_))),
+            "{ended:?}"
+        );
+        assert_eq!(stage, Stage::Finished);
+    }
+
+    #[tokio::test]
+    async fn test_pay_period_certificate_closed_as_the_identity_moved_leaves_the_attempt() {
+        // The attempt is of the earlier generation, so nothing is written over it, whatever
+        // became of the certificate (Paykit spec 4; Dispatch spec 12.5).
+        let mut p = Box::pin(closed_while_paying(true)).await;
+        assert!(matches!(
+            p.r.wallet.own_identity_authorizes(&p.entry),
+            Err(Held::NoWrite(Refusal::NotCurrent(_)))
+        ));
+        let stopped = p.fence().await;
+        assert_eq!(stopped, FinalCheck::Hold);
+        let (ended, stage) = p.end(stopped).await;
+        assert!(
+            !matches!(&ended, Err(PaykitError::Refused(Refusal::AttemptFailed(_)))),
+            "{ended:?}"
+        );
+        assert_ne!(stage, Stage::Finished);
     }
 
     #[tokio::test]

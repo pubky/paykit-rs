@@ -81,8 +81,8 @@ pub enum WalletError {
     /// The user must see this and decide. A held, blocked, may-be-paid, transfer or rate
     /// refusal is confirmed by passing the same `failure.refusal` back in
     /// `PaymentOptions.confirmed_refusals`, and an `attempt_failed` one by passing its
-    /// `attempted_failure()`; every other code names the call that answers it (the host
-    /// guide's "Wallet errors" table).
+    /// `attempted_failure()`; every other code names the call or option that answers it (the
+    /// host guide's "Wallet errors" table).
     #[error("needs the user: {}", failure.code)]
     NeedsUser {
         /// What failed and the refusal to show.
@@ -543,7 +543,6 @@ pub(crate) fn refusal_category(kind: &crate::RefusalKind) -> (Category, &'static
         // It reads again or is written again, or, with its payment history lost to a delete,
         // holds that obligation for good; the refusal doesn't say which yet.
         K::RecordHeld => (NeedsUser, "record_held"),
-        K::CertificateRefused => (Recovery, "certificate_refused"),
     }
 }
 

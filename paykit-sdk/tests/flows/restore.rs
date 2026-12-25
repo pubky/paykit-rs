@@ -2360,14 +2360,7 @@ async fn test_restore_certificate_paykit_refuses_writes_nothing() {
     let target = store();
     let fault = Arc::new(FaultStore::new(Arc::clone(&target), Fault::None));
     let error = refused_restore(&w, refused, Arc::clone(&fault) as Arc<dyn StateStore>).await;
-    assert!(
-        matches!(
-            &error,
-            paykit_sdk::PaykitError::Client(pubky_dispatch_client::app::AppError::InvalidData(why))
-                if why.contains("the backup's certificate")
-        ),
-        "{error:?}"
-    );
+    assert!(crate::certificate::is_cert_refused(&error), "{error:?}");
     // Refused before the restore's commit: nothing is written.
     assert_eq!(fault.commits(), 0);
     nothing_restored(&w, target, app_id).await;
@@ -3112,6 +3105,7 @@ async fn test_restore_layer_state_that_doesnt_verify_or_read_writes_nothing() {
             "payee": pubky_dispatch_core::enc::b64(&payee),
             "app_id": null,
             "held_version": null,
+            "msg_id": uuid,
             "asked_at_ms": 1,
         })
     };

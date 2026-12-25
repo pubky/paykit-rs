@@ -56,7 +56,7 @@
 use paykit_lib::periods::PeriodRef;
 use paykit_lib::records::StoredMessage;
 use pubky_dispatch_client::app::{
-    LocalView, LocalWrite, ProviderLoss, ReceiveContext, StoreFailure, UserConfirmed,
+    DeliveryView, LocalView, LocalWrite, ProviderLoss, ReceiveContext, StoreFailure, UserConfirmed,
     LOSS_WINDOW_MS,
 };
 use pubky_dispatch_core::chain::TransitionProof;
@@ -139,6 +139,14 @@ impl LossBoundary {
             return None;
         }
         self.uncertain_until_ms.checked_add(CLOCK_TOLERANCE_MS)
+    }
+
+    /// From which service time a list asked of a payee can count as from after the loss: the
+    /// loss bound ([`LossBoundary::bound_ms`]) plus the clock tolerance once more, as the payee
+    /// dates the list by its own clock (Paykit spec 8.4, "No usable list"). `None` while the
+    /// bound is unknown.
+    fn lists_asked_from_ms(&self) -> Option<u64> {
+        self.bound_ms()?.checked_add(CLOCK_TOLERANCE_MS)
     }
 
     /// The boundary an app added after a provider loss takes (Paykit spec 7.3): one at
@@ -591,6 +599,23 @@ fn first_generation_after(recorded: Option<u64>, lost: Option<u64>) -> Option<u6
     recorded.max(lost.map(|lost| lost.saturating_add(1)))
 }
 
+/// Whether a `private_payment_list_request` waits, queued, for the end of a provider loss this
+/// app knows of (Paykit spec 8.4, "No usable list"): the list that answered it now would be
+/// from before the loss too ([`ListsBeforeLoss`]), and a payee sends only one on the payer's
+/// word. It waits too while the app doesn't know the loss's window. Only a service time the app
+/// verified ends the wait: one aged by the device clock is early if that clock jumps ahead.
+pub(crate) fn list_request_waits(delivery: &DeliveryView<'_>) -> Result<bool> {
+    let recorded = state::delivery_get::<u64>(delivery, key::LOSS_RECORDED)?;
+    let Some(start) = first_generation_after(recorded, delivery.recovery_from()) else {
+        return Ok(false);
+    };
+    let from_ms = state::delivery_get::<LossBoundary>(delivery, key::LOSS_BOUNDARY)?
+        .filter(|loss| loss.generation >= start)
+        .and_then(|loss| loss.lists_asked_from_ms());
+    let verified_ms = state::delivery_get::<u64>(delivery, key::SERVICE_TIME)?;
+    Ok(from_ms.is_none_or(|from_ms| verified_ms.is_none_or(|at_ms| at_ms < from_ms)))
+}
+
 impl Paykit {
     /// Whether an unproved stretch of the chain currently leaves history continuity
     /// unverified (Paykit spec 6, "Continuous history"; Dispatch spec 8.3). Read directly
@@ -783,6 +808,17 @@ impl Paykit {
         })
     }
 
+    /// From which service time this app asks for lists after the newest provider loss it knows of
+    /// ([`LossBoundary::lists_asked_from_ms`]): 0 without a loss, and `None` while its window is
+    /// unknown.
+    pub(crate) async fn lists_asked_from_ms(&self) -> Result<Option<u64>> {
+        Ok(match self.lists_before_loss().await? {
+            ListsBeforeLoss::None => Some(0),
+            ListsBeforeLoss::Before(loss) => loss.lists_asked_from_ms(),
+            ListsBeforeLoss::Every => None,
+        })
+    }
+
     /// Whether a provider loss or unverified continuity hold leaves `obligation`, of `request`
     /// or of its Billing Period named by `period`, in doubt (Paykit spec 7.3), its claim at
     /// the new service not SETTLED, which the caller judges first: the loss that decides now,
@@ -944,7 +980,7 @@ impl Paykit {
     /// loss, so nothing is in doubt after one; [`crate::Refusal::NotNow`] while the one
     /// followed, `loss`, has no window kept yet; [`crate::Refusal::HeldForUser`] while chain
     /// continuity or the provider loss boundary is unverified.
-    /// [`crate::PaykitError::Lib`] for a certificate Paykit refuses; a store failure.
+    /// A store failure.
     pub async fn confirm_not_paid_before_loss(
         &mut self,
         obligation: &[u8; 32],
@@ -1445,6 +1481,30 @@ mod tests {
             writes_over(Some(at(2)), None, again).unwrap(),
             vec![put(at(2)), recorded(at(2))]
         );
+    }
+
+    #[test]
+    fn test_loss_lists_are_asked_for_from_its_window_plus_twice_the_tolerance() {
+        let loss = LossBoundary {
+            generation: 2,
+            declared_at_ms: DECLARED,
+            uncertain_until_ms: UNTIL,
+        };
+        let from_ms = UNTIL + 2 * CLOCK_TOLERANCE_MS;
+        assert_eq!(loss.lists_asked_from_ms(), Some(from_ms));
+        // Dated then by a clock behind by the tolerance, a list is from after the loss.
+        assert!(!loss.occurrence_uncertain(Some(from_ms - CLOCK_TOLERANCE_MS)));
+        assert!(loss.occurrence_uncertain(Some(from_ms - CLOCK_TOLERANCE_MS - 1)));
+        let undated = LossBoundary {
+            declared_at_ms: 0,
+            ..loss
+        };
+        assert_eq!(undated.lists_asked_from_ms(), None);
+        let endless = LossBoundary {
+            uncertain_until_ms: u64::MAX - CLOCK_TOLERANCE_MS,
+            ..loss
+        };
+        assert_eq!(endless.lists_asked_from_ms(), None);
     }
 
     #[test]

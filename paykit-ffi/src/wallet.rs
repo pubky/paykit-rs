@@ -12,6 +12,7 @@ use pubky_dispatch_client::app::{
 use pubky_dispatch_client::store::StoreHandle;
 use pubky_dispatch_client::transport::{BoxFuture, Transport};
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -241,6 +242,21 @@ impl NativeWallet {
             .send(Command::Run(job))
             .map_err(|_| WalletError::Closed)?;
         answered.await.map_err(|_| WalletError::Closed)?
+    }
+
+    /// The answer of `work`, or `Closed` once the wallet shuts down, which ends it. For a task
+    /// on the bindings' runtime: in the host's own future the work would go on until the host
+    /// polls that again.
+    pub(crate) async fn until_closed<T>(
+        &self,
+        work: impl Future<Output = Result<T, WalletError>>,
+    ) -> Result<T, WalletError> {
+        let mut closing = self.closing.subscribe();
+        tokio::select! {
+            biased;
+            _ = closing.wait_for(|closing| *closing) => Err(WalletError::Closed),
+            done = work => done,
+        }
     }
 
     /// Lend the SDK value to a test that needs it with borrowed state of its own.
@@ -621,12 +637,12 @@ impl NativeWallet {
     ///
     /// Whatever it answered, the wallet is closed and does nothing any more: it stopped every
     /// call, a [`NativeWallet::feed_wait`] and the leave included, and released its store.
-    /// Delete the store and the keys. Only a `Pending` can come a moment before the release: with
-    /// a limit near 0, from a second call that asks for less time than the first one still has,
-    /// or while a call of the host's own store holds it up. [`NativeWallet::shutdown`] then
-    /// returns once the store is released. A call the host was already given, such as `pay`,
-    /// runs to its own end and its answer is not used. Nothing is kept or tried again later. The
-    /// App ID is never approved again: signing in again is a new enrollment.
+    /// Only a `Pending` can come a moment before the release: with a limit near 0, from a second
+    /// call that asks for less time than the first one still has, or while a call of the host's
+    /// own store holds it up. So call [`NativeWallet::shutdown`], which returns once the store
+    /// is released, and then delete the store and the keys. A call the host was already given,
+    /// such as `pay`, runs to its own end and its answer is not used. Nothing is kept or tried
+    /// again later. The App ID is never approved again: signing in again is a new enrollment.
     ///
     /// A wallet that another copy of the app took over from ([`Self::paused`]), also when this
     /// call is what finds it out, leaves on this device alone and answers `TakenOver`: the App
@@ -766,10 +782,12 @@ impl WalletHost {
 /// Paykit and the `swap` protocol beside it, the set of an app enrolled with `swap`
 /// (`specs/swap/spec.md` Section 2).
 pub(crate) fn with_swap(paykit: Arc<PaykitProtocol>) -> Result<ProtocolSet, AppError> {
-    ProtocolSet::new(vec![
-        paykit as Arc<dyn Protocol>,
-        Arc::new(swap_protocol::SwapProtocol::owner(paykit_permissions)),
-    ])
+    ProtocolSet::new(vec![paykit as Arc<dyn Protocol>, Arc::new(wallet_swap())])
+}
+
+/// The `swap` protocol as a wallet runs it (`specs/swap/spec.md` Section 2).
+pub(crate) fn wallet_swap() -> swap_protocol::SwapProtocol {
+    swap_protocol::SwapProtocol::owner(paykit_permissions)
 }
 
 /// The Dispatch permissions Paykit's `scopes` need, for the swap protocol's check that a
