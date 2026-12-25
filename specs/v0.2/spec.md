@@ -257,7 +257,7 @@ Kind strings are `paykit.` followed by the names below, or extension kinds `<pre
 
 The Dispatch holds what is in use. A finished payer or payee activity record moves to a sealed file at the user's Homeserver and is then deleted at the Dispatch. The files, their index, the order of the writes, the look-up and the joining of indexes are a mechanism of the Dispatch for any protocol (Pubky Dispatch spec, Section 10.4; Dispatch wire 3.14). This section says which records move, and what a record that isn't at the Dispatch means for a payment.
 
-The Dispatch revision this specification names defines that mechanism ([Pubky Dispatch spec, Section 10.4](https://github.com/pubky/pubky-dispatch/blob/DISPATCH_COMMIT/spec/spec.md)), so an app may move finished records by the rules below. Every app keeps the rules for readers, whether it moves records or not. Where nothing was ever moved, they change nothing, except after a provider loss (Histories and Here counts, below).
+The Dispatch revision this specification names doesn't define that mechanism yet. No app writes a history record or deletes an activity record until a revision of this specification names one that does. An app keeps the rules for readers below from now on, and until then a look-up can't tell. Where nothing was ever moved, they change nothing, except after a provider loss (Histories and Here counts, below).
 
 **Histories**
 
@@ -332,7 +332,7 @@ For a `payment_lists` record the copy is not used, and the payer asks for a newe
 - **A repair of an Allowance's ledger** (Section 8.3, After a confirmation) looks up the payer's records of the obligations it walks that aren't here. One the app can't look up is a record it can't read.
 - A record written back names the delete's version, or version 0 once the service has forgotten it (Section 6, Writing over a delete). A Billing Period's goes in one batch with its request's, if that isn't at the Dispatch either.
 
-**Automatic payments** need a look-up in one case only. After a provider loss the request record of a subscription at the new service may lack a cancellation, a rejection or a `manual_only` that had been moved. So the app looks that record up once for the loss, before it takes its user's payment by hand as the confirmation that lets later Billing Periods be paid automatically (Section 7.3, Going on with a subscription). While the Homeserver doesn't answer, those periods wait. Without the folder, or where that part of the index is lost, the confirmation alone decides, since the user was shown that the subscription may have been cancelled.
+**Automatic payments** need a look-up in one case only. After a provider loss the request record of a subscription at the new service may lack a cancellation, a rejection or a `manual_only` that had been moved. So the app looks that record up once for the loss, before it takes its user's payment by hand as the confirmation that lets later Billing Periods be paid automatically (Section 7.3, Going on with a subscription). While the Homeserver doesn't answer, those periods wait. Without the folder, where that part of the index is lost, or before this specification names the Dispatch's mechanism (above), the confirmation alone decides, since the user was shown that the subscription may have been cancelled.
 
 **Which records move.** The last point alone says when the request record of a recurring request is finished, and the others are for every other record. A record is finished when:
 
