@@ -793,12 +793,13 @@ method is called. While the own identity document can't be confirmed, it returns
 Anything that means the wait can no longer end in a payment writes the attempt
 `failed` and returns `Refusal::AttemptFailed` with the reason, and nothing is
 paid: the obligation found paid by another attempt, a cancellation or
-rejection, a payment deadline passed, an ended or conflicted Allowance, an
-automatic payment marked manual only, held by a block floor raised past its
-request or past its Billing Period's automatic window, or too little time left
-before the attempt's orphan age. The payment method is asked about earlier
-attempts before the request record is read, and an executor reads the account
-inventory and checks the Allowance's limits again before the handoff, counting the
+rejection, a payment deadline passed, a Private Payment List the payee withdrew
+since, an ended or conflicted Allowance, an automatic payment marked manual only,
+held by a block floor raised past its request or past its Billing Period's
+automatic window, or too little time left before the attempt's orphan age. The
+payment method is asked about earlier attempts before the request record is read,
+and an executor reads the account inventory and checks the Allowance's limits
+again before the handoff, counting the
 attempt's own reservation once; a lookup that fails, an earlier payment still in
 doubt for an automatic one (by a lookup or by the account inventory), or a limit
 whose room can come back leaves the attempt waiting. The waiting attempt itself
@@ -862,9 +863,10 @@ then answers:
   one-time request's row shows its doubt (`RequestStatus::MayBePaid`), and a
   Billing Period's view its own (`PeriodView::may_be_paid`, set for a payment
   still being made too, with `PeriodView::being_paid_here` where this app makes
-  it). An unrequested payment's is in the report. `Paykit::reconcile` lists the
-  ones in doubt again, after the end too. The finish decides, acknowledges or
-  clears nothing of them. A restore whose first read gave no verdict counts as not clean, and
+  it). The user can say that a period was paid also when the wallet that paid it
+  is gone. An unrequested payment's is in the report. `Paykit::reconcile` lists
+  the ones in doubt again, after the end too. The finish decides, acknowledges
+  or clears nothing of them. A restore whose first read gave no verdict counts as not clean, and
   its re-send requests are queued, once. Reconcile mode ends once every protocol
   has ended its part: the finish never ends another protocol's part.
 - `Later`: only this app's own next receives are missing: the restore's first
@@ -938,7 +940,7 @@ current store.
 | `PayOutcome::PaidUnreported` | The method paid, and the wallet as a whole stopped before the outcome was recorded: the app is no longer current, its certificate expired, the account awaits a recovery, the store failed, another copy of this app took over, or an alarm. Show it as paid, still being recorded; never as refused or failed. Ask the user nothing and don't pay again. A stop that still stands comes with the next call that meets it, such as `receive`: handle it by its code. Once it is lifted, a resume records the payment and sends its proof. |
 | `PayOutcome::Failed` | No payment was made and the failed outcome was recorded: the method definitively did not pay or refused the call, this app ended the attempt before calling the method, or the user confirmed it failed. Show the reason. |
 | `PayOutcome::Pending` | Keep showing the same attempt while the method reports or the SDK resumes it. |
-| `PayOutcome::Uncertain` | Show that it may already be paid. Resolve with a receipt or the user's reconciliation decision. |
+| `PayOutcome::Uncertain` | Show that it may already be paid. A receipt settles it, or the user does when they open the payment (`resolve_attempt` with the obligation and attempt of its entry in `payments`, also for a payment made offline), here or in another of their wallets, after which a later resume here ends it. |
 | `PayOutcome::PaidOutcomeUnwritten` | The method paid and the proof is in the journal. Resume the same attempt to record it and queue the proof. |
 | `PayOutcome::RecordHeld` | The method paid, but the record update is held. Resume when the record is readable or repaired. |
 | `PayOutcome::RecordDivergent` | The method paid and the record awaits confirmation. Show the named record, confirm it with the user and resume. |
@@ -951,7 +953,7 @@ current store.
 | `Stage::AcceptanceOwed` | The payment outcome is recorded. Resume the outstanding acceptance delivery. |
 | `Stage::Finished` | The journal operation finished. Read the request or activity for the outcome. |
 | `Stage::Abandoned` | The journal entry ended before the attempt was written or money could move. |
-| `Resolution::Done` | The user confirms the attempt was paid. |
+| `Resolution::Done` | The user confirms the attempt was paid. Refused with `Refusal::Usage` for an attempt of this wallet's that never started its payment, such as one still at `Stage::Attempted` without a restore: offer `Failed` for it, or let it go on. A payment made offline and not recorded yet is recorded only with its proof, if the method finds one later. |
 | `Resolution::Unknown` | The user leaves the attempt unresolved. A later attempt carries possible-duplicate risk. |
 | `Resolution::Failed` | The user or the wallet confirms the attempt definitively did not pay: the money did not move and can't settle later. Under an Allowance it gives the attempt's reservation back, unless the wallet's payment-method history still reports the payment pending. A timeout, a missing receipt or an unreadable history is no such confirmation. Refused with `Refusal::AlreadyPaid` once the wallet has seen the payment made by the method's proof or paid history, a signed `done` on the claim, or a payer proof on a dated write of the record; a claim read showing `done` without a signature, or a copy of a proof held without a dated write, doesn't refuse it. |
 | `MessageDelivery::Kept` | Track the existing batch. Let a read or write retry its signed bytes. |
@@ -1116,6 +1118,16 @@ over that doubt. The hold ends once the claim settles or a payer record holds
 the attempt's proof, and the payment is then refused as paid, as it is when
 this app's payment method shows that attempt paid.
 
+The Dispatch deletes a claim without a deadline 400 days after its last entry at
+the earliest. A payment the user marked paid without a proof shows nowhere after
+that. So an old request without a deadline, or an old Billing Period of a
+subscription without one, that a wallet had started to pay and no proof shows
+paid, is refused with `Refusal::MayBePaid`, its doubt saying so (`claim_deleted_by_age`,
+`claimDeletedByAge` in the bindings; Paykit spec 7.2). Its row shows
+`RequestStatus::MayBePaid`, a period's `PeriodView::may_be_paid`. Show the user
+that it is old and may already have been paid. No automatic payment goes; the
+user can pay by hand over that doubt, each time anew.
+
 To pay an eligible one-time request, call `Paykit::pay_under_allowance`
 with the same permanent Allowance handle. The wallet reserves the transfer
 amount under the grant before calling the payment method. A refused limit, or
@@ -1159,7 +1171,7 @@ read or believed: show no amount then, not zero. It is for display;
 |---|---|
 | `RequestStatus::Open` | Show the request and the current conditions for acting on it. |
 | `RequestStatus::BeingPaidHere` | Show the current payment attempt. |
-| `RequestStatus::BeingHandledByOtherWallet` | Show that another own wallet holds the attempt. Once that attempt is orphaned, the request shows `RequestStatus::MayBePaid` instead, and paying is refused `Refusal::MayBePaid` without a doubt (`may_be_paid_reconcile`). Once that attempt is reconciled as not paid, a request past its deadline is then refused `Refusal::DeadlinePassed`, after the user confirms any doubt that remains. |
+| `RequestStatus::BeingHandledByOtherWallet` | Show that another own wallet holds the attempt. An attempt cut off on one device, such as by a crash, holds the request on the identity's other devices until it is orphaned, by default the payment method's longest completion time plus ten minutes: a known limit, kept so that the request is never paid twice. Once that attempt is orphaned, the request shows `RequestStatus::MayBePaid` instead, and paying is refused `Refusal::MayBePaid` without a doubt (`may_be_paid_reconcile`). Once that attempt is reconciled as not paid, a request past its deadline is then refused `Refusal::DeadlinePassed`, after the user confirms any doubt that remains. |
 | `RequestStatus::MayBePaid` | Show the doubt and follow the SDK's confirmation or reconciliation path. It includes the wallet's own payment that failed after the payment method had shown it running, until the method's history shows it failed: `Open` from then on, after a restore too. |
 | `RequestStatus::Paid` | Show it as paid, based on the settlement, the held payment proof, or the wallet's own record of the payment, which a restore brings back before the claim is read again. |
 | `RequestStatus::Rejected` | Show that the identity rejected the request. A payer's dismissal of a request is a rejection: record it with `reject_request` (`rejectRequest` in the bindings). It is recorded on the request, so it shows after a restore too. `cancel_request` ends a subscription or a request already accepted; on a request not yet answered it shows `RequestStatus::Cancelled` instead. |
@@ -1713,7 +1725,7 @@ It then goes as any restore: `receive`, and `finish_reconcile` until it answers 
 
 ### Stores and backups of another version
 
-Paykit's local state carries a schema version, 9 in this release. State of another version, such as an earlier development build or release candidate wrote, is never read or converted. Stores and backups made by the earlier release candidate are refused as follows.
+Paykit's local state carries a schema version, 10 in this release. State of another version, such as an earlier development build or release candidate wrote, is never read or converted. Stores and backups made by the earlier release candidate are refused as follows.
 
 - `Paykit::load` and `Paykit::attach` refuse a store holding such state as a corrupt store (`StoreError::Corrupt`, a `Storage` failure with `Corrupt` in the wallet bindings). They refuse before Paykit interprets any record's contents or writes any of its own state, and before anything is sent. The Dispatch client's own load runs first, and its own load housekeeping may already have written to the client's own state, such as checking stored deletions or settling saved record edits. The store holds state of another version: discard it and start from an empty store, or restore a backup this version made into an empty store. Ordinary corruption gives the same answer, so a host can restore into a separate empty store first and remove the unreadable store only once that restore has succeeded.
 - `Paykit::restore` refuses a backup holding such state, or a restore in place over an installation holding it, with `AppError::InvalidData` (`backup_unusable` in the wallet bindings). It refuses before anything at all is written, and before anything is sent: a backup's Paykit layer is checked before the Dispatch client's restore starts. Nothing was written, so keep the installation and open it as before; if the installation is itself of another version, its load says so. If recovery is what is needed, use a backup this version made, into a separate empty store if the existing store can't be opened. Discarding an installation that still opens can lose payment journal entries and proofs held only on this device (Paykit spec 7.2). The wallet bindings don't tell which side a restore refused, so on a refused restore a host tries loading the existing store first.

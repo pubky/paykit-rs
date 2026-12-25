@@ -137,7 +137,7 @@ impl Newest {
 }
 
 impl ListReservation {
-    fn version(&self) -> Result<ListVersion> {
+    pub(super) fn version(&self) -> Result<ListVersion> {
         Ok(ListVersion::new(self.generation, self.counter)?)
     }
 
@@ -798,7 +798,7 @@ impl Paykit {
         self.own_identity_confirmed(false).await??;
         let generation = self.app.own_identity().generation();
         if self
-            .repeated_base(issue, generation, report)
+            .repeated_base(&issue.recipient, issue.version()?, generation, report)
             .await?
             .is_none()
         {

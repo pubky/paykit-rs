@@ -1326,7 +1326,7 @@ pub(crate) fn restore_paykit_layer(
     }
     let mut installed_journal: std::collections::BTreeMap<
         paykit_lib::AttemptId,
-        (Vec<u8>, state::StoredEntry),
+        state::StoredEntry,
     > = std::collections::BTreeMap::new();
     for (key, value) in restoring
         .previous_local_scan(key::JOURNAL.as_bytes())
@@ -1346,7 +1346,7 @@ pub(crate) fn restore_paykit_layer(
         };
         let stored =
             state::restored::<state::StoredEntry>(&key, &value, &binder).map_err(|_| invalid())?;
-        installed_journal.insert(attempt, (key, stored));
+        installed_journal.insert(attempt, stored);
     }
     let mut cursor_time_ms = 0;
     let mut bounded = BoundedFamilies::default();
@@ -1476,6 +1476,9 @@ pub(crate) fn restore_paykit_layer(
                 writes.push(LocalWrite::Put { key, value });
                 continue;
             }
+            // The rows of the journal are written again with every entry restored, each as
+            // open, so the first resume after a restore reads them all (`state::JournalRow`).
+            StateKey::JournalRow { .. } => continue,
             // What finds the kept receipts is built again from them (`deletions/lookup.rs`),
             // and the restore's listing takes every record again, so notes again one that
             // doesn't read.
@@ -2140,7 +2143,7 @@ pub(crate) fn restore_paykit_layer(
         //   8.4, "Without the dispatch").
         if installed_journal
             .get(&attempt)
-            .is_some_and(|(_, copy)| copy.obligation() != stored.obligation())
+            .is_some_and(|copy| copy.obligation() != stored.obligation())
         {
             return Err(format!(
                 "Paykit spec 7.2: attempt {} names different obligations in the backup and \
@@ -2148,7 +2151,7 @@ pub(crate) fn restore_paykit_layer(
                 attempt.to_text()
             ));
         }
-        let installed = installed_journal.remove(&attempt).map(|(_, copy)| copy);
+        let installed = installed_journal.remove(&attempt);
         let uninterrupted = installed
             .as_ref()
             .is_some_and(|copy| copy.awaiting_recording() && copy.offline_uninterrupted())
@@ -2276,13 +2279,12 @@ pub(crate) fn restore_paykit_layer(
                 attempt.to_text()
             )
         })?;
-        let value = state::encode(&entry).map_err(|_| bad())?;
-        writes.push(LocalWrite::Put { key, value });
+        writes.extend(state::journal_puts(&entry).map_err(|_| bad())?);
     }
     // A restore in place keeps every payment journal entry (with its proof) that the
     // installation holds and the backup lacks, marked restored as the backup's entries are
     // (Paykit spec 7.2, "What a restore loses"; Paykit spec 8.4, "Without the dispatch").
-    for (attempt, (key, stored)) in installed_journal {
+    for (attempt, stored) in installed_journal {
         let invalid = || {
             String::from(
                 "Paykit spec 7.2: the installation holds an invalid payment journal entry \
@@ -2341,8 +2343,7 @@ pub(crate) fn restore_paykit_layer(
                 attempt.to_text()
             )
         })?;
-        let value = state::encode(&entry).map_err(|_| invalid())?;
-        writes.push(LocalWrite::Put { key, value });
+        writes.extend(state::journal_puts(&entry).map_err(|_| invalid())?);
     }
     crate::allowances::restore_originals(restoring, &binder, original_approvals, &mut writes)
         .map_err(|_| "the original payer approval cannot be retained")?;

@@ -266,12 +266,7 @@ impl Paykit {
             entry.step = None;
             return Ok(true);
         }
-        let restored_without_history = entry.restored
-            && !matches!(
-                entry.offline,
-                Some(OfflineRecording::AwaitingRecordingUninterrupted)
-            );
-        if restored_without_history || claim.is_some() || self.app.reconcile_mode() {
+        if !entry.awaits_first_recording() || claim.is_some() || self.app.reconcile_mode() {
             return Ok(false);
         }
         if let Some(id) = self.local_get::<[u8; 16]>(&marker).await? {
@@ -337,7 +332,7 @@ impl Paykit {
             .entry(write)
             // The original ID and signed operations become durable together (Paykit spec 8.4).
             .keep_id_at(marker.as_bytes().to_vec())
-            .local(self.journal_write(&applied)?)
+            .locals(self.journal_write(&applied)?)
             .local(LocalWrite::Delete {
                 key: marker.into_bytes(),
             });

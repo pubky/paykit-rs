@@ -4790,6 +4790,14 @@ async fn test_allowance_executor_signed_done_named_paid_without_the_records_proo
                     key: format!("j/{}", attempt.to_text()).into_bytes(),
                 },
                 pubky_dispatch_client::app::LocalWrite::Delete {
+                    key: format!(
+                        "jo/{}/{}",
+                        pubky_dispatch_core::enc::b64(&obligation),
+                        attempt.to_text()
+                    )
+                    .into_bytes(),
+                },
+                pubky_dispatch_client::app::LocalWrite::Delete {
                     key: format!("po/{}", attempt.to_text()).into_bytes(),
                 },
             ],

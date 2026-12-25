@@ -75,6 +75,10 @@ pub struct PriorPaymentDoubt {
     pub before_loss: Option<ProviderLossBoundary>,
     /// Whether history continuity or the provider-loss boundary is unverified.
     pub unverified_history: bool,
+    /// This has no deadline and is old enough that the Dispatch may have deleted an earlier
+    /// claim of it: another of the user's apps may have settled it as paid without a proof,
+    /// and nothing would show it any more.
+    pub claim_deleted_by_age: bool,
 }
 /// The SDK refusal, including the exact quote, restored obligation or other evidence for review.
 #[derive(uniffi::Enum)]
@@ -342,6 +346,7 @@ impl PaymentRefusal {
                         .before_loss
                         .map(|loss| ProviderLossBoundary::for_payment(d.obligation, loss)),
                     unverified_history: d.unverified_history,
+                    claim_deleted_by_age: d.claim_deleted_by_age,
                 }),
             },
             Refusal::LossChanged { decisive } => D::LossChanged {
