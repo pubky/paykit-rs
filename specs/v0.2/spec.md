@@ -322,7 +322,7 @@ An app writes a record over a delete, or a record that may have been moved, only
 **A copy over a delete.** An app that reads a delete of an activity record it holds, or finds it gone, keeps its copy. Once it has opened a file whose record holds everything the copy holds, the record counts as looked up, and the app keeps what the file holds as its copy. Until then:
 
 - it pays nothing automatically on the copy. By hand, a proof, a rejection or a cancellation in the copy refuses the payment, and otherwise it goes as over any delete the app reads (Not here, above);
-- it doesn't show the copy as unpaid;
+- it doesn't show the copy as unpaid, unless it is a one-time request past its deadline and the delete replaced exactly the version the app holds, with no provider loss since the request's date. Then nothing was written in between, and the app goes on showing it as expired. It can't be paid;
 - it still takes a proof, a receipt or a stop for it, keeps it with the copy, and writes the record again over the delete to place it (Joining, above).
 
 For a `payment_lists` record the copy is not used, and the payer asks for a newer list. It writes that list over the delete without a look-up (Section 6, Writing over a delete).
