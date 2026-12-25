@@ -2889,9 +2889,11 @@ impl Paykit {
     /// takes the end again. One that can't be written now stays for the next run, and until
     /// then nothing is paid under the Allowance ([`Paykit::allowance_stopped`]).
     pub(crate) async fn finish_users_ends(&mut self) -> Result<()> {
+        if !self.holds("paykit_allowance") {
+            return Ok(());
+        }
         let kept = self.local_scan::<UsersEnd>(key::USERS_ENDS).await?;
         if kept.is_empty()
-            || !self.holds("paykit_allowance")
             || Box::pin(self.scope_keys_awaited()).await?.is_some()
             || self.side_unlisted(RecordSide::Allowances).await?
         {
@@ -5269,7 +5271,7 @@ mod consent_state_tests {
         };
         state::restored(
             key.as_bytes(),
-            &serde_json::to_vec(&json!({"v": 9, "d": data})).unwrap(),
+            &serde_json::to_vec(&json!({"v": 10, "d": data})).unwrap(),
             &state::Binder::with_keys(party.id(), &party.cert, &keys),
         )
     }

@@ -233,6 +233,9 @@ pub enum Refusal {
     /// pay. A payment naming a destination a preview showed is refused with
     /// [`crate::HeldForUserReason::DestinationChanged`] instead. Nothing was written. Another list or request from the payee, or another payment
     /// method, may serve.
+    ///
+    /// Under an Allowance, also where a rate prices every endpoint the payment may use: the
+    /// user can pay by hand (Paykit spec 7.2 step 1).
     #[error("no endpoint the payment method pays: {0}")]
     UnsupportedEndpoint(String),
     /// No usable Private Payment List from the payee: none held, or each one expired, of a

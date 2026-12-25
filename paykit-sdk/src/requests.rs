@@ -45,7 +45,7 @@ use crate::activity::{self, ActivityTarget, KeptSide, Role, SideTag};
 use crate::deletions::RetainedCredit;
 use crate::error::{PaykitError, Refusal, Result};
 use crate::heap::on_heap;
-use crate::pay::{counted_view, BlockedPayment};
+use crate::pay::{claim_deleted_by_age, counted_view, BlockedPayment};
 use crate::paykit::Paykit;
 use crate::periods::PeriodView;
 use crate::publish::offers::OfferNamed;
@@ -1413,7 +1413,7 @@ impl Paykit {
             }
             let mut view = payee_view(held.key, record, None);
             if let Some(children) = periods.remove(&held.key) {
-                view.periods = crate::periods::period_views(children, record);
+                view.periods = crate::periods::period_views(&children, record);
             }
             // Shown divergent when its record, or one of its period records, is paused or
             // its latest view divergent (Paykit spec 6).
@@ -2246,7 +2246,7 @@ impl Paykit {
     /// # Errors
     ///
     /// A read that says nothing of the record now ([`unread`]).
-    async fn read_before_write(&mut self, target: &ActivityTarget) -> Result<()> {
+    pub(crate) async fn read_before_write(&mut self, target: &ActivityTarget) -> Result<()> {
         match self.app.read_record_fresh(&target.record_target()).await? {
             RecordRead::Fresh(_) => Ok(()),
             RecordRead::Kept { reason, .. } => unread(&reason).map_or(Ok(()), Err),
@@ -2844,10 +2844,11 @@ impl Paykit {
         if kept.is_empty() || self.side_unlisted(crate::hold::RecordSide::Payer).await? {
             return Ok(());
         }
+        let mut reports = crate::divergent::WaitingReports::default();
         for (rest, mut answer) in kept {
             let at = format!("{}{rest}", key::ANSWERS_NOT_RECORDED);
             let request = answer.request();
-            if self.answer_settled(&request).await? {
+            if self.answer_settled(&request, &mut reports).await? {
                 let mut tx = Tx::default();
                 tx.delete(&at);
                 if let Some(written) = &answer.written {
@@ -2884,6 +2885,8 @@ impl Paykit {
             let reason = written.reason.clone();
             let options = AcceptOptions::default();
             let again = Some(&written);
+            // The write reads from the Dispatch, which can bring another report.
+            reports = crate::divergent::WaitingReports::default();
             let Err(error) =
                 on_heap(|| self.record_answer(&request, kind, reason, options, None, again)).await
             else {
@@ -2967,7 +2970,11 @@ impl Paykit {
     /// it was seen so, settles none either way: its upload may hold the request still open
     /// (Paykit spec 6). After a provider loss another own app may still upload a record that is
     /// only absent: a delete alone shows it gone then.
-    async fn answer_settled(&mut self, request: &RequestRef) -> Result<bool> {
+    async fn answer_settled(
+        &mut self,
+        request: &RequestRef,
+        reports: &mut crate::divergent::WaitingReports,
+    ) -> Result<bool> {
         let target = request.record();
         let lost = self.lost_a_provider();
         let settled = match self.request_as_read(&target).await? {
@@ -2987,7 +2994,7 @@ impl Paykit {
             return Ok(false);
         }
         let key = self.activity_key(&target)?;
-        Ok(!self.pause_at(&key).await?.blocks_automatic())
+        Ok(!reports.pause_at(self, &key).await?.blocks_automatic())
     }
 
     /// Whether the payer's records hold `request` no more: this app's copy, which lacks none
@@ -3360,10 +3367,12 @@ impl Paykit {
         let payee = record.counterparty;
         let hash = stored.hash();
         let mut paid_under = std::collections::HashMap::new();
+        let mut period_records = std::collections::HashMap::new();
         for (key, period) in &periods {
             paid_under.insert(*key, self.paid_under(period)?);
+            period_records.insert(*key, period);
         }
-        let mut periods = crate::periods::period_views(periods, record);
+        let mut periods = crate::periods::period_views(&periods, record);
         for period in &mut periods {
             period.allowance = paid_under.get(&period.record).copied().flatten();
         }
@@ -3392,7 +3401,9 @@ impl Paykit {
             let obligation = self.obligation(&payee, &hash, named.start_secs());
             let kept = self.app.claim_evidence(&obligation).await?;
             let view = kept.and_then(counted_view);
-            let status = self.payment_status(&obligation, view, Some(stored), Some(named), reads);
+            let own = period_records.get(&period.record).copied();
+            let status =
+                self.payment_status(&obligation, view, own, Some(stored), Some(named), reads);
             let status = Box::pin(status).await?;
             period.paid = status == Some(RequestStatus::Paid);
             period.being_paid_here = status == Some(RequestStatus::BeingPaidHere);
@@ -3830,7 +3841,14 @@ impl Paykit {
         }
         let request_message = request_of(record).map(|(stored, _)| stored);
         if let Some(status) = self
-            .payment_status(&obligation, view, request_message, None, reads)
+            .payment_status(
+                &obligation,
+                view,
+                Some(record),
+                request_message,
+                None,
+                reads,
+            )
             .await?
         {
             return Ok(status);
@@ -3846,11 +3864,13 @@ impl Paykit {
     /// What the claim of `obligation`, as `view` ([`counted_view`]) shows it, and what this app
     /// keeps of its own payments, of the claims before it and of a provider loss say of its
     /// payment: made, being made, or maybe made. `None` when nothing does. `request` is the
-    /// payer's stored request, `period` its Billing Period, if any.
+    /// payer's stored request, `period` its Billing Period, if any, and `record` the payer's
+    /// record of the one paid.
     async fn payment_status(
         &self,
         obligation: &[u8; 32],
         view: Option<pubky_dispatch_core::claims::ClaimView>,
+        record: Option<&ActivityRecord>,
         request: Option<&StoredMessage>,
         period: Option<PeriodRef>,
         reads: &mut ListReads,
@@ -3933,6 +3953,21 @@ impl Paykit {
             on == obligation && (listed || *finished)
         }) {
             return Ok(Some(RequestStatus::MayBePaid));
+        }
+        // An earlier claim may have been deleted by its age, and a payment settled on it
+        // without a proof with it (Paykit spec 7.2, A claim deleted by age).
+        if let Some((stored, Body::PaymentRequest(body))) =
+            request.map(|stored| (stored, stored.body()))
+        {
+            let deadline = match period {
+                Some(period) => body.period_payment_deadline(&period),
+                None => body.attempt_deadline(None),
+            };
+            let deadline = deadline.ok().flatten();
+            let now = self.service_time();
+            if claim_deleted_by_age(record, stored, period, deadline, view.as_ref(), now) {
+                return Ok(Some(RequestStatus::MayBePaid));
+            }
         }
         // A loss can leave no claim at the new service while another app paid before it
         // (Paykit spec 7.3).
@@ -4411,15 +4446,13 @@ impl Paykit {
         // After a provider loss only a read shows the request's record divergent, and an
         // acceptance by hand would write over that: it is read first, and judged as read. One
         // under an Allowance reads it below, in every case.
-        let read = if answer == Answer::Accept && allowance.is_none() && self.lost_a_provider() {
+        if answer == Answer::Accept && allowance.is_none() && self.lost_a_provider() {
             self.read_before_write(&ActivityTarget::payer(natural_key::request_record(
                 &request.payee,
                 &request.request_hash,
             )))
-            .await
-        } else {
-            Ok(())
-        };
+            .await?;
+        }
         let (target, mut record) = on_heap(|| self.payer_request(request)).await?;
         let (_, body) = request_of(&record).ok_or(Refusal::NotFound)?;
         let recurring = body.is_recurring();
@@ -4441,7 +4474,6 @@ impl Paykit {
             // kept messages wait, waits for the user's confirmation: the payee may have
             // cancelled it (Paykit spec 6). Refused naming the record, nothing recorded.
             Box::pin(self.refuse_while_paused(&[record_key])).await?;
-            read?;
             end_hold = self
                 .pass_hold(
                     &record_key,

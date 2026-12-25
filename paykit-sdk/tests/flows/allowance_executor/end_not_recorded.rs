@@ -7,13 +7,16 @@ use std::sync::Arc;
 use paykit_lib::records::AllowanceRecord;
 use paykit_lib::Collection;
 use paykit_sdk::{
-    AllowanceStatus, AppScopes, CommitOutcome, ExecutorDecision, ExecutorPayOptions, PayOutcome,
-    Paykit, PaykitBackup, PaykitConfig, Rail, ReceiveSummary, Refusal, RequestRef,
+    AllowanceRole, AllowanceStatus, AppScopes, CommitOutcome, ExecutorDecision, ExecutorPayOptions,
+    PayOutcome, Paykit, PaykitBackup, PaykitConfig, Rail, ReceiveSummary, Refusal, RequestRef,
 };
-use pubky_dispatch_client::app::{AppEvent, RecordTarget, UserConfirmed, KEPT_BATCH_ANSWER_MS};
+use pubky_dispatch_client::app::{
+    AppEvent, Delivery, RecordTarget, ReplyGrantOnRelease, UserConfirmed, KEPT_BATCH_ANSWER_MS,
+};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
 use pubky_dispatch_client::testing::Fault;
+use pubky_dispatch_core::http::ErrorCode;
 
 use super::{finish_restored_reconciliation, first_grant_in, pays_under, terms};
 use crate::common::{draft, finish_listing, request_from, store, World};
@@ -290,10 +293,8 @@ async fn test_allowance_end_kept_is_recorded_when_its_batch_goes() {
     let mut s = Setup::new().await;
     let sent = s.ends_unanswered().await;
     s.shows(true, "kept").await;
-    let again = Box::pin(s.wallet.end_allowance(&s.key)).await;
-    if let Ok(again) = &again {
-        assert_eq!(*again, sent);
-    }
+    let again = Box::pin(s.wallet.end_allowance(&s.key)).await.unwrap();
+    assert_eq!(again, sent);
     Box::pin(s.wallet.flush()).await.unwrap();
     assert_eq!(s.recorded(&s.wallet).await, Some(sent));
     s.records_once("applied").await;
@@ -481,4 +482,69 @@ async fn test_allowance_end_cut_off_pays_nothing_and_is_recorded() {
         }
     }
     assert!(kept > 2, "{kept}");
+}
+
+#[tokio::test]
+async fn test_allowance_end_kept_holds_an_acceptance_still_queued() {
+    // Bob proposes and alice accepts, but his Dispatch takes nothing. She ends the Allowance,
+    // and that batch is refused later: her acceptance, still queued, doesn't go once bob's
+    // Dispatch is back, neither while the end is kept nor after it is recorded.
+    let w = World::new();
+    let pays = AppScopes::new().allowance_execute().build().unwrap();
+    let mut wallet = Box::pin(w.join(&w.alice, "wallet", pays)).await;
+    let sells = AppScopes::new().allowance().request().build().unwrap();
+    let mut shop = Box::pin(w.join(&w.bob, "shop", sells)).await;
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+    let proposed = shop.propose_allowance(w.alice_id(), AllowanceRole::Allowee, terms());
+    Box::pin(proposed).await.unwrap();
+    Box::pin(wallet.receive(None)).await.unwrap();
+    let pending = wallet.allowances().await.unwrap().entries[0].record;
+    // The call tries the delivery twice.
+    for _ in 0..2 {
+        w.bob.dispatch().fail_next(Fault::Unreachable {
+            path: "/inbox".into(),
+            after: 0,
+        });
+    }
+    let accepted = wallet.accept_executable_allowance(&pending, UserConfirmed::new());
+    let accepted = Box::pin(accepted).await.unwrap();
+    let key = wallet.allowances().await.unwrap().entries[0].record;
+    // Held, so that the call that ends the Allowance doesn't send it first.
+    let held = wallet.app_mut().hold_message("paykit", &accepted).await;
+    assert!(held.unwrap(), "the acceptance went");
+    w.alice.dispatch().fail_next(Fault::Unanswered {
+        path: "/ops".into(),
+        after: 0,
+    });
+    Box::pin(wallet.end_allowance(&key)).await.unwrap();
+    assert!(wallet.allowance(&key).await.unwrap().end_not_recorded);
+    let released =
+        wallet
+            .app_mut()
+            .release_message("paykit", &accepted, ReplyGrantOnRelease::IfOwed);
+    released.await.unwrap();
+    let queued = wallet.app().delivery(&accepted).await.unwrap();
+    assert!(
+        matches!(queued, Some(Delivery::Queued { .. })),
+        "{queued:?}"
+    );
+    w.alice.dispatch().fail_next(Fault::Error {
+        path: "/ops".into(),
+        code: ErrorCode::Conflict,
+        current: serde_json::json!({}),
+    });
+    Box::pin(wallet.flush()).await.unwrap();
+    assert!(wallet.allowance(&key).await.unwrap().end_not_recorded);
+    let mut taken = Vec::new();
+    for _ in 0..3 {
+        let read = Box::pin(shop.receive(None)).await.unwrap();
+        taken.push(count(&read, "paykit.allowance_acceptance"));
+        Box::pin(wallet.receive(None)).await.unwrap();
+        Box::pin(wallet.flush()).await.unwrap();
+    }
+    assert_eq!(taken, [0; 3]);
+    let view = wallet.allowance(&key).await.unwrap();
+    assert_eq!(view.status, AllowanceStatus::Ended);
+    assert!(!view.end_not_recorded);
 }
