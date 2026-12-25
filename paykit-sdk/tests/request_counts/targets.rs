@@ -452,11 +452,11 @@ const RECEIVE_STALE_LISTS: Row = Row {
         },
         known_gap: Some(KnownGap {
             measured: Cost {
-                requests: 4,
-                rounds: 4,
+                requests: 3,
+                rounds: 3,
             },
-            reason: "before the batch, the wallet reads its lists twice (`GET allow`) and the \
-                     feed again, each in a round of its own",
+            reason: "before the batch, the wallet reads its lists (`GET allow`) and the feed \
+                     again, each in a round of its own",
             tracking: None,
         }),
     },
