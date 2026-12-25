@@ -616,11 +616,13 @@ async fn test_paid_after_failure_own_entry_settled_goes_with_its_record() {
     assert_eq!(held, [false, false, false]);
 }
 
-/// A store that keeps, for each batch committed, the keys it puts and deletes.
+/// A store that keeps, for each batch committed, the keys it puts and deletes, and the keys
+/// read one by one.
 #[derive(Default)]
 pub(crate) struct RecordingStore {
     inner: pubky_dispatch_client::store::MemoryStore,
     puts: std::sync::Mutex<Vec<Recorded>>,
+    reads: std::sync::Mutex<Keys>,
 }
 
 /// Store keys, in the order a batch writes them.
@@ -634,6 +636,11 @@ struct Recorded {
 }
 
 impl RecordingStore {
+    /// The keys read one by one since the last call.
+    pub(crate) fn take_reads(&self) -> Keys {
+        std::mem::take(&mut *self.reads.lock().unwrap())
+    }
+
     fn record(&self, batch: &pubky_dispatch_client::store::WriteBatch) {
         use pubky_dispatch_client::store::Write;
         let mut recorded = Recorded::default();
@@ -701,6 +708,7 @@ impl pubky_dispatch_client::store::StateStore for RecordingStore {
         ns: &str,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, pubky_dispatch_client::error::StoreError> {
+        self.reads.lock().unwrap().push(key.to_vec());
         self.inner.get(ns, key)
     }
     fn scan(

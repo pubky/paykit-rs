@@ -3807,11 +3807,11 @@ mod admission {
     use pubky_dispatch_core::records::AppCert;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// A client custody fixture: normal Paykit checks, but one request is not admitted.
+    /// A client custody fixture: normal Paykit checks, but some requests are not admitted.
     /// The SDK itself has no producer of this outcome.
     struct Waiting {
         inner: Arc<paykit_sdk::PaykitProtocol>,
-        msg_id: String,
+        msg_ids: Vec<String>,
         calls: Arc<AtomicUsize>,
     }
 
@@ -3850,7 +3850,7 @@ mod admission {
         }
 
         fn receive(&self, message: &ReceivedMessage, cx: &mut ReceiveContext<'_>) -> Outcome {
-            if message.message.msg_id == self.msg_id {
+            if self.msg_ids.contains(&message.message.msg_id) {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 Outcome::AwaitAdmission
             } else {
@@ -3884,12 +3884,12 @@ mod admission {
         w: &World,
         wallet: &mut Paykit,
         storage: Arc<dyn pubky_dispatch_client::store::StateStore>,
-        msg_id: &str,
+        msg_ids: Vec<String>,
         calls: Arc<AtomicUsize>,
     ) {
         let protocol = Arc::new(Waiting {
             inner: Arc::clone(wallet.protocol()),
-            msg_id: msg_id.to_owned(),
+            msg_ids,
             calls,
         });
         let app = App::load(
@@ -3936,7 +3936,7 @@ mod admission {
             &w,
             &mut wallet,
             Arc::clone(&storage),
-            &sent.msg_id,
+            vec![sent.msg_id.clone()],
             Arc::clone(&calls),
         )
         .await;
@@ -3988,7 +3988,7 @@ mod admission {
                     &w,
                     &mut wallet,
                     Arc::clone(&storage),
-                    &sent.msg_id,
+                    vec![sent.msg_id.clone()],
                     Arc::clone(&calls),
                 )
                 .await;
@@ -4202,20 +4202,23 @@ mod admission {
         );
     }
 
-    /// A request of `shop`'s waited for admission at `wallet`, on `storage`, until the client
-    /// dropped it for its age; Paykit hasn't seen the report. Returns when it was accepted.
+    /// A request of each of `shops` waited for admission at `wallet`, on `storage`, until the
+    /// client dropped it for its age; Paykit hasn't seen the reports. Returns when they were
+    /// accepted.
     async fn dropped_while_waiting(
         w: &World,
         wallet: &mut Paykit,
-        shop: &mut Paykit,
+        shops: &mut [Paykit],
         storage: Arc<dyn pubky_dispatch_client::store::StateStore>,
     ) -> u64 {
-        let sent = shop
-            .send_request(w.alice_id(), draft("1", w.clock.now_ms()))
-            .await
-            .unwrap();
+        let mut sent = Vec::new();
+        for shop in shops {
+            let request = draft("1", w.clock.now_ms());
+            let request = shop.send_request(w.alice_id(), request).await.unwrap();
+            sent.push(request.msg_id);
+        }
         let calls = Arc::new(AtomicUsize::new(0));
-        keep_waiting(w, wallet, storage, &sent.msg_id, calls).await;
+        keep_waiting(w, wallet, storage, sent, calls).await;
         let at = w.clock.now_ms();
         wallet.app_mut().receive_and_look_up(None).await.unwrap();
         w.clock
@@ -4241,8 +4244,8 @@ mod admission {
         let storage = Arc::new(crate::paid_after_failure::RecordingStore::default());
         let shared = Arc::clone(&storage) as Arc<dyn pubky_dispatch_client::store::StateStore>;
         let mut wallet = w.wallet_on("wallet", Arc::clone(&shared)).await;
-        let mut shop = w.shop().await;
-        dropped_while_waiting(&w, &mut wallet, &mut shop, shared).await;
+        let mut shops = [w.shop().await];
+        dropped_while_waiting(&w, &mut wallet, &mut shops, shared).await;
         wallet.receive(None).await.unwrap();
         // No crash leaves the mark without the acknowledgment, or the other way round (Paykit
         // spec 8.1, "Waiting for admission").
@@ -4276,7 +4279,7 @@ mod admission {
         let mut bob = w.shop().await;
         bob.app_mut().invite(&w.alice_id()).await.unwrap();
         let request = AppScopes::new().request().build().unwrap();
-        let mut shop = w.join(&w.carol, "shop", request).await;
+        let mut shops = [w.join(&w.carol, "shop", request).await];
         // Bob's mark is the newest, and he was asked for all it covers.
         let at = w.clock.now_ms();
         crate::common::seed_marks_of(&mut wallet, "pd/", &[(w.bob_id(), at)]).await;
@@ -4293,7 +4296,7 @@ mod admission {
             wallet.flush().await.unwrap();
         }
         assert_eq!(asked(&wallet, &w.bob_id()).await, [(Some(at), None)]);
-        dropped_while_waiting(&w, &mut wallet, &mut shop, storage).await;
+        dropped_while_waiting(&w, &mut wallet, &mut shops, storage).await;
         let others = paykit_sdk::MAX_DROPPED_MARKS - 1;
         let marks = seed_marks(&mut wallet, "pd/", others, at - 1000).await;
         fill_losses(&mut wallet, &[7; 32]).await;
@@ -4318,14 +4321,47 @@ mod admission {
     }
 
     #[tokio::test]
+    async fn test_stored_admission_drops_of_one_receive_read_what_became_of_the_asks_once() {
+        let marks = paykit_sdk::MAX_DROPPED_MARKS;
+        let mut reads = Vec::new();
+        for drops in [1, 2] {
+            let w = World::new();
+            let storage = Arc::new(crate::paid_after_failure::RecordingStore::default());
+            let shared = Arc::clone(&storage) as Arc<dyn pubky_dispatch_client::store::StateStore>;
+            let mut wallet = w.wallet_on("wallet", Arc::clone(&shared)).await;
+            wallet.app_mut().invite(&w.carol_id()).await.unwrap();
+            let request = AppScopes::new().request().build().unwrap();
+            let mut shops = vec![w.shop().await, w.join(&w.carol, "shop", request).await];
+            shops.truncate(drops);
+            // Every mark is held, each with an ask that can't be delivered.
+            let at = w.clock.now_ms();
+            let held = seed_marks(&mut wallet, "pd/", marks, at).await;
+            wallet.receive(None).await.unwrap();
+            dropped_while_waiting(&w, &mut wallet, &mut shops, shared).await;
+
+            storage.take_reads();
+            wallet.receive(None).await.unwrap();
+            let senders = mark_senders(&wallet, "pd/").await;
+            assert_eq!(senders.len(), marks);
+            assert!(held[..drops].iter().all(|sender| !senders.contains(sender)));
+            assert!(held[drops..].iter().all(|sender| senders.contains(sender)));
+            let asks = storage.take_reads();
+            reads.push(asks.iter().filter(|key| key.starts_with(b"out/")).count());
+        }
+        // The second drop reads none of the deliveries again.
+        assert!(reads[0] >= marks, "{reads:?}");
+        assert!(reads[1] < reads[0] + marks / 2, "{reads:?}");
+    }
+
+    #[tokio::test]
     async fn test_stored_admission_drop_waits_for_room_among_the_losses_kept() {
         use pubky_dispatch_client::app::WaitingReason;
 
         let w = World::new();
         let storage = store();
         let mut wallet = w.wallet_on("wallet", Arc::clone(&storage)).await;
-        let mut shop = w.shop().await;
-        let at = dropped_while_waiting(&w, &mut wallet, &mut shop, storage).await;
+        let mut shops = [w.shop().await];
+        let at = dropped_while_waiting(&w, &mut wallet, &mut shops, storage).await;
         // Every mark is held, and so is every loss the host is still to be told.
         let first = at - 1000;
         let marks = seed_marks(&mut wallet, "pd/", paykit_sdk::MAX_DROPPED_MARKS, first).await;

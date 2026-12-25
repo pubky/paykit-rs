@@ -641,6 +641,7 @@ impl Paykit {
     pub(crate) async fn take_stored_events(&mut self, events: &[AppEvent]) -> Result<()> {
         let mut listed = std::collections::BTreeSet::new();
         let mut acknowledged = Vec::new();
+        let mut asks_read = false;
         for event in events {
             if !self.app.event_is_for(event, crate::protocol::BACKUP_NAME) {
                 continue;
@@ -660,7 +661,10 @@ impl Paykit {
                 ..
             } = event
             {
-                if let Some(writes) = self.count_dropped_reply(*sender, *accepted_at_ms).await? {
+                if let Some(writes) = self
+                    .count_dropped_reply(*sender, *accepted_at_ms, &mut asks_read)
+                    .await?
+                {
                     self.ack_taken(id, &writes).await?;
                 }
                 continue;
@@ -1944,6 +1948,7 @@ impl Paykit {
     pub(crate) async fn keep_replies_in_bounds(&mut self) -> Result<()> {
         // Senders whose next drop the client refused now: left for the next admission.
         let mut refused = std::collections::BTreeSet::<[u8; 32]>::new();
+        let mut asks_read = false;
         loop {
             let own = self.identity();
             let pool = self.local_scan::<KeptMessage>(key::KEPT_REPLIES).await?;
@@ -1993,7 +1998,10 @@ impl Paykit {
             else {
                 return Ok(());
             };
-            let Some(mut writes) = self.count_dropped_reply(gone.sender, gone.at.0).await? else {
+            let Some(mut writes) = self
+                .count_dropped_reply(gone.sender, gone.at.0, &mut asks_read)
+                .await?
+            else {
                 return Ok(());
             };
             writes.push(crate::receive::evicted_reply_write(gone));
@@ -2021,10 +2029,14 @@ impl Paykit {
     /// ([`crate::receive::drop_marks`]), with what tells the host of a window the bound on
     /// marks retires for it. `None` while that window's loss wouldn't fit beside those kept:
     /// the drop waits (Paykit spec 8.1, "Replies before their record"; 9).
+    ///
+    /// `asks_read` says whether this pass over the drops has read what became of the asks; no
+    /// ask is sent between two of them.
     async fn count_dropped_reply(
         &mut self,
         sender: [u8; 32],
         at: u64,
+        asks_read: &mut bool,
     ) -> Result<Option<Vec<LocalWrite>>> {
         let mut marks = self.reply_marks().await?;
         let dropped = [(sender, (at, at))];
@@ -2032,8 +2044,10 @@ impl Paykit {
         if !crate::receive::marks_fit(&marks, &dropped) {
             // A mark already asked for goes first, so an ask that a flush delivered counts
             // before one is chosen.
-            self.reconcile_reply_asks().await?;
-            marks = self.reply_marks().await?;
+            if !std::mem::replace(asks_read, true) {
+                self.reconcile_reply_asks().await?;
+                marks = self.reply_marks().await?;
+            }
             for (rest, held) in self
                 .local_scan::<crate::reply_asks::ReplyAsks>(key::REPLY_ASKS)
                 .await?
