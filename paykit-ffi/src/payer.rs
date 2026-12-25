@@ -97,14 +97,16 @@ impl NativeWallet {
     /// refusal as `pay_request`'s does.
     ///
     /// Every call is a new payment with a fresh attempt ID: an earlier one to the same payee
-    /// that is still open doesn't stop it. A call cancelled while the payee's servers are
-    /// asked has written and paid nothing. Cancelled at another time, it may run to its end
-    /// with nobody to hear the answer. So after a pending result, a time limit of the host's
-    /// own, a cancelled call or no answer, the host reads `payments` and `payment_outcomes`
-    /// first, and doesn't call again by itself. It resolves any open attempt through
-    /// `payments` and `resume_payments` before it pays a reusable endpoint again: the attempt
-    /// is journaled before the payment method is called, so an empty `payment_outcomes`
-    /// doesn't show that nothing was handed off (Paykit spec 7.2).
+    /// that is still open doesn't stop it. A call whose Kotlin wait is cancelled, or whose
+    /// Rust future is dropped, while the payee's servers are asked has written and paid
+    /// nothing. Cancelling a Swift task doesn't stop the call: it goes on, and money can
+    /// move. A call cancelled at another time may also run to its end with nobody to hear the
+    /// answer. So after a pending result, a time limit of the host's own, a cancelled call or
+    /// no answer, the host reads `payments` and `payment_outcomes` first, and doesn't call
+    /// again by itself. It resolves any open attempt through `payments` and `resume_payments`
+    /// before it pays a reusable endpoint again: the attempt is journaled before the payment
+    /// method is called, so an empty `payment_outcomes` doesn't show that nothing was handed
+    /// off (Paykit spec 7.2).
     pub async fn pay_without_request(
         &self,
         payee: Vec<u8>,
