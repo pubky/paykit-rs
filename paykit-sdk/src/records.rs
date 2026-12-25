@@ -621,8 +621,12 @@ impl Paykit {
         let placed = if reflect_only {
             activity::reflect(&mut record, &stored)
         } else {
-            activity::place(&mut record, role, stored)
+            activity::place(&mut record, role, stored.clone())
         };
+        if activity::shows_duplicate_payment(target, &record, &stored) {
+            let subject = crate::SettlementSubject::DuplicateProof { record: key };
+            Box::pin(self.raise_settlement_notice(subject, counterparty)).await?;
+        }
         if !placed {
             return Ok(None);
         }
