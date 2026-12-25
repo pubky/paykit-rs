@@ -4204,9 +4204,11 @@ impl Paykit {
         answered
     }
 
-    /// Read the request record at `target` from the Dispatch: whether it is there now and reads.
+    /// Read the request record at `target` from the Dispatch: whether it is there now and
+    /// reads. An earlier copy the app keeps, as nothing read now replaced it, isn't it now.
     async fn read_anew(&mut self, target: &ActivityTarget) -> bool {
-        self.app.read_record(&target.record_target()).await.is_ok()
+        let read = self.app.read_record_fresh(&target.record_target()).await;
+        matches!(read, Ok(RecordRead::Fresh(_)))
             && matches!(self.request_as_read(target).await, Ok(Fresh::Held(_)))
     }
 
