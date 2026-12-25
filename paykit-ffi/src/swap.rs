@@ -227,6 +227,10 @@ impl NativeWallet {
     /// provider the user blocked; and with `RetryLater` (`read_again`) while the wallet can't
     /// read whether they did.
     ///
+    /// A commit repeated after its answer was lost is never refused for its quote, which may
+    /// have ended since: it is `swap_quote_used` once the record holds the commit, and
+    /// `RetryLater` while the write of an attempt's commit may still land.
+    ///
     /// A record whose `paykit.attempt_id` names the Paykit attempt the swap pays is refused as
     /// invalid input unless [`Self::swap_open_payment`] opened that attempt for this quote and
     /// it still waits, `paykit.claim_key` is that attempt's, and, on a reverse swap,
@@ -324,19 +328,27 @@ impl NativeWallet {
                 record.commit = Some(own_kept(app, signed.plaintext())?);
                 // One commit per quote: any record for it, one this app can't open included,
                 // means one was made already.
-                if fresh(app, &target)
-                    .await?
-                    .is_some_and(|held| !deleted(&held))
-                {
+                if has_record(app, &target).await? {
                     return Err(own_failure(SWAP_QUOTE_USED));
                 }
+                let marker = crate::swap_payment::commit_marker(app, &record, &quote).await?;
+                // Only a new commit needs a quote to take: one made before keeps its answer.
                 let now_ms = crate::swap_payment::service_time(app)?;
                 if !takes_quote(&quote.body, created_at, now_ms) {
-                    return Err(WalletError::invalid("quote"));
+                    // One that pays no attempt has no mark here while its batch is kept, so
+                    // the batch goes first and the record tells.
+                    app.app_mut().send_kept_batches().await?;
+                    return Err(if has_record(app, &target).await? {
+                        own_failure(SWAP_QUOTE_USED)
+                    } else {
+                        WalletError::invalid("quote")
+                    });
+                }
+                if let Some(attempt) = &marker {
+                    crate::swap_payment::free_marker(app, attempt).await?;
                 }
                 let value =
                     serde_json::to_vec(&record).map_err(|_| WalletError::invalid("record"))?;
-                let marker = crate::swap_payment::commit_marker(app, &record, &quote).await?;
                 let hold = client::hold(&chained.hash, &Held::commit(&chained.body, &provider))
                     .map_err(|_| WalletError::invalid("body"))?;
                 // The record, the hold and the commit go in one batch: the commit is queued
@@ -1326,6 +1338,16 @@ pub(crate) async fn fresh(
         RecordRead::Kept { reason, .. } => Err(unread(reason)),
         _ => Err(own_failure(SWAP_RECORD_UNREADABLE)),
     }
+}
+
+/// Whether a fresh read shows a record at `target`, as it does once a commit to its quote was
+/// made.
+pub(crate) async fn has_record(
+    app: &mut Paykit,
+    target: &RecordTarget,
+) -> Result<bool, WalletError> {
+    let held = fresh(app, target).await?;
+    Ok(held.is_some_and(|held| !deleted(&held)))
 }
 
 /// [`fresh`], with the service time to judge the record at. A read can ask the service more

@@ -13,11 +13,12 @@ use crate::swap::{deadline_between, funding_deadline_ms, quote_of};
 use crate::swap_payment::settled;
 use crate::swap_requests::may_lack;
 use crate::{
-    swap_payment_outcome, NativeWallet, PaymentDecision, PaymentEntry, PaymentOptions,
+    swap_payment_outcome, Amount, NativeWallet, PaymentDecision, PaymentEntry, PaymentOptions,
     PaymentOutcome, PaymentRefusal, PaymentStage, SwapFacts, SwapFunding, SwapHeldKind, SwapLockup,
-    SwapPayment, SwapPaymentOutcome, SwapRecordRead, SwapSent, SwapSpend, SwapWrite, WalletError,
-    WalletHost, WalletScopes,
+    SwapOpening, SwapPayment, SwapPaymentOutcome, SwapRecordRead, SwapSent, SwapSpend, SwapWrite,
+    WalletError, WalletHost, WalletScopes,
 };
+use paykit_lib::bodies::ListEndpoint;
 use paykit_lib::{
     Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
     PaymentReference,
@@ -436,6 +437,11 @@ fn quote_used<T>(result: Result<T, WalletError>) -> bool {
 
 fn invalid<T>(result: Result<T, WalletError>) -> bool {
     matches!(result, Err(WalletError::InvalidInput { .. }))
+}
+
+/// The refusal of the quote itself.
+fn refuses_the_quote<T>(result: Result<T, WalletError>) -> bool {
+    matches!(result, Err(WalletError::InvalidInput { field }) if field == "quote")
 }
 
 async fn funds(world: &World, dir: Dir) -> TestResult {
@@ -1237,6 +1243,126 @@ fn test_swap_payment_commit_repeated_after_a_lost_answer_finds_its_own_record() 
         assert!(buyer.payment(&attempt).await?.commit_pending);
         Ok(())
     });
+}
+
+/// A commit made again once its quote ended is told what became of the first, never that its
+/// quote is refused: the record holds it, or its write may still land.
+#[test]
+fn test_swap_payment_commit_repeated_after_its_quote_ended_keeps_its_answer() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.open().await?;
+        world.lose_answer("POST", "/ops");
+        let lost = buyer.commit(&attempt).await;
+        assert!(
+            matches!(&lost, Err(WalletError::OutcomeUnknown { .. })),
+            "{lost:?}"
+        );
+        world.advance_ms(VALID_MS);
+        assert!(quote_used(buyer.commit(&attempt).await));
+        Ok(())
+    });
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.open().await?;
+        world.unreachable("POST", "/ops");
+        assert!(buyer.commit(&attempt).await.is_err());
+        world.advance_ms(VALID_MS);
+        assert!(waits(buyer.commit(&attempt).await));
+        // It lands with a later call.
+        receive(&buyer.wallet, 0).await?;
+        assert!(quote_used(buyer.commit(&attempt).await));
+        Ok(())
+    });
+    // One that pays no attempt is sent by the repeat itself.
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        world.unreachable("POST", "/ops");
+        assert!(buyer.commit_with(Value::Null).await.is_err());
+        world.advance_ms(VALID_MS);
+        assert!(quote_used(buyer.commit_with(Value::Null).await));
+        assert!(buyer.read().await?.commit.is_some());
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_payment_commits_to_no_quote_that_ended() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.open().await?;
+        world.advance_ms(VALID_MS);
+        assert!(refuses_the_quote(buyer.commit(&attempt).await));
+        assert!(refuses_the_quote(buyer.commit_with(Value::Null).await));
+        assert!(buyer.wallet.swap_records().await?.records.is_empty());
+        assert_eq!(ended(buyer.fail(&attempt).await)?, ("unfunded", "failed"));
+        buyer.assert_never_paid(&attempt).await
+    });
+}
+
+/// Opens the attempt for the shop's request, or for a payment without one, and again after
+/// the quote ended: it waits already. Once it ended too, the quote opens no other.
+fn opened_again(requested: bool) {
+    run(Backend::Scripted, async move |world: &World| {
+        let mut buyer = buyer(world, Dir::Reverse).await?;
+        if !requested {
+            let offer = ListEndpoint {
+                payload: PaymentEndpointPayload::new("payee-destination")?,
+                single_use: false,
+            };
+            let list = BTreeMap::from([(PaymentEndpointIdentifier::new(ONCHAIN)?, offer)]);
+            let owner = world.identity("buyer")?.public();
+            Box::pin(buyer.shop.publish_list_to(owner, list)).await?;
+            receive(&buyer.wallet, 0).await?;
+        }
+        let payment = || match requested {
+            true => buyer.request(),
+            false => SwapPayment::WithoutRequest {
+                payee: buyer.request.payee.into(),
+                amount: Amount {
+                    asset: "btc".into(),
+                    value: "0.0002".into(),
+                },
+                options: PaymentOptions::default(),
+            },
+        };
+        let open = async || -> Res<Result<SwapOpening, WalletError>> {
+            let frame = buyer.frame()?;
+            Ok(Box::pin(buyer.wallet.swap_open_payment(frame, payment())).await)
+        };
+        let in_progress = |opened: SwapOpening| {
+            opened.attempt.is_none()
+                && matches!(opened.result.decision, PaymentDecision::Error { error }
+                    if error.failure().is_some_and(|f| f.code() == "payment_in_progress"))
+        };
+        let attempt = open().await??.attempt.ok_or("no attempt")?.attempt_id;
+        if requested {
+            assert!(in_progress(open().await??));
+        }
+        world.advance_ms(VALID_MS);
+        assert!(in_progress(open().await??));
+        let waiting = buyer.wallet.payments().await?.into_iter();
+        let waiting = waiting.filter(|payment| payment.commit_pending);
+        assert_eq!(
+            waiting
+                .map(|payment| payment.attempt_id)
+                .collect::<Vec<_>>(),
+            [attempt.clone()]
+        );
+        assert_eq!(ended(buyer.fail(&attempt).await)?, ("unfunded", "failed"));
+        assert!(refuses_the_quote(open().await?));
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_payment_opened_again_after_its_quote_ended_is_in_progress() {
+    opened_again(true);
+}
+
+#[test]
+fn test_swap_payment_opened_again_without_a_request_after_its_quote_ended_is_in_progress() {
+    opened_again(false);
 }
 
 /// A record that doesn't parse is the user's to see from either call, whether the attempt
