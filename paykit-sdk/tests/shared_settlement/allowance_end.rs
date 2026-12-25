@@ -860,6 +860,7 @@ async fn receive_fenced_acceptance(
     } else {
         None
     };
+    let mut applied = None;
     if matches!(
         case,
         RecoveredProposal::Interrupted | RecoveredProposal::UploadWithoutProof
@@ -882,6 +883,9 @@ async fn receive_fenced_acceptance(
             ))
             .await?,
         );
+        in_task!(payer.receive(None))?;
+        // The service may forget the deletion once the flush moved the cursor past it.
+        applied = payer.app_mut().read_record_application(&target).await?;
         Box::pin(finish_restored_withdrawal(&mut payer)).await?;
     }
     assert!(payer
@@ -899,16 +903,15 @@ async fn receive_fenced_acceptance(
         assert!(key.ends_with(pubky_dispatch_core::enc::b64(&end.plaintext.hash()).as_bytes()));
     }
     let end = end.msg_id.clone();
+    if applied.is_none() {
+        applied = payer.app_mut().read_record_application(&target).await?;
+    }
     let RecordApplication {
         record: deleted,
         application: at,
         evidence: deletion,
         ..
-    } = payer
-        .app_mut()
-        .read_record_application(&target)
-        .await?
-        .ok_or("missing applied pending deletion")?;
+    } = applied.ok_or("missing applied pending deletion")?;
     assert!(deleted.authenticated && deletion.proof.is_some() && deleted.content.value().is_none());
     assert_eq!(at.generation, payer.app().own_identity().generation());
     let op = pubky_dispatch_core::ops::SignedOp::verify_with_cert(
@@ -1158,7 +1161,7 @@ async fn receive_return_without_tombstone(
     let (mut payer, payer_store) = Box::pin(restore_without_cached_records(w, payer, rail)).await?;
     for _ in 0..8 {
         assert!(payer.app().shared_record(pending_key).await?.is_none());
-        let read = Box::pin(payer.app_mut().receive(None)).await?;
+        let read = Box::pin(payer.app_mut().receive_and_look_up(None)).await?;
         if read
             .events
             .iter()

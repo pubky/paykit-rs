@@ -768,11 +768,11 @@ async fn dropped_reply_after_unblock(
         paykit_sdk::MAX_KEPT_REPLIES_PER_SENDER,
     )
     .await;
-    shop.app_mut().receive(None).await.unwrap();
+    shop.app_mut().receive_and_look_up(None).await.unwrap();
     assert_eq!(marks(&shop).await, [(at, at)]);
     unmatched_replies(w, &shop, 1);
     shop.block(&w.alice_id()).await.unwrap();
-    shop.app_mut().receive(None).await.unwrap();
+    shop.app_mut().receive_and_look_up(None).await.unwrap();
     assert_eq!(
         shop.app()
             .protocol_scan("paykit", b"bd/")
@@ -1021,15 +1021,16 @@ async fn uncertain_answer_at_the_reply_bound(total: bool) {
     wallet.flush().await.unwrap();
     Box::pin(record_request(&w, &mut shop, &request)).await;
     w.clock.advance_ms(2 * DAY_MS);
+    crate::common::look_up(&mut shop, w.alice_id()).await;
     w.bob.dispatch().fail_next(Fault::LoseAnswer {
         path: "/ops".into(),
     });
-    let failed = shop.app_mut().receive(None).await;
+    let failed = shop.app_mut().receive_and_look_up(None).await;
     assert!(failed.is_err(), "{failed:?}");
     // The service kept the applied batch. The next read comes after the period
     // in which an answer can settle whether that original write was applied.
     w.clock.advance_ms(31 * DAY_MS);
-    shop.app_mut().receive(None).await.unwrap();
+    shop.app_mut().receive_and_look_up(None).await.unwrap();
     let parked = shop.app_mut().parked_entries().await.unwrap();
     let old = parked
         .iter()
@@ -1094,7 +1095,13 @@ async fn uncertain_answer_at_the_reply_bound(total: bool) {
     };
     let mut events = Vec::new();
     for _ in 0..3 {
-        events.extend(shop.app_mut().receive(None).await.unwrap().events);
+        events.extend(
+            shop.app_mut()
+                .receive_and_look_up(None)
+                .await
+                .unwrap()
+                .events,
+        );
     }
     let held = shop.app().protocol_scan("paykit", b"pr/").await.unwrap();
     assert_eq!(held.len(), bound, "{events:?}");
@@ -1148,7 +1155,13 @@ async fn uncertain_answer_at_the_reply_bound(total: bool) {
         .unwrap();
     let mut completed = Vec::new();
     for _ in 0..3 {
-        completed.extend(shop.app_mut().receive(None).await.unwrap().events);
+        completed.extend(
+            shop.app_mut()
+                .receive_and_look_up(None)
+                .await
+                .unwrap()
+                .events,
+        );
     }
     assert_eq!(
         completed
@@ -2613,7 +2626,7 @@ async fn check_dropped_replies(
     w.clock.advance_ms(1);
     unmatched_replies(&w, &shop, paykit_sdk::MAX_KEPT_REPLIES_PER_SENDER);
     // Process the drop, then block before the SDK first tries to ask.
-    shop.app_mut().receive(None).await.unwrap();
+    shop.app_mut().receive_and_look_up(None).await.unwrap();
     assert_eq!(marks(&shop).await, vec![(accepted, accepted)]);
     shop.block(&payer).await.unwrap();
     if restore {
@@ -2633,7 +2646,7 @@ async fn check_dropped_replies(
             .find(|m| m.kind == "paykit.resend_request")
             .unwrap()
             .msg_id;
-        let seen = wallet.app_mut().receive(None).await.unwrap();
+        let seen = wallet.app_mut().receive_and_look_up(None).await.unwrap();
         assert!(seen.events.iter().any(|e| matches!(e,
             pubky_dispatch_client::app::AppEvent::MessageReceived {msg_id, ..} if msg_id == &original)));
         assert!(shop
@@ -2831,7 +2844,7 @@ async fn test_replies_dropped_restore_in_place_uses_the_identified_first_deliver
             paykit_sdk::MAX_KEPT_REPLIES_PER_SENDER,
         )
         .await;
-        shop.app_mut().receive(None).await.unwrap();
+        shop.app_mut().receive_and_look_up(None).await.unwrap();
         shop.block(&payer).await.unwrap();
         let older = shop.backup().await.unwrap();
         shop.unblock(&payer).await.unwrap();
@@ -2978,7 +2991,7 @@ async fn test_reply_loss_capacity_keeps_the_rotated_input_until_acknowledgement(
         vec![[255; 32]],
         serde_json::Map::new(),
     );
-    let read = shop.app_mut().receive(None).await.unwrap();
+    let read = shop.app_mut().receive_and_look_up(None).await.unwrap();
     assert!(read.events.iter().any(|e| matches!(
         e,
         AppEvent::Parked {

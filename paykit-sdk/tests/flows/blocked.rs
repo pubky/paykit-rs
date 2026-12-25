@@ -1047,7 +1047,7 @@ async fn test_blocked_own_block_restored_written_again_after_a_try_that_could_no
     .await
     .unwrap();
     wallet.app_mut().refresh_identity().await.unwrap();
-    wallet.app_mut().receive(None).await.unwrap();
+    wallet.app_mut().receive_and_look_up(None).await.unwrap();
     assert!(wallet.app().identity_confirmed_at().is_some());
     assert!(wallet.app().restore_held_cursor().is_some());
     keep_ops(&w, 2);
@@ -4956,7 +4956,7 @@ async fn test_blocked_held_send_judged_past_its_window_on_the_verified_service_t
         .await;
     // A read of the client alone verifies the service time; the flush judges by it before
     // Paykit's receive step would give the acceptance up.
-    wallet.app_mut().receive(None).await.unwrap();
+    wallet.app_mut().receive_and_look_up(None).await.unwrap();
     wallet.flush().await.unwrap();
     assert_eq!(verdict(&wallet, &acceptance).await, Some(false));
 }
@@ -5969,7 +5969,7 @@ async fn test_blocked_list_waits_under_a_renewal_paykit_refuses() {
 
 /// Renew `signer`'s app `name`, `app`, to `scopes`, `after_ms` from now, and take it, then
 /// the scope keys its signer stores for the new certificate, with the receives after.
-async fn renew_with_keys(
+pub(crate) async fn renew_with_keys(
     w: &World,
     signer: &pubky_dispatch_client::testing::TestSigner,
     name: &str,

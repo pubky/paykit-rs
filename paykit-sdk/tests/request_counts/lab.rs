@@ -329,6 +329,7 @@ impl Lab {
 
     /// `owner`'s app `app` on `store`, every collaborator recorded.
     fn env(&self, owner: &Owner, app: &str, store: Arc<MemoryStore>) -> TestResult<AppEnv> {
+        paykit_sdk::send_before_return();
         Ok(self
             .recording(&owner.name, app)?
             .wrap(self.world.app_env(store)))

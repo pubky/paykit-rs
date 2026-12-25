@@ -15,9 +15,7 @@ internal suspend fun checkPublic(fixture: CheckoutFixture, wallet: NativeWallet)
     check(wallet.setPublicEndpoints(emptyList(), fixture.nowMs()) is PublicationState.Published)
     check(wallet.updateOwnRecord() is PublicationState.Published)
     check(wallet.ownPublicEndpoints().isEmpty())
-    while (wallet.flush()) {
-        // Another part of the outbox is left.
-    }
+    wallet.flush()
     check(wallet.messageDelivery("00000000-0000-4000-8000-000000000000") == null)
 
     // A statement under the host's own label (Dispatch spec 13.2). The certificate is its signed

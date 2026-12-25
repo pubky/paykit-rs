@@ -11,9 +11,8 @@ use crate::swap::{
 use crate::WalletError;
 use paykit_sdk::{Paykit, PaykitError};
 use pubky_dispatch_client::app::{
-    AppError, KeptBatchStatus, KeptReason, LocalWrite, OpBatch, OutboxDelivery, QueuedMessage,
+    AppError, Delivery, KeptBatchStatus, KeptReason, LocalWrite, OpBatch, QueuedMessage,
     RecordContent, RecordRead, RecordTarget, Refusal, ReplyGrantOnRelease, SharedRecord,
-    DEFAULT_CALL_BUDGET_MS,
 };
 use pubky_dispatch_core::admission::PeerReason;
 use pubky_dispatch_core::claims::{AttemptView, ClaimStatus, ClaimView, Outcome};
@@ -256,8 +255,10 @@ pub(crate) async fn ready_outbox(app: &mut Paykit) -> Result<bool, PaykitError> 
 /// Hold each request with a [`WAITING_PREFIX`] mark that isn't held: one a stop left so right
 /// after it was queued, or one a flush let go and didn't deliver. Only a flush lets them go, so
 /// nothing else that works the outbox sends one, or sends it again, before its checks and its
-/// grant. And have the outbox add no grant to a commit, whose own batch carries it.
+/// grant. One a flush under way let go isn't held: it goes now. And have the outbox add no
+/// grant to a commit, whose own batch carries it.
 async fn finish_queued(app: &mut Paykit) -> Result<(), AppError> {
+    let going = app.messages_to_send();
     for queued in app.app().queued_messages(PROTOCOL).await? {
         if queued.kind == "swap.commit" {
             app.app_mut()
@@ -267,6 +268,7 @@ async fn finish_queued(app: &mut Paykit) -> Result<(), AppError> {
         }
         if is_request(&queued.kind)
             && !queued.held
+            && !going.contains(&queued.msg_id)
             && app
                 .app()
                 .protocol_get(PROTOCOL, &waiting_key(&queued.hash))
@@ -354,78 +356,125 @@ async fn grant(app: &mut Paykit, queued: &QueuedMessage) -> Result<bool, AppErro
     Ok(true)
 }
 
-/// In a flush: write the grant of each request waiting for it, then send the request
-/// (Section 4.4). One whose grant can't be written now waits for the next flush and holds up
-/// no other, nor does one that fails for another reason, whose error is returned once the rest
-/// had their turn. Once one was tried and not delivered, the provider's others of its kind wait
-/// too, so a provider that can't be reached costs one try for each kind. The other kind still
-/// goes: a provider may take status requests and no listing requests (Section 3). What a
-/// restore brought back is [`settle_requests`]'s.
+/// The requests of one flush to a provider. The grant of each request waiting for it is written,
+/// and then the request goes (Section 4.4). One whose grant can't be written now waits for the
+/// next flush and holds up no other, nor does one that fails for another reason, whose error is
+/// told once the rest had their turn. Once one was tried and not delivered, the others of its
+/// kind wait too, so a provider that can't be reached costs one try for each kind. The other
+/// kind still goes: a provider may take status requests and no listing requests (Section 3).
+/// What a restore brought back is [`settle_requests`]'s.
 ///
-/// Each goes on its own, not with the outbox's pass, which would count one as tried while it
-/// was held. As that pass, this one starts no further request once a call's time budget is
-/// spent, but its first. The least tried go first, so those left get their turn next.
-///
-/// It sends to the providers that `goes` takes.
-pub(crate) async fn send_requests(
-    app: &mut Paykit,
-    goes: impl Fn(&[u8; 32]) -> bool,
-) -> Result<(), WalletError> {
-    let clock = app.app().clock();
-    let began_ms = clock.now_ms();
-    let mut waiting = Vec::new();
-    for queued in waiting_requests(app).await? {
-        if goes(&queued.to) {
-            if let Some(owed) = app.app().outbox_delivery(&queued.msg_id).await? {
-                waiting.push((owed, queued));
-            }
-        }
-    }
-    waiting.sort_by_key(|(owed, _)| owed.tries);
-    let mut failed = None;
-    let mut lists_read = false;
-    let mut ungranted = Vec::new();
-    let mut undelivered = Vec::new();
-    for (before, queued) in waiting {
-        let route = (queued.to, queued.kind.clone());
-        if undelivered.contains(&route) {
-            continue;
-        }
-        if lists_read && clock.now_ms().saturating_sub(began_ms) >= DEFAULT_CALL_BUDGET_MS {
-            break;
-        }
-        let goes = match blocked(app, &queued.to, &mut lists_read).await {
-            Ok(blocked) => may_go(app, &queued, blocked, &mut ungranted).await,
-            Err(error) => Err(error.into()),
-        };
-        match goes {
-            Ok(true) => {}
-            Ok(false) => continue,
-            Err(error) => {
-                if !waits_after(&error) {
-                    failed.get_or_insert(error);
-                }
-                continue;
-            }
-        }
-        match send(app, &queued).await {
-            // One that made no try, as when the service's time can't be read for it, says
-            // nothing of the provider. A try that still doesn't reach it may not be counted.
-            Ok(Some(owed)) if owed.unreached || owed.tries > before.tries => {
-                undelivered.push(route);
-            }
-            Ok(_) => {}
-            Err(error) => {
-                // What failed may have left it let go, or the store to be read again.
-                recover_queued(app).await;
-                return Err(failed.unwrap_or_else(|| error.into()));
-            }
-        }
-    }
-    failed.map_or(Ok(()), Err)
+/// Each goes on its own, the least tried first, and is let go only once the one before was
+/// tried: [`Pass::send_next`] is called again then.
+pub(crate) struct Pass {
+    provider: [u8; 32],
+    /// The requests that had their turn.
+    done: BTreeSet<String>,
+    /// The one let go last, with the tries it had.
+    out: Option<(QueuedMessage, u64)>,
+    /// The kinds of which one was tried and not delivered.
+    undelivered: BTreeSet<String>,
+    /// A grant couldn't be written: no other is tried.
+    ungranted: bool,
+    failed: Option<WalletError>,
 }
 
-/// The providers a request may go to now, for their lookups in a flush.
+impl Pass {
+    pub(crate) fn new(provider: [u8; 32]) -> Self {
+        Self {
+            provider,
+            done: BTreeSet::new(),
+            out: None,
+            undelivered: BTreeSet::new(),
+            ungranted: false,
+            failed: None,
+        }
+    }
+
+    /// Hold the last request again unless it left the queue, and let the next one go. Returns
+    /// its message ID, `None` once each had its turn. A failure ends the pass and is told, not
+    /// one before it. The deny list was read as the pass began ([`providers`]).
+    pub(crate) async fn send_next(
+        &mut self,
+        app: &mut Paykit,
+    ) -> Result<Option<String>, WalletError> {
+        let sent = self.let_next_go(app).await;
+        if sent.is_err() {
+            // What failed may have left one let go, or the store to be read again.
+            recover_queued(app).await;
+        }
+        sent
+    }
+
+    async fn let_next_go(&mut self, app: &mut Paykit) -> Result<Option<String>, WalletError> {
+        if let Some((queued, tried)) = self.out.take() {
+            // Only after a next flush's checks is it tried again. One that made no try, as when
+            // the service's time can't be read for it, says nothing of the provider. A try that
+            // found the provider still out of reach may not count.
+            let swap = app.app_mut();
+            if swap.hold_message(PROTOCOL, &queued.msg_id).await? {
+                let left = swap.outbox_delivery(&queued.msg_id).await?;
+                if left.is_some_and(|left| left.unreached || left.tries > tried) {
+                    self.undelivered.insert(queued.kind);
+                }
+            }
+        }
+        while let Some((tried, queued)) = self.next(app).await? {
+            self.done.insert(queued.msg_id.clone());
+            let blocked = app.counterparty_blocked_as_read(&self.provider).await;
+            let goes = match blocked {
+                Ok(blocked) => may_go(app, &queued, blocked, &mut self.ungranted).await,
+                Err(error) => Err(error.into()),
+            };
+            match goes {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) if error.refuses_app() => return Err(error),
+                Err(error) => {
+                    // The store may have to be read again before the next.
+                    recover_queued(app).await;
+                    if !waits_after(&error) {
+                        self.failed.get_or_insert(error);
+                    }
+                    continue;
+                }
+            }
+            let swap = app.app_mut();
+            swap.release_message(PROTOCOL, &queued.msg_id, ReplyGrantOnRelease::Withheld)
+                .await?;
+            swap.flush_message_apart(&queued.msg_id).await?;
+            let msg_id = queued.msg_id.clone();
+            self.out = Some((queued, tried));
+            return Ok(Some(msg_id));
+        }
+        Ok(None)
+    }
+
+    /// The least tried request that waits and may still go, with its tries.
+    async fn next(&self, app: &Paykit) -> Result<Option<(u64, QueuedMessage)>, AppError> {
+        let mut next: Option<(u64, QueuedMessage)> = None;
+        for queued in waiting_requests(app).await? {
+            if queued.to != self.provider
+                || self.done.contains(&queued.msg_id)
+                || self.undelivered.contains(&queued.kind)
+            {
+                continue;
+            }
+            let tried = tries(app, &queued.msg_id).await?;
+            if next.as_ref().is_none_or(|(least, _)| tried < *least) {
+                next = Some((tried, queued));
+            }
+        }
+        Ok(next)
+    }
+
+    /// How the pass went, once each request had its turn: its first failure.
+    pub(crate) fn end(self) -> Result<(), WalletError> {
+        self.failed.map_or(Ok(()), Err)
+    }
+}
+
+/// The providers a request may go to now, each of which a flush gives a [`Pass`].
 pub(crate) async fn providers(app: &mut Paykit) -> Result<BTreeSet<[u8; 32]>, PaykitError> {
     let mut providers = BTreeSet::new();
     let mut lists_read = false;
@@ -481,32 +530,24 @@ fn held_back(blocked: Option<bool>, mark: Option<u8>) -> bool {
     }
 }
 
-/// Let the request `queued` go, try it once, and hold it again unless it left the queue: only
-/// after a next flush's checks is it tried again. Returns where its delivery is now, `None`
-/// once it left.
-async fn send(
-    app: &mut Paykit,
-    queued: &QueuedMessage,
-) -> Result<Option<OutboxDelivery>, AppError> {
-    let swap = app.app_mut();
-    swap.release_message(PROTOCOL, &queued.msg_id, ReplyGrantOnRelease::Withheld)
-        .await?;
-    swap.flush_message(&queued.msg_id).await?;
-    swap.hold_message(PROTOCOL, &queued.msg_id).await?;
-    swap.outbox_delivery(&queued.msg_id).await
+/// How many times the queued message `msg_id` was tried.
+async fn tries(app: &Paykit, msg_id: &str) -> Result<u64, AppError> {
+    Ok(match app.app().delivery(msg_id).await? {
+        Some(Delivery::Queued { tries, .. }) => tries,
+        _ => 0,
+    })
 }
 
 /// Whether the waiting request `queued` may go now: its grant is written, or it goes with none.
 /// The deny list can hold it back ([`held_back`]). While the wallet reconciles after a restore,
 /// and for a request made then, the grant needs Section 9.3's evidence, and a request without it
 /// goes with no grant. Every request has its own grant, since another own app may prune the last
-/// one at any time. `ungranted` holds the providers whose grant this pass couldn't write: it
-/// tries no other for them.
+/// one at any time. `ungranted` says that this pass couldn't write one: it tries no other.
 async fn may_go(
     app: &mut Paykit,
     queued: &QueuedMessage,
     blocked: Option<bool>,
-    ungranted: &mut Vec<[u8; 32]>,
+    ungranted: &mut bool,
 ) -> Result<bool, WalletError> {
     let mark = mark(app, &queued.hash).await?;
     if held_back(blocked, mark) {
@@ -523,13 +564,11 @@ async fn may_go(
     if !grants {
         return Ok(true);
     }
-    if ungranted.contains(&queued.to) {
+    if *ungranted {
         return Ok(false);
     }
     let written = grant(app, queued).await;
-    if !matches!(written, Ok(true)) {
-        ungranted.push(queued.to);
-    }
+    *ungranted = !matches!(written, Ok(true));
     Ok(written?)
 }
 

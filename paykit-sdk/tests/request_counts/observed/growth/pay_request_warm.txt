@@ -11,7 +11,7 @@ history: N = 2, 8N = 16 items
 axis: records
   history: records held: another seller sends the wallet and the shop each the items in requests, which they receive and leave open
   requests: 3 at N, 3 at 8N
-  rounds: 3 at N, 3 at 8N
+  rounds: 2 at N, 2 at 8N
   store calls: 120 at N, 120 at 8N
   entries read or scanned: 53 at N, 53 at 8N
   store bytes scanned: 8609 at N, 8609 at 8N
@@ -59,7 +59,7 @@ axis: records
 axis: messages
   history: messages sent in the last 30 days: another seller sends the wallet and the shop each the items in requests, which they receive and reject
   requests: 3 at N, 3 at 8N
-  rounds: 3 at N, 3 at 8N
+  rounds: 2 at N, 2 at 8N
   store calls: 120 at N, 120 at 8N
   entries read or scanned: 53 at N, 53 at 8N
   store bytes scanned: 8609 at N, 8609 at 8N
@@ -107,7 +107,7 @@ axis: messages
 axis: journal
   history: payment journal entries: the wallet and the shop each pay the items in requests of another seller
   requests: 3 at N, 3 at 8N
-  rounds: 3 at N, 3 at 8N
+  rounds: 2 at N, 2 at 8N
   store calls: 120 at N, 120 at 8N
   entries read or scanned: 55 at N, 69 at 8N
   store bytes scanned: 24003 at N, 131813 at 8N
