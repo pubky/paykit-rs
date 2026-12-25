@@ -258,7 +258,7 @@ async fn test_list_request_answered_by_an_older_list_goes_again_naming_it() {
 }
 
 /// While the wallet doesn't know the window of the loss, one request waits, also after one
-/// that went before the loss. It goes once the window is known and over.
+/// that went before the loss. It goes once the window is known and over, by itself.
 #[tokio::test]
 async fn test_list_request_waits_while_the_window_of_the_loss_is_unknown() {
     for sent_before in [false, true] {
@@ -286,8 +286,16 @@ async fn test_list_request_waits_while_the_window_of_the_loss_is_unknown() {
         let window = versioned(&wallet, window).await;
         put(&mut wallet, "pl", &window).await;
         let from_ms = over_ms + 2 * CLOCK_TOLERANCE_MS;
-        let why = format!("window unknown, {sent_before}");
-        asks_first_at(&w, &mut wallet, &mut shop, from_ms, &why).await;
+        // The one queued meanwhile goes by itself: no payment is tried again before.
+        for (at_ms, requests) in [(from_ms - 1, 0), (from_ms, 1)] {
+            w.clock.set_ms(at_ms);
+            receive_and_send(&mut wallet).await;
+            let taken = list_requests_taken(&mut shop).await;
+            assert_eq!(taken, requests, "{sent_before} {at_ms}");
+        }
+        assert!(!pays(&w, &mut wallet).await);
+        receive_and_send(&mut wallet).await;
+        assert_eq!(list_requests_taken(&mut shop).await, 0, "{sent_before}");
     }
 }
 
