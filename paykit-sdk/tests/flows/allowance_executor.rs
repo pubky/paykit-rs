@@ -57,7 +57,7 @@ async fn applied_put(
         .expect("signed record write and applied service proof")
 }
 
-fn terms() -> AllowanceTerms {
+pub(crate) fn terms() -> AllowanceTerms {
     AllowanceTerms::from_json(&json!({
         "asset": "btc", "lifetime_amount_limit": "100", "period_limits": [],
         "per_payment_amount": null, "active_from": null, "expires_at": null,
@@ -2429,6 +2429,26 @@ pub(super) async fn attempt_after_withdrawal(
         .unwrap_err();
     assert_eq!(world.record_writes(&world.alice, record), writes);
     (grant, refused)
+}
+
+#[tokio::test]
+async fn test_executor_prices_a_billing_period_when_accepting_a_subscription() {
+    use crate::period_payments::{monthly, requested};
+    use paykit_sdk::{EndpointSource, PaidFor};
+
+    let mut terms = terms();
+    terms.allowed_payment_endpoint_identifiers =
+        Some(vec![crate::common::endpoint("btc-lightning-bolt11")]);
+    let (w, mut payer, mut shop, key) =
+        Box::pin(first_grant_in(crate::common::store(), terms)).await;
+    let request = Box::pin(requested(&w, &mut shop, &mut payer, monthly())).await;
+    Box::pin(payer.accept_subscription_under_allowance(&request, &key))
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::destinations::handed_for(&w),
+        [(EndpointSource::Request, PaidFor::BillingPeriod)]
+    );
 }
 
 #[tokio::test]
