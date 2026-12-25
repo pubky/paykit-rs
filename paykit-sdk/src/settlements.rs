@@ -184,6 +184,9 @@ impl Paykit {
                         json,
                         key: &record.key,
                     })?;
+                    if let CreditDecision::Credit { twice, .. } = &decision {
+                        self.note_credited_twice(number, &key, twice, &seen).await?;
+                    }
                 }
             }
         }

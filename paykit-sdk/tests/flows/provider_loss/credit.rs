@@ -11,11 +11,13 @@ use paykit_lib::derive::{natural_key, settlement_bucket, settlement_tag};
 use paykit_lib::PaymentEndpointPayload;
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
-    AppScopes, PayOptions, PayOutcome, Paykit, ReceiptsOf, Refusal, UnrequestedPayment,
+    AppScopes, Notice, NoticeKind, PayOptions, PayOutcome, Paykit, ReceiptsOf, Refusal,
+    SettlementSubject, UnrequestedPayment,
 };
-use pubky_dispatch_client::app::{QueuedMessage, RecordTarget};
+use pubky_dispatch_client::app::{LocalWrite, QueuedMessage, RecordTarget};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::testing::Fault;
+use pubky_dispatch_core::enc::{b64, unb64_array};
 use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
 
 use super::{declare_loss, declare_second_loss, follow_loss, recover_activity_writes};
@@ -370,6 +372,75 @@ async fn test_provider_loss_divergent_bucket_replaced_by_a_credit_by_hand() {
         let twice = shop.confirm_payment_with(&same, all_confirmed()).await;
         assert!(matches!(twice, Ok(None)), "{twice:?}");
     }
+}
+
+#[tokio::test]
+async fn test_provider_loss_credit_by_hand_tells_of_a_settlement_a_divergent_bucket_credits_twice()
+{
+    // The till's upload marks a settlement as credited, and the shop once saw it credited to
+    // another occurrence. Nothing vouches for the upload's version, and it is divergent, so
+    // its marks aren't kept when it is read. The shop's credit by hand of another payment
+    // replaces the upload and leaves the lower of the two marks: it keeps both and tells the
+    // user first (Paykit wire 5.7, "Seen marks"). With no such mark it tells nothing.
+    for twice in [true, false] {
+        let w = World::new();
+        let mut shop = w.join(&w.alice, "shop", selling()).await;
+        let mut till = w.join(&w.alice, "till", selling()).await;
+        let mut buyer = buyer(&w, &mut shop).await;
+        let ([before, by_hand, _], bucket, _) = settlements(&shop);
+        let how = Occurrence::Request;
+        let first = pays(&w, &mut till, &mut buyer, how, before).await;
+        credits(&mut till, &mut buyer, &first, "before").await;
+        let key = till.app().record_key(&bucket_target(bucket)).unwrap();
+        let (at, value) = kept_marks(&till).await.pop().unwrap();
+        let mut value: serde_json::Value = serde_json::from_slice(&value).unwrap();
+        let mut mark = unb64_array::<23>(value["d"]["mark"].as_str().unwrap()).unwrap();
+        assert!(at.ends_with(b64(&mark).as_bytes()));
+        if twice {
+            // The same settlement and kind, of an occurrence whose tag is lower.
+            mark[13..21].fill(0);
+            value["d"]["mark"] = b64(&mark).into();
+            let row = LocalWrite::Put {
+                key: format!("sm/{}/{}", b64(&key), b64(&mark)).into_bytes(),
+                value: serde_json::to_vec(&value).unwrap(),
+            };
+            let kept = shop.app_mut().protocol_commit("paykit", &[row]).await;
+            kept.unwrap();
+        }
+        w.clock.advance_ms(60_000);
+        declare_loss(&w);
+        past_the_window(&w, follow_loss(&mut till).await);
+        w.clock.advance_ms(60_000);
+        let service = declare_second_loss(&w);
+        past_the_window(&w, follow_loss(&mut till).await);
+        service.make_divergent([0x5a; 16], key, [7; 32]).unwrap();
+        past_the_window(&w, follow_loss(&mut shop).await);
+
+        let record = pays(&w, &mut shop, &mut buyer, how, by_hand).await;
+        let refused = shop.confirm_payment(&record).await.unwrap_err();
+        assert_eq!(refused.refusal(), Some(&Refusal::MaybeCredited));
+        let held = shop.app().shared_record(&key).await.unwrap().unwrap();
+        assert!(held.divergent && !held.authenticated);
+        assert_eq!(kept_marks(&shop).await.len(), usize::from(twice));
+        let credit = shop.confirm_payment_with(&record, all_confirmed()).await;
+        receipted(credit, &mut buyer, "by hand").await;
+        assert!(!is_divergent(&shop, &key).await);
+        let notices = shop.notices().await.unwrap();
+        let told = |n: &&Notice| n.kind == NoticeKind::SettlementCreditedTwice;
+        let told: Vec<_> = notices.iter().filter(told).collect();
+        assert_eq!(told.len(), usize::from(twice), "{notices:?}");
+        if let [notice] = told[..] {
+            let settlement = mark[..12].try_into().unwrap();
+            let subject = SettlementSubject::Conflicting { bucket, settlement };
+            assert_eq!(notice.settlement, Some(subject));
+            assert_eq!(notice.settlement_marks.len(), 2);
+        }
+    }
+}
+
+/// The settlement marks `app` keeps as seen.
+async fn kept_marks(app: &Paykit) -> Vec<(Vec<u8>, Vec<u8>)> {
+    app.app().protocol_scan("paykit", b"sm/").await.unwrap()
 }
 
 /// Whether the latest view `app` read of the record at `key` shows it divergent.
