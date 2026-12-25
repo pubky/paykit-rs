@@ -42,7 +42,7 @@ use paykit_lib::records::{ActivityRecord, ActivitySide, DestinationSource, Recor
 use paykit_lib::{AttemptId, Body};
 use pubky_dispatch_client::app::{
     claim_conflict, AppError, ClaimLookup, ClaimOp, ClaimRead, ObligationDeadline, OpBatch,
-    RecordContent, Refusal as ClientRefusal, UserConfirmed,
+    Refusal as ClientRefusal, UserConfirmed,
 };
 use pubky_dispatch_core::claims::{Basis, ClaimStatus, Outcome};
 use pubky_dispatch_core::http::ErrorCode;
@@ -321,24 +321,13 @@ impl Paykit {
     }
 
     pub(crate) async fn payer_records_with_keys(&self) -> Result<Vec<([u8; 32], ActivityRecord)>> {
-        let own = self.identity();
         let mut out = Vec::new();
         for held in self
             .app
             .records_of(Collection::PayerActivity.name())
             .await?
         {
-            let Some(value) = held.content.value() else {
-                continue;
-            };
-            if let Some(record) = crate::records::bind_activity(
-                value,
-                &own,
-                ActivitySide::Payer,
-                None,
-                &held.key,
-                |t| self.app.record_key(t).ok(),
-            ) {
+            if let Some(record) = self.bind_held(&held, ActivitySide::Payer, None) {
                 out.push((held.key, record));
             }
         }
@@ -981,6 +970,7 @@ impl Paykit {
             user_paid: false,
             request: Some(KeptMessage::of(stored)),
             record_held: false,
+            record_not_here: false,
             transfer_bound: None,
             price: None,
             failed_on_claim: false,
@@ -1086,9 +1076,13 @@ impl Paykit {
         attempt: &AttemptId,
     ) -> Result<bool> {
         let entry = self.journal_entry_on(attempt, obligation).await?;
-        let target = self
+        // A `done` that goes without its record is conditioned on none.
+        let Some(target) = self
             .done_target(obligation, attempt, entry.as_ref())
-            .await?;
+            .await?
+        else {
+            return Ok(false);
+        };
         let Some(record) = self.held_activity(&target).await? else {
             return Ok(false);
         };
@@ -1256,10 +1250,10 @@ impl Paykit {
                 .as_ref()
                 .is_some_and(JournalEntry::awaits_first_recording);
         let done_target = match resolution {
-            Resolution::Done if !recorded_later => Some(
+            Resolution::Done if !recorded_later => {
                 self.done_target(obligation, &attempt, entry.as_ref())
-                    .await?,
-            ),
+                    .await?
+            }
             _ => None,
         };
         if resolution == Resolution::Done && basis == Basis::Owner {
@@ -1421,7 +1415,10 @@ impl Paykit {
 
     /// The payer's activity record a user's `done` without a proof updates
     /// ([`Paykit::done_record`]): the record of `obligation`, from the journal entry, the
-    /// attempt of a payment without a request, or the request records this app holds.
+    /// attempt of a payment without a request, or the request records this app holds. `None`
+    /// for one that was moved, or may have been ([`Paykit::payment_record_moved`]): the `done`
+    /// then goes without it, as a payment's outcome does (Paykit spec 6.1, "A late message or
+    /// payment").
     ///
     /// # Errors
     ///
@@ -1433,10 +1430,8 @@ impl Paykit {
         obligation: &[u8; 32],
         attempt: &AttemptId,
         entry: Option<&JournalEntry>,
-    ) -> Result<ActivityTarget> {
+    ) -> Result<Option<ActivityTarget>> {
         let own = self.identity();
-        let held =
-            |why: &str| -> crate::error::PaykitError { Refusal::RecordHeld(why.into()).into() };
         let natural = match entry {
             Some(entry) => Some(entry.natural_key.clone()),
             None if *obligation == self.payment_obligation(attempt) => {
@@ -1451,7 +1446,10 @@ impl Paykit {
             }
         };
         let Some(natural) = natural else {
-            return Err(held("no payer record names the obligation"));
+            if self.payer_records_moved().await? {
+                return Ok(None);
+            }
+            return Err(Refusal::RecordHeld("no payer record names the obligation".into()).into());
         };
         let target = ActivityTarget::payer(natural);
         let key = self.activity_key(&target)?;
@@ -1459,24 +1457,27 @@ impl Paykit {
         if self.lost_a_provider() {
             on_heap(|| self.read_before_write(&target)).await?;
         }
+        let held = self.activity_write_base(&key).await?;
         if self
-            .activity_write_base(&key)
+            .payment_record_moved(entry, &target, held.as_ref())
             .await?
-            .is_some_and(|r| crate::hold::awaits_key(&r.content))
         {
+            return Ok(None);
+        }
+        if held.is_some_and(|r| crate::hold::awaits_key(&r.content)) {
             return Err(crate::hold::value_awaits_key());
         }
         // A user's `done` by hand on a record paused after a view showed it divergent waits
         // for the user's confirmation of that record first (Paykit spec 6).
         Box::pin(self.refuse_while_paused(&[key])).await?;
-        Ok(target)
+        Ok(Some(target))
     }
 
     /// The payer's activity record's update for a user's `done` without a proof (Paykit spec
     /// 7.2 step 3, as [`Paykit::resolve_attempt`] says) at `target` ([`Paykit::done_target`]):
     /// with the journaled acceptance placed and `status` `paid`, built on the version held, so
-    /// `done` and the update are applied together or not at all. An absent or deleted record
-    /// is rebuilt from `entry`; one that doesn't read, with no copy this app trusts, or one
+    /// `done` and the update are applied together or not at all. An absent record that wasn't
+    /// moved is rebuilt from `entry`; one that doesn't read, with no copy this app trusts, or one
     /// that can't be rebuilt, holds. A Billing Period's record that holds no message takes no
     /// `status` (Paykit wire 5.3): no write then, only the condition that it stays as held. A
     /// period needs its signed request, which has to name it.
@@ -1489,13 +1490,8 @@ impl Paykit {
             |why: &str| -> crate::error::PaykitError { Refusal::RecordHeld(why.into()).into() };
         let key = self.activity_key(target)?;
         let current = self.activity_write_base(&key).await?;
-        let read = match current.as_ref().map(|r| &r.content) {
-            Some(RecordContent::Deleted)
-                if entry.is_some_and(|entry| entry.billing_period.is_some()) =>
-            {
-                return Err(crate::requests::payment_history_lost().into())
-            }
-            None | Some(RecordContent::Deleted) => None,
+        let read = match current.as_ref() {
+            None => None,
             Some(_) => match self.read_activity(target, current.as_ref()) {
                 Some(record) => Some(record),
                 None => return Err(held("the record holds a value that doesn't read")),
