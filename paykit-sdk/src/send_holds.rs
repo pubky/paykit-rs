@@ -131,6 +131,29 @@ pub(crate) fn deny_decision(delivery: &DeliveryView<'_>) -> Result<DenyDecision>
     })
 }
 
+/// Whether an app holding `scopes` still sends a cancellation whose side it keeps as `kept`:
+/// `paykit_pay` for the payer's, the selling scope of its sale for the payee's. One whose side
+/// isn't kept, as one queued through the client directly, is sent only under a certificate
+/// that sends it from either side (Paykit spec 3.3, 3.4).
+pub(crate) fn sends_cancellation(kept: Option<&KeptSide>, scopes: &[String]) -> bool {
+    use paykit_lib::kinds::Side;
+    let (sides, label) = match kept {
+        Some(kept) if kept.side == SideTag::Payer => (&[Side::Payer][..], None),
+        Some(kept) => (&[Side::Payee][..], kept.label.as_deref()),
+        None => (&[Side::Payer, Side::Payee][..], None),
+    };
+    label.map(Label::parse).transpose().is_ok_and(|label| {
+        sides.iter().all(|side| {
+            paykit_lib::kinds::may_send(
+                Kind::PaymentRequestCancellation,
+                *side,
+                scopes,
+                label.as_ref(),
+            )
+        })
+    })
+}
+
 /// Whether a message of `kind` that the counterparty hold governs may go now. Every
 /// delivery needs a certificate Paykit takes that still sends the kind, an exception
 /// included: the exceptions bypass the send hold only (Paykit spec 3.1, 8.1, "Messages
@@ -160,25 +183,11 @@ pub(crate) fn may_deliver(delivery: &DeliveryView<'_>, kind: Kind) -> Result<boo
     }
     let message = delivery.message();
     // A cancellation goes only while the role of the side it was sent from still sends it,
-    // before a re-send's rule or the payee's exception: `paykit_pay` for the payer's, the
-    // selling scope of its sale for the payee's. One whose side isn't kept, as one queued
-    // through the client directly, goes as a payer's only under a certificate that sends it
-    // from either side, and waits otherwise (Paykit spec 3.3, 3.4).
+    // before a re-send's rule or the payee's exception.
     let mut payee_cancellation = false;
     if kind == Kind::PaymentRequestCancellation {
-        use paykit_lib::kinds::Side;
         let kept = state::delivery_get::<KeptSide>(delivery, &key::side(&message.msg_id))?;
-        let (sides, label) = match &kept {
-            Some(kept) if kept.side == SideTag::Payer => (&[Side::Payer][..], None),
-            Some(kept) => (&[Side::Payee][..], kept.label.as_deref()),
-            None => (&[Side::Payer, Side::Payee][..], None),
-        };
-        let label = label.map(paykit_lib::Label::parse).transpose();
-        if !label.is_ok_and(|label| {
-            sides
-                .iter()
-                .all(|side| paykit_lib::kinds::may_send(kind, *side, cert.scopes(), label.as_ref()))
-        }) {
+        if !sends_cancellation(kept.as_ref(), cert.scopes()) {
             return Ok(false);
         }
         payee_cancellation = kept.is_some_and(|kept| kept.side == SideTag::Payee);
