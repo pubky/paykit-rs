@@ -1105,8 +1105,9 @@ impl Paykit {
     /// nothing is sent: pass the refusal's value to
     /// [`Paykit::send_list_again`] only once the user confirms another withdrawal
     /// (Paykit spec 8.4, 9). [`Refusal::NotNow`] while an earlier publication is
-    /// unresolved, or while a confirmed list can't be published yet. A store or client
-    /// failure.
+    /// unresolved, or while a confirmed list can't be published yet. [`Refusal::HeldForUser`]
+    /// while the counterparty's counter can't be verified (Paykit spec 8.4.1);
+    /// [`Refusal::ScopeMissing`] without `paykit_request`. A store or client failure.
     pub async fn withdraw_list_from(&mut self, recipient: [u8; 32]) -> Result<()> {
         self.withdraw_list(recipient, PublishedBy::Host).await
     }
@@ -1402,14 +1403,14 @@ impl Paykit {
         let at = key::list_reservation(&recipient.recipient);
         // While the client keeps the original batch, only its outcome or its atomic applied
         // write settles it. An equal readable counter can outlive an undecided batch.
-        let unsent = self.resolve_publications(&recipient.recipient).await?;
+        let unqueued = self.resolve_publications(&recipient.recipient).await?;
         let mut prior = self.local_get::<ListReservation>(&at).await?;
         if let Some(prior) = prior.as_mut() {
             Box::pin(self.ask_of_list_payments(&mut recipient, prior)).await?;
         }
         let same_list = prior.as_ref().is_some_and(|prior| prior.signs(&recipient));
         // What isn't signed yet goes whatever version is the newest.
-        let unsent = unsent.filter(|_| same_list);
+        let unsent = unqueued.filter(|_| same_list);
         let mut reason = unsent.map_or(IssueFor::Change, IssueFor::Unsent);
         if let Some(prior) = prior.as_ref().filter(|_| unsent.is_none()) {
             // A raw receive can settle the conditional publication before Paykit resumes. One
@@ -1543,10 +1544,10 @@ impl Paykit {
         }
         let Some(issue) = Box::pin(self.reserve_private_list(
             &recipient,
-            revision,
             &endpoints,
             reason,
             prior.as_ref(),
+            unqueued,
             report,
         ))
         .await?
@@ -1670,11 +1671,20 @@ impl Paykit {
     /// one is above the original; only a read that failed, of the service or of this app's
     /// store, is an error there (Paykit spec 8.4.1, "A batch the client no longer keeps"). That
     /// lets no renewal or answer go: [`Paykit::repeated_base`] judges those.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::ScopeMissing`] without `paykit_request`, which the read needs.
+    /// [`Refusal::HeldForUser`] for a counter that can't be verified, and for a read the
+    /// Dispatch refuses for good. [`Refusal::NotNow`] while a later read can tell.
     async fn version_at_counter(
         &mut self,
         original: &PublicationKey,
     ) -> Result<Option<ListVersion>> {
         self.own_identity_confirmed(false).await??;
+        if !self.holds(SCOPE) {
+            return Err(Refusal::ScopeMissing(SCOPE.into()).into());
+        }
         let earlier = original.generation < self.app.own_identity().generation();
         let target = target(&self.app_id(), &original.recipient, original.generation);
         let key = self.app.record_key(&target)?;
@@ -1688,6 +1698,12 @@ impl Paykit {
                 reason: KeptReason::NotFound | KeptReason::Refused | KeptReason::Older(_),
                 ..
             } => Err(counter_unavailable().into()),
+            // It says nothing of the counter, of whichever generation, and nor will the same
+            // read again.
+            RecordRead::Kept {
+                reason: KeptReason::DispatchRefused { .. },
+                ..
+            } => return Err(counter_unavailable().into()),
             // It says nothing of the counter now: a later read can.
             _ => return Err(unresolved().into()),
         };
@@ -1747,17 +1763,19 @@ impl Paykit {
     /// Reserve a new version of a Private Payment List for its chosen recipient. The signed
     /// message enters the outbox in the same client commit as the applied counter. `None`,
     /// with nothing signed, when it would repeat a version that is no longer the app's newest,
-    /// or withdraw from a counterparty that can hold no version.
+    /// or withdraw from a counterparty that can hold no version. `unqueued` is the version of
+    /// an original this app never queued ([`Paykit::resolve_publications`]).
     async fn reserve_private_list(
         &mut self,
         choice: &ListRecipient,
-        revision: Option<[u8; 16]>,
         endpoints: &BTreeMap<PaymentEndpointIdentifier, ListEndpoint>,
         reason: IssueFor,
         previous: Option<&ListReservation>,
+        unqueued: Option<ListVersion>,
         report: Option<&ReceiveReport>,
     ) -> Result<Option<ListPublicationRecord>> {
         let recipient = choice.recipient;
+        let revision = choice.revision();
         self.first_read_before_writing().await?;
         self.refresh_own()?;
         if !self.holds(SCOPE) {
@@ -1779,17 +1797,25 @@ impl Paykit {
         };
         let now = self.service_time().ok_or_else(counter_unavailable)?;
         let accepted = previous.and_then(|r| choice.answers.first(r));
+        // The app's newest version, which `publication_base` read, by generation and counter.
+        let mut sent = match (reason, previous) {
+            (IssueFor::Unsent(newest), _) => (newest.generation(), newest.counter()),
+            (_, Some(prior)) if reason.repeats() => (prior.generation, prior.counter),
+            _ => (generation, counter),
+        };
+        // An original the client no longer keeps and never saw applied queued no message, so
+        // the counterparty holds at most the version before it (Paykit spec 8.4.1,
+        // "Single-use payloads"). A restored app can't tell: the installation its backup came
+        // from may have sent it.
+        let unqueued = unqueued.map(|version| (version.generation(), version.counter()));
+        if unqueued == Some(sent) && !choice.await_repeat_time {
+            sent.1 = sent.1.saturating_sub(1);
+        }
         let predecessors = match previous {
-            Some(prior) if prior.generation == generation && prior.counter == counter => {
+            Some(prior) if (prior.generation, prior.counter) == sent => {
                 prior.payable_after(accepted)
             }
-            // `publication_base` showed that this app reserved nothing after `prior`.
-            Some(prior) if counter == 0 && prior.generation < generation && reason.repeats() => {
-                prior.payable_after(accepted)
-            }
-            None if counter == 0 && generation == 1 && !choice.await_repeat_time => {
-                Payable::NeverSent
-            }
+            None if sent == (1, 0) && !choice.await_repeat_time => Payable::NeverSent,
             _ => Payable::Unknown,
         };
         if revision.is_none() && predecessors == Payable::NeverSent && !choice.await_repeat_time {
@@ -1958,7 +1984,6 @@ mod tests {
 
     fn record(publication: &ListPublicationRecord, writer: [u8; 16]) -> SharedRecord {
         SharedRecord {
-            may_be_deleted: false,
             deleted: false,
             key: [4; 32],
             collection: COLLECTION.into(),
@@ -1977,6 +2002,7 @@ mod tests {
             doubtful: false,
             flagged: false,
             not_taken: false,
+            may_be_deleted: false,
             different_write_at_held_version: false,
             divergent: false,
         }

@@ -183,12 +183,13 @@ pub(crate) fn dispatch_collection(
 }
 
 /// The client's collection of one of Paykit's collections with every policy it allows (Paykit spec
-/// 6, Paykit wire 5.1): `payee_activity` is a sub-scope family, the fixed `paykit_request` policy
-/// and one per label, so an app holding `paykit_request` lists and takes every label's records, and
-/// one holding only `paykit_request:<label>` its label's; the others have their fixed policy alone.
+/// 6, Paykit wire 5.1): `payee_activity` and `payee_history` are sub-scope families, the fixed
+/// `paykit_request` policy and one per label, so an app holding `paykit_request` lists and takes
+/// every label's records, and one holding only `paykit_request:<label>` its label's; the others
+/// have their fixed policy alone.
 pub(crate) fn family(collection: Collection) -> DispatchCollection {
     match collection {
-        Collection::PayeeActivity => {
+        Collection::PayeeActivity | Collection::PayeeHistory => {
             DispatchCollection::with_sub_scopes(collection.name(), collection.fixed_policy())
         }
         _ => DispatchCollection::new(collection.name(), collection.fixed_policy()),
