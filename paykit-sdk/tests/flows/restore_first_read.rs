@@ -1205,3 +1205,70 @@ async fn test_restore_first_read_that_fails_without_the_scope_leaves_no_block() 
     assert_eq!(wallet.spam_count(&w.bob_id()).await.unwrap(), 0);
     assert_eq!(wallet.requests().await.unwrap().len(), 1);
 }
+
+/// Block bob from a wallet whose backup has `paykit_manage_contacts`, so that the block counts
+/// before the first read. The first read takes a renewal without the scope, and the call then
+/// fails as `fail` scripts it, with the error `expected`. It leaves no block, since this app
+/// could no longer lift one: bob's next request is taken as any other (Paykit spec 3.1, 8.1).
+async fn block_taken_back_after_a_failed_read(
+    fail: impl FnOnce(&World, &ScriptedIdentityReads),
+    expected: impl FnOnce(&paykit_sdk::PaykitError) -> bool,
+) {
+    let scopes = paykit_sdk::AppScopes::new;
+    let w = World::new();
+    let backed_up = scopes().pay().manage_contacts();
+    let (mut wallet, reads) = restored_wallet(&w, backed_up, Some(scopes().pay())).await;
+    let earlier = wallet.app().cert().hash();
+    fail(&w, &reads);
+    let error = wallet.block(&w.bob_id()).await.unwrap_err();
+    assert!(expected(&error), "{error:?}");
+    assert_ne!(wallet.app().cert().hash(), earlier);
+    assert!(wallet.blocked_counterparties().await.unwrap().is_empty());
+    let error = wallet.block(&w.bob_id()).await.unwrap_err();
+    assert!(manage_contacts_missing(&error), "{error:?}");
+    assert_eq!(renewals_told(&mut wallet).await, 1);
+    assert!(wallet.blocked_counterparties().await.unwrap().is_empty());
+    let mut shop = w.shop().await;
+    request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    assert_eq!(wallet.spam_count(&w.bob_id()).await.unwrap(), 0);
+    assert_eq!(wallet.requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn test_restore_first_read_that_fails_once_it_lost_the_scope_leaves_no_block() {
+    // The read that takes the renewal fails at the listing it makes next.
+    let fail = |w: &World, _: &ScriptedIdentityReads| {
+        w.alice.dispatch().fail_next(Fault::Error {
+            path: "records?collection".into(),
+            code: ErrorCode::Unavailable,
+            current: serde_json::Value::Null,
+        });
+    };
+    let unlisted = |error: &paykit_sdk::PaykitError| {
+        matches!(
+            error,
+            paykit_sdk::PaykitError::Client(pubky_dispatch_client::app::AppError::Dispatch(_))
+        )
+    };
+    Box::pin(block_taken_back_after_a_failed_read(fail, unlisted)).await;
+}
+
+#[tokio::test]
+async fn test_restore_first_read_that_fails_past_a_renewal_without_the_scope_leaves_no_block() {
+    // The read that takes the renewal ends before the feed, at a page from before a newer
+    // directory. The one that goes on past it can't confirm the own identity.
+    let fail = |w: &World, reads: &ScriptedIdentityReads| {
+        w.alice.dispatch().fail_next(Fault::Head {
+            path: "records?collection".into(),
+            at: Some(w.alice.dispatch().tip_seq()),
+            forked: false,
+        });
+        reads.then(w.alice_id(), 0, false);
+        reads.then(w.alice_id(), 0, true);
+    };
+    let unconfirmed = |error: &paykit_sdk::PaykitError| {
+        matches!(error.refusal(), Some(Refusal::IdentityUnavailable(_)))
+    };
+    Box::pin(block_taken_back_after_a_failed_read(fail, unconfirmed)).await;
+}
