@@ -559,9 +559,14 @@ fn history_key(app: &Paykit, history: Collection) -> String {
 #[tokio::test]
 async fn test_not_here_old_period_stays_in_doubt_while_the_history_record_is_not_answered() {
     // Nothing was ever moved, but the wallet can't know: its user decides, and each payment asks
-    // once.
+    // once. Another own app attempted January.
     let w = World::new();
     let (mut wallet, _shop, request, _) = on_day_75(&w, false, false).await;
+    let mut record = request_record(&w, &wallet, &request).await;
+    record.attempted_periods = vec![january().start_secs()];
+    let natural = natural_key::request_record(&request.payee, &request.request_hash);
+    write_payer_record(&mut wallet, &natural, &record).await;
+    assert!(as_listed(&wallet, &request).await.periods.is_empty());
     // More than the three payments below ask for.
     for _ in 0..4 {
         w.alice.dispatch().fail_next(Fault::Unanswered {
@@ -574,6 +579,12 @@ async fn test_not_here_old_period_stays_in_doubt_while_the_history_record_is_not
     let from = w.router.log().len();
     let refused = by_user(&mut wallet, &request, january(), PayOptions::default()).await;
     assert_eq!(payer_reads(&w, &wallet, from), 1);
+    // The list shows the doubt that the payment has.
+    let shown = as_listed(&wallet, &request).await.periods;
+    assert!(
+        matches!(&shown[..], [period] if period.may_be_paid),
+        "{shown:?}"
+    );
     let from = w.router.log().len();
     let paid = by_user(&mut wallet, &request, january(), moved_doubt(&refused)).await;
     assert_eq!(payer_reads(&w, &wallet, from), 1);

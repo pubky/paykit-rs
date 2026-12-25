@@ -3710,12 +3710,18 @@ impl Paykit {
                 )
             );
             if status.is_none() {
-                let held = self.app.shared_record(&period.record).await?;
-                let marked = own.map(|own| own.manual_only);
-                period.may_be_paid = may_be_moved
-                    || self
-                        .record_shown_as_moved(stored, Some(named), held.as_ref(), marked)
-                        .await?;
+                let at = self.app.shared_record(&period.record).await?;
+                let at = at.as_ref();
+                period.may_be_paid = if let Some(own) = own {
+                    let marked = Some(own.manual_only);
+                    may_be_moved
+                        || self
+                            .record_shown_as_moved(stored, Some(named), at, marked)
+                            .await?
+                } else {
+                    self.attempt_may_be_moved(stored, (held, record.manual_only), named, at)
+                        .await?
+                };
             }
         }
         periods.retain(|p| {

@@ -527,6 +527,27 @@ impl Paykit {
         Ok(self.app.shared_record(&history).await?.is_some())
     }
 
+    /// Whether the Billing Period `period` of `request`, attempted and with no record the app can
+    /// read, may have been paid by a record that was moved. A view shows it for that doubt alone,
+    /// so each counts that a payment of it by hand would have, also one that
+    /// [`Paykit::record_shown_as_moved`] leaves out: while the history record isn't answered, the
+    /// period may be paid already, and doesn't leave the list. The client keeps `parent` of the
+    /// request's record, with its `manual_only`, and `held` of the period's.
+    pub(crate) async fn attempt_may_be_moved(
+        &self,
+        request: &StoredMessage,
+        (parent, manual_only): (Option<&SharedRecord>, bool),
+        period: PeriodRef,
+        held: Option<&SharedRecord>,
+    ) -> Result<bool> {
+        let (by, manual_only) = (Initiator::User, Some(manual_only));
+        let request_moved = self.record_may_be_moved(request, None, parent, manual_only, by);
+        Ok(request_moved.await?
+            || self
+                .record_may_be_moved(request, Some(period), held, None, by)
+                .await?)
+    }
+
     /// [`Paykit::record_may_be_moved`] for a payment about to be made or a step of it, once the
     /// history record is read again where that may tell ([`Paykit::read_history_again`]).
     pub(crate) async fn record_moved_for_payment(
