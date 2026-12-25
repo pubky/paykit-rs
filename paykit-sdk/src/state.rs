@@ -2633,7 +2633,6 @@ impl Stored for crate::settlement_marks::ObservedMark {
         };
         if self.bucket >= paykit_lib::derive::SETTLEMENT_BUCKETS
             || self.mark != *mark
-            || paykit_lib::records::SettlementMark::from_bytes(mark).is_err()
             || binder.record_key(&crate::settlement_marks::target(self.bucket))? != *record
         {
             return corrupt();
