@@ -83,6 +83,24 @@ impl Sent {
         read(wallet).await;
     }
 
+    /// The payee cancels it, or else the user of `wallet` rejects it.
+    async fn stop(&self, w: &World, wallet: &mut Paykit, by_payee: bool) {
+        if !by_payee {
+            wallet.reject_request(&self.request, None).await.unwrap();
+            return;
+        }
+        w.inject(
+            &w.bob,
+            "shop",
+            &w.alice,
+            &[wallet.app_id()],
+            "paykit.payment_request_cancellation",
+            vec![self.request.request_hash],
+            serde_json::Map::new(),
+        );
+        read(wallet).await;
+    }
+
     /// The payer's record of it, and when it was over.
     fn payer_record(&self, mover: &Mover) -> Dated {
         let over_ms = self.until_ms.unwrap_or(self.at_ms);

@@ -5,7 +5,7 @@ use paykit_lib::records::{ActivityRecord, ActivitySide};
 use paykit_sdk::{PayOptions, Refusal};
 use pubky_dispatch_client::clock::Clock;
 
-use super::format::{Kind, Side};
+use super::format::{Kind, Name, Side};
 use super::mover::{json, Mover};
 use super::payer::a_year_on;
 use super::{
@@ -109,6 +109,20 @@ async fn test_history_file_without_a_record_hides_no_proof_of_another() {
     }
 }
 
+/// The record of `sent` moves with each of `values`, one after the other: the file of each.
+fn in_files(w: &World, mover: &Mover, sent: &Sent, values: &[Vec<u8>]) -> Vec<Name> {
+    let record = sent.payer_record(mover);
+    let mut files = Vec::new();
+    for value in values {
+        mover.overwrite(&Side::Payer.record(&sent.natural_key()), value);
+        w.clock.advance_ms(MONTH_MS);
+        mover.run(&[record]);
+        let listed = mover.files_of(&mover.root().unwrap(), &record.0);
+        files.extend(listed.into_iter().find(|file| !files.contains(file)));
+    }
+    files
+}
+
 /// A paid request is in two files, one of them from before the payment, and the later wallet gets
 /// only one: the other is lost, or doesn't come now. The proof counts where it is in the one that
 /// came. Where that one shows none, it may be in the other, so the doubt stays (Paykit spec 6.1,
@@ -128,14 +142,7 @@ async fn test_history_file_counts_for_what_it_shows_beside_one_that_doesnt_come(
         if !paid_comes {
             values.reverse();
         }
-        let mut files = Vec::new();
-        for value in values {
-            mover.overwrite(&Side::Payer.record(&sent.natural_key()), &value);
-            w.clock.advance_ms(MONTH_MS);
-            mover.run(&[record]);
-            let listed = mover.files_of(&mover.root().unwrap(), &record.0);
-            files.extend(listed.into_iter().find(|file| !files.contains(file)));
-        }
+        let files = in_files(&w, &mover, &sent, &values);
         let own = NoFolder::of(&w);
         own.says(Folder::There);
         if is_lost {
@@ -163,5 +170,28 @@ async fn test_history_file_counts_for_what_it_shows_beside_one_that_doesnt_come(
             assert!(doubt(again).may_be_moved);
         }
         assert_eq!(payments(&w), 1);
+    }
+}
+
+/// A request its payee cancelled, or its payer rejected, is in two files, and the one from before
+/// that is lost. The stop in the other refuses the payment, although the wallet can't tell what
+/// else there was (Paykit spec 6.1, "Not here").
+#[tokio::test]
+async fn test_history_stop_in_a_file_counts_beside_one_that_is_lost() {
+    for (by_payee, refusal) in [(true, Refusal::Cancelled), (false, Refusal::Rejected)] {
+        let (w, _shop, mut wallet) = day_0().await;
+        let sent = Sent::new(&w, "stopped", None);
+        sent.comes_to(&w, &mut wallet).await;
+        let mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
+        let value = || mover.value(&sent.payer_record(&mover).0).unwrap();
+        let open = value();
+        sent.stop(&w, &mut wallet, by_payee).await;
+        let files = in_files(&w, &mover, &sent, &[value(), open]);
+        assert_eq!(files.len(), 2);
+        mover.lose(Kind::Records, &files[1]);
+        let mut later = a_year_on(&w, &sent).await;
+        let refused = by_hand(&w, &mut later, &sent.request).await;
+        assert_eq!(refused, Err(refusal));
+        assert_eq!(payments(&w), 0);
     }
 }
