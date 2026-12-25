@@ -45,7 +45,7 @@ use crate::activity::{self, ActivityTarget, KeptSide, Role, SideTag};
 use crate::deletions::RetainedCredit;
 use crate::error::{PaykitError, Refusal, Result};
 use crate::heap::on_heap;
-use crate::pay::{counted_view, BlockedPayment, WriteStamp};
+use crate::pay::{counted_view, BlockedPayment};
 use crate::paykit::Paykit;
 use crate::periods::PeriodView;
 use crate::publish::offers::OfferNamed;
@@ -2621,7 +2621,7 @@ impl Paykit {
     /// not recorded yet ([`Paykit::own_cancellation_kept`]): read by every path that makes a
     /// new attempt on the request, so a stop not yet placed in the record still refuses it,
     /// and before a repeat. A Billing Period's automatic handoff reads the two apart
-    /// ([`Paykit::automatic_period_condition`]): only the payee's may cross a first one.
+    /// ([`Paykit::automatic_period_withheld`]): only the payee's may cross a first one.
     pub(crate) async fn kept_stop(&self, target: &ActivityTarget) -> Result<bool> {
         Ok(self.own_cancellation_kept(target).await?
             || self.kept_stop_message(target).await?.is_some())
@@ -3163,50 +3163,32 @@ impl Paykit {
     /// now, or whose answer says nothing of the record now, the Dispatch's refusal for one it
     /// refused; never taken as the record unchanged.
     pub(crate) async fn fresh_request(&mut self, target: &ActivityTarget) -> Result<Fresh> {
-        Ok(self.fresh_request_stamped(target).await?.0)
-    }
-
-    /// [`Paykit::fresh_request`], with the stamp of the write the read shows current
-    /// ([`WriteStamp`]) when it is [`Fresh::Held`], for a check that reads the record again
-    /// and fails closed when the write changed ([`Paykit::automatic_handoff_held`]).
-    ///
-    /// # Errors
-    ///
-    /// As [`Paykit::fresh_request`].
-    pub(crate) async fn fresh_request_stamped(
-        &mut self,
-        target: &ActivityTarget,
-    ) -> Result<(Fresh, Option<WriteStamp>)> {
         let record = match self.app.read_record_fresh(&target.record_target()).await? {
             RecordRead::Fresh(record) => record,
-            RecordRead::Kept { reason, .. } => return Ok((fresh_kept(&reason)?, None)),
+            RecordRead::Kept { reason, .. } => return fresh_kept(&reason),
             // A read a later client names: nothing shows the Dispatch's write held now.
-            _ => return Ok((Fresh::Unreadable, None)),
+            _ => return Ok(Fresh::Unreadable),
         };
-        let stamp = WriteStamp::of(&record);
         Ok(match record.content {
             RecordContent::Value(_) => match self.held_activity(target).await? {
-                Some(record) => (Fresh::Held(Box::new(record)), Some(stamp)),
-                None => (Fresh::Unreadable, None),
+                Some(record) => Fresh::Held(Box::new(record)),
+                None => Fresh::Unreadable,
             },
-            _ => (Fresh::Unreadable, None),
+            _ => Fresh::Unreadable,
         })
     }
 
     /// The request record at `target` as the app holds it, with no read of the Dispatch, for a
-    /// payment by hand ([`Paykit::pays_on_the_held_request`]). [`Fresh::Held`] only while the
-    /// value held is that of the write the app last saw the Dispatch hold, so a condition on
-    /// the record names the value's own write: over a write the app refused or did not take,
-    /// a record it found gone, or a write taken from an upload, the value held shows nothing
-    /// of the request now, and is [`Fresh::Unreadable`].
+    /// payment's plan. [`Fresh::Held`] only while the value held is that of the write the app
+    /// last saw the Dispatch hold, so a condition on the record names the value's own write:
+    /// over a write the app refused or did not take, a record it found gone, or a write taken
+    /// from an upload, the value held shows nothing of the request now, and is
+    /// [`Fresh::Unreadable`].
     pub(crate) async fn request_as_held(&self, target: &ActivityTarget) -> Result<Fresh> {
         let key = self.activity_key(target)?;
         let Some(held) = self.app.shared_record(&key).await? else {
             return Ok(Fresh::Missing);
         };
-        if held.flagged || held.not_taken || held.different_write_at_held_version {
-            return Ok(Fresh::Unreadable);
-        }
         let own_write = Condition::RecordVersion {
             key,
             version: held.version,
@@ -3214,10 +3196,39 @@ impl Paykit {
         if self.app.record_condition(&key).await? != own_write {
             return Ok(Fresh::Unreadable);
         }
-        Ok(match self.read_activity(target, Some(&held)) {
+        Ok(self.request_in(target, &held))
+    }
+
+    /// The request record at `target` as the last read or write of it left the copy held, with
+    /// no read of the Dispatch, for the judgment of a handoff ([`Paykit::judge_handoff`]). As
+    /// [`Paykit::request_as_held`], but a write taken from an upload counts, which only a read
+    /// shows current. Never [`Fresh::Held`] over a write the app refused or did not take, a
+    /// record it found gone, or a delete.
+    pub(crate) async fn request_as_read(&self, target: &ActivityTarget) -> Result<Fresh> {
+        let key = self.activity_key(target)?;
+        let Some(held) = self.app.shared_record(&key).await? else {
+            return Ok(Fresh::Missing);
+        };
+        if self.record_gone(&key).await? {
+            return Ok(Fresh::Unreadable);
+        }
+        Ok(self.request_in(target, &held))
+    }
+
+    /// The request record `held` shows, unless it stands under a write the app refused or did
+    /// not take.
+    fn request_in(
+        &self,
+        target: &ActivityTarget,
+        held: &pubky_dispatch_client::app::SharedRecord,
+    ) -> Fresh {
+        if held.flagged || held.not_taken || held.different_write_at_held_version {
+            return Fresh::Unreadable;
+        }
+        match self.read_activity(target, Some(held)) {
             Some(record) => Fresh::Held(Box::new(record)),
             None => Fresh::Unreadable,
-        })
+        }
     }
 
     /// The refusal of an answer to a recurring request whose proposal expiry the highest
@@ -4191,7 +4202,7 @@ enum OtherCredit {
 }
 
 /// The request record the Dispatch holds, read again ([`Paykit::fresh_request`]), or as the
-/// app holds it ([`Paykit::request_as_held`]).
+/// app holds it ([`Paykit::request_as_held`], [`Paykit::request_as_read`]).
 pub(crate) enum Fresh {
     /// It is there, reads, is bound to its key and holds the request.
     Held(Box<ActivityRecord>),
@@ -4200,6 +4211,16 @@ pub(crate) enum Fresh {
     /// It doesn't read, isn't bound to its key, or holds another request; or the Dispatch's
     /// write was refused, or is no newer than the one held, so nothing read now shows it.
     Unreadable,
+}
+
+impl Fresh {
+    /// The record, when it is there and reads.
+    pub(crate) fn held(self) -> Option<ActivityRecord> {
+        match self {
+            Self::Held(record) => Some(*record),
+            Self::Missing | Self::Unreadable => None,
+        }
+    }
 }
 
 /// What a read that kept the earlier copy says of the request record now
