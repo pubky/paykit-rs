@@ -4322,36 +4322,31 @@ mod admission {
 
     #[tokio::test]
     async fn test_stored_admission_drops_of_one_receive_read_what_became_of_the_asks_once() {
+        let w = World::new();
+        let storage = Arc::new(crate::paid_after_failure::RecordingStore::default());
+        let shared = Arc::clone(&storage) as Arc<dyn pubky_dispatch_client::store::StateStore>;
+        let mut wallet = w.wallet_on("wallet", Arc::clone(&shared)).await;
+        wallet.app_mut().invite(&w.carol_id()).await.unwrap();
+        let request = AppScopes::new().request().build().unwrap();
+        let mut shops = [w.shop().await, w.join(&w.carol, "shop", request).await];
+        // Every mark is held, each from before the drops and with an ask that can't be delivered.
         let marks = paykit_sdk::MAX_DROPPED_MARKS;
-        let mut reads = Vec::new();
-        for drops in [1, 2] {
-            let w = World::new();
-            let storage = Arc::new(crate::paid_after_failure::RecordingStore::default());
-            let shared = Arc::clone(&storage) as Arc<dyn pubky_dispatch_client::store::StateStore>;
-            let mut wallet = w.wallet_on("wallet", Arc::clone(&shared)).await;
-            wallet.app_mut().invite(&w.carol_id()).await.unwrap();
-            let request = AppScopes::new().request().build().unwrap();
-            let mut shops = vec![w.shop().await, w.join(&w.carol, "shop", request).await];
-            shops.truncate(drops);
-            // Every mark is held, each from before the drops and with an ask that can't be
-            // delivered.
-            let first = w.clock.now_ms() - 1000;
-            let held = seed_marks(&mut wallet, "pd/", marks, first).await;
-            wallet.receive(None).await.unwrap();
-            dropped_while_waiting(&w, &mut wallet, &mut shops, shared).await;
+        let first = w.clock.now_ms() - 1000;
+        let held = seed_marks(&mut wallet, "pd/", marks, first).await;
+        wallet.receive(None).await.unwrap();
+        assert_eq!(kept(&wallet, "ra/").await.len(), marks);
+        dropped_while_waiting(&w, &mut wallet, &mut shops, shared).await;
 
-            storage.take_reads();
-            wallet.receive(None).await.unwrap();
-            let senders = mark_senders(&wallet, "pd/").await;
-            assert_eq!(senders.len(), marks);
-            assert!(held[..drops].iter().all(|sender| !senders.contains(sender)));
-            assert!(held[drops..].iter().all(|sender| senders.contains(sender)));
-            let asks = storage.take_reads();
-            reads.push(asks.iter().filter(|key| key.starts_with(b"out/")).count());
-        }
-        // The second drop reads none of the deliveries again.
-        assert!(reads[0] >= marks, "{reads:?}");
-        assert!(reads[1] < reads[0] + marks / 2, "{reads:?}");
+        wallet.receive(None).await.unwrap();
+        let senders = mark_senders(&wallet, "pd/").await;
+        assert_eq!(senders.len(), marks);
+        assert!(held[..2].iter().all(|sender| !senders.contains(sender)));
+        assert!(held[2..].iter().all(|sender| senders.contains(sender)));
+        // Counting the second drop reads none of the deliveries again.
+        let counted = [w.bob_id(), w.carol_id()]
+            .map(|sender| format!("pd/{}", pubky_dispatch_core::enc::b64(&sender)));
+        let read = storage.read_between([&counted[0], &counted[1]]);
+        assert!(!read.iter().any(|key| key.starts_with(b"out/")));
     }
 
     #[tokio::test]

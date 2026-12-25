@@ -633,17 +633,30 @@ type Keys = Vec<Vec<u8>>;
 struct Recorded {
     puts: Vec<(Vec<u8>, Vec<u8>)>,
     deletes: Keys,
+    /// How many keys were read before it.
+    reads: usize,
 }
 
 impl RecordingStore {
-    /// The keys read one by one since the last call.
-    pub(crate) fn take_reads(&self) -> Keys {
-        std::mem::take(&mut *self.reads.lock().unwrap())
+    /// The keys read one by one between the first batches that put Paykit's keys `keys`.
+    pub(crate) fn read_between(&self, keys: [&str; 2]) -> Keys {
+        let batches = self.puts.lock().unwrap();
+        let mut at = keys.map(|key| {
+            let key = format!("p/paykit/{key}").into_bytes();
+            let mut puts = batches.iter();
+            let first = puts.find(|batch| batch.puts.iter().any(|(put, _)| *put == key));
+            first.unwrap().reads
+        });
+        at.sort_unstable();
+        self.reads.lock().unwrap()[at[0]..at[1]].to_vec()
     }
 
     fn record(&self, batch: &pubky_dispatch_client::store::WriteBatch) {
         use pubky_dispatch_client::store::Write;
-        let mut recorded = Recorded::default();
+        let mut recorded = Recorded {
+            reads: self.reads.lock().unwrap().len(),
+            ..Recorded::default()
+        };
         for write in batch.writes() {
             match write {
                 Write::Put { key, value, .. } => recorded.puts.push((key.clone(), value.clone())),
