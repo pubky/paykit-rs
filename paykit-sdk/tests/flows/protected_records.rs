@@ -30,9 +30,11 @@ use crate::common::{
 
 /// All ten Paykit collection names (Paykit spec 6, Paykit wire 5.1) that must never appear
 /// on the Dispatch wire (Dispatch spec 13.3).
-const ALL_COLLECTION_NAMES: [&str; 10] = [
+const ALL_COLLECTION_NAMES: [&str; 12] = [
     "paykit.payer_activity",
     "paykit.payee_activity",
+    "paykit.payer_history",
+    "paykit.payee_history",
     "paykit.payment_lists",
     "paykit.private_list_publications",
     "paykit.recovery_uploads",
@@ -43,11 +45,13 @@ const ALL_COLLECTION_NAMES: [&str; 10] = [
     "paykit.allowance_ledgers",
 ];
 
-/// Unprefixed suffixes of the ten Paykit collections; checking these too ensures neither the
+/// Unprefixed suffixes of the twelve Paykit collections; checking these too ensures neither the
 /// full `paykit.<name>` nor its suffix leaks onto the Dispatch wire.
-const BARE_COLLECTION_SUFFIXES: [&str; 10] = [
+const BARE_COLLECTION_SUFFIXES: [&str; 12] = [
     "payer_activity",
     "payee_activity",
+    "payer_history",
+    "payee_history",
     "payment_lists",
     "private_list_publications",
     "recovery_uploads",
@@ -292,7 +296,7 @@ async fn assert_protected_record_guards(
         .expect("verified value before delete")
         .to_vec();
 
-    // Local delete APIs are refused up front by `PaykitProtocol::delete_forbidden`.
+    // The records leave the Dispatch only through their history (`PaykitProtocol::history_of`).
     assert!(matches!(
         wallet
             .app_mut()
@@ -1150,10 +1154,10 @@ async fn test_protected_records_alarm_on_proved_delete_without_the_write_scope()
 }
 
 #[tokio::test]
-async fn test_protected_unproved_delete_refused_without_alarm() {
-    // An unproved delete returned without a transition proof is refused without raising
-    // `Alarm::Rollback`: the verified copy stays intact and the signing writer is flagged
-    // (Paykit spec 6, Dispatch spec 8.2, 10.3).
+async fn test_protected_unproved_delete_leaves_the_copy_without_alarm() {
+    // A delete of a request record returned without a transition proof leaves the app its
+    // verified copy, as a proved one does: no `Alarm::Rollback`, and no own app shown as
+    // faulty (Paykit spec 6, "A delete leaves the copy").
     let w = World::new();
     let base = store();
     let wallet = w.wallet_on("wallet", Arc::clone(&base)).await;
@@ -1194,15 +1198,16 @@ async fn test_protected_unproved_delete_refused_without_alarm() {
         matches!(
             read,
             RecordRead::Kept {
-                reason: KeptReason::Refused,
+                reason: KeptReason::NotFound,
                 ..
             }
         ),
-        "unproved delete should be refused while keeping the verified copy: {read:?}"
+        "an unproved delete should leave the verified copy: {read:?}"
     );
     assert_eq!(wallet.app().alarm(), None);
-    assert_eq!(wallet.app().flagged_writes().await.unwrap().len(), 1);
+    assert!(wallet.app().flagged_writes().await.unwrap().is_empty());
     let after = wallet.app().shared_record(&key).await.unwrap().unwrap();
+    assert!(after.deleted);
     assert_eq!(after.content, before.content);
 }
 
@@ -1339,7 +1344,7 @@ async fn test_protected_continuity_unverified_holds_list_on_intake_without_loss(
     // Finishing reconciliation clears `chain.gap`, but the list held *during* the unproved gap
     // stays held until the user explicitly confirms it (`confirm_held_list`) or a newer list
     // arrives on a continuous history (Paykit spec 6, "Missing history").
-    reloaded.reconcile().await.unwrap();
+    crate::common::reconcile_listed(&mut reloaded).await;
     reloaded.finish_restore().await.unwrap();
     assert!(!reloaded.app().chain_gap());
     assert!(!reloaded.app().reconcile_mode());
@@ -2046,7 +2051,7 @@ async fn test_protected_chain_gap_with_real_loss_reports_real_boundary_and_refus
     );
 
     // Finishing reconciliation clears `chain_gap` and allows confirming against `real_loss`.
-    wallet.reconcile().await.unwrap();
+    crate::common::reconcile_listed(&mut wallet).await;
     wallet.finish_restore().await.unwrap();
     assert!(!wallet.app().chain_gap());
     wallet
@@ -2263,14 +2268,12 @@ async fn test_protected_provider_move_chain_gap_holds_list_in_same_receive() {
 }
 
 #[tokio::test]
-async fn test_protected_disappeared_live_records_held_under_missing_history() {
+async fn test_protected_disappeared_live_records_count_as_deleted() {
     // Paykit spec 6, "A record that disappears": when a held live `payment_lists` or
     // `payer_activity` record is reported absent by the service with no delete and no covering
-    // provider loss, the app keeps its held copy and holds the key under Missing history:
-    // - A newer incoming Private Payment List is held rather than written at `{0, 0}` over the
-    //   old copy's `used` marks; explicit `confirm_held_list` places it while retaining known
-    //   `used` marks.
-    // - `pay_request` on the disappeared `payer_activity` record refuses rather than treating
+    // provider loss, its delete is one the service forgot, and the app keeps its held copy:
+    // - A newer incoming Private Payment List is written over the delete.
+    // - `reject_request` on the disappeared `payer_activity` record refuses rather than treating
     //   the disappeared record as never written (`Fresh::Missing`).
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
@@ -2335,8 +2338,7 @@ async fn test_protected_disappeared_live_records_held_under_missing_history() {
         }
     ));
 
-    // Deliver a newer list from Bob: `list_effect` must hold it rather than rebuilding at
-    // `{0, 0}` on top of the disappeared record.
+    // Deliver a newer list from Bob: it takes the place of the deleted one.
     w.list_to_alice(
         &mut shop,
         &[wallet.app_id()],
@@ -2345,19 +2347,6 @@ async fn test_protected_disappeared_live_records_held_under_missing_history() {
     .await;
     wallet.receive(None).await.unwrap();
     wallet.receive(None).await.unwrap();
-    assert!(
-        w.alice.dispatch().record(&list_key).is_none(),
-        "newer list over a disappeared payment_lists record must not auto-write at {{0, 0}}"
-    );
-    let held = wallet.held_lists().await.unwrap();
-    assert_eq!(held.len(), 1);
-    assert_eq!(held[0].version, paykit_lib::ListVersion::new(1, 2).unwrap());
-
-    // Explicit `confirm_held_list` recreates the record with the confirmed list and clears hold.
-    wallet
-        .confirm_held_list(&held[0], UserConfirmed::new())
-        .await
-        .unwrap();
     assert!(wallet.held_lists().await.unwrap().is_empty());
     assert!(w.alice.dispatch().record(&list_key).is_some());
 

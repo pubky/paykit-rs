@@ -22,9 +22,10 @@
 //! the host's lookup is then asked, and an outcome it gives decides, unless the call answered
 //! during the lookup. A lookup that knows nothing of the attempt decides nothing while the call
 //! runs: the system may have frozen the app before the host saved the attempt, and the call goes
-//! on and sends once the app runs again. So a `pay` that never returns, for an attempt the host doesn't know, keeps that attempt open until the process
-//! ends. An account history that lacks an attempt whose call runs, or that a `Paid` is kept for,
-//! or shows it failed, decides nothing either. That history covers every wallet of the payer, so
+//! on and sends once the app runs again. So a `pay` that never returns, for an attempt the host
+//! doesn't know, keeps that attempt open until the process ends. An account history that lacks
+//! an attempt whose call runs, or that a `Paid` is kept for, or shows it failed, decides nothing
+//! either. That history covers every wallet of the payer, so
 //! the calls and kept answers it is held against are found by the payer, whichever app made
 //! them. What a lookup or that history says is held against those there were when the host was
 //! asked too, not only those there are once it has answered: a wallet may have recorded a `Paid`

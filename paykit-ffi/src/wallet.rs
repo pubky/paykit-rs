@@ -1,5 +1,5 @@
 use crate::flights::{Answer, AppId, Flights, StillPaying, Wake};
-use crate::senders::{Senders, Sent, Turn};
+use crate::senders::{Senders, Turn};
 use crate::{
     fixed, runtime, MethodOutcome, PaymentDecision, PaymentOutcome, PaymentResult, WalletError,
     WalletHost,
@@ -322,45 +322,6 @@ impl NativeWallet {
         self.run(call, false).await
     }
 
-    /// [`Self::with_wallet`] for a call that sends one message and answers how that went: it
-    /// waits for the message's try, for which the other calls don't. The message stays queued
-    /// if the caller stops waiting or the wallet closes.
-    pub(crate) async fn send_with_wallet<T, F>(&self, call: F) -> Result<T, WalletError>
-    where
-        T: Sent + Send + 'static,
-        F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
-    {
-        let senders = self.senders.clone();
-        let sent = self.with_wallet(move |app| noting_the_try(app, senders, call));
-        self.sent(sent.await?).await
-    }
-
-    /// [`Self::send_with_wallet`] for a call that may need something of a payee.
-    pub(crate) async fn send_with_payee<T, F>(&self, call: F) -> Result<T, WalletError>
-    where
-        T: Sent + Send + 'static,
-        F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<T, WalletError>>
-            + Clone
-            + Send
-            + 'static,
-    {
-        let senders = self.senders.clone();
-        let sent = self.with_payee(move |app| noting_the_try(app, senders, call));
-        self.sent(sent.await?).await
-    }
-
-    /// Wait for the try of the message `sent`.
-    async fn sent<T: Sent>(&self, (mut sent, tried): SentTry<T>) -> Result<T, WalletError> {
-        self.senders.wait_for(tried).await;
-        let (msg_id, delivery) = sent.message();
-        // It is queued, whatever this read says: an error here would have the host send it
-        // twice.
-        if let Ok(Some(now)) = self.message_delivery(msg_id.into()).await {
-            *delivery = now;
-        }
-        Ok(sent)
-    }
-
     /// [`Self::with_wallet`] for a read of the feed, which `call` ends while one of the calls it
     /// is given waits.
     pub(crate) async fn read_feed<T, F>(&self, call: F) -> Result<T, WalletError>
@@ -434,26 +395,6 @@ impl NativeWallet {
         give_back.send(app).map_err(|_| WalletError::Closed)?;
         Ok(result)
     }
-}
-
-/// What a call sent, with the end of its message's try.
-type SentTry<T> = (T, oneshot::Receiver<()>);
-
-/// What `call` sent, with the end of its message's try ([`Senders::tried`]).
-fn noting_the_try<'a, T, F>(
-    app: &'a mut Paykit,
-    senders: Senders,
-    call: F,
-) -> BoxFuture<'a, Result<SentTry<T>, WalletError>>
-where
-    T: Sent + Send + 'static,
-    F: for<'b> FnOnce(&'b mut Paykit) -> BoxFuture<'b, Result<T, WalletError>> + Send + 'static,
-{
-    Box::pin(async move {
-        let mut sent = call(app).await?;
-        let tried = senders.tried([sent.message().0.to_owned()].into());
-        Ok((sent, tried))
-    })
 }
 
 /// How far the wallet's app is with leaving the identity ([`NativeWallet::leave_dispatch`]).
@@ -996,10 +937,12 @@ impl WalletHost {
 /// Paykit and the `swap` protocol beside it, the set of an app enrolled with `swap`
 /// (`specs/swap/spec.md` Section 2).
 pub(crate) fn with_swap(paykit: Arc<PaykitProtocol>) -> Result<ProtocolSet, AppError> {
-    ProtocolSet::new(vec![
-        paykit as Arc<dyn Protocol>,
-        Arc::new(swap_protocol::SwapProtocol::owner(paykit_permissions)),
-    ])
+    ProtocolSet::new(vec![paykit as Arc<dyn Protocol>, Arc::new(wallet_swap())])
+}
+
+/// The `swap` protocol as a wallet runs it (`specs/swap/spec.md` Section 2).
+pub(crate) fn wallet_swap() -> swap_protocol::SwapProtocol {
+    swap_protocol::SwapProtocol::owner(paykit_permissions)
 }
 
 /// The Dispatch permissions Paykit's `scopes` need, for the swap protocol's check that a

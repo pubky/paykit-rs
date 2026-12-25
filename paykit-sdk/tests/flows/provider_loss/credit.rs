@@ -18,7 +18,7 @@ use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
 
-use super::{declare_loss, declare_second_loss, follow_loss};
+use super::{declare_loss, declare_second_loss, follow_loss, recover_activity_writes};
 use crate::common::{asked, btc, endpoint, possibly_delivered, World};
 use crate::credit_once::{all_confirmed, paid_request, payee_target, selling};
 use crate::divergent::{confirm_refused, refused_records, shown_for_a_credit, shown_paused};
@@ -328,6 +328,54 @@ async fn test_provider_loss_payment_without_a_request_credited_after_two_losses(
     for second_app in [false, true] {
         credited_before_and_after(Occurrence::Unrequested, 2, second_app).await;
     }
+}
+
+#[tokio::test]
+async fn test_provider_loss_divergent_bucket_replaced_by_a_credit_by_hand() {
+    // Two uploads of one bucket conflict: which other marks the lost service held can't be
+    // told, so a payment of the bucket isn't credited by itself. The user, shown that, credits
+    // it by hand. The credit writes its mark beside the bucket's own, which ends the
+    // divergence, and the next payment of the bucket is credited by itself (Paykit spec 8.1
+    // step 4, wire 5.7, "Repairing").
+    let w = World::new();
+    let mut shop = w.join(&w.alice, "shop", selling()).await;
+    let mut phone = w.join(&w.alice, "phone", selling()).await;
+    let mut buyer = buyer(&w, &mut shop).await;
+    let ([before, by_hand, alone], bucket, _) = settlements(&shop);
+    let how = Occurrence::Request;
+    let first = pays(&w, &mut shop, &mut buyer, how, before).await;
+    credits(&mut shop, &mut buyer, &first, "before").await;
+    phone.receive(None).await.unwrap();
+    let target = bucket_target(bucket);
+    recover_activity_writes(&w, &mut shop, &mut phone, &[(&target, false)]).await;
+    let until = follow_loss(&mut shop).await;
+    past_the_window(&w, until);
+    let key = shop.app().record_key(&target).unwrap();
+    assert!(is_divergent(&shop, &key).await);
+
+    let record = pays(&w, &mut shop, &mut buyer, how, by_hand).await;
+    for _ in 0..2 {
+        let refused = shop.confirm_payment(&record).await.unwrap_err();
+        assert_eq!(refused.refusal(), Some(&Refusal::MaybeCredited));
+        shop.receive(None).await.unwrap();
+        shop.reconcile().await.unwrap();
+    }
+    let credit = shop.confirm_payment_with(&record, all_confirmed()).await;
+    receipted(credit, &mut buyer, "by hand").await;
+    assert!(!is_divergent(&shop, &key).await);
+    let next = pays(&w, &mut shop, &mut buyer, how, alone).await;
+    credits(&mut shop, &mut buyer, &next, "after").await;
+    for settlement in [before, by_hand, alone] {
+        let same = pays(&w, &mut shop, &mut buyer, how, settlement).await;
+        let twice = shop.confirm_payment_with(&same, all_confirmed()).await;
+        assert!(matches!(twice, Ok(None)), "{twice:?}");
+    }
+}
+
+/// Whether the latest view `app` read of the record at `key` shows it divergent.
+async fn is_divergent(app: &Paykit, key: &[u8; 32]) -> bool {
+    let held = app.app().shared_record(key).await.unwrap();
+    held.unwrap().divergent
 }
 
 /// Alice's `shop` credits the payment of `record`, and the answer to its batch is lost.

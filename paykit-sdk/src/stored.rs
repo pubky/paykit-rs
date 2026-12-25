@@ -93,6 +93,17 @@ use crate::requests::{RequestRef, RequestStatus, RequestView};
 use crate::open_requests::StoredJudgement;
 use crate::state::{key, StateKey, Tx};
 
+/// What became of a kept message a bound drops outside a receive step ([`Paykit::drop_reply`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReplyDrop {
+    /// Dropped, and counted in its sender's mark.
+    Gone,
+    /// The client won't forget its pair now, its effect still owed: it stays.
+    Owed,
+    /// The notices of the windows its mark retires don't fit now: it stays.
+    NoRoom,
+}
+
 /// Whether a kept message is in its record ([`Paykit::place_note`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Placed {
@@ -617,7 +628,8 @@ impl Paykit {
                 divergent: false,
                 receipt: None,
                 allowance: None,
-                manual_only: self.came_back_from_block(&stored).await?,
+                manual_only: self.came_back_from_block(&stored).await?
+                    || self.opens_over_a_move(&target, &stored).await?,
                 periods: Vec::new(),
             });
         }
@@ -1318,6 +1330,16 @@ impl Paykit {
             if crate::receive::awaits_named_details(period.as_ref(), into.side.side(), stored) {
                 return Ok(PeriodPlace::AwaitsWrite);
             }
+            // The period may have been credited under a record that was moved: its proof waits,
+            // and never opens another (Paykit spec 6.1, "Not here").
+            if period.is_none()
+                && into.side.side() == paykit_lib::records::ActivitySide::Payee
+                && self
+                    .may_be_moved(&into.record_target(), stored, record.request.as_ref())
+                    .await?
+            {
+                return Ok(PeriodPlace::AwaitsWrite);
+            }
         }
         Ok(PeriodPlace::Record {
             creates: into != *target,
@@ -1966,42 +1988,63 @@ impl Paykit {
             else {
                 return Ok(());
             };
-            let marks = self
-                .local_scan::<crate::marks::DropMark>(crate::marks::MarkFamily::Replies.prefix())
-                .await?
-                .into_iter()
-                .map(|(_, mark)| mark)
-                .collect();
-            let (mut writes, retired) =
-                crate::receive::drop_marks(marks, [(gone.sender, (gone.at.0, gone.at.0))])
-                    .map_err(|_| PaykitError::corrupt())?;
-            let Some(retiring) = crate::reply_asks::retire_outside_receive(
-                self.local_scan(key::REPLY_ASKS).await?,
-                self.local_scan(key::NOTICES).await?,
-                &retired,
-                self.service_time().unwrap_or(0),
-            )?
-            else {
-                return Ok(());
-            };
-            writes.extend(retiring);
-            writes.push(crate::receive::evicted_reply_write(gone));
             match self
-                .app
-                .forget_processed(
-                    crate::protocol::BACKUP_NAME,
+                .drop_reply(
                     gone.sender,
                     &gone.msg_id,
-                    &writes,
+                    gone.at.0,
+                    crate::receive::evicted_reply_write(gone),
                 )
-                .await
+                .await?
             {
-                Ok(_) => {}
-                Err(AppError::Refused(ClientRefusal::NotNow(_))) => {
+                ReplyDrop::Gone => {}
+                ReplyDrop::Owed => {
                     refused.insert(gone.sender);
                 }
-                Err(error) => return Err(error.into()),
+                ReplyDrop::NoRoom => return Ok(()),
             }
+        }
+    }
+
+    /// Drop a kept message of `sender`, accepted at `at`, for a bound on kept messages, outside
+    /// a receive step: as one never processed, its copy gone by `evict` and its pair forgotten,
+    /// and counted in its sender's mark of dropped replies by admission's one count
+    /// ([`crate::receive::drop_marks`]), a window the bound on marks retires told to the host,
+    /// all in one commit (Paykit spec 8.1, "Replies before their record"; 9).
+    pub(crate) async fn drop_reply(
+        &mut self,
+        sender: [u8; 32],
+        msg_id: &str,
+        at: u64,
+        evict: pubky_dispatch_client::app::LocalWrite,
+    ) -> Result<ReplyDrop> {
+        let marks = self
+            .local_scan::<crate::marks::DropMark>(crate::marks::MarkFamily::Replies.prefix())
+            .await?
+            .into_iter()
+            .map(|(_, mark)| mark)
+            .collect();
+        let (mut writes, retired) = crate::receive::drop_marks(marks, [(sender, (at, at))])
+            .map_err(|_| PaykitError::corrupt())?;
+        let Some(retiring) = crate::reply_asks::retire_outside_receive(
+            self.local_scan(key::REPLY_ASKS).await?,
+            self.local_scan(key::NOTICES).await?,
+            &retired,
+            self.service_time().unwrap_or(0),
+        )?
+        else {
+            return Ok(ReplyDrop::NoRoom);
+        };
+        writes.extend(retiring);
+        writes.push(evict);
+        match self
+            .app
+            .forget_processed(crate::protocol::BACKUP_NAME, sender, msg_id, &writes)
+            .await
+        {
+            Ok(_) => Ok(ReplyDrop::Gone),
+            Err(AppError::Refused(ClientRefusal::NotNow(_))) => Ok(ReplyDrop::Owed),
+            Err(error) => Err(error.into()),
         }
     }
 
@@ -2201,6 +2244,7 @@ impl Paykit {
             }
         }
         let disputed = held.as_ref().is_some_and(crate::records::content_disputed);
+        let kept_over_a_delete = held.as_ref().is_some_and(crate::history::is_over_a_delete);
         let content = held.map(|record| record.content);
         // Absent or deleted while the copy of its side may lack records: the copy decides
         // nothing yet (Paykit spec 8.1, "Records not listed yet"), whatever key the record's
@@ -2231,7 +2275,15 @@ impl Paykit {
             return Ok(Placed::Not);
         }
         match content {
-            None => {
+            // A request or period details open their record over a delete too, paid only by
+            // hand (Paykit spec 6.1, "A request that arrives"). No other message does: a delete
+            // never reads as a record never written (Paykit spec 6).
+            Some(RecordContent::Deleted)
+                if !matches!(role, Role::Request | Role::PeriodDetails) =>
+            {
+                return Ok(Placed::Not)
+            }
+            None | Some(RecordContent::Deleted) => {
                 if !creates {
                     return Ok(Placed::Not);
                 }
@@ -2272,9 +2324,7 @@ impl Paykit {
             // A value sealed under a key the app doesn't hold yet: the message waits for it,
             // within its window.
             Some(content) if crate::hold::awaits_key(&content) => return Ok(Placed::Not),
-            // A delete is never taken, so it never reads as a record never written (Paykit spec
-            // 6).
-            Some(RecordContent::Deleted | RecordContent::Unreadable(_)) => return Ok(Placed::Not),
+            Some(RecordContent::Unreadable(_)) => return Ok(Placed::Not),
             Some(RecordContent::Value(_)) => {
                 let Some(record) = self.held_activity(target).await? else {
                     return Ok(Placed::Not);
@@ -2285,6 +2335,11 @@ impl Paykit {
                 if role != Role::Receipt && record.counterparty != stored.sender() {
                     self.local_commit(locals).await?;
                     return Ok(Placed::Done);
+                }
+                // The record's file may hold more than a copy over a delete: a message the
+                // copy lacks waits, and nothing is written (Paykit spec 6.1, "Joining").
+                if kept_over_a_delete && !record.reflects(&stored.message().msg_id) {
+                    return Ok(Placed::Not);
                 }
                 if role == Role::Receipt {
                     return Box::pin(self.place_receipt(target, &record, stored, order, locals))
@@ -2341,9 +2396,11 @@ impl Paykit {
     /// names, with the same effects as at its first read (`receive::receipt_effect`), in one
     /// batch: beside the proof it names, the attempt settled by evidence, or where no `done`
     /// can be written for it the notice "marked failed, was paid", and the journal entry no
-    /// longer waiting for its receipt ([`crate::receive::receipt_settles`]). Done when the batch went, or
-    /// when the receipt does nothing here, as at its first read; a claim read or a batch
-    /// that fails now is tried again at the next receive.
+    /// longer waiting for its receipt ([`crate::receive::receipt_settles`]). A receipt of this
+    /// app's own attempt whose proof the record doesn't hold, another attempt's being there, is
+    /// checked against the proof this app sent. Done when the batch went, or when the receipt
+    /// does nothing here, as at its first read; a claim read or a batch that fails now is tried
+    /// again at the next receive.
     async fn place_receipt(
         &mut self,
         target: &ActivityTarget,
@@ -2416,20 +2473,42 @@ impl Paykit {
             self.local_commit(tx).await?;
             return Ok(Placed::Done);
         };
-        if found.waits_for_proof {
+        let sender = stored.sender();
+        let obligation = receipt_claim(
+            &stored,
+            &attempt_id,
+            |request, start| self.obligation(&sender, request, start),
+            |attempt| self.payment_obligation(attempt),
+        );
+        // The record holds the proof of another attempt, as where the request was paid twice:
+        // this app checks the receipt against the proof it sent of its own attempt. The record
+        // keeps the one proof, and only reflects the receipt (Paykit spec 6, "One message per
+        // role"; 7.3).
+        let of_sent_proof = found.beside_another_proof
+            && self
+                .confirms_sent_proof(&attempt_id, &obligation, &stored)
+                .await?;
+        if found.waits_for_proof && !of_sent_proof {
+            // The own app whose attempt it names checked it, and the record reflects it.
+            if record.reflects(&stored.message().msg_id) {
+                self.local_commit(tx).await?;
+                return Ok(Placed::Done);
+            }
             return Ok(Placed::Not);
         }
-        let sender = stored.sender();
         let mut batch = OpBatch::for_protocol(crate::protocol::BACKUP_NAME);
         let mut writes = false;
-        if found.names_held_proof {
+        if found.names_held_proof || of_sent_proof {
             if let Some(entry) = self
-                .placed_write(
+                .placed_write_with(
                     target,
                     sender,
                     Role::Receipt,
                     stored.clone(),
                     conditions.clone(),
+                    &[],
+                    false,
+                    of_sent_proof,
                 )
                 .await?
             {
@@ -2438,12 +2517,6 @@ impl Paykit {
             }
         }
         // Read bound to its key and to the claim the receipt settles, as at the first read.
-        let obligation = receipt_claim(
-            &stored,
-            &attempt_id,
-            |request, start| self.obligation(&sender, request, start),
-            |attempt| self.payment_obligation(attempt),
-        );
         let journaled = self.journal_entry_on(&attempt_id, &obligation).await?;
         let evidence = self.app.claim_evidence(&obligation).await?;
         let gone = evidence.as_ref().is_some_and(|kept| kept.gone);
@@ -2516,6 +2589,29 @@ impl Paykit {
         )
     }
 
+    /// Whether `receipt` confirms the proof this app sent of its own `attempt` at
+    /// `obligation`, which the client keeps to send again (Paykit spec 7.3, 9). An attempt of
+    /// this app at another obligation is another payment's, which the receipt doesn't confirm.
+    async fn confirms_sent_proof(
+        &self,
+        attempt: &paykit_lib::AttemptId,
+        obligation: &[u8; 32],
+        receipt: &StoredMessage,
+    ) -> Result<bool> {
+        let entry = self.journal_entry(attempt).await?;
+        let Some(entry) = entry.filter(|entry| entry.obligation == *obligation) else {
+            return Ok(false);
+        };
+        let (Some(proof), Some(named)) = (&entry.proof_msg_id, receipt.message().refs.first())
+        else {
+            return Ok(false);
+        };
+        let sent = self.app.sent_to(&receipt.sender(), 0, u64::MAX).await?;
+        Ok(sent
+            .iter()
+            .any(|sent| sent.msg_id == *proof && sent.plaintext.hash() == *named))
+    }
+
     /// Write `stored` into its record at `target`, in its role or, when `reflect_only`, by
     /// its `msg_id` alone, with `locals` in the same batch, or committed alone when the
     /// record reflects it already.
@@ -2535,9 +2631,17 @@ impl Paykit {
         if let Some((peer, at)) = peer {
             tx.put(&peer, &at)?;
         }
-        // A one-time request that came back after the user's block opens its record paid only
-        // by hand, as at its first read (`receive.rs`).
-        let manual_only = role == Role::Request && self.came_back_from_block(&stored).await?;
+        // A one-time request that came back after the user's block, and a request or period
+        // details whose record may have been moved, open their record paid only by hand, as at
+        // their first read (`receive.rs`).
+        let manual_only = match role {
+            Role::Request => {
+                self.came_back_from_block(&stored).await?
+                    || self.opens_over_a_move(target, &stored).await?
+            }
+            Role::PeriodDetails => self.opens_over_a_move(target, &stored).await?,
+            _ => false,
+        };
         let Some(entry) = self
             .placed_write_with(
                 target,

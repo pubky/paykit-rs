@@ -79,9 +79,9 @@ pub struct WalletReceiveReport {
     /// Whether processing stopped at an input that still needs attention.
     pub stopped: bool,
     /// Whether more feed or inventory work remains, or Private Payment Lists still to publish,
-    /// also where the receive ended for a call that waited: receive again at once. While it says
-    /// this or `stopped`, a cancellation may still lie unread, and an automatic payment then
-    /// answers `read_again`.
+    /// also where the receive ended for a call that waited: receive again at once. With this or
+    /// `stopped` set, a cancellation may still lie unread. While one may, an automatic payment
+    /// answers `read_again`. With only lists left, automatic payments go on.
     pub more: bool,
     /// The authenticated status of the restored cursor, when being reconciled.
     pub held_cursor: Option<CursorStatus>,
@@ -101,10 +101,6 @@ pub struct WalletReceiveReport {
     pub resends: u64,
     /// A recovery ask waits because its sender certificate lacks `paykit_contacts`.
     pub resend_refused: Option<Arc<PaymentRefusal>>,
-    /// The app's certificate fails Paykit's checks, as `Paykit::certificate_refused` gives it:
-    /// the read went on, holding Paykit's entries unprocessed, and none of the Paykit steps after
-    /// it ran.
-    pub certificate_refused: Option<Arc<PaymentRefusal>>,
     /// The wallet's required listing under a new certificate or after a missed feed is
     /// incomplete.
     pub records_unlisted: Option<String>,
@@ -296,7 +292,6 @@ fn receive_report(
         },
         resends: s.resends,
         resend_refused: s.resend_refused.map(|r| Arc::new(PaymentRefusal(r))),
-        certificate_refused: s.certificate_refused.map(|r| Arc::new(PaymentRefusal(r))),
         records_unlisted: s.records_unlisted,
         scope_keys_awaited: s.scope_keys_awaited,
         key_epochs_awaited: s.key_epochs_awaited,

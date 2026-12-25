@@ -9,7 +9,7 @@
 use crate::{
     runtime, swap_requests,
     wallet::{job, Calls, Job},
-    MessageDelivery, WalletError,
+    WalletError,
 };
 use paykit_sdk::{PayeeAsk, PayeeLookUp, Paykit, WaitingCall};
 use pubky_dispatch_client::{app::PeerWork, transport::BoxFuture};
@@ -24,12 +24,6 @@ use tokio::{
     task::JoinHandle,
     time::Instant,
 };
-
-/// What a call that sent one message answers.
-pub(crate) trait Sent {
-    /// The message's ID and where it stands.
-    fn message(&mut self) -> (&str, &mut MessageDelivery);
-}
 
 /// A task's turn on the wallet's worker, and its count among the calls that wait.
 pub(crate) type Turn = (Job, WaitingCall);
@@ -245,7 +239,7 @@ impl Senders {
             let Some(tried) = tried else {
                 return now.end();
             };
-            self.wait_for(tried).await;
+            self.wait_for(tried).await?;
             pass = Some(now);
         }
     }
@@ -267,12 +261,13 @@ impl Senders {
         tried
     }
 
-    /// Wait for `tried` ([`Self::tried`]), or until the wallet closes.
-    pub(crate) async fn wait_for(&self, tried: oneshot::Receiver<()>) {
+    /// Wait for `tried` ([`Self::tried`]), or fail with `Closed` once the wallet closes.
+    pub(crate) async fn wait_for(&self, tried: oneshot::Receiver<()>) -> Result<(), WalletError> {
         let mut closing = self.closing.clone();
         tokio::select! {
-            _ = tried => {}
-            _ = closing.wait_for(|closing| *closing) => {}
+            biased;
+            _ = closing.wait_for(|closing| *closing) => Err(WalletError::Closed),
+            _ = tried => Ok(()),
         }
     }
 
@@ -359,5 +354,23 @@ impl Senders {
                 done = work => Some(done),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_senders_wait_for_a_try_fails_once_the_wallet_closes() {
+        let closing = watch::Sender::new(false);
+        let (senders, _turns) = Senders::new(closing.subscribe(), Calls::default());
+        let (told, tried) = oneshot::channel();
+        told.send(()).unwrap();
+        assert!(senders.wait_for(tried).await.is_ok());
+        let tried = senders.tried(["message".to_owned()].into());
+        closing.send_replace(true);
+        let ended = senders.wait_for(tried).await;
+        assert!(matches!(ended, Err(WalletError::Closed)), "{ended:?}");
     }
 }

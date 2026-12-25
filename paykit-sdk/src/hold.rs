@@ -525,9 +525,9 @@ pub(crate) enum KeysAwaited {
 /// A side of the shared records, by the collections it reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RecordSide {
-    /// `payer_activity`, `payment_lists` and `block_floor`.
+    /// `payer_activity`, `payment_lists`, `block_floor` and `payer_history`.
     Payer,
-    /// `payee_activity`, every label's.
+    /// `payee_activity` and `payee_history`, every label's, and `settlements`.
     Payee,
     /// Pending proposals, accepted Allowances and their spending ledgers (Paykit spec 8.1, "Records not listed yet";
     /// Paykit spec 8.3).
@@ -547,9 +547,11 @@ impl RecordSide {
         let proposals = crate::activity::family(Collection::AllowanceProposals);
         let allowances = crate::activity::family(Collection::Allowances);
         let ledgers = crate::activity::family(Collection::AllowanceLedgers);
+        let payer_history = crate::activity::family(Collection::PayerHistory);
+        let payee_history = crate::activity::family(Collection::PayeeHistory);
         match self {
-            Self::Payer => vec![payer, lists, floor],
-            Self::Payee => vec![payee, settlements],
+            Self::Payer => vec![payer, lists, floor, payer_history],
+            Self::Payee => vec![payee, settlements, payee_history],
             Self::Allowances => vec![proposals, allowances, ledgers],
             Self::All => vec![
                 payer,
@@ -560,6 +562,8 @@ impl RecordSide {
                 allowances,
                 ledgers,
                 settlements,
+                payer_history,
+                payee_history,
             ],
         }
     }
@@ -711,20 +715,19 @@ impl Paykit {
         Ok(self.listing().await?.unlisted(self.app.cert()))
     }
 
-    /// [`side_unlisted`] for `side`, from what the store holds. Under a certificate Paykit
-    /// refuses too: with none kept as listed under, as after a join, the copy may be empty,
-    /// and a call that only reads is refused rather than answer from it.
+    /// [`side_unlisted`] for `side`, from what the store holds. With no certificate kept as
+    /// listed under, as after a join, the copy may be empty, and a call that only reads is
+    /// refused rather than answer from it.
     pub(crate) async fn side_unlisted(&self, side: RecordSide) -> Result<bool> {
         Ok(self.listing().await?.side_unlisted(side, self.app.cert()))
     }
 
     /// The certificate the records were last listed under, when the one held now leaves
-    /// them unlisted ([`side_unlisted`]). With none kept, as after a join or a restore, a
-    /// certificate that passes now leaves every side unlisted: its records are listed once.
+    /// them unlisted ([`side_unlisted`]). With none kept, as after a join or a restore, every
+    /// side is unlisted: its records are listed once.
     async fn unlisted_since(&self) -> Result<Option<Option<AppCert>>> {
         match self.listed_cert().await? {
-            None if self.certificate_refused().is_none() => Ok(Some(None)),
-            None => Ok(None),
+            None => Ok(Some(None)),
             Some(listed) => {
                 Ok(
                     side_unlisted(RecordSide::All, false, Some(&listed), self.app.cert())
