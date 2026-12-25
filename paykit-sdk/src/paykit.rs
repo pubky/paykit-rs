@@ -496,6 +496,9 @@ pub(crate) struct ReadResult {
     report: ReceiveReport,
     paused_before: std::collections::BTreeSet<[u8; 32]>,
     keys_held_before: bool,
+    /// The client's first listing as it was owed before this read
+    /// ([`Paykit::first_listing_owed`]).
+    first_listing: Option<crate::hold::ListedUnder>,
     blocks_after_read: bool,
     /// Whether the record's `accepts` wasn't brought up to date before this read, since the
     /// first edit of the record made it while its read was still owed (`crate::own_record`).
@@ -2020,6 +2023,7 @@ impl Paykit {
         let paused_before = on_heap(|| self.paused_records()).await?;
         // Whether the client may list at this read's start ([`Paykit::records_listed`]).
         let keys_held_before = self.holds_scope_keys();
+        let first_listing = self.first_listing_owed().await?;
         // A read that failed or was dropped before may have told the copy of a commit that
         // never applied: it starts again from what the app keeps before this read judges
         // with it, and this read's failure is the call's if that can't be read.
@@ -2120,6 +2124,7 @@ impl Paykit {
             report,
             paused_before,
             keys_held_before,
+            first_listing,
             blocks_after_read: first_read,
             accepts_deferred,
             for_record_edit,
@@ -2205,6 +2210,7 @@ impl Paykit {
             mut report,
             paused_before,
             keys_held_before,
+            first_listing,
             blocks_after_read,
             accepts_deferred,
             for_record_edit,
@@ -2312,7 +2318,7 @@ impl Paykit {
         // receive runs it whenever its read didn't stop.
         let upkeep_tried = !report.stopped && !(for_record_edit && self.own_record_read_owed);
         if !report.stopped {
-            on_heap(|| self.records_listed(keys_held_before)).await?;
+            on_heap(|| self.records_listed(keys_held_before, first_listing)).await?;
             // A restore's hold, and that of a `missed` item whose end isn't known, hold every
             // open request until a read completes, which sets their bound (`hold.rs`). A read
             // can end well without reaching a page, while a listing waits: the service time
