@@ -21,7 +21,7 @@ use pubky_dispatch_core::sig::SignedDoc;
 use pubky_dispatch_signer::{
     Alert, AppFate, AppStanding, IdentitySecret, KeyRecoveryConfirmed, KeyRecoveryKind,
     KeyRecoveryStop, KeyRecoverySurvey, RecordsFault, Refusal, RestoredSigner, Signer, SignerEnv,
-    SignerError, SignerStatus, Source, UserAction,
+    SignerError, SignerStatus, UserAction,
 };
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -279,10 +279,10 @@ impl StartAgain {
     ///
     /// A later generation leaves behind what the Dispatch serves, so it opens only with the loss
     /// the user confirmed, or where the Dispatch, asked in this call, says that the account is
-    /// gone or shows an older state of it than one it had confirmed: to this device's signer
-    /// ([`went_back`]), or to the one that published it, since `identity.json` goes to the
-    /// Homeserver only after the delivery ([`StartAgain::lost_for_good`]). Nothing else shows a
-    /// loss: not the signer's backup, which is written before the delivery, not another body on
+    /// gone or holds less than a Dispatch had taken: an older version than the Homeserver shows,
+    /// where `identity.json` goes only after the delivery ([`StartAgain::lost_for_good`]), or one
+    /// the signer refuses to go on from ([`went_back`]). Nothing else shows a loss: not a later
+    /// start in the signer's backup, which is written before the delivery, not another body on
     /// the Homeserver, not an alarm from before the call, and not an error on the way.
     async fn run(&self) -> Result<LocalSigner, WalletError> {
         // It reads only, from whatever the store holds, and asks the Dispatch first: in an
@@ -333,7 +333,7 @@ impl StartAgain {
         })?;
         // An alarm of the lost generation would hold the new one back from the Homeserver, and
         // a provider loss is the way out of an alarm (Dispatch spec 12.6).
-        let settled = go_on_past_alarms(&mut signer, false).await;
+        let settled = go_on_past_alarms(&mut signer).await;
         let settled = settled.and_then(|gone_on| {
             gone_on.map_err(map_restore_error)?;
             let past = past_the_loss(lost, &survey, generation_of(&signer)?);
@@ -593,14 +593,8 @@ impl StartAgain {
         lost: Option<Lost>,
         needed: bool,
     ) -> Result<Option<LocalSigner>, WalletError> {
-        let mut signed = self.sign_here().await?;
-        if matches!(signed, Err(SignerError::Alarm(_))) {
-            // The user's tap is the confirmation an alarm waits for (Dispatch spec 4.3).
-            self.clear_held_alarms().await?;
-            signed = self.sign_here().await?;
-        }
-        let settled = match signed {
-            Ok(finished) => settle(finished).await?,
+        let settled = match self.sign_here().await? {
+            Ok(finished) => settle(finished).await,
             Err(error) => Err(error),
         };
         let finished = match settled {
@@ -638,26 +632,16 @@ impl StartAgain {
         Ok(Some(answer.await))
     }
 
-    /// Sign here as `WalletHost::restore_own_signer` and `WalletHost::take_over_signing` do.
+    /// Sign here as `WalletHost::restore_own_signer` and `WalletHost::take_over_signing` do, and
+    /// go on where those stop at an alarm or at a version above the Dispatch's: the user's tap
+    /// is the confirmation for that too (Dispatch spec 12.8).
     async fn sign_here(&self) -> Result<Result<RestoredSigner, SignerError>, WalletError> {
         let (env, keyring) = (self.env.clone(), keyring_of(&self.secret)?);
-        let started = UserAction::started();
+        let tapped = UserAction::alarm_seen();
         Ok(match self.saved {
-            Some(saved) => Box::pin(Signer::restore_own(env, keyring, saved, started)).await,
-            None => Box::pin(Signer::take_over_signing(env, keyring, started)).await,
+            Some(saved) => Box::pin(Signer::restore_own(env, keyring, saved, tapped)).await,
+            None => Box::pin(Signer::take_over_signing(env, keyring, tapped)).await,
         })
-    }
-
-    /// Clear the alarms this device's signer holds ([`clear_alarms`]), so that one signing here
-    /// meets next is new.
-    async fn clear_held_alarms(&self) -> Result<(), WalletError> {
-        self.store.finish_leases().await?;
-        let opened = Signer::open(self.env.clone(), keyring_of(&self.secret)?).await;
-        let mut signer = opened.map_err(map_restore_error)?;
-        let cleared = clear_alarms(&mut signer).await;
-        let _ = signer.close().await;
-        self.store.finish_leases().await?;
-        cleared.map(|_| ())
     }
 
     /// Whether the start that failed with `error` can't be finished, so that another one is
@@ -819,34 +803,24 @@ fn generation_of(signer: &Signer) -> Result<u64, WalletError> {
     Ok(newest.map_or(0, |doc| doc.generation()))
 }
 
-/// Whether `error`, met once the alarms from before the call were cleared, is the Dispatch's own
-/// copy at an earlier version than this device's signer had delivered there, or another one at
-/// that version. It signed that it no longer holds what it had taken, so only a later generation
-/// goes on, as after any loss (Dispatch spec 4.3, 12.6).
+/// Whether `error` is the signer's answer that the Dispatch lost what a Dispatch had taken, once
+/// the user went on past what it stopped at. Only a later generation goes on, as after any loss
+/// (Dispatch spec 12.6, 12.8).
 fn went_back(error: &SignerError) -> bool {
-    let source = match error {
-        SignerError::Alarm(Alert::Rollback { source, .. } | Alert::Equivocation { source, .. }) => {
-            Some(source)
-        }
-        _ => None,
-    };
-    source == Some(&Source::Dispatch)
+    let went_back = Refusal::KeyRecovery(KeyRecoveryStop::WentBack);
+    matches!(error, SignerError::Refused(refusal) if *refusal == went_back)
 }
 
 /// Go on with a start the restored signer holds: it is returned also when the delivery failed,
-/// and the same step made once more says why. The alarms it holds are cleared first.
-async fn settle(
-    mut restored: RestoredSigner,
-) -> Result<Result<RestoredSigner, SignerError>, WalletError> {
-    let signer = &mut restored.signer;
-    let started = matches!(signer.status(), SignerStatus::Recovering { .. });
-    let failed = match go_on_past_alarms(signer, started).await {
-        Ok(Ok(())) => return Ok(Ok(restored)),
-        Ok(Err(error)) => Ok(Err(error)),
-        Err(error) => Err(error),
-    };
-    let _ = restored.signer.close().await;
-    failed
+/// and the same step made once more says why.
+async fn settle(mut restored: RestoredSigner) -> Result<RestoredSigner, SignerError> {
+    if matches!(restored.signer.status(), SignerStatus::Recovering { .. }) {
+        if let Err(error) = restored.signer.resume().await {
+            let _ = restored.signer.close().await;
+            return Err(error);
+        }
+    }
+    Ok(restored)
 }
 
 /// Whether `signer` holds a start its Dispatch hasn't taken.
@@ -866,13 +840,10 @@ fn removal_waits(signer: &Signer, app: &[u8; 16]) -> bool {
         .any(|alert| matches!(alert, Alert::RevocationPending { app_id, .. } if app_id == app))
 }
 
-/// Clear the alarms `signer` holds ([`clear_alarms`]), and publish what they held back. With
-/// `started` it goes on where it held none too. An alarm it stops at is one met now.
-async fn go_on_past_alarms(
-    signer: &mut Signer,
-    started: bool,
-) -> Result<Result<(), SignerError>, WalletError> {
-    if clear_alarms(signer).await? || started {
+/// Clear the alarms `signer` holds ([`clear_alarms`]), and publish what they held back. An alarm
+/// it stops at is one met now.
+async fn go_on_past_alarms(signer: &mut Signer) -> Result<Result<(), SignerError>, WalletError> {
+    if clear_alarms(signer).await? {
         return Ok(signer.resume().await);
     }
     Ok(Ok(()))
