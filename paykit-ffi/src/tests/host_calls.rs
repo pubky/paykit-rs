@@ -813,8 +813,8 @@ async fn test_host_calls_empty_lookup_is_no_answer_until_the_pay_returns() {
     assert_eq!(within(rail.payment(attempt)).await.unwrap(), None);
 }
 
-/// The same for the account's history: one that lacks a `pay` that hasn't returned isn't
-/// complete, so it is no answer, whichever wallet of the payer asks: the call is `WALLET`'s,
+/// The same for the account's history: one that lacks a payment whose `pay` hasn't returned, or
+/// shows it failed, is no answer, whichever wallet of the payer asks: the call is `WALLET`'s,
 /// and the history is read outside it. A payment of another payer isn't missed in it (Paykit
 /// spec 8.3).
 #[tokio::test(start_paused = true)]
@@ -822,8 +822,11 @@ async fn test_host_calls_history_without_a_running_pay_is_no_answer() {
     let attempt = AttemptId::from_bytes([32; 16]);
     let (host, rail, end) = rail_with_overdue(attempt).await;
     let history = async || within(rail.allowance_history(PAYER)).await;
-    *host.history.lock().unwrap() = Some(Vec::new());
-    assert!(matches!(history().await, Err(RailError::Unavailable(_))));
+    let failed = || Some(vec![(attempt, MethodOutcome::Failed)]);
+    for listed in [Some(Vec::new()), failed()] {
+        *host.history.lock().unwrap() = listed;
+        assert!(matches!(history().await, Err(RailError::Unavailable(_))));
+    }
     *host.history.lock().unwrap() = Some(vec![(attempt, MethodOutcome::Pending)]);
     assert_eq!(history().await.unwrap().unwrap().len(), 1);
 
@@ -838,6 +841,8 @@ async fn test_host_calls_history_without_a_running_pay_is_no_answer() {
     while rail.flights().running(&attempt.to_text()) {
         tokio::task::yield_now().await;
     }
+    *host.history.lock().unwrap() = failed();
+    assert_eq!(history().await.unwrap().unwrap().len(), 1);
     *host.history.lock().unwrap() = Some(Vec::new());
     assert_eq!(history().await.unwrap(), Some(Vec::new()));
 }
@@ -990,6 +995,37 @@ async fn test_host_calls_history_older_than_the_answer_is_no_answer() {
         let pending = read(Some(MethodOutcome::Pending)).await;
         assert_eq!(pending.unwrap().unwrap().len(), 1, "{meanwhile:?}");
     }
+}
+
+/// The same where another wallet's `pay` begins while the host is asked: what the host doesn't
+/// know yet isn't one never made.
+#[tokio::test(start_paused = true)]
+async fn test_host_calls_empty_reads_are_no_answer_once_a_pay_began() {
+    let attempt = AttemptId::from_bytes([37; 16]);
+    let host = Arc::new(Scripted {
+        history: std::sync::Mutex::new(Some(Vec::new())),
+        gate: Some(Gate::closed()),
+        ..Default::default()
+    });
+    let gate = host.gate.as_ref().unwrap();
+    let rail = HostRail::new(host.clone(), declared(true), Vec::new()).with_own_flights();
+    let begins = async {
+        while gate.started() < 2 {
+            tokio::task::yield_now().await;
+        }
+        let never = std::future::pending::<Result<MethodOutcome, MethodError>>();
+        let (id, limit) = (attempt.to_text(), std::time::Duration::from_secs(1));
+        let flights = rail.flights();
+        within(flights.handoff(id, Some(WALLET), PAYER, never, limit)).await;
+        gate.go.add_permits(2);
+    };
+    let (lookup, history, ()) = tokio::join!(
+        within(rail.payment(attempt)),
+        within(rail.allowance_history(PAYER)),
+        begins
+    );
+    assert!(matches!(lookup, Err(RailError::Unavailable(_))));
+    assert!(matches!(history, Err(RailError::Unavailable(_))));
 }
 
 /// A payment reported failed may still complete: a kept `Failed` is the method's answer to the

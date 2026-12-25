@@ -434,9 +434,9 @@ pub trait PaymentMethod: Send + Sync {
     /// `payment` answers for every installation that uses its App ID (a wallet sharing its App
     /// ID across installations answers for all of them, or supplies this history). Otherwise null holds automatic payment. An error never falls
     /// back to `payment`. A list that lacks an attempt whose `pay` hasn't
-    /// returned yet isn't complete: Paykit takes it as no answer until the list has the attempt
-    /// or the call returns. A list that lacks an attempt whose `pay` answered paid after Paykit
-    /// stopped waiting for it, or shows it failed, is no answer either if Paykit asked for the
+    /// returned yet, or shows it failed, isn't complete: Paykit takes it as no answer until the
+    /// list has the attempt as pending or paid, or the call returns. The same goes for an attempt
+    /// whose `pay` answered paid after Paykit stopped waiting for it, if Paykit asked for the
     /// list before the wallet that made the payment had recorded it. Both hold for the payments
     /// of all the payer's wallets in this process.
     async fn allowance_history(
@@ -734,7 +734,7 @@ impl Rail for HostRail {
                 // A call that hasn't returned may have been frozen with the app before the host
                 // saved the attempt, and may still submit it: an empty lookup is no word that
                 // the payment was never made.
-                if running {
+                if running || self.flights.running(&attempt) {
                     return Err(RailError::Unavailable(
                         "the host's pay for this attempt hasn't returned, and its lookup \
                          doesn't know the attempt"
@@ -782,36 +782,29 @@ impl Rail for HostRail {
         payer: [u8; 32],
     ) -> BoxFuture<'_, Result<Option<Vec<AllowanceHandoff>>, RailError>> {
         Box::pin(async move {
-            // The history is the payer's, from every wallet, so the calls of each count.
-            let running = self.flights.running_of(&payer);
-            let mut answered = self.flights.kept_paid_of(&payer);
+            // Read as complete, a list that lacks a payment says that it never went out, and one
+            // that shows it failed that it took nothing: either could free what the payment took
+            // of an Allowance (Paykit spec 8.3). So neither counts for a payment whose `pay`
+            // hasn't returned, or whose `Paid` is kept, when the host is asked or once it has
+            // answered: the list may be older, as in `payment`.
+            let mut owed = self.flights.owed_by_history(&payer);
             let method = self.method.clone();
             let lookup = async move { method.allowance_history(payer.to_vec()).await };
             let Some(history) = bounded(self.lookup_limit, lookup).await? else {
                 return Ok(None);
             };
-            // Read as complete, a list that lacks a payment still being made would say that it
-            // never went out, as an empty lookup would (`payment`).
-            let shown = |attempt: &String| {
+            owed.extend(self.flights.owed_by_history(&payer));
+            let missed = |attempt: &String| {
                 let listed = history.iter().find(|h| h.attempt_id == *attempt);
-                listed.map(|h| &h.outcome)
+                matches!(
+                    listed.map(|h| &h.outcome),
+                    None | Some(MethodOutcome::Failed)
+                )
             };
-            if running.iter().any(|attempt| shown(attempt).is_none()) {
+            if owed.iter().any(missed) {
                 return Err(RailError::Unavailable(
-                    "the host's history lacks a payment whose pay hasn't returned".into(),
-                ));
-            }
-            // As in `payment`: a `pay` that answered `Paid` before or meanwhile, recorded by
-            // its wallet since or not. A list that lacks the payment or shows it failed is
-            // older than that answer, and could free what the payment took of an Allowance
-            // (Paykit spec 8.3).
-            answered.extend(self.flights.kept_paid_of(&payer));
-            let ended = |attempt: &String| !self.flights.running(attempt);
-            answered.extend(running.into_iter().filter(ended));
-            let unpaid = |attempt| matches!(shown(attempt), None | Some(MethodOutcome::Failed));
-            if answered.iter().any(unpaid) {
-                return Err(RailError::Unavailable(
-                    "the host's history is older than a payment its pay answered".into(),
+                    "the host's history lacks a payment its pay was called for, or shows it failed"
+                        .into(),
                 ));
             }
             let all = history
