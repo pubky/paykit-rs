@@ -143,32 +143,62 @@ async fn test_lists_never_sent_include_a_renewal_queued_after_its_list() {
     ended_without_a_message(&w, &mut shop, &buyer, 2).await;
 }
 
-/// The answer to a newer version's batch was lost, so the version before it stayed queued
-/// beside it. A withdrawal, or the next version, takes back both.
+/// Alice's wallet and bob's shop, which holds back every message to it. The answer to the
+/// second version's batch was lost, so the first stayed queued beside it.
+async fn two_queued_together(w: &World) -> (Paykit, Paykit) {
+    let (buyer, mut shop, _) = shop_holding_back(w).await;
+    let payer = buyer.identity();
+    shop.publish_list_to(payer, offered("lno1first"))
+        .await
+        .unwrap();
+    w.bob.dispatch().fail_next(Fault::LoseAnswer {
+        path: "/ops".into(),
+    });
+    let lost = shop.publish_list_to(payer, offered("lno1second")).await;
+    assert!(lost.unwrap_err().kept_batch().is_some());
+    shop.receive(None).await.unwrap();
+    assert_eq!(queued(&shop).await, 2);
+    (buyer, shop)
+}
+
 #[tokio::test]
 async fn test_lists_never_sent_include_two_queued_together() {
-    for third in [false, true] {
+    let w = World::new();
+    let (buyer, mut shop) = two_queued_together(&w).await;
+    shop.withdraw_list_from(buyer.identity()).await.unwrap();
+    ended_without_a_message(&w, &mut shop, &buyer, 2).await;
+}
+
+/// The next version takes back only the one it replaces. The oldest stays queued and never
+/// goes, until a withdrawal takes it back. That one sends an empty version, also when no version
+/// left: the newest doesn't tell that the oldest never did.
+#[tokio::test]
+async fn test_lists_never_sent_left_by_a_lost_answer_stay_until_a_withdrawal() {
+    for sent in [true, false] {
         let w = World::new();
-        let (buyer, mut shop, _) = shop_holding_back(&w).await;
+        let (buyer, mut shop) = two_queued_together(&w).await;
         let payer = buyer.identity();
-        shop.publish_list_to(payer, offered("lno1first"))
+        shop.publish_list_to(payer, offered("lno1third"))
             .await
             .unwrap();
-        w.bob.dispatch().fail_next(Fault::LoseAnswer {
-            path: "/ops".into(),
-        });
-        let lost = shop.publish_list_to(payer, offered("lno1second")).await;
-        assert!(lost.unwrap_err().kept_batch().is_some());
-        shop.receive(None).await.unwrap();
         assert_eq!(queued(&shop).await, 2);
-        if third {
-            shop.publish_list_to(payer, offered("lno1third"))
-                .await
-                .unwrap();
+        if sent {
+            shop.app_mut().release_queued(&payer).await.unwrap();
+            receive_and_send(&mut shop).await;
+            assert_eq!(
+                lists_signed_to(&shop, &payer).await,
+                [(version(3), vec!["lno1third".to_owned()])]
+            );
             assert_eq!(queued(&shop).await, 1);
         }
         shop.withdraw_list_from(payer).await.unwrap();
-        ended_without_a_message(&w, &mut shop, &buyer, 2 + usize::from(third)).await;
+        shop.app_mut().release_queued(&payer).await.unwrap();
+        receive_and_send(&mut shop).await;
+        assert_eq!(queued(&shop).await, 0, "sent {sent}");
+        let lists = published(&shop, &buyer).await;
+        assert_eq!(lists.len(), 1 + usize::from(sent));
+        let newest = lists.last().unwrap();
+        assert!(newest.version == version(4) && newest.withdrawn);
     }
 }
 

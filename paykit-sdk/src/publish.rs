@@ -1573,8 +1573,8 @@ impl Paykit {
                 .await?;
         }
         // The list is recorded and queued: what fails from here on is no failure of the host's
-        // call. The next version takes back again what stays queued of the older ones, the next
-        // flush makes the try, and the next look at the list sees its acceptance.
+        // call. A replaced version that stays queued is never sent, the next flush makes the
+        // try, and the next look at the list sees its acceptance.
         if let Some(prior) = prior.as_ref() {
             let _ = self.take_back_replaced(prior, &issue).await;
         }

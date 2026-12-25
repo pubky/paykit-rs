@@ -192,8 +192,17 @@ impl Paykit {
     ///
     /// Before a withdrawal, without `replaced`, all of them: only one that may have left needs
     /// an empty version after it (Paykit spec 8.4, "Withdrawing a list"). Once `newest` took
-    /// the place of `replaced`, each older one that can't have left: it is never sent, and no
+    /// the place of `replaced`, that one alone, if it can't have left: it is never sent, and no
     /// deadline would end it (Dispatch spec 11). One that may have left keeps its delivery.
+    ///
+    /// `replaced` is looked up by its ID. Listing the queue would read more for each further
+    /// recipient that gets a new list. Each version takes back the one before it, so a still
+    /// older one is queued only after a lost answer to a version's batch, or a failure here. It
+    /// stays queued, never sent ([`super::may_send`]), until a withdrawal takes it back.
+    ///
+    /// Two limits. After such a lost answer, `newest` doesn't tell that the older versions
+    /// never left, so a later withdrawal may issue an empty version that wasn't needed. After a
+    /// stop between the client's removal and the commit here, it may too.
     ///
     /// What the client reports of them is kept with `newest` at once, since the recipient's
     /// counter may not be readable until later. The host withdrew or replaced them, so it is
@@ -212,18 +221,19 @@ impl Paykit {
             return Ok(());
         }
         let mut taken = BTreeSet::new();
-        for queued in self.app.queued_messages(BACKUP_NAME).await? {
-            if queued.to != newest.recipient || queued.kind != Kind::PrivatePaymentList.as_str() {
-                continue;
+        if let Some(prior) = replaced {
+            let id = &prior.id;
+            if self.app.withdraw_unsent_message(BACKUP_NAME, id).await? {
+                taken.insert(id.clone());
             }
-            let id = &queued.msg_id;
-            let withdrawn = if replaced.is_none() {
-                self.app.withdraw_message(BACKUP_NAME, id).await?
-            } else {
-                *id != newest.id && self.app.withdraw_unsent_message(BACKUP_NAME, id).await?
-            };
-            if withdrawn {
-                taken.insert(queued.msg_id);
+        } else {
+            for queued in self.app.queued_messages(BACKUP_NAME).await? {
+                let of_recipient = queued.to == newest.recipient
+                    && queued.kind == Kind::PrivatePaymentList.as_str();
+                let id = &queued.msg_id;
+                if of_recipient && self.app.withdraw_message(BACKUP_NAME, id).await? {
+                    taken.insert(queued.msg_id);
+                }
             }
         }
         if taken.is_empty() {
@@ -255,17 +265,15 @@ impl Paykit {
         let signed = unsent.saturating_add(u64::from(replaced.is_some()));
         if newest.generation == 1 && newest.counter == signed {
             newest.predecessors = Payable::NeverSent;
-        } else if let Some(prior) =
-            replaced.filter(|prior| taken.contains(&prior.id) && newest.follows(prior))
-        {
+        } else if let Some(prior) = replaced.filter(|prior| newest.follows(prior)) {
             newest.predecessors = prior.predecessors;
         }
         tx.put(&key::list_reservation(&newest.recipient), newest)?;
         self.local_commit(tx).await
     }
 
-    /// Take back what `issue`, just recorded in the place of `prior`, leaves queued of the
-    /// older versions.
+    /// Take back `prior`, whose place `issue`, just recorded, took, if it is still queued and
+    /// can't have left.
     pub(super) async fn take_back_replaced(
         &mut self,
         prior: &ListReservation,

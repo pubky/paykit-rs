@@ -3,8 +3,9 @@
 //! the client gives it up (Paykit spec 8.4, Dispatch spec 11).
 
 use crate::common::{receive_and_send, store, World};
+use crate::list_reads::ReadStore;
 use crate::publishing::{
-    lists_signed_to, offered, pays, queued, target, version, HALF_LIFETIME_MS,
+    contacts_shop, lists_signed_to, offered, pays, queued, target, version, HALF_LIFETIME_MS,
 };
 use paykit_sdk::{AppScopes, PaykitConfig};
 use pubky_dispatch_client::app::{AppEvent, SENT_RETENTION_MS};
@@ -69,6 +70,45 @@ async fn test_lists_replaced_before_they_left_dont_stay_queued() {
             assert!(pays(&w, &mut buyer).await);
         }
     }
+}
+
+/// A host queues new lists for many contacts before it sends them. Each reads the store as
+/// often as the first, however many are queued by then.
+#[tokio::test]
+async fn test_lists_replaced_after_delivery_read_no_more_for_a_longer_queue() {
+    let w = World::new();
+    let reads = Arc::new(ReadStore::default());
+    let mut shop = contacts_shop(&w, reads.clone()).await;
+    let mut contacts = Vec::new();
+    for n in 0..8 {
+        let name = format!("contact{n}");
+        let signer = w.signer(&name, &format!("https://{name}.example"));
+        let scopes = AppScopes::new().pay().build().unwrap();
+        let mut wallet = w.join(&signer, "wallet", scopes).await;
+        wallet.app_mut().invite(&shop.identity()).await.unwrap();
+        let payer = wallet.identity();
+        shop.app_mut().invite(&payer).await.unwrap();
+        shop.publish_list_to(payer, offered("lno1first"))
+            .await
+            .unwrap();
+        contacts.push(payer);
+    }
+    assert_eq!(queued(&shop).await, 0);
+    shop.send_apart(true);
+    let mut counts = Vec::new();
+    for payer in &contacts {
+        reads.take();
+        shop.publish_list_to(*payer, offered("lno1changed"))
+            .await
+            .unwrap();
+        counts.push(reads.take().len());
+    }
+    assert_eq!(queued(&shop).await, contacts.len());
+    let first = counts[0];
+    assert!(
+        first > 0 && counts.iter().all(|count| *count == first),
+        "{counts:?}"
+    );
 }
 
 /// The app's requests, of which a message to a contact never gets an answer.
