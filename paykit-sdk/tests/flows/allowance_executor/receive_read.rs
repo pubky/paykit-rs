@@ -545,9 +545,11 @@ async fn test_allowance_payment_raises_the_alarm_for_a_ledger_lost_since_the_rec
 
 #[tokio::test]
 async fn test_allowance_receive_learns_another_installations_payment_made_after_all() {
-    // An attempt this installation didn't journal, another installation's or one made after
-    // the backup it was restored from: the resume asks nothing of it, so the receive still
-    // reads the ledger in full and asks the method, and the request shows paid.
+    // An attempt this installation didn't journal, another installation's: the resume asks
+    // nothing of it, so the receive still reads the ledger in full and asks the method, and
+    // the request shows paid. One made after the backup it was restored from has its entry
+    // rebuilt while it runs, so the resume asks about it, and the request shows paid then
+    // (Paykit spec 7.2, 7.3).
     for after_backup in [false, true] {
         let case = format!("made after the backup: {after_backup}");
         let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
@@ -565,15 +567,9 @@ async fn test_allowance_receive_learns_another_installations_payment_made_after_
             Box::pin(crate::common::finish_listing(&mut payer)).await;
             (payer, id, request)
         };
-        assert!(
-            wallet
-                .payments()
-                .await
-                .unwrap()
-                .iter()
-                .all(|view| view.attempt_id != id),
-            "{case}"
-        );
+        let payments = wallet.payments().await.unwrap();
+        let journaled = payments.iter().any(|view| view.attempt_id == id);
+        assert_eq!(journaled, after_backup, "{case}");
         Box::pin(wallet.receive(None)).await.unwrap();
         assert_ne!(
             status(&wallet, &request).await,
@@ -581,7 +577,11 @@ async fn test_allowance_receive_learns_another_installations_payment_made_after_
             "{case}"
         );
         world.rail.settle(&id, true);
-        assert!(read_in_a_receive(&world, &mut wallet).await > 0, "{case}");
+        if after_backup {
+            Box::pin(wallet.resume_payments()).await.unwrap();
+        } else {
+            assert!(read_in_a_receive(&world, &mut wallet).await > 0, "{case}");
+        }
         assert_eq!(
             status(&wallet, &request).await,
             RequestStatus::Paid,

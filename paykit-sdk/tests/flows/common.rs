@@ -1261,6 +1261,20 @@ pub fn draft(value: &str, now: u64) -> RequestDraft {
     .with_proposal_expires_at_ms(now + 24 * HOUR_MS)
 }
 
+/// `draft`, offering a second endpoint: the records then don't tell which of the two a
+/// payment went to, so a restore rebuilds no journal entry for one made after its backup
+/// (Paykit spec 7.2).
+pub fn with_two_endpoints(mut draft: RequestDraft) -> RequestDraft {
+    let RequestDestination::Endpoints(endpoints) = &mut draft.destination else {
+        panic!("expected endpoint destinations");
+    };
+    endpoints.insert(
+        endpoint("btc-lightning-bolt12"),
+        PaymentEndpointPayload::new("lno1second").unwrap(),
+    );
+    draft
+}
+
 /// The settlement a payee's record names beside the receipt of `proof`, by what the fake rail
 /// names for it (Paykit wire 5.3, Settlement credited).
 pub fn recorded_settlement(

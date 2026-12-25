@@ -9659,6 +9659,21 @@ impl Paykit {
     /// pruning), as they are. A call that returns an error carries no outcome:
     /// [`Paykit::payments`] lists every payment with [`crate::PaymentView::paid_by_method`].
     pub async fn resume_payments(&mut self) -> Result<Vec<PayOutcome>> {
+        match self.resume_each_entry().await? {
+            Some(failure) => Err(failure),
+            None => self.payment_outcomes().await,
+        }
+    }
+
+    /// The work of [`Paykit::resume_payments`], for a call that goes on past the failure of one
+    /// entry's step: every entry is visited and every outcome kept. Answers the first such
+    /// failure that a later resume would meet again, which `resume_payments` returns and which
+    /// holds that entry alone (Paykit spec 7.2, 7.3).
+    ///
+    /// # Errors
+    ///
+    /// A wallet-wide stop, and a failure of the work before and after the entries.
+    pub(crate) async fn resume_each_entry(&mut self) -> Result<Option<PaykitError>> {
         let _delivery = self.delivery_operation();
         // Each attempt's method lookup is made once per resume (Paykit spec 7.2): the answers
         // are kept for this call only, whatever it returns.
@@ -9667,7 +9682,7 @@ impl Paykit {
         on_heap(|| self.resume_payments_inner()).await
     }
 
-    async fn resume_payments_inner(&mut self) -> Result<Vec<PayOutcome>> {
+    async fn resume_payments_inner(&mut self) -> Result<Option<PaykitError>> {
         // The journal as the call finds it, before any read or kept batch can move an entry:
         // what the call returns is computed against it ([`resume_outcomes`]).
         let before = EntryFacts::all(&self.listed_journal().await?);
@@ -9846,7 +9861,7 @@ impl Paykit {
                 .attempt
                 .and_then(|(attempt_id, _)| after.iter().find(|now| now.attempt_id == attempt_id));
             if !entry.is_some_and(|entry| failure_past(failure.work, entry)) {
-                return Err(failure.error);
+                return Ok(Some(failure.error));
             }
         }
         // Test builds check the result against the journals it was computed from, in every
@@ -9863,7 +9878,7 @@ impl Paykit {
         // Nothing since `after` was read wrote the journal: the outcomes are records of their
         // own, and a proof to send later is only noted.
         self.prune_journal(&journal).await?;
-        self.payment_outcomes().await
+        Ok(None)
     }
 
     /// What the entry `listed` stands at as the journal holds it now, through the method's word

@@ -893,14 +893,7 @@ async fn restored_attempt_after_backup(
     let mut shop = w.shop().await;
     let mut draft = draft("1", w.clock.now_ms());
     if !rebuildable {
-        let paykit_lib::bodies::RequestDestination::Endpoints(endpoints) = &mut draft.destination
-        else {
-            panic!("expected endpoint destinations");
-        };
-        endpoints.insert(
-            crate::common::endpoint("btc-lightning-bolt12"),
-            paykit_lib::PaymentEndpointPayload::new("lno1second").unwrap(),
-        );
+        draft = crate::common::with_two_endpoints(draft);
     }
     let request = request_from(&mut shop, w.alice_id(), draft).await;
     wallet.receive(None).await.unwrap();
@@ -1555,8 +1548,14 @@ async fn test_resume_retired_doubt_keeps_what_its_reconcile_learned() {
     .await
     .unwrap();
     crate::common::finish_listing(&mut restored).await;
-    // The history shows the payment running: the doubt is kept with no entry.
+    // The history shows the payment running, and the method doesn't vouch for it after a
+    // restore: the doubt is kept with no entry. A later version of the method does.
+    let vouches = w.rail.declaration();
+    w.rail
+        .set_declaration(vouches.with_history_survives_restore(false));
     restored.reconcile().await.unwrap();
+    assert!(restored.payments().await.unwrap().is_empty());
+    w.rail.set_declaration(vouches);
     let facts = format!("jf/{}", attempt_id.to_text());
     let held = crate::local_state::held_json(&restored, &facts).await;
     assert!(held["d"]["running_seen"].is_object(), "{held}");
@@ -5392,7 +5391,10 @@ async fn entry_less_doubt(
 ) {
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    let request = {
+        let draft = crate::common::with_two_endpoints(draft("1", w.clock.now_ms()));
+        request_from(&mut shop, w.alice_id(), draft).await
+    };
     wallet.receive(None).await.unwrap();
     let backup = wallet.backup().await.unwrap();
     w.rail.next(Behaviour::Hang);

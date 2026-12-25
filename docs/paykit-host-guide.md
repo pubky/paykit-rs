@@ -852,9 +852,13 @@ then answers:
   Billing Period's view its own (`PeriodView::may_be_paid`, set for a payment
   still being made too, with `PeriodView::being_paid_here` where this app makes
   it). An unrequested payment's is in the report. `Paykit::reconcile` lists the
-  ones in doubt again, after the end too. One the payment method can't answer for
-  now, as while its node syncs, is among them and holds no other payment:
-  `resume_payments` asks about it again. The finish decides, acknowledges or
+  ones in doubt again, after the end too. One the payment method still reports
+  running, can't answer for now, as while its node syncs, or refuses to look up is
+  among them and holds no other payment. `resume_payments` asks about each again,
+  and returns a reason that lasts. A payment made after the backup is only asked
+  about again by another `reconcile` where the records don't tell which endpoint it
+  went to, or where the method's history doesn't survive a restore.
+  The finish decides, acknowledges or
   clears nothing of them. A restore whose first read gave no verdict counts as not clean, and
   its re-send requests are queued, once. Reconcile mode ends once every protocol
   has ended its part: the finish never ends another protocol's part.
