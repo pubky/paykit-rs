@@ -12,8 +12,8 @@ axis: records
   history: records held: another seller sends the wallet and the shop each the items in requests, which they receive and leave open
   requests: 0 at N, 0 at 8N
   rounds: 0 at N, 0 at 8N
-  store calls: 101 at N, 129 at 8N
-  entries read or scanned: 82 at N, 152 at 8N
+  store calls: 102 at N, 130 at 8N
+  entries read or scanned: 83 at N, 153 at 8N
   store bytes scanned: 26104 at N, 32096 at 8N
   reads by key family (calls; entries; bytes):
     alarm: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -23,6 +23,7 @@ axis: records
     cert/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     chain: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 1596 at N, 1596 at 8N
     chain/: 2 at N, 2 at 8N; 22 at N, 50 at 8N; 1649 at N, 3679 at 8N
+    colls: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 263 at N, 263 at 8N
     cursor: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 111 at N, 111 at 8N
     delack/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     delobs/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -101,8 +102,8 @@ axis: messages
   history: messages sent in the last 30 days: another seller sends the wallet and the shop each the items in requests, which they receive and reject
   requests: 0 at N, 0 at 8N
   rounds: 0 at N, 0 at 8N
-  store calls: 101 at N, 129 at 8N
-  entries read or scanned: 88 at N, 200 at 8N
+  store calls: 102 at N, 130 at 8N
+  entries read or scanned: 89 at N, 201 at 8N
   store bytes scanned: 28152 at N, 48480 at 8N
   reads by key family (calls; entries; bytes):
     alarm: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -112,6 +113,7 @@ axis: messages
     cert/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     chain: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 1596 at N, 1596 at 8N
     chain/: 2 at N, 2 at 8N; 26 at N, 82 at 8N; 1939 at N, 5999 at 8N
+    colls: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 263 at N, 263 at 8N
     cursor: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 111 at N, 111 at 8N
     delack/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     delobs/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -190,8 +192,8 @@ axis: journal
   history: payment journal entries: the wallet and the shop each pay the items in requests of another seller
   requests: 0 at N, 0 at 8N
   rounds: 0 at N, 0 at 8N
-  store calls: 101 at N, 129 at 8N
-  entries read or scanned: 104 at N, 263 at 8N
+  store calls: 102 at N, 130 at 8N
+  entries read or scanned: 105 at N, 264 at 8N
   store bytes scanned: 47518 at N, 197873 at 8N
   reads by key family (calls; entries; bytes):
     alarm: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -201,6 +203,7 @@ axis: journal
     cert/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     chain: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 1596 at N, 1608 at 8N
     chain/: 2 at N, 2 at 8N; 34 at N, 81 at 8N; 2573 at N, 5481 at 8N
+    colls: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 263 at N, 263 at 8N
     cursor: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 111 at N, 113 at 8N
     delack/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     delobs/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
