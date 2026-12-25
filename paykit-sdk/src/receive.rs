@@ -2322,13 +2322,12 @@ fn receipt_effect(
         }
         None
     };
-    // The attempt's journal entry holds a payment without a request's deadline, and whether
-    // `failed` stands on the claim of a payment made. It is read as `Paykit::journal_entry_on`
-    // reads it: bound to its key, and to the claim the receipt settles, so an entry of the
-    // attempt on another claim parks the receipt.
+    // The journal entry of the attempt, if this app made it: it holds a payment without a
+    // request's deadline, and whether `failed` stands on the claim of a payment made. One on
+    // another claim than the receipt settles parks the receipt too: the store is corrupt.
     let obligation = receipt_obligation(cx, stored, &attempt_id);
-    let entry = receipt_entry(cx, &attempt_id)?;
-    let journaled = JournalEntry::on_claim(entry, &obligation).map_err(|_| Fail::corrupt())?;
+    let journaled = JournalEntry::on_claim(journaled(cx, &attempt_id)?, &obligation)
+        .map_err(|_| Fail::corrupt())?;
     // A receipt reaches only an app holding `paykit_pay`, which carries `claims.write`, and an
     // entry that comes under a certificate without it is held unprocessed: without it, which
     // only a certificate Paykit's checks would refuse has, the receipt is placed and settles
@@ -2466,8 +2465,8 @@ fn receipt_not_here(
     named: bool,
 ) -> Result<(), Fail> {
     let obligation = receipt_obligation(cx, stored, &attempt_id);
-    let own = receipt_entry(cx, &attempt_id)?
-        .is_some_and(|entry| is_receipt_of(stored, &entry, &obligation));
+    let own =
+        journaled(cx, &attempt_id)?.is_some_and(|entry| is_receipt_of(stored, &entry, &obligation));
     let scopes = cx.cert().scopes().to_vec();
     if !named && !own && !admits_new_state(cx, &stored.sender(), &scopes, stored)? {
         return Ok(());
@@ -2489,16 +2488,17 @@ fn receipt_obligation(
     )
 }
 
-/// The journal entry of the attempt a receipt names, if this app made it, through what the
-/// method said of it, as every read of an entry lays it over ([`JournalEntry::with_facts`]).
-/// One that doesn't read parks the receipt rather than settling the claim with no deadline, or
-/// consuming it (Dispatch spec 8.2): the store is corrupt.
-fn receipt_entry(
+/// The journal entry of `attempt` in the step, if this app made it, read as
+/// [`Paykit::journal_entry`] reads it: bound to its key, and through what the method said of
+/// it, as every read of an entry lays it over ([`JournalEntry::with_facts`]). One that doesn't
+/// read parks the receipt that names the attempt rather than settling the claim with no
+/// deadline, or consuming it (Dispatch spec 8.2): the store is corrupt.
+pub(crate) fn journaled(
     cx: &ReceiveContext<'_>,
-    attempt_id: &AttemptId,
+    attempt: &AttemptId,
 ) -> Result<Option<JournalEntry>, Fail> {
-    let facts = state::cx_get::<state::StoredFacts>(cx, &key::attempt_facts(attempt_id))?;
-    state::cx_get::<state::StoredEntry>(cx, &key::journal(attempt_id))?
+    let facts = state::cx_get::<state::StoredFacts>(cx, &key::attempt_facts(attempt))?;
+    state::cx_get::<state::StoredEntry>(cx, &key::journal(attempt))?
         .map(|entry| entry.with_facts(facts.as_ref()))
         .transpose()
         .map_err(|_| Fail::corrupt())
@@ -2852,6 +2852,9 @@ pub(crate) struct ReceiptOnRecord {
     pub(crate) waits_for_proof: bool,
     /// The record holds the proof the receipt names, so the receipt goes beside it.
     pub(crate) names_held_proof: bool,
+    /// The record holds the receipt's one-time request and another proof than the one the
+    /// receipt names: only the app that sent that proof can check the receipt.
+    pub(crate) beside_another_proof: bool,
     /// The record holds the proof the receipt names and no receipt yet: this receipt is the
     /// first of that payment.
     pub(crate) first_receipt: bool,
@@ -2897,11 +2900,15 @@ pub(crate) fn receipt_on_record(
     }
     let names_held_proof = named.is_some()
         && (requested.is_none() || receipt.billing_period.is_some() || terms.is_some());
+    let waits_for_proof =
+        requested.is_some() && receipt.billing_period.is_none() && !names_held_proof;
     Some(ReceiptOnRecord {
-        waits_for_proof: requested.is_some()
-            && receipt.billing_period.is_none()
-            && !names_held_proof,
+        waits_for_proof,
         names_held_proof,
+        beside_another_proof: waits_for_proof
+            && terms.is_some()
+            && record.proof.is_some()
+            && named.is_none(),
         first_receipt: names_held_proof && record.receipt.is_none(),
     })
 }
