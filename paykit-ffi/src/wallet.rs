@@ -73,8 +73,7 @@ type SeenRecords = HashMap<([u8; 32], [u8; 16]), (u64, [u8; 32])>;
 /// the call runs to its end, and its effect is in the store for the next read.
 ///
 /// A payment doesn't hold up the other calls while the host's `pay` runs: once one waits, the
-/// wallet goes on, and the payment's own call waits for `pay` beside it
-/// ([`NativeWallet::with_payment`]).
+/// wallet goes on, and the payment's own call waits for `pay` beside it.
 ///
 /// A call queues its messages, and each contact's go on their own, so a contact that can't be
 /// reached holds up neither the call nor a message to another ([`NativeWallet::flush`]).
