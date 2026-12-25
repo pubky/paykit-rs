@@ -2803,6 +2803,8 @@ fn test_swap_flush_delivers_all_requests_of_a_provider() {
         let (wallet, owner) = wallet(world, "asker", true).await?;
         let _desk = provider_desk(world, owner, Arc::new(SwapProtocol::new())).await?;
         let provider = world.identity("provider")?.public();
+        // The setup's reads left a cursor move, which is a batch too: it goes first.
+        wallet.flush().await?;
         for quote in [QID, QID2, QID3] {
             wallet
                 .swap_request_status(pubky_id(&provider), quote.into())
@@ -3099,6 +3101,8 @@ fn test_swap_flush_tries_a_providers_failing_grant_once() {
         };
         let (wallet, _) = wallet_with(world, "asker", scopes, true).await?;
         let provider = world.identity("provider")?.public();
+        // The setup's reads left a cursor move, which is a batch too: it goes first.
+        wallet.flush().await?;
         let mut sent = Vec::new();
         for quote in [QID, QID2, QID3] {
             sent.push(

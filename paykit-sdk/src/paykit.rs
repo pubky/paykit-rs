@@ -2490,6 +2490,10 @@ impl Paykit {
     /// is `true` ends after one pass, also with messages still queued because their recipient
     /// can't be reached. Those go with a later flush.
     ///
+    /// The call that returns `false` then sends a cursor move a read deferred, so a host that
+    /// goes to the background leaves none behind (Dispatch spec 8.2). With none deferred it
+    /// makes no request for this; one that can't be sent stays owed and fails nothing here.
+    ///
     /// For a host that sends apart ([`Paykit::send_apart`]) it asks no contact's Homeserver: a
     /// message to a contact that has to be looked up first, or that has a [`crate::Sending`]
     /// already, is left to [`Paykit::take_sendings`]. `false` then says that every other
@@ -2524,6 +2528,10 @@ impl Paykit {
         // Flushing can settle a kept deletion. Its signed reply can leave only
         // once Paykit has verified the applied operation and its service result.
         on_heap(|| self.recover_pending_replies()).await?;
+        if !more {
+            // Its failure is the next read's to meet: the move stays deferred.
+            let _ = on_heap(|| self.app.flush_cursor()).await;
+        }
         Ok(more)
     }
 }

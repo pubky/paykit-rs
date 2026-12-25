@@ -2,7 +2,9 @@
 use super::*;
 use paykit_lib::allowances::AllowanceTerms;
 use paykit_sdk::{AllowanceRole, AllowanceStatus, NoticeKind, Refusal};
-use pubky_dispatch_client::app::{AppEvent, RecordApplication, UserConfirmed};
+use pubky_dispatch_client::app::{
+    AppEvent, KeptReason, RecordApplication, RecordRead, UserConfirmed,
+};
 
 /// Run one step of a wallet as a task of its own on the test's local set, then take the
 /// wallet back. The step's poll starts from the runtime, so the send path it drives runs
@@ -899,18 +901,53 @@ async fn receive_fenced_acceptance(
         assert!(key.ends_with(pubky_dispatch_core::enc::b64(&end.plaintext.hash()).as_bytes()));
     }
     let end = end.msg_id.clone();
-    let RecordApplication {
-        record: deleted,
-        application: at,
-        evidence: deletion,
-        ..
-    } = payer
-        .app_mut()
-        .read_record_application(&target)
-        .await?
-        .ok_or("missing applied pending deletion")?;
+    let (deleted, deletion) = if case == RecoveredProposal::Interrupted {
+        // The restored app's flush sent its cursor past the delete (Dispatch spec 8.2), so
+        // the Dispatch may have forgotten the record: the app then keeps its copy, and in
+        // either case the signed write.
+        let deleted = match payer.app_mut().read_record_fresh(&target).await? {
+            RecordRead::Fresh(record)
+            | RecordRead::Kept {
+                record: Some(record),
+                reason: KeptReason::NotFound,
+            } => record,
+            read => return Err(format!("expected the deletion, read {read:?}").into()),
+        };
+        let cert = payer.app().cert().clone();
+        let identity = payer.identity();
+        let deletion = payer
+            .app()
+            .shared_evidence()
+            .await?
+            .ops
+            .into_iter()
+            .find(|kept| {
+                pubky_dispatch_core::ops::SignedOp::verify_with_cert(&kept.op, &cert, &identity)
+                    .is_ok_and(|op| {
+                        matches!(&op.body().kind, pubky_dispatch_core::ops::OpKind::RecordPut(put)
+                            if put.key == pending_key && put.expected_version == expected_version)
+                    })
+            })
+            .ok_or("missing the signed deletion")?;
+        (deleted, deletion)
+    } else {
+        let RecordApplication {
+            record,
+            application,
+            evidence,
+            ..
+        } = payer
+            .app_mut()
+            .read_record_application(&target)
+            .await?
+            .ok_or("missing applied pending deletion")?;
+        assert_eq!(
+            application.generation,
+            payer.app().own_identity().generation()
+        );
+        (record, evidence)
+    };
     assert!(deleted.authenticated && deletion.proof.is_some() && deleted.content.value().is_none());
-    assert_eq!(at.generation, payer.app().own_identity().generation());
     let op = pubky_dispatch_core::ops::SignedOp::verify_with_cert(
         &deletion.op,
         payer.app().cert(),
