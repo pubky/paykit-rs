@@ -878,26 +878,40 @@ async fn test_over_a_delete_payee_sends_no_details() {
     }
 }
 
-/// A subscription is accepted under an Allowance over the delete of its first period's record,
-/// also one the app can't open yet, and that period isn't paid under it.
+/// Over a delete, also one the app can't open yet, nothing is done under an Allowance: a
+/// subscription whose request's record is gone isn't accepted, and a period whose own is gone
+/// isn't paid.
 #[tokio::test]
-async fn test_over_a_delete_period_is_not_paid_under_an_allowance() {
-    for opens in [Opens::Now, Opens::NotYet] {
+async fn test_over_a_delete_subscription_does_nothing_under_an_allowance() {
+    for (opens, of_the_request) in [
+        (Opens::Now, true),
+        (Opens::NotYet, true),
+        (Opens::Now, false),
+        (Opens::NotYet, false),
+    ] {
         let (w, mut wallet, mut shop, allowance) = Box::pin(first_grant()).await;
         let request = Box::pin(requested(&w, &mut shop, &mut wallet, monthly())).await;
         let mut record = ActivityRecord::new(ActivitySide::Payer, request.payee);
         record.request_hash = Some(request.request_hash);
         record.billing_period = Some(january());
-        let natural = period_natural(&request, january());
+        let mut natural = period_natural(&request, january());
         write_payer_record(&mut wallet, &natural, &record).await;
+        if of_the_request {
+            natural = natural_key::request_record(&request.payee, &request.request_hash);
+        }
         let activity = Collection::PayerActivity;
         match opens {
             Opens::Now => moved_away(&w.alice, &mut wallet, activity, &natural).await,
             Opens::NotYet => deleted_unopened(&w.alice, &mut wallet, activity, &natural).await,
         };
-        Box::pin(wallet.accept_subscription_under_allowance(&request, &allowance))
-            .await
-            .unwrap();
+        let accepted =
+            Box::pin(wallet.accept_subscription_under_allowance(&request, &allowance)).await;
+        if of_the_request {
+            let refused = accepted.unwrap_err();
+            assert_eq!(refused.refusal(), Some(&Refusal::ManualOnly), "{opens:?}");
+            continue;
+        }
+        accepted.unwrap();
         let paid = Box::pin(wallet.pay_period_under_allowance(&request, &january())).await;
         assert!(is_manual_only(&paid.outcome), "{opens:?}: {paid:?}");
         assert_eq!(executions(&w), 0);

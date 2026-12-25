@@ -4121,12 +4121,14 @@ impl Paykit {
     /// # Errors
     ///
     /// As [`Paykit::accept_subscription`]. A missing grant, a held request or terms that
-    /// do not cover the request refuse automatic acceptance. So does a request that may be an
-    /// old one sent again after a restore or a `missed` item ([`Refusal::NotAutomatic`]; Paykit
-    /// spec 7.2): the user may accept it by hand. While a message from the payee waits to be
-    /// judged, which may be their cancellation or `allowance_end`,
-    /// [`crate::NotNowReason::ReadAgain`], with nothing written: receive, then call again
-    /// (Paykit spec 8.1, "Messages not judged yet"; 8.2). The user may accept meanwhile.
+    /// do not cover the request refuse automatic acceptance. So does one that is paid only by
+    /// hand, as one whose record was deleted ([`Refusal::ManualOnly`]; Paykit spec 6.1), and one
+    /// that may be an old one sent again after a restore or a `missed` item
+    /// ([`Refusal::NotAutomatic`]; Paykit spec 7.2): the user may accept it by hand. While a
+    /// message from the payee waits to be judged, which may be their cancellation or
+    /// `allowance_end`, [`crate::NotNowReason::ReadAgain`], with nothing written: receive, then
+    /// call again (Paykit spec 8.1, "Messages not judged yet"; 8.2). The user may accept
+    /// meanwhile.
     pub async fn accept_subscription_under_allowance(
         &mut self,
         request: &RequestRef,
@@ -4260,6 +4262,11 @@ impl Paykit {
             let fresh = on_heap(|| self.current_period_activity(&target, None)).await?;
             let request_key = self.activity_key(&target)?;
             let held = self.app.shared_record(&request_key).await?;
+            // Deleted, it may have been moved, with a cancellation in it: no later read ends
+            // that, and the user may accept it by hand (Paykit spec 6.1, "A copy over a delete").
+            if held.as_ref().is_some_and(crate::history::is_over_a_delete) {
+                return Err(Refusal::ManualOnly.into());
+            }
             // A copy older than the fresh one: the request stays bound to its signed hash, and
             // the call made again starts from the fresh copy, so it waits (Paykit spec 8.1).
             if !matches!(fresh, Some(ref current) if current.to_json()? == record.to_json()?) {
