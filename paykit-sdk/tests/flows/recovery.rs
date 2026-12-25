@@ -414,6 +414,7 @@ async fn test_recovery_repeat_to_a_revoked_payee_app_held() {
         )
         .await;
     // Not repeated, and not written `failed`: the first handoff may have paid.
+    wallet.take_feed_as_read();
     let resumed = wallet.resume_payments().await.unwrap();
     assert!(
         matches!(resumed.as_slice(), [PayOutcome::Uncertain { .. }]),
@@ -542,6 +543,7 @@ async fn resume_after_provider_change(change: impl FnOnce(&World)) {
     // The attempt was written at a service or generation the identity no longer names:
     // nothing is paid on it, and it stays "may be paid" until the move rules resolve it
     // (Paykit spec 4, 7.2; Dispatch spec 12.5, 12.6).
+    wallet.take_feed_as_read();
     let resumed = wallet.resume_payments().await.unwrap();
     assert!(
         matches!(resumed.as_slice(), [PayOutcome::Uncertain { .. }]),
@@ -601,6 +603,7 @@ async fn test_recovery_not_paid_once_the_own_app_is_unlisted() {
     let mut wallet = w
         .load_on_clock(&w.alice, Arc::clone(&base), app_id, Arc::clone(&w.clock))
         .await;
+    wallet.take_feed_as_read();
     let resumed = wallet.resume_payments().await.unwrap();
     assert!(
         matches!(resumed.as_slice(), [PayOutcome::Uncertain { .. }]),
@@ -772,6 +775,7 @@ async fn test_recovery_list_expiring_during_the_own_identity_read_not_paid() {
             Arc::clone(&reads) as Arc<dyn pubky_dispatch_client::app::HomeserverReader>,
         )
         .await;
+    wallet.take_feed_as_read();
     let resumed = wallet.resume_payments().await.unwrap();
     assert!(
         matches!(resumed.as_slice(), [PayOutcome::Uncertain { .. }]),
