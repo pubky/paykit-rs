@@ -1387,6 +1387,89 @@ async fn test_restore_hold_held_cursor_gap_and_a_bounded_item_hold_to_the_later_
     assert_eq!(status_of(&w, &wallet, &between).await, RequestStatus::Held);
 }
 
+/// Two `missed` items, the later one ending two hours before the first, handed in one read or
+/// each in a read of its own after a reload: the hold keeps the first item's bound (Paykit
+/// spec 7.2, "What a `missed` item loses"). A request created and accepted between the two
+/// ends, whose cancellation may be among the entries the first item tells of, is held.
+async fn assert_bound_not_lowered(one_read: bool) {
+    let w = World::new();
+    let target = store();
+    let mut wallet = w.wallet_on("wallet", Arc::clone(&target)).await;
+    let _shop = w.shop().await;
+    let now = w.clock.now_ms();
+    w.alice
+        .dispatch()
+        .push_missed(1, now - 2 * HOUR_MS, now - HOUR_MS);
+    if !one_read {
+        wallet.receive(None).await.unwrap();
+        assert_eq!(missed_hold(&wallet).await, (Some(now - HOUR_MS), false));
+        let id = wallet.app_id();
+        drop(wallet);
+        wallet = w
+            .load_on_clock(&w.alice, target, id, Arc::clone(&w.clock))
+            .await;
+    }
+    w.alice
+        .dispatch()
+        .push_missed(1, now - 4 * HOUR_MS, now - 3 * HOUR_MS);
+    wallet.receive(None).await.unwrap();
+    assert_eq!(missed_hold(&wallet).await, (Some(now - HOUR_MS), false));
+    w.clock.set_ms(now - 2 * HOUR_MS);
+    let between = signed_request(&w, "order-1");
+    w.deliver(&w.bob, "shop", &w.alice, &[wallet.app_id()], &between);
+    w.clock.set_ms(now);
+    wallet.receive(None).await.unwrap();
+    assert_eq!(status_of(&w, &wallet, &between).await, RequestStatus::Held);
+}
+
+#[tokio::test]
+async fn test_restore_hold_missed_item_bound_not_lowered_by_a_later_item_in_one_read() {
+    assert_bound_not_lowered(true).await;
+}
+
+#[tokio::test]
+async fn test_restore_hold_missed_item_bound_not_lowered_by_a_later_item_after_a_reload() {
+    assert_bound_not_lowered(false).await;
+}
+
+#[tokio::test]
+async fn test_restore_hold_missed_item_bound_not_lowered_after_an_unknown_end_was_bounded() {
+    // A gap with no end, bounded at its receive by the service time verified then, and a
+    // `missed` item of a later read on the same handle that ends three hours earlier: the
+    // hold keeps the bound the receive set (Paykit spec 7.2, "What a `missed` item loses").
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let _shop = w.shop().await;
+    wallet.receive(None).await.unwrap();
+    let position = wallet.app().cursor().seq;
+    let now = w.clock.now_ms();
+    // Four actual feed positions exist before another instance advances its cursor. Their
+    // items end hours before the read, so only the bound the receive sets reaches it.
+    let mut ahead = position;
+    for _ in 0..4 {
+        ahead = w
+            .alice
+            .dispatch()
+            .push_missed(1, now - 5 * HOUR_MS, now - 4 * HOUR_MS);
+    }
+    w.alice.dispatch().set_held_cursor(&wallet.app_id(), ahead);
+    wallet.receive(None).await.unwrap();
+    let verified = wallet.app().highest_service_time().unwrap();
+    assert!(verified >= now, "{verified} {now}");
+    assert_eq!(missed_hold(&wallet).await, (Some(verified), false));
+    w.alice
+        .dispatch()
+        .push_missed(1, now - 4 * HOUR_MS, now - 3 * HOUR_MS);
+    wallet.receive(None).await.unwrap();
+    assert_eq!(missed_hold(&wallet).await, (Some(verified), false));
+    w.clock.set_ms(now - HOUR_MS);
+    let between = signed_request(&w, "order-1");
+    w.deliver(&w.bob, "shop", &w.alice, &[wallet.app_id()], &between);
+    w.clock.set_ms(now);
+    wallet.receive(None).await.unwrap();
+    assert_eq!(status_of(&w, &wallet, &between).await, RequestStatus::Held);
+}
+
 #[tokio::test]
 async fn test_restore_hold_missed_end_not_known_holds_every_open_request_until_bounded() {
     // The hold of an earlier item bounded at the start of time, and the end of a later one
@@ -1695,7 +1778,7 @@ async fn test_restore_clean_lift_lost_to_a_crash_leaves_the_hold() {
     .await
     .unwrap();
     app.app_mut().refresh_identity().await.unwrap();
-    app.app_mut().receive(None).await.unwrap();
+    app.app_mut().receive_and_look_up(None).await.unwrap();
     faulty.fail_put_once(b"p/paykit/rh");
     assert!(app.receive(None).await.is_err());
     assert_eq!(app.app().restore_held_cursor(), Some(HeldCursor::Clean));

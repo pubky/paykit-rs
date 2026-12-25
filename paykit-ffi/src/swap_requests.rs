@@ -6,17 +6,17 @@
 //! shows, and wouldn't look at the deny list.
 
 use crate::swap::{
-    closed_while_read, quote_of, sent_key, target, unhex, upload_current, SENT_PREFIX,
+    closed_while_read, disputed, quote_of, sent_key, target, unhex, upload_current, SENT_PREFIX,
 };
 use crate::WalletError;
 use paykit_sdk::{Paykit, PaykitError};
 use pubky_dispatch_client::app::{
-    AppError, ClaimLookup, Delivery, KeptBatchStatus, KeptReason, LocalWrite, OpBatch,
-    QueuedMessage, RecordContent, RecordRead, RecordTarget, Refusal, ReplyGrantOnRelease,
-    SharedRecord, DEFAULT_CALL_BUDGET_MS,
+    AppError, KeptBatchStatus, KeptReason, LocalWrite, OpBatch, OutboxDelivery, QueuedMessage,
+    RecordContent, RecordRead, RecordTarget, Refusal, ReplyGrantOnRelease, SharedRecord,
+    DEFAULT_CALL_BUDGET_MS,
 };
 use pubky_dispatch_core::admission::PeerReason;
-use pubky_dispatch_core::claims::{ClaimStatus, Outcome};
+use pubky_dispatch_core::claims::{AttemptView, ClaimStatus, ClaimView, Outcome};
 use pubky_dispatch_core::enc::{b64, pubky_key, unb64};
 use pubky_dispatch_core::message::Message;
 use pubky_dispatch_core::ops::OpKind;
@@ -25,6 +25,8 @@ use swap_protocol::collection;
 use swap_protocol::kinds::{uuid_bytes, Dir};
 use swap_protocol::record::{KeptMessage, SwapRecord};
 use swap_protocol::PROTOCOL;
+
+use std::collections::BTreeSet;
 
 /// The local keys of the listing requests the user chose to make, `asked/<hash>`: that choice
 /// is what a reconciling app may grant on when no record shows the swap (Section 9.3).
@@ -111,8 +113,11 @@ pub(crate) async fn after_final(
     let Some(record) = trusted_record(&held) else {
         return Ok(None);
     };
-    let upload = held.divergent || upload_current(app, &held).await?;
-    let read = ReadNow { record, upload };
+    let read = ReadNow {
+        upload: held.divergent || upload_current(app, &held).await?,
+        conflicting: held.divergent,
+        record,
+    };
     Ok(end_seen(&read).map(|end| LocalWrite::Put {
         key: after_final_key(hash),
         value: end.to_vec(),
@@ -360,21 +365,28 @@ async fn grant(app: &mut Paykit, queued: &QueuedMessage) -> Result<bool, AppErro
 /// Each goes on its own, not with the outbox's pass, which would count one as tried while it
 /// was held. As that pass, this one starts no further request once a call's time budget is
 /// spent, but its first. The least tried go first, so those left get their turn next.
-pub(crate) async fn send_requests(app: &mut Paykit) -> Result<(), WalletError> {
+///
+/// It sends to the providers that `goes` takes.
+pub(crate) async fn send_requests(
+    app: &mut Paykit,
+    goes: impl Fn(&[u8; 32]) -> bool,
+) -> Result<(), WalletError> {
     let clock = app.app().clock();
     let began_ms = clock.now_ms();
     let mut waiting = Vec::new();
-    for queued in app.app().queued_messages(PROTOCOL).await? {
-        if is_request(&queued.kind) && queued.held && !from_restore(app, &queued).await? {
-            waiting.push((tries(app, &queued.msg_id).await?, queued));
+    for queued in waiting_requests(app).await? {
+        if goes(&queued.to) {
+            if let Some(owed) = app.app().outbox_delivery(&queued.msg_id).await? {
+                waiting.push((owed, queued));
+            }
         }
     }
-    waiting.sort_by_key(|(tries, _)| *tries);
+    waiting.sort_by_key(|(owed, _)| owed.tries);
     let mut failed = None;
     let mut lists_read = false;
     let mut ungranted = Vec::new();
     let mut undelivered = Vec::new();
-    for (tried, queued) in waiting {
+    for (before, queued) in waiting {
         let route = (queued.to, queued.kind.clone());
         if undelivered.contains(&route) {
             continue;
@@ -382,14 +394,7 @@ pub(crate) async fn send_requests(app: &mut Paykit) -> Result<(), WalletError> {
         if lists_read && clock.now_ms().saturating_sub(began_ms) >= DEFAULT_CALL_BUDGET_MS {
             break;
         }
-        // One read of the lists serves the pass, also one that failed.
-        let blocked = if lists_read {
-            app.counterparty_blocked_as_read(&queued.to).await
-        } else {
-            lists_read = true;
-            app.counterparty_blocked_now(&queued.to).await
-        };
-        let goes = match blocked {
+        let goes = match blocked(app, &queued.to, &mut lists_read).await {
             Ok(blocked) => may_go(app, &queued, blocked, &mut ungranted).await,
             Err(error) => Err(error.into()),
         };
@@ -405,8 +410,10 @@ pub(crate) async fn send_requests(app: &mut Paykit) -> Result<(), WalletError> {
         }
         match send(app, &queued).await {
             // One that made no try, as when the service's time can't be read for it, says
-            // nothing of the provider.
-            Ok(Some(tries)) if tries > tried => undelivered.push(route),
+            // nothing of the provider. A try that still doesn't reach it may not be counted.
+            Ok(Some(owed)) if owed.unreached || owed.tries > before.tries => {
+                undelivered.push(route);
+            }
             Ok(_) => {}
             Err(error) => {
                 // What failed may have left it let go, or the store to be read again.
@@ -418,56 +425,101 @@ pub(crate) async fn send_requests(app: &mut Paykit) -> Result<(), WalletError> {
     failed.map_or(Ok(()), Err)
 }
 
-/// How many times the queued message `msg_id` was tried.
-async fn tries(app: &Paykit, msg_id: &str) -> Result<u64, AppError> {
-    Ok(match app.app().delivery(msg_id).await? {
-        Some(Delivery::Queued { tries, .. }) => tries,
-        _ => 0,
-    })
+/// The providers a request may go to now, for their lookups in a flush.
+pub(crate) async fn providers(app: &mut Paykit) -> Result<BTreeSet<[u8; 32]>, PaykitError> {
+    let mut providers = BTreeSet::new();
+    let mut lists_read = false;
+    for queued in waiting_requests(app).await? {
+        let blocked = blocked(app, &queued.to, &mut lists_read).await?;
+        if !held_back(blocked, mark(app, &queued.hash).await?) {
+            providers.insert(queued.to);
+        }
+    }
+    Ok(providers)
+}
+
+/// The requests a flush lets go: all that wait, but for those a restore still holds.
+async fn waiting_requests(app: &Paykit) -> Result<Vec<QueuedMessage>, AppError> {
+    let mut waiting = Vec::new();
+    for queued in app.app().queued_messages(PROTOCOL).await? {
+        if is_request(&queued.kind) && queued.held && !from_restore(app, &queued).await? {
+            waiting.push(queued);
+        }
+    }
+    Ok(waiting)
+}
+
+/// Whether the user blocked `provider`, `None` while the wallet's copy of the deny list can't
+/// tell. One read of the lists serves a pass over several requests, also one that failed:
+/// `lists_read` says whether the pass made it.
+async fn blocked(
+    app: &mut Paykit,
+    provider: &[u8; 32],
+    lists_read: &mut bool,
+) -> Result<Option<bool>, PaykitError> {
+    if std::mem::replace(lists_read, true) {
+        app.counterparty_blocked_as_read(provider).await
+    } else {
+        app.counterparty_blocked_now(provider).await
+    }
+}
+
+/// Why the request `hash` waits: [`WAITS`], [`WAITS_ON_EVIDENCE`] or [`RESTORED`].
+async fn mark(app: &Paykit, hash: &[u8; 32]) -> Result<Option<u8>, AppError> {
+    let mark = app.app().protocol_get(PROTOCOL, &waiting_key(hash)).await?;
+    Ok(mark.and_then(|mark| mark.first().copied()))
+}
+
+/// Whether a request with `mark` waits on, since the user `blocked` its provider or the copy of
+/// the deny list can't tell. One a restore brought back goes to a blocked provider too, with no
+/// grant.
+fn held_back(blocked: Option<bool>, mark: Option<u8>) -> bool {
+    match blocked {
+        Some(false) => false,
+        Some(true) => mark != Some(RESTORED),
+        None => true,
+    }
 }
 
 /// Let the request `queued` go, try it once, and hold it again unless it left the queue: only
-/// after a next flush's checks is it tried again. Returns how many times it was tried by now,
-/// `None` once it left.
-async fn send(app: &mut Paykit, queued: &QueuedMessage) -> Result<Option<u64>, AppError> {
+/// after a next flush's checks is it tried again. Returns where its delivery is now, `None`
+/// once it left.
+async fn send(
+    app: &mut Paykit,
+    queued: &QueuedMessage,
+) -> Result<Option<OutboxDelivery>, AppError> {
     let swap = app.app_mut();
     swap.release_message(PROTOCOL, &queued.msg_id, ReplyGrantOnRelease::Withheld)
         .await?;
     swap.flush_message(&queued.msg_id).await?;
-    if !swap.hold_message(PROTOCOL, &queued.msg_id).await? {
-        return Ok(None);
-    }
-    tries(app, &queued.msg_id).await.map(Some)
+    swap.hold_message(PROTOCOL, &queued.msg_id).await?;
+    swap.outbox_delivery(&queued.msg_id).await
 }
 
 /// Whether the waiting request `queued` may go now: its grant is written, or it goes with none.
-/// One to a provider the user `blocked` waits, and so does any while the wallet's copy of the
-/// deny list can't tell (`None`). While the wallet reconciles after a restore, and for a request
-/// made then, the grant needs Section 9.3's evidence, and a request without it goes with no
-/// grant. Every request has its own grant, since another own app may prune the last one at any
-/// time. `ungranted` holds the providers whose grant this pass couldn't write: it tries no other
-/// for them.
+/// The deny list can hold it back ([`held_back`]). While the wallet reconciles after a restore,
+/// and for a request made then, the grant needs Section 9.3's evidence, and a request without it
+/// goes with no grant. Every request has its own grant, since another own app may prune the last
+/// one at any time. `ungranted` holds the providers whose grant this pass couldn't write: it
+/// tries no other for them.
 async fn may_go(
     app: &mut Paykit,
     queued: &QueuedMessage,
     blocked: Option<bool>,
     ungranted: &mut Vec<[u8; 32]>,
 ) -> Result<bool, WalletError> {
-    let mark = app
-        .app()
-        .protocol_get(PROTOCOL, &waiting_key(&queued.hash))
-        .await?
-        .and_then(|mark| mark.first().copied());
-    if blocked != Some(false) {
-        return Ok(blocked.is_some() && mark == Some(RESTORED));
+    let mark = mark(app, &queued.hash).await?;
+    if held_back(blocked, mark) {
+        return Ok(false);
     }
-    let grants = (mark == Some(WAITS) && !restoring(app).await?)
-        || app
-            .app()
-            .protocol_get(PROTOCOL, &asked_key(&queued.hash))
-            .await?
-            .is_some()
-        || shows_need(app, queued).await?;
+    let grants = blocked == Some(false)
+        && ((mark == Some(WAITS) && !restoring(app).await?)
+            || app
+                .app()
+                .protocol_get(PROTOCOL, &asked_key(&queued.hash))
+                .await?
+                .is_some()
+            || shows_need(app, queued).await?);
     if !grants {
         return Ok(true);
     }
@@ -675,13 +727,17 @@ async fn shows_need(app: &mut Paykit, queued: &QueuedMessage) -> Result<bool, Wa
 enum Claim {
     /// No attempt on it is open or of unknown outcome.
     Quiet,
-    /// An attempt is, so a claim may have been broadcast ("Record before revealing").
+    /// An attempt is, or its view may hide one, so a claim may have been broadcast ("Record
+    /// before revealing").
     MaybeSpent,
     /// The spend has 6 confirmations ("One driver").
     Done,
 }
 
-/// The swap's claim, read now.
+/// The swap's claim, read now, with what the wallet keeps of the claims before it: a service
+/// may have deleted one and another app started it anew, or a provider loss may have taken it
+/// (Dispatch spec 12.6). A spend seen confirmed stays one, and an earlier attempt that may have
+/// broadcast one still may have.
 async fn claim_now(
     app: &mut Paykit,
     provider: &[u8; 32],
@@ -689,27 +745,25 @@ async fn claim_now(
 ) -> Result<Claim, WalletError> {
     let quote = uuid_bytes(quote_id).ok_or_else(|| WalletError::invalid("quote_id"))?;
     let key = app.app().blind(&collection::claim_input(provider, &quote));
-    let view = match app.app_mut().read_claim_with_evidence(&key).await? {
-        ClaimLookup::Found { read, .. } => read.view,
-        // Deleted since it finished: what the wallet kept of it still shows how.
-        ClaimLookup::DeletedAfterFinish(evidence) => evidence.view,
-        _ => return Ok(Claim::Quiet),
+    let read = app.app_mut().read_claim(&key).await?;
+    let Some(kept) = app.app().claim_evidence(&key).await? else {
+        return Ok(Claim::Quiet);
     };
-    let open = |outcome: &Outcome| matches!(outcome, Outcome::Open | Outcome::Unknown);
+    let doubt = app.app().claim_doubt(&key).await?.unwrap_or_default();
+    let unresolved = |view: &ClaimView| {
+        let open = |a: &AttemptView| matches!(a.outcome, Outcome::Open | Outcome::Unknown);
+        view.divergent || view.next_possibly_duplicate || view.attempts.iter().any(open)
+    };
     // An entry a removed app wrote once it was distrusted proves neither an end nor a failure
     // (Dispatch spec 12.2 step 3).
-    let distrusted = app
-        .app()
-        .claim_doubt(&key)
-        .await?
-        .is_some_and(|doubt| doubt.after_distrust);
-    Ok(if distrusted {
+    Ok(if doubt.after_distrust {
         Claim::MaybeSpent
-    } else if view.status == ClaimStatus::Settled {
+    } else if kept.view.status == ClaimStatus::Settled {
+        // The wallet keeps this view, whatever a claim started anew shows.
         Claim::Done
-    } else if view.divergent
-        || view.next_possibly_duplicate
-        || view.attempts.iter().any(|a| open(&a.outcome))
+    } else if doubt.doubtful()
+        || unresolved(&kept.view)
+        || read.is_some_and(|read| unresolved(&read.view))
     {
         Claim::MaybeSpent
     } else {
@@ -723,6 +777,8 @@ struct ReadNow {
     /// Its missing members prove nothing: its current write is an upload after a provider
     /// loss, or uploads conflict with it.
     upload: bool,
+    /// Uploads conflict with it, and stand until a newer write.
+    conflicting: bool,
 }
 
 /// The record of the swap of `quote_id`, read now: `None` when there is none, or when the
@@ -746,8 +802,12 @@ async fn read_now(
     let Some(record) = trusted_record(&held) else {
         return Ok(None);
     };
-    let upload = held.divergent || upload_current(app, &held).await?;
-    Ok(Some((ReadNow { record, upload }, at_ms.unwrap_or(0))))
+    let read = ReadNow {
+        upload: held.divergent || upload_current(app, &held).await?,
+        conflicting: held.divergent,
+        record,
+    };
+    Ok(Some((read, at_ms.unwrap_or(0))))
 }
 
 /// One read of the record at `target`, for [`read_now`].
@@ -818,14 +878,26 @@ pub(crate) fn trusted_record(held: &SharedRecord) -> Option<SwapRecord> {
 
 impl ReadNow {
     /// A timeout pair an upload carries is final no longer: the swap may have been funded
-    /// after all (Section 6, "Several devices").
+    /// after all (Section 6, "Several devices"). A compacted copy stays final.
     fn pair_undone(&self) -> bool {
-        self.upload && self.record.unfunded && self.record.timed_out && !self.record.uploaded
+        self.record.compacted.is_none()
+            && self.upload
+            && self.record.unfunded
+            && self.record.timed_out
+            && !self.record.uploaded
     }
 
-    /// Whether the swap is final.
+    /// Whether the record counts as disputed (Section 6, `disputed`): it is marked, or its
+    /// copies conflict now. A compacted copy never does.
+    fn disputed(&self) -> bool {
+        self.record.compacted.is_none() && (self.conflicting || disputed(&self.record))
+    }
+
+    /// Whether the swap is final. A write over conflicting copies takes `final_at` back, so it
+    /// dates no end while they stand.
     fn is_final(&self) -> bool {
-        self.record.final_at.is_some() && !self.pair_undone()
+        let taken_back = self.conflicting && self.record.compacted.is_none();
+        self.record.final_at.is_some() && !self.pair_undone() && !taken_back
     }
 
     /// Whether the time to fund the recorded contract has passed (Section 5): from its
@@ -876,6 +948,23 @@ fn needs_provider(read: &ReadNow, claim: Claim, now_ms: u64) -> bool {
     let claim_done = matches!(claim, Claim::Done);
     if record.compacted.is_some() {
         return false;
+    }
+    if read.disputed() {
+        // Only evidence of payment, the lockup's spend or the user's word ends it, and only the
+        // provider shows whether a submarine swap paid.
+        let submarine = record.dir == Dir::Submarine;
+        let unpaid = submarine && record.preimage.is_none();
+        let open = match &record.paykit {
+            Some(link) if link.attempt_id.is_some() => !read.is_final(),
+            // The write over conflicting copies takes the user's mark back.
+            Some(_) => read.conflicting,
+            None => true,
+        };
+        // A contract recovered after the user's word ends only on evidence of its own, which the
+        // record then shows as final.
+        let resolved = record.user_resolved && record.recovered != Some(true);
+        let ended = claim_done || read.is_final() || resolved || submarine && !unpaid;
+        return !record.holds_contract() || !ended || unpaid && open;
     }
     if !record.holds_contract() {
         return !record.holds_refusal() && (read.upload || record.user_resolved);
@@ -928,6 +1017,7 @@ mod tests {
         ReadNow {
             record: serde_json::from_value(record).unwrap(),
             upload: false,
+            conflicting: false,
         }
     }
 
@@ -1029,11 +1119,77 @@ mod tests {
                 Claim::Done,
                 false,
             ),
+            // Nothing a disputed record says ends it but the user's word, and with no contract one
+            // may still come back.
+            (
+                json!({"disputed": true, "uploaded": true, "unfunded": true, "failed_back": true}),
+                false,
+                Claim::Quiet,
+                true,
+            ),
+            (
+                json!({"disputed": true, "uploaded": true, "user_resolved": true}),
+                false,
+                Claim::Quiet,
+                false,
+            ),
+            // A contract recovered after the user's word ends on evidence of its own.
+            (
+                json!({"disputed": true, "recovered": true, "user_resolved": true}),
+                false,
+                Claim::Quiet,
+                true,
+            ),
+            (
+                json!({"disputed": true, "recovered": true, "user_resolved": true,
+                    "final_at": final_at}),
+                false,
+                Claim::Quiet,
+                false,
+            ),
+            // Final once the provider's refund confirmed.
+            (
+                json!({"disputed": true, "final_at": final_at}),
+                false,
+                Claim::Quiet,
+                false,
+            ),
+            (
+                json!({"disputed": true, "uploaded": true}),
+                false,
+                Claim::Done,
+                false,
+            ),
+            (
+                json!({"disputed": true, "contract": null, "user_resolved": true}),
+                false,
+                Claim::Quiet,
+                true,
+            ),
+            (
+                json!({"disputed": true, "dir": "submarine"}),
+                false,
+                Claim::Done,
+                true,
+            ),
+            (
+                json!({"disputed": true, "dir": "submarine", "preimage": "x"}),
+                false,
+                Claim::Quiet,
+                false,
+            ),
         ] {
             let mut read = read(change.clone());
             read.upload = upload;
             assert_eq!(needs_provider(&read, claim, NOW_MS), needs, "{change}");
         }
+        // The user's mark that the swap pays no request lasts only until conflicting copies are
+        // settled.
+        let mut read =
+            read(json!({"dir": "submarine", "paykit": {"attempt_id": null}, "disputed": true}));
+        assert!(!needs_provider(&read, Claim::Done, NOW_MS));
+        read.conflicting = true;
+        assert!(needs_provider(&read, Claim::Done, NOW_MS));
     }
 
     #[test]
@@ -1052,6 +1208,17 @@ mod tests {
             read.upload = upload;
             assert_eq!(end_seen(&read), seen.map(str::as_bytes), "{change}");
         }
+        // The write over conflicting copies takes the end back, but a compacted one's.
+        let mut read_of = read(json!({"final_at": end}));
+        read_of.conflicting = true;
+        assert_eq!(end_seen(&read_of), None);
+        read_of.record.compacted = serde_json::from_value(compacted()).unwrap();
+        assert_eq!(end_seen(&read_of), Some(end.as_bytes()));
+        // Nor is a compacted one's timeout pair undone by an upload.
+        read_of.upload = true;
+        read_of.record.unfunded = true;
+        read_of.record.timed_out = true;
+        assert_eq!(end_seen(&read_of), Some(end.as_bytes()));
     }
 
     #[test]

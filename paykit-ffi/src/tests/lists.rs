@@ -400,7 +400,7 @@ async fn restored_list_delivery(world: &World) -> TestResult {
     let publisher = fixed(seller.identity().await?, "identity")?;
     let publisher_app = fixed(seller.app_id().await?, "app_id")?;
     Box::pin(payer.allow_connect(&publisher)).await?;
-    while seller.receive().await?.more {}
+    while seller.receive_and_look_up().await?.more {}
     let backup = seller.backup().await?;
     seller.shutdown().await?;
     let seller = Box::pin(crate::lists::restored_list_seller(
@@ -432,6 +432,7 @@ async fn restored_list_delivery(world: &World) -> TestResult {
     };
     assert_eq!(recipient, peer.public());
     seller.send_list_again(refusal).await?;
+    while seller.flush().await? {}
     let mut ids = Vec::new();
     for _ in 0..8 {
         let report = Box::pin(payer.receive(None)).await?.report;
@@ -466,6 +467,7 @@ async fn restored_list_delivery(world: &World) -> TestResult {
         ]
     };
     seller.publish_list_to(to(), reserved("lnbc1one")).await?;
+    while seller.flush().await? {}
     assert!(seller.lists_waiting_for_endpoints().await?.is_empty());
     let error = seller
         .publish_list_to(to(), reserved("lnbc1two"))
@@ -497,8 +499,8 @@ async fn restored_list_delivery(world: &World) -> TestResult {
             body,
         ))
         .await?;
-    payer.flush_message_in_delivery(&id).await?;
-    while seller.receive().await?.more {}
+    payer.retry_delivery(&id).await?;
+    while seller.receive_and_look_up().await?.more {}
     let waiting = seller.lists_waiting_for_endpoints().await?;
     assert_eq!(
         waiting,
@@ -518,4 +520,47 @@ async fn restored_list_delivery(world: &World) -> TestResult {
 fn test_lists_restored_seller_sends_another_list_after_confirmation() {
     run(Backend::Scripted, restored_list_delivery);
     run(Backend::Service, restored_list_delivery);
+}
+
+/// A receive that took nothing reports the position of the one before, also when it queued the
+/// renewal of a list. The write that recorded the renewal moves the position of the next
+/// receive, so a host that flushes when the position moved sends the renewal then.
+async fn positions_of_receives(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let scopes = crate::WalletScopes {
+        request: true,
+        ..Default::default()
+    };
+    let opened = super::wallet::enrolled_wallet(world, root.path(), account, scopes, None);
+    let (_, seller, ..) = Box::pin(opened).await?;
+    let contact = world.identity("contact")?.public();
+    let list = vec![endpoint("btc-lightning-bolt12", "lno1example")];
+    seller.publish_list_to(contact.into(), list).await?;
+    while seller.flush().await? {}
+    while seller.receive_and_look_up().await?.more {}
+    let next = async || {
+        let report = seller.receive_and_look_up().await?;
+        assert!(!report.more);
+        Ok::<_, WalletError>((report.generation, report.sequence))
+    };
+    let quiet = next().await?;
+    for _ in 0..3 {
+        assert_eq!(next().await?, quiet);
+    }
+    // Half of the list's 30 days has passed: this receive renews it.
+    world.advance_ms(15 * 24 * 60 * 60 * 1000 + 1);
+    let renewed = next().await?;
+    let read = next().await?;
+    assert_eq!(renewed, quiet);
+    assert_ne!(read, renewed);
+    assert_eq!(next().await?, read);
+    seller.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_lists_renewed_by_a_receive_move_the_next_position() {
+    run(Backend::Scripted, positions_of_receives);
+    run(Backend::Service, positions_of_receives);
 }

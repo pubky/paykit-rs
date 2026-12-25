@@ -197,9 +197,9 @@ private suspend fun recoverReceipt(issuer: String): RequestId {
             val entry = wallet.payments().single()
             val periodUsage = AllowancePeriodUsage(entry.amount.value, 1uL)
             val selection = method.selectEndpoints(listOf(
-                EndpointCandidate(6u, "btc-onchain", "address"),
-                EndpointCandidate(2u, "btc-lightning-bolt12", "offer"),
-                EndpointCandidate(9u, entry.endpoint, "invoice"),
+                EndpointCandidate(6u, "btc-onchain", "address", EndpointSource.PRIVATE_PAYMENT_LIST, PaidFor.REQUEST),
+                EndpointCandidate(2u, "btc-lightning-bolt12", "offer", EndpointSource.PRIVATE_PAYMENT_LIST, PaidFor.REQUEST),
+                EndpointCandidate(9u, entry.endpoint, "invoice", EndpointSource.REQUEST, PaidFor.REQUEST),
             ), entry.amount)
             val failure = selection.undecided.single()
             val unavailable = failure.error as MethodException.Unknown

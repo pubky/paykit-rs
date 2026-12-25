@@ -12,13 +12,13 @@ axis: records
   history: records held: another seller sends the wallet and the shop each the items in requests, which they receive and leave open
   requests: 2 at N, 2 at 8N
   rounds: 2 at N, 2 at 8N
-  store calls: 134 at N, 134 at 8N
-  entries read or scanned: 51 at N, 51 at 8N
+  store calls: 135 at N, 135 at 8N
+  entries read or scanned: 50 at N, 50 at 8N
   store bytes scanned: 904 at N, 904 at 8N
   reads by key family (calls; entries; bytes):
     chain/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     clwrite/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    cursor: 9 at N, 9 at 8N; 9 at N, 9 at 8N; 999 at N, 999 at 8N
+    cursor: 8 at N, 8 at 8N; 8 at N, 8 at 8N; 888 at N, 888 at 8N
     dir/: 2 at N, 2 at 8N; 2 at N, 2 at 8N; 5896 at N, 5902 at 8N
     hw/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     ident/: 8 at N, 8 at 8N; 4 at N, 4 at 8N; 3748 at N, 3764 at 8N
@@ -28,10 +28,11 @@ axis: records
     loss: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     ocert/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 904 at N, 904 at 8N
     opq/: 8 at N, 8 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    out/: 8 at N, 8 at 8N; 3 at N, 3 at 8N; 5104 at N, 5107 at 8N
+    out/: 8 at N, 8 at 8N; 3 at N, 3 at 8N; 4891 at N, 4894 at 8N
     outgone/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     outheld/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     outhold/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    outnext: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     outrheld/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/bf: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/bk/: 6 at N, 6 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -44,7 +45,9 @@ axis: records
     p/paykit/rh: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/side/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/sv: 5 at N, 5 at 8N; 5 at N, 5 at 8N; 125 at N, 125 at 8N
+    p/paykit/ur/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     peer/: 3 at N, 3 at 8N; 3 at N, 3 at 8N; 180 at N, 180 at 8N
+    rcare/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcdiv/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcread/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rec/: 5 at N, 5 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -56,13 +59,13 @@ axis: messages
   history: messages sent in the last 30 days: another seller sends the wallet and the shop each the items in requests, which they receive and reject
   requests: 2 at N, 2 at 8N
   rounds: 2 at N, 2 at 8N
-  store calls: 134 at N, 134 at 8N
-  entries read or scanned: 51 at N, 51 at 8N
+  store calls: 135 at N, 135 at 8N
+  entries read or scanned: 50 at N, 50 at 8N
   store bytes scanned: 904 at N, 904 at 8N
   reads by key family (calls; entries; bytes):
     chain/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     clwrite/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    cursor: 9 at N, 9 at 8N; 9 at N, 9 at 8N; 999 at N, 999 at 8N
+    cursor: 8 at N, 8 at 8N; 8 at N, 8 at 8N; 888 at N, 888 at 8N
     dir/: 2 at N, 2 at 8N; 2 at N, 2 at 8N; 5902 at N, 5908 at 8N
     hw/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     ident/: 8 at N, 8 at 8N; 4 at N, 4 at 8N; 3764 at N, 3780 at 8N
@@ -72,10 +75,11 @@ axis: messages
     loss: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     ocert/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 904 at N, 904 at 8N
     opq/: 8 at N, 8 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    out/: 8 at N, 8 at 8N; 3 at N, 3 at 8N; 5107 at N, 5110 at 8N
+    out/: 8 at N, 8 at 8N; 3 at N, 3 at 8N; 4894 at N, 4897 at 8N
     outgone/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     outheld/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     outhold/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    outnext: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     outrheld/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/bf: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/bk/: 6 at N, 6 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -88,7 +92,9 @@ axis: messages
     p/paykit/rh: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/side/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/sv: 5 at N, 5 at 8N; 5 at N, 5 at 8N; 125 at N, 125 at 8N
+    p/paykit/ur/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     peer/: 3 at N, 3 at 8N; 3 at N, 3 at 8N; 180 at N, 180 at 8N
+    rcare/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcdiv/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcread/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rec/: 5 at N, 5 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -100,13 +106,13 @@ axis: journal
   history: payment journal entries: the wallet and the shop each pay the items in requests of another seller
   requests: 2 at N, 2 at 8N
   rounds: 2 at N, 2 at 8N
-  store calls: 134 at N, 134 at 8N
-  entries read or scanned: 51 at N, 51 at 8N
+  store calls: 135 at N, 135 at 8N
+  entries read or scanned: 50 at N, 50 at 8N
   store bytes scanned: 904 at N, 904 at 8N
   reads by key family (calls; entries; bytes):
     chain/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     clwrite/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    cursor: 9 at N, 9 at 8N; 9 at N, 9 at 8N; 999 at N, 1017 at 8N
+    cursor: 8 at N, 8 at 8N; 8 at N, 8 at 8N; 888 at N, 904 at 8N
     dir/: 2 at N, 2 at 8N; 2 at N, 2 at 8N; 5896 at N, 5902 at 8N
     hw/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     ident/: 8 at N, 8 at 8N; 4 at N, 4 at 8N; 3748 at N, 3764 at 8N
@@ -116,10 +122,11 @@ axis: journal
     loss: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     ocert/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 904 at N, 904 at 8N
     opq/: 8 at N, 8 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    out/: 8 at N, 8 at 8N; 3 at N, 3 at 8N; 5104 at N, 5107 at 8N
+    out/: 8 at N, 8 at 8N; 3 at N, 3 at 8N; 4891 at N, 4894 at 8N
     outgone/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     outheld/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     outhold/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    outnext: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     outrheld/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/bf: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/bk/: 6 at N, 6 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -132,7 +139,9 @@ axis: journal
     p/paykit/rh: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/side/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/sv: 5 at N, 5 at 8N; 5 at N, 5 at 8N; 125 at N, 125 at 8N
+    p/paykit/ur/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     peer/: 3 at N, 3 at 8N; 3 at N, 3 at 8N; 180 at N, 180 at 8N
+    rcare/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcdiv/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcread/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rec/: 5 at N, 5 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N

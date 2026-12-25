@@ -30,7 +30,7 @@ use crate::restore::{kept, kept_message};
 const OTHER_MSG_ID: &str = "223e4567-e89b-42d3-a456-426614174000";
 
 /// Whether `error` is the store holding a value that doesn't bind.
-fn corrupt(error: &PaykitError) -> bool {
+pub(crate) fn corrupt(error: &PaykitError) -> bool {
     matches!(
         error,
         PaykitError::Client(AppError::Store(StoreError::Corrupt))
@@ -1312,7 +1312,7 @@ async fn test_local_state_receive_same_version_hold_list_merges_missing_history(
     phone.app_mut().deny(&[6u8; 32]).await.unwrap();
     let mut saw_gap = false;
     for _ in 0..4 {
-        let report = wallet.app_mut().receive(None).await.unwrap();
+        let report = wallet.app_mut().receive_and_look_up(None).await.unwrap();
         if report
             .events
             .iter()

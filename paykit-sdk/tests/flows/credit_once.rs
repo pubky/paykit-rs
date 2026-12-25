@@ -346,18 +346,116 @@ async fn test_credit_once_credited_by_another_own_app_shows_its_receipt_once_the
     }
 }
 
+/// `app` credits `record` nothing, by hand either: its settlement's mark names it, and the
+/// record shows no receipt.
+async fn refused_as_unreadable(app: &mut Paykit, record: &[u8; 32]) {
+    for refused in [
+        app.verify_payment(record).await.map(|_| ()),
+        app.confirm_payment_with(record, all_confirmed())
+            .await
+            .map(|_| ()),
+    ] {
+        assert!(
+            matches!(
+                refused.as_ref().map_err(PaykitError::refusal),
+                Err(Some(Refusal::HeldForUser(
+                    paykit_sdk::HeldForUserReason::RecordUnreadable(_)
+                )))
+            ),
+            "{refused:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_credit_once_credited_by_another_own_app_waits_for_the_key_of_its_record() {
+    // The shop credits a request and writes its record again at a data epoch the till has no
+    // key for yet. The till finds the settlement's mark naming the same request: it says that
+    // the record waits for its key, however often it is asked, and shows the shop's receipt
+    // once the key is there.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let mut till = w.join(&w.bob, "till", selling()).await;
+    let (request, record) = paid_request(&w, &mut shop, &mut wallet, SECOND_ON, SETTLEMENT).await;
+    till.receive(None).await.unwrap();
+    let receipt = shop.confirm_payment(&record).await.unwrap();
+    assert!(receipt.is_some());
+    w.bob.next_doc(|doc| doc.data_epoch += 1).unwrap();
+    crate::periods::store_bob_bundle(&w, shop.app_id(), &shop.app().cert().clone());
+    shop.receive(None).await.unwrap();
+    let target = activity_target(&request, Collection::PayeeActivity);
+    crate::periods::rewrites(&mut shop, &target).await;
+    for _ in 0..2 {
+        for refused in [
+            till.verify_payment(&record).await.map(|_| ()),
+            till.confirm_payment_with(&record, all_confirmed())
+                .await
+                .map(|_| ()),
+        ] {
+            assert_eq!(
+                refused.unwrap_err().refusal(),
+                Some(&Refusal::NotNow(paykit_sdk::NotNowReason::ValueAwaitsKey))
+            );
+        }
+    }
+    crate::periods::store_bob_bundle(&w, till.app_id(), &till.app().cert().clone());
+    till.receive(None).await.unwrap();
+    assert!(till.verify_payment(&record).await.unwrap().is_some());
+    assert_eq!(credited(&till).await, vec![record]);
+    assert_eq!(till.confirm_payment(&record).await.unwrap(), receipt);
+}
+
+#[tokio::test]
+async fn test_credit_once_credited_by_another_own_app_in_a_record_that_does_not_read() {
+    // The till keeps the proof of a payment without a request, which waits there. The shop
+    // opens its record with the credit, and another own app writes a value over it that opens
+    // and isn't one of Paykit's. The till's user credits the payment: the till finds the
+    // settlement's mark naming it, and says that the credit is there and its receipt isn't.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let mut till = w.join(&w.bob, "till", selling()).await;
+    w.rail.set_paid_by_unanswered(w.alice_id(), true);
+    w.rail.next(Behaviour::InSettlement(SETTLEMENT));
+    paid(&w, &mut wallet, &mut shop).await;
+    for app in [&mut shop, &mut till] {
+        app.receive(None).await.unwrap();
+    }
+    let record = till.waiting_proofs().await.unwrap()[0].record;
+    w.rail.set_paid_by_unanswered(w.alice_id(), false);
+    assert!(shop.confirm_payment(&record).await.unwrap().is_some());
+    let target = payee_target(
+        Collection::PayeeActivity,
+        &natural_key::payee_payment_record(&endpoint(FIRST_ON), &named(&w, SETTLEMENT)),
+    );
+    inject_raw_value(&w.bob, "shop", &mut shop, &target, br#"{"v":2}"#).await;
+    let refused = till.confirm_payment(&record).await.unwrap_err();
+    assert!(
+        matches!(
+            refused.refusal(),
+            Some(Refusal::HeldForUser(
+                paykit_sdk::HeldForUserReason::RecordUnreadable(_)
+            ))
+        ),
+        "{refused:?}"
+    );
+}
+
 #[tokio::test]
 async fn test_credit_once_credited_by_another_own_app_with_its_receipt_gone_says_so() {
     // The settlement's mark names the request the shop credited, but its record is gone from
-    // the Dispatch, shows no receipt, or was written over by one no app takes. The till
+    // the Dispatch, shows no receipt, or was written over by one that isn't one of Paykit's or
+    // that no app takes. The till
     // credits it nothing more, and says that the credit is there and its receipt isn't. Once
     // the shop's receipt is back, the till shows it.
     enum Now {
         Gone,
         NoReceipt,
+        NotRead,
         NotTaken,
     }
-    for now in [Now::Gone, Now::NoReceipt, Now::NotTaken] {
+    for now in [Now::Gone, Now::NoReceipt, Now::NotRead, Now::NotTaken] {
         let w = World::new();
         let mut wallet = w.wallet("wallet").await;
         let mut shop = w.shop().await;
@@ -374,21 +472,15 @@ async fn test_credit_once_credited_by_another_own_app_with_its_receipt_gone_says
             Now::NoReceipt => {
                 inject_raw_value(&w.bob, "shop", &mut shop, &target, &without).await;
             }
+            Now::NotRead => {
+                inject_raw_value(&w.bob, "shop", &mut shop, &target, br#"{"v":2}"#).await;
+            }
             Now::NotTaken => {
                 inject_value_sealed_at(&w.bob, "shop", &mut shop, &target, &without, &[7; 32])
                     .await;
             }
         }
-        let refused = till.verify_payment(&record).await.unwrap_err();
-        assert!(
-            matches!(
-                refused.refusal(),
-                Some(Refusal::HeldForUser(
-                    paykit_sdk::HeldForUserReason::RecordUnreadable(_)
-                ))
-            ),
-            "{refused:?}"
-        );
+        refused_as_unreadable(&mut till, &record).await;
         // What a Dispatch dropped without a loss comes back at another one only.
         if matches!(now, Now::Gone) {
             continue;
@@ -559,13 +651,15 @@ async fn test_credit_once_mark_of_a_later_kind_is_credited_elsewhere_and_kept() 
 
 /// A transport that keeps the first answer to a read at `path`, and gives it again for the
 /// next such read once `overtaken` is set, signed for it: an answer the write the app has
-/// read since overtook on its way (Dispatch spec 10.3).
+/// read since overtook on its way (Dispatch spec 10.3). While `rolled_back` is set it gives it
+/// for every such read, as a service gone back to that state.
 pub(crate) struct EarlierAnswer {
     inner: Arc<dyn Transport>,
     service_secret: [u8; 32],
     pub(crate) path: Mutex<Option<String>>,
     kept: Mutex<Option<Response>>,
     pub(crate) overtaken: AtomicBool,
+    pub(crate) rolled_back: AtomicBool,
 }
 
 impl EarlierAnswer {
@@ -578,6 +672,7 @@ impl EarlierAnswer {
             path: Mutex::new(None),
             kept: Mutex::new(None),
             overtaken: AtomicBool::new(false),
+            rolled_back: AtomicBool::new(false),
         })
     }
 }
@@ -596,7 +691,8 @@ impl Transport for EarlierAnswer {
                 *kept = Some(response.clone());
                 return Ok(response);
             };
-            if self.overtaken.swap(false, Ordering::SeqCst) {
+            let overtaken = self.overtaken.swap(false, Ordering::SeqCst);
+            if overtaken || self.rolled_back.load(Ordering::SeqCst) {
                 response.body = earlier.body.clone();
                 let head = earlier.header(header::HEAD).unwrap().to_owned();
                 let shown = response

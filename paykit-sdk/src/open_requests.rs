@@ -465,7 +465,7 @@ fn confirmed_while_blocked(
 /// Whether the journal shows an attempt on the request `hash` of `payee`, or on one of its
 /// Billing Periods. The journal is keyed by attempt, with no lookup by request, so this is
 /// the last check made.
-fn journal_shows(journal: &[state::StoredEntry], payee: &[u8; 32], hash: &[u8; 32]) -> bool {
+fn journal_shows(journal: &[state::ListedEntry], payee: &[u8; 32], hash: &[u8; 32]) -> bool {
     journal.iter().any(|entry| entry.names_request(payee, hash))
 }
 
@@ -894,7 +894,7 @@ pub(crate) fn step_admits(
             return Ok(true);
         }
     }
-    let journal: Vec<_> = state::cx_scan::<state::StoredEntry>(cx, key::JOURNAL)?
+    let journal: Vec<_> = state::cx_scan::<state::ListedEntry>(cx, key::JOURNAL)?
         .into_iter()
         .map(|(_, entry)| entry)
         .collect();
@@ -1127,7 +1127,7 @@ impl Paykit {
                 .await?
             || journal_shows(
                 &self
-                    .local_scan::<state::StoredEntry>(key::JOURNAL)
+                    .local_scan::<state::ListedEntry>(key::JOURNAL)
                     .await?
                     .into_iter()
                     .map(|(_, entry)| entry)
@@ -1522,9 +1522,7 @@ mod tests {
     #[test]
     fn test_open_requests_journal_entry_exempts_its_request_only() {
         let (payee, hash) = ([1; 32], [2; 32]);
-        let journal = [state::StoredEntry::of(crate::journal::tests::paying(
-            payee, hash,
-        ))];
+        let journal = [state::ListedEntry::of(crate::journal::tests::paying(payee, hash)).unwrap()];
         assert!(journal_shows(&journal, &payee, &hash));
         // Another request of the payee, or the same hash from another sender: no exemption.
         assert!(!journal_shows(&journal, &payee, &[3; 32]));

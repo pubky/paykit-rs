@@ -12,8 +12,7 @@ use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
 use paykit_lib::identifiers::SettlementId;
 use paykit_lib::records::{
-    bounded_msg_ids, ActivityRecord, ActivitySide, RecordBinding, RecordedSettlement,
-    StoredMessage, MAX_PERIOD_DETAILS,
+    bounded_msg_ids, ActivityRecord, ActivitySide, RecordBinding, RecordedSettlement, StoredMessage,
 };
 use paykit_lib::{Body, Label, PaymentEndpointIdentifier};
 use pubky_dispatch_client::app::{Collection as DispatchCollection, RecordTarget};
@@ -322,16 +321,16 @@ pub(crate) fn place(record: &mut ActivityRecord, role: Role, message: StoredMess
 }
 
 /// Store period details `message` in the period record `record` (Paykit wire 4.9, 5.3):
-/// each details stays, none replacing another, at most [`MAX_PERIOD_DETAILS`] for the
-/// period. `period_details` holds the latest, by `created_at` then `msg_id`, and
-/// `earlier_details` the others in that order; once the record holds a proof that names
-/// details, those stay in `period_details`. Returns `false` when it stores nothing, the
-/// record holding 8 already; the caller reflects the `msg_id` then. Details as late as held
-/// ones, the same `created_at` and `msg_id`, never reach here: [`place`] takes a message
-/// whose `msg_id` the record reflects as placed already, so other details as late, an
+/// each details stays, none replacing another, while the record has room for them
+/// ([`ActivityRecord::has_room_for_details`]). `period_details` holds the latest, by
+/// `created_at` then `msg_id`, and `earlier_details` the others in that order; once the record
+/// holds a proof that names details, those stay in `period_details`. Returns `false` when it
+/// stores nothing, the record having no room; the caller reflects the `msg_id` then. Details as
+/// late as held ones, the same `created_at` and `msg_id`, never reach here: [`place`] takes a
+/// message whose `msg_id` the record reflects as placed already, so other details as late, an
 /// equivocation, leave the held ones as they are (Paykit wire 4.9).
 fn place_details(record: &mut ActivityRecord, message: StoredMessage) -> bool {
-    if record.details().len() >= MAX_PERIOD_DETAILS {
+    if !record.has_room_for_details(&message) {
         return false;
     }
     // A period record names its request and period, from the details' own signed fields.

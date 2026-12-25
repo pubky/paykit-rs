@@ -288,9 +288,9 @@ private func recoverReceipt(_ issuer: String) async throws -> RequestId {
     let entry = journal[0]
     let periodUsage = AllowancePeriodUsage(amount: entry.amount.value, count: 1)
     let selection = try method.selectEndpoints(candidates: [
-        EndpointCandidate(id: 6, identifier: "btc-onchain", payload: "address"),
-        EndpointCandidate(id: 2, identifier: "btc-lightning-bolt12", payload: "offer"),
-        EndpointCandidate(id: 9, identifier: entry.endpoint, payload: "invoice"),
+        EndpointCandidate(id: 6, identifier: "btc-onchain", payload: "address", source: .privatePaymentList, paidFor: .request),
+        EndpointCandidate(id: 2, identifier: "btc-lightning-bolt12", payload: "offer", source: .privatePaymentList, paidFor: .request),
+        EndpointCandidate(id: 9, identifier: entry.endpoint, payload: "invoice", source: .request, paidFor: .request),
     ], requestedAmount: entry.amount)
     precondition(selection.payable == [9, 6] && selection.undecided.count == 1)
     let failure = selection.undecided[0]
@@ -335,8 +335,8 @@ private func recoverReceipt(_ issuer: String) async throws -> RequestId {
     let closing = Task { try await reopened.shutdown() }
     let entered = await original.waitForRelease()
     precondition(entered)
-    let siblingId = try await second.appId()
-    precondition(siblingId == sellerId && original.finishSiblingRead(values[6]),
+    _ = try await second.payments()
+    precondition(original.finishSiblingRead(values[6]),
                  "seller wallet could not progress while payer release was gated")
     try await closing.value
 
@@ -368,8 +368,8 @@ private func recoverReceipt(_ issuer: String) async throws -> RequestId {
     precondition(failureReleasing)
     do { _ = try await sameDevice.load(appId: app); preconditionFailure("opened during release") }
     catch WalletError.Storage(let error) { guard case .InUse = error else { throw error } }
-    let independent = try await second.appId()
-    precondition(independent == sellerId && original.finishSiblingRead(values[6]))
+    _ = try await second.payments()
+    precondition(original.finishSiblingRead(values[6]))
     try await failedOpen.value
 
     var dropped: NativeWallet? = try await sameDevice.load(appId: app)
@@ -379,8 +379,8 @@ private func recoverReceipt(_ issuer: String) async throws -> RequestId {
     dropped = nil
     let dropping = await original.waitForRelease()
     precondition(dropping)
-    let sellerIdentity = try await second.identity()
-    precondition(sellerIdentity.count == 32 && original.finishSiblingRead(values[6]),
+    _ = try await second.payments()
+    precondition(original.finishSiblingRead(values[6]),
                  "seller wallet could not progress while the last payer handle was released")
     try await second.shutdown()
     return id

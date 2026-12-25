@@ -15,7 +15,7 @@ use pubky_dispatch_client::app::{
     LookUpRead, Moved, OpBatch, Wanted,
 };
 
-use super::{occurrence_date, occurrence_target};
+use super::{is_over_a_delete, occurrence_date, occurrence_target};
 use crate::activity::{self, ActivityTarget, Role};
 use crate::error::{Refusal, Result};
 use crate::heap::on_heap;
@@ -220,7 +220,7 @@ impl Paykit {
     async fn join_filed(&mut self, target: &ActivityTarget) -> Result<()> {
         let key = self.activity_key(target)?;
         let held = self.app.shared_record(&key).await?;
-        if held.as_ref().is_none_or(|held| held.deleted) {
+        if held.as_ref().is_none_or(is_over_a_delete) {
             return Ok(());
         }
         let Some(record) = self.read_activity(target, held.as_ref()) else {
@@ -266,16 +266,17 @@ impl Paykit {
         };
         for record in period.map(|_| None).into_iter().chain([period]) {
             let target = occurrence_target(stored, record);
-            let held = self.held_activity(&target).await?;
-            if held.as_ref().is_some_and(ActivityRecord::shows_paid) {
+            let held = self.app.shared_record(&self.activity_key(&target)?).await?;
+            let read = self.read_activity(&target, held.as_ref());
+            if read.as_ref().is_some_and(ActivityRecord::shows_paid) {
                 continue;
             }
             let date = occurrence_date(stored, record)?;
-            let from_the_start = held.as_ref().is_some_and(|held| !held.manual_only);
+            let manual_only = read.as_ref().map(|read| read.manual_only);
             let may_be_moved = self
-                .record_may_be_moved(stored, record, from_the_start, Initiator::User)
+                .record_may_be_moved(stored, record, held.as_ref(), manual_only, Initiator::User)
                 .await?;
-            if may_be_moved || held.is_some() && self.before_a_loss_and_old(date).await? {
+            if may_be_moved || read.is_some() && self.before_a_loss_and_old(date).await? {
                 wanted.push(self.wanted(target, date)?);
             }
         }

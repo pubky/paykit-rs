@@ -12,6 +12,7 @@ use pubky_dispatch_core::message::Message;
 
 use crate::activity::{family, ActivityTarget, KeptSide, SideTag};
 use crate::heap::on_heap;
+use crate::hold::Listing;
 use crate::notices::{GivenUpOrigin, KeptNotice, StopSubject};
 use crate::protocol::BACKUP_NAME;
 use crate::records::KeptMessage;
@@ -255,17 +256,19 @@ impl Paykit {
     /// records are listed and their scope keys held, and nothing stops the app (Paykit
     /// spec 7.2, Dispatch spec 12.4). It is asked only after a read Paykit made, once that
     /// read's stops were placed, so another protocol's read never decides a Paykit message;
-    /// what that read can't yet show waits: more pages, a listing owed by Paykit's marks, a
-    /// scope key not held. The client reports more work while it owes a listing by its own
+    /// what that read can't yet show waits: more pages, a message whose sender is still to be
+    /// asked ([`Paykit::senders_all_asked`]), a listing owed by Paykit's marks, a scope key not
+    /// held. The client reports more work while it owes a listing by its own
     /// measure, such as an upload over its record marks, so `more` covers that one.
-    pub(crate) async fn held_decisions_open(&self, report: &ReceiveReport) -> Result<bool> {
-        Ok(!report.stopped
+    pub(crate) fn held_decisions_open(&self, report: &ReceiveReport, listing: &Listing) -> bool {
+        !report.stopped
             && self.certificate_refused().is_none()
             && self.app.recovery_required().is_none()
             && self.app.alarm().is_none()
             && !report.more
-            && self.unlisted().await?.is_none()
-            && self.holds_scope_keys())
+            && self.senders_all_asked()
+            && listing.unlisted(self.app.cert()).is_none()
+            && self.holds_scope_keys()
     }
 
     /// Give up each held Paykit message past its deadline, telling the host, whatever the
@@ -1036,7 +1039,7 @@ mod tests {
                     .dispatch()
                     .send_plaintext(bob, cert, message.plaintext(), &[app.app_id()])
                     .unwrap_or_else(|e| panic!("{prefix} delivery: {e}"));
-                Box::pin(app.app_mut().receive(None))
+                Box::pin(app.app_mut().receive_and_look_up(None))
                     .await
                     .unwrap_or_else(|e| panic!("{prefix} receive: {e}"));
                 seq

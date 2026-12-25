@@ -64,7 +64,6 @@ use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{PaykitError, Refusal, Result};
-use crate::history::Absent;
 use crate::journal::JournalEntry;
 use crate::paykit::Paykit;
 use crate::state::{self, key};
@@ -438,6 +437,29 @@ impl LossDoubt {
     }
 }
 
+/// The Private Payment Lists from before a provider loss (Paykit spec 6, A list from before a
+/// provider loss): whoever brought a list's record to the new service, another own app may
+/// have used the list, or read a newer one, at the lost service.
+pub(crate) enum ListsBeforeLoss {
+    /// The app knows of no loss.
+    None,
+    /// Every list: the app doesn't know the window of the newest loss it knows of.
+    Every,
+    /// Every list dated before the end of this loss's window.
+    Before(LossBoundary),
+}
+
+impl ListsBeforeLoss {
+    /// Whether `list` is one of them.
+    pub(crate) fn contains(&self, list: &StoredMessage) -> bool {
+        match self {
+            Self::None => false,
+            Self::Every => true,
+            Self::Before(loss) => loss.uncertain(Some(list)),
+        }
+    }
+}
+
 /// Why a statement about `loss` doesn't count against `state`, the loss/continuity state that
 /// decides the doubt now, or `None` when it counts (Paykit spec 7.3): another loss decides;
 /// the loss is followed but its step hasn't run, which the step clears; continuity or the
@@ -499,6 +521,10 @@ pub(crate) struct Continuity {
     /// step later in the same read knows what the client has just judged. Each read starts
     /// with none.
     pub(crate) floor_verdict: Option<FloorVerdict>,
+    /// The bound the hold of the `missed` items has (`mh`, `crate::hold`), 0 without one: a
+    /// later item never lowers it (Paykit spec 7.2, What a `missed` item loses), and the step
+    /// that passes the item can't read what the app keeps.
+    pub(crate) missed_bound_ms: u64,
 }
 
 /// The outcome of a regression check of the block floor (Paykit wire 5.6, Seen floor and
@@ -525,9 +551,8 @@ pub(crate) struct FloorVerdict {
 /// complete listing, and either no provider loss or a known `LossBoundary` covering the
 /// recorded loss and `identity.json`'s `recovery_from` whose residual window
 /// (`accepted_at >= uncertain_until_ms` and `created_at >= uncertain_until_ms + CLOCK_TOLERANCE_MS`)
-/// `list` is past; and that the list's record can't have been moved
-/// ([`crate::history::step_absent`]; Paykit spec 6.1, "Not here"), or that the app read its
-/// delete, over which a newer list is written ("A copy over a delete"). Note: a clean backup
+/// `list` is past; and that no newer list can have been moved with the record
+/// ([`crate::history::step_absent`]; Paykit spec 6.1, "Not here"). Note: a clean backup
 /// restore without a chain gap or provider loss still has continuous history (`Paykit spec 6,
 /// "First creation"`), so we check `cx.chain_gap()` rather than `cx.reconcile_mode()`. An alarm
 /// needs no check: the client runs no step while one stands, and the read that ends one goes on
@@ -538,8 +563,10 @@ pub(crate) fn continuous_history_for_list_in_cx(
     list: &StoredMessage,
 ) -> std::result::Result<bool, crate::receive::Fail> {
     let target = crate::records::list_target(&list.sender(), &list.message().from.app_id);
-    let absent = crate::history::step_absent(cx, &target, list.message().created_at_ms)?;
-    if cx.chain_gap() || matches!(absent, Absent::NotListed | Absent::MayBeMoved) {
+    let held = cx.record(&target)?;
+    let created_at = list.message().created_at_ms;
+    let absent = crate::history::step_absent(cx, &target, held.as_ref(), created_at)?;
+    if cx.chain_gap() || absent.outdates_a_list() {
         return Ok(false);
     }
     let kept = state::cx_get::<LossBoundary>(cx, key::LOSS_BOUNDARY)?;
@@ -746,9 +773,8 @@ impl Paykit {
     /// rollback/other alarm, no unverified chain gap, complete listing of the payer's side,
     /// and either no provider loss or `list`'s inbox acceptance is at or after
     /// `uncertain_until_ms` and its signed `created_at` is at or after `uncertain_until_ms`
-    /// plus the clock tolerance; and that the list's record can't have been moved
-    /// ([`Paykit::absent`]; Paykit spec 6.1, "Not here"), or that the app read its delete, over
-    /// which a newer list is written ("A copy over a delete").
+    /// plus the clock tolerance; and that no newer list can have been moved with the record
+    /// ([`Paykit::absent`]; Paykit spec 6.1, "Not here").
     pub(crate) async fn continuous_history_for_list(&self, list: &StoredMessage) -> Result<bool> {
         if self.app.alarm().is_some() || self.chain_gap() {
             return Ok(false);
@@ -759,8 +785,14 @@ impl Paykit {
             return Ok(false);
         }
         let target = crate::records::list_target(&list.sender(), &list.message().from.app_id);
-        let absent = self.absent(&target, list.message().created_at_ms).await?;
-        if matches!(absent, Absent::NotListed | Absent::MayBeMoved) {
+        let held = self
+            .app
+            .shared_record(&self.app.record_key(&target)?)
+            .await?;
+        let absent = self
+            .absent(&target, held.as_ref(), list.message().created_at_ms)
+            .await?;
+        if absent.outdates_a_list() {
             return Ok(false);
         }
         match self.loss_state().await? {
@@ -796,6 +828,22 @@ impl Paykit {
             self.local_get::<u64>(key::LOSS_RECORDED).await?,
             self.app.own_identity().body().recovery_from,
         ))
+    }
+
+    /// The Private Payment Lists from before the newest provider loss this app knows of. An
+    /// unproved stretch of the chain alone makes none one of them: their records are the
+    /// service's current ones. Every loss is named by the newest own `identity.json` or
+    /// recorded, so an app that knows of none makes one read of its own store.
+    pub(crate) async fn lists_before_loss(&self) -> Result<ListsBeforeLoss> {
+        let recorded = self.local_get::<u64>(key::LOSS_RECORDED).await?;
+        let lost = self.app.own_identity().body().recovery_from;
+        let Some(start) = first_generation_after(None, recorded, lost) else {
+            return Ok(ListsBeforeLoss::None);
+        };
+        Ok(match self.settlement_loss().await? {
+            Some(loss) if loss.generation >= start => ListsBeforeLoss::Before(loss),
+            _ => ListsBeforeLoss::Every,
+        })
     }
 
     /// Whether a provider loss or unverified continuity hold leaves `obligation`, of `request`

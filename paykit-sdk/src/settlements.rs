@@ -519,6 +519,7 @@ mod tests {
         let key = SettlementBucket::record_key(number, &own, &naming).unwrap();
         let seen = SeenMarks::new(number);
         let held = |version| SharedRecord {
+            deleted: false,
             key,
             collection: Collection::Settlements.name().to_owned(),
             policy: Collection::Settlements.fixed_policy(),
@@ -530,7 +531,7 @@ mod tests {
             doubtful: false,
             flagged: false,
             not_taken: false,
-            deleted: false,
+            may_be_deleted: false,
             different_write_at_held_version: false,
             divergent: false,
         };

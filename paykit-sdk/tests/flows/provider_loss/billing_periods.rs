@@ -657,6 +657,41 @@ async fn test_billing_periods_after_a_loss_go_by_their_own_date_where_records_we
 }
 
 #[tokio::test]
+async fn test_billing_periods_paid_over_a_loss_and_a_moved_record_confirm_the_subscription() {
+    // January is from before the loss, and old: its record may have been moved as well. The user
+    // pays it over both doubts. The loss alone puts the subscription in doubt, so that payment
+    // confirms it, and March is paid automatically.
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let (request, _) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
+    w.clock.advance_ms(60_000);
+    declare_loss(&w);
+    follow_loss(&mut wallet).await;
+    moved_some(&mut wallet, Collection::PayerHistory).await;
+    // In March, January ended more than 30 days ago.
+    w.clock.set_ms(january().ends_at + MOVED_AFTER_MS);
+    wallet.receive(None).await.unwrap();
+    let shown = doubt(&mut wallet, &request, january(), PayOptions::default()).await;
+    assert!(
+        shown.before_loss.is_some() && shown.may_be_moved,
+        "{shown:?}"
+    );
+    assert!(!shown.unverified_history, "{shown:?}");
+    let automatic = by_policy(&mut wallet, &request, march()).await;
+    assert!(doubt_of(&automatic).before_loss.is_some(), "{automatic:?}");
+    let over = PayOptions::default().with_may_be_paid_confirmed(shown);
+    let paid = by_user(&mut wallet, &request, january(), over).await;
+    assert!(matches!(paid, Ok(PayOutcome::Paid { .. })), "{paid:?}");
+    let automatic = by_policy(&mut wallet, &request, march()).await;
+    assert!(
+        matches!(automatic, Ok(PayOutcome::Paid { .. })),
+        "{automatic:?}"
+    );
+    assert_eq!(executions(&w), 2);
+}
+
+#[tokio::test]
 async fn test_billing_periods_from_before_a_loss_take_no_details_once_old() {
     // January ended 30 days ago and its payee's record isn't here. Where the loss is from
     // after its end, the record may have been moved and the history record that says so be

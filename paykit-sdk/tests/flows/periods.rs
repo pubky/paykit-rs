@@ -349,31 +349,69 @@ async fn test_periods_details_valid_at_their_own_expiry_sent_and_stored() {
 }
 
 #[tokio::test]
-async fn test_periods_ninth_details_refused_the_payer_holding_eight() {
+async fn test_periods_details_without_room_refused_and_the_period_still_paid() {
+    // The payee sends details while its record has room for them beside the proof and the
+    // receipt, and none past that; the payer's record holds all of them and none past them
+    // either, and both still take the payment (Paykit spec 8.2; Paykit wire 5.3 "Room for
+    // period details").
     let w = World::new();
     let mut shop = w.shop().await;
     let mut wallet = w.wallet("wallet").await;
     let (request, sale) = subscribed(&w, &mut shop, &mut wallet).await;
     let now = w.clock.now_ms();
-    for i in 0..8 {
-        shop.send_period_details(
-            &sale,
-            details(january(), &format!("lnbc1p{i}"), now + DAY_MS),
+    let next = |i: usize| {
+        details(
+            january(),
+            &format!("lnbc1p{i}{}", "x".repeat(14_000)),
+            now + DAY_MS,
         )
-        .await
-        .unwrap();
-    }
-    let refused = shop
-        .send_period_details(&sale, details(january(), "lnbc1p9", now + DAY_MS))
-        .await
-        .unwrap_err();
+    };
+    let mut sent = 0;
+    let refused = loop {
+        match shop.send_period_details(&sale, next(sent)).await {
+            Ok(_) => sent += 1,
+            Err(error) => break error,
+        }
+        assert!(sent < 32, "nothing refused");
+    };
+    assert!(sent >= 8, "{sent}");
     assert!(
         matches!(refusal(&refused), Refusal::Usage(_)),
         "{refused:?}"
     );
     wallet.receive(None).await.unwrap();
+    let held = |view: &paykit_sdk::RequestView| view.periods[0].details.len();
+    assert_eq!(held(&wallet.request(&request).await.unwrap()), sent);
+    // Details another build of the payee sends past that are taken with no effect.
+    w.inject(
+        &w.bob,
+        "shop",
+        &w.alice,
+        &[wallet.app_id()],
+        "paykit.payment_period_details",
+        vec![request.request_hash],
+        next(sent).to_body().unwrap(),
+    );
+    wallet.receive(None).await.unwrap();
+    assert_eq!(held(&wallet.request(&request).await.unwrap()), sent);
+
+    let paid = wallet
+        .pay_period(&request, &january(), paykit_sdk::PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    assert!(
+        matches!(paid, paykit_sdk::PayOutcome::Paid { .. }),
+        "{paid:?}"
+    );
+    shop.receive(None).await.unwrap();
+    let period = shop.payee_activity().await.unwrap()[0].periods[0].clone();
+    assert_eq!(period.details.len(), sent);
+    let receipt = shop.confirm_payment(&period.record).await.unwrap();
+    assert!(receipt.is_some());
+    wallet.receive(None).await.unwrap();
     let view = wallet.request(&request).await.unwrap();
-    assert_eq!(view.periods[0].details.len(), 8);
+    assert!(view.periods[0].receipt.is_some(), "{view:?}");
 }
 
 #[tokio::test]
@@ -4775,7 +4813,7 @@ async fn details_dropped_for_the_bounds(
         inject_details(&w, &[wallet.app_id()], request.request_hash, off);
     }
     if blocked {
-        wallet.app_mut().receive(None).await.unwrap();
+        wallet.app_mut().receive_and_look_up(None).await.unwrap();
         wallet.block(&w.bob_id()).await.unwrap();
     }
     let dropped = more + 1 > paykit_sdk::MAX_KEPT_REPLIES_PER_SENDER;

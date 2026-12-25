@@ -270,6 +270,14 @@ struct ClockState {
     lists_read: Option<(u64, u64)>,
 }
 
+/// The time an operation observed with the device clock then, by which it ages, and whether
+/// its read failed, so none of those that go on with it reads again.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CarriedTime {
+    pub(crate) observed: Option<(u64, u64)>,
+    pub(crate) failed: bool,
+}
+
 impl DeliveryClock {
     /// Begin an operation unless one is under way. Whether this call began it.
     fn begin(&self) -> bool {
@@ -343,6 +351,29 @@ impl DeliveryClock {
                 let at_ms = earlier.map_or(at_ms, |earlier| earlier.max(at_ms));
                 state.observed = Some((op, at_ms, now_ms));
             }
+        }
+    }
+
+    /// What the current operation knows of the service time, for the sends it leaves to later
+    /// ones ([`Paykit::send_step`]).
+    pub(crate) fn carried(&self) -> CarriedTime {
+        let observed = self.state.lock().ok().and_then(|state| {
+            let (op, at_ms, then) = state.observed?;
+            (state.current == Some(op)).then_some((at_ms, then))
+        });
+        CarriedTime {
+            observed,
+            failed: self.has_failed(),
+        }
+    }
+
+    /// Let the current operation, which just began, go on with what an earlier one knew.
+    pub(crate) fn carry(&self, time: CarriedTime) {
+        if let Some((at_ms, then)) = time.observed {
+            self.observe(at_ms, then);
+        }
+        if time.failed {
+            self.read_failed();
         }
     }
 
@@ -771,24 +802,6 @@ impl Paykit {
         self.app.queued_messages(crate::protocol::BACKUP_NAME).await
     }
 
-    /// Try the queued message `msg_id` once, as `App::flush_message` does, inside a Paykit
-    /// delivery operation, which observes a service time first when a held message waits:
-    /// test builds only.
-    ///
-    /// # Errors
-    ///
-    /// The client's errors.
-    #[cfg(feature = "test-support")]
-    pub async fn flush_message_in_delivery(
-        &mut self,
-        msg_id: &str,
-    ) -> std::result::Result<
-        Option<pubky_dispatch_client::app::Delivery>,
-        pubky_dispatch_client::app::AppError,
-    > {
-        self.send_message(msg_id).await
-    }
-
     /// Try every queued message once, as `App::flush_outbox` does, inside a Paykit delivery
     /// operation: test builds only.
     ///
@@ -813,9 +826,10 @@ impl Paykit {
 
     /// Make the current delivery operation observe a service time before a held message
     /// can go, when it hasn't yet and one waits: one read of the lists, which a response
-    /// answers (Paykit spec 8.1). A read that fails observes nothing, and such messages
+    /// answers (Paykit spec 8.1). The operation sends the message `only`, or whatever the
+    /// client's next pass looks at. A read that fails observes nothing, and such messages
     /// wait for the next operation; the operation tries no other.
-    pub(crate) async fn observe_for_delivery(&mut self) -> Result<()> {
+    pub(crate) async fn observe_for_delivery(&mut self, only: Option<&str>) -> Result<()> {
         // A time observed spares the read only while the copy of the lists is fresh: a due
         // copy is read before a governed send all the same (Paykit spec 8.1).
         let fresh = self
@@ -827,7 +841,15 @@ impl Paykit {
         {
             return Ok(());
         }
-        let waiting = match self.app.queued_messages(crate::protocol::BACKUP_NAME).await {
+        let protocol = crate::protocol::BACKUP_NAME;
+        let queued = match only {
+            Some(msg_id) => {
+                let one = self.app.queued_message(protocol, msg_id).await;
+                one.map(Vec::from_iter)
+            }
+            None => self.app.queued_for_flush(protocol).await,
+        };
+        let waiting = match queued {
             // One the client holds waits for its release, which a read doesn't bring.
             Ok(queued) => queued.iter().any(|queued| {
                 !queued.resend

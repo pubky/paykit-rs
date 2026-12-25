@@ -3,11 +3,13 @@
 use super::{
     method::Account,
     removed_app::told,
+    statement::{receive_until_unknown, reopen_faulty},
     wallet::{enrolled_wallet, run},
 };
 use crate::{
     runtime, LeaveOutcome, NativeWallet, WalletConfig, WalletError, WalletScopes, WalletStore,
 };
+use pubky_dispatch_client::store::Fault;
 use pubky_dispatch_core::records::app_record_path;
 use pubky_dispatch_harness::{Backend, World};
 use pubky_dispatch_signer::{AppStanding, Signer};
@@ -60,7 +62,7 @@ async fn leave_unlists_the_app(world: &World) -> TestResult {
     }
     assert!(record().is_none());
     // The leave closed the wallet and released its store: another handle opens it at once.
-    assert_closed(wallet.app_id()).await;
+    assert_closed(wallet.payments()).await;
     assert!(left_for_good(host.load(app).await));
 
     signer.run_due().await?;
@@ -90,10 +92,20 @@ async fn leave_unreached_ends_with_the_users_removal(world: &World) -> TestResul
     Ok(())
 }
 
-/// Another copy of the wallet took over on another device. Signing out here, whether this
-/// copy knew it (`known`) or the leave finds it out, ends on this device alone: the app stays
-/// listed and published, and the other copy goes on (Dispatch spec 3.6, 12.3).
-async fn leave_spares_the_copy_that_took_over(world: &World, known: bool) -> TestResult {
+/// What this copy knows of the other one that took over when the user signs out.
+#[derive(Clone, Copy, PartialEq)]
+enum Takeover {
+    Known,
+    /// The store took the pause and didn't say so: only the store holds it.
+    Stored,
+    /// The leave finds it out.
+    Unknown,
+}
+
+/// Another copy of the wallet took over on another device. Signing out here, whatever this
+/// copy knows of it, ends on this device alone: the app stays listed and published, and the
+/// other copy goes on (Dispatch spec 3.6, 12.3).
+async fn leave_spares_the_copy_that_took_over(world: &World, takeover: Takeover) -> TestResult {
     let (root, other) = (tempfile::tempdir()?, tempfile::tempdir()?);
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
     let scopes = WalletScopes {
@@ -117,20 +129,36 @@ async fn leave_spares_the_copy_that_took_over(world: &World, known: bool) -> Tes
     wallet
         .set_public_endpoint("btc-lightning-bolt11".into(), "lnbc1sale".into())
         .await?;
-    wallet.receive().await?;
+    wallet.receive_and_look_up().await?;
     let backup = wallet.backup().await?;
     let account = Arc::new(Account::open(other.path(), world.clock().clone()));
     let copy = super::wallet::configured_host(world, other.path(), account, Some(config))
         .restore(app.clone(), backup)
         .await?;
-    while copy.receive().await?.more {}
-    if known {
-        assert!(wallet.receive().await?.stopped);
-    }
-    assert_eq!(wallet.paused().await?.is_some(), known);
+    while copy.receive_and_look_up().await?.more {}
+    let wallet = match takeover {
+        Takeover::Known => {
+            assert!(wallet.receive_and_look_up().await?.stopped);
+            wallet
+        }
+        Takeover::Stored => {
+            let (wallet, store) = reopen_faulty(&host, wallet, Fault::None).await?;
+            store.apply_put_once_as_unknown(b"pause");
+            drop(store);
+            receive_until_unknown(&wallet).await?;
+            wallet
+        }
+        Takeover::Unknown => wallet,
+    };
+    // What the open value holds: `NativeWallet::paused` would read the store again.
+    let held = wallet.lend(async |app| app.paused().is_some()).await?;
+    assert_eq!(held, takeover == Takeover::Known);
 
-    let answer = wallet.clone().leave_dispatch(WHOLE_LIMIT_MS).await?;
-    assert_eq!(answer, LeaveOutcome::Left);
+    // A repeat gets the same answer.
+    for _ in 0..2 {
+        let answer = wallet.clone().leave_dispatch(WHOLE_LIMIT_MS).await?;
+        assert_eq!(answer, LeaveOutcome::TakenOver);
+    }
     wallet.shutdown().await?;
     assert!(left_for_good(host.load(app).await));
 
@@ -140,14 +168,14 @@ async fn leave_spares_the_copy_that_took_over(world: &World, known: bool) -> Tes
     assert_eq!(standing.map(|app| app.standing), Some(AppStanding::Listed));
     let record = world.files().file(identity, &app_record_path(&app_id));
     assert!(record.is_some());
-    assert!(!copy.receive().await?.stopped);
+    assert!(!copy.receive_and_look_up().await?.stopped);
     assert_eq!(copy.paused().await?, None);
     copy.shutdown().await?;
     Ok(())
 }
 
-/// The Dispatch takes no leave under an expired certificate, and serves the app nothing: the
-/// sign-out ends on this device, and the app stays listed until the user removes it.
+/// The Dispatch takes no leave under an expired certificate: the sign-out ends on this device,
+/// and the app stays listed until the user removes it.
 async fn leave_ends_with_an_expired_certificate(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
@@ -158,9 +186,32 @@ async fn leave_ends_with_an_expired_certificate(world: &World) -> TestResult {
         .await?;
     world.advance_ms(expires_at.saturating_sub(world.now_ms()) + 1_000);
     let answer = wallet.clone().leave_dispatch(WHOLE_LIMIT_MS).await?;
-    assert_eq!(answer, LeaveOutcome::Left);
+    assert_eq!(answer, LeaveOutcome::Pending);
     wallet.shutdown().await?;
     assert!(left_for_good(host.load(app).await));
+    Ok(())
+}
+
+/// A wallet restored on another device signs out before its first receive: it took nothing
+/// over, so the wallet the backup came from goes on, and stays listed.
+async fn leave_of_a_restored_wallet_spares_the_one_in_use(world: &World) -> TestResult {
+    let (root, other) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let wallet = Box::pin(super::wallet::enrolled_payer(world, root.path(), account));
+    let (_host, wallet, app, mut signer) = wallet.await?;
+    let app_id: [u8; 16] = app.clone().try_into().unwrap();
+    wallet.receive().await?;
+    let backup = wallet.backup().await?;
+    let account = Arc::new(Account::open(other.path(), world.clock().clone()));
+    let copy = super::wallet::host(world, other.path(), account)
+        .restore(app, backup)
+        .await?;
+    let answer = copy.clone().leave_dispatch(WHOLE_LIMIT_MS).await?;
+    assert_eq!(answer, LeaveOutcome::Pending);
+    signer.run_due().await?;
+    assert_eq!(standing(&signer, app_id), Some(AppStanding::Listed));
+    assert!(!wallet.receive().await?.stopped);
+    assert_eq!(wallet.paused().await?, None);
     Ok(())
 }
 
@@ -210,7 +261,7 @@ async fn leave_stops_at_its_limit(world: &World, asked: u64, limit: Duration) ->
     assert_eq!(world.held_back_now(), 1);
     let expected = limit / 2..limit + Duration::from_secs(2);
     assert!(expected.contains(&waited), "{waited:?}");
-    assert_closed(wallet.app_id()).await;
+    assert_closed(wallet.payments()).await;
 
     // The request is still held back, and the store is free already.
     drop((wallet, host));
@@ -242,7 +293,7 @@ async fn leave_stops_a_busy_wallet(world: &World) -> TestResult {
         }
         wallet.clone().leave_dispatch(100).await
     };
-    let ((), answer) = tokio::join!(assert_closed(wallet.receive()), leaving);
+    let ((), answer) = tokio::join!(assert_closed(wallet.receive_and_look_up()), leaving);
     assert_eq!(answer?, LeaveOutcome::Pending);
     drop((wallet, host));
     unused(&store).await;
@@ -260,7 +311,7 @@ async fn leave_ends_a_feed_wait(world: &World) -> TestResult {
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
     let wallet = Box::pin(super::wallet::enrolled_payer(world, root.path(), account));
     let (_host, wallet, _app, _signer) = wallet.await?;
-    wallet.receive().await?;
+    wallet.receive_and_look_up().await?;
     world.hold_back("POST", LEAVE);
     let leaving = async {
         while world.held_reads() == 0 {
@@ -342,7 +393,7 @@ async fn leave_in_a_removed_app(world: &World, reached: bool) -> TestResult {
     let wallet = Box::pin(enrolled_wallet(world, root.path(), account, scopes, None));
     let (host, wallet, app, mut signer) = wallet.await?;
     let store = Arc::downgrade(&host.store);
-    wallet.receive().await?;
+    wallet.receive_and_look_up().await?;
     let confirmed = pubky_dispatch_signer::UserConfirmed::shown_and_confirmed();
     let app_id: [u8; 16] = app.clone().try_into().unwrap();
     signer.revoke(app_id, None, confirmed).await?;
@@ -409,7 +460,16 @@ fn test_leave_unreached_leaves_the_app_listed_until_the_user_removes_it() {
 fn test_leave_of_a_paused_wallet_spares_the_copy_that_took_over() {
     for backend in [Backend::Scripted, Backend::Service] {
         run(backend, async |world: &World| {
-            leave_spares_the_copy_that_took_over(world, true).await
+            leave_spares_the_copy_that_took_over(world, Takeover::Known).await
+        });
+    }
+}
+
+#[test]
+fn test_leave_after_a_pause_with_an_unknown_commit_spares_the_copy_that_took_over() {
+    for backend in [Backend::Scripted, Backend::Service] {
+        run(backend, async |world: &World| {
+            leave_spares_the_copy_that_took_over(world, Takeover::Stored).await
         });
     }
 }
@@ -418,7 +478,7 @@ fn test_leave_of_a_paused_wallet_spares_the_copy_that_took_over() {
 fn test_leave_that_finds_a_copy_took_over_spares_it() {
     for backend in [Backend::Scripted, Backend::Service] {
         run(backend, async |world: &World| {
-            leave_spares_the_copy_that_took_over(world, false).await
+            leave_spares_the_copy_that_took_over(world, Takeover::Unknown).await
         });
     }
 }
@@ -427,6 +487,13 @@ fn test_leave_that_finds_a_copy_took_over_spares_it() {
 fn test_leave_with_an_expired_certificate_ends_on_this_device() {
     run(Backend::Scripted, leave_ends_with_an_expired_certificate);
     run(Backend::Service, leave_ends_with_an_expired_certificate);
+}
+
+#[test]
+fn test_leave_of_a_restored_wallet_before_its_first_receive_spares_the_one_in_use() {
+    for backend in [Backend::Scripted, Backend::Service] {
+        run(backend, leave_of_a_restored_wallet_spares_the_one_in_use);
+    }
 }
 
 #[test]

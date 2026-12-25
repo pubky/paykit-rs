@@ -631,6 +631,48 @@ pub(crate) enum Unlisted {
     Certificate,
 }
 
+/// What the store holds of the records' last listing, read once for a receive's steps
+/// ([`Paykit::update_listing`]).
+pub(crate) struct Listing {
+    /// A restore's mark (`p/nl`).
+    restored: bool,
+    /// A `missed` item's mark (`p/ml`).
+    missed: bool,
+    /// The certificate the records were last listed under (`p/lc`).
+    cert: Option<AppCert>,
+}
+
+impl Listing {
+    /// Why the shared records aren't listed under `held`, the certificate held now, if they
+    /// aren't: a restore's mark, a `missed` item's, or `held` being another than the one last
+    /// listed under. All of it is stored, and only a listing writes `p/lc`, so a read that
+    /// takes a certificate and fails, a failed write, a crash or a restart before the next
+    /// listing loses nothing.
+    pub(crate) fn unlisted(&self, held: &AppCert) -> Option<Unlisted> {
+        if self.missed && !self.restored {
+            return Some(Unlisted::Missed);
+        }
+        self.unlisted_besides_missed(held)
+    }
+
+    /// [`Listing::unlisted`] without a `missed` item's mark, which can stand beside another
+    /// cause.
+    fn unlisted_besides_missed(&self, held: &AppCert) -> Option<Unlisted> {
+        if self.restored {
+            return Some(Unlisted::Restore);
+        }
+        let Some(listed) = &self.cert else {
+            return Some(Unlisted::FirstListing);
+        };
+        side_unlisted(RecordSide::All, false, Some(listed), held).then_some(Unlisted::Certificate)
+    }
+
+    /// [`side_unlisted`] for `side` under `held`, the certificate held now.
+    pub(crate) fn side_unlisted(&self, side: RecordSide, held: &AppCert) -> bool {
+        side_unlisted(side, self.restored || self.missed, self.cert.as_ref(), held)
+    }
+}
+
 impl Paykit {
     /// The certificate the shared records were last listed under (`p/lc`), if one is kept.
     async fn listed_cert(&self) -> Result<Option<AppCert>> {
@@ -642,62 +684,42 @@ impl Paykit {
             .map_err(|_| PaykitError::corrupt())
     }
 
-    /// Why the shared records aren't listed, if they aren't: a restore's mark, a `missed`
-    /// item's, or the certificate held now being another than the one last listed under.
-    /// The last is read from what the store holds, the client's certificate and `p/lc`,
-    /// which only a listing writes, so a read that takes a certificate and fails, a failed
-    /// write, a crash or a restart before the next listing loses nothing.
-    pub(crate) async fn unlisted(&self) -> Result<Option<Unlisted>> {
-        let besides = self.unlisted_besides_missed().await?;
-        if besides != Some(Unlisted::Restore)
-            && self
+    /// What the store holds of the last listing.
+    async fn listing(&self) -> Result<Listing> {
+        Ok(Listing {
+            restored: self
+                .local_get::<bool>(key::RECORDS_UNLISTED)
+                .await?
+                .is_some(),
+            missed: self
                 .local_get::<bool>(key::MISSED_UNLISTED)
                 .await?
-                .is_some()
-        {
-            return Ok(Some(Unlisted::Missed));
-        }
-        Ok(besides)
+                .is_some(),
+            cert: self.listed_cert().await?,
+        })
     }
 
-    /// [`Paykit::unlisted`] without a `missed` item's mark, which can stand beside another
-    /// cause.
-    async fn unlisted_besides_missed(&self) -> Result<Option<Unlisted>> {
-        if self
-            .local_get::<bool>(key::RECORDS_UNLISTED)
-            .await?
-            .is_some()
-        {
-            return Ok(Some(Unlisted::Restore));
+    /// Bring `listing`, read earlier in this receive, up to date: read again only while it
+    /// leaves records unlisted, since a step in between may have listed them. Nothing after
+    /// a receive's read of the feed takes a listing back: only a restore and a `missed` item
+    /// set their marks, and a certificate taken since is the one it is compared with.
+    pub(crate) async fn update_listing(&self, listing: &mut Listing) -> Result<()> {
+        if listing.unlisted(self.app.cert()).is_some() {
+            *listing = self.listing().await?;
         }
-        let Some(listed) = self.listed_cert().await? else {
-            return Ok(Some(Unlisted::FirstListing));
-        };
-        Ok(
-            side_unlisted(RecordSide::All, false, Some(&listed), self.app.cert())
-                .then_some(Unlisted::Certificate),
-        )
+        Ok(())
+    }
+
+    /// Why the shared records aren't listed, if they aren't ([`Listing::unlisted`]).
+    pub(crate) async fn unlisted(&self) -> Result<Option<Unlisted>> {
+        Ok(self.listing().await?.unlisted(self.app.cert()))
     }
 
     /// [`side_unlisted`] for `side`, from what the store holds. Under a certificate Paykit
     /// refuses too: with none kept as listed under, as after a join, the copy may be empty,
     /// and a call that only reads is refused rather than answer from it.
     pub(crate) async fn side_unlisted(&self, side: RecordSide) -> Result<bool> {
-        let marked = self
-            .local_get::<bool>(key::RECORDS_UNLISTED)
-            .await?
-            .is_some()
-            || self
-                .local_get::<bool>(key::MISSED_UNLISTED)
-                .await?
-                .is_some();
-        let listed = self.listed_cert().await?;
-        Ok(side_unlisted(
-            side,
-            marked,
-            listed.as_ref(),
-            self.app.cert(),
-        ))
+        Ok(self.listing().await?.side_unlisted(side, self.app.cert()))
     }
 
     /// The certificate the records were last listed under, when the one held now leaves
@@ -982,6 +1004,12 @@ impl Paykit {
         }))
     }
 
+    /// The bound of the `missed` items' hold, as the app keeps it: 0 without one.
+    pub(crate) async fn missed_bound(&self) -> Result<u64> {
+        let hold = self.local_get::<MissedHold>(key::MISSED_HOLD).await?;
+        Ok(hold.map_or(0, |hold| hold.bound_ms))
+    }
+
     /// Set the bounds still missing ([`Reach`]): of a restore's hold once its verdict isn't
     /// clean, of an earlier one its backup held, and of a `missed` item whose end isn't
     /// known (`mu`). Called at a receive whose read completed with a feed page of generation
@@ -1028,22 +1056,21 @@ impl Paykit {
             return Ok(());
         };
         let mut tx = Tx::default();
+        let mut missed_bound = None;
         if let Some(mut hold) = restored {
             hold.bound_by(verified);
             tx.put(key::RESTORE_HOLD, &hold)?;
         }
         if end_unknown {
-            let earlier = self
-                .local_get::<MissedHold>(key::MISSED_HOLD)
-                .await?
-                .map_or(0, |hold| hold.bound_ms);
-            tx.put(
-                key::MISSED_HOLD,
-                &MissedHold::bounded_by(earlier.max(verified)),
-            )?;
+            let bound = self.missed_bound().await?.max(verified);
+            tx.put(key::MISSED_HOLD, &MissedHold::bounded_by(bound))?;
+            missed_bound = Some(bound);
             tx.delete(key::MISSED_END_UNKNOWN);
         }
         self.local_commit(tx).await?;
+        if let Some(bound) = missed_bound {
+            self.protocol.keep_missed_bound(bound);
+        }
         self.hold_bound_owed = false;
         Ok(())
     }
@@ -1294,20 +1321,23 @@ impl Paykit {
     /// and the item's deleted entries left out nothing. A listing that fails leaves the
     /// records unlisted, for the next receive or write, and its error's text is returned for
     /// the host ([`crate::ReceiveSummary::records_unlisted`]): the read went through, so its
-    /// report isn't lost to it. A store failure or an alarm is the receive's error.
-    pub(crate) async fn list_under_new_cert(&mut self) -> Result<Option<String>> {
+    /// report isn't lost to it. A store failure or an alarm is the receive's error. Returned
+    /// with it is the listing as it stands now, for the steps after this one.
+    pub(crate) async fn list_under_new_cert(&mut self) -> Result<(Option<String>, Listing)> {
+        let listing = self.listing().await?;
         let owed = matches!(
-            self.unlisted().await?,
+            listing.unlisted(self.app.cert()),
             Some(Unlisted::FirstListing | Unlisted::Certificate | Unlisted::Missed)
         );
         if !owed || !self.holds_scope_keys() {
-            return Ok(None);
+            return Ok((None, listing));
         }
-        match self.list_records(crate::ListingRetry::Receive).await {
-            Ok(()) => Ok(None),
-            Err(error) if local_failure(&error) => Err(error),
-            Err(error) => Ok(Some(error.to_string())),
-        }
+        let failed = match self.list_records(crate::ListingRetry::Receive).await {
+            Ok(()) => None,
+            Err(error) if local_failure(&error) => return Err(error),
+            Err(error) => Some(error.to_string()),
+        };
+        Ok((failed, self.listing().await?))
     }
 
     /// For a call that only reads: refused as not now while the records aren't listed since
@@ -1320,10 +1350,11 @@ impl Paykit {
     /// it is paused ([`Paykit::wait_unless_paused`]).
     pub(crate) async fn refuse_while_unlisted(&self) -> Result<()> {
         self.refuse_while_scope_keys_missing().await?;
+        let listing = self.listing().await?;
         let cause = if self.app.pause().is_some() {
-            self.unlisted_besides_missed().await?
+            listing.unlisted_besides_missed(self.app.cert())
         } else {
-            self.unlisted().await?
+            listing.unlisted(self.app.cert())
         };
         match cause {
             Some(_) => Err(self.wait_unless_paused(unlisted())),

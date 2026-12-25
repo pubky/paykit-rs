@@ -352,7 +352,7 @@ async fn test_waiting_proofs_settlement_never_named_is_given_up_at_its_window() 
     paid(&w, &mut wallet, &mut shop).await;
     shop.receive(None).await.unwrap();
     w.clock.advance_ms(paykit_sdk::KEPT_MESSAGE_MS);
-    shop.app_mut().receive(None).await.unwrap();
+    shop.app_mut().receive_and_look_up(None).await.unwrap();
     shop.receive(None).await.unwrap();
     let notices = shop.notices().await.unwrap();
     assert!(

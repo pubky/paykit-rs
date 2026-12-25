@@ -14,8 +14,8 @@
 //!   replies copy it (Paykit spec 3.1, 3.3).
 
 use paykit_lib::bodies::{
-    Conversion, PaymentDeadline, PaymentReceipt, PaymentRequest, PaymentRequestAcceptance,
-    RequestDestination, RequestReply,
+    Conversion, PaymentDeadline, PaymentProof, PaymentReceipt, PaymentRequest,
+    PaymentRequestAcceptance, PeriodDetails, RequestDestination, RequestReply,
 };
 use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
@@ -46,7 +46,7 @@ use crate::deletions::RetainedCredit;
 use crate::error::{PaykitError, Refusal, Result};
 use crate::heap::on_heap;
 use crate::history::CreditByHand;
-use crate::pay::{BlockedPayment, WriteStamp};
+use crate::pay::{counted_view, BlockedPayment};
 use crate::paykit::Paykit;
 use crate::periods::PeriodView;
 use crate::publish::offers::OfferNamed;
@@ -330,7 +330,8 @@ pub enum MessageDelivery {
     },
     /// In the outbox, to be tried again.
     Queued {
-        /// How many times it was tried.
+        /// How many times it was tried. A try that finds the recipient still out of reach may
+        /// not count.
         tries: u64,
         /// The last failure, without content.
         last_error: Option<String>,
@@ -859,6 +860,13 @@ impl std::fmt::Debug for PayeeActivity {
     }
 }
 
+/// Whether the cancellation `message` can be a payee's, which stops a payment of this identity:
+/// it names no label, and its app sells. Any other is a payer's, of a request this identity
+/// sent (Paykit spec 3.3, 3.4).
+pub(crate) fn payee_cancels(message: &StoredMessage) -> bool {
+    message.body().label().is_none() && paykit_lib::scopes::acts_as_payee(message.cert().scopes())
+}
+
 /// Whether `stop`, a payee's cancellation kept as the stop for the payer's request record that
 /// `record` reads as, stops that request (Paykit spec 3.4, 8.1): the one rule of every reader
 /// of a kept stop, the attempts, the request's view, the period details' window and the later
@@ -928,6 +936,22 @@ pub(crate) fn request_of(record: &ActivityRecord) -> Option<(&StoredMessage, &Pa
     }
 }
 
+/// The period details of `record`, valid against `request`, that the proof `stored` names
+/// beside its request (Paykit wire 4.10), with their body.
+fn named_details<'a>(
+    record: &'a ActivityRecord,
+    request: &PaymentRequest,
+    stored: &StoredMessage,
+) -> Option<(&'a StoredMessage, &'a PeriodDetails)> {
+    let named = stored.message().refs.get(1)?;
+    crate::periods::valid_details(record, request)
+        .into_iter()
+        .find_map(|details| match details.body() {
+            Body::PaymentPeriodDetails(body) if details.hash() == *named => Some((details, body)),
+            _ => None,
+        })
+}
+
 /// The payer's acceptance the record holds (Paykit spec 8.1).
 fn acceptance(record: &ActivityRecord) -> Option<&StoredMessage> {
     record
@@ -975,13 +999,6 @@ pub(crate) fn rejected(record: &ActivityRecord) -> bool {
 /// The record holds a cancellation from either side (Paykit spec 8.1).
 pub(crate) fn cancelled(record: &ActivityRecord) -> bool {
     record.cancellation.is_some()
-}
-
-/// A deleted payer record may have held the only proof of payment (Paykit spec 6).
-pub(crate) fn payment_history_lost() -> Refusal {
-    Refusal::RecordHeld(
-        "Paykit spec 6: a deleted activity record may have held the payment's proof".into(),
-    )
 }
 
 /// A payment stops for a proof, rejection or cancellation. An accepted attempt finishes
@@ -1231,6 +1248,47 @@ impl Paykit {
         Ok(self.app.delivery(msg_id).await?.map(MessageDelivery::of))
     }
 
+    /// Try the queued message `msg_id` once now, however long [`Paykit::flush`] leaves it
+    /// alone, and answer where it is then, as [`Paykit::message_delivery`] does. A message
+    /// refused as not admitted or not current is tried by every flush only for
+    /// [`pubky_dispatch_client::app::UNDELIVERABLE_QUICK_MS`], and seldom after that.
+    ///
+    /// Call it only for a message somebody waits for, such as a request whose payment window
+    /// is open. A shop's server may call it repeatedly for such a request until the buyer's
+    /// inbox accepts it or the window ends; an app calls it when the user says the recipient
+    /// has added them. While the recipient doesn't admit the sender, each call is one request
+    /// to that contact's Dispatch. Don't call it for every queued message: the flushes try
+    /// those.
+    ///
+    /// It sends nothing of a message accepted or failed already, or one whose batch the
+    /// client still keeps, and answers so. A message held, such as one to a contact blocked
+    /// since, stays queued (Paykit spec 8.1, "Messages already queued"). `None` is as for
+    /// [`Paykit::message_delivery`].
+    ///
+    /// A host that sends apart ([`Paykit::send_apart`]) gets no try from this call: it notes
+    /// the message for the contact's [`crate::Sending`] ([`Paykit::take_sendings`],
+    /// [`Paykit::sending_to`]), and answers where the message stood before that try.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Refusal::AppRemoved`] in a removed app; a certificate Paykit refuses; after a
+    /// restore, the first read's failure or the Dispatch client's `NotNow` refusal while that
+    /// read can't settle yet; a store failure or an alarm. A try that doesn't deliver the
+    /// message is no error.
+    pub async fn retry_delivery(&mut self, msg_id: &str) -> Result<Option<MessageDelivery>> {
+        // A delivery operation for the whole call (Paykit spec 8.1).
+        let _delivery = self.delivery_operation();
+        self.refresh_own()?;
+        on_heap(|| self.first_read_before_writing()).await?;
+        self.refresh_own()?;
+        // The try can end a message a restore carried: what that owes is recorded first, as
+        // before a flush (Paykit spec 7.2).
+        on_heap(|| self.carried_lists_owed()).await?;
+        on_heap(|| self.give_up_expired_held()).await?;
+        let delivery = on_heap(|| self.send_message(msg_id)).await?;
+        Ok(delivery.map(MessageDelivery::of))
+    }
+
     /// The payee's record at `record`, bound under its policy, with its target.
     pub(crate) async fn payee_record(
         &self,
@@ -1342,7 +1400,7 @@ impl Paykit {
                 // unpaid (Paykit spec 6.1, "A copy over a delete"). A recurring request's own
                 // record never says whether something was paid.
                 Ok((_, record))
-                    if held.deleted
+                    if crate::history::is_over_a_delete(&held)
                         && record.proof.is_none()
                         && !rejected(&record)
                         && !cancelled(&record)
@@ -1407,11 +1465,12 @@ impl Paykit {
     /// # Errors
     ///
     /// [`Refusal::CertificateRefused`] while the app's certificate fails Paykit's checks;
-    /// [`Refusal::NotFound`] for a record without a proof; [`Refusal::NotNow`] for a Billing
-    /// Period's record whose request record the app holds but can't open or bind yet;
-    /// [`Refusal::MaybeCredited`] while whether another record credits the settlement can't be
-    /// told, or for a proof of an old payment whose record may have been moved to the
-    /// Homeserver, credited (Paykit spec 6.1, "A late message or payment");
+    /// [`Refusal::NotFound`] for a record without a proof; [`Refusal::NotNow`] for a record
+    /// whose value waits for its key, and for a Billing Period's record whose request record
+    /// the app holds but can't open or bind yet; [`Refusal::MaybeCredited`] while whether
+    /// another record credits the settlement can't be told, or for a proof of an old payment
+    /// whose record may have been moved to the Homeserver, credited (Paykit spec 6.1, "A late
+    /// message or payment");
     /// [`Refusal::DispatchUnavailable`] while the settlement's bucket can't be read for now,
     /// or, when its mark names this occurrence, the record another own app credited it in,
     /// with no notice: call again once the Dispatch answers;
@@ -1463,7 +1522,10 @@ impl Paykit {
         key: &[u8; 32],
     ) -> Result<Option<pubky_dispatch_client::app::SharedRecord>> {
         let held = self.activity_write_base(key).await?;
-        if held.as_ref().is_some_and(|r| r.flagged || r.not_taken) {
+        let refused = |r: &pubky_dispatch_client::app::SharedRecord| {
+            r.flagged || r.not_taken && !crate::history::is_over_a_delete(r)
+        };
+        if held.as_ref().is_some_and(refused) {
             return Err(payee_activity_not_accepted());
         }
         Ok(held)
@@ -1473,6 +1535,78 @@ impl Paykit {
     async fn credit_by_hand(&self, record: &[u8; 32]) -> Result<Option<CreditByHand>> {
         let all = self.credits_by_hand().await?;
         Ok(all.into_iter().find(|one| one.record == *record))
+    }
+
+    /// The amount the payer computed for the endpoint its `proof` names, by the same rule
+    /// (Paykit spec 7.2 step 1), with this app's payment method's unit, and the interval its
+    /// rates hold in: the request's amount, rounded up once to the unit of an endpoint of its
+    /// asset; under fixed rates or those of the period details `named`, only the computed
+    /// amount is credited. `None` for an endpoint the terms leave unusable.
+    fn amount_owed(
+        &self,
+        stored_request: &StoredMessage,
+        request: &PaymentRequest,
+        named: Option<&StoredMessage>,
+        proof: &PaymentProof,
+    ) -> Option<(PaymentAmount, Option<(u64, u64)>)> {
+        let request_ref = RequestRef {
+            payee: self.identity(),
+            request_hash: stored_request.hash(),
+        };
+        let mut pricing = crate::pay::Pricing::of_request(
+            &request.amount,
+            request_ref,
+            proof.billing_period,
+            request.conversion.as_ref(),
+            pubky_dispatch_client::app::Initiator::User,
+        );
+        if let (Some(Conversion::PerPeriod), Some(stored)) = (request.conversion.as_ref(), named) {
+            pricing = pricing.with_period_rates(vec![stored]);
+        }
+        let (price, source) =
+            pricing.price(&*self.rail, &proof.payment_endpoint_identifier, |_| true);
+        match price {
+            crate::conversion::Priced::Plain(amount)
+            | crate::conversion::Priced::ByHand(amount) => Some((amount, None)),
+            crate::conversion::Priced::ByRate { amount, .. } => {
+                Some((amount, source.and_then(crate::periods::rate_window)))
+            }
+            crate::conversion::Priced::Unusable(_)
+            | crate::conversion::Priced::AwaitsPeriodRates => None,
+        }
+    }
+
+    /// The amount the payment of `proof`, the body of the proof message `stored`, must have
+    /// reached: the one its request asks, as a credit expects it, or the proof's own for a
+    /// payment without a request. `None` while the app holds no record that shows it.
+    pub(crate) async fn amount_proven(
+        &self,
+        stored: &StoredMessage,
+        proof: &PaymentProof,
+    ) -> Result<Option<PaymentAmount>> {
+        let Some(request_hash) = stored.message().refs.first() else {
+            return Ok(proof.amount.clone());
+        };
+        let own = self.identity();
+        let target = ActivityTarget::payee(
+            natural_key::request_record(&own, request_hash),
+            proof.label.as_ref(),
+        );
+        let Some(parent) = self.held_activity(&target).await? else {
+            return Ok(None);
+        };
+        let at = crate::receive::period_or_request(&own, &target, &parent, stored, request_hash);
+        let period = match at {
+            Some(at) if at != target => self.held_activity(&at).await?,
+            Some(_) => None,
+            None => return Ok(None),
+        };
+        let Some((stored_request, request)) = request_of(&parent) else {
+            return Ok(None);
+        };
+        let named = named_details(period.as_ref().unwrap_or(&parent), request, stored);
+        let owed = self.amount_owed(stored_request, request, named.map(|(d, _)| d), proof);
+        Ok(owed.map(|(amount, _)| amount))
     }
 
     /// [`Paykit::verify_payment`], the "can't tell" hold skipped when the user
@@ -1497,6 +1631,9 @@ impl Paykit {
         // that may have been moved is written so too, once its user confirmed.
         let (target, bound, kept) = match (by_hand, held) {
             (Some(one), _) => (one.target, one.activity, Some(one.kept)),
+            (None, Some(held)) if crate::hold::awaits_key(&held.content) => {
+                return Err(crate::hold::value_awaits_key())
+            }
             (None, Some(held)) => {
                 let (target, bound) = self.bound_payee_record(&held)?;
                 (target, bound, None)
@@ -1564,16 +1701,7 @@ impl Paykit {
                 }
                 // Invalid details have no effect (Paykit wire 4.9, 5.3). The request
                 // still supplies a destination where its period rules permit it.
-                let named_details = proof_stored.message().refs.get(1).and_then(|hash| {
-                    crate::periods::valid_details(&bound, request)
-                        .into_iter()
-                        .find_map(|d| match d.body() {
-                            Body::PaymentPeriodDetails(details) if d.hash() == *hash => {
-                                Some((d, details))
-                            }
-                            _ => None,
-                        })
-                });
+                let named_details = named_details(&bound, request, proof_stored);
                 // With per-period endpoints, the request's own serve only its first Billing
                 // Period: a later one is credited only for a payment to the destination of
                 // the period details its proof names (Paykit spec 8.2).
@@ -1624,38 +1752,15 @@ impl Paykit {
                     }
                     None => None,
                 };
-                // The amount the payer computed for the endpoint its proof names, by the same
-                // rule (Paykit spec 7.2 step 1), with this app's payment method's unit: the
-                // request's amount, rounded up once to the unit of an endpoint of its asset;
-                // under fixed or named per-period rates, only the computed amount is
-                // credited. An endpoint the terms leave unusable is not credited.
-                let request_ref = RequestRef {
-                    payee: self.identity(),
-                    request_hash: stored_request.hash(),
-                };
-                let mut pricing = crate::pay::Pricing::of_request(
-                    &request.amount,
-                    request_ref,
-                    proof.billing_period,
-                    request.conversion.as_ref(),
-                    Initiator::User,
-                );
-                if let (Some(Conversion::PerPeriod), Some((stored, _))) =
-                    (request.conversion.as_ref(), named_details)
-                {
-                    pricing = pricing.with_period_rates(vec![stored]);
-                }
                 // The payee checks the method's verified payment time below, even when
                 // the proof arrives after the period rate expired.
-                let (price, source) = pricing.price(&*self.rail, id, |_| true);
-                let (amount, rate_window) = match price {
-                    crate::conversion::Priced::Plain(amount)
-                    | crate::conversion::Priced::ByHand(amount) => (amount, None),
-                    crate::conversion::Priced::ByRate { amount, .. } => {
-                        (amount, source.and_then(crate::periods::rate_window))
-                    }
-                    crate::conversion::Priced::Unusable(_)
-                    | crate::conversion::Priced::AwaitsPeriodRates => return Ok(None),
+                let Some((amount, rate_window)) = self.amount_owed(
+                    stored_request,
+                    request,
+                    named_details.map(|(stored, _)| stored),
+                    proof,
+                ) else {
+                    return Ok(None);
                 };
                 // The last payment time the occurrence allows, inclusive: a Billing Period's
                 // deadline, or a one-time request's payment deadline (Paykit spec 7.1). The
@@ -1897,10 +2002,14 @@ impl Paykit {
                 {
                     SettlementCredit::SameOccurrence => {
                         // A competing app stored the receipt in the same batch as this
-                        // mark. Read and verify the signed activity before returning it.
+                        // mark. Read and verify the signed activity before returning it. A
+                        // value that opens and doesn't read shows no receipt either.
                         let read = self.app.read_record_fresh(&target.record_target()).await?;
                         let current = credited_record(read)?;
-                        if self.bound_payee_record(&current)?.1.receipt.is_none() {
+                        if !self
+                            .bound_payee_record(&current)
+                            .is_ok_and(|(_, credited)| credited.receipt.is_some())
+                        {
                             return Err(credited_without_its_receipt());
                         }
                         return on_heap(|| {
@@ -2586,7 +2695,7 @@ impl Paykit {
     /// not recorded yet ([`Paykit::own_cancellation_kept`]): read by every path that makes a
     /// new attempt on the request, so a stop not yet placed in the record still refuses it,
     /// and before a repeat. A Billing Period's automatic handoff reads the two apart
-    /// ([`Paykit::automatic_period_condition`]): only the payee's may cross a first one.
+    /// ([`Paykit::automatic_period_withheld`]): only the payee's may cross a first one.
     pub(crate) async fn kept_stop(&self, target: &ActivityTarget) -> Result<bool> {
         Ok(self.own_cancellation_kept(target).await?
             || self.kept_stop_message(target).await?.is_some())
@@ -2626,8 +2735,8 @@ impl Paykit {
     /// decides, whatever became of the batch: a request still running is cancelled again,
     /// with nothing told to the user. One that fails now stays for the next run. Only a
     /// request found cancelled or rejected ends it, and until then it refuses every new
-    /// attempt ([`Paykit::kept_stop`]).
-    async fn finish_cancellations(&mut self) -> Result<()> {
+    /// attempt ([`Paykit::kept_stop`]). With `only`, that request's alone.
+    async fn finish_cancellations(&mut self, only: Option<&RequestRef>) -> Result<()> {
         for (_, own) in self
             .local_scan::<OwnCancellation>(key::OWN_CANCELLATIONS)
             .await?
@@ -2636,6 +2745,9 @@ impl Paykit {
                 payee: own.payee,
                 request_hash: own.request_hash,
             };
+            if only.is_some_and(|only| *only != request) {
+                continue;
+            }
             let target = request.record();
             let record_key = self.activity_key(&target)?;
             if self.cancellation_batch(&record_key).await?.is_some()
@@ -2672,7 +2784,7 @@ impl Paykit {
     /// Every cancellation kept as a stop of the request record at `target`, by its key, each
     /// read bound to its key, as a restore reads it (`state::Stored`): one that fails it is a
     /// corrupt store, never no stop.
-    async fn kept_stop_copies(
+    pub(crate) async fn kept_stop_copies(
         &self,
         target: &ActivityTarget,
     ) -> Result<std::collections::BTreeMap<String, (ReceivedAt, StoredMessage)>> {
@@ -2702,7 +2814,7 @@ impl Paykit {
     /// may be one, waiting for a write that failed or for a listing, and written without
     /// the stop the request would be payable.
     pub(crate) async fn place_kept_cancellations(&mut self) -> Result<()> {
-        self.finish_cancellations().await?;
+        self.finish_cancellations(None).await?;
         let mut placed = std::collections::BTreeSet::new();
         let own = self.identity();
         for (rest, kept) in self
@@ -2902,13 +3014,10 @@ impl Paykit {
         let payee = record.counterparty;
         let hash = stored.hash();
         let mut paid_under = std::collections::HashMap::new();
-        // The periods whose record was there from the start ([`Paykit::record_may_be_moved`]).
-        let mut from_the_start = std::collections::HashSet::new();
+        let mut manual_only = std::collections::HashMap::new();
         for (key, period) in &periods {
             paid_under.insert(*key, self.paid_under(period)?);
-            if !period.manual_only {
-                from_the_start.insert(*key);
-            }
+            manual_only.insert(*key, period.manual_only);
         }
         let mut periods = crate::periods::period_views(periods, record);
         for period in &mut periods {
@@ -2935,18 +3044,26 @@ impl Paykit {
             }
         }
         // The record of a recurring request that may have been moved puts each of its periods in
-        // doubt ([`Paykit::payment_may_be_moved`]); an old one-time request opened again over the
+        // doubt ([`Paykit::record_may_be_moved`]); an old one-time request opened again over the
         // place of one is itself in doubt (Paykit spec 6.1, "Not here").
         let may_be_moved = self
-            .record_may_be_moved(stored, None, !record.manual_only, Initiator::User)
+            .record_may_be_moved(
+                stored,
+                None,
+                held,
+                Some(record.manual_only),
+                Initiator::User,
+            )
             .await?;
         for period in periods.iter_mut().filter(|period| !period.paid) {
             let named = period.billing_period;
             let obligation = self.obligation(&payee, &hash, named.start_secs());
-            let view = self.app.claim_evidence(&obligation).await?.map(|e| e.view);
+            let kept = self.app.claim_evidence(&obligation).await?;
+            let view = kept.and_then(counted_view);
             let status = self.payment_status(&obligation, view, Some(stored), Some(named), reads);
             let status = Box::pin(status).await?;
             period.paid = status == Some(RequestStatus::Paid);
+            period.being_paid_here = status == Some(RequestStatus::BeingPaidHere);
             // An open attempt may still pay the period too, whichever own app made it.
             period.may_be_paid = matches!(
                 status,
@@ -2957,10 +3074,17 @@ impl Paykit {
                 )
             );
             if status.is_none() {
-                let here = from_the_start.contains(&period.record);
+                let held = self.app.shared_record(&period.record).await?;
+                let marked = manual_only.get(&period.record).copied();
                 period.may_be_paid = may_be_moved
                     || self
-                        .record_may_be_moved(stored, Some(named), here, Initiator::User)
+                        .record_may_be_moved(
+                            stored,
+                            Some(named),
+                            held.as_ref(),
+                            marked,
+                            Initiator::User,
+                        )
                         .await?;
             }
         }
@@ -3092,7 +3216,7 @@ impl Paykit {
     }
 
     /// Whether the highest service time verified is at or past `deadline`.
-    fn reached(&self, deadline: Option<u64>) -> bool {
+    pub(crate) fn reached(&self, deadline: Option<u64>) -> bool {
         deadline.is_some_and(|deadline| self.service_time().is_some_and(|t| deadline <= t))
     }
 
@@ -3149,34 +3273,78 @@ impl Paykit {
     /// now, or whose answer says nothing of the record now, the Dispatch's refusal for one it
     /// refused; never taken as the record unchanged.
     pub(crate) async fn fresh_request(&mut self, target: &ActivityTarget) -> Result<Fresh> {
-        Ok(self.fresh_request_stamped(target).await?.0)
-    }
-
-    /// [`Paykit::fresh_request`], with the stamp of the write the read shows current
-    /// ([`WriteStamp`]) when it is [`Fresh::Held`], for a check that reads the record again
-    /// and fails closed when the write changed ([`Paykit::automatic_handoff_held`]).
-    ///
-    /// # Errors
-    ///
-    /// As [`Paykit::fresh_request`].
-    pub(crate) async fn fresh_request_stamped(
-        &mut self,
-        target: &ActivityTarget,
-    ) -> Result<(Fresh, Option<WriteStamp>)> {
         let record = match self.app.read_record_fresh(&target.record_target()).await? {
             RecordRead::Fresh(record) => record,
-            RecordRead::Kept { reason, .. } => return Ok((fresh_kept(&reason)?, None)),
+            // The delete the app can't take yet, read as one it took is.
+            RecordRead::Kept {
+                record: Some(copy),
+                reason: KeptReason::Refused,
+            } if crate::history::is_over_a_delete(&copy) => return Ok(Fresh::Missing),
+            RecordRead::Kept { reason, .. } => return fresh_kept(&reason),
             // A read a later client names: nothing shows the Dispatch's write held now.
-            _ => return Ok((Fresh::Unreadable, None)),
+            _ => return Ok(Fresh::Unreadable),
         };
-        let stamp = WriteStamp::of(&record);
         Ok(match record.content {
             RecordContent::Value(_) => match self.held_activity(target).await? {
-                Some(record) => (Fresh::Held(Box::new(record)), Some(stamp)),
-                None => (Fresh::Unreadable, None),
+                Some(record) => Fresh::Held(Box::new(record)),
+                None => Fresh::Unreadable,
             },
-            _ => (Fresh::Unreadable, None),
+            _ => Fresh::Unreadable,
         })
+    }
+
+    /// The request record at `target` as the app holds it, with no read of the Dispatch, for a
+    /// payment's plan. [`Fresh::Held`] only while the value held is that of the write the app
+    /// last saw the Dispatch hold, so a condition on the record names the value's own write:
+    /// over a write the app refused or did not take, a delete, a record it found gone, or a
+    /// write taken from an upload, the value held shows nothing of the request now, and is
+    /// [`Fresh::Unreadable`].
+    pub(crate) async fn request_as_held(&self, target: &ActivityTarget) -> Result<Fresh> {
+        let key = self.activity_key(target)?;
+        let Some(held) = self.app.shared_record(&key).await? else {
+            return Ok(Fresh::Missing);
+        };
+        let own_write = Condition::RecordVersion {
+            key,
+            version: held.version,
+        };
+        if self.app.record_condition(&key).await? != own_write {
+            return Ok(Fresh::Unreadable);
+        }
+        Ok(self.request_in(target, &held))
+    }
+
+    /// The request record at `target` as the last read or write of it left the copy held, with
+    /// no read of the Dispatch, for the judgment of a handoff ([`Paykit::judge_handoff`]). As
+    /// [`Paykit::request_as_held`], but a write taken from an upload counts, which only a read
+    /// shows current. Never [`Fresh::Held`] over a write the app refused or did not take, a
+    /// record it found gone, or a delete.
+    pub(crate) async fn request_as_read(&self, target: &ActivityTarget) -> Result<Fresh> {
+        let key = self.activity_key(target)?;
+        let Some(held) = self.app.shared_record(&key).await? else {
+            return Ok(Fresh::Missing);
+        };
+        if self.record_gone(&key).await? {
+            return Ok(Fresh::Unreadable);
+        }
+        Ok(self.request_in(target, &held))
+    }
+
+    /// The request record `held` shows, unless it stands under a write the app refused or did
+    /// not take, or under a delete.
+    fn request_in(
+        &self,
+        target: &ActivityTarget,
+        held: &pubky_dispatch_client::app::SharedRecord,
+    ) -> Fresh {
+        let over_a_write = held.flagged || held.not_taken || held.different_write_at_held_version;
+        if over_a_write || crate::history::read_deleted(held) {
+            return Fresh::Unreadable;
+        }
+        match self.read_activity(target, Some(held)) {
+            Some(record) => Fresh::Held(Box::new(record)),
+            None => Fresh::Unreadable,
+        }
     }
 
     /// The refusal of an answer to a recurring request whose proposal expiry the highest
@@ -3221,9 +3389,11 @@ impl Paykit {
         Ok(reads.payments.insert(payments))
     }
 
-    /// [`Paykit::own_payments`], read now.
+    /// [`Paykit::own_payments`], read now. A list decides no payment, so an entry is only
+    /// looked at ([`crate::state::ListedEntry`]), finished ones for what they show paid, in
+    /// doubt and of which period; one still open is read in full.
     async fn read_own_payments(&self) -> Result<OwnPayments> {
-        let (journal, loose) = self.journal_and_loose_facts().await?;
+        let (journal, loose) = self.listed_and_loose_facts().await?;
         let mut paid = std::collections::HashSet::new();
         for (key, _) in self
             .local_scan::<crate::state::SettledObligation>(key::SETTLED_OBLIGATION)
@@ -3233,38 +3403,37 @@ impl Paykit {
             paid.insert(obligation.map_err(|_| PaykitError::corrupt())?);
         }
         let mut periods = std::collections::HashMap::<_, Vec<u64>>::new();
-        for (entry, _) in &journal {
-            let Some(period) = entry.period()? else {
-                continue;
-            };
-            if let Some(hash) = entry.request_hash()? {
-                let starts = periods.entry((entry.payee, hash)).or_default();
-                starts.push(period.start_secs());
+        for entry in &journal {
+            if let Some((request, period)) = entry.billing_period()? {
+                let starts = periods.entry((request.payee, request.request_hash));
+                starts.or_default().push(period.start_secs());
             }
         }
         let mut running = Vec::new();
-        let journaled = journal.iter().map(|(entry, facts)| (Some(entry), facts));
+        let journaled = journal.iter().map(|entry| (Some(entry), entry.facts()));
         for (entry, facts) in journaled.chain(loose.iter().map(|facts| (None, facts))) {
             // What is kept beside an entry is of its obligation: another there is a corrupt
             // store, never that one's payment.
             let of_seen = facts.paid_seen.map(|seen| seen.obligation);
             let of_running = facts.running_seen.map(|seen| seen.obligation);
             let mut kept = of_seen.into_iter().chain(of_running);
-            if entry.is_some_and(|e| kept.any(|obligation| obligation != e.obligation)) {
+            if entry.is_some_and(|e| kept.any(|obligation| obligation != *e.obligation())) {
                 return Err(PaykitError::corrupt());
             }
-            paid.extend(entry.filter(|e| e.shows_paid()).map(|e| e.obligation));
+            paid.extend(entry.filter(|e| e.shows_paid()).map(|e| *e.obligation()));
             let seen = facts.paid_seen.filter(|seen| seen.source.is_strong());
             paid.extend(seen.map(|seen| seen.obligation));
             if let Some(doubt) = facts.running_doubt() {
-                let finished = entry.is_some_and(|e| e.stage == crate::journal::Stage::Finished);
+                let finished = entry.is_some_and(crate::state::ListedEntry::finished);
                 let attempt = AttemptId::parse(&facts.attempt_id);
                 let attempt = attempt.map_err(|_| PaykitError::corrupt())?;
                 running.push((attempt.to_bytes(), doubt, finished));
             }
         }
-        let mut open: Vec<_> = journal.into_iter().map(|(entry, _)| entry).collect();
-        open.retain(crate::journal::JournalEntry::open);
+        let mut open = Vec::new();
+        for entry in journal.iter().filter(|entry| entry.open()) {
+            open.push(self.listed_in_full(entry).await?);
+        }
         Ok(OwnPayments {
             open,
             paid,
@@ -3326,11 +3495,8 @@ impl Paykit {
             return Ok(self.recurring_status(record, request));
         }
         let obligation = self.obligation(payee, hash, 0);
-        let view = self
-            .app
-            .claim_evidence(&obligation)
-            .await?
-            .map(|evidence| evidence.view);
+        let kept = self.app.claim_evidence(&obligation).await?;
+        let view = kept.and_then(counted_view);
         // A payment made counts, a cancellation it crossed included (Paykit spec 8.1).
         if view
             .as_ref()
@@ -3362,10 +3528,10 @@ impl Paykit {
         Ok(RequestStatus::Open)
     }
 
-    /// What the claim of `obligation`, as `view` shows it, and what this app keeps of its own
-    /// payments and of a provider loss say of its payment: made, being made, or maybe made.
-    /// `None` when nothing does. `request` is the payer's stored request, `period` its Billing
-    /// Period, if any.
+    /// What the claim of `obligation`, as `view` ([`counted_view`]) shows it, and what this app
+    /// keeps of its own payments, of the claims before it and of a provider loss say of its
+    /// payment: made, being made, or maybe made. `None` when nothing does. `request` is the
+    /// payer's stored request, `period` its Billing Period, if any.
     async fn payment_status(
         &self,
         obligation: &[u8; 32],
@@ -3396,31 +3562,8 @@ impl Paykit {
                         return Ok(Some(RequestStatus::BeingPaidHere));
                     }
                     // Another own app's attempt stays open once orphaned, until it is
-                    // reconciled: it may be paid, not being handled (Paykit spec 7.1, 7.3;
-                    // Dispatch wire 6.8). On the evidence paying refuses on: an open attempt
-                    // the kept view shows orphaned, whose owner the app's copy of
-                    // `identity.json` lists as removed, or whose orphan age has passed on the
-                    // highest service time verified, which the Dispatch has reached too. The
-                    // three clauses mirror the orphan rule of Dispatch spec 10.2 and Dispatch
-                    // wire 6.8 ("Orphaned"): owner not current, `now >= opened_at +
-                    // orphan_after`, or rebuilt from an upload, which only the view's flag
-                    // carries. The Dispatch's `Attempt::orphaned` encodes that rule, but on
-                    // the service's `Attempt` and a known `now`; the app holds an
-                    // `AttemptView` and may have verified no service time yet. The kept view
-                    // is rendered when the claim was last read, so neither a later removal nor
-                    // the passing age shows in its flag. An owner that copy doesn't list yet
-                    // may have just joined, and its attempt is still live.
-                    let doc = self.app.own_identity();
-                    let orphaned = view.attempts.iter().any(|a| {
-                        a.outcome == Outcome::Open
-                            && (a.orphaned
-                                || doc.lists_removed(&a.owner)
-                                || self.reached(Some(
-                                    a.opened_at
-                                        .saturating_add(a.orphan_after.saturating_mul(1000)),
-                                )))
-                    });
-                    return Ok(Some(if orphaned {
+                    // reconciled: it may be paid, not being handled (Paykit spec 7.1, 7.3).
+                    return Ok(Some(if self.orphaned_attempt(view) {
                         RequestStatus::MayBePaid
                     } else {
                         RequestStatus::BeingHandledByOtherWallet
@@ -3430,20 +3573,33 @@ impl Paykit {
                     // Another own app's `failed` attempt holds as the payment would (Paykit
                     // spec 7.1, 8.3): only its maker answers for it.
                     let me = self.app_id();
-                    let doubtful = self
-                        .app
-                        .claim_doubt(obligation)
-                        .await?
-                        .is_some_and(|d| d.doubtful())
-                        || view.attempts.iter().any(|a| {
-                            a.outcome == Outcome::Unknown
-                                || a.outcome == Outcome::Failed && a.owner != me
-                        });
+                    let doubtful = view.attempts.iter().any(|a| {
+                        a.outcome == Outcome::Unknown
+                            || a.outcome == Outcome::Failed && a.owner != me
+                    });
                     if doubtful {
                         return Ok(Some(RequestStatus::MayBePaid));
                     }
                 }
             }
+        }
+        // What the kept claims leave in doubt, one that is gone included: a payment asks the
+        // user about it (Paykit spec 7.1, 7.3; Dispatch spec 12.6). An attempt of a payment
+        // this app still has under way is no doubt: a new one is refused as in progress.
+        let doubt = self.app.claim_doubt(obligation).await?.unwrap_or_default();
+        if doubt.doubtful() {
+            let under_way = self.own_payments(reads).await?.open.iter().any(|entry| {
+                &entry.obligation == obligation
+                    && !entry.restored
+                    && entry
+                        .attempt()
+                        .is_ok_and(|id| doubt.orphaned.contains(&id.to_bytes()))
+            });
+            return Ok(Some(if under_way {
+                RequestStatus::BeingPaidHere
+            } else {
+                RequestStatus::MayBePaid
+            }));
         }
         // A restored attempt no claim shows open, as once its claim is gone, may have been paid
         // all the same (Paykit spec 7.2, 8.4).
@@ -3578,10 +3734,10 @@ impl Paykit {
     /// batch went, since the user asked to cancel, and when the store fails and can't tell
     /// whether it kept the batch: the request's view then shows which. After any other error
     /// the call changed nothing: an earlier call's cancellation still to be finished stays so.
-    /// A call made while the batch of an earlier one waits receives first, which sends that
-    /// batch and, if it is refused, makes the cancellation again with the earlier call's
-    /// reason: this call then answers [`Refusal::Cancelled`], or, while the batch still waits,
-    /// the error that names it.
+    /// A call made while the batch of an earlier one waits sends that batch first and, if it is
+    /// refused, makes the cancellation again with the earlier call's reason; it takes no
+    /// message that waits. This call then answers [`Refusal::Cancelled`], or, while the batch
+    /// still waits, the error that names it.
     ///
     /// # Errors
     ///
@@ -3605,28 +3761,35 @@ impl Paykit {
     }
 
     /// Before a cancellation of `request`: while the client keeps the batch of an earlier
-    /// call's, a receive sends it, and [`Paykit::finish_cancellations`] judges what became of
-    /// it, so no second batch is made beside it. Whatever else the receive meets isn't the
-    /// call's error: the request record decides.
+    /// call's, the batches kept go again, and one refused is judged on the request record read
+    /// again ([`Paykit::finish_cancellations`]), so no second batch is made beside it. It asks
+    /// the own Dispatch only, but for the delivery of a cancellation made again to its payee.
+    /// Whatever else it meets isn't the call's error: the request record decides.
     ///
     /// # Errors
     ///
     /// The error of a kept batch ([`PaykitError::kept_batch`]) while one still waits, the
-    /// earlier cancellation as it was; a store failure.
+    /// earlier cancellation as it was; as [`Paykit::records_known`]; a store failure.
     async fn finish_earlier_cancellation(&mut self, request: &RequestRef) -> Result<()> {
-        let record_key = self.activity_key(&request.record())?;
+        let target = request.record();
+        let record_key = self.activity_key(&target)?;
         if self.cancellation_batch(&record_key).await?.is_none() {
             return Ok(());
         }
-        // A receive also checks the senders of what it reads, so it can wait for the servers of
-        // people who have nothing to do with this cancellation.
-        let error = match on_heap(|| self.receive(None)).await {
-            Ok(summary) => {
-                self.remember_read(summary);
-                None
+        let mut met = on_heap(|| self.send_kept_batches()).await;
+        if self.cancellation_batch(&record_key).await?.is_none() {
+            // Applied, it took the user's cancellation with it.
+            let at = key::own_cancellation(&record_key);
+            if self.local_holds(&at).await? {
+                self.refresh_own()?;
+                self.records_known().await?;
+                // The copy held is the one the batch was refused over. Should this read fail,
+                // the next batch is refused over it too, or kept.
+                let _ = on_heap(|| self.fresh_request(&target)).await;
+                met = self.finish_cancellations(Some(request)).await;
             }
-            Err(error) => Some(error.of_an_earlier_step()),
-        };
+        }
+        let error = met.err().map(PaykitError::of_an_earlier_step);
         let Some(batch_id) = self.cancellation_batch(&record_key).await? else {
             return Ok(());
         };
@@ -3789,7 +3952,10 @@ impl Paykit {
     /// As [`Paykit::accept_subscription`]. A missing grant, a held request or terms that
     /// do not cover the request refuse automatic acceptance. So does a request that may be an
     /// old one sent again after a restore or a `missed` item ([`Refusal::NotAutomatic`]; Paykit
-    /// spec 7.2): the user may accept it by hand.
+    /// spec 7.2): the user may accept it by hand. While a message from the payee waits to be
+    /// judged, which may be their cancellation or `allowance_end`,
+    /// [`crate::NotNowReason::ReadAgain`], with nothing written: receive, then call again
+    /// (Paykit spec 8.1, "Messages not judged yet"; 8.2). The user may accept meanwhile.
     pub async fn accept_subscription_under_allowance(
         &mut self,
         request: &RequestRef,
@@ -3914,6 +4080,11 @@ impl Paykit {
             }
             if self.pause_at(&request_key).await?.blocks_automatic() {
                 return Err(crate::pay::AutomaticHold::Paused.refusal().into());
+            }
+            // An acceptance under an Allowance waits as a payment under it does (Paykit spec
+            // 8.2). Only a receive changes the answer, and none runs before the batch.
+            if let Some(refusal) = self.unjudged_message(&request.payee).await? {
+                return Err(refusal.into());
             }
             let conditions = self.app.record_condition(&request_key).await?;
             let reservation = on_heap(|| self.allowance_reservation(key, &request.payee)).await?;
@@ -4149,7 +4320,8 @@ enum OtherCredit {
     CantTell,
 }
 
-/// The request record the Dispatch holds, read again ([`Paykit::fresh_request`]).
+/// The request record the Dispatch holds, read again ([`Paykit::fresh_request`]), or as the
+/// app holds it ([`Paykit::request_as_held`], [`Paykit::request_as_read`]).
 pub(crate) enum Fresh {
     /// It is there, reads, is bound to its key and holds the request.
     Held(Box<ActivityRecord>),
@@ -4158,6 +4330,16 @@ pub(crate) enum Fresh {
     /// It doesn't read, isn't bound to its key, or holds another request; or the Dispatch's
     /// write was refused, or is no newer than the one held, so nothing read now shows it.
     Unreadable,
+}
+
+impl Fresh {
+    /// The record, when it is there and reads.
+    pub(crate) fn held(self) -> Option<ActivityRecord> {
+        match self {
+            Self::Held(record) => Some(*record),
+            Self::Missing | Self::Unreadable => None,
+        }
+    }
 }
 
 /// What a read that kept the earlier copy says of the request record now
@@ -4216,9 +4398,13 @@ fn payee_activity_not_accepted() -> PaykitError {
 /// The payee record of an occurrence that its settlement's mark names, as `read` shows it now.
 /// The occurrence is credited, so a read that doesn't show the record is never answered as a
 /// payment that credits nothing: one that says nothing of the record now is made again later,
-/// and a record the Dispatch no longer holds shows no receipt.
+/// one of a value sealed under a key the app doesn't hold yet waits for the key, and a record
+/// the Dispatch no longer holds shows no receipt.
 fn credited_record(read: RecordRead) -> Result<pubky_dispatch_client::app::SharedRecord> {
     let reason = match read {
+        RecordRead::Fresh(record) if crate::hold::awaits_key(&record.content) => {
+            return Err(crate::hold::value_awaits_key())
+        }
         RecordRead::Fresh(record) => return Ok(record),
         RecordRead::Kept { reason, .. } => reason,
         // A read a later client names.

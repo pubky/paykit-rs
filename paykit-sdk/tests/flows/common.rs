@@ -280,7 +280,7 @@ pub async fn share_keys(first: &mut Paykit, second: &Paykit) {
 /// scripted after it meets Paykit's own writes.
 pub async fn first_client_read(app: &mut Paykit) {
     app.app_mut().refresh_identity().await.unwrap();
-    app.app_mut().receive(None).await.unwrap();
+    app.app_mut().receive_and_look_up(None).await.unwrap();
     app.app_mut().flush_cursor().await.unwrap();
 }
 
@@ -400,6 +400,23 @@ pub async fn receive_message(wallet: &mut Paykit, msg_id: &str) {
         }
     }
     panic!("the accepted message {msg_id} did not reach its wallet");
+}
+
+/// `app` reads the `identity.json` of `peer` now, so its next read of the feed judges their
+/// messages by it. A read that has to look them up first goes over the feed twice.
+pub async fn look_up(app: &mut Paykit, peer: [u8; 32]) {
+    let app = app.app_mut();
+    if let Some(ask) = app.recipient_lookup(&peer).await.unwrap() {
+        let _ = app.take_recipient(ask.ask().await).await.unwrap();
+    }
+}
+
+/// One turn of a host's loop: a receive, then flushes until each queued message had its try,
+/// which send the Private Payment Lists the receive queued. Returns the receive's summary.
+pub async fn receive_and_send(app: &mut Paykit) -> paykit_sdk::ReceiveSummary {
+    let summary = app.receive(None).await.unwrap();
+    while app.flush().await.unwrap() {}
+    summary
 }
 
 pub const HOUR_MS: u64 = 3_600_000;
@@ -1880,7 +1897,7 @@ pub async fn send_request_again(w: &World, shop: &mut Paykit, request: &RequestR
 pub async fn restore_with_unknown_cursor(app: &mut Paykit) {
     // A wallet with many records lists them in its first reads, before it gets to the feed.
     for _ in 0..8 {
-        app.app_mut().receive(None).await.unwrap();
+        app.app_mut().receive_and_look_up(None).await.unwrap();
         app.app_mut().flush_cursor().await.unwrap();
         if app.app().restore_held_cursor().is_some() {
             break;

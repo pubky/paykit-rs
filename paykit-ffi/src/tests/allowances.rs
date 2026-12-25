@@ -1,6 +1,7 @@
 //! Allowance proposals, replies and local views (Paykit spec 8.3).
 
 use super::{
+    finish_sends,
     method::Account,
     refusal::categorized,
     signer,
@@ -75,7 +76,7 @@ fn invalid<T>(result: Result<T, WalletError>, expected: &str) {
 
 async fn receive(wallet: &NativeWallet) -> TestResult {
     for _ in 0..8 {
-        let report = wallet.receive().await?;
+        let report = wallet.receive_and_look_up().await?;
         if !report.more && report.records_unlisted.is_none() {
             return Ok(());
         }
@@ -83,7 +84,9 @@ async fn receive(wallet: &NativeWallet) -> TestResult {
     Err("wallet did not finish its record listing".into())
 }
 
-async fn receive_shop(shop: &mut Paykit) -> TestResult {
+/// The shop reads what the wallet sent.
+async fn receive_shop(wallet: &NativeWallet, shop: &mut Paykit) -> TestResult {
+    finish_sends(wallet).await?;
     for _ in 0..8 {
         let summary = Box::pin(shop.receive(None)).await?;
         if !summary.report.more && summary.records_unlisted.is_none() {
@@ -126,7 +129,7 @@ async fn parties(world: &World, root: &Path) -> TestResult<(Arc<NativeWallet>, P
     ))
     .await?;
     issuer.claim_delivered(&approval.request).await?;
-    Box::pin(receive_shop(&mut shop)).await?;
+    Box::pin(receive_shop(&wallet, &mut shop)).await?;
     shop.app_mut().allow_connect(&buyer).await?;
 
     // The shop redeems the wallet's invitation with its first request (Dispatch spec 7).
@@ -200,7 +203,7 @@ async fn proposals(world: &World) -> TestResult {
         };
         assert_eq!(only.record, sent.record);
         check_terms(only)?;
-        Box::pin(receive_shop(&mut shop)).await?;
+        Box::pin(receive_shop(&wallet, &mut shop)).await?;
         let other = shop
             .allowances()
             .await?
@@ -223,7 +226,7 @@ async fn proposals(world: &World) -> TestResult {
             "permanent",
             "not_found",
         )?;
-        Box::pin(receive_shop(&mut shop)).await?;
+        Box::pin(receive_shop(&wallet, &mut shop)).await?;
     }
     assert!(wallet.allowances().await?.entries.is_empty());
     wallet.shutdown().await?;
@@ -318,7 +321,7 @@ async fn accept_and_end(world: &World) -> TestResult {
             wallet.allowance(record.clone()).await?.status,
             AllowanceStatus::Accepted
         );
-        Box::pin(receive_shop(&mut shop)).await?;
+        Box::pin(receive_shop(&wallet, &mut shop)).await?;
         let peer = shop
             .allowances()
             .await?
@@ -346,7 +349,7 @@ async fn accept_and_end(world: &World) -> TestResult {
             wallet.allowance(record).await?.status,
             AllowanceStatus::Ended
         );
-        Box::pin(receive_shop(&mut shop)).await?;
+        Box::pin(receive_shop(&wallet, &mut shop)).await?;
         assert_eq!(
             shop.allowance(&peer.record).await?.status,
             sdk::AllowanceStatus::Ended
@@ -373,7 +376,7 @@ async fn reject_and_discard(world: &World) -> TestResult {
         "permanent",
         "not_found",
     )?;
-    Box::pin(receive_shop(&mut shop)).await?;
+    Box::pin(receive_shop(&wallet, &mut shop)).await?;
     assert!(shop.allowances().await?.is_empty());
 
     let proposal = Box::pin(incoming(&wallet, &mut shop, AllowanceRole::Allower)).await?;
@@ -390,7 +393,7 @@ async fn reject_and_discard(world: &World) -> TestResult {
     assert_eq!(wallet.allowance(record.clone()).await?.blocked, Some(true));
     wallet.discard_pending_allowance(record.clone()).await?;
     refused(wallet.allowance(record).await, "permanent", "not_found")?;
-    Box::pin(receive_shop(&mut shop)).await?;
+    Box::pin(receive_shop(&wallet, &mut shop)).await?;
     let offers = shop.allowances().await?;
     let [pending] = &offers[..] else {
         return Err("expected one unanswered proposal".into());

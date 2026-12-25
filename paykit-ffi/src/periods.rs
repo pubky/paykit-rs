@@ -407,6 +407,12 @@ impl From<paykit_sdk::SentMessage> for SentMessage {
     }
 }
 
+impl crate::senders::Sent for SentMessage {
+    fn message(&mut self) -> (&str, &mut MessageDelivery) {
+        (&self.msg_id, &mut self.delivery)
+    }
+}
+
 #[uniffi::export]
 impl NativeWallet {
     /// List recurring requests and their period records as of the last read. Receive brings
@@ -464,7 +470,7 @@ impl NativeWallet {
     ) -> Result<SentMessage, WalletError> {
         let record = fixed(record, "request record")?;
         let details = details.try_into()?;
-        self.with_wallet(move |app| {
+        self.send_with_wallet(move |app| {
             Box::pin(async move { Ok(app.send_period_details(&record, details).await?.into()) })
         })
         .await
@@ -480,7 +486,7 @@ impl NativeWallet {
     ) -> Result<SentMessage, WalletError> {
         let request = id.try_into()?;
         let options = options.map(TryInto::try_into).transpose()?;
-        self.once_looked_up(HistoryWork::before(request, None), move |app| {
+        self.send_once_looked_up(HistoryWork::before(request, None), move |app| {
             Box::pin(async move {
                 let sent = match options {
                     Some(options) => app.accept_subscription_with(&request, options).await?,
@@ -502,7 +508,7 @@ impl NativeWallet {
     ) -> Result<SentMessage, WalletError> {
         let request = id.try_into()?;
         let allowance = fixed(allowance, "allowance")?;
-        self.once_looked_up(HistoryWork::before(request, None), move |app| {
+        self.send_once_looked_up(HistoryWork::before(request, None), move |app| {
             Box::pin(async move {
                 Ok(app
                     .accept_subscription_under_allowance(&request, &allowance)

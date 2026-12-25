@@ -91,6 +91,7 @@ private suspend fun checkoutFromMain(directory: File) {
                 wallet.finishReceive()
                 val result = wallet.payRequest(sent, PaymentOptions(null, null, false, false, emptyList()))
                 val paid = (result.decision as PaymentDecision.Outcome).outcome as PaymentOutcome.Paid
+                while (wallet.flush()) Unit
                 val receipt = fixture.confirmPayment(sent)
                 wallet.finishReceive()
                 check(wallet.requestReceipts(sent).single().let { it.messageId == receipt && it.attemptId == paid.attemptId })

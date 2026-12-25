@@ -77,6 +77,7 @@ async fn crash_and_resume(fault: Fault) -> bool {
             .reload_wallet(Arc::clone(&store), wallet_id, PaykitConfig::default())
             .await;
         wallet.resume_payments().await.unwrap();
+        wallet.flush().await.unwrap();
         wallet.receive(None).await.unwrap();
         if wallet.request(&request).await.unwrap().status != RequestStatus::Paid {
             let again = wallet

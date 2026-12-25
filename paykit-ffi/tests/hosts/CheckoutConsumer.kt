@@ -187,6 +187,7 @@ private suspend fun restoreCheckout(
                 check(wallet.paymentOutcomes().contains(paid))
                 wallet.acknowledgePaymentOutcome(paid)
                 check(wallet.paymentOutcomes().none { it == paid })
+                while (wallet.flush()) Unit
                 val receipt = fixture.confirmPayment(original)
                 wallet.finishReceive()
                 val paidReceipt = wallet.requestReceipts(original).single()
@@ -399,6 +400,7 @@ private fun driveCheckout(recovery: CheckoutReview, restore: String? = null) = r
                             fixture.markDivergent(enrolled.appId, old.record)
                             payer = host.load(enrolled.appId)
                         }
+                        while (payer.flush()) Unit
                         val receipt = fixture.confirmPayment(request)
                         payer.finishReceive()
                         shown?.let { old ->

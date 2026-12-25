@@ -250,6 +250,36 @@ async fn test_certificate_renewal_paykit_refuses_holds_entries_and_refuses_calls
     assert_eq!(wallet.certificate_refused(), None);
 }
 
+/// Under a certificate Paykit refuses, a sender is looked up all the same: the message may be
+/// another protocol's of the app.
+#[tokio::test]
+async fn test_certificate_paykit_refuses_looks_senders_up_all_the_same() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let _shop = w.shop().await;
+    let me = wallet.app_id();
+    let old = wallet.app().cert().clone();
+    let refused = renew(&w, me, &refused_scopes(), 1_000);
+    wallet.receive(None).await.unwrap();
+    list(&w, me, &old, &refused);
+    wallet.receive(None).await.unwrap();
+    assert!(wallet.certificate_refused().is_some());
+    wallet.send_apart();
+    w.clock.advance_ms(pubky_dispatch_client::app::DOC_CACHE_MS);
+    request_to(&w, me);
+    let report = wallet.receive(None).await.unwrap().report;
+    assert_eq!(report.senders_awaited, 1);
+    let reads = w.homeserver.identity_reads(&w.bob_id());
+    crate::senders::finish_all(&mut wallet).await;
+    assert_eq!(w.homeserver.identity_reads(&w.bob_id()), reads + 1);
+    let report = wallet.receive(None).await.unwrap().report;
+    assert_eq!(report.senders_awaited, 0);
+    assert!(report
+        .events
+        .iter()
+        .any(|event| matches!(event, AppEvent::ProtocolDeferred { .. })));
+}
+
 #[tokio::test]
 async fn test_certificate_renewal_with_more_than_its_scopes_need_taken() {
     // What a later signer may add, a permission and a scope this version doesn't know, holds
@@ -2194,6 +2224,7 @@ async fn test_certificate_stored_entry_the_app_cant_keep_stays_for_the_host() {
         crate::common::draft("1", w.clock.now_ms()),
     )
     .await;
+    crate::common::look_up(&mut wallet, w.bob_id()).await;
     let first = wallet.app().cert().clone();
     let reduced = renew(&w, me, &AppScopes::new().contacts().build().unwrap(), 1_000);
     list(&w, me, &first, &reduced);
@@ -2204,8 +2235,8 @@ async fn test_certificate_stored_entry_the_app_cant_keep_stays_for_the_host() {
             code: pubky_dispatch_core::http::ErrorCode::PermissionMissing,
             current: serde_json::Value::Null,
         });
-    let _ = wallet.app_mut().receive(None).await;
-    let _ = wallet.app_mut().receive(None).await;
+    let _ = wallet.app_mut().receive_and_look_up(None).await;
+    let _ = wallet.app_mut().receive_and_look_up(None).await;
     assert_eq!(wallet.app().cert().hash(), reduced.hash());
     wallet.receive(None).await.unwrap();
     let events = wallet.app_mut().unacknowledged_events().await.unwrap();
@@ -3179,6 +3210,7 @@ async fn stored_entry_reported_under_a_refused_certificate(host_acks: bool) {
     let old = wallet.app().cert().clone();
     let refused = renew(&w, me, &refused_scopes(), 1_000);
     wallet.receive(None).await.unwrap();
+    crate::common::look_up(&mut wallet, w.bob_id()).await;
     let request = crate::common::request_from(
         &mut shop,
         w.alice_id(),

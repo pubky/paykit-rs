@@ -1,6 +1,7 @@
 //! Public Payment Endpoints (Paykit spec 4) and outbox delivery (Dispatch spec 11).
 
 use super::{
+    finish_sends,
     method::Account,
     payee::refused,
     refusal::categorized,
@@ -316,7 +317,7 @@ async fn restored_over_unverifiable_entry(
 /// reports more to read, so [`read_through`] would not end.
 async fn read_restored(world: &World, wallet: &NativeWallet) -> TestResult {
     for _ in 0..4 {
-        Box::pin(wallet.receive()).await?;
+        Box::pin(wallet.receive_and_look_up()).await?;
         world.advance_ms(1_000);
         if wallet
             .lend(async |app| app.app().restore_held_cursor().is_some())
@@ -374,7 +375,7 @@ fn endpoint_change(notice: &crate::WalletNotice) -> bool {
 /// `wallet` reads its feed to the end.
 async fn read_through(wallet: &NativeWallet) -> TestResult {
     for _ in 0..8 {
-        if !Box::pin(wallet.receive()).await?.more {
+        if !Box::pin(wallet.receive_and_look_up()).await?.more {
             return Ok(());
         }
     }
@@ -560,9 +561,10 @@ async fn cancel_received_request(
     .with_invite_code(invitation.code);
     let sent = Box::pin(seller.send_request(buyer, draft)).await?;
     let request = sent.request.ok_or("missing signed request")?;
-    while Box::pin(payer.receive()).await?.more {}
+    while Box::pin(payer.receive_and_look_up()).await?.more {}
     seller.app_mut().remove_reply(&buyer).await?;
     let msg_id = payer.cancel_request(request.into(), None).await?;
+    finish_sends(payer).await?;
     assert!(matches!(
         payer.message_delivery(msg_id.clone()).await?,
         Some(MessageDelivery::WaitingForAdmission { since_ms, tries })

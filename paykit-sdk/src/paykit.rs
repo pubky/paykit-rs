@@ -851,6 +851,8 @@ pub struct Paykit {
     /// The identity-wide notices this load has told the host of (`crate::notices`): each
     /// once per load while what it tells stands.
     pub(crate) identity_told: Vec<crate::NoticeKind>,
+    /// What the host sends apart from the calls ([`Paykit::send_apart`]).
+    pub(crate) senders: crate::senders::Senders,
     /// Whether a floor raise this app owes was tried and left unwritten
     /// ([`Paykit::settle_raise_waiting`]).
     pub(crate) raise_unwritten: bool,
@@ -866,11 +868,12 @@ pub struct Paykit {
     /// with no loss and a floor that is fine reads nothing more (Paykit wire 5.6, Rewriting the
     /// floor).
     pub(crate) floor_rewrite_due: bool,
-    /// Whether the continuity copy of what this app has seen of the floor may hold what a
-    /// read told it of a commit that never applied: set before every client read, cleared
-    /// once the read ends well or the copy started again from what the app keeps
-    /// ([`Paykit::start_floor_seen`]). A read that failed, or whose future was dropped,
-    /// leaves it set, and the next read starts the copy again first.
+    /// Whether the continuity copy of what this app has seen of the floor, and of the bound
+    /// of the `missed` items' hold, may hold what a read told it of a commit that never
+    /// applied: set before every client read, cleared once the read ends well or the copy
+    /// started again from what the app keeps ([`Paykit::start_floor_seen`]). A read that
+    /// failed, or whose future was dropped, leaves it set, and the next read starts the copy
+    /// again first.
     pub(crate) floor_seen_unsettled: bool,
     /// Whether the lists were read since this handle's last receive or flush began: a raise
     /// owed asks for no second read before the next one ([`Paykit::raise_owed`]).
@@ -900,10 +903,16 @@ pub struct Paykit {
     /// How many activity records this handle bound ([`Paykit::activity_binds`]).
     #[cfg(feature = "test-support")]
     pub(crate) activity_binds: std::sync::atomic::AtomicU64,
+    /// How many journal entries this handle checked in full ([`Paykit::journal_checks`]).
+    #[cfg(feature = "test-support")]
+    pub(crate) journal_checks: std::sync::atomic::AtomicU64,
     /// The certificates this handle verified (`crate::records::Certificates`): empty when it
     /// is built, at a load, a join or a restore, so each certificate is verified in full the
     /// first time this handle reads it.
     pub(crate) certificates: std::sync::Mutex<crate::records::Certificates>,
+    /// The journal entries this handle verified to show them ([`crate::state::ShownEntries`]):
+    /// empty when it is built, as the certificates are.
+    pub(crate) shown_entries: std::sync::Mutex<crate::state::ShownEntries>,
 }
 
 impl std::fmt::Debug for Paykit {
@@ -983,6 +992,7 @@ impl Paykit {
             held_change_untold: true,
             capability_snapshot: None,
             identity_told: Vec::new(),
+            senders: Default::default(),
             raise_unwritten: false,
             failed_renewals: BTreeMap::new(),
             offers_pruned_at: None,
@@ -998,7 +1008,10 @@ impl Paykit {
             raise_tried_at: std::sync::Mutex::new(None),
             #[cfg(feature = "test-support")]
             activity_binds: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "test-support")]
+            journal_checks: std::sync::atomic::AtomicU64::new(0),
             certificates: std::sync::Mutex::default(),
+            shown_entries: std::sync::Mutex::default(),
         };
         paykit.sync_continuity();
         paykit
@@ -1010,6 +1023,16 @@ impl Paykit {
     #[cfg(feature = "test-support")]
     pub fn activity_binds(&self) -> u64 {
         self.activity_binds
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How many journal entries this handle has read in full since it was built, outside a
+    /// receive step: each such read verifies the signatures of every message the entry keeps
+    /// (Paykit spec 7.2). For tests that guard that no action verifies the wallet's earlier
+    /// payments again.
+    #[cfg(feature = "test-support")]
+    pub fn journal_checks(&self) -> u64 {
+        self.journal_checks
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
@@ -1819,6 +1842,15 @@ impl Paykit {
     /// `resend_request`s received are answered and the re-sends the app needs are asked for
     /// (Paykit spec 9). `wait` is the long-poll wait in seconds.
     ///
+    /// A message whose sender's `identity.json` was not read in the last 10 minutes waits until
+    /// it is: this call reads it, and holds the wallet for as long as the slowest of those
+    /// Homeservers takes. For a host that sends apart ([`Paykit::send_apart`]) this call waits for
+    /// none of them, and the sender's [`crate::Sending`] reads it.
+    ///
+    /// A new version of a Private Payment List that is due, a renewal included, is signed,
+    /// recorded and queued here, and [`Paykit::flush`] sends it: a receive waits for no
+    /// counterparty that can't be reached to deliver one.
+    ///
     /// **Acknowledging duty events.** Once this call has returned, the host may acknowledge
     /// for Paykit the duty events up to the last one its summary's report shows, with
     /// [`App::ack_events_for`] under `"paykit"`, the name [`PaykitProtocol`] registers,
@@ -2003,7 +2035,16 @@ impl Paykit {
         self.sync_continuity();
         // Until this read shows the end of the feed, one that fails or is dropped included.
         self.feed_reads.at_end = false;
-        let received = Box::pin(self.app.receive(wait)).await;
+        // A host that sends apart looks the senders up in the same tasks. For any other this
+        // read does, while it holds the wallet, as its flush does for the recipients.
+        let received = if self.senders.apart {
+            Box::pin(self.app.receive(wait)).await
+        } else {
+            Box::pin(self.app.receive_and_look_up(wait)).await
+        };
+        if received.is_ok() {
+            self.note_senders_awaited();
+        }
         self.keep_removal_known();
         // A read that ends well committed every write `observe_record` told the continuity
         // copy of; one that fails may have told one its commit never applied, so the copy
@@ -2013,10 +2054,11 @@ impl Paykit {
             self.floor_seen_unsettled = false;
         }
         self.sync_continuity();
-        // A read that stopped before any page got no response to observe (Paykit spec 8.1).
+        // A read that stopped before any page got no response to observe, nor did one that judged
+        // the last page again (Paykit spec 8.1).
         if received
             .as_ref()
-            .is_ok_and(|r| !r.stopped || r.held_cursor.is_some())
+            .is_ok_and(|r| (!r.stopped || r.held_cursor.is_some()) && !r.page_kept)
         {
             self.observe_service_time();
         }
@@ -2060,8 +2102,9 @@ impl Paykit {
         if (self.own_record_read_owed || self.app.reconcile_mode())
             && self.read_to_feed_end(&report).await?
         {
-            self.feed_reads.at_end = true;
-            // Such a read took any newer record of the app's (Dispatch spec 4.2).
+            self.feed_reads.at_end = self.senders_all_asked();
+            // Such a read took any newer record of the app's (Dispatch spec 4.2), whoever's
+            // messages wait.
             self.own_record_read_owed = false;
         }
         // Taken from the read itself, before any later step of this receive can finish the
@@ -2295,7 +2338,7 @@ impl Paykit {
         // A certificate the read took, any other than the one the records were listed under,
         // a narrower one included: they are listed now, or stay unlisted for the next
         // receive or write (`Paykit::list_under_new_cert`).
-        let records_unlisted = on_heap(|| self.list_under_new_cert()).await?;
+        let (records_unlisted, mut listing) = on_heap(|| self.list_under_new_cert()).await?;
         // A `missed` item this read took waits for its read of the lists, whether or not its
         // raise can be written and whatever the app's scopes: it is made now, its records listed,
         // before any ask (Paykit wire 5.6, Raising).
@@ -2345,7 +2388,8 @@ impl Paykit {
         // A higher floor or a divergence the reads showed is kept (`crate::floor`). The
         // payer's records opened before this app held the block floor they fall under carry
         // `manual_only` from now on, unless the payer's side waits.
-        on_heap(|| self.keep_held_floor()).await?;
+        on_heap(|| self.update_listing(&mut listing)).await?;
+        on_heap(|| self.keep_held_floor_listed(Some(&listing))).await?;
         // The records opened in this read are checked against the floor as the read left it:
         // one opened while the floor needed rewriting counts as dated before it (Paykit wire
         // 5.6, Rewriting the floor). Then a floor that needs rewriting is written again; that
@@ -2381,7 +2425,8 @@ impl Paykit {
         // executor notices, and the consent list drops every Allowance seen ended, rejected or
         // conflicted (Paykit spec 8.3). After a `missed` item, every Allowance on it is to be confirmed
         // again, as after a restore. An executor notice's target goes once its notice has.
-        on_heap(|| self.place_allowance_stops()).await?;
+        on_heap(|| self.update_listing(&mut listing)).await?;
+        on_heap(|| self.place_allowance_stops(&listing)).await?;
         on_heap(|| self.send_owed_ends()).await?;
         on_heap(|| self.confirm_consents_again()).await?;
         on_heap(|| self.sweep_consents()).await?;
@@ -2400,12 +2445,14 @@ impl Paykit {
         // read's stops are placed, so a counterparty's stop it brought counts (Paykit spec
         // 7.2). The gate is the one predicate every decision goes through.
         let mut decided = (0, 0);
-        if on_heap(|| self.held_decisions_open(&report)).await? {
+        on_heap(|| self.update_listing(&mut listing)).await?;
+        if self.held_decisions_open(&report, &listing) {
             decided = on_heap(|| self.decide_held_messages(&report)).await?;
         }
         // Open records resolve re-send requests and locally held answers. After a restore,
         // signed records also identify outgoing messages whose outcome the host must check.
-        if on_heap(|| self.unlisted()).await?.is_none()
+        on_heap(|| self.update_listing(&mut listing)).await?;
+        if listing.unlisted(self.app.cert()).is_none()
             && on_heap(|| self.scope_keys_awaited()).await?.is_none()
         {
             on_heap(|| self.queue_restore_asks()).await?;
@@ -2451,12 +2498,24 @@ impl Paykit {
         }
     }
 
-    /// Try every queued message once (Dispatch spec 11).
+    /// Try queued messages, at most four a call and within the client's time budget (Dispatch
+    /// spec 11). This is what sends the Private Payment Lists a receive queued.
+    ///
+    /// Returns `true` while the client's pass over the outbox has messages left that it hasn't
+    /// tried ([`OutboxReport::more`](pubky_dispatch_client::app::OutboxReport::more)): call
+    /// again at once. Each pass tries every queued message once, so a host that calls while it
+    /// is `true` ends after one pass, also with messages still queued because their recipient
+    /// can't be reached. Those go with a later flush.
+    ///
+    /// For a host that sends apart ([`Paykit::send_apart`]) it asks no contact's Homeserver: a
+    /// message to a contact that has to be looked up first, or that has a [`crate::Sending`]
+    /// already, is left to [`Paykit::take_sendings`]. `false` then says that every other
+    /// message was tried; those left may still be on their way.
     ///
     /// # Errors
     ///
     /// The client's errors.
-    pub async fn flush(&mut self) -> Result<()> {
+    pub async fn flush(&mut self) -> Result<bool> {
         let _delivery = self.delivery_operation();
         self.lists_read_this_pass = false;
         // A flush is a pass of its own, with or without a read.
@@ -2478,11 +2537,11 @@ impl Paykit {
             let summary = on_heap(|| self.receive(None)).await?;
             self.remember_read(summary);
         }
-        self.send_outbox().await?;
+        let more = self.send_outbox().await?.more;
         // Flushing can settle a kept deletion. Its signed reply can leave only
         // once Paykit has verified the applied operation and its service result.
         on_heap(|| self.recover_pending_replies()).await?;
-        Ok(())
+        Ok(more)
     }
 }
 
@@ -2628,6 +2687,7 @@ mod tests {
         assert_send(&wallet.confirm_held_list(&held_list, confirmed));
         assert_send(&wallet.publish_list_to(key, std::collections::BTreeMap::new()));
         assert_send(&wallet.withdraw_list_from(key));
+        assert_send(&wallet.queue_list(crate::ListCall::Withdraw { recipient: key }));
         let unknown = crate::UnknownListDelivery {
             recipient: key,
             version: paykit_lib::ListVersion::new(1, 1).unwrap(),
@@ -2641,6 +2701,7 @@ mod tests {
         assert_send(&wallet.spam_count(&key));
         assert_send(&wallet.send_request(key, draft));
         assert_send(&wallet.message_delivery(""));
+        assert_send(&wallet.retry_delivery(""));
         assert_send(&wallet.payee_activity());
         assert_send(&wallet.verify_payment(&key));
         assert_send(&wallet.confirm_payment(&key));

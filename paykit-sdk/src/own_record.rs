@@ -1560,7 +1560,7 @@ mod gate_tests {
         // requests that can take a certificate, such as the lists refresh before a send, are
         // not checked here (`Paykit::held_change_settled_before_read`).
         const GATE: &str = "self.held_change_settled_before_read()";
-        const UNGATED: [&str; 3] = ["outbound.rs", "pay.rs", "reports.rs"];
+        const UNGATED: [&str; 4] = ["outbound.rs", "pay.rs", "reports.rs", "senders.rs"];
         const REACHES_DISPATCH: [&str; 4] = [
             ".refresh_own_identity(",
             "self.align_accepts()",
@@ -1571,6 +1571,7 @@ mod gate_tests {
         let mut after_gate = std::collections::BTreeSet::new();
         for (file, before) in calls_of(&[
             "self.app.receive(",
+            ".receive_and_look_up(",
             ".refresh_identity(",
             ".refresh_own_identity(",
             ".list_collection(",
@@ -1600,11 +1601,12 @@ mod gate_tests {
         let expected = std::collections::BTreeMap::from([
             ("hold.rs".to_owned(), 1),
             ("outbound.rs".to_owned(), 1),
-            ("paykit.rs".to_owned(), 2),
+            ("paykit.rs".to_owned(), 3),
             ("pay.rs".to_owned(), 1),
             ("publish.rs".to_owned(), 1),
             ("reports.rs".to_owned(), 2),
             ("restore_held.rs".to_owned(), 1),
+            ("senders.rs".to_owned(), 1),
         ]);
         assert_eq!(counts, expected);
     }

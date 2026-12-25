@@ -4,6 +4,7 @@ use super::{
     method::Account,
     periods::{receive, Wallets},
     refusal::categorized,
+    signer::serving,
     statement::reopen_faulty,
     swap::QID,
     wallet::{enrolled_payer, enrolled_wallet, host, run},
@@ -18,6 +19,7 @@ use pubky_dispatch_client::{
     store::Fault,
     transport::{BoxFuture, Request, Response, Transport, TransportError},
 };
+use pubky_dispatch_core::enc::pubky_id;
 use pubky_dispatch_harness::{Backend, World};
 use pubky_dispatch_signer::UserConfirmed;
 use std::{
@@ -85,7 +87,7 @@ async fn session_revoked_too(world: &World) -> TestResult {
         Box::pin(enrolled_payer(world, root.path(), account)).await?;
     let answers = Arc::new(AtomicBool::new(true));
     let mut wallet = restarted(&host, wallet, &answers).await?;
-    Box::pin(wallet.receive()).await?;
+    Box::pin(wallet.receive_and_look_up()).await?;
 
     // The signer removes the app, publishes that, and revokes the app's session with it. A
     // reader that needs the session hides the proof, however often the wallet reads, also
@@ -95,7 +97,7 @@ async fn session_revoked_too(world: &World) -> TestResult {
     answers.store(false, Ordering::SeqCst);
     for _ in 0..2 {
         for _ in 0..3 {
-            let read = Box::pin(wallet.receive()).await;
+            let read = Box::pin(wallet.receive_and_look_up()).await;
             told(read, "recovery", "dispatch_not_current");
         }
         wallet = restarted(&host, wallet, &answers).await?;
@@ -105,12 +107,13 @@ async fn session_revoked_too(world: &World) -> TestResult {
     // on every call does, also after a restart with no Homeserver at all.
     answers.store(true, Ordering::SeqCst);
     told(
-        Box::pin(wallet.receive()).await,
+        Box::pin(wallet.receive_and_look_up()).await,
         "needs_user",
         "app_removed",
     );
     // It stays the answer once the client itself is gone, as after a read of its own.
-    let client = Box::pin(wallet.lend(async |app| app.app_mut().receive(None).await)).await??;
+    let client =
+        Box::pin(wallet.lend(async |app| app.app_mut().receive_and_look_up(None).await)).await??;
     assert!(client.stopped);
     let gone = wallet
         .lend(async |app| app.app_mut().flush_cursor().await)
@@ -121,7 +124,7 @@ async fn session_revoked_too(world: &World) -> TestResult {
     );
     for _ in 0..2 {
         told(
-            Box::pin(wallet.receive()).await,
+            Box::pin(wallet.receive_and_look_up()).await,
             "needs_user",
             "app_removed",
         );
@@ -129,7 +132,7 @@ async fn session_revoked_too(world: &World) -> TestResult {
     answers.store(false, Ordering::SeqCst);
     wallet = restarted(&host, wallet, &answers).await?;
     told(
-        Box::pin(wallet.receive()).await,
+        Box::pin(wallet.receive_and_look_up()).await,
         "needs_user",
         "app_removed",
     );
@@ -163,7 +166,7 @@ async fn block_first(world: &World) -> TestResult {
     };
     let (_, wallet, id, mut signer) =
         Box::pin(enrolled_wallet(world, root.path(), account, scopes, None)).await?;
-    Box::pin(wallet.receive()).await?;
+    Box::pin(wallet.receive_and_look_up()).await?;
     let id = fixed(id, "app id")?;
     let peer = world.identity("blocked-peer")?.public();
     Box::pin(signer.revoke(id, None, UserConfirmed::shown_and_confirmed())).await?;
@@ -176,6 +179,65 @@ async fn block_first(world: &World) -> TestResult {
 fn test_removed_app_is_told_by_a_contact_change_before_any_receive() {
     run(Backend::Scripted, block_first);
     run(Backend::Service, block_first);
+}
+
+/// The reply grant of a queued swap request is the first thing the Dispatch refuses the app. The
+/// flush tells the removal and looks no other provider up, and the wallet signs nothing more.
+async fn flush_first(world: &World, looks_up_another: bool) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let scopes = WalletScopes {
+        pay: true,
+        swap: true,
+        ..Default::default()
+    };
+    let (host, wallet, id, mut signer) =
+        Box::pin(enrolled_wallet(world, root.path(), account, scopes, None)).await?;
+    Box::pin(receive(&wallet)).await?;
+    // The provider refuses the request, which waits on with its `identity.json` read.
+    serving(world, "provider").await?;
+    let provider = pubky_id(&world.identity("provider")?.public());
+    wallet.swap_request_status(provider, QID.into()).await?;
+    wallet.flush().await?;
+    let another = world.identity("another-provider")?.public();
+    if looks_up_another {
+        let another = pubky_id(&another);
+        wallet.swap_request_status(another, QID.into()).await?;
+    }
+    let app_id = fixed(id.clone(), "app id")?;
+    Box::pin(signer.revoke(app_id, None, UserConfirmed::shown_and_confirmed())).await?;
+
+    let flushed = wallet.flush().await;
+    assert_eq!(world.files().identity_reads(&another), 0);
+    told(flushed, "needs_user", "app_removed");
+    let sign = async |wallet: &NativeWallet| {
+        let fields = vec![vec![1]];
+        let signed = wallet.sign_statement("example/v1/link".into(), fields);
+        told(signed.await, "needs_user", "app_removed");
+    };
+    sign(&wallet).await;
+    wallet.shutdown().await?;
+    let wallet = host.load(id).await?;
+    sign(&wallet).await;
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_removed_app_is_told_by_a_flush_of_swap_requests() {
+    run(Backend::Scripted, async |world: &World| {
+        flush_first(world, false).await
+    });
+    run(Backend::Service, async |world: &World| {
+        flush_first(world, false).await
+    });
+}
+
+#[test]
+fn test_removed_app_looks_up_no_provider() {
+    run(Backend::Scripted, async |world: &World| {
+        flush_first(world, true).await
+    });
 }
 
 /// The wallet's way out, which counts what it sends and can be cut.
@@ -222,7 +284,7 @@ fn code<T>(result: Result<T, WalletError>) -> Option<String> {
 
 /// Every call here needs the approval, and a removed app is refused it as removed.
 async fn refuses_acting(wallet: &NativeWallet, peer: [u8; 32]) {
-    let provider = pubky_dispatch_core::enc::pubky_id(&peer);
+    let provider = pubky_id(&peer);
     let relay = || WalletPushRelay {
         origin: "https://relay.example".into(),
         platform: PushPlatform::Fcm,
@@ -254,6 +316,7 @@ async fn refuses_acting(wallet: &NativeWallet, peer: [u8; 32]) {
         finish_reconciliation(),
         finish_swap_reconciliation(),
         paused(),
+        account_loss(),
         swap_request_status(provider.clone(), QID.into()),
         swap_request_list(provider.clone(), None, None, true),
         swap_read_record(provider.clone(), QID.into()),
@@ -376,7 +439,7 @@ async fn mark_unknown(world: &World) -> TestResult {
     let (host, wallet, id, mut signer) =
         Box::pin(enrolled_wallet(world, root.path(), account, scopes, None)).await?;
     let (wallet, store) = reopen_faulty(&host, wallet, Fault::None).await?;
-    Box::pin(wallet.receive()).await?;
+    Box::pin(wallet.receive_and_look_up()).await?;
     let id = fixed(id, "app id")?;
     let peer = world.identity("blocked-peer")?.public();
     Box::pin(signer.revoke(id, None, UserConfirmed::shown_and_confirmed())).await?;
@@ -437,6 +500,7 @@ async fn payment_answers_removed(world: &World, payment: Payment) -> TestResult 
             }];
             let buyer = w.payer.identity().await?;
             w.seller.publish_list_to(buyer, list).await?;
+            while w.seller.flush().await? {}
             Box::pin(receive(&w.payer)).await?;
         }
         Payment::Request | Payment::UnderAllowance => {}
@@ -531,12 +595,12 @@ async fn tidies_up(world: &World) -> TestResult {
         Box::pin(enrolled_wallet(world, root.path(), account, scopes, None)).await?;
     Box::pin(receive(&wallet)).await?;
     let provider = world.identity("provider")?.public();
-    let provider = pubky_dispatch_core::enc::pubky_id(&provider);
+    let provider = pubky_id(&provider);
     let asked = wallet.swap_request_status(provider, QID.into()).await?;
     let id = fixed(id, "app id")?;
     Box::pin(signer.revoke(id, None, UserConfirmed::shown_and_confirmed())).await?;
     told(
-        Box::pin(wallet.receive()).await,
+        Box::pin(wallet.receive_and_look_up()).await,
         "needs_user",
         "app_removed",
     );
@@ -549,7 +613,8 @@ async fn tidies_up(world: &World) -> TestResult {
     assert!(settled);
 
     // The client is gone too and gives up no message. The request is let go all the same.
-    let client = Box::pin(wallet.lend(async |app| app.app_mut().receive(None).await)).await??;
+    let client =
+        Box::pin(wallet.lend(async |app| app.app_mut().receive_and_look_up(None).await)).await??;
     assert!(client.stopped);
     assert_eq!(wallet.swap_held().await?.len(), 1);
     wallet.swap_release(asked.hash).await?;

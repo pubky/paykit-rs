@@ -7,6 +7,7 @@
 //! retains outstanding originals from both stores and requires a fresh sharing choice.
 
 pub(crate) mod answers;
+mod due;
 pub(crate) mod history;
 pub(crate) mod offers;
 pub(crate) mod waiting;
@@ -30,7 +31,7 @@ use pubky_dispatch_core::ident::Policy;
 use pubky_dispatch_core::ops::Condition;
 use pubky_dispatch_core::records::DAY_MS as DAY;
 
-use crate::error::{PaykitError, Refusal, Result};
+use crate::error::{Refusal, Result};
 use crate::state::{self, key, PublicationIds, PublicationKey, Tx};
 use crate::Paykit;
 use pubky_dispatch_core::enc::random_bytes;
@@ -243,24 +244,18 @@ pub(crate) struct ListRecipient {
     withdraw: bool,
     answers: answers::Answers,
     await_repeat_time: bool,
-    #[serde(deserialize_with = "Option::deserialize")]
-    restored_generation: Option<(u64, u64)>,
     /// The Payment Endpoints the host chose for this counterparty's list: nonempty exactly
     /// while it is chosen, and erased by a withdrawal (Paykit spec 8.4, "Publishing").
     endpoints: ChosenEndpoints,
 }
 
 impl ListRecipient {
-    pub(crate) fn check(&self) -> Result<()> {
-        if self.restored_generation.is_some_and(|(generation, _)| {
-            !(2..=pubky_dispatch_core::json::MAX_INT).contains(&generation)
-        }) || self.chosen == self.endpoints.is_empty()
-            || (self.chosen && self.withdraw)
-        {
+    pub(crate) fn check(&self, binder: &state::Binder<'_>) -> Result<()> {
+        if self.chosen == self.endpoints.is_empty() || (self.chosen && self.withdraw) {
             return Err(crate::PaykitError::corrupt());
         }
         self.endpoints()?;
-        self.answers.check()
+        self.answers.check(&self.recipient, binder)
     }
 
     /// The revision of the list this counterparty is owed, derived from its endpoints on
@@ -301,8 +296,7 @@ impl ListRecipient {
         if let Some(previous) = previous {
             next.answers = previous.answers;
             next.await_repeat_time = previous.await_repeat_time;
-            next.restored_generation = previous.restored_generation;
-            next.answers.clear_hints();
+            next.answers.clear_requests();
         }
         Ok(next)
     }
@@ -322,7 +316,6 @@ impl ListRecipient {
             withdraw: !chosen,
             answers: answers::Answers::default(),
             await_repeat_time: false,
-            restored_generation: None,
             endpoints,
         })
     }
@@ -331,7 +324,15 @@ impl ListRecipient {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ListReservation {
-    answer: answers::RequestsAnswered,
+    /// The requests it answers once it arrives, by the hash of their messages.
+    answers: Vec<[u8; 32]>,
+    /// The version the counterparty's word was about, while only that word brought this one:
+    /// a further one waits until a payment to a single-use endpoint of either shows (Paykit
+    /// spec 8.4, "Answering a list request").
+    #[serde(deserialize_with = "Option::deserialize")]
+    word: Option<ListVersion>,
+    /// Whether the payment method confirmed a payment to a single-use endpoint of this list.
+    paid: bool,
     expires: u64,
     pub(crate) publisher: [u8; 16],
     predecessors: Payable,
@@ -341,8 +342,6 @@ pub(crate) struct ListReservation {
     confirmed: bool,
     #[serde(deserialize_with = "Option::deserialize")]
     withdrawal: Option<Withdrawal>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    missing: Option<answers::MissingAnswers>,
     pub(crate) recipient: [u8; 32],
     choice: [u8; 16],
     #[serde(deserialize_with = "Option::deserialize")]
@@ -364,14 +363,15 @@ impl ListReservation {
             || self.revision.is_none() && self.single_use
             || self.confirmed && self.delivery != FirstDelivery::Unknown
             || self.withdrawal.is_some_and(|w| w.first > w.issued)
+            // The word is about a version signed before this one.
+            || self.word.is_some_and(|word| word >= version)
+            // A withdrawal offers nothing to pay: nothing waits on it or is paid from it.
+            || self.revision.is_none() && (self.word.is_some() || self.paid)
         {
             return Err(crate::PaykitError::corrupt());
         }
-        if let Some(missing) = self.missing {
-            missing.check(version)?;
-        }
         pubky_dispatch_core::json::check_uuid_v4(&self.id)?;
-        self.answer.check()
+        Ok(())
     }
 
     fn original(&self) -> PublicationKey {
@@ -483,6 +483,9 @@ impl RestoredPublications {
                 std::cmp::Ordering::Equal => {
                     held.predecessors = held.predecessors.union(issue.predecessors);
                     held.delivery = held.delivery.with(issue.delivery);
+                    // A payment either side saw to show stays shown.
+                    held.paid |= issue.paid;
+                    held.word = held.word.and(issue.word);
                     if issue.withdrawal.is_none() {
                         held.withdrawal = None;
                     }
@@ -709,28 +712,41 @@ fn bound_publication(
     Ok(publication)
 }
 
-/// What brings a counterparty its list, which decides what a failed try to deliver it says.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PublishedBy {
-    /// A call of the host.
-    Host,
-    /// A pass over the lists, such as a receive's.
-    Pass,
-    /// The renewal of a list that is due.
-    Renewal,
+/// A call that shares a Private Payment List or ends the sharing, for [`Paykit::queue_list`].
+#[derive(Debug)]
+pub enum ListCall {
+    /// [`Paykit::publish_list_to`].
+    Publish {
+        /// The counterparty.
+        recipient: [u8; 32],
+        /// The Payment Endpoints of its list.
+        endpoints: BTreeMap<PaymentEndpointIdentifier, ListEndpoint>,
+    },
+    /// [`Paykit::withdraw_list_from`].
+    Withdraw {
+        /// The counterparty.
+        recipient: [u8; 32],
+    },
+    /// [`Paykit::send_list_again`].
+    SendAgain {
+        /// The list the user was shown.
+        shown: UnknownListDelivery,
+        /// The user confirmed another version.
+        confirmed: UserConfirmed,
+    },
 }
 
-impl PublishedBy {
-    /// Whether it returns `error` of a try to deliver a list that stays queued. That is no
-    /// failure of the host's call. A pass over the lists returns the store's failure and an
-    /// alarm, and a renewal every failure, so its turn comes behind the others'.
-    fn reports(self, error: &PaykitError) -> bool {
-        match self {
-            Self::Host => false,
-            Self::Pass => crate::hold::local_failure(error),
-            Self::Renewal => true,
-        }
-    }
+/// What brings a counterparty its list, which decides whether it is tried at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PublishedBy {
+    /// A call of the host, which tries to deliver the list at once.
+    Host,
+    /// A receive's pass over the lists, or [`Paykit::queue_list`]. It only queues them for the
+    /// next flush: a try reads the counterparty's `identity.json`, so it would wait for each
+    /// one that can't be reached.
+    Pass,
+    /// The renewal of a list that is due, in the same pass and queued the same way.
+    Renewal,
 }
 
 impl Paykit {
@@ -877,10 +893,11 @@ impl Paykit {
     /// does work already owed to it, such as delivering a queued list or answering a list
     /// request.
     ///
-    /// Once less than half of the list's 30 days is left, a receive sends the counterparty a
-    /// newer version with the same endpoints, at most 20 such renewals in one receive, and
-    /// none while sends to it are held or the list's delivery is unknown (Paykit wire 4.13,
-    /// Renewal). A list with a single-use endpoint is never renewed this way.
+    /// Once less than half of the list's 30 days is left, a receive queues for the counterparty
+    /// a newer version with the same endpoints, which the next [`Paykit::flush`] sends. It
+    /// queues at most 20 such renewals in one receive, and none while sends to the counterparty
+    /// are held or the list's delivery is unknown (Paykit wire 4.13, Renewal). A list with a
+    /// single-use endpoint is never renewed this way.
     ///
     /// While another copy of the app (the same App ID) reserved the counterparty's newest
     /// version, this one neither renews its list nor answers its list requests, and the same
@@ -903,8 +920,8 @@ impl Paykit {
     /// counterparty already chosen is kept and goes at a later receive, and a first share,
     /// to a counterparty not chosen, stores nothing: the host calls again once sharing is
     /// allowed. Once the set is stored, a failure of its publication leaves it stored, and a
-    /// later receive delivers it. Once its list is queued, a failed try to deliver it is no
-    /// failure of the call.
+    /// later receive queues it. This call tries at once to deliver its list; once that is
+    /// queued, a failed try is no failure of the call, and [`Paykit::flush`] tries it again.
     ///
     /// # Errors
     ///
@@ -930,6 +947,36 @@ impl Paykit {
         &mut self,
         recipient: [u8; 32],
         endpoints: BTreeMap<PaymentEndpointIdentifier, ListEndpoint>,
+    ) -> Result<()> {
+        self.choose_list(recipient, endpoints, PublishedBy::Host)
+            .await
+    }
+
+    /// Make `call` without a try to deliver its list, which reads the counterparty's
+    /// `identity.json` and takes seconds when that can't be reached: the choice is stored, and
+    /// the list signed, recorded and queued. The next [`Paykit::flush`] sends it. Everything
+    /// else is as in `call`'s own method.
+    ///
+    /// # Errors
+    ///
+    /// Those of `call`'s own method.
+    pub async fn queue_list(&mut self, call: ListCall) -> Result<()> {
+        let by = PublishedBy::Pass;
+        match call {
+            ListCall::Publish {
+                recipient,
+                endpoints,
+            } => self.choose_list(recipient, endpoints, by).await,
+            ListCall::Withdraw { recipient } => self.withdraw_list(recipient, by).await,
+            ListCall::SendAgain { shown, .. } => self.confirm_list(&shown, by).await,
+        }
+    }
+
+    async fn choose_list(
+        &mut self,
+        recipient: [u8; 32],
+        endpoints: BTreeMap<PaymentEndpointIdentifier, ListEndpoint>,
+        by: PublishedBy,
     ) -> Result<()> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
@@ -975,7 +1022,7 @@ impl Paykit {
                 chosen
             }
         };
-        Box::pin(self.publish_recipient(choice, None, PublishedBy::Host)).await?;
+        Box::pin(self.publish_recipient(choice, None, by)).await?;
         self.refuse_unknown_list(&recipient).await
     }
 
@@ -1023,6 +1070,10 @@ impl Paykit {
     /// unresolved, or while a confirmed list can't be published yet. A store or client
     /// failure.
     pub async fn withdraw_list_from(&mut self, recipient: [u8; 32]) -> Result<()> {
+        self.withdraw_list(recipient, PublishedBy::Host).await
+    }
+
+    async fn withdraw_list(&mut self, recipient: [u8; 32], by: PublishedBy) -> Result<()> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
         self.first_read_before_writing().await?;
@@ -1038,10 +1089,10 @@ impl Paykit {
             self.unknown_issue(&mut prior).await?;
             let left = ListRecipient::choose(Some(prior), recipient, BTreeMap::new())?;
             self.local_put(&at, &left).await?;
-            Box::pin(self.publish_recipient(left, None, PublishedBy::Host)).await?;
+            Box::pin(self.publish_recipient(left, None, by)).await?;
             return Ok(());
         }
-        Box::pin(self.publish_recipient(prior, None, PublishedBy::Host)).await?;
+        Box::pin(self.publish_recipient(prior, None, by)).await?;
         self.refuse_unknown_list(&recipient).await
     }
 
@@ -1086,6 +1137,10 @@ impl Paykit {
         shown: &UnknownListDelivery,
         _confirmed: UserConfirmed,
     ) -> Result<()> {
+        self.confirm_list(shown, PublishedBy::Host).await
+    }
+
+    async fn confirm_list(&mut self, shown: &UnknownListDelivery, by: PublishedBy) -> Result<()> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
         self.first_read_before_writing().await?;
@@ -1113,7 +1168,7 @@ impl Paykit {
         // Kept first: an unresolved earlier publication answers "not now", and a later
         // call or receive sends the confirmed version.
         self.resolve_publications(&shown.recipient).await?;
-        Box::pin(self.publish_recipient(recipient, None, PublishedBy::Host)).await?;
+        Box::pin(self.publish_recipient(recipient, None, by)).await?;
         self.refuse_unknown_list(&shown.recipient).await
     }
 
@@ -1155,6 +1210,9 @@ impl Paykit {
         Ok(waiting)
     }
 
+    /// A receive's pass over the lists: bring each counterparty whose list is due
+    /// ([`due::ListDue`]) what it is owed, then renew those due for it. A list with nothing
+    /// due costs no store call of its own.
     pub(crate) async fn tend_private_lists(
         &mut self,
         report: Option<&ReceiveReport>,
@@ -1188,10 +1246,7 @@ impl Paykit {
             }
         }
         let mut due = Vec::new();
-        for (_, recipient) in self
-            .local_scan::<ListRecipient>(key::LIST_RECIPIENTS)
-            .await?
-        {
+        for recipient in self.due_lists().await? {
             match Box::pin(self.publish_recipient(recipient, report, PublishedBy::Pass)).await {
                 Ok(Some(renewal)) => due.push(renewal),
                 Err(error) if crate::hold::local_failure(&error) => return Err(error),
@@ -1313,15 +1368,21 @@ impl Paykit {
         // An equal readable counter can outlive an undecided batch.
         self.resolve_publications(&recipient.recipient).await?;
         let mut prior = self.local_get::<ListReservation>(&at).await?;
+        if let Some(prior) = prior.as_mut() {
+            Box::pin(self.ask_of_list_payments(&mut recipient, prior)).await?;
+        }
         let mut reason = IssueFor::Change;
         if let Some(prior) = prior.as_ref() {
             let same_choice = prior.choice == recipient.choice;
             let same_list = same_choice && prior.revision == revision;
             // A raw receive can settle the conditional publication before Paykit resumes. One
             // whose delivery ended isn't tried: what is owed in its place is decided below.
+            // Nor is one known to have arrived, unless it is being sent again.
             if same_list
                 && prior.delivery == FirstDelivery::Open
-                && !self.try_open_list(&prior.id, by).await?
+                && (recipient.answers.first(prior).is_none() || recipient.answers.owes_repeat())
+                && by == PublishedBy::Host
+                && !self.try_open_list(&prior.id).await?
             {
                 return Ok(None);
             }
@@ -1354,7 +1415,9 @@ impl Paykit {
                     }
                     reason = IssueFor::RetryWithdrawal;
                 } else {
-                    let local = ListVersion::new(prior.generation, prior.counter)?;
+                    let Some(now) = self.service_time() else {
+                        return Ok(None);
+                    };
                     // No request gets a newer version of a set with a single-use endpoint, so
                     // only one that the signed version answers is looked at (Paykit spec 8.4,
                     // "Reusable and single-use endpoints").
@@ -1362,15 +1425,12 @@ impl Paykit {
                     let requests = if newer {
                         recipient.answers.has_requests()
                     } else {
-                        recipient.answers.repeats(local)
+                        recipient.answers.repeats(prior, now)?
                     };
                     // A version the client gave up never blocks an answer: the newest can't
                     // go again, and the answer reconciles it (Paykit spec 8.4, 9).
                     let given_up = prior.delivery != FirstDelivery::Open;
                     let unanswered = accepted.is_none() && (!requests || !given_up);
-                    let Some(now) = self.service_time() else {
-                        return Ok(None);
-                    };
                     // A set with a single-use endpoint isn't renewed, and takes no place
                     // among a receive's renewals: the host sets its next one.
                     let renewal = (newer
@@ -1384,13 +1444,7 @@ impl Paykit {
                     let reply = if unanswered {
                         answers::Reply::Wait
                     } else {
-                        let missing = if requests {
-                            self.earlier_list_answers(&recipient, prior.missing, now)
-                                .await?
-                        } else {
-                            prior.missing
-                        };
-                        recipient.answers.decision(now, local, missing, newer)
+                        recipient.answers.decision(prior, now, newer)?
                     };
                     match reply {
                         answers::Reply::Newer => reason = IssueFor::Answer,
@@ -1468,31 +1522,31 @@ impl Paykit {
             self.local_put(&key::list_recipient(&recipient.recipient), &recipient)
                 .await?;
         }
-        // The list is recorded and queued: the next flush makes a try that failed, and the
-        // next look at the list sees its acceptance.
-        match self.try_new_list(&mut recipient, &issue).await {
-            Err(error) if by.reports(&error) => Err(error),
-            _ => Ok(None),
+        // The list is recorded and queued: a try that failed is no failure of the host's call.
+        // The next flush makes it, and the next look at the list sees its acceptance.
+        if by == PublishedBy::Host {
+            let _ = self.try_new_list(&mut recipient, &issue).await;
         }
+        Ok(None)
     }
 
     /// Try now to deliver `msg_id`, an earlier list or withdrawal whose delivery isn't known
     /// to have ended, and return whether the try could be made. One that couldn't is no
     /// failure of the call only while the client shows the message still queued, so that the
     /// next flush tries it: otherwise nothing would send it, and the call says so.
-    async fn try_open_list(&mut self, msg_id: &str, by: PublishedBy) -> Result<bool> {
+    async fn try_open_list(&mut self, msg_id: &str) -> Result<bool> {
         let Err(error) = self.send_message(msg_id).await else {
             return Ok(true);
         };
-        let error = error.into();
         let queued = matches!(
             self.app.delivery(msg_id).await,
             Ok(Some(Delivery::Queued { .. }))
         );
-        if by.reports(&error) || !queued {
-            return Err(error);
+        if queued {
+            Ok(false)
+        } else {
+            Err(error.into())
         }
-        Ok(false)
     }
 
     /// Try now to deliver `issue`, just recorded and queued, and note its acceptance.
@@ -1655,13 +1709,10 @@ impl Paykit {
             // A repeat after the backup advances no permanent counter. This covering read
             // supplies the upper bound on the missing hour independently of fresh issues.
             choice.answers.bound_repeat(now);
-            choice.restored_generation = (generation > 1).then_some((generation, now));
             choice.await_repeat_time = false;
             self.local_put(&key::list_recipient(&recipient), choice)
                 .await?;
         }
-        let missing =
-            answers::MissingAnswers::after(previous, generation, counter, now, accepted.is_some())?;
         let version = ListVersion::new(generation, counter + 1)?;
         let list = PrivatePaymentList {
             version,
@@ -1697,16 +1748,20 @@ impl Paykit {
             .await?;
         let at = key::list_reservation(&recipient);
         // The host's next set in place of a single-use one answers what the counterparty
-        // asked or paid since, and counts within the same daily bound (Paykit spec 8.4,
-        // "Answering a list request").
-        let answers = reason == IssueFor::Answer
-            || match previous.filter(|prior| prior.single_use) {
-                Some(prior) => choice.answers.asked_since(prior)?,
-                None => false,
-            };
+        // asked, as an answer the app signs does (Paykit spec 8.4, "Answering a list request").
+        // A withdrawal offers nothing to pay, so no version waits on it.
+        let word = match previous {
+            Some(prior)
+                if revision.is_some() && (reason == IssueFor::Answer || prior.single_use) =>
+            {
+                choice.answers.word_after(prior, now)?
+            }
+            _ => None,
+        };
         let reservation = ListReservation {
-            answer: choice.answers.answer(answers),
-            missing,
+            answers: choice.answers.requests(),
+            word,
+            paid: false,
             expires: list.expires_at,
             publisher,
             predecessors,
@@ -1810,6 +1865,7 @@ mod tests {
 
     fn record(publication: &ListPublicationRecord, writer: [u8; 16]) -> SharedRecord {
         SharedRecord {
+            deleted: false,
             key: [4; 32],
             collection: COLLECTION.into(),
             policy: target(
@@ -1827,7 +1883,7 @@ mod tests {
             doubtful: false,
             flagged: false,
             not_taken: false,
-            deleted: false,
+            may_be_deleted: false,
             different_write_at_held_version: false,
             divergent: false,
         }
@@ -2053,29 +2109,93 @@ mod tests {
 
     #[test]
     fn test_publication_recipient_endpoints_match_its_choice() {
+        let binder = state::Binder::unblinded([8; 32]);
         let chosen =
             ListRecipient::new([2; 32], set("btc-lightning-bolt12", "lno1first", false)).unwrap();
-        assert!(chosen.check().is_ok() && chosen.chosen && chosen.revision().is_some());
+        assert!(chosen.check(&binder).is_ok() && chosen.chosen && chosen.revision().is_some());
         let withdrawn = ListRecipient::choose(Some(chosen), [2; 32], BTreeMap::new()).unwrap();
-        assert!(withdrawn.check().is_ok() && !withdrawn.chosen && withdrawn.endpoints.is_empty());
-        assert!(ListRecipient::restored([2; 32]).unwrap().check().is_ok());
+        assert!(
+            withdrawn.check(&binder).is_ok() && !withdrawn.chosen && withdrawn.endpoints.is_empty()
+        );
+        assert!(ListRecipient::restored([2; 32])
+            .unwrap()
+            .check(&binder)
+            .is_ok());
         // A stored choice that disagrees with its endpoints, either way, is corrupt.
         let mut empty = ListRecipient::restored([2; 32]).unwrap();
         empty.chosen = true;
-        assert!(empty.check().is_err());
+        assert!(empty.check(&binder).is_err());
         let mut unchosen =
             ListRecipient::new([2; 32], set("btc-lightning-bolt12", "lno1first", false)).unwrap();
         unchosen.chosen = false;
-        assert!(unchosen.check().is_err());
+        assert!(unchosen.check(&binder).is_err());
         // A chosen counterparty is owed its list, never also a withdrawal.
         let mut both =
             ListRecipient::new([2; 32], set("btc-lightning-bolt12", "lno1first", false)).unwrap();
         both.withdraw = true;
-        assert!(both.check().is_err());
+        assert!(both.check(&binder).is_err());
         let mut malformed = ListRecipient::new([2; 32], set("bad/id", "lno1first", false)).unwrap();
-        assert!(malformed.check().is_err());
+        assert!(malformed.check(&binder).is_err());
         malformed.endpoints = set("btc-lightning-bolt12", "", false);
-        assert!(malformed.check().is_err());
+        assert!(malformed.check(&binder).is_err());
+    }
+
+    #[test]
+    fn test_publication_word_is_about_an_earlier_list_and_never_on_a_withdrawal() {
+        let word = |generation, counter| Some(ListVersion::new(generation, counter).unwrap());
+        // Version {1, 2}, a withdrawal.
+        let withdrawal = || super::withdrawal::tests::issue(Payable::Until(0));
+        assert!(withdrawal().check().is_ok());
+        let mut waiting = withdrawal();
+        waiting.word = word(1, 1);
+        assert!(waiting.check().is_err());
+        let mut paid = withdrawal();
+        paid.paid = true;
+        assert!(paid.check().is_err());
+
+        let list = |generation, about| {
+            let mut list = withdrawal();
+            (list.revision, list.withdrawal) = (Some([8; 16]), None);
+            (list.generation, list.word, list.paid) = (generation, about, true);
+            list.check().is_ok()
+        };
+        assert!(list(1, word(1, 1)));
+        // An earlier generation's version, whatever its counter.
+        assert!(list(2, word(1, 9)));
+        assert!(!list(1, word(1, 2)));
+        assert!(!list(1, word(1, 3)));
+        assert!(!list(1, word(2, 1)));
+    }
+
+    #[test]
+    fn test_publication_restore_keeps_a_payment_either_side_saw() {
+        let binder = state::Binder::unblinded([8; 32]);
+        let list = |word: Option<u64>, paid| {
+            let mut list = super::withdrawal::tests::issue(Payable::Until(0));
+            (list.revision, list.withdrawal) = (Some([8; 16]), None);
+            list.word = word.map(|counter| ListVersion::new(1, counter).unwrap());
+            list.paid = paid;
+            list
+        };
+        let at = key::list_reservation(&list(None, false).recipient);
+        let both = |sides: [&ListReservation; 2]| {
+            let mut restored = RestoredPublications::default();
+            for side in sides {
+                let stored = state::encode(side).unwrap();
+                restored.applied(at.as_bytes(), &stored, &binder).unwrap();
+            }
+            let floor = restored.floors.into_values().next().unwrap();
+            (floor.word.is_some(), floor.paid)
+        };
+        let before = list(Some(1), false);
+        assert_eq!(both([&before, &before]), (true, false));
+        for (after, kept) in [
+            (list(None, false), (false, false)),
+            (list(Some(1), true), (true, true)),
+        ] {
+            assert_eq!(both([&before, &after]), kept);
+            assert_eq!(both([&after, &before]), kept);
+        }
     }
 
     #[test]
@@ -2084,8 +2204,9 @@ mod tests {
         let at = key::list_reservation(&issued.recipient);
         let binder = state::Binder::unblinded([8; 32]);
         let issue = |counter, hash| ListReservation {
-            answer: Default::default(),
-            missing: None,
+            answers: Vec::new(),
+            word: None,
+            paid: false,
             expires: 1000,
             publisher: issued.publisher,
             predecessors: Payable::Until(0),

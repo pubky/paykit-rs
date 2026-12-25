@@ -1,6 +1,7 @@
 //! The payee's requests and receipts through the bindings (Paykit spec 6, 8.1, 9).
 
 use super::{
+    finish_sends,
     method::{Account, PayerQuestion},
     refusal::categorized,
     signer,
@@ -397,7 +398,7 @@ async fn requests_and_receipts(world: &World) -> TestResult {
         "retry_later",
         "records_not_listed",
     )?;
-    while wallet.receive().await?.more {}
+    while wallet.receive_and_look_up().await?.more {}
     let mut issuer = Box::pin(signer::serving(world, "shop")).await?;
     let mut payer = Box::pin(join(
         world,
@@ -467,7 +468,7 @@ async fn requests_and_receipts(world: &World) -> TestResult {
         .await
         .outcome?;
     assert!(matches!(outcome, sdk::PayOutcome::Paid { .. }));
-    while wallet.receive().await?.more {}
+    while wallet.receive_and_look_up().await?.more {}
     let row = activity(&wallet, &request).await?;
     assert_eq!(row.status, PayeeStatus::ProofReceived);
     assert_eq!(row.attempt_id, Some(outcome.attempt_id().to_text()));
@@ -495,6 +496,7 @@ async fn requests_and_receipts(world: &World) -> TestResult {
             .as_deref(),
         Some(receipt_id.as_str())
     );
+    finish_sends(&wallet).await?;
     Box::pin(receive(&mut payer)).await?;
     let received = payer.receipts(sdk::ReceiptsOf::Request(request)).await?;
     let [receipt] = received.as_slice() else {
@@ -521,6 +523,7 @@ async fn requests_and_receipts(world: &World) -> TestResult {
         )
         .await?;
     check_uuid_v4(&resend)?;
+    finish_sends(&wallet).await?;
     assert!(matches!(
         wallet.message_delivery(resend).await?,
         Some(MessageDelivery::Accepted { .. })
@@ -600,7 +603,7 @@ async fn cancellations(world: &World) -> TestResult {
     Box::pin(receive(&mut payer)).await?;
     let peer = payer.identity();
     Box::pin(payer.allow_connect(&world.identity("buyer")?.public())).await?;
-    while wallet.receive().await?.more {}
+    while wallet.receive_and_look_up().await?.more {}
     wallet.allow_connect(peer.into()).await?;
     let sent = wallet.send_request(peer.into(), draft()).await?;
     let request: RequestRef = sent.request.ok_or("missing request")?.try_into()?;
@@ -618,6 +621,7 @@ async fn cancellations(world: &World) -> TestResult {
         "permanent",
         "cancelled",
     )?;
+    finish_sends(&wallet).await?;
     Box::pin(receive(&mut payer)).await?;
     assert!(payer
         .requests()
@@ -663,7 +667,7 @@ async fn cancellations(world: &World) -> TestResult {
         .await
         .outcome?;
     assert!(matches!(paid, sdk::PayOutcome::Paid { .. }));
-    while wallet.receive().await?.more {}
+    while wallet.receive_and_look_up().await?.more {}
     let subscribed = activity(&wallet, &recurring).await?;
     assert_eq!(subscribed.status, PayeeStatus::Accepted);
     let [held] = subscribed.periods.as_slice() else {
@@ -740,7 +744,7 @@ async fn unrequested_sale(
     .await?;
     Box::pin(receive(&mut payer)).await?;
     Box::pin(payer.allow_connect(&world.identity("buyer")?.public())).await?;
-    while wallet.receive().await?.more {}
+    while wallet.receive_and_look_up().await?.more {}
     let peer = payer.identity();
     wallet.allow_connect(peer.into()).await?;
     let list = vec![PrivateListEndpoint {
@@ -749,21 +753,68 @@ async fn unrequested_sale(
         single_use: false,
     }];
     wallet.publish_list_to(peer.into(), list).await?;
+    while wallet.flush().await? {}
     Box::pin(receive(&mut payer)).await?;
     Ok((wallet, payer))
 }
 
-/// Pay the wallet of [`unrequested_sale`] `value` without a request.
-async fn pay_unrequested(world: &World, payer: &mut Paykit, value: &str) -> TestResult {
+/// A payment of `value` to the wallet of [`unrequested_sale`] without a request.
+fn unrequested(world: &World, value: &str) -> Result<sdk::UnrequestedPayment, Box<dyn Error>> {
     let payee = world.identity("buyer")?.public();
     let amount = paykit_lib::PaymentAmount {
         asset: paykit_lib::Asset::new("btc")?,
         value: paykit_lib::Decimal::new(value)?,
     };
-    let payment = sdk::UnrequestedPayment::new(payee, amount);
+    Ok(sdk::UnrequestedPayment::new(payee, amount))
+}
+
+/// Pay the wallet of [`unrequested_sale`] `value` without a request.
+async fn pay_unrequested(world: &World, payer: &mut Paykit, value: &str) -> TestResult {
+    let payment = unrequested(world, value)?;
     let paid = Box::pin(payer.pay_without_request(payment)).await.outcome?;
     assert!(matches!(paid, sdk::PayOutcome::Paid { .. }));
     Ok(())
+}
+
+/// A contact whose list the wallet withdrew before it blocked the contact, or removed its
+/// reply grant, gets the withdrawal with the next flush and can't pay the old list any more
+/// (Paykit spec 8.4, "Withdrawing a list").
+async fn withdrawn_then_shut_out(world: &World, blocked: bool) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let (wallet, mut payer) = Box::pin(unrequested_sale(world, root.path(), &account)).await?;
+    Box::pin(pay_unrequested(world, &mut payer, "0.001")).await?;
+    let peer = Vec::from(payer.identity());
+    wallet.withdraw_list_from(peer.clone()).await?;
+    if blocked {
+        wallet.block(peer).await?;
+    } else {
+        wallet.remove_reply(peer).await?;
+    }
+    while wallet.flush().await? {}
+    Box::pin(receive(&mut payer)).await?;
+    let payment = unrequested(world, "0.002")?;
+    let refused = Box::pin(payer.pay_without_request(payment)).await.outcome;
+    assert!(
+        matches!(
+            &refused,
+            Err(sdk::PaykitError::Refused(sdk::Refusal::NoDestination(_)))
+        ),
+        "{refused:?}"
+    );
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_payee_withdrawal_goes_to_a_contact_shut_out_since() {
+    for blocked in [true, false] {
+        for backend in [Backend::Scripted, Backend::Service] {
+            run(backend, async move |world: &World| {
+                withdrawn_then_shut_out(world, blocked).await
+            });
+        }
+    }
 }
 
 /// The host's method states who paid (Paykit spec 8.4, "Who paid"). While its answer fails or
@@ -780,23 +831,26 @@ async fn stated_payers(world: &World) -> TestResult {
 
     // The answer throws: not now.
     Box::pin(pay_unrequested(world, &mut payer, "0.001")).await?;
-    while wallet.receive().await?.more {}
+    while wallet.receive_and_look_up().await?.more {}
     assert!(wallet.payee_activity().await?.entries.is_empty());
     assert!(asked() > 0);
     // The answer never comes: the wallet stops waiting at the lookup limit, and asks later.
     // The guard only turns a missing limit into a failure.
     account.stall_payer_answer.store(true, Ordering::SeqCst);
     let before = asked();
-    tokio::time::timeout(crate::runtime::HOST_CALL_LIMIT * 3, wallet.receive())
-        .await
-        .map_err(|_| "a stalled answer about the payer was not cut off")??;
+    tokio::time::timeout(
+        crate::runtime::HOST_CALL_LIMIT * 3,
+        wallet.receive_and_look_up(),
+    )
+    .await
+    .map_err(|_| "a stalled answer about the payer was not cut off")??;
     assert!(asked() > before);
     assert!(wallet.payee_activity().await?.entries.is_empty());
     account.stall_payer_answer.store(false, Ordering::SeqCst);
 
     // The sender paid: the payment is listed under it, and credited.
     *account.payer_answer.lock().unwrap() = Some(true);
-    while wallet.receive().await?.more {}
+    while wallet.receive_and_look_up().await?.more {}
     let sales = wallet.payee_activity().await?.entries;
     let [sale] = sales.as_slice() else {
         return Err("missing the payment without a request".into());
@@ -812,6 +866,7 @@ async fn stated_payers(world: &World) -> TestResult {
         .confirm_payment(sale.record.clone(), Some(details))
         .await?
         .ok_or("missing the receipt of the payment without a request")?;
+    finish_sends(&wallet).await?;
     Box::pin(receive(&mut payer)).await?;
     let received = payer.receipts(sdk::ReceiptsOf::All).await?;
     let [credit] = received.as_slice() else {
@@ -828,11 +883,11 @@ async fn stated_payers(world: &World) -> TestResult {
     *account.payer_answer.lock().unwrap() = Some(false);
     let before = asked();
     Box::pin(pay_unrequested(world, &mut payer, "0.002")).await?;
-    while wallet.receive().await?.more {}
+    while wallet.receive_and_look_up().await?.more {}
     let after = asked();
     assert!(after > before);
     *account.payer_answer.lock().unwrap() = Some(true);
-    while wallet.receive().await?.more {}
+    while wallet.receive_and_look_up().await?.more {}
     assert_eq!(asked(), after);
     assert_eq!(wallet.payee_activity().await?.entries.len(), 1);
 
@@ -872,20 +927,20 @@ async fn blocked_sender_who_did_not_pay(world: &World) -> TestResult {
     let peer: Vec<u8> = payer.identity().into();
     let asked = || account.payers_asked.lock().unwrap().len();
     Box::pin(pay_unrequested(world, &mut payer, "0.001")).await?;
-    while wallet.receive().await?.more {}
+    while wallet.receive_and_look_up().await?.more {}
     assert!(asked() > 0);
     wallet.block(peer.clone()).await?;
-    while wallet.receive().await?.more {}
+    while wallet.receive_and_look_up().await?.more {}
 
     *account.payer_answer.lock().unwrap() = Some(false);
     let before = asked();
-    while wallet.receive().await?.more {}
+    while wallet.receive_and_look_up().await?.more {}
     assert!(asked() > before);
 
     *account.payer_answer.lock().unwrap() = Some(true);
     let before = asked();
     wallet.unblock(peer).await?;
-    while wallet.receive().await?.more {}
+    while wallet.receive_and_look_up().await?.more {}
     assert_eq!(asked(), before);
     assert!(wallet.payee_activity().await?.entries.is_empty());
     assert!(wallet.notices().await?.is_empty());
@@ -907,7 +962,7 @@ async fn unstated_payers(world: &World) -> TestResult {
     *account.payer_answer.lock().unwrap() = Some(true);
     let (wallet, mut payer) = Box::pin(unrequested_sale(world, root.path(), &account)).await?;
     Box::pin(pay_unrequested(world, &mut payer, "0.001")).await?;
-    while wallet.receive().await?.more {}
+    while wallet.receive_and_look_up().await?.more {}
     assert!(wallet.payee_activity().await?.entries.is_empty());
     assert!(account.payers_asked.lock().unwrap().is_empty());
     assert_eq!(*account.checked_for.lock().unwrap(), None);
@@ -1007,7 +1062,7 @@ async fn left_out(world: &World) -> TestResult {
         "retry_later",
         "records_not_listed",
     )?;
-    while wallet.receive().await?.more {}
+    while wallet.receive_and_look_up().await?.more {}
     let peer = world.identity("shop")?.public();
     let kept: RequestRef = wallet
         .send_request(peer.into(), draft())

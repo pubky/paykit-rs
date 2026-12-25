@@ -199,6 +199,7 @@ async fn test_restore_held_flush_decides_what_another_calls_first_read_left_held
     }
     wallet.reject_request(&request, None).await.unwrap();
     wallet.flush().await.unwrap();
+    crate::common::look_up(&mut shop, w.alice_id()).await;
     Box::pin(shop.allow_connect(&w.alice_id())).await.unwrap();
     assert!(held(&shop, &stop).await);
     Box::pin(shop.flush()).await.unwrap();
@@ -572,7 +573,7 @@ async fn test_restore_held_permanent_allowance_end_reaches_counterparty() {
     contacts.app_mut().undeny(&w.alice_id()).await.unwrap();
     w.clock.advance_ms(paykit_sdk::LISTS_REFRESH_MS);
     shop.receive(None).await.unwrap();
-    shop.flush_message_in_delivery(&stop).await.unwrap();
+    shop.retry_delivery(&stop).await.unwrap();
     receive_message(&mut wallet, &stop).await;
     assert_eq!(
         wallet.allowance(&mine).await.unwrap().status,
@@ -696,7 +697,7 @@ fn paid_proof(outcome: PayOutcome) -> (AttemptId, String) {
 }
 
 /// Alice pays bob's request; the backup carries the finished payment's queued proof.
-async fn carried_proof(
+pub(super) async fn carried_proof(
     w: &World,
 ) -> (
     Paykit,
@@ -1220,7 +1221,9 @@ async fn test_restore_held_expiry_runs_when_the_receive_returns_early() {
     let old = wallet.app().cert().clone();
     let scopes = crate::certificate::refused(AppScopes::new().pay().build().unwrap());
     let refused = crate::certificate::renew(&w, me, &scopes, 1_000);
-    Box::pin(wallet.app_mut().receive(None)).await.unwrap();
+    Box::pin(wallet.app_mut().receive_and_look_up(None))
+        .await
+        .unwrap();
     crate::certificate::list(&w, me, &old, &refused);
     wallet.app_mut().refresh_identity().await.unwrap();
     assert_eq!(wallet.app().cert().hash(), refused.hash());
@@ -2229,7 +2232,7 @@ async fn test_restore_held_waits_for_a_listing_the_client_owes() {
         })
     };
     earlier_page();
-    wallet.app_mut().receive(None).await.unwrap();
+    wallet.app_mut().receive_and_look_up(None).await.unwrap();
     assert!(wallet.app().listing_owed().await.unwrap());
     assert!(held(&wallet, &stop).await);
     earlier_page();
@@ -2590,7 +2593,7 @@ async fn test_restore_held_direct_client_read_does_not_open_paykit_decisions() {
     let mut wallet = Box::pin(restore(&w, &w.alice, store(), &backup)).await;
     wallet.app_mut().refresh_identity().await.unwrap();
     for _ in 0..8 {
-        let direct = wallet.app_mut().receive(None).await.unwrap();
+        let direct = wallet.app_mut().receive_and_look_up(None).await.unwrap();
         if direct.held_cursor.is_some() {
             break;
         }
@@ -2653,7 +2656,7 @@ async fn test_restore_held_expiry_leaves_a_wallet_stop_typed() {
 async fn read_restored_client(app: &mut Paykit) {
     app.app_mut().refresh_identity().await.unwrap();
     for _ in 0..8 {
-        let read = app.app_mut().receive(None).await.unwrap();
+        let read = app.app_mut().receive_and_look_up(None).await.unwrap();
         assert!(!read.stopped);
         if !read.more && !app.app().listing_owed().await.unwrap() {
             assert!(app.app().restore_held_cursor().is_some());
@@ -3154,7 +3157,9 @@ async fn test_restore_held_allowance_end_waits_for_its_proposal_unplaced_while_t
     let key = pending.key;
     // The Dispatch read keeps the competing proposal before Paykit can place it.
     w.deliver(&w.bob, "shop", &w.alice, &targets, competing.plaintext());
-    Box::pin(wallet.app_mut().receive(None)).await.unwrap();
+    Box::pin(wallet.app_mut().receive_and_look_up(None))
+        .await
+        .unwrap();
     let target = allowances::allowances_target(&w.bob_id(), &id);
     let reply = paykit_lib::bodies::AllowanceReply {
         allowance_id: id,
@@ -3219,6 +3224,16 @@ async fn shop_on(w: &World, storage: Arc<dyn StateStore>) -> Paykit {
 // outbound.rs:157 calls carried_lists_owed before the outbox can expire an unheld list.
 #[tokio::test]
 async fn test_restore_held_unheld_carried_list_owes_its_withdrawal_before_flush() {
+    Box::pin(expired_carried_list(false)).await;
+}
+
+#[tokio::test]
+async fn test_retry_delivery_records_an_expiring_carried_lists_withdrawal() {
+    Box::pin(expired_carried_list(true)).await;
+}
+
+/// A list a restore carried unheld expires at a flush, or at one try of it.
+async fn expired_carried_list(by_retry: bool) {
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let storage = store();
@@ -3246,7 +3261,11 @@ async fn test_restore_held_unheld_carried_list_owes_its_withdrawal_before_flush(
         .is_none());
 
     w.clock.advance_ms(SENT_RETENTION_MS + 1);
-    shop.flush().await.unwrap();
+    if by_retry {
+        assert!(shop.retry_delivery(&original).await.unwrap().is_none());
+    } else {
+        shop.flush().await.unwrap();
+    }
     assert!(shop.message_delivery(&original).await.unwrap().is_none());
     unknown(&mut shop, &original).await;
     assert!(shop

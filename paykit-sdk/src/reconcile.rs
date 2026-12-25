@@ -41,8 +41,8 @@ use paykit_lib::periods::{BillingPeriod, PeriodRef};
 use paykit_lib::records::{ActivityRecord, ActivitySide, DestinationSource, RecordBinding};
 use paykit_lib::{AttemptId, Body};
 use pubky_dispatch_client::app::{
-    claim_conflict, AppError, ClaimOp, ObligationDeadline, OpBatch, RecordContent,
-    Refusal as ClientRefusal, UserConfirmed,
+    claim_conflict, AppError, ClaimOp, ObligationDeadline, OpBatch, Refusal as ClientRefusal,
+    UserConfirmed,
 };
 use pubky_dispatch_core::claims::{Basis, ClaimStatus, Outcome};
 use pubky_dispatch_core::http::ErrorCode;
@@ -322,7 +322,9 @@ impl Paykit {
     /// journal's payments, resolve the own open attempts the payment method's history can,
     /// and report what stays doubtful. An own attempt the journal lacks that was marked `failed`
     /// has its proof sent too, once the method's own answer to its handoff says it was paid
-    /// ([`crate::Rail::handoff_answer`]). The app stays in reconcile mode until
+    /// ([`crate::Rail::handoff_answer`]). Of the messages queued it sends only those of these
+    /// payments, as [`Paykit::resume_payments`]; the re-send requests after a restore go with
+    /// the next [`Paykit::receive`]. The app stays in reconcile mode until
     /// [`Paykit::finish_reconcile`] ends it.
     ///
     /// # Errors
@@ -356,14 +358,13 @@ impl Paykit {
         }
         on_heap(|| self.repair_settlement_buckets()).await?;
         // After a restore, the counterparties of the open requests the records now show are
-        // asked to re-send from the backup's cursor time, once (`hold.rs`, Paykit spec 7.2);
-        // what isn't sent now goes at the next receive. The hold read here also supplies the
-        // restore provenance below.
+        // asked to re-send from the backup's cursor time, once (`hold.rs`, Paykit spec 7.2).
+        // Only queued: the next receive sends them, so the reconciliation waits for none of
+        // these counterparties. The hold read here also supplies the restore provenance below.
         let restore_hold = self.local_get::<RestoreHold>(key::RESTORE_HOLD).await?;
         if restore_hold.as_ref().is_some_and(RestoreHold::asks_due) {
             on_heap(|| self.queue_restore_asks()).await?;
         }
-        let _ = Box::pin(self.send_asks(&mut None)).await;
         let payer_pass = self.holds("paykit_pay");
         let _ = self.resume_payments().await?;
         let mut report = ReconcileReport {
@@ -1015,9 +1016,13 @@ impl Paykit {
         attempt: &AttemptId,
     ) -> Result<bool> {
         let entry = self.journal_entry_on(attempt, obligation).await?;
-        let target = self
+        // A `done` that goes without its record is conditioned on none.
+        let Some(target) = self
             .done_target(obligation, attempt, entry.as_ref())
-            .await?;
+            .await?
+        else {
+            return Ok(false);
+        };
         let Some(record) = self.held_activity(&target).await? else {
             return Ok(false);
         };
@@ -1166,10 +1171,10 @@ impl Paykit {
         // scope key refuses the call before anything is released: the acceptance goes only
         // with a `done` that can be written now.
         let done_target = match resolution {
-            Resolution::Done => Some(
+            Resolution::Done => {
                 self.done_target(obligation, &attempt, entry.as_ref())
-                    .await?,
-            ),
+                    .await?
+            }
             _ => None,
         };
         if resolution == Resolution::Done && basis == Basis::Owner {
@@ -1326,7 +1331,10 @@ impl Paykit {
 
     /// The payer's activity record a user's `done` without a proof updates
     /// ([`Paykit::done_record`]): the record of `obligation`, from the journal entry, the
-    /// attempt of a payment without a request, or the request records this app holds.
+    /// attempt of a payment without a request, or the request records this app holds. `None`
+    /// for one that was moved, or may have been ([`Paykit::payment_record_moved`]): the `done`
+    /// then goes without it, as a payment's outcome does (Paykit spec 6.1, "A late message or
+    /// payment").
     ///
     /// # Errors
     ///
@@ -1338,10 +1346,8 @@ impl Paykit {
         obligation: &[u8; 32],
         attempt: &AttemptId,
         entry: Option<&JournalEntry>,
-    ) -> Result<ActivityTarget> {
+    ) -> Result<Option<ActivityTarget>> {
         let own = self.identity();
-        let held =
-            |why: &str| -> crate::error::PaykitError { Refusal::RecordHeld(why.into()).into() };
         let natural = match entry {
             Some(entry) => Some(entry.natural_key.clone()),
             None if *obligation == self.payment_obligation(attempt) => {
@@ -1356,28 +1362,34 @@ impl Paykit {
             }
         };
         let Some(natural) = natural else {
-            return Err(held("no payer record names the obligation"));
+            if self.payer_records_moved().await? {
+                return Ok(None);
+            }
+            return Err(Refusal::RecordHeld("no payer record names the obligation".into()).into());
         };
         let target = ActivityTarget::payer(natural);
         let key = self.activity_key(&target)?;
+        let held = self.activity_write_base(&key).await?;
         if self
-            .activity_write_base(&key)
+            .payment_record_moved(entry, &target, held.as_ref())
             .await?
-            .is_some_and(|r| crate::hold::awaits_key(&r.content))
         {
+            return Ok(None);
+        }
+        if held.is_some_and(|r| crate::hold::awaits_key(&r.content)) {
             return Err(crate::hold::value_awaits_key());
         }
         // A user's `done` by hand on a record paused after a view showed it divergent waits
         // for the user's confirmation of that record first (Paykit spec 6).
         Box::pin(self.refuse_while_paused(&[key])).await?;
-        Ok(target)
+        Ok(Some(target))
     }
 
     /// The payer's activity record's update for a user's `done` without a proof (Paykit spec
     /// 7.2 step 3, as [`Paykit::resolve_attempt`] says) at `target` ([`Paykit::done_target`]):
     /// with the journaled acceptance placed and `status` `paid`, built on the version held, so
-    /// `done` and the update are applied together or not at all. An absent or deleted record
-    /// is rebuilt from `entry`; one that doesn't read, with no copy this app trusts, or one
+    /// `done` and the update are applied together or not at all. An absent record that wasn't
+    /// moved is rebuilt from `entry`; one that doesn't read, with no copy this app trusts, or one
     /// that can't be rebuilt, holds. A Billing Period also needs its signed proof:
     /// the period's status and its manual-only mark cannot show payment after claim expiry.
     async fn done_record(
@@ -1390,13 +1402,8 @@ impl Paykit {
             |why: &str| -> crate::error::PaykitError { Refusal::RecordHeld(why.into()).into() };
         let key = self.activity_key(target)?;
         let current = self.activity_write_base(&key).await?;
-        let read = match current.as_ref().map(|r| &r.content) {
-            Some(RecordContent::Deleted)
-                if entry.is_some_and(|entry| entry.billing_period.is_some()) =>
-            {
-                return Err(crate::requests::payment_history_lost().into())
-            }
-            None | Some(RecordContent::Deleted) => None,
+        let read = match current.as_ref() {
+            None => None,
             Some(_) => match self.read_activity(target, current.as_ref()) {
                 Some(record) => Some(record),
                 None => return Err(held("the record holds a value that doesn't read")),
@@ -1461,9 +1468,8 @@ impl Paykit {
             .await?
             .is_some_and(|hold| hold.asks_due());
         if asks_owed {
+            // Only queued: the next receive sends them.
             on_heap(|| self.queue_restore_asks()).await?;
-            // Queued: what isn't sent now goes at the next receive.
-            let _ = Box::pin(self.send_asks(&mut None)).await;
         }
         on_heap(|| self.drop_unbacked_left_out()).await
     }

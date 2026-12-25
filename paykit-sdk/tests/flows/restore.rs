@@ -3410,7 +3410,7 @@ async fn restored_with_a_released_acceptance(
 // pay.rs keeps reconciliation and later resumes from replacing a withdrawn acceptance.
 #[tokio::test]
 async fn test_restore_released_acceptance_never_delivered_is_withdrawn_not_replaced() {
-    use pubky_dispatch_client::app::{AppEvent, Delivery};
+    use pubky_dispatch_client::app::AppEvent;
     use pubky_dispatch_client::testing::Fault;
     use pubky_dispatch_core::http::ErrorCode;
 
@@ -3423,8 +3423,8 @@ async fn test_restore_released_acceptance_never_delivered_is_withdrawn_not_repla
         current: serde_json::Value::Null,
     });
     assert!(matches!(
-        wallet.flush_message_in_delivery(&original).await.unwrap(),
-        Some(Delivery::Queued { tries, .. }) if tries > 0
+        wallet.retry_delivery(&original).await.unwrap(),
+        Some(paykit_sdk::MessageDelivery::Queued { tries, .. }) if tries > 0
     ));
     assert_eq!(acceptances_taken(&mut shop).await, 0);
     let backup = wallet.backup().await.unwrap();
@@ -6911,6 +6911,7 @@ async fn test_restore_in_place_takes_no_claim_failure_the_receipt_cleared() {
     let (mut wallet, mut shop, attempt_id, _open, with_proof) =
         claim_failure_after_the_backup(&w, Arc::clone(&storage)).await;
     let resumed = wallet.resume_payments().await.unwrap();
+    wallet.flush().await.unwrap();
     assert!(
         resumed.iter().any(
             |o| matches!(o, PayOutcome::Paid { attempt_id: paid, proof_msg_id: Some(_), .. } if *paid == attempt_id)
