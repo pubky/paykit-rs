@@ -763,6 +763,16 @@ async fn test_unseen_divergence_stops_a_subscription_accepted_by_hand() {
 }
 
 #[tokio::test]
+async fn test_unseen_divergence_subscription_no_app_uploaded_is_accepted_by_hand() {
+    // The new service doesn't hold the request's record: nothing there can be divergent, and
+    // the acceptance writes the record again.
+    let (service, mut wallet, mut shop, request, record) = asked_to_subscribe().await;
+    service.drop_record(&record).unwrap();
+    wallet.accept_subscription(&request).await.unwrap();
+    assert!(accepted_at(&mut shop).await);
+}
+
+#[tokio::test]
 async fn test_unseen_divergence_subscription_read_before_its_acceptance_by_hand() {
     // A read that fails is the call's error, with nothing accepted, and the next call accepts.
     let (service, mut wallet, mut shop, request, record) = asked_to_subscribe().await;
