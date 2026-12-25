@@ -48,6 +48,14 @@ pub enum WalletNoticeKind {
     /// proof is valid: the wallet may know the settlement is credited elsewhere before its
     /// payment method checks this proof. Raised once per record and proof.
     SettlementCreditedElsewhere,
+    /// The payer sent a proof of another payment for a one-time request or a Billing Period
+    /// whose record holds a proof already: a duplicate payment (Paykit spec 6, "One message
+    /// per role"). `NoticeSubject::DuplicateProof` names the record, and `counterparty` is the
+    /// payer. The record keeps the proof it holds, the only one it can be credited by. The
+    /// wallet doesn't check the second proof: the payment method shows whether that money
+    /// arrived. While the record isn't credited, the second payment may be the one that was
+    /// right. Raised once per record.
+    DuplicatePaymentProof,
     /// A bounded recovery family discarded a window before a request covering it was delivered.
     DroppedMessagesLost,
     /// A block floor raise the wallet owes, or the floor's rewrite, isn't written yet: until it
@@ -115,6 +123,7 @@ impl From<paykit_sdk::NoticeKind> for WalletNoticeKind {
             K::SettlementMarksChanged => Self::SettlementMarksChanged,
             K::SettlementCreditedTwice => Self::SettlementCreditedTwice,
             K::SettlementCreditedElsewhere => Self::SettlementCreditedElsewhere,
+            K::DuplicatePaymentProof => Self::DuplicatePaymentProof,
             K::DroppedMessagesLost => Self::DroppedMessagesLost,
             K::FloorRaiseWaiting => Self::FloorRaiseWaiting,
             K::PublicEndpointChangeNotPublished => Self::PublicEndpointChangeNotPublished,
@@ -171,6 +180,12 @@ pub enum NoticeSubject {
         /// The signed payment proof's hash.
         proof: Vec<u8>,
     },
+    /// The occurrence a second payment's proof came for
+    /// (`WalletNoticeKind::DuplicatePaymentProof`).
+    DuplicateProof {
+        /// The payee activity record of the occurrence.
+        record: Vec<u8>,
+    },
     /// A native case that this binding does not recognize.
     Other,
 }
@@ -205,6 +220,9 @@ impl From<paykit_sdk::SettlementSubject> for NoticeSubject {
             S::CreditedElsewhere { record, proof } => Self::CreditedElsewhere {
                 record: record.into(),
                 proof: proof.into(),
+            },
+            S::DuplicateProof { record } => Self::DuplicateProof {
+                record: record.into(),
             },
             _ => Self::Other,
         }
@@ -389,6 +407,20 @@ mod tests {
             }),
             NoticeSubject::CreditedElsewhere { record, proof }
                 if record == [6; 32] && proof == [7; 32]
+        ));
+    }
+
+    #[test]
+    fn test_notice_maps_duplicate_payment_proof() {
+        assert!(matches!(
+            WalletNoticeKind::from(paykit_sdk::NoticeKind::DuplicatePaymentProof),
+            WalletNoticeKind::DuplicatePaymentProof
+        ));
+        assert!(matches!(
+            NoticeSubject::from(paykit_sdk::SettlementSubject::DuplicateProof {
+                record: [6; 32],
+            }),
+            NoticeSubject::DuplicateProof { record } if record == [6; 32]
         ));
     }
 

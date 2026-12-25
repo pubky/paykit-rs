@@ -14,7 +14,7 @@ use paykit_lib::identifiers::SettlementId;
 use paykit_lib::records::{
     bounded_msg_ids, ActivityRecord, ActivitySide, RecordBinding, RecordedSettlement, StoredMessage,
 };
-use paykit_lib::{Body, Label, PaymentEndpointIdentifier};
+use paykit_lib::{AttemptId, Body, Label, PaymentEndpointIdentifier};
 use pubky_dispatch_client::app::{Collection as DispatchCollection, RecordTarget};
 use serde::{Deserialize, Serialize};
 
@@ -368,6 +368,41 @@ fn order_details(record: &mut ActivityRecord) {
         .unwrap_or(all.len() - 1);
     record.period_details = Some(all.remove(current));
     record.earlier_details = all;
+}
+
+/// Whether the proof `record` holds is of another payment attempt than `attempt`: the
+/// occurrence was paid twice. The proof of `attempt` is still sent and processed, but the
+/// record keeps the one it holds, and reflects the other by its `msg_id` only (Paykit spec 6,
+/// "One message per role"; 7.2).
+pub(crate) fn holds_proof_of_another_attempt(record: &ActivityRecord, attempt: AttemptId) -> bool {
+    matches!(
+        record.proof.as_ref().map(StoredMessage::body),
+        Some(Body::PaymentProof(held)) if held.attempt_id != attempt
+    )
+}
+
+/// Whether the proof `stored`, which came for the payee's record `record` at `target`, shows a
+/// duplicate payment of its one-time request or Billing Period (Paykit spec 6, "One message
+/// per role"): the record holds a proof of another payment, of another attempt and with other
+/// evidence. A payment without a request has none: its record is its settlement's own, and
+/// another proof there names the same payment (Paykit spec 8.4, "Credited once").
+pub(crate) fn shows_duplicate_payment(
+    target: &ActivityTarget,
+    record: &ActivityRecord,
+    stored: &StoredMessage,
+) -> bool {
+    let (Some(Body::PaymentProof(held)), Body::PaymentProof(proof)) = (
+        record.proof.as_ref().map(StoredMessage::body),
+        stored.body(),
+    ) else {
+        return false;
+    };
+    let same_evidence = held.payment_endpoint_identifier == proof.payment_endpoint_identifier
+        && held.proof == proof.proof;
+    target.side == SideTag::Payee
+        && !matches!(record.binding(), Ok(RecordBinding::Unrequested) | Err(_))
+        && holds_proof_of_another_attempt(record, proof.attempt_id)
+        && !same_evidence
 }
 
 /// Whether the proof `stored` names period details `record` doesn't hold: placed now, the

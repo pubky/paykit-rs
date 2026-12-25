@@ -519,7 +519,7 @@ async fn test_publication_lost_answer_settles_the_original_before_replacing_its_
 }
 
 #[tokio::test]
-async fn test_publication_expired_original_batch_still_waits_at_the_same_counter() {
+async fn test_publication_expired_original_batch_gives_way_to_the_next_list() {
     use pubky_dispatch_client::app::{KeptBatchDrop, KeptBatchStatus};
     use pubky_dispatch_client::testing::Fault;
 
@@ -556,25 +556,15 @@ async fn test_publication_expired_original_batch_still_waits_at_the_same_counter
     let held = ListPublicationRecord::read(held.content.value().unwrap()).unwrap();
     assert_eq!(held.msg_id, original.msg_id);
     assert_eq!(held.message_hash, original.hash);
-    let result = shop
-        .publish_list_to(recipient, offered("lno1replacement"))
-        .await;
-    assert!(
-        matches!(
-            result.as_ref().err().and_then(|e| e.refusal()),
-            Some(paykit_sdk::Refusal::HeldForUser(
-                paykit_sdk::HeldForUserReason::Unresolved(_)
-            ))
-        ),
-        "{result:?}"
-    );
-    assert_eq!(w.record_writes(&w.bob, &key), 1);
-    assert!(shop
-        .app()
-        .sent_to(&recipient, 0, u64::MAX)
+    shop.publish_list_to(recipient, offered("lno1replacement"))
         .await
-        .unwrap()
-        .is_empty());
+        .unwrap();
+    assert_eq!(w.record_writes(&w.bob, &key), 2);
+    // The original's message never goes.
+    assert_eq!(
+        lists_signed_to(&shop, &recipient).await,
+        [(version(2), vec!["lno1replacement".to_owned()])]
+    );
 }
 
 #[tokio::test]
@@ -835,7 +825,7 @@ async fn test_publication_reloads_the_original_after_its_first_keep_answer_is_lo
 }
 
 #[tokio::test]
-async fn test_publication_later_provider_refusal_does_not_release_the_lost_original() {
+async fn test_publication_original_lost_with_its_provider_gives_way_to_the_next_generation() {
     use pubky_dispatch_client::app::{KeptBatchDrop, KeptBatchStatus};
     use pubky_dispatch_client::testing::{Fault, ScriptedDispatch};
     use pubky_dispatch_core::records::Inbox;
@@ -899,25 +889,29 @@ async fn test_publication_later_provider_refusal_does_not_release_the_lost_origi
         ),
         "{ended:?}"
     );
-    let issue = shop
-        .publish_list_to(recipient, offered("lno1afterloss"))
-        .await;
-    assert!(
-        matches!(issue.as_ref().err().and_then(|e|e.refusal()),
-        Some(paykit_sdk::Refusal::HeldForUser(paykit_sdk::HeldForUserReason::Unresolved(reason))) if reason.contains("previous publication")),
-        "{issue:?}"
-    );
+    shop.publish_list_to(recipient, offered("lno1afterloss"))
+        .await
+        .unwrap();
     let current = shop
         .app()
         .record_key(&target(&shop, &recipient, 2))
         .unwrap();
-    assert!(next.record(&current).is_none());
+    assert!(next.record(&current).is_some());
+    // The call's first read at the new service signed the first set again. It was still queued
+    // when this one replaced it.
+    assert_eq!(
+        lists_signed_to(&shop, &recipient).await,
+        [(
+            paykit_lib::ListVersion::new(2, 2).unwrap(),
+            vec!["lno1afterloss".to_owned()]
+        )]
+    );
 }
 
 #[tokio::test]
 async fn test_publication_older_in_place_restore_retains_the_later_unresolved_recipient() {
     use crate::common::store;
-    use paykit_sdk::{AppScopes, PaykitConfig, Refusal};
+    use paykit_sdk::{AppScopes, PaykitConfig};
     use pubky_dispatch_client::testing::Fault;
     let w = World::new();
     let storage = store();
@@ -966,15 +960,20 @@ async fn test_publication_older_in_place_restore_retains_the_later_unresolved_re
     .unwrap();
     assert!(shop.app().kept_batch(original).await.unwrap().is_none());
     shop.receive(None).await.unwrap();
-    let held = shop
-        .publish_list_to(recipient, offered("lno1other"))
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(held.refusal(), Some(Refusal::HeldForUser(paykit_sdk::HeldForUserReason::Unresolved(reason))) if reason.contains("previous publication")),
-        "{held}"
+    assert_eq!(
+        w.record_writes(&w.bob, &first),
+        2,
+        "the unresolved original names the recipient the restore withdraws from"
     );
-    assert_eq!(w.record_writes(&w.bob, &first), 1);
+    shop.publish_list_to(recipient, offered("lno1other"))
+        .await
+        .unwrap();
+    assert_eq!(w.record_writes(&w.bob, &first), 3);
+    // The withdrawal was still queued when this list replaced it.
+    assert_eq!(
+        lists_signed_to(&shop, &recipient).await,
+        [(version(3), vec!["lno1other".to_owned()])]
+    );
     shop.publish_list_to(other.identity(), offered("lno1other"))
         .await
         .unwrap();
@@ -1059,9 +1058,9 @@ async fn test_publication_requires_a_current_own_identity_after_reading_the_coun
 }
 
 #[tokio::test]
-async fn test_publication_restored_pending_batch_needs_its_matching_applied_write() {
+async fn test_publication_pending_batch_restored_elsewhere_holds_nothing_back() {
     use crate::common::store;
-    use paykit_sdk::{AppScopes, PaykitConfig, Refusal};
+    use paykit_sdk::{AppScopes, PaykitConfig};
     use pubky_dispatch_client::testing::Fault;
 
     let w = World::new();
@@ -1097,24 +1096,27 @@ async fn test_publication_restored_pending_batch_needs_its_matching_applied_writ
     )
     .await
     .unwrap();
+    let original = target(&shop, &recipient, 1);
+    let key = shop.app().record_key(&original).unwrap();
+    // The batch is the first installation's to send: this one never sees its outcome.
     elsewhere.receive(None).await.unwrap();
-    let no_outcome = elsewhere
-        .publish_list_to(recipient, offered("lno1new"))
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(no_outcome.refusal(),Some(Refusal::HeldForUser(paykit_sdk::HeldForUserReason::Unresolved(reason))) if reason.contains("previous publication")),
-        "{no_outcome}"
+    assert_eq!(
+        w.record_writes(&w.bob, &key),
+        2,
+        "the original and the restore's withdrawal"
     );
+    elsewhere
+        .publish_list_to(recipient, offered("lno1elsewhere"))
+        .await
+        .unwrap();
+    assert_eq!(w.record_writes(&w.bob, &key), 3);
     drop(elsewhere);
     shop.app_mut().receive_and_look_up(None).await.unwrap();
     assert!(matches!(
         shop.app().kept_batch(batch).await.unwrap(),
         Some(pubky_dispatch_client::app::KeptBatchStatus::Applied { .. })
     ));
-    let original = target(&shop, &recipient, 1);
-    let key = shop.app().record_key(&original).unwrap();
-    assert_eq!(w.record_writes(&w.bob, &key), 1);
+    assert_eq!(w.record_writes(&w.bob, &key), 3);
     drop(shop);
     let mut restored = Paykit::restore(
         w.env(&w.bob, disk),
@@ -1128,19 +1130,19 @@ async fn test_publication_restored_pending_batch_needs_its_matching_applied_writ
     restored.receive(None).await.unwrap();
     assert_eq!(
         w.record_writes(&w.bob, &key),
-        2,
+        4,
         "verified earlier application permits the restore withdrawal"
     );
     assert_eq!(
         w.record_writes(&w.bob, &key),
-        2,
+        4,
         "restore did not renew sharing permission"
     );
     restored
         .publish_list_to(recipient, offered("lno1new"))
         .await
         .unwrap();
-    assert_eq!(w.record_writes(&w.bob, &key), 3);
+    assert_eq!(w.record_writes(&w.bob, &key), 5);
 }
 
 #[tokio::test]
