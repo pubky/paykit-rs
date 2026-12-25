@@ -8,6 +8,7 @@ mod credit;
 mod floor_rewrite;
 mod gone_claims;
 mod held_list;
+mod list_requests;
 mod notice;
 mod settled_mark;
 mod unseen_divergence;
@@ -4794,7 +4795,7 @@ async fn test_provider_loss_statement_never_carried_to_a_loss_only_recorded() {
             "paykit",
             &[pubky_dispatch_client::app::LocalWrite::Put {
                 key: b"rl".to_vec(),
-                value: br#"{"v":9,"d":3}"#.to_vec(),
+                value: br#"{"v":10,"d":3}"#.to_vec(),
             }],
         )
         .await

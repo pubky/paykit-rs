@@ -1352,6 +1352,29 @@ async fn test_allowances_list_shows_a_kept_end_on_its_own_allowance_alone() {
 }
 
 #[tokio::test]
+async fn test_allowances_list_refuses_an_unreadable_end_key() {
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    let mut wallet = Box::pin(wallet(&w)).await;
+    let (theirs, mine) = Box::pin(proposed(&w, &mut shop, &mut wallet)).await;
+    Box::pin(accepted(&w, &mut wallet, &mine, &mut shop, &theirs)).await;
+    shop.receive(None).await.unwrap();
+    shop.end_allowance(&theirs).await.unwrap();
+    refuse_writes(&w, 1);
+    wallet.receive(None).await.unwrap();
+    assert!(Box::pin(value(&wallet, &mine)).await["end"].is_null());
+    assert_eq!(
+        wallet.allowances().await.unwrap()[0].status,
+        AllowanceStatus::Ended
+    );
+    crate::local_state::damage_stop_key(&mut wallet, b"ae/").await;
+    let error = wallet.allowance(&mine).await.unwrap_err();
+    assert!(crate::local_state::corrupt(&error), "{error:?}");
+    let error = wallet.allowances().await.unwrap_err();
+    assert!(crate::local_state::corrupt(&error), "{error:?}");
+}
+
+#[tokio::test]
 async fn test_allowances_list_shows_a_kept_conflict_on_its_own_allowance_alone() {
     // Bob accepted alice's proposal, then rejects it: a second response (Paykit spec 8.3,
     // "Conflicted").
@@ -1786,7 +1809,7 @@ async fn consent(app: &mut Paykit, record: &[u8; 32]) {
     let value = AllowanceRecord::read(held.content.value().unwrap(), &app.identity()).unwrap();
     let key = format!("ac/{}", pubky_dispatch_core::enc::b64(record));
     let entry = json!({
-        "v": 9,
+        "v": 10,
         "d": {
             "counterparty": pubky_dispatch_core::enc::b64(&value.counterparty),
             "allowance_id": value.allowance_id.as_str(),
@@ -2588,7 +2611,7 @@ async fn test_allowances_missed_item_keeps_removals_and_consents_nothing_before_
             "paykit",
             &[LocalWrite::Put {
                 key: b"mc".to_vec(),
-                value: br#"{"v":9,"d":true}"#.to_vec(),
+                value: br#"{"v":10,"d":true}"#.to_vec(),
             }],
         )
         .await
@@ -3968,7 +3991,7 @@ async fn test_allowances_missed_mark_other_than_true_is_corrupt() {
             "paykit",
             &[LocalWrite::Put {
                 key: b"mc".to_vec(),
-                value: br#"{"v":9,"d":false}"#.to_vec(),
+                value: br#"{"v":10,"d":false}"#.to_vec(),
             }],
         )
         .await
@@ -3986,7 +4009,7 @@ async fn test_allowances_consent_under_a_key_not_its_spelling_is_corrupt() {
             "paykit",
             &[LocalWrite::Put {
                 key: b"ac/not-a-record-key".to_vec(),
-                value: br#"{"v":9,"d":{"held":{"confirm_again":false}}}"#.to_vec(),
+                value: br#"{"v":10,"d":{"held":{"confirm_again":false}}}"#.to_vec(),
             }],
         )
         .await

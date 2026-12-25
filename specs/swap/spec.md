@@ -4,14 +4,14 @@
 [pubky/paykit-rs#302](https://github.com/pubky/paykit-rs/issues/302). It builds on
 [coreyphillips/pubky-swap#142](https://github.com/coreyphillips/pubky-swap/pull/142)
 and runs on Pubky Dispatch at
-[`395f2cd`](https://github.com/pubky/pubky-dispatch/tree/395f2cd9d9fa62addb8c56f6039c95c64e8bd009),
+[`d4f19aa`](https://github.com/pubky/pubky-dispatch/tree/d4f19aa73085156821d6f5e25e9fe7ecefb686c6),
 the revision `paykit-rs` pins. It is outside
 Paykit v0.2 conformance: `swap` is a sibling protocol of Paykit on the Dispatch, not part of Paykit.
 How a swap pays a Paykit request is Paykit's, in
 [`../v0.2/capabilities-and-routing.md`](../v0.2/capabilities-and-routing.md) Section 4.2.
 
 It cites the Pubky Dispatch spec as "Dispatch spec N" and its wire format as "Dispatch wire N", both at
-`395f2cd`.
+`d4f19aa`.
 
 ## Decisions
 
@@ -251,7 +251,7 @@ Every message has the Dispatch's common fields (Dispatch spec 5.3). A reply name
 
 ### 7.1 Reverse (owner pays Lightning, receives on chain)
 
-1. The owner reads the providers' records, asks the fitting ones for quotes, and the user picks one. Quotes last at most 300 seconds.
+1. The owner reads the providers' records, asks the fitting ones for quotes, and the user picks one. A quote lasts at most 300 seconds from its signed `created_at`: the owner refuses one whose `valid_until` is later than that or has passed, or whose `created_at` is more than 5 minutes from its clock, when it reads the quote and again before it opens an attempt or commits.
 2. The owner writes its record and its reply grant, and appends `swap.commit`, with the code on first contact.
 3. The provider creates the hold invoice and appends `swap.contract`.
 4. The owner checks the contract (Section 5), records it with the lockup, and pays the hold invoice.
@@ -336,5 +336,5 @@ Paykit specifies how a swap pays a request (`capabilities-and-routing.md` Sectio
 
 1. **Bound invite codes.** A Dispatch invite code bound to one identity would remove the stolen-code case of Section 4.3. That is a Dispatch change, raised there if reviewers want it.
 2. **More provider types.** A protocol per type, or one shared protocol for Lightning services (decision 10).
-3. **A full storage quota.** The Dispatch client keeps a batch the service refused for the quota and sends it again once room frees, and the app's later writes wait behind it (Dispatch spec 6.4; Paykit spec 13). So while the quota is full, a swap can't write its record, and a claim write, which doesn't count against the storage quota (Dispatch wire 9.1, 9.3), still waits whenever an earlier batch is kept ahead of it: a submarine refund, a reverse abort or a takeover waits for room, a kept `observed.claim_txid` write can apply after `CLAIM_ABORT_MARGIN` for a claim that was never broadcast, which a successor takes for a broadcast one, and a new swap's first write, which has no fence, can apply after its quote expired. Whether swap writes need room kept for them, or their own order apart from the app's other writes, and whether a wallet starts no swap while its quota is near full, is open. With room in the quota too, a driver that stops between that commit and its broadcast leaves a `claim_txid` never broadcast, and once its attempt is orphaned or `failed`, a successor may make a late first claim on it. How a record shows that a txid was never broadcast is open as well, and is to be settled before a wallet turns swaps on.
+3. **A full storage quota.** A batch the service refuses for the quota is over: nothing of it applies later, and the app's later writes go on (Dispatch spec 6.4, Full limits; Paykit spec 13). So while the quota is full, a swap can't write its record: a submarine refund, a reverse abort or a takeover waits for room wherever its batch writes the record, and the app builds that batch again, from what it reads then, once there is room. A batch that writes only a claim goes on, since it doesn't count against the storage quota (Dispatch wire 9.1, 9.3). Whether swap writes need room kept for them, and whether a wallet starts no swap while its quota is near full, is open. With room in the quota too, a driver that stops between the commit of `observed.claim_txid` and its broadcast leaves a `claim_txid` never broadcast, and once its attempt is orphaned or `failed`, a successor may make a late first claim on it. How a record shows that a txid was never broadcast is open as well, and is to be settled before a wallet turns swaps on.
 4. **An upload that crosses a write.** After a provider loss, a conflicting copy can arrive between an app's read of a record and its write, which drops the copy with no refusal: no Dispatch condition tests for copies kept as conflicting (Dispatch wire 6.3, 7.4.14). The app that wrote repairs it from the transitions (Section 6, `disputed`), and acts on its own mark that a swap pays no Paykit request only after that check (Section 6, `paykit`). But it may stop before the repair, or another app may read the record first. No later reader can tell, since the transitions don't show what a writer had read, and old ones are dropped. A dropped copy may name a Paykit attempt or a `claim_txid`. A Dispatch condition that fails a write while a conflicting copy it doesn't name stands would close this. It is to be settled before a wallet turns swaps on.
