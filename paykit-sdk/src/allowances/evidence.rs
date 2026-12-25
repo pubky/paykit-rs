@@ -14,6 +14,7 @@ use paykit_lib::{collections::Collection, records::StoredMessage, Body};
 use pubky_dispatch_client::app::{
     DeliveryView, FeedPosition, KeptReason, LocalWrite, ReceiveContext, RecordRead, SharedRecord,
 };
+use pubky_dispatch_core::ops::RecordVersion;
 use serde::{Deserialize, Serialize};
 
 /// A message that may still establish a conflict, checked against the record once that can
@@ -363,8 +364,21 @@ impl Paykit {
         let (read, head) = self.app.read_record_fresh_with_head(target).await?;
         Ok(
             super::delivery::current(target, record, &read, false) == Some(None)
-                && head.is_some_and(|at| at.generation == end.generation && at.seq >= end.version),
+                && head.is_some_and(|at| {
+                    self.no_earlier(RecordVersion::new(at.generation, at.seq), end)
+                }),
         )
+    }
+
+    /// Whether `at` is known to be no earlier than `end`: later in the same generation, or in
+    /// a later one that no provider loss separates from it.
+    fn no_earlier(&self, at: RecordVersion, end: RecordVersion) -> bool {
+        at >= end
+            && (at.generation == end.generation
+                || super::delivery::deletion_continues(
+                    end.generation,
+                    self.app.own_identity().body().recovery_from,
+                ))
     }
 
     /// Whether a later lifetime of the proposal followed the one that ended at `end`: the
@@ -395,7 +409,7 @@ impl Paykit {
             return Ok(None);
         }
         Ok(Some(
-            last.version.generation == end.generation && last.version > end,
+            last.version != end && self.no_earlier(last.version, end),
         ))
     }
 

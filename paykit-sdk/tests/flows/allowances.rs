@@ -3892,6 +3892,104 @@ async fn test_allowances_second_proposal_never_conflicts_a_later_lifetime() {
     }
 }
 
+/// The proposal that `wallet` keeps a second one beside, discarded by `phone`. The wallet saw
+/// that in a read of the proposal's record alone, and hasn't checked the Allowance's since.
+struct Discarded {
+    wallet: Paykit,
+    phone: Paykit,
+    /// The Allowance's record.
+    record: [u8; 32],
+    /// The proposal's record, and what it held.
+    target: pubky_dispatch_client::app::RecordTarget,
+    value: Vec<u8>,
+}
+
+async fn discarded_before_the_check(w: &World) -> Discarded {
+    let (mut shop, mut wallet, mut phone) = Box::pin(two_wallets(w)).await;
+    let (_, record) = Box::pin(second_proposal_kept(w, &mut shop, &mut wallet, &mut phone)).await;
+    let pending = Box::pin(pending_at(&phone, &record)).await;
+    let target = pending_target(&w.bob_id(), pending.allowance_id());
+    Box::pin(write_record(&mut phone, &target, None)).await;
+    wallet.app_mut().read_record_fresh(&target).await.unwrap();
+    assert_eq!(Box::pin(kept_under(&wallet, b"ax/")).await, 1);
+    Discarded {
+        wallet,
+        phone,
+        record,
+        target,
+        value: pending.to_json().unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn test_allowances_second_proposal_goes_with_a_discard_from_before_an_orderly_change() {
+    // The account's generation changes in an orderly way before the wallet checks the
+    // Allowance's record. That the service holds none still shows the discard: the second
+    // proposal goes, and the same proposal, sent again, can be answered (Paykit spec 8.3.1;
+    // Pubky Dispatch spec, Section 12.5).
+    let w = World::new();
+    let Discarded {
+        mut wallet,
+        mut phone,
+        record,
+        target,
+        value,
+    } = Box::pin(discarded_before_the_check(&w)).await;
+    Box::pin(advance_allowance_generation(&w, &mut wallet)).await;
+    phone.app_mut().refresh_identity().await.unwrap();
+    phone.receive(None).await.unwrap();
+    Box::pin(write_record(&mut phone, &target, Some(&value))).await;
+    wallet.receive(None).await.unwrap();
+    assert_eq!(
+        wallet.allowance(&record).await.unwrap().status,
+        AllowanceStatus::Proposed
+    );
+    wallet.reject_allowance(&record).await.unwrap();
+    assert_eq!(Box::pin(kept_under(&wallet, b"ax/")).await, 0);
+}
+
+#[tokio::test]
+async fn test_allowances_second_proposal_never_conflicts_a_lifetime_after_an_orderly_change() {
+    // The same proposal comes again after an orderly change of the generation, and is
+    // accepted there before the wallet reads anything more. The second proposal belongs to the
+    // lifetime that ended in the earlier generation (Paykit spec 8.3.1; Pubky Dispatch spec,
+    // Section 12.5).
+    let w = World::new();
+    let Discarded {
+        mut wallet,
+        mut phone,
+        record,
+        target,
+        value,
+    } = Box::pin(discarded_before_the_check(&w)).await;
+    Box::pin(advance_allowance_generation(&w, &mut phone)).await;
+    Box::pin(write_record(&mut phone, &target, Some(&value))).await;
+    Box::pin(accept_elsewhere(&w, &mut phone, &record)).await;
+    wallet.app_mut().refresh_identity().await.unwrap();
+    for _ in 0..2 {
+        wallet.receive(None).await.unwrap();
+        assert_eq!(
+            wallet.allowance(&record).await.unwrap().status,
+            AllowanceStatus::Accepted
+        );
+    }
+    for kept in [b"pc/", b"ax/", b"cf/"] {
+        assert_eq!(Box::pin(kept_under(&wallet, kept)).await, 0);
+    }
+}
+
+#[tokio::test]
+async fn test_allowances_second_proposal_stays_where_a_loss_hides_the_discard() {
+    // The service is lost before the wallet checks the Allowance's record. That the next one
+    // holds none doesn't tell a discard from an Allowance lost with it, so the second proposal
+    // stays (Paykit spec 8.3.1; Pubky Dispatch spec, Section 12.6).
+    let w = World::new();
+    let Discarded { mut wallet, .. } = Box::pin(discarded_before_the_check(&w)).await;
+    crate::provider_loss::declare_loss(&w);
+    Box::pin(crate::provider_loss::follow_generation(&mut wallet)).await;
+    assert_eq!(Box::pin(kept_under(&wallet, b"ax/")).await, 1);
+}
+
 #[tokio::test]
 async fn test_allowances_second_end_is_reflected_not_conflicted() {
     // A second, different end is processed but not stored: the Allowance is ended, never
