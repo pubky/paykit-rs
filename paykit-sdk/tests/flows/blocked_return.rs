@@ -6115,12 +6115,12 @@ async fn test_blocked_return_floor_read_that_fails_at_the_repeat_holds_it() {
     let (_wallet, mut phone, _shop, carols) = phone_paying_carol(&w).await;
     let attempt_id = paid_in_flight(&w, &mut phone, &carols, Initiator::User).await;
     w.clock.advance_ms(MINUTE_MS);
-    // The resume reads the request record again, twice, then the floor, which fails.
+    // The resume reads the request record again, then the floor, which fails.
     w.alice
         .dispatch()
         .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
             path: "/records/".into(),
-            after: 2,
+            after: 1,
         });
     phone.resume_payments().await.unwrap();
     assert_eq!(w.rail.pay_calls(&attempt_id), 1);
