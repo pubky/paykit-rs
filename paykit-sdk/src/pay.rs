@@ -9285,15 +9285,7 @@ impl Paykit {
                         return Ok(OutcomeRecord::Held);
                     }
                 }
-                if activity::place(&mut record, Role::Proof, proof) {
-                    changed = true;
-                    // The record of a payment without a request states what its proof does,
-                    // whatever it stated until now: with another amount it is no valid
-                    // record (Paykit wire 4.10, 5.3).
-                    if record.unrequested.is_some() {
-                        record.unrequested = self.rebuilt_record(entry)?.unrequested;
-                    }
-                }
+                changed |= activity::place(&mut record, Role::Proof, proof);
             }
             if entry.billing_period.is_some() {
                 // The claim can expire. The payer must then be able to bind the
