@@ -109,19 +109,21 @@ impl DeviceStore {
             .unwrap();
     }
 
-    /// Refuse the signer's write that clears its note that records were replaced.
-    pub(super) fn keep_records_replaced(root: &Path, keep: bool) {
+    /// Refuse the signer's write that clears `alert`, or take it again.
+    pub(super) fn keep_signer_alert(root: &Path, alert: &str, keep: bool) {
         let db = connect(&root.join("wallet.sqlite"));
         let statement = if keep {
-            "CREATE TRIGGER keep_replaced BEFORE INSERT ON wallet
-             WHEN new.ns LIKE 'signer/%' AND instr(CAST(new.v AS TEXT), 'RecordsReplaced') = 0
-             AND EXISTS(SELECT 1 FROM wallet WHERE ns = new.ns AND k = new.k
-                AND instr(CAST(v AS TEXT), 'RecordsReplaced') > 0)
-             BEGIN SELECT RAISE(ABORT, 'signer alert held'); END;"
+            format!(
+                "CREATE TRIGGER keep_alert BEFORE INSERT ON wallet
+                 WHEN new.ns LIKE 'signer/%' AND instr(CAST(new.v AS TEXT), '{alert}') = 0
+                 AND EXISTS(SELECT 1 FROM wallet WHERE ns = new.ns AND k = new.k
+                    AND instr(CAST(v AS TEXT), '{alert}') > 0)
+                 BEGIN SELECT RAISE(ABORT, 'signer alert held'); END;"
+            )
         } else {
-            "DROP TRIGGER keep_replaced"
+            "DROP TRIGGER keep_alert".into()
         };
-        db.execute_batch(statement).unwrap();
+        db.execute_batch(&statement).unwrap();
     }
 
     /// A call that panicked leaves no transaction open, so the connection goes on.

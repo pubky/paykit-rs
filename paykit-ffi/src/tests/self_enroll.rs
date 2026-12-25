@@ -1711,11 +1711,11 @@ async fn self_enrollment_restore_with_the_key_alone(world: &World) -> TestResult
     fresh.damage()?;
     let backup = SIGNER_BACKUP_PATH.to_owned();
     HomeserverWriter::delete(world.files().as_ref(), id.public(), backup).await?;
-    DeviceStore::keep_records_replaced(fresh.root.path(), true);
+    DeviceStore::keep_signer_alert(fresh.root.path(), "RecordsReplaced", true);
     let told = fresh.restored(&again.signer_id).await?;
     assert!(told.records_replaced);
     assert_eq!(told.cut_off, [unjoined]);
-    DeviceStore::keep_records_replaced(fresh.root.path(), false);
+    DeviceStore::keep_signer_alert(fresh.root.path(), "RecordsReplaced", false);
     let later = fresh.restored(&told.signer_id).await?;
     assert!(later.records_replaced && later.cut_off.is_empty());
     assert!(at_dispatch(world, &id)
@@ -1769,11 +1769,11 @@ async fn self_enrollment_damaged_records(world: &World) -> TestResult {
 
     // The device can't note yet that this answer says so: the same call says it again, also
     // once the call at a start went on with the signer.
-    DeviceStore::keep_records_replaced(first.root.path(), true);
+    DeviceStore::keep_signer_alert(first.root.path(), "RecordsReplaced", true);
     let restored = first.restored(&saved).await?;
     assert!(restored.records_replaced && restored.cut_off.is_empty());
     assert_ne!(restored.signer_id, saved);
-    DeviceStore::keep_records_replaced(first.root.path(), false);
+    DeviceStore::keep_signer_alert(first.root.path(), "RecordsReplaced", false);
     first.at_start().await?;
     for replaced in [true, false] {
         let again = first.restored(&saved).await?;

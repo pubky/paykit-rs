@@ -22,7 +22,7 @@ use pubky_dispatch_core::{
     keys::IdentityKey,
     records::{AccountObservationBody, EnrollmentAnswer},
 };
-use pubky_dispatch_signer::AppStanding;
+use pubky_dispatch_signer::{Alert, AppStanding, Source};
 use serde_json::json;
 use std::{collections::BTreeMap, sync::atomic::AtomicU32};
 use tokio::sync::Notify;
@@ -1311,7 +1311,7 @@ async fn past_an_alarm_on_records_left_behind<const N: usize>(
         assert_eq!(code(&stopped).as_deref(), Some("stopped"), "{case}");
         publish(world, &id, IDENTITY_PATH, &shown).await?;
         let here = own.device_backup()?;
-        if case == "taken over" {
+        if case.starts_with("taken over") {
             Installation::new(world, &id)?.take_over().await?;
         } else {
             own.start(Some(&saved), ORIGIN, None).await?;
@@ -1322,8 +1322,13 @@ async fn past_an_alarm_on_records_left_behind<const N: usize>(
         let stopped = here.restore(&saved).await;
         assert_eq!(code(&stopped).as_deref(), Some("stopped"), "{case}");
 
-        let saved = (case == "put back, saved").then_some(saved);
+        let saved = case.ends_with("saved").then_some(saved);
         let first = here.start(saved.as_deref(), ORIGIN, None).await;
+        if case == "taken over, saved" {
+            assert!(matches!(first, Err(WalletError::NotSigner)), "{first:?}");
+            assert_eq!(at_dispatch(world, &id).await?.hash(), held.hash());
+            continue;
+        }
         let first = first.map_err(|error| format!("{case}: {error:?}"))?;
         assert_ne!(first.signer_id, held.body().signer, "{case}");
         started(world, &id, FIRST, &first.signer_id).await?;
@@ -1336,7 +1341,7 @@ async fn past_an_alarm_on_records_left_behind<const N: usize>(
 fn test_start_account_again_past_an_alarm_where_another_phone_took_over() {
     for backend in [Backend::Scripted, Backend::Service] {
         run(backend, async |world| {
-            past_an_alarm_on_records_left_behind(world, ["taken over"]).await
+            past_an_alarm_on_records_left_behind(world, ["taken over", "taken over, saved"]).await
         });
     }
 }
@@ -1496,6 +1501,134 @@ fn test_start_account_again_never_takes_an_alarm_for_a_loss() {
     run(Backend::Service, past_an_alarm_over_a_healthy_account);
 }
 
+impl Installation<'_> {
+    /// Have this device's signer hold an alarm about the Dispatch, which showed an earlier version
+    /// for a while and is well again. With `another` it holds one about the Homeserver first.
+    async fn alarmed_by_the_dispatch(&mut self, saved: &[u8], another: bool) -> TestResult {
+        let (world, id) = (self.world, self.id);
+        let app = self.approve_unjoined(7).await?;
+        let before = at_dispatch(world, id).await?.signed().clone();
+        self.with_signer(async |signer| Ok(signer.set_record_max_age(Some(43_200)).await?))
+            .await?;
+        let [shown, _] = published(world, id).await?;
+        if another {
+            publish_another(world, id).await?;
+            let stopped = self.restore(saved).await;
+            assert_eq!(code(&stopped).as_deref(), Some("stopped"));
+            publish(world, id, IDENTITY_PATH, &shown.ok_or("none")?).await?;
+        }
+        let direct = self.host.clone();
+        self.through(|inner| Answers {
+            inner,
+            key: its_key(),
+            says: went_back(before),
+        });
+        if another {
+            // The user removes an app meanwhile, for which the Dispatch is read under an alarm too.
+            let secret = id.key().secret_bytes().into();
+            let _ = self.host.revoke_app(secret, app.into()).await;
+        } else {
+            let stopped = self.restore(saved).await;
+            assert_eq!(code(&stopped).as_deref(), Some("stopped"));
+        }
+        self.host = direct;
+        let sources = self
+            .with_signer(async |signer| {
+                let source = |alert: &Alert| match alert {
+                    Alert::Rollback { source, .. } | Alert::Equivocation { source, .. } => {
+                        Some(*source)
+                    }
+                    _ => None,
+                };
+                Ok(signer
+                    .alerts()
+                    .iter()
+                    .filter_map(source)
+                    .collect::<Vec<_>>())
+            })
+            .await?;
+        let homeserver = another.then_some(Source::Homeserver);
+        let told: Vec<_> = homeserver.into_iter().chain([Source::Dispatch]).collect();
+        assert_eq!(sources, told);
+        Ok(())
+    }
+}
+
+/// The signer holds two alarms from before, the second about a Dispatch that is well again. What
+/// it meets after clearing the first one is no reason to leave the second one, and that one is no
+/// loss.
+async fn past_two_alarms(world: &World) -> TestResult {
+    let names = ["well", "unreachable", "taken over", "taken over, saved"];
+    for (case, id) in names.into_iter().zip(identities(world, names).await?) {
+        let (mut own, wallet, saved) = joined(world, &id).await?;
+        wallet.shutdown().await?;
+        own.alarmed_by_the_dispatch(&saved, true).await?;
+        let mut signer = saved.clone();
+        match case {
+            "unreachable" => world.unreachable("PUT", "/identity"),
+            "well" => {}
+            _ => signer = Installation::new(world, &id)?.take_over().await?,
+        }
+        let saved = (case != "taken over").then_some(saved);
+        let first = own.start(saved.as_deref(), ORIGIN, None).await;
+        assert_eq!(world.faults_left(), 0, "{case}");
+        if case == "taken over, saved" {
+            assert!(matches!(first, Err(WalletError::NotSigner)), "{first:?}");
+            started(world, &id, FIRST, &signer).await?;
+            continue;
+        }
+        let first = first.map_err(|error| format!("{case}: {error:?}"))?;
+        assert_eq!(first.signer_id == signer, case != "taken over", "{case}");
+        started(world, &id, FIRST, &first.signer_id).await?;
+    }
+    Ok(())
+}
+
+#[test]
+fn test_start_account_again_past_two_alarms() {
+    run(Backend::Scripted, past_two_alarms);
+    run(Backend::Service, past_two_alarms);
+}
+
+/// The alarm from before about a Dispatch that is well again can't be cleared, since the device's
+/// store fails or a step beside it doesn't read. That is the answer, and no loss.
+async fn with_an_alarm_that_stays(world: &World) -> TestResult {
+    let names = ["store", "damaged"];
+    for (case, id) in names.into_iter().zip(identities(world, names).await?) {
+        let (mut own, wallet, saved) = joined(world, &id).await?;
+        wallet.shutdown().await?;
+        own.alarmed_by_the_dispatch(&saved, false).await?;
+        let held = at_dispatch(world, &id).await?;
+        if case == "store" {
+            DeviceStore::keep_signer_alert(own.root.path(), "Rollback", true);
+        } else {
+            own.damage_flow()?;
+        }
+        for saved in [Some(&saved), None] {
+            let stopped = own.start(saved.map(Vec::as_slice), ORIGIN, None).await;
+            let told = match &stopped {
+                Err(WalletError::Storage { .. }) => "store",
+                Err(WalletError::SignerRestoreRequired) => "damaged",
+                _ => "none",
+            };
+            assert_eq!(told, case, "{stopped:?}");
+            assert_eq!(at_dispatch(world, &id).await?.hash(), held.hash(), "{case}");
+        }
+        if case == "store" {
+            DeviceStore::keep_signer_alert(own.root.path(), "Rollback", false);
+            let first = own.start(Some(&saved), ORIGIN, None).await?;
+            started(world, &id, FIRST, &first.signer_id).await?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_start_account_again_never_on_an_alarm_that_stays() {
+    run(Backend::Scripted, with_an_alarm_that_stays);
+    run(Backend::Service, with_an_alarm_that_stays);
+}
+
 /// What a newer version of the signer wrote, this device's records or the backup on the
 /// Homeserver, answers `UpdateRequired`, and nothing changes: the updated app starts the
 /// account again (Dispatch spec 12.8).
@@ -1551,7 +1684,7 @@ async fn past_a_note_that_stays(world: &World) -> TestResult {
     let (own, wallet, saved) = joined(world, &id).await?;
     wallet.shutdown().await?;
     own.damage()?;
-    DeviceStore::keep_records_replaced(own.root.path(), true);
+    DeviceStore::keep_signer_alert(own.root.path(), "RecordsReplaced", true);
     assert!(own.restored(&saved).await?.records_replaced);
     let phone = Installation::new(world, &id)?;
     phone.take_over().await?;
@@ -1565,7 +1698,7 @@ async fn past_a_note_that_stays(world: &World) -> TestResult {
     assert!(told.records_replaced);
     assert_eq!(told.cut_off, [app]);
     started(world, &id, 2, &told.signer_id).await?;
-    DeviceStore::keep_records_replaced(own.root.path(), false);
+    DeviceStore::keep_signer_alert(own.root.path(), "RecordsReplaced", false);
     for replaced in [true, false] {
         let later = own.start_again(&told.signer_id, FIRST).await?;
         assert_eq!(later.signer_id, told.signer_id);
@@ -2144,14 +2277,12 @@ async fn signed_by_another(world: &World, id: &TestIdentity) -> TestResult<Signe
 
 /// The Dispatch went back to an earlier version of the account and gives no notice, while the
 /// Homeserver shows the version it had taken since. With no wallet to tell that loss, as on a
-/// new phone, the Dispatch's own answer tells it: whoever holds the identity key goes on. Where the
-/// Homeserver went back too, only the signer's backup tells it, or with neither file left the
-/// records of the device that signs.
+/// new phone, the Dispatch's own answer tells it: whoever holds the identity key goes on. With
+/// neither file left, only the records of the device that signs tell it.
 async fn where_the_dispatch_went_back(world: &World) -> TestResult {
     let names = [
         "new phone",
         "no backup",
-        "only the backup",
         "the device that signs",
         "only the device that signs",
     ];
@@ -2164,13 +2295,6 @@ async fn where_the_dispatch_went_back(world: &World) -> TestResult {
         started(world, &id, FIRST, &saved).await?;
         if case == "no backup" {
             world.files().remove(id.public(), SIGNER_BACKUP_PATH);
-        }
-        if case == "only the backup" {
-            // Past what a restore from it still delivers.
-            own.with_signer(async |signer| Ok(signer.set_record_max_age(Some(43_200)).await?))
-                .await?;
-            let before = serde_json::to_vec(&before)?;
-            publish(world, &id, IDENTITY_PATH, &before).await?;
         }
         let mut phone = Installation::new(world, &id)?;
         let (here, saved) = match case {
@@ -2203,6 +2327,100 @@ async fn where_the_dispatch_went_back(world: &World) -> TestResult {
 fn test_start_account_again_where_the_dispatch_went_back() {
     run(Backend::Scripted, where_the_dispatch_went_back);
     run(Backend::Service, where_the_dispatch_went_back);
+}
+
+/// The Dispatch as it refuses each version delivered to it, for good.
+fn refuses_each_version(inner: Arc<dyn Transport>) -> impl Transport {
+    Answers {
+        inner,
+        key: its_key(),
+        says: |request: &Request| {
+            (request.method == "PUT").then(|| (400, refusal("bad_request", json!({}))))
+        },
+    }
+}
+
+/// The Homeserver shows what the Dispatch never took: the backup of a device whose versions it
+/// refused, beside the `identity.json` of the phone that signs now, or another body of the version
+/// it serves. That is no loss, so with none given nothing starts and nothing changes, on that
+/// device and on a new phone. It goes on once the phone that signs writes those files again.
+async fn on_files_the_dispatch_never_took(world: &World) -> TestResult {
+    let names = [
+        "refused",
+        "refused, saved",
+        "refused, new phone",
+        "another body, new phone",
+    ];
+    for (case, id) in names.into_iter().zip(identities(world, names).await?) {
+        let (mut own, wallet, saved) = joined(world, &id).await?;
+        wallet.shutdown().await?;
+        let signs = Installation::new(world, &id)?;
+        let named;
+        if case == "another body, new phone" {
+            named = signs.take_over().await?;
+            publish_another(world, &id).await?;
+        } else {
+            let [_, before] = published(world, &id).await?;
+            let direct = own.host.clone();
+            own.through(refuses_each_version);
+            for number in [2, 3] {
+                assert!(own.approve(&own.ask(number).await?).await.is_err());
+            }
+            own.host = direct;
+            let [_, refused] = published(world, &id).await?;
+            publish(world, &id, SIGNER_BACKUP_PATH, &before.ok_or("none")?).await?;
+            named = signs.take_over().await?;
+            let refused = refused.ok_or("none")?;
+            let shown = serde_json::from_slice::<SignerBackup>(&refused)?.open(id.key())?;
+            let held = at_dispatch(world, &id).await?;
+            assert!(shown.identity_doc().version() > held.version(), "{case}");
+            publish(world, &id, SIGNER_BACKUP_PATH, &refused).await?;
+        }
+        let here = match case {
+            "refused" | "refused, saved" => own,
+            _ => Installation::new(world, &id)?,
+        };
+        let saved = (case == "refused, saved").then_some(saved);
+        let (held, files) = (at_dispatch(world, &id).await?, published(world, &id).await?);
+        let enrollments = world.enrollments_sent();
+        for _ in 0..2 {
+            let stopped = here.start(saved.as_deref(), ORIGIN, None).await;
+            assert_eq!(
+                code(&stopped).as_deref(),
+                Some("stopped"),
+                "{case}: {stopped:?}"
+            );
+            assert_eq!(at_dispatch(world, &id).await?.hash(), held.hash(), "{case}");
+            assert!(published(world, &id).await? == files, "{case}");
+            assert_eq!(world.enrollments_sent(), enrollments, "{case}");
+        }
+
+        let changed = signs
+            .with_signer(async |signer| Ok(signer.set_record_max_age(Some(43_200)).await?))
+            .await;
+        if case == "another body, new phone" {
+            // That phone meets the other body as an alarm, which the user's tap there ends.
+            assert!(changed.is_err(), "{case}");
+            signs.start(Some(&named), ORIGIN, None).await?;
+        } else {
+            changed?;
+        }
+        started(world, &id, FIRST, &named).await?;
+        let first = here.start(saved.as_deref(), ORIGIN, None).await;
+        if case == "refused, saved" {
+            assert!(matches!(first, Err(WalletError::NotSigner)), "{first:?}");
+            continue;
+        }
+        let first = first.map_err(|error| format!("{case}: {error:?}"))?;
+        started(world, &id, FIRST, &first.signer_id).await?;
+    }
+    Ok(())
+}
+
+#[test]
+fn test_start_account_again_never_on_files_the_dispatch_never_took() {
+    run(Backend::Scripted, on_files_the_dispatch_never_took);
+    run(Backend::Service, on_files_the_dispatch_never_took);
 }
 
 /// The Dispatch shows an `identity.json` that the identity key didn't sign, or answers a delivery
