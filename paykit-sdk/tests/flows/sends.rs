@@ -6,17 +6,19 @@ use crate::cancelled_request::uninviting_wallet;
 use crate::common::{
     draft, over_hold, request_from, store, World, ALICE_ORIGIN, BOB_ORIGIN, HOUR_MS,
 };
+use crate::period_payments::{by_user, january, monthly, requested};
 use crate::publishing::{contacts_shop, lists_signed_to, offered, pays, queued, version};
+use paykit_lib::Kind;
 use paykit_sdk::{
-    AppScopes, MessageDelivery, PayOutcome, Paykit, PaykitConfig, PaykitError, PeerWork,
-    RequestRef, ResendSelection, StepAnswer, StepAsk, LISTS_REFRESH_MS,
+    AppScopes, MessageDelivery, PayOptions, PayOutcome, Paykit, PaykitConfig, PaykitError,
+    PeerWork, RequestRef, ResendSelection, StepAnswer, StepAsk, LISTS_REFRESH_MS,
 };
 use pubky_dispatch_client::app::{
     AppError, AppEvent, Delivery, Refusal as ClientRefusal, DOC_CACHE_MS, UNDELIVERABLE_QUICK_MS,
 };
 use pubky_dispatch_client::clock::{Clock, TestClock};
-use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore};
-use pubky_dispatch_client::testing::Fault;
+use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
+use pubky_dispatch_client::testing::{Fault, TestSigner};
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport, TransportError};
 use pubky_dispatch_core::http::ErrorCode;
 use std::collections::VecDeque;
@@ -524,6 +526,134 @@ async fn test_sends_contact_blocked_between_the_steps_gets_nothing() {
     finish(&mut shop, &work, Some(ask.ask().await)).await;
     assert_eq!(asked(&w, from, "/inbox"), 0);
     assert!(received(&mut wallet).await.is_empty());
+}
+
+/// `app` of `signer`, on `storage`, closed and loaded again, which sends apart.
+async fn loaded_again(
+    w: &World,
+    signer: &TestSigner,
+    storage: Arc<dyn StateStore>,
+    app: Paykit,
+) -> Paykit {
+    let app_id = app.app_id();
+    drop(app);
+    let rail = Arc::clone(&w.rail) as Arc<dyn paykit_sdk::Rail>;
+    let env = w.env(signer, storage);
+    let mut app = Paykit::load(env, PaykitConfig::default(), app_id, rail, w.timer())
+        .await
+        .unwrap();
+    app.send_apart(true);
+    app
+}
+
+/// The kinds of the messages that reached `app` since it last read, in their order.
+async fn kinds(app: &mut Paykit) -> Vec<String> {
+    let read = app.receive(None).await.unwrap().report;
+    let kinds = read.events.into_iter().filter_map(|event| match event {
+        AppEvent::MessageReceived { kind, .. } => Some(kind),
+        _ => None,
+    });
+    kinds.collect()
+}
+
+/// A subscription's acceptance, the proof of its first payment and the acceptance of another are
+/// still queued when the wallet is loaded again. An acceptance goes only on a service time, which
+/// the flush observes once; the proof, which needs none, doesn't go before the first one.
+#[tokio::test]
+async fn test_sends_message_waiting_for_the_time_goes_before_a_later_one() {
+    let w = World::new();
+    let storage = store();
+    let mut wallet = w.wallet_on("wallet", Arc::clone(&storage)).await;
+    let mut shop = w.shop().await;
+    let request = requested(&w, &mut shop, &mut wallet, monthly()).await;
+    let other = requested(&w, &mut shop, &mut wallet, monthly()).await;
+    wallet.send_apart(true);
+    wallet.accept_subscription(&request).await.unwrap();
+    w.clock.advance_ms(1);
+    let paid = by_user(&mut wallet, &request, january(), PayOptions::default()).await;
+    assert!(matches!(paid, Ok(PayOutcome::Paid { .. })), "{paid:?}");
+    w.clock.advance_ms(1);
+    wallet.accept_subscription(&other).await.unwrap();
+    let mut wallet = loaded_again(&w, &w.alice, storage, wallet).await;
+
+    let from = w.router.log().len();
+    wallet.flush().await.unwrap();
+    assert_eq!(asked(&w, from, "/allow"), 0);
+    wallet.send_now().await.unwrap();
+    assert_eq!(asked(&w, from, "/allow"), 1);
+    assert_eq!(asked(&w, from, "/inbox"), 3);
+    let (accepted, proof) = (Kind::PaymentRequestAcceptance, Kind::PaymentProof);
+    let order = [accepted, proof, accepted].map(|kind| kind.as_str().to_owned());
+    assert_eq!(kinds(&mut shop).await, order);
+}
+
+/// The user's Dispatch fails as the flush reads the time. Only the acceptance needs it: the proof
+/// goes, and the acceptance with the next flush (Paykit spec 8.1, "Messages already queued").
+#[tokio::test]
+async fn test_sends_message_goes_past_one_whose_time_cannot_be_read() {
+    let w = World::new();
+    let storage = store();
+    let mut wallet = w.wallet_on("wallet", Arc::clone(&storage)).await;
+    let mut shop = w.shop().await;
+    let request = requested(&w, &mut shop, &mut wallet, monthly()).await;
+    wallet.send_apart(true);
+    wallet.accept_subscription(&request).await.unwrap();
+    w.clock.advance_ms(1);
+    let paid = by_user(&mut wallet, &request, january(), PayOptions::default()).await;
+    assert!(matches!(paid, Ok(PayOutcome::Paid { .. })), "{paid:?}");
+    let mut wallet = loaded_again(&w, &w.alice, storage, wallet).await;
+
+    for (fails, kind) in [
+        (true, Kind::PaymentProof),
+        (false, Kind::PaymentRequestAcceptance),
+    ] {
+        if fails {
+            w.alice.dispatch().fail_next(Fault::Error {
+                path: "/allow".into(),
+                code: ErrorCode::Unavailable,
+                current: serde_json::Value::Null,
+            });
+        }
+        let from = w.router.log().len();
+        wallet.flush().await.unwrap();
+        wallet.send_now().await.unwrap();
+        assert_eq!(asked(&w, from, "/inbox"), 1, "{kind:?}");
+        assert_eq!(kinds(&mut shop).await, [kind.as_str()]);
+    }
+}
+
+/// A message that can't go for another reason keeps none after it waiting: the shop's request to
+/// a blocked payer stays queued, its cancellation of an earlier one goes (Paykit spec 8.1,
+/// "Messages already queued").
+#[tokio::test]
+async fn test_sends_message_held_for_a_block_lets_a_later_one_go() {
+    let w = World::new();
+    let storage = store();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = contacts_shop(&w, Arc::clone(&storage)).await;
+    let to = wallet.identity();
+    request_from(&mut shop, to, draft("1", w.clock.now_ms())).await;
+    let sale = shop.payee_activity().await.unwrap()[0].record;
+    assert_eq!(received(&mut wallet).await.len(), 1);
+    shop.send_apart(true);
+    let held = queue(&w, &mut shop, to, "2").await;
+    shop.block(&to).await.unwrap();
+    w.clock.advance_ms(1);
+    shop.cancel_sent_request(&sale, None).await.unwrap();
+    let mut shop = loaded_again(&w, &w.bob, storage, shop).await;
+
+    let from = w.router.log().len();
+    shop.flush().await.unwrap();
+    shop.send_now().await.unwrap();
+    assert_eq!(asked(&w, from, "/inbox"), 1);
+    let cancelled = Kind::PaymentRequestCancellation.as_str();
+    assert_eq!(kinds(&mut wallet).await, [cancelled]);
+    let left = shop.app().delivery(&held).await.unwrap();
+    assert!(
+        matches!(left, Some(Delivery::Queued { tries: 0, .. })),
+        "{left:?}"
+    );
+    assert!(shop.work_due().is_empty() && shop.messages_to_send().is_empty());
 }
 
 /// The service time of the first step goes on to the second and ages meanwhile. The message ends

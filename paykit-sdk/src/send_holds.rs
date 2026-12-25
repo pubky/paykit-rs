@@ -17,7 +17,7 @@
 //! host told nothing ([`Paykit::end_cancelled`]; Paykit spec 8.1, "Cancelled before
 //! delivery").
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use paykit_lib::derive::natural_key;
 use paykit_lib::kinds::Kind;
@@ -255,7 +255,15 @@ pub(crate) struct DeliveryClock {
     gap: std::sync::Mutex<Option<Vec<[u8; 32]>>>,
     /// The first deliveries the hook holds back, while a step of the sends notes them
     /// ([`Paykit::peer_step`]).
-    held_back: std::sync::Mutex<Option<BTreeSet<String>>>,
+    held_back: std::sync::Mutex<Option<Vec<HeldBack>>>,
+}
+
+/// A first delivery the hook held back in a step of the sends.
+#[derive(Debug)]
+pub(crate) struct HeldBack {
+    pub(crate) msg_id: String,
+    /// Whether it may go, and waited only for an earlier message to the same contact.
+    pub(crate) may_go: bool,
 }
 
 #[derive(Debug, Default)]
@@ -334,22 +342,34 @@ impl DeliveryClock {
     }
 
     /// Note from now on which first deliveries the hook holds back, or no more. Returns those
-    /// noted until now.
-    pub(crate) fn note_held_back(&self, notes: bool) -> BTreeSet<String> {
+    /// noted until now, in the order they were to go.
+    pub(crate) fn note_held_back(&self, notes: bool) -> Vec<HeldBack> {
         let held_back = self.held_back.lock();
         let earlier = held_back
             .ok()
-            .and_then(|mut held| std::mem::replace(&mut *held, notes.then(BTreeSet::new)));
+            .and_then(|mut held| std::mem::replace(&mut *held, notes.then(Vec::new)));
         earlier.unwrap_or_default()
     }
 
-    /// The hook holds back the first delivery of the message `msg_id`.
-    pub(crate) fn held_back(&self, msg_id: &str) {
-        if let Ok(mut held_back) = self.held_back.lock() {
-            if let Some(noted) = held_back.as_mut() {
-                noted.insert(msg_id.to_owned());
-            }
+    /// Whether the first delivery of the message `msg_id`, which `may_go` by its own rules,
+    /// goes now. While a step notes those held back, none goes past one of them: that one may
+    /// wait only for the service time the step then observes, and a contact's messages go in
+    /// their order.
+    pub(crate) fn goes_in_turn(&self, msg_id: &str, may_go: bool) -> bool {
+        let Ok(mut held_back) = self.held_back.lock() else {
+            return may_go;
+        };
+        let Some(noted) = held_back.as_mut() else {
+            return may_go;
+        };
+        let goes = may_go && noted.is_empty();
+        if !goes {
+            noted.push(HeldBack {
+                msg_id: msg_id.to_owned(),
+                may_go,
+            });
         }
+        goes
     }
 
     /// Keep what the client last told of the deny list: a gap's list, or `None`.

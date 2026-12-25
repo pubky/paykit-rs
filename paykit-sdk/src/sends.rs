@@ -213,9 +213,12 @@ impl Paykit {
         let step = self.app.peer_step(work, answer).await;
         let held_back = self.protocol.delivery.note_held_back(false);
         let mut ask = step?;
-        if !held_back.is_empty() && self.observe_for_held_back().await? {
-            for msg_id in &held_back {
-                self.app.flush_message_apart(msg_id).await?;
+        if !held_back.is_empty() {
+            // Those that may go by now are queued again in their order, and the step looks at
+            // them once more. One still held back then keeps none after it waiting.
+            let observed = self.observe_for_held_back().await?;
+            for message in held_back.iter().filter(|held| observed || held.may_go) {
+                self.app.flush_message_apart(&message.msg_id).await?;
             }
             if ask.is_none() {
                 ask = self.app.peer_step(work, None).await?;
