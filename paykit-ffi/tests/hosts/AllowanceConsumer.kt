@@ -82,7 +82,8 @@ internal suspend fun checkAllowances(fixture: CheckoutFixture, wallet: NativeWal
             proposals.add(sent)
             check(sent.record.size == 32 && UUID.fromString(sent.allowanceId).version() == 4)
             check(UUID.fromString(sent.msgId).version() == 4)
-            check(wallet.messageDelivery(sent.msgId) == sent.delivery)
+            check(sent.delivery == MessageDelivery.Queued(tries = 0uL, lastError = null))
+            check(wallet.messageDeliveryAfterTry(sent.msgId) is MessageDelivery.Accepted)
             wallet.allowance(sent.record).use { view ->
                 check(view.allowanceId == sent.allowanceId && view.record.contentEquals(sent.record))
                 check(view.counterparty.contentEquals(peer) && view.proposedHere && view.role == role)

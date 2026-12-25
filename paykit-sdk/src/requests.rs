@@ -1330,7 +1330,7 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// [`crate::Refusal::AppRemoved`] in a removed app; a certificate Paykit refuses; after a
+    /// [`crate::Refusal::AppRemoved`] in a removed app; after a
     /// restore, the first read's failure or the Dispatch client's `NotNow` refusal while that
     /// read can't settle yet; a store failure or an alarm.
     pub async fn retry_delivery(&mut self, msg_id: &str) -> Result<Option<MessageDelivery>> {
@@ -1522,7 +1522,6 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// [`Refusal::CertificateRefused`] while the app's certificate fails Paykit's checks;
     /// [`Refusal::NotFound`] for a record without a proof; [`Refusal::NotNow`] for a record
     /// whose value waits for its key, and for a Billing Period's record whose request record
     /// the app holds but can't open or bind yet; [`Refusal::MaybeCredited`] while whether
@@ -2273,38 +2272,49 @@ impl Paykit {
         on_heap(|| self.confirm_payment_with_inner(record, details)).await
     }
 
-    /// Read the payee's record at `record` again before a credit writes its receipt over it,
-    /// for an identity that has lost a provider ([`Paykit::lost_a_provider`]): the write ends a
+    /// Read the records a credit of the payee's record at `record` writes over again, for an
+    /// identity that has lost a provider ([`Paykit::lost_a_provider`]): the write ends a
     /// divergence at the Dispatch, and no condition of its batch finds one, so one this read is
     /// the first to show waits for the user ([`Paykit::refuse_credit_while_paused`]; Paykit spec
-    /// 6, Divergent records). So does one over a delete, where a credit by hand writes the record
-    /// back. A record this app holds none of, or can't open, or that is credited already, is
-    /// left to [`Paykit::verified`]: no receipt goes over it.
+    /// 6, Divergent records). They are the record itself, where the app holds it or its delete,
+    /// and for a Billing Period the request's where the app keeps a copy over its delete, which
+    /// a credit by hand writes back too (Paykit spec 6.1, "A late message or payment"). A record
+    /// the app can't open, or that is credited already, is left to [`Paykit::verified`], as is
+    /// one it holds none of with no proof for its user to credit: no receipt goes over it.
     ///
     /// # Errors
     ///
     /// A read that fails: nothing is credited.
     async fn read_before_credit(&mut self, record: &[u8; 32]) -> Result<()> {
-        let Some(held) = self.credit_input(record).await? else {
-            return Ok(());
+        let held = self.credit_input(record).await?;
+        // Neither a record that isn't here nor a delete says of what: the proof its user credits
+        // by hand does, as for `verified`.
+        let by_hand = match held.as_ref().is_none_or(crate::history::read_deleted) {
+            true => on_heap(|| self.credit_by_hand(record)).await?,
+            false => None,
         };
-        if crate::hold::awaits_key(&held.content) {
+        let (target, bound) = match (by_hand, &held) {
+            (Some(one), _) => (one.target, one.activity),
+            (None, Some(held))
+                if held.content != RecordContent::Deleted
+                    && !crate::hold::awaits_key(&held.content) =>
+            {
+                self.bound_payee_record(held)?
+            }
+            (None, _) => return Ok(()),
+        };
+        if bound.receipt.is_some() {
             return Ok(());
         }
-        let target = if held.content == RecordContent::Deleted {
-            // A delete doesn't say of what: the proof its user credits by hand does.
-            match on_heap(|| self.credit_by_hand(record)).await? {
-                Some(one) => one.target,
-                None => return Ok(()),
+        if held.is_some() {
+            self.read_before_write(&target).await?;
+        }
+        match self.payee_period_parent(&target, &bound) {
+            Some(parent) if self.kept_over_a_delete(&parent).await? => {
+                self.read_before_write(&parent).await
             }
-        } else {
-            let (target, bound) = self.bound_payee_record(&held)?;
-            if bound.receipt.is_some() {
-                return Ok(());
-            }
-            target
-        };
-        self.read_before_write(&target).await
+            _ => Ok(()),
+        }
     }
 
     /// The payee's record at `record` as a credit builds on it ([`Paykit::credit_input`]),
