@@ -2182,7 +2182,6 @@ impl Paykit {
         // Taken at the generation the read ended at, which may be of a provider loss it
         // followed (Dispatch spec 12.6).
         self.feed_reads = self.feed_reads.at(report.cursor.generation);
-        self.reads_on = report.more && !report.stopped;
         let mut last_read = report.clone();
         last_read.events.clear();
         self.last_read = Some(last_read);
@@ -2272,6 +2271,7 @@ impl Paykit {
         // answers already, a block's first read or an Allowance proposal's count.
         let _answers = self.begin_read_answers();
         let summary = on_heap(|| self.after_read_steps(read, calls)).await?;
+        self.reads_on = summary.report.more && !summary.report.stopped;
         Ok(summary.with_record_latch(self.own_record_unknown))
     }
 
@@ -2510,6 +2510,9 @@ impl Paykit {
         // conflicted (Paykit spec 8.3). After a `missed` item, every Allowance on it is to be confirmed
         // again, as after a restore. An executor notice's target goes once its notice has.
         on_heap(|| self.update_listing(&mut listing)).await?;
+        // The user's ends not recorded yet go first, so a counterparty's end is placed over a
+        // record that shows them.
+        on_heap(|| self.finish_users_ends()).await?;
         on_heap(|| self.place_allowance_stops(&listing)).await?;
         on_heap(|| self.send_owed_ends()).await?;
         on_heap(|| self.send_cancellations_again()).await?;
@@ -2550,7 +2553,6 @@ impl Paykit {
         // Lists left for a call that waits: the host reads on at once for them, though the feed
         // may be read to its end, which `Paykit::feed_reads` says on its own.
         report.more |= on_heap(|| self.tend_private_lists(Some(&report), calls)).await?;
-        self.reads_on = report.more && !report.stopped;
         Ok(ReceiveSummary {
             report,
             applied,
