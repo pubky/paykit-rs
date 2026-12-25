@@ -134,6 +134,7 @@ impl Paykit {
         let shown = match &read {
             RecordRead::Fresh(bucket) => readable(bucket) && bucket.content.value().is_some(),
             RecordRead::Kept { reason, .. } => matches!(reason, KeptReason::NotFound),
+            _ => false,
         };
         let credited = self.marked_as_credited(id, kind, activity).await?;
         Ok((credited || shown).then_some(credited))

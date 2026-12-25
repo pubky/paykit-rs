@@ -1047,14 +1047,17 @@ mod tests {
         let old = w.clock.now_ms() - paykit_lib::history::MOVED_AFTER_MS;
         assert!(!wallet.side_unlisted(RecordSide::Payer).await.unwrap());
         assert_eq!(
-            wallet.absent(&target, None, old).await.unwrap(),
+            wallet.absent(&target, None, old, false).await.unwrap(),
             Absent::New
         );
         let mut tx = Tx::default();
         tx.put(key::RECORDS_UNLISTED, &true).unwrap();
         wallet.local_commit(tx).await.unwrap();
         for (date, absent) in [(old, Absent::MayBeMoved), (old + 60_000, Absent::New)] {
-            assert_eq!(wallet.absent(&target, None, date).await.unwrap(), absent);
+            for by_note in [false, true] {
+                let read = wallet.absent(&target, None, date, by_note).await;
+                assert_eq!(read.unwrap(), absent);
+            }
         }
     }
 
