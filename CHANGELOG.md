@@ -10,6 +10,11 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - New in the bindings: `swap_offers` reads what a swap provider offers, and `swap_quote` asks
   it for a quote over HTTPS and returns only one that passes the checks (swap spec Sections 3
   to 5). Nothing that existed changes.
+- New in the bindings: `confirm_possibly_cancelled` lets a payment already started go on
+  after the user confirmed a `held_after_restore` hold; `PaymentOptions` has
+  `early_payment_confirmed`, the user's choice to pay a Billing Period before it starts; and
+  `receipts` reads every receipt the identity holds, those of payments without a request
+  included. Nothing that existed changes.
 - `swap_fail_payment` answers `swap_resolved` also for a `disputed` reverse swap whose record
   shows its lockup, since the provider may have been paid.
 

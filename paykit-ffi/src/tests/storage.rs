@@ -219,6 +219,9 @@ impl WalletStore for DeviceStore {
         if self.root.join("hold-release").exists() {
             return Err(StorageError::Unavailable);
         }
+        while self.root.join("slow-release").exists() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         let mut locks = self.leases.lock().unwrap();
         if let Some((id, file)) = locks.get(&namespace) {
             if id == &owner {
