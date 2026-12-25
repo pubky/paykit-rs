@@ -70,6 +70,7 @@
 //! | `uc/<record key>` | the user's cancellation of a subscription, not recorded yet: the request and the reason, written before its batch is submitted, so neither a crash nor a lost answer loses it; gone in the commit that applies the batch, once the request record shows the request ended, or when the call that wrote it changed nothing (Paykit spec 8.2, "Ending") | yes |
 //! | `ub/<record key>` | the ID of the batch the client keeps of that cancellation (`uc/`), saved by the client in the commit that keeps it and removed when it applies: while the client still keeps that batch, no other is made; never restored, since the client leaves its kept batches out of a restore | |
 //! | `us/<record key>` | the user's rejection of a request, or cancellation of a one-time one, not recorded yet: the request, written before its batch is submitted; only the user pays or accepts the request while it is kept; gone in the commit that applies the batch, once the request record settles it or the request is gone, or when the call that wrote it recorded nothing (Paykit spec 8.1, "An answer not recorded yet") | |
+//! | `ue/<record key>` | the user's end of an accepted Allowance, not recorded yet: the counterparty, the Allowance ID and the `msg_id` of the end last signed, kept before its batch is submitted; nothing is paid or accepted under the Allowance while it is kept, and it is written again after each receive and at a resume; gone in the commit that applies the batch, or once the Allowance record shows an end or a conflict, whatever becomes of the batch (Paykit spec 8.3, "Ending") | yes |
 //! | `peer/<pubky>` | a counterparty with Paykit activity, and when | |
 //! | `sv` | the highest service time the app verified, as the receive step and a flush last saw it, for the delivery hook's window of a held message, which judges by it, by the device clock only while none is kept; written also before every delivery Paykit starts. The client's own window for a message it queues again from signed plaintext, which ends a held answer released from its record, takes the later of the device clock and the service time instead, so under a fast device clock such an answer can be given up while a queued stop still goes (`send_holds.rs`, Paykit spec 8.1); never restored, a restore's first read writing it again | |
 //! | `lr` | when the app last read the lists, on the device clock; absent before the first read and after a due read failed, when new activity waits (Paykit wire 4.1); never restored, so a restored app reads the deny list again before any payment | |
@@ -2949,6 +2950,25 @@ impl Stored for crate::requests::OwnCancellation {
     }
 }
 
+impl sealed::Sealed for crate::allowances::UsersEnd {}
+
+/// The user's end of an Allowance, of the Allowance record its key names, with a `msg_id` a
+/// message carries.
+impl Stored for crate::allowances::UsersEnd {
+    fn bind(&self, _: &str, family: &StateKey, binder: &Binder<'_>) -> Result<()> {
+        let record_key = binder.record_key(&self.target()?)?;
+        match family {
+            StateKey::UsersEnd(record)
+                if *record == record_key
+                    && pubky_dispatch_core::json::check_uuid_v4(&self.msg_id).is_ok() =>
+            {
+                Ok(())
+            }
+            _ => corrupt(),
+        }
+    }
+}
+
 impl sealed::Sealed for crate::requests::AnswerNotRecorded {}
 
 /// The user's rejection or cancellation, of the request whose record its key names.
@@ -3872,6 +3892,13 @@ pub(crate) mod key {
         format!("ub/{}", b64(record_key))
     }
 
+    pub(crate) const USERS_ENDS: &str = "ue/";
+
+    /// The user's end of the Allowance whose record is `record_key`, until it is recorded.
+    pub(crate) fn users_end(record_key: &[u8; 32]) -> String {
+        format!("{USERS_ENDS}{}", b64(record_key))
+    }
+
     pub(crate) const ANSWERS_NOT_RECORDED: &str = "us/";
 
     /// The user's rejection, or cancellation of a one-time request, not recorded yet, of the
@@ -4340,6 +4367,8 @@ pub(crate) enum StateKey {
     /// `us/<record key>`: the user's rejection of a request, or cancellation of a one-time
     /// one, not recorded yet.
     AnswerNotRecorded([u8; 32]),
+    /// `ue/<record key>`: the user's end of an accepted Allowance, not recorded yet.
+    UsersEnd([u8; 32]),
     /// The exact own signed end recorded by the producer.
     EndOrigin(String),
     /// The unresolved native batch that will record an automatic end before queueing.
@@ -4640,6 +4669,7 @@ impl StateKey {
                     "uc" => Self::OwnCancellation(b64_32(rest)?),
                     "ub" => Self::CancellationBatch(b64_32(rest)?),
                     "us" => Self::AnswerNotRecorded(b64_32(rest)?),
+                    "ue" => Self::UsersEnd(b64_32(rest)?),
                     "rs" => {
                         let (requester, id) = rest.split_once('/')?;
                         Self::Resent {
@@ -5966,6 +5996,7 @@ mod tests {
                 key::answer_not_recorded(&pubky),
                 StateKey::AnswerNotRecorded(pubky),
             ),
+            (key::users_end(&pubky), StateKey::UsersEnd(pubky)),
             (
                 key::kept_cancellation(&pubky, &[5; 32], 1),
                 StateKey::KeptCancellation {
