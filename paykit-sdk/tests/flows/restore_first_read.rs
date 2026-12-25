@@ -1018,3 +1018,75 @@ async fn test_restore_first_read_block_rollback_error_reports_the_page_once() {
 async fn test_restore_first_read_finalization_error_precedes_block_error() {
     Box::pin(block_after_first_page(BlockFailure::Commit, true, true)).await;
 }
+
+/// Alice's wallet restored from a backup under `backed_up`, its signer having renewed it for
+/// `renewed` since: the first read takes the renewal.
+async fn restored_before_a_renewal(
+    w: &World,
+    backed_up: paykit_sdk::AppScopes,
+    renewed: paykit_sdk::AppScopes,
+) -> Paykit {
+    use crate::{blocked::with_every_permission, certificate};
+    let mut wallet = w
+        .join(&w.alice, "wallet", with_every_permission(backed_up))
+        .await;
+    wallet.receive(None).await.unwrap();
+    let (app_id, held) = (wallet.app_id(), wallet.app().cert().clone());
+    let backup = wallet.backup().await.unwrap();
+    drop(wallet);
+    let renewed = certificate::renew(w, app_id, &with_every_permission(renewed), 1_000);
+    certificate::list(w, app_id, &held, &renewed);
+    certificate::store_bundle_for(&w.alice, app_id, &renewed);
+    Paykit::restore(
+        w.env(&w.alice, store()),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn test_restore_first_read_contact_changes_need_the_scope_of_the_renewed_certificate() {
+    // The first read takes a renewal without `paykit_manage_contacts`. `lists.manage` stays,
+    // for another protocol's scope, and changes no list in Paykit: nothing is sent, and no
+    // block stays counted (Paykit spec 3.1).
+    let scopes = paykit_sdk::AppScopes::new;
+    let missing = |error: &paykit_sdk::PaykitError| matches!(error.refusal(), Some(Refusal::ScopeMissing(scope)) if scope == "paykit_manage_contacts");
+    for block in [true, false] {
+        let w = World::new();
+        let backed_up = scopes().pay().manage_contacts();
+        let mut wallet = restored_before_a_renewal(&w, backed_up, scopes().pay()).await;
+        let error = if block {
+            wallet.block(&w.bob_id()).await.unwrap_err()
+        } else {
+            wallet.manage_contacts().await.map(|_| ()).unwrap_err()
+        };
+        assert!(missing(&error), "block {block}: {error:?}");
+        assert!(wallet.blocked_counterparties().await.unwrap().is_empty());
+        let lists = wallet.app_mut().allow_list().await.unwrap();
+        assert!(lists.deny.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn test_restore_first_read_contact_changes_go_once_it_takes_the_scope() {
+    // The certificate in the backup has no `paykit_manage_contacts`; the renewal the first
+    // read takes has it (Paykit spec 3.1).
+    let scopes = paykit_sdk::AppScopes::new;
+    let w = World::new();
+    let renewed = scopes().pay().manage_contacts();
+    let mut wallet = restored_before_a_renewal(&w, scopes().pay(), renewed).await;
+    wallet.block(&w.bob_id()).await.unwrap();
+    let lists = wallet.app_mut().allow_list().await.unwrap();
+    assert_eq!(lists.deny, [w.bob_id()]);
+
+    let w = World::new();
+    let renewed = scopes().pay().manage_contacts();
+    let mut wallet = restored_before_a_renewal(&w, scopes().pay(), renewed).await;
+    let app = wallet.manage_contacts().await.unwrap();
+    app.keep_peer(&w.carol_id()).await.unwrap();
+    assert!(app.admits(&w.carol_id()).await.unwrap());
+}

@@ -5,14 +5,16 @@ use super::{
     method::Account,
     refusal::categorized,
     storage::DeviceStore,
-    wallet::{enrolled_wallet, host, run},
+    wallet::{enrolled_payer, enrolled_wallet, host, run},
     TestResult,
 };
 use crate::{ReplyOrigin, WalletError, WalletHost, WalletScopes};
+use paykit_sdk::AppScopes;
 use pubky_dispatch_client::transport::{
     BoxFuture, FirstSend, Request, Response, Transport, TransportError,
 };
 use pubky_dispatch_harness::{Backend, World};
+use pubky_dispatch_signer::{CertChange, UserConfirmed};
 use std::sync::{Arc, Mutex};
 
 async fn manage_contacts_roundtrip(world: &World) -> TestResult {
@@ -187,6 +189,105 @@ async fn contacts_restore_runs_first_read_before_write(world: &World) -> TestRes
     restored.keep_peer(peer.into()).await?;
     assert!(restored.admits(peer.into()).await?);
     restored.shutdown().await?;
+    Ok(())
+}
+
+/// A wallet restored from a backup whose certificate its signer renewed since, with or without
+/// `paykit_manage_contacts` (`granted`): the first read takes the renewal, and the contact
+/// calls go by it (Paykit spec 3.1).
+async fn contacts_restore_goes_by_the_renewed_scopes(world: &World, granted: bool) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let peer = world.identity("restored-peer")?.public();
+    let (_host, wallet, app_id, mut signer) = Box::pin(enrolled_wallet(
+        world,
+        root.path(),
+        account.clone(),
+        WalletScopes {
+            pay: true,
+            manage_contacts: !granted,
+            ..Default::default()
+        },
+        None,
+    ))
+    .await?;
+    let backup = wallet.backup().await?;
+    wallet.shutdown().await?;
+    let scopes = AppScopes::new().pay();
+    let scopes = if granted {
+        scopes.manage_contacts()
+    } else {
+        scopes
+    };
+    let change = CertChange {
+        scopes: Some(scopes.build()?.scopes),
+        ..Default::default()
+    };
+    world.advance_ms(1_000);
+    Box::pin(signer.renew(crate::fixed(app_id.clone(), "app id")?, change)).await?;
+
+    let restored_dir = tempfile::tempdir()?;
+    let restored_host = host(world, restored_dir.path(), account);
+    let _ = DeviceStore::open(restored_dir.path());
+    let restored = restored_host.restore(app_id, backup).await?;
+    if granted {
+        restored.keep_peer(peer.into()).await?;
+        assert!(restored.admits(peer.into()).await?);
+    }
+    for changed in [
+        restored.keep_peer(peer.into()).await,
+        restored.remove_kept_peer(peer.into()).await,
+        restored.remove_reply(peer.into()).await,
+    ] {
+        if granted {
+            changed?;
+            continue;
+        }
+        let (category, failure) = changed.err().and_then(categorized).ok_or("not refused")?;
+        assert_eq!(
+            (category, failure.code().as_str()),
+            ("needs_user", "scope_missing")
+        );
+    }
+    restored.shutdown().await?;
+    Ok(())
+}
+
+/// A wallet without `paykit_manage_contacts`, restored after its signer removed it: each call
+/// that changes contacts makes the first read and tells the removal (Dispatch spec 12.2),
+/// not the missing scope.
+async fn contacts_restore_of_a_removed_wallet(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let peer = world.identity("restored-peer")?.public();
+    let (_host, wallet, app_id, mut signer) =
+        Box::pin(enrolled_payer(world, root.path(), account.clone())).await?;
+    let backup = wallet.backup().await?;
+    wallet.shutdown().await?;
+    let id = crate::fixed(app_id.clone(), "app id")?;
+    Box::pin(signer.revoke(id, None, UserConfirmed::shown_and_confirmed())).await?;
+
+    for call in 0..4 {
+        let restored_dir = tempfile::tempdir()?;
+        let restored_host = host(world, restored_dir.path(), account.clone());
+        let _ = DeviceStore::open(restored_dir.path());
+        let restored = restored_host
+            .restore(app_id.clone(), backup.clone())
+            .await?;
+        let refused = match call {
+            0 => restored.keep_peer(peer.into()).await,
+            1 => restored.remove_kept_peer(peer.into()).await,
+            2 => restored.remove_reply(peer.into()).await,
+            _ => restored.block(peer.into()).await,
+        };
+        let (category, failure) = refused.err().and_then(categorized).ok_or("not refused")?;
+        assert_eq!(
+            (category, failure.code().as_str()),
+            ("needs_user", "app_removed"),
+            "call {call}"
+        );
+        restored.shutdown().await?;
+    }
     Ok(())
 }
 
@@ -392,6 +493,25 @@ fn test_contacts_restore_runs_first_read_before_write() {
         Backend::Scripted,
         contacts_restore_runs_first_read_before_write,
     );
+}
+
+#[test]
+fn test_contacts_restore_changes_need_the_scope_of_the_renewed_certificate() {
+    run(Backend::Scripted, |world| {
+        contacts_restore_goes_by_the_renewed_scopes(world, false)
+    });
+}
+
+#[test]
+fn test_contacts_restore_changes_go_once_the_first_read_takes_the_scope() {
+    run(Backend::Scripted, |world| {
+        contacts_restore_goes_by_the_renewed_scopes(world, true)
+    });
+}
+
+#[test]
+fn test_contacts_restore_of_a_removed_wallet_tells_the_removal() {
+    run(Backend::Scripted, contacts_restore_of_a_removed_wallet);
 }
 
 #[test]

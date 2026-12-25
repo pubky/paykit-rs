@@ -4876,8 +4876,9 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// [`crate::Refusal::ScopeMissing`] without `paykit_manage_contacts`, with nothing written
-    /// (Paykit spec 3.1). The client's errors but a kept batch. On an answer that shows the
+    /// [`crate::Refusal::ScopeMissing`] without `paykit_manage_contacts`, asked after a
+    /// restore's first read, with nothing sent and the copy as it was (Paykit spec 3.1).
+    /// The client's errors but a kept batch. On an answer that shows the
     /// block was neither applied nor kept, such as the Dispatch's refusal for good, the copy
     /// is then as it was; on any other, such as a store failure or an alarm,
     /// whose fate is unknown, the block stays counted and is written again at a later
@@ -4894,7 +4895,6 @@ impl Paykit {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
         self.refresh_own()?;
-        self.require_manage_contacts()?;
         self.list_own(pubky, true).await
     }
 
@@ -5066,6 +5066,11 @@ impl Paykit {
     /// back as they were; any other leaves the block counted, to be written again
     /// ([`Paykit::send_own_blocks_again`]).
     async fn block_own(&mut self, pubky: &[u8; 32]) -> crate::error::Result<()> {
+        // Known already without a read, a missing scope marks nothing. A restore's first read may
+        // renew the certificate, so [`Paykit::deny_at_dispatch`] asks after it.
+        if !self.first_read_pending() {
+            self.require_manage_contacts()?;
+        }
         let mark = key::own_block(pubky);
         let held = self.local_get::<OwnBlockMark>(&mark).await?;
         let copy = self.local_get::<Vec<[u8; 32]>>(key::DENIED).await?;
@@ -5109,8 +5114,9 @@ impl Paykit {
                     };
                     tx.put(&mark, &kept)?;
                 }
-                // Put back only on an answer that shows the block was neither applied nor kept
-                // (the client's `App::submit_batch`): `Refused`, before anything was signed or
+                // Put back only on an answer that shows the block was neither applied nor kept:
+                // Paykit's own refusal, before the client is asked, and, of the client's
+                // `App::submit_batch`, `Refused`, before anything was signed or
                 // kept (the app stopped, the cap on kept batches); `Dispatch`, a
                 // refusal for good of this batch, after which nothing of it is kept, or an
                 // earlier kept batch that still can't be sent, before this one is signed;
@@ -5120,10 +5126,15 @@ impl Paykit {
                 Err(error)
                     if !matches!(
                         error,
-                        AppError::Refused(_) | AppError::Dispatch(_) | AppError::Transport(_)
+                        crate::error::PaykitError::Refused(_)
+                            | crate::error::PaykitError::Client(
+                                AppError::Refused(_)
+                                    | AppError::Dispatch(_)
+                                    | AppError::Transport(_)
+                            )
                     ) =>
                 {
-                    return Err(error.into());
+                    return Err(error);
                 }
                 Err(error) => {
                     if first_read.is_some() {
@@ -5157,7 +5168,7 @@ impl Paykit {
                         };
                     }
                     self.local_commit(tx).await?;
-                    return Err(error.into());
+                    return Err(error);
                 }
             }
             self.local_commit(tx).await
@@ -5178,8 +5189,9 @@ impl Paykit {
     /// belongs to the device that kept it. An unblock isn't written again: it counts only
     /// while its batch is kept ([`Paykit::own_change`]). Each is one call per receive until
     /// the client keeps or applies it, or a read of the lists shows it and its mark goes.
-    /// One the Dispatch refuses, or that can't be sent now, keeps its mark, so it still
-    /// counts. Only a store failure or an alarm is an error.
+    /// One the Dispatch refuses, or that can't be sent now, such as while the app doesn't hold
+    /// `paykit_manage_contacts`, keeps its mark, so it still counts. Only a store failure or an
+    /// alarm is an error.
     pub(crate) async fn send_own_blocks_again(&mut self) -> crate::error::Result<()> {
         for (rest, mark) in self.local_scan::<OwnBlockMark>(key::OWN_BLOCKS).await? {
             if !mark.blocked() {
@@ -5197,6 +5209,8 @@ impl Paykit {
                 .map_err(|_| crate::error::PaykitError::corrupt())?;
             match self.list_own(&pubky, true).await {
                 // Neither written nor kept: tried again at the next receive.
+                Err(crate::error::PaykitError::Refused(crate::error::Refusal::ScopeMissing(_))) => {
+                }
                 Err(crate::error::PaykitError::Client(error))
                     if !matches!(error.unkept(), AppError::Store(_) | AppError::Alarm(_)) => {}
                 other => other?,
