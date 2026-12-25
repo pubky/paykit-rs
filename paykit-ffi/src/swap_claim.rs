@@ -9,7 +9,7 @@ use crate::{fixed, NativeWallet, WalletError};
 use paykit_lib::AttemptId;
 use paykit_sdk::Paykit;
 use pubky_dispatch_client::app::{
-    AppError, ClaimDoubt, ClaimOp, ClaimRead, LocalWrite, ObligationDeadline, OpBatch,
+    AppError, ClaimDoubt, ClaimOp, ClaimRead, LocalWrite, ObligationDeadline, OpBatch, Refusal,
 };
 use pubky_dispatch_core::claims::{AttemptView, Basis, ClaimStatus, ClaimView, EntryKind, Outcome};
 use pubky_dispatch_core::enc::{b64, pubky_key, unb64};
@@ -50,10 +50,11 @@ pub enum SwapClaimState {
     /// This app, with its own open attempt. Only then may it broadcast a first claim or a
     /// refund: bitkit-core's `claim_held`.
     Held,
-    /// Another own app: broadcast nothing.
+    /// Another own app: broadcast nothing. Also a claim that only a removed app closed: go by
+    /// the chain.
     HeldElsewhere,
-    /// Another own app that may be lost: its attempt is orphaned, and this app may take over
-    /// once the user confirms.
+    /// An attempt of another own app that may be lost, or one from before a provider loss: this
+    /// app may take over once the user confirms.
     Orphaned,
     /// Nobody any more: a spend of the lockup was seen with 6 confirmations.
     Settled,
@@ -170,14 +171,21 @@ impl NativeWallet {
                 for _ in 0..ROUNDS {
                     let swap = record(app, &provider, &quote_id).await?;
                     let claim = Shown::read(app, key).await?;
-                    match claim.state() {
-                        SwapClaimState::Settled => return Ok(SwapClaimTaken::Ended),
-                        _ if ended(&swap) => return Ok(SwapClaimTaken::Ended),
-                        SwapClaimState::Held => return Ok(SwapClaimTaken::Held),
-                        SwapClaimState::HeldElsewhere => return Ok(SwapClaimTaken::HeldElsewhere),
-                        SwapClaimState::Free | SwapClaimState::Orphaned => {}
+                    let state = claim.state();
+                    if state == SwapClaimState::Settled || ended(&swap) {
+                        return Ok(SwapClaimTaken::Ended);
                     }
-                    if !user_confirmed && (claim.doubt.doubtful() || in_doubt(&swap)) {
+                    if state == SwapClaimState::HeldElsewhere {
+                        return Ok(SwapClaimTaken::HeldElsewhere);
+                    }
+                    let held = state == SwapClaimState::Held;
+                    // An own attempt from before a restore waits for the user as well.
+                    let asks = if held {
+                        !claim.vouched
+                    } else {
+                        claim.doubt.doubtful() || in_doubt(&swap)
+                    };
+                    if asks && !user_confirmed {
                         return Ok(SwapClaimTaken::NeedsUser);
                     }
                     let timeout = timeout_height(&swap.record)
@@ -186,6 +194,18 @@ impl NativeWallet {
                         || claim.may_be_lost
                         || swap.record.observed.claim_txid.is_some();
                     let left = timeout.saturating_sub(tip_height);
+                    if held {
+                        app.app()
+                            .may_attempt(!user_confirmed)
+                            .map_err(AppError::from)?;
+                        let unsent = !public && !claim.maybe_broadcast;
+                        let late = swap.record.dir == Dir::Reverse && left <= CLAIM_ABORT_MARGIN;
+                        return Ok(if unsent && late {
+                            SwapClaimTaken::TooLate
+                        } else {
+                            SwapClaimTaken::Held
+                        });
+                    }
                     let orphan_after =
                         orphan_after_s(swap.record.dir, left, public, claim.maybe_broadcast);
                     let Some(orphan_after) = orphan_after else {
@@ -227,12 +247,15 @@ impl NativeWallet {
                 for _ in 0..ROUNDS {
                     let claim = Shown::read(app, key).await?;
                     let state = claim.state();
-                    if state == SwapClaimState::Settled {
+                    if claim.view().is_some_and(settled) || state == SwapClaimState::Settled {
                         return Ok(SwapClaimClosed::Closed);
                     }
                     let batch = if let Some((evidence, own)) = spent {
-                        let (batch, step, attempt) = match claim.settles() {
-                            Some(attempt) => (batch(), claim.step(), attempt),
+                        let (batch, step, attempt, open) = match claim.settles() {
+                            Some(at) => {
+                                let open = at.owner == claim.me && unresolved(at);
+                                (batch(), claim.step(), at.attempt_id, open)
+                            }
                             None => {
                                 let swap = record(app, &provider, &quote_id).await?;
                                 if !user_confirmed && (claim.doubt.doubtful() || in_doubt(&swap)) {
@@ -240,12 +263,10 @@ impl NativeWallet {
                                 }
                                 let (batch, attempt) =
                                     claim.attempt(CLAIM_MIN_S, user_confirmed, app).await?;
-                                let step = claim.step().saturating_add(1);
-                                (batch, step, (attempt, claim.me))
+                                (batch, claim.step().saturating_add(1), attempt, true)
                             }
                         };
-                        let (attempt, owner) = attempt;
-                        let basis = if own && owner == claim.me {
+                        let basis = if own && open {
                             Basis::Owner
                         } else {
                             Basis::Evidence
@@ -258,10 +279,10 @@ impl NativeWallet {
                     } else {
                         let held = match state {
                             SwapClaimState::Free => return Ok(SwapClaimClosed::Closed),
-                            SwapClaimState::Held => claim.view().and_then(|view| view.attempt_id),
+                            SwapClaimState::Held => claim.held.filter(|_| claim.vouched),
                             _ => None,
                         };
-                        let Some(attempt) = held.filter(|_| claim.vouched) else {
+                        let Some(attempt) = held else {
                             return Ok(SwapClaimClosed::StaysOpen);
                         };
                         let swap = record(app, &provider, &quote_id).await?;
@@ -296,6 +317,10 @@ async fn ready(
 ) -> Result<([u8; 32], [u8; 32]), WalletError> {
     app.app_mut().pending_duty_events().await?;
     runs_swap(app)?;
+    // A paused copy of the app holds nothing: the copy that goes on does (Section 9.2).
+    if app.app().pause().is_some() {
+        return Err(AppError::from(Refusal::Paused).into());
+    }
     app.read_first_after_restore().await?;
     let provider = pubky_key(provider).map_err(|_| WalletError::invalid("provider"))?;
     let quote = uuid_bytes(quote_id).ok_or_else(|| WalletError::invalid("quote_id"))?;
@@ -389,7 +414,10 @@ struct Shown {
     /// shows (Dispatch spec 6.3).
     settled: bool,
     doubt: ClaimDoubt,
-    /// This app wrote the current attempt, and its store wasn't restored since.
+    /// This app's open attempt that it wrote at this provider: one from an upload after a loss
+    /// waits for the user, as another app's does (Section 9.3).
+    held: Option<[u8; 16]>,
+    /// This app's store wasn't restored since it wrote `held`.
     vouched: bool,
     maybe_broadcast: bool,
     may_be_lost: bool,
@@ -402,14 +430,19 @@ impl Shown {
         let kept = app.app().claim_evidence(&key).await?;
         let doubt = app.app().claim_doubt(&key).await?.unwrap_or_default();
         let view = read.as_ref().map(|read| &read.view);
-        let settled = |view: &ClaimView| view.status == ClaimStatus::Settled;
+        // An entry a removed app wrote once it was distrusted proves neither an end nor a failure
+        // (Dispatch spec 12.2 step 3).
+        let ended = view.is_some_and(settled) || kept.is_some_and(|kept| settled(&kept.view));
+        let doubted = doubt.after_distrust || doubt.next_possibly_duplicate || doubt.divergent;
         let mut shown = Self {
             key,
             me,
-            settled: view.is_some_and(settled) || kept.is_some_and(|kept| settled(&kept.view)),
+            settled: ended && !doubt.after_distrust,
+            held: None,
             vouched: false,
-            maybe_broadcast: false,
-            may_be_lost: false,
+            maybe_broadcast: doubted,
+            // The upload of a divergent claim may have left out an attempt.
+            may_be_lost: doubt.divergent,
             doubt,
             read: None,
         };
@@ -421,6 +454,10 @@ impl Shown {
                     && matches!(entry.entry.kind, EntryKind::Attempt { .. })
             })
         };
+        shown.held = attempts
+            .iter()
+            .find(|a| a.owner == me && a.outcome == Outcome::Open && written(&a.attempt_id))
+            .map(|a| a.attempt_id);
         let earlier = shown.doubt.unknown.iter().chain(&shown.doubt.orphaned);
         let unresolved = attempts.iter().filter(|a| unresolved(a));
         let mut ids: Vec<[u8; 16]> = unresolved
@@ -432,7 +469,7 @@ impl Shown {
         for id in ids {
             let own = app.app().protocol_get(PROTOCOL, &own_key(&id)).await?;
             if own.is_some() {
-                shown.vouched |= view.is_some_and(|view| view.attempt_id == Some(id));
+                shown.vouched |= shown.held == Some(id);
             } else {
                 shown.maybe_broadcast = true;
                 shown.may_be_lost |= !written(&id);
@@ -454,33 +491,41 @@ impl Shown {
         if self.settled {
             return SwapClaimState::Settled;
         }
-        let current = self
-            .view()
-            .and_then(|view| view.attempt(view.attempt_id.as_ref()?));
-        // Orphaned as the service judges it: this app's copy of `identity.json` may not list a
-        // device enrolled since.
-        match current {
-            None => SwapClaimState::Free,
-            Some(attempt) if attempt.owner == self.me => SwapClaimState::Held,
-            Some(attempt) if attempt.orphaned => SwapClaimState::Orphaned,
-            Some(_) => SwapClaimState::HeldElsewhere,
+        if self.held.is_some() {
+            return SwapClaimState::Held;
         }
+        // Orphaned as the service judges it: this app's copy of `identity.json` may not list a
+        // device enrolled since. After a provider loss several can be open.
+        let mut state = SwapClaimState::Free;
+        for attempt in self.open() {
+            if !attempt.orphaned {
+                return SwapClaimState::HeldElsewhere;
+            }
+            state = SwapClaimState::Orphaned;
+        }
+        if self.view().is_some_and(settled) {
+            // Settled by a removed app alone: nobody can take it any more.
+            return SwapClaimState::HeldElsewhere;
+        }
+        state
     }
 
-    /// The attempt, with its owner, that a confirmed spend is recorded on: the current one, else
-    /// the last that may have broadcast, else the last.
-    fn settles(&self) -> Option<([u8; 16], [u8; 16])> {
+    fn open(&self) -> impl Iterator<Item = &AttemptView> {
+        let attempts = self.view().map_or(&[][..], |view| &view.attempts);
+        attempts.iter().filter(|a| a.outcome == Outcome::Open)
+    }
+
+    /// The attempt that a confirmed spend is recorded on: the own open one, else the last that
+    /// may have broadcast, else the last.
+    fn settles(&self) -> Option<&AttemptView> {
         let view = self.view()?;
-        let current = view.attempt_id.and_then(|id| view.attempt(&id));
-        let attempts = &view.attempts;
-        current
-            .or_else(|| attempts.iter().rfind(|a| unresolved(a)))
-            .or(attempts.last())
-            .map(|a| (a.attempt_id, a.owner))
+        let held = self.held.and_then(|id| view.attempt(&id));
+        held.or_else(|| view.attempts.iter().rfind(|a| unresolved(a)))
+            .or(view.attempts.last())
     }
 
-    /// The batch of an own attempt on a claim nobody holds, or an orphaned one, which it marks
-    /// `unknown` first, and the attempt's ID (Section 6, `attempt`, "Fresh identity first" and
+    /// The batch of an own attempt on a claim nobody holds, or an orphaned one, whose open
+    /// attempts it marks `unknown` first, and the attempt's ID (Section 6, `attempt`, "Fresh identity first" and
     /// "Taking over").
     async fn attempt(
         &self,
@@ -494,8 +539,8 @@ impl Shown {
         app.confirm_own_identity().await?;
         let mut step = self.step();
         let mut batch = batch();
-        if let Some(orphan) = self.view().and_then(|view| view.attempt_id) {
-            batch = batch.op(ClaimOp::unknown(self.key, step, orphan).kind());
+        for orphan in self.open() {
+            batch = batch.op(ClaimOp::unknown(self.key, step, orphan.attempt_id).kind());
             step = step.saturating_add(1);
         }
         let attempt = AttemptId::generate()
@@ -510,6 +555,10 @@ impl Shown {
             });
         Ok((batch, attempt))
     }
+}
+
+fn settled(view: &ClaimView) -> bool {
+    view.status == ClaimStatus::Settled
 }
 
 fn unresolved(attempt: &AttemptView) -> bool {
@@ -542,5 +591,31 @@ mod tests {
             orphan_after_s(Dir::Submarine, 0, false, false),
             Some(REFUND_S)
         );
+    }
+
+    fn read(change: impl FnOnce(&mut serde_json::Value)) -> ReadNow {
+        let mut json = serde_json::json!({"v": 1, "provider": "p", "dir": "submarine",
+            "quote_id": "q", "owner_ref": "o", "final_at": "2026-12-18T14:00:00.000Z",
+            "contract": {"app_id": "a", "sig": "s", "msg": "m", "cert": "c",
+                "accepted_at": null}});
+        change(&mut json);
+        ReadNow {
+            record: serde_json::from_value(json).unwrap(),
+            upload: false,
+            conflicting: false,
+        }
+    }
+
+    #[test]
+    fn test_an_ended_swap_can_still_refund_a_late_lockup() {
+        assert!(ended(&read(|_| {})));
+        assert!(!ended(&read(|r| r["final_at"] = serde_json::Value::Null)));
+        assert!(!ended(&read(|r| r["unfunded"] = true.into())));
+        assert!(!ended(&read(|r| r["user_resolved"] = true.into())));
+        // A submarine swap whose invoice was paid is never refunded, whatever else it shows.
+        assert!(ended(&read(|r| {
+            r["unfunded"] = true.into();
+            r["preimage"] = "00".repeat(32).into();
+        })));
     }
 }

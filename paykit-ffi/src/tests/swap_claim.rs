@@ -4,8 +4,8 @@ use super::{
     method::Account,
     reconcile::finish_with_swap,
     swap::{
-        commit_body, funded, laptop_of, lose_provider, lost_wallet, record, upload, wallet_with,
-        Res, QID,
+        commit_body, funded, laptop_of, lose_provider, lost_wallet, put_past_rules, record, upload,
+        wallet_with, Res, QID,
     },
     wallet::{enrolled_wallet, host, run},
     TestResult,
@@ -206,6 +206,11 @@ fn test_swap_claim_opens_no_late_first_attempt_and_fails_only_an_unsent_one() {
 
         // A failed attempt leaves nothing in doubt.
         assert_eq!(wallet.take(900, false, false).await?, SwapClaimTaken::Held);
+        // One held with nothing sent goes no further inside the abort margin, unless a claim is
+        // public.
+        let late = SwapClaimTaken::TooLate;
+        assert_eq!(wallet.take(994, false, false).await?, late);
+        assert_eq!(wallet.take(994, true, false).await?, SwapClaimTaken::Held);
         wallet
             .change(|record| record["observed"]["claim_txid"] = json!("ab".repeat(32)))
             .await?;
@@ -224,6 +229,45 @@ fn test_swap_claim_records_a_spend_nobody_took_the_claim_for() {
         let closed = SwapClaimClosed::Closed;
         assert_eq!(wallet.close(spend(false), false).await?, closed);
         assert_eq!(phone.read().await?.0, SwapClaimState::Settled);
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_claim_given_back_records_a_later_spend() {
+    // The device gave the claim back, then claimed while the Dispatch was unreachable.
+    run(Backend::Scripted, async |world: &World| {
+        let [wallet, _] = devices(world).await?;
+        assert_eq!(wallet.take(900, false, false).await?, SwapClaimTaken::Held);
+        let closed = SwapClaimClosed::Closed;
+        let never = SwapClaimEnd::NeverBroadcast;
+        assert_eq!(wallet.close(never, false).await?, closed);
+        assert_eq!(wallet.close(spend(true), false).await?, closed);
+        assert_eq!(wallet.read().await?.0, SwapClaimState::Settled);
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_refund_is_taken_over_and_given_back() {
+    run(Backend::Scripted, async |world: &World| {
+        let [wallet, phone] = devices(world).await?;
+        put_past_rules(&wallet.wallet, wallet.provider, |record| {
+            record["dir"] = json!("submarine");
+        })
+        .await?;
+        // No margin holds a refund back, past the timeout.
+        assert_eq!(
+            wallet.take(1_001, false, false).await?,
+            SwapClaimTaken::Held
+        );
+        world.advance_ms(86_400_000 + 1_000);
+        assert_eq!(phone.take(1_200, false, true).await?, SwapClaimTaken::Held);
+        // One lockup is refunded once, so this device gives back what it never sent.
+        let never = SwapClaimEnd::NeverBroadcast;
+        let closed = SwapClaimClosed::Closed;
+        assert_eq!(phone.close(never, false).await?, closed);
+        assert_eq!(phone.read().await?.0, SwapClaimState::Free);
         Ok(())
     });
 }
@@ -259,6 +303,8 @@ fn test_swap_claim_from_before_a_restore_may_have_been_broadcast() {
         };
         restored.wallet.receive().await?;
         assert_eq!(restored.read().await?, (SwapClaimState::Held, true, false));
+        let asks = SwapClaimTaken::NeedsUser;
+        assert_eq!(restored.take(900, false, false).await?, asks);
         let never = SwapClaimEnd::NeverBroadcast;
         let open = SwapClaimClosed::StaysOpen;
         assert_eq!(restored.close(never, false).await?, open);
@@ -302,50 +348,79 @@ fn test_swap_claim_of_an_ended_swap_is_not_taken_after_a_provider_loss() {
     });
 }
 
-#[test]
-fn test_swap_claim_another_device_held_at_the_lost_provider_may_be_lost() {
-    run(Backend::Scripted, async |world: &World| {
-        let root = tempfile::tempdir()?;
-        let account = Arc::new(Account::open(root.path(), world.clock().clone()));
-        let scopes = WalletScopes {
-            pay: true,
-            swap: true,
-            ..Default::default()
-        };
-        let (wallet_host, wallet, app_id, mut signer) =
-            Box::pin(enrolled_wallet(world, root.path(), account, scopes, None)).await?;
-        let owner = world.identity("buyer")?.public();
-        let provider = world.identity("provider")?.public();
-        let first = record(&wallet, provider, owner, world.now_ms()).await?;
-        wallet
-            .swap_commit(pubky_id(&provider), commit_body(), first, None)
-            .await?;
-        let wallet = Device { wallet, provider };
-        wallet.change(locked).await?;
-        let laptop = Device {
-            wallet: laptop_of(world, &mut signer).await?,
-            provider,
-        };
+/// The wallet at the successor of a lost provider, where it held the claim itself when `own`,
+/// else another device did.
+async fn held_before_loss(world: &World, own: bool) -> Res<Device> {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let scopes = WalletScopes {
+        pay: true,
+        swap: true,
+        ..Default::default()
+    };
+    let (wallet_host, wallet, app_id, mut signer) =
+        Box::pin(enrolled_wallet(world, root.path(), account, scopes, None)).await?;
+    let owner = world.identity("buyer")?.public();
+    let provider = world.identity("provider")?.public();
+    let first = record(&wallet, provider, owner, world.now_ms()).await?;
+    wallet
+        .swap_commit(pubky_id(&provider), commit_body(), first, None)
+        .await?;
+    let wallet = Device { wallet, provider };
+    wallet.change(locked).await?;
+    let laptop = Device {
+        wallet: laptop_of(world, &mut signer).await?,
+        provider,
+    };
+    if own {
+        assert_eq!(wallet.take(900, false, false).await?, SwapClaimTaken::Held);
+    } else {
         assert_eq!(laptop.take(900, false, false).await?, SwapClaimTaken::Held);
         let elsewhere = SwapClaimState::HeldElsewhere;
         assert_eq!(wallet.read().await?, (elsewhere, true, false));
-        wallet.wallet.shutdown().await?;
-        laptop.wallet.shutdown().await?;
+    }
+    wallet.wallet.shutdown().await?;
+    laptop.wallet.shutdown().await?;
 
-        lose_provider(world, &mut signer).await?;
-        let wallet = Device {
-            wallet: wallet_host.load(app_id).await?,
-            provider,
-        };
-        upload(&wallet.wallet).await;
-        finish_with_swap(&wallet.wallet).await?;
+    lose_provider(world, &mut signer).await?;
+    let wallet = Device {
+        wallet: wallet_host.load(app_id).await?,
+        provider,
+    };
+    upload(&wallet.wallet).await;
+    finish_with_swap(&wallet.wallet).await?;
+    // The store lives as long as the test's world.
+    std::mem::forget(root);
+    Ok(wallet)
+}
+
+#[test]
+fn test_swap_claim_another_device_held_at_the_lost_provider_may_be_lost() {
+    run(Backend::Scripted, async |world: &World| {
+        let wallet = held_before_loss(world, false).await?;
         let (state, maybe_broadcast, may_be_lost) = wallet.read().await?;
-        assert_ne!(state, SwapClaimState::Held);
+        // The other device uploaded nothing yet: what this one saw before the loss counts.
+        assert_eq!(state, SwapClaimState::Free);
         assert!(maybe_broadcast && may_be_lost);
         let asks = SwapClaimTaken::NeedsUser;
         assert_eq!(wallet.take(994, false, false).await?, asks);
         // A lost claim counts inside the abort margin too.
         assert_eq!(wallet.take(994, false, true).await?, SwapClaimTaken::Held);
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_claim_held_at_the_lost_provider_waits_for_the_user() {
+    run(Backend::Scripted, async |world: &World| {
+        let wallet = held_before_loss(world, true).await?;
+        // The app knows whether it broadcast itself, so nothing else is in doubt.
+        let orphaned = SwapClaimState::Orphaned;
+        assert_eq!(wallet.read().await?, (orphaned, false, false));
+        let asks = SwapClaimTaken::NeedsUser;
+        assert_eq!(wallet.take(900, false, false).await?, asks);
+        assert_eq!(wallet.take(900, false, true).await?, SwapClaimTaken::Held);
+        assert_eq!(wallet.read().await?.0, SwapClaimState::Held);
         Ok(())
     });
 }

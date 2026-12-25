@@ -1398,8 +1398,8 @@ An attempt none of your swaps pays is your other payment methods' to answer.
 Two devices of one user can both see a lockup, so one of them holds the swap's claim before it broadcasts a claim or a refund (`specs/swap/spec.md` Section 6, "One driver"). The bindings keep which attempt is whose, across a restore and a provider loss; you bring what the chain shows:
 
 1. `swapTakeClaim` with the chain's tip, before a first claim, or before a refund once the lockup timed out. Broadcast only on `Held`. Bumping your own transaction needs no call.
-   - `HeldElsewhere`: another device drives it. Broadcast nothing, and ask again later: its attempt can become orphaned.
-   - `NeedsUser`: another device, or this one before a restore, may be claiming the swap. Ask the user whether one was, then call again with `userConfirmed`, and with `claimSeen` unless they say none was.
+   - `HeldElsewhere`: another device drives it. Broadcast nothing, and ask again later: its attempt can become orphaned. A claim only a removed device closed answers this too: go by the chain.
+   - `NeedsUser`: another device, or this one before a restore or a provider loss, may be claiming the swap. Ask the user whether one was, then call again with `userConfirmed`, and with `claimSeen` unless they say none was.
    - `TooLate`: too close to a reverse swap's timeout for a first claim. The Lightning payment fails back.
    - `Ended`: the lockup was spent, a reverse swap's payment failed back, or a submarine swap's invoice was paid. It holds after a restore and a provider loss too, from the swap's record, so keep `final_at`, `failed_back` and `preimage` written there.
 2. `swapReadClaim` right before you ask bitkit-core to go on: pass `state == Held` as `claim_held`, and `mayBeLost`, or the user's answer, as `claim_may_be_lost`. For a first claim of a reverse swap, write its txid to `observed.claim_txid` and read the record again before it goes out.
