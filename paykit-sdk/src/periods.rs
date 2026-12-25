@@ -2038,14 +2038,8 @@ impl Paykit {
         } else {
             (paid.details.clone(), options.selected_period_rate())
         };
-        let pricing = Pricing::of_request(
-            &body.amount,
-            paid.request,
-            Some(paid.period),
-            body.conversion.as_ref(),
-            paid.by,
-        )
-        .unanswered(paid.unanswered);
+        let pricing = Pricing::of_request(body, paid.request, Some(paid.period), paid.by)
+            .unanswered(paid.unanswered);
         if !matches!(
             body.conversion,
             Some(paykit_lib::bodies::Conversion::PerPeriod)
@@ -2222,7 +2216,7 @@ mod not_open_tests {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use serde_json::json;
 
     use paykit_lib::Label;
@@ -2248,7 +2242,7 @@ mod tests {
     }
 
     /// A monthly usd request from 2026-01-31, with `conversion` as its conversion terms.
-    fn monthly(conversion: Option<serde_json::Value>) -> PaymentRequest {
+    pub(crate) fn monthly(conversion: Option<serde_json::Value>) -> PaymentRequest {
         let mut body = json!({
             "amount": { "asset": "usd", "value": "10" },
             "payment_reference": "plan-1",
