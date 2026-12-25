@@ -1293,6 +1293,139 @@ async fn test_allowances_counterparty_end_kept_as_the_stop_then_recorded() {
     );
 }
 
+/// `wallet` lists its two Allowances, a stop of the one at `mine` kept under `family` and not
+/// in its record, each as it shows it alone, only that one at `status`. The stop damaged is a
+/// corrupt store for a list that shows its Allowance, and a damaged one of another record
+/// touches nothing.
+async fn lists_a_kept_stop(
+    mut wallet: Paykit,
+    mine: &[u8; 32],
+    family: &str,
+    status: AllowanceStatus,
+) {
+    let kept = wallet.app().protocol_scan("paykit", family.as_bytes());
+    let kept = kept.await.unwrap();
+    let [(key, _)] = &kept[..] else {
+        panic!("one kept stop: {kept:?}");
+    };
+    let shown = wallet.allowances().await.unwrap();
+    assert_eq!(shown.len(), 2);
+    for view in &shown.entries {
+        assert_eq!(view.status == status, view.record == *mine, "{view:?}");
+        assert_eq!(&wallet.allowance(&view.record).await.unwrap(), view);
+    }
+    let key = String::from_utf8(key.clone()).unwrap();
+    let other = key.replace(&b64_of(mine), &b64_of(&[3; 32]));
+    assert_ne!(other, key);
+    crate::local_state::put(&mut wallet, &other, &json!({})).await;
+    assert_eq!(wallet.allowances().await.unwrap(), shown);
+    crate::local_state::put(&mut wallet, &key, &json!({})).await;
+    let error = wallet.allowances().await.unwrap_err();
+    assert!(crate::local_state::corrupt(&error), "{error:?}");
+    let error = wallet.allowance(mine).await.unwrap_err();
+    assert!(crate::local_state::corrupt(&error), "{error:?}");
+}
+
+#[tokio::test]
+async fn test_allowances_list_shows_a_kept_end_on_its_own_allowance_alone() {
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    let mut wallet = Box::pin(wallet(&w)).await;
+    let (theirs, mine) = Box::pin(proposed(&w, &mut shop, &mut wallet)).await;
+    Box::pin(accepted(&w, &mut wallet, &mine, &mut shop, &theirs)).await;
+    shop.receive(None).await.unwrap();
+    shop.propose_allowance(w.alice_id(), AllowanceRole::Allowee, terms())
+        .await
+        .unwrap();
+    wallet.receive(None).await.unwrap();
+    shop.end_allowance(&theirs).await.unwrap();
+    refuse_writes(&w, 1);
+    wallet.receive(None).await.unwrap();
+    assert!(Box::pin(value(&wallet, &mine)).await["end"].is_null());
+    Box::pin(lists_a_kept_stop(
+        wallet,
+        &mine,
+        "ae/",
+        AllowanceStatus::Ended,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_allowances_list_shows_a_kept_conflict_on_its_own_allowance_alone() {
+    // Bob accepted alice's proposal, then rejects it: a second response (Paykit spec 8.3,
+    // "Conflicted").
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    let mut wallet = Box::pin(paying_wallet(&w)).await;
+    let sent = wallet
+        .propose_executable_allowance(w.bob_id(), terms(), UserConfirmed::new())
+        .await
+        .unwrap();
+    shop.receive(None).await.unwrap();
+    let theirs = shop.allowances().await.unwrap()[0].record;
+    let acceptance = accepted(&w, &mut shop, &theirs, &mut wallet, &sent.record);
+    let acceptance = Box::pin(acceptance).await;
+    wallet.receive(None).await.unwrap();
+    wallet
+        .propose_executable_allowance(w.bob_id(), terms(), UserConfirmed::new())
+        .await
+        .unwrap();
+    w.inject(
+        &w.bob,
+        "shop",
+        &w.alice,
+        &[wallet.app_id()],
+        "paykit.allowance_rejection",
+        acceptance.message().refs.clone(),
+        json!({ "allowance_id": sent.allowance_id.as_str() })
+            .as_object()
+            .cloned()
+            .unwrap(),
+    );
+    refuse_writes(&w, 1);
+    wallet.receive(None).await.unwrap();
+    assert!(Box::pin(value(&wallet, &sent.record)).await["conflicted"].is_null());
+    Box::pin(lists_a_kept_stop(
+        wallet,
+        &sent.record,
+        "cf/",
+        AllowanceStatus::Conflicted,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_allowances_list_looks_the_kept_stops_up_once() {
+    let w = World::new();
+    let reads = std::sync::Arc::new(crate::list_reads::ReadStore::default());
+    let mut shop = Box::pin(shop(&w)).await;
+    let mut wallet = Box::pin(wallet_on(&w, reads.clone())).await;
+    let mut looked = Vec::new();
+    for more in [10, 70] {
+        for _ in 0..more {
+            let sent = shop.propose_allowance(w.alice_id(), AllowanceRole::Allowee, terms());
+            let theirs = sent.await.unwrap().record;
+            wallet.receive(None).await.unwrap();
+            let held = wallet.allowances().await.unwrap().entries;
+            let mut open = held
+                .iter()
+                .filter(|view| view.status == AllowanceStatus::Proposed);
+            let mine = open.next().unwrap().record;
+            Box::pin(accepted(&w, &mut wallet, &mine, &mut shop, &theirs)).await;
+            shop.receive(None).await.unwrap();
+        }
+        reads.take();
+        let shown = wallet.allowances().await.unwrap().len();
+        let read = reads.take();
+        looked.push((
+            shown,
+            ["ae", "cf"].map(|family| crate::list_reads::of_family(&read, family)),
+        ));
+    }
+    assert_eq!(looked, [(10, [1, 1]), (80, [1, 1])]);
+}
+
 #[tokio::test]
 async fn test_allowances_end_naming_another_proposal_dropped() {
     let w = World::new();
