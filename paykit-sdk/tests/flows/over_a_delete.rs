@@ -278,6 +278,7 @@ async fn test_over_a_delete_failed_allowance_payment_found_paid_stays_spent() {
     let usage = Box::pin(wallet.reconcile_allowance(&allowance)).await;
     assert_eq!(usage.unwrap().unwrap().lifetime().as_str(), "7");
     // 7 of its 100 are gone.
+    let before = executions(&w);
     for (amount, fits) in [("94", false), ("93", true)] {
         let next = draft(amount, w.clock.now_ms());
         let next = Box::pin(request_from(&mut shop, wallet.identity(), next)).await;
@@ -285,7 +286,7 @@ async fn test_over_a_delete_failed_allowance_payment_found_paid_stays_spent() {
         let paid = Box::pin(wallet.pay_under_allowance(&next, &allowance)).await;
         assert_eq!(is_paid(&paid.outcome), fits, "{amount}: {paid:?}");
     }
-    assert_eq!(executions(&w), 2);
+    assert_eq!(executions(&w), before + 1);
 }
 
 #[tokio::test]

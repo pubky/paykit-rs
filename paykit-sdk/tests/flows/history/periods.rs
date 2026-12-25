@@ -263,6 +263,7 @@ async fn test_history_subscription_accepted_late_is_looked_up_for_its_periods() 
         w.deliver(&w.bob, "shop", &w.alice, &[wallet.app_id()], &sent);
         read(&mut wallet).await;
         wallet.accept_subscription(&request).await.unwrap();
+        idle_at(&*own, &mut wallet).await;
         let itself = by_policy(&mut wallet, &request, february()).await;
         assert!(itself.is_err(), "{itself:?}");
         let mut options = PayOptions::default();
