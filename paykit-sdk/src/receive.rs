@@ -4209,8 +4209,11 @@ impl Paykit {
             else {
                 return Err(crate::error::PaykitError::corrupt());
             };
-            let counted = Box::pin(self.count_later_reply(&reply, &mut kept)).await?;
-            if let Some(mut tx) = counted {
+            let mut tx = Tx::default();
+            if !kept.cancellation_counted
+                && Box::pin(self.count_later_reply(&reply, &mut tx)).await?
+            {
+                kept.cancellation_counted = true;
                 tx.put(&kept_key, &kept)?;
                 self.local_commit(tx).await?;
             }

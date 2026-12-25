@@ -98,8 +98,8 @@ pub(crate) struct KeptMessage {
     /// a newer list on a continuous history, or merged onto a readable record (Paykit spec 6).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) missing_history: bool,
-    /// This payer's reply, kept or stored to be placed later, already made a lost cancellation
-    /// owed again, which each does once ([`crate::Paykit::count_later_reply`]).
+    /// This payer's reply kept to be placed later (`pr/`) already made a lost cancellation owed
+    /// again, which each does once ([`crate::Paykit::count_later_reply`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) cancellation_counted: bool,
 }

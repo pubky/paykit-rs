@@ -26,7 +26,7 @@ use crate::common::{
 use crate::message_size::Recording;
 use crate::outcome_record::NoSeenMarks;
 use crate::period_payments::{by_policy, february, january, march, monthly, periods, requested};
-use crate::periods::{payee_request_at, period_proof};
+use crate::periods::{payee_period_at, payee_request_at, period_proof};
 use crate::stored::kept;
 use crate::unrequested::store_bundle_at;
 
@@ -898,10 +898,11 @@ fn sent_since(w: &World, from: usize) -> usize {
 #[tokio::test]
 async fn test_cancelled_request_goes_again_once_for_a_reply_that_waits() {
     // Alice's proof waits over several receives, since the shop's writes of it are refused:
-    // from its first read, or once the shop's record of the request reads. The cancellation
-    // goes again at the first of them, once for the one proof: her service refuses it for
-    // good, and no other goes while the proof waits, or when it is placed, also where the
-    // answer to that write is lost (Paykit spec 8.1, "Messages that cross").
+    // as a stored entry from its first read, or as a reply kept until the shop's record of the
+    // request reads. The cancellation goes again once for the one proof: for the kept reply at
+    // the first of them, for the stored entry when it is placed. Her service refuses it for
+    // good, and no other goes, also where the answer to the write that places it is lost
+    // (Paykit spec 8.1, "Messages that cross").
     for (unread, lost) in [(false, false), (false, true), (true, false), (true, true)] {
         let w = World::new();
         let mut wallet = blocking_wallet(&w).await;
@@ -944,7 +945,7 @@ async fn test_cancelled_request_goes_again_once_for_a_reply_that_waits() {
             shop.receive(None).await.unwrap();
             assert_eq!(kept(&shop, family).await.len(), 1, "{unread}");
             let state = (sent_since(&w, from), to_go_again(&shop).await);
-            assert_eq!(state, (1, 0), "{unread}");
+            assert_eq!(state, (usize::from(unread), 0), "{unread}");
         }
         let marked = |key: &String| key.contains("cg/");
         assert!(!written.keys.lock().unwrap().iter().any(marked));
@@ -1007,6 +1008,99 @@ async fn test_cancelled_request_goes_again_once_for_a_proof_kept_for_its_details
         status(&mut wallet, &request).await,
         RequestStatus::Cancelled
     );
+}
+
+#[tokio::test]
+async fn test_cancelled_request_goes_again_once_for_a_stored_reply_a_restore_tells_of_again() {
+    // Alice's proof is a stored entry not placed yet when the shop is backed up. The restored
+    // shop is told of the entry again and places it: the cancellation goes again once.
+    let w = World::new();
+    let mut wallet = blocking_wallet(&w).await;
+    let mut shop = seller(&w, "shop", store()).await;
+    let (request, _) = lost_cancellation(&w, &mut shop, &mut wallet).await;
+    shop.receive(None).await.unwrap();
+    let from = w.router.log().len();
+    refuse_messages(&w, 5);
+    paid_unread(&w, &shop, &request, january()).await;
+    refuse_writes(&w.bob, 2);
+    shop.receive(None).await.unwrap();
+    assert_eq!(kept(&shop, "se/").await.len(), 1);
+    let backup = shop.backup().await.unwrap();
+    drop(shop);
+    let mut shop = restored(&w, store(), &backup).await;
+    for _ in 0..3 {
+        shop.receive(None).await.unwrap();
+    }
+    assert!(kept(&shop, "se/").await.is_empty());
+    assert!(shop.payee_activity().await.unwrap()[0].periods[0].paid);
+    assert_eq!((sent_since(&w, from), to_go_again(&shop).await), (1, 0));
+}
+
+/// What the shop did with an entry of unknown fate before its host releases it.
+#[derive(Clone, Copy, Debug)]
+enum Released {
+    /// Its later write is under way, unanswered.
+    WriteKept,
+    /// Nothing yet: the released run places it.
+    NotPlaced,
+    /// Nothing yet, and the period's record doesn't read: the released run keeps it as a reply.
+    MovesToKept,
+}
+
+#[tokio::test]
+async fn test_cancelled_request_goes_again_once_for_a_stored_reply_the_host_releases() {
+    // The write of the step that read alice's proof stays unanswered, until no answer can tell
+    // its fate: the entry is stored. The host releases it before its later write is done, so
+    // it is read again. However it goes on, the cancellation goes again once.
+    for case in [
+        Released::WriteKept,
+        Released::NotPlaced,
+        Released::MovesToKept,
+    ] {
+        let w = World::new();
+        let mut wallet = blocking_wallet(&w).await;
+        let base = Arc::new(FailingRecordReads::default());
+        let mut shop = seller(&w, "shop", Arc::clone(&base) as Arc<dyn StateStore>).await;
+        let mut till = seller(&w, "till", store()).await;
+        let (request, _) = lost_cancellation(&w, &mut shop, &mut wallet).await;
+        shop.receive(None).await.unwrap();
+        let from = w.router.log().len();
+        refuse_messages(&w, 5);
+        paid_unread(&w, &shop, &request, january()).await;
+        let unanswered = || Fault::Unanswered {
+            path: "/ops".into(),
+            after: 0,
+        };
+        w.bob.dispatch().fail_next(unanswered());
+        assert!(shop.receive(None).await.is_err(), "{case:?}");
+        w.clock.advance_ms(31 * 24 * HOUR_MS);
+        base.fail_next_scan(b"se/");
+        assert!(shop.receive(None).await.is_err(), "{case:?}");
+        if matches!(case, Released::WriteKept) {
+            w.bob.dispatch().fail_next(unanswered());
+            let error = shop.receive(None).await.unwrap_err();
+            assert!(error.kept_batch().is_some(), "{error:?}");
+        }
+        assert_eq!(kept(&shop, "se/").await.len(), 1, "{case:?}");
+        let entry = shop.app_mut().parked_entries().await.unwrap().remove(0);
+        let released = shop.app_mut().release_parked(entry.stored_id, &entry.hash);
+        released.await.unwrap();
+        if matches!(case, Released::MovesToKept) {
+            till.receive(None).await.unwrap();
+            let target = payee_period_at(&request, january());
+            inject_raw_value(&w.bob, "till", &mut till, &target, b"{}").await;
+        }
+        w.clock.advance_ms(HOUR_MS);
+        for _ in 0..3 {
+            shop.receive(None).await.unwrap();
+            let state = (sent_since(&w, from), to_go_again(&shop).await);
+            assert_eq!(state, (1, 0), "{case:?}");
+        }
+        for family in ["se/", "pr/"] {
+            assert!(kept(&shop, family).await.is_empty(), "{case:?}");
+        }
+        assert!(shop.app_mut().parked_entries().await.unwrap().is_empty());
+    }
 }
 
 /// Bob's shop, which read alice's proof of January and whose store then failed before the lost
