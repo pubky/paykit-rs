@@ -137,7 +137,15 @@ async fn session_revoked_too(world: &World) -> TestResult {
         "app_removed",
     );
     let peer = world.identity("blocked-peer")?.public();
-    told(wallet.block(peer.into()).await, "needs_user", "app_removed");
+    // Told first, though this wallet never held `paykit_manage_contacts`.
+    for refused in [
+        wallet.block(peer.into()).await,
+        wallet.keep_peer(peer.into()).await,
+        wallet.remove_kept_peer(peer.into()).await,
+        wallet.remove_reply(peer.into()).await,
+    ] {
+        told(refused, "needs_user", "app_removed");
+    }
     told(
         wallet
             .sign_statement("example/v1/link".into(), vec![vec![1]])
