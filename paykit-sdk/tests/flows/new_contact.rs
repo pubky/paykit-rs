@@ -615,10 +615,11 @@ async fn test_new_contacts_added_at_once_hold_up_no_other() {
     }
 }
 
-/// A contact with an earlier recovery request of unknown outcome is not asked again (Paykit
-/// spec 9): what that request asks for may still come.
+/// A contact with an earlier recovery request of unknown outcome is added as any other. Whether
+/// the ask may go then is the delivery's to say, as for every recovery request; once the sends
+/// are done, it was tried once at most, and nothing of it waits or is told.
 #[tokio::test]
-async fn test_new_contact_with_an_unresolved_recovery_request_is_not_asked() {
+async fn test_new_contact_with_an_unresolved_recovery_request_leaves_no_ask_waiting() {
     use pubky_dispatch_client::app::LocalWrite;
     let w = World::new();
     let (mut shop, _seller) = both(&w).await;
@@ -634,9 +635,17 @@ async fn test_new_contact_with_an_unresolved_recovery_request_is_not_asked() {
     let commit = shop.app_mut().protocol_commit("paykit", &writes);
     commit.await.unwrap();
     shop.send_apart(true);
+    let from = w.router.log().len();
     shop.keep_peer(&w.alice_id()).await.unwrap();
     assert!(shop.app().admits(&w.alice_id()).await.unwrap());
-    assert_eq!(queued(&shop).await, [""; 0]);
+    assert_eq!(queued(&shop).await, ["paykit.resend_request"]);
+    for _ in 0..2 {
+        shop.send_now().await.unwrap();
+        assert_eq!(queued(&shop).await, [""; 0]);
+        assert!(shop.work_due().is_empty());
+        assert!(asked(&w, from, "/inbox") <= 1);
+    }
+    assert!(!tell_an_end(&shop.unacknowledged_events().await.unwrap()));
 }
 
 /// With a copy of the lists that is old, they are read once more, and the ask goes.

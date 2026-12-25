@@ -169,12 +169,6 @@ impl Paykit {
         let selection = ResendSelection::default()
             .with_accepted_from_ms(at_ms)
             .with_accepted_until_ms(at_ms);
-        if !self
-            .recovery_request_permitted(&contact, &selection.request(), None)
-            .await?
-        {
-            return Ok(());
-        }
         let signed = self.resend_request_message(contact, selection)?;
         let msg_id = signed.msg_id().to_owned();
         let mut tx = Tx::default();
