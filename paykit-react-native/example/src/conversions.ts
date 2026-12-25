@@ -137,7 +137,8 @@ export async function checkEnrollmentRefusals(
   owner: WalletEnrollment
 ): Promise<void> {
   const reference = filled(16, 43);
-  const info = await owner.beginEnrollment(reference);
+  const scopes = WalletScopes.create({ pay: true });
+  const info = await owner.beginEnrollment(reference, scopes);
   const prepare = (capabilities: string, secret: number) =>
     owner.prepareEnrollment(
       reference,
@@ -145,13 +146,13 @@ export async function checkEnrollmentRefusals(
       filled(32, 8),
       capabilities,
       filled(32, secret),
-      WalletScopes.create({ pay: true })
+      scopes
     );
   await refused(
     () => prepare('/pub/another.json:rw', 9),
     'invalid capabilities'
   );
-  const capabilities = `${info.appRecordPath}:rw`;
+  const { capabilities } = info;
   const first = await prepare(capabilities, 9);
   const again = await prepare(capabilities, 9);
   check(
