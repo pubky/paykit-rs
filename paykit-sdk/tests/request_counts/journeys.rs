@@ -120,7 +120,7 @@ const PAY_LATER_PERIOD_BY_HAND: Action = Action {
 };
 const PAY_OLD_PERIOD_BY_HAND: Action = Action {
     name: "pay_old_period_by_hand",
-    what: "the user pays a Billing Period of the subscription of pay_first_period_by_hand that is more than 30 days old and of which the wallet has no record, while none of its records was ever moved to the Homeserver (Paykit::pay_period); clock: right after the wallet paid a one-time request of the seller, so its copies are fresh, but another request came in that it hasn't read",
+    what: "the user pays a Billing Period of the subscription of pay_first_period_by_hand that is more than 30 days old and of which the wallet has no record, while none of its records was ever moved to the Homeserver (Paykit::pay_period); clock: right after the wallet paid a one-time request of the seller, so its copies are fresh and that payment's writes are past what it has read of its feed",
     window: false,
     store_bytes_vary: true,
 };
@@ -899,13 +899,10 @@ async fn periods_by_hand(lab: &Lab) -> TestResult {
     // What each app keeps up over a month is done before the wallet's copies are made fresh.
     Box::pin(shop.receive(None)).await?;
     let other = Box::pin(request_received(wallet, shop, "order-3")).await?;
+    // The wallet's own writes are past what it has read of its feed, and the period is old enough
+    // that its record may have moved since: it reads the history record too, once for the whole
+    // payment (Paykit spec 6.1).
     Box::pin(paid(wallet, &other)).await?;
-    Box::pin(shop.receive(None)).await?;
-    Box::pin(wallet.receive(None)).await?;
-    // The wallet's feed is behind, and the period old enough that its record may have moved
-    // since: it reads the history record too, once for the whole payment (Paykit spec 6.1).
-    let unread = invoice("0.0003", "order-4", "lnbc-order-4")?;
-    Box::pin(shop.send_request(wallet.identity(), unread)).await?;
     Box::pin(lab.measure(
         &PAY_OLD_PERIOD_BY_HAND,
         period_paid(wallet, &request, &third),
