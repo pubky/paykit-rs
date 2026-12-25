@@ -1379,7 +1379,7 @@ impl Paykit {
             // where the method's answer that keeps nothing of its proof was learnt, gone or
             // marked placed with its entry still to forget ([`Paykit::end_stored_note`]). A
             // note marked placed is ended again, never placed a second time.
-            let Some(note) = self.local_get::<StoredNote>(&note_key).await? else {
+            let Some(mut note) = self.local_get::<StoredNote>(&note_key).await? else {
                 continue;
             };
             if !note.placed {
@@ -1397,6 +1397,11 @@ impl Paykit {
                 // settlement says nothing.
                 if matches!(place, Some(Place::Record { .. } | Place::AwaitsWrite)) {
                     Box::pin(self.note_kept_proof(&stored)).await?;
+                    let counted = self.count_later_reply(&stored, &mut note.message);
+                    if let Some(mut tx) = Box::pin(counted).await? {
+                        tx.put(&note_key, &note)?;
+                        self.local_commit(tx).await?;
+                    }
                 }
                 let placed = match place {
                     Some(Place::List(hold)) => {
@@ -1443,18 +1448,15 @@ impl Paykit {
                         } else {
                             creates
                         };
-                        let mut tx = Tx::default();
-                        if self.count_later_reply(&stored, &mut tx).await? {
-                            // The note is done with in the same commit, so a write that is
-                            // answered late, or a crash after it, doesn't count it again.
-                            let placed = StoredNote {
-                                placed: true,
-                                ..note.clone()
-                            };
-                            tx.put(&note_key, &placed)?;
-                        }
-                        self.place_note(&target, role, creates, stored.clone(), order, tx)
-                            .await?
+                        self.place_note(
+                            &target,
+                            role,
+                            creates,
+                            stored.clone(),
+                            order,
+                            Tx::default(),
+                        )
+                        .await?
                     }
                     Some(Place::AwaitsRequest(side)) => {
                         if self.side_unlisted(side).await? {

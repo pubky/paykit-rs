@@ -808,6 +808,7 @@ impl DivergentWrite {
             || settled != settlement.is_some()
             || settled != self.message.position().is_some()
             || self.message.missing_history
+            || self.message.cancellation_counted
             || self.message.pending_create.is_some()
             || self.message.ended_acceptance.is_some()
         {

@@ -2739,33 +2739,43 @@ impl Paykit {
         Ok(!matches!(delivery, None | Some(Delivery::Failed { .. })))
     }
 
-    /// Mark in `tx`, the commit that places `stored`, a payer's reply stored or kept until
-    /// now, that the payer may not have this app's cancellation, where the reply shows it
-    /// ([`crate::receive::shows_cancellation_missed`]), as the receive step does for one it
-    /// places itself. So each reply counts once, when it is placed, however often a write of
-    /// it failed before. Returns whether it counts.
+    /// The writes that make a lost cancellation owed again, where `stored`, a payer's reply
+    /// kept or stored to be placed later as `kept`, shows that the payer may not have it
+    /// ([`crate::receive::shows_cancellation_missed`]), as the receive step does for a reply it
+    /// places at once. The reply counts as soon as this app's record of the request reads,
+    /// whether or not it can be placed then, and once, however long it waits: `kept` is marked,
+    /// and the caller puts it back in the same commit. `None` when nothing is to be written.
     pub(crate) async fn count_later_reply(
         &self,
         stored: &StoredMessage,
-        tx: &mut Tx,
-    ) -> Result<bool> {
-        let (Body::PaymentRequestAcceptance(_) | Body::PaymentProof(_), Some(request)) =
-            (stored.body(), stored.message().refs.first())
-        else {
-            return Ok(false);
+        kept: &mut KeptMessage,
+    ) -> Result<Option<Tx>> {
+        let (Body::PaymentRequestAcceptance(_) | Body::PaymentProof(_), Some(request), false) = (
+            stored.body(),
+            stored.message().refs.first(),
+            kept.cancellation_counted,
+        ) else {
+            return Ok(None);
         };
         let own = self.identity();
         let target = crate::receive::kept_request_target(&own, stored, request);
         let Some(bound) = self.held_activity(&target).await? else {
-            return Ok(false);
+            return Ok(None);
         };
-        if !crate::receive::shows_cancellation_missed(&own, &self.app_id(), &bound, stored) {
-            return Ok(false);
+        // One naming a period that isn't the request's is dropped, as at its first read.
+        if !crate::receive::shows_cancellation_missed(&own, &self.app_id(), &bound, stored)
+            || crate::receive::period_or_request(&own, &target, &bound, stored, request).is_none()
+        {
+            return Ok(None);
         }
         let at = key::cancellation_again(&self.activity_key(&target)?);
-        let row = CancellationAgain::owed_beside(self.local_get(&at).await?);
-        tx.put(&at, &row)?;
-        Ok(true)
+        let mut tx = Tx::default();
+        tx.put(
+            &at,
+            &CancellationAgain::owed_beside(self.local_get(&at).await?),
+        )?;
+        kept.cancellation_counted = true;
+        Ok(Some(tx))
     }
 
     /// The cancellation this app recorded in `bound`, the payee's record at `target`, signed

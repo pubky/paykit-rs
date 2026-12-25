@@ -1999,7 +1999,7 @@ fn payer_reply(
                     return Ok(true);
                 }
             }
-            // One kept above to be placed later counts then ([`Paykit::count_later_reply`]).
+            // One kept above counts later in this receive ([`Paykit::count_later_reply`]).
             if shows_cancellation_missed(&own, &cx.app_id(), &bound, stored) {
                 let again =
                     key::cancellation_again(&cx.record_key(&request_target.record_target())?);
@@ -4195,7 +4195,7 @@ impl Paykit {
             held.push((kept.order()?, rest, kept));
         }
         held.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-        for (order, rest, kept) in held {
+        for (order, rest, mut kept) in held {
             // Read bound to its key, as a restore reads it: a message that fails it is a
             // corrupt store, so the receive fails rather than drop, give up or place it.
             let reply = kept.stored(&own)?;
@@ -4209,6 +4209,11 @@ impl Paykit {
             else {
                 return Err(crate::error::PaykitError::corrupt());
             };
+            let counted = Box::pin(self.count_later_reply(&reply, &mut kept)).await?;
+            if let Some(mut tx) = counted {
+                tx.put(&kept_key, &kept)?;
+                self.local_commit(tx).await?;
+            }
             let request = reply.message().refs.first().copied();
             let unrequested = matches!(reply.body(), Body::PaymentProof(_)) && request.is_none();
             // A receipt kept for the payer's record it names, which didn't read
@@ -4378,7 +4383,6 @@ impl Paykit {
                             Box::pin(self.note_kept_proof(&reply)).await?;
                             let mut tx = Tx::default();
                             tx.delete(&kept_key);
-                            self.count_later_reply(&reply, &mut tx).await?;
                             // The write goes on the heap, as `receive`'s steps do: it nests
                             // deep.
                             Box::pin(self.place_note(

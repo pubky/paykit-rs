@@ -5188,6 +5188,42 @@ mod receive_tests {
     }
 
     #[test]
+    fn test_protocol_restore_takes_the_counted_mark_of_a_kept_reply_only() {
+        // Only a payer's reply makes a lost cancellation owed again, so nothing else kept
+        // carries the mark that it did (Paykit spec 8.1, "Messages that cross").
+        let counted = |message: &StoredMessage| {
+            let at = pubky_dispatch_client::app::FeedPosition {
+                generation: 1,
+                seq: 1,
+            };
+            let mut kept = KeptMessage::taken_at(message, at);
+            kept.cancellation_counted = true;
+            state::encode(&kept).unwrap()
+        };
+        let alice = Party::new("alice", "wallet", &["paykit_pay", "paykit_contacts"]);
+        let scopes = ["paykit_request", "paykit_settlements", "paykit_contacts"];
+        let bob = Party::new("bob", "shop", &scopes);
+        let (reply, _, record) = kept_reply(&alice, &bob);
+        let at = key::kept_reply(&alice.id(), &record, &reply.message().msg_id);
+        assert!(restores::<KeptMessage>(
+            &bob,
+            at.as_bytes(),
+            &counted(&reply)
+        ));
+        let (alice, bob, _, end) = allowance_end();
+        let Body::AllowanceEnd(ends) = end.body() else {
+            panic!("an end");
+        };
+        let target = allowance_target(&bob.id(), &ends.allowance_id);
+        let at = key::allowance_end(&fake_key(&alice, &target), &end.message().msg_id);
+        assert!(!restores::<KeptMessage>(
+            &alice,
+            at.as_bytes(),
+            &counted(&end)
+        ));
+    }
+
+    #[test]
     fn test_protocol_restore_refuses_a_kept_end_without_its_acceptance_time() {
         let (alice, bob, _, end) = allowance_end();
         let Body::AllowanceEnd(reply) = end.body() else {
