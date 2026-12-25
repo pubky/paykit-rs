@@ -813,11 +813,12 @@ pub(crate) const OTHER_VERSION_INSTALLED: &str =
 /// its entries marked restored (Paykit spec 7.2). The journal's checks are
 /// [`JournalEntry::check_restored`]'s, as every runtime read checks an entry, its claim
 /// keys blinded under the backup's naming key, each entry at its own attempt's key, and at
-/// most one active payment entry holding no proof not restored before for one obligation,
-/// since a payment in progress blocks any other; a definitive failure remains open only for
-/// outcome follow-up, and an entry an earlier restore left open beside an active payment is
-/// that payment's doubt, never handed off again. `Err` names the rule,
-/// without content: nothing is written. Pure: it is called at backup time too.
+/// most one active payment entry holding no proof, neither restored before nor ended in the
+/// installation, for one obligation, since a payment in progress blocks any other; a
+/// definitive failure remains open only for outcome follow-up, and an entry an earlier
+/// restore left open beside an active payment is that payment's doubt, never handed off
+/// again. `Err` names the rule, without content: nothing is written. Pure: it is called at
+/// backup time too.
 ///
 /// The layer's schema is closed (`state::StateKey`): a key no builder of the SDK writes is
 /// refused, every key occurs once and is parsed whole, and every value is read as its
@@ -2101,14 +2102,11 @@ pub(crate) fn restore_paykit_layer(
         let stored =
             state::restored::<state::StoredEntry>(&key, &value, &binder).map_err(|_| bad())?;
         // An in-place restore where the installation holds this attempt too keeps what only
-        // the installation's journal entry holds, which no facts record carries:
-        // - the user's word that the payment was made with no claim to show it (`user_paid`),
-        //   given after the backup was taken: the installation's copy is that later state of
-        //   the same attempt, and the restore keeps it in place of the backup's (Paykit spec
-        //   7.2, 8.4);
-        // - an offline payment this installation never submitted a recording batch for,
-        //   whose uninterrupted history still lets it record its first attempt (Paykit spec
-        //   8.4, "Without the dispatch").
+        // the installation's journal entry holds, which no facts record carries: an end that
+        // stands over the backup's copy ([`JournalEntry::stands_over`]), and an offline
+        // payment this installation never submitted a recording batch for, whose
+        // uninterrupted history still lets it record its first attempt (Paykit spec 8.4,
+        // "Without the dispatch").
         if installed_journal
             .get(&attempt)
             .is_some_and(|(_, copy)| copy.obligation() != stored.obligation())
@@ -2135,21 +2133,18 @@ pub(crate) fn restore_paykit_layer(
         let backup = stored
             .with_facts(facts.get(&attempt))
             .map_err(|_| disagree())?;
-        // The installation's copy with the user's `done` the backup's lacks is kept, unless
-        // the backup's alone records that the attempt's proof was sent (`proof_msg_id`), each
-        // read through the method's word: the method's proof alone doesn't show it sent, so
-        // the copy that records the send is the one kept, and no second proof is signed. The
-        // user's `done` adds nothing to a payment whose proof went (Paykit spec 7.2).
+        let mut ended_here = false;
         let (mut entry, installed) = match installed {
-            Some(copy) if copy.user_paid() && !backup.user_paid => {
+            Some(copy) if copy.user_paid() && !backup.user_paid || backup.payment_in_progress() => {
                 let kept = copy
                     .clone()
                     .with_facts(facts.get(&attempt))
                     .map_err(|_| disagree())?;
-                if backup.proof_msg_id.is_some() && kept.proof_msg_id.is_none() {
-                    (backup, Some(copy))
-                } else {
+                ended_here = !kept.payment_in_progress();
+                if kept.stands_over(&backup) {
                     (kept, None)
+                } else {
+                    (backup, Some(copy))
                 }
             }
             other => (backup, other),
@@ -2181,9 +2176,10 @@ pub(crate) fn restore_paykit_layer(
         // method facts over each entry, counting only unresolved entries still open and holding
         // no proof: a definitive failure waits only for outcome follow-up, and a paid attempt,
         // even if a replayed batch left raw `j/` at `Paying` while `jf/` holds its proof, is no
-        // second payment in progress.
+        // second payment in progress. Nor is one that ended in the installation, whatever its
+        // copy here: the installation could go on to pay again.
         if entry.payment_in_progress()
-            && !(entry.restored || installed_restored)
+            && !(entry.restored || installed_restored || ended_here)
             && !open.insert(entry.obligation)
         {
             return Err("Paykit spec 7.2: two payments in progress for one obligation".into());

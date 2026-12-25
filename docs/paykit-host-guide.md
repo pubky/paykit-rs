@@ -688,7 +688,9 @@ what that installation still holds that stops a payment or records the payment
 method's answer: a cancellation or an Allowance end not yet recorded, an Allowance
 removed from the consent list, an answer held back, a block not yet in the deny
 list, the newest payee records seen, a list held over an unreadable record, and
-each attempt's payment-method proof or failure (`jf/`). Those method facts are
+each attempt's payment-method proof or failure (`jf/`). An attempt that ended
+there after the backup, since no payment was started or the user resolved it, stays
+ended; an end that isn't sure stays in doubt. Those method facts are
 merged with the backup's and laid over every restored journal entry, so a backup
 entry still `Paying` whose installation already learned the proof is restored as
 paid and the restored app finishes writing `done` and sending the proof; for the

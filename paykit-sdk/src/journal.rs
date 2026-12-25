@@ -1877,6 +1877,35 @@ impl JournalEntry {
             || self.stage == Stage::Abandoned)
     }
 
+    /// Whether this copy, the one of the installation a restore in place replaces, stands over
+    /// `backup`, the backup's copy of the same attempt (Paykit spec 7.2, "What a restore
+    /// loses"). Both are read through the method's word of both sides, so a proof or a
+    /// failure it gave is in each already. What is left is an end only this copy holds:
+    ///
+    /// - the user's word that the payment was made (`user_paid`), unless the backup alone
+    ///   records that the attempt's proof went: that word adds nothing to it then, and no
+    ///   second proof is signed;
+    /// - over a backup that shows the attempt in progress, how the user resolved it, or that
+    ///   no payment was started for it, which only the installation that made it writes.
+    ///
+    /// No other end is sure, such as one read from the claim: the backup's copy stays, in
+    /// doubt, and the claim is read again. Nor does an end stand over a copy that contradicts
+    /// it: one that may have been handed off, where this one says no payment was started; or
+    /// one a restore brought back, where this one never was, since an entry stays marked
+    /// restored, so the backup is another store's and may be the later one.
+    pub(crate) fn stands_over(&self, backup: &Self) -> bool {
+        if self.user_paid && !backup.user_paid {
+            return backup.proof_msg_id.is_none() || self.proof_msg_id.is_some();
+        }
+        if self.payment_in_progress() || !backup.payment_in_progress() {
+            return false;
+        }
+        if self.no_payment_started() || self.stage == Stage::Abandoned {
+            return !backup.may_have_handed_off();
+        }
+        self.user_resolved.is_some() && (self.restored || !backup.restored)
+    }
+
     /// Whether the entry is known to have ended with no payment started: it ended its wait
     /// before the handoff, this app ended it before the payment method's call, or the method
     /// refused its first call, and nothing the method said or proved since tells otherwise
@@ -2174,6 +2203,83 @@ pub(crate) mod tests {
                 .unwrap()
                 .ended_unfunded
         );
+    }
+
+    #[test]
+    fn test_journal_installations_end_stands_only_where_it_is_sure() {
+        // What the installation's copy says, and whether it stands over a backup's copy at
+        // each stage, made there or restored there (Paykit spec 7.2, "What a restore loses").
+        let ended: [Change; 8] = [
+            ("wait ended", |e| {
+                e.ended_unfunded = true;
+                e.failed_before_call = true;
+            }),
+            ("call refused", |e| e.failed_before_call = true),
+            ("abandoned", |e| e.stage = Stage::Abandoned),
+            ("user failed", |e| {
+                e.user_resolved = Some(UserResolution::Failed);
+            }),
+            ("user unknown, asked again", |e| {
+                e.user_resolved = Some(UserResolution::Unknown);
+                e.ask_method = true;
+            }),
+            ("seen on the claim", |_| {}),
+            ("seen on the claim, asked again", |e| e.ask_method = true),
+            ("still running", |e| e.stage = Stage::Paying),
+        ];
+        for (case, change) in ended {
+            let mut here = an_entry(Stage::Finished);
+            change(&mut here);
+            for stage in [Stage::Recorded, Stage::Attempted, Stage::Paying] {
+                for restored in [false, true] {
+                    let mut backup = an_entry(stage);
+                    backup.restored = restored;
+                    let expected = match case {
+                        "wait ended" | "call refused" | "abandoned" => {
+                            !restored && stage != Stage::Paying
+                        }
+                        "user failed" | "user unknown, asked again" => !restored,
+                        _ => false,
+                    };
+                    assert_eq!(
+                        here.stands_over(&backup),
+                        expected,
+                        "{case}: {stage:?} {restored}"
+                    );
+                    // The user's word in a restored copy stands over a restored one too.
+                    let mut again = here.clone();
+                    again.restored = true;
+                    assert_eq!(
+                        again.stands_over(&backup),
+                        expected || again.user_resolved.is_some(),
+                        "{case}: {stage:?} {restored}"
+                    );
+                }
+            }
+            // A backup whose copy is over keeps it.
+            for stage in [Stage::RailFailed, Stage::Finished, Stage::Abandoned] {
+                assert!(!here.stands_over(&an_entry(stage)), "{case}: {stage:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_journal_users_done_stands_unless_the_backup_alone_records_the_proof_sent() {
+        let mut here = an_entry(Stage::Finished);
+        here.restored = true;
+        here.user_paid = true;
+        for stage in [Stage::Paying, Stage::Finished] {
+            assert!(here.stands_over(&an_entry(stage)));
+        }
+        let mut sent = an_entry(Stage::Finished);
+        sent.rail_proof = Some(Map::new());
+        sent.proof_msg_id = Some("sent".into());
+        assert!(!here.stands_over(&sent));
+        here.rail_proof = Some(Map::new());
+        here.proof_msg_id = Some("sent".into());
+        assert!(here.stands_over(&sent));
+        sent.user_paid = true;
+        assert!(!here.stands_over(&sent));
     }
 
     #[test]

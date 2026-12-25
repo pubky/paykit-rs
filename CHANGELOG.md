@@ -20,6 +20,11 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   sides', and while the installation had one, the user is asked again about each
   request it covers and each Allowance, also after a clean restore (Paykit spec
   7.2).
+- A backup restored in place no longer brings back a payment attempt that ended
+  after it was taken, because no payment was started or the user resolved it.
+  Before, the attempt was in doubt again, and where the user had paid again since,
+  `Paykit::restore` refused the backup. An attempt whose end isn't sure stays in
+  doubt, beside the later payment (Paykit spec 7.2).
 
 ## [0.2.0-rc8] - 2026-12-24
 
