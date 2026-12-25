@@ -4,6 +4,7 @@ use super::{
     method::Account,
     removed_app::told,
     statement::{receive_until_unknown, reopen_faulty},
+    storage::DeviceStore,
     wallet::{enrolled_wallet, run},
 };
 use crate::{
@@ -348,6 +349,30 @@ async fn leave_beside_a_shutdown(world: &World) -> TestResult {
     Ok(())
 }
 
+/// A call of the host's own store holds up the release past the leave's limit: `Pending` comes
+/// while the store is still in use, and a shutdown then returns only once it isn't.
+async fn leave_answers_before_a_slow_release(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let wallet = Box::pin(super::wallet::enrolled_payer(world, root.path(), account));
+    let (_host, wallet, app, _signer) = wallet.await?;
+    let slow = root.path().join("slow-release");
+    std::fs::write(&slow, [])?;
+    let namespace = pubky_dispatch_client::store::client_namespace(&app.try_into().unwrap());
+    let next = DeviceStore::open(root.path());
+    let answer = wallet.clone().leave_dispatch(500).await?;
+    assert_eq!(answer, LeaveOutcome::Pending);
+    assert!(!next.acquire(namespace.clone(), vec![7; 32])?);
+
+    let mut closing = std::pin::pin!(wallet.shutdown());
+    let early = tokio::time::timeout(Duration::from_millis(100), closing.as_mut()).await;
+    assert!(early.is_err(), "the shutdown returned before the release");
+    std::fs::remove_file(&slow)?;
+    closing.await?;
+    assert!(next.acquire(namespace, vec![7; 32])?);
+    Ok(())
+}
+
 /// The user signs out at the moment a wait on the feed is over: the wait says that the wallet is
 /// closed, not that a read is due.
 async fn leave_goes_before_a_wait_that_is_over(world: &World) -> TestResult {
@@ -523,6 +548,11 @@ fn test_leave_ends_a_feed_wait() {
 #[test]
 fn test_leave_releases_the_store_before_a_shutdown_beside_it_returns() {
     run(Backend::Scripted, leave_beside_a_shutdown);
+}
+
+#[test]
+fn test_leave_pending_before_the_release_is_waited_for_by_a_shutdown() {
+    run(Backend::Scripted, leave_answers_before_a_slow_release);
 }
 
 #[test]

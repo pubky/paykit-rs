@@ -257,14 +257,28 @@ async fn commit_and_record(world: &World) -> TestResult {
         Err(WalletError::InvalidInput { .. })
     ));
     assert!(wallet.swap_records().await?.records.is_empty());
-    // Nor is a quote signed further ahead than the clock tolerance committed to.
-    let ahead = crate::tests::swap::record(&wallet, provider, owner, now_ms + 360_000).await?;
-    assert!(matches!(
-        wallet
-            .swap_commit(pubky_id(&provider), commit_body(), ahead, None)
-            .await,
-        Err(WalletError::InvalidInput { .. })
-    ));
+    // Nor is a quote the wallet wouldn't take committed to: one signed further ahead than the
+    // clock tolerance, however soon it ends, one that has ended or lasts more than 300 seconds,
+    // and one out of its bounds.
+    let (now_s, ahead_s) = (now_ms / 1000, now_ms / 1000 + 360);
+    for (created_s, valid_until_s, fund_within_s) in [
+        (ahead_s, ahead_s + 300, 600),
+        (ahead_s, ahead_s + 60, 600),
+        (now_s - 60, now_s, 600),
+        (now_s, now_s + 301, 600),
+        (now_s, now_s + 300, 144 * 600 + 1),
+    ] {
+        let mut quote = quote_body(QID, valid_until_s);
+        quote["fund_within_secs"] = json!(fund_within_s);
+        let other = record_with(&wallet, provider, owner, created_s * 1000, quote).await?;
+        let committed = wallet.swap_commit(pubky_id(&provider), commit_body(), other, None);
+        let refused = committed.await;
+        assert!(
+            matches!(refused, Err(WalletError::InvalidInput { .. })),
+            "{refused:?}"
+        );
+    }
+    assert!(wallet.swap_records().await?.records.is_empty());
     // A record before its commit holds nothing that follows it, and when its quote was checked.
     for (member, value) in [
         ("funding_started", json!(true)),
@@ -586,7 +600,7 @@ async fn refusals(world: &World) -> TestResult {
     Ok(())
 }
 
-const QID2: &str = "6ba7b810-9dad-41d1-80b4-00c04fd430c8";
+pub(super) const QID2: &str = "6ba7b810-9dad-41d1-80b4-00c04fd430c8";
 
 /// Whether the wallet's Dispatch holds a reply grant for `peer`.
 async fn reply_granted(wallet: &NativeWallet, peer: [u8; 32]) -> Res<bool> {
@@ -737,7 +751,7 @@ async fn reply_grant_every_commit(world: &World) -> TestResult {
     Ok(())
 }
 
-const QID3: &str = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+pub(super) const QID3: &str = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
 
 fn refused_blocked<T>(result: &Result<T, WalletError>) -> bool {
     matches!(result, Err(WalletError::NeedsUser { failure }) if failure.code() == "counterparty_blocked")
@@ -2888,7 +2902,7 @@ fn test_swap_provider_blocked_on_another_app_gets_no_grant() {
 
 /// The protocol of a provider that takes every swap kind but `swap.list_request`, which is
 /// optional (Section 3).
-struct NoListing(SwapProtocol);
+pub(super) struct NoListing(pub(super) SwapProtocol);
 
 impl Protocol for NoListing {
     fn name(&self) -> String {
