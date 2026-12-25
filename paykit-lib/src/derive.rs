@@ -182,6 +182,12 @@ pub mod natural_key {
         lp(&[own])
     }
 
+    /// A `payer_history` or `payee_history` record: `lp(own identity)`, the one record under
+    /// its policy.
+    pub fn history(own: &[u8; 32]) -> Vec<u8> {
+        lp(&[own])
+    }
+
     /// An `allowances` or `allowance_ledgers` record: `lp(counterparty identity, allowance_id
     /// text)`.
     pub fn allowance(counterparty: &[u8; 32], allowance_id: &AllowanceId) -> Vec<u8> {
