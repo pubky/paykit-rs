@@ -115,12 +115,13 @@ impl Subscribed {
 
     /// The store damages the user's cancellation the wallet keeps. Returns it as it was.
     async fn damages_its_cancellation(&mut self) -> (Vec<u8>, Vec<u8>) {
-        let kept = self.wallet.app().protocol_scan("paykit", b"uc/").await;
-        let mut kept = kept.unwrap();
-        let own = kept.pop().unwrap();
-        self.keeps_its_cancellation((own.0.clone(), b"{}".to_vec()))
+        let record = record_key(&self.wallet, &self.request, Read::Subscription);
+        let key = format!("uc/{}", pubky_dispatch_core::enc::b64(&record));
+        let value = crate::local_state::held(&self.wallet, &key).await.unwrap();
+        let key = key.into_bytes();
+        self.keeps_its_cancellation((key.clone(), b"{}".to_vec()))
             .await;
-        own
+        (key, value)
     }
 
     /// The store holds `kept`, the key and value of the user's cancellation.
@@ -1652,21 +1653,21 @@ async fn cut_off_at_every_commit(held: bool, phone_writes: bool, resumes: bool) 
 #[tokio::test]
 async fn test_subscription_cancellation_cut_off_anywhere_is_finished() {
     for resumes in [false, true] {
-        cut_off_at_every_commit(false, false, resumes).await;
+        Box::pin(cut_off_at_every_commit(false, false, resumes)).await;
     }
 }
 
 #[tokio::test]
 async fn test_subscription_cancellation_cut_off_then_refused_is_made_again() {
     for resumes in [false, true] {
-        cut_off_at_every_commit(false, true, resumes).await;
+        Box::pin(cut_off_at_every_commit(false, true, resumes)).await;
     }
 }
 
 #[tokio::test]
 async fn test_subscription_cancellation_cut_off_while_sends_are_held_is_finished() {
     for phone_writes in [false, true] {
-        cut_off_at_every_commit(true, phone_writes, phone_writes).await;
+        Box::pin(cut_off_at_every_commit(true, phone_writes, phone_writes)).await;
     }
 }
 

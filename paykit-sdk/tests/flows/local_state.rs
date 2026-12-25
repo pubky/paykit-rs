@@ -87,6 +87,27 @@ pub(crate) async fn delete(app: &mut Paykit, key: &str) {
         .unwrap();
 }
 
+/// Move the only stop under `prefix` to an unreadable key under the same record.
+pub(crate) async fn damage_stop_key(app: &mut Paykit, prefix: &[u8]) {
+    let kept = app.app().protocol_scan("paykit", prefix).await.unwrap();
+    let [(key, value)] = &kept[..] else {
+        panic!("expected one kept stop");
+    };
+    let mut damaged = key.clone();
+    damaged.push(0xff);
+    let writes = [
+        LocalWrite::Delete { key: key.clone() },
+        LocalWrite::Put {
+            key: damaged,
+            value: value.clone(),
+        },
+    ];
+    app.app_mut()
+        .protocol_commit("paykit", &writes)
+        .await
+        .unwrap();
+}
+
 /// The keys of Paykit's state under `prefix`.
 async fn keys(app: &Paykit, prefix: &str) -> Vec<String> {
     app.app()
@@ -1250,7 +1271,7 @@ async fn test_local_state_notice_handle_of_another_entry_forgets_nothing() {
 }
 
 /// A list of bob's shop at `version`, kept as a held list is.
-fn shop_list_at(w: &World, version: paykit_lib::ListVersion) -> Value {
+pub(crate) fn shop_list_at(w: &World, version: paykit_lib::ListVersion) -> Value {
     kept(kept_message(
         w,
         "shop",
@@ -1322,7 +1343,7 @@ async fn test_local_state_receive_same_version_hold_list_merges_missing_history(
     phone.app_mut().deny(&[6u8; 32]).await.unwrap();
     let mut saw_gap = false;
     for _ in 0..4 {
-        let report = wallet.app_mut().receive(None).await.unwrap();
+        let report = wallet.app_mut().receive_and_look_up(None).await.unwrap();
         if report
             .events
             .iter()
@@ -1682,6 +1703,37 @@ async fn test_local_state_list_held_over_its_record_not_paid_to() {
         .await
         .outcome
         .unwrap();
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+}
+
+#[tokio::test]
+async fn test_local_state_unreadable_held_list_stops_only_its_own_records_list() {
+    // A list held over the record of the shop's installed list doesn't read: it may withdraw
+    // that list, which isn't paid to (Paykit wire 5.4). Another record's stops nothing here.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    w.list_to_alice(&mut shop, &[wallet.app_id()], list_version(1, 1))
+        .await;
+    wallet.receive(None).await.unwrap();
+    let record = wallet
+        .app()
+        .record_key(&lists_of(&w, &shop.app_id()))
+        .unwrap();
+    let held = format!("lh/{}", b64(&record));
+    put(&mut wallet, &held, &json!("damaged")).await;
+    let payment = || UnrequestedPayment::new(w.bob_id(), crate::common::btc("1"));
+    let refused = wallet
+        .pay_without_request(payment())
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(corrupt(&refused), "{refused:?}");
+    assert!(w.rail.all_executions().is_empty());
+    delete(&mut wallet, &held).await;
+    let other = format!("lh/{}", b64(&[7; 32]));
+    put(&mut wallet, &other, &json!("damaged")).await;
+    let paid = wallet.pay_without_request(payment()).await.outcome.unwrap();
     assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
 }
 

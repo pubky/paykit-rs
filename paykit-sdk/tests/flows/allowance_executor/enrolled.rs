@@ -35,6 +35,7 @@ impl Transport for ServiceTask {
 }
 
 fn app_env(world: &World, storage: Arc<dyn StateStore>) -> AppEnv {
+    paykit_sdk::send_before_return();
     let mut env = world.app_env(storage);
     if matches!(world.backend(), Backend::Service) {
         env.transport = Arc::new(ServiceTask(env.transport));

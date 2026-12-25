@@ -293,7 +293,7 @@ impl Buyer {
         self.declare_loss(world).await?;
         self.wallet = self.host.load(self.app_id.clone()).await?;
         for _ in 0..8 {
-            let _ = Box::pin(self.wallet.receive()).await;
+            let _ = Box::pin(self.wallet.receive_and_look_up()).await;
         }
         Ok(())
     }
@@ -2438,10 +2438,34 @@ fn test_swap_payment_opens_only_what_the_quote_delivers() {
         assert!(invalid(buyer.commit("AAAAAAAAAAAAAAAAAAAAAA").await));
         assert!(buyer.wallet.payments().await?.is_empty());
 
-        // A quote that delivers another amount ends the attempt with nothing paid: a reverse
-        // one that leaves the claim no fee.
+        // Nor is one opened for a quote out of bounds, however it came: its funding time, or too
+        // many confirmations to leave the claim its blocks, or more
+        // than 300 seconds to run.
         let owner = world.identity("buyer")?.public();
         let now_ms = world.now_ms();
+        for (member, value) in [
+            ("fund_within_secs", 0),
+            ("fund_within_secs", 144 * 600 + 1),
+            ("required_confirmations", 144 - 42 + 1),
+            ("valid_until", now_ms / 1000 + 301),
+        ] {
+            let mut body = quote(Dir::Reverse, (now_ms + VALID_MS) / 1000);
+            body[member] = json!(value);
+            let other = record_with(&buyer.wallet, buyer.provider, owner, now_ms, body).await?;
+            let other: Value = serde_json::from_str(&other)?;
+            let frame = other["quote"].as_str().ok_or("quote")?.to_owned();
+            assert!(invalid(open(frame, buyer.request()).await));
+        }
+        // Nor for one signed further ahead than the clock tolerance.
+        let ahead_ms = now_ms + 360_000;
+        let body = quote(Dir::Reverse, (ahead_ms + VALID_MS) / 1000);
+        let other = record_with(&buyer.wallet, buyer.provider, owner, ahead_ms, body).await?;
+        let other: Value = serde_json::from_str(&other)?;
+        let frame = other["quote"].as_str().ok_or("quote")?.to_owned();
+        assert!(invalid(open(frame, buyer.request()).await));
+
+        // A quote that delivers another amount ends the attempt with nothing paid: a reverse
+        // one that leaves the claim no fee.
         let mut body = quote(Dir::Reverse, (now_ms + VALID_MS) / 1000);
         body["amount_sat"] = json!("20000");
         body["total_sat"] = json!("20708");
@@ -3191,7 +3215,7 @@ fn test_swap_records_name_a_restored_attempt_only_after_a_provider_loss() {
             }
             buyer.wallet = buyer.host.restore(buyer.app_id.clone(), backup).await?;
             for _ in 0..8 {
-                let _ = Box::pin(buyer.wallet.receive()).await;
+                let _ = Box::pin(buyer.wallet.receive_and_look_up()).await;
             }
             receive(&buyer.wallet, 0).await?;
             let listed = buyer.wallet.swap_records().await?;
@@ -3247,13 +3271,13 @@ fn test_swap_records_are_not_complete_until_uploaded_after_a_provider_loss() {
         fault.fail_on(Some("/recovery/upload"));
         let wallet = host.load(buyer.app_id).await?;
         for _ in 0..4 {
-            let _ = Box::pin(wallet.receive()).await;
+            let _ = Box::pin(wallet.receive_and_look_up()).await;
         }
         let listed = wallet.swap_records().await?;
         assert!(listed.records.len() == 1 && !listed.complete);
         fault.fail_on(None);
         for _ in 0..8 {
-            let _ = Box::pin(wallet.receive()).await;
+            let _ = Box::pin(wallet.receive_and_look_up()).await;
         }
         // The first answer after the upload makes the next read list the records anew.
         assert!(!wallet.swap_records().await?.complete);

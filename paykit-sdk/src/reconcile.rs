@@ -402,6 +402,7 @@ impl Paykit {
         // The journal, and the facts no entry holds, whose doubts this pass may retire.
         let (journal, loose) = self.journal_and_loose_facts().await?;
         let journal: Vec<JournalEntry> = journal.into_iter().map(|(entry, _)| entry).collect();
+        self.check_journal_rows(&journal).await?;
         let journaled: HashSet<[u8; 16]> = journal
             .iter()
             .filter(|e| e.open())
@@ -589,19 +590,12 @@ impl Paykit {
             // An outcome written here may have settled the claim: it is read again for the
             // doubt a provider loss leaves.
             if resolved_here {
-                read = self.app.read_claim(&obligation.claim_key).await?;
+                read = self.read_claim(&obligation.claim_key).await?;
             }
             let settled = read
                 .as_ref()
                 .is_some_and(|read| read.view.status == ClaimStatus::Settled);
             claims_read.insert(obligation.claim_key, read.as_ref().map(ClaimSeen::of));
-            // A claim read SETTLED keeps its mark, after this obligation's own work, as the
-            // feed's read of it does: it outlasts the claim and the client's evidence of it
-            // (Paykit spec 7.2, Kept proofs).
-            if settled {
-                self.keep_settled_mark(&obligation.claim_key, read.as_ref().map(|read| &read.view))
-                    .await?;
-            }
             let before_loss = if settled {
                 None
             } else {
@@ -674,7 +668,7 @@ impl Paykit {
             return Ok(BTreeMap::new());
         }
         let keys: Vec<_> = obligations.iter().map(|o| o.claim_key).collect();
-        Ok(self.app.read_claims(&keys).await?)
+        self.read_claims(&keys).await
     }
 
     /// The claim `claim_key`, as a read of it now shows it, taken from `claims` where they hold
@@ -692,7 +686,7 @@ impl Paykit {
                 Ok(Some(read.clone()))
             }
             Some(ClaimLookup::Absent | ClaimLookup::DeletedAfterFinish(_)) => Ok(None),
-            _ => Ok(self.app.read_claim(claim_key).await?),
+            _ => self.read_claim(claim_key).await,
         }
     }
 
@@ -739,10 +733,6 @@ impl Paykit {
                     None if may_read => {
                         let shown = self.claim_in(claims, &claim, true).await?;
                         let seen = shown.as_ref().map(ClaimSeen::of);
-                        if seen.as_ref().is_some_and(|seen| seen.settled) {
-                            self.keep_settled_mark(&claim, shown.as_ref().map(|read| &read.view))
-                                .await?;
-                        }
                         read.insert(claim, seen.clone());
                         seen
                     }
@@ -1130,7 +1120,7 @@ impl Paykit {
         // Read bound to its key and to `obligation`: an entry of another attempt, or of this
         // attempt on another claim, is a corrupt store, and nothing is written.
         let mut entry = self.journal_entry_on(&attempt, obligation).await?;
-        let read = self.app.read_claim(obligation).await?;
+        let read = self.read_claim(obligation).await?;
         let step = read.as_ref().map(|read| read.view.step);
         if *first_step.get_or_insert(step) != step {
             return Err(PaykitError::Conflict("the claim changed meanwhile".into()));
@@ -1376,7 +1366,7 @@ impl Paykit {
             entry.ask_method = ask;
             entry.end_unfunded();
             entry.enter_stage(Stage::Finished);
-            batch = batch.local(self.journal_write(entry)?);
+            batch = batch.locals(self.journal_write(entry)?);
         }
         let applied = self.submit(batch).await?;
         if finished_here {
@@ -1436,6 +1426,10 @@ impl Paykit {
         };
         let target = ActivityTarget::payer(natural);
         let key = self.activity_key(&target)?;
+        // A write of `paid` would end a divergence only this read shows (Paykit spec 6).
+        if self.lost_a_provider() {
+            on_heap(|| self.read_before_write(&target)).await?;
+        }
         if self
             .activity_write_base(&key)
             .await?
@@ -1498,6 +1492,9 @@ impl Paykit {
             // The `done` is conditioned on the parent request's record too: paused after a
             // view showed it divergent, it waits for the user's confirmation of that record
             // as well (Paykit spec 6).
+            if self.lost_a_provider() {
+                on_heap(|| self.read_before_write(&parent)).await?;
+            }
             Box::pin(self.refuse_while_paused(&[parent_key])).await?;
             let base = self.activity_write_base(&parent_key).await?;
             let request = self.read_activity(&parent, base.as_ref());

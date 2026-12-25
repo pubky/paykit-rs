@@ -22,7 +22,8 @@
 //! The actions are the warm ones of `scenarios.rs`: the shop sends the wallet a request
 //! (`send_request_warm`), the wallet receives it (`receive_warm`) and pays it until money
 //! can move (`pay_request_warm`), and then [`paykit_sdk::Paykit::load`] opens the wallet
-//! again (`load_fresh_handle`). Each is counted up to the mark Paykit spec 14 judges it at.
+//! again (`load_fresh_handle`) and resumes its payments, a second time and with none open
+//! (`resume_payments_warm`). Each is counted up to the mark Paykit spec 14 judges it at.
 //!
 //! What is checked:
 //!
@@ -92,9 +93,6 @@ const N: usize = 2;
 
 /// The two history sizes.
 const SIZES: [usize; 2] = [N, 8 * N];
-
-/// The issue that tracks a payment reading the whole journal.
-const JOURNAL_ISSUE: &str = "pubky/paykit-rs#773";
 
 /// One way the history grows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -205,8 +203,19 @@ const LOAD: Subject = Subject {
     single_record: false,
 };
 
+const RESUME: Subject = Subject {
+    action: Action {
+        name: "resume_payments_warm",
+        what: "the wallet resumes its payments, none of them open, after a resume before",
+        window: false,
+        store_bytes_vary: false,
+    },
+    upto: "user_sees_result",
+    single_record: false,
+};
+
 /// The actions in the order a history runs them.
-const SUBJECTS: [&Subject; 4] = [&SEND, &RECEIVE, &PAY, &LOAD];
+const SUBJECTS: [&Subject; 5] = [&SEND, &RECEIVE, &PAY, &LOAD, &RESUME];
 
 /// The reads of one key family: the store calls, the entries they read or scanned, and
 /// their bytes.
@@ -334,17 +343,6 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
         families: &["proct/"],
         reason: PROCT_ON_RECEIVE,
         tracking: None,
-    },
-    GrowthGap {
-        action: "pay_request_warm",
-        axis: Axis::Journal,
-        store_calls: [120, 120],
-        entries: [55, 69],
-        families: &["p/paykit/j/"],
-        reason: "an ordinary one-time payment lists the whole payment journal \
-                 (`p/paykit/j/`) once, for this app's earlier attempts of its obligation \
-                 (Paykit spec 7.1): the journal is keyed by attempt",
-        tracking: Some(JOURNAL_ISSUE),
     },
 ];
 
@@ -737,7 +735,7 @@ async fn idle_receive(lab: &Lab, contacts: usize, items: usize) -> TestResult<Co
         }
     }
     Box::pin(read_all(&mut wallet)).await?;
-    while Box::pin(wallet.flush()).await? {}
+    Box::pin(wallet.flush()).await?;
     Box::pin(read_all(&mut wallet)).await?;
     let (read, span, calls) = Box::pin(lab.measure_unfiled(&IDLE_RECEIVE.action, async {
         Ok(Box::pin(wallet.receive(None)).await?)
@@ -857,12 +855,19 @@ async fn history(lab: &Lab, axis: Axis, items: usize) -> TestResult<Vec<Cost>> {
 
     let app_id = wallet.app_id();
     drop(wallet);
-    let (_, span, calls) = Box::pin(lab.measure_unfiled(
+    let (mut wallet, span, calls) = Box::pin(lab.measure_unfiled(
         &LOAD.action,
         lab.load(&owners[0], "wallet", app_id, wallet_store),
     ))
     .await?;
     costs.push(Cost::of(&LOAD, &span, &calls)?);
+
+    Box::pin(wallet.resume_payments()).await?;
+    let (_, span, calls) = Box::pin(lab.measure_unfiled(&RESUME.action, async {
+        Ok(Box::pin(wallet.resume_payments()).await?)
+    }))
+    .await?;
+    costs.push(Cost::of(&RESUME, &span, &calls)?);
     Ok(costs)
 }
 

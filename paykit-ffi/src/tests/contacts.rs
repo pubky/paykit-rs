@@ -296,7 +296,7 @@ async fn pending_local_block_reflected_in_reads(world: &World) -> TestResult {
     // Once connectivity returns, `receive()` settles the retained batch and the peer stays
     // blocked.
     fault.fail_on(None);
-    wallet.receive().await?;
+    wallet.receive_and_look_up().await?;
     assert!(!wallet.admits(peer.into()).await?);
     assert!(wallet.allow_list().await?.deny.contains(&peer.to_vec()));
     wallet.shutdown().await?;
@@ -343,7 +343,7 @@ async fn provider_loss_lists_step_includes_owed_denies(world: &World) -> TestRes
     fault.fail_on_body("/recovery/upload", "\"deny\"");
     let wallet = fault_host.load(app_id).await?;
     for _ in 0..8 {
-        let _ = Box::pin(wallet.receive()).await;
+        let _ = Box::pin(wallet.receive_and_look_up()).await;
     }
 
     // Confirm we are parked in `RecoveryStep::Lists` with `blocked` still owed and absent
