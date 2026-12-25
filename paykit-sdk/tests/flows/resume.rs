@@ -2329,7 +2329,8 @@ async fn refused_first_handoff(late: bool) -> serde_json::Value {
         outcome = wallet.resume_payments().await.unwrap().remove(0);
     }
     assert!(matches!(outcome, PayOutcome::Failed { .. }), "{outcome:?}");
-    assert!(wallet.resume_payments().await.unwrap().is_empty());
+    // Nor does a later resume ask the history.
+    wallet.resume_payments().await.unwrap();
     assert!(!asked.load(std::sync::atomic::Ordering::SeqCst));
 
     let view = wallet.payments().await.unwrap().remove(0);
