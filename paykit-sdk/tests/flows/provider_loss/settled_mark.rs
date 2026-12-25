@@ -365,54 +365,65 @@ async fn test_settled_mark_deleted_in_its_time_by_the_service_since_a_loss_raise
 async fn test_settled_mark_first_seen_going_on_with_an_attempt_raises_no_alarm_after_a_loss() {
     // The phone says the wallet's waiting attempt is paid. The wallet first sees that as it
     // resumes the attempt, or as its host ends the wait, and never by its feed. Then the
-    // service is lost, and another app fails an attempt at the next: what the wallet kept of
-    // the claim names the lost service, so the free claim is no rollback, and nothing is paid
-    // again, by the wallet or by its backup of before the loss.
+    // service is lost, and the next shows the claim free after another app's failed attempt,
+    // or none: what the wallet kept of the claim names the lost service, so that is no
+    // rollback, and nothing is paid again, by the wallet or by its backup of before the loss.
     for fund in [false, true] {
         for restores in [false, true] {
-            let case = format!("fund: {fund}, restores: {restores}");
-            let w = World::new();
-            let mut tablet = w.wallet("tablet").await;
-            let mut phone = w.wallet("phone").await;
-            let mut wallet = w.wallet("wallet").await;
-            let asked = requested(&w, [&mut phone, &mut wallet]).await;
-            tablet.receive(None).await.unwrap();
-            let waits = wallet
-                .pay_request_staged(&asked.request, PayOptions::default(), |_staged| async {
-                    CommitOutcome::Pending
-                })
-                .await;
-            let attempt = waits.outcome.unwrap().attempt_id();
-            // Past the attempt's `orphan_after`.
-            w.clock.advance_ms(24 * HOUR_MS);
-            let (_, step) = claim_shown(&mut phone, &asked).await;
-            let id = attempt.to_bytes();
-            let paid = ClaimOp::done(asked.obligation, step, id, Basis::Reconcile, None);
-            claim(&mut phone, paid.unwrap()).await;
-            if fund {
-                let ended = wallet.fund_staged_attempt(attempt).await.unwrap();
-                assert!(matches!(ended, PayOutcome::Resolved { .. }), "{ended:?}");
-            } else {
-                wallet.resume_payments().await.unwrap();
-            }
-            assert!(!keeps_a_proof(&wallet, &asked).await);
-            let before = wallet.backup().await.unwrap();
-            // The tablet takes the record as the wallet left it to the next service, and has
-            // nothing of the claim.
-            let record = crate::outcome_record::payer_record(&asked.request);
-            tablet.app_mut().read_record(&record).await.unwrap();
-
-            lose(&w, 1, vec![&mut tablet]).await;
-            failed_attempt(&mut tablet, &asked).await;
-            if restores {
-                drop(wallet);
-                wallet = restored(&w, &before, store(), Arc::clone(&w.router) as _).await;
-            }
-            follow_loss(&mut wallet).await;
-            for _ in 0..2 {
-                paid_with_no_alarm(&w, &mut wallet, &asked, &case).await;
+            for free in [false, true] {
+                let case = format!("fund: {fund}, restores: {restores}, free: {free}");
+                first_seen_going_on(fund, restores, free, &case).await;
             }
         }
+    }
+}
+
+async fn first_seen_going_on(fund: bool, restores: bool, free: bool, case: &str) {
+    let w = World::new();
+    let mut tablet = w.wallet("tablet").await;
+    let mut phone = w.wallet("phone").await;
+    let mut wallet = w.wallet("wallet").await;
+    let mut asked = requested(&w, [&mut phone, &mut wallet]).await;
+    tablet.receive(None).await.unwrap();
+    let waits = wallet
+        .pay_request_staged(&asked.request, PayOptions::default(), |_staged| async {
+            CommitOutcome::Pending
+        })
+        .await;
+    let attempt = waits.outcome.unwrap().attempt_id();
+    // Past the attempt's `orphan_after`.
+    w.clock.advance_ms(24 * HOUR_MS);
+    let read = phone.app_mut().read_claim(&asked.obligation).await;
+    let view = read.unwrap().expect("the claim").view;
+    // Every app pins the deadline the wallet did.
+    asked.deadline = view.deadline.expect("its deadline");
+    let id = attempt.to_bytes();
+    let paid = ClaimOp::done(asked.obligation, view.step, id, Basis::Reconcile, None);
+    claim(&mut phone, paid.unwrap()).await;
+    if fund {
+        let ended = wallet.fund_staged_attempt(attempt).await.unwrap();
+        assert!(matches!(ended, PayOutcome::Resolved { .. }), "{ended:?}");
+    } else {
+        wallet.resume_payments().await.unwrap();
+    }
+    assert!(!keeps_a_proof(&wallet, &asked).await);
+    let before = wallet.backup().await.unwrap();
+    // The tablet takes the record as the wallet left it to the next service, and has nothing
+    // of the claim.
+    let record = crate::outcome_record::payer_record(&asked.request);
+    tablet.app_mut().read_record(&record).await.unwrap();
+
+    lose(&w, 1, vec![&mut tablet]).await;
+    if free {
+        failed_attempt(&mut tablet, &asked).await;
+    }
+    if restores {
+        drop(wallet);
+        wallet = restored(&w, &before, store(), Arc::clone(&w.router) as _).await;
+    }
+    follow_loss(&mut wallet).await;
+    for _ in 0..2 {
+        paid_with_no_alarm(&w, &mut wallet, &asked, case).await;
     }
 }
 
