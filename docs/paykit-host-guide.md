@@ -2,7 +2,7 @@
 
 A wallet owns one `Paykit` handle for each approved App ID. Supply the same
 durable Dispatch store, transport, clock and Homeserver access when reopening it.
-Use the [Dispatch app host guide](https://github.com/pubky/pubky-dispatch/blob/89b31a1604b1c57f66b05ea918f69ba08aaa40e2/docs/app-host-guide.md)
+Use the [Dispatch app host guide](https://github.com/pubky/pubky-dispatch/blob/395f2cd9d9fa62addb8c56f6039c95c64e8bd009/docs/app-host-guide.md)
 for store guarantees, approval and client outcomes. Keep app keys and backups in
 host-protected storage and serialize operations on the handle. A memory store
 cannot preserve unanswered writes or payments across a restart.
@@ -414,9 +414,10 @@ stays so: the user rejects or cancels it again, or pays or accepts it after all.
 
 An answer can come after the wallet's own automatic step. A payment under an Allowance that
 wasn't handed off yet, such as a staged one, ends `failed`: the call's error is
-`Refusal::PaymentInProgress`, or `Refusal::AlreadyAccepted` for a rejection where the record
-holds an earlier payment's acceptance, and `manual_only` is set as above. A subscription accepted under an
-Allowance stays accepted: `Refusal::Subscribed` is the error, its Billing Periods are paid
+`Refusal::PaymentInProgress`, `Refusal::MayBePaid` where the claim already shows it unknown,
+or `Refusal::AlreadyAccepted` for a rejection where the record holds an earlier payment's
+acceptance, and `manual_only` is set as above. A subscription accepted under an Allowance
+stays accepted: `Refusal::Subscribed` is the error, its Billing Periods are paid
 only by hand, and the user ends it with `cancel_request`.
 
 ## Publish a public endpoint
@@ -768,8 +769,10 @@ asks the method for the payment by its attempt ID, so that lookup must report it
 paid too. The outcome comes through `payment_outcomes`.
 
 A payment that waits before its handoff, staged with `CommitOutcome::Pending`,
-goes on only through `fund_staged_attempt`. That call reads the claim and the
-request record again and repeats every check before the method is called.
+goes on only through `fund_staged_attempt`. That call reads the claim, the own
+identity document and the request record again and repeats every check before the
+method is called. While the own identity document can't be confirmed, it returns
+`Refusal::IdentityUnavailable` and leaves the attempt waiting: call it again.
 Anything that means the wait can no longer end in a payment writes the attempt
 `failed` and returns `Refusal::AttemptFailed` with the reason, and nothing is
 paid: the obligation found paid by another attempt, a cancellation or
@@ -777,8 +780,8 @@ rejection, a payment deadline passed, an ended or conflicted Allowance, an
 automatic payment marked manual only, held by a block floor raised past its
 request or past its Billing Period's automatic window, or too little time left
 before the attempt's orphan age. The payment method is asked about earlier
-attempts only after these checks, and an executor reads the account inventory
-and checks the Allowance's limits again before the handoff, counting the
+attempts before the request record is read, and an executor reads the account
+inventory and checks the Allowance's limits again before the handoff, counting the
 attempt's own reservation once; a lookup that fails, an earlier payment still in
 doubt for an automatic one (by a lookup or by the account inventory), or a limit
 whose room can come back leaves the attempt waiting. The waiting attempt itself

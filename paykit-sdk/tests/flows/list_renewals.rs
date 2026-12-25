@@ -848,10 +848,11 @@ async fn test_list_answer_replaces_a_given_up_list_once_for_an_older_version() {
     }
 }
 
-/// The newest version arrived, but the client sends it no more: the requests that wait for it
-/// to go again get a newer version.
+/// The newest version arrived, and sending it again failed for good. It counts as accepted all
+/// the same, so a request naming an older version brings no newer one, while a request naming
+/// the newest does (Paykit spec 8.4, "Answering a list request"; 9).
 #[tokio::test]
-async fn test_list_answer_replaces_a_list_the_client_sends_no_more() {
+async fn test_list_answer_replaces_no_accepted_list_after_a_failed_repeat() {
     for refused in [true, false] {
         let w = World::new();
         let mut buyer = w.wallet("wallet").await;
@@ -883,17 +884,55 @@ async fn test_list_answer_replaces_a_list_the_client_sends_no_more() {
                 .unwrap());
             shop.app_mut().release_queued(&payer).await.unwrap();
         }
-        w.clock.advance_ms(HOUR_MS);
-        request_list(&mut buyer, &mut shop, publisher, Some(version(1))).await;
+        for _ in 0..2 {
+            w.clock.advance_ms(HOUR_MS);
+            request_list(&mut buyer, &mut shop, publisher, Some(version(1))).await;
+            receive_and_send(&mut shop).await;
+            assert_eq!(w.record_writes(&w.bob, &key), 2, "refused {refused}");
+        }
+        request_list(&mut buyer, &mut shop, publisher, Some(version(2))).await;
         receive_and_send(&mut shop).await;
         let answered = published(&shop, &buyer).await;
         assert_eq!(answered.len(), 3, "refused {refused}: {answered:?}");
         assert_eq!(answered[2].version, version(3));
-        assert!(!answered[2].withdrawn);
-        // Once: a later receive has nothing more to answer.
-        w.clock.advance_ms(HOUR_MS);
+    }
+}
+
+/// A backup misses the repeats sent after it. So the restored app sends no list again in its
+/// first hour (Paykit spec 8.4, "Answering a list request").
+#[tokio::test]
+async fn test_list_answer_repeats_nothing_in_the_hour_after_a_restore() {
+    let w = World::new();
+    let mut buyer = w.wallet("wallet").await;
+    let payer = buyer.identity();
+    let mut shop = w.shop().await;
+    let publisher = shop.app_id();
+    shop.app_mut().invite(&payer).await.unwrap();
+    shop.publish_list_to(payer, offered("lno1first"))
+        .await
+        .unwrap();
+    let backup = shop.backup().await.unwrap();
+    drop(shop);
+    let mut shop = Paykit::restore(
+        w.env(&w.bob, store()),
+        PaykitConfig::default(),
+        &backup,
+        w.rail.clone(),
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    for _ in 0..2 {
         receive_and_send(&mut shop).await;
-        assert_eq!(w.record_writes(&w.bob, &key), 3);
+    }
+    shop.publish_list_to(payer, offered("lno1again"))
+        .await
+        .unwrap();
+    for (elapsed, repeats) in [(1, 0), (HOUR_MS, 1)] {
+        w.clock.advance_ms(elapsed);
+        request_list(&mut buyer, &mut shop, publisher, Some(version(1))).await;
+        let newest = published(&shop, &buyer).await.pop().unwrap();
+        assert_eq!((newest.version, newest.repeats), (version(3), repeats));
     }
 }
 
