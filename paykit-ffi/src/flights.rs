@@ -16,10 +16,15 @@
 //! reconciliation, with no resume retried. A new handoff of the attempt by that App ID is
 //! answered with a kept `Paid`, and the attempt is not paid again; a kept `Failed` is dropped,
 //! and the new call's own answer comes back or is kept in its place. A `pay` that never answers
-//! stops counting as in flight after [`STALE_AFTER`] times its limit: the host's lookup then
-//! decides. Everything here is in memory: a kept answer, with its proof, stays until a wallet of
-//! that app records it or the user signs out, and the entry of a `pay` that never answers until
-//! the process ends. After a restart the host's lookup answers instead.
+//! stops counting as in flight after [`STALE_AFTER`] times its limit: the host's lookup is then
+//! asked, and an outcome it gives decides. A lookup that knows nothing of the attempt decides
+//! nothing while the call runs, and neither does an account history that lacks it: the system
+//! may have frozen the app before the host saved the attempt, and the call goes on and sends
+//! once the app runs again. So a `pay` that never returns, for an attempt the host doesn't
+//! know, keeps that attempt open until the process ends. Everything here is in memory: a kept
+//! answer, with its proof, stays until a wallet of that app records it or the user signs out,
+//! and the entry of a `pay` that never answers until the process ends. After a restart the
+//! host's lookup alone answers.
 use crate::{MethodError, MethodOutcome};
 use std::{
     collections::HashMap,
@@ -156,6 +161,21 @@ impl Flights {
             .is_some_and(|running| Instant::now() < running.stale_at)
     }
 
+    /// Whether this attempt's `pay` hasn't returned yet, however long it has been running.
+    pub(crate) fn running(&self, attempt: &str) -> bool {
+        self.state().running.contains_key(attempt)
+    }
+
+    /// The attempts of `app` whose `pay` hasn't returned yet, however long it has been running.
+    pub(crate) fn running_of(&self, app: Option<AppId>) -> Vec<String> {
+        let state = self.state();
+        let running = state.running.iter();
+        running
+            .filter(|(_, running)| running.app == app)
+            .map(|(attempt, _)| attempt.clone())
+            .collect()
+    }
+
     /// Set whether this attempt's running `pay` still counts as in flight, so a test decides
     /// which side of the in-flight window a lookup falls on instead of the wall clock.
     #[cfg(test)]
@@ -167,6 +187,15 @@ impl Flights {
                 Instant::now()
             };
         }
+    }
+
+    /// Whether a late `pay` answered `Paid` for this attempt and the answer is still kept.
+    pub(crate) fn kept_paid(&self, attempt: &str) -> bool {
+        let state = self.state();
+        matches!(
+            state.late.get(attempt),
+            Some((_, MethodOutcome::Paid { .. }))
+        )
     }
 
     /// The outcome a late `pay` answered for this attempt, kept until it is recorded.

@@ -42,6 +42,7 @@ use tokio::{
 mod payee;
 mod resume;
 mod silent;
+mod swaps;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -546,6 +547,17 @@ async fn looked_at<F: Future + Unpin>(call: &mut F) -> Poll<F::Output> {
 /// Whether `call` ended, looked at once.
 async fn ended<F: Future + Unpin>(call: &mut F) -> bool {
     looked_at(call).await.is_ready()
+}
+
+/// Wait until `count` requests are held back on their way.
+async fn held_back(world: &World, count: usize) {
+    soon(async {
+        while world.held_back_now() < count {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    assert_eq!(world.held_back_now(), count);
 }
 
 /// Wait until each of `tasks` ([`crate::senders::Senders::under_way`]) ended. Another call that

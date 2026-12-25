@@ -587,7 +587,7 @@ async fn refusals(world: &World) -> TestResult {
     Ok(())
 }
 
-const QID2: &str = "6ba7b810-9dad-41d1-80b4-00c04fd430c8";
+pub(super) const QID2: &str = "6ba7b810-9dad-41d1-80b4-00c04fd430c8";
 
 /// Whether the wallet's Dispatch holds a reply grant for `peer`.
 async fn reply_granted(wallet: &NativeWallet, peer: [u8; 32]) -> Res<bool> {
@@ -738,7 +738,7 @@ async fn reply_grant_every_commit(world: &World) -> TestResult {
     Ok(())
 }
 
-const QID3: &str = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+pub(super) const QID3: &str = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
 
 fn refused_blocked<T>(result: &Result<T, WalletError>) -> bool {
     matches!(result, Err(WalletError::NeedsUser { failure }) if failure.code() == "counterparty_blocked")
@@ -2894,7 +2894,7 @@ fn test_swap_provider_blocked_on_another_app_gets_no_grant() {
 
 /// The protocol of a provider that takes every swap kind but `swap.list_request`, which is
 /// optional (Section 3).
-struct NoListing(SwapProtocol);
+pub(super) struct NoListing(pub(super) SwapProtocol);
 
 impl Protocol for NoListing {
     fn name(&self) -> String {
