@@ -86,8 +86,9 @@ func checkAllowances(fixture: CheckoutFixture, wallet: NativeWallet) async throw
             proposals.append(sent)
             precondition(sent.record.count == 32 && UUID(uuidString: sent.allowanceId) != nil)
             precondition(UUID(uuidString: sent.msgId) != nil)
-            let delivery = try await wallet.messageDelivery(msgId: sent.msgId)
-            precondition(delivery == sent.delivery)
+            precondition(sent.delivery == .queued(tries: 0, lastError: nil))
+            let delivery = try await wallet.messageDeliveryAfterTry(msgId: sent.msgId)
+            guard case .accepted? = delivery else { preconditionFailure("proposal was not delivered") }
             let view = try await wallet.allowance(record: sent.record)
             precondition(view.allowanceId == sent.allowanceId && view.record == sent.record)
             precondition(view.counterparty == peer && view.proposedHere && view.role == role)

@@ -3,6 +3,7 @@
 mod after_loss;
 mod answered_anew;
 mod cancelled;
+mod end_not_recorded;
 mod ending;
 mod enrolled;
 mod held_copies;

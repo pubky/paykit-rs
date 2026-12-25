@@ -711,20 +711,19 @@ impl Paykit {
         Ok(self.listing().await?.unlisted(self.app.cert()))
     }
 
-    /// [`side_unlisted`] for `side`, from what the store holds. Under a certificate Paykit
-    /// refuses too: with none kept as listed under, as after a join, the copy may be empty,
-    /// and a call that only reads is refused rather than answer from it.
+    /// [`side_unlisted`] for `side`, from what the store holds. With no certificate kept as
+    /// listed under, as after a join, the copy may be empty, and a call that only reads is
+    /// refused rather than answer from it.
     pub(crate) async fn side_unlisted(&self, side: RecordSide) -> Result<bool> {
         Ok(self.listing().await?.side_unlisted(side, self.app.cert()))
     }
 
     /// The certificate the records were last listed under, when the one held now leaves
-    /// them unlisted ([`side_unlisted`]). With none kept, as after a join or a restore, a
-    /// certificate that passes now leaves every side unlisted: its records are listed once.
+    /// them unlisted ([`side_unlisted`]). With none kept, as after a join or a restore, every
+    /// side is unlisted: its records are listed once.
     async fn unlisted_since(&self) -> Result<Option<Option<AppCert>>> {
         match self.listed_cert().await? {
-            None if self.certificate_refused().is_none() => Ok(Some(None)),
-            None => Ok(None),
+            None => Ok(Some(None)),
             Some(listed) => {
                 Ok(
                     side_unlisted(RecordSide::All, false, Some(&listed), self.app.cert())

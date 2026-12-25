@@ -223,6 +223,10 @@ pub(crate) fn judge_append(
         || !state::bound_view_scan::<KeptMessage>(d.local(), &key::allowance_ends(&a_key), &binder)
             .map_err(view_failure)?
             .is_empty()
+        // The user's end not recorded yet: once it is, an acceptance still queued is withdrawn.
+        || state::delivery_get::<super::UsersEnd>(d, &key::users_end(&a_key))
+            .map_err(view_failure)?
+            .is_some()
         || (p.is_some() && a.is_some())
     {
         return Ok(Hold);
