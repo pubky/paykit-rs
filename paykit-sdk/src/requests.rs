@@ -2176,6 +2176,36 @@ impl Paykit {
         on_heap(|| self.confirm_payment_with_inner(record, details)).await
     }
 
+    /// Read the payee's record at `record` again before a credit writes its receipt over it,
+    /// for an identity that has lost a provider ([`Paykit::lost_a_provider`]): the write ends a
+    /// divergence at the Dispatch, and no condition of its batch finds one, so one this read is
+    /// the first to show waits for the user ([`Paykit::refuse_credit_while_paused`]; Paykit spec
+    /// 6, Divergent records). A record this app holds none of, or can't open, or that is
+    /// credited already, is left to [`Paykit::verified`]: no receipt goes over it.
+    ///
+    /// # Errors
+    ///
+    /// A read that fails: nothing is credited.
+    async fn read_before_credit(&mut self, record: &[u8; 32]) -> Result<()> {
+        let Some(held) = self.credit_input(record).await? else {
+            return Ok(());
+        };
+        if crate::hold::awaits_key(&held.content) {
+            return Ok(());
+        }
+        let (target, bound) = self.bound_payee_record(&held)?;
+        if bound.receipt.is_some() {
+            return Ok(());
+        }
+        let read = self.app.read_record_fresh(&target.record_target()).await?;
+        if let RecordRead::Kept { reason, .. } = &read {
+            if let Some(error) = read_failure(reason) {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     async fn confirm_payment_with_inner(
         &mut self,
         record: &[u8; 32],
@@ -2192,6 +2222,9 @@ impl Paykit {
         let mut tries = 0;
         let msg_id = loop {
             self.prepare_again();
+            if self.lost_a_provider() {
+                on_heap(|| self.read_before_credit(record)).await?;
+            }
             // A failed conditional write can reveal a deletion or a changed proof.
             let Some(credit) = on_heap(|| {
                 self.verified(
