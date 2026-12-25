@@ -1522,6 +1522,92 @@ async fn test_unrequested_reusable_endpoint_of_a_version_used_elsewhere_not_paid
     assert_eq!(w.rail.all_executions().len(), 1);
 }
 
+#[tokio::test]
+async fn test_unrequested_list_read_again_once_its_version_check_fails() {
+    // The wallet pays the list's single-use endpoint, which consumes the version, while the
+    // phone still holds the list unmarked. The phone's payment fails the list record's
+    // version check and reads the record again, so its next try finds the list used up and
+    // asks for a newer one, with no sync between (Paykit spec 7.2 step 1).
+    for id in ["btc-bitcoin-p2wpkh", "btc-lightning-bolt12"] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut phone = w.wallet("phone").await;
+        let mut shop = w.shop().await;
+        let apps = [wallet.app_id(), phone.app_id()];
+        w.list_to_alice(&mut shop, &apps, list_version(1, 1)).await;
+        wallet.receive(None).await.unwrap();
+        phone.receive(None).await.unwrap();
+        let paid = wallet
+            .pay_without_request(to_bob(&w, "0.0015", "btc-bitcoin-p2wpkh"))
+            .await
+            .outcome
+            .unwrap();
+        assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+
+        let raced = phone.pay_without_request(to_bob(&w, "0.0015", id)).await;
+        let raced = raced.outcome.unwrap_err();
+        assert!(
+            matches!(raced, paykit_sdk::PaykitError::Conflict(_)),
+            "{raced:?}"
+        );
+        let again = phone.pay_without_request(to_bob(&w, "0.0015", id)).await;
+        let again = again.outcome.unwrap_err();
+        assert!(
+            matches!(again.refusal(), Some(Refusal::WaitingForList { .. })),
+            "{id}: {again:?}"
+        );
+        assert_eq!(w.rail.all_executions().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn test_unrequested_newer_list_paid_after_the_older_ones_version_check_fails() {
+    // The phone took bob's newer list, which the wallet hasn't read. The wallet's payment to
+    // the older one fails its version check, and its next try pays the newer list, with no
+    // sync between: a request's payment does the same (Paykit spec 7.2 step 1).
+    for requested in [false, true] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut phone = w.wallet("phone").await;
+        let mut shop = w.shop().await;
+        let apps = [wallet.app_id(), phone.app_id()];
+        w.list_to_alice(&mut shop, &apps, list_version(1, 1)).await;
+        let mut any = crate::common::draft("1", w.clock.now_ms());
+        any.destination = paykit_lib::bodies::RequestDestination::Any;
+        let request = crate::common::request_from(&mut shop, w.alice_id(), any).await;
+        wallet.receive(None).await.unwrap();
+        w.clock.advance_ms(1000);
+        w.list_to_alice(&mut shop, &[phone.app_id()], list_version(1, 2))
+            .await;
+        phone.receive(None).await.unwrap();
+
+        let id = "btc-bitcoin-p2wpkh";
+        let mut outcomes = Vec::new();
+        for _ in 0..2 {
+            let options = PayOptions::default().with_endpoint(endpoint(id));
+            let paid = if requested {
+                wallet.pay_request(&request, options).await
+            } else {
+                wallet.pay_without_request(to_bob(&w, "1", id)).await
+            };
+            outcomes.push(paid.outcome);
+        }
+        let paid = outcomes.pop().unwrap();
+        let raced = outcomes.pop().unwrap().unwrap_err();
+        assert!(
+            matches!(raced, paykit_sdk::PaykitError::Conflict(_)),
+            "{raced:?}"
+        );
+        let attempt = paid.unwrap().attempt_id();
+        assert_eq!(
+            w.rail.paid_payload(&attempt),
+            Some(single_use_payload(list_version(1, 2))),
+            "requested: {requested}"
+        );
+        assert_eq!(w.rail.all_executions().len(), 1);
+    }
+}
+
 /// The `payment_lists` record of bob's shop list, in alice's switch.
 fn shop_list_target(w: &World, shop: &Paykit) -> pubky_dispatch_client::app::RecordTarget {
     payment_list_target(&w.bob_id(), &shop.app_id())

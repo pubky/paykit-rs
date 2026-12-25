@@ -7363,6 +7363,9 @@ impl Paykit {
         // write it was selected from: another own app's single-use payment since consumes the
         // whole version (Paykit spec 8.4; wire 5.4), also when this app saw that write and
         // refused it, which leaves the selected content but moves the record on.
+        let from_list = reserve
+            .as_ref()
+            .map(|(list, _)| list_target(&list.payee, &list.app_id));
         let reserve = match reserve {
             Some((list, version)) => {
                 let key = self
@@ -7501,6 +7504,13 @@ impl Paykit {
                 if entry.period()?.is_some() {
                     let period = ActivityTarget::payer(entry.natural_key.clone());
                     self.app.read_record(&period.record_target()).await?;
+                }
+                // So does a batch that pays from a Private Payment List, reserving its
+                // single-use endpoint or not: the list is read again, so the next attempt goes
+                // to the next usable endpoint, or a newer list is asked for (Paykit spec 7.2
+                // step 1).
+                if let Some(list) = &from_list {
+                    self.app.read_record(list).await?;
                 }
                 let changed = PaykitError::Conflict(
                     "Paykit spec 7.2: the request or list record changed meanwhile".into(),
