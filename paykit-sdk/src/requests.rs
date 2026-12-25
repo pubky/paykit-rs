@@ -3588,7 +3588,7 @@ impl Paykit {
                 held,
                 Some(record.manual_only),
                 Initiator::User,
-                false,
+                None,
             )
             .await?;
         for period in periods.iter_mut().filter(|period| !period.paid) {
@@ -3614,7 +3614,7 @@ impl Paykit {
             if status.is_none() {
                 let held = self.app.shared_record(&period.record).await?;
                 let marked = own.map(|own| own.manual_only);
-                let by_note = crate::history::note_decides(request_held, held.as_ref());
+                let by_note = crate::history::note_decides(stored, request_held, held.as_ref());
                 period.may_be_paid = may_be_moved
                     || self
                         .record_may_be_moved(

@@ -201,22 +201,28 @@ pub(crate) fn shows_none(read: &RecordRead) -> bool {
     }
 }
 
-/// Whether the record of a subscription's request, of which the client keeps `parent`, decides for
-/// a Billing Period it doesn't note, of whose own record the client keeps `period`: a history
-/// record then says nothing of the period, whatever its date (Paykit spec 6.1, "Not here"). Not so
-/// while the app doesn't take the current write of the request's record, which may hold the note,
-/// nor once it read a delete of the period's: only a request's record read after that delete can
-/// show the note ([`Paykit::read_note_after_delete`]).
+/// When the subscription's `request` was sent, if its record, of which the client keeps `parent`,
+/// decides for a Billing Period it doesn't note, of whose own record the client keeps `period`: a
+/// history record then says nothing of the period, whatever its date (Paykit spec 6.1, "Not
+/// here"). `None` while the app doesn't take the current write of the request's record, which may
+/// hold the note, and once it read a delete of the period's: only a request's record read after
+/// that delete can show the note ([`Paykit::read_note_after_delete`]).
 ///
-/// What puts the request's record itself in doubt still counts for the period: a provider loss and
-/// a copy of the side's records that may lack some ([`Paykit::absent`]), and `manual_only` and a
-/// delete, which the callers judge ([`Paykit::record_may_be_moved`]).
-pub(crate) fn note_decides(parent: Option<&SharedRecord>, period: Option<&SharedRecord>) -> bool {
+/// What puts the request's record itself in doubt still counts for the period: a provider loss
+/// since the request was sent, as its record may be an older copy without the note, and a copy of
+/// the side's records that may lack some, which [`Paykit::absent`] judges, and `manual_only` and a
+/// delete, which the callers do ([`Paykit::record_may_be_moved`]).
+pub(crate) fn note_decides(
+    request: &StoredMessage,
+    parent: Option<&SharedRecord>,
+    period: Option<&SharedRecord>,
+) -> Option<u64> {
     let current = |parent: &SharedRecord| {
         let refused = parent.flagged || parent.not_taken || parent.different_write_at_held_version;
         parent.content.value().is_some() && !refused && !parent.divergent && !read_deleted(parent)
     };
-    parent.is_some_and(current) && !period.is_some_and(read_deleted)
+    let decides = parent.is_some_and(current) && !period.is_some_and(read_deleted);
+    decides.then_some(request.message().created_at_ms)
 }
 
 /// Whether the payer's record the app holds as `held` was there from the start
@@ -249,14 +255,19 @@ pub(crate) fn step_absent(
     held: Option<&SharedRecord>,
     date_ms: u64,
     recovery_from: Option<u64>,
-    by_note: bool,
+    by_note: Option<u64>,
 ) -> std::result::Result<Absent, Fail> {
     let old = old(date_ms, 0, cx.highest_service_time());
     let history = match history_of(&cx.identity(), target) {
         Some((record, side)) if old => {
-            !by_note && cx.record(&record)?.is_some()
+            let lost = |at| crate::loss::step_dated_before_a_loss(cx, recovery_from, at);
+            let noted = match by_note {
+                Some(sent) => !lost(sent)?,
+                None => false,
+            };
+            !noted && cx.record(&record)?.is_some()
                 || crate::receive::side_may_lack(cx, side)?
-                || crate::loss::step_dated_before_a_loss(cx, recovery_from, date_ms)?
+                || lost(date_ms)?
         }
         _ => false,
     };
@@ -278,7 +289,7 @@ pub(crate) fn step_period_may_be_moved(
 ) -> std::result::Result<bool, Fail> {
     Ok(match step_subject_date(stored, request)? {
         Some(date) => {
-            let by_note = note_decides(parent, held);
+            let by_note = request.and_then(|request| note_decides(request, parent, held));
             step_absent(cx, target, held, date, recovery_from, by_note)?.may_be_moved()
         }
         None => false,
@@ -314,7 +325,7 @@ pub(crate) fn step_receipt_may_be_moved(
     held: Option<&SharedRecord>,
     recovery_from: Option<u64>,
 ) -> std::result::Result<bool, Fail> {
-    Ok(step_absent(cx, target, held, UNDATED, recovery_from, false)?.may_be_moved())
+    Ok(step_absent(cx, target, held, UNDATED, recovery_from, None)?.may_be_moved())
 }
 
 /// Whether the request or period details `stored`, the entry at `seq` about a subject dated
@@ -372,7 +383,7 @@ impl Paykit {
         target: &RecordTarget,
         held: Option<&SharedRecord>,
         date_ms: u64,
-        by_note: bool,
+        by_note: Option<u64>,
     ) -> Result<Absent> {
         let old = old(date_ms, self.now(), self.service_time());
         let history = match history_of(&self.identity(), target) {
@@ -392,11 +403,18 @@ impl Paykit {
         &self,
         history: &RecordTarget,
         date_ms: u64,
-        by_note: bool,
+        by_note: Option<u64>,
     ) -> Result<bool> {
+        if self.dated_before_a_loss(date_ms).await? {
+            return Ok(true);
+        }
+        if let Some(sent) = by_note {
+            if !self.dated_before_a_loss(sent).await? {
+                return Ok(false);
+            }
+        }
         let key = self.app.record_key(history)?;
-        Ok(!by_note && self.app.shared_record(&key).await?.is_some()
-            || self.dated_before_a_loss(date_ms).await?)
+        Ok(self.app.shared_record(&key).await?.is_some())
     }
 
     /// Whether the payer's record of `request`, or of its Billing Period `period`, may have
@@ -420,7 +438,7 @@ impl Paykit {
         held: Option<&SharedRecord>,
         manual_only: Option<bool>,
         by: Initiator,
-        by_note: bool,
+        by_note: Option<u64>,
     ) -> Result<bool> {
         if from_the_start(held, manual_only) {
             return Ok(false);
@@ -586,19 +604,20 @@ impl Paykit {
     /// What the request's record says of the Billing Period `entry` pays, whose own record isn't
     /// here: whether it notes the period, and whether it decides for one it doesn't note
     /// ([`note_decides`]), as one with `manual_only` can't.
-    async fn note_for(&self, entry: &JournalEntry) -> Result<(bool, bool)> {
+    async fn note_for(&self, entry: &JournalEntry) -> Result<(bool, Option<u64>)> {
         let (Some(period), Some(parent)) = (entry.period()?, entry.request_record()?) else {
-            return Ok((false, false));
+            return Ok((false, None));
         };
         let parent = ActivityTarget::payer(parent);
         let held = self.app.shared_record(&self.activity_key(&parent)?).await?;
         let Some(record) = self.read_activity(&parent, held.as_ref()) else {
-            return Ok((false, false));
+            return Ok((false, None));
         };
-        let decides = from_the_start(held.as_ref(), Some(record.manual_only));
+        let request = record.request.as_ref();
+        let request = request.filter(|_| from_the_start(held.as_ref(), Some(record.manual_only)));
         Ok((
             record.paid_periods.notes(period.start_secs()),
-            decides && note_decides(held.as_ref(), None),
+            request.and_then(|request| note_decides(request, held.as_ref(), None)),
         ))
     }
 
@@ -622,7 +641,7 @@ impl Paykit {
         }
         let (noted, by_note) = match entry {
             Some(entry) => self.note_for(entry).await?,
-            None => (false, false),
+            None => (false, None),
         };
         if noted {
             return Ok(true);
@@ -643,7 +662,7 @@ impl Paykit {
         &self,
         target: &ActivityTarget,
         date_ms: u64,
-        by_note: bool,
+        by_note: Option<u64>,
     ) -> Result<bool> {
         match history_of(&self.identity(), &target.record_target()) {
             Some((history, side)) => self.records_moved(&history, side, date_ms, by_note).await,
@@ -654,7 +673,7 @@ impl Paykit {
     /// [`Paykit::side_moved`] for the payer's side, of a payment no record at hand names.
     pub(crate) async fn payer_records_moved(&self) -> Result<bool> {
         let history = history_target(&self.identity(), Collection::PayerHistory, None);
-        self.records_moved(&history, RecordSide::Payer, UNDATED, false)
+        self.records_moved(&history, RecordSide::Payer, UNDATED, None)
             .await
     }
 
@@ -663,7 +682,7 @@ impl Paykit {
         history: &RecordTarget,
         side: RecordSide,
         date_ms: u64,
-        by_note: bool,
+        by_note: Option<u64>,
     ) -> Result<bool> {
         Ok(old(date_ms, self.now(), self.service_time())
             && self.names_moved(history, date_ms, by_note).await?
@@ -683,7 +702,7 @@ impl Paykit {
         let moved = match &held {
             Some(held) if read_deleted(held) => true,
             held if holds_activity(held.as_ref()) => false,
-            _ => self.side_moved(target, UNDATED, false).await?,
+            _ => self.side_moved(target, UNDATED, None).await?,
         };
         let kind = OccurrenceKind::PaymentWithoutRequest;
         Ok(moved && self.marked_as_credited(id, kind, target).await?)
@@ -792,7 +811,8 @@ impl Paykit {
         let held = self.app.shared_record(&self.activity_key(period)?).await?;
         Ok(match subject_date(stored, request)? {
             Some(date) => {
-                let by_note = note_decides(parent.as_ref(), held.as_ref());
+                let by_note = request
+                    .and_then(|request| note_decides(request, parent.as_ref(), held.as_ref()));
                 let target = period.record_target();
                 let absent = self.absent(&target, held.as_ref(), date, by_note);
                 absent.await?.may_be_moved()
@@ -1047,14 +1067,14 @@ mod tests {
         let old = w.clock.now_ms() - paykit_lib::history::MOVED_AFTER_MS;
         assert!(!wallet.side_unlisted(RecordSide::Payer).await.unwrap());
         assert_eq!(
-            wallet.absent(&target, None, old, false).await.unwrap(),
+            wallet.absent(&target, None, old, None).await.unwrap(),
             Absent::New
         );
         let mut tx = Tx::default();
         tx.put(key::RECORDS_UNLISTED, &true).unwrap();
         wallet.local_commit(tx).await.unwrap();
         for (date, absent) in [(old, Absent::MayBeMoved), (old + 60_000, Absent::New)] {
-            for by_note in [false, true] {
+            for by_note in [None, Some(old)] {
                 let read = wallet.absent(&target, None, date, by_note).await;
                 assert_eq!(read.unwrap(), absent);
             }

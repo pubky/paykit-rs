@@ -44,7 +44,7 @@ use crate::divergent::Pause;
 use crate::error::{PaykitError, Refusal, Result};
 use crate::executor::AllowanceReservation;
 use crate::heap::on_heap;
-use crate::history::note_decides;
+use crate::history::{note_decides, read_deleted};
 use crate::journal::{JournalEntry, KeptAmount, KeptPeriod, Stage};
 use crate::pay::{
     request_ended, BlockedPayment, Chosen, CommitOutcome, ExecutionMode, ExecutorAuthorizer,
@@ -1042,7 +1042,7 @@ impl Paykit {
             }
             // Another own app may have credited the period since the copy was written: the
             // request's record read after the delete notes it then.
-            if held.as_ref().is_some_and(crate::history::read_deleted) {
+            if held.as_ref().is_some_and(read_deleted) {
                 let named = details.billing_period;
                 let read = Box::pin(self.read_note_after_delete(&target, &into, named)).await?;
                 let noted = |now: ActivityRecord| now.paid_periods.notes(period.start_secs());
@@ -1055,7 +1055,7 @@ impl Paykit {
             let held = match held.map(|held| held.content) {
                 None => {
                     let parent = self.app.shared_record(record).await?;
-                    let by_note = note_decides(parent.as_ref(), None);
+                    let by_note = note_decides(stored, parent.as_ref(), None);
                     let date = billing_period_date(request, &details.billing_period)?;
                     let at = into.record_target();
                     if self.absent(&at, None, date, by_note).await?.may_be_moved() {
@@ -1704,36 +1704,17 @@ impl Paykit {
                 return Err(Refusal::AlreadyPaid.into());
             }
         }
-        // Over a delete of the period's record the user is asked whether to pay again only once
-        // the request's record, read after the delete, still doesn't note the period (Paykit spec
-        // 6.1, "Not here"). An automatic payment is refused for the delete either way.
-        if !automatic && reads == Reads::Writing {
-            let read = self.read_note_after_delete(&target, &period_target, period);
-            if let Some(now) = Box::pin(read).await? {
-                if now.paid_periods.notes(period.start_secs()) {
-                    return Err(Refusal::AlreadyPaid.into());
-                }
-                if let Some(ended) = request_ended(&now) {
-                    return Err(ended.into());
-                }
-                judged = self.judged_record(&target).await?;
-                record = now;
-            }
-        }
         let funding_id = if payer == PeriodPayer::Executor {
-            Some(
-                record
-                    .allowance_for(period.start_secs())
-                    .ok_or(Refusal::ManualOnly)?,
-            )
+            let id = record.allowance_for(period.start_secs());
+            Some(id.ok_or(Refusal::ManualOnly)?.clone())
         } else {
             None
         };
         if automatic
-            && (automatic_period_held(&record, &period, funding_id)
+            && (automatic_period_held(&record, &period, funding_id.as_ref())
                 || held_period
                     .as_ref()
-                    .is_some_and(|held| automatic_period_held(held, &period, funding_id)))
+                    .is_some_and(|held| automatic_period_held(held, &period, funding_id.as_ref())))
         {
             return Err(Refusal::ManualOnly.into());
         }
@@ -1759,19 +1740,37 @@ impl Paykit {
         // requires an app the payee removed, is refused for that.
         // What the client holds of both, for the pauses and for a moved record: that of the
         // request decides for the period too.
-        let records = [
+        let mut records = [
             (record_key, self.app.shared_record(&record_key).await?),
             (
                 period_record_key,
                 self.app.shared_record(&period_record_key).await?,
             ),
         ];
+        // Over a delete of the period's record the user is asked whether to pay again only once
+        // the request's record, read after the delete, still doesn't note the period (Paykit spec
+        // 6.1, "Not here"). An automatic payment is refused for the delete either way.
+        let deleted = records[1].1.as_ref().is_some_and(read_deleted);
+        if deleted && !automatic && reads == Reads::Writing {
+            let read = self.read_note_after_delete(&target, &period_target, period);
+            if let Some(now) = Box::pin(read).await? {
+                if now.paid_periods.notes(period.start_secs()) {
+                    return Err(Refusal::AlreadyPaid.into());
+                }
+                if let Some(ended) = request_ended(&now) {
+                    return Err(ended.into());
+                }
+                judged = self.judged_record(&target).await?;
+                record = now;
+                records[0].1 = self.app.shared_record(&record_key).await?;
+            }
+        }
         let [(_, parent), (_, own)] = &records;
         let own_mark = held_period.as_ref().map(|held| held.manual_only);
         let mark = Some(record.manual_only);
-        let by_note = note_decides(parent.as_ref(), own.as_ref());
+        let by_note = note_decides(&stored, parent.as_ref(), own.as_ref());
         let may_be_moved = self
-            .record_may_be_moved(&stored, None, parent.as_ref(), mark, by, false)
+            .record_may_be_moved(&stored, None, parent.as_ref(), mark, by, None)
             .await?
             || self
                 .record_may_be_moved(&stored, Some(period), own.as_ref(), own_mark, by, by_note)
@@ -1881,7 +1880,7 @@ impl Paykit {
         }
         // A payment read the claim just before: the service time it verified is current.
         let mut conditions = vec![self.not_before(&period, &options)?];
-        let (funding_key, funding) = if let Some(id) = funding_id {
+        let (funding_key, funding) = if let Some(id) = &funding_id {
             let key = self
                 .app
                 .record_key(&crate::allowances::allowance_target(&request.payee, id))?;

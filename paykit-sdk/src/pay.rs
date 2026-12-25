@@ -3578,7 +3578,7 @@ impl Paykit {
                 held.as_ref(),
                 Some(record.manual_only),
                 by,
-                false,
+                None,
             )
             .await?;
         let pause = match &held {

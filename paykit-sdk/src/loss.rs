@@ -579,7 +579,7 @@ pub(crate) fn continuous_history_for_list_in_cx(
         held.as_ref(),
         created_at,
         continuity.recovery_from,
-        false,
+        None,
     )?;
     if cx.chain_gap() || absent.outdates_a_list() {
         return Ok(false);
@@ -825,7 +825,7 @@ impl Paykit {
             .shared_record(&self.app.record_key(&target)?)
             .await?;
         let absent = self
-            .absent(&target, held.as_ref(), list.message().created_at_ms, false)
+            .absent(&target, held.as_ref(), list.message().created_at_ms, None)
             .await?;
         if absent.outdates_a_list() {
             return Ok(false);

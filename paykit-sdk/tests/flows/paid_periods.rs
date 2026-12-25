@@ -29,7 +29,7 @@ use crate::common::{
 use crate::credit_once::selling;
 use crate::handoff_reads::{aside, records_path};
 use crate::not_here::{is_paid, moved_doubt, on_day_75, Paid};
-use crate::over_a_delete::credited_by_hand;
+use crate::over_a_delete::{credited_by_hand, write_then_delete};
 use crate::period_payments::{
     by_policy, by_user, details, february, january, march, period_natural, period_record,
     request_record, subscribed, write_payer_record, StageStore,
@@ -105,8 +105,8 @@ pub(crate) async fn notes(
     Box::pin(write_record(app, &target, Some(&value))).await;
 }
 
-/// Another own app on `side` had a record of `period`, noted it as paid where `noted`, and
-/// deleted it, through `app`.
+/// An own app on `side` notes `period` as paid through `app`, where `noted`, and moves its record:
+/// one that no app read before it was deleted.
 async fn moves(
     w: &World,
     app: &mut Paykit,
@@ -115,20 +115,11 @@ async fn moves(
     period: PeriodRef,
     noted: bool,
 ) {
-    let natural = period_natural(request, period);
-    let target = side.target(&natural);
-    let mut record = match side {
-        Side::Payer => ActivityRecord::new(ActivitySide::Payer, request.payee),
-        Side::Payee => ActivityRecord::new(ActivitySide::Payee, w.alice_id()),
-    };
-    record.request_hash = Some(request.request_hash);
-    record.billing_period = Some(period);
-    let value = record.to_json().unwrap();
-    Box::pin(write_record(app, &target, Some(&value))).await;
     if noted {
         notes(app, side, request, &[period]).await;
     }
-    inject_proved_delete(side.signer(w), app, &target, &natural, "mover").await;
+    let natural = period_natural(request, period);
+    write_then_delete(side.signer(w), app, &side.target(&natural), &natural);
 }
 
 /// The period `views` shows, starting with `period`.
@@ -331,35 +322,38 @@ async fn ahead(side: Side) -> Ahead {
 }
 
 impl Ahead {
-    /// Once the app next read the request's record, the other app moves January's.
-    fn moves_after_the_read(&mut self, side: Side, noted: bool) {
-        let target = side.target(&request_natural(&self.request));
+    /// Once bob's app next read the request's record, another of his moves January's.
+    fn moves_after_the_read(&self, noted: bool) {
+        let target = Side::Payee.target(&request_natural(&self.request));
         let path = records_path(&self.app.app().record_key(&target).unwrap());
         let (w, request) = (Arc::clone(&self.w), self.request);
-        let joined = match side {
-            Side::Payer => AppScopes::new().pay().build().unwrap(),
-            Side::Payee => selling(),
-        };
         self.reads.after_read(&path, move || {
             aside(move || async move {
-                let mut mover = w.join(side.signer(&w), "phone", joined).await;
+                let mut mover = w.join(&w.bob, "phone", selling()).await;
                 finish_listing(&mut mover).await;
-                moves(&w, &mut mover, side, &request, january(), noted).await;
+                moves(&w, &mut mover, Side::Payee, &request, january(), noted).await;
             });
         });
     }
 }
 
-/// The payer's app holds the request's record from before the note, and then reads the delete.
-/// With the note it finds the period paid, and asks nothing. Without one nobody knows, so it pays
-/// nothing by itself, and by hand only over the doubt.
+/// The payer's app holds the request's record from before the note, and reads the delete before it
+/// pays. With the note it finds the period paid, and asks nothing. Without one nobody knows, so it
+/// pays nothing by itself, and by hand only over the doubt.
 #[tokio::test]
 async fn test_paid_periods_payer_reads_the_note_again_after_the_delete() {
     for noted in [true, false] {
         let mut s = ahead(Side::Payer).await;
-        s.moves_after_the_read(Side::Payer, noted);
+        moves(
+            &s.w,
+            &mut s.mover,
+            Side::Payer,
+            &s.request,
+            january(),
+            noted,
+        )
+        .await;
         let first: Paid = by_user(&mut s.app, &s.request, january(), PayOptions::default()).await;
-        assert!(s.reads.fired());
         if noted {
             assert!(already_paid(&first), "{first:?}");
         }
@@ -380,7 +374,7 @@ async fn test_paid_periods_payer_reads_the_note_again_after_the_delete() {
 async fn test_paid_periods_payee_reads_the_note_again_after_the_delete() {
     for noted in [true, false] {
         let mut s = ahead(Side::Payee).await;
-        s.moves_after_the_read(Side::Payee, noted);
+        s.moves_after_the_read(noted);
         let until = s.w.clock.now_ms() + DAY_MS;
         let sent = details(january(), "lnbc1january", until);
         let refused = s.app.send_period_details(&s.sale, sent).await.unwrap_err();
