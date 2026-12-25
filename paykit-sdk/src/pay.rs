@@ -7050,7 +7050,7 @@ impl Paykit {
             Priced::AwaitsPeriodRates => return Err(Refusal::NotSubscribed.into()),
             Priced::ByRate { .. } if pricing.under_allowance => {
                 return Ok(Taken::Unusable(
-                    "Paykit spec 8.3: an Allowance cannot pay at a rate",
+                    "Paykit spec 8.3: an Allowance cannot pay at a rate, so its user pays by hand",
                 ));
             }
             Priced::ByRate { rate, amount } => (rate, amount),
