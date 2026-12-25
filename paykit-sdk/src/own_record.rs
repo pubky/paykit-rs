@@ -301,8 +301,8 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// A read's error; a stopped read's own cause, as the edit meets it without the read: a
-    /// certificate Paykit refuses, then the client's refusal of an app stopped, left or gone;
+    /// A read's error; a stopped read's own cause, as the edit meets it without the read: the
+    /// client's refusal of an app stopped, left or gone;
     /// the record's wait ([`Paykit::record_wait`]) for any other stop, or when the reads don't
     /// reach the end of the feed; [`Refusal::HeldForUser`] when a read left the record held
     /// unknown.
@@ -398,7 +398,7 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// [`Refusal::CertificateRefused`]; [`Refusal::IdentityUnavailable`] while a restore's
+    /// [`Refusal::IdentityUnavailable`] while a restore's
     /// first read cannot confirm the own identity; the client's refusal, store failure,
     /// alarm, first-read or delivery error; the record's wait, as
     /// [`Paykit::set_public_endpoints`] says; [`Refusal::NotNow`] after an unknown store
