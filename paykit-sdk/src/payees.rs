@@ -862,6 +862,7 @@ impl Paykit {
     ///
     /// A refusal of the wallet as a whole, a store failure or an alarm.
     pub async fn look_up_answered(&mut self, look_up: DispatchLookUp) -> Result<()> {
+        self.refuse_removed()?;
         let Some(answer) = look_up.ask.answered() else {
             return Ok(());
         };

@@ -31,6 +31,7 @@ use crate::final_check::{
 use crate::local_state::{lists_of, put, shop_list_at};
 use crate::period_payments::{february, january, monthly, subscribed_to};
 use crate::public::{one_endpoint, public_to_bob, publish};
+use crate::removed_app::remove;
 
 /// Bob's Homeserver and Dispatch as alice's wallet reaches them, noting what they are asked
 /// for, and whether a turn of the wallet asked.
@@ -1155,6 +1156,28 @@ async fn test_payee_turns_answer_the_store_did_not_take_stops_the_next_payment()
             "by the host {by_the_host}: {refused:?}"
         );
         p.unpaid().await;
+    }
+}
+
+/// The user's signer removed the wallet while a look-up of bob ran. The wallet refuses the
+/// answer and keeps nothing of it.
+#[tokio::test]
+async fn test_payee_turns_removed_app_takes_no_late_answer() {
+    for removed in [false, true] {
+        let mut p = Payer::new().await;
+        p.previewed().await;
+        let late = p.wallet.take_look_ups().remove(0);
+        late.ask().await;
+        if removed {
+            remove(&p.w, p.wallet.app_id());
+            p.wallet.receive(None).await.unwrap_err();
+            assert!(p.wallet.app_removed());
+        }
+        let commits = p.store.commits();
+        let taken = p.wallet.look_up_answered(late).await;
+        let refused = taken.as_ref().err().and_then(|error| error.refusal());
+        assert_eq!(refused, removed.then_some(&Refusal::AppRemoved));
+        assert_eq!(p.store.commits() == commits, removed);
     }
 }
 

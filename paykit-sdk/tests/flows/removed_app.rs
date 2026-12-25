@@ -54,7 +54,7 @@ fn publish_removal(w: &World, app: [u8; 16]) {
 }
 
 /// Alice's signer removes `app`: revoked at the Dispatch, then published.
-fn remove(w: &World, app: [u8; 16]) {
+pub(crate) fn remove(w: &World, app: [u8; 16]) {
     w.alice.dispatch().revoke(app).unwrap();
     publish_removal(w, app);
 }
