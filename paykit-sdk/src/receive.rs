@@ -2343,7 +2343,9 @@ fn receipt_effect(
         entry
             .check_bound(|input| cx.blind(input))
             .map_err(|_| Fail::corrupt())?;
-        keep_local(cx, local(&key::journal(&attempt_id), &entry)?);
+        for write in state::journal_puts(&entry).map_err(|_| Fail::corrupt())? {
+            keep_local(cx, write);
+        }
     }
     Ok(())
 }
