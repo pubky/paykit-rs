@@ -304,16 +304,9 @@ impl ListRecipient {
     /// A version for this choice is reserved: the withdrawal it may have been is owed no more,
     /// and nor is what a restore owes. Not before: the app can stop in between, and must still
     /// know then that it was restored. Whether anything changed.
-    fn settle_reserved(&mut self, now: Option<u64>) -> bool {
+    fn settle_reserved(&mut self) -> bool {
         let withdrew = std::mem::take(&mut self.withdraw);
-        let Some(now) = now.filter(|_| self.await_repeat_time) else {
-            return withdrew;
-        };
-        // A repeat after the backup advances no permanent counter. A time read since supplies
-        // the upper bound on the missing hour independently of fresh issues.
-        self.answers.bound_repeat(now);
-        self.await_repeat_time = false;
-        true
+        std::mem::take(&mut self.await_repeat_time) || withdrew
     }
 
     fn restored(recipient: [u8; 32]) -> Result<Self> {
@@ -1421,7 +1414,7 @@ impl Paykit {
                         self.local_put(&at, held).await?;
                     }
                 }
-                if recipient.settle_reserved(self.service_time()) {
+                if recipient.settle_reserved() {
                     self.local_put(&key::list_recipient(&recipient.recipient), &recipient)
                         .await?;
                 }
@@ -1523,7 +1516,7 @@ impl Paykit {
             }
         }
         let Some(issue) = Box::pin(self.reserve_private_list(
-            &recipient,
+            &mut recipient,
             revision,
             &endpoints,
             reason,
@@ -1548,7 +1541,7 @@ impl Paykit {
             }
             return Err(counter_unavailable().into());
         };
-        if recipient.settle_reserved(self.service_time()) {
+        if recipient.settle_reserved() {
             self.local_put(&key::list_recipient(&recipient.recipient), &recipient)
                 .await?;
         }
@@ -1697,7 +1690,7 @@ impl Paykit {
     /// or withdraw from a counterparty that can hold no version.
     async fn reserve_private_list(
         &mut self,
-        choice: &ListRecipient,
+        choice: &mut ListRecipient,
         revision: Option<[u8; 16]>,
         endpoints: &BTreeMap<PaymentEndpointIdentifier, ListEndpoint>,
         reason: IssueFor,
@@ -1742,6 +1735,14 @@ impl Paykit {
         };
         if revision.is_none() && predecessors == Payable::NeverSent && !choice.await_repeat_time {
             return Ok(None);
+        }
+        if choice.await_repeat_time {
+            // A repeat after the backup advances no permanent counter. This covering read
+            // supplies the upper bound on the missing hour independently of fresh issues. It is
+            // kept before the version is recorded: the app can stop then and start hours later.
+            choice.answers.bound_repeat(now);
+            self.local_put(&key::list_recipient(&recipient), choice)
+                .await?;
         }
         let version = ListVersion::new(generation, counter + 1)?;
         let list = PrivatePaymentList {

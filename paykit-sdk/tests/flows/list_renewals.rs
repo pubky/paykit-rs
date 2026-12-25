@@ -16,6 +16,7 @@ use paykit_sdk::{AppScopes, Paykit, PaykitBackup, PaykitConfig};
 use pubky_dispatch_client::app::RecordApplication;
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::error::TransportError;
+use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
 use pubky_dispatch_client::testing::{Fault, Router, ScriptedDispatch};
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport};
 use pubky_dispatch_core::http::ErrorCode;
@@ -897,23 +898,19 @@ async fn test_list_answer_replaces_no_accepted_list_after_a_failed_repeat() {
     }
 }
 
-/// A backup misses the repeats sent after it. So the restored app sends no list again in its
-/// first hour (Paykit spec 8.4, "Answering a list request").
-#[tokio::test]
-async fn test_list_answer_repeats_nothing_in_the_hour_after_a_restore() {
-    let w = World::new();
-    let mut buyer = w.wallet("wallet").await;
+/// Bob's shop, whose first list alice's wallet holds, restored on `storage` from a backup.
+async fn shop_restored_with_a_list(w: &World, storage: Arc<dyn StateStore>) -> (Paykit, Paykit) {
+    let buyer = w.wallet("wallet").await;
     let payer = buyer.identity();
     let mut shop = w.shop().await;
-    let publisher = shop.app_id();
     shop.app_mut().invite(&payer).await.unwrap();
     shop.publish_list_to(payer, offered("lno1first"))
         .await
         .unwrap();
     let backup = shop.backup().await.unwrap();
     drop(shop);
-    let mut shop = Paykit::restore(
-        w.env(&w.bob, store()),
+    let shop = Paykit::restore(
+        w.env(&w.bob, storage),
         PaykitConfig::default(),
         &backup,
         w.rail.clone(),
@@ -921,18 +918,85 @@ async fn test_list_answer_repeats_nothing_in_the_hour_after_a_restore() {
     )
     .await
     .unwrap();
+    (buyer, shop)
+}
+
+/// `buyer`, which names the first version, gets the third, the host's first after the restore,
+/// `repeats` times more once `elapsed` has passed.
+async fn asked_after_a_restore(
+    w: &World,
+    buyer: &mut Paykit,
+    shop: &mut Paykit,
+    (elapsed, repeats): (u64, usize),
+) {
+    w.clock.advance_ms(elapsed);
+    let publisher = shop.app_id();
+    request_list(buyer, shop, publisher, Some(version(1))).await;
+    let newest = published(shop, buyer).await.pop().unwrap();
+    assert_eq!((newest.version, newest.repeats), (version(3), repeats));
+}
+
+/// A backup misses the repeats sent after it. So the restored app sends no list again in its
+/// first hour (Paykit spec 8.4, "Answering a list request").
+#[tokio::test]
+async fn test_list_answer_repeats_nothing_in_the_hour_after_a_restore() {
+    let w = World::new();
+    let (mut buyer, mut shop) = shop_restored_with_a_list(&w, store()).await;
     for _ in 0..2 {
         receive_and_send(&mut shop).await;
     }
-    shop.publish_list_to(payer, offered("lno1again"))
+    shop.publish_list_to(buyer.identity(), offered("lno1again"))
         .await
         .unwrap();
-    for (elapsed, repeats) in [(1, 0), (HOUR_MS, 1)] {
-        w.clock.advance_ms(elapsed);
-        request_list(&mut buyer, &mut shop, publisher, Some(version(1))).await;
-        let newest = published(&shop, &buyer).await.pop().unwrap();
-        assert_eq!((newest.version, newest.repeats), (version(3), repeats));
+    for asked in [(1, 0), (HOUR_MS, 1)] {
+        asked_after_a_restore(&w, &mut buyer, &mut shop, asked).await;
     }
+}
+
+/// The restored app stops once its withdrawal is recorded, before it notes so, and starts again
+/// hours later: the hour counts from the restore, not from that start.
+#[tokio::test]
+async fn test_list_answer_counts_the_hour_from_the_restore_after_a_late_start() {
+    let mut stopped_there = 0;
+    for writes in 1.. {
+        let w = World::new();
+        let storage = store();
+        let (mut buyer, shop) = shop_restored_with_a_list(&w, storage.clone()).await;
+        let (payer, app_id) = (buyer.identity(), shop.app_id());
+        drop(shop);
+        let stopping = Arc::new(FaultStore::new(
+            storage.clone(),
+            StoreFault::StopAfter(writes),
+        ));
+        let clock = Arc::clone(&w.clock);
+        let mut shop = w
+            .load_on_clock(&w.bob, stopping.clone(), app_id, clock)
+            .await;
+        let _ = shop.receive(None).await;
+        let _ = shop.receive(None).await;
+        drop(shop);
+        if !stopping.stopped() {
+            break;
+        }
+
+        let clock = Arc::clone(&w.clock);
+        let mut shop = w.load_on_clock(&w.bob, storage, app_id, clock).await;
+        let recipient = list_state(&shop, "lrec", payer).await;
+        let recorded = list_state(&shop, "lres", payer).await["counter"] == 2;
+        if !recorded || recipient["withdraw"] != true {
+            continue;
+        }
+        stopped_there += 1;
+        w.clock.advance_ms(2 * HOUR_MS);
+        for _ in 0..2 {
+            receive_and_send(&mut shop).await;
+        }
+        shop.publish_list_to(payer, offered("lno1again"))
+            .await
+            .unwrap();
+        asked_after_a_restore(&w, &mut buyer, &mut shop, (1, 1)).await;
+    }
+    assert!(stopped_there > 0);
 }
 
 /// The version before the newest went again, and the newest was given up before it left the app.
@@ -992,11 +1056,18 @@ async fn test_list_given_up_unsent_after_a_repeat_stays_undelivered() {
 
 /// What `shop` keeps of the delivery of the version it signed last for `payer`.
 async fn delivery_of(shop: &Paykit, payer: [u8; 32]) -> String {
-    let key = format!("lres/{}", pubky_dispatch_core::enc::b64(&payer));
+    let held = list_state(shop, "lres", payer).await;
+    held["delivery"].as_str().unwrap().to_owned()
+}
+
+/// What `shop` keeps of its list to `payer` under `family`; `null` when it keeps nothing.
+async fn list_state(shop: &Paykit, family: &str, payer: [u8; 32]) -> serde_json::Value {
+    let key = format!("{family}/{}", pubky_dispatch_core::enc::b64(&payer));
     let held = shop.app().protocol_scan("paykit", key.as_bytes()).await;
-    let [(_, value)] = <[_; 1]>::try_from(held.unwrap()).unwrap();
-    let held: serde_json::Value = serde_json::from_slice(&value).unwrap();
-    held["d"]["delivery"].as_str().unwrap().to_owned()
+    let Some((_, value)) = held.unwrap().pop() else {
+        return serde_json::Value::Null;
+    };
+    serde_json::from_slice::<serde_json::Value>(&value).unwrap()["d"].take()
 }
 
 #[tokio::test]
