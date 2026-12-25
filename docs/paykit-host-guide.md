@@ -413,9 +413,11 @@ pays nor accepts the request automatically. If the Dispatch refuses the batch, t
 stays so: the user rejects or cancels it again, or pays or accepts it after all.
 
 An answer can come after the wallet's own automatic step. A payment under an Allowance that
-wasn't handed off yet, such as a staged one, ends `failed`: `Refusal::PaymentInProgress` is
-the call's error, and `manual_only` is set as above. A subscription accepted under an
-Allowance stays accepted: `Refusal::Subscribed` is the error, its Billing Periods are paid
+wasn't handed off yet, such as a staged one, ends `failed`: the call's error is
+`Refusal::PaymentInProgress`, `Refusal::MayBePaid` where the claim already shows it unknown,
+or `Refusal::AlreadyAccepted` for a rejection where the record holds an earlier payment's
+acceptance, and `manual_only` is set as above. A subscription accepted under an Allowance
+stays accepted: `Refusal::Subscribed` is the error, its Billing Periods are paid
 only by hand, and the user ends it with `cancel_request`.
 
 ## Publish a public endpoint

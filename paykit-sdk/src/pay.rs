@@ -53,9 +53,9 @@ use paykit_lib::{
 };
 use pubky_dispatch_client::app::{
     claim_conflict, AppError, ClaimAttempt, ClaimEvidence, ClaimLookup, ClaimOp, ClaimRead,
-    DispatchCopy, Initiator, KeptBatch, KeptBatchStatus, LocalWrite, ObligationDeadline, OpBatch,
-    PeerIdentity, RecordContent, RecordRead, Refusal as ClientRefusal, SignedMessage,
-    UserConfirmed, REVALIDATION_MS,
+    DispatchCopy, Initiator, KeptBatch, KeptBatchDrop, KeptBatchStatus, LocalWrite,
+    ObligationDeadline, OpBatch, PeerIdentity, RecordContent, RecordRead, Refusal as ClientRefusal,
+    SignedMessage, UserConfirmed, REVALIDATION_MS,
 };
 use pubky_dispatch_client::transport::BoxFuture;
 use pubky_dispatch_core::chain::TransitionProof;
@@ -3334,11 +3334,10 @@ impl Paykit {
         // after the terminal refusals, which answer first as in `wait_ended` and
         // `requests()`, and before any journal entry, claim or reservation.
         if by == Initiator::Automatic {
-            let request_key = self.activity_key(&target)?;
             // The user's rejection or cancellation, not recorded yet, leaves the payment to the
             // user (Paykit spec 8.1, "An answer not recorded yet").
             if self.floor_settled(&stored).await?
-                || self.keeps_unrecorded_answer(&request_key, &record).await?
+                || self.user_stopped(&target, Some(&record)).await?
             {
                 return Err(
                     Refusal::HeldForUser(crate::HeldForUserReason::HeldFromAutomatic).into(),
@@ -5055,14 +5054,70 @@ impl Paykit {
     }
 
     /// Whether an automatic attempt of `obligation` that this app opened stands before its
-    /// handoff. A restored one may have been handed off since the backup, so it doesn't count.
+    /// handoff. One only saved counts unless it is known over ([`Paykit::known_over`]). A
+    /// restored one may have been handed off since the backup, so it doesn't count.
     pub(crate) async fn automatic_attempt_waits(&self, obligation: &[u8; 32]) -> Result<bool> {
-        let entries = self.journal_for_obligation(obligation).await?;
-        Ok(entries.iter().any(|entry| {
-            matches!(entry.stage, Stage::Recorded | Stage::Attempted)
-                && !entry.restored
-                && !entry.user_started
+        for entry in self.journal_for_obligation(obligation).await? {
+            if entry.restored || entry.user_started {
+                continue;
+            }
+            let waits = match entry.stage {
+                Stage::Attempted => true,
+                Stage::Recorded => !self.known_over(&entry).await?,
+                _ => false,
+            };
+            if waits {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether this app knows, with no read, that the attempt of `entry`, only saved, was never
+    /// opened or has ended: its batch was refused for good or never sent, or the claim held
+    /// shows it `failed` or `done`. A claim that shows it `unknown`, or doesn't show it, says
+    /// neither: the copy may be older than the attempt, and `unknown` is no end.
+    async fn known_over(&self, entry: &JournalEntry) -> Result<bool> {
+        let attempt = ClaimAttempt {
+            claim_key: entry.obligation,
+            attempt_id: entry.attempt()?.to_bytes(),
+        };
+        let batch = self.app.kept_attempt(attempt).await?;
+        match batch.map(|batch| batch.status) {
+            Some(KeptBatchStatus::Kept { .. }) => return Ok(false),
+            Some(KeptBatchStatus::Dropped {
+                reason: KeptBatchDrop::Refused { .. } | KeptBatchDrop::Unsent,
+                ..
+            }) => return Ok(true),
+            _ => {}
+        }
+        let held = self.app.claim_evidence(&entry.obligation).await?;
+        Ok(held.and_then(counted_view).is_some_and(|view| {
+            view.attempt(&attempt.attempt_id)
+                .is_some_and(|a| matches!(a.outcome, Outcome::Failed | Outcome::Done))
         }))
+    }
+
+    /// Whether this app's journal holds an automatic attempt on `request`, of any Billing
+    /// Period, that isn't over, whatever its stage.
+    pub(crate) async fn automatic_attempt_left(&self, request: &RequestRef) -> Result<bool> {
+        let record = natural_key::request_record(&request.payee, &request.request_hash);
+        for (_, listed) in self.local_scan::<state::ListedEntry>(key::JOURNAL).await? {
+            if listed.over() {
+                continue;
+            }
+            let entry = self
+                .journal_entry_on(listed.attempt(), listed.obligation())
+                .await?
+                .ok_or_else(PaykitError::corrupt)?;
+            if entry.open()
+                && !entry.user_started
+                && entry.request_record()?.as_ref() == Some(&record)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Keep the SETTLED mark of `claim_key` (`so/`) from the evidence the client keeps of
@@ -11076,15 +11131,15 @@ impl Paykit {
     /// request record the Dispatch holds, read again, shows it cancelled or rejected, or
     /// isn't there (a `404` included, whatever copy this app keeps) or doesn't read as the
     /// request, a newer write this app refused included, so nothing shows it still open; or
-    /// the request is held
-    /// after a restore or a `missed` item until the user confirms it (Paykit spec 7.2,
-    /// [`Paykit::confirm_possibly_cancelled`]); or the record holds `manual_only` for an
-    /// attempt the user did not start, or the request is a one-time one dated before the
-    /// block floor, or the floor can't be read
-    /// (`crate::floor`, whatever the record holds: another app may have opened it before it
-    /// held the floor): the request is paid only by hand, and a repeat is an automatic
-    /// payment (Paykit spec 8.1, 8.3), so the attempt stays open and the user's payment
-    /// method's history or a receipt settles it. A payment without a request has nothing a payee cancels.
+    /// the request is held after a restore or a `missed` item until the user confirms it
+    /// (Paykit spec 7.2, [`Paykit::confirm_possibly_cancelled`]); or, for an attempt the user
+    /// did not start, the record holds `manual_only` or the user stopped the request
+    /// ([`Paykit::user_stopped`]); or the request is a one-time one dated before the block
+    /// floor, or the floor can't be read (`crate::floor`, whatever the record holds: another
+    /// app may have opened it before it held the floor): the request is paid only by hand,
+    /// and a repeat is an automatic payment (Paykit spec 8.1, 8.3), so the attempt stays open
+    /// and the payment method's history, a receipt or the user settles it. A payment without
+    /// a request has nothing a payee cancels.
     async fn repeat_withheld(&mut self, entry: &JournalEntry) -> Result<bool> {
         // The obligation is known paid: nothing is repeated before money moves again.
         if self.obligation_known_paid(entry).await? {
@@ -11143,7 +11198,8 @@ impl Paykit {
     /// Whether `fresh`, `entry`'s request record as last read ([`Paykit::fresh_request`]),
     /// withholds an automatic payment of it, at a repeat's withheld check and in the judgment
     /// of any automatic handoff ([`Paykit::judge_handoff`]): the record shows the request paid,
-    /// cancelled or rejected, or, for an attempt the user did not start, holds `manual_only`
+    /// cancelled or rejected, or, for an attempt the user did not start, the user stopped the
+    /// request and no record shows it yet ([`Paykit::user_stopped`]), or it holds `manual_only`
     /// or may be an old request come again after a restore or a `missed` item
     /// ([`Paykit::left_to_the_user`]); the request is held after either until the user
     /// confirms it (Paykit spec 7.2); or the record, or the list's record, is divergent or
@@ -11160,7 +11216,9 @@ impl Paykit {
             || cancelled(fresh)
             || rejected(fresh)
             || (!entry.user_started
-                && (fresh.manual_only || self.left_to_the_user_with(&mut reads, fresh).await?))
+                && (fresh.manual_only
+                    || self.user_stopped(target, Some(fresh)).await?
+                    || self.left_to_the_user_with(&mut reads, fresh).await?))
             || self.held_with(&mut reads, &key, fresh).await?
             || self.divergent_withholds(entry).await?)
     }
@@ -11930,22 +11988,28 @@ impl Paykit {
         let of_request = entry.request_record()?.as_ref() == Some(&target.natural_key);
         let held_from_automatic =
             || Refusal::HeldForUser(crate::HeldForUserReason::HeldFromAutomatic);
-        let floor_holds = judged.floor_holds && of_request;
+        // What this app keeps that leaves the request to the user for good: the floor past it,
+        // or the user's stop that no record settles.
+        let mut left_to_user = judged.floor_holds && of_request;
+        if of_request && !entry.user_started && !left_to_user {
+            let record = read.as_ref().ok().and_then(Option::as_ref);
+            left_to_user = self.user_stopped(target, record).await?;
+        }
         let read = match read {
+            // A read that fails can't lift it: only a wallet-wide stop is returned (Paykit
+            // spec 7.2). Nothing was handed off, so the attempt may end.
+            Err(error) if left_to_user => {
+                unless_stop(error)?;
+                return ended(held_from_automatic());
+            }
             Err(PaykitError::Refused(refusal)) if entry.billing_period.is_some() => {
                 judged.held.get_or_insert(refusal);
                 return Ok(None);
             }
-            // A read that fails can't lift the floor kept past the request: only a
-            // wallet-wide stop is returned (Paykit spec 7.2).
-            Err(error) if floor_holds && entry.billing_period.is_none() => {
-                unless_stop(error)?;
-                return ended(held_from_automatic());
-            }
             read => read?,
         };
         let Some(record) = read else {
-            if floor_holds {
+            if left_to_user {
                 return ended(held_from_automatic());
             }
             judged
@@ -11969,13 +12033,10 @@ impl Paykit {
         if !of_request {
             return Ok(None);
         }
-        if floor_holds {
+        if left_to_user {
             return ended(held_from_automatic());
         }
         let key = self.activity_key(target)?;
-        if !entry.user_started && self.keeps_unrecorded_answer(&key, &record).await? {
-            return ended(held_from_automatic());
-        }
         let reads = &mut judged.reads;
         if judged.held.is_none() && self.held_with(reads, &key, &record).await? {
             judged.held = Some(Refusal::HeldAfterRestore {
