@@ -72,6 +72,7 @@ mod recovery_reports;
 mod recovery_state;
 mod recurring;
 mod removed_app;
+mod repeat_reads;
 mod replies;
 mod request_destination;
 mod resend;

@@ -763,6 +763,8 @@ pub struct FailingRecordReads {
     failing_get: std::sync::Mutex<Option<(Vec<u8>, u32)>>,
     /// How many scans of the retained receipts (`rc/`) were made.
     retained_scans: std::sync::atomic::AtomicUsize,
+    /// How many scans of the payment journal were started.
+    journal_scans: std::sync::atomic::AtomicUsize,
 }
 
 impl FailingRecordReads {
@@ -770,6 +772,11 @@ impl FailingRecordReads {
     pub fn retained_scans(&self) -> usize {
         self.retained_scans
             .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// How many scans of the payment journal were started so far, one read in pages as one.
+    pub fn journal_scans(&self) -> usize {
+        self.journal_scans.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn limit_next_record(&self, key: &[u8; 32]) {
@@ -913,6 +920,10 @@ impl StateStore for FailingRecordReads {
     {
         if prefix.ends_with(b"/rc/") {
             self.retained_scans
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        if prefix == b"p/paykit/j/" && after.is_none() {
+            self.journal_scans
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         // The client lists a collection's records by their index (`recc/`), and all of them

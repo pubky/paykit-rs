@@ -19,16 +19,16 @@ use crate::outcome_record::payer_record;
 use crate::period_payments::{by_policy, by_user, january, monthly, request_record};
 
 /// Alice's wallet with an Allowance bob's shop accepted, and the wallet's store.
-struct Setup {
-    w: World,
-    store: Arc<FailingRecordReads>,
-    wallet: Paykit,
-    shop: Paykit,
-    allowance: [u8; 32],
+pub(crate) struct Setup {
+    pub(crate) w: World,
+    pub(crate) store: Arc<FailingRecordReads>,
+    pub(crate) wallet: Paykit,
+    pub(crate) shop: Paykit,
+    pub(crate) allowance: [u8; 32],
 }
 
 impl Setup {
-    async fn new() -> Self {
+    pub(crate) async fn new() -> Self {
         let store = Arc::new(FailingRecordReads::default());
         let (w, wallet, shop, allowance) =
             Box::pin(first_grant_on(store.clone(), day_window())).await;
@@ -124,7 +124,7 @@ impl Setup {
             .unwrap()
     }
 
-    async fn receive(&mut self) {
+    pub(crate) async fn receive(&mut self) {
         Box::pin(self.wallet.receive(None)).await.unwrap();
     }
 
@@ -185,7 +185,7 @@ impl Setup {
         self.requested(draft).await
     }
 
-    async fn cancel(&mut self, sale: &[u8; 32]) {
+    pub(crate) async fn cancel(&mut self, sale: &[u8; 32]) {
         Box::pin(self.shop.cancel_sent_request(sale, None))
             .await
             .unwrap();
@@ -230,7 +230,7 @@ fn refused_unjudged(error: &PaykitError) -> bool {
 
 /// What a payment pays.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Pays {
+pub(crate) enum Pays {
     /// A one-time request under the Allowance.
     RequestUnderAllowance,
     /// A one-time request the user pays.
@@ -252,7 +252,7 @@ impl Pays {
 
     /// Bob's request for this payment, accepted when it is a subscription, and the shop's
     /// record of it.
-    async fn request(self, s: &mut Setup) -> (RequestRef, [u8; 32]) {
+    pub(crate) async fn request(self, s: &mut Setup) -> (RequestRef, [u8; 32]) {
         if matches!(self, Self::RequestUnderAllowance | Self::RequestByHand) {
             return s.one_time("5").await;
         }
@@ -268,7 +268,11 @@ impl Pays {
         (request, sale)
     }
 
-    async fn pay(self, s: &mut Setup, request: &RequestRef) -> paykit_sdk::Result<PayOutcome> {
+    pub(crate) async fn pay(
+        self,
+        s: &mut Setup,
+        request: &RequestRef,
+    ) -> paykit_sdk::Result<PayOutcome> {
         let options = PayOptions::default();
         match self {
             Self::RequestUnderAllowance => s.under_allowance(request).await,
