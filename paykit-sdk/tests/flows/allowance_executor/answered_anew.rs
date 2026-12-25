@@ -9,8 +9,8 @@ use std::sync::Arc;
 use paykit_lib::records::PendingAllowanceRecord;
 use paykit_lib::Collection;
 use paykit_sdk::{
-    AllowanceRole, AllowanceStatus, AppScopes, PayOutcome, Paykit, PaykitBackup, PaykitError,
-    Refusal,
+    AllowanceRole, AllowanceStatus, AppScopes, NoticeKind, PayOutcome, Paykit, PaykitBackup,
+    PaykitError, Refusal,
 };
 use pubky_dispatch_client::app::{AppError, Delivery, HeldCursor, RecordTarget, UserConfirmed};
 use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
@@ -715,15 +715,7 @@ async fn test_acceptance_of_a_proposal_written_again_drops_the_earlier_writes() 
     let id = payer.allowance(&key).await.unwrap().allowance_id;
     refuse_next_batch(&world);
     Answer::Accept.give(&mut payer, &key).await.unwrap_err();
-    let target = pending_target(&world, &id);
-    let at = payer.app().record_key(&target).unwrap();
-    let held = payer.app().shared_record(&at).await.unwrap().unwrap();
-    let value = held.content.value().unwrap().to_vec();
-    PendingAllowanceRecord::read(&value, &payer.identity()).unwrap();
-    let scopes = AppScopes::new().allowance_execute().build().unwrap();
-    let mut phone = Box::pin(world.join(&world.alice, "phone", scopes)).await;
-    Box::pin(phone.receive(None)).await.unwrap();
-    Box::pin(crate::periods::writes_value(&mut phone, &target, &value)).await;
+    Box::pin(another_app_writes_the_proposal_again(&world, &payer, &id)).await;
     Box::pin(payer.receive(None)).await.unwrap();
 
     refuse_next_batch(&world);
@@ -733,6 +725,88 @@ async fn test_acceptance_of_a_proposal_written_again_drops_the_earlier_writes() 
     assert_eq!(shown_at(&mut shop).await, Some(AllowanceStatus::Accepted));
     assert_eq!(kept(&payer, "ap/").await, 0);
     Box::pin(grants_and_pays(&world, &mut shop, &mut payer, &key)).await;
+}
+
+/// Another own app of `payer`'s user writes the proposal again as it is, a later write of the
+/// same record.
+async fn another_app_writes_the_proposal_again(
+    world: &World,
+    payer: &Paykit,
+    id: &paykit_lib::AllowanceId,
+) {
+    let target = pending_target(world, id);
+    let at = payer.app().record_key(&target).unwrap();
+    let held = payer.app().shared_record(&at).await.unwrap().unwrap();
+    let value = held.content.value().unwrap().to_vec();
+    PendingAllowanceRecord::read(&value, &payer.identity()).unwrap();
+    let scopes = AppScopes::new().allowance_execute().build().unwrap();
+    let mut phone = Box::pin(world.join(&world.alice, "phone", scopes)).await;
+    Box::pin(phone.receive(None)).await.unwrap();
+    Box::pin(crate::periods::writes_value(&mut phone, &target, &value)).await;
+}
+
+#[tokio::test]
+async fn test_payer_answers_anew_once_its_kept_acceptance_is_refused() {
+    // The acceptance is kept with its message, and refused for good when it is sent again: for
+    // itself, or since another own app wrote the proposal again meanwhile. The proposal still
+    // stands. Accepting again sends the same acceptance, which reaches the seller; rejecting
+    // sends the rejection. What was prepared for an earlier write of the proposal stays then
+    // until its replay window is over, and the user is told that it wasn't delivered (Paykit
+    // spec 8.3.1).
+    for (answer, written_again) in [
+        (Answer::Accept, false),
+        (Answer::Accept, true),
+        (Answer::Reject, false),
+        (Answer::Reject, true),
+    ] {
+        let case = format!("{answer:?}, written again: {written_again}");
+        let world = World::new();
+        let (mut payer, mut shop, key) = Box::pin(proposed_to_alice(&world, store())).await;
+        let id = payer.allowance(&key).await.unwrap().allowance_id;
+        leave_next_batch_unanswered(&world);
+        let first = Answer::Accept.give(&mut payer, &key).await.unwrap();
+        assert!(on_its_way(&payer, &first).await, "{case}");
+        if written_again {
+            Box::pin(another_app_writes_the_proposal_again(&world, &payer, &id)).await;
+        } else {
+            refuse_next_batch(&world);
+        }
+        Box::pin(payer.receive(None)).await.unwrap();
+        assert!(refused_for_good(&payer, &first).await, "{case}");
+        assert_eq!(
+            payer.allowance(&key).await.unwrap().status,
+            AllowanceStatus::Proposed,
+            "{case}"
+        );
+
+        let sent = answer.give(&mut payer, &key).await.unwrap();
+        let delivery = payer.app().delivery(&sent).await.unwrap();
+        assert!(
+            matches!(delivery, Some(Delivery::Accepted { .. })),
+            "{case}: {delivery:?}"
+        );
+        let left = usize::from(answer == Answer::Reject && written_again);
+        assert_eq!(kept(&payer, "ap/").await, left, "{case}");
+        if answer == Answer::Accept {
+            assert_eq!(sent, first, "{case}");
+            assert_eq!(shown_at(&mut shop).await, Some(AllowanceStatus::Accepted));
+            Box::pin(grants_and_pays(&world, &mut shop, &mut payer, &key)).await;
+        } else {
+            assert_eq!(kept(&payer, "ao/").await, 0, "{case}");
+            assert_eq!(shown_at(&mut shop).await, None, "{case}");
+            world
+                .clock
+                .advance_ms(pubky_dispatch_client::app::SENT_RETENTION_MS + 1);
+            Box::pin(payer.receive(None)).await.unwrap();
+            assert_eq!(kept(&payer, "ap/").await, 0, "{case}");
+            let notices = payer.notices().await.unwrap();
+            let told = notices.iter().filter(|notice| {
+                notice.kind == NoticeKind::MessageGivenUp
+                    && notice.msg_id.as_deref() == Some(first.as_str())
+            });
+            assert_eq!(told.count(), left, "{case}");
+        }
+    }
 }
 
 /// How many openings the wallet keeps of the one Allowance it answered.

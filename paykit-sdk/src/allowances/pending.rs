@@ -991,8 +991,10 @@ impl Paykit {
 
     /// The rows that end with `answer` for the Allowance at `record`: its own, and once it
     /// `applied`, those of every other answer prepared for the same write of the proposal.
-    /// That write is deleted now, so none of them can apply. The openings prepared for an
-    /// acceptance go with them where it wasn't an acceptance that applied.
+    /// That write is deleted now, so none of them can apply. One prepared for an earlier write
+    /// keeps its row until its replay window is over: the proposal may have ended and come
+    /// again since, and nothing kept here tells whether that answer ended it. The openings
+    /// prepared for an acceptance go with them where it wasn't an acceptance that applied.
     async fn settled_rows(
         &self,
         record: &[u8; 32],
