@@ -9,10 +9,10 @@
 //! kept. A try whose answer was dropped was one too.
 //!
 //! Known limits: 16 contacts added at once whose servers don't answer take half of the places
-//! for messages to contacts that answered, until their requests reach their limit. A backup
-//! made while an ask waits carries it, so an outbox full to its limit may leave a later message
-//! out. Two own apps that add the same contact before either read of the other's addition each
-//! ask once.
+//! for messages to contacts that answered, until their requests reach their limit. An ask that
+//! waits takes its place in the outbox like any message, so an outbox full to its limit may
+//! have none for a later one. Two own apps that add the same contact before either read of the
+//! other's addition each ask once.
 //!
 //! Only this load knows which may still go. The entry kept with the message
 //! ([`QueuedStop::is_contact_ask`]) says what it is, so one found after a restart or a restore
@@ -45,8 +45,6 @@ pub(crate) struct ContactAsks {
     asks: BTreeMap<[u8; 32], Ask>,
     /// The additions the client keeps unanswered, by their batch.
     unanswered: BTreeMap<[u8; 32], [u8; 16]>,
-    /// The asks that ended, whose acceptance the client may still report.
-    ended: BTreeSet<String>,
 }
 
 #[derive(Debug)]
@@ -247,7 +245,6 @@ impl Paykit {
         if let Some(ask) = self.sends.contact_asks.asks.remove(contact) {
             // One it can't withdraw now is held back, and withdrawn at the next receive.
             let _ = self.withdraw_contact_ask(&ask.msg_id).await;
-            self.sends.contact_asks.ended.insert(ask.msg_id);
         }
     }
 
@@ -277,14 +274,12 @@ impl Paykit {
     /// After a step of `work` that did not fail: whether it gave a request, which is the ask's
     /// if that may go.
     pub(crate) fn note_contact_ask(&mut self, work: &PeerWork, gave_request: bool) {
+        if work.looks_up() {
+            return;
+        }
         if let Some(ask) = self.sends.contact_asks.asks.get_mut(&work.contact()) {
             ask.out = gave_request && ask.going;
         }
-    }
-
-    /// Whether `msg_id` is an ask of this load that ended.
-    pub(crate) fn is_ended_contact_ask(&self, msg_id: &str) -> bool {
-        self.sends.contact_asks.ended.contains(msg_id)
     }
 
     /// The contacts a message is queued for, the asks aside.

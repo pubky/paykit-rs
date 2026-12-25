@@ -1290,9 +1290,13 @@ impl Paykit {
     pub(crate) async fn shown_events(&self, events: Vec<AppEvent>) -> Result<Vec<AppEvent>> {
         let mut shown = Vec::with_capacity(events.len());
         for event in events {
-            if matches!(&event, AppEvent::MessageAccepted { msg_id, .. } if self.is_ended_contact_ask(msg_id))
-            {
-                continue;
+            if let AppEvent::MessageAccepted { msg_id, .. } = &event {
+                // Its entry stands until a later step of the receive that reports this.
+                let at = key::queued_stop(msg_id);
+                let stop = self.local_get::<QueuedStop>(&at).await?;
+                if stop.is_some_and(|stop| stop.is_contact_ask()) {
+                    continue;
+                }
             }
             let show = match (first_delivery_end(&event), event.id()) {
                 (Some(_), Some(id)) => match self.local_get(&key::taken(&id)).await? {

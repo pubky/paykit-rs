@@ -7,9 +7,9 @@ use crate::list_delivery::share;
 use crate::publishing::contacts_shop;
 use crate::sends::{asked, due, finish, nobody, queue, received};
 use paykit_sdk::{
-    AppScopes, MessageDelivery, Paykit, PaykitBackup, PaykitConfig, LISTS_REFRESH_MS,
+    AppScopes, MessageDelivery, Paykit, PaykitBackup, PaykitConfig, StepAnswer, LISTS_REFRESH_MS,
 };
-use pubky_dispatch_client::app::AppEvent;
+use pubky_dispatch_client::app::{AppEvent, PeerWork, DOC_CACHE_MS};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore};
 use pubky_dispatch_client::testing::Fault;
@@ -246,6 +246,78 @@ async fn test_new_contact_ask_is_tried_once() {
     }
 }
 
+/// The one work due at `shop`, for an ask, and the answer to the request that brings the ask to
+/// its contact's inbox.
+async fn tried(w: &World, shop: &mut Paykit) -> (PeerWork, StepAnswer) {
+    let from = w.router.log().len();
+    let (work, mut answer) = (due(shop), None);
+    while asked(w, from, "/inbox") == 0 {
+        let ask = shop.peer_step(&work, answer).await.unwrap().unwrap();
+        answer = Some(ask.ask().await);
+    }
+    (work, answer.unwrap())
+}
+
+/// The host isn't told of an accepted ask either while another message, queued during its try,
+/// waits for the contact, or once the app was loaded again.
+#[tokio::test]
+async fn test_new_contact_ask_accepted_beside_another_message_is_not_told() {
+    for reload in [false, true] {
+        let w = World::new();
+        let mut seller = seller(&w).await;
+        seller.app_mut().keep_peer(&w.bob_id()).await.unwrap();
+        let kept = store();
+        let mut shop = contacts_shop(&w, Arc::clone(&kept)).await;
+        shop.send_apart(true);
+        shop.keep_peer(&w.alice_id()).await.unwrap();
+        let (work, answer) = tried(&w, &mut shop).await;
+        let request = queue(&w, &mut shop, w.alice_id(), "1").await;
+        let next = shop.peer_step(&work, Some(answer)).await.unwrap();
+        assert!(next.is_some());
+        assert_eq!(windows(&shop, &w.alice_id()).await.len(), 1);
+        if reload {
+            let app_id = shop.app_id();
+            drop((next, shop));
+            shop = w
+                .load_on_clock(&w.bob, kept, app_id, Arc::clone(&w.clock))
+                .await;
+            shop.send_apart(true);
+        }
+        let read = shop.receive(None).await.unwrap().report;
+        assert!(!tell_an_end(&read.events), "{:?}", read.events);
+        assert!(shop.app().delivery(&request).await.unwrap().is_some());
+    }
+}
+
+/// Looking the contact up for a message of theirs is no try of the ask, which goes meanwhile.
+#[tokio::test]
+async fn test_new_contact_ask_goes_while_its_contact_is_looked_up() {
+    let w = World::new();
+    let mut seller = seller(&w).await;
+    seller.app_mut().keep_peer(&w.bob_id()).await.unwrap();
+    let scopes = AppScopes::new().pay().manage_contacts();
+    let mut wallet = w.join(&w.bob, "wallet", scopes.build().unwrap()).await;
+    wallet.send_apart(true);
+    wallet.keep_peer(&w.alice_id()).await.unwrap();
+    w.clock.advance_ms(DOC_CACHE_MS);
+    let request = draft("1", w.clock.now_ms());
+    seller.send_request(w.bob_id(), request).await.unwrap();
+    let read = wallet.receive(None).await.unwrap().report;
+    assert_eq!(read.senders_awaited, 1);
+    let (looked_up, sent): (Vec<_>, Vec<_>) =
+        wallet.work_due().into_iter().partition(PeerWork::looks_up);
+    assert_eq!((looked_up.len(), sent.len()), (1, 1));
+    let look_up = wallet
+        .peer_step(&looked_up[0], None)
+        .await
+        .unwrap()
+        .unwrap();
+    finish(&mut wallet, &sent[0], None).await;
+    assert_eq!(windows(&wallet, &w.alice_id()).await.len(), 1);
+    finish(&mut wallet, &looked_up[0], Some(look_up.ask().await)).await;
+    assert_eq!(queued(&wallet).await, [""; 0]);
+}
+
 /// An ask whose request went out had its one try, also when the host drops the answer.
 #[tokio::test]
 async fn test_new_contact_ask_whose_answer_is_dropped_is_not_tried_again() {
@@ -254,12 +326,7 @@ async fn test_new_contact_ask_whose_answer_is_dropped_is_not_tried_again() {
     shop.send_apart(true);
     shop.keep_peer(&w.alice_id()).await.unwrap();
     let from = w.router.log().len();
-    let (work, mut answer) = (due(&shop), None);
-    while asked(&w, from, "/inbox") == 0 {
-        let ask = shop.peer_step(&work, answer).await.unwrap().unwrap();
-        answer = Some(ask.ask().await);
-    }
-    drop(answer);
+    drop(tried(&w, &mut shop).await);
     shop.send_now().await.unwrap();
     assert_eq!(asked(&w, from, "/inbox"), 1);
     assert_gone(&w, &mut shop).await;
