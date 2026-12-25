@@ -248,7 +248,7 @@ fn seen(number: u16, saved: Vec<(String, ObservedMark)>) -> Result<SeenMarks> {
     let marks = saved
         .into_iter()
         .map(|(_, saved)| SettlementMark::from_bytes(&saved.mark))
-        .collect::<paykit_lib::Result<_>>()?;
+        .collect();
     Ok(SeenMarks::from_retained(number, marks)?)
 }
 

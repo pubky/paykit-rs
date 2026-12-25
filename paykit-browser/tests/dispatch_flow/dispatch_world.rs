@@ -259,6 +259,7 @@ pub fn app_env(
     transport: Arc<dyn Transport>,
     homeserver: &Arc<TestHomeserver>,
 ) -> AppEnv {
+    paykit_sdk::send_before_return();
     AppEnv {
         store: StoreHandle::inline(store),
         transport,

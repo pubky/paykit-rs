@@ -30,7 +30,7 @@ use paykit_lib::{
 use pubky_dispatch_core::chain::TransitionProof;
 use pubky_dispatch_core::enc::{serde_b64, serde_b64_vec};
 use pubky_dispatch_core::message::MessagePlaintext;
-use pubky_dispatch_core::records::{AppCert, AppRecord};
+use pubky_dispatch_core::records::{AppCert, AppRecord, AppRecordBody};
 use pubky_dispatch_core::sig::SignedDoc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -1300,6 +1300,20 @@ impl JournalEntry {
             .map(Option::flatten)
     }
 
+    /// The amount the record and the proof of a payment without a request state (Paykit wire
+    /// 4.10, 5.3): what the method transfers, so the payee's own method can confirm it. Where
+    /// the user confirmed another transfer than the amount asked, it is that one; where the
+    /// method couldn't tell what it would transfer, the amount asked. In the normalized
+    /// spelling, whatever the method's.
+    pub(crate) fn stated_amount(&self) -> Result<PaymentAmount> {
+        let mut stated = match self.paid_amount()? {
+            Some(paid) => paid,
+            None => self.amount.amount()?,
+        };
+        stated.value = Decimal::from_scaled(stated.value.scaled());
+        Ok(stated)
+    }
+
     /// The signed rates carried by this period's selected details (Paykit wire 4.9).
     /// Verify the occurrence, its payee, and the rate for the exact paid endpoint.
     pub(crate) fn selected_rate_details(&self, own: &[u8; 32]) -> Result<Option<StoredMessage>> {
@@ -1494,14 +1508,17 @@ impl JournalEntry {
     /// - an acceptance is kept with its plaintext, which reads, and only when owed;
     /// - the method's proof is kept from `RailPaid` on, and before any payment time or
     ///   proof message; a `Finished` entry marked failed by the method holds no proof;
-    /// - at most one carrier, which reads, and read limits only beside a record, never
-    ///   looser than its own; the attempt's proof, when kept, reads;
+    /// - at most one carrier, which reads, a record as the payee's, and read limits only
+    ///   beside a record, never looser than its own; the attempt's proof, when kept, reads;
     /// - an entry that ended its wait before the handoff no longer waits, stands at
     ///   `RailFailed`, `Finished` or `Abandoned`, and holds no proof, no failure by the
     ///   method, no question to the method and no released acceptance;
     /// - a kept request only in a payment of a request, and it reads; an outcome held for
     ///   its record, and a payment made after `failed` was written, only once paid by the
     ///   method.
+    ///
+    /// No signature is verified here: what the kept messages and the kept record say counts
+    /// only once [`JournalEntry::check_restored`] verified them.
     pub(crate) fn check(&self) -> Result<()> {
         let bad = || Err(PaykitError::corrupt());
         self.attempt()?;
@@ -1603,12 +1620,13 @@ impl JournalEntry {
             (Some(_), None) if self.read_limits.is_some() => return bad(),
             (Some(kept), None) => kept.check_shape()?,
             (None, Some(signed)) => {
-                let record =
-                    AppRecord::verify(signed, &self.payee).map_err(|_| PaykitError::corrupt())?;
+                // Read, not verified: [`JournalEntry::kept_carrier`] verifies it.
+                let record: AppRecordBody = signed.peek().map_err(|_| PaykitError::corrupt())?;
                 // Read limits only ever bring the kept record's own sooner (Paykit spec 4).
-                if self
-                    .read_limits
-                    .is_some_and(|limits| !limits.within(&record))
+                if record.identity != self.payee
+                    || self
+                        .read_limits
+                        .is_some_and(|limits| !limits.within(&record))
                 {
                     return bad();
                 }
@@ -1825,6 +1843,19 @@ impl JournalEntry {
             self.stage,
             Stage::AcceptanceOwed | Stage::Finished | Stage::Abandoned
         )
+    }
+
+    /// Whether the payment is over with nothing left to ask or take, read through the method's
+    /// word: abandoned, or finished with the method's proof and not asked about
+    /// ([`JournalEntry::ask_method`], [`JournalEntry::failed_by_method`]).
+    pub(crate) fn settled(&self) -> bool {
+        match self.stage {
+            Stage::Abandoned => true,
+            Stage::Finished => {
+                self.rail_proof.is_some() && !self.ask_method && !self.failed_by_method
+            }
+            _ => false,
+        }
     }
 
     /// Whether this entry alone shows its obligation paid, whatever the claim shows (Paykit spec

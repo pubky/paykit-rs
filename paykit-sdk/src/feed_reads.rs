@@ -8,10 +8,14 @@
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct FeedReads {
     generation: u64,
+    /// A read got a feed page: the client made the listing it owed at the load, or none was
+    /// owed (`Paykit::first_listing_owed`).
+    pub(crate) page_read: bool,
     /// A read got a feed page under the confirmed own identity (`Paykit::first_read_pending`).
     pub(crate) first_read_done: bool,
     /// The last read got to the end of the feed, with no listing owed
-    /// (`Paykit::read_to_feed_end`). Kept only for reconcile mode, whose end needs it
+    /// (`Paykit::read_to_feed_end`) and no sender still to be asked
+    /// (`Paykit::senders_all_asked`). Kept only for reconcile mode, whose end needs it
     /// (Dispatch spec 12.4 step 2.4). A read that failed, stopped or left more takes it back.
     pub(crate) at_end: bool,
     /// The last read said that a listing waits for a scope key (Dispatch spec 3.5).
@@ -45,6 +49,7 @@ mod tests {
         // spec 12.6): neither the reads that got to an end nor those that fell short of one
         // say anything of it.
         let read = FeedReads {
+            page_read: true,
             first_read_done: true,
             at_end: true,
             key_awaited: true,

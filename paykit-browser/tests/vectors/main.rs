@@ -324,6 +324,7 @@ checked_files! {
             "/settlement_marks/example",
             "/settlement_marks/merges",
             "/settlement_marks/refused",
+            "/settlement_marks/unknown_kinds",
         ],
         inputs [
             "/labelled/write_scopes",
@@ -335,6 +336,7 @@ checked_files! {
             "/settlement_marks/policy_hash",
             "/settlement_marks/read_scope",
             "/settlement_marks/scope_key_hex",
+            "/settlement_marks/unknown_kinds/marks",
             "/settlement_marks/write_scopes",
         ];
     /// `signatures.json`: the executor grant, the ledger handoff and the recovery report.

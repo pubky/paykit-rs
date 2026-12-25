@@ -752,7 +752,7 @@ pub enum ListCall {
 /// What brings a counterparty its list, which decides whether it is tried at once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PublishedBy {
-    /// A call of the host, which tries to deliver the list at once.
+    /// A call of the host, which has the list sent right after.
     Host,
     /// A receive's pass over the lists, or [`Paykit::queue_list`]. It only queues them for the
     /// next flush: a try reads the counterparty's `identity.json`, so it would wait for each
@@ -933,8 +933,9 @@ impl Paykit {
     /// counterparty already chosen is kept and goes at a later receive, and a first share,
     /// to a counterparty not chosen, stores nothing: the host calls again once sharing is
     /// allowed. Once the set is stored, a failure of its publication leaves it stored, and a
-    /// later receive queues it. This call tries at once to deliver its list; once that is
-    /// queued, a failed try is no failure of the call, and [`Paykit::flush`] tries it again.
+    /// later receive queues it. The list goes with the steps the host makes next
+    /// ([`Paykit::work_due`]); a failed try leaves it queued, and [`Paykit::flush`] has it
+    /// tried again.
     ///
     /// # Errors
     ///
@@ -965,10 +966,9 @@ impl Paykit {
             .await
     }
 
-    /// Make `call` without a try to deliver its list, which reads the counterparty's
-    /// `identity.json` and takes seconds when that can't be reached: the choice is stored, and
-    /// the list signed, recorded and queued. The next [`Paykit::flush`] sends it. Everything
-    /// else is as in `call`'s own method.
+    /// Make `call` without having its list sent right after: the choice is stored, and the list
+    /// signed, recorded and queued. The next [`Paykit::flush`] sends it, with those of other
+    /// calls. Everything else is as in `call`'s own method.
     ///
     /// # Errors
     ///
@@ -1896,6 +1896,8 @@ mod tests {
 
     fn record(publication: &ListPublicationRecord, writer: [u8; 16]) -> SharedRecord {
         SharedRecord {
+            may_be_deleted: false,
+            deleted: false,
             key: [4; 32],
             collection: COLLECTION.into(),
             policy: target(

@@ -462,7 +462,7 @@ async fn kept_resend_request(w: &World, wallet: &mut Paykit, shop: &Paykit, requ
     .unwrap();
     let msg_id = "6f0c2b8e-4a1d-4c3e-9f7a-2b5d8e1c0a93";
     let value = serde_json::json!({
-        "v": 9,
+        "v": 10,
         "d": {
             "seq": 1,
             "msg_id": msg_id,
@@ -634,7 +634,7 @@ async fn shop_with_a_due_mark(w: &World) -> Paykit {
     let alice = pubky_dispatch_core::enc::b64(&w.alice_id());
     let at = w.clock.now_ms();
     let value = serde_json::json!({
-        "v": 9,
+        "v": 10,
         "d": {
             "sender": alice,
             "earliest_ms": at,
@@ -1047,7 +1047,7 @@ async fn test_blocked_own_block_restored_written_again_after_a_try_that_could_no
     .await
     .unwrap();
     wallet.app_mut().refresh_identity().await.unwrap();
-    wallet.app_mut().receive(None).await.unwrap();
+    wallet.app_mut().receive_and_look_up(None).await.unwrap();
     assert!(wallet.app().identity_confirmed_at().is_some());
     assert!(wallet.app().restore_held_cursor().is_some());
     keep_ops(&w, 2);
@@ -1120,7 +1120,7 @@ async fn wallet_with_block_mark(
     let marks = wallet.app().protocol_scan("paykit", b"bk/").await.unwrap();
     assert_eq!(marks.len(), 1);
     let mark: serde_json::Value = serde_json::from_slice(&marks[0].1).unwrap();
-    assert_eq!(mark["v"], 9);
+    assert_eq!(mark["v"], 10);
     assert_eq!(
         mark["d"]["blocked"],
         !matches!(value, BlockMarkValue::KeptUnblock)
@@ -3697,7 +3697,7 @@ async fn put_confirmed_exemption(
     use pubky_dispatch_core::enc::b64;
 
     let value = serde_json::json!({
-        "v": 9,
+        "v": 10,
         "d": {
             "msg_id": msg_id,
             "reason": {
@@ -4956,7 +4956,7 @@ async fn test_blocked_held_send_judged_past_its_window_on_the_verified_service_t
         .await;
     // A read of the client alone verifies the service time; the flush judges by it before
     // Paykit's receive step would give the acceptance up.
-    wallet.app_mut().receive(None).await.unwrap();
+    wallet.app_mut().receive_and_look_up(None).await.unwrap();
     wallet.flush().await.unwrap();
     assert_eq!(verdict(&wallet, &acceptance).await, Some(false));
 }
@@ -5969,7 +5969,7 @@ async fn test_blocked_list_waits_under_a_renewal_paykit_refuses() {
 
 /// Renew `signer`'s app `name`, `app`, to `scopes`, `after_ms` from now, and take it, then
 /// the scope keys its signer stores for the new certificate, with the receives after.
-async fn renew_with_keys(
+pub(crate) async fn renew_with_keys(
     w: &World,
     signer: &pubky_dispatch_client::testing::TestSigner,
     name: &str,
@@ -6987,7 +6987,7 @@ async fn exempt_copies(
 fn kept(key: String, value: serde_json::Value) -> Vec<pubky_dispatch_client::app::LocalWrite> {
     vec![pubky_dispatch_client::app::LocalWrite::Put {
         key: key.into_bytes(),
-        value: serde_json::to_vec(&serde_json::json!({ "v": 9, "d": value })).unwrap(),
+        value: serde_json::to_vec(&serde_json::json!({ "v": 10, "d": value })).unwrap(),
     }]
 }
 

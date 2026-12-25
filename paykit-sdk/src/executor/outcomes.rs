@@ -493,10 +493,7 @@ impl Paykit {
             if needs_no_claim(&attempt.id, counted) {
                 continue;
             }
-            if let Some(Some(read)) =
-                super::restore::claim_read_counted(&mut self.app, &attempt.obligation, false)
-                    .await?
-            {
+            if let Some(Some(read)) = self.claim_read_counted(&attempt.obligation, false).await? {
                 second.insert(attempt.obligation, read);
             }
         }

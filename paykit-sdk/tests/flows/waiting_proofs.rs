@@ -348,7 +348,7 @@ async fn test_waiting_proofs_settlement_never_named_is_given_up_at_its_window() 
     paid(&w, &mut wallet, &mut shop).await;
     shop.receive(None).await.unwrap();
     w.clock.advance_ms(paykit_sdk::KEPT_MESSAGE_MS);
-    shop.app_mut().receive(None).await.unwrap();
+    shop.app_mut().receive_and_look_up(None).await.unwrap();
     shop.receive(None).await.unwrap();
     let notices = shop.notices().await.unwrap();
     assert!(
@@ -582,10 +582,17 @@ async fn assert_no_credit_notice(shop: &Paykit, case: &str) {
     );
 }
 
-/// Fill the shop's settlement bucket of `attempt`'s payment with 9,000 marks of other
+/// Fill the shop's settlement bucket of `attempt`'s payment with 8,500 marks of other
 /// settlements: the bucket can take no new mark (Paykit wire 5.7).
 async fn fill_bucket(w: &World, shop: &mut Paykit, attempt: paykit_lib::AttemptId) {
-    write_bucket(w, shop, attempt, None, 9000).await;
+    write_bucket(
+        w,
+        shop,
+        attempt,
+        None,
+        paykit_lib::records::MAX_SETTLEMENT_MARKS,
+    )
+    .await;
 }
 
 /// Write the shop's settlement bucket of `attempt`'s payment, a bucket of its own
@@ -629,15 +636,17 @@ async fn write_bucket(
         }
         marks.push(SettlementMark {
             settlement,
-            kind: OccurrenceKind::OneTimeRequest,
+            kind: OccurrenceKind::OneTimeRequest.code(),
             occurrence: [0; 8],
+            day: 0,
         });
     }
     if let Some((kind, occurrence)) = marked {
         marks.push(SettlementMark {
             settlement: mark_settlement_tag(&tag),
-            kind,
+            kind: kind.code(),
             occurrence,
+            day: 0,
         });
     }
     let mut marks: Vec<_> = marks.iter().map(SettlementMark::to_bytes).collect();
@@ -666,7 +675,7 @@ async fn write_bucket(
 
 #[tokio::test]
 async fn test_waiting_proofs_unrequested_full_bucket_raises_no_notice() {
-    // The settlement's bucket holds 9,000 marks of other settlements. The credit of a
+    // The settlement's bucket holds 8,500 marks of other settlements. The credit of a
     // payment without a request credits nothing, keeps no receipt and asks the user
     // nothing, also when the user confirms a credit without a mark (Paykit spec 8.1 step 4;
     // Paykit wire 5.7).
@@ -1698,7 +1707,7 @@ async fn proof_over_a_copy_behind(w: &World) -> Paykit {
             "paykit",
             &[pubky_dispatch_client::app::LocalWrite::Put {
                 key: b"lf".to_vec(),
-                value: serde_json::to_vec(&serde_json::json!({ "v": 9, "d": true })).unwrap(),
+                value: serde_json::to_vec(&serde_json::json!({ "v": 10, "d": true })).unwrap(),
             }],
         )
         .await
@@ -1998,7 +2007,7 @@ async fn test_waiting_proofs_lists_told_holds_an_opening() {
             "paykit",
             &[pubky_dispatch_client::app::LocalWrite::Put {
                 key: b"lt".to_vec(),
-                value: serde_json::to_vec(&serde_json::json!({ "v": 9, "d": 1u64 })).unwrap(),
+                value: serde_json::to_vec(&serde_json::json!({ "v": 10, "d": 1u64 })).unwrap(),
             }],
         )
         .await
@@ -2585,8 +2594,9 @@ async fn test_waiting_proofs_unreadable_opening_marker_of_no_kept_batch_goes() {
 #[tokio::test]
 async fn test_waiting_proofs_unreadable_opening_marker_of_a_kept_batch_holds() {
     // The confirmation of alice's proof leaves its batch kept, and its marker then doesn't
-    // read. An opening of the settlement may be pending: the marker stays. Once the batch
-    // applies, the marker goes and alice is credited.
+    // read. An opening of the settlement may be pending: the marker stays, also while the
+    // receipt batch this app recorded doesn't read. Once the batch applies, the marker goes
+    // and alice is credited.
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
@@ -2607,6 +2617,25 @@ async fn test_waiting_proofs_unreadable_opening_marker_of_a_kept_batch_holds() {
     over_quota(&w, 20);
     shop.receive(None).await.unwrap();
     assert_eq!(crate::stored::kept(&shop, "ob/").await.len(), 1);
+    let batches = crate::stored::kept(&shop, "ri/").await;
+    let [batch] = &batches[..] else {
+        panic!("expected one receipt batch, got {}", batches.len());
+    };
+    let batch = String::from_utf8(batch.clone()).unwrap();
+    let recorded = crate::local_state::held(&shop, &batch).await.unwrap();
+    damage(&mut shop, &batch).await;
+    // The receive goes over the markers, and ends at its own read of that batch.
+    let error = shop.receive(None).await.unwrap_err();
+    assert!(crate::local_state::corrupt(&error), "{error:?}");
+    assert_eq!(crate::stored::kept(&shop, "ob/").await.len(), 1);
+    let put = pubky_dispatch_client::app::LocalWrite::Put {
+        key: batch.into_bytes(),
+        value: recorded,
+    };
+    shop.app_mut()
+        .protocol_commit("paykit", &[put])
+        .await
+        .unwrap();
     drain_ops_faults(&w, &mut other).await;
     shop.receive(None).await.unwrap();
     assert!(crate::stored::kept(&shop, "ob/").await.is_empty());

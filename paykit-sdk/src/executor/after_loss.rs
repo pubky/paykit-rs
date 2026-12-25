@@ -790,6 +790,8 @@ mod tests {
         // wire 5.5, After a provider loss).
         const APP: [u8; 16] = [1; 16];
         let written = |generation, seq| SharedRecord {
+            may_be_deleted: false,
+            deleted: false,
             key: [4; 32],
             collection: Collection::AllowanceLedgers.name().into(),
             policy: Collection::AllowanceLedgers.fixed_policy(),

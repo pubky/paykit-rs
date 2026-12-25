@@ -67,8 +67,9 @@ The Android app uses NDK r28c (`28.2.13676358`), like the library. To build
 with another installed NDK, pass `-PndkVersion=<version>` to Gradle.
 
 `npm run typecheck` in `example/` checks the app against the installed
-package. The package's own `npm run typecheck` checks the mocks, but not
-the smoke steps, which need the test-wallet exports.
+package. The package's own `npm run typecheck` checks the mocks and
+`src/conversions.ts`, but not the smoke steps in `src/smoke.ts`, which need
+the test-wallet exports.
 
 Start the app with `npm run example:ios` or `npm run example:android`, and
 tap **Run smoke test**.
@@ -108,6 +109,7 @@ contains secrets, payloads, proofs or store bytes.
 | `method_answers` | Paykit reads the synchronous method callbacks' answers, including the `MethodTransfer` object that `transfer` returns, and reads no answer from a callback that throws, whether its declared error or anything else. |
 | `outside_text` | Text that came from outside the wallet, here from the Dispatch, never appears in a `WalletError`'s message, description, code, context or refusal reason. |
 | `redaction` | A record the wallet returns describes itself as redacted to `String()`, JSON and `util.inspect`, and has no enumerable field, yet every field reads by name. |
+| `conversions` | Errors keep their fields, the store's declared error and refused writer come back as `WalletError.Storage`, optional values, bytes and times past 32 bits cross both ways, a Rust object handed back is read, a shut-down wallet answers `Closed`, and a recovery notice arrives as typed events (`src/conversions.ts`). |
 
 ## Smoke scripts
 

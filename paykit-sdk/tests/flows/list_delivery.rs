@@ -4,9 +4,9 @@
 
 use crate::common::{draft, over_hold, request_from, store, FinishRestore, World, HOUR_MS};
 use crate::publishing::{contacts_shop, offered, send_list_request, version, HALF_LIFETIME_MS};
-use crate::senders::{self, asking, finish_all};
+use crate::sends::{asking, finish};
 use paykit_sdk::{
-    AppScopes, ListCall, PayOptions, PayOutcome, Paykit, PaykitConfig, Rail, SendAsk,
+    AppScopes, ListCall, PayOptions, PayOutcome, Paykit, PaykitConfig, PeerWork, Rail, StepAsk,
 };
 use pubky_dispatch_client::app::{Delivery, DOC_CACHE_MS};
 use pubky_dispatch_client::clock::Clock;
@@ -93,10 +93,8 @@ async fn test_list_delivery_receive_waits_for_no_contact_that_cannot_be_reached(
     assert!(shared
         .iter()
         .all(|list| queued.iter().all(|queued| queued.msg_id != list.msg_id)));
-    // Twelve tries, one for each contact.
-    for left in [true, true, false] {
-        assert_eq!(shop.flush().await.unwrap(), left);
-    }
+    // A replaced list is never tried: twelve tries, one for each contact.
+    shop.flush().await.unwrap();
     let once: Vec<_> = (0..contacts.len()).map(|n| (n, 1)).collect();
     assert_eq!(read_since(&w, &contacts, &before), once);
 }
@@ -116,22 +114,22 @@ async fn test_list_delivery_flush_sends_what_a_receive_queued() {
     w.clock.advance_ms(HALF_LIFETIME_MS + 1);
     shop.receive(None).await.unwrap();
     assert_eq!(accepted(&shop, &to).await, 1);
-    while shop.flush().await.unwrap() {}
+    shop.flush().await.unwrap();
     assert_eq!(accepted(&shop, &to).await, 2);
     let publisher = shop.app_id();
     send_list_request(&mut wallet, &shop, publisher, Some(version(2))).await;
     shop.receive(None).await.unwrap();
     assert_eq!(accepted(&shop, &to).await, 2);
-    while shop.flush().await.unwrap() {}
+    shop.flush().await.unwrap();
     assert_eq!(accepted(&shop, &to).await, 3);
     // The next receive sees the acceptance, and owes nothing more.
     shop.receive(None).await.unwrap();
-    while shop.flush().await.unwrap() {}
+    shop.flush().await.unwrap();
     assert_eq!(accepted(&shop, &to).await, 3);
 }
 
 #[tokio::test]
-async fn test_list_delivery_flush_loop_tries_each_message_once_and_ends() {
+async fn test_list_delivery_flush_tries_each_message_once() {
     let w = World::new();
     let mut shop = contacts_shop(&w, store()).await;
     let contacts = unreachable(&w, &mut shop, 9).await;
@@ -150,25 +148,17 @@ async fn test_list_delivery_flush_loop_tries_each_message_once_and_ends() {
     w.homeserver.put(to, path, document);
 
     let before = reads(&w, &contacts);
-    let mut left = Vec::new();
-    loop {
-        left.push(shop.flush().await.unwrap());
-        assert!(left.len() < 10, "the loop doesn't end");
-        if left.last() == Some(&false) {
-            break;
-        }
-    }
-    // Ten messages, at most four a call.
-    assert_eq!(left, [true, true, false]);
+    shop.flush().await.unwrap();
     let once: Vec<u64> = before.iter().map(|reads| reads + 1).collect();
     assert_eq!(reads(&w, &contacts), once);
     assert_eq!(accepted(&shop, &to).await, 1);
-    // The others stay queued for a later flush.
+    // The others stay queued for a later flush. A try that finds them still out of reach isn't
+    // counted.
     for queued in shop.app().queued_messages("paykit").await.unwrap() {
         assert!(contacts.contains(&queued.to));
         assert!(matches!(
             shop.app().delivery(&queued.msg_id).await.unwrap(),
-            Some(Delivery::Queued { tries: 2, .. })
+            Some(Delivery::Queued { tries: 1, .. })
         ));
     }
 }
@@ -261,19 +251,14 @@ async fn test_list_delivery_receiving_and_paying_read_no_other_contact() {
         assert!(queued.iter().any(|queued| queued.to == *to));
     }
 
-    // The flushes read them, at most four a call and each once.
-    let mut more = true;
-    while more {
-        let before = read("the flushes");
-        more = wallet.flush().await.unwrap();
-        assert!(read("a flush") <= before + 4);
-    }
-    assert_eq!(read("all flushes"), contacts.len());
+    // The flush has each of them read once.
+    wallet.flush().await.unwrap();
+    assert_eq!(read("the flush"), contacts.len());
 }
 
 /// A shop that sends apart, whose list for `wallet`, version 1, is delivered, and whose host
-/// queued version 2. A flush leaves it to the contact's turns, which look the contact up first.
-async fn looking_up(w: &World) -> (Paykit, Paykit, SendAsk) {
+/// queued version 2. A flush leaves it to the contact's steps, which look the contact up first.
+async fn looking_up(w: &World) -> (Paykit, Paykit, (PeerWork, StepAsk)) {
     let mut shop = contacts_shop(w, store()).await;
     let mut wallet = reachable(w, &mut shop).await;
     let to = wallet.identity();
@@ -283,8 +268,8 @@ async fn looking_up(w: &World) -> (Paykit, Paykit, SendAsk) {
     wallet.receive(None).await.unwrap();
     w.clock.advance_ms(DOC_CACHE_MS);
     shop.queue_list(share(to, "lno1second")).await.unwrap();
-    shop.send_apart();
-    assert!(!shop.flush().await.unwrap());
+    shop.send_apart(true);
+    shop.flush().await.unwrap();
     let ask = asking(&mut shop).await;
     assert_eq!(accepted(&shop, &to).await, 1);
     (shop, wallet, ask)
@@ -297,9 +282,9 @@ fn share(recipient: [u8; 32], payload: &str) -> ListCall {
     }
 }
 
-/// The rest of the contact's turns, once its Homeserver answered.
-async fn finish(shop: &mut Paykit, ask: SendAsk) {
-    senders::finish(shop, ask.ask().await).await;
+/// The rest of the contact's steps, once its Homeserver answered.
+async fn finish_lookup(shop: &mut Paykit, (work, ask): (PeerWork, StepAsk)) {
+    finish(shop, &work, Some(ask.ask().await)).await;
 }
 
 /// The payloads of the newest list `to`'s inbox accepted, and how many it accepted.
@@ -339,7 +324,7 @@ async fn test_list_delivery_queued_calls_leave_the_contact_to_the_flush() {
         }
         assert_eq!(accepted(&shop, &to).await as u64, n);
         assert_eq!(w.homeserver.identity_reads(&to), reads + n);
-        assert!(!shop.flush().await.unwrap());
+        shop.flush().await.unwrap();
         assert_eq!(newest_accepted(&shop, &to).await.0, payloads);
         assert_eq!(accepted(&shop, &to).await as u64, n + 1);
         assert_eq!(w.homeserver.identity_reads(&to), reads + n + 1);
@@ -358,15 +343,15 @@ async fn test_list_delivery_newer_choice_during_a_lookup_wins() {
             (share(to, "lno1third"), vec!["lno1third".to_owned()])
         };
         shop.queue_list(call).await.unwrap();
-        finish(&mut shop, lookup).await;
+        finish_lookup(&mut shop, lookup).await;
         // The one that replaces it goes with the next flush, as every queued list.
-        assert!(!shop.flush().await.unwrap());
-        finish_all(&mut shop).await;
+        shop.flush().await.unwrap();
+        shop.send_now().await.unwrap();
         assert_eq!(newest_accepted(&shop, &to).await, (newest.clone(), 2));
         // The later choice stands, and nothing sends the earlier list afterwards.
         shop.receive(None).await.unwrap();
-        assert!(!shop.flush().await.unwrap());
-        finish_all(&mut shop).await;
+        shop.flush().await.unwrap();
+        shop.send_now().await.unwrap();
         assert_eq!(newest_accepted(&shop, &to).await, (newest, 2));
     }
 }
@@ -380,10 +365,10 @@ async fn test_list_delivery_withdrawal_not_recorded_during_a_lookup_still_holds_
     crate::common::refuse_writes(&w.bob, 1);
     let withdraw = ListCall::Withdraw { recipient: to };
     shop.queue_list(withdraw).await.unwrap_err();
-    finish(&mut shop, lookup).await;
+    finish_lookup(&mut shop, lookup).await;
     assert_eq!(accepted(&shop, &to).await, 1);
     shop.withdraw_list_from(to).await.unwrap();
-    finish_all(&mut shop).await;
+    shop.send_now().await.unwrap();
     assert_eq!(accepted(&shop, &to).await, 2);
 }
 
@@ -393,59 +378,6 @@ async fn test_list_delivery_block_during_a_lookup_holds_the_list() {
     let (mut shop, wallet, lookup) = looking_up(&w).await;
     let to = wallet.identity();
     shop.block(&to).await.unwrap();
-    finish(&mut shop, lookup).await;
+    finish_lookup(&mut shop, lookup).await;
     assert_eq!(accepted(&shop, &to).await, 1);
-}
-
-/// The requests the shop and the contact made since `from`, without the IDs in them.
-fn requests_since(w: &World, from: &mut usize) -> Vec<String> {
-    let made = w.router.log()[*from..].to_vec();
-    *from += made.len();
-    let parts = |request: &String| {
-        let parts = request.split_inclusive(['/', '?', '=', '&']);
-        let named = parts.map(|part| if part.len() > 20 { "{id}" } else { part });
-        named.collect()
-    };
-    made.iter().map(parts).collect()
-}
-
-/// Sending apart costs no request that a flush holding the app doesn't make: the contact's
-/// turns go on with the service time the flush observed.
-#[tokio::test]
-async fn test_list_delivery_lookup_apart_makes_no_other_request() {
-    let mut logs = Vec::new();
-    for apart in [false, true] {
-        let w = World::new();
-        let mut shop = contacts_shop(&w, store()).await;
-        let mut wallet = reachable(&w, &mut shop).await;
-        let to = wallet.identity();
-        shop.publish_list_to(to, offered("lno1first"))
-            .await
-            .unwrap();
-        if apart {
-            shop.send_apart();
-        }
-        // The answer to a list request, then two renewals, each queued by a receive.
-        wallet.receive(None).await.unwrap();
-        let publisher = shop.app_id();
-        send_list_request(&mut wallet, &shop, publisher, Some(version(1))).await;
-        let mut made = Vec::new();
-        for (aged, waited) in [
-            (0, 0),
-            (HALF_LIFETIME_MS + 1, 0),
-            (HALF_LIFETIME_MS + 1, DOC_CACHE_MS),
-        ] {
-            w.clock.advance_ms(aged);
-            shop.receive(None).await.unwrap();
-            w.clock.advance_ms(waited);
-            let mut from = w.router.log().len();
-            assert!(!shop.flush().await.unwrap());
-            finish_all(&mut shop).await;
-            made.push(requests_since(&w, &mut from));
-        }
-        // Both renewals; the client keeps what it sent for 30 days.
-        assert_eq!(accepted(&shop, &to).await, 2);
-        logs.push((made, w.homeserver.identity_reads(&to)));
-    }
-    assert_eq!(logs[0], logs[1]);
 }

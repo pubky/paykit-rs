@@ -72,10 +72,10 @@ func checkExecutor(fixture: CheckoutFixture, wallet: NativeWallet) async throws 
     let secret = Data(repeating: 9, count: 32)
     let scopes = WalletScopes(pay: true, allowance: true, allowanceExecute: true, manageContacts: true)
     let owner = WalletEnrollment(store: store)
-    let info = try await owner.beginEnrollment(reference: reference)
+    let info = try await owner.beginEnrollment(reference: reference, scopes: scopes)
     let original = try await owner.prepareEnrollment(
         reference: reference, clientId: "wallet.example", clientKey: Data(repeating: 8, count: 32),
-        capabilities: info.appRecordPath + ":rw", authSecret: secret, scopes: scopes
+        capabilities: info.capabilities, authSecret: secret, scopes: scopes
     )
     let approval = try await checkout.approve(request: original.signedRequest, secret: secret)
     try await owner.acceptApproval(reference: reference, identity: checkout.identity(), claim: approval)

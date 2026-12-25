@@ -8,26 +8,27 @@ what: the loaded wallet idles in the foreground for 10 minutes, on the host loop
 latency: 80 ms per request
 
 totals
-  requests: 27
-  requests by callee: own-dispatch 27, peer-dispatch 0, own-homeserver 0, peer-homeserver 0
+  requests: 26
+  requests by callee: own-dispatch 26, peer-dispatch 0, own-homeserver 0, peer-homeserver 0
   requests still open at the end: 0
-  virtual time: 602160 ms
+  virtual time: 602080 ms
   long-polls: 24, 2.4 per minute
-  other requests: 3
-  wire bytes: up 0, down 7331
-  store calls: get 97, scan 69, commit 10, commit_if 0, acquire 0
-  store bytes: read 2283, scanned 132, written 3819
+  other requests: 2
+  wire bytes: up 0, down 7078
+  store calls: get 94, scan 72, commit 8, commit_if 0, acquire 0
+  store bytes: read 2103, scanned 132, written 3111
   timers armed: none
   rail calls: none
 
 marks
   start: 0 ms, requests 0
-  background_done: 602160 ms, requests 27
+  background_done: 602080 ms, requests 26
 
 store bytes scanned by key family
   clcert/: 0
   clread/: 0
   duty/: 0
+  lc/: 0
   opq/: 0
   opqm/: 0
   owed/: 0
@@ -99,7 +100,6 @@ calls in order
   526680 ms | wallet -> own-dispatch GET /v1/{payer}/feed?after&limit&wait [feed] (held up to 25 s) -> 200, up 0, down 273
   551760 ms | wallet -> own-dispatch GET /v1/{payer}/feed?after&limit&wait [feed] (held up to 25 s) -> 200, up 0, down 273
   576840 ms | wallet -> own-dispatch GET /v1/{payer}/allow [get_allow] -> 200, up 0, down 253
-  576920 ms | wallet -> own-dispatch GET /v1/{payer}/allow [get_allow] -> 200, up 0, down 253
-  577000 ms | wallet -> own-dispatch GET /v1/{payer}/feed?after&limit [feed] -> 200, up 0, down 273
-  577080 ms | wallet -> own-dispatch GET /v1/{payer}/feed?after&limit&wait [feed] (held up to 25 s) -> 200, up 0, down 273
-  602160 ms | mark background_done
+  576920 ms | wallet -> own-dispatch GET /v1/{payer}/feed?after&limit [feed] -> 200, up 0, down 273
+  577000 ms | wallet -> own-dispatch GET /v1/{payer}/feed?after&limit&wait [feed] (held up to 25 s) -> 200, up 0, down 273
+  602080 ms | mark background_done

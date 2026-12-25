@@ -69,9 +69,10 @@ final class WalletOnDeviceTests: XCTestCase {
         let reference = Data(repeating: 23, count: 16)
         let secret = Data(repeating: 9, count: 32)
         let owner = WalletEnrollment(store: store)
-        let info = try await owner.beginEnrollment(reference: reference)
+        let scopes = WalletScopes(pay: true)
+        let info = try await owner.beginEnrollment(reference: reference, scopes: scopes)
         let request = try await owner.prepareEnrollment(reference: reference, clientId: "wallet.example",
-            clientKey: Data(repeating: 8, count: 32), capabilities: info.appRecordPath + ":rw", authSecret: secret, scopes: WalletScopes(pay: true))
+            clientKey: Data(repeating: 8, count: 32), capabilities: info.capabilities, authSecret: secret, scopes: scopes)
         let approval = try await fixture.approve(request: request.signedRequest, secret: secret)
         try await owner.acceptApproval(reference: reference, identity: fixture.identity(), claim: approval)
         let wallet = try await fixture.host().completeEnrollment(reference: reference)
@@ -83,7 +84,7 @@ final class WalletOnDeviceTests: XCTestCase {
             unconfirmedIdentityConfirmed: false, confirmedRefusals: [])
         let result = try await wallet.payRequest(id: sent, options: options)
         guard case let .outcome(.paid(attempt, _)) = result.decision else { return XCTFail("the checkout was not paid") }
-        while try await wallet.flush() {}
+        try await wallet.flush()
         let receipt = try await fixture.confirmPayment(request: sent)
         try await wallet.finishReceive()
         let receipts = try await wallet.requestReceipts(id: sent)
