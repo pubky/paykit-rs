@@ -66,6 +66,10 @@ pub(super) struct Account {
     pub park: AtomicBool,
     /// `pay` charges nothing and answers that the payment failed, definitively.
     pub fail_pay: AtomicBool,
+    /// The verified time every `Paid` answer carries.
+    pub paid_at_ms: std::sync::Mutex<Option<u64>>,
+    /// How long the account's history is declared to reach back; unbounded without.
+    pub history_retention_ms: Option<u64>,
     /// Notified once `pay` has recorded the payment. A test that races it against the payment
     /// call lists it first in a `biased` select, so a stored notification wins when both are
     /// ready, as when the test task gets no time until the wallet's wait has passed.
@@ -126,6 +130,8 @@ impl Account {
             lookup_silent: AtomicBool::new(false),
             park: AtomicBool::new(false),
             fail_pay: AtomicBool::new(false),
+            paid_at_ms: std::sync::Mutex::new(None),
+            history_retention_ms: None,
             entered: Notify::new(),
             finish: Notify::new(),
             proof_members: std::sync::Mutex::new(String::new()),
@@ -211,6 +217,7 @@ impl Account {
     pub fn rail(self: &Arc<Self>) -> HostRail {
         let declaration = MethodDeclaration {
             history_survives_restore: self.history_survives_restore,
+            history_retention_ms: self.history_retention_ms,
             ..Self::declaration(true)
         };
         HostRail::new(
@@ -263,7 +270,7 @@ impl Account {
         let members = self.proof_members.lock().unwrap().clone();
         MethodOutcome::Paid {
             proof_json: format!(r#"{{"payment":"{id}"{members}}}"#).into_bytes(),
-            paid_at_ms: None,
+            paid_at_ms: *self.paid_at_ms.lock().unwrap(),
         }
     }
 }

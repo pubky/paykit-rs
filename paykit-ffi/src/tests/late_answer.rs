@@ -4,6 +4,7 @@
 use super::{
     method::Account,
     reconcile::{finish, receive, reconcile, shop},
+    storage::DeviceStore,
     wallet::{enrolled_payer, host, run},
 };
 use crate::{
@@ -692,6 +693,71 @@ async fn late_failed_by_stage(world: &World) -> TestResult {
 #[test]
 fn test_late_answer_failed_recorded_only_once_the_attempt_is_over() {
     run(Backend::Scripted, late_failed_by_stage);
+}
+
+/// The history no longer reaches back to the payment, so a resume asks `pay` again, and the
+/// held `pay` answers, paid, while that resume reads the claim: the repeat is answered with
+/// the kept `Paid`, not by a second `pay`. The store then refuses the write of its proof. The
+/// answer stays, and once the store takes writes the journal records that proof and time and
+/// the answer goes (Paykit spec 7.1, No new attempt once paid; 7.2).
+async fn late_paid_to_a_repeat_the_store_refuses(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let mut account = Account::open_held(root.path(), world.clock().clone());
+    account.history_retention_ms = Some(60_000);
+    let account = Arc::new(account);
+    account.lookup_silent.store(true, Ordering::SeqCst);
+    let marker = "late-answer-to-a-repeat";
+    *account.proof_members.lock().unwrap() = format!(r#","note":"{marker}""#);
+    let paid_at = world.now_ms();
+    *account.paid_at_ms.lock().unwrap() = Some(paid_at);
+    let (_host, wallet, id, _signer) =
+        Box::pin(enrolled_payer(world, root.path(), account.clone())).await?;
+    let app: AppId = crate::fixed(id, "app id")?;
+    let request = Box::pin(requested(world, &wallet, draft()?)).await?;
+    let attempt = Box::pin(pay_held(&wallet, &request)).await?;
+
+    // The call outlives its in-flight window and the history's retention.
+    Flights::process().set_in_flight(&attempt, false);
+    world.advance_ms(61_000);
+    DeviceStore::refuse_values_with(root.path(), Some(marker));
+    world.hold_back("GET", "/claims/");
+    let answered = async {
+        while world.held_back_now() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        account.park.store(false, Ordering::SeqCst);
+        account.finish.notify_one();
+        while !keeps_paid(&attempt) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        world.let_go();
+    };
+    let (resumed, ()) = tokio::join!(Box::pin(wallet.resume_payments()), answered);
+    assert!(resumed.is_err());
+    assert_eq!(account.calls.load(Ordering::SeqCst), 1);
+    assert!(keeps_paid(&attempt), "the late answer was dropped");
+    assert!(!wallet.payments().await?[0].paid_by_method);
+    assert!(!settled(&wallet, &app).await?);
+    assert!(keeps_paid(&attempt), "the late answer was dropped");
+
+    DeviceStore::refuse_values_with(root.path(), None);
+    recorded_once(&wallet, &app, &account, &attempt).await?;
+    let journal = DeviceStore::values_with(root.path(), r#""rail_proof":{"#);
+    let [entry] = journal.as_slice() else {
+        return Err("expected one journal entry holding a proof".into());
+    };
+    let entry: serde_json::Value = serde_json::from_str(entry)?;
+    let proof = serde_json::json!({ "payment": attempt, "note": marker });
+    assert_eq!(entry["d"]["rail_proof"], proof);
+    assert_eq!(entry["d"]["paid_at_ms"], paid_at);
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_late_answer_paid_to_a_repeat_stays_until_the_store_takes_it() {
+    run(Backend::Scripted, late_paid_to_a_repeat_the_store_refuses);
+    run(Backend::Service, late_paid_to_a_repeat_the_store_refuses);
 }
 
 /// The user signs out while a late answer is kept: it goes with the wallet.
