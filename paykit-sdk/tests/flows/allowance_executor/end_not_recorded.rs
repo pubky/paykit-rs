@@ -9,6 +9,7 @@ use paykit_lib::Collection;
 use paykit_sdk::{
     AllowanceRole, AllowanceStatus, AppScopes, CommitOutcome, ExecutorDecision, ExecutorPayOptions,
     PayOutcome, Paykit, PaykitBackup, PaykitConfig, Rail, ReceiveSummary, Refusal, RequestRef,
+    RequestStatus,
 };
 use pubky_dispatch_client::app::{
     AppEvent, Delivery, HeldCursor, RecordTarget, ReplyGrantOnRelease, UserConfirmed,
@@ -20,7 +21,7 @@ use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_core::http::ErrorCode;
 
 use super::{finish_restored_reconciliation, first_grant_in, pays_under, terms};
-use crate::common::{draft, finish_listing, read_as_far, request_from, store, World};
+use crate::common::{draft, finish_listing, held, read_as_far, request_from, store, World};
 
 /// Alice's wallet with an Allowance bob's shop accepted, which it executes, her phone, and an
 /// open request of bob's the wallet could pay under it.
@@ -349,25 +350,34 @@ async fn test_allowance_end_not_recorded_outlasts_a_restore() {
 async fn test_allowance_end_not_recorded_outlasts_a_clean_restore_over_a_hold() {
     // The installation lost entries of its inbox, so each Allowance waits until its user
     // confirms it again, and the user then ended this one. A backup from before both is
-    // restored over it and is clean. The hold comes back, but the user is asked nothing about
-    // this Allowance: its end is kept and recorded (Paykit spec 7.2, 8.3).
+    // restored over it and is clean. The hold comes back, and the user lets the open request go
+    // on. Nothing is asked about this Allowance, which pays nothing: its end is kept and
+    // recorded (Paykit spec 7.2, 8.3).
     let case = "over a hold";
     let mut s = Setup::new().await;
     let before = s.wallet.backup().await.unwrap();
     Box::pin(super::missed_item(&s.w, &mut s.wallet)).await;
-    let held = s.wallet.allowance(&s.key).await.unwrap();
-    assert!(held.confirmation_needed, "{held:?}");
+    let view = s.wallet.allowance(&s.key).await.unwrap();
+    assert!(view.confirmation_needed, "{view:?}");
     s.ends_unanswered().await;
     s.meets(Fate::Conflict).await;
     let backup = read_as_far(&before, &s.wallet.backup().await.unwrap());
     s = s.restore(true, &backup).await;
-    s.shows(true, case).await;
+    assert_eq!(s.kept().await, 1);
     Box::pin(finish_listing(&mut s.wallet)).await;
     assert_eq!(
         s.wallet.app().restore_held_cursor(),
         Some(HeldCursor::Clean)
     );
     Box::pin(finish_restored_reconciliation(&mut s.wallet)).await;
+    let request = s.wallet.request(&s.request).await.unwrap();
+    assert_eq!(request.status, RequestStatus::Held);
+    let hold = held(&s.wallet, &s.request).await;
+    let confirmed = UserConfirmed::new();
+    let let_go_on = s
+        .wallet
+        .confirm_possibly_cancelled(&s.request, &hold, confirmed);
+    Box::pin(let_go_on).await.unwrap();
     let view = s.wallet.allowance(&s.key).await.unwrap();
     assert_eq!(view.status, AllowanceStatus::Ended);
     assert!(!view.consented && !view.confirmation_needed, "{view:?}");
