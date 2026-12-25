@@ -11,6 +11,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   whatever else its certificate lists or lacks (swap spec Section 2).
 - `swap_open_payment` and `swap_commit` refuse a quote out of the bounds `swap_quote` holds
   it to (swap spec Section 5).
+- New `swap_take_claim`, `swap_read_claim` and `swap_close_claim` in the bindings: one device of the
+  user at a time claims or refunds a swap (swap spec Section 6).
 
 ## [0.2.0-rc9] - 2026-12-25
 

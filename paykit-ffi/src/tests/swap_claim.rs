@@ -1,0 +1,351 @@
+//! A swap's claim through the bindings (`specs/swap/spec.md` Section 6, One driver).
+
+use super::{
+    method::Account,
+    reconcile::finish_with_swap,
+    swap::{
+        commit_body, funded, laptop_of, lose_provider, lost_wallet, record, upload, wallet_with,
+        Res, QID,
+    },
+    wallet::{enrolled_wallet, host, run},
+    TestResult,
+};
+use crate::{
+    NativeWallet, SwapClaimClosed, SwapClaimEnd, SwapClaimState, SwapClaimTaken, SwapWrite,
+    WalletScopes,
+};
+use pubky_dispatch_core::claims::{Basis, EntryKind, Outcome};
+use pubky_dispatch_core::enc::pubky_id;
+use pubky_dispatch_harness::{Backend, World};
+use serde_json::{json, Value};
+use std::sync::Arc;
+use swap_protocol::{collection, kinds::uuid_bytes};
+
+const TIMEOUT: u64 = 1_000;
+const EVIDENCE: [u8; 32] = [8; 32];
+
+/// A funded swap with its lockup.
+fn locked(record: &mut Value) {
+    funded(record);
+    record["lockup"] = json!({"address": "bc1qlockup", "lock_profile": "p2wsh",
+        "amount_sat": "50000", "timeout_block_height": TIMEOUT});
+}
+
+/// A swap that ended with its lockup spent.
+fn spent(record: &mut Value) {
+    locked(record);
+    record["final_at"] = json!("2026-12-18T14:00:00.000Z");
+}
+
+/// One device's calls on the swap.
+struct Device {
+    wallet: Arc<NativeWallet>,
+    provider: [u8; 32],
+}
+
+impl Device {
+    async fn change(&self, change: impl FnOnce(&mut Value)) -> TestResult {
+        let read = self
+            .wallet
+            .swap_read_record(pubky_id(&self.provider), QID.into())
+            .await?
+            .ok_or("no record")?
+            .json;
+        let mut mine: Value = serde_json::from_str(&read)?;
+        change(&mut mine);
+        let written = self
+            .wallet
+            .swap_write_record(Some(read), mine.to_string())
+            .await?;
+        assert!(matches!(written, SwapWrite::Written { .. }), "{written:?}");
+        Ok(())
+    }
+
+    /// Who holds the claim, whether a claim may have been broadcast, and whether one may be lost.
+    async fn read(&self) -> Res<(SwapClaimState, bool, bool)> {
+        let provider = pubky_id(&self.provider);
+        let read = self.wallet.swap_read_claim(provider, QID.into()).await?;
+        Ok((read.state, read.maybe_broadcast, read.may_be_lost))
+    }
+
+    async fn take(&self, tip: u64, seen: bool, confirmed: bool) -> Res<SwapClaimTaken> {
+        let provider = pubky_id(&self.provider);
+        let taken = self
+            .wallet
+            .swap_take_claim(provider, QID.into(), tip, seen, confirmed)
+            .await?;
+        Ok(taken)
+    }
+
+    async fn close(&self, end: SwapClaimEnd, confirmed: bool) -> Res<SwapClaimClosed> {
+        let provider = pubky_id(&self.provider);
+        let closed = self
+            .wallet
+            .swap_close_claim(provider, QID.into(), end, confirmed)
+            .await?;
+        Ok(closed)
+    }
+
+    /// The outcome of each attempt, and the basis and evidence of each `done`.
+    #[allow(clippy::type_complexity)]
+    async fn entries(&self) -> Res<(Vec<Outcome>, Vec<(Basis, Option<[u8; 32]>)>)> {
+        let input = collection::claim_input(&self.provider, &uuid_bytes(QID).ok_or("qid")?);
+        let read = self
+            .wallet
+            .lend(async |app| {
+                let key = app.app().blind(&input);
+                app.app_mut().read_claim(&key).await
+            })
+            .await??
+            .ok_or("no claim")?;
+        let done = |kind| match kind {
+            EntryKind::Done {
+                basis,
+                evidence_ref,
+            } => Some((basis, evidence_ref)),
+            _ => None,
+        };
+        Ok((
+            read.view.attempts.iter().map(|a| a.outcome).collect(),
+            read.entries
+                .iter()
+                .filter_map(|e| done(e.entry.kind))
+                .collect(),
+        ))
+    }
+}
+
+fn spend(own: bool) -> SwapClaimEnd {
+    SwapClaimEnd::Spent {
+        evidence_ref: EVIDENCE.into(),
+        own,
+    }
+}
+
+/// Two devices of one identity, with a funded reverse swap.
+async fn devices(world: &World) -> Res<[Device; 2]> {
+    let scopes = || WalletScopes {
+        pay: true,
+        swap: true,
+        ..Default::default()
+    };
+    let (wallet, owner) = wallet_with(world, "driver", scopes(), true).await?;
+    let (phone, _) = wallet_with(world, "driver", scopes(), false).await?;
+    let provider = world.identity("provider")?.public();
+    let first = record(&wallet, provider, owner, world.now_ms()).await?;
+    wallet
+        .swap_commit(pubky_id(&provider), commit_body(), first, None)
+        .await?;
+    let [wallet, phone] = [wallet, phone].map(|wallet| Device { wallet, provider });
+    wallet.change(locked).await?;
+    phone.wallet.receive_and_look_up().await?;
+    Ok([wallet, phone])
+}
+
+#[test]
+fn test_swap_claim_has_one_driver_until_the_user_confirms_a_takeover() {
+    run(Backend::Scripted, async |world: &World| {
+        let [wallet, phone] = devices(world).await?;
+        assert_eq!(wallet.read().await?, (SwapClaimState::Free, false, false));
+        assert_eq!(wallet.take(900, false, false).await?, SwapClaimTaken::Held);
+        assert_eq!(wallet.take(900, false, false).await?, SwapClaimTaken::Held);
+        assert_eq!(wallet.read().await?, (SwapClaimState::Held, false, false));
+        let elsewhere = SwapClaimState::HeldElsewhere;
+        assert_eq!(phone.read().await?, (elsewhere, true, false));
+        let refused = SwapClaimTaken::HeldElsewhere;
+        assert_eq!(phone.take(900, false, true).await?, refused);
+
+        // 94 blocks to the abort margin are more than six hours: the attempt is orphaned after
+        // those.
+        world.advance_ms(21_600_000 + 1_000);
+        let orphaned = SwapClaimState::Orphaned;
+        assert_eq!(phone.read().await?, (orphaned, true, false));
+        assert_eq!(wallet.read().await?.0, SwapClaimState::Held);
+        let asks = SwapClaimTaken::NeedsUser;
+        assert_eq!(phone.take(940, false, false).await?, asks);
+        // Inside the abort margin the earlier driver's attempt alone shows no claim, as its
+        // `claim_txid` would be in the record.
+        let late = SwapClaimTaken::TooLate;
+        assert_eq!(phone.take(994, false, true).await?, late);
+        assert_eq!(phone.take(994, true, true).await?, SwapClaimTaken::Held);
+        assert_eq!(wallet.read().await?, (elsewhere, true, false));
+
+        // The first driver may have broadcast, so the attempt ends only with a spend.
+        let open = SwapClaimClosed::StaysOpen;
+        let never = || SwapClaimEnd::NeverBroadcast;
+        assert_eq!(phone.close(never(), false).await?, open);
+        assert_eq!(wallet.close(never(), false).await?, open);
+        let closed = SwapClaimClosed::Closed;
+        assert_eq!(wallet.close(spend(true), false).await?, closed);
+        assert_eq!(phone.close(spend(false), false).await?, closed);
+        let (outcomes, done) = phone.entries().await?;
+        assert_eq!(outcomes, [Outcome::Unknown, Outcome::Done]);
+        assert_eq!(done, [(Basis::Evidence, Some(EVIDENCE))]);
+        for device in [&wallet, &phone] {
+            assert_eq!(device.read().await?.0, SwapClaimState::Settled);
+            assert_eq!(device.take(900, true, true).await?, SwapClaimTaken::Ended);
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_claim_opens_no_late_first_attempt_and_fails_only_an_unsent_one() {
+    run(Backend::Scripted, async |world: &World| {
+        let [wallet, _] = devices(world).await?;
+        let never = || SwapClaimEnd::NeverBroadcast;
+        assert_eq!(
+            wallet.take(989, false, false).await?,
+            SwapClaimTaken::TooLate
+        );
+        assert_eq!(wallet.take(988, false, false).await?, SwapClaimTaken::Held);
+        let closed = SwapClaimClosed::Closed;
+        assert_eq!(wallet.close(never(), false).await?, closed);
+        assert_eq!(wallet.close(never(), false).await?, closed);
+        assert_eq!(wallet.read().await?, (SwapClaimState::Free, false, false));
+
+        // A failed attempt leaves nothing in doubt.
+        assert_eq!(wallet.take(900, false, false).await?, SwapClaimTaken::Held);
+        wallet
+            .change(|record| record["observed"]["claim_txid"] = json!("ab".repeat(32)))
+            .await?;
+        let open = SwapClaimClosed::StaysOpen;
+        assert_eq!(wallet.close(never(), false).await?, open);
+        assert_eq!(wallet.close(spend(true), false).await?, closed);
+        assert_eq!(wallet.read().await?.0, SwapClaimState::Settled);
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_claim_records_a_spend_nobody_took_the_claim_for() {
+    run(Backend::Scripted, async |world: &World| {
+        let [wallet, phone] = devices(world).await?;
+        let closed = SwapClaimClosed::Closed;
+        assert_eq!(wallet.close(spend(false), false).await?, closed);
+        assert_eq!(phone.read().await?.0, SwapClaimState::Settled);
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_claim_is_not_taken_once_the_payment_failed_back() {
+    run(Backend::Scripted, async |world: &World| {
+        let [wallet, _] = devices(world).await?;
+        wallet
+            .change(|record| record["failed_back"] = json!(true))
+            .await?;
+        assert_eq!(wallet.take(900, true, true).await?, SwapClaimTaken::Ended);
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_claim_from_before_a_restore_may_have_been_broadcast() {
+    run(Backend::Scripted, async |world: &World| {
+        let [wallet, _] = devices(world).await?;
+        assert_eq!(wallet.take(900, false, false).await?, SwapClaimTaken::Held);
+        let app_id = wallet.wallet.app_id().await?;
+        // The backup holds the attempt, and the app may have broadcast since.
+        let backup = wallet.wallet.backup().await?;
+        wallet.wallet.shutdown().await?;
+        let dir = tempfile::tempdir()?;
+        let account = Arc::new(Account::open(dir.path(), world.clock().clone()));
+        let restored = Device {
+            wallet: host(world, dir.path(), account)
+                .restore(app_id, backup)
+                .await?,
+            provider: wallet.provider,
+        };
+        restored.wallet.receive().await?;
+        assert_eq!(restored.read().await?, (SwapClaimState::Held, true, false));
+        let never = SwapClaimEnd::NeverBroadcast;
+        let open = SwapClaimClosed::StaysOpen;
+        assert_eq!(restored.close(never, false).await?, open);
+        let closed = SwapClaimClosed::Closed;
+        assert_eq!(restored.close(spend(true), false).await?, closed);
+        Ok(())
+    });
+}
+
+/// The wallet of a swap `before` edits, at the successor of its lost provider.
+async fn after_loss(world: &World, before: fn(&mut Value)) -> Res<Device> {
+    let (wallet, provider, ..) = lost_wallet(world, Some(before)).await?;
+    upload(&wallet).await;
+    finish_with_swap(&wallet).await?;
+    Ok(Device { wallet, provider })
+}
+
+#[test]
+fn test_swap_claim_after_a_provider_loss_waits_for_the_user() {
+    run(Backend::Scripted, async |world: &World| {
+        let wallet = after_loss(world, locked).await?;
+        assert_eq!(wallet.read().await?.0, SwapClaimState::Free);
+        let asks = SwapClaimTaken::NeedsUser;
+        assert_eq!(wallet.take(900, false, false).await?, asks);
+        let asks = SwapClaimClosed::NeedsUser;
+        assert_eq!(wallet.close(spend(false), false).await?, asks);
+        assert_eq!(wallet.take(900, false, true).await?, SwapClaimTaken::Held);
+        assert_eq!(wallet.read().await?, (SwapClaimState::Held, false, false));
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_claim_of_an_ended_swap_is_not_taken_after_a_provider_loss() {
+    // Nothing of the claim is left: the record alone shows the end.
+    run(Backend::Scripted, async |world: &World| {
+        let wallet = after_loss(world, spent).await?;
+        assert_eq!(wallet.read().await?.0, SwapClaimState::Free);
+        assert_eq!(wallet.take(900, true, true).await?, SwapClaimTaken::Ended);
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_claim_another_device_held_at_the_lost_provider_may_be_lost() {
+    run(Backend::Scripted, async |world: &World| {
+        let root = tempfile::tempdir()?;
+        let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+        let scopes = WalletScopes {
+            pay: true,
+            swap: true,
+            ..Default::default()
+        };
+        let (wallet_host, wallet, app_id, mut signer) =
+            Box::pin(enrolled_wallet(world, root.path(), account, scopes, None)).await?;
+        let owner = world.identity("buyer")?.public();
+        let provider = world.identity("provider")?.public();
+        let first = record(&wallet, provider, owner, world.now_ms()).await?;
+        wallet
+            .swap_commit(pubky_id(&provider), commit_body(), first, None)
+            .await?;
+        let wallet = Device { wallet, provider };
+        wallet.change(locked).await?;
+        let laptop = Device {
+            wallet: laptop_of(world, &mut signer).await?,
+            provider,
+        };
+        assert_eq!(laptop.take(900, false, false).await?, SwapClaimTaken::Held);
+        let elsewhere = SwapClaimState::HeldElsewhere;
+        assert_eq!(wallet.read().await?, (elsewhere, true, false));
+        wallet.wallet.shutdown().await?;
+        laptop.wallet.shutdown().await?;
+
+        lose_provider(world, &mut signer).await?;
+        let wallet = Device {
+            wallet: wallet_host.load(app_id).await?,
+            provider,
+        };
+        upload(&wallet.wallet).await;
+        finish_with_swap(&wallet.wallet).await?;
+        let (state, maybe_broadcast, may_be_lost) = wallet.read().await?;
+        assert_ne!(state, SwapClaimState::Held);
+        assert!(maybe_broadcast && may_be_lost);
+        let asks = SwapClaimTaken::NeedsUser;
+        assert_eq!(wallet.take(994, false, false).await?, asks);
+        // A lost claim counts inside the abort margin too.
+        assert_eq!(wallet.take(994, false, true).await?, SwapClaimTaken::Held);
+        Ok(())
+    });
+}

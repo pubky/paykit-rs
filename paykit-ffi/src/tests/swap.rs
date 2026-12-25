@@ -148,7 +148,7 @@ fn quote_body(qid: &str, valid_until_s: u64) -> Value {
         "lock_profiles": ["p2wsh"], "valid_until": valid_until_s})
 }
 
-fn commit_body() -> String {
+pub(super) fn commit_body() -> String {
     commit_for(QID)
 }
 
@@ -159,7 +159,7 @@ fn commit_for(qid: &str) -> String {
 }
 
 /// The swap's record before its commit, holding a quote frame from `provider` to `owner`.
-async fn record(
+pub(super) async fn record(
     wallet: &NativeWallet,
     provider: [u8; 32],
     owner: [u8; 32],
@@ -829,13 +829,13 @@ async fn concurrent_writes_retry(world: &World) -> TestResult {
 
 /// A wallet whose provider was lost after its commit, reloaded at the successor with its
 /// records not uploaded yet; `before` changes the record before the loss.
-async fn lost_wallet(world: &World, before: Option<fn(&mut Value)>) -> Res<Lost> {
+pub(super) async fn lost_wallet(world: &World, before: Option<fn(&mut Value)>) -> Res<Lost> {
     let (lost, _) = lost_after_asking(world, before, false).await?;
     Ok(lost)
 }
 
 /// The wallet, its provider, its host and its App ID.
-type Lost = (Arc<NativeWallet>, [u8; 32], Arc<WalletHost>, Vec<u8>);
+pub(super) type Lost = (Arc<NativeWallet>, [u8; 32], Arc<WalletHost>, Vec<u8>);
 
 /// As [`lost_wallet`], with a status request waiting for its reply grant at the loss when
 /// `asked`, whose message ID it returns.
@@ -882,6 +882,18 @@ async fn lost_after_asking(
         request = Some(sent.msg_id);
     }
     wallet.shutdown().await?;
+    lose_provider(world, &mut signer).await?;
+    std::mem::forget(root);
+    let wallet = wallet_host.load(app_id.clone()).await?;
+    Ok(((wallet, provider, wallet_host, app_id), request))
+}
+
+/// The buyer's Dispatch is lost, and `signer` names a successor.
+pub(super) async fn lose_provider(
+    world: &World,
+    signer: &mut pubky_dispatch_signer::Signer,
+) -> TestResult {
+    let owner = world.identity("buyer")?;
     Box::pin(world.set_account_missing("https://buyer.payments.test", &owner, true)).await?;
     let successor = "https://swap-successor.payments.test";
     world.add_dispatch(successor, &[&owner]).await?;
@@ -890,13 +902,11 @@ async fn lost_after_asking(
         pubky_dispatch_signer::UserConfirmed::shown_and_confirmed(),
     ))
     .await?;
-    std::mem::forget(root);
-    let wallet = wallet_host.load(app_id.clone()).await?;
-    Ok(((wallet, provider, wallet_host, app_id), request))
+    Ok(())
 }
 
 /// Runs the wallet's receive loop until its records are uploaded.
-async fn upload(wallet: &NativeWallet) {
+pub(super) async fn upload(wallet: &NativeWallet) {
     for _ in 0..8 {
         let _ = Box::pin(wallet.receive_and_look_up()).await;
     }
@@ -974,7 +984,7 @@ async fn write_before_upload(world: &World) -> TestResult {
 }
 
 /// A contract recorded before the loss; any kept message serves, the bindings don't verify it.
-fn contract(record: &mut Value) {
+pub(super) fn contract(record: &mut Value) {
     record["contract"] = record["commit"].clone();
     record["recovered"] = json!(false);
 }
@@ -1001,7 +1011,7 @@ async fn timeout_over_upload(world: &World) -> TestResult {
 }
 
 /// Another app of the identity `signer` keeps, enrolled for `swap`.
-async fn laptop_of(
+pub(super) async fn laptop_of(
     world: &World,
     signer: &mut pubky_dispatch_signer::Signer,
 ) -> Res<Arc<NativeWallet>> {
@@ -2340,7 +2350,7 @@ async fn settled_after(world: &World, change: fn(&mut Value), case: Case) -> Res
     Ok((queued.contains(&sent.msg_id), granted))
 }
 
-fn funded(record: &mut Value) {
+pub(super) fn funded(record: &mut Value) {
     contract(record);
     record["funding_started"] = json!(true);
 }

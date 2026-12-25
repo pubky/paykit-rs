@@ -1409,7 +1409,7 @@ fn fence_closed(error: &AppError) -> bool {
     )
 }
 
-fn is_conflict(error: &AppError) -> bool {
+pub(crate) fn is_conflict(error: &AppError) -> bool {
     error.code() == Some(ErrorCode::Conflict)
 }
 

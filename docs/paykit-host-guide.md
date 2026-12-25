@@ -1393,6 +1393,20 @@ Find the attempt's swap first: ask about the record whose `paykit` names the att
 
 An attempt none of your swaps pays is your other payment methods' to answer.
 
+### Claiming or refunding a swap
+
+Two devices of one user can both see a lockup, so one of them holds the swap's claim before it broadcasts a claim or a refund (`specs/swap/spec.md` Section 6, "One driver"). The bindings keep which attempt is whose, across a restore and a provider loss; you bring what the chain shows:
+
+1. `swapTakeClaim` with the chain's tip, before a first claim, or before a refund once the lockup timed out. Broadcast only on `Held`. Bumping your own transaction needs no call.
+   - `HeldElsewhere`: another device drives it. Broadcast nothing, and ask again later: its attempt can become orphaned.
+   - `NeedsUser`: another device, or this one before a restore, may be claiming the swap. Ask the user whether one was, then call again with `userConfirmed`, and with `claimSeen` unless they say none was.
+   - `TooLate`: too close to a reverse swap's timeout for a first claim. The Lightning payment fails back.
+   - `Ended`: the lockup was spent, a reverse swap's payment failed back, or a submarine swap's invoice was paid. It holds after a restore and a provider loss too, from the swap's record, so keep `final_at`, `failed_back` and `preimage` written there.
+2. `swapReadClaim` right before you ask bitkit-core to go on: pass `state == Held` as `claim_held`, and `mayBeLost`, or the user's answer, as `claim_may_be_lost`. For a first claim of a reverse swap, write its txid to `observed.claim_txid` and read the record again before it goes out.
+3. `swapCloseClaim` once a spend of the lockup has 6 confirmations, whoever sent it: `Spent` with bitkit-core's `evidence_ref`, and `own` for your own transaction. `NeverBroadcast` gives the claim back when you broadcast nothing and won't; it answers `StaysOpen` where a claim may be public after all, and the attempt then ends with the spend.
+
+While the Dispatch can't be reached, only the device that funded the swap goes on without the claim (Section 9.2).
+
 ### Selling with a request
 
 `Paykit::send_request` (`sendRequest` in the bindings) signs a request under the app's selling label, writes its `payee_activity` record in the batch that queues it, and sends it (Paykit spec 8.1 step 1). An app that holds only labelled selling scopes, and more than one label, sets the label it sends under in its configuration (`sellingLabel` in the bindings' `WalletConfig`); otherwise the call is refused with `Refusal::Label`. The whole request message, metadata included, is at most 16 KiB of JSON (Paykit wire 4.1); a longer one is refused with `Refusal::MessageTooLarge` (code `message_too_large`) before anything is written or sent.

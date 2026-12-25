@@ -8137,6 +8137,19 @@ impl Paykit {
         Ok(identity)
     }
 
+    /// Confirm the own `identity.json` by a read of the Homeserver less than 60 seconds old, for
+    /// a protocol beside Paykit that is about to write a claim's `attempt` through
+    /// [`Paykit::app_mut`] (Dispatch spec 4.3, "Before acting on a claim"). It reads only when
+    /// the last confirmation is older.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::IdentityUnavailable`] when it can't be confirmed now; the alarm a copy raises;
+    /// a store failure.
+    pub async fn confirm_own_identity(&mut self) -> Result<()> {
+        Ok(self.own_identity_confirmed(false).await??)
+    }
+
     /// The own `identity.json` revalidated in the last [`REVALIDATION_MS`] (Paykit spec 4,
     /// "Fresh before paying"; Dispatch spec 12.6 "Residual risk"): with `refresh`, it is read
     /// again first, and without it only once its last confirmation is that old. A read that
