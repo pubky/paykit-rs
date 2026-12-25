@@ -8231,11 +8231,7 @@ impl Paykit {
     /// not judged yet").
     pub(crate) async fn end_wait(&mut self, mut entry: JournalEntry) -> Result<PayOutcome> {
         let attempt_id = entry.attempt()?;
-        let by = if entry.user_started {
-            Initiator::User
-        } else {
-            Initiator::Automatic
-        };
+        let by = entry.started_by();
         self.app
             .may_attempt(by == Initiator::Automatic)
             .map_err(may_not_attempt)?;
@@ -12796,16 +12792,22 @@ impl Paykit {
     /// is never refused for it: a payment for a request or a Billing Period judges the message
     /// first ([`Paykit::judges_first`]), any other payment goes on as if nothing waited.
     ///
+    /// Each of them also waits, whoever its payee, until a read of this load got to the end of
+    /// the feed: a read that failed, stopped or left more may have left a stop there, and
+    /// nothing tells whose.
+    ///
     /// Answered from this app's own state, asking no service. The refusal is temporary: it ends
     /// once the message is judged or no longer stored. A sender not verified yet may be named
     /// falsely, which delays what is automatic to the payee until then, and does no more.
     pub(crate) async fn unjudged_message(&mut self, payee: &[u8; 32]) -> Result<Option<Refusal>> {
-        let waits = self.has_unjudged_message_from(payee).await?;
-        Ok(
-            waits.then_some(Refusal::NotNow(crate::NotNowReason::ReadAgain(
-                "Paykit spec 8.1: a message from the payee waits to be judged",
-            ))),
-        )
+        let why = if self.has_unjudged_message_from(payee).await? {
+            "Paykit spec 8.1: a message from the payee waits to be judged"
+        } else if !self.feed_reads().all_read {
+            "Paykit spec 8.1: the feed isn't read to its end, and a cancellation may wait there"
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(Refusal::NotNow(crate::NotNowReason::ReadAgain(why))))
     }
 
     /// Whether a message that names `counterparty` as its sender waits before this app has

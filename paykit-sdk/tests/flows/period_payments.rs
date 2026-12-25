@@ -2129,6 +2129,8 @@ async fn test_period_payments_standing_rate_policy_checks_each_occurrence_and_ke
     let mut wallet = w
         .load_on_clock(&w.alice, base, wallet_id, Arc::clone(&w.clock))
         .await;
+    // What is automatic waits for a read of this load (Paykit spec 8.1).
+    wallet.receive(None).await.unwrap();
     wallet.resume_payments().await.unwrap();
     assert_eq!(w.rail.paid_amount(&attempt_id), Some(second.amount));
     assert_eq!(w.rail.executions(&attempt_id), 1);

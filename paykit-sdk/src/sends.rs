@@ -8,7 +8,9 @@
 
 use std::collections::BTreeSet;
 
-use pubky_dispatch_client::app::{AppError, PeerWork, ReceiveReport, StepAnswer, StepAsk};
+use pubky_dispatch_client::app::{
+    AppError, PeerWork, ReceiveReport, StepAnswer, StepAsk, WaitingCalls,
+};
 
 use crate::error::Result;
 use crate::paykit::Paykit;
@@ -238,12 +240,17 @@ impl Paykit {
         self.observe_for_delivery().await
     }
 
-    /// Read the feed. The senders whose messages wait for their newest `identity.json` are the
-    /// host's to look up ([`Paykit::work_due`]).
+    /// Read the feed, or, with `calls`, until one of them waits
+    /// ([`Paykit::receive_until_called`]). The senders whose messages wait for their newest
+    /// `identity.json` are the host's to look up ([`Paykit::work_due`]).
     pub(crate) async fn read_feed(
         &mut self,
         wait: Option<u32>,
+        calls: Option<&WaitingCalls>,
     ) -> std::result::Result<ReceiveReport, AppError> {
+        if let Some(calls) = calls {
+            return self.app.receive_until_called(calls).await;
+        }
         #[cfg(feature = "test-support")]
         if self.sends.before_return {
             return self.app.receive_and_look_up(wait).await;

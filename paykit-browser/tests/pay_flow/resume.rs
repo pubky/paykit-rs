@@ -100,6 +100,8 @@ async fn test_pay_flow_payment_in_flight_asked_again_after_a_reload() {
     );
     w.clock.advance_ms(HOUR_MS);
     let mut wallet = w.reload_wallet(store, app_id, config).await;
+    // A repeat waits until the feed is read (Paykit spec 8.1).
+    wallet.receive(None).await.unwrap();
     let resumed = wallet.resume_payments().await.unwrap();
     assert!(
         matches!(resumed.as_slice(), [PayOutcome::Pending { .. }]),

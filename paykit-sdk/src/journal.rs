@@ -27,6 +27,7 @@ use paykit_lib::{
     Asset, AttemptId, Decimal, Label, ListVersion, PaymentAmount, PaymentEndpointIdentifier,
     PaymentEndpointPayload, PaymentReference, Rate,
 };
+use pubky_dispatch_client::app::Initiator;
 use pubky_dispatch_core::chain::TransitionProof;
 use pubky_dispatch_core::enc::{serde_b64, serde_b64_vec};
 use pubky_dispatch_core::message::MessagePlaintext;
@@ -1129,6 +1130,15 @@ pub(crate) enum OfflineRecording {
 }
 
 impl JournalEntry {
+    /// Who started this payment.
+    pub(crate) fn started_by(&self) -> Initiator {
+        if self.user_started {
+            Initiator::User
+        } else {
+            Initiator::Automatic
+        }
+    }
+
     /// Clear the staged-commit pending marker and any staged manual confirmations bound to it.
     pub(crate) fn clear_staged_commit(&mut self) {
         self.commit_pending = false;

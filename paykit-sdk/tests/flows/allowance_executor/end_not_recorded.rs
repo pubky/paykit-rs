@@ -168,10 +168,13 @@ impl Setup {
         Box::pin(load).await
     }
 
+    /// The wallet loaded again, with nothing on its feed that would hold a payment before the
+    /// end of the Allowance is looked at.
     async fn reload(mut self) -> Self {
         let app_id = self.wallet.app_id();
         let wallet = self.load(self.store.clone(), app_id).await;
         self.wallet = wallet;
+        self.wallet.take_feed_as_read();
         self
     }
 

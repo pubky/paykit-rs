@@ -45,6 +45,7 @@ mod payee;
 mod resume;
 mod silent;
 mod swaps;
+mod waiting;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
