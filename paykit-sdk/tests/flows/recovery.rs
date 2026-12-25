@@ -139,6 +139,7 @@ async fn test_recovery_within_retention_idempotent_rail_asked_again() {
             Arc::new(TestClock::new(w.clock.now_ms())),
         )
         .await;
+    wallet.take_feed_as_read();
     let resumed = wallet.resume_payments().await.unwrap();
     assert!(
         matches!(resumed.as_slice(), [PayOutcome::Pending { .. }]),
@@ -371,6 +372,7 @@ async fn test_recovery_repeat_refused_without_a_fresh_own_identity() {
         )
         .await;
     // The repeat is refused for that entry alone, which is left pending for the next resume.
+    wallet.take_feed_as_read();
     let resumed = wallet.resume_payments().await.unwrap();
     assert!(
         matches!(
@@ -452,6 +454,7 @@ async fn test_recovery_slow_failed_own_identity_read_refuses_the_repeat() {
         .is_some());
     homeserver.then(w.alice_id(), 61_000, true);
     // The repeat is refused for that entry alone, which is left pending for the next resume.
+    wallet.take_feed_as_read();
     let resumed = wallet.resume_payments().await.unwrap();
     assert!(
         matches!(
@@ -578,6 +581,7 @@ async fn test_recovery_stopped_before_the_rail_paid_at_the_same_service() {
     let mut wallet = w
         .load_on_clock(&w.alice, Arc::clone(&base), app_id, Arc::clone(&w.clock))
         .await;
+    wallet.take_feed_as_read();
     let resumed = wallet.resume_payments().await.unwrap();
     assert!(
         matches!(resumed.as_slice(), [PayOutcome::Paid { .. }]),
@@ -861,6 +865,7 @@ async fn test_recovery_repeat_only_before_the_idempotency_retention_end() {
         let mut wallet = w
             .load_on_clock(&w.alice, Arc::clone(&base), app_id, Arc::clone(&w.clock))
             .await;
+        wallet.take_feed_as_read();
         let resumed = wallet.resume_payments().await.unwrap();
         // At the retention's end the method may have forgotten the key: no repeat.
         if kept {

@@ -1052,6 +1052,14 @@ impl Paykit {
         self.claims_read_singly = true;
     }
 
+    /// Take the feed as read to its end, as after a receive that brought nothing. For tests of
+    /// what else holds a repeat, which a receive before it would change.
+    #[cfg(feature = "test-support")]
+    pub fn take_feed_as_read(&mut self) {
+        self.feed_reads = self.feed_reads();
+        self.feed_reads.all_read = true;
+    }
+
     /// Move this handle's last unwritten floor raise try `ms` back on its monotonic clock, as
     /// if that much had passed since it without a receive. For tests of the retry wait, whose
     /// monotonic count no test clock drives.

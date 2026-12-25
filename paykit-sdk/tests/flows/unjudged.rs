@@ -1465,8 +1465,8 @@ async fn test_unread_cancellation_withholds_the_repeat_of_a_payment_by_hand() {
     for pays in [Pays::RequestByHand, Pays::PeriodByHand] {
         let mut s = Setup::new().await;
         let (request, sale) = pays.request(&mut s).await;
-        s.receive().await;
         let attempt = s.in_flight(pays, &request).await;
+        s.receive().await;
         s.sends_another().await;
         s.cancel(&sale).await;
         s.receive_one().await;
