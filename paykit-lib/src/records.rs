@@ -97,9 +97,10 @@ pub fn bounded_msg_ids(stored: &[String], others: &[String]) -> Vec<String> {
 ///
 /// - Objects of the kinds that may validly sit beside an equal one carry their own
 ///   [`Origin`], where they were read: the current grant and the grants of the history, the
-///   grant history entries and the `used` entries. Their members travel with the element in
-///   memory, so removing, reordering or inserting elements moves no members between them, a
-///   copy keeps its original's, and a new element has none.
+///   grant history entries and the `used` entries. So do the ranges of paid periods, whose ends
+///   move as periods are added. Their members travel with the element in memory, so removing,
+///   reordering or inserting elements moves no members between them, a copy keeps its
+///   original's, and a new element has none.
 /// - Any other object is found again by where it sits, below the nearest object that has an
 ///   identity of its own, which the record's rules make unique: a stored message by its
 ///   signature, a ledger entry or `totals.failed` item by its attempt, a reassociation by its
@@ -200,7 +201,7 @@ pub(crate) struct Shape {
     /// an object found by where it sits.
     pub(crate) id: &'static [&'static str],
     /// Whether its elements carry their [`Origin`] in memory: for objects an equal one may
-    /// validly sit beside.
+    /// validly sit beside, and for those whose identity changes.
     pub(crate) carried: bool,
     /// The members it knows, each with what it holds.
     pub(crate) members: &'static [(&'static str, Member)],
@@ -543,6 +544,15 @@ static REASSOCIATION: Shape = Shape {
     ],
 };
 
+/// A range grows as periods are added to it, so it is found by the origin it carries, not by its
+/// ends.
+static PAID_RANGE: Shape = Shape {
+    name: "paid range",
+    id: &[],
+    carried: true,
+    members: &[("first", Member::Leaf), ("last", Member::Leaf)],
+};
+
 /// An activity record value (Paykit wire 5.3).
 static ACTIVITY_SHAPE: Shape = Shape {
     name: "activity record",
@@ -567,7 +577,7 @@ static ACTIVITY_SHAPE: Shape = Shape {
         ("status", Member::Leaf),
         ("allowance_id", Member::Leaf),
         ("attempted_periods", Member::Leaf),
-        ("paid_periods", Member::Leaf),
+        ("paid_periods", Member::Array(&PAID_RANGE)),
         ("reassociations", Member::Array(&REASSOCIATION)),
         ("manual_only", Member::Leaf),
     ],
@@ -1562,6 +1572,7 @@ impl ActivityRecord {
                 .map(|text| SettlementId::parse(text).map(RecordedSettlement::Named))
                 .transpose()?,
         };
+        let (unknown, origins) = UnknownMembers::read(&map, &ACTIVITY_SHAPE);
         let record = Self {
             side,
             counterparty,
@@ -1586,11 +1597,11 @@ impl ActivityRecord {
                 .map(AllowanceId::parse)
                 .transpose()?,
             attempted_periods: read_attempted_periods(&obj)?,
-            paid_periods: PaidPeriods::read(&obj)?,
+            paid_periods: PaidPeriods::read(&obj, &origins)?,
             earlier_details,
             reassociations: read_reassociations(&obj)?,
             manual_only,
-            unknown: UnknownMembers::read(&map, &ACTIVITY_SHAPE).0,
+            unknown,
         };
         let mut record = record;
         record.msg_ids = read_msg_ids(&obj, &record.stored_msg_ids())?;
@@ -2457,7 +2468,8 @@ impl ActivityRecord {
     fn write(&self, out: &ActivityOut<'_>) -> Result<Vec<u8>> {
         let json = serde_json::to_vec(out)
             .map_err(|_| Error::Invalid(format!("{ACTIVITY}: can't be written")))?;
-        self.unknown.write_into(json, &ACTIVITY_SHAPE, &[])
+        self.unknown
+            .write_into(json, &ACTIVITY_SHAPE, &self.paid_periods.origins())
     }
 }
 

@@ -3,7 +3,7 @@
 
 use serde::Serialize;
 
-use super::ACTIVITY;
+use super::{Origin, Origins, ACTIVITY};
 use crate::error::{ensure, Result};
 use crate::json::Obj;
 use crate::periods::Recurrence;
@@ -20,6 +20,9 @@ pub struct PaidRange {
     pub first: u64,
     /// The start of the last, itself included.
     pub last: u64,
+    /// Where it was read, for the members its writer doesn't know (Paykit wire 5).
+    #[serde(skip)]
+    pub origin: Origin,
 }
 
 /// The Billing Periods that a request record notes as paid, on the payee's side as credited:
@@ -34,14 +37,16 @@ pub struct PaidRange {
 pub struct PaidPeriods(Vec<PaidRange>);
 
 impl PaidPeriods {
-    /// Read the member; none where it is absent.
-    pub(super) fn read(obj: &Obj<'_>) -> Result<Self> {
+    /// Read the member, each range with its origin of `origins`; none where it is absent.
+    pub(super) fn read(obj: &Obj<'_>, origins: &Origins) -> Result<Self> {
         let mut ranges = Vec::new();
-        for item in obj.opt_arr("paid_periods")?.into_iter().flatten() {
+        let items = obj.opt_arr("paid_periods")?.into_iter().flatten();
+        for (i, item) in items.enumerate() {
             let range = Obj::of(item, ACTIVITY, "paid_periods")?;
             ranges.push(PaidRange {
                 first: range.req_int("first")?,
                 last: range.req_int("last")?,
+                origin: origins.at(&pointer(i)),
             });
         }
         ensure(
@@ -52,6 +57,12 @@ impl PaidPeriods {
             "Paykit wire 5.3: paid_periods is ascending, each range from its first to its last",
         )?;
         Ok(Self(ranges))
+    }
+
+    /// The origin of each range, by where the record writes it.
+    pub(super) fn origins(&self) -> Vec<(String, Origin)> {
+        let ranges = self.0.iter().enumerate();
+        ranges.map(|(i, r)| (pointer(i), r.origin)).collect()
     }
 
     /// Whether no period is noted.
@@ -73,15 +84,14 @@ impl PaidPeriods {
     }
 
     /// Note the Billing Period of `recurrence` starting at `start`, in Unix seconds. Periods that
-    /// follow each other share a range (Paykit wire 5.3 "Paid periods").
+    /// follow each other share a range (Paykit wire 5.3 "Paid periods"). A range that grows keeps
+    /// its members that this version doesn't know, and of two that become one, the earlier does.
     ///
     /// Returns whether the period is noted now. It isn't where it needs a range of its own and
-    /// [`MAX_PAID_RANGES`] are there, or where no period of `recurrence` starts at `start`.
+    /// [`MAX_PAID_RANGES`] are there, or where no period of `recurrence` starts at `start`, also
+    /// if that lies in a range.
     #[must_use = "the record of a period that isn't noted stays at the Dispatch"]
     pub fn add(&mut self, recurrence: &Recurrence, start: u64) -> bool {
-        if self.notes(start) {
-            return true;
-        }
         let next = |start: u64| {
             let period = recurrence.by_start_secs(start).ok().flatten()?;
             Some(period.ends_at / 1000)
@@ -89,25 +99,25 @@ impl PaidPeriods {
         let Some(after) = next(start) else {
             return false;
         };
-        let mut range = PaidRange {
-            first: start,
-            last: start,
-        };
-        let ranges = self.0.len();
-        self.0.retain(|other| {
-            if next(other.last) == Some(start) {
-                range.first = other.first;
-                return false;
-            }
-            if other.first == after {
-                range.last = other.last;
-                return false;
-            }
-            true
-        });
-        if self.0.len() == ranges && ranges >= MAX_PAID_RANGES {
+        if self.notes(start) {
+            return true;
+        }
+        let find = |is: &dyn Fn(&PaidRange) -> bool| self.0.iter().find(|r| is(r)).copied();
+        let before = find(&|range| next(range.last) == Some(start));
+        let behind = find(&|range| range.first == after);
+        let grows = before.or(behind);
+        if grows.is_none() && self.0.len() >= MAX_PAID_RANGES {
             return false;
         }
+        let range = PaidRange {
+            first: before.map_or(start, |range| range.first),
+            last: behind.map_or(start, |range| range.last),
+            origin: grows.map(|range| range.origin).unwrap_or_default(),
+        };
+        // A range read may also lie between two periods that follow each other: it holds no period,
+        // and the grown one covers it.
+        self.0
+            .retain(|other| other.last < range.first || range.last < other.first);
         let at = self.0.partition_point(|other| other.last < range.first);
         self.0.insert(at, range);
         true
@@ -122,6 +132,11 @@ impl PaidPeriods {
                 .any(|range| range.first <= seen.first && seen.last <= range.last)
         })
     }
+}
+
+/// Where the record holds its range `i`.
+fn pointer(i: usize) -> String {
+    format!("/paid_periods/{i}")
 }
 
 #[cfg(test)]
@@ -153,7 +168,7 @@ mod tests {
     }
 
     fn read_member(record: &Map<String, Value>) -> Result<PaidPeriods> {
-        PaidPeriods::read(&Obj::new(record, ACTIVITY))
+        PaidPeriods::read(&Obj::new(record, ACTIVITY), &Origins::default())
     }
 
     #[test]
@@ -185,6 +200,51 @@ mod tests {
         assert!(!noted.add(&recurrence, at[1] + 1));
         assert!(!noted.add(&recurrence, at[0] - 86_400));
         assert!(noted.is_empty());
+        // Nor one that a range covers.
+        assert!(noted.add(&recurrence, at[1]) && noted.add(&recurrence, at[2]));
+        assert!(!noted.add(&recurrence, at[1] + 1));
+        assert_eq!(ranges(&noted), [(at[1], at[2])]);
+    }
+
+    #[test]
+    fn test_paid_periods_add_takes_in_ranges_that_hold_no_period() {
+        // A reader takes a range whose ends start no period (Paykit wire 5.3).
+        let (recurrence, at) = monthly();
+        let range = |first, last| json!({ "first": first, "last": last });
+        let between = |k: usize| range(at[k] + 1, at[k] + 2);
+        for (held, add, now) in [
+            (
+                vec![range(at[0], at[0]), between(0)],
+                1,
+                vec![(at[0], at[1])],
+            ),
+            (
+                vec![between(0), range(at[1], at[1])],
+                0,
+                vec![(at[0], at[1])],
+            ),
+            (
+                vec![
+                    range(at[0], at[0]),
+                    between(0),
+                    between(1),
+                    range(at[2], at[3]),
+                ],
+                1,
+                vec![(at[0], at[3])],
+            ),
+            (
+                vec![between(0)],
+                1,
+                vec![(at[0] + 1, at[0] + 2), (at[1], at[1])],
+            ),
+        ] {
+            let mut noted = read(json!(held)).unwrap();
+            assert!(noted.add(&recurrence, at[add]));
+            assert_eq!(ranges(&noted), now);
+            // As this version reads it again.
+            assert_eq!(read(serde_json::to_value(&noted).unwrap()).unwrap(), noted);
+        }
     }
 
     #[test]

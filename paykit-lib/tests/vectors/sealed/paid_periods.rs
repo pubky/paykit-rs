@@ -6,13 +6,15 @@ use paykit_lib::Body;
 use serde_json::{json, Value};
 
 use super::{
-    activity, base_key, bases, reader, stored_message, ActivityCase, LaterWriteCase, WrittenCase,
+    activity, base_key, bases, read_with_unknown, reader, stored_message, written, ActivityCase,
+    LaterWriteCase, WrittenCase,
 };
 use crate::common::{pubky, Keys, ALICE};
 
-/// The starts of the recurring request's January, February and April periods.
+/// The starts of the recurring request's periods from January to April.
 const JANUARY: u64 = 1_769_817_600;
 const FEBRUARY: u64 = 1_772_236_800;
+const MARCH: u64 = 1_774_915_200;
 const APRIL: u64 = 1_777_507_200;
 
 /// `record` with the periods starting at `starts` noted, as the app that moves their records
@@ -137,4 +139,36 @@ pub(super) fn later_writes(keys: &Keys) -> (LaterWriteCase, LaterWriteCase) {
             key,
         ),
     )
+}
+
+/// A range keeps a member that this version doesn't know when the record is written again, also as
+/// it grows at either end. Of two that become one, the earlier keeps its own (Paykit wire 5).
+#[test]
+fn test_paid_periods_ranges_keep_unknown_members() {
+    let base = bases(&Keys::from_seeds()).payer_request;
+    let read = read_with_unknown(
+        &noting(&base, &[JANUARY, APRIL]),
+        &[
+            ("/paid_periods/0", "later", json!({ "of": "January" })),
+            ("/paid_periods/1", "later", json!("April")),
+        ],
+    );
+    let january =
+        |last: u64| json!({ "first": JANUARY, "last": last, "later": { "of": "January" } });
+    let april = |first: u64| json!({ "first": first, "last": APRIL, "later": "April" });
+    for (add, ranges) in [
+        (&[][..], json!([january(JANUARY), april(APRIL)])),
+        (&[FEBRUARY], json!([january(FEBRUARY), april(APRIL)])),
+        (&[MARCH], json!([january(JANUARY), april(MARCH)])),
+        (&[FEBRUARY, MARCH], json!([january(APRIL)])),
+    ] {
+        let mut record = noting(&read, add);
+        record.status = Some("accepted".into());
+        assert_eq!(written(&record)["paid_periods"], ranges, "{add:?}");
+    }
+    // A new range has none, wherever it stands.
+    let first = noting(&noting(&base, &[APRIL]), &[JANUARY]);
+    let member = [("/paid_periods/1", "later", json!("April"))];
+    let read = read_with_unknown(&first, &member);
+    assert!(written(&read)["paid_periods"][0].get("later").is_none());
 }
