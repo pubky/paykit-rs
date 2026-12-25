@@ -313,14 +313,14 @@ enum Other {
 }
 
 /// What the user confirms to pay `request` over the doubt the loss leaves.
-async fn over_the_doubt(app: &mut Paykit, request: &RequestRef) -> PayOptions {
+pub(super) async fn over_the_doubt(app: &mut Paykit, request: &RequestRef) -> PayOptions {
     let options = over_hold(app, request).await;
     let refused = app.pay_request(request, options.clone()).await.outcome;
     options.with_may_be_paid_confirmed(doubt_of(&refused))
 }
 
 /// `app` starts to pay `request` over the doubt the loss leaves, and waits before the handoff.
-async fn waits_before_its_handoff(app: &mut Paykit, request: &RequestRef) -> AttemptId {
+pub(super) async fn waits_before_its_handoff(app: &mut Paykit, request: &RequestRef) -> AttemptId {
     let options = over_the_doubt(app, request).await;
     let staged = app
         .pay_request_staged(request, options, |_| async { CommitOutcome::Pending })
@@ -678,7 +678,7 @@ async fn holds_the_receipt_alone(w: &World, app: &mut Paykit, natural: &[u8]) {
 /// The provider is lost, and the method can't tell what became of any payment. The laptop, on
 /// `kept`, brings its records to the new service and no claim of `obligation`. Alice's wallet
 /// is restored there from `backup`.
-async fn restored_with_no_claim(
+pub(super) async fn restored_with_no_claim(
     w: &World,
     laptop: (&mut Paykit, &ForgetfulStore),
     obligation: &[u8; 32],

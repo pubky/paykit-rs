@@ -5829,7 +5829,9 @@ impl Paykit {
     /// a payment shown running before, is held as pending. This app's own finished attempts
     /// of the obligation that still ask the method, or whose payment it showed running
     /// ([`AttemptFacts::running_seen`]), are judged as its `failed` ones, also where the claim
-    /// no longer lists them or is gone.
+    /// no longer lists them or is gone. One a restore left open that the claim doesn't list is
+    /// judged as an `unknown` one: only a Paid answer counts here, and any other leaves the
+    /// doubt that names it already ([`PaymentDoubt::restored`]).
     ///
     /// An obligation one of whose failed attempts is known paid is paid: no new attempt is
     /// made for it, automatically or by hand, whatever the user confirms
@@ -5846,9 +5848,10 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// [`Refusal::AlreadyPaid`] for a failed or `unknown` attempt known paid. A
+    /// [`Refusal::AlreadyPaid`] for a failed, `unknown` or restored attempt known paid. A
     /// [`RailError`] when the method's history can't be read now for any of them, whoever
-    /// made it: no attempt is made while it may still report one pending or paid.
+    /// made it: no attempt is made while it may still report one pending or paid, whatever the
+    /// user confirms.
     async fn pending_at_method(
         &mut self,
         obligation: &[u8; 32],
@@ -5951,14 +5954,20 @@ impl Paykit {
         // since that read it has kept the method's answers only beside attempts the claim
         // lists, passed over here. Whether a payment was seen made or running
         // ([`Paykit::paid_seen`], [`Paykit::seen_running`]) is read afresh for each.
+        //
+        // Nor may the claim list an attempt a restore left open: the method is asked whether it
+        // was paid, unless it is known that no payment started for it.
         for earlier in earlier {
             let id = earlier.attempt()?;
-            if earlier.stage != Stage::Finished
+            let left_open = earlier.restored && earlier.open();
+            if !(left_open || earlier.stage == Stage::Finished)
                 || view.is_some_and(|view| view.attempt(&id.to_bytes()).is_some())
             {
                 continue;
             }
-            let asks = earlier.ask_method || earlier.failed_by_method;
+            let asks = earlier.ask_method
+                || earlier.failed_by_method
+                || left_open && !earlier.never_started();
             if !asks
                 && (earlier.rail_proof.is_some() || !self.seen_running(&id, obligation).await?)
             {
@@ -5971,7 +5980,7 @@ impl Paykit {
                 return Err(Refusal::AlreadyPaid.into());
             }
             if history == MethodHistory::AsKept {
-                if self.pending_as_kept(&id, obligation, confirmed).await? {
+                if !left_open && self.pending_as_kept(&id, obligation, confirmed).await? {
                     pending.push(id);
                 }
                 continue;
@@ -5993,6 +6002,8 @@ impl Paykit {
                         .await?;
                     return Err(Refusal::AlreadyPaid.into());
                 }
+                // Its doubt stands already, whatever else the method says.
+                _ if left_open => {}
                 Verdict::Running | Verdict::Doubt => pending.push(id),
                 Verdict::NotMade | Verdict::Refused(_) | Verdict::NoWord => {}
             }
