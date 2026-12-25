@@ -24,10 +24,13 @@ pub enum HomeserverError {
     /// The Homeserver did not answer before the timeout.
     #[error("the homeserver timed out")]
     Timeout,
-    /// The Homeserver could not be reached.
+    /// The Homeserver could not be reached, or can't do this now: the session has to be opened
+    /// again (HTTP 401), it got too many requests (429), or it is full (507). Paykit asks again
+    /// later.
     #[error("the homeserver could not be reached")]
     Unavailable,
-    /// The session lacked authority or the Homeserver refused the operation.
+    /// The user's approval doesn't cover the path (HTTP 403, and only that). Asking again
+    /// doesn't help, so Paykit goes on without what is there.
     #[error("the homeserver refused the operation")]
     Refused,
     /// The response exceeded the host's byte limit.
@@ -51,9 +54,9 @@ impl From<HomeserverError> for TransportError {
 /// every read under `/priv/` (such as `/priv/pubky-dispatch/v1/signer-backup.json` during
 /// `WalletHost::approve_own_enrollment`, `WalletHost::restore_own_signer` and
 /// `WalletHost::take_over_signing`). A read under `/pub/` never depends on that session
-/// ([`WalletHomeserver::get`]). Return null only for a confirmed absent file; an authentication
-/// or authorization refusal must return [`HomeserverError::Refused`], never null. A successful
-/// write or deletion is already durable.
+/// ([`WalletHomeserver::get`]). Return null only for a confirmed absent file, and
+/// [`HomeserverError::Refused`] only for HTTP 403. A successful write or deletion is already
+/// durable.
 ///
 /// Paykit waits at most 10 seconds for a call and never cancels one: a call goes on after
 /// Paykit stopped waiting for it, and after the wallet closed. A write or deletion of a path
@@ -68,8 +71,9 @@ pub trait WalletHomeserver: Send + Sync {
     /// `/pub/`, read it publicly, `identity`'s own files included: a signer that removes this
     /// app usually revokes its session too, and only the identity's document then shows the
     /// removal (`app_removed`, Dispatch spec 12.2). Reads under `/priv/` must use `identity`'s
-    /// authenticated session. Return null only for a confirmed absent file; an authentication
-    /// or authorization refusal must return [`HomeserverError::Refused`], never null.
+    /// authenticated session. Return null only for a confirmed absent file: a refusal is an
+    /// error, [`HomeserverError::Refused`] for HTTP 403 and else
+    /// [`HomeserverError::Unavailable`].
     async fn get(
         &self,
         identity: Vec<u8>,
@@ -86,9 +90,11 @@ pub trait WalletHomeserver: Send + Sync {
     async fn delete(&self, identity: Vec<u8>, path: String) -> Result<(), HomeserverError>;
     /// The names of all files directly in `folder`, a path that ends with `/`: the last part of
     /// each file's path, from every page of the listing, read through `identity`'s
-    /// authenticated session. A folder that isn't there is an empty list. An authentication or
-    /// authorization refusal must return [`HomeserverError::Refused`], never an empty list: the
-    /// wallet would take it that no payment was ever moved (Paykit spec 6.1).
+    /// authenticated session. A folder that isn't there is an empty list. A refusal is never an
+    /// empty list: the wallet would take it that no payment was ever moved (Paykit spec 6.1).
+    ///
+    /// After [`HomeserverError::Refused`] the wallet decides without these files, as they will
+    /// never come. After [`HomeserverError::Unavailable`] it asks again later.
     async fn list(&self, identity: Vec<u8>, folder: String)
         -> Result<Vec<String>, HomeserverError>;
     /// Whether the session is at the Homeserver that `identity` names now, looked up past every

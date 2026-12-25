@@ -125,9 +125,10 @@ Use that identity's authenticated session for every `put`, every `delete`, every
 
 Answer `get` with null only when the Homeserver confirmed that the file is absent (HTTP 404). Answer every other failure with a `HomeserverException` (`HomeserverError` in Swift), never with null:
 
-- An authentication or authorization refusal (HTTP 401 or 403) is `Refused`.
+- `Refused` is for HTTP 403 alone: the user's approval doesn't cover the path. Asking again doesn't help, and Paykit goes on without the file or folder.
+- A session that has to be opened again (401), too many requests (429) and a full Homeserver (507) are `Unavailable`. Paykit asks again later. As `Refused`, they would end a wait that still makes sense.
 - No answer in time is `Timeout`.
-- A Homeserver that could not be reached is `Unavailable`.
+- A Homeserver that could not be reached is `Unavailable` too.
 - A body over the host's byte limit is `TooLarge`, with that limit.
 - Any other failure is an error too, never null.
 
@@ -137,7 +138,7 @@ Paykit starts a `put` or a `delete` only once every earlier one of the same iden
 
 Answer `list` with the names of all files directly in the folder: the last part of each file's path, from every page of the Homeserver's listing. A folder that isn't there is an empty list. Any failure is an error as for `get`, also when only a later page failed: from a shorter list Paykit would take it that a payment was never moved, and the user could pay it twice (Paykit spec 6.1).
 
-Answer `sessionIsCurrent` with whether the session is at the Homeserver that the identity names now. Look the Homeserver up past every cache of the Pubky client: after the user moved to another Homeserver, a session at the old one can go on answering. When it can't be looked up, answer with an error, never with a guess. Paykit asks each time it listed that folder or read its index there.
+Answer `sessionIsCurrent` with whether the session is at the Homeserver that the identity names now. Look the Homeserver up past every cache of the Pubky client: after the user moved to another Homeserver, a session at the old one can go on answering. When it can't be looked up, answer with an error, never with a guess. Paykit asks each time it listed that folder or read its index there, and where a file there didn't come.
 
 Paykit takes `Unavailable` and `Refused` to mean that nothing was sent. For a `put` or a `delete`, answer one of them only when the write did not take effect. Answer `Timeout` when it may have.
 
