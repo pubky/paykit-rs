@@ -19,8 +19,8 @@ use super::mover::{Dated, Mover, MOVES_AFTER_MS};
 use super::payee::{credits, credits_no_more};
 use super::payer::renew_shop;
 use super::{
-    a_month_on, day_0, doubt, idle, idle_at, payments, read, wallet_at, works, Folder, NoFolder,
-    Sent, MONTH_MS,
+    a_month_on, day_0, idle, idle_at, payments, read, wallet_at, works, Folder, NoFolder, Sent,
+    MONTH_MS,
 };
 use crate::common::{FinishRestore, World};
 use crate::credit_once::selling;
@@ -103,14 +103,13 @@ async fn test_history_moved_period_is_never_paid_again() {
     assert!(!own.asked());
 }
 
-/// An app of a later version moved January without a note. The phone, off since before the
-/// payment, reads the delete and looks the record up: its file has the proof. Without the file the
-/// user is told that January may be paid.
+/// An app of a later version moved January without a note. A wallet that joins later meets the
+/// delete when it is asked to pay, and then looks the record up: its file has the proof. Without
+/// the file the user is told that January may be paid.
 #[tokio::test]
 async fn test_history_period_moved_without_a_note_is_looked_up() {
     for readable in [true, false] {
         let (w, mut shop, mut wallet) = day_0().await;
-        let mut phone = w.wallet("phone").await;
         let (request, _) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
         let mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
         let paid = by_policy(&mut wallet, &request, january()).await;
@@ -124,23 +123,17 @@ async fn test_history_period_moved_without_a_note_is_looked_up() {
         }
         w.clock.advance_ms(400 * DAY_MS);
         renew_shop(&w);
-        read(&mut phone).await;
-        let itself = by_policy(&mut phone, &request, january()).await;
+        let mut later = w.wallet("later").await;
+        read(&mut later).await;
+        let itself = by_policy(&mut later, &request, january()).await;
         assert!(itself.is_err(), "{itself:?}");
-        let by_hand = by_user(
-            &*w.homeserver,
-            &mut phone,
-            &request,
-            january(),
-            PayOptions::default(),
-        )
-        .await;
-        let refused = by_hand.unwrap_err().refusal().unwrap().clone();
-        match readable {
-            true => assert_eq!(refused, Refusal::AlreadyPaid),
-            false => {
-                doubt(Err(refused));
-            }
+        let options = PayOptions::default();
+        let by_hand = by_user(&*w.homeserver, &mut later, &request, january(), options).await;
+        if readable {
+            let refused = by_hand.unwrap_err().refusal().cloned();
+            assert_eq!(refused, Some(Refusal::AlreadyPaid));
+        } else {
+            assert!(doubt_of(&by_hand).may_be_moved);
         }
         assert_eq!(payments(&w), 1);
     }

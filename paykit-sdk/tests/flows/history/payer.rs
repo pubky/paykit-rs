@@ -50,22 +50,28 @@ pub(super) async fn a_year_on(w: &World, sent: &Sent) -> Paykit {
 /// (Paykit spec 6.1, "A request that arrives").
 #[tokio::test]
 async fn test_history_old_request_is_paid_by_hand_where_nothing_ever_moved() {
-    let w = World::new();
-    let _shop = w.shop().await;
-    let folder = NoFolder::of(&w);
-    let mut wallet = wallet_at(&w, "wallet", Arc::clone(&folder)).await;
-    let sent = Sent::new(&w, "old", None);
-    w.clock.advance_ms(OLD_MS);
-    sent.comes_to(&w, &mut wallet).await;
-    assert!(!pays_by_itself(&mut wallet, &sent.request).await);
-    let shown = wallet.request(&sent.request).await.unwrap();
-    assert_eq!(shown.status, RequestStatus::Open);
-    assert!(shown.manual_only);
-    let options = PayOptions::default();
-    let paid = by_hand_over(&*folder, &mut wallet, &sent.request, options).await;
-    paid.unwrap();
-    assert_eq!(payments(&w), 1);
-    assert!(!folder.asked());
+    for itself in [true, false] {
+        let w = World::new();
+        let _shop = w.shop().await;
+        let folder = NoFolder::of(&w);
+        let mut wallet = wallet_at(&w, "wallet", Arc::clone(&folder)).await;
+        let sent = Sent::new(&w, "old", None);
+        w.clock.advance_ms(OLD_MS);
+        sent.comes_to(&w, &mut wallet).await;
+        let shown = wallet.request(&sent.request).await.unwrap();
+        assert_eq!(shown.status, RequestStatus::Open);
+        assert!(shown.manual_only);
+        if itself {
+            assert!(!pays_by_itself(&mut wallet, &sent.request).await);
+            assert_eq!(payments(&w), 0);
+        } else {
+            let options = PayOptions::default();
+            let paid = by_hand_over(&*folder, &mut wallet, &sent.request, options).await;
+            paid.unwrap();
+            assert_eq!(payments(&w), 1);
+        }
+        assert!(!folder.asked());
+    }
 }
 
 /// Another own app deleted the record of a paid request and filed nothing. No history says that
@@ -92,24 +98,30 @@ async fn test_history_paid_request_deleted_without_a_file_is_not_paid_again_by_i
 /// to pay.
 #[tokio::test]
 async fn test_history_request_kept_until_it_is_old_is_paid_by_hand() {
-    let (w, _shop, mut wallet) = day_0().await;
-    let sent = Sent::new(&w, "kept", None);
-    refuse_writes(&w.alice, 2);
-    w.deliver(
-        &w.bob,
-        "shop",
-        &w.alice,
-        &[wallet.app_id()],
-        &sent.plaintext,
-    );
-    wallet.receive(None).await.unwrap();
-    assert_eq!(kept(&wallet, "se/").await.len(), 1);
-    w.clock.advance_ms(OLD_MS);
-    read(&mut wallet).await;
-    assert!(kept(&wallet, "se/").await.is_empty());
-    assert!(!pays_by_itself(&mut wallet, &sent.request).await);
-    by_hand(&w, &mut wallet, &sent.request).await.unwrap();
-    assert_eq!(payments(&w), 1);
+    for itself in [true, false] {
+        let (w, _shop, mut wallet) = day_0().await;
+        let sent = Sent::new(&w, "kept", None);
+        refuse_writes(&w.alice, 2);
+        w.deliver(
+            &w.bob,
+            "shop",
+            &w.alice,
+            &[wallet.app_id()],
+            &sent.plaintext,
+        );
+        wallet.receive(None).await.unwrap();
+        assert_eq!(kept(&wallet, "se/").await.len(), 1);
+        w.clock.advance_ms(OLD_MS);
+        read(&mut wallet).await;
+        assert!(kept(&wallet, "se/").await.is_empty());
+        if itself {
+            assert!(!pays_by_itself(&mut wallet, &sent.request).await);
+            assert_eq!(payments(&w), 0);
+        } else {
+            by_hand(&w, &mut wallet, &sent.request).await.unwrap();
+            assert_eq!(payments(&w), 1);
+        }
+    }
 }
 
 /// A request less than 30 days old is new, with a history record too, and needs no look-up.
