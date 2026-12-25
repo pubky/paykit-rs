@@ -2830,11 +2830,13 @@ async fn test_acceptance_never_sent_for_an_unsubmitted_payment_another_app_resol
 }
 
 #[tokio::test]
-async fn test_acceptance_never_sent_for_an_unsubmitted_payment_the_user_resolves_done() {
+async fn test_acceptance_never_sent_for_an_unsubmitted_payment_its_user_marks_paid() {
+    // This app never called the method, so its user can't mark the payment paid here (Paykit
+    // spec 7.2). A resume ends it, with nothing paid and no acceptance sent.
     let w = World::new();
     let (store, mut wallet, attempt_id) = stopped_unsubmitted(&w).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
-    wallet
+    let refused = wallet
         .resolve_attempt(
             &obligation,
             attempt_id,
@@ -2842,7 +2844,12 @@ async fn test_acceptance_never_sent_for_an_unsubmitted_payment_the_user_resolves
             pubky_dispatch_client::app::UserConfirmed::new(),
         )
         .await
-        .unwrap();
+        .unwrap_err();
+    assert!(
+        matches!(refused.refusal(), Some(paykit_sdk::Refusal::Usage(_))),
+        "{refused:?}"
+    );
+    wallet.resume_payments().await.unwrap();
     assert_eq!(
         wallet.payments().await.unwrap()[0].stage,
         paykit_sdk::Stage::Finished

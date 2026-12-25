@@ -776,12 +776,13 @@ method is called. While the own identity document can't be confirmed, it returns
 Anything that means the wait can no longer end in a payment writes the attempt
 `failed` and returns `Refusal::AttemptFailed` with the reason, and nothing is
 paid: the obligation found paid by another attempt, a cancellation or
-rejection, a payment deadline passed, an ended or conflicted Allowance, an
-automatic payment marked manual only, held by a block floor raised past its
-request or past its Billing Period's automatic window, or too little time left
-before the attempt's orphan age. The payment method is asked about earlier
-attempts before the request record is read, and an executor reads the account
-inventory and checks the Allowance's limits again before the handoff, counting the
+rejection, a payment deadline passed, a Private Payment List the payee withdrew
+since, an ended or conflicted Allowance, an automatic payment marked manual only,
+held by a block floor raised past its request or past its Billing Period's
+automatic window, or too little time left before the attempt's orphan age. The
+payment method is asked about earlier attempts before the request record is read,
+and an executor reads the account inventory and checks the Allowance's limits
+again before the handoff, counting the
 attempt's own reservation once; a lookup that fails, an earlier payment still in
 doubt for an automatic one (by a lookup or by the account inventory), or a limit
 whose room can come back leaves the attempt waiting. The waiting attempt itself
@@ -845,9 +846,10 @@ then answers:
   one-time request's row shows its doubt (`RequestStatus::MayBePaid`), and a
   Billing Period's view its own (`PeriodView::may_be_paid`, set for a payment
   still being made too, with `PeriodView::being_paid_here` where this app makes
-  it). An unrequested payment's is in the report. `Paykit::reconcile` lists the
-  ones in doubt again, after the end too. The finish decides, acknowledges or
-  clears nothing of them. A restore whose first read gave no verdict counts as not clean, and
+  it). The user can say that a period was paid also when the wallet that paid it
+  is gone. An unrequested payment's is in the report. `Paykit::reconcile` lists
+  the ones in doubt again, after the end too. The finish decides, acknowledges
+  or clears nothing of them. A restore whose first read gave no verdict counts as not clean, and
   its re-send requests are queued, once. Reconcile mode ends once every protocol
   has ended its part: the finish never ends another protocol's part.
 - `Later`: only this app's own next receives are missing: the restore's first
@@ -921,7 +923,7 @@ current store.
 | `PayOutcome::PaidUnreported` | The method paid, and the wallet as a whole stopped before the outcome was recorded: the app is no longer current, its certificate expired, the account awaits a recovery, the store failed, another copy of this app took over, or an alarm. Show it as paid, still being recorded; never as refused or failed. Ask the user nothing and don't pay again. A stop that still stands comes with the next call that meets it, such as `receive`: handle it by its code. Once it is lifted, a resume records the payment and sends its proof. |
 | `PayOutcome::Failed` | No payment was made and the failed outcome was recorded: the method definitively did not pay or refused the call, this app ended the attempt before calling the method, or the user confirmed it failed. Show the reason. |
 | `PayOutcome::Pending` | Keep showing the same attempt while the method reports or the SDK resumes it. |
-| `PayOutcome::Uncertain` | Show that it may already be paid. Resolve with a receipt or the user's reconciliation decision. |
+| `PayOutcome::Uncertain` | Show that it may already be paid. A receipt settles it, or the user does when they open the payment (`resolve_attempt` with the obligation and attempt of its entry in `payments`, also for a payment made offline), here or in another of their wallets, after which a later resume here ends it. |
 | `PayOutcome::PaidOutcomeUnwritten` | The method paid and the proof is in the journal. Resume the same attempt to record it and queue the proof. |
 | `PayOutcome::RecordHeld` | The method paid, but the record update is held. Resume when the record is readable or repaired. |
 | `PayOutcome::RecordDivergent` | The method paid and the record awaits confirmation. Show the named record, confirm it with the user and resume. |
@@ -934,7 +936,7 @@ current store.
 | `Stage::AcceptanceOwed` | The payment outcome is recorded. Resume the outstanding acceptance delivery. |
 | `Stage::Finished` | The journal operation finished. Read the request or activity for the outcome. |
 | `Stage::Abandoned` | The journal entry ended before the attempt was written or money could move. |
-| `Resolution::Done` | The user confirms the attempt was paid. |
+| `Resolution::Done` | The user confirms the attempt was paid. Refused with `Refusal::Usage` for an attempt of this wallet's that never started its payment, such as one still at `Stage::Attempted` without a restore: offer `Failed` for it, or let it go on. A payment made offline and not recorded yet is recorded only with its proof, if the method finds one later. |
 | `Resolution::Unknown` | The user leaves the attempt unresolved. A later attempt carries possible-duplicate risk. |
 | `Resolution::Failed` | The user or the wallet confirms the attempt definitively did not pay: the money did not move and can't settle later. Under an Allowance it gives the attempt's reservation back, unless the wallet's payment-method history still reports the payment pending. A timeout, a missing receipt or an unreadable history is no such confirmation. Refused with `Refusal::AlreadyPaid` once the wallet has seen the payment made by the method's proof or paid history, a signed `done` on the claim, or a payer proof on a dated write of the record; a claim read showing `done` without a signature, or a copy of a proof held without a dated write, doesn't refuse it. |
 | `MessageDelivery::Kept` | Track the existing batch. Let a read or write retry its signed bytes. |
@@ -1098,6 +1100,16 @@ goes, under an Allowance or by the app's own policy; the user can pay by hand
 over that doubt. The hold ends once the claim settles or a payer record holds
 the attempt's proof, and the payment is then refused as paid, as it is when
 this app's payment method shows that attempt paid.
+
+The Dispatch deletes a claim without a deadline 400 days after its last entry at
+the earliest. A payment the user marked paid without a proof shows nowhere after
+that. So an old request without a deadline, or an old Billing Period of a
+subscription without one, that a wallet had started to pay and no proof shows
+paid, is refused with `Refusal::MayBePaid`, its doubt saying so (`claim_deleted_by_age`,
+`claimDeletedByAge` in the bindings; Paykit spec 7.2). Its row shows
+`RequestStatus::MayBePaid`, a period's `PeriodView::may_be_paid`. Show the user
+that it is old and may already have been paid. No automatic payment goes; the
+user can pay by hand over that doubt, each time anew.
 
 To pay an eligible one-time request, call `Paykit::pay_under_allowance`
 with the same permanent Allowance handle. The wallet reserves the transfer
@@ -2090,7 +2102,7 @@ The method declares `payment_time_tolerance_ms` with its declaration. The payee 
 | `Refusal::Destination` | Show the failed destination check and refresh when the payee has a usable endpoint. When its text says the device clock is behind, the destination expired by the service's time: tell the user the device clock is behind. |
 | `Refusal::AttemptFailed` | The attempt was recorded failed before handoff. Show its enclosed refusal. |
 | `Refusal::NoDestination` | Show why no endpoint could be used, including failed public app reads if available. When its text says the device clock is behind, a destination expired by the service's time: tell the user the device clock is behind. |
-| `Refusal::UnsupportedEndpoint` | Ask the user to choose a compatible endpoint or payment method. |
+| `Refusal::UnsupportedEndpoint` | Ask the user to choose a compatible endpoint or payment method. Under an Allowance, also a request whose endpoints a rate prices, each of them: an Allowance never pays at a rate, and the user can pay by hand. A request that also takes the Allowance's own asset at no rate is paid there automatically. |
 | `Refusal::EndpointReused` | No dialog. The changed set offers a single-use payload again, or twice: take a new payload for each single-use endpoint and call `publish_list_to` again ("Single-use endpoints"). |
 | `Refusal::WaitingForList` | Show that a newer Private Payment List was requested. A public destination is a separate user choice. After a provider loss, a list from before it pays nothing automatically and none of its single-use endpoints, so the wallet asks for a newer one; the user can still pay a reusable endpoint of it by hand (Paykit spec 6, A list from before a provider loss). When `device_clock_behind` is set, a list expired by the service's time while the device clock is behind it: tell the user the device clock is behind. A list in `held_lists()` waits because its record was deleted, doesn't read, or is absent: the SDK never creates a held list's record over an absent key, since an absence can be a delete the service forgot. After a delete, or over an absent key, it can wait indefinitely; the payee's public endpoints or a request's own destination remain the way to pay. |
 | `Refusal::ListDeliveryUnknown` | If `UnknownListDelivery::withdrawal()` is false, show nothing. The contact's wallet asks when needed. If true, ask nothing. The withdrawal stands. Keep the earlier endpoints able to receive and watch them until `payable_until_ms()`. |
@@ -2162,7 +2174,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `identity_unavailable` | `Refusal::IdentityUnavailable` | `RetryLater` | `receive` refreshes the identity; call again after it. |
 | `attempted_periods_full` | `Refusal::AttemptedPeriodsFull` | `RetryLater` | Wait for an open period attempt to finish. |
 | `no_destination` | `Refusal::NoDestination` | `NotSent` | No endpoint could be used; the payment result's public failures name the payee apps that couldn't be read. Pay again when the payee has one, or choose another destination. |
-| `unsupported_endpoint` | `Refusal::UnsupportedEndpoint` | `NotSent` | The payee offers endpoints, and the payment method pays none of them. Choose an endpoint or method that pays it. A payment naming a destination the user was shown answers `destination_changed` instead. |
+| `unsupported_endpoint` | `Refusal::UnsupportedEndpoint` | `NotSent` | The payee offers endpoints, and the payment method pays none of them. Choose an endpoint or method that pays it. Under an Allowance, also when a rate prices every endpoint: offer the payment by hand. A payment naming a destination the user was shown answers `destination_changed` instead. |
 | `endpoint_reused` | `Refusal::EndpointReused` | `NotSent` | The changed set offers the single-use payload under `identifier` again, or twice: take a new payload for each single-use endpoint, then publish the set. |
 | `destination` | `Refusal::Destination` | `NotSent` | The destination failed its check before any attempt was made. Pay again when the payee has a usable endpoint for this request; a request whose destination names an app that is gone needs a new request from the payee. As the cause of `attempt_failed`, the check failed after the attempt was recorded and nothing was handed off; for a public endpoint, the payee replaced or withdrew it, or its record expired: read the payee's public endpoints again and ask the user again. |
 | `label` | `Refusal::Label` | `NotSent` | Send under a selling label the app holds. |

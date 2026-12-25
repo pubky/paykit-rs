@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use paykit_lib::bodies::{ListEndpoint, PrivatePaymentList};
-use paykit_lib::{ListVersion, PaymentEndpointPayload};
+use paykit_lib::{ListVersion, PaymentAmount, PaymentEndpointPayload};
 use paykit_sdk::{
     HeldForUserReason, PayOptions, PayOutcome, Paykit, PaykitConfig, PaykitError, PaymentMode,
     Rail, Refusal, ShownDestination, UnrequestedPayment,
@@ -890,6 +890,41 @@ async fn test_contact_destination_unknown_transfer_never_shown() {
     assert_eq!(quote_of(&previewed).transfer.amount, None);
     let paid = payment_refused(&w, &mut wallet, PayOptions::default()).await;
     assert_eq!(quote_of(&paid), quote_of(&previewed));
+}
+
+#[tokio::test]
+async fn test_contact_destination_transfer_its_proof_cannot_carry_never_shown() {
+    // The method would transfer another asset than the one asked. The longest a proof carries
+    // is shown, and paid once confirmed; a longer one is neither shown nor paid, also under a
+    // confirmation given before (Paykit spec 8.1; wire 4.1, 4.10).
+    let w = World::new();
+    let (mut wallet, _shop) = listed(&w).await;
+    let longest = paykit_lib::identifiers::MAX_ENDPOINT_IDENTIFIER_LEN;
+    let named = |len: usize| PaymentAmount {
+        asset: paykit_lib::Asset::new(&"a".repeat(len)).unwrap(),
+        ..btc("3")
+    };
+    w.rail.set_transfer_amount(Some(named(longest)));
+    let shown = preview(&w, &mut wallet, PayOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(shown.amount, named(longest));
+
+    w.rail.set_transfer_amount(Some(named(longest + 1)));
+    let previewed = preview_refused(&w, &mut wallet, PayOptions::default()).await;
+    let paid = payment_refused(&w, &mut wallet, PayOptions::default()).await;
+    for refused in [previewed, paid] {
+        assert!(
+            matches!(refused.refusal(), Some(Refusal::UnsupportedEndpoint(why))
+                if why.contains("Paykit wire 4.1")),
+            "{refused:?}"
+        );
+    }
+    let refused = payment_refused(&w, &mut wallet, confirming(&shown)).await;
+    assert!(held_changed(&refused), "{refused:?}");
+
+    w.rail.set_transfer_amount(Some(named(longest)));
+    pays(&w, &mut wallet, confirming(&shown), "lno1first").await;
 }
 
 #[tokio::test]
