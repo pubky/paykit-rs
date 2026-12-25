@@ -207,15 +207,20 @@ pub fn taken_again(backup: &paykit_sdk::PaykitBackup) -> paykit_sdk::PaykitBacku
     paykit_sdk::PaykitBackup::from_bytes(&serde_json::to_vec(&later).unwrap()).unwrap()
 }
 
-/// Deliver the first collection page of each bounded read from before a newer directory.
-pub fn delay_listing_pages(signer: &TestSigner, earlier: u64) {
+/// How many reads a call may make for the first read a restore owes: as many as list every
+/// collection of Paykit's once.
+pub fn first_call_reads() -> usize {
     use pubky_dispatch_client::app::{Protocol, LISTING_PAGES_PER_READ};
-    assert!(signer.dispatch().tip_seq() > earlier);
-    let reads = paykit_sdk::PaykitProtocol::new()
+    paykit_sdk::PaykitProtocol::new()
         .collections()
         .len()
-        .div_ceil(LISTING_PAGES_PER_READ as usize);
-    for _ in 0..reads {
+        .div_ceil(LISTING_PAGES_PER_READ as usize)
+}
+
+/// Deliver the first collection page of each bounded read from before a newer directory.
+pub fn delay_listing_pages(signer: &TestSigner, earlier: u64) {
+    assert!(signer.dispatch().tip_seq() > earlier);
+    for _ in 0..first_call_reads() {
         signer
             .dispatch()
             .fail_next(pubky_dispatch_client::testing::Fault::Head {
