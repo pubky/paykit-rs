@@ -183,22 +183,11 @@ impl Senders {
         &self,
         app: &mut Paykit,
     ) -> Result<SwapRequests, WalletError> {
-        let mut providers = swap_requests::providers(app).await?;
-        // The request a pass has let go doesn't wait now, and does again if it isn't delivered.
-        providers.extend(self.passes_under_way());
         let mut passes = Vec::new();
-        for provider in providers {
+        for provider in swap_requests::providers(app).await? {
             passes.push(self.pass_to(provider)?);
         }
         Ok(SwapRequests(passes))
-    }
-
-    /// The providers with a pass that hasn't ended.
-    fn passes_under_way(&self) -> Vec<[u8; 32]> {
-        let open = self.open();
-        let passes = open.passes.iter();
-        let under_way = passes.filter(|(_, last)| last.end.has_changed().is_ok());
-        under_way.map(|(provider, _)| *provider).collect()
     }
 
     /// The pass that tries what is queued to `provider` now. One runs at a time, since each

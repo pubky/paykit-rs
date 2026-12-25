@@ -491,7 +491,7 @@ async fn late_paid_while_the_payer_side_waits(world: &World) -> TestResult {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(!Box::pin(settle(&mut wallet, &flights, &app)).await);
+    assert!(!Box::pin(settle(&mut wallet, flights, &app)).await);
     assert!(
         keeps_paid(&account, &attempt),
         "the late answer was dropped"
@@ -513,7 +513,7 @@ async fn late_paid_while_the_payer_side_waits(world: &World) -> TestResult {
     for _ in 0..4 {
         Box::pin(wallet.receive(None)).await?;
     }
-    assert!(Box::pin(settle(&mut wallet, &flights, &app)).await);
+    assert!(Box::pin(settle(&mut wallet, flights, &app)).await);
     assert!(flights.late(&attempt).is_none());
     let payments = wallet.payments().await?;
     let [payment] = payments.as_slice() else {
