@@ -79,7 +79,7 @@ use pubky_dispatch_core::scopes::Permission;
 use serde::{Deserialize, Serialize};
 
 use crate::activity::{ActivityTarget, Role};
-use crate::error::{PaykitError, Result};
+use crate::error::{PaykitError, Refusal, Result};
 use crate::notices::{KeptNotice, NoticeKind, StoredHandle};
 use crate::paykit::Paykit;
 use crate::publish::FirstDelivery;
@@ -155,6 +155,23 @@ pub(crate) fn submitted<T>(result: std::result::Result<T, AppError>) -> Result<P
         return Ok(Placed::Not);
     }
     Err(error)
+}
+
+/// What one message's later write came to where building it was refused: `waiting`. A refusal
+/// of Paykit's rules, or the client's bare `NotNow`, concerns that message alone, so it stays
+/// kept within its window and the steps after a read go on for every other message and
+/// contact (Paykit spec 8.1, Stored entries). An app removed from its identity and an own
+/// Dispatch that doesn't answer concern the whole wallet and are returned, as is every
+/// failure that isn't a refusal ([`submitted`]).
+pub(crate) fn refused_alone<T>(result: Result<T>, waiting: T) -> Result<T> {
+    match result {
+        Err(PaykitError::Refused(Refusal::AppRemoved | Refusal::DispatchUnavailable(_))) => result,
+        Err(
+            PaykitError::Refused(_)
+            | PaykitError::Client(AppError::Refused(ClientRefusal::NotNow(_))),
+        ) => Ok(waiting),
+        result => result,
+    }
 }
 
 /// What a stored receipt's later read of its claim gives its write: the claim to decide on,

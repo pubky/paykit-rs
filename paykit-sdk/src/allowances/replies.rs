@@ -124,6 +124,15 @@ impl PendingRetirement {
     }
 }
 
+/// What `reply`, not applied now to the pending proposal `selected`, comes to.
+fn waiting_reply(selected: &SharedRecord, reply: &StoredMessage) -> PendingReply {
+    if matches!(reply.body(), Body::AllowanceAcceptance(_)) {
+        PendingReply::Waits(Some(selected.version.into()))
+    } else {
+        PendingReply::Undecided
+    }
+}
+
 enum Opposed {
     Found(Box<PendingConflict>),
     Rejected([u8; 32]),
@@ -867,9 +876,48 @@ pub(crate) fn lifetime_ended(
             )
             .map_err(view_failure)?,
         );
+        writes.extend(accepted_despite(cx, &permanent, &stop)?);
     }
 
     Ok(writes)
+}
+
+/// The writes that carry the pending conflict `stop` over to the Allowance at `permanent`,
+/// where its proposal ended by being accepted: the message that contradicts the proposal or
+/// its acceptance stays the Allowance's stop (`cf/`), in the commit that sees the end, so the
+/// Allowance shows as conflicted and nothing is paid under it (Paykit spec 8.3,
+/// "Conflicted"). None where the proposal ended without an Allowance.
+fn accepted_despite(
+    cx: &ReceiveContext<'_>,
+    permanent: &[u8; 32],
+    stop: &PendingConflict,
+) -> std::result::Result<Vec<LocalWrite>, StoreFailure> {
+    let own = cx.identity();
+    let evidence = stop
+        .second
+        .as_ref()
+        .or(stop.replies.as_ref().map(|replies| &replies.rejection))
+        .ok_or_else(|| view_failure(PaykitError::corrupt()))?;
+    let message = evidence.stored(&own).map_err(view_failure)?;
+    let accepted = cx
+        .record_at(permanent)
+        .map_err(store_failure)?
+        .filter(|held| held.policy == Collection::Allowances.fixed_policy())
+        .and_then(|held| super::AllowanceRecord::read(held.content.value()?, &own).ok());
+    if !accepted.is_some_and(|record| super::conflicts(&record, &message)) {
+        return Ok(Vec::new());
+    }
+    let kept = state::cx_get::<KeptMessage>(cx, &key::conflict(permanent)).map_err(step_failure)?;
+    let consent = state::cx_get(cx, &key::consent(permanent)).map_err(step_failure)?;
+    super::conflict_writes(
+        permanent,
+        &message,
+        evidence,
+        kept.is_some(),
+        consent.as_ref(),
+        cx.cert().holds_scope("paykit_allowance_execute"),
+    )
+    .map_err(view_failure)
 }
 
 impl Paykit {
@@ -1159,9 +1207,27 @@ impl Paykit {
         Ok(true)
     }
 
+    /// [`Paykit::write_pending_reply`], where a refusal is this reply's alone and leaves it
+    /// waiting within its 30 days ([`crate::stored::refused_alone`]). The approving wallet
+    /// refuses an acceptance whose original approval it no longer holds, as after a restore
+    /// from a backup older than its proposal: the user withdraws the proposal, or the
+    /// acceptance is given up with the host's notice (Paykit spec 8.3.1).
+    async fn apply_pending_reply(
+        &mut self,
+        target: &pubky_dispatch_client::app::RecordTarget,
+        selected: &SharedRecord,
+        proposal: &StoredMessage,
+        reply: &StoredMessage,
+        evidence: &KeptMessage,
+    ) -> Result<PendingReply> {
+        let applied =
+            Box::pin(self.write_pending_reply(target, selected, proposal, reply, evidence)).await;
+        crate::stored::refused_alone(applied, waiting_reply(selected, reply))
+    }
+
     /// Apply the first eligible reply to the exact current proposal. A rejection deletes
     /// that proposal. An acceptance also opens the permanent pair and the payer's ledger.
-    async fn apply_pending_reply(
+    async fn write_pending_reply(
         &mut self,
         target: &pubky_dispatch_client::app::RecordTarget,
         selected: &SharedRecord,
@@ -1177,13 +1243,7 @@ impl Paykit {
         let own = self.identity();
         let position = evidence.position().ok_or_else(PaykitError::corrupt)?;
         let accepting = matches!(reply.body(), Body::AllowanceAcceptance(_));
-        let waiting = || {
-            if accepting {
-                PendingReply::Waits(Some(selected.version.into()))
-            } else {
-                PendingReply::Undecided
-            }
-        };
+        let waiting = || waiting_reply(selected, reply);
         // While the client keeps a batch of this answer's write, which may still land, it is
         // neither written again, which would keep another batch behind it, nor given up
         // (Paykit spec 8.1, Stored entries, Kept batch).

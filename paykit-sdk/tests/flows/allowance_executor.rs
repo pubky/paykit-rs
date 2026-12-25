@@ -3687,6 +3687,55 @@ async fn write_owner_failure(
 }
 
 #[tokio::test]
+async fn test_executor_keeps_a_failure_it_wrote_once_its_claim_shows_the_payment_made() {
+    // The method answers that a payment failed, and the answer to the write that records it,
+    // in the claim and in the ledger, is lost. Before the executor has read its ledger again,
+    // the payee's word shows that the payment was made, and the app writes the attempt `done`.
+    // The executor still takes its own ledger write, counts the payment as spent, and goes on
+    // paying (Paykit spec 8.3, `failed` releases).
+    use paykit_lib::allowances::EntryOutcome;
+    use pubky_dispatch_client::testing::Fault;
+
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    world.rail.set_history_payer(payer.identity());
+    let request = Box::pin(request_from(
+        &mut shop,
+        payer.identity(),
+        draft("9", world.clock.now_ms()),
+    ))
+    .await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    world.rail.next(paykit_sdk::rail::Behaviour::Fail);
+    world.alice.dispatch().fail_next(Fault::LoseAnswerAfter {
+        path: "/ops".into(),
+        after: 1,
+    });
+    let _ = Box::pin(payer.pay_under_allowance(&request, &key)).await;
+    let (reserved, _) = only_ledger(&payer).await;
+    let entry = &reserved.entries[0];
+    assert_eq!(entry.outcome, None);
+    Box::pin(settles(&mut payer, entry.obligation, entry.attempt_id)).await;
+
+    assert_eq!(
+        Box::pin(payer.reconcile_allowance(&key))
+            .await
+            .unwrap()
+            .expect("its own ledger write accounts")
+            .lifetime()
+            .as_str(),
+        "9"
+    );
+    Box::pin(payer.receive(None)).await.unwrap();
+    let (written, _) = only_ledger(&payer).await;
+    assert_eq!(written.entries[0].outcome, Some(EntryOutcome::Done));
+    let paid = Box::pin(pays_under(&world, &mut shop, &mut payer, &key, "1")).await;
+    assert!(
+        matches!(paid.outcome, Ok(paykit_sdk::PayOutcome::Paid { .. })),
+        "{paid:?}"
+    );
+}
+
+#[tokio::test]
 async fn test_executor_restores_applied_batch_after_predecessor_key_retirement() {
     use paykit_lib::allowances::EntryOutcome;
     use pubky_dispatch_client::testing::Fault;
@@ -6430,6 +6479,50 @@ async fn test_reopened_payer_incorporates_the_same_unanswered_grant() {
     Box::pin(resume_seller_proposal(true)).await;
 }
 
+#[tokio::test]
+async fn test_executor_first_grant_after_an_acceptance_sealed_again_at_a_new_data_epoch() {
+    // The payer approves an Allowance while the data epoch moves on: the Dispatch refuses the
+    // acceptance's batch, and the client seals the same writes again and sends them once more
+    // (Pubky Dispatch spec, Sections 3.5 and 6.4). It is still the acceptance the user
+    // approved, so the app gives the Allowance its first grant and pays under it (Paykit spec
+    // 8.3, Paykit wire 5.9).
+    let world = World::new();
+    let scopes = AppScopes::new().allowance_execute().build().unwrap();
+    let mut payer = Box::pin(world.join(&world.alice, "payments", scopes)).await;
+    let seller = AppScopes::new().allowance().request().build().unwrap();
+    let mut shop = Box::pin(world.join(&world.bob, "shop", seller)).await;
+    payer.app_mut().invite(&shop.identity()).await.unwrap();
+    shop.app_mut().invite(&payer.identity()).await.unwrap();
+    Box::pin(shop.propose_allowance(payer.identity(), AllowanceRole::Allowee, terms()))
+        .await
+        .unwrap();
+    Box::pin(payer.receive(None)).await.unwrap();
+    let key = payer.allowances().await.unwrap().entries[0].record;
+
+    let held = payer.app().own_identity().data_epoch();
+    world.alice.next_doc(|doc| doc.data_epoch += 1).unwrap();
+    let cert = payer.app().cert().clone();
+    crate::unrequested::store_bundle(&world, payer.app_id(), &cert);
+    assert_eq!(payer.app().own_identity().data_epoch(), held);
+    Box::pin(payer.accept_executable_allowance(&key, UserConfirmed::new()))
+        .await
+        .unwrap();
+    assert_eq!(payer.app().own_identity().data_epoch(), held + 1);
+
+    Box::pin(shop.receive(None)).await.unwrap();
+    Box::pin(payer.resume_allowance_executor(&key))
+        .await
+        .unwrap();
+    let accepted = payer.allowance(&key).await.unwrap();
+    assert_eq!(accepted.status, AllowanceStatus::Accepted);
+    assert_eq!(accepted.executor_app_id, Some(payer.app_id()));
+    let paid = Box::pin(pays_under(&world, &mut shop, &mut payer, &key, "1")).await;
+    assert!(
+        matches!(paid.outcome, Ok(paykit_sdk::PayOutcome::Paid { .. })),
+        "{paid:?}"
+    );
+}
+
 async fn resume_seller_proposal(lose_answer: bool) {
     use crate::common::store;
     use paykit_sdk::{Paykit, PaykitConfig, Rail};
@@ -7847,6 +7940,56 @@ async fn test_executor_reservation_whose_answer_was_lost_counts_across_a_change(
         .await
         .unwrap()
         .is_some());
+    let paid = Box::pin(pays_under(&world, &mut shop, &mut payer, &key, "2")).await;
+    assert!(
+        matches!(paid.outcome, Ok(paykit_sdk::PayOutcome::Paid { .. })),
+        "{paid:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_executor_ledger_write_signed_again_at_a_change_counts_as_the_one_prepared() {
+    // The outcome of a payment never reaches the service and is kept. The service's generation
+    // then changes in an orderly way, so the client signs the kept write again, under another
+    // batch ID, and it applies. The app takes the ledger it finds as the write it prepared,
+    // and the Allowance goes on paying (Paykit spec 8.3; Pubky Dispatch spec, Section 12.5).
+    use pubky_dispatch_client::testing::Fault;
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    world.rail.set_history_payer(payer.identity());
+    let request = Box::pin(request_from(
+        &mut shop,
+        payer.identity(),
+        draft("1", world.clock.now_ms()),
+    ))
+    .await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    world.alice.dispatch().fail_next(Fault::Unreachable {
+        path: "/ops".into(),
+        after: 1,
+    });
+    let paid = Box::pin(payer.pay_under_allowance(&request, &key)).await;
+    assert_eq!(world.rail.all_executions().len(), 1, "{paid:?}");
+    let prepared = payer.app().protocol_scan("paykit", b"lb/").await.unwrap();
+    assert_eq!(prepared.len(), 1);
+    let _service = Box::pin(crate::allowances::advance_allowance_generation(
+        &world, &mut payer,
+    ))
+    .await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    let (ledger, _) = only_ledger(&payer).await;
+    assert_eq!(
+        ledger.entries[0].outcome,
+        Some(paykit_lib::allowances::EntryOutcome::Done)
+    );
+    assert_eq!(
+        Box::pin(payer.reconcile_allowance(&key))
+            .await
+            .unwrap()
+            .expect("the ledger written again accounts")
+            .lifetime()
+            .as_str(),
+        "1"
+    );
     let paid = Box::pin(pays_under(&world, &mut shop, &mut payer, &key, "2")).await;
     assert!(
         matches!(paid.outcome, Ok(paykit_sdk::PayOutcome::Paid { .. })),
