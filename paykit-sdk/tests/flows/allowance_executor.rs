@@ -7846,6 +7846,56 @@ async fn test_executor_reservation_whose_answer_was_lost_counts_across_a_change(
     );
 }
 
+#[tokio::test]
+async fn test_executor_ledger_write_signed_again_at_a_change_counts_as_the_one_prepared() {
+    // The outcome of a payment never reaches the service and is kept. The service's generation
+    // then changes in an orderly way, so the client signs the kept write again, under another
+    // batch ID, and it applies. The app takes the ledger it finds as the write it prepared,
+    // and the Allowance goes on paying (Paykit spec 8.3; Pubky Dispatch spec, Section 12.5).
+    use pubky_dispatch_client::testing::Fault;
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    world.rail.set_history_payer(payer.identity());
+    let request = Box::pin(request_from(
+        &mut shop,
+        payer.identity(),
+        draft("1", world.clock.now_ms()),
+    ))
+    .await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    world.alice.dispatch().fail_next(Fault::Unreachable {
+        path: "/ops".into(),
+        after: 1,
+    });
+    let paid = Box::pin(payer.pay_under_allowance(&request, &key)).await;
+    assert_eq!(world.rail.all_executions().len(), 1, "{paid:?}");
+    let prepared = payer.app().protocol_scan("paykit", b"lb/").await.unwrap();
+    assert_eq!(prepared.len(), 1);
+    let _service = Box::pin(crate::allowances::advance_allowance_generation(
+        &world, &mut payer,
+    ))
+    .await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    let (ledger, _) = only_ledger(&payer).await;
+    assert_eq!(
+        ledger.entries[0].outcome,
+        Some(paykit_lib::allowances::EntryOutcome::Done)
+    );
+    assert_eq!(
+        Box::pin(payer.reconcile_allowance(&key))
+            .await
+            .unwrap()
+            .expect("the ledger written again accounts")
+            .lifetime()
+            .as_str(),
+        "1"
+    );
+    let paid = Box::pin(pays_under(&world, &mut shop, &mut payer, &key, "2")).await;
+    assert!(
+        matches!(paid.outcome, Ok(paykit_sdk::PayOutcome::Paid { .. })),
+        "{paid:?}"
+    );
+}
+
 /// Restore the payer's `backup` over `storage`, list and reconcile, and confirm the
 /// Allowance at `key` again, as a restore that isn't clean asks.
 async fn restored_across_a_change(
