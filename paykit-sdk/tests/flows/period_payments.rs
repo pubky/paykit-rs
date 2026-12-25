@@ -132,7 +132,11 @@ pub(crate) async fn subscribed_to(
     (request, sale)
 }
 
-async fn subscribed(w: &World, shop: &mut Paykit, wallet: &mut Paykit) -> (RequestRef, [u8; 32]) {
+pub(crate) async fn subscribed(
+    w: &World,
+    shop: &mut Paykit,
+    wallet: &mut Paykit,
+) -> (RequestRef, [u8; 32]) {
     subscribed_to(w, shop, wallet, monthly()).await
 }
 
@@ -2586,7 +2590,7 @@ async fn test_period_payments_paid_after_failure_no_second_payment_by_policy_or_
 /// Alice's user pays January by hand from `wallet`, whose method leaves the payment pending,
 /// confirms that it failed, and pays January again over that doubt from `again`, or from
 /// `wallet` when there is no other. Returns the two attempts, the second one paid.
-async fn paid_over_a_pending_payment(
+pub(crate) async fn paid_over_a_pending_payment(
     w: &World,
     wallet: &mut Paykit,
     again: Option<&mut Paykit>,

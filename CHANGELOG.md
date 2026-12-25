@@ -20,6 +20,11 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   completes after a second one, the second payment's proof is sent to the payee, as for a
   one-time request. That payment stayed `RecordHeld` before and its proof was never sent
   (Paykit spec 6, 7.2).
+- New notice `NoticeKind::DuplicatePaymentProof` with `SettlementSubject::DuplicateProof`
+  (`WalletNoticeKind::DuplicatePaymentProof`, `NoticeSubject::DuplicateProof` in the
+  bindings): the payer sent a proof of a second payment for a one-time request or a Billing
+  Period whose record holds one already. It is told once per record, and nothing is credited
+  by it (Paykit spec 6).
 
 ## [0.2.0-rc8] - 2026-12-24
 

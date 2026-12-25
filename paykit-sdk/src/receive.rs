@@ -62,7 +62,7 @@ use crate::activity::{self, ActivityTarget, Role};
 use crate::hold::RecordSide;
 use crate::journal::JournalEntry;
 use crate::marks::{count_dropped, MarkFamily};
-use crate::notices::{KeptNotice, NoticeKind};
+use crate::notices::{KeptNotice, NoticeKind, SettlementSubject};
 use crate::paykit::Paykit;
 use crate::protocol::writes_payee_label;
 use crate::records::{list_target, KeptMessage};
@@ -1281,6 +1281,11 @@ fn place_with(
     } else {
         activity::place(&mut record, role, stored.clone())
     };
+    // Told also when the record reflects the proof already: another own app may have placed it
+    // there first, and that app told only its own host.
+    if activity::shows_duplicate_payment(target, &record, stored) {
+        tell_duplicate_payment(cx, &record_target, counterparty)?;
+    }
     if !placed {
         return Ok(());
     }
@@ -1307,6 +1312,25 @@ fn place_with(
         }
     }
     cx.put_record(&target.record_target(), &record.to_json()?, Vec::new())?;
+    Ok(())
+}
+
+/// Tell the user, once per record, that `payer` sent a proof of a second payment for the
+/// occurrence at `target` ([`activity::shows_duplicate_payment`]).
+fn tell_duplicate_payment(
+    cx: &mut ReceiveContext<'_>,
+    target: &pubky_dispatch_client::app::RecordTarget,
+    payer: [u8; 32],
+) -> Result<(), Fail> {
+    let subject = SettlementSubject::DuplicateProof {
+        record: cx.record_key(target)?,
+    };
+    let notice = subject.key();
+    if !state::cx_holds(cx, &notice)? {
+        let at = cx.highest_service_time().unwrap_or(0);
+        let kept = KeptNotice::settlement(subject, Some(payer), at);
+        keep_local(cx, local(&notice, &kept)?);
+    }
     Ok(())
 }
 

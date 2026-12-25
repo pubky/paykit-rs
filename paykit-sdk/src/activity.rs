@@ -380,6 +380,30 @@ pub(crate) fn holds_proof_of_another_attempt(record: &ActivityRecord, attempt: A
     )
 }
 
+/// Whether the proof `stored`, which came for the payee's record `record` at `target`, shows a
+/// duplicate payment of its one-time request or Billing Period (Paykit spec 6, "One message
+/// per role"): the record holds a proof of another payment, of another attempt and with other
+/// evidence. A payment without a request has none: its record is its settlement's own, and
+/// another proof there names the same payment (Paykit spec 8.4, "Credited once").
+pub(crate) fn shows_duplicate_payment(
+    target: &ActivityTarget,
+    record: &ActivityRecord,
+    stored: &StoredMessage,
+) -> bool {
+    let (Some(Body::PaymentProof(held)), Body::PaymentProof(proof)) = (
+        record.proof.as_ref().map(StoredMessage::body),
+        stored.body(),
+    ) else {
+        return false;
+    };
+    let same_evidence = held.payment_endpoint_identifier == proof.payment_endpoint_identifier
+        && held.proof == proof.proof;
+    target.side == SideTag::Payee
+        && !matches!(record.binding(), Ok(RecordBinding::Unrequested) | Err(_))
+        && holds_proof_of_another_attempt(record, proof.attempt_id)
+        && !same_evidence
+}
+
 /// Whether the proof `stored` names period details `record` doesn't hold: placed now, the
 /// record wouldn't bind (Paykit wire 5.3), so it waits for them as a reply before its record.
 pub(crate) fn names_details_not_held(record: &ActivityRecord, stored: &StoredMessage) -> bool {

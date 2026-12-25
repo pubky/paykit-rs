@@ -56,6 +56,7 @@ mod outcome_record;
 mod own_identity;
 mod own_record;
 mod paid_after_failure;
+mod paid_twice;
 mod payee_turns;
 mod payment_time;
 mod period_credit;
