@@ -1455,7 +1455,7 @@ impl Paykit {
             }
             return Err(Refusal::RecordHeld("no payer record names the obligation".into()).into());
         };
-        Ok(ActivityTarget::payer(natural))
+        Ok(Some(ActivityTarget::payer(natural)))
     }
 
     /// The record of [`Paykit::held_done_target`], ready for the write of a user's `done`
