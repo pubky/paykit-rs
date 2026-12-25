@@ -109,6 +109,25 @@ async fn test_lists_never_sent_are_taken_back_without_a_withdrawal() {
     }
 }
 
+/// Shared, withdrawn and shared again, twice, before anything could leave: the list withdrawn
+/// first was never sent either.
+#[tokio::test]
+async fn test_lists_never_sent_include_those_of_an_earlier_choice() {
+    let w = World::new();
+    let (buyer, mut shop, _) = shop_holding_back(&w).await;
+    let payer = buyer.identity();
+    shop.publish_list_to(payer, offered("lno1first"))
+        .await
+        .unwrap();
+    shop.withdraw_list_from(payer).await.unwrap();
+    for offer in ["lno1second", "lno1third"] {
+        shop.publish_list_to(payer, offered(offer)).await.unwrap();
+    }
+    assert_eq!(queued(&shop).await, 1);
+    shop.withdraw_list_from(payer).await.unwrap();
+    ended_without_a_message(&w, &mut shop, &buyer, 3).await;
+}
+
 #[tokio::test]
 async fn test_lists_never_sent_include_a_renewal_queued_after_its_list() {
     let w = World::new();
