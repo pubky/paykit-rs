@@ -518,6 +518,79 @@ impl Paykit {
         Ok(false)
     }
 
+    /// Whether a Payment Request of `counterparty` that no record holds is still to be written
+    /// into one: once written, an Allowance can pay it. That is a request this app keeps to
+    /// write later, whether or not the client still stores its entry
+    /// ([`Paykit::place_stored`]); and one the client stores whose receive step is still to
+    /// come, since it tries the entry again ([`ParkReason::tried_again`]), or whose duty event
+    /// this app hasn't taken yet ([`Paykit::take_stored_events`]). Nothing writes any other
+    /// stored entry, so it doesn't count: nothing would end the wait for it. Nor does one given
+    /// up, whose entry stays stored until its notice is acknowledged ([`Paykit::note_stored`]),
+    /// nor one placed already or left out by the limit.
+    pub(crate) async fn stores_request_to_record(
+        &mut self,
+        counterparty: &[u8; 32],
+    ) -> Result<bool> {
+        let notes = self
+            .local_scan::<BoundNote>(&key::stored_notes_of(counterparty))
+            .await?;
+        if notes.iter().any(|(_, bound)| {
+            !bound.note.placed && matches!(bound.message.body(), Body::PaymentRequest(_))
+        }) {
+            return Ok(true);
+        }
+        let own = self.identity();
+        let duties = self.app.pending_duty_events().await?;
+        for summary in self.app.parked_entries().await? {
+            let owed = || {
+                duties.iter().any(|duty| {
+                    let ours = |owner: &String| owner == crate::protocol::BACKUP_NAME;
+                    duty.owners.iter().any(ours)
+                        && matches!(
+                            &duty.event,
+                            AppEvent::Parked { stored_id, .. }
+                            | AppEvent::EffectRefused { stored_id, .. }
+                            | AppEvent::EffectUncertain { stored_id, .. }
+                                if *stored_id == summary.stored_id
+                        )
+                })
+            };
+            if !summary.readable || !(summary.reason.tried_again() || owed()) {
+                continue;
+            }
+            let Some(entry) = self.app.parked_entry(summary.stored_id).await? else {
+                continue;
+            };
+            let other_kind = |message: &pubky_dispatch_core::message::Message| {
+                message.kind != Kind::PaymentRequest.as_str()
+            };
+            if entry.sender != *counterparty || entry.message.as_ref().is_some_and(other_kind) {
+                continue;
+            }
+            // One that fails the message's own checks is dropped by them, never applied.
+            let Some(stored) = parked_message(&entry, &own) else {
+                continue;
+            };
+            if self.place_of(&stored).await?.is_none() {
+                continue;
+            }
+            let msg_id = &stored.message().msg_id;
+            let placed = notes.iter().any(|(_, bound)| bound.note.msg_id == *msg_id);
+            let given_up = self
+                .kept_notice(&key::message_notice(counterparty, msg_id))
+                .await?
+                .is_some_and(|notice| notice.keeps_processed());
+            let left_out = self
+                .local_get::<bool>(&key::left_out(counterparty, msg_id))
+                .await?
+                .is_some();
+            if !placed && !given_up && !left_out {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether what `stop`, a payee's cancellation or a counterparty's `allowance_end`, names is
     /// stopped already as every payment reads it: by the record this app holds, or by a stop it
     /// keeps for the record (Paykit spec 8.1, 8.3). True as well for a cancellation that stops
