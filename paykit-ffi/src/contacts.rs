@@ -217,9 +217,11 @@ impl NativeWallet {
         let identity = fixed(peer, "peer identity")?;
         self.with_wallet(move |app| {
             Box::pin(async move {
-                app.require_manage_contacts()?;
-                app.read_first_after_restore().await?;
-                Ok(app.app_mut().remove_kept_peer(&identity).await?)
+                Ok(app
+                    .manage_contacts()
+                    .await?
+                    .remove_kept_peer(&identity)
+                    .await?)
             })
         })
         .await
@@ -232,11 +234,7 @@ impl NativeWallet {
     pub async fn remove_reply(&self, peer: Vec<u8>) -> Result<(), WalletError> {
         let identity = fixed(peer, "peer identity")?;
         self.with_wallet(move |app| {
-            Box::pin(async move {
-                app.require_manage_contacts()?;
-                app.read_first_after_restore().await?;
-                Ok(app.app_mut().remove_reply(&identity).await?)
-            })
+            Box::pin(async move { Ok(app.manage_contacts().await?.remove_reply(&identity).await?) })
         })
         .await
     }

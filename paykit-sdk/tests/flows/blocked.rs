@@ -5932,8 +5932,7 @@ async fn test_blocked_changes_need_the_manage_contacts_scope() {
     // `paykit_manage_contacts`: the permission alone changes no list in Paykit (Paykit spec
     // 3.1, 3.2).
     let w = World::new();
-    let mut scopes = AppScopes::new().pay().build().unwrap();
-    scopes.permissions = pubky_dispatch_core::scopes::Permission::ALL.to_vec();
+    let scopes = with_every_permission(AppScopes::new().pay());
     let mut wallet = w.join(&w.alice, "wallet", scopes).await;
     wallet.receive(None).await.unwrap();
     let tip = w.alice.dispatch().tip_seq();
@@ -5953,6 +5952,55 @@ async fn test_blocked_changes_need_the_manage_contacts_scope() {
     }
     assert_eq!(w.alice.dispatch().tip_seq(), tip);
     assert!(wallet.blocked_counterparties().await.unwrap().is_empty());
+}
+
+/// `scopes` with every Dispatch permission, `lists.manage` among them, as a certificate that
+/// holds another protocol's scope beside Paykit's may have.
+pub(crate) fn with_every_permission(scopes: AppScopes) -> paykit_sdk::RequestedScopes {
+    let mut scopes = scopes.build().unwrap();
+    scopes.permissions = pubky_dispatch_core::scopes::Permission::ALL.to_vec();
+    scopes
+}
+
+#[tokio::test]
+async fn test_blocked_own_block_waits_while_a_renewal_leaves_out_the_manage_contacts_scope() {
+    // The wallet's block is kept unanswered when the backup is taken, and its certificate is
+    // renewed without `paykit_manage_contacts`, while `lists.manage` stays. The restored app
+    // still counts the block and doesn't write it, as the permission alone changes no list in
+    // Paykit; it writes it once a renewal brings the scope back (Paykit spec 3.1, 8.1).
+    let w = World::new();
+    let full = || with_every_permission(AppScopes::new().pay().manage_contacts());
+    let mut wallet = w.join(&w.alice, "wallet", full()).await;
+    wallet.receive(None).await.unwrap();
+    keep_ops(&w, 1);
+    wallet.block(&w.bob_id()).await.unwrap();
+    let (app_id, held) = (wallet.app_id(), wallet.app().cert().clone());
+    let backup = wallet.backup().await.unwrap();
+    drop(wallet);
+    let paying = with_every_permission(AppScopes::new().pay());
+    let renewed = crate::certificate::renew(&w, app_id, &paying, 1_000);
+    crate::certificate::list(&w, app_id, &held, &renewed);
+    crate::certificate::store_bundle_for(&w.alice, app_id, &renewed);
+    let mut wallet = Paykit::restore(
+        w.env(&w.alice, store()),
+        PaykitConfig::default(),
+        &backup,
+        std::sync::Arc::clone(&w.rail) as std::sync::Arc<dyn paykit_sdk::Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    for _ in 0..3 {
+        wallet.receive(None).await.unwrap();
+        assert_eq!(wallet.app().cert().hash(), renewed.hash());
+        let lists = wallet.app_mut().allow_list().await.unwrap();
+        assert!(lists.deny.is_empty());
+        let counted = wallet.blocked_counterparties().await.unwrap();
+        assert_eq!(counted, [w.bob_id()]);
+    }
+    renew_with_keys(&w, &w.alice, "wallet", &mut wallet, full(), 1_000).await;
+    let lists = wallet.app_mut().allow_list().await.unwrap();
+    assert_eq!(lists.deny, [w.bob_id()]);
 }
 
 /// Renew `signer`'s app `name`, `app`, to `scopes`, `after_ms` from now, and take it, then
