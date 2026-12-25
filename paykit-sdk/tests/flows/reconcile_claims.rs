@@ -595,8 +595,8 @@ async fn test_reconcile_claims_a_doubt_outside_the_records_ends_with_its_claim()
 #[tokio::test]
 async fn test_reconcile_claims_a_doubt_stays_where_the_list_didnt_reach_its_claim() {
     // The time budget ends before the claim of a running payment's doubt is read, on which
-    // another app wrote since this one read it. That says nothing about the claim: it is read
-    // by itself, and shows the attempt `unknown`.
+    // another app wrote since this one read its feed, so that the list can't answer for it.
+    // That says nothing about the claim: it is read by itself, and shows the attempt `unknown`.
     let w = World::new();
     let storage = store();
     let (mut app, requests) = every_kind(&w, &storage).await;
@@ -613,14 +613,15 @@ async fn test_reconcile_claims_a_doubt_stays_where_the_list_didnt_reach_its_clai
     at.app_op(&phone, opened.kind()).unwrap();
     app.app_mut().read_claim(&claim).await.unwrap().unwrap();
     w.clock.advance_ms(61_000);
-    at.app_op(&phone, ClaimOp::unknown(claim, 1, attempt).kind())
-        .unwrap();
     let mut claims = vec![claim];
     claims.extend(requests[OWN_DONE..].iter().map(|r| claim_of(&app, r)));
     let app_id = app.app_id();
     drop(app);
 
     let mut app = loaded(&w, &storage, app_id, true).await;
+    app.receive(None).await.unwrap();
+    at.app_op(&phone, ClaimOp::unknown(claim, 1, attempt).kind())
+        .unwrap();
     name_another_page(&at, &claims);
     let from = w.router.log().len();
     app.reconcile().await.unwrap();
