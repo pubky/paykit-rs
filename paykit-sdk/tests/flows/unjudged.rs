@@ -1439,6 +1439,7 @@ async fn test_unread_feed_holds_after_a_load_and_after_a_read_that_failed() {
 #[tokio::test]
 async fn test_reads_on_only_after_a_read_that_ended_well() {
     let mut s = Setup::new().await;
+    s.receive().await;
     for _ in 0..3 {
         s.sends_another().await;
     }
