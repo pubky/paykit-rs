@@ -3156,6 +3156,7 @@ impl Protocol for PaykitProtocol {
                     cx,
                     &stored,
                     message.position(),
+                    message.conflict.as_ref(),
                     self.continuity(),
                     &|proof| self.step_settled(&stored, proof),
                     &|endpoint| {

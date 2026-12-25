@@ -16,7 +16,7 @@ totals
   other requests: 2
   wire bytes: up 0, down 7078
   store calls: get 94, scan 72, commit 8, commit_if 0, acquire 0
-  store bytes: read 2103, scanned 132, written 3111
+  store bytes: read 2090, scanned 132, written 3102
   timers armed: none
   rail calls: none
 

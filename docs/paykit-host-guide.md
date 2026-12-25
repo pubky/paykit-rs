@@ -2,7 +2,7 @@
 
 A wallet owns one `Paykit` handle for each approved App ID. Supply the same
 durable Dispatch store, transport, clock and Homeserver access when reopening it.
-Use the [Dispatch app host guide](https://github.com/pubky/pubky-dispatch/blob/89b31a1604b1c57f66b05ea918f69ba08aaa40e2/docs/app-host-guide.md)
+Use the [Dispatch app host guide](https://github.com/pubky/pubky-dispatch/blob/395f2cd9d9fa62addb8c56f6039c95c64e8bd009/docs/app-host-guide.md)
 for store guarantees, approval and client outcomes. Keep app keys and backups in
 host-protected storage and serialize operations on the handle. A memory store
 cannot preserve unanswered writes or payments across a restart.
@@ -414,9 +414,10 @@ stays so: the user rejects or cancels it again, or pays or accepts it after all.
 
 An answer can come after the wallet's own automatic step. A payment under an Allowance that
 wasn't handed off yet, such as a staged one, ends `failed`: the call's error is
-`Refusal::PaymentInProgress`, or `Refusal::AlreadyAccepted` for a rejection where the record
-holds an earlier payment's acceptance, and `manual_only` is set as above. A subscription accepted under an
-Allowance stays accepted: `Refusal::Subscribed` is the error, its Billing Periods are paid
+`Refusal::PaymentInProgress`, `Refusal::MayBePaid` where the claim already shows it unknown,
+or `Refusal::AlreadyAccepted` for a rejection where the record holds an earlier payment's
+acceptance, and `manual_only` is set as above. A subscription accepted under an Allowance
+stays accepted: `Refusal::Subscribed` is the error, its Billing Periods are paid
 only by hand, and the user ends it with `cancel_request`.
 
 ## Publish a public endpoint
@@ -768,8 +769,10 @@ asks the method for the payment by its attempt ID, so that lookup must report it
 paid too. The outcome comes through `payment_outcomes`.
 
 A payment that waits before its handoff, staged with `CommitOutcome::Pending`,
-goes on only through `fund_staged_attempt`. That call reads the claim and the
-request record again and repeats every check before the method is called.
+goes on only through `fund_staged_attempt`. That call reads the claim, the own
+identity document and the request record again and repeats every check before the
+method is called. While the own identity document can't be confirmed, it returns
+`Refusal::IdentityUnavailable` and leaves the attempt waiting: call it again.
 Anything that means the wait can no longer end in a payment writes the attempt
 `failed` and returns `Refusal::AttemptFailed` with the reason, and nothing is
 paid: the obligation found paid by another attempt, a cancellation or
@@ -777,8 +780,8 @@ rejection, a payment deadline passed, an ended or conflicted Allowance, an
 automatic payment marked manual only, held by a block floor raised past its
 request or past its Billing Period's automatic window, or too little time left
 before the attempt's orphan age. The payment method is asked about earlier
-attempts only after these checks, and an executor reads the account inventory
-and checks the Allowance's limits again before the handoff, counting the
+attempts before the request record is read, and an executor reads the account
+inventory and checks the Allowance's limits again before the handoff, counting the
 attempt's own reservation once; a lookup that fails, an earlier payment still in
 doubt for an automatic one (by a lookup or by the account inventory), or a limit
 whose room can come back leaves the attempt waiting. The waiting attempt itself
@@ -966,6 +969,14 @@ counterparty. Sent and received proposals have separate counts. A wallet that
 sees eight already sent waits for one to close before it creates another.
 An incomplete inventory also holds creation. Concurrent wallets may both
 create while they each see fewer than eight.
+
+Before you start an Allowance for a counterparty, call `receive`, then
+`has_unjudged_message_from` with their identity. While it answers `true`, an older request of
+theirs may still wait, which the Allowance would pay once it is judged (Paykit spec 8.1). Wait,
+ask the user nothing, and ask again after a later `receive`. It asks no service and knows only
+messages already read. The wait ends once the counterparty's servers answer and a `receive`
+judged the message. While they can't be reached, the wallet drops a message whose sender it
+couldn't check 21 days after it was accepted.
 
 A wallet with `paykit_allowance` can read another app’s pending record on its
 account. `PendingAllowanceRecord::read` and `bind` check the signed parties,
@@ -1239,9 +1250,12 @@ the message may be their cancellation (Paykit spec 8.1). The same holds while th
 cancellation or `allowance_end` is stored locally because it couldn't be processed yet, until
 the SDK keeps its stop, and while a stored message of theirs can't be read. The call answers
 `NotNowReason::ReadAgain` (`read_again`, `RetryLater` in the bindings) and opens no attempt.
-Ask the user nothing: call `receive`, then make the payment again. `resume_payments` likewise
-repeats no payment to them meanwhile, also none the user started, and reports it `Uncertain`.
-Payments to others go on, and so does a payment the user starts.
+Ask the user nothing: call `receive`, then make the payment again. What the user starts isn't
+held back. A payment for a request or a Billing Period first judges what its own look-up of
+the payee allows, and is refused as `Cancelled` if that shows their cancellation. The next
+`receive` reports what it read. Any other payment and an acceptance go on as if nothing
+waited. `resume_payments` likewise repeats no payment to them meanwhile, also none the user
+started, and reports it `Uncertain`. Payments to others go on.
 
 ### Cancelling a subscription
 

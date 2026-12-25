@@ -5969,7 +5969,7 @@ async fn test_blocked_list_waits_under_a_renewal_paykit_refuses() {
 
 /// Renew `signer`'s app `name`, `app`, to `scopes`, `after_ms` from now, and take it, then
 /// the scope keys its signer stores for the new certificate, with the receives after.
-async fn renew_with_keys(
+pub(crate) async fn renew_with_keys(
     w: &World,
     signer: &pubky_dispatch_client::testing::TestSigner,
     name: &str,

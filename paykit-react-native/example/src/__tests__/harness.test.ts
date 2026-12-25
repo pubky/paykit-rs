@@ -212,6 +212,7 @@ describe('example smoke steps', () => {
       'method_answers',
       'outside_text',
       'redaction',
+      'conversions',
     ]);
   });
 });
