@@ -1081,6 +1081,7 @@ pub(crate) struct Pricing<'a> {
     /// The request paid; `None` for a payment without a request, which pays its own amount.
     request: Option<RequestRef>,
     period: Option<PeriodRef>,
+    paid_for: PaidFor,
     rates: Rates<'a>,
     by: Initiator,
     under_allowance: bool,
@@ -1102,6 +1103,7 @@ impl<'a> Pricing<'a> {
             requested: amount,
             request: None,
             period: None,
+            paid_for: PaidFor::Unrequested,
             rates: Rates::None,
             by: Initiator::User,
             under_allowance: false,
@@ -1109,31 +1111,27 @@ impl<'a> Pricing<'a> {
         }
     }
 
-    /// What the payment is for.
-    fn paid_for(&self) -> PaidFor {
-        match (self.request, self.period) {
-            (None, _) => PaidFor::Unrequested,
-            (Some(_), None) => PaidFor::Request,
-            (Some(_), Some(_)) => PaidFor::BillingPeriod,
-        }
-    }
-
     pub(crate) fn of_request(
-        requested: &'a PaymentAmount,
+        body: &'a PaymentRequest,
         request: RequestRef,
         period: Option<PeriodRef>,
-        conversion: Option<&'a paykit_lib::bodies::Conversion>,
         by: Initiator,
     ) -> Self {
+        let conversion = body.conversion.as_ref();
         let rates = match conversion::fixed_rates(conversion) {
             Some(rates) => Rates::Fixed(rates),
             None if conversion.is_some() => Rates::Period(Vec::new()),
             None => Rates::None,
         };
         Self {
-            requested,
+            requested: &body.amount,
             request: Some(request),
             period,
+            paid_for: if body.is_recurring() {
+                PaidFor::BillingPeriod
+            } else {
+                PaidFor::Request
+            },
             rates,
             by,
             under_allowance: false,
@@ -3467,8 +3465,7 @@ impl Paykit {
         }
         // The amount to each endpoint, by the request's fixed rates under conversion terms
         // (Paykit spec 7.2 step 1); a one-time request has no period details to price it.
-        let pricing =
-            Pricing::of_request(&body.amount, *request, None, body.conversion.as_ref(), by);
+        let pricing = Pricing::of_request(&body, *request, None, by);
         let pricing = if allowance.is_some() {
             pricing.under_allowance()
         } else {
@@ -6497,10 +6494,9 @@ impl Paykit {
         // differ, so the payee isn't asked. A list used up is asked again whatever the method
         // pays of it (Paykit spec 8.4, "No usable list").
         let unsupported_only = offered && !outdated && !used_up;
-        // A list still in use with no endpoint the payment may use isn't missing, expired or
-        // used up: a newer one needn't differ, so the payee isn't asked, unless another list
-        // is used up.
-        let unusable = live && !offered && !used_up;
+        // A live list lacking a permitted endpoint gives no reason to ask again unless
+        // another app's list has expired, predates a provider loss or is used up.
+        let unusable = live && !offered && !outdated && !used_up;
         // A paused list is neither missing, expired nor used up (Paykit spec 8.4): the payment
         // waits for the user's confirmation of it, naming its record, and no app whose list
         // is paused is asked for a newer one, since the upload may hold one. An app whose
@@ -6596,7 +6592,7 @@ impl Paykit {
                 choice.endpoint_id.clone(),
                 choice.payload.clone(),
                 choice.source()?,
-                pricing.paid_for(),
+                pricing.paid_for,
             ));
         }
         let selection = self
@@ -11142,8 +11138,10 @@ impl Paykit {
         self.keep_divergence_at(&records).await
     }
 
-    /// [`Paykit::keep_divergence`], of `records`.
+    /// [`Paykit::keep_divergence`], of `records`, one that the client has reported and no
+    /// receive has taken yet included ([`Paykit::take_waiting_reports`]).
     async fn keep_divergence_at(&mut self, records: &[[u8; 32]]) -> Result<()> {
+        on_heap(|| self.take_waiting_reports(records)).await?;
         for record in records {
             on_heap(|| self.pause_at(record)).await?;
         }
@@ -11291,7 +11289,7 @@ impl Paykit {
     /// Whether the identity has lost a provider: an upload can then conflict with a record and
     /// leave its version as it is, so only a read shows it divergent (Paykit spec 6, Divergent
     /// records; Dispatch spec 12.6).
-    fn lost_a_provider(&self) -> bool {
+    pub(crate) fn lost_a_provider(&self) -> bool {
         self.app.own_identity().body().recovery_from.is_some()
     }
 
@@ -13986,16 +13984,14 @@ mod tests {
 
     #[test]
     fn test_pricing_period_without_rates_keeps_the_requested_asset_constraint() {
-        let requested = PaymentAmount {
-            value: paykit_lib::Decimal::new("1.001").unwrap(),
-            asset: paykit_lib::Asset::new("usd").unwrap(),
-        };
+        let mut body =
+            crate::periods::tests::monthly(Some(serde_json::json!({ "type": "per_period" })));
+        body.amount.value = paykit_lib::Decimal::new("1.001").unwrap();
         let request = RequestRef {
             payee: [1; 32],
             request_hash: [2; 32],
         };
-        let terms = paykit_lib::bodies::Conversion::PerPeriod;
-        let pricing = Pricing::of_request(&requested, request, None, Some(&terms), Initiator::User);
+        let pricing = Pricing::of_request(&body, request, None, Initiator::User);
         let rail = crate::rail::FakeRail::new();
         let own = PaymentEndpointIdentifier::new("usd-ach-account").unwrap();
         let other = PaymentEndpointIdentifier::new("btc-lightning-bolt11").unwrap();
@@ -14007,7 +14003,8 @@ mod tests {
             pricing.price(&rail, &other, |_| true).0,
             Priced::Unusable(_)
         ));
-        let plain = Pricing::of_request(&requested, request, None, None, Initiator::User);
+        body.conversion = None;
+        let plain = Pricing::of_request(&body, request, None, Initiator::User);
         assert!(matches!(
             plain.price(&rail, &other, |_| true).0,
             Priced::ByHand(_)

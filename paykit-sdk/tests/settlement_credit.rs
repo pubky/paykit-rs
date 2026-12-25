@@ -1550,6 +1550,13 @@ async fn test_restored_receipt_delivery_after_a_recovered_request_was_cancelled(
 }
 
 #[tokio::test]
+async fn test_restored_receipt_matches_the_current_write_of_its_unanswered_batch() -> TestResult {
+    // The shop's write proves it issued the receipt. Another copy may have finished
+    // delivery since the backup (Paykit spec 7.2, "What a restore loses").
+    receipt_after_recovery(ReceiptHistory::CurrentWrite).await
+}
+
+#[tokio::test]
 async fn test_restored_receipt_waits_when_its_original_application_was_unavailable() -> TestResult {
     receipt_after_recovery(ReceiptHistory::Unavailable).await
 }
@@ -1567,6 +1574,7 @@ async fn test_restored_receipt_after_the_writers_removal_cutoff_is_held() -> Tes
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReceiptHistory {
     Original,
+    CurrentWrite,
     Unavailable,
     AtRemoval,
     AfterRemoval,
@@ -1577,20 +1585,14 @@ async fn receipt_after_recovery(history: ReceiptHistory) -> TestResult {
         let Some(world) = World::start(backend)? else {
             continue;
         };
-        let result = Box::pin(restored_receipt_delivery_after_cancellation(
-            &world, history,
-        ))
-        .await;
+        let result = Box::pin(restored_receipt_delivery(&world, history)).await;
         world.close().await?;
         result?;
     }
     Ok(())
 }
 
-async fn restored_receipt_delivery_after_cancellation(
-    world: &World,
-    history: ReceiptHistory,
-) -> TestResult {
+async fn restored_receipt_delivery(world: &World, history: ReceiptHistory) -> TestResult {
     use paykit_lib::records::{ActivityRecord, ActivitySide};
     use paykit_sdk::NoticeKind;
 
@@ -1614,7 +1616,10 @@ async fn restored_receipt_delivery_after_cancellation(
     .await?;
     let shop_id = seller_wallets.seller_wallet.app_id();
     world.lose_answer("POST", "/ops");
-    if history == ReceiptHistory::Unavailable {
+    if matches!(
+        history,
+        ReceiptHistory::CurrentWrite | ReceiptHistory::Unavailable
+    ) {
         world.unreachable(
             "GET",
             &format!("/records/{}", pubky_dispatch_core::enc::b64(&key)),
@@ -1696,29 +1701,33 @@ async fn restored_receipt_delivery_after_cancellation(
         );
         return Ok(());
     }
-    Box::pin(declare_shop_loss(world, Box::new(signer))).await?;
-    Box::pin(follow_recovered_shop(&mut peer)).await?;
-    peer.cancel_sent_request(&key, None).await?;
-    let successor = peer
-        .app()
-        .shared_record(&key)
-        .await?
-        .ok_or("missing cancellation")?;
-    assert!(successor.authenticated && successor.version.generation > first.version.generation);
-    assert_eq!(successor.writer, peer.app_id());
-    let current = ActivityRecord::read(
-        successor.content.value().ok_or("unreadable cancellation")?,
-        &peer.identity(),
-        ActivitySide::Payee,
-    )?;
-    assert!(current.cancellation.is_some());
-    assert_eq!(
-        current
-            .receipt
-            .ok_or("cancellation lost the receipt")?
-            .hash(),
-        original.hash
-    );
+    if history == ReceiptHistory::CurrentWrite {
+        assert_eq!(first.writer, shop_id);
+    } else {
+        Box::pin(declare_shop_loss(world, Box::new(signer))).await?;
+        Box::pin(follow_recovered_shop(&mut peer)).await?;
+        peer.cancel_sent_request(&key, None).await?;
+        let successor = peer
+            .app()
+            .shared_record(&key)
+            .await?
+            .ok_or("missing cancellation")?;
+        assert!(successor.authenticated && successor.version.generation > first.version.generation);
+        assert_eq!(successor.writer, peer.app_id());
+        let current = ActivityRecord::read(
+            successor.content.value().ok_or("unreadable cancellation")?,
+            &peer.identity(),
+            ActivitySide::Payee,
+        )?;
+        assert!(current.cancellation.is_some());
+        assert_eq!(
+            current
+                .receipt
+                .ok_or("cancellation lost the receipt")?
+                .hash(),
+            original.hash
+        );
+    }
     let store = Arc::new(MemoryStore::new());
     let mut restored = Box::pin(Paykit::restore(
         world.app_env(store.clone()),
@@ -1728,7 +1737,16 @@ async fn restored_receipt_delivery_after_cancellation(
         Arc::new(TestTimer),
     ))
     .await?;
-    Box::pin(follow_recovered_shop(&mut restored)).await?;
+    if history == ReceiptHistory::CurrentWrite {
+        let markers = restored.app().protocol_scan("paykit", b"ir/").await?;
+        let [(_, id)] = markers.as_slice() else {
+            return Err("expected the unanswered original marker".into());
+        };
+        assert_eq!(id.as_slice(), kept);
+        restored.receive(None).await?;
+    } else {
+        Box::pin(follow_recovered_shop(&mut restored)).await?;
+    }
     let unresolved: Vec<_> = restored
         .notices()
         .await?

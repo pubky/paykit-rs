@@ -617,10 +617,12 @@ async fn test_allowance_seen_divergent_at_the_handoff_stays_paused_once_its_view
 async fn test_allowance_after_loss_divergence_first_shown_by_the_plan_stops_the_payment() {
     // An upload conflicts with the ledger, or with the Allowance's record, and leaves its
     // version as it is: the read that plans the payment is the first to show it. No attempt
-    // is written, whose reservation would write over the ledger, and the record is paused for
-    // the user: also once a newer write has cleared its view before the next receive, and
-    // over a restart (Paykit spec 6, Divergent records; 8.3).
-    for of_ledger in [true, false] {
+    // is written, whose reservation would write over the ledger. Another view then shows it no
+    // longer divergent, before a receive has taken the client's report of it, and over a
+    // restart or not: the next payment pauses the record for the user before it reads anything
+    // (Paykit spec 6, Divergent records; 8.3).
+    for (of_ledger, restarted) in [(true, true), (true, false), (false, true), (false, false)] {
+        let of = format!("ledger {of_ledger}, restarted {restarted}");
         let disk = store();
         let grant = Box::pin(first_grant_in(disk.clone(), terms())).await;
         let (w, mut payer, mut shop, key) = grant;
@@ -645,27 +647,29 @@ async fn test_allowance_after_loss_divergence_first_shown_by_the_plan_stops_the_
                 refusal,
                 Refusal::HeldForUser(HeldForUserReason::AllowanceExecutionHeld(_))
             ),
-            "ledger {of_ledger}: {refusal:?}"
+            "{of}: {refusal:?}"
         );
 
-        let app_id = payer.app_id();
-        drop(payer);
-        let loaded = w.load_on_clock(&w.alice, disk.clone(), app_id, Arc::clone(&w.clock));
-        let mut payer = Box::pin(loaded).await;
         crate::divergent::set_divergent(&disk, &payer, &record, false);
-        assert!(
-            crate::divergent::shown_paused(&payer, &record).await,
-            "ledger {of_ledger}"
-        );
+        if restarted {
+            let app_id = payer.app_id();
+            drop(payer);
+            let loaded = w.load_on_clock(&w.alice, disk.clone(), app_id, Arc::clone(&w.clock));
+            payer = Box::pin(loaded).await;
+        }
         let paid = Box::pin(payer.pay_under_allowance(&request, &key)).await;
         assert_eq!(
             refusal_of(paid.outcome),
             Refusal::HeldForUser(HeldForUserReason::HeldFromAutomatic),
-            "ledger {of_ledger}"
+            "{of}"
         );
-        assert_eq!(w.rail.all_pay_calls().len(), calls, "ledger {of_ledger}");
+        assert!(
+            crate::divergent::shown_paused(&payer, &record).await,
+            "{of}"
+        );
+        assert_eq!(w.rail.all_pay_calls().len(), calls, "{of}");
         let made = payer.payments().await.unwrap().len();
-        assert_eq!(made, attempts, "ledger {of_ledger}");
+        assert_eq!(made, attempts, "{of}");
     }
 }
 
