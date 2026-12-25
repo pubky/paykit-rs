@@ -355,6 +355,15 @@ impl PaykitProtocol {
         });
     }
 
+    /// Keep the bound of the `missed` items' hold in the continuity copy, as the app keeps it
+    /// (`mh`): every write of it is told here ([`crate::loss::Continuity::missed_bound_ms`]).
+    pub(crate) fn keep_missed_bound(&self, missed_bound_ms: u64) {
+        self.update_continuity(|kept| crate::loss::Continuity {
+            missed_bound_ms,
+            ..kept
+        });
+    }
+
     fn continuity(&self) -> crate::loss::Continuity {
         *self
             .continuity
@@ -3181,15 +3190,19 @@ impl Protocol for PaykitProtocol {
     /// hands `u64::MAX` there when no end is known: for a gap the cursor the service holds
     /// shows ahead (Dispatch spec 8.3 "Ahead"), and for a call it kept owed without one. That
     /// is no time: the item sets the hold's end as not known (`mu`), which holds every open
-    /// request, and leaves the bound an earlier item set in place, since this step can't
-    /// read it; the receive bounds the hold once its read completes, by the service time it
-    /// verified then (`Paykit::bound_holds`). The confirmations of an earlier hold go
-    /// in the same commit, so none releases the new one. The copy of the shared records counts as not listed from the item on (`ml`,
-    /// Paykit spec 8.1, "Records not listed yet"), until Paykit's own listing at the end of
-    /// the receive (`Paykit::list_records`): the client lists them right after the item,
-    /// inside its read, but Paykit judges the copy listed only from a listing of its own,
-    /// so what the app decides between the item and that listing decides nothing from an
-    /// absence. A mark of its own, not `nl`, which the same read's end would clear.
+    /// request, and leaves the bound an earlier item set in place; the receive bounds the hold
+    /// once its read completes, by the service time it verified then
+    /// (`Paykit::bound_holds`). No item lowers the bound of an earlier one, which the
+    /// continuity copy holds. The confirmations of an earlier hold go in the same commit, so
+    /// none releases the new one.
+    ///
+    /// The copy of the shared records counts as not listed from the item on (`ml`, Paykit spec
+    /// 8.1, "Records not listed yet"), until Paykit's own listing at the end of the receive
+    /// (`Paykit::list_records`): the client lists them right after the item, inside its read,
+    /// but Paykit judges the copy listed only from a listing of its own, so what the app
+    /// decides between the item and that listing decides nothing from an absence. A mark of
+    /// its own, not `nl`, which the same read's end would clear.
+    ///
     /// Every Allowance on the consent list is held too, to be confirmed again as after a
     /// restore (Paykit spec 8.3; `mc`, which `Paykit::confirm_consents_again` turns into each
     /// entry's mark after the receive): an end may be among the deleted entries.
@@ -3199,9 +3212,15 @@ impl Protocol for PaykitProtocol {
         let hold = if missed.accepted_until_ms == u64::MAX {
             local_write(key::MISSED_END_UNKNOWN, &true)?
         } else {
+            // An earlier item's later bound stays: its entries reach past this item's.
+            let bound = self
+                .continuity()
+                .missed_bound_ms
+                .max(missed.accepted_until_ms);
+            self.keep_missed_bound(bound);
             local_write(
                 key::MISSED_HOLD,
-                &crate::hold::MissedHold::bounded_by(missed.accepted_until_ms),
+                &crate::hold::MissedHold::bounded_by(bound),
             )?
         };
         Ok(vec![
