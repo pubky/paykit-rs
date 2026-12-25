@@ -231,6 +231,13 @@ async fn contacts_restore_goes_by_the_renewed_scopes(world: &World, granted: boo
     let _ = DeviceStore::open(restored_dir.path());
     let restored = restored_host.restore(app_id, backup).await?;
     if granted {
+        // The first read ends with the renewal it takes: the host tries again.
+        let refused = restored.keep_peer(peer.into()).await;
+        let (category, failure) = refused.err().and_then(categorized).ok_or("not refused")?;
+        assert_eq!(
+            (category, failure.code().as_str()),
+            ("retry_later", "client_not_now")
+        );
         restored.keep_peer(peer.into()).await?;
         assert!(restored.admits(peer.into()).await?);
     }

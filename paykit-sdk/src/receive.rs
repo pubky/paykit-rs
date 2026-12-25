@@ -4879,8 +4879,10 @@ impl Paykit {
     /// # Errors
     ///
     /// [`crate::Refusal::ScopeMissing`] without `paykit_manage_contacts`, asked after a
-    /// restore's first read, with nothing sent and the copy as it was (Paykit spec 3.1).
-    /// The client's errors but a kept batch. On an answer that shows the
+    /// restore's first read, with nothing sent and the copy as it was (Paykit spec 3.1). The
+    /// block counts from the call on, during that read too, only under a certificate that holds
+    /// the scope already; without it the read comes first, and its failure is the call's, with
+    /// nothing marked. The client's errors but a kept batch. On an answer that shows the
     /// block was neither applied nor kept, such as the Dispatch's refusal for good, the copy
     /// is then as it was; on any other, such as a store failure or an alarm,
     /// whose fate is unknown, the block stays counted and is written again at a later
@@ -4897,6 +4899,13 @@ impl Paykit {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
         self.refresh_own()?;
+        // Without the scope nothing may count before a restore's first read, which may bring
+        // the scope: a mark would have that read drop the messages of a sender the user may
+        // not block here, and would stay if the read fails.
+        if self.require_manage_contacts().is_err() {
+            Box::pin(self.first_read_before_writing()).await?;
+            self.refresh_own()?;
+        }
         self.list_own(pubky, true).await
     }
 
@@ -5068,11 +5077,7 @@ impl Paykit {
     /// back as they were; any other leaves the block counted, to be written again
     /// ([`Paykit::send_own_blocks_again`]).
     async fn block_own(&mut self, pubky: &[u8; 32]) -> crate::error::Result<()> {
-        // Known already without a read, a missing scope marks nothing. A restore's first read may
-        // renew the certificate, so [`Paykit::deny_at_dispatch`] asks after it.
-        if !self.first_read_pending() {
-            self.require_manage_contacts()?;
-        }
+        self.require_manage_contacts()?;
         let mark = key::own_block(pubky);
         let held = self.local_get::<OwnBlockMark>(&mark).await?;
         let copy = self.local_get::<Vec<[u8; 32]>>(key::DENIED).await?;
@@ -5087,7 +5092,10 @@ impl Paykit {
         self.copy_denied(&mut tx, pubky, true).await?;
         self.local_commit(tx).await?;
         // The user's block counts before receiving can recover any old replies. Only the
-        // client's read runs here; the SDK's outgoing recovery follows the block below.
+        // client's read runs here; the SDK's outgoing recovery follows the block below. The
+        // read may take a renewal without the scope, and the block is then taken back. What it
+        // dropped of the sender until then comes back only by a re-send, as after any unblock
+        // (Paykit spec 8.1).
         // The first read and the passes after it share one answer of the method per proof,
         // as in a receive.
         let _answers = self.begin_read_answers();
