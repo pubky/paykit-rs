@@ -1,6 +1,6 @@
 //! Outgoing writes and messages wait for a restore's first read (Dispatch spec 12.4).
 
-use pubky_dispatch_client::app::{AppError, Delivery, KeptBatchesLeft, OpBatch, Refusal};
+use pubky_dispatch_client::app::{App, AppError, Delivery, KeptBatchesLeft, OpBatch, Refusal};
 use pubky_dispatch_client::client::Submitted;
 
 use crate::error::{PaykitError, Result};
@@ -90,6 +90,21 @@ impl Paykit {
         Box::pin(self.first_read_before_writing()).await
     }
 
+    /// The Dispatch client, to change the identity's contacts with for Paykit, such as with
+    /// [`App::keep_peer`]: after the first read a restore owes
+    /// ([`Paykit::read_first_after_restore`]), which may renew the certificate, and only under
+    /// `paykit_manage_contacts`, the scope that allows it (Paykit spec 3.1). [`Paykit::block`]
+    /// and [`Paykit::unblock`] ask for the scope themselves.
+    ///
+    /// # Errors
+    ///
+    /// As [`Paykit::read_first_after_restore`]; [`crate::Refusal::ScopeMissing`].
+    pub async fn manage_contacts(&mut self) -> Result<&mut App> {
+        self.read_first_after_restore().await?;
+        self.require_manage_contacts()?;
+        Ok(&mut self.app)
+    }
+
     /// The records of `collection`, of whichever protocol the app runs, as of the last read of
     /// the feed this instance completed, with this app's later writes: `None` until such a read
     /// covered them all, those another own app uploaded after a provider loss included
@@ -116,7 +131,7 @@ impl Paykit {
         self.make_first_read().await?;
         self.require_first_read()?;
         // A host can read through the App, or reload between its commit and Paykit's.
-        if self.certificate_refused().is_none() && Box::pin(self.take_restore_verdict()).await? {
+        if Box::pin(self.take_restore_verdict()).await? {
             Box::pin(self.refresh_lists_when_due()).await?;
         }
         Ok(())
@@ -264,12 +279,14 @@ impl Paykit {
         Ok(())
     }
 
-    pub(crate) async fn deny_at_dispatch(
-        &mut self,
-        pubky: &[u8; 32],
-    ) -> std::result::Result<(), AppError> {
+    /// Write `pubky` to the identity's deny list. Every block of Paykit goes here, so the scope
+    /// is asked here, of the certificate the app runs under now: a restore's first read may
+    /// have renewed it since the user asked, and so may any read since a block that is written
+    /// again (Paykit spec 3.1).
+    pub(crate) async fn deny_at_dispatch(&mut self, pubky: &[u8; 32]) -> Result<()> {
         self.require_first_read()?;
-        Box::pin(self.app.deny(pubky)).await
+        self.require_manage_contacts()?;
+        Ok(Box::pin(self.app.deny(pubky)).await?)
     }
 
     pub(crate) async fn undeny_at_dispatch(

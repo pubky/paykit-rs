@@ -257,14 +257,28 @@ async fn commit_and_record(world: &World) -> TestResult {
         Err(WalletError::InvalidInput { .. })
     ));
     assert!(wallet.swap_records().await?.records.is_empty());
-    // Nor is a quote signed further ahead than the clock tolerance committed to.
-    let ahead = crate::tests::swap::record(&wallet, provider, owner, now_ms + 360_000).await?;
-    assert!(matches!(
-        wallet
-            .swap_commit(pubky_id(&provider), commit_body(), ahead, None)
-            .await,
-        Err(WalletError::InvalidInput { .. })
-    ));
+    // Nor is a quote the wallet wouldn't take committed to: one signed further ahead than the
+    // clock tolerance, however soon it ends, one that has ended or lasts more than 300 seconds,
+    // and one out of its bounds.
+    let (now_s, ahead_s) = (now_ms / 1000, now_ms / 1000 + 360);
+    for (created_s, valid_until_s, fund_within_s) in [
+        (ahead_s, ahead_s + 300, 600),
+        (ahead_s, ahead_s + 60, 600),
+        (now_s - 60, now_s, 600),
+        (now_s, now_s + 301, 600),
+        (now_s, now_s + 300, 144 * 600 + 1),
+    ] {
+        let mut quote = quote_body(QID, valid_until_s);
+        quote["fund_within_secs"] = json!(fund_within_s);
+        let other = record_with(&wallet, provider, owner, created_s * 1000, quote).await?;
+        let committed = wallet.swap_commit(pubky_id(&provider), commit_body(), other, None);
+        let refused = committed.await;
+        assert!(
+            matches!(refused, Err(WalletError::InvalidInput { .. })),
+            "{refused:?}"
+        );
+    }
+    assert!(wallet.swap_records().await?.records.is_empty());
     // A record before its commit holds nothing that follows it, and when its quote was checked.
     for (member, value) in [
         ("funding_started", json!(true)),

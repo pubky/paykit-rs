@@ -15,14 +15,14 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use paykit_lib::derive::request_obligation_blinded;
-use paykit_lib::scopes::acts_as_payee;
+use paykit_lib::scopes::{acts_as_payee, MANAGE_CONTACTS};
 use paykit_lib::Label;
 use pubky_dispatch_client::app::{
     App, AppBackup, AppConfig, AppEnv, AppError, AppEvent, HeldCursor, IdentityRefresh,
     JoinRequest, ProtocolSet, ReceiveReport,
 };
 use pubky_dispatch_client::clock::Clock;
-use pubky_dispatch_core::records::{AppCert, AppRecordBody, Approval, IdentityDoc, IDENTITY_PATH};
+use pubky_dispatch_core::records::{AppRecordBody, Approval, IdentityDoc, IDENTITY_PATH};
 use pubky_dispatch_core::scopes::owns_root;
 
 use crate::error::{Refusal, Result};
@@ -603,10 +603,6 @@ pub struct ReceiveSummary {
     /// A recovery ask waits because its sender certificate lacks `paykit_contacts`.
     /// The host can offer to request the scope from the signer.
     pub resend_refused: Option<Refusal>,
-    /// The app's certificate fails Paykit's checks, as [`Paykit::certificate_refused`]
-    /// gives it: the read went on, holding Paykit's entries unprocessed, and none of the
-    /// Paykit steps after it ran.
-    pub certificate_refused: Option<Refusal>,
     /// The wallet's required listing under a new certificate or after a missed feed is
     /// incomplete. The reason indicates when to call `receive` again to continue a
     /// bounded listing or why it failed. Read-only activity views wait for completion.
@@ -931,13 +927,6 @@ impl std::fmt::Debug for Paykit {
     }
 }
 
-/// The app's own certificate by Paykit's rule (Paykit spec 3.2, Paykit wire 3.1): no scope or
-/// permission its Paykit scopes require is missing.
-pub(crate) fn check_own_certificate(cert: &AppCert) -> Result<()> {
-    paykit_lib::scopes::check_own_certificate(cert)
-        .map_err(|error| Refusal::CertificateRefused(error.to_string()).into())
-}
-
 impl Paykit {
     fn protocols<F>(
         rail: &Arc<dyn Rail>,
@@ -1075,8 +1064,8 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// Before anything is written: [`Refusal::CertificateRefused`] for a certificate Paykit
-    /// refuses; `Validation` for an `orphan_after_s` below the rail's floor
+    /// Before anything is written: the client's `Certificate` refusal for a certificate Paykit
+    /// refuses (Paykit wire 3.1); `Validation` for an `orphan_after_s` below the rail's floor
     /// ([`orphan_floor_s`]); the client's `Usage` refusal for a capabilities list
     /// ([`crate::Rail::endpoint_identifiers`]) the app's record can't carry. Otherwise the
     /// client's join errors, as [`pubky_dispatch_client::app::App::join`] gives them. The
@@ -1126,10 +1115,10 @@ impl Paykit {
         Box::pin(async move {
             check_orphan_window(&config, rail.as_ref())?;
             let (protocol, protocols) = Self::protocols(&rail, &config, register)?;
-            // The certificate passes Paykit's checks before the client writes anything: the
-            // client's join reads the approval with this same function, on these same inputs,
-            // before its first commit, so this is the certificate it would keep. An approval
-            // that doesn't read is left to the client's join, which refuses it, writing nothing.
+            // The client's join reads the approval with this same function, on these same
+            // inputs, before its first commit, so this is the certificate it would keep. An
+            // approval that doesn't read, or whose certificate a protocol refuses, is left to
+            // the client's join, which refuses it, writing nothing.
             let mut snapshot = None;
             if let Ok(approved) = Approval::read(
                 &request.approval,
@@ -1146,7 +1135,6 @@ impl Paykit {
                         .is_some_and(|owner| owner.has_keys(scope))
                 },
             ) {
-                check_own_certificate(&approved.cert)?;
                 // The record the client's join signs, with the capabilities the update below
                 // adds: a list it can't carry refuses the join here, before anything is
                 // written. Its `accepts` is the client's: each registered protocol's kinds for
@@ -1205,9 +1193,7 @@ impl Paykit {
     }
 
     /// Load a Paykit App from the store alone: nothing is sent. Payments a crash left in the
-    /// journal resume at [`Paykit::resume_payments`]. A stored certificate Paykit refuses,
-    /// a renewal the Dispatch took, still loads: the app reads its feed, to take a renewal
-    /// that passes, and takes no Paykit action meanwhile ([`Paykit::certificate_refused`]).
+    /// journal resume at [`Paykit::resume_payments`].
     ///
     /// This convenience constructor registers only Paykit. Use [`Paykit::load_with_protocols`]
     /// for an app joined with other protocols (Paykit spec 3.2).
@@ -1378,12 +1364,10 @@ impl Paykit {
         // A change the client held aside at this load is told before anything can sign.
         on_heap(|| self.settle_held_change_at_open()).await;
         // A crash between the restore's commit and clock clamp leaves the clamp for the
-        // next load. Nothing is written under a certificate Paykit refuses.
-        if self.certificate_refused().is_none() {
-            self.bound_restored_cursor_time().await?;
-            on_heap(|| self.recover_original_approvals()).await?;
-            on_heap(|| self.take_restore_verdict()).await?;
-        }
+        // next load.
+        self.bound_restored_cursor_time().await?;
+        on_heap(|| self.recover_original_approvals()).await?;
+        on_heap(|| self.take_restore_verdict()).await?;
         // Records are unlisted here until the next list read (`hold::side_unlisted`).
         Ok(self)
     }
@@ -1407,10 +1391,10 @@ impl Paykit {
     ///
     /// [`crate::PaykitError::Lib`] `Validation` for an `orphan_after_s` below the rail's floor
     /// ([`orphan_floor_s`]), before anything is written. The client's errors, all before
-    /// anything is written but a store failure: `InvalidData` for a backup whose certificate
-    /// Paykit refuses (Paykit wire 3.1), one without Paykit's layer or one another protocol
-    /// made, or a journal with a malformed entry or two open entries for one obligation that
-    /// no earlier restore left; for a restore in place, state of the installation's it keeps
+    /// anything is written but a store failure: its `Certificate` refusal for a backup whose
+    /// certificate Paykit refuses (Paykit wire 3.1); `InvalidData` for one without Paykit's
+    /// layer or one another protocol made, or a journal with a malformed entry or two open
+    /// entries for one obligation that no earlier restore left; for a restore in place, state of the installation's it keeps
     /// that doesn't verify, where a restore into an empty store, which reads none of it, is
     /// the way to recover; Paykit state of another version, such as an earlier development
     /// build or release candidate wrote, in the backup (restore from a backup this version
@@ -1581,8 +1565,8 @@ impl Paykit {
     /// (`AppEvent::BackupRefused`) or a journal Paykit's layer refuses; a store failure.
     pub async fn backup(&mut self) -> Result<PaykitBackup> {
         // A divergence of the block floor the client holds or reported goes into the backup
-        // as the hold (`crate::floor`), whatever the receive that met it got to, under a
-        // refused certificate too: it is this app's own state.
+        // as the hold (`crate::floor`), whatever the receive that met it got to: it is this
+        // app's own state.
         on_heap(|| self.keep_held_floor()).await?;
         let taken_service_ms = self.app.highest_service_time();
         self.protocol
@@ -1619,19 +1603,18 @@ impl Paykit {
         &self.app
     }
 
-    /// The client's app, mutable, for what Paykit doesn't wrap, such as contacts and invite
-    /// codes. Calls made through it bypass Paykit's gates, such as the refusal of every
-    /// Paykit action under a certificate Paykit refuses ([`Paykit::certificate_refused`]):
-    /// a host that flushes the client's outbox itself sends what is queued in it. After a
+    /// The client's app, mutable, for what Paykit doesn't wrap, such as invite codes; to change
+    /// contacts, [`Paykit::manage_contacts`] gives it. Calls made through it bypass Paykit's
+    /// gates: a host that flushes the client's outbox itself sends what is queued in it. After a
     /// restore, the host must run [`Paykit::receive`], or [`Paykit::read_first_after_restore`],
     /// before such calls, and [`Paykit::refuse_removed`] before each one; Paykit's outgoing
-    /// methods do both themselves (Dispatch spec 12.2, 12.4). Calls through it bypass
-    /// Paykit's gates, the telling of a held endpoint change and the decisions on messages
-    /// held at a restore included: sign or clear Paykit's member, and release or withdraw
-    /// Paykit's held messages, only through Paykit. A host holds a counterparty
-    /// (`hold_queued`), not one of Paykit's messages (`hold_message`): a host's hold of one
-    /// of Paykit's messages does not keep it queued in every case. The host guide section
-    /// "Messages held at restore" gives the rule (Paykit spec 7.2, 8.1).
+    /// methods do both themselves (Dispatch spec 12.2, 12.4). Calls through it bypass Paykit's
+    /// gates, the telling of a held endpoint change and the decisions on messages held at a
+    /// restore included: sign or clear Paykit's member, and release or withdraw Paykit's held
+    /// messages, only through Paykit. A host holds a counterparty (`hold_queued`), not one of
+    /// Paykit's messages (`hold_message`): a host's hold of one of Paykit's messages does not keep
+    /// it queued in every case. The host guide section "Messages held at restore" gives the rule
+    /// (Paykit spec 7.2, 8.1).
     pub fn app_mut(&mut self) -> &mut App {
         &mut self.app
     }
@@ -1700,6 +1683,18 @@ impl Paykit {
         }
     }
 
+    /// Refuse a change of the contacts or the deny list in an app without
+    /// `paykit_manage_contacts`, the scope that allows it (Paykit spec 3.1). `lists.manage`
+    /// alone doesn't: the certificate may hold it for another protocol's scope, which
+    /// authorizes nothing in Paykit (Paykit spec 3.2).
+    pub(crate) fn require_manage_contacts(&self) -> Result<()> {
+        if self.holds(MANAGE_CONTACTS) {
+            Ok(())
+        } else {
+            Err(Refusal::ScopeMissing(MANAGE_CONTACTS.into()).into())
+        }
+    }
+
     pub(crate) fn require_payee(&self) -> Result<()> {
         if acts_as_payee(self.app.cert().scopes()) {
             Ok(())
@@ -1708,28 +1703,12 @@ impl Paykit {
         }
     }
 
-    /// The refusal the app's current certificate meets by Paykit's checks (Paykit wire 3.1),
-    /// such as a renewal's the Dispatch took: `Some` while it fails them, read from the stored
-    /// certificate, so it holds across reloads until a certificate that passes replaces it.
-    /// The host shows it to the user: meanwhile the app sends nothing, pays nothing and
-    /// holds the entries it receives, unprocessed.
-    pub fn certificate_refused(&self) -> Option<Refusal> {
-        check_own_certificate(self.app.cert())
-            .err()
-            .and_then(|error| error.refusal().cloned())
-    }
-
-    /// The certificate may have been renewed: the protocol follows it, once it passes
-    /// Paykit's check of an own certificate, as at load (Paykit wire 3.1). A renewed one that
-    /// fails it, which the Dispatch took, is [`Refusal::CertificateRefused`], and the protocol
-    /// keeps the one before. Every call that writes or sends runs this first, so no Paykit
-    /// action is taken under a certificate that fails; the refusal holds as long as the
-    /// stored certificate fails, so it needs no mark of its own.
-    ///
-    /// A removed app takes no action either ([`Paykit::refuse_removed`]).
+    /// The certificate may have been renewed: the protocol follows the one the client took,
+    /// which passed Paykit's check of an own certificate (Paykit wire 3.1). Every call that
+    /// writes or sends runs this first. A removed app takes no action
+    /// ([`Paykit::refuse_removed`]).
     pub(crate) fn refresh_own(&self) -> Result<()> {
         self.refuse_removed()?;
-        check_own_certificate(self.app.cert())?;
         self.protocol
             .set_own(self.app.identity(), self.app.cert().clone());
         self.sync_continuity();
@@ -1875,9 +1854,8 @@ impl Paykit {
     /// **Acknowledging duty events.** Once this call has returned, the host may acknowledge
     /// for Paykit the duty events up to the last one its summary's report shows, with
     /// [`App::ack_events_for`] under `"paykit"`, the name [`PaykitProtocol`] registers,
-    /// whether the call returned early, under a certificate Paykit refuses or an account
-    /// gone, or not: the SDK has kept what it needs of the events about stored entries
-    /// before it returns. The app-wide [`App::ack_events`] acknowledges each event for every
+    /// whether the call returned early, as with an account gone, or not: the SDK has kept what
+    /// it needs of the events about stored entries before it returns. The app-wide [`App::ack_events`] acknowledges each event for every
     /// protocol it is for, so in an app with other protocols the host calls it only once
     /// each of those has handled the event too. The SDK itself acknowledges for Paykit each
     /// event it took, one by one ([`App::ack_event_with`]); the rest wait for the host, such
@@ -2041,7 +2019,7 @@ impl Paykit {
         // Confirm the newest own identity before the restore's first page. A read that
         // cannot be made leaves the first read owed (Dispatch spec 12.4, "The held cursor").
         let first_read = self.first_read_pending();
-        if first_read && self.certificate_refused().is_none() {
+        if first_read {
             // The refresh can take a renewal into the own record.
             let refreshed = self.refresh_own_identity().await;
             // The version just taken may be the one that removes this app: nothing below signs
@@ -2064,17 +2042,15 @@ impl Paykit {
         // This app's unblocks whose batch the client no longer keeps count no more: they go
         // first, so the lists are read again below, before the copy this app judges by is
         // used. The steps never count an unblock: the client's copy decides there.
-        if self.certificate_refused().is_none() {
-            on_heap(|| self.drop_unblocks_not_kept()).await?;
-        }
+        on_heap(|| self.drop_unblocks_not_kept()).await?;
         // The record accepts the kinds this app handles now, extension kinds included
         // (`crate::extensions`), before the feed is read; in a read the first edit of the
         // record makes while its read is owed, or before a restore's first read completes,
         // after the read that reaches the end of the feed, so that read signs no record from
         // the copy held (`crate::own_record`, Dispatch spec 4.2, Paykit spec 4).
-        let accepts_deferred = self.certificate_refused().is_none()
-            && ((for_record_edit && self.own_record_read_owed) || self.first_read_pending());
-        if self.certificate_refused().is_none() && !accepts_deferred {
+        let accepts_deferred =
+            (for_record_edit && self.own_record_read_owed) || self.first_read_pending();
+        if !accepts_deferred {
             on_heap(|| self.align_accepts()).await?;
         }
         // An app holding `paykit_contacts` reads the flagged senders again first, at most every 10
@@ -2082,7 +2058,7 @@ impl Paykit {
         on_heap(|| self.refresh_lists_when_due()).await?;
         // This app's blocks that may not reach the Dispatch otherwise are written again: one
         // whose batch the client neither keeps nor applied, a restored one among them.
-        if self.certificate_refused().is_none() && !first_read {
+        if !first_read {
             on_heap(|| self.send_own_blocks_again()).await?;
         }
         // The records paused before this read, for the summary's new ones.
@@ -2246,11 +2222,6 @@ impl Paykit {
     /// read: a listing this app finishes later in the receive settles the owed listing and
     /// leaves the gap untold until the next read. A read that returned an error gives no
     /// report, and no stored request is judged on it.
-    ///
-    /// Written under a certificate Paykit refuses too, as a deny list gap the client tells
-    /// marks the copy whatever the certificate (`deny_list_gap`): the mark only makes a
-    /// stored request wait for a read of the lists, which itself waits for a certificate
-    /// Paykit takes, and keeping it makes sure the copy isn't trusted once one comes.
     async fn mark_lists_behind_if_untold(&mut self, report: &ReceiveReport) -> Result<()> {
         if crate::receive::reads_lists(self.app.cert().scopes())
             && (report.stopped || self.app.listing_owed().await?)
@@ -2311,19 +2282,6 @@ impl Paykit {
                 ..ReceiveSummary::default()
             });
         }
-        // Under a certificate Paykit refuses, the host still gets the client's report, with
-        // its events and cursor; the Paykit steps below act under the certificate, so none
-        // runs.
-        if let Some(refused) = self.certificate_refused() {
-            let divergent = on_heap(|| self.newly_paused(&paused_before)).await?;
-            return Ok(ReceiveSummary {
-                report,
-                certificate_refused: Some(refused),
-                held_messages: on_heap(|| self.held_messages_now((0, 0))).await,
-                divergent,
-                ..ReceiveSummary::default()
-            });
-        }
         self.refresh_own()?;
         on_heap(|| self.note_service_time()).await?;
         // A recovery notice holds own writes. Return the client's report before upkeep
@@ -2378,7 +2336,7 @@ impl Paykit {
         if upkeep_tried {
             // The `accepts` this receive left for after its read (`Paykit::read_before_effects`),
             // whether deferred for a record edit's read or for a restore's first read.
-            if accepts_deferred && self.certificate_refused().is_none() {
+            if accepts_deferred {
                 on_heap(|| self.align_accepts()).await?;
             }
             // The app record's upkeep: none of the steps below depends on it, so a failure
@@ -2525,7 +2483,6 @@ impl Paykit {
             held_messages: on_heap(|| self.held_messages_now(decided)).await,
             resends: answered.saturating_add(asked).saturating_add(marked),
             resend_refused,
-            certificate_refused: None,
             records_unlisted,
             scope_keys_awaited: keys.is_some() || !key_epochs_awaited.is_empty(),
             key_epochs_awaited,

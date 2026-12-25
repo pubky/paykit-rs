@@ -4133,6 +4133,16 @@ async fn loss_with_an_owed_deny_entry_after(
     w: &World,
     interrupted: bool,
 ) -> (Paykit, Paykit, RequestRef) {
+    let phone = paykit_sdk::AppScopes::new().pay().build().unwrap();
+    loss_with_an_owed_deny_entry_for(w, interrupted, phone).await
+}
+
+/// [`loss_with_an_owed_deny_entry_after`], the phone approved for `phone`.
+async fn loss_with_an_owed_deny_entry_for(
+    w: &World,
+    interrupted: bool,
+    phone: paykit_sdk::RequestedScopes,
+) -> (Paykit, Paykit, RequestRef) {
     let mut wallet = w
         .join(
             &w.alice,
@@ -4144,13 +4154,7 @@ async fn loss_with_an_owed_deny_entry_after(
                 .unwrap(),
         )
         .await;
-    let mut phone = w
-        .join(
-            &w.alice,
-            "phone",
-            paykit_sdk::AppScopes::new().pay().build().unwrap(),
-        )
-        .await;
+    let mut phone = w.join(&w.alice, "phone", phone).await;
     wallet.app_mut().invite(&w.bob_id()).await.unwrap();
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
@@ -4317,6 +4321,28 @@ async fn test_provider_loss_unblock_with_lists_read_alone_raises_the_floor_first
         "{owed:?}"
     );
     assert!(block_floor(&phone).await >= before && before.is_some());
+}
+
+#[tokio::test]
+async fn test_provider_loss_unblock_refused_under_another_protocols_lists_manage() {
+    // The phone holds `lists.manage`, as another protocol's scope brings it, and no
+    // `paykit_manage_contacts`: the client would remove bob's entry at the service instead of
+    // leaving it out of the upload, which Paykit may not ask for (Paykit spec 3.2).
+    use pubky_dispatch_core::scopes::Permission;
+    let w = World::new();
+    let mut scopes = paykit_sdk::AppScopes::new().pay().build().unwrap();
+    assert!(!scopes.permissions.contains(&Permission::ListsManage));
+    scopes.permissions = Permission::ALL.to_vec();
+    let (_wallet, mut phone, _request) = loss_with_an_owed_deny_entry_for(&w, false, scopes).await;
+    let refused = phone.unblock(&w.bob_id()).await.unwrap_err();
+    assert!(
+        matches!(refused.refusal(), Some(Refusal::ScopeMissing(scope))
+            if scope == "paykit_manage_contacts"),
+        "{refused:?}"
+    );
+    assert_lists_step_owes_bob(&w, &phone).await;
+    let (copy, _) = deny_copy(&phone).await;
+    assert!(copy.contains(&w.bob_id()), "{copy:?}");
 }
 
 #[tokio::test]
