@@ -28,7 +28,7 @@ use crate::period_payments::{
 };
 
 /// The row of `attempt`'s entry, by its key and as it stands.
-async fn row(wallet: &Paykit, attempt: &AttemptId) -> (String, Value) {
+pub(crate) async fn row(wallet: &Paykit, attempt: &AttemptId) -> (String, Value) {
     let entry = held_json(wallet, &journal(attempt)).await;
     let obligation = entry["d"]["obligation"].as_str().unwrap();
     let key = format!("jo/{obligation}/{}", attempt.to_text());

@@ -22,6 +22,7 @@ use super::{
 };
 use crate::allowance_executor::ForgetfulStore;
 use crate::common::{draft, over_hold, request_from, store, World, HOUR_MS};
+use crate::journal_rows::row;
 use crate::offline_public::uncertain_with_no_claim;
 
 /// Alice's wallet hands off its payment of a request, which the method leaves pending, and
@@ -131,6 +132,7 @@ async fn refused_until_the_window_is_over(
     }
     assert_eq!(stage_of(wallet, &attempt).await, Stage::Paying);
     assert!(told_uncertain(wallet, attempt).await);
+    assert_eq!(row(wallet, &attempt).await.1, "open");
     w.clock.set_ms(over_ms);
     let unknown = resolve(wallet, &asked.obligation, attempt, Resolution::Unknown).await;
     assert_eq!(unknown.unwrap_err().refusal(), Some(&Refusal::NotFound));
@@ -532,7 +534,8 @@ async fn receipted(w: &World, shop: &mut Paykit, payer: &mut Paykit, request: &R
 /// The wallet is backed up with a payment in flight, which it then sees made, and its proof
 /// sent. After a provider loss it is restored from that backup: no claim and no method tells
 /// of the payment, and the payee's receipt of it, which came at the lost service or comes at
-/// the new one, ends it at the next resume.
+/// the new one, ends it at the next resume. The method may still answer that it was made: the
+/// next resume then takes its proof, and only after that does none read the payment again.
 #[tokio::test]
 async fn test_unclaimed_attempt_restored_is_finished_by_its_receipt() {
     for receipted_before in [true, false] {
@@ -547,6 +550,7 @@ async fn test_unclaimed_attempt_restored_is_finished_by_its_receipt() {
         let attempt = hands_off(&w, &mut wallet, &request).await;
         let backup = wallet.backup().await.unwrap();
         w.rail.settle(&attempt, true);
+        let made = w.rail.payment(attempt).await.unwrap().unwrap();
         wallet.resume_payments().await.unwrap();
         let obligation = wallet.payments().await.unwrap()[0].obligation;
         shop.receive(None).await.unwrap();
@@ -587,6 +591,16 @@ async fn test_unclaimed_attempt_restored_is_finished_by_its_receipt() {
         );
         assert_eq!(stage_of(&wallet, &attempt).await, Stage::Finished);
         assert_eq!(status(&wallet, &request).await, RequestStatus::Paid);
+        assert_eq!(row(&wallet, &attempt).await.1, "open");
+        w.rail.keep_handoff_answer(&attempt, made);
+        let told = wallet.resume_payments().await.unwrap();
+        assert!(
+            told.iter().any(
+                |o| matches!(o, PayOutcome::Paid { attempt_id, .. } if *attempt_id == attempt)
+            ),
+            "{receipted_before}: {told:?}"
+        );
+        assert!(row(&wallet, &attempt).await.1["over"].is_object());
         assert_eq!(executions(&w), 1);
     }
 }
