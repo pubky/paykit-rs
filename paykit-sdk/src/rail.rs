@@ -638,8 +638,9 @@ pub trait Rail: Send + Sync {
     ///   again; it is never refused as unsupported, nor is the payee asked for a newer list.
     /// - Otherwise, a payable candidate that failed the transfer check refuses the payment
     ///   as [`crate::Refusal::Transfer`], the first one's refusal.
-    /// - Otherwise, when the conversion terms left a payable candidate unusable, the payment
-    ///   is refused as [`crate::Refusal::UnsupportedEndpoint`], naming why.
+    /// - Otherwise, when the conversion terms left a payable candidate unusable, or a payment
+    ///   without a request would transfer an asset too long for its proof, the payment is
+    ///   refused as [`crate::Refusal::UnsupportedEndpoint`], naming why.
     /// - Otherwise the method pays none: the payment is refused as
     ///   [`crate::Refusal::UnsupportedEndpoint`].
     ///

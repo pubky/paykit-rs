@@ -10,18 +10,23 @@ use std::sync::{Arc, Mutex};
 
 use paykit_lib::allowances::AllowanceTerms;
 use paykit_lib::bodies::RequestDestination;
+use paykit_lib::collections::Collection;
+use paykit_lib::derive::natural_key;
 use paykit_lib::periods::{AnchoredRule, PeriodRef, Recurrence, Unit};
 use paykit_lib::{AttemptId, PaymentEndpointPayload};
 use paykit_sdk::{
     orphan_floor_s, AppScopes, CommitOutcome, ExecutionMode, ExecutorContext, ExecutorDecision,
     ExecutorPayOptions, PayOptions, PayOutcome, PayeeStatus, PaykitError, Rail, Refusal,
-    RequestDraft, RequestStatus, Stage, StagedAttempt,
+    RequestDraft, RequestStatus, Stage, StagedAttempt, UnrequestedPayment,
 };
-use pubky_dispatch_client::app::UserConfirmed;
+use pubky_dispatch_client::app::{Collection as DispatchCollection, RecordTarget, UserConfirmed};
 use pubky_dispatch_client::clock::Clock;
 use serde_json::{json, Map, Value};
 
-use crate::common::{btc, draft, endpoint, request_from, World, HOUR_MS};
+use crate::common::{
+    btc, draft, endpoint, list_version, request_from, single_use_payload, World, HOUR_MS,
+};
+use crate::request_destination::list_with;
 
 fn allowance_terms(allowed_endpoints: Option<Vec<&str>>) -> AllowanceTerms {
     let allowed = allowed_endpoints
@@ -368,6 +373,250 @@ async fn test_staged_commit_pending_then_fund_staged_attempt_completes_payment()
     let sales = shop.payee_activity().await.unwrap();
     assert_eq!(sales.len(), 1);
     assert_eq!(sales[0].status, PayeeStatus::ProofReceived);
+}
+
+const LIGHTNING: &str = "btc-lightning-bolt12";
+const ONCHAIN: &str = "btc-bitcoin-p2wpkh";
+
+/// A payment of 1 btc without a request to bob's list, to its endpoint `id`.
+fn to_list(w: &World, id: &str) -> UnrequestedPayment {
+    let options = PayOptions::default()
+        .with_endpoint(endpoint(id))
+        .with_orphan_after_s(2 * 86_400);
+    UnrequestedPayment::new(w.bob_id(), btc("1")).with_options(options)
+}
+
+/// The wallet stages a payment to bob's list, to its endpoint `id`. Returns the attempt,
+/// which waits.
+async fn staged_to_list(w: &World, wallet: &mut paykit_sdk::Paykit, id: &str) -> AttemptId {
+    let waiting = wallet
+        .pay_without_request_staged(to_list(w, id), |_staged| async { CommitOutcome::Pending })
+        .await
+        .outcome
+        .unwrap();
+    assert!(matches!(waiting, PayOutcome::Pending { .. }), "{waiting:?}");
+    waiting.attempt_id()
+}
+
+#[tokio::test]
+async fn test_staged_payment_to_a_list_withdrawn_since_ends_failed() {
+    // While a payment to a contact's private list waits for its funding, the contact withdraws
+    // the list, and the wallet has received that, also where it could only hold the withdrawal
+    // aside. The funding, and a resume, end the payment `failed`: nothing is paid (Paykit spec
+    // 7.2 step 1, 8.4).
+    for aside in [false, true] {
+        for by_resume in [false, true] {
+            Box::pin(withdrawn_while_waiting(aside, by_resume)).await;
+        }
+    }
+}
+
+async fn withdrawn_while_waiting(aside: bool, by_resume: bool) {
+    let case = format!("held aside {aside}, at a resume {by_resume}");
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let to = [wallet.app_id()];
+    w.list_to_alice(&mut shop, &to, list_version(1, 1)).await;
+    wallet.receive(None).await.unwrap();
+    let attempt = staged_to_list(&w, &mut wallet, LIGHTNING).await;
+
+    if aside {
+        // A record that doesn't read takes no newer list.
+        let target = RecordTarget::new(
+            DispatchCollection::new(
+                Collection::PaymentLists.name(),
+                Collection::PaymentLists.fixed_policy(),
+            ),
+            &natural_key::payment_list(&w.bob_id(), &shop.app_id()),
+        );
+        let written = wallet.app_mut().put_record(&target, b"{}", Vec::new());
+        written.await.unwrap();
+    }
+    list_with(&w, &mut shop, &to, list_version(1, 2), &[]).await;
+    wallet.receive(None).await.unwrap();
+    let held = wallet.held_lists().await.unwrap();
+    assert_eq!(held.len(), usize::from(aside), "{case}");
+
+    if by_resume {
+        let ended = wallet.resume_payments().await.unwrap();
+        assert!(
+            matches!(ended.as_slice(), [PayOutcome::Failed { attempt_id, .. }]
+                if *attempt_id == attempt),
+            "{case}: {ended:?}"
+        );
+    } else {
+        let refused = wallet.fund_staged_attempt(attempt).await.unwrap_err();
+        assert!(
+            matches!(refused.refusal(), Some(Refusal::AttemptFailed(why))
+                if matches!(**why, Refusal::Destination(_))),
+            "{case}: {refused:?}"
+        );
+    }
+    assert_eq!(w.rail.all_pay_calls().len(), 0, "{case}");
+    assert_eq!(wallet.payments().await.unwrap()[0].stage, Stage::Finished);
+}
+
+/// Bob's identity moves to its next generation, his Dispatch the same.
+fn next_generation(w: &World) {
+    let old = w.homeserver.identity_doc(&w.bob_id()).unwrap();
+    w.bob
+        .sign_next(|body| {
+            body.service_keys
+                .push(pubky_dispatch_core::records::ServiceKeyEntry {
+                    generation: old.generation(),
+                    key: old.body().inbox.service_key,
+                });
+            body.generation = old.generation() + 1;
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_staged_payment_to_a_list_withdrawn_in_a_generation_not_reached_goes_on() {
+    // An app signs an empty list of a generation the payee's `identity.json` hasn't reached. A
+    // number an app signs is no evidence of the identity's generation: that list plays no part,
+    // as in the choice of a list to pay, and the payment that waits goes on (Paykit spec 7.2
+    // step 1, 8.4; wire 4.13). Once the identity has reached it, it ends the wait.
+    for reached in [false, true] {
+        for by_resume in [false, true] {
+            Box::pin(withdrawn_in_a_later_generation(reached, by_resume)).await;
+        }
+    }
+}
+
+async fn withdrawn_in_a_later_generation(reached: bool, by_resume: bool) {
+    let case = format!("reached {reached}, at a resume {by_resume}");
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let to = [wallet.app_id()];
+    w.list_to_alice(&mut shop, &to, list_version(1, 1)).await;
+    wallet.receive(None).await.unwrap();
+    let attempt = staged_to_list(&w, &mut wallet, LIGHTNING).await;
+    list_with(&w, &mut shop, &to, list_version(2, 1), &[]).await;
+    wallet.receive(None).await.unwrap();
+    if reached {
+        next_generation(&w);
+        let copy = wallet.app_mut().identity_of(&w.bob_id(), true).await;
+        assert_eq!(copy.unwrap().doc.generation(), 2, "{case}");
+    }
+
+    if by_resume {
+        let resumed = wallet.resume_payments().await.unwrap();
+        let ends = matches!(resumed.as_slice(), [PayOutcome::Failed { .. }]);
+        let waits = matches!(resumed.as_slice(), [PayOutcome::Pending { .. }]);
+        assert!(if reached { ends } else { waits }, "{case}: {resumed:?}");
+    }
+    if reached && !by_resume {
+        let refused = wallet.fund_staged_attempt(attempt).await.unwrap_err();
+        assert!(
+            matches!(refused.refusal(), Some(Refusal::AttemptFailed(why))
+                if matches!(**why, Refusal::Destination(_))),
+            "{case}: {refused:?}"
+        );
+    }
+    if reached {
+        assert_eq!(wallet.payments().await.unwrap()[0].stage, Stage::Finished);
+    } else {
+        let funded = wallet.fund_staged_attempt(attempt).await.unwrap();
+        assert!(
+            matches!(funded, PayOutcome::Paid { .. }),
+            "{case}: {funded:?}"
+        );
+    }
+    let calls = u64::from(!reached);
+    assert_eq!(w.rail.pay_calls(&attempt), calls, "{case}");
+}
+
+#[tokio::test]
+async fn test_staged_payment_to_a_list_goes_on_under_a_newer_list() {
+    // A newer list that isn't empty ends no wait, whether it offers the endpoint again, with
+    // the same payload or another, or leaves it out: the payment goes where its attempt was
+    // made to (Paykit spec 8.4).
+    let offers = [
+        vec![(LIGHTNING, "lno1reusable")],
+        vec![(LIGHTNING, "lno1other")],
+        vec![(ONCHAIN, "bc1qother")],
+    ];
+    for id in [LIGHTNING, ONCHAIN] {
+        for offered in &offers {
+            let w = World::new();
+            let mut wallet = w.wallet("wallet").await;
+            let mut shop = w.shop().await;
+            let to = [wallet.app_id()];
+            w.list_to_alice(&mut shop, &to, list_version(1, 1)).await;
+            wallet.receive(None).await.unwrap();
+            let attempt = staged_to_list(&w, &mut wallet, id).await;
+            list_with(&w, &mut shop, &to, list_version(1, 2), offered).await;
+            wallet.receive(None).await.unwrap();
+
+            let waits = wallet.resume_payments().await.unwrap();
+            assert!(
+                matches!(waits.as_slice(), [PayOutcome::Pending { .. }]),
+                "{id}, {offered:?}: {waits:?}"
+            );
+            let funded = wallet.fund_staged_attempt(attempt).await.unwrap();
+            assert!(
+                matches!(funded, PayOutcome::Paid { .. }),
+                "{id}, {offered:?}: {funded:?}"
+            );
+            let single_use = single_use_payload(list_version(1, 1));
+            let first = if id == LIGHTNING {
+                "lno1reusable"
+            } else {
+                &single_use
+            };
+            assert_eq!(w.rail.paid_payload(&attempt).as_deref(), Some(first));
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_repeat_of_a_payment_to_a_list_withdrawn_since_not_made() {
+    // The method says nothing of a payment it was handed, and would be asked again under the
+    // same attempt. Once the contact withdrew the list it isn't: the first call may have paid,
+    // so the attempt stays open, never `failed`. A newer list that isn't empty stops no
+    // repeat, nor does an empty one of a generation the contact's identity hasn't reached
+    // (Paykit spec 7.2, No second execution; 8.4; wire 4.13).
+    let other: &[(&str, &str)] = &[(LIGHTNING, "lno1other")];
+    for (version, offered) in [
+        (list_version(1, 2), &[][..]),
+        (list_version(1, 2), other),
+        (list_version(2, 1), &[][..]),
+    ] {
+        let withdrawn = offered.is_empty() && version == list_version(1, 2);
+        let w = World::new();
+        w.rail.set_declaration(
+            paykit_sdk::RailDeclaration::new(
+                paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+                paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+            )
+            .with_idempotent(true),
+        );
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        let to = [wallet.app_id()];
+        w.list_to_alice(&mut shop, &to, list_version(1, 1)).await;
+        wallet.receive(None).await.unwrap();
+        w.rail.next(paykit_sdk::rail::Behaviour::Hang);
+        let paid = wallet.pay_without_request(to_list(&w, LIGHTNING)).await;
+        let attempt = paid.outcome.unwrap().attempt_id();
+
+        list_with(&w, &mut shop, &to, version, offered).await;
+        wallet.receive(None).await.unwrap();
+        let resumed = wallet.resume_payments().await.unwrap();
+        if withdrawn {
+            assert!(
+                matches!(resumed.as_slice(), [PayOutcome::Uncertain { attempt_id, .. }]
+                    if *attempt_id == attempt),
+                "{resumed:?}"
+            );
+            assert_ne!(wallet.payments().await.unwrap()[0].stage, Stage::Finished);
+        }
+        let calls = if withdrawn { 1 } else { 2 };
+        assert_eq!(w.rail.pay_calls(&attempt), calls, "{resumed:?}");
+    }
 }
 
 #[tokio::test]
@@ -2584,11 +2833,54 @@ async fn test_staged_calls_answer_resolved_after_another_app_resolved_the_attemp
 }
 
 #[tokio::test]
+async fn test_staged_attempt_not_marked_paid_by_its_own_user() {
+    // No payment started for an attempt that waits for its go-ahead, so the user can't mark it
+    // paid here: refused, with nothing written, on time or past its orphan age. It is still
+    // funded or ended as before (Paykit spec 7.2 step 1, "Waiting before the handoff").
+    for funded in [true, false] {
+        let w = World::new();
+        let (mut wallet, _shop, _request, attempt_id) =
+            waiting(&w, draft("0.35", w.clock.now_ms())).await;
+        let obligation = wallet.payments().await.unwrap()[0].obligation;
+        if !funded {
+            w.clock.advance_ms(2 * 86_400_000 + 60_000);
+        }
+        let applied = w.alice.dispatch().applied().len();
+        let done = paykit_sdk::Resolution::Done;
+        let refused = wallet
+            .resolve_attempt(&obligation, attempt_id, done, UserConfirmed::new())
+            .await
+            .unwrap_err();
+        assert!(usage_error(&refused), "{refused:?}");
+        assert_eq!(w.alice.dispatch().applied().len(), applied);
+        let entry = wallet.payments().await.unwrap().remove(0);
+        assert_eq!(entry.stage, Stage::Attempted);
+        if funded {
+            let paid = wallet.fund_staged_attempt(attempt_id).await.unwrap();
+            assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+            assert_eq!(w.rail.pay_calls(&attempt_id), 1);
+        } else {
+            let failed = paykit_sdk::Resolution::Failed;
+            wallet
+                .resolve_attempt(&obligation, attempt_id, failed, UserConfirmed::new())
+                .await
+                .unwrap();
+            // Ended with no payment started, it is no more paid than before.
+            let refused = wallet
+                .resolve_attempt(&obligation, attempt_id, done, UserConfirmed::new())
+                .await
+                .unwrap_err();
+            assert!(usage_error(&refused), "{refused:?}");
+            assert_eq!(w.rail.pay_calls(&attempt_id), 0);
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_staged_calls_answer_resolved_after_its_own_user_resolved_the_attempt() {
     for resolution in [
         paykit_sdk::Resolution::Failed,
         paykit_sdk::Resolution::Unknown,
-        paykit_sdk::Resolution::Done,
     ] {
         let w = World::new();
         let (mut wallet, _shop, _request, attempt_id) =
@@ -2845,7 +3137,6 @@ async fn test_staged_calls_answer_resolved_while_a_kept_resolution_waits() {
     for resolution in [
         paykit_sdk::Resolution::Failed,
         paykit_sdk::Resolution::Unknown,
-        paykit_sdk::Resolution::Done,
     ] {
         let w = World::new();
         let (mut wallet, _shop, _request, attempt_id) =

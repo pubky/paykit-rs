@@ -8,7 +8,7 @@
 
 use paykit_lib::AttemptId;
 use paykit_sdk::rail::Behaviour;
-use paykit_sdk::{PayOptions, PayOutcome, Paykit, PaykitConfig, RequestRef, RequestStatus};
+use paykit_sdk::{PayOptions, PayOutcome, Paykit, PaykitConfig, RequestRef, RequestStatus, Stage};
 use pubky_dispatch_client::app::LocalWrite;
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_core::claims::RECONCILIATION_MS;
@@ -533,33 +533,55 @@ async fn test_journal_checks_resume_reads_an_entry_in_full_before_pruning_it() {
     assert!(held(&wallet, &key).await.is_none());
 }
 
+/// Finish every other payment in journal order, starting and ending with a finished one.
+async fn alternating(
+    w: &World,
+    wallet: &mut Paykit,
+    shop: &mut Paykit,
+    open: usize,
+) -> Vec<AttemptId> {
+    let mut attempts = Vec::new();
+    for request in requests(w, wallet, shop, 2 * open + 1).await {
+        w.rail.next(Behaviour::Hang);
+        let pending = pay(wallet, &request).await.unwrap();
+        assert!(matches!(pending, PayOutcome::Pending { .. }), "{pending:?}");
+        attempts.push(pending.attempt_id());
+    }
+    attempts.sort_by_key(journal);
+    for attempt in attempts.iter().step_by(2) {
+        w.rail.settle(attempt, true);
+    }
+    wallet.resume_payments().await.unwrap();
+    let listed = wallet.payments().await.unwrap();
+    assert_eq!(listed.len(), attempts.len());
+    for (i, payment) in listed.iter().enumerate() {
+        assert_eq!(payment.attempt_id, attempts[i], "journal order at {i}");
+        let stage = if i.is_multiple_of(2) {
+            Stage::Finished
+        } else {
+            Stage::Paying
+        };
+        assert_eq!(payment.stage, stage, "journal entry {i}");
+    }
+    attempts
+}
+
 #[tokio::test]
 async fn test_journal_checks_resume_drops_the_held_notice_of_a_payment_that_is_over() {
     // Under `paykit_pay` a payment is held without it no more, so its notice goes at the
-    // resume that comes to it: kept before the call, or by the step of an earlier entry in
-    // the same call (Paykit spec 3.1, 7.3).
+    // next resume: kept before the call, or by the step of an open payment in the same
+    // call (Paykit spec 3.1, 7.3).
     for during in [false, true] {
         let w = World::new();
         let reads = std::sync::Arc::new(ReadStore::default());
         let mut wallet = w.wallet_on("wallet", reads.clone()).await;
         let mut shop = w.shop().await;
-        let mut open = Vec::new();
-        for request in requests(&w, &mut wallet, &mut shop, 4).await {
-            w.rail.next(Behaviour::Hang);
-            let pending = pay(&mut wallet, &request).await.unwrap();
-            assert!(matches!(pending, PayOutcome::Pending { .. }), "{pending:?}");
-            open.push(pending.attempt_id());
-        }
-        let first = open.iter().map(journal).min().unwrap();
-        // Finished payments, up to one the journal lists after an open one.
-        let over = loop {
-            let request = requests(&w, &mut wallet, &mut shop, 1).await[0];
-            let paid = pay(&mut wallet, &request).await.unwrap();
-            assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
-            if journal(&paid.attempt_id()) > first {
-                break paid.attempt_id();
-            }
+        // The resume settles both open payments before it reads the notices.
+        let attempts = alternating(&w, &mut wallet, &mut shop, 2).await;
+        let [_, first, over, last, _] = attempts[..] else {
+            panic!("expected a finished payment between two open ones");
         };
+        let open = [first, last];
         let entry = held_json(&wallet, &journal(&over)).await;
         let key = format!("nt/{}/held_without_pay", over.to_text());
         let notice = serde_json::json!({ "v": entry["v"], "d": {
