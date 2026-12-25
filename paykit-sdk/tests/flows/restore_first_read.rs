@@ -1086,36 +1086,71 @@ async fn test_restore_first_read_contact_changes_need_the_scope_of_the_renewed_c
     }
 }
 
+/// The renewals the next receive tells of, after the calls that made the first read.
+async fn renewals_told(wallet: &mut Paykit) -> usize {
+    use pubky_dispatch_client::app::AppEvent;
+    let events = wallet.receive(None).await.unwrap().report.events;
+    let taken = |event: &&AppEvent| matches!(event, AppEvent::CertificateTaken { .. });
+    events.iter().filter(taken).count()
+}
+
 #[tokio::test]
 async fn test_restore_first_read_contact_changes_go_once_it_takes_the_scope() {
-    // The certificate in the backup has no `paykit_manage_contacts`; the renewal the first
-    // read takes has it (Paykit spec 3.1). That read ends with the renewal, so the call asks
-    // for another try, with nothing changed, and the next one goes.
-    let waits = |error: &paykit_sdk::PaykitError| {
-        use pubky_dispatch_client::app::{AppError, Refusal};
-        matches!(
-            error,
-            paykit_sdk::PaykitError::Client(AppError::Refused(Refusal::NotNow(_)))
-        )
-    };
+    // The renewal the first read takes has `paykit_manage_contacts`, whether the certificate
+    // in the backup had it or not (Paykit spec 3.1). The call that made the read goes
+    // through, and the host is told of the renewal once.
     let scopes = paykit_sdk::AppScopes::new;
-    let renewed = || Some(scopes().pay().manage_contacts());
+    let managing = || scopes().pay().manage_contacts();
+    for backed_up in [scopes().pay(), managing()] {
+        for block in [true, false] {
+            let w = World::new();
+            let (mut wallet, _) = restored_wallet(&w, backed_up.clone(), Some(managing())).await;
+            if block {
+                wallet.block(&w.bob_id()).await.unwrap();
+                let lists = wallet.app_mut().allow_list().await.unwrap();
+                assert_eq!(lists.deny, [w.bob_id()]);
+            } else {
+                let app = wallet.manage_contacts().await.unwrap();
+                app.keep_peer(&w.carol_id()).await.unwrap();
+                assert!(app.admits(&w.carol_id()).await.unwrap());
+            }
+            assert_eq!(renewals_told(&mut wallet).await, 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_restore_first_read_goes_on_past_a_renewal_in_one_receive() {
+    // The client ends a read at the renewal it takes, before the feed (Dispatch spec 8.2):
+    // the receive reads on to the page that settles the restore (Dispatch spec 12.4).
+    let pay = || paykit_sdk::AppScopes::new().pay();
     let w = World::new();
-    let (mut wallet, _) = restored_wallet(&w, scopes().pay(), renewed()).await;
+    let (mut wallet, _) = restored_wallet(&w, pay(), Some(pay())).await;
+    let earlier = wallet.app().cert().hash();
+    let report = wallet.receive(None).await.unwrap().report;
+    assert_ne!(wallet.app().cert().hash(), earlier);
+    assert!(!report.more && report.held_cursor.is_some(), "{report:?}");
+}
+
+#[tokio::test]
+async fn test_restore_first_read_that_fails_past_a_renewal_keeps_its_report() {
+    // The read that goes on past the renewal can't confirm the own identity: the call ends
+    // with that failure and changes nothing. The next one goes, and the host is told of the
+    // renewal once (Dispatch spec 12.4).
+    let scopes = paykit_sdk::AppScopes::new;
+    let w = World::new();
+    let renewed = Some(scopes().pay().manage_contacts());
+    let (mut wallet, reads) = restored_wallet(&w, scopes().pay(), renewed).await;
+    reads.then(w.alice_id(), 0, false);
+    reads.then(w.alice_id(), 0, true);
     let error = wallet.block(&w.bob_id()).await.unwrap_err();
-    assert!(waits(&error), "{error:?}");
+    assert!(
+        matches!(error.refusal(), Some(Refusal::IdentityUnavailable(_))),
+        "{error:?}"
+    );
     assert!(wallet.blocked_counterparties().await.unwrap().is_empty());
     wallet.block(&w.bob_id()).await.unwrap();
-    let lists = wallet.app_mut().allow_list().await.unwrap();
-    assert_eq!(lists.deny, [w.bob_id()]);
-
-    let w = World::new();
-    let (mut wallet, _) = restored_wallet(&w, scopes().pay(), renewed()).await;
-    let error = wallet.manage_contacts().await.map(|_| ()).unwrap_err();
-    assert!(waits(&error), "{error:?}");
-    let app = wallet.manage_contacts().await.unwrap();
-    app.keep_peer(&w.carol_id()).await.unwrap();
-    assert!(app.admits(&w.carol_id()).await.unwrap());
+    assert_eq!(renewals_told(&mut wallet).await, 1);
 }
 
 #[tokio::test]
