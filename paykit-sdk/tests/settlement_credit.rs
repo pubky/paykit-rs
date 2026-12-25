@@ -15,7 +15,9 @@ use std::time::Duration;
 
 use paykit_lib::bodies::RequestDestination;
 use paykit_lib::collections::Collection;
-use paykit_lib::derive::{natural_key, occurrence_tag, settlement_bucket, settlement_tag};
+use paykit_lib::derive::{
+    mark_settlement_tag, natural_key, occurrence_tag, settlement_bucket, settlement_tag,
+};
 use paykit_lib::identifiers::{
     PaymentEndpointIdentifier, PaymentEndpointPayload, PaymentReference,
 };
@@ -392,8 +394,11 @@ async fn competing_seller_wallets(world: &World) -> TestResult {
             naming,
             &natural_key::request_record(&reader.identity(), &winner.request_hash),
         );
-        let mark = SettlementMark::new(&tag, OccurrenceKind::OneTimeRequest, occurrence);
-        assert_eq!(view.marks(), &[mark]);
+        let [mark] = view.marks() else {
+            return Err("expected one settlement mark".into());
+        };
+        assert_eq!(mark.settlement, mark_settlement_tag(&tag));
+        assert!(mark.names(OccurrenceKind::OneTimeRequest, &occurrence));
         let retained = format!(
             "sm/{}/{}",
             pubky_dispatch_core::enc::b64(&key),
@@ -713,9 +718,9 @@ async fn two_transactions(world: &World) -> TestResult {
         let natural =
             natural_key::request_record(&wallets.seller_wallet.identity(), &winner.request_hash);
         let winner_tag = occurrence_tag(wallets.seller_wallet.app().naming_key(), &natural);
-        credited.push(SettlementMark::new(
-            &tag,
-            OccurrenceKind::OneTimeRequest,
+        credited.push((
+            mark_settlement_tag(&tag),
+            OccurrenceKind::OneTimeRequest.code(),
             winner_tag,
         ));
         credited.sort();
@@ -733,7 +738,12 @@ async fn two_transactions(world: &World) -> TestResult {
                 seller_wallet.app().naming_key(),
                 &key,
             )?;
-            assert_eq!(bucket.marks(), credited.as_slice());
+            let held: Vec<_> = bucket
+                .marks()
+                .iter()
+                .map(|mark| (mark.settlement, mark.kind, mark.occurrence))
+                .collect();
+            assert_eq!(held, credited);
         }
         assert_eq!(
             wallets.rail.all_executions().values().sum::<u64>(),
@@ -792,17 +802,20 @@ async fn stored_receipt_over_full_bucket(world: &World) -> TestResult {
     let number = settlement_bucket(&tag);
     let mut bytes = Vec::new();
     let mut n = 0u64;
-    while bytes.len() < 9000 * paykit_lib::records::SETTLEMENT_MARK_LEN {
+    while bytes.len()
+        < paykit_lib::records::MAX_SETTLEMENT_MARKS * paykit_lib::records::SETTLEMENT_MARK_LEN
+    {
         let mut settlement = [0; 12];
         settlement[4..].copy_from_slice(&n.to_be_bytes());
         n += 1;
-        if settlement == paykit_lib::derive::mark_settlement_tag(&tag) {
+        if settlement == mark_settlement_tag(&tag) {
             continue;
         }
         let mark = SettlementMark {
             settlement,
-            kind: OccurrenceKind::OneTimeRequest,
+            kind: OccurrenceKind::OneTimeRequest.code(),
             occurrence: [0; 8],
+            day: 0,
         };
         bytes.extend_from_slice(&mark.to_bytes());
     }
@@ -1403,11 +1416,11 @@ async fn credit_after_loss(world: &World, when: SettlementTime) -> TestResult {
     assert!(bucket
         .marks()
         .iter()
-        .any(|mark| mark.settlement == paykit_lib::derive::mark_settlement_tag(&original.1)));
+        .any(|mark| mark.settlement == mark_settlement_tag(&original.1)));
     assert!(bucket
         .marks()
         .iter()
-        .any(|mark| mark.settlement == paykit_lib::derive::mark_settlement_tag(&distinct.1)));
+        .any(|mark| mark.settlement == mark_settlement_tag(&distinct.1)));
     assert_eq!(seller.confirm_payment(&occurrence).await?, Some(receipt));
     assert_eq!(
         seller_wallets.rail.all_executions().values().sum::<u64>(),

@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex};
 
 use paykit_lib::bodies::RequestDestination;
 use paykit_lib::collections::Collection;
-use paykit_lib::derive::{natural_key, settlement_bucket, settlement_tag};
+use paykit_lib::derive::{mark_settlement_tag, natural_key, settlement_bucket, settlement_tag};
 use paykit_lib::periods::{AnchoredRule, PeriodRef, Recurrence, Unit};
-use paykit_lib::records::{OccurrenceKind, SettlementMark};
+use paykit_lib::records::{OccurrenceKind, SettlementBucket, SettlementMark};
 use paykit_lib::{PaymentEndpointPayload, PaymentReference};
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
@@ -589,14 +589,64 @@ fn bucket_of(marks: u8) -> Vec<u8> {
         .flat_map(|n| {
             SettlementMark {
                 settlement: [n; 12],
-                kind: OccurrenceKind::OneTimeRequest,
+                kind: OccurrenceKind::OneTimeRequest.code(),
                 occurrence: [0; 8],
+                day: 0,
             }
             .to_bytes()
         })
         .collect();
     let marks = pubky_dispatch_core::enc::b64(&bytes);
     serde_json::to_vec(&serde_json::json!({ "v": 1, "marks": marks })).unwrap()
+}
+
+#[tokio::test]
+async fn test_credit_once_mark_of_a_later_kind_is_credited_elsewhere_and_kept() {
+    // The settlement's bucket holds its mark of a kind this version doesn't know, as a later
+    // version's app writes it. The settlement is credited to another occurrence, whatever the
+    // user confirms, and the bucket stays usable: a credit of another settlement of it writes
+    // that mark again as it is (Paykit wire 5.7, Kinds).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let naming = shop.app().naming_key().clone();
+    let tag_of = |settlement| settlement_tag(&naming, &named(&w, settlement));
+    let tag = tag_of(SETTLEMENT);
+    let beside = (1..=100_000u32)
+        .map(|n| {
+            let mut settlement = [0; 32];
+            settlement[28..].copy_from_slice(&n.to_be_bytes());
+            settlement
+        })
+        .find(|other| settlement_bucket(&tag_of(*other)) == settlement_bucket(&tag))
+        .expect("another settlement of the bucket");
+    let later = SettlementMark {
+        settlement: mark_settlement_tag(&tag),
+        kind: 4,
+        occurrence: [0x44; 8],
+        day: 20_500,
+    };
+    let marks = pubky_dispatch_core::enc::b64(&later.to_bytes());
+    let value = serde_json::to_vec(&serde_json::json!({ "v": 1, "marks": marks })).unwrap();
+    let target = bucket_target(&w, &shop, SETTLEMENT);
+    inject_raw_value(&w.bob, "shop", &mut shop, &target, &value).await;
+    let (_, marked) = paid_request(&w, &mut shop, &mut wallet, SECOND_ON, SETTLEMENT).await;
+    refused_as_credited_elsewhere(&mut shop, &marked).await;
+    assert!(credited(&shop).await.is_empty());
+    let (_, other) = paid_request(&w, &mut shop, &mut wallet, SECOND_ON, beside).await;
+    assert!(shop.confirm_payment(&other).await.unwrap().is_some());
+    let key = shop.app().record_key(&target).unwrap();
+    let held = shop.app().shared_record(&key).await.unwrap().unwrap();
+    let bucket = SettlementBucket::bind(
+        held.content.value().unwrap(),
+        settlement_bucket(&tag),
+        &shop.identity(),
+        &naming,
+        &key,
+    )
+    .unwrap();
+    assert_eq!(bucket.marks().len(), 2);
+    assert_eq!(bucket.find(&later.settlement), Some(&later));
 }
 
 /// A transport that keeps the first answer to a read at `path`, and gives it again for the
