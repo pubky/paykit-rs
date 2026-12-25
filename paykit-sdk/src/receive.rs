@@ -2280,6 +2280,9 @@ fn receipt_effect(
         }
         None => None,
     };
+    if let Some(DispatchClaim::Read(Some(view))) = &read {
+        keep_settled_mark(cx, view, position.generation)?;
+    }
     match placement {
         Some(ReceiptPlacement::Period(updated)) => {
             cx.put_record(
@@ -2343,6 +2346,25 @@ fn receipt_effect(
             .map_err(|_| Fail::corrupt())?;
         keep_local(cx, local(&key::journal(&attempt_id), &entry)?);
     }
+    Ok(())
+}
+
+/// Keep the SETTLED mark of a claim the client read for the step, where `view` shows it SETTLED,
+/// as [`Paykit::read_claim`] does of its own reads: the client tells no change of it.
+fn keep_settled_mark(
+    cx: &mut ReceiveContext<'_>,
+    view: &ClaimView,
+    generation: u64,
+) -> Result<(), Fail> {
+    let Some(seen) = state::SettledObligation::from_view(view, generation) else {
+        return Ok(());
+    };
+    let slot = key::settled_obligation(&view.claim_key);
+    let mark = match state::cx_get::<state::SettledObligation>(cx, &slot)? {
+        Some(kept) => kept.merge(seen),
+        None => seen,
+    };
+    keep_local(cx, local(&slot, &mark)?);
     Ok(())
 }
 

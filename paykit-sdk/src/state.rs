@@ -48,6 +48,8 @@
 //! | `xa/<record key>/<hold identifier>` | the user approved automatic execution of an Allowance under that hold; only the current hold's approval lets a first grant go without a new confirmation | |
 //! | `pl` | the latest provider-loss boundary followed, kept from the registration that measured its window, retained across restore; an in-place restore keeps the newer of the backup's and the installation's, its window the later (`loss.rs`, Paykit spec 7.3) | |
 //! | `rl` | the newest provider loss this app recorded, by the generation recovered at: written with `pl`, never lowered, and kept from the installation over an in-place restore; one no `pl` covers leaves history unverified (`loss.rs`, Paykit spec 6, 7.3) | |
+//! | `so/<obligation>` | the claim of this obligation was seen SETTLED: the earliest service time at which its tombstone may have been deleted, by each generation it was seen at (`SettledObligation`, Paykit spec 7.2, Kept proofs) | |
+//! | `sl` | the generation of the newest provider loss from before which no `so/` waits any more for what a service since shows of its claim; never restored, so a restore looks at them anew | |
 //! | `ps/<obligation>` | the payments of this obligation seen made by a strong source (`ObligationPaidSeen`), each with its facts' strong sighting written in the same commit: every one the Allowance inventory sees, a signed `done` included; one the method's history shows paid that this installation didn't journal, or a reconciliation finds; and one whose proof is learned while its claim shows the attempt `failed` (an own attempt the claim shows `unknown`, learned paid, names nothing: its journal entry holds the proof); the obligation is paid; pruned from the claim's deadline plus 30 days, kept for good without one; an in-place restore keeps every attempt either copy names | |
 //! | `pn/<obligation>` | the user states this obligation was not paid before the kept loss; a newer loss clears these statements | |
 //! | `pn/s/<obligation>` | the user confirmed the subscription after the kept loss, by paying one of its Billing Periods over the loss's doubt; named by the obligation its request would have without a period; a newer loss clears it with the statements (`loss.rs`, Paykit spec 7.3) | |
@@ -1042,8 +1044,8 @@ impl Stored for u64 {
             | StateKey::ListsTold
             | StateKey::ListsReadUnder
             | StateKey::ServiceTime => Ok(()),
-            // A generation recovered at follows another.
-            StateKey::LossRecorded if *self > 0 => Ok(()),
+            // A generation recovered at follows another, and one lost is a service's own.
+            StateKey::LossRecorded | StateKey::SettledSinceLoss if *self > 0 => Ok(()),
             _ => corrupt(),
         }
     }
@@ -1248,81 +1250,73 @@ impl Stored for crate::hold::HoldEpoch {
 /// or feed update (Paykit spec 7.2, Kept proofs; Dispatch spec 6.3; Dispatch wire 6.8).
 /// Preserves the SETTLED refusal and rollback bound even if an underlying client's claim view
 /// is later overwritten by a non-SETTLED view on a recreated claim.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct SettledObligation {
-    /// Earliest verified service time at which the service may honestly have deleted the
-    /// SETTLED tombstone (`None` for a proofless pin-to-"none" tombstone view).
-    #[serde(default)]
-    pub(crate) deletable_from_ms: Option<u64>,
-    /// The highest service generation the app saw the claim SETTLED at, or wrote its `done`
-    /// at; `None` while nothing it saw names one.
-    #[serde(default)]
-    pub(crate) settled_at_generation: Option<u64>,
+    /// The earliest verified service time at which a service may honestly have deleted the
+    /// SETTLED tombstone, by each generation the app saw the claim SETTLED at, or wrote its
+    /// `done` at: a service is judged by what it showed itself (Dispatch spec 12.6 step 5).
+    /// `None` where that gives no bound, as a proofless tombstone pinned to "none".
+    deletable_from_ms: std::collections::BTreeMap<u64, Option<u64>>,
 }
 
 impl SettledObligation {
+    /// Stands for the generation of a service lost since where nothing names it: below every
+    /// service's own.
+    const UNNAMED: u64 = 0;
+
+    /// The claim seen SETTLED at `generation`, pinned to `deadline`, its last entry of
+    /// `last_entry_ms` where that is known (Dispatch spec 6.3).
+    fn seen(generation: u64, deadline: Option<u64>, last_entry_ms: Option<u64>) -> Self {
+        use pubky_dispatch_core::claims::{MAX_CLAIM_AGE_MS, RECONCILIATION_MS};
+        let deletable_from_ms = match deadline {
+            Some(pinned) => Some(pinned.saturating_add(RECONCILIATION_MS)),
+            None => last_entry_ms.map(|at| at.saturating_add(MAX_CLAIM_AGE_MS)),
+        };
+        Self {
+            deletable_from_ms: [(generation, deletable_from_ms)].into(),
+        }
+    }
+
     /// Record a SETTLED claim view returned directly by the service at `generation`.
     pub(crate) fn from_view(
         view: &pubky_dispatch_core::claims::ClaimView,
         generation: u64,
     ) -> Option<Self> {
-        if view.status != pubky_dispatch_core::claims::ClaimStatus::Settled {
-            return None;
-        }
-        Some(Self {
-            deletable_from_ms: view.deadline.map(|pinned| {
-                pinned.saturating_add(pubky_dispatch_core::claims::RECONCILIATION_MS)
-            }),
-            settled_at_generation: Some(generation),
-        })
+        (view.status == pubky_dispatch_core::claims::ClaimStatus::Settled)
+            .then(|| Self::seen(generation, view.deadline, None))
+    }
+
+    /// Record the SETTLED claim `signed` proves, at the generation that signed it.
+    fn from_proof(signed: &pubky_dispatch_core::sig::SignedDoc) -> Option<Self> {
+        let proof = pubky_dispatch_core::chain::TransitionProof::peek(signed).ok()?;
+        let state = pubky_dispatch_core::claims::ClaimView::from_value(&proof.body().state).ok()?;
+        let envelope = proof.envelope();
+        Some(Self::seen(
+            envelope.generation,
+            state.deadline,
+            Some(envelope.server_time),
+        ))
     }
 
     /// Record kept claim evidence when it shows a SETTLED view or carries a SETTLED proof, at an
     /// app that follows `generation`. The view of a service not lost since is of the history
     /// followed now, so it counts as seen at that generation; the view of a lost one names no
-    /// generation, which its proof alone does then (Dispatch spec 12.6).
+    /// generation, which its proof alone does then (Dispatch spec 12.6). A proof that doesn't
+    /// read still stands for a claim seen SETTLED.
     pub(crate) fn from_evidence(
         evidence: &pubky_dispatch_client::app::ClaimEvidence,
         generation: u64,
     ) -> Option<Self> {
-        if evidence.view.status != pubky_dispatch_core::claims::ClaimStatus::Settled
-            && evidence.settled_proof.is_none()
-        {
-            return None;
-        }
-        let shown = (evidence.view.status == pubky_dispatch_core::claims::ClaimStatus::Settled
-            && !evidence.view_lost)
-            .then_some(generation);
-        let proof_state = evidence
-            .settled_proof
-            .as_ref()
-            .and_then(|signed| pubky_dispatch_core::chain::TransitionProof::peek(signed).ok())
-            .and_then(|proof| {
-                let state =
-                    pubky_dispatch_core::claims::ClaimView::from_value(&proof.body().state).ok()?;
-                Some((
-                    state,
-                    proof.envelope().server_time,
-                    proof.envelope().generation,
-                ))
-            });
-        let deletable_from_ms = match &proof_state {
-            Some((settled_view, proof_time, _)) => match settled_view.deadline {
-                Some(pinned) => {
-                    Some(pinned.saturating_add(pubky_dispatch_core::claims::RECONCILIATION_MS))
-                }
-                None => {
-                    Some(proof_time.saturating_add(pubky_dispatch_core::claims::MAX_CLAIM_AGE_MS))
-                }
-            },
-            None => evidence.view.deadline.map(|pinned| {
-                pinned.saturating_add(pubky_dispatch_core::claims::RECONCILIATION_MS)
-            }),
+        let shown_at = if evidence.view_lost {
+            Self::UNNAMED
+        } else {
+            generation
         };
-        Some(Self {
-            deletable_from_ms,
-            settled_at_generation: proof_state.map(|(_, _, generation)| generation).max(shown),
-        })
+        let proved = evidence.settled_proof.as_ref().map(|signed| {
+            Self::from_proof(signed).unwrap_or_else(|| Self::seen(Self::UNNAMED, None, None))
+        });
+        Self::merge_opt(Self::from_view(&evidence.view, shown_at), proved)
     }
 
     /// Record the SETTLED claim the owner's `done` leaves at `generation`, before the Dispatch's
@@ -1336,31 +1330,17 @@ impl SettledObligation {
         service_now: Option<u64>,
         generation: u64,
     ) -> Self {
-        let deletable_from_ms = match deadline {
-            Some(pinned) => {
-                Some(pinned.saturating_add(pubky_dispatch_core::claims::RECONCILIATION_MS))
-            }
-            None => service_now
-                .map(|now| now.saturating_add(pubky_dispatch_core::claims::MAX_CLAIM_AGE_MS)),
-        };
-        Self {
-            deletable_from_ms,
-            settled_at_generation: Some(generation),
-        }
+        Self::seen(generation, deadline, service_now)
     }
 
-    /// Merge two records of the same settled obligation, keeping the stricter bound and the
-    /// highest generation.
-    pub(crate) fn merge(self, other: Self) -> Self {
-        let deletable_from_ms = match (self.deletable_from_ms, other.deletable_from_ms) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        };
-        Self {
-            deletable_from_ms,
-            settled_at_generation: self.settled_at_generation.max(other.settled_at_generation),
+    /// Merge two records of the same settled obligation, keeping each generation's stricter
+    /// bound.
+    pub(crate) fn merge(mut self, other: Self) -> Self {
+        for (generation, from) in other.deletable_from_ms {
+            let kept = self.deletable_from_ms.entry(generation).or_default();
+            *kept = (*kept).max(from);
         }
+        self
     }
 
     /// Merge two optional records of the same settled obligation.
@@ -1372,27 +1352,46 @@ impl SettledObligation {
         }
     }
 
-    /// Whether the history the app follows at `generation` showed the claim SETTLED, `lost` being
-    /// the generation the newest provider loss ended: every generation up to it is of a service
-    /// lost since, which the one followed now never answers for (Dispatch spec 10.1, 12.6).
-    /// `None` where that isn't known: the mark names no generation, or the app still follows a
-    /// service declared lost.
-    pub(crate) fn shown_since_loss(&self, generation: u64, lost: Option<u64>) -> Option<bool> {
-        let seen = self.settled_at_generation?;
-        match lost {
-            Some(lost) if lost >= generation => None,
-            lost => Some(lost.is_none_or(|lost| seen > lost)),
+    /// Whether the service the app follows at `generation` went back on the claim, which it
+    /// shows FREE, or doesn't show with `shown` unset, at verified service time `now` (Paykit
+    /// spec 7.2, Kept proofs; Dispatch spec 10.1): not once it may have deleted the tombstone
+    /// (Dispatch spec 6.3), nor where only a service lost since showed the claim SETTLED, which
+    /// this one may never have held. `lost` is the generation the newest provider loss ended:
+    /// the service followed answers for none up to it, and is judged by no time from before it
+    /// (Dispatch spec 12.6).
+    ///
+    /// Where the mark names no generation, or the app still follows a service declared lost,
+    /// nothing says which service showed the claim: by any bound, a FREE claim is taken for a
+    /// rollback then, and a missing one isn't.
+    pub(crate) fn rolled_back(
+        &self,
+        generation: u64,
+        lost: Option<u64>,
+        now: Option<u64>,
+        shown: bool,
+    ) -> bool {
+        let lost = lost.unwrap_or(Self::UNNAMED);
+        if lost < generation && self.shown_after(Self::UNNAMED) {
+            !self.deletable_after(Some(lost), now)
+        } else {
+            shown && !self.deletable_after(None, now)
         }
     }
 
-    /// Whether the service may already have deleted the SETTLED tombstone at verified service
-    /// time `now` (Paykit spec 7.2, Kept proofs; Dispatch wire 6.8).
-    pub(crate) fn deletable(&self, now: Option<u64>) -> bool {
-        match (self.deletable_from_ms, now) {
-            (Some(from), Some(now)) => now >= from,
-            (None, _) => true,
-            (Some(_), None) => false,
-        }
+    /// Whether a service of a generation after `lost` showed the claim SETTLED.
+    pub(crate) fn shown_after(&self, lost: u64) -> bool {
+        self.deletable_from_ms.keys().any(|at| *at > lost)
+    }
+
+    /// Whether every service that showed the claim SETTLED, of a generation after `lost` where
+    /// one is given, may already have deleted the tombstone at verified service time `now`
+    /// (Paykit spec 7.2, Kept proofs; Dispatch wire 6.8).
+    pub(crate) fn deletable_after(&self, lost: Option<u64>, now: Option<u64>) -> bool {
+        let shown = self.deletable_from_ms.iter();
+        let since = shown.filter(|(at, _)| lost.is_none_or(|lost| **at > lost));
+        since
+            .filter_map(|(_, from)| *from)
+            .all(|from| now.is_some_and(|now| now >= from))
     }
 }
 
@@ -3054,6 +3053,9 @@ pub(crate) mod key {
     pub(crate) const ENDPOINT_CHANGE: &str = "ec";
     pub(crate) const NOT_PAID_BEFORE_LOSS: &str = "pn/";
     pub(crate) const SETTLED_OBLIGATION: &str = "so/";
+    /// The generation of the newest provider loss from before which no SETTLED mark waits any
+    /// more for what a service since shows (`Paykit::keep_settled_marks_since_loss`).
+    pub(crate) const SETTLED_SINCE_LOSS: &str = "sl";
     /// `ps/<obligation>`: the payments of an obligation seen made (`ObligationPaidSeen`).
     pub(crate) const OBLIGATION_PAID_SEEN: &str = "ps/";
     /// A `missed` item's hold whose end isn't known yet (`Paykit::bound_holds`).
@@ -3937,6 +3939,8 @@ pub(crate) enum StateKey {
     EndpointChangeNotice([u8; 32]),
     /// `rl`: the newest provider loss this app recorded.
     LossRecorded,
+    /// `sl`: the newest provider loss from before which no SETTLED mark waits any more.
+    SettledSinceLoss,
     /// `rr`: a floor raise tried and left unwritten.
     RaiseRetry,
     EndpointChange,
@@ -4135,6 +4139,7 @@ impl StateKey {
             "mh" => Self::MissedHold,
             "pl" => Self::LossBoundary,
             "rl" => Self::LossRecorded,
+            "sl" => Self::SettledSinceLoss,
             "rr" => Self::RaiseRetry,
             "ec" => Self::EndpointChange,
             "mu" => Self::MissedEndUnknown,
@@ -4757,6 +4762,8 @@ mod tests {
     fn test_loss_recorded_binds_a_generation_after_another_only() {
         assert!(reads::<u64>(key::LOSS_RECORDED, serde_json::json!(2)));
         assert!(!reads::<u64>(key::LOSS_RECORDED, serde_json::json!(0)));
+        assert!(reads::<u64>(key::SETTLED_SINCE_LOSS, serde_json::json!(1)));
+        assert!(!reads::<u64>(key::SETTLED_SINCE_LOSS, serde_json::json!(0)));
         assert!(!reads::<u64>(key::DENIED, serde_json::json!(2)));
     }
 
@@ -5824,6 +5831,7 @@ mod tests {
             ),
             (key::ENDPOINT_CHANGE.into(), StateKey::EndpointChange),
             (key::LOSS_RECORDED.into(), StateKey::LossRecorded),
+            (key::SETTLED_SINCE_LOSS.into(), StateKey::SettledSinceLoss),
             (key::RAISE_RETRY.into(), StateKey::RaiseRetry),
             (key::BLOCK_FLOOR.into(), StateKey::BlockFloor),
             (key::FLOOR_BATCH.into(), StateKey::FloorBatch),
@@ -6123,49 +6131,60 @@ mod tests {
         }
     }
 
+    /// A mark with the bounds `from`, by generation.
+    fn settled(from: &[(u64, Option<u64>)]) -> SettledObligation {
+        SettledObligation {
+            deletable_from_ms: from.iter().copied().collect(),
+        }
+    }
+
     #[test]
     fn test_settled_obligation_at_done_never_later_than_its_proof() {
         use pubky_dispatch_core::claims::{MAX_CLAIM_AGE_MS, RECONCILIATION_MS};
         let pinned = SettledObligation::at_done(Some(1_000), Some(5), 1);
-        assert_eq!(pinned.deletable_from_ms, Some(1_000 + RECONCILIATION_MS));
+        assert_eq!(pinned, settled(&[(1, Some(1_000 + RECONCILIATION_MS))]));
         let unpinned = SettledObligation::at_done(None, Some(5), 1);
-        assert_eq!(unpinned.deletable_from_ms, Some(5 + MAX_CLAIM_AGE_MS));
-        assert_eq!(
-            SettledObligation::at_done(None, None, 1).deletable_from_ms,
-            None
-        );
+        assert_eq!(unpinned, settled(&[(1, Some(5 + MAX_CLAIM_AGE_MS))]));
+        let undated = SettledObligation::at_done(None, None, 1);
+        assert_eq!(undated, settled(&[(1, None)]));
         // The answer's proof, dated after the `done` was built, only raises the bound.
-        let proved = SettledObligation {
-            deletable_from_ms: Some(7 + MAX_CLAIM_AGE_MS),
-            settled_at_generation: Some(1),
-        };
-        assert_eq!(unpinned.merge(proved), proved);
-        assert_eq!(
-            SettledObligation::at_done(None, None, 1).merge(proved),
-            proved
-        );
+        let proved = settled(&[(1, Some(7 + MAX_CLAIM_AGE_MS))]);
+        assert_eq!(unpinned.merge(proved.clone()), proved);
+        assert_eq!(undated.merge(proved.clone()), proved);
     }
 
     #[test]
-    fn test_settled_obligation_merge_keeps_the_highest_generation() {
-        let at = |generation| SettledObligation {
-            deletable_from_ms: None,
-            settled_at_generation: generation,
-        };
+    fn test_settled_obligation_merge_keeps_each_generations_bound() {
+        let lost = settled(&[(1, Some(9_000))]);
+        let since = settled(&[(2, Some(1_000))]);
+        let unbounded = settled(&[(2, None)]);
         for (one, other, kept) in [
-            (Some(1), Some(2), Some(2)),
-            (None, Some(1), Some(1)),
-            (None, None, None),
+            (&lost, &since, &[(1, Some(9_000)), (2, Some(1_000))][..]),
+            (&lost, &unbounded, &[(1, Some(9_000)), (2, None)]),
+            (&since, &unbounded, &[(2, Some(1_000))]),
+            (&since, &settled(&[(2, Some(2_000))]), &[(2, Some(2_000))]),
         ] {
-            assert_eq!(at(one).merge(at(other)), at(kept));
-            assert_eq!(at(other).merge(at(one)), at(kept));
+            assert_eq!(one.clone().merge(other.clone()), settled(kept));
+            assert_eq!(other.clone().merge(one.clone()), settled(kept));
         }
+    }
+
+    #[test]
+    fn test_settled_obligation_reads_back_as_stored() {
+        let mark = settled(&[(0, None), (12, Some(5))]);
+        let stored = encode(&mark).unwrap();
+        let text = String::from_utf8(stored.clone()).unwrap();
+        assert!(
+            text.contains(r#"{"deletable_from_ms":{"0":null,"12":5}}"#),
+            "{text}"
+        );
+        assert_eq!(decode::<SettledObligation>(&stored).unwrap(), mark);
     }
 
     #[test]
     fn test_settled_obligation_seen_at_the_generation_followed_unless_its_service_is_lost() {
         use pubky_dispatch_client::app::{ClaimEvidence, ObligationDeadline};
-        use pubky_dispatch_core::claims::{ClaimStatus, ClaimView};
+        use pubky_dispatch_core::claims::{ClaimStatus, ClaimView, RECONCILIATION_MS};
         let seen = |status, view_lost| {
             let kept = ClaimEvidence {
                 view: ClaimView {
@@ -6187,38 +6206,61 @@ mod tests {
                 gone: false,
                 view_lost,
             };
-            SettledObligation::from_evidence(&kept, 2).map(|mark| mark.settled_at_generation)
+            SettledObligation::from_evidence(&kept, 2)
         };
-        assert_eq!(seen(ClaimStatus::Settled, false), Some(Some(2)));
-        assert_eq!(seen(ClaimStatus::Settled, true), Some(None));
+        let from = Some(1_000 + RECONCILIATION_MS);
+        assert_eq!(
+            seen(ClaimStatus::Settled, false),
+            Some(settled(&[(2, from)]))
+        );
+        assert_eq!(
+            seen(ClaimStatus::Settled, true),
+            Some(settled(&[(0, from)]))
+        );
         assert_eq!(seen(ClaimStatus::Free, false), None);
     }
 
     #[test]
-    fn test_settled_obligation_shown_since_loss_by_the_generation_named() {
-        // The generation named, the one followed, the newest one lost.
-        for (seen, followed, lost, shown) in [
-            (Some(1), 1, None, Some(true)),
+    fn test_settled_obligation_rolled_back_by_what_a_service_since_the_loss_showed() {
+        const NOW: Option<u64> = Some(100);
+        const LATER: Option<u64> = Some(101);
+        // The bounds by generation, the generation followed, the newest one lost, and whether
+        // a claim shown FREE, then one not shown, is a rollback.
+        for (from, followed, lost, free, missing) in [
+            (&[(1, LATER)][..], 1, None, true, true),
+            (&[(1, NOW)], 1, None, false, false),
+            (&[(1, None)], 1, None, false, false),
             // A service key changed in place loses nothing.
-            (Some(1), 2, None, Some(true)),
-            (Some(2), 3, Some(1), Some(true)),
-            (Some(1), 2, Some(1), Some(false)),
-            (Some(1), 3, Some(2), Some(false)),
-            (Some(2), 3, Some(2), Some(false)),
+            (&[(1, LATER)], 2, None, true, true),
+            (&[(2, LATER)], 3, Some(1), true, true),
+            // Only a service lost since showed the claim SETTLED.
+            (&[(1, LATER)], 2, Some(1), false, false),
+            (&[(1, LATER), (2, LATER)], 3, Some(2), false, false),
+            // The service followed is judged by what it showed, never by a time from before
+            // the loss.
+            (&[(1, LATER), (2, NOW)], 2, Some(1), false, false),
+            (&[(1, LATER), (2, None)], 2, Some(1), false, false),
+            (&[(0, LATER), (2, NOW)], 2, Some(1), false, false),
+            (&[(1, NOW), (2, LATER)], 2, Some(1), true, true),
             // The app still follows the service declared lost.
-            (Some(1), 1, Some(1), None),
-            (None, 1, None, None),
-            (None, 2, Some(1), None),
+            (&[(1, LATER)], 1, Some(1), true, false),
+            (&[(1, NOW)], 1, Some(1), false, false),
+            // Nothing names the service that showed it.
+            (&[(0, LATER)], 1, None, true, false),
+            (&[(0, LATER)], 2, Some(1), true, false),
+            (&[(0, None)], 2, Some(1), false, false),
         ] {
-            let mark = SettledObligation {
-                deletable_from_ms: None,
-                settled_at_generation: seen,
-            };
-            assert_eq!(
-                mark.shown_since_loss(followed, lost),
-                shown,
-                "{seen:?}, {followed}, {lost:?}"
-            );
+            let mark = settled(from);
+            for (shown, expected) in [(true, free), (false, missing)] {
+                assert_eq!(
+                    mark.rolled_back(followed, lost, NOW, shown),
+                    expected,
+                    "{from:?}, {followed}, {lost:?}, shown: {shown}"
+                );
+            }
         }
+        // Without a verified service time only a mark with no bound raises no alarm.
+        assert!(settled(&[(1, NOW)]).rolled_back(1, None, None, true));
+        assert!(!settled(&[(1, None)]).rolled_back(1, None, None, true));
     }
 }

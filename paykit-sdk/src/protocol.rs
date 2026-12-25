@@ -1444,6 +1444,8 @@ pub(crate) fn restore_paykit_layer(
             StateKey::OpeningBatch { .. } => continue,
             // How a raise was last tried belongs to the installation that tried it.
             StateKey::RaiseRetry => continue,
+            // The restored marks are looked at anew.
+            StateKey::SettledSinceLoss => continue,
             // Nor the service time the delivery hook judges by: the restore's first read
             // writes it again, and until then the device clock alone judges.
             StateKey::ServiceTime => continue,

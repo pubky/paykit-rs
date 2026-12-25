@@ -431,7 +431,7 @@ impl Paykit {
         // Each claim this pass read, for the doubts it may retire.
         let mut claims_read: HashMap<[u8; 32], Option<ClaimSeen>> = HashMap::new();
         for obligation in self.obligations(&records)? {
-            let mut read = self.app.read_claim(&obligation.claim_key).await?;
+            let mut read = self.read_claim(&obligation.claim_key).await?;
             let attempts = read
                 .as_ref()
                 .map(|read| read.view.attempts.clone())
@@ -554,7 +554,7 @@ impl Paykit {
             // An outcome written here may have settled the claim: it is read again for the
             // doubt a provider loss leaves.
             if resolved_here {
-                read = self.app.read_claim(&obligation.claim_key).await?;
+                read = self.read_claim(&obligation.claim_key).await?;
             }
             let settled = read
                 .as_ref()
@@ -566,13 +566,6 @@ impl Paykit {
                     attempts: read.view.attempts.iter().map(|a| a.attempt_id).collect(),
                 }),
             );
-            // A claim read SETTLED keeps its mark, after this obligation's own work, as the
-            // feed's read of it does: it outlasts the claim and the client's evidence of it
-            // (Paykit spec 7.2, Kept proofs).
-            if settled {
-                self.keep_settled_mark(&obligation.claim_key, read.as_ref().map(|read| &read.view))
-                    .await?;
-            }
             let before_loss = if settled {
                 None
             } else {
@@ -667,18 +660,10 @@ impl Paykit {
                 let seen = match read.get(&claim) {
                     Some(seen) => seen.clone(),
                     None if may_read => {
-                        let seen =
-                            self.read_claim_and_keep_mark(&claim)
-                                .await?
-                                .map(|read| ClaimSeen {
-                                    settled: read.view.status == ClaimStatus::Settled,
-                                    attempts: read
-                                        .view
-                                        .attempts
-                                        .iter()
-                                        .map(|a| a.attempt_id)
-                                        .collect(),
-                                });
+                        let seen = self.read_claim(&claim).await?.map(|read| ClaimSeen {
+                            settled: read.view.status == ClaimStatus::Settled,
+                            attempts: read.view.attempts.iter().map(|a| a.attempt_id).collect(),
+                        });
                         read.insert(claim, seen.clone());
                         seen
                     }
@@ -1066,7 +1051,7 @@ impl Paykit {
         // Read bound to its key and to `obligation`: an entry of another attempt, or of this
         // attempt on another claim, is a corrupt store, and nothing is written.
         let mut entry = self.journal_entry_on(&attempt, obligation).await?;
-        let read = self.app.read_claim(obligation).await?;
+        let read = self.read_claim(obligation).await?;
         let step = read.as_ref().map(|read| read.view.step);
         if *first_step.get_or_insert(step) != step {
             return Err(PaykitError::Conflict("the claim changed meanwhile".into()));

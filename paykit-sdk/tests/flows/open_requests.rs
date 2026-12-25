@@ -540,7 +540,7 @@ async fn mark_settled(wallet: &mut Paykit, request: &paykit_sdk::RequestRef) {
         &wallet.app().blind(&request.request_hash),
         0,
     );
-    let value = json!({ "v": 9, "d": { "deletable_from_ms": null } });
+    let value = json!({ "v": 9, "d": { "deletable_from_ms": { "1": null } } });
     wallet
         .app_mut()
         .protocol_commit(

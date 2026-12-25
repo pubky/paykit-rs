@@ -3,24 +3,35 @@
 //! free, or shows nothing, went back on it (Paykit spec 7.2, Kept proofs; Pubky Dispatch spec
 //! 10.1, 12.6).
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use paykit_sdk::{PayOptions, Paykit, PaykitBackup, PaykitConfig, PaykitError, Rail, Refusal};
-use pubky_dispatch_client::app::{Alarm, AppError, ClaimOp};
-use pubky_dispatch_client::error::TransportError;
-use pubky_dispatch_client::store::StateStore;
+use paykit_sdk::{
+    CommitOutcome, PayOptions, PayOutcome, Paykit, PaykitBackup, PaykitConfig, PaykitError, Rail,
+    Refusal,
+};
+use pubky_dispatch_client::app::{Alarm, AppError, ClaimOp, LocalWrite};
+use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_client::error::{StoreError, TransportError};
+use pubky_dispatch_client::store::{
+    AcquireOutcome, CommitOutcome as CommitResult, KeyValue, MemoryStore, StateStore, StoreOwner,
+    WriteBatch,
+};
 use pubky_dispatch_client::testing::{Router, ScriptedDispatch, DISPATCH_ORIGIN};
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport};
-use pubky_dispatch_core::claims::{ClaimStatus, RECONCILIATION_MS};
+use pubky_dispatch_core::claims::{Basis, ClaimStatus, RECONCILIATION_MS};
+use pubky_dispatch_core::enc::b64;
+use serde_json::json;
 
 use super::alarm_end::{claim, claim_shown, keeps_a_proof, refused_as_paid, requested, Requested};
 use super::{
     declare_loss, declare_second_loss, executions, follow_loss, LATER_SECRET, NEXT_SECRET,
 };
-use crate::common::{sign_again, store, World};
+use crate::common::{sign_again, store, World, HOUR_MS};
 
 const PAID: [u8; 16] = [31; 16];
 const FAILED: [u8; 16] = [32; 16];
+const PAID_SINCE: [u8; 16] = [33; 16];
 
 /// A phone on `storage` that saw the claim the wallet settled at alice's first service, with no
 /// proof of it, and its backup of then. The tablet holds the request, and never saw its claim.
@@ -34,7 +45,11 @@ struct Seen {
 }
 
 async fn seen_settled(w: &World) -> Seen {
-    let storage = store();
+    seen_settled_on(w, store()).await
+}
+
+/// [`seen_settled`], the phone on `storage`.
+async fn seen_settled_on(w: &World, storage: Arc<dyn StateStore>) -> Seen {
     let mut tablet = w.wallet("tablet").await;
     let mut wallet = w.wallet("wallet").await;
     let mut phone = w.wallet_on("phone", Arc::clone(&storage)).await;
@@ -275,4 +290,239 @@ async fn test_settled_mark_claim_missing_at_its_own_service_raises_the_alarm_unt
             alarmed(&w, &mut phone, &asked, "within its retention").await;
         }
     }
+}
+
+/// How the phone goes on from a claim the service since the loss showed it settled.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum GoesOn {
+    AsItIs,
+    /// Restored over its installation from its backup of before the loss.
+    RestoredInPlace,
+    /// Restored onto a fresh store from its backup of then.
+    RestoredAfresh,
+}
+
+#[tokio::test]
+async fn test_settled_mark_deleted_in_its_time_by_the_service_since_a_loss_raises_no_alarm() {
+    // The service since the loss showed the phone a settled claim of its own, pinned to an
+    // earlier deadline than the lost one's, and deletes it in its time. The lost one's later
+    // time doesn't judge it (Pubky Dispatch spec 12.6 step 5): the request stays paid, with
+    // no alarm, whether the claim is missing or free after another app's failed attempt.
+    for goes_on in [
+        GoesOn::AsItIs,
+        GoesOn::RestoredInPlace,
+        GoesOn::RestoredAfresh,
+    ] {
+        for free in [false, true] {
+            let case = format!("{goes_on:?}, free: {free}");
+            let w = World::new();
+            let Seen {
+                storage,
+                mut tablet,
+                mut phone,
+                asked,
+                before,
+                ..
+            } = seen_settled(&w).await;
+            lose(&w, 1, vec![&mut tablet]).await;
+            let pinned = w.clock.now_ms() + HOUR_MS;
+            let open = ClaimOp::attempt(asked.obligation, 0, PAID_SINCE, 300, Some(pinned));
+            claim(&mut tablet, open).await;
+            claim(&mut tablet, asked.done(1, PAID_SINCE)).await;
+            follow_loss(&mut phone).await;
+            paid_with_no_alarm(&w, &mut phone, &asked, &case).await;
+
+            let since = phone.backup().await.unwrap();
+            let router = Arc::clone(&w.router);
+            let mut phone = match goes_on {
+                GoesOn::AsItIs => phone,
+                GoesOn::RestoredInPlace => {
+                    drop(phone);
+                    restored(&w, &before, storage, router).await
+                }
+                GoesOn::RestoredAfresh => {
+                    drop(phone);
+                    restored(&w, &since, store(), router).await
+                }
+            };
+            // Past the time of the service followed, and long before the lost one's.
+            w.clock.set_ms(pinned + RECONCILIATION_MS + 1_000);
+            assert!(w.clock.now_ms() < asked.deadline);
+            let read = tablet.app_mut().read_claim(&asked.obligation).await;
+            assert_eq!(read.unwrap(), None, "{case}");
+            if free {
+                failed_attempt(&mut tablet, &asked).await;
+            }
+            follow_loss(&mut phone).await;
+            for _ in 0..2 {
+                paid_with_no_alarm(&w, &mut phone, &asked, &case).await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_settled_mark_first_seen_going_on_with_an_attempt_raises_no_alarm_after_a_loss() {
+    // The phone says the wallet's waiting attempt is paid. The wallet first sees that as it
+    // resumes the attempt, or as its host ends the wait, and never by its feed. Then the
+    // service is lost, and another app fails an attempt at the next: what the wallet kept of
+    // the claim names the lost service, so the free claim is no rollback, and nothing is paid
+    // again, by the wallet or by its backup of before the loss.
+    for fund in [false, true] {
+        for restores in [false, true] {
+            let case = format!("fund: {fund}, restores: {restores}");
+            let w = World::new();
+            let mut tablet = w.wallet("tablet").await;
+            let mut phone = w.wallet("phone").await;
+            let mut wallet = w.wallet("wallet").await;
+            let asked = requested(&w, [&mut phone, &mut wallet]).await;
+            tablet.receive(None).await.unwrap();
+            let waits = wallet
+                .pay_request_staged(&asked.request, PayOptions::default(), |_staged| async {
+                    CommitOutcome::Pending
+                })
+                .await;
+            let attempt = waits.outcome.unwrap().attempt_id();
+            // Past the attempt's `orphan_after`.
+            w.clock.advance_ms(24 * HOUR_MS);
+            let (_, step) = claim_shown(&mut phone, &asked).await;
+            let id = attempt.to_bytes();
+            let paid = ClaimOp::done(asked.obligation, step, id, Basis::Reconcile, None);
+            claim(&mut phone, paid.unwrap()).await;
+            if fund {
+                let ended = wallet.fund_staged_attempt(attempt).await.unwrap();
+                assert!(matches!(ended, PayOutcome::Resolved { .. }), "{ended:?}");
+            } else {
+                wallet.resume_payments().await.unwrap();
+            }
+            assert!(!keeps_a_proof(&wallet, &asked).await);
+            let before = wallet.backup().await.unwrap();
+            // The tablet takes the record as the wallet left it to the next service, and has
+            // nothing of the claim.
+            let record = crate::outcome_record::payer_record(&asked.request);
+            tablet.app_mut().read_record(&record).await.unwrap();
+
+            lose(&w, 1, vec![&mut tablet]).await;
+            failed_attempt(&mut tablet, &asked).await;
+            if restores {
+                drop(wallet);
+                wallet = restored(&w, &before, store(), Arc::clone(&w.router) as _).await;
+            }
+            follow_loss(&mut wallet).await;
+            for _ in 0..2 {
+                paid_with_no_alarm(&w, &mut wallet, &asked, &case).await;
+            }
+        }
+    }
+}
+
+/// A store that counts the reads of Paykit's settled marks.
+#[derive(Default)]
+struct MarkReads {
+    inner: MemoryStore,
+    reads: AtomicUsize,
+}
+
+impl MarkReads {
+    fn count(&self, key: &[u8]) {
+        if key.starts_with(b"p/paykit/so/") {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// The reads since the last call.
+    fn taken(&self) -> usize {
+        self.reads.swap(0, Ordering::SeqCst)
+    }
+}
+
+impl StateStore for MarkReads {
+    fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        self.count(key);
+        self.inner.get(ns, key)
+    }
+
+    fn scan(
+        &self,
+        ns: &str,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: u32,
+    ) -> Result<Vec<KeyValue>, StoreError> {
+        self.count(prefix);
+        self.inner.scan(ns, prefix, after, limit)
+    }
+
+    fn commit(&self, batch: WriteBatch) -> Result<(), StoreError> {
+        self.inner.commit(batch)
+    }
+
+    fn acquire(&self, ns: &str, owner: StoreOwner) -> Result<AcquireOutcome, StoreError> {
+        self.inner.acquire(ns, owner)
+    }
+
+    fn commit_if(
+        &self,
+        ns: &str,
+        owner: StoreOwner,
+        batch: WriteBatch,
+    ) -> Result<CommitResult, StoreError> {
+        self.inner.commit_if(ns, owner, batch)
+    }
+}
+
+/// The app keeps marks of `count` more obligations settled at alice's first service.
+async fn more_marks(app: &mut Paykit, count: u8) {
+    let mark = json!({ "v": 9, "d": { "deletable_from_ms": { "1": u64::MAX } } });
+    let mark = serde_json::to_vec(&mark).unwrap();
+    let writes: Vec<_> = (0..count)
+        .map(|n| LocalWrite::Put {
+            key: format!("so/{}", b64(&[n; 32])).into_bytes(),
+            value: mark.clone(),
+        })
+        .collect();
+    app.app_mut()
+        .protocol_commit("paykit", &writes)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_settled_mark_reads_after_a_loss_end_once_no_mark_waits_for_a_sight_of_its_claim() {
+    // After a loss each read of the feed looks at the marks for what a service since showed,
+    // while the client keeps the lost one's view of a settled claim. Once the wallet uploaded
+    // that claim, no read looks at them again, however many there are, until a newer loss.
+    let w = World::new();
+    let storage = Arc::new(MarkReads::default());
+    let shared = Arc::clone(&storage) as Arc<dyn StateStore>;
+    let Seen {
+        mut phone,
+        mut wallet,
+        asked,
+        ..
+    } = seen_settled_on(&w, shared).await;
+    more_marks(&mut phone, 200).await;
+    storage.taken();
+    phone.receive(None).await.unwrap();
+    assert_eq!(storage.taken(), 0, "with no loss");
+
+    lose(&w, 1, vec![&mut phone]).await;
+    storage.taken();
+    phone.receive(None).await.unwrap();
+    assert!(storage.taken() > 0, "a mark waits");
+    follow_loss(&mut wallet).await;
+    phone.receive(None).await.unwrap();
+    assert!(storage.taken() > 0, "the claim is uploaded");
+    for _ in 0..3 {
+        phone.receive(None).await.unwrap();
+        assert_eq!(storage.taken(), 0, "no mark waits");
+    }
+
+    w.clock.advance_ms(60_000);
+    declare_second_loss(&w);
+    follow_loss(&mut phone).await;
+    storage.taken();
+    phone.receive(None).await.unwrap();
+    assert!(storage.taken() > 0, "a mark waits after the second loss");
+    paid_with_no_alarm(&w, &mut phone, &asked, "after the second loss").await;
 }
