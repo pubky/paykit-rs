@@ -2516,6 +2516,11 @@ fn wait_targets(entry: &JournalEntry) -> Result<Vec<ActivityTarget>> {
 const PAST_HANDOFF_WINDOW: &str =
     "Dispatch spec 10.2: the waiting attempt is past its handoff window";
 
+/// Why nothing is handed off once the app's own certificate has expired by the time it would
+/// go (Paykit spec 7.2 step 1; Dispatch spec 3.2).
+const CERT_EXPIRES_BEFORE_HANDOFF: &str =
+    "Dispatch spec 3.2: the app's certificate expires before the handoff";
+
 /// Whether the payment method still keeps what it keeps for `retention` (`None` for good)
 /// of a handoff journaled at `journaled_at_ms`, at the device clock `now` (Paykit spec 7.2,
 /// "What a payment method declares"): its age counts from the journaling, and the retention
@@ -12299,10 +12304,7 @@ impl Paykit {
 
     /// Whether a repeat made now completes, at the method's longest, before its attempt is
     /// orphaned (Dispatch spec 10.2): `now + longest_completion_ms < opened_at + orphan_after`,
-    /// on the service clock. Service time now is taken late: the latest of the highest
-    /// service time verified, the device clock plus the clock tolerance, and the service
-    /// time verified at the claim read plus the monotonic time since (`read_at`), which a
-    /// device clock set back meanwhile can't shorten. Past it another
+    /// on the service clock ([`Paykit::service_time_at_handoff`]). Past it another
     /// own app may soon resolve the attempt, `unknown` or `failed` with the user's
     /// confirmation (rows 5 and 6), while the repeat's payment could still run, so it isn't
     /// made, and the attempt stays "may be paid" as past the idempotency retention.
@@ -12317,32 +12319,35 @@ impl Paykit {
         orphan_after_s: u64,
         longest_completion_ms: u64,
     ) -> bool {
-        let (read_service_ms, read_instant) = read_at;
-        let since_read = u64::try_from(read_instant.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let service_now = self
-            .service_time()
-            .unwrap_or(0)
-            .max(now.saturating_add(CLOCK_TOLERANCE_MS))
-            .max(read_service_ms.saturating_add(since_read));
+        let service_now = self.service_time_at_handoff(now, Some(read_at));
         let orphaned_at = opened_at_ms.saturating_add(orphan_after_s.saturating_mul(1000));
         service_now.saturating_add(longest_completion_ms) < orphaned_at
     }
 
-    /// Whether the app's own certificate has expired by the service time a handoff goes at
-    /// now: the highest of the service time verified, the device clock `now` and the claim's
-    /// read at `read_at` plus what has passed since, each with the clock tolerance (Paykit
-    /// spec 7.2 step 1, Dispatch spec 3.2).
-    fn cert_expires_at_handoff(&self, now: u64, read_at: (u64, web_time::Instant)) -> bool {
-        let (read_service_ms, read_instant) = read_at;
-        let since_read = u64::try_from(read_instant.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let service_now = self
-            .service_time()
+    /// The service time a handoff goes at now, taken late: the highest of the service time
+    /// verified, the device clock `now` plus the clock tolerance, and, on a claim read at
+    /// `read_at`, that read's service time plus the monotonic time since, which a device clock
+    /// set back meanwhile can't shorten. A handoff without the Dispatch has no such read
+    /// (Paykit spec 8.4, "Without the dispatch").
+    fn service_time_at_handoff(&self, now: u64, read_at: Option<(u64, web_time::Instant)>) -> u64 {
+        let read_ms = read_at.map_or(0, |(service_ms, read)| {
+            let since_read = u64::try_from(read.elapsed().as_millis()).unwrap_or(u64::MAX);
+            service_ms.saturating_add(since_read)
+        });
+        self.service_time()
             .unwrap_or(0)
             .max(now.saturating_add(CLOCK_TOLERANCE_MS))
-            .max(read_service_ms.saturating_add(since_read));
-        self.app
-            .cert()
-            .expired_at(service_now.saturating_add(CLOCK_TOLERANCE_MS))
+            .max(read_ms)
+    }
+
+    /// Whether the app's own certificate has expired by the service time a handoff goes at
+    /// now ([`Paykit::service_time_at_handoff`]), with the clock tolerance (Paykit spec 7.2
+    /// step 1, "Handoff window"; Dispatch spec 3.2).
+    fn cert_expires_at_handoff(&self, now: u64, read_at: Option<(u64, web_time::Instant)>) -> bool {
+        self.app.cert().expired_at(
+            self.service_time_at_handoff(now, read_at)
+                .saturating_add(CLOCK_TOLERANCE_MS),
+        )
     }
 
     /// A first handoff's attempt is still within the pre-handoff budget
@@ -12500,7 +12505,7 @@ impl Paykit {
                     opened_at_ms,
                     orphan_after_s,
                     longest_completion_ms,
-                ) || self.cert_expires_at_handoff(now, read_at)
+                ) || self.cert_expires_at_handoff(now, Some(read_at))
                 {
                     return Ok(FinalCheck::Lapsed);
                 }
@@ -12524,11 +12529,9 @@ impl Paykit {
                             crate::HeldForUserReason::AttemptCheck(PAST_HANDOFF_WINDOW),
                         )));
                     }
-                    if self.cert_expires_at_handoff(now, read_at) {
+                    if self.cert_expires_at_handoff(now, Some(read_at)) {
                         return Ok(FinalCheck::Refused(Refusal::HeldForUser(
-                            crate::HeldForUserReason::AttemptCheck(
-                                "Dispatch spec 3.2: the app's certificate expires before funding",
-                            ),
+                            crate::HeldForUserReason::AttemptCheck(CERT_EXPIRES_BEFORE_HANDOFF),
                         )));
                     }
                 }

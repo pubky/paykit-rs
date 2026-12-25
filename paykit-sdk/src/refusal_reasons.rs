@@ -188,10 +188,12 @@ pub enum HeldForUserReason {
     /// "Executor").
     #[error("{0}")]
     AllowanceExecutionHeld(&'static str),
-    /// A check before money moved failed, so the attempt was written `failed` and nothing was
-    /// paid. It comes only inside [`crate::Refusal::AttemptFailed`]. A new payment is the
-    /// user's decision, made once the check can pass: for a certificate expiring within the
-    /// budget, after the signer renews it (Paykit spec 7.2 step 1). The text names the check.
+    /// A check before money moved failed, so nothing was paid. It comes inside
+    /// [`crate::Refusal::AttemptFailed`], the attempt written `failed`, or by itself from a
+    /// payment made without the own Dispatch, which has no attempt yet (Paykit spec 8.4,
+    /// "Without the dispatch"). A new payment is the user's decision, made once the check can
+    /// pass: for a certificate expiring too soon, after the signer renews it (Paykit spec 7.2
+    /// step 1). The text names the check.
     #[error("{0}")]
     AttemptCheck(&'static str),
     /// The store couldn't tell whether the last write of the app's record was applied; the
