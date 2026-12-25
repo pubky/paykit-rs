@@ -773,7 +773,7 @@ The handoff window (Section 7.2 step 1): `orphan_after` at least the payment met
 
 ### Restored certificate
 
-The restored certificate (Section 7.2): a certificate Paykit's rules refuse is never installed by a restore or a join, and nothing is done under one taken later. Relevant wallet tests include `test_restore_certificate_paykit_refuses_writes_nothing`, `test_certificate_join_paykit_refuses_writes_and_sends_nothing`, `test_certificate_renewal_paykit_refuses_holds_entries_and_refuses_calls` and `test_certificate_restore_then_renewal_paykit_refuses_takes_no_action` cover it, and the conformance case `restored_certificate`, below, states it.
+The restored certificate (Section 7.2): a certificate Paykit's rules refuse is never installed by a restore or a join, and never taken as a renewal. The app goes on under the one it holds, and pays nothing once that one is closed. Relevant wallet tests include `test_restore_certificate_paykit_refuses_writes_nothing`, `test_certificate_join_paykit_refuses_writes_and_sends_nothing`, `test_certificate_renewal_paykit_refuses_is_not_taken_and_the_app_goes_on`, `test_certificate_renewal_paykit_refuses_leaves_a_shop_taking_proofs`, `test_certificate_restored_app_leaves_a_renewal_paykit_refuses`, `test_certificate_closed_as_a_request_is_paid_starts_no_attempt` and `test_certificate_closed_over_a_waiting_attempt_ends_it_unpaid`. The conformance case `restored_certificate`, below, states it.
 
 
 ## Wallet and service scenarios
@@ -921,8 +921,8 @@ Applies to Sections 2 and 3.2.
 Applies to Section 7.2, The restored certificate.
 
 - *Setup:* identity A with app P holding `paykit_pay` and `paykit_contacts`; its certificate passes Paykit's rules. P takes a layered backup K0. A's signer then renews P's certificate without `reply.add`, which the Dispatch takes and P refuses as its own, and lists it in `identity.json`.
-- *Steps:* (a) A backup K1 carrying the refused certificate, made by hand since P takes no backup under a certificate it refuses, is restored. (b) P is restored from K0, then reads its feed, and a counterparty sends it a `payment_request`.
-- *Expected:* (a) The restore is refused and writes nothing. (b) The restore succeeds; the first read takes the renewed certificate; P then sends nothing, pays nothing and holds the request unprocessed. Once A renews the certificate again with one that passes, P processes the request.
+- *Steps:* (a) A backup K1 carrying the refused certificate, made by hand since P never takes that certificate, is restored. (b) P, not restored, reads its feed; a counterparty sends it a `payment_request`, and P's user pays it. (c) A's signer sets `until` of P's earlier certificate in `identity.json`, and P's user pays another request. (d) In place of (b) and (c), P is restored from K0, then reads its feed.
+- *Expected:* (a) The restore is refused and writes nothing. (b) P keeps its earlier certificate, tells its host once that it left the renewal, processes the request and pays it. (c) The payment is refused before any attempt, and the payment method isn't called. (d) The restore succeeds; the first read leaves the renewed certificate, P tells its host, and the listing of its shared records waits. In (b) to (d), once A renews the certificate again with one that passes, P takes it: the payment of (c) goes, and the listing of (d) completes.
 
 ### `crossing_end_recorded_while_held`
 
