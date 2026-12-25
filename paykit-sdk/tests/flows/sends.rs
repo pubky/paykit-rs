@@ -471,8 +471,9 @@ async fn test_sends_contact_blocked_between_the_steps_gets_nothing() {
     assert!(received(&mut wallet).await.is_empty());
 }
 
-/// The service time of the first step goes on to the second and ages meanwhile (Paykit spec
-/// 8.1, "Messages already queued").
+/// The service time of the first step goes on to the second and ages meanwhile. The message ends
+/// by Paykit's window, which is over a clock tolerance of 5 minutes before the 30 days that the
+/// client gives it (Paykit spec 8.1, "Messages already queued").
 #[tokio::test]
 async fn test_sends_window_that_ends_between_the_steps_ends_the_message() {
     for ends in [false, true] {
@@ -485,7 +486,7 @@ async fn test_sends_window_that_ends_between_the_steps_ends_the_message() {
         w.clock.advance_ms(30 * 24 * HOUR_MS - 6 * MINUTE_MS);
         let (work, ask) = asking(&mut shop).await;
         let from = w.router.log().len();
-        w.clock.advance_ms(if ends { 7 } else { 0 } * MINUTE_MS);
+        w.clock.advance_ms(if ends { 2 } else { 0 } * MINUTE_MS);
         finish(&mut shop, &work, Some(ask.ask().await)).await;
         assert_eq!(asked(&w, from, "/allow"), 0, "the lists are fresh");
         assert_eq!(asked(&w, from, "/inbox"), usize::from(!ends));
@@ -496,35 +497,38 @@ async fn test_sends_window_that_ends_between_the_steps_ends_the_message() {
 }
 
 /// A higher service time that a call of the client verified between the steps counts, although
-/// the device clock stood still: the message's window has ended by it (Paykit spec 8.1).
+/// the device clock stood still: Paykit's window for the message has ended by it, and the
+/// client's own hasn't (Paykit spec 8.1).
 #[tokio::test]
 async fn test_sends_service_time_verified_between_the_steps_ends_the_message() {
-    let w = World::new();
-    let wallet = w.wallet("wallet").await;
-    let kept = store();
-    let app_id = contacts_shop(&w, kept.clone()).await.app_id();
-    let device = w.device_clock(w.clock.now_ms());
-    let mut shop = w.load_on_clock(&w.bob, kept, app_id, device.clone()).await;
-    shop.send_apart(true);
-    let mut lasting = draft("1", w.clock.now_ms());
-    lasting.proposal_expires_at_ms = None;
-    let sent = shop.send_request(wallet.identity(), lasting).await.unwrap();
-    for clock in [&w.clock, &device] {
-        clock.advance_ms(30 * 24 * HOUR_MS - 6 * MINUTE_MS);
+    for ends in [false, true] {
+        let w = World::new();
+        let wallet = w.wallet("wallet").await;
+        let kept = store();
+        let app_id = contacts_shop(&w, kept.clone()).await.app_id();
+        let device = w.device_clock(w.clock.now_ms());
+        let mut shop = w.load_on_clock(&w.bob, kept, app_id, device.clone()).await;
+        shop.send_apart(true);
+        let mut lasting = draft("1", w.clock.now_ms());
+        lasting.proposal_expires_at_ms = None;
+        let sent = shop.send_request(wallet.identity(), lasting).await.unwrap();
+        for clock in [&w.clock, &device] {
+            clock.advance_ms(30 * 24 * HOUR_MS - 6 * MINUTE_MS);
+        }
+        let (work, ask) = asking(&mut shop).await;
+        let from = w.router.log().len();
+        w.clock.advance_ms(if ends { 2 } else { 0 } * MINUTE_MS);
+        // A read that tells of no change of the lists, so nothing else has the time read anew.
+        shop.app_mut().connect_requests().await.unwrap();
+        finish(&mut shop, &work, Some(ask.ask().await)).await;
+        assert_eq!(asked(&w, from, "/allow"), 0, "the lists are fresh");
+        assert_eq!(asked(&w, from, "/inbox"), usize::from(!ends));
+        let delivery = shop.message_delivery(&sent.msg_id).await.unwrap();
+        let accepted = matches!(delivery, Some(MessageDelivery::Accepted { .. }));
+        assert_eq!(accepted, !ends, "{delivery:?}");
     }
-    let (work, ask) = asking(&mut shop).await;
-    let from = w.router.log().len();
-    w.clock.advance_ms(7 * MINUTE_MS);
-    shop.app_mut().receive(None).await.unwrap();
-    finish(&mut shop, &work, Some(ask.ask().await)).await;
-    assert_eq!(asked(&w, from, "/inbox"), 0);
-    let delivery = shop.message_delivery(&sent.msg_id).await.unwrap();
-    let accepted = matches!(delivery, Some(MessageDelivery::Accepted { .. }));
-    assert!(!accepted, "{delivery:?}");
 }
 
-/// However many contacts a call leaves messages for, their steps read the lists once, as the
-/// call would have, and after a read that failed not before the next flush.
 /// The wallet follows the loss of its provider with a message still to send: nothing goes to
 /// the contact before the first read of the new service's feed (Dispatch spec 12.6), and the
 /// next flush sends it.
@@ -564,6 +568,8 @@ async fn test_sends_wait_for_the_first_read_after_a_provider_loss() {
     assert_eq!(received(&mut other).await, [id]);
 }
 
+/// However many contacts a call leaves messages for, their steps read the lists once, as the
+/// call would have, and after a read that failed not before the next flush.
 #[tokio::test]
 async fn test_sends_steps_of_several_contacts_read_the_lists_once() {
     for fails in [false, true] {
