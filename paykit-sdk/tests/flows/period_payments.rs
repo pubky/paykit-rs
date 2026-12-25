@@ -3111,7 +3111,11 @@ pub(super) fn diverge_at_paying(base: &Arc<StageStore>, app: [u8; 16], record: [
         let key = format!("rcdiv/{}", pubky_dispatch_core::enc::b64(&record));
         let mut batch = WriteBatch::new();
         batch
-            .put(&ns, key.into_bytes(), br#"{"v":4,"d":null}"#.to_vec())
+            .put(
+                &ns,
+                key.into_bytes(),
+                crate::divergent::client_row(().into()),
+            )
             .unwrap();
         store.commit(batch).unwrap();
         crate::divergent::needs_care(&store, &app, &record);

@@ -113,6 +113,24 @@ impl Subscribed {
         assert_eq!(batch_of(&self.wallet).await, kept.kept_batch());
     }
 
+    /// The store damages the user's cancellation the wallet keeps. Returns it as it was.
+    async fn damages_its_cancellation(&mut self) -> (Vec<u8>, Vec<u8>) {
+        let record = record_key(&self.wallet, &self.request, Read::Subscription);
+        let key = format!("uc/{}", pubky_dispatch_core::enc::b64(&record));
+        let value = crate::local_state::held(&self.wallet, &key).await.unwrap();
+        let key = key.into_bytes();
+        self.keeps_its_cancellation((key.clone(), b"{}".to_vec()))
+            .await;
+        (key, value)
+    }
+
+    /// The store holds `kept`, the key and value of the user's cancellation.
+    async fn keeps_its_cancellation(&mut self, (key, value): (Vec<u8>, Vec<u8>)) {
+        let write = LocalWrite::Put { key, value };
+        let app = self.wallet.app_mut();
+        app.protocol_commit("paykit", &[write]).await.unwrap();
+    }
+
     /// The wallet's user blocks the payee when `held`: sends to it are held from then on.
     async fn blocks(&mut self, held: bool) {
         if held {
@@ -1635,21 +1653,21 @@ async fn cut_off_at_every_commit(held: bool, phone_writes: bool, resumes: bool) 
 #[tokio::test]
 async fn test_subscription_cancellation_cut_off_anywhere_is_finished() {
     for resumes in [false, true] {
-        cut_off_at_every_commit(false, false, resumes).await;
+        Box::pin(cut_off_at_every_commit(false, false, resumes)).await;
     }
 }
 
 #[tokio::test]
 async fn test_subscription_cancellation_cut_off_then_refused_is_made_again() {
     for resumes in [false, true] {
-        cut_off_at_every_commit(false, true, resumes).await;
+        Box::pin(cut_off_at_every_commit(false, true, resumes)).await;
     }
 }
 
 #[tokio::test]
 async fn test_subscription_cancellation_cut_off_while_sends_are_held_is_finished() {
     for phone_writes in [false, true] {
-        cut_off_at_every_commit(true, phone_writes, phone_writes).await;
+        Box::pin(cut_off_at_every_commit(true, phone_writes, phone_writes)).await;
     }
 }
 
@@ -1759,19 +1777,51 @@ async fn test_subscription_cancellation_kept_that_doesnt_read_is_an_error() {
     // The store damaged the user's cancellation: a corrupt store, never a stop.
     let mut s = subscribed().await;
     s.cancels_with_no_answer().await;
-    let kept = s.wallet.app().protocol_scan("paykit", b"uc/").await;
-    let damaged = LocalWrite::Put {
-        key: kept.unwrap()[0].0.clone(),
-        value: b"{}".to_vec(),
-    };
-    let app = s.wallet.app_mut();
-    app.protocol_commit("paykit", &[damaged]).await.unwrap();
+    s.damages_its_cancellation().await;
     let view = s.wallet.request(&s.request).await.unwrap_err();
     assert!(is_corrupt(&view), "{view:?}");
     for by in [By::Hand, By::Policy] {
         let refused = by.pay(&mut s.wallet, &s.request, january()).await;
         assert!(is_corrupt(&refused.unwrap_err()), "{by:?}");
     }
+}
+
+#[tokio::test]
+async fn test_subscription_cancellation_kept_shows_in_a_list_as_alone() {
+    let mut s = subscribed().await;
+    s.cancels_with_no_answer().await;
+    let alone = s.wallet.request(&s.request).await.unwrap();
+    assert_eq!(alone.status, RequestStatus::Cancelled);
+    let shown = s.wallet.requests().await.unwrap();
+    assert_eq!(shown.entries, [alone]);
+    // One that doesn't read is a corrupt store for its own request alone.
+    let damaged = serde_json::json!({});
+    let other = format!("uc/{}", pubky_dispatch_core::enc::b64(&[3; 32]));
+    crate::local_state::put(&mut s.wallet, &other, &damaged).await;
+    assert_eq!(s.wallet.requests().await.unwrap(), shown);
+    s.damages_its_cancellation().await;
+    let error = s.wallet.requests().await.unwrap_err();
+    assert!(is_corrupt(&error), "{error:?}");
+}
+
+#[tokio::test]
+async fn test_subscription_cancellation_made_again_over_a_damaged_one_is_an_error() {
+    // The phone's write has the first batch refused, so the call finishes the kept
+    // cancellation first: one that doesn't read is a corrupt store, never passed over.
+    // Nothing is written. Read again, the next receive makes it as the user first did.
+    let mut s = subscribed().await;
+    s.cancels_with_no_answer().await;
+    s.phone_writes().await;
+    let writes = request_puts(&s.w, &s.wallet, &s.request).len();
+    let kept = s.damages_its_cancellation().await;
+    let error = s.wallet.cancel_request(&s.request, None).await.unwrap_err();
+    assert!(is_corrupt(&error), "{error:?}");
+    let sent = request_puts(&s.w, &s.wallet, &s.request).len();
+    assert!(sent <= writes + 1, "only the first batch goes: {sent}");
+    s.keeps_its_cancellation(kept).await;
+    s.wallet.receive(None).await.unwrap();
+    s.is_cancelled(&s.wallet).await;
+    s.shop_is_told(false).await;
 }
 
 #[tokio::test]

@@ -284,9 +284,7 @@ impl NativeWallet {
     /// is `InvalidInput`: withdraw instead (Paykit spec 8.4, 8.4.1).
     ///
     /// The next [`NativeWallet::flush`] sends the list; this call makes no try, which takes
-    /// seconds for a recipient that can't be reached. After the last list call, call `flush`
-    /// until it returns false: a list never tried goes first, also in a pass over the queue
-    /// that began before.
+    /// seconds for a recipient that can't be reached. So call `flush` after the last list call.
     ///
     /// While another installation with the same App ID published this recipient's newest list
     /// or withdrew it, this one neither renews the list nor answers the recipient's list
@@ -315,6 +313,8 @@ impl NativeWallet {
 
     /// Stop sharing the list with this recipient (Paykit spec 8.4.1). The next
     /// [`NativeWallet::flush`] sends the withdrawal, as in [`NativeWallet::publish_list_to`].
+    /// Lists still queued are taken back, and when none has ever left the app, there is
+    /// nothing to send.
     pub async fn withdraw_list_from(&self, recipient: Vec<u8>) -> Result<(), WalletError> {
         let recipient = fixed(recipient, "recipient")?;
         self.queue_list(ListCall::Withdraw { recipient }).await
@@ -479,7 +479,7 @@ pub(crate) async fn restored_list_seller(
             }],
         )
         .await?;
-    while seller.flush().await? {}
+    seller.flush().await?;
     seller
         .with_wallet(move |app| {
             Box::pin(async move {

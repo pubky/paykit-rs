@@ -6219,7 +6219,7 @@ async fn test_resume_proof_of_an_outcome_a_kept_batch_wrote_goes_out() {
         let mut wallet = w.wallet("wallet").await;
         let attempts = two_in_flight(&w, &mut wallet).await;
         if apart {
-            wallet.send_apart();
+            wallet.send_apart(true);
         }
         w.rail.settle(&attempts[0], true);
         w.alice.dispatch().fail_next(Fault::LoseAnswer {
@@ -6233,9 +6233,9 @@ async fn test_resume_proof_of_an_outcome_a_kept_batch_wrote_goes_out() {
         wallet.resume_payments().await.unwrap();
         assert_eq!(stage(&wallet, &attempts[0]).await, Stage::Finished);
         if apart {
-            crate::senders::finish_all(&mut wallet).await;
+            wallet.send_now().await.unwrap();
         } else {
-            while wallet.flush().await.unwrap() {}
+            wallet.flush().await.unwrap();
         }
         let proof = wallet
             .payment_outcomes()
@@ -6366,7 +6366,7 @@ async fn flush_sends_what_waited(
     let asked = requests_with(&log, [w.bob.origin(), ""]);
     assert!(asked.is_empty(), "{log:?}");
     homeserver.silence(None);
-    while wallet.flush().await.unwrap() {}
+    wallet.flush().await.unwrap();
     assert_accepted(wallet, rejection).await;
     if let Some(paid) = paid {
         assert_eq!(stage(wallet, &paid).await, Stage::Finished);
@@ -6450,7 +6450,7 @@ async fn test_resume_sending_apart_waits_for_no_payee() {
     let homeserver = SilentHomeserver::new(&w);
     let (mut wallet, _, paid) = wallet_with_a_payment_to_carol(&w, &homeserver, true).await;
     let paid = paid.expect("a payment to carol");
-    wallet.send_apart();
+    wallet.send_apart(true);
     w.clock
         .advance_ms(pubky_dispatch_client::app::DOC_CACHE_MS + 1);
     homeserver.silence(Some(w.carol_id()));
@@ -6469,6 +6469,6 @@ async fn test_resume_sending_apart_waits_for_no_payee() {
     let asked = requests_with(&log, [w.carol.origin(), ""]);
     assert!(asked.is_empty(), "{log:?}");
     homeserver.silence(None);
-    crate::senders::finish_all(&mut wallet).await;
+    wallet.send_now().await.unwrap();
     assert_accepted(&wallet, proof).await;
 }

@@ -11,6 +11,8 @@ mod signer;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
+    // The wallets below have no host that sends what their calls queue.
+    paykit_sdk::send_before_return();
     match std::env::args().nth(1).as_deref() {
         Some("paid-wallet") => return backup::print_wallet(false).await,
         Some("seller-wallet") => return backup::print_wallet(true).await,

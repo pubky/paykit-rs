@@ -622,7 +622,7 @@ async fn users_done_marks_the_claim_settled_by_its_own_deadline(restored: bool) 
         .unwrap();
     let mark = format!("so/{}", pubky_dispatch_core::enc::b64(&key));
     assert_eq!(
-        crate::local_state::held_json(&wallet, &mark).await["d"]["deletable_from_ms"],
+        crate::local_state::held_json(&wallet, &mark).await["d"]["deletable_from_ms"]["1"],
         serde_json::json!(deadline + pubky_dispatch_core::claims::RECONCILIATION_MS)
     );
 }

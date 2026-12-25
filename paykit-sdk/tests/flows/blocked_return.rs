@@ -1233,7 +1233,7 @@ async fn test_blocked_return_restore_owed_lost_notice_delivered_after_the_restor
     // This host delivers before the SDK's notice-settlement pass. It first confirms the
     // own identity and reads the restored client's page; a raw flush must not skip those.
     restored.app_mut().refresh_identity().await.unwrap();
-    restored.app_mut().receive(None).await.unwrap();
+    restored.app_mut().receive_and_look_up(None).await.unwrap();
     assert!(restored.app().restore_held_cursor().is_some());
     assert_eq!(lost_owed(&restored).await, 1);
     restored
@@ -6115,12 +6115,12 @@ async fn test_blocked_return_floor_read_that_fails_at_the_repeat_holds_it() {
     let (_wallet, mut phone, _shop, carols) = phone_paying_carol(&w).await;
     let attempt_id = paid_in_flight(&w, &mut phone, &carols, Initiator::User).await;
     w.clock.advance_ms(MINUTE_MS);
-    // The resume reads the request record again, twice, then the floor, which fails.
+    // The resume reads the request record again, then the floor, which fails.
     w.alice
         .dispatch()
         .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
             path: "/records/".into(),
-            after: 2,
+            after: 1,
         });
     phone.resume_payments().await.unwrap();
     assert_eq!(w.rail.pay_calls(&attempt_id), 1);
