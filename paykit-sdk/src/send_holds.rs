@@ -17,7 +17,7 @@
 //! host told nothing ([`Paykit::end_cancelled`]; Paykit spec 8.1, "Cancelled before
 //! delivery").
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use paykit_lib::derive::natural_key;
 use paykit_lib::kinds::Kind;
@@ -253,9 +253,9 @@ pub(crate) struct DeliveryClock {
     state: std::sync::Mutex<ClockState>,
     /// The last gap's deny list, while no change followed it ([`Paykit::take_learned_lists`]).
     gap: std::sync::Mutex<Option<Vec<[u8; 32]>>>,
-    /// The first deliveries the hook holds back, while a step of the sends notes them
-    /// ([`Paykit::peer_step`]).
-    held_back: std::sync::Mutex<Option<BTreeSet<String>>>,
+    /// The first deliveries the hook holds back, in the order it was asked, while a step of the
+    /// sends notes them ([`Paykit::peer_step`]).
+    held_back: std::sync::Mutex<Option<Vec<String>>>,
 }
 
 #[derive(Debug, Default)]
@@ -335,11 +335,11 @@ impl DeliveryClock {
 
     /// Note from now on which first deliveries the hook holds back, or no more. Returns those
     /// noted until now.
-    pub(crate) fn note_held_back(&self, notes: bool) -> BTreeSet<String> {
+    pub(crate) fn note_held_back(&self, notes: bool) -> Vec<String> {
         let held_back = self.held_back.lock();
         let earlier = held_back
             .ok()
-            .and_then(|mut held| std::mem::replace(&mut *held, notes.then(BTreeSet::new)));
+            .and_then(|mut held| std::mem::replace(&mut *held, notes.then(Vec::new)));
         earlier.unwrap_or_default()
     }
 
@@ -347,7 +347,7 @@ impl DeliveryClock {
     pub(crate) fn held_back(&self, msg_id: &str) {
         if let Ok(mut held_back) = self.held_back.lock() {
             if let Some(noted) = held_back.as_mut() {
-                noted.insert(msg_id.to_owned());
+                noted.push(msg_id.to_owned());
             }
         }
     }
