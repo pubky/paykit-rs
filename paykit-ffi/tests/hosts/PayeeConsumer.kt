@@ -175,6 +175,7 @@ private suspend fun checkPayContact(fixture: CheckoutFixture, wallet: NativeWall
     check(method.handed.size == handed)
     val paid = wallet.payWithoutRequest(payee, amount, approved)
     check((paid.decision as PaymentDecision.Outcome).outcome is PaymentOutcome.Paid)
+    check(paid.publicFailures.isEmpty())
     check(method.handed.drop(handed) == listOf(destination.payload))
 }
 
