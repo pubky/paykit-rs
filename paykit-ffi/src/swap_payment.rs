@@ -8,8 +8,8 @@ use crate::error::{
 };
 use crate::swap::{
     disputed, fresh, fresh_at, funding_deadline_ms, funding_evidence, later, other_identity,
-    quote_of, reconciling, refuse_blocked, refused_now, runs_swap, target, too_far_ahead,
-    write_record,
+    quote_of, reconciling, refuse_blocked, refused_now, runs_swap, signed_quote, takes_quote,
+    target, write_record,
 };
 use crate::swap_requests::{deleted, may_lack, pair_doubted, trusted_record};
 use crate::{
@@ -189,16 +189,20 @@ impl NativeWallet {
     /// a crash, `payments` lists an attempt that still waits with `commit_pending`; one no
     /// commit was made for is ended with `swap_fail_payment`.
     ///
-    /// Refused as invalid input for a quote that doesn't read, isn't for this wallet or has
-    /// expired; with `dispatch_client_hold` while the wallet reconciles; with `swap_quote_used`
-    /// when a record for the quote exists, which may be of a commit whose answer was lost; with
-    /// `counterparty_blocked` for a provider the user blocked.
+    /// Refused as invalid input for a quote that doesn't read or isn't for this wallet, and for
+    /// one [`Self::swap_quote`] wouldn't answer: one that has ended, that lasts more than 300
+    /// seconds from its `created_at` or was signed more than 5 minutes from the service's time,
+    /// or whose timeout, confirmations or `fund_within_secs` are out of bounds
+    /// (`specs/swap/spec.md` Section 5); with `dispatch_client_hold` while the wallet
+    /// reconciles; with `swap_quote_used` when a record for the quote exists, which may be of a
+    /// commit whose answer was lost; with `counterparty_blocked` for a provider the user blocked.
     pub async fn swap_open_payment(
         &self,
         quote: String,
         payment: SwapPayment,
     ) -> Result<SwapOpening, WalletError> {
-        let quote = quote_of(&quote).ok_or_else(|| WalletError::invalid("quote"))?;
+        let quote = signed_quote(&quote).ok_or_else(|| WalletError::invalid("quote"))?;
+        let (quote, created_at) = quote;
         let payment = Opening::new(payment, &quote.body.to)?;
         let rail = self.rail();
         self.with_payee(move |app| {
@@ -227,10 +231,8 @@ impl NativeWallet {
                     return Err(own_failure(SWAP_QUOTE_USED));
                 }
                 let now_ms = service_time(app)?;
-                // The horizon counts from `valid_until`.
-                if now_ms >= quote.body.valid_until.saturating_mul(1000)
-                    || too_far_ahead(&quote.body, now_ms)
-                {
+                // The horizon counts from `valid_until`, which this bounds.
+                if !takes_quote(&quote.body, created_at, now_ms) {
                     return Err(WalletError::invalid("quote"));
                 }
                 let horizon = horizon_s(&quote.body, now_ms, &rail.declaration());

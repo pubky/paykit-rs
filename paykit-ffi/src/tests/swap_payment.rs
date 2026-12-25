@@ -739,6 +739,55 @@ fn test_swap_payment_fails_once_the_quote_expired_with_no_contract() {
     });
 }
 
+/// The attempt of a recorded swap ends in time also where its quote is one no wallet takes
+/// now, as another version may have recorded it: it lasts too long, and leaves the claim too
+/// few blocks.
+fn ends_whatever_its_quote(contracted: bool) {
+    run(Backend::Scripted, async move |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = if contracted {
+            buyer.contracted(world).await?
+        } else {
+            let attempt = buyer.open().await?;
+            buyer.commit(&attempt).await?;
+            attempt
+        };
+        let owner = world.identity("buyer")?.public();
+        let now_ms = world.now_ms();
+        let mut body = quote(Dir::Reverse, now_ms / 1000 + 400);
+        body["required_confirmations"] = json!(144 - 42 + 1);
+        let other = record_with(&buyer.wallet, buyer.provider, owner, now_ms, body).await?;
+        let other: Value = serde_json::from_str(&other)?;
+        buyer
+            .put(|record| record["quote"] = other["quote"].clone())
+            .await?;
+        let provider = pubky_id(&buyer.provider);
+        let answers = async || -> Res<SwapPaymentOutcome> {
+            let read = buyer.wallet.swap_read_record(provider.clone(), QID.into());
+            let read = read.await?.ok_or("no record")?;
+            let facts = SwapFacts::default();
+            Ok(swap_payment_outcome(attempt.clone(), read, facts)?)
+        };
+        assert!(waits(buyer.fail(&attempt).await));
+        assert_eq!(answers().await?, SwapPaymentOutcome::Unavailable);
+
+        world.advance_ms(if contracted { FUND_MS } else { 401_000 });
+        assert_eq!(answers().await?, SwapPaymentOutcome::Failed);
+        assert_eq!(ended(buyer.fail(&attempt).await)?, ("unfunded", "failed"));
+        buyer.assert_never_paid(&attempt).await
+    });
+}
+
+#[test]
+fn test_swap_payment_with_a_contract_ends_whatever_its_quote() {
+    ends_whatever_its_quote(true);
+}
+
+#[test]
+fn test_swap_payment_with_no_contract_ends_whatever_its_quote() {
+    ends_whatever_its_quote(false);
+}
+
 #[test]
 fn test_swap_payment_commit_names_its_claim_and_the_payees_exact_amount() {
     run(Backend::Scripted, async |world: &World| {
@@ -2519,9 +2568,8 @@ fn test_swap_payment_opens_only_what_the_quote_delivers() {
         assert!(invalid(buyer.commit("AAAAAAAAAAAAAAAAAAAAAA").await));
         assert!(buyer.wallet.payments().await?.is_empty());
 
-        // Nor is one opened for a quote out of bounds, however it came: its funding time, or too
-        // many confirmations to leave the claim its blocks, or more
-        // than 300 seconds to run.
+        // Nor is one opened for a quote out of bounds, however it came: its funding time, too
+        // many confirmations to leave the claim its blocks, or more than 300 seconds to run.
         let owner = world.identity("buyer")?.public();
         let now_ms = world.now_ms();
         for (member, value) in [
@@ -2537,20 +2585,23 @@ fn test_swap_payment_opens_only_what_the_quote_delivers() {
             let frame = other["quote"].as_str().ok_or("quote")?.to_owned();
             assert!(invalid(open(frame, buyer.request()).await));
         }
-        // Nor for one signed further ahead than the clock tolerance.
+        // Nor for one signed further ahead than the clock tolerance, however soon it ends.
         let ahead_ms = now_ms + 360_000;
-        let body = quote(Dir::Reverse, (ahead_ms + VALID_MS) / 1000);
-        let other = record_with(&buyer.wallet, buyer.provider, owner, ahead_ms, body).await?;
-        let other: Value = serde_json::from_str(&other)?;
-        let frame = other["quote"].as_str().ok_or("quote")?.to_owned();
-        assert!(invalid(open(frame, buyer.request()).await));
+        for lasts_ms in [60_000, VALID_MS] {
+            let body = quote(Dir::Reverse, (ahead_ms + lasts_ms) / 1000);
+            let other = record_with(&buyer.wallet, buyer.provider, owner, ahead_ms, body).await?;
+            let other: Value = serde_json::from_str(&other)?;
+            let frame = other["quote"].as_str().ok_or("quote")?.to_owned();
+            assert!(invalid(open(frame, buyer.request()).await));
+        }
 
         // A quote that delivers another amount ends the attempt with nothing paid: a reverse
-        // one that leaves the claim no fee.
-        let mut body = quote(Dir::Reverse, (now_ms + VALID_MS) / 1000);
+        // one that leaves the claim no fee. Signed within the tolerance, it is taken.
+        let ahead_ms = now_ms + 240_000;
+        let mut body = quote(Dir::Reverse, (ahead_ms + VALID_MS) / 1000);
         body["amount_sat"] = json!("20000");
         body["total_sat"] = json!("20708");
-        let other = record_with(&buyer.wallet, buyer.provider, owner, now_ms, body).await?;
+        let other = record_with(&buyer.wallet, buyer.provider, owner, ahead_ms, body).await?;
         let other: Value = serde_json::from_str(&other)?;
         let frame = other["quote"].as_str().ok_or("quote")?.to_owned();
         let refused = open(frame, buyer.request()).await?;

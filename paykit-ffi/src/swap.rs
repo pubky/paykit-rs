@@ -217,8 +217,11 @@ impl NativeWallet {
     /// write committed queue the same signed message, holding it in the same store commit so
     /// its answers are kept. `invite_code` is the provider's code on first contact.
     ///
-    /// Refused as invalid input for a body or record that doesn't fit the quote; with
-    /// `dispatch_client_hold` while the wallet reconciles
+    /// Refused as invalid input for a body or record that doesn't fit the quote, and for a
+    /// record whose quote [`Self::swap_quote`] wouldn't answer: one that has ended, that lasts
+    /// more than 300 seconds from its `created_at` or was signed more than 5 minutes from the
+    /// service's time, or whose timeout, confirmations or `fund_within_secs` are out of bounds
+    /// (Section 5); with `dispatch_client_hold` while the wallet reconciles
     /// (`specs/swap/spec.md` Section 9.3); with `swap_quote_used` when a record for the quote
     /// exists already, since only one commit goes to a quote; with `counterparty_blocked` for a
     /// provider the user blocked; and with `RetryLater` (`read_again`) while the wallet can't
@@ -301,10 +304,10 @@ impl NativeWallet {
                 {
                     return Err(WalletError::invalid("record"));
                 }
-                let quote = record
+                let (quote, created_at) = record
                     .quote
                     .as_deref()
-                    .and_then(quote_of)
+                    .and_then(signed_quote)
                     .ok_or_else(|| WalletError::invalid("record"))?;
                 let target = target(&provider, &record.quote_id)?;
                 let mut message = OutgoingMessage::new(provider, "swap.commit", body);
@@ -327,8 +330,9 @@ impl NativeWallet {
                 {
                     return Err(own_failure(SWAP_QUOTE_USED));
                 }
-                if too_far_ahead(&quote.body, crate::swap_payment::service_time(app)?) {
-                    return Err(WalletError::invalid("record"));
+                let now_ms = crate::swap_payment::service_time(app)?;
+                if !takes_quote(&quote.body, created_at, now_ms) {
+                    return Err(WalletError::invalid("quote"));
                 }
                 let value =
                     serde_json::to_vec(&record).map_err(|_| WalletError::invalid("record"))?;
@@ -1426,8 +1430,14 @@ pub(crate) fn target(provider: &[u8; 32], quote_id: &str) -> Result<RecordTarget
     ))
 }
 
-/// The quote message a record's `quote` frame carries.
+/// The quote message a record's `quote` frame carries. Whether the wallet would still take it
+/// ([`takes_quote`]) doesn't count: the attempt of a recorded swap has to end whatever its quote.
 pub(crate) fn quote_of(frame: &str) -> Option<Chained<Quote>> {
+    signed_quote(frame).map(|(quote, _)| quote)
+}
+
+/// The quote message a `quote` frame carries, and when its provider signed it.
+pub(crate) fn signed_quote(frame: &str) -> Option<(Chained<Quote>, u64)> {
     let bytes = unb64(frame).ok()?;
     // A frame is strict JSON of at most 12,288 bytes (Section 4.2 step 0 and 1).
     if bytes.len() > MAX_FRAME {
@@ -1441,23 +1451,20 @@ pub(crate) fn quote_of(frame: &str) -> Option<Chained<Quote>> {
     let message = unb64(&doc.message).ok()?;
     let created_at = Message::parse(&message, &[]).ok()?.created_at_ms;
     let quote = Chained::<Quote>::parse(&message).ok()?;
-    (quote_bounded(&quote.body) && lasts_no_longer(&quote.body, created_at)).then_some(quote)
+    quote.body.check_bounds().ok()?;
+    Some((quote, created_at))
 }
 
-/// Whether the quote its provider signed at `created_at` lasts no longer than one may.
-pub(crate) fn lasts_no_longer(quote: &Quote, created_at: u64) -> bool {
-    quote.valid_until <= (created_at / 1000).saturating_add(QUOTE_LIFETIME_S)
-}
-
-/// Whether the quote was signed too far ahead of the service's time `now_ms` to be used: it
-/// ends later than one signed within the clock tolerance may.
-pub(crate) fn too_far_ahead(quote: &Quote, now_ms: u64) -> bool {
-    !lasts_no_longer(quote, now_ms.saturating_add(CLOCK_TOLERANCE_MS))
-}
-
-/// Whether the quote keeps the bounds of Section 5 that it alone shows.
-pub(crate) fn quote_bounded(quote: &Quote) -> bool {
-    quote.check_bounds().is_ok() && leaves_time(quote) && funding_time_bounded(quote)
+/// Whether the wallet takes `quote` at `now_ms`, wherever it comes from. It keeps the bounds of
+/// Section 5 that it alone shows. Its provider signed it, at `created_at`, within the clock
+/// tolerance, and it hasn't ended and lasts no longer from then than a quote may (Section 7.1
+/// step 1).
+pub(crate) fn takes_quote(quote: &Quote, created_at: u64, now_ms: u64) -> bool {
+    let bounded = quote.check_bounds().is_ok() && leaves_time(quote) && funding_time_bounded(quote);
+    bounded
+        && created_at.abs_diff(now_ms) <= CLOCK_TOLERANCE_MS
+        && quote.valid_until > now_ms / 1000
+        && quote.valid_until <= (created_at / 1000).saturating_add(QUOTE_LIFETIME_S)
 }
 
 /// The quote's bounds that need the lockup's expected confirmation, counted from the contract's
