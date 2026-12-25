@@ -9,7 +9,7 @@ use crate::publishing::{
 use crate::stored::kept;
 use paykit_sdk::{AppScopes, Paykit, PaykitConfig};
 use pubky_dispatch_client::app::AppEvent;
-use pubky_dispatch_client::store::StateStore;
+use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
 use pubky_dispatch_client::testing::Fault;
 use std::sync::Arc;
 
@@ -348,33 +348,45 @@ async fn test_lists_of_another_installation_between_two_own_are_withdrawn() {
     assert!(newest.withdrawn);
 }
 
+/// Bob's shop, whose only list to alice never left it, `withdrawn` or not, restored on `storage`
+/// from a backup.
+async fn restored_after_a_list_never_sent(
+    w: &World,
+    withdrawn: bool,
+    storage: Arc<dyn StateStore>,
+) -> Paykit {
+    let (_, mut shop, _) = shop_holding_back(w).await;
+    let payer = w.alice_id();
+    shop.publish_list_to(payer, offered("lno1first"))
+        .await
+        .unwrap();
+    if withdrawn {
+        shop.withdraw_list_from(payer).await.unwrap();
+        shop.receive(None).await.unwrap();
+    }
+    let backup = shop.backup().await.unwrap();
+    drop(shop);
+    let mut restored = Paykit::restore(
+        w.env(&w.bob, storage),
+        PaykitConfig::default(),
+        &backup,
+        w.rail.clone(),
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    restored.app_mut().release_queued(&payer).await.unwrap();
+    restored
+}
+
 /// A restored copy can't tell what the app sent since the backup, so its withdrawal always
 /// goes (Paykit spec 7.2), also of a list the backup shows was never sent.
 #[tokio::test]
 async fn test_lists_never_sent_before_a_backup_are_withdrawn_after_its_restore() {
     for withdrawn in [false, true] {
         let w = World::new();
-        let (_, mut shop, _) = shop_holding_back(&w).await;
         let payer = w.alice_id();
-        shop.publish_list_to(payer, offered("lno1first"))
-            .await
-            .unwrap();
-        if withdrawn {
-            shop.withdraw_list_from(payer).await.unwrap();
-            shop.receive(None).await.unwrap();
-        }
-        let backup = shop.backup().await.unwrap();
-        drop(shop);
-        let mut restored = Paykit::restore(
-            w.env(&w.bob, store()),
-            PaykitConfig::default(),
-            &backup,
-            w.rail.clone(),
-            w.timer(),
-        )
-        .await
-        .unwrap();
-        restored.app_mut().release_queued(&payer).await.unwrap();
+        let mut restored = restored_after_a_list_never_sent(&w, withdrawn, store()).await;
         receive_and_send(&mut restored).await;
         receive_and_send(&mut restored).await;
         assert_eq!(
@@ -383,4 +395,49 @@ async fn test_lists_never_sent_before_a_backup_are_withdrawn_after_its_restore()
             "withdrawn {withdrawn}"
         );
     }
+}
+
+/// The restored app stops after any one of its writes and is loaded again: the withdrawal the
+/// restore owes still goes, once (Paykit spec 7.2).
+#[tokio::test]
+async fn test_lists_never_sent_are_withdrawn_wherever_the_restored_app_stopped() {
+    let mut writes = 0;
+    loop {
+        let w = World::new();
+        let payer = w.alice_id();
+        let storage = store();
+        let restored = restored_after_a_list_never_sent(&w, true, storage.clone()).await;
+        let app_id = restored.app_id();
+        drop(restored);
+
+        let stopping = Arc::new(FaultStore::new(
+            storage.clone(),
+            StoreFault::StopAfter(writes + 1),
+        ));
+        let clock = Arc::clone(&w.clock);
+        let mut shop = w
+            .load_on_clock(&w.bob, stopping.clone(), app_id, clock)
+            .await;
+        for _ in 0..2 {
+            let _ = shop.receive(None).await;
+            let _ = shop.flush().await;
+        }
+        drop(shop);
+        if !stopping.stopped() {
+            break;
+        }
+        writes += 1;
+
+        let clock = Arc::clone(&w.clock);
+        let mut shop = w.load_on_clock(&w.bob, storage, app_id, clock).await;
+        for _ in 0..2 {
+            receive_and_send(&mut shop).await;
+        }
+        assert_eq!(
+            lists_signed_to(&shop, &payer).await,
+            [(version(2), Vec::new())],
+            "stopped after {writes} writes"
+        );
+    }
+    assert!(writes > 0);
 }

@@ -847,10 +847,11 @@ async fn test_list_answer_replaces_a_given_up_list_once_for_an_older_version() {
     }
 }
 
-/// The newest version arrived, but the client sends it no more: the requests that wait for it
-/// to go again get a newer version.
+/// The newest version arrived, and sending it again failed for good. It counts as accepted all
+/// the same, so a request naming an older version brings no newer one, while a request naming
+/// the newest does (Paykit spec 8.4, "Answering a list request"; 9).
 #[tokio::test]
-async fn test_list_answer_replaces_a_list_the_client_sends_no_more() {
+async fn test_list_answer_replaces_no_accepted_list_after_a_failed_repeat() {
     for refused in [true, false] {
         let w = World::new();
         let mut buyer = w.wallet("wallet").await;
@@ -882,17 +883,17 @@ async fn test_list_answer_replaces_a_list_the_client_sends_no_more() {
                 .unwrap());
             shop.app_mut().release_queued(&payer).await.unwrap();
         }
-        w.clock.advance_ms(HOUR_MS);
-        request_list(&mut buyer, &mut shop, publisher, Some(version(1))).await;
+        for _ in 0..2 {
+            w.clock.advance_ms(HOUR_MS);
+            request_list(&mut buyer, &mut shop, publisher, Some(version(1))).await;
+            receive_and_send(&mut shop).await;
+            assert_eq!(w.record_writes(&w.bob, &key), 2, "refused {refused}");
+        }
+        request_list(&mut buyer, &mut shop, publisher, Some(version(2))).await;
         receive_and_send(&mut shop).await;
         let answered = published(&shop, &buyer).await;
         assert_eq!(answered.len(), 3, "refused {refused}: {answered:?}");
         assert_eq!(answered[2].version, version(3));
-        assert!(!answered[2].withdrawn);
-        // Once: a later receive has nothing more to answer.
-        w.clock.advance_ms(HOUR_MS);
-        receive_and_send(&mut shop).await;
-        assert_eq!(w.record_writes(&w.bob, &key), 3);
     }
 }
 
