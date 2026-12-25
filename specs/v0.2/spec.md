@@ -257,7 +257,7 @@ Kind strings are `paykit.` followed by the names below, or extension kinds `<pre
 
 The Dispatch holds what is in use. A finished payer or payee activity record moves to a sealed file at the user's Homeserver and is then deleted at the Dispatch. The files, their index, the order of the writes, the look-up and the joining of indexes are a mechanism of the Dispatch for any protocol (Pubky Dispatch spec, Section 10.4; Dispatch wire 3.14). This section says which records move, and what a record that isn't at the Dispatch means for a payment.
 
-The Dispatch revision this specification names doesn't define that mechanism yet. No app writes a history record or deletes an activity record until a revision of this specification names one that does. An app keeps the rules for readers below from now on, and until then a look-up can't tell. Where nothing was ever moved, they change nothing, except for subjects dated before the end of a provider loss's window (Histories and Here counts, below).
+The Dispatch revision this specification names doesn't define that mechanism yet. No app writes a history record or deletes an activity record until a revision of this specification names one that does. An app keeps the rules for readers below from now on, and until then a look-up can't tell. Where nothing was ever moved, they change nothing, except for an old request that the app can't show to be new, which is paid by hand only (A request that arrives, below), and for subjects dated before the end of a provider loss's window (Histories and Here counts, below).
 
 **Histories**
 
@@ -284,10 +284,10 @@ A subject is **old** from 30 days after its date, by the later of the device clo
 
 **Not here.** While the history at a key is continuous and the service holds nothing there:
 
+- **A payer app never pays an old subject automatically**, with or without a history record and whatever the index lists, unless the request arrives in a way that shows that its record was never written (A request that arrives, below). So neither a wrong view of the history nor a record deleted without a file leads to a second automatic payment once the claim is gone too.
 - With no history record, the record was never written.
 - With a history record, or one that can't be read, a subject that isn't old was never written. It needs no look-up.
 - With a history record, or one that can't be read, an old subject **may have been moved**:
-  - A payer app never pays it automatically, whether the index lists it or not.
   - By hand, a subject whose deadline hasn't passed needs no look-up, unless the app has read a delete of its record. A record moves only after its deadline, so this one was never moved, and its claim decides as for a record that is here (Section 7.1).
   - By hand, for any other subject, the app looks the record up before it asks its user to approve the payment or the acceptance. If a file holds the payer's own proof, a rejection or a cancellation, neither is made. If the index doesn't list the record and the app has read no delete of it, it was never written, and the claim decides, without a warning but the one of Section 7.2, A claim deleted by age. Otherwise, such as while the app can't tell, the user may pay it as one that may already be paid (Section 7.3, Consent to one attempt). A recurring request may then be accepted without that warning, since `manual_only` keeps each of its Billing Periods by hand, and the app looks the request up again before each of those payments.
   - A payee app looks the record up before it credits a proof to it (A late message or payment, below), and before it sends details of such a Billing Period, which it doesn't send while a file shows the period credited or while it can't tell what the record held last.
@@ -298,7 +298,7 @@ A subject is **old** from 30 days after its date, by the later of the device clo
 **A request that arrives.** A payer app reads a request, or period details, and the service holds nothing at the record's key:
 
 - If the app has read no delete of the record, the inbox accepted the entry before the subject was old, and the cursor the service holds for the app hasn't passed the entry, the record was never written, and the app opens it like any other. A move would have deleted it after that entry, and the service keeps a delete until the cursor of every current app has passed it (Pubky Dispatch spec, Section 10.3). The write naming version 0 would then fail, and the next rule applies. After a restore that isn't clean the app's own position is older than that cursor, and the requests the restore holds still stay by hand (Section 7.2, What a restore loses).
-- Otherwise, if the record may have been moved (Not here, above), the app opens the new one with `manual_only` (wire 5.3), over the delete if there is one, and asks the Homeserver nothing for it. Here counts, above, says how it is used. If it can't have been moved, the app opens it like any other.
+- Otherwise, if the subject is old or the app has read a delete of the record, the app opens the new one with `manual_only` (wire 5.3), whether or not there is a history record, over the delete if there is one, and asks the Homeserver nothing for it. Here counts, above, says how it is used. If the subject isn't old, the app opens it like any other.
 
 **Paid** is shown only by the payer's signed proof. An app checks it in a file's record as in a record at the Dispatch, and the record against its key. No history record, index, status or receipt alone shows an occurrence as paid.
 
