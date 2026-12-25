@@ -228,7 +228,9 @@ before it can list anything. The other three are of one destination and its
 amount: a preview refuses them as input (`Refusal::Usage`; bindings: invalid
 input). `MayBePaid` without a `doubt` can't be confirmed. Where the payment
 method showed an earlier payment running only while this one was prepared, the
-next preview or payment carries the doubt.
+next preview or payment carries the doubt. A doubt with `may_be_moved` set is of an
+old payment whose record may have been moved to the user's Homeserver
+(Paykit spec 6.1): show the same warning.
 
 A blocked payee's destinations are listed because the user may pay it without
 unblocking it, once shown that it is blocked (Paykit spec 8.1). A host that
@@ -1401,7 +1403,7 @@ Call it (Dispatch spec 11):
 - before the app goes to the background;
 - otherwise from time to time, with growing pauses.
 
-Call `resumePayments` at every app start, after a `receive` whose report says neither `more` nor `stopped`: before that it repeats no payment. Call it too when the payment method reports the outcome of a payment, also of one it had reported failed, and after a payment call that ended without a definite outcome. Otherwise call it only while `payments()` lists a payment whose stage is neither `Finished` nor `Abandoned`: when the app returns to the foreground, when it gets its network back, and in between with growing pauses. Don't call it after every `receive`: it goes through every payment the wallet keeps. Make one call at a time, and `flush` after it: the resume sends only the messages of the payments it finishes.
+Call `resumePayments` at every app start, after a `receive` whose report says neither `more` nor `stopped`: it repeats no payment until a `receive` has read the feed to its end. Call it too when the payment method reports the outcome of a payment, also of one it had reported failed, and after a payment call that ended without a definite outcome. Otherwise call it only while `payments()` lists a payment whose stage is neither `Finished` nor `Abandoned`: when the app returns to the foreground, when it gets its network back, and in between with growing pauses. Don't call it after every `receive`: it goes through every payment the wallet keeps. Make one call at a time, and `flush` after it: the resume sends only the messages of the payments it finishes.
 
 Don't call `flush` after a feed wait or a `receive` that brought nothing: each flush looks up again every contact that can't be reached. What a `receive` queues by itself, such as the renewal of a list, moves the `sequence` that the next `receive` reports, and goes with the flush after that one.
 

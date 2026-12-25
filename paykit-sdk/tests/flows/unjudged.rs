@@ -419,7 +419,7 @@ impl Setup {
     async fn repeat_withheld(&mut self, attempt: &AttemptId) {
         let resumed = Box::pin(self.wallet.resume_payments()).await.unwrap();
         assert!(
-            matches!(resumed.as_slice(), [PayOutcome::Uncertain { attempt_id }]
+            matches!(resumed.as_slice(), [PayOutcome::Uncertain { attempt_id, .. }]
                 if attempt_id == attempt),
             "{resumed:?}"
         );

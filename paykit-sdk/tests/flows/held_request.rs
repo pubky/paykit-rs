@@ -382,10 +382,11 @@ async fn test_held_request_copy_that_stops_or_shows_nothing_before_the_call_not_
 }
 
 #[tokio::test]
-async fn test_held_request_record_found_gone_read_before_the_attempt_not_paid() {
+async fn test_held_request_record_found_gone_read_before_an_attempt_over_the_doubt() {
     // The Dispatch lost the record, and the wallet found it gone: its copy's value is no
-    // version's now, and a batch on no record would create one. The record is read before the
-    // attempt, and nothing is paid on the copy.
+    // version's now. Nothing is paid on the copy, since a payment may have been moved with the
+    // record (Paykit spec 6.1, "A copy over a delete"). Over that doubt the record is read before
+    // the attempt, which writes the copy back.
     let w = World::new();
     let disk = store();
     let (mut wallet, _phone, _shop, request) = two_wallets(&w, Arc::clone(&disk)).await;
@@ -395,11 +396,16 @@ async fn test_held_request_record_found_gone_read_before_the_attempt_not_paid() 
         row["gone"] = true.into();
     });
     let before = w.router.log().len();
-    let refused = pay(&mut wallet, &request).await.unwrap_err();
-    assert!(matches!(refused, PaykitError::Conflict(_)), "{refused:?}");
-    assert_eq!(record_reads(&w, before), 1);
+    let refused = pay(&mut wallet, &request).await;
+    let over_the_doubt = crate::not_here::moved_doubt(&refused);
+    assert_eq!(record_reads(&w, before), 0);
     assert!(w.rail.all_pay_calls().is_empty());
     assert!(none_open(&mut wallet).await);
+    let paid = crate::not_here::pay(&mut wallet, &request, over_the_doubt).await;
+    assert!(crate::not_here::is_paid(&paid), "{paid:?}");
+    assert_eq!(record_reads(&w, before), 1);
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+    assert_eq!(held_value(&wallet, &request).await["manual_only"], true);
 }
 
 #[tokio::test]

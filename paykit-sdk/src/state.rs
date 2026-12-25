@@ -2317,6 +2317,7 @@ impl ListedEntry {
             entry.failed_by_method
                 || entry.ask_method
                 || entry.failed_on_claim
+                || entry.record_not_here
                 || entry.unpaid_under_allowance(),
             entry.deadline,
             entry.journaled_at_ms,

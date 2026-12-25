@@ -1377,7 +1377,7 @@ async fn test_local_state_receive_same_version_hold_list_merges_missing_history(
 
     // Clearing the gap makes history continuous. The merged flag alone now prevents an
     // automatic {0, 0} creation with empty single-use marks.
-    wallet.reconcile().await.unwrap();
+    crate::common::reconcile_listed(&mut wallet).await;
     wallet.finish_restore().await.unwrap();
     assert!(!wallet.app().chain_gap());
     for _ in 0..2 {
