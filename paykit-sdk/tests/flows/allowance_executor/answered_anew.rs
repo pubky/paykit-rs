@@ -9,9 +9,10 @@ use std::sync::Arc;
 use paykit_lib::records::PendingAllowanceRecord;
 use paykit_lib::Collection;
 use paykit_sdk::{
-    AllowanceRole, AllowanceStatus, AppScopes, PayOutcome, Paykit, PaykitBackup, Refusal,
+    AllowanceRole, AllowanceStatus, AppScopes, PayOutcome, Paykit, PaykitBackup, PaykitError,
+    Refusal,
 };
-use pubky_dispatch_client::app::{Delivery, HeldCursor, RecordTarget, UserConfirmed};
+use pubky_dispatch_client::app::{AppError, Delivery, HeldCursor, RecordTarget, UserConfirmed};
 use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
 use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_core::http::ErrorCode;
@@ -223,6 +224,49 @@ async fn test_payer_answers_anew_once_a_refused_acceptance_cannot_be_sent_again(
         }
         assert_eq!(kept(&payer, "ap/").await, 0);
     }
+}
+
+#[tokio::test]
+async fn test_payer_rejects_a_proposal_whose_acceptance_was_never_kept() {
+    // The batch of the payer's answer to another proposal is kept, and gets no answer again.
+    // So the acceptance of this one fails with nothing of it kept or sent, and nothing sends
+    // it later: the user can reject the proposal instead. That fails in the same way until the
+    // earlier batch goes (Paykit spec 8.3.1; Pubky Dispatch spec, Section 6.4).
+    let world = World::new();
+    let (mut payer, mut shop, other) = Box::pin(proposed_to_alice(&world, store())).await;
+    let to = payer.identity();
+    Box::pin(shop.propose_allowance(to, AllowanceRole::Allowee, terms()))
+        .await
+        .unwrap();
+    Box::pin(payer.receive(None)).await.unwrap();
+    let held = payer.allowances().await.unwrap().entries;
+    let mut asked = held.iter().map(|allowance| allowance.record);
+    let key = asked.find(|record| *record != other).unwrap();
+    leave_next_batch_unanswered(&world);
+    Answer::Reject.give(&mut payer, &other).await.unwrap();
+
+    for answer in [Answer::Accept, Answer::Reject] {
+        leave_next_batch_unanswered(&world);
+        let error = answer.give(&mut payer, &key).await.unwrap_err();
+        assert!(
+            matches!(&error, PaykitError::Client(AppError::Ahead { ahead, .. }) if ahead.kept == 1),
+            "{answer:?}: {error:?}"
+        );
+    }
+    Box::pin(payer.receive(None)).await.unwrap();
+    assert_eq!(
+        payer.allowance(&key).await.unwrap().status,
+        AllowanceStatus::Proposed
+    );
+    assert_eq!(shown_at(&mut shop).await, Some(AllowanceStatus::Proposed));
+
+    Answer::Reject.give(&mut payer, &key).await.unwrap();
+    assert_eq!(shown_at(&mut shop).await, None);
+    assert!(payer.allowances().await.unwrap().is_empty());
+    assert_eq!(
+        (kept(&payer, "ap/").await, kept(&payer, "ao/").await),
+        (0, 0)
+    );
 }
 
 #[tokio::test]
