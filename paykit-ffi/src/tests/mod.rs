@@ -46,6 +46,20 @@ async fn finish_sends(wallet: &NativeWallet) -> Result<(), WalletError> {
     Ok(())
 }
 
+/// A message its sender's batch queued, before its first try.
+const QUEUED: MessageDelivery = MessageDelivery::Queued {
+    tries: 0,
+    last_error: None,
+};
+
+/// Wait until the message `msg_id` was tried, and see that its recipient took it.
+async fn delivered(wallet: &NativeWallet, msg_id: String) -> TestResult {
+    match wallet.message_delivery_after_try(msg_id).await? {
+        Some(MessageDelivery::Accepted { .. }) => Ok(()),
+        told => Err(format!("not delivered: {told:?}").into()),
+    }
+}
+
 /// Further paths a wallet asks for beside its own record: files and folders it edits, and one
 /// file it only reads (Dispatch wire 3.9 step 3).
 const FURTHER_PATHS: &str = "/pub/pubky.app/profile.json:rw,/pub/pubky.app/blobs/:rw,\
