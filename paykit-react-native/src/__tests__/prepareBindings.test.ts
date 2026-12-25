@@ -225,6 +225,26 @@ describe('prepare-bindings cppPropertyKeys', () => {
     expect(prepared).toBe(MARKER + source);
   });
 
+  test('test_prepare_bindings_keeps_typescript_keywords_in_broken_literals', () => {
+    // As clang-format breaks a function's exported name that ends in a keyword.
+    const source = `${CPP_HEADER}props["ubrn_uniffi_paykit_fn_method_nativewallet_message_delivery_after_"
+      "try"] = jsi::Function::createFromHostFunction(rt);
+${CPP_PROPERTY_KEYS_PREPARED}`;
+    const { status, prepared } = prepare(source, 'paykit.cpp');
+    expect(status).toBe(0);
+    expect(prepared).toBe(MARKER + source);
+  });
+
+  test('test_prepare_bindings_refuses_a_broken_typescript_keyword_key', () => {
+    const source = `${CPP_HEADER}auto value = jsObject.getProperty(rt, "del"\n    "ete");\n`;
+    const { status, stderr, prepared } = prepare(source, 'paykit.cpp');
+    expect(status).toBe(1);
+    expect(stderr).toContain(
+      'cppPropertyKeys: paykit.cpp: TypeScript keyword "delete" outside a property lookup at line 6'
+    );
+    expect(prepared).toBe(source);
+  });
+
   test('test_prepare_bindings_refuses_unrecognised_typescript_keyword_key', () => {
     const source = `${CPP_HEADER}auto value = jsObject.getProperty(rt,"delete");\n`;
     const { status, stderr, prepared } = prepare(source, 'paykit.cpp');
