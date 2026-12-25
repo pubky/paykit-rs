@@ -80,18 +80,21 @@ impl Paykit {
     /// It lists no more contacts than may be asked at once
     /// ([`PEERS_ASKED_AT_ONCE`](pubky_dispatch_client::app::PEERS_ASKED_AT_ONCE)), so the host
     /// calls it again once one of them is done. A host about to stop goes on until nothing is
-    /// listed: a sender still to be looked up ([`PeerWork::looks_up`]) may be waiting for a
-    /// place.
+    /// listed but asks to newly added contacts ([`Paykit::asks_new_contact`]): a sender still to
+    /// be looked up ([`PeerWork::looks_up`]) may be waiting for a place.
     #[must_use]
     pub fn work_due(&self) -> Vec<PeerWork> {
         self.app.work_due()
     }
 
     /// The messages of earlier calls whose try hasn't ended yet, for a host that waits for the
-    /// try of one or all of them. It reads no store.
+    /// try of one or all of them. It reads no store. The message that asks a newly added
+    /// contact to send again isn't among them: nothing waits for it (Paykit spec 9).
     #[must_use]
     pub fn messages_to_send(&self) -> BTreeSet<String> {
-        self.app.messages_to_send()
+        let mut messages = self.app.messages_to_send();
+        messages.retain(|msg_id| !self.has_contact_ask(msg_id));
+        messages
     }
 
     /// One step of `work`: with no `answer`, what to ask the contact's server, and with the
@@ -151,6 +154,7 @@ impl Paykit {
         work: &PeerWork,
         answer: Option<StepAnswer>,
     ) -> Result<Option<StepAsk>> {
+        self.judge_contact_ask(work).await;
         let step = Box::pin(self.peer_step_inner(work, answer)).await;
         if step.is_err() {
             // A wallet that can't go on would try the same over and over.
@@ -177,7 +181,7 @@ impl Paykit {
     /// send: the app may stop reading then (Dispatch spec 8.2). A reply grant that went with a
     /// message has taken it along.
     pub(crate) async fn move_cursor(&mut self) -> Result<()> {
-        if self.sends.moves_cursor && self.app.messages_to_send().is_empty() {
+        if self.sends.moves_cursor && self.messages_to_send().is_empty() {
             self.sends.moves_cursor = false;
             // One that can't go now goes with a later write.
             if let Err(error) = Box::pin(self.app.flush_cursor()).await {

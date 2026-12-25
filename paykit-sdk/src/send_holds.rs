@@ -1120,7 +1120,7 @@ impl Paykit {
             }
             // One an earlier load queued, or this one couldn't withdraw, never goes.
             if stop.is_contact_ask() {
-                if !self.contact_ask_goes(&stop.msg_id) {
+                if !self.has_contact_ask(&stop.msg_id) {
                     asks.push(stop);
                 }
                 continue;

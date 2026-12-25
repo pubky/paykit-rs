@@ -161,8 +161,8 @@ pub struct PaykitProtocol {
     pub(crate) held_inventory: crate::restore_held::HeldInventory,
     /// The service time the current Paykit delivery operation observed (Paykit spec 8.1).
     pub(crate) delivery: crate::send_holds::DeliveryClock,
-    /// The asks to newly added contacts that may go now (Paykit spec 9).
-    pub(crate) contact_asks: crate::contact_asks::GoingAsks,
+    /// The ask to a newly added contact that may go now (Paykit spec 9).
+    pub(crate) contact_ask: crate::contact_asks::GoingAsk,
     /// The method's answers kept for the receive under way, shared with [`crate::Paykit`]:
     /// a receive step's answer about its proof is the one every later pass of the receive
     /// acts on (Paykit spec 8.4, "Opened once verified").
@@ -204,7 +204,7 @@ impl PaykitProtocol {
             extensions: Vec::new(),
             held_inventory: Default::default(),
             delivery: crate::send_holds::DeliveryClock::default(),
-            contact_asks: crate::contact_asks::GoingAsks::default(),
+            contact_ask: crate::contact_asks::GoingAsk::default(),
             answers: crate::waiting::AnswersCell::default(),
             restore_store_failure: Mutex::new(None),
         }
@@ -2932,7 +2932,7 @@ impl Protocol for PaykitProtocol {
     ) -> Result<bool, StoreFailure> {
         // Not noted as held back: no read of the lists would let it go.
         if self
-            .contact_asks
+            .contact_ask
             .holds_back(delivery)
             .map_err(crate::protocol::view_failure)?
         {

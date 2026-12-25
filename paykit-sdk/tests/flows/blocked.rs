@@ -5940,6 +5940,7 @@ async fn test_blocked_changes_need_the_manage_contacts_scope() {
     for refused in [
         wallet.block(&w.bob_id()).await,
         wallet.unblock(&w.bob_id()).await,
+        wallet.keep_peer(&w.bob_id()).await,
     ] {
         assert!(
             matches!(

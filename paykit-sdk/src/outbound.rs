@@ -164,7 +164,6 @@ impl Paykit {
     ) -> std::result::Result<Option<Delivery>, AppError> {
         self.require_first_read()?;
         self.app.flush_message_apart(msg_id).await?;
-        self.put_before_contact_ask(msg_id).await;
         self.leave_to_the_sends().await.map_err(as_client)?;
         self.app.delivery(msg_id).await
     }

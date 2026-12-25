@@ -3,19 +3,22 @@
 //! hearing from this identity tells their app to try it again now. A contact the Dispatch
 //! admitted already, kept or by a reply grant, had nothing refused and isn't asked.
 //!
-//! Nothing waits for it. It goes with the host's sends ([`Paykit::peer_step`]), a few of them
-//! at a time and after the messages a call sends to the same contact. It is tried once and
-//! withdrawn if that try isn't accepted, with nothing told or kept.
+//! Nothing waits for it: it isn't among the messages a host waits for
+//! ([`Paykit::messages_to_send`]), and it goes only while no other message is queued for the
+//! contact. It is tried once and withdrawn if that try isn't accepted, with nothing told or
+//! kept.
 //!
 //! Only this load knows which may still go. The entry kept with the message
 //! ([`QueuedStop::is_contact_ask`]) says what it is, so one found after a restart or a restore
-//! is held back ([`GoingAsks::holds_back`]) and withdrawn at the next receive.
+//! is held back ([`GoingAsk::holds_back`]) and withdrawn at the next receive.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, PoisonError};
 
 use paykit_lib::kinds::Kind;
-use pubky_dispatch_client::app::{Delivery, DeliveryView, KeptBatchStatus, PEERS_ASKED_AT_ONCE};
+use pubky_dispatch_client::app::{
+    Delivery, DeliveryView, KeptBatchStatus, PeerWork, PEERS_ASKED_AT_ONCE,
+};
 
 use crate::error::Result;
 use crate::paykit::Paykit;
@@ -24,8 +27,9 @@ use crate::resend::ResendSelection;
 use crate::send_holds::QueuedStop;
 use crate::state::{self, key, Tx};
 
-/// How many go at a time, so that many contacts added at once leave places for the messages to
-/// others that a flush sends.
+/// How many go at a time. The client counts them among the contacts it asks at once but sets
+/// them no limit, so many contacts added at once would leave a flush no place for the messages
+/// to others.
 const ASKS_AT_ONCE: usize = PEERS_ASKED_AT_ONCE / 2;
 
 /// The asks of this load. In memory only: an app that is closed first sends none.
@@ -40,47 +44,27 @@ pub(crate) struct ContactAsks {
 #[derive(Debug)]
 struct Ask {
     msg_id: String,
-    /// It was left to the sends.
-    noted: bool,
+    /// It was left to the sends, and nothing else came to wait for the contact since.
+    going: bool,
 }
 
-impl ContactAsks {
-    fn is_empty(&self) -> bool {
-        self.asks.is_empty() && self.unanswered.is_empty()
-    }
-}
-
-/// The message IDs of the asks that may go now, shared with the protocol's delivery hook.
+/// The message ID of the ask the step under way may send, for the protocol's delivery hook.
 #[derive(Debug, Default)]
-pub(crate) struct GoingAsks(Mutex<BTreeSet<String>>);
+pub(crate) struct GoingAsk(Mutex<Option<String>>);
 
-impl GoingAsks {
-    fn lock(&self) -> MutexGuard<'_, BTreeSet<String>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+impl GoingAsk {
+    fn set(&self, msg_id: Option<String>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = msg_id;
     }
 
-    /// Let the ask `msg_id` go, if there is a place.
-    fn start(&self, msg_id: &str) -> bool {
-        let mut going = self.lock();
-        let free = going.len() < ASKS_AT_ONCE;
-        if free {
-            going.insert(msg_id.to_owned());
-        }
-        free
-    }
-
-    fn may_go(&self, msg_id: &str) -> bool {
-        self.lock().contains(msg_id)
-    }
-
-    /// Whether `delivery` is an ask that may not go: it waits for its turn, its try ended, or an
-    /// earlier load queued it.
+    /// Whether `delivery` is an ask that may not go now, or never: an earlier load queued it.
     pub(crate) fn holds_back(&self, delivery: &DeliveryView<'_>) -> Result<bool> {
         let message = delivery.message();
-        if delivery.resend()
-            || message.kind != Kind::ResendRequest.as_str()
-            || self.may_go(&message.msg_id)
-        {
+        if delivery.resend() || message.kind != Kind::ResendRequest.as_str() {
+            return Ok(false);
+        }
+        let going = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if going.as_ref() == Some(&message.msg_id) {
             return Ok(false);
         }
         let entry = state::delivery_get::<QueuedStop>(delivery, &key::queued_stop(&message.msg_id));
@@ -107,8 +91,9 @@ impl Paykit {
     pub async fn keep_peer(&mut self, contact: &[u8; 32]) -> Result<()> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
-        self.require_manage_contacts()?;
+        // A renewal that comes with the first read may change the scopes.
         Box::pin(self.first_read_before_writing()).await?;
+        self.require_manage_contacts()?;
         // Nothing of a contact admitted already was refused.
         let added = matches!(self.app.admits(contact).await, Ok(false));
         if let Err(error) = self.app.keep_peer(contact).await {
@@ -132,7 +117,8 @@ impl Paykit {
     /// and have the asks that wait for a place go. No failure is the caller's: what couldn't be
     /// done is done at a later call, or never.
     pub(crate) async fn tend_contact_asks(&mut self) {
-        if self.sends.contact_asks.is_empty() {
+        let ContactAsks { asks, unanswered } = &self.sends.contact_asks;
+        if asks.is_empty() && unanswered.is_empty() {
             return;
         }
         for (contact, batch) in self.sends.contact_asks.unanswered.clone() {
@@ -182,76 +168,109 @@ impl Paykit {
             .await?;
         let ask = Ask {
             msg_id,
-            noted: false,
+            going: false,
         };
         self.sends.contact_asks.asks.insert(contact, ask);
         Ok(())
     }
 
     /// Withdraw each ask whose try ended without an acceptance, and leave the next ones to the
-    /// sends. After every step of the sends, so it reads the store only for an ask that ended.
+    /// sends. After every step of the sends, so it reads the store only for an ask that ended
+    /// or waits while there is a place.
     pub(crate) async fn settle_contact_asks(&mut self) {
         if self.sends.contact_asks.asks.is_empty() {
             return;
         }
         let due = self.app.messages_to_send();
+        let (mut going, mut waiting) = (0, Vec::new());
         let mut ended = Vec::new();
-        for (contact, ask) in &mut self.sends.contact_asks.asks {
-            if !ask.noted || due.contains(&ask.msg_id) {
-                continue;
-            }
-            // One that let the user's message go first, before anything came of its own try,
-            // goes after that.
-            let yielded = !self.protocol.contact_asks.may_go(&ask.msg_id);
-            let untried = yielded
-                && matches!(
-                    self.app.delivery(&ask.msg_id).await,
-                    Ok(Some(Delivery::Queued {
-                        last_error: None,
-                        ..
-                    }))
-                );
-            if untried {
-                ask.noted = false;
-            } else {
-                ended.push(*contact);
+        for (contact, ask) in &self.sends.contact_asks.asks {
+            match (due.contains(&ask.msg_id), ask.going) {
+                (true, true) => going += 1,
+                (true, false) => {}
+                (false, true) => ended.push(*contact),
+                (false, false) => waiting.push(*contact),
             }
         }
         for contact in ended {
-            if let Some(ask) = self.sends.contact_asks.asks.remove(&contact) {
-                self.protocol.contact_asks.lock().remove(&ask.msg_id);
-                // One it can't withdraw now is held back, and withdrawn at the next receive.
-                let _ = self.withdraw_contact_ask(&ask.msg_id).await;
-            }
+            self.end_contact_ask(&contact).await;
         }
-        for ask in self.sends.contact_asks.asks.values_mut() {
-            if ask.noted || due.contains(&ask.msg_id) {
+        if waiting.is_empty() || going >= ASKS_AT_ONCE {
+            return;
+        }
+        let Ok(others) = self.contacts_with_messages().await else {
+            return;
+        };
+        waiting.retain(|contact| !others.contains(contact));
+        for contact in waiting.into_iter().take(ASKS_AT_ONCE - going) {
+            let Some(ask) = self.sends.contact_asks.asks.get_mut(&contact) else {
                 continue;
+            };
+            // One whose try had begun when another message came may have had its one try.
+            let untried = matches!(
+                self.app.delivery(&ask.msg_id).await,
+                Ok(Some(Delivery::Queued {
+                    last_error: None,
+                    ..
+                }))
+            );
+            if untried {
+                ask.going = true;
+                // One that can't be noted counts as tried, and ends at the next step or receive.
+                let _ = self.app.flush_message_apart(&ask.msg_id).await;
+            } else {
+                self.end_contact_ask(&contact).await;
             }
-            if !self.protocol.contact_asks.start(&ask.msg_id) {
-                break;
-            }
-            ask.noted = true;
-            // One that can't be noted counts as tried, and ends at the next step or receive.
-            let _ = self.app.flush_message_apart(&ask.msg_id).await;
         }
     }
 
-    /// Let the message `msg_id`, which a call just left to the sends, go before the ask to the
-    /// same contact, if that wasn't sent yet.
-    pub(crate) async fn put_before_contact_ask(&mut self, msg_id: &str) {
-        if self.sends.contact_asks.asks.is_empty() {
+    async fn end_contact_ask(&mut self, contact: &[u8; 32]) {
+        if let Some(ask) = self.sends.contact_asks.asks.remove(contact) {
+            // One it can't withdraw now is held back, and withdrawn at the next receive.
+            let _ = self.withdraw_contact_ask(&ask.msg_id).await;
+        }
+    }
+
+    /// Before a step of `work`: let the ask to that contact go in it, unless another message is
+    /// queued for them by now, which goes first.
+    pub(crate) async fn judge_contact_ask(&mut self, work: &PeerWork) {
+        if work.looks_up() {
             return;
         }
-        if let Ok(Some(message)) = self.app.outbox_delivery(msg_id).await {
-            if let Some(ask) = self.sends.contact_asks.asks.get(&message.to) {
-                self.protocol.contact_asks.lock().remove(&ask.msg_id);
-            }
+        let contact = work.contact();
+        let alone = self.asks_new_contact(work)
+            && (self.messages_to_send().is_empty()
+                || matches!(self.contacts_with_messages().await, Ok(others) if !others.contains(&contact)));
+        let mut goes = None;
+        if let Some(ask) = self.sends.contact_asks.asks.get_mut(&contact) {
+            ask.going &= alone;
+            goes = alone.then(|| ask.msg_id.clone());
         }
+        self.protocol.contact_ask.set(goes);
+    }
+
+    /// The contacts a message is queued for, the asks aside.
+    async fn contacts_with_messages(&self) -> Result<BTreeSet<[u8; 32]>> {
+        let mut contacts = BTreeSet::new();
+        for protocol in self.app.protocols().names() {
+            let queued = self.app.queued_messages(&protocol).await?;
+            let others = queued.iter().filter(|q| !self.has_contact_ask(&q.msg_id));
+            contacts.extend(others.map(|q| q.to));
+        }
+        Ok(contacts)
+    }
+
+    /// Whether `work` is there only for the message that asks a newly added contact to send
+    /// again ([`Paykit::keep_peer`]). Nothing waits for that message (Paykit spec 9), so a host
+    /// that waits for its sends, or is about to stop, doesn't wait for this work.
+    #[must_use]
+    pub fn asks_new_contact(&self, work: &PeerWork) -> bool {
+        let ask = self.sends.contact_asks.asks.get(&work.contact());
+        !work.looks_up() && ask.is_some_and(|ask| ask.going)
     }
 
     /// Whether this load still has the ask `msg_id` to send.
-    pub(crate) fn contact_ask_goes(&self, msg_id: &str) -> bool {
+    pub(crate) fn has_contact_ask(&self, msg_id: &str) -> bool {
         let asks = &self.sends.contact_asks.asks;
         asks.values().any(|ask| ask.msg_id == msg_id)
     }

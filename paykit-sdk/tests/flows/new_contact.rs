@@ -3,6 +3,7 @@
 //! holds anything up nor shows.
 
 use crate::common::{asked as windows, draft, store, World, ALICE_ORIGIN, BOB_ORIGIN};
+use crate::list_delivery::share;
 use crate::publishing::contacts_shop;
 use crate::sends::{asked, due, finish, nobody, queue, received};
 use paykit_sdk::{
@@ -10,6 +11,7 @@ use paykit_sdk::{
 };
 use pubky_dispatch_client::app::AppEvent;
 use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore};
 use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_core::http::ErrorCode;
 use std::sync::Arc;
@@ -279,8 +281,10 @@ async fn test_new_contact_ask_does_not_outlive_its_load() {
         shop.flush().await.unwrap();
         assert!(windows(&shop, &w.alice_id()).await.is_empty());
         for _ in 0..3 {
-            let read = shop.receive(None).await.unwrap().report;
+            let summary = shop.receive(None).await.unwrap();
+            let (read, held) = (summary.report, summary.held_messages);
             assert!(!given_up(&read.events), "{:?}", read.events);
+            assert_eq!((held.withdrawn, held.still_held), (0, Some(0)));
         }
         assert_gone(&w, &mut shop).await;
         assert!(windows(&shop, &w.alice_id()).await.is_empty());
@@ -324,30 +328,85 @@ async fn test_new_contact_that_is_blocked_is_not_asked() {
     assert!(windows(&shop, &w.alice_id()).await.is_empty());
 }
 
-/// What the user sends to the contact goes before the ask, which goes after it.
+/// Whatever else waits for the contact goes before the ask, which goes after it: a message a
+/// call sends, also one that came while the contact was looked up for the ask, one a flush sends,
+/// and one that was put off to the next flush.
 #[tokio::test]
-async fn test_new_contact_ask_goes_after_the_users_message() {
-    let w = World::new();
-    let (mut shop, mut seller) = both(&w).await;
-    shop.send_apart(true);
-    shop.keep_peer(&w.alice_id()).await.unwrap();
-    let request = queue(&w, &mut shop, w.alice_id(), "1").await;
-    let work = due(&shop);
-    finish(&mut shop, &work, None).await;
-    while let Some(work) = shop.work_due().into_iter().next() {
-        finish(&mut shop, &work, None).await;
-    }
-    assert_eq!(queued(&shop).await, [""; 0]);
-    let read = seller.receive(None).await.unwrap().report;
-    let order: Vec<_> = read
-        .events
-        .into_iter()
-        .filter_map(|event| match event {
-            AppEvent::MessageReceived { msg_id, .. } => Some(msg_id == request),
+async fn test_new_contact_ask_goes_after_every_other_message() {
+    let mut went = Vec::new();
+    let ways = ["sent", "sent meanwhile", "flushed", "put off"];
+    for way in ways {
+        let w = World::new();
+        let mut seller = seller(&w).await;
+        seller.app_mut().keep_peer(&w.bob_id()).await.unwrap();
+        let store = Arc::new(FaultStore::new(store(), StoreFault::None));
+        let mut shop = contacts_shop(&w, store.clone()).await;
+        shop.send_apart(true);
+        shop.keep_peer(&w.alice_id()).await.unwrap();
+        let work = due(&shop);
+        let mut ask = None;
+        if way == "sent meanwhile" {
+            ask = shop.peer_step(&work, None).await.unwrap();
+            assert!(ask.is_some());
+        }
+        if way == "flushed" {
+            let list = share(w.alice_id(), "lno1first");
+            shop.queue_list(list).await.unwrap();
+            shop.flush().await.unwrap();
+        } else {
+            queue(&w, &mut shop, w.alice_id(), "1").await;
+        }
+        if let Some(ask) = ask {
+            finish(&mut shop, &work, Some(ask.ask().await)).await;
+        }
+        if way == "put off" {
+            // The step has a later service time to keep than the call.
+            w.clock.advance_ms(1_000);
+            let another = nobody(&w, "another");
+            shop.app_mut().allow_connect(&another).await.unwrap();
+            store.fail_put_once(b"p/paykit/sv");
+            assert!(shop.peer_step(&work, None).await.is_err());
+            shop.send_now().await.unwrap();
+            shop.flush().await.unwrap();
+        }
+        shop.send_now().await.unwrap();
+        assert_eq!(queued(&shop).await, [""; 0], "{way}");
+        let read = seller.receive(None).await.unwrap().report;
+        let kinds = read.events.into_iter().filter_map(|event| match event {
+            AppEvent::MessageReceived { kind, .. } => Some(kind),
             _ => None,
-        })
-        .collect();
-    assert_eq!(order, [true, false]);
+        });
+        went.push((way, kinds.collect::<Vec<_>>()));
+    }
+    let expected = ways.map(|way| {
+        let first = match way {
+            "flushed" => "paykit.private_payment_list",
+            _ => "paykit.payment_request",
+        };
+        (way, vec![first.into(), "paykit.resend_request".into()])
+    });
+    assert_eq!(went, expected);
+}
+
+/// While the ask waits for its contact's server, a host has no message to wait for, and a flush
+/// moves the cursor.
+#[tokio::test]
+async fn test_new_contact_ask_is_waited_for_by_nothing() {
+    let w = World::new();
+    let mut shop = contacts_shop(&w, store()).await;
+    shop.send_apart(true);
+    shop.keep_peer(&nobody(&w, "away")).await.unwrap();
+    let work = due(&shop);
+    let ask = shop.peer_step(&work, None).await.unwrap();
+    assert!(ask.is_some());
+    assert!(shop.messages_to_send().is_empty());
+    shop.app_mut().flush_cursor().await.unwrap();
+    let another = nobody(&w, "another");
+    shop.app_mut().allow_connect(&another).await.unwrap();
+    shop.receive(None).await.unwrap();
+    let from = w.router.log().len();
+    shop.flush().await.unwrap();
+    assert_eq!(asked(&w, from, &format!("POST {BOB_ORIGIN}")), 1);
 }
 
 /// Contacts whose servers don't answer, more than are asked at once, leave a place for a

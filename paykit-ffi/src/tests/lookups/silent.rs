@@ -148,6 +148,7 @@ async fn with_contacts(
     let scopes = WalletScopes {
         pay: true,
         request: true,
+        manage_contacts: true,
         ..Default::default()
     };
     let enrolled = enrolled_wallet(world, root, account.clone(), scopes, None);
@@ -231,6 +232,39 @@ fn test_lookups_silent_dispatches_hold_up_no_call() {
     run(Backend::Service, async |world: &World| {
         silent_dispatches_hold_up_no_call(world, 2).await
     });
+}
+
+/// The user adds more contacts than are asked at a time to send again, and none answers. A flush
+/// ends all the same, and so does one with a message to another contact. Once they answer, each
+/// was asked once.
+async fn asks_to_new_contacts_hold_up_no_flush(world: &World) -> TestResult {
+    const ADDED: usize = PEERS_ASKED_AT_ONCE / 2 + 4;
+    let root = tempfile::tempdir()?;
+    let opened = with_contacts(world, root.path(), ADDED);
+    let (wallet, dispatches, host, contacts) = Box::pin(opened).await?;
+    let (peer, mut payer) = Box::pin(contact(world, &host, &wallet)).await?;
+    dispatches.silence(ROUTES[0]);
+    for contact in &contacts {
+        soon(wallet.keep_peer((*contact).into())).await?;
+    }
+    dispatches.asked(ROUTES[0], PEERS_ASKED_AT_ONCE / 2).await;
+    soon(wallet.flush()).await?;
+    soon(wallet.publish_list_to(peer.into(), list("lno1peer"))).await?;
+    soon(wallet.flush()).await?;
+    received(&mut payer, "paykit.private_payment_list", 1).await?;
+    dispatches.asked(ROUTES[0], PEERS_ASKED_AT_ONCE / 2).await;
+
+    dispatches.silence("");
+    for route in ROUTES {
+        dispatches.asked(route, ADDED).await;
+    }
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_lookups_asks_to_new_contacts_hold_up_no_flush() {
+    run(Backend::Scripted, asks_to_new_contacts_hold_up_no_flush);
 }
 
 /// A wallet that shuts down, or leaves, while a contact's Dispatch leaves a request unanswered

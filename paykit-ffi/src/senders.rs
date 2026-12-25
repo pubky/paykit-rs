@@ -54,8 +54,16 @@ struct Open {
 struct Task {
     /// Loses its sender when the task ends, however it ends.
     ended: watch::Receiver<()>,
-    /// Whether a received message waits for its look-up.
-    looks_up: bool,
+    kind: TaskKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TaskKind {
+    Sends,
+    /// A received message waits for its look-up.
+    LooksUp,
+    /// It asks a newly added contact to send again, which nothing waits for (Paykit spec 9).
+    AsksNewContact,
 }
 
 impl Task {
@@ -111,7 +119,14 @@ impl Senders {
             if self.open().starting.insert(work.clone()) {
                 let senders = self.clone();
                 // The worker runs on the runtime, so there is one.
-                let _ = self.spawn(work.looks_up(), async move { senders.ask(work).await });
+                let kind = if work.looks_up() {
+                    TaskKind::LooksUp
+                } else if app.asks_new_contact(&work) {
+                    TaskKind::AsksNewContact
+                } else {
+                    TaskKind::Sends
+                };
+                let _ = self.spawn(kind, async move { senders.ask(work, kind).await });
             }
         }
         let mut open = self.open();
@@ -124,7 +139,7 @@ impl Senders {
 
     /// Ask the servers of a contact for all that is due there. A step that fails leaves its
     /// messages queued for the next flush, and so does a panic of the host in a request.
-    async fn ask(&self, work: PeerWork) {
+    async fn ask(&self, work: PeerWork, kind: TaskKind) {
         let mut answer = None;
         loop {
             let (senders, now) = (self.clone(), work.clone());
@@ -135,7 +150,7 @@ impl Senders {
                 })
             });
             let Ok(Some(ask)) = step.await else { return };
-            let Ok(asking) = self.spawn(false, ask.ask()) else {
+            let Ok(asking) = self.spawn(kind, ask.ask()) else {
                 return;
             };
             match asking.await {
@@ -172,7 +187,7 @@ impl Senders {
         for provider in swap_requests::providers(app).await? {
             let senders = self.clone();
             let sent = async move { senders.send_swap_requests_to(provider).await };
-            tasks.push(self.spawn(false, sent)?);
+            tasks.push(self.spawn(TaskKind::Sends, sent)?);
         }
         Ok(SwapRequests(tasks))
     }
@@ -214,18 +229,19 @@ impl Senders {
         }
     }
 
-    /// Wait until the tasks there are now have ended. Of those that start meanwhile, only the
+    /// Wait until the tasks there are now have ended, but for those that ask a newly added
+    /// contact. Of those that start meanwhile, only the
     /// look-ups that received messages wait for count: each that ends makes room for the next.
     /// It waits for no further ones once `budget` is over.
     pub(crate) async fn finish_all(&self, budget: Duration) {
         let began = Instant::now();
-        let mut tasks = self.running(|_| true);
+        let mut tasks = self.running(|kind| kind != TaskKind::AsksNewContact);
         while !tasks.is_empty() {
             for mut ended in tasks {
                 while ended.changed().await.is_ok() {}
             }
             let over = began.elapsed() >= budget;
-            tasks = self.running(|task| task.looks_up && !over);
+            tasks = self.running(|kind| kind == TaskKind::LooksUp && !over);
         }
     }
 
@@ -235,12 +251,12 @@ impl Senders {
         self.running(|_| true)
     }
 
-    fn running(&self, which: impl Fn(&Task) -> bool) -> Vec<watch::Receiver<()>> {
+    fn running(&self, which: impl Fn(TaskKind) -> bool) -> Vec<watch::Receiver<()>> {
         let open = self.open();
         let tasks = open
             .tasks
             .iter()
-            .filter(|task| task.is_running() && which(task));
+            .filter(|task| task.is_running() && which(task.kind));
         tasks.map(|task| task.ended.clone()).collect()
     }
 
@@ -262,7 +278,7 @@ impl Senders {
     /// Run `work` in a [`Task`] until the wallet closes.
     fn spawn<F>(
         &self,
-        looks_up: bool,
+        kind: TaskKind,
         work: F,
     ) -> Result<JoinHandle<Option<F::Output>>, WalletError>
     where
@@ -273,7 +289,7 @@ impl Senders {
         {
             let mut open = self.open();
             open.tasks.retain(Task::is_running);
-            open.tasks.push(Task { ended, looks_up });
+            open.tasks.push(Task { ended, kind });
         }
         self.run(async move {
             let _end = end;

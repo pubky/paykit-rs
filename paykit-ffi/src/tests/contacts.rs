@@ -181,6 +181,10 @@ async fn adding_a_contact_asks_it_once(world: &World) -> TestResult {
     let peer = world.identity("away-peer")?.public();
     wallet.keep_peer(peer.into()).await?;
     assert!(wallet.admits(peer.into()).await?);
+    // No flush waits for it.
+    for mut task in wallet.senders.under_way() {
+        while task.changed().await.is_ok() {}
+    }
     for _ in 0..2 {
         wallet.flush().await?;
         assert_eq!(world.files().identity_reads(&peer), 1);
