@@ -134,12 +134,15 @@ fn test_lookups_delivery_after_try_ends_beside_a_flush_and_another_send() {
     run(Backend::Service, other_sends_leave_nobody_waiting);
 }
 
-/// Assert that a contact who hasn't added the wallet refused the message `times` times.
+/// Assert that a contact who hasn't added the wallet refused the message, once.
 #[track_caller]
-fn assert_not_admitted(told: &Option<MessageDelivery>, times: u64) {
+fn assert_not_admitted(told: &Option<MessageDelivery>) {
     assert!(
-        matches!(told, Some(MessageDelivery::WaitingForAdmission { tries, .. }) if *tries == times),
-        "{told:?}, not {times} tries"
+        matches!(
+            told,
+            Some(MessageDelivery::WaitingForAdmission { tries: 1, .. })
+        ),
+        "{told:?}"
     );
 }
 
@@ -155,17 +158,18 @@ async fn no_try_is_waited_for_in_vain(world: &World) -> TestResult {
     let (peer, _) = Box::pin(peer).await?;
     let resting = soon(ask(&wallet, peer.public(), "resting")).await??.msg_id;
     let told = soon(wallet.message_delivery_after_try(resting.clone())).await?;
-    assert_not_admitted(&told, 1);
+    assert_not_admitted(&told);
+    // From now on the flushes leave it out.
     world.advance_ms(UNDELIVERABLE_QUICK_MS);
     soon(wallet.flush()).await?;
     let told = soon(wallet.message_delivery_after_try(resting.clone())).await?;
-    assert_not_admitted(&told, 2);
+    assert_not_admitted(&told);
 
     soon(wallet.publish_list_to(silent.into(), list("lno1away"))).await?;
     let flushing = flush(&wallet);
     homes.asked(1).await;
     let told = soon(wallet.message_delivery_after_try(resting)).await?;
-    assert_not_admitted(&told, 2);
+    assert_not_admitted(&told);
     let unknown = "00000000-0000-4000-8000-000000000000".to_owned();
     assert_eq!(
         soon(wallet.message_delivery_after_try(unknown)).await?,

@@ -423,6 +423,8 @@ async fn manual_period(world: &World) -> TestResult {
     assert_eq!(w.account.count(), 0);
 
     w.read(&w.seller).await?;
+    // Opened by the test, the seller's app sends within its calls. It sends as a wallet from here.
+    w.seller.lend(async |app| app.send_apart(true)).await?;
     let message = w
         .seller
         .send_period_details(sale.into(), details(period.clone()))
