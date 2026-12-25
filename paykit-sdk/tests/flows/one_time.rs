@@ -1069,6 +1069,22 @@ async fn test_one_time_kept_stop_reads_its_record_again_only_with_a_kept_copy() 
 }
 
 #[tokio::test]
+async fn test_one_time_list_refuses_an_unreadable_cancellation_key() {
+    let w = World::new();
+    let (mut wallet, request) = cancelled_unplaced(&w, crate::common::store()).await;
+    record_uncancelled(&wallet, &request).await;
+    assert_eq!(
+        wallet.requests().await.unwrap()[0].status,
+        RequestStatus::Cancelled
+    );
+    crate::local_state::damage_stop_key(&mut wallet, b"kc/").await;
+    let error = wallet.request(&request).await.unwrap_err();
+    assert!(crate::local_state::corrupt(&error), "{error:?}");
+    let error = wallet.requests().await.unwrap_err();
+    assert!(crate::local_state::corrupt(&error), "{error:?}");
+}
+
+#[tokio::test]
 async fn test_one_time_kept_stop_in_a_list_is_its_own_requests_alone() {
     // A list shows each request as the request alone is shown, the kept stop on its own.
     let w = World::new();
