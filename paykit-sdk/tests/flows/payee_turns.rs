@@ -9,9 +9,9 @@ use futures_util::FutureExt;
 use paykit_lib::bodies::{PrivatePaymentList, RequestDestination};
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
-    AllowanceRole, AppScopes, AttemptId, CommitOutcome, HeldForUserReason, PayOptions, PayOutcome,
-    PayResult, PayeeAsk, PayeeLookUp, PayeeTurn, Paykit, PaykitConfig, PaymentMode, PeriodPrice,
-    Refusal, RequestRef, SentAllowance, Stage, Timer, IDENTITY_GRACE_MS,
+    AllowanceRole, AppScopes, AttemptId, CommitOutcome, HeldForUserReason, NotNowReason,
+    PayOptions, PayOutcome, PayResult, PayeeAsk, PayeeLookUp, PayeeTurn, Paykit, PaykitConfig,
+    PaymentMode, PeriodPrice, Refusal, RequestRef, SentAllowance, Stage, Timer, IDENTITY_GRACE_MS,
 };
 use pubky_dispatch_client::app::{AppEvent, HomeserverReader, UserConfirmed, DOC_CACHE_MS};
 use pubky_dispatch_client::clock::{Clock, TestClock};
@@ -567,17 +567,58 @@ async fn proposer(w: &World, scopes: AppScopes, store: Arc<dyn StateStore>) -> P
     wallet
 }
 
+/// Whether `turn` ended with the refusal of an app without `paykit_allowance`.
+fn lacks_allowance(turn: PayeeTurn<paykit_sdk::Result<SentAllowance>>) -> bool {
+    let PayeeTurn::Done(refused) = turn else {
+        return false;
+    };
+    let refused = refused.unwrap_err();
+    matches!(refused.refusal(), Some(Refusal::ScopeMissing(scope)) if scope == "paykit_allowance")
+}
+
+/// A proposal goes by the certificate its own read takes (Dispatch spec 3.2). With a renewal
+/// that brings the scope, a wallet restored from an earlier backup looks bob up in that call.
+/// One that only hasn't read since has the new scope's records to list first, and looks him up
+/// in the next call. With a renewal that takes the scope away, nobody is asked.
+#[tokio::test]
+async fn test_payee_turns_proposal_goes_by_the_certificate_its_read_takes() {
+    use crate::restore_first_read::{renewed_for, restored_wallet};
+    let without = || AppScopes::new().pay();
+    let with = || AppScopes::new().pay().allowance();
+
+    let w = World::new();
+    let (mut wallet, _) = restored_wallet(&w, without(), Some(with())).await;
+    let turn = proposing(&w, &mut wallet, PayeeLookUp::default()).await;
+    assert!(matches!(turn, PayeeTurn::Ask(_)));
+
+    let w = World::new();
+    let mut wallet = proposer(&w, without(), store()).await;
+    let turn = proposing(&w, &mut wallet, PayeeLookUp::default()).await;
+    assert!(lacks_allowance(turn));
+    let held = wallet.app().cert().clone();
+    renewed_for(&w, wallet.app_id(), &held, with());
+    let turn = proposing(&w, &mut wallet, PayeeLookUp::default()).await;
+    let PayeeTurn::Done(Err(waits)) = turn else {
+        panic!("the turn ends before the records are listed");
+    };
+    let unlisted = Some(&Refusal::NotNow(NotNowReason::RecordsNotListed));
+    assert_eq!(waits.refusal(), unlisted);
+    let turn = proposing(&w, &mut wallet, PayeeLookUp::default()).await;
+    assert!(matches!(turn, PayeeTurn::Ask(_)));
+
+    let w = World::new();
+    let (mut wallet, _) = restored_wallet(&w, with(), Some(without())).await;
+    let turn = proposing(&w, &mut wallet, PayeeLookUp::default()).await;
+    assert!(lacks_allowance(turn));
+}
+
 /// Bob is looked up only for a proposal the app may send him, and only after its first read.
 #[tokio::test]
 async fn test_payee_turns_proposal_looks_up_only_for_an_app_that_may_send_it() {
     let w = World::new();
     let mut wallet = proposer(&w, AppScopes::new().pay(), store()).await;
-    let PayeeTurn::Done(refused) = proposing(&w, &mut wallet, PayeeLookUp::default()).await else {
-        panic!("the turn asks");
-    };
-    let refused = refused.unwrap_err();
-    let lacks = matches!(refused.refusal(), Some(Refusal::ScopeMissing(scope)) if scope == "paykit_allowance");
-    assert!(lacks, "{refused:?}");
+    let turn = proposing(&w, &mut wallet, PayeeLookUp::default()).await;
+    assert!(lacks_allowance(turn));
 
     let w = World::new();
     let scopes = AppScopes::new().pay().allowance().manage_contacts();
