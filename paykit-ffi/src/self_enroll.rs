@@ -307,14 +307,21 @@ impl WalletHost {
     /// `WalletHost::restore_own_signer` and then this again, once per attempt. When its
     /// records show that another installation signs, this returns `WalletError::NotSigner`,
     /// after which only the user starts a take-over. What a newer version of the signer wrote
-    /// is answered as `WalletError::UpdateRequired`. Passing a different `dispatch_origin` than
-    /// the identity's stored origin returns `WalletError::EnrollmentConflict`. A selling label
-    /// another app of the identity holds is refused as `WalletError::Permanent` with the code
-    /// `label_taken`. Repeating the
-    /// call with the same `signed_request` and `dispatch_origin` after a crash or any failure
-    /// resumes any unfinished signer step and returns the original approval claim
-    /// idempotently. A first enrollment that failed or expired goes on this way too: each call
-    /// sends it again once, and returns the service's own failure while that lasts. Pass the
+    /// is answered as `WalletError::UpdateRequired`.
+    ///
+    /// The host gets `WalletError::EnrollmentConflict` if `dispatch_origin` differs from the
+    /// origin saved for this identity, if the signer is already set up when this call tries
+    /// to create it, or if the pending first enrollment cannot continue because the
+    /// Dispatch now uses a different store.
+    ///
+    /// If another app of this identity holds a requested selling label, the call
+    /// returns `WalletError::Permanent` with the code `label_taken`. On that failure,
+    /// `taken_label()` returns the label and the App ID of the app that holds it.
+    ///
+    /// When retrying after a crash or failure, use the same `signed_request` and
+    /// `dispatch_origin` to resume an unfinished signer step or get the original approval
+    /// claim again. If the first enrollment failed or expired and can still go ahead, each
+    /// call sends it again once and returns the service's own failure while that lasts. Pass the
     /// returned `identity` and `claim` to `WalletEnrollment::accept_approval`, then call
     /// `WalletHost::complete_enrollment`.
     ///
