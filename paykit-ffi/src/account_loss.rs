@@ -282,8 +282,8 @@ impl StartAgain {
     /// gone or shows an older state of it than one it had confirmed: to this device's signer
     /// ([`went_back`]), or to the one that published it, since `identity.json` goes to the
     /// Homeserver only after the delivery ([`StartAgain::lost_for_good`]). Nothing else shows a
-    /// loss: not the signer's backup, which is written before the delivery, not another body at
-    /// the same version, not an alarm from before the call, and not an error on the way.
+    /// loss: not the signer's backup, which is written before the delivery, not another body on
+    /// the Homeserver, not an alarm from before the call, and not an error on the way.
     async fn run(&self) -> Result<LocalSigner, WalletError> {
         // It reads only, from whatever the store holds, and asks the Dispatch first: in an
         // outage nothing changes, and past it the Dispatch is known to answer.
@@ -612,8 +612,15 @@ impl StartAgain {
                 return Ok(None);
             }
         };
-        let generation = generation_of(&finished.signer)?;
-        if recovering(&finished.signer) || !past_the_loss(lost, survey, generation) {
+        // With nothing lost, the generation the signer went on at is the account's. It can be the
+        // one from before a start that the signer's backup or these records hold: that start
+        // never took effect, and the Dispatch serves the account from before it (Dispatch spec
+        // 12.8).
+        let past = match lost {
+            Some(_) => past_the_loss(lost, survey, generation_of(&finished.signer)?),
+            None => true,
+        };
+        if recovering(&finished.signer) || !past {
             let _ = finished.signer.close().await;
             // The next call finds the start here, and goes on with it.
             let waits = map_signer_error(Refusal::FlowInProgress.into());
@@ -807,17 +814,17 @@ fn generation_of(signer: &Signer) -> Result<u64, WalletError> {
 }
 
 /// Whether `error`, met once the alarms from before the call were cleared, is the Dispatch's own
-/// copy at an earlier version than this device's signer had delivered there. It signed that it no
-/// longer holds what it had taken, so only a later generation goes on, as after any loss
-/// (Dispatch spec 4.3, 12.6).
+/// copy at an earlier version than this device's signer had delivered there, or another one at
+/// that version. It signed that it no longer holds what it had taken, so only a later generation
+/// goes on, as after any loss (Dispatch spec 4.3, 12.6).
 fn went_back(error: &SignerError) -> bool {
-    matches!(
-        error,
-        SignerError::Alarm(Alert::Rollback {
-            source: Source::Dispatch,
-            ..
-        })
-    )
+    let source = match error {
+        SignerError::Alarm(Alert::Rollback { source, .. } | Alert::Equivocation { source, .. }) => {
+            Some(source)
+        }
+        _ => None,
+    };
+    source == Some(&Source::Dispatch)
 }
 
 /// Go on with a start the restored signer holds: it is returned also when the delivery failed,
