@@ -809,7 +809,7 @@ impl Paykit {
                     &opening,
                     super::restore::LedgerRead::Inventory,
                     Some(complete),
-                    Some(&applied.suffixes),
+                    super::restore::ReadFrom::Trial(&applied.suffixes),
                 ))
                 .await;
                 // An error of the trial is returned as itself, never retried as a read that

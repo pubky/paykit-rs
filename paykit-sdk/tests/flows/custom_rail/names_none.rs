@@ -21,12 +21,20 @@ fn ledger(w: &World, names: bool) -> Arc<LedgerRail> {
     })
 }
 
-/// `wallet` pays a request of `shop` in the one settlement, and the shop takes the proof.
-/// Returns the shop's record.
-async fn paid_request(w: &World, shop: &mut Paykit, wallet: &mut Paykit) -> [u8; 32] {
+/// The settlement two requests are paid in.
+const SETTLEMENT: [u8; 32] = [0x51; 32];
+
+/// `wallet` pays a request of `shop` in `settlement`, and the shop takes the proof. Returns
+/// the shop's record.
+async fn paid_request(
+    w: &World,
+    shop: &mut Paykit,
+    wallet: &mut Paykit,
+    settlement: [u8; 32],
+) -> [u8; 32] {
     let request = request_from(shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::InSettlement([0x51; 32]));
+    w.rail.next(Behaviour::InSettlement(settlement));
     let outcome = Box::pin(wallet.pay_request(&request, PayOptions::default()))
         .await
         .outcome
@@ -61,7 +69,7 @@ async fn test_custom_rail_credit_naming_no_settlement_refused_by_an_app_that_nam
     .await;
     wallet.app_mut().invite(&w.bob_id()).await.unwrap();
     let mut shop = joined(&w, &w.bob, "shop", selling(), &none).await;
-    let first = paid_request(&w, &mut shop, &mut wallet).await;
+    let first = paid_request(&w, &mut shop, &mut wallet, SETTLEMENT).await;
     assert_eq!(
         shop.confirm_payment(&first).await.unwrap_err().refusal(),
         Some(&Refusal::MaybeCredited)
@@ -75,7 +83,7 @@ async fn test_custom_rail_credit_naming_no_settlement_refused_by_an_app_that_nam
     let held = shop.app().shared_record(&first).await.unwrap().unwrap();
     let value: serde_json::Value = serde_json::from_slice(held.content.value().unwrap()).unwrap();
     assert_eq!(value.get("settlement_id"), Some(&serde_json::Value::Null));
-    let second = paid_request(&w, &mut shop, &mut wallet).await;
+    let second = paid_request(&w, &mut shop, &mut wallet, SETTLEMENT).await;
     let mut till = joined(&w, &w.bob, "till", selling(), &names).await;
     till.receive(None).await.unwrap();
     assert_eq!(
@@ -83,4 +91,35 @@ async fn test_custom_rail_credit_naming_no_settlement_refused_by_an_app_that_nam
         None
     );
     assert!(credited_elsewhere_told(&till, &second).await);
+}
+
+#[tokio::test]
+async fn test_custom_rail_method_naming_a_credited_settlement_later_refuses_another_credit() {
+    // The shop's method names no settlement for the first request's proof, nor does its
+    // record: its user credits it by hand, and then another. Once the method names the first
+    // one's settlement, a request paid in it is credited nothing: that a method named none
+    // isn't remembered (Paykit wire 1.5).
+    let w = World::new();
+    let method = ledger(&w, false);
+    let names = ledger(&w, true);
+    let pay = AppScopes::new().pay().build().unwrap();
+    let mut wallet = joined(&w, &w.alice, "wallet", pay, &names).await;
+    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+    let selling = AppScopes::new().request().build().unwrap();
+    let mut shop = joined(&w, &w.bob, "shop", selling, &method).await;
+    let by_hand = || ReceiptDetails::new().with_maybe_credited_confirmed(UserConfirmed::new());
+    for settlement in [SETTLEMENT, [0x52; 32]] {
+        let record = paid_request(&w, &mut shop, &mut wallet, settlement).await;
+        let credit = shop.confirm_payment_with(&record, by_hand()).await;
+        assert!(matches!(credit, Ok(Some(_))), "{credit:?}");
+    }
+    let again = paid_request(&w, &mut shop, &mut wallet, SETTLEMENT).await;
+    let waits = shop.confirm_payment(&again).await.unwrap_err();
+    assert_eq!(waits.refusal(), Some(&Refusal::MaybeCredited));
+    method
+        .supplies_id
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let credit = shop.confirm_payment_with(&again, by_hand()).await;
+    assert!(matches!(credit, Ok(None)), "{credit:?}");
+    assert!(credited_elsewhere_told(&shop, &again).await);
 }

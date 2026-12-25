@@ -792,7 +792,7 @@ pub(super) async fn allowance(payer: &mut Paykit, shop: &mut Paykit) -> [u8; 32]
 
 /// The time past which `payer` holds no request in doubt for the loss and its floor holds
 /// none: the end of its window, or the floor it reads, whichever is later.
-async fn past_the_loss(w: &World, payer: &Paykit) {
+pub(super) async fn past_the_loss(w: &World, payer: &Paykit) {
     let until = added_until(payer).await;
     past_the_floor(w, shared_floor(payer).await.unwrap_or(0).max(until));
 }
@@ -1236,7 +1236,7 @@ async fn test_floor_rewrite_carries_the_highest_of_the_floor_seen_and_the_raise_
         .put_record(&floor_record(&w), br#"{"v":1}"#, Vec::new())
         .await
         .unwrap();
-    let pending = serde_json::json!({ "v": 8, "d": {
+    let pending = serde_json::json!({ "v": 9, "d": {
         "to_ms": owed,
         "senders": [w.bob_id()]
     } });
@@ -1591,7 +1591,7 @@ async fn test_floor_rewrite_recorded_loss_alone_holds_automatic_payments() {
             "paykit",
             &[pubky_dispatch_client::app::LocalWrite::Put {
                 key: b"rl".to_vec(),
-                value: br#"{"v":8,"d":2}"#.to_vec(),
+                value: br#"{"v":9,"d":2}"#.to_vec(),
             }],
         )
         .await

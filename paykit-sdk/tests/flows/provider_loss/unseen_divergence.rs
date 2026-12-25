@@ -1,0 +1,528 @@
+//! A payment after a provider loss that goes by a record found divergent only by then (Paykit
+//! spec 6, Divergent records). An upload can conflict with a record and leave its version as
+//! it is, and an attempt that writes over the record ends the divergence at the Dispatch: the
+//! wallet reads it before that attempt, so the payment waits for its user as for any
+//! divergence seen before.
+
+use std::sync::Arc;
+
+use paykit_lib::periods::PeriodRef;
+use paykit_sdk::{CommitOutcome, PayOptions, PayOutcome, Paykit, PaykitError, Refusal, RequestRef};
+use pubky_dispatch_client::app::{RecordTarget, UserConfirmed};
+use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_client::store::StateStore;
+use pubky_dispatch_client::testing::{Fault, ScriptedDispatch};
+use pubky_dispatch_core::enc::b64;
+
+use super::billing_periods::{into, pay_over_the_doubt, with_allowances_on};
+use super::floor_rewrite::{allowance, past_the_loss};
+use super::{declare_loss, follow_loss, request_target};
+use crate::common::{draft, request_from, store, World, HOUR_MS};
+use crate::divergent::{confirm, refused_records, set_divergent, shown_paused};
+use crate::period_payments::{
+    by_policy, by_user, details, february, january, monthly, natural_target, period_natural,
+    subscribed_to,
+};
+use crate::periods::writes_value;
+
+/// A wallet that has followed a provider loss, with something of bob's shop to pay.
+struct AfterLoss {
+    w: World,
+    disk: Arc<dyn StateStore>,
+    /// The service the wallet's identity moved to.
+    service: Arc<ScriptedDispatch>,
+    wallet: Paykit,
+    request: RequestRef,
+    /// An Allowance the request may be paid under.
+    allowance: Option<[u8; 32]>,
+    /// The Billing Period to pay, or `None` for a one-time request.
+    period: Option<PeriodRef>,
+}
+
+/// How the wallet pays.
+#[derive(Clone, Copy, Debug)]
+enum By {
+    User,
+    /// The app's own policy.
+    Policy,
+    Allowance,
+}
+
+impl AfterLoss {
+    /// A one-time request from after the loss.
+    async fn one_time() -> Self {
+        let w = World::new();
+        let disk = store();
+        // The payment method's history, which an Allowance reads.
+        w.rail.set_history_payer(w.alice_id());
+        let (mut wallet, mut shop) = with_allowances_on(&w, Arc::clone(&disk)).await;
+        w.clock.advance_ms(60_000);
+        let service = declare_loss(&w);
+        follow_loss(&mut wallet).await;
+        wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+        shop.app_mut()
+            .identity_of(&w.alice_id(), true)
+            .await
+            .unwrap();
+        let allowance = Box::pin(allowance(&mut wallet, &mut shop)).await;
+        past_the_loss(&w, &wallet).await;
+        let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+        wallet.receive(None).await.unwrap();
+        Self {
+            w,
+            disk,
+            service,
+            wallet,
+            request,
+            allowance: Some(allowance),
+            period: None,
+        }
+    }
+
+    /// February of a subscription the user confirmed after the loss by paying January, with
+    /// details its payee sent, so the wallet holds February's own record.
+    async fn period() -> Self {
+        let w = World::new();
+        let disk = store();
+        let mut wallet = w.wallet_on("wallet", Arc::clone(&disk)).await;
+        let mut shop = w.shop().await;
+        let (request, sale) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
+        w.clock.advance_ms(60_000);
+        let service = declare_loss(&w);
+        follow_loss(&mut wallet).await;
+        let paid =
+            pay_over_the_doubt(&mut wallet, &request, january(), PayOptions::default()).await;
+        assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+        into(&w, february());
+        shop.app_mut()
+            .identity_of(&w.alice_id(), true)
+            .await
+            .unwrap();
+        let until = w.clock.now_ms() + 24 * HOUR_MS;
+        shop.send_period_details(&sale, details(february(), "lnbc1february", until))
+            .await
+            .unwrap();
+        wallet.receive(None).await.unwrap();
+        Self {
+            w,
+            disk,
+            service,
+            wallet,
+            request,
+            allowance: None,
+            period: Some(february()),
+        }
+    }
+
+    async fn of(period: bool) -> Self {
+        if period {
+            Box::pin(Self::period()).await
+        } else {
+            Box::pin(Self::one_time()).await
+        }
+    }
+
+    /// The records the attempt writes over: the request's, and the Billing Period's own.
+    fn targets(&self) -> Vec<RecordTarget> {
+        let own = self
+            .period
+            .map(|period| natural_target(&period_natural(&self.request, period)));
+        std::iter::once(request_target(&self.request))
+            .chain(own)
+            .collect()
+    }
+
+    fn written_over(&self) -> Vec<[u8; 32]> {
+        let app = self.wallet.app();
+        let key = |target| app.record_key(target).unwrap();
+        self.targets().iter().map(key).collect()
+    }
+
+    async fn pay(&mut self, by: By) -> paykit_sdk::Result<PayOutcome> {
+        let (wallet, request, options) = (&mut self.wallet, &self.request, PayOptions::default());
+        let paid = match (self.period, by) {
+            (Some(period), By::User) => return by_user(wallet, request, period, options).await,
+            (Some(period), By::Policy) => return by_policy(wallet, request, period).await,
+            (None, By::User) => Box::pin(wallet.pay_request(request, options)).await,
+            (None, By::Policy) => {
+                Box::pin(wallet.pay_request_automatically(request, options)).await
+            }
+            (_, By::Allowance) => {
+                let key = self.allowance.expect("an Allowance");
+                Box::pin(wallet.pay_under_allowance(request, &key)).await
+            }
+        };
+        paid.outcome
+    }
+
+    /// An upload conflicts with `record` at the service, and its version stays as it is.
+    fn upload_conflicts(&self, record: [u8; 32]) {
+        self.another_upload_conflicts(record, 7);
+    }
+
+    fn another_upload_conflicts(&self, record: [u8; 32], upload: u8) {
+        self.service
+            .make_divergent([0x5a; 16], record, [upload; 32])
+            .unwrap();
+    }
+
+    /// Another read of the wallet's shows the `nth` record, and no receive follows it.
+    async fn another_read(&mut self, nth: usize) {
+        let target = &self.targets()[nth];
+        self.wallet
+            .app_mut()
+            .read_record_fresh(target)
+            .await
+            .unwrap();
+        let record = self.written_over()[nth];
+        let held = self.wallet.app().shared_record(&record).await.unwrap();
+        assert!(held.unwrap().divergent);
+    }
+
+    /// A newer write of the `nth` record ends its divergence, here and at the service.
+    async fn written_again(&mut self, nth: usize) {
+        let (target, record) = (&self.targets()[nth], self.written_over()[nth]);
+        let held = self.wallet.app().shared_record(&record).await.unwrap();
+        let value = held.unwrap().content.value().unwrap().to_vec();
+        writes_value(&mut self.wallet, target, &value).await;
+        let held = self.wallet.app().shared_record(&record).await.unwrap();
+        assert!(!held.unwrap().divergent);
+    }
+
+    /// The wallet's app starts again, from what it kept.
+    async fn started_again(self) -> Self {
+        let app_id = self.wallet.app_id();
+        drop(self.wallet);
+        let disk = Arc::clone(&self.disk);
+        let clock = Arc::clone(&self.w.clock);
+        let wallet = Box::pin(self.w.load_on_clock(&self.w.alice, disk, app_id, clock)).await;
+        Self { wallet, ..self }
+    }
+
+    /// The payments made by now, and the attempts the wallet knows of.
+    async fn made(&self) -> (usize, usize) {
+        let calls = self.w.rail.all_pay_calls().len();
+        (calls, self.wallet.payments().await.unwrap().len())
+    }
+}
+
+/// The payment is refused before its attempt, for each record that attempt would write over,
+/// and the record stays paused: also once a newer write has cleared its view before the next
+/// receive, and over a restart.
+async fn stops_before_the_attempt(period: bool, by: By) {
+    let records = AfterLoss::of(period).await.written_over().len();
+    for nth in 0..records {
+        let mut after = AfterLoss::of(period).await;
+        let record = after.written_over()[nth];
+        let before = after.made().await;
+        after.upload_conflicts(record);
+        let refused = after.pay(by).await.expect_err("divergent");
+        assert_eq!(
+            refused_records(&refused),
+            vec![(record, true, true)],
+            "record {nth}"
+        );
+        assert_eq!(after.made().await, before, "record {nth}");
+
+        set_divergent(&after.disk, &after.wallet, &record, false);
+        let mut after = after.started_again().await;
+        assert!(shown_paused(&after.wallet, &record).await, "record {nth}");
+        let refused = after.pay(by).await.expect_err("still paused");
+        assert_eq!(
+            refused_records(&refused),
+            vec![(record, true, false)],
+            "record {nth}"
+        );
+        assert_eq!(after.made().await, before, "record {nth}");
+    }
+}
+
+/// The user confirms the record found divergent, by the payment's own read or by another one
+/// before it: the payment goes over that divergence, which its read shows again, and no
+/// receive asks about it again, before the payment or after it.
+async fn goes_once_confirmed(period: bool) {
+    let records = AfterLoss::of(period).await.written_over().len();
+    for (nth, read_before) in (0..records).flat_map(|nth| [(nth, false), (nth, true)]) {
+        let of = format!("record {nth}, read before {read_before}");
+        let mut after = AfterLoss::of(period).await;
+        let record = after.written_over()[nth];
+        let (calls, _) = after.made().await;
+        after.upload_conflicts(record);
+        if read_before {
+            after.another_read(nth).await;
+        }
+        let refused = after.pay(By::User).await.expect_err("divergent");
+        assert_eq!(
+            refused_records(&refused),
+            vec![(record, true, true)],
+            "{of}"
+        );
+        confirm(&mut after.wallet, &record).await.unwrap();
+        // With the payment's own read, a receive comes first; with another one, the payment.
+        if !read_before {
+            after.wallet.receive(None).await.unwrap();
+            assert!(!shown_paused(&after.wallet, &record).await, "{of}");
+        }
+        let paid = after.pay(By::User).await;
+        assert!(
+            matches!(paid, Ok(PayOutcome::Paid { .. })),
+            "{of}: {paid:?}"
+        );
+        assert_eq!(after.made().await.0, calls + 1, "{of}");
+        after.wallet.receive(None).await.unwrap();
+        assert!(!shown_paused(&after.wallet, &record).await, "{of}");
+    }
+}
+
+/// The user confirms one divergence, a later view shows it ended, and another upload then
+/// conflicts with the same write: the confirmation was of the first, so the user is asked again.
+async fn asks_again_about_a_later_one(period: bool) {
+    let mut after = AfterLoss::of(period).await;
+    let record = after.written_over()[0];
+    let (calls, _) = after.made().await;
+    after.upload_conflicts(record);
+    after.pay(By::User).await.expect_err("divergent");
+    confirm(&mut after.wallet, &record).await.unwrap();
+    after.wallet.receive(None).await.unwrap();
+    set_divergent(&after.disk, &after.wallet, &record, false);
+    after.another_upload_conflicts(record, 8);
+    let refused = after.pay(By::User).await.expect_err("a later divergence");
+    assert_eq!(refused_records(&refused), vec![(record, true, true)]);
+    assert_eq!(after.made().await.0, calls);
+    confirm(&mut after.wallet, &record).await.unwrap();
+    let paid = after.pay(By::User).await;
+    assert!(matches!(paid, Ok(PayOutcome::Paid { .. })), "{paid:?}");
+}
+
+/// Another read shows the record divergent, and a newer write ends that before the next
+/// receive: the payment method isn't called, and the record waits for its user.
+async fn counts_once_written_again(period: bool, by: By) {
+    let records = AfterLoss::of(period).await.written_over().len();
+    for nth in 0..records {
+        let mut after = AfterLoss::of(period).await;
+        let record = after.written_over()[nth];
+        let (calls, _) = after.made().await;
+        after.upload_conflicts(record);
+        after.another_read(nth).await;
+        after.written_again(nth).await;
+        assert!(!shown_paused(&after.wallet, &record).await, "record {nth}");
+        let held = after.pay(by).await;
+        if matches!((period, by), (false, By::Policy)) {
+            // Its attempt writes nothing over the record: it is held before the handoff.
+            assert!(matches!(held, Ok(PayOutcome::Pending { .. })), "{held:?}");
+        } else {
+            let refused = held.expect_err("divergent before");
+            assert_eq!(
+                refused_records(&refused),
+                vec![(record, true, false)],
+                "record {nth}"
+            );
+        }
+        assert!(shown_paused(&after.wallet, &record).await, "record {nth}");
+        assert_eq!(after.made().await.0, calls, "record {nth}");
+    }
+}
+
+/// Each record the attempt writes over is read once before it. A read that fails is the
+/// payment's error, with no attempt written, and the next try pays.
+async fn reads_before_the_attempt(period: bool, by: By) {
+    let records = AfterLoss::of(period).await.written_over().len();
+    for nth in 0..records {
+        let mut after = AfterLoss::of(period).await;
+        let path = format!("/records/{}", b64(&after.written_over()[nth]));
+        let before = after.made().await;
+        after.service.fail_next(Fault::Unreachable {
+            path: path.clone(),
+            after: 0,
+        });
+        let failed = after.pay(by).await;
+        assert!(failed.is_err(), "record {nth}: {failed:?}");
+        assert_eq!(after.made().await, before, "record {nth}");
+
+        let from = after.w.router.log().len();
+        let paid = after.pay(by).await;
+        assert!(
+            matches!(paid, Ok(PayOutcome::Paid { .. })),
+            "record {nth}: {paid:?}"
+        );
+        let log = after.w.router.log().split_off(from);
+        let attempt = log.iter().position(|line| line.contains("/ops")).unwrap();
+        let read = |line: &&String| line.starts_with("GET") && line.contains(&path);
+        assert_eq!(
+            log[..attempt].iter().filter(read).count(),
+            1,
+            "record {nth}: {log:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_unseen_divergence_stops_a_request_paid_by_hand() {
+    Box::pin(stops_before_the_attempt(false, By::User)).await;
+}
+
+#[tokio::test]
+async fn test_unseen_divergence_stops_a_request_paid_under_an_allowance() {
+    Box::pin(stops_before_the_attempt(false, By::Allowance)).await;
+}
+
+#[tokio::test]
+async fn test_unseen_divergence_stops_a_billing_period_paid_by_hand() {
+    Box::pin(stops_before_the_attempt(true, By::User)).await;
+}
+
+#[tokio::test]
+async fn test_unseen_divergence_stops_a_billing_period_paid_automatically() {
+    Box::pin(stops_before_the_attempt(true, By::Policy)).await;
+}
+
+#[tokio::test]
+async fn test_unseen_divergence_holds_a_request_paid_by_the_apps_policy() {
+    // This attempt writes nothing over the request's record, so its divergence is read before
+    // the handoff: the payment method isn't called, and the record stays paused.
+    let mut after = Box::pin(AfterLoss::one_time()).await;
+    let record = after.written_over()[0];
+    after.upload_conflicts(record);
+    let held = after.pay(By::Policy).await;
+    assert!(matches!(held, Ok(PayOutcome::Pending { .. })), "{held:?}");
+    set_divergent(&after.disk, &after.wallet, &record, false);
+    let mut after = after.started_again().await;
+    assert!(shown_paused(&after.wallet, &record).await);
+    after.wallet.resume_payments().await.unwrap();
+    let refused = after.pay(By::Policy).await.expect_err("still paused");
+    assert_eq!(refused_records(&refused), vec![(record, true, false)]);
+    assert_eq!(after.made().await.0, 0);
+}
+
+#[tokio::test]
+async fn test_unseen_divergence_confirmed_lets_a_request_go_by_hand() {
+    Box::pin(goes_once_confirmed(false)).await;
+}
+
+#[tokio::test]
+async fn test_unseen_divergence_confirmed_lets_a_billing_period_go_by_hand() {
+    Box::pin(goes_once_confirmed(true)).await;
+}
+
+#[tokio::test]
+async fn test_unseen_divergence_confirmed_for_a_request_asks_again_about_a_later_one() {
+    Box::pin(asks_again_about_a_later_one(false)).await;
+}
+
+#[tokio::test]
+async fn test_unseen_divergence_confirmed_for_a_billing_period_asks_again_about_a_later_one() {
+    Box::pin(asks_again_about_a_later_one(true)).await;
+}
+
+#[tokio::test]
+async fn test_unseen_divergence_confirmed_from_the_list_asks_nothing_more() {
+    // Another read shows the record divergent, and the host lists it before any payment has
+    // paused it: the user confirms it there, and neither a payment nor a receive asks again.
+    let mut after = Box::pin(AfterLoss::one_time()).await;
+    let record = after.written_over()[0];
+    after.upload_conflicts(record);
+    after.another_read(0).await;
+    confirm(&mut after.wallet, &record).await.unwrap();
+    let paid = after.pay(By::User).await;
+    assert!(matches!(paid, Ok(PayOutcome::Paid { .. })), "{paid:?}");
+    assert_eq!(after.made().await.0, 1);
+    after.wallet.receive(None).await.unwrap();
+    assert!(!shown_paused(&after.wallet, &record).await);
+}
+
+#[tokio::test]
+async fn test_unseen_divergence_since_the_record_was_shown_refuses_its_confirmation() {
+    // The user is shown a record whose divergence a newer write has ended. Another upload then
+    // conflicts with that same write: the user hasn't seen that one, so the confirmation is
+    // refused, and one of the record as shown again lets the payment go.
+    let mut after = Box::pin(AfterLoss::one_time()).await;
+    let record = after.written_over()[0];
+    after.upload_conflicts(record);
+    after.another_read(0).await;
+    after.written_again(0).await;
+    let refused = after.pay(By::User).await.expect_err("divergent before");
+    let Some(Refusal::Divergent { records }) = refused.refusal() else {
+        panic!("{refused:?}")
+    };
+    let shown = records[0].clone();
+    assert!(shown.paused && !shown.divergent, "{shown:?}");
+    after.another_upload_conflicts(record, 8);
+    after.another_read(0).await;
+    let confirmed = after
+        .wallet
+        .confirm_divergent(&shown, UserConfirmed::new())
+        .await;
+    assert!(
+        matches!(confirmed, Err(PaykitError::Conflict(_))),
+        "{confirmed:?}"
+    );
+    let refused = after.pay(By::User).await.expect_err("not confirmed");
+    assert_eq!(refused_records(&refused), vec![(record, true, true)]);
+    assert_eq!(after.made().await.0, 0);
+    confirm(&mut after.wallet, &record).await.unwrap();
+    let paid = after.pay(By::User).await;
+    assert!(matches!(paid, Ok(PayOutcome::Paid { .. })), "{paid:?}");
+}
+
+#[tokio::test]
+async fn test_unseen_divergence_ended_before_the_payment_stops_a_request() {
+    for by in [By::User, By::Policy, By::Allowance] {
+        Box::pin(counts_once_written_again(false, by)).await;
+    }
+}
+
+#[tokio::test]
+async fn test_unseen_divergence_ended_before_the_payment_stops_a_billing_period() {
+    for by in [By::User, By::Policy] {
+        Box::pin(counts_once_written_again(true, by)).await;
+    }
+}
+
+#[tokio::test]
+async fn test_unseen_divergence_shown_while_an_attempt_waits_stops_its_funding() {
+    // A resume is the first to show the record divergent, and a newer write ends that before
+    // the next receive: the waiting attempt isn't funded until the user has confirmed.
+    let mut after = Box::pin(AfterLoss::one_time()).await;
+    let record = after.written_over()[0];
+    let options = PayOptions::default().with_orphan_after_s(2 * 86_400);
+    let staged = after
+        .wallet
+        .pay_request_staged(&after.request, options, |_| async {
+            CommitOutcome::Pending
+        });
+    let waiting = Box::pin(staged).await.outcome;
+    let Ok(PayOutcome::Pending { attempt_id, .. }) = waiting else {
+        panic!("not waiting: {waiting:?}");
+    };
+    after.upload_conflicts(record);
+    after.wallet.resume_payments().await.unwrap();
+    let held = after.wallet.app().shared_record(&record).await.unwrap();
+    assert!(held.unwrap().divergent);
+    after.written_again(0).await;
+    let funded = after.wallet.fund_staged_attempt(attempt_id).await;
+    assert!(
+        matches!(funded, Ok(PayOutcome::Pending { .. })),
+        "{funded:?}"
+    );
+    assert!(shown_paused(&after.wallet, &record).await);
+    assert_eq!(after.made().await.0, 0);
+
+    confirm(&mut after.wallet, &record).await.unwrap();
+    let funded = after.wallet.fund_staged_attempt(attempt_id).await;
+    assert!(matches!(funded, Ok(PayOutcome::Paid { .. })), "{funded:?}");
+    assert_eq!(after.made().await.0, 1);
+}
+
+#[tokio::test]
+async fn test_unseen_divergence_request_record_read_once_before_the_attempt() {
+    for by in [By::User, By::Allowance] {
+        Box::pin(reads_before_the_attempt(false, by)).await;
+    }
+}
+
+#[tokio::test]
+async fn test_unseen_divergence_billing_period_records_read_once_before_the_attempt() {
+    for by in [By::User, By::Policy] {
+        Box::pin(reads_before_the_attempt(true, by)).await;
+    }
+}

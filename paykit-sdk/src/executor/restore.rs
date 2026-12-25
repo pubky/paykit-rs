@@ -8,7 +8,9 @@ use paykit_lib::allowances::{
 };
 use paykit_lib::records::{ActivityRecord, RecordBinding, StoredMessage};
 use paykit_lib::{AllowanceId, Asset, Body, EndpointAmount, PaymentAmount};
-use pubky_dispatch_client::app::{Alarm, KeptOp, KeptReason, RecordRead};
+use pubky_dispatch_client::app::{
+    Alarm, KeptOp, KeptReason, RecordRead, RecordTarget, SharedRecord,
+};
 use pubky_dispatch_core::ops::{Condition, RecordVersion};
 use pubky_dispatch_core::shared::ApplicationRef;
 
@@ -698,8 +700,30 @@ impl<'a> RequestedPayment<'a> {
 #[derive(Clone, Copy)]
 pub(super) enum LedgerRead {
     Inventory,
-    Outcome,
+    /// The base an attempt's outcome is written on. `held`: first the copies held, which the
+    /// outcome's batch names as its exact conditions; otherwise both records read now.
+    Outcome {
+        held: bool,
+    },
+    /// The write this app's own batch applied, at the version the batch's answer gave it.
     Applied(ApplicationRef),
+}
+
+/// Where a read of the ledger takes the Allowance, the ledger and the claim from, and whether
+/// it keeps what it sees.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReadFrom<'a> {
+    /// The copies this app holds, with no request. They only ever establish a base: the
+    /// accepted ledger, or the write this app's own batch made, whose answer proved it with
+    /// the claim beside it. Whatever they don't establish answers `None`, never a refusal or
+    /// an alarm, and the service is read.
+    Held,
+    /// The service.
+    Service,
+    /// The service, for the checkpoint a resume confirmation would keep, beside the
+    /// preparations that confirmation deletes, taken as deleted
+    /// ([`Paykit::prepared_ledger`]): it judges by the rules of every read and keeps nothing.
+    Trial(&'a [String]),
 }
 
 #[derive(Clone, Copy)]
@@ -874,15 +898,36 @@ impl Paykit {
         if checkpoint.lost(&self.app) {
             return Err(super::not_resumed().into());
         }
-        let read = Box::pin(self.restore_executor_ledger(
-            record,
-            &checkpoint,
-            &opening,
-            source_kind,
-            complete,
-            None,
-        ))
-        .await;
+        // Held copies stand for a read only in an app that followed this ledger up to now: a
+        // restored one can hold copies older than its last use.
+        let mut read = Ok(None);
+        if checkpoint.followed()
+            && matches!(
+                source_kind,
+                LedgerRead::Applied(_) | LedgerRead::Outcome { held: true }
+            )
+        {
+            read = Box::pin(self.restore_executor_ledger(
+                record,
+                &checkpoint,
+                &opening,
+                source_kind,
+                None,
+                ReadFrom::Held,
+            ))
+            .await;
+        }
+        if matches!(read, Ok(None)) {
+            read = Box::pin(self.restore_executor_ledger(
+                record,
+                &checkpoint,
+                &opening,
+                source_kind,
+                complete,
+                ReadFrom::Service,
+            ))
+            .await;
+        }
         let not_resumed = matches!(&read, Err(error) if error.refusal()
         == Some(&crate::Refusal::HeldForUser(
             crate::HeldForUserReason::AllowanceNotResumedAfterRestore,
@@ -978,10 +1023,27 @@ impl Paykit {
         self.local_commit(tx).await
     }
 
-    /// Read the ledger of the Allowance at `permanent_key` from `checkpoint` (Paykit spec
-    /// 8.3). Where `trial` is set, this is the read of the checkpoint a resume confirmation
-    /// would keep, beside the preparations that confirmation deletes, taken as deleted
-    /// ([`Self::prepared_ledger`]): it judges by the rules of every read and keeps nothing.
+    /// The Allowance and the ledger as this app holds them, with no request; `None` where it
+    /// doesn't hold both, or the service reported one gone since.
+    async fn held_base(
+        &self,
+        allowance: &RecordTarget,
+        ledger: &RecordTarget,
+    ) -> Result<Option<(SharedRecord, SharedRecord)>> {
+        let allowance = self.app.record_key(allowance)?;
+        let ledger = self.app.record_key(ledger)?;
+        if self.record_gone(&allowance).await? || self.record_gone(&ledger).await? {
+            return Ok(None);
+        }
+        Ok(self
+            .app
+            .shared_record(&allowance)
+            .await?
+            .zip(self.app.shared_record(&ledger).await?))
+    }
+
+    /// Read the ledger of the Allowance at `permanent_key` from `checkpoint`, as `from` says
+    /// (Paykit spec 8.3).
     pub(super) async fn restore_executor_ledger(
         &mut self,
         permanent_key: &[u8; 32],
@@ -989,11 +1051,15 @@ impl Paykit {
         approval: &ApprovedOpening,
         source: LedgerRead,
         complete: Option<Vec<crate::rail::AllowanceHandoff>>,
-        trial: Option<&[String]>,
+        from: ReadFrom<'_>,
     ) -> Result<Option<ReconciledLedger>> {
         // A trial keeps nothing: what it sees is what the read after the confirmation sees and
         // keeps, judged by the same rules ([`Paykit::resume_read`]).
-        let recording = trial.is_none();
+        let (recording, resolved) = match from {
+            ReadFrom::Trial(resolved) => (false, resolved),
+            ReadFrom::Held | ReadFrom::Service => (true, Default::default()),
+        };
+        let held = from == ReadFrom::Held;
         let mut payer_history = PayerHistory::default();
         let Some(accepted) = checkpoint.accepted(&self.app, permanent_key, approval) else {
             return Ok(None);
@@ -1013,27 +1079,35 @@ impl Paykit {
         let allowance = allowance_target(&checkpoint.counterparty, &id);
         let ledger_target = ledger_target(&checkpoint.counterparty, &id);
         let ledger_key = self.app.record_key(&ledger_target)?;
-        let current_grant = match Box::pin(self.app.read_record_fresh(&allowance)).await? {
-            RecordRead::Fresh(current_grant) => current_grant,
-            RecordRead::Kept { reason, .. } => {
-                return crate::pay::kept_read_stop(&reason).map_or(Ok(None), Err)
-            }
-            _ => return Ok(None),
-        };
-        let current_ledger = match Box::pin(self.app.read_record_fresh(&ledger_target)).await? {
-            RecordRead::Fresh(value) => value,
-            RecordRead::Kept {
-                reason: KeptReason::NotFound,
-                ..
-            } => {
-                let reason = ledger_behind_kept(None, accepted.application.revision)
-                    .ok_or_else(crate::PaykitError::corrupt)?;
-                return Err(self.ledger_rollback(reason).await);
-            }
-            RecordRead::Kept { reason, .. } => {
-                return crate::pay::kept_read_stop(&reason).map_or(Ok(None), Err)
-            }
-            _ => return Ok(None),
+        let (current_grant, current_ledger) = if held {
+            let Some(base) = self.held_base(&allowance, &ledger_target).await? else {
+                return Ok(None);
+            };
+            base
+        } else {
+            let grant = match Box::pin(self.app.read_record_fresh(&allowance)).await? {
+                RecordRead::Fresh(grant) => grant,
+                RecordRead::Kept { reason, .. } => {
+                    return crate::pay::kept_read_stop(&reason).map_or(Ok(None), Err)
+                }
+                _ => return Ok(None),
+            };
+            let ledger = match Box::pin(self.app.read_record_fresh(&ledger_target)).await? {
+                RecordRead::Fresh(value) => value,
+                RecordRead::Kept {
+                    reason: KeptReason::NotFound,
+                    ..
+                } => {
+                    let reason = ledger_behind_kept(None, accepted.application.revision)
+                        .ok_or_else(crate::PaykitError::corrupt)?;
+                    return Err(self.ledger_rollback(reason).await);
+                }
+                RecordRead::Kept { reason, .. } => {
+                    return crate::pay::kept_read_stop(&reason).map_or(Ok(None), Err)
+                }
+                _ => return Ok(None),
+            };
+            (grant, ledger)
         };
         let originals = self.app.shared_evidence().await?;
         let Some(grant) = originals
@@ -1066,6 +1140,7 @@ impl Paykit {
             Some(accepted.application.revision),
         ) {
             Ok(ledger) => ledger,
+            Err(_) if held => return Ok(None),
             Err(Doubt::Behind(reason)) => return Err(self.ledger_rollback(reason).await),
             Err(Doubt::NotAccepted) => return Ok(None),
         };
@@ -1082,7 +1157,7 @@ impl Paykit {
             &accepted,
             &current,
             &exact_grant,
-            trial.unwrap_or_default(),
+            resolved,
             !recording,
         ))
         .await?
@@ -1098,6 +1173,9 @@ impl Paykit {
             if restored_behind(checkpoint.restored, &current, &accepted.application, |op| {
                 op.app_id == Some(self.app_id()) && op.conditions.contains(&exact_grant)
             }) {
+                if held {
+                    return Ok(None);
+                }
                 return Err(crate::Refusal::HeldForUser(
                     crate::HeldForUserReason::AllowanceNotResumedAfterRestore,
                 )
@@ -1121,12 +1199,28 @@ impl Paykit {
             }
             let mut reservation = None;
             if applied_proposals.current_standalone != Some(true) {
-                match ledger_change(&accepted.ledger, &ledger, &proposed.terms)? {
+                let change = ledger_change(&accepted.ledger, &ledger, &proposed.terms)?;
+                if let Some(LedgerChange::Reservation(entry) | LedgerChange::Outcome(entry)) =
+                    change.filter(|_| held)
+                {
+                    // The claim as the same batch's answer proved it.
+                    let claim = self.app.claim_evidence(&entry.obligation).await?;
+                    let Some(claim) = claim.filter(|claim| !claim.gone && !claim.view_lost) else {
+                        return Ok(None);
+                    };
+                    let read = pubky_dispatch_client::app::ClaimRead {
+                        view: claim.view,
+                        entries: Vec::new(),
+                    };
+                    reads.keep(entry.obligation, Some(read));
+                }
+                match change {
                     Some(LedgerChange::Reservation(entry)) => {
                         if !current.opens_in_window(&proposed.terms, entry)? {
                             return Ok(None);
                         }
-                        let Some(claim) = self.app.read_claim(&entry.obligation).await? else {
+                        let claim = reads.read(&mut self.app, &entry.obligation, false).await?;
+                        let Some(claim) = claim else {
                             return Ok(None);
                         };
                         let with_claim = self.app.shared_evidence().await?;
@@ -1180,7 +1274,6 @@ impl Paykit {
                             });
                         }
                         claims.insert(entry.attempt_id, opening);
-                        reads.keep(entry.obligation, Some(claim));
                     }
                     // An outcome written for an attempt a confirmation counted spent for good,
                     // in a successor that passed the checks above, needs no claim; a successor
@@ -1207,7 +1300,8 @@ impl Paykit {
                     None => recovered_copy = true,
                 }
                 if recovered_copy
-                    && (applied_proposals.current_standalone.is_some()
+                    && (held
+                        || applied_proposals.current_standalone.is_some()
                         || !Box::pin(self.copied_successor(
                             &accepted,
                             &signers,
@@ -1240,7 +1334,7 @@ impl Paykit {
         let mut complete = complete;
         let needs_inventory = match source {
             LedgerRead::Inventory => true,
-            LedgerRead::Outcome
+            LedgerRead::Outcome { .. }
                 if !checkpoint.followed() || current.revision != accepted.application.revision =>
             {
                 true
@@ -1248,7 +1342,9 @@ impl Paykit {
             // Resumed on a confirmation that read nothing in full: a complete history the
             // wallet gives since is read in full once, as after a restore (Paykit spec 8.3,
             // Resuming the same executor). Without one, the executor's own lookups stand.
-            LedgerRead::Outcome if !checkpoint.read_in_full() && !accepted.granted_again() => {
+            LedgerRead::Outcome { .. }
+                if !checkpoint.read_in_full() && !accepted.granted_again() =>
+            {
                 match self.read_wallet_history().await {
                     Some(None) => false,
                     Some(read) => {
@@ -1258,10 +1354,16 @@ impl Paykit {
                     None => true,
                 }
             }
-            LedgerRead::Outcome => false,
+            LedgerRead::Outcome { .. } => false,
+            // Exactly the version the batch's answer gave this app's own write: a later one,
+            // held or read, may be another installation's.
             LedgerRead::Applied(revision) if revision == current.revision => recovered_copy,
             LedgerRead::Applied(_) => return Ok(None),
         };
+        // The copies held never stand for a full read.
+        if held && needs_inventory {
+            return Ok(None);
+        }
         if compaction.is_some() {
             signers.retain(&ledger);
         }
