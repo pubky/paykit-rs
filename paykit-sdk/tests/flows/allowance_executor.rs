@@ -3268,7 +3268,7 @@ async fn test_allowance_payment_enforces_the_remaining_lifetime_amount() {
     assert_eq!(world.rail.all_executions().len(), 2);
 }
 
-async fn only_ledger(
+pub(crate) async fn only_ledger(
     payer: &paykit_sdk::Paykit,
 ) -> (Ledger, pubky_dispatch_core::ops::RecordVersion) {
     let records = payer

@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use paykit_lib::allowances::EntryOutcome;
 use paykit_lib::derive::natural_key;
 use paykit_lib::periods::PeriodRef;
 use paykit_lib::AttemptId;
@@ -11,20 +12,20 @@ use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
     AppScopes, CommitOutcome, ExecutorDecision, ExecutorPayOptions, HeldForUserReason,
     MessageDelivery, PayOptions, PayOutcome, Paykit, PaykitBackup, PaykitError, Rail, Refusal,
-    RequestRef, RequestStatus, SentMessage, Stage,
+    RequestRef, RequestStatus, Resolution, SentMessage, Stage,
 };
-use pubky_dispatch_client::app::AppError;
+use pubky_dispatch_client::app::{AppError, LocalWrite, UserConfirmed};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::StateStore;
 use pubky_dispatch_client::testing::Fault;
 
-use crate::allowance_executor::first_grant_on;
+use crate::allowance_executor::{first_grant_on, only_ledger, repeat_without_method_history};
 use crate::common::{
     day_window, draft, request_from, store, FailingRecordReads, FinishRestore, World,
 };
 use crate::divergent::{confirm, set_divergent, shown_paused};
 use crate::period_payments::{
-    january, monthly, natural_target, request_record, write_payer_record,
+    by_user, january, monthly, natural_target, request_record, write_payer_record,
 };
 use crate::provider_loss::{declare_loss, follow_loss};
 
@@ -601,6 +602,138 @@ async fn test_rejection_of_a_subscription_accepted_automatically_is_kept() {
         s.receive().await;
         assert_eq!(s.kept_answers().await, 0, "{case}");
     }
+}
+
+/// How an attempt whose repeat is withheld ends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum End {
+    /// The method's history shows the payment made.
+    Paid,
+    /// The method's history shows it failed.
+    Failed,
+    /// The user says it wasn't made.
+    ByUser,
+}
+
+/// `attempt`, handed off under the Allowance and never answered, isn't handed off again: it
+/// may have paid, so it stays open with its amount reserved, over a restart too, until `end`.
+async fn withheld_until(mut s: Setup, attempt: AttemptId, end: End, case: &str) {
+    for _ in 0..2 {
+        let resumed = Box::pin(s.wallet.resume_payments()).await.unwrap();
+        assert!(
+            matches!(resumed.as_slice(), [PayOutcome::Uncertain { attempt_id, .. }]
+                if *attempt_id == attempt),
+            "{case}: {resumed:?}"
+        );
+        assert_eq!(s.w.rail.pay_calls(&attempt), 1, "{case}");
+        assert_eq!(reservation(&s, &attempt).await, None, "{case}");
+        s = s.reload().await;
+    }
+    if end == End::ByUser {
+        let obligation = s.wallet.payments().await.unwrap()[0].obligation;
+        let failed = Resolution::Failed;
+        let settled = s
+            .wallet
+            .resolve_attempt(&obligation, attempt, failed, UserConfirmed::new());
+        Box::pin(settled).await.unwrap();
+    } else {
+        let method = s.w.rail.declaration();
+        s.w.rail.set_declaration(
+            method
+                .with_history(true)
+                .with_history_survives_restore(true),
+        );
+        s.w.rail.settle(&attempt, end == End::Paid);
+        s.w.rail.remember_history(&attempt);
+    }
+    Box::pin(s.wallet.resume_payments()).await.unwrap();
+    let payments = s.wallet.payments().await.unwrap();
+    assert!(
+        matches!(payments.as_slice(), [paid] if paid.stage == Stage::Finished),
+        "{case}: {payments:?}"
+    );
+    let ended = match end {
+        End::Paid => EntryOutcome::Done,
+        End::Failed | End::ByUser => EntryOutcome::Failed,
+    };
+    assert_eq!(reservation(&s, &attempt).await, Some(ended), "{case}");
+    assert_eq!(s.w.rail.pay_calls(&attempt), 1, "{case}");
+}
+
+/// What the Allowance's ledger shows of `attempt`'s reservation: `None` while it counts and
+/// nothing settled it.
+async fn reservation(s: &Setup, attempt: &AttemptId) -> Option<EntryOutcome> {
+    let (ledger, _) = only_ledger(&s.wallet).await;
+    let mut entries = ledger.entries.iter();
+    let held = entries.find(|entry| entry.attempt_id == *attempt).unwrap();
+    held.outcome
+}
+
+#[tokio::test]
+async fn test_rejection_kept_withholds_the_repeat_of_an_automatic_period_payment() {
+    for end in [End::Paid, End::Failed, End::ByUser] {
+        let case = format!("{end:?}");
+        let mut s = Setup::with(true).await;
+        s.accept_automatically().await.unwrap();
+        s.w.rail.next(Behaviour::Hang);
+        let period = january();
+        let paid = s.wallet.pay_period_under_allowance(&s.request, &period);
+        let attempt = Box::pin(paid).await.outcome.unwrap().attempt_id();
+        s.w.rail.forget_history(&attempt);
+        repeat_without_method_history(&s.w);
+        let error = Stop::Rejection.send(&mut s).await.unwrap_err();
+        assert_eq!(error.refusal(), Some(&Refusal::Subscribed), "{case}");
+        assert_eq!(s.kept_answers().await, 1, "{case}");
+        withheld_until(s, attempt, end, &case).await;
+    }
+}
+
+#[tokio::test]
+async fn test_answer_kept_withholds_the_repeat_of_an_automatic_one_time_payment() {
+    // An answer refused over an attempt that was handed off keeps nothing, so the row is put
+    // beside the attempt here: the repeat asks for it as a new attempt does.
+    for end in [End::Paid, End::Failed, End::ByUser] {
+        let case = format!("{end:?}");
+        let mut s = Setup::new().await;
+        s.w.rail.next(Behaviour::Hang);
+        let attempt = s.pay_automatically().await.unwrap().attempt_id();
+        s.w.rail.forget_history(&attempt);
+        repeat_without_method_history(&s.w);
+        let natural = natural_key::request_record(&s.request.payee, &s.request.request_hash);
+        let target = natural_target(&natural);
+        let record = s.wallet.app().record_key(&target).unwrap();
+        let b64 = pubky_dispatch_core::enc::b64;
+        let entries = s.wallet.app().protocol_scan("paykit", b"j/").await.unwrap();
+        let mut answer: serde_json::Value = serde_json::from_slice(&entries[0].1).unwrap();
+        answer["d"] = serde_json::json!({
+            "payee": b64(&s.request.payee),
+            "request_hash": b64(&s.request.request_hash),
+        });
+        let row = LocalWrite::Put {
+            key: format!("us/{}", b64(&record)).into_bytes(),
+            value: serde_json::to_vec(&answer).unwrap(),
+        };
+        let app = s.wallet.app_mut();
+        app.protocol_commit("paykit", &[row]).await.unwrap();
+        withheld_until(s, attempt, end, &case).await;
+    }
+}
+
+#[tokio::test]
+async fn test_rejection_kept_leaves_the_users_own_payment_its_repeat() {
+    let mut s = Setup::with(true).await;
+    s.accept_automatically().await.unwrap();
+    Stop::Rejection.send(&mut s).await.unwrap_err();
+    assert_eq!(s.kept_answers().await, 1);
+    s.w.rail.next(Behaviour::Hang);
+    let options = PayOptions::default();
+    let paid = by_user(&mut s.wallet, &s.request, january(), options).await;
+    let attempt = paid.unwrap().attempt_id();
+    s.w.rail.forget_history(&attempt);
+    repeat_without_method_history(&s.w);
+    Box::pin(s.wallet.resume_payments()).await.unwrap();
+    assert_eq!(s.w.rail.pay_calls(&attempt), 2);
+    assert_eq!(s.w.rail.executions(&attempt), 1);
 }
 
 #[tokio::test]

@@ -2661,10 +2661,27 @@ impl Paykit {
         Ok(self.local_get::<OwnCancellation>(&at).await?.is_some())
     }
 
+    /// Whether the user stopped the request in `record`, held at `target`, and the record
+    /// doesn't show it yet: their cancellation of a subscription
+    /// ([`Paykit::own_cancellation_kept`]), or another answer of theirs that no record
+    /// settled ([`Paykit::keeps_unrecorded_answer`]). The one rule every automatic payment
+    /// and acceptance asks: a new attempt, one that waits before its handoff, and a repeat
+    /// (Paykit spec 8.1, 8.2).
+    pub(crate) async fn user_stopped(
+        &self,
+        target: &ActivityTarget,
+        record: &ActivityRecord,
+    ) -> Result<bool> {
+        Ok(self.own_cancellation_kept(target).await?
+            || self
+                .keeps_unrecorded_answer(&self.activity_key(target)?, record)
+                .await?)
+    }
+
     /// Whether this app keeps an [`AnswerNotRecorded`] of the request in `record`, held at
     /// `record_key`, that the record doesn't settle: only the user pays or accepts the
     /// request then.
-    pub(crate) async fn keeps_unrecorded_answer(
+    async fn keeps_unrecorded_answer(
         &self,
         record_key: &[u8; 32],
         record: &ActivityRecord,
@@ -4146,7 +4163,7 @@ impl Paykit {
             if self.pause_at(&request_key).await?.blocks_automatic() {
                 return Err(crate::pay::AutomaticHold::Paused.refusal().into());
             }
-            if self.keeps_unrecorded_answer(&request_key, &record).await? {
+            if self.user_stopped(&target, &record).await? {
                 return Err(
                     Refusal::HeldForUser(crate::HeldForUserReason::HeldFromAutomatic).into(),
                 );

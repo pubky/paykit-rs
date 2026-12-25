@@ -1181,7 +1181,7 @@ impl Paykit {
                 || !accepted(&record)
                 || !held.authenticated
                 || held.written_at_ms.is_none()
-                || self.own_cancellation_kept(target).await?
+                || self.user_stopped(target, &record).await?
                 || self
                     .kept_stop_message(target)
                     .await?
@@ -1550,7 +1550,7 @@ impl Paykit {
         // The user's rejection, not recorded, over an acceptance under an Allowance: the
         // subscription's periods are paid by hand (Paykit spec 8.1, "An answer not recorded
         // yet").
-        if automatic && self.keeps_unrecorded_answer(&record_key, &record).await? {
+        if automatic && self.user_stopped(&target, &record).await? {
             return Err(Refusal::HeldForUser(crate::HeldForUserReason::HeldFromAutomatic).into());
         }
         if automatic
