@@ -12,16 +12,16 @@
 //!   period details and a Billing Period's proof into the period record, once the request
 //!   record they are checked against is held.
 //!   Meanwhile a Private Payment List is held over its record (`lh/`), the newer kept, and
-//!   placed as any held list is ([`Paykit::place_held_lists`]); a
-//!   request is shown unrecorded ([`crate::RequestStatus::Unrecorded`]). An Allowance proposal or answer is tried
-//!   against its `allowances` record. An acceptance that would fill the empty `response`
-//!   stays unplaced (Paykit spec 8.3.1). A payee's cancellation (`kc/`, Paykit spec 8.1) and
-//!   an Allowance's end (`ae/`, Paykit spec 8.3) are kept as the stop at once, as the receive
-//!   step keeps them, with the note and whether or not the app holds the record they name:
-//!   the stop is placed in its record, or goes, as any kept stop is, and the entry has
-//!   nothing more to wait for. A later write has the effects the message has at its first read, in the
-//!   batch that writes it: a receipt's on its claim and in the journal, the notice "marked
-//!   failed, was paid" included (`receive::receipt_settles`), and a request's or a list's
+//!   placed as any held list is ([`Paykit::place_held_lists`]); a request is shown unrecorded
+//!   ([`crate::RequestStatus::Unrecorded`]). An Allowance proposal or answer is tried against
+//!   its `allowances` record. An acceptance that would fill the empty `response` stays
+//!   unplaced (Paykit spec 8.3.1). A payee's cancellation (`kc/`, Paykit spec 8.1) and an
+//!   Allowance's end (`ae/`, Paykit spec 8.3) are kept as the stop at once, as the receive
+//!   step keeps them, whether or not the app holds the record they name: the stop is placed
+//!   in its record, or goes, as any kept stop is, and the entry has nothing more to wait for.
+//!   A later write has the effects the message has at its first read, in the batch that
+//!   writes it: a receipt's on its claim and in the journal, the notice "marked failed, was
+//!   paid" included (`receive::receipt_settles`), and a request's or a list's
 //!   note of its sender (`receive::peer_note`). Once written, the stored entry is forgotten,
 //!   its message staying processed. One not written within [`crate::KEPT_MESSAGE_MS`] of its
 //!   acceptance, such as a reply whose record never comes, is given up: its note goes, its
