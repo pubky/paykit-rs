@@ -14799,8 +14799,6 @@ pub(crate) struct KeptSighting {
     pub(crate) deadline: Option<u64>,
 }
 
-/// An attempt is conditioned on the request record as its plan judged it, never on a version
-/// read since (Paykit spec 7.2 step 1, 8.1, 8.2 "Ending").
 #[cfg(test)]
 mod claim_read_tests {
     /// The crate asks the client for claims in three places, [`super::Paykit::read_claim`],
@@ -14836,6 +14834,8 @@ mod claim_read_tests {
     }
 }
 
+/// An attempt is conditioned on the request record as its plan judged it, never on a version
+/// read since (Paykit spec 7.2 step 1, 8.1, 8.2 "Ending").
 #[cfg(test)]
 mod judged_plan_tests {
     use std::collections::BTreeMap;
