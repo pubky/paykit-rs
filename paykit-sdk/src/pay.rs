@@ -3405,7 +3405,7 @@ impl Paykit {
         // What the client holds as `judged` names it, for the pause and for a moved record.
         let held = self.app.shared_record(&record_key).await?;
         let may_be_moved = self
-            .record_may_be_moved(&stored, None, held.as_ref(), Some(record.manual_only), by)
+            .record_moved_for_payment(&stored, None, held.as_ref(), Some(record.manual_only), by)
             .await?;
         if on_heap(|| self.pause_held(&record_key, held.as_ref()))
             .await?

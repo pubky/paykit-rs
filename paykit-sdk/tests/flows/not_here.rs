@@ -16,6 +16,7 @@ use paykit_sdk::{
 use pubky_dispatch_client::app::{Collection as DispatchCollection, RecordTarget};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::testing::START_MS;
+use pubky_dispatch_core::enc::b64;
 use pubky_dispatch_core::message::MessagePlaintext;
 use pubky_dispatch_core::records::DAY_MS;
 
@@ -42,7 +43,7 @@ pub(crate) async fn moved_some(app: &mut Paykit, history: Collection) {
         DispatchCollection::new(history.name(), history.fixed_policy()),
         &natural_key::history(&app.identity()),
     );
-    let index = pubky_dispatch_core::enc::b64(&[7; 32]);
+    let index = b64(&[7; 32]);
     let value = serde_json::json!({ "v": 1, "index": index });
     Box::pin(write_record(
         app,
@@ -462,6 +463,41 @@ async fn test_not_here_later_periods_are_paid_as_ever() {
     assert!(is_paid(&paid), "{paid:?}");
     let paid = by_user(&mut wallet, &request, february(), PayOptions::default()).await;
     assert!(is_paid(&paid), "{paid:?}");
+}
+
+#[tokio::test]
+async fn test_not_here_history_record_is_read_again_only_for_an_old_period() {
+    // The wallet reads the period's record ahead of its feed, so the history record may have
+    // come since the wallet last heard of it. One more read of that one tells, and a period that
+    // isn't old needs none.
+    for moved in [false, true] {
+        let w = World::new();
+        let mut phone = w.wallet("phone").await;
+        let (mut wallet, _shop, request, _) = on_day_75(&w, false, false).await;
+        if moved {
+            phone.receive(None).await.unwrap();
+            moved_some(&mut phone, Collection::PayerHistory).await;
+        }
+        let history = Collection::PayerHistory;
+        let history = RecordTarget::new(
+            DispatchCollection::new(history.name(), history.fixed_policy()),
+            &natural_key::history(&w.alice_id()),
+        );
+        let history = b64(&wallet.app().record_key(&history).unwrap());
+        for (period, old) in [(february(), false), (january(), true)] {
+            let from = w.router.log().len();
+            let paid = by_user(&mut wallet, &request, period, PayOptions::default()).await;
+            let log = w.router.log().split_off(from);
+            let read = |line: &&String| line.starts_with("GET") && line.contains(&history);
+            let reads = log.iter().filter(read).count();
+            assert_eq!(reads, usize::from(old), "{moved}: {log:?}");
+            if moved && old {
+                moved_doubt(&paid);
+            } else {
+                assert!(is_paid(&paid), "{moved} {old}: {paid:?}");
+            }
+        }
+    }
 }
 
 /// The subscriptions whose January these tests judge on day 75: whether records of the payer's

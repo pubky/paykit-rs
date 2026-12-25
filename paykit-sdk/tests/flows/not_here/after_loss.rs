@@ -1,6 +1,6 @@
-//! After a provider loss the history record may be gone with the service: what is dated before
-//! the end of the loss's window is judged as if records of its side were moved, and what is
-//! dated later as ever (Paykit spec 6.1, "Histories").
+//! After a provider loss the history record may be gone with the service: what is old is judged
+//! as if records of its side were moved, until the app has found no history file in the folder
+//! (Paykit spec 6.1, "Histories").
 
 use std::sync::Arc;
 

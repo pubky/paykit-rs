@@ -969,6 +969,7 @@ impl Paykit {
                 None => {
                     let date = billing_period_date(request, &details.billing_period)?;
                     let target = into.record_target();
+                    self.read_history_again(&target, date).await?;
                     if matches!(
                         self.absent(&target, None, date).await?,
                         Absent::MayBeMoved | Absent::Deleted { .. }
@@ -1632,10 +1633,10 @@ impl Paykit {
         let [(_, parent), (_, own)] = &records;
         let own_mark = held_period.as_ref().map(|held| held.manual_only);
         let may_be_moved = self
-            .record_may_be_moved(&stored, None, parent.as_ref(), Some(record.manual_only), by)
+            .record_moved_for_payment(&stored, None, parent.as_ref(), Some(record.manual_only), by)
             .await?
             || self
-                .record_may_be_moved(&stored, Some(period), own.as_ref(), own_mark, by)
+                .record_moved_for_payment(&stored, Some(period), own.as_ref(), own_mark, by)
                 .await?;
         if automatic {
             for (key, held) in &records {

@@ -12,7 +12,7 @@ use paykit_lib::periods::PeriodRef;
 use paykit_lib::records::{ActivityRecord, StoredMessage};
 use pubky_dispatch_client::app::{
     Found, HistoryAnswer, HistoryHomeserver, HistoryRun, HistoryTask, Initiator, LookUp,
-    LookUpRead, Moved, OpBatch, Wanted,
+    LookUpRead, Moved, OpBatch, RecordTarget, Wanted,
 };
 
 use super::{is_over_a_delete, occurrence_date, occurrence_target};
@@ -310,14 +310,18 @@ impl Paykit {
     }
 
     fn wanted(&self, target: ActivityTarget, dated_ms: u64) -> Result<(ActivityTarget, Wanted)> {
-        let record = target.record_target();
-        let wanted = Wanted {
-            key: self.app.record_key(&record)?,
-            collection: record.collection.name,
-            policy: record.collection.policy,
-            dated_ms,
-        };
+        let wanted = self.to_look_up(target.record_target(), dated_ms)?;
         Ok((target, wanted))
+    }
+
+    /// The record at `target`, dated `dated_ms`, as the client looks it up.
+    pub(super) fn to_look_up(&self, target: RecordTarget, dated_ms: u64) -> Result<Wanted> {
+        Ok(Wanted {
+            key: self.app.record_key(&target)?,
+            collection: target.collection.name,
+            policy: target.collection.policy,
+            dated_ms,
+        })
     }
 
     async fn before_a_loss_and_old(&self, date_ms: u64) -> Result<bool> {

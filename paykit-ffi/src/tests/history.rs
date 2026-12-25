@@ -142,11 +142,14 @@ async fn old_request(world: &World) -> TestResult<Old> {
     })
 }
 
-/// `wallet` reads all that waits for it.
+/// `wallet` reads all that waits for it, from senders it doesn't know yet too.
 async fn reads(wallet: &NativeWallet) -> TestResult {
-    wallet
-        .lend(async |app| Box::pin(receive(app)).await)
-        .await?
+    for _ in 0..8 {
+        if !Box::pin(wallet.receive_and_look_up()).await?.more {
+            return Ok(());
+        }
+    }
+    Err("the wallet didn't read to the end".into())
 }
 
 /// Another own app moved records: the history record names an index that isn't at the Homeserver.
@@ -216,12 +219,15 @@ async fn asks_only_where_records_moved(world: &World) -> TestResult {
         calls += 1;
     }
     assert!(calls > 0 && old.home.asked() > 0);
+    // The index is lost: the idle call doesn't ask for it again, the user's payment does once.
     let asked = old.home.asked();
+    assert!(!old.wallet.update_history().await?);
+    assert_eq!(old.home.asked(), asked);
     let paid = old
         .wallet
         .pay_request(old.request.clone(), PaymentOptions::default());
     assert!(may_be_paid(Box::pin(paid).await?));
-    assert_eq!(old.home.asked(), asked, "the index is known to be lost");
+    assert_eq!(old.home.asked(), asked + 1);
     assert_eq!(old.account.count(), 0);
     old.wallet.shutdown().await?;
     Ok(())

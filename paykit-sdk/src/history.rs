@@ -30,8 +30,8 @@ use paykit_lib::records::{ActivityRecord, ActivitySide, StoredMessage};
 use paykit_lib::scopes::{PaykitScope, ScopeName};
 use paykit_lib::Label;
 use pubky_dispatch_client::app::{
-    History, Initiator, KeptReason, Moved, ReceiveContext, RecordContent, RecordRead, RecordTarget,
-    SharedRecord,
+    History, HistoryRun, Initiator, KeptReason, Moved, ReceiveContext, RecordContent, RecordRead,
+    RecordTarget, SharedRecord,
 };
 use pubky_dispatch_core::ident::Policy;
 
@@ -141,16 +141,13 @@ pub(crate) fn history_target(
     )
 }
 
-/// The history of the records of `collection` under `policy`, a history record's own included
-/// (Dispatch spec 10.4; Paykit wire 5.11): its record, and the folder of its files, which lies
-/// in the one of the role that reads it. `None` for records that never leave the Dispatch.
+/// The history of the records of `collection` under `policy` (Dispatch spec 10.4; Paykit wire
+/// 5.11): its record, and the folder of its files, which lies in the one of the role that reads
+/// it. `None` for records that never leave the Dispatch, a history record among them.
 pub(crate) fn history(own: &[u8; 32], collection: &str, policy: &Policy) -> Option<History> {
     let collection = Collection::from_name(collection)?;
     let label = collection.policy_label(policy)?;
-    let history = match collection {
-        Collection::PayerHistory | Collection::PayeeHistory => collection,
-        _ => collection.history()?,
-    };
+    let history = collection.history()?;
     let ScopeName::Paykit(role) = PaykitScope::classify(&policy.read_scope) else {
         return None;
     };
@@ -400,6 +397,50 @@ impl Paykit {
         Ok(absent.doubtful(by, kept))
     }
 
+    /// [`Paykit::record_may_be_moved`] for a payment about to be made or a step of it, once the
+    /// history record is read again where that may tell ([`Paykit::read_history_again`]).
+    pub(crate) async fn record_moved_for_payment(
+        &mut self,
+        request: &StoredMessage,
+        period: Option<PeriodRef>,
+        held: Option<&SharedRecord>,
+        manual_only: Option<bool>,
+        by: Initiator,
+    ) -> Result<bool> {
+        if !self
+            .record_may_be_moved(request, period, held, manual_only, by)
+            .await?
+        {
+            return Ok(false);
+        }
+        let target = occurrence_target(request, period).record_target();
+        let date = occurrence_date(request, period)?;
+        self.read_history_again(&target, date).await?;
+        self.record_may_be_moved(request, period, held, manual_only, by)
+            .await
+    }
+
+    /// Read the history record of the record at `target`, dated `date_ms`, again, where that is
+    /// all the app lacks to say whether it was moved: a read ahead of the feed found it gone
+    /// later than the app knows the history record, so it may have moved in between (Dispatch
+    /// spec 10.4). One request to the Dispatch at most, none for a subject that isn't old, and
+    /// none to the Homeserver. A Dispatch that doesn't answer leaves it untold.
+    pub(crate) async fn read_history_again(
+        &mut self,
+        target: &RecordTarget,
+        date_ms: u64,
+    ) -> Result<()> {
+        if self.moved(target, date_ms).await? != (Moved::CantTell { later: true }) {
+            return Ok(());
+        }
+        let wanted = self.to_look_up(target.clone(), date_ms)?;
+        // The client reads the record at the start of the run, where it is behind. What the run
+        // would read at the Homeserver next is the host's ([`HistoryWork`]).
+        let mut run = HistoryRun::index_of(&[wanted]);
+        self.app.next_history_task(&mut run).await?;
+        Ok(())
+    }
+
     /// Whether the record `held` at `target`, of the payment `entry` this app made, was moved, or
     /// may have been: over a delete, or with none held once records of its side were moved and
     /// its subject is old. The outcome of the payment then writes nothing into it (Paykit spec
@@ -409,7 +450,7 @@ impl Paykit {
     /// journal has none, nor has one with no `entry`, an attempt of another app or from a store
     /// lost since ([`UNDATED`]).
     pub(crate) async fn payment_record_moved(
-        &self,
+        &mut self,
         entry: Option<&JournalEntry>,
         target: &ActivityTarget,
         held: Option<&SharedRecord>,
@@ -424,6 +465,8 @@ impl Paykit {
                 occurrence_date(&kept.stored(&self.identity())?, entry.period()?)?
             }
         };
+        self.read_history_again(&target.record_target(), date)
+            .await?;
         self.side_moved(target, date).await
     }
 
@@ -980,6 +1023,9 @@ mod tests {
 
     #[test]
     fn test_history_none_for_a_record_that_never_moves() {
+        for record in [Collection::PayerHistory, Collection::PayeeHistory] {
+            assert!(history(&OWN, record.name(), &record.fixed_policy()).is_none());
+        }
         assert!(history_of(&OWN, &crate::floor::floor_target(&OWN)).is_none());
         assert!(history_of(&OWN, &crate::settlement_marks::target(3)).is_none());
     }
