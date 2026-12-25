@@ -1041,6 +1041,7 @@ impl Stored for u64 {
             | StateKey::ListsRead
             | StateKey::ListsTold
             | StateKey::ListsReadUnder
+            | StateKey::PaidSender(_)
             | StateKey::ServiceTime => Ok(()),
             // A generation recovered at follows another.
             StateKey::LossRecorded if *self > 0 => Ok(()),
@@ -3474,6 +3475,12 @@ pub(crate) mod key {
         format!("{}{}", open_requests_in(window), b64(record_key))
     }
 
+    /// The inbox's acceptance time of the latest request of `sender` the user paid or
+    /// accepted (`open_requests.rs`).
+    pub(crate) fn paid_sender(sender: &[u8; 32]) -> String {
+        format!("op/{}", b64(sender))
+    }
+
     /// The held payer Billing Period records of the request at `record_key`.
     pub(crate) fn periods_recorded(record_key: &[u8; 32]) -> String {
         format!("pb/{}/", b64(record_key))
@@ -3926,6 +3933,9 @@ pub(crate) enum StateKey {
         window: u64,
         record: [u8; 32],
     },
+    /// `op/<sender>`: the acceptance time of the latest request of `sender` the user paid or
+    /// accepted.
+    PaidSender([u8; 32]),
     /// `oa/<record key>`: an Allowance under which the user is the Allower.
     AllowerOf([u8; 32]),
     /// `pb/<request record key>/<start>`: a held payer Billing Period record of the request
@@ -4269,6 +4279,7 @@ impl StateKey {
                             record: b64_32(record)?,
                         }
                     }
+                    "op" => Self::PaidSender(b64_32(rest)?),
                     "oa" => Self::AllowerOf(b64_32(rest)?),
                     "pb" => {
                         let (record, start) = rest.split_once('/')?;
@@ -5809,6 +5820,7 @@ mod tests {
                     record: pubky,
                 },
             ),
+            (key::paid_sender(&pubky), StateKey::PaidSender(pubky)),
             (key::allower_of(&pubky), StateKey::AllowerOf(pubky)),
             (
                 key::period_recorded(&pubky, 6),

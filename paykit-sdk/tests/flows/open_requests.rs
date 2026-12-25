@@ -169,6 +169,8 @@ async fn test_open_requests_proof_ends_the_count_and_the_sender_is_told_again() 
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
     let paid = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    // The others come after it, so paying it ends its own count alone.
+    w.clock.advance_ms(1);
     requests(&w, &wallet, MAX_OPEN_REQUESTS_PER_SENDER, "a");
     wallet.receive(None).await.unwrap();
     assert_eq!(recorded(&wallet).await, MAX_OPEN_REQUESTS_PER_SENDER);
@@ -204,6 +206,8 @@ async fn test_open_requests_notice_acknowledged_leaves_the_next_its_own_id() {
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
     let paid = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    // The others come after it, so paying it ends its own count alone.
+    w.clock.advance_ms(1);
     requests(&w, &wallet, MAX_OPEN_REQUESTS_PER_SENDER, "a");
     wallet.receive(None).await.unwrap();
     let first = told(&wallet).await;
@@ -1842,8 +1846,11 @@ async fn test_open_requests_restore_in_place_keeps_the_latest_notice_time() {
     let kept = store();
     let mut wallet = w.wallet_on("wallet", Arc::clone(&kept)).await;
     let mut shop = w.shop().await;
+    // Each comes before what follows it, so paying it ends its own count alone.
     let first_paid = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    w.clock.advance_ms(1);
     let second_paid = request_from(&mut shop, w.alice_id(), draft("2", w.clock.now_ms())).await;
+    w.clock.advance_ms(1);
     requests(&w, &wallet, MAX_OPEN_REQUESTS_PER_SENDER - 2, "a");
     wallet.receive(None).await.unwrap();
     requests(&w, &wallet, 1, "b");
@@ -2051,4 +2058,245 @@ async fn test_open_requests_restore_in_place_keeps_no_entry_of_the_installation(
     requests(&w, &restored, 1, "b");
     restored.receive(None).await.unwrap();
     assert_eq!(recorded(&restored).await, 2);
+}
+
+/// Bob's shop sends alice a one-time request, a millisecond after everything before it, and
+/// `wallet` takes and pays it.
+async fn pay_one(w: &World, shop: &mut Paykit, wallet: &mut Paykit) {
+    w.clock.advance_ms(1);
+    let request = request_from(shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+}
+
+/// 127 requests of bob's `wallet` leaves unpaid, and a later one it pays.
+async fn pay_the_latest_of_128(w: &World, shop: &mut Paykit, wallet: &mut Paykit) {
+    requests(w, wallet, MAX_OPEN_REQUESTS_PER_SENDER - 1, "a");
+    pay_one(w, shop, wallet).await;
+    assert_eq!(recorded(wallet).await, MAX_OPEN_REQUESTS_PER_SENDER);
+}
+
+/// None of bob's requests `app` holds counts, all accepted no later than the latest one alice
+/// paid or accepted: it records 128 later ones, and leaves the 129th out.
+async fn assert_counts_since_the_last_paid(w: &World, app: &mut Paykit) {
+    let before = recorded(app).await;
+    w.clock.advance_ms(1);
+    requests(w, app, MAX_OPEN_REQUESTS_PER_SENDER, "later");
+    app.receive(None).await.unwrap();
+    assert_eq!(recorded(app).await, before + MAX_OPEN_REQUESTS_PER_SENDER);
+    assert!(told(app).await.is_empty());
+    requests(w, app, 1, "past");
+    app.receive(None).await.unwrap();
+    assert_eq!(recorded(app).await, before + MAX_OPEN_REQUESTS_PER_SENDER);
+    assert_eq!(told(app).await.len(), 1);
+}
+
+/// The entries of counted requests the wallet's index holds.
+async fn indexed(wallet: &Paykit) -> usize {
+    wallet
+        .app()
+        .protocol_scan("paykit", b"oc/")
+        .await
+        .unwrap()
+        .len()
+}
+
+#[tokio::test]
+async fn test_open_requests_buyer_paying_one_checkout_of_six_never_held_up() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    // Six checkouts at a time, the last one paid: 150 stay unpaid within 30 days.
+    for round in 1..=30 {
+        w.clock.advance_ms(1);
+        requests(&w, &wallet, 5, &format!("round-{round}"));
+        pay_one(&w, &mut shop, &mut wallet).await;
+        assert_eq!(recorded(&wallet).await, 6 * round);
+    }
+    assert!(told(&wallet).await.is_empty());
+    // The index holds no more than the limit: a count reached drops what the payments cover.
+    assert!(indexed(&wallet).await <= MAX_OPEN_REQUESTS_PER_SENDER);
+}
+
+#[tokio::test]
+async fn test_open_requests_paid_request_ends_the_count_of_the_earlier_ones_only() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    pay_the_latest_of_128(&w, &mut shop, &mut wallet).await;
+    assert_counts_since_the_last_paid(&w, &mut wallet).await;
+    // The entries of the earlier ones are gone from the index; their records stay.
+    assert_eq!(indexed(&wallet).await, MAX_OPEN_REQUESTS_PER_SENDER);
+}
+
+#[tokio::test]
+async fn test_open_requests_older_request_paid_later_keeps_the_latest_paid_one() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let older = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    w.clock.advance_ms(1);
+    requests(&w, &wallet, MAX_OPEN_REQUESTS_PER_SENDER - 2, "a");
+    pay_one(&w, &mut shop, &mut wallet).await;
+    wallet
+        .pay_request(&older, PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    assert_counts_since_the_last_paid(&w, &mut wallet).await;
+}
+
+#[tokio::test]
+async fn test_open_requests_subscription_the_user_accepts_ends_the_earlier_count() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    requests(&w, &wallet, MAX_OPEN_REQUESTS_PER_SENDER - 1, "a");
+    w.clock.advance_ms(1);
+    let request = request_from(
+        &mut shop,
+        w.alice_id(),
+        crate::periods::monthly(w.clock.now_ms(), None),
+    )
+    .await;
+    wallet.receive(None).await.unwrap();
+    wallet.accept_subscription(&request).await.unwrap();
+    assert_counts_since_the_last_paid(&w, &mut wallet).await;
+}
+
+#[tokio::test]
+async fn test_open_requests_paid_request_ends_the_earlier_count_after_a_restart() {
+    let w = World::new();
+    let kept = store();
+    let mut wallet = w.wallet_on("wallet", Arc::clone(&kept)).await;
+    let mut shop = w.shop().await;
+    pay_the_latest_of_128(&w, &mut shop, &mut wallet).await;
+    let app_id = wallet.app_id();
+    drop(wallet);
+    let mut wallet = w
+        .load_with(
+            &w.alice,
+            kept,
+            app_id,
+            Arc::clone(&w.clock),
+            PaykitConfig::default(),
+        )
+        .await;
+    assert_counts_since_the_last_paid(&w, &mut wallet).await;
+}
+
+#[tokio::test]
+async fn test_open_requests_paid_request_ends_the_earlier_count_after_a_restore() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    // The backup is from before the payment: only the listed records show it.
+    let backup = wallet.backup().await.unwrap();
+    let backup = PaykitBackup::from_bytes(&backup.to_bytes().unwrap()).unwrap();
+    pay_the_latest_of_128(&w, &mut shop, &mut wallet).await;
+    drop(wallet);
+    let mut restored = Paykit::restore(
+        w.env(&w.alice, store()),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    restored.reconcile().await.unwrap();
+    restored.finish_restore().await.unwrap();
+    assert_counts_since_the_last_paid(&w, &mut restored).await;
+}
+
+#[tokio::test]
+async fn test_open_requests_request_another_own_app_paid_ends_the_earlier_count() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut other = w.wallet("other").await;
+    let mut shop = w.shop().await;
+    pay_the_latest_of_128(&w, &mut shop, &mut wallet).await;
+    // The other app takes the wallet's records, the paid one among them.
+    other.receive(None).await.unwrap();
+    assert_counts_since_the_last_paid(&w, &mut other).await;
+}
+
+#[tokio::test]
+async fn test_open_requests_paid_request_ends_the_earlier_count_after_a_provider_loss() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    pay_the_latest_of_128(&w, &mut shop, &mut wallet).await;
+    w.clock.advance_ms(60_000);
+    crate::provider_loss::declare_loss(&w);
+    let uncertain_until_ms = crate::provider_loss::follow_loss(&mut wallet).await;
+    let now = w.clock.now_ms();
+    w.clock
+        .advance_ms(uncertain_until_ms.saturating_sub(now) + 6 * HOUR_MS);
+    // The 127 left unpaid would leave room for one more request only.
+    let held = recorded(&wallet).await;
+    for value in ["2", "3"] {
+        request_from(&mut shop, w.alice_id(), draft(value, w.clock.now_ms())).await;
+    }
+    wallet.receive(None).await.unwrap();
+    assert_eq!(recorded(&wallet).await, held + 2);
+    assert!(told(&wallet).await.is_empty());
+}
+
+#[tokio::test]
+async fn test_open_requests_stored_request_written_once_the_count_is_ended_by_a_paid_one() {
+    let w = World::new();
+    let (mut wallet, mut other, request) =
+        stored_request(&w, MAX_OPEN_REQUESTS_PER_SENDER, store()).await;
+    // The other app pays one of the 128 it holds, all accepted at one time: none of them
+    // counts any more.
+    let held = other.requests().await.unwrap().into_iter().next().unwrap();
+    other
+        .pay_request(&held.request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    wallet.receive(None).await.unwrap();
+    assert!(holds_request(&wallet, &request).await);
+    assert!(told(&wallet).await.is_empty());
+}
+
+#[tokio::test]
+async fn test_open_requests_requests_before_a_paid_one_leave_the_total() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let _shop = w.shop().await;
+    let (senders, _kept) = fill_total(&w, &mut wallet).await;
+    requests(&w, &wallet, 1, "a");
+    wallet.receive(None).await.unwrap();
+    assert_eq!(recorded(&wallet).await, MAX_OPEN_REQUESTS);
+    assert_eq!(
+        told(&wallet).await[0].request_count,
+        Some(RequestCount::AllSenders)
+    );
+    // One of the four is paid, the last of its 128: they leave the total, which has room for
+    // 128 of bob's again.
+    let paid = wallet
+        .requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|view| view.request.payee == senders[0])
+        .max_by_key(|view| view.created_at_ms)
+        .unwrap();
+    wallet
+        .pay_request(&paid.request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    requests(&w, &wallet, MAX_OPEN_REQUESTS_PER_SENDER, "b");
+    wallet.receive(None).await.unwrap();
+    assert_eq!(
+        recorded(&wallet).await,
+        MAX_OPEN_REQUESTS + MAX_OPEN_REQUESTS_PER_SENDER
+    );
 }
