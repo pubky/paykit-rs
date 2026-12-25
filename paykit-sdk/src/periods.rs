@@ -2169,7 +2169,7 @@ impl Paykit {
         if record.attempted_periods.contains(&start) {
             return Ok(None);
         }
-        let (finished, conditions) = self.finished_periods(record, request).await?;
+        let (finished, conditions) = self.finished_periods(record, request, false).await?;
         let list = attempted_with(&record.attempted_periods, start, &finished)
             .ok_or(Refusal::AttemptedPeriodsFull)?;
         let mut next = record.clone();
@@ -2183,17 +2183,24 @@ impl Paykit {
 
     /// The periods `record` lists in `attempted_periods` whose claims, read now, have no
     /// open attempt, with the `claim_step` condition of each at the step read (Paykit spec
-    /// 8.2, "Attempted periods").
+    /// 8.2, "Attempted periods"). For a cancellation (`stops`), a claim the Dispatch doesn't
+    /// answer about now leaves its period and those after it listed: the user's stop doesn't
+    /// wait for that.
     pub(crate) async fn finished_periods(
         &mut self,
         record: &ActivityRecord,
         request: &RequestRef,
+        stops: bool,
     ) -> Result<(Vec<u64>, Vec<Condition>)> {
         let mut finished = Vec::new();
         let mut conditions = Vec::new();
         for listed in &record.attempted_periods {
             let claim_key = self.obligation(&request.payee, &request.request_hash, *listed);
-            let view = self.read_claim(&claim_key).await?.map(|read| read.view);
+            let view = match self.read_claim(&claim_key).await {
+                Ok(read) => read.map(|read| read.view),
+                Err(error) if stops && crate::hold::unanswered(&error) => break,
+                Err(error) => return Err(error),
+            };
             if let Some(step) = finished_step(view.as_ref()) {
                 finished.push(*listed);
                 conditions.push(Condition::ClaimStep { claim_key, step });

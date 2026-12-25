@@ -456,7 +456,8 @@ async fn passed(mut cut: watch::Receiver<Option<Instant>>) {
 /// Run the wallet's commands in their order until one ends the wallet, and a turn of its sends
 /// ([`Senders`]) whenever none waits. In between, a late answer from the host's `pay` for its
 /// App ID wakes it to settle, at most one settle queued at a time, and an unrecorded answer is
-/// retried with a growing wait.
+/// retried with a growing wait. After a call whose write was only saved, behind earlier ones the
+/// Dispatch hadn't answered, it sends them while nothing else waits ([`Paykit::send_kept`]).
 async fn serve(
     mut app: Paykit,
     id: AppId,
@@ -484,11 +485,16 @@ async fn serve(
                 None => std::future::pending().await,
             }
         };
+        let resend = app.kept_to_send();
         let command = tokio::select! {
             biased;
             command = queue.recv() => command,
             () = settle_at => Some(Command::Settle),
             Some(turn) = turns.recv() => Some(Command::Run(turn)),
+            // Whatever comes meanwhile ends it where it is, so nothing waits for a Dispatch
+            // that doesn't answer. It begins again after that. A failure is no call's: what
+            // stops the wallet is the next call's answer, and the rest goes with a receive.
+            _ = CURRENT.scope(id, Box::pin(app.send_kept())), if resend => continue,
         };
         let Some(command) = command else {
             return Stopped::Dropped;

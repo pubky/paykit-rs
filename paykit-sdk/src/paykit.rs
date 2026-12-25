@@ -837,6 +837,8 @@ pub struct Paykit {
     /// the start of that receive's read (`Paykit::read_before_effects`), so it marks only the
     /// edit's own reads, however they end.
     pub(crate) read_for_record_edit: bool,
+    /// See [`Paykit::kept_to_send`].
+    pub(crate) kept_to_send: bool,
     /// Whether every read kept in `first_read_summary` was made by
     /// `Paykit::read_before_record_edit`: those receives decided the held messages already,
     /// so a flush makes no extra receive for them ([`Paykit::flush`]).
@@ -993,6 +995,7 @@ impl Paykit {
             own_record_read_owed: false,
             complete_history_answer: None,
             read_for_record_edit: false,
+            kept_to_send: false,
             kept_reads_for_record_edit_only: false,
             own_record_unknown: false,
             held_change_untold: true,

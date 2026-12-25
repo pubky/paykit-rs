@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use crate::certificate::{is_not_now, list, renew, store_bundle};
 use crate::common::{list_version, FinishRestore, World, HOUR_MS};
 
-fn terms() -> AllowanceTerms {
+pub(crate) fn terms() -> AllowanceTerms {
     AllowanceTerms::from_json(&json!({
         "asset": "btc",
         "per_payment_amount": { "minimum": "0.0001", "maximum": "0.01" },
@@ -32,7 +32,7 @@ fn terms() -> AllowanceTerms {
 }
 
 /// An app of alice's, `name`, with `scopes`; she admits bob.
-async fn alice_app(w: &World, name: &str, scopes: RequestedScopes) -> Paykit {
+pub(crate) async fn alice_app(w: &World, name: &str, scopes: RequestedScopes) -> Paykit {
     let mut app = w.join(&w.alice, name, scopes).await;
     app.app_mut().invite(&w.bob_id()).await.unwrap();
     app
@@ -70,7 +70,7 @@ async fn paying_wallet(w: &World) -> Paykit {
 }
 
 /// Bob's shop, holding `paykit_request` and `paykit_allowance`; he admits alice.
-async fn shop(w: &World) -> Paykit {
+pub(crate) async fn shop(w: &World) -> Paykit {
     let mut shop = w
         .join(
             &w.bob,
@@ -202,7 +202,11 @@ async fn propose_in_role(
 
 /// Bob proposes an Allowance to alice as allowee; her wallet takes it. Returns the record
 /// keys on bob's side and on alice's.
-async fn proposed(w: &World, shop: &mut Paykit, wallet: &mut Paykit) -> ([u8; 32], [u8; 32]) {
+pub(crate) async fn proposed(
+    w: &World,
+    shop: &mut Paykit,
+    wallet: &mut Paykit,
+) -> ([u8; 32], [u8; 32]) {
     let sent = shop
         .propose_allowance(w.alice_id(), AllowanceRole::Allowee, terms())
         .await
@@ -310,7 +314,7 @@ async fn place_elsewhere(
 
 /// Give both test records the same acceptance and put it in the proposer's inbox
 /// ([`accept_elsewhere`], [`place_elsewhere`]). Return the acceptance.
-async fn accepted(
+pub(crate) async fn accepted(
     w: &World,
     acceptor: &mut Paykit,
     mine: &[u8; 32],

@@ -44,6 +44,7 @@ mod after_try;
 mod payee;
 mod resume;
 mod silent;
+mod stall;
 mod swaps;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -256,8 +257,18 @@ async fn contact(
     host: &crate::WalletHost,
     wallet: &NativeWallet,
 ) -> TestResult<([u8; 32], Paykit)> {
+    contact_named(world, host, wallet, "peer").await
+}
+
+/// As [`contact`], the identity `name`.
+async fn contact_named(
+    world: &World,
+    host: &crate::WalletHost,
+    wallet: &NativeWallet,
+    name: &str,
+) -> TestResult<([u8; 32], Paykit)> {
     let scopes = AppScopes::new().pay();
-    let peer = joined(world, host, "peer", scopes, Default::default());
+    let peer = joined(world, host, name, scopes, Default::default());
     let (peer, mut contact) = Box::pin(peer).await?;
     let own = crate::fixed(wallet.identity().await?, "identity")?;
     Box::pin(contact.allow_connect(&own)).await?;
@@ -349,10 +360,20 @@ async fn pay(wallet: Arc<NativeWallet>, request: RequestId) {
 
 /// Counts the tries to send a message to `to` from now on.
 fn tries_to(world: &World, to: [u8; 32]) -> Arc<AtomicUsize> {
+    tries_to_any(world, &[to])
+}
+
+/// As [`tries_to`], those to all of `to` together.
+fn tries_to_any(world: &World, to: &[[u8; 32]]) -> Arc<AtomicUsize> {
     let tries = Arc::new(AtomicUsize::new(0));
-    let (count, inbox) = (tries.clone(), format!("/{}/inbox", pubky_id(&to)));
+    let count = tries.clone();
+    let inboxes: Vec<String> = to
+        .iter()
+        .map(|to| format!("/{}/inbox", pubky_id(to)))
+        .collect();
     world.distort(move |request, _| {
-        if request.method == "POST" && request.url().contains(&inbox) {
+        let url = request.url();
+        if request.method == "POST" && inboxes.iter().any(|inbox| url.contains(inbox)) {
             count.fetch_add(1, Ordering::SeqCst);
         }
     });

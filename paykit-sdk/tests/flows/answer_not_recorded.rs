@@ -405,9 +405,10 @@ async fn test_answer_refused_at_once_over_an_automatic_attempt_is_kept() {
 async fn test_rejection_refused_over_an_automatic_acceptance_holds_every_period() {
     // The acceptance's batch gets no answer, and applies as the user's call sends it again.
     // The rejection is refused over the record then: at once, or later when its own batch
-    // gets no answer either.
-    for at_once in [true, false] {
-        let case = format!("at once: {at_once}");
+    // gets no answer either. When the acceptance gets no answer again, the rejection isn't
+    // saved behind it, since both write one record.
+    for (at_once, answered) in [(true, true), (false, true), (false, false)] {
+        let case = format!("at once: {at_once}, answered: {answered}");
         let period = january();
         let mut s = Setup::with(true).await;
         s.unanswered(0);
@@ -419,8 +420,16 @@ async fn test_rejection_refused_over_an_automatic_acceptance_holds_every_period(
         if at_once {
             let error = Stop::Rejection.send(&mut s).await.unwrap_err();
             assert_eq!(error.refusal(), Some(&Refusal::Subscribed), "{case}");
-        } else {
+        } else if answered {
             Stop::Rejection.kept_after(&mut s, 1).await;
+            s.receive().await;
+        } else {
+            s.unanswered(0);
+            let error = Stop::Rejection.send(&mut s).await.unwrap_err();
+            assert!(
+                matches!(error, PaykitError::Client(AppError::Ahead { .. })),
+                "{case}: {error:?}"
+            );
             s.receive().await;
         }
         for reload in [false, true] {
@@ -449,8 +458,9 @@ async fn test_rejection_refused_over_an_automatic_acceptance_holds_every_period(
 }
 
 #[tokio::test]
-async fn test_answer_behind_a_batch_that_cannot_go_holds_automatic_payment() {
-    // Another answer's batch is kept, and gets no answer again: this one is never sent.
+async fn test_answer_behind_a_batch_that_cannot_go_is_saved_behind_it() {
+    // Another answer's batch is kept: this one is saved behind it, nothing being sent, and
+    // holds automatic payment until both go, once each.
     for stop in Stop::BOTH {
         let case = format!("{stop:?}");
         let mut s = Setup::new().await;
@@ -460,17 +470,28 @@ async fn test_answer_behind_a_batch_that_cannot_go_holds_automatic_payment() {
         let first = std::mem::replace(&mut s.request, other);
         stop.kept(&mut s).await;
         let other = std::mem::replace(&mut s.request, first);
-        s.unanswered(0);
+        s.w.clock.advance_ms(1);
         let error = stop.send(&mut s).await.unwrap_err();
-        assert!(
-            matches!(error, PaykitError::Client(AppError::Ahead { .. })),
-            "{case}: {error:?}"
-        );
-        // The other answer goes, and settles its own.
-        s.receive().await;
-        let view = s.wallet.request(&other).await.unwrap();
-        assert_eq!(view.status, stop.status(), "{case}");
-        s.only_by_hand(&case).await;
+        assert!(error.kept_batch().is_some(), "{case}: {error:?}");
+        assert!(s.wallet.kept_to_send(), "{case}");
+        assert_eq!(s.kept_answers().await, 2, "{case}");
+        let error = s.pay_automatically().await.unwrap_err();
+        assert!(left_to_the_user(&error), "{case}: {error:?}");
+        crate::common::receive_and_send(&mut s.wallet).await;
+        assert_eq!(s.kept_answers().await, 0, "{case}");
+        for request in [&other, &s.request] {
+            let view = s.wallet.request(request).await.unwrap();
+            assert_eq!(view.status, stop.status(), "{case}");
+        }
+        let told = crate::saved_sends::received(&mut s.shop).await;
+        let kind = match stop {
+            Stop::Rejection => "paykit.payment_request_rejection",
+            Stop::Cancellation => "paykit.payment_request_cancellation",
+        };
+        assert_eq!(told, [kind, kind], "{case}");
+        crate::common::receive_and_send(&mut s.wallet).await;
+        assert!(crate::saved_sends::received(&mut s.shop).await.is_empty());
+        assert!(s.w.rail.all_pay_calls().is_empty(), "{case}");
     }
 }
 
