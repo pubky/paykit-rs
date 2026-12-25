@@ -547,8 +547,9 @@ fn test_swap_payment_holds_up_no_other_call_and_answers_its_outcome() {
     }
 }
 
-/// The method refuses to fund the swap once the call that funds it is gone: the next call of
-/// either kind (`funds`) ends the attempt, its swap recorded unfunded.
+/// The method refuses to fund the swap once the call that funds it is gone: the wallet ends the
+/// attempt and records the swap unfunded by itself, and the next call of either kind (`funds`)
+/// says so.
 async fn refused_once_the_call_is_gone(world: &World, funds: bool) -> TestResult {
     let buyer = buyer(world, Dir::Reverse).await?;
     let attempt = buyer.contracted(world).await?;
@@ -578,7 +579,7 @@ async fn refused_once_the_call_is_gone(world: &World, funds: bool) -> TestResult
         TestResult::Ok(())
     };
     soon(over).await?;
-    assert!(!buyer.read().await?.unfunded);
+    assert!(buyer.read().await?.unfunded);
     let next = if funds {
         buyer.fund(world, &attempt).await
     } else {
@@ -591,7 +592,7 @@ async fn refused_once_the_call_is_gone(world: &World, funds: bool) -> TestResult
 }
 
 #[test]
-fn test_swap_payment_refused_once_its_call_is_gone_is_ended_by_the_next() {
+fn test_swap_payment_refused_once_its_call_is_gone_ends_by_itself() {
     for funds in [true, false] {
         run(Backend::Scripted, async move |world: &World| {
             refused_once_the_call_is_gone(world, funds).await

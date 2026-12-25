@@ -859,6 +859,17 @@ async fn already_ended(
     .into())
 }
 
+/// Record the swap that `attempt` funds as unfunded, once the wallet recorded by itself that
+/// nothing was started: as its funding call would, which may be gone. Nothing for an attempt
+/// that funds no swap.
+pub(crate) async fn end_unfunded(app: &mut Paykit, attempt: &AttemptId) -> Result<(), WalletError> {
+    if link_of(app, attempt).await?.is_some() {
+        let link = ready(app, attempt).await?;
+        already_ended(app, attempt, link.as_ref()).await?;
+    }
+    Ok(())
+}
+
 /// A swap's record, read from the Dispatch now.
 struct ReadSwap {
     record: SwapRecord,

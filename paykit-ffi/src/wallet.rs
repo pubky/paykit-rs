@@ -482,6 +482,7 @@ const SETTLE_RETRY_CAP: Duration = Duration::from_secs(60);
 /// in a removed app too, and in one another copy took over from: every later resume of this
 /// handle is refused.
 /// What is kept stays for the wallet a restore opens here (Dispatch spec 3.6).
+/// A swap whose funding the method refused is recorded unfunded with it.
 pub(crate) async fn settle(app: &mut Paykit, flights: &Flights, id: &AppId) -> bool {
     if records_no_more(app) {
         return true;
@@ -509,7 +510,15 @@ pub(crate) async fn settle(app: &mut Paykit, flights: &Flights, id: &AppId) -> b
         let of_attempt = |entry: &&PaymentView| entry.attempt_id.to_text() == attempt;
         match journal.iter().find(of_attempt) {
             Some(entry) => match flights.own_late(&attempt, id) {
-                Some(answer) if journaled(&answer, entry) => flights.recorded(&attempt),
+                Some(answer) if journaled(&answer, entry) => {
+                    // The call that funded a swap may be gone. Where this fails, the swap's next
+                    // call ends it.
+                    if entry.never_started {
+                        let _ = Box::pin(crate::swap_payment::end_unfunded(app, &entry.attempt_id))
+                            .await;
+                    }
+                    flights.recorded(&attempt);
+                }
                 Some(_) => done = false,
                 None => {}
             },
