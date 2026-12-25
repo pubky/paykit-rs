@@ -479,7 +479,7 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// A store failure.
+    /// A store failure, including a corrupt store if a key doesn't decode.
     pub(crate) async fn local_scan_or_damaged<T: BoundRead>(
         &self,
         prefix: &str,
@@ -489,13 +489,12 @@ impl Paykit {
             .protocol_scan(crate::protocol::BACKUP_NAME, prefix.as_bytes())
             .await?;
         self.binding(|binder| {
-            Ok(held
-                .iter()
-                .filter_map(|(key, value)| {
-                    let rest = rest_of(key, prefix.as_bytes())?;
-                    Some((rest, bound(key, value, binder).ok()))
+            held.iter()
+                .map(|(key, value)| {
+                    let rest = rest_of(key, prefix.as_bytes()).ok_or_else(PaykitError::corrupt)?;
+                    Ok((rest, bound(key, value, binder).ok()))
                 })
-                .collect())
+                .collect()
         })
     }
 
@@ -504,7 +503,7 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// A store failure.
+    /// A store failure, including a corrupt store if a key doesn't decode.
     pub(crate) async fn local_by_record<T: BoundRead>(&self, prefix: &str) -> Result<ByRecord<T>> {
         let mut held = HashMap::<_, Vec<_>>::new();
         for (rest, value) in self.local_scan_or_damaged(prefix).await? {
@@ -515,8 +514,9 @@ impl Paykit {
     }
 
     /// The counterparties with an unresolved publication batch, each named as in the rest of
-    /// its other list keys (`lrec/`, `lres/`). An entry counts whether or not it reads:
-    /// [`Paykit::publication_batches`] judges it.
+    /// its other list keys (`lrec/`, `lres/`). A key that names no publication is a corrupt
+    /// store. Every value counts until [`Paykit::publication_batches`] judges it (Paykit
+    /// spec 8.4.1).
     pub(crate) async fn publication_recipients(
         &self,
     ) -> Result<std::collections::BTreeSet<String>> {
@@ -524,11 +524,14 @@ impl Paykit {
             .app
             .protocol_scan(crate::protocol::BACKUP_NAME, key::PUBLICATIONS.as_bytes())
             .await?;
-        Ok(held
-            .iter()
-            .filter_map(|(key, _)| rest_of(key, key::PUBLICATIONS.as_bytes()))
-            .filter_map(|rest| rest.split('/').next().map(str::to_owned))
-            .collect())
+        held.iter()
+            .map(|(key, _)| match StateKey::parse(key) {
+                Some(StateKey::Publication(original)) => {
+                    Ok(pubky_dispatch_core::enc::b64(&original.recipient))
+                }
+                _ => Err(PaykitError::corrupt()),
+            })
+            .collect()
     }
 
     pub(crate) async fn publication_batches(
@@ -2114,7 +2117,7 @@ impl StoredEntry {
         )
     }
 
-    /// Whether the user resolved this restored handoff as paid with no claim to show it
+    /// Whether the user resolved this handoff as paid with no claim to show it
     /// ([`JournalEntry::user_paid`]): a mark the method's word never changes.
     pub(crate) fn user_paid(&self) -> bool {
         self.0.user_paid

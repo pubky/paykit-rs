@@ -2594,8 +2594,9 @@ async fn test_waiting_proofs_unreadable_opening_marker_of_no_kept_batch_goes() {
 #[tokio::test]
 async fn test_waiting_proofs_unreadable_opening_marker_of_a_kept_batch_holds() {
     // The confirmation of alice's proof leaves its batch kept, and its marker then doesn't
-    // read. An opening of the settlement may be pending: the marker stays. Once the batch
-    // applies, the marker goes and alice is credited.
+    // read. An opening of the settlement may be pending: the marker stays, also while the
+    // receipt batch this app recorded doesn't read. Once the batch applies, the marker goes
+    // and alice is credited.
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
@@ -2616,6 +2617,25 @@ async fn test_waiting_proofs_unreadable_opening_marker_of_a_kept_batch_holds() {
     over_quota(&w, 20);
     shop.receive(None).await.unwrap();
     assert_eq!(crate::stored::kept(&shop, "ob/").await.len(), 1);
+    let batches = crate::stored::kept(&shop, "ri/").await;
+    let [batch] = &batches[..] else {
+        panic!("expected one receipt batch, got {}", batches.len());
+    };
+    let batch = String::from_utf8(batch.clone()).unwrap();
+    let recorded = crate::local_state::held(&shop, &batch).await.unwrap();
+    damage(&mut shop, &batch).await;
+    // The receive goes over the markers, and ends at its own read of that batch.
+    let error = shop.receive(None).await.unwrap_err();
+    assert!(crate::local_state::corrupt(&error), "{error:?}");
+    assert_eq!(crate::stored::kept(&shop, "ob/").await.len(), 1);
+    let put = pubky_dispatch_client::app::LocalWrite::Put {
+        key: batch.into_bytes(),
+        value: recorded,
+    };
+    shop.app_mut()
+        .protocol_commit("paykit", &[put])
+        .await
+        .unwrap();
     drain_ops_faults(&w, &mut other).await;
     shop.receive(None).await.unwrap();
     assert!(crate::stored::kept(&shop, "ob/").await.is_empty());
