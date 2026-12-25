@@ -1522,17 +1522,30 @@ impl Paykit {
         Ok(())
     }
 
-    /// The IDs of the notices kept, read once for a step that asks about many payments. Each
-    /// counts whether or not it reads: whoever acts on one reads it whole.
+    /// The attempts whose [`NoticeKind::HeldWithoutPay`] notice is kept, acknowledged or not,
+    /// from one read of the notices. Each counts whether or not it reads: whoever acts on one
+    /// reads it whole.
     ///
     /// # Errors
     ///
     /// A store failure.
-    pub(crate) async fn notice_ids(&self) -> Result<std::collections::HashSet<String>> {
+    pub(crate) async fn held_without_pay_notices(&self) -> Result<Vec<AttemptId>> {
         let kept = self
             .local_scan_or_damaged::<KeptNotice>(key::NOTICES)
             .await?;
-        Ok(kept.into_iter().map(|(id, _)| id).collect())
+        Ok(kept
+            .into_iter()
+            .filter_map(|(id, _)| {
+                let key = format!("{}{id}", key::NOTICES);
+                match StateKey::parse(key.as_bytes()) {
+                    Some(StateKey::Notice {
+                        attempt,
+                        kind: NoticeKind::HeldWithoutPay,
+                    }) => Some(attempt),
+                    _ => None,
+                }
+            })
+            .collect())
     }
 }
 
