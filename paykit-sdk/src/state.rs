@@ -2298,11 +2298,27 @@ impl BoundRead for ListedEntry {
 /// The journal entries a handle verified to show them, each as the hash of the exact bytes
 /// that passed ([`ShownEntry`]), by attempt. No value is kept: every read takes the bytes
 /// from the store, and bytes that changed are verified again. They passed under the own
-/// certificate `own`, so none counts once the handle holds another.
+/// certificate `own`, so none counts once the handle holds another. A hash goes with its
+/// entry ([`ShownEntries::forget`]).
 #[derive(Default)]
 pub(crate) struct ShownEntries {
     own: Option<[u8; 32]>,
     verified: HashMap<AttemptId, [u8; 32]>,
+}
+
+impl ShownEntries {
+    /// How many entries a hash is kept of.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.verified.len()
+    }
+
+    /// Drop what is kept of `attempts`, whose entries left the journal.
+    pub(crate) fn forget(&mut self, attempts: &[AttemptId]) {
+        for attempt in attempts {
+            self.verified.remove(attempt);
+        }
+    }
 }
 
 /// A journal entry read to show its payment: checked in full, as every other read of an

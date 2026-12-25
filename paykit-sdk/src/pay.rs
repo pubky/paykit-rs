@@ -10508,6 +10508,7 @@ impl Paykit {
         let now = self.now();
         let mut tx = state::Tx::default();
         let mut kept_attempts = std::collections::HashSet::new();
+        let mut pruned = Vec::new();
         // The record of an obligation seen paid goes from its claim's deadline plus the 30
         // days the Dispatch keeps the claim, past which the obligation can't be paid; without
         // a deadline it stays. The facts it names stay while it does. Once it goes, they go
@@ -10552,6 +10553,7 @@ impl Paykit {
                     .ok_or_else(PaykitError::corrupt)?;
                 tx.delete(&key::journal(&attempt))
                     .delete(&key::offline_batch(&attempt));
+                pruned.push(attempt);
                 // The facts go with the entry, unless they outlive it or a `ps/` record names
                 // them.
                 if !listed.facts_outlive_it() && !named.contains(&attempt) {
@@ -10590,7 +10592,12 @@ impl Paykit {
                 tx.delete(&key::payment_outcome(&attempt));
             }
         }
-        self.local_commit(tx).await
+        self.local_commit(tx).await?;
+        self.shown_entries
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .forget(&pruned);
+        Ok(())
     }
 
     /// Whether the recheck has anything to ask or take for the payment `over`, which is over:
@@ -14584,9 +14591,11 @@ mod judged_plan_tests {
             PaymentReference::new("order-1").unwrap(),
             RequestDestination::Endpoints(endpoints),
         );
-        if let Some(schedule) = schedule {
-            draft = draft.with_recurrence(schedule);
-        }
+        let day = pubky_dispatch_core::records::DAY_MS;
+        draft = match schedule {
+            Some(schedule) => draft.with_recurrence(schedule),
+            None => draft.with_proposal_expires_at_ms(START_MS + day),
+        };
         let sent = Box::pin(shop.send_request(wallet.identity(), draft))
             .await
             .unwrap();
@@ -14612,6 +14621,28 @@ mod judged_plan_tests {
             let read = self.wallet.app.read_claim(&key).await.unwrap();
             read.map_or(0, |read| read.view.attempts.len())
         }
+    }
+
+    #[tokio::test]
+    async fn test_pay_shown_entry_is_forgotten_with_its_pruned_attempt() {
+        // The hash of an entry verified to show it stays while the entry does, and goes when
+        // the entry is pruned.
+        let mut r = Box::pin(requested(None)).await;
+        Box::pin(r.wallet.pay_request(&r.request, PayOptions::default()))
+            .await
+            .outcome
+            .unwrap();
+        let shown = |wallet: &Paykit| wallet.shown_entries.lock().unwrap().len();
+        assert_eq!(r.wallet.payments().await.unwrap().len(), 1);
+        assert_eq!(shown(&r.wallet), 1);
+        Box::pin(r.wallet.resume_payments()).await.unwrap();
+        assert_eq!(shown(&r.wallet), 1);
+        let day = pubky_dispatch_core::records::DAY_MS;
+        r._w.clock.advance_ms(day + RECONCILIATION_MS + 1_000);
+        Box::pin(r.wallet.receive(None)).await.unwrap();
+        Box::pin(r.wallet.resume_payments()).await.unwrap();
+        assert_eq!(shown(&r.wallet), 0);
+        assert!(r.wallet.payments().await.unwrap().is_empty());
     }
 
     #[tokio::test]
