@@ -611,6 +611,10 @@ async fn test_unjudged_message_leaves_payments_by_hand_and_ends_when_harmless() 
     assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
     // The payment by hand looked bob up, and judged what waited first.
     assert!(!s.waits().await);
+    // What came after it on the feed isn't read yet.
+    let error = s.under_allowance(&automatic).await.unwrap_err();
+    assert!(refused_unread(&error), "{error:?}");
+    s.receive().await;
     let paid = s.under_allowance(&automatic).await.unwrap();
     assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
     assert_eq!(s.w.rail.all_executions().len(), 2);
@@ -1663,7 +1667,10 @@ async fn test_unjudged_allowance_end_that_stops_nothing_holds_no_payment() {
         };
         s.send_of_none_held("paykit.allowance_end", 2, json!({ "allowance_id": id }));
         s.store_unjudged().await;
-        let mut s = s.stored_for_good("Refused").await;
+        let mut s = s
+            .reload_read_changed(|entry| entry["reason"] = json!("Refused"))
+            .await;
+        assert_eq!(s.stored().await, [ParkReason::Refused], "{case}");
         let paid = Pays::PeriodByPolicy.pay(&mut s, &request).await.unwrap();
         assert!(matches!(paid, PayOutcome::Paid { .. }), "{case}: {paid:?}");
     }
