@@ -1039,7 +1039,7 @@ impl Paykit {
     /// loss, so nothing is in doubt after one; [`crate::Refusal::NotNow`] while the one
     /// followed, `loss`, has no window kept yet; [`crate::Refusal::HeldForUser`] while chain
     /// continuity or the provider loss boundary is unverified.
-    /// [`crate::PaykitError::Lib`] for a certificate Paykit refuses; a store failure.
+    /// A store failure.
     pub async fn confirm_not_paid_before_loss(
         &mut self,
         obligation: &[u8; 32],
