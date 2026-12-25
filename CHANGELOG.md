@@ -33,23 +33,6 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   again by each later `resume_payments`, which writes its outcome and sends its proof
   once it ends, where the payment method's history survives a restore. Before, only
   another `reconcile` asked (Paykit spec 7.2).
-- A backup restored in place keeps the pause of each record the installation saw
-  divergent, and the messages it kept over one, which wait for the user's
-  confirmation (Paykit spec 6). Before, they were gone.
-- `ReconcileReport::doubtful` lists each open payment a restore left in doubt also
-  where the payment method declares that its history survives a restore.
-- `Paykit::restore` no longer refuses a backup in place that holds an offline
-  payment's recording as sent with no answer, where that recording was applied
-  since and the user marked the payment made (Paykit spec 7.2, 8.4).
-- A backup restored in place tells the host of a receipt the installation sent
-  after it whose answer was lost, as one that may have been delivered
-  (`NoticeKind::PossiblyDelivered`). Before, nothing told of it (Paykit spec 7.2).
-- Hosts call `Paykit::finish_reconcile` (`finishReconciliation` in the bindings) after
-  each `receive`, always, also once it has answered `Done`. A payment made after the
-  backup can be named only by a record whose scope key comes later: the call after that
-  receive reports it and sends its proof, not the receive or a resume (Paykit spec 7.2,
-  7.3). With nothing due the call sends no request and writes nothing. It no longer
-  reads every payer record while one waits for its key, only those that wait.
 
 ## [0.2.0-rc9] - 2026-12-25
 
