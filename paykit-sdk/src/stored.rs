@@ -2468,8 +2468,10 @@ impl Paykit {
                 .confirms_sent_proof(&attempt_id, &obligation, &stored)
                 .await?;
         if (found.waits_for_proof || found.beside_another_proof) && !of_sent_proof {
-            // The own app whose attempt it names checked it, and the record reflects it.
-            if record.reflects(&stored.message().msg_id) {
+            // The own app whose attempt it names checked it, and the record reflects it. Only
+            // beside a proof: with none, no own app has, and the payee, who picks the
+            // receipt's `msg_id`, may have taken that of another message there.
+            if found.beside_another_proof && record.reflects(&stored.message().msg_id) {
                 self.local_commit(tx).await?;
                 return Ok(Placed::Done);
             }
@@ -2569,8 +2571,10 @@ impl Paykit {
     }
 
     /// Whether `receipt` confirms the proof this app sent of its own `attempt` at
-    /// `obligation`, which the client keeps to send again (Paykit spec 7.3, 9). An attempt of
-    /// this app at another obligation is another payment's, which the receipt doesn't confirm.
+    /// `obligation`, which the client keeps to send again (Paykit spec 7.3, 9). One still
+    /// queued counts too: the payee's inbox may have taken it, with its answer lost. An attempt
+    /// of this app at another obligation is another payment's, which the receipt doesn't
+    /// confirm.
     async fn confirms_sent_proof(
         &self,
         attempt: &paykit_lib::AttemptId,
@@ -2585,10 +2589,19 @@ impl Paykit {
         else {
             return Ok(false);
         };
-        let sent = self.app.sent_to(&receipt.sender(), 0, u64::MAX).await?;
-        Ok(sent
+        let payee = receipt.sender();
+        let sent = self.app.sent_to(&payee, 0, u64::MAX).await?;
+        if sent
             .iter()
-            .any(|sent| sent.msg_id == *proof && sent.plaintext.hash() == *named))
+            .any(|sent| sent.msg_id == *proof && sent.plaintext.hash() == *named)
+        {
+            return Ok(true);
+        }
+        let queued = self.app.queued_messages(crate::protocol::BACKUP_NAME);
+        Ok(queued
+            .await?
+            .iter()
+            .any(|queued| queued.to == payee && queued.msg_id == *proof && queued.hash == *named))
     }
 
     /// Write `stored` into its record at `target`, in its role or, when `reflect_only`, by
