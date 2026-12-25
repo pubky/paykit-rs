@@ -9458,6 +9458,145 @@ async fn test_allowances_user_rejection_waits_for_a_current_pending_record() {
     );
 }
 
+/// The pending proposal under `id` with `peer` is shown divergent by alice's Dispatch and read
+/// so by `wallet`, whose receive names it to the host. Returns its record key.
+async fn pending_divergent(
+    w: &World,
+    wallet: &mut Paykit,
+    peer: &[u8; 32],
+    id: &paykit_lib::AllowanceId,
+) -> [u8; 32] {
+    let physical = pending_key(wallet, peer, id);
+    w.alice
+        .dispatch()
+        .make_divergent([0x5a; 16], physical, [1; 32])
+        .unwrap();
+    wallet.receive(None).await.unwrap();
+    let shown = wallet.divergent_records().await.unwrap();
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].record, physical);
+    assert!(shown[0].paused && shown[0].divergent);
+    physical
+}
+
+#[tokio::test]
+async fn test_allowances_own_divergent_proposal_holds_no_other_and_is_withdrawn_once_confirmed() {
+    // The wallet's proposal to bob is shown divergent. It counts as its current write says, so
+    // the wallet still proposes, to bob and to carol. Once the user has confirmed the record,
+    // the proposal shows again and is withdrawn, which ends the divergence (Paykit spec 6,
+    // 8.3.1).
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    let mut wallet = Box::pin(paying_wallet(&w)).await;
+    wallet.app_mut().invite(&w.carol_id()).await.unwrap();
+    let mine =
+        Box::pin(wallet.propose_executable_allowance(w.bob_id(), terms(), UserConfirmed::new()))
+            .await
+            .unwrap();
+    let physical = Box::pin(pending_divergent(
+        &w,
+        &mut wallet,
+        &w.bob_id(),
+        &mine.allowance_id,
+    ))
+    .await;
+    for peer in [w.bob_id(), w.carol_id()] {
+        Box::pin(wallet.propose_executable_allowance(peer, terms(), UserConfirmed::new()))
+            .await
+            .unwrap();
+    }
+    let listed = wallet.allowances().await.unwrap();
+    assert_eq!((listed.len(), listed.left_out), (2, 1));
+    let held = wallet.end_allowance(&mine.record).await.unwrap_err();
+    assert!(
+        matches!(
+            held.refusal(),
+            Some(Refusal::HeldForUser(
+                paykit_sdk::HeldForUserReason::Unresolved(_)
+            ))
+        ),
+        "{held:?}"
+    );
+
+    crate::divergent::confirm(&mut wallet, &physical)
+        .await
+        .unwrap();
+    assert_eq!(
+        wallet.allowance(&mine.record).await.unwrap().status,
+        AllowanceStatus::Proposed
+    );
+    wallet.end_allowance(&mine.record).await.unwrap();
+    wallet.receive(None).await.unwrap();
+    assert!(Box::pin(held_deleted(&wallet, &physical)).await);
+    assert!(wallet.divergent_records().await.unwrap().is_empty());
+    assert_eq!(Box::pin(taken(&mut shop, "paykit.allowance_end")).await, 1);
+}
+
+#[tokio::test]
+async fn test_allowances_received_divergent_proposal_holds_no_other_and_is_rejected_once_confirmed()
+{
+    // Bob's proposal is shown divergent at the wallet. His next one is still recorded, and the
+    // user rejects the divergent one after confirming it, never accepts it (Paykit spec 6,
+    // 8.3.1).
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    let mut wallet = Box::pin(paying_wallet(&w)).await;
+    let (_, mine) = Box::pin(proposed(&w, &mut shop, &mut wallet)).await;
+    let id = wallet.allowance(&mine).await.unwrap().allowance_id;
+    let physical = Box::pin(pending_divergent(&w, &mut wallet, &w.bob_id(), &id)).await;
+    shop.propose_allowance(w.alice_id(), AllowanceRole::Allowee, terms())
+        .await
+        .unwrap();
+    wallet.receive(None).await.unwrap();
+    let listed = wallet.allowances().await.unwrap();
+    assert_eq!((listed.len(), listed.left_out), (1, 1));
+
+    crate::divergent::confirm(&mut wallet, &physical)
+        .await
+        .unwrap();
+    let writes = w.record_writes(&w.alice, &physical);
+    Box::pin(wallet.accept_executable_allowance(&mine, UserConfirmed::new()))
+        .await
+        .unwrap_err();
+    assert_eq!(w.record_writes(&w.alice, &physical), writes);
+    wallet.reject_allowance(&mine).await.unwrap();
+    wallet.receive(None).await.unwrap();
+    assert!(Box::pin(held_deleted(&wallet, &physical)).await);
+    assert!(wallet.divergent_records().await.unwrap().is_empty());
+    assert_eq!(
+        Box::pin(taken(&mut shop, "paykit.allowance_rejection")).await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn test_allowances_blocked_senders_divergent_proposal_is_discarded_once_confirmed() {
+    // Discarding a blocked sender's proposal deletes its exact current write and sends
+    // nothing, over a record the user has confirmed too (Paykit spec 6, 8.3.1).
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    let mut wallet = Box::pin(alice_app(
+        &w,
+        "wallet",
+        AppScopes::new()
+            .allowance_execute()
+            .manage_contacts()
+            .build()
+            .unwrap(),
+    ))
+    .await;
+    let (_, mine) = Box::pin(proposed(&w, &mut shop, &mut wallet)).await;
+    let id = wallet.allowance(&mine).await.unwrap().allowance_id;
+    wallet.block(&w.bob_id()).await.unwrap();
+    let physical = Box::pin(pending_divergent(&w, &mut wallet, &w.bob_id(), &id)).await;
+    wallet.discard_pending_allowance(&mine).await.unwrap_err();
+    crate::divergent::confirm(&mut wallet, &physical)
+        .await
+        .unwrap();
+    wallet.discard_pending_allowance(&mine).await.unwrap();
+    assert!(Box::pin(held_deleted(&wallet, &physical)).await);
+}
+
 #[tokio::test]
 async fn test_allowances_end_goes_over_a_divergent_record() {
     // An end is a stop: over a record seen divergent and unconfirmed, bob's end of the
@@ -9718,7 +9857,11 @@ async fn rejection_behind_a_waiting_acceptance(rejection_after_record: bool) {
     crate::divergent::confirm(&mut wallet, &physical)
         .await
         .unwrap();
-    assert!(wallet.allowance(&mine).await.is_err());
+    // The user sees the proposal again. Nothing opens it before a read takes its record.
+    assert_eq!(
+        wallet.allowance(&mine).await.unwrap().status,
+        AllowanceStatus::Proposed
+    );
     Box::pin(read_current_proposal(&mut wallet, &w.bob_id(), &id)).await;
     for _ in 0..2 {
         wallet.receive(None).await.unwrap();
@@ -9827,7 +9970,11 @@ async fn test_allowances_received_rejection_never_takes_the_response_of_a_waitin
     crate::divergent::confirm(&mut wallet, &physical)
         .await
         .unwrap();
-    assert!(wallet.allowance(&sent.record).await.is_err());
+    // The user sees the proposal again. Nothing opens it before a read takes its record.
+    assert_eq!(
+        wallet.allowance(&sent.record).await.unwrap().status,
+        AllowanceStatus::Proposed
+    );
     Box::pin(read_current_proposal(
         &mut wallet,
         &w.bob_id(),
