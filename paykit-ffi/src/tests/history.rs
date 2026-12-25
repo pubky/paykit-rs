@@ -19,18 +19,22 @@ use paykit_sdk::{Paykit, RequestDestination, RequestDraft};
 use pubky_dispatch_client::app::{Collection as DispatchCollection, OpBatch, RecordTarget};
 use pubky_dispatch_core::history::HistoryPointer;
 use pubky_dispatch_harness::{Backend, World};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-use std::{collections::BTreeMap, error::Error, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    error::Error,
+    sync::{Arc, Mutex},
+};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
-/// A Homeserver that counts what it is asked of the history folders, and can leave it
-/// unanswered.
+/// A Homeserver that counts what it is asked of the history folders, and can take its time to
+/// answer.
 struct Watched {
     files: Home,
     asked: AtomicUsize,
-    held: AtomicBool,
+    takes: Mutex<Duration>,
 }
 
 impl Watched {
@@ -38,17 +42,21 @@ impl Watched {
         self.asked.load(Ordering::SeqCst)
     }
 
-    fn hold(&self, held: bool) {
-        self.held.store(held, Ordering::SeqCst);
+    /// Each answer about the history folders, and about the session, takes `time` from now on.
+    fn takes(&self, time: Duration) {
+        *self.takes.lock().unwrap() = time;
     }
 
     async fn passes(&self, path: &str) {
         if path.contains("/history/") {
             self.asked.fetch_add(1, Ordering::SeqCst);
-            if self.held.load(Ordering::SeqCst) {
-                std::future::pending::<()>().await;
-            }
+            self.waits().await;
         }
+    }
+
+    async fn waits(&self) {
+        let time = *self.takes.lock().unwrap();
+        tokio::time::sleep(time).await;
     }
 }
 
@@ -69,6 +77,7 @@ impl WalletHomeserver for Watched {
         self.files.list(id, folder).await
     }
     async fn session_is_current(&self, id: Vec<u8>) -> Result<bool, HomeserverError> {
+        self.waits().await;
         self.files.session_is_current(id).await
     }
 }
@@ -91,7 +100,7 @@ async fn old_request(world: &World) -> TestResult<Old> {
     let home = Arc::new(Watched {
         files: Home(world.files().clone()),
         asked: AtomicUsize::new(0),
-        held: AtomicBool::new(false),
+        takes: Mutex::new(Duration::ZERO),
     });
     let host = host_at(world, root.path(), account.clone(), None, home.clone());
     let wallet = host.load(app_id).await?;
@@ -140,11 +149,29 @@ async fn reads(wallet: &NativeWallet) -> TestResult {
         .await?
 }
 
-/// Another own app moved records: the history record names an index that isn't at the Homeserver,
-/// so nobody can tell of any old request whether it was paid.
-async fn records_moved(wallet: &NativeWallet) -> TestResult {
+/// Another own app moved records: the history record names an index that isn't at the Homeserver.
+/// It also opened the record of `request` again when it couldn't tell (`manual_only`), so nobody
+/// can tell whether that one was paid (Paykit spec 6.1, "Here counts").
+async fn records_moved(wallet: &NativeWallet, request: &RequestId) -> TestResult {
+    let payee: [u8; 32] = request.payee.clone().try_into().unwrap();
+    let hash: [u8; 32] = request.request_hash.clone().try_into().unwrap();
     wallet
         .lend(async |app: &mut Paykit| -> TestResult {
+            let activity = Collection::PayerActivity;
+            let opened = RecordTarget::new(
+                DispatchCollection::new(activity.name(), activity.policy(None)),
+                &natural_key::request_record(&payee, &hash),
+            );
+            let key = app.app().record_key(&opened)?;
+            let held = app.app().shared_record(&key).await?.ok_or("no record")?;
+            let value = held.content.value().ok_or("the record isn't open")?;
+            let mut value: serde_json::Value = serde_json::from_slice(value)?;
+            value["manual_only"] = true.into();
+            let value = serde_json::to_vec(&value)?;
+            let marked = app.app_mut().record_op(&opened, Some(&value), Vec::new());
+            let batch = OpBatch::new().entry(marked.await?);
+            app.app_mut().submit_batch(batch).await?;
+
             let history = Collection::PayerHistory;
             let target = RecordTarget::new(
                 DispatchCollection::new(history.name(), history.policy(None)),
@@ -165,7 +192,7 @@ fn may_be_paid(payment: PaymentResult) -> bool {
     let PaymentDecision::Error { error } = payment.decision else {
         return false;
     };
-    let WalletError::Permanent { failure } = error else {
+    let WalletError::NeedsUser { failure } = error else {
         return false;
     };
     let refusal = failure.refusal.as_ref().map(|refusal| refusal.kind());
@@ -183,7 +210,7 @@ async fn asks_only_where_records_moved(world: &World) -> TestResult {
         .await?;
     assert_eq!(old.home.asked(), 0);
 
-    records_moved(&old.wallet).await?;
+    records_moved(&old.wallet, &old.request).await?;
     let mut calls = 0;
     while old.wallet.update_history().await? {
         calls += 1;
@@ -204,8 +231,8 @@ async fn asks_only_where_records_moved(world: &World) -> TestResult {
 /// idle call leaves its work to the next one.
 async fn idle_call_is_cut_off(world: &World) -> TestResult {
     let old = Box::pin(old_request(world)).await?;
-    records_moved(&old.wallet).await?;
-    old.home.hold(true);
+    records_moved(&old.wallet, &old.request).await?;
+    old.home.takes(Duration::MAX);
     {
         let mut reading = Box::pin(old.wallet.update_history());
         while old.home.asked() == 0 {
@@ -220,7 +247,7 @@ async fn idle_call_is_cut_off(world: &World) -> TestResult {
             read = reads(&old.wallet) => read?,
         }
     }
-    old.home.hold(false);
+    old.home.takes(Duration::ZERO);
     let asked = old.home.asked();
     assert!(old.wallet.update_history().await?);
     assert!(old.home.asked() > asked);
@@ -229,12 +256,13 @@ async fn idle_call_is_cut_off(world: &World) -> TestResult {
 }
 
 /// Before the user's payment the wallet reads the index itself, without being held by it, and no
-/// longer than the limit of one call into the host. Untold, the user sees that the request may be
-/// paid.
+/// longer than the limit of one call into the host, however many calls it makes. Untold, the user
+/// sees that the request may be paid.
 async fn payment_by_hand_waits_no_longer(world: &World) -> TestResult {
     let old = Box::pin(old_request(world)).await?;
-    records_moved(&old.wallet).await?;
-    old.home.hold(true);
+    records_moved(&old.wallet, &old.request).await?;
+    // Two such answers are too many, a single one isn't.
+    old.home.takes(HOST_CALL_LIMIT * 4 / 5);
     let pay = || {
         old.wallet
             .pay_request(old.request.clone(), PaymentOptions::default())
@@ -255,11 +283,11 @@ async fn payment_by_hand_waits_no_longer(world: &World) -> TestResult {
     assert!(may_be_paid(paying.await?));
     let took = from.elapsed();
     assert!(
-        took >= HOST_CALL_LIMIT && took < HOST_CALL_LIMIT * 2,
+        took >= HOST_CALL_LIMIT && took < HOST_CALL_LIMIT * 3 / 2,
         "{took:?}"
     );
 
-    old.home.hold(false);
+    old.home.takes(Duration::ZERO);
     let asked = old.home.asked();
     assert!(may_be_paid(Box::pin(pay()).await?));
     assert!(old.home.asked() > asked);
