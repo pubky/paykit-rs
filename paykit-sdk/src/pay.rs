@@ -4398,13 +4398,7 @@ impl Paykit {
             if let Some(under) = allowance {
                 view.allowance = Some(self.allowance_key(&view.payee, &under)?);
             }
-            let target = ActivityTarget::payer(natural_key);
-            if let Some(record) = self.held_activity(&target).await? {
-                view.receipt = self
-                    .received_receipt_of(self.activity_key(&target)?, &record)
-                    .await?
-                    .filter(|receipt| receipt.attempt_id == view.attempt_id);
-            }
+            view.receipt = self.receipt_on(natural_key, &view.attempt_id).await?;
             out.push(view);
         }
         Ok(out)
@@ -10113,6 +10107,27 @@ impl Paykit {
         Ok(())
     }
 
+    /// The payee's receipt of `entry`'s attempt, where the payment's record holds one.
+    async fn receipt_of(&self, entry: &JournalEntry) -> Result<Option<crate::ReceivedReceipt>> {
+        let attempt = entry.attempt()?;
+        self.receipt_on(entry.natural_key.clone(), &attempt).await
+    }
+
+    /// The payee's receipt of `attempt` the payer's activity record at `natural_key` holds.
+    async fn receipt_on(
+        &self,
+        natural_key: Vec<u8>,
+        attempt: &AttemptId,
+    ) -> Result<Option<crate::ReceivedReceipt>> {
+        let target = ActivityTarget::payer(natural_key);
+        let Some(record) = self.held_activity(&target).await? else {
+            return Ok(None);
+        };
+        let key = self.activity_key(&target)?;
+        let receipt = self.received_receipt_of(key, &record).await?;
+        Ok(receipt.filter(|receipt| receipt.attempt_id == *attempt))
+    }
+
     /// One open journal entry's resume (Paykit spec 7.2, 7.3). What its steps tell goes to
     /// `out`, of which the resume keeps only what the journal can't hold ([`Turns::tell`]).
     async fn resume_entry(
@@ -10164,8 +10179,14 @@ impl Paykit {
                     // recording). The attempt is open, its outcome unknown, and the
                     // method's history decides; without it, "the handoff stays open as
                     // potentially paid. Only a receipt or the user can resolve it"
-                    // (Paykit spec 7.2): it stays in the doubt the user sees, and the
-                    // user resolves it ([`Paykit::resolve_attempt`]).
+                    // (Paykit spec 7.2). The payee's receipt of it in the payment's record
+                    // finishes it, as `done` on a claim would; until then it stays in the
+                    // doubt the user sees, and the user resolves it
+                    // ([`Paykit::resolve_attempt`]).
+                    None if self.receipt_of(&entry).await?.is_some() => {
+                        entry.clear_staged_commit();
+                        on_heap(|| self.finish_resolved(&mut entry, Outcome::Done)).await?
+                    }
                     None => {
                         entry.step = None;
                         entry.enter_stage(Stage::Paying);
