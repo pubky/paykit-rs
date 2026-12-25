@@ -3167,15 +3167,17 @@ async fn test_allowances_acceptance_of_a_proposal_newer_than_the_backup_stops_no
 #[tokio::test]
 async fn test_allowances_end_not_recorded_is_written_beside_an_acceptance_that_waits() {
     // The user ends the first Allowance, the write gets no answer, and the wallet is backed up.
-    // Then it offers a second one, which bob accepts. Restored, the wallet keeps the
-    // acceptance, whose approval it no longer holds. That holds back neither the end of the
-    // first, which the next receive records, nor the user's withdrawal of the second (Paykit
-    // spec 8.1, "Stored entries"; 8.3, "Ending"; 8.3.1).
+    // Then it offers a second one, which bob accepts, and is gone before any write of the end
+    // applied. Restored, the wallet keeps the acceptance, whose approval it no longer holds.
+    // That holds back neither the end of the first, which the next receive records, nor the
+    // user's withdrawal of the second (Paykit spec 8.1, "Stored entries"; 8.3, "Ending";
+    // 8.3.1).
     let w = World::new();
     let mut shop = Box::pin(shop(&w)).await;
     let mut wallet = Box::pin(paying_wallet(&w)).await;
     let first = Box::pin(offered_and_accepted(&w, &mut wallet, &mut shop)).await;
     wallet.receive(None).await.unwrap();
+    let writes = w.record_writes(&w.alice, &first.record);
     w.alice
         .dispatch()
         .fail_next(pubky_dispatch_client::testing::Fault::Unanswered {
@@ -3184,15 +3186,25 @@ async fn test_allowances_end_not_recorded_is_written_beside_an_acceptance_that_w
         });
     wallet.end_allowance(&first.record).await.unwrap();
     let backup = wallet.backup().await.unwrap();
-    w.alice
-        .dispatch()
-        .fail_next(pubky_dispatch_client::testing::Fault::Error {
-            path: "/ops".into(),
-            code: pubky_dispatch_core::http::ErrorCode::Conflict,
-            current: json!({}),
-        });
+    // The first refusal meets the batch sent again, the others the three tries of the read the
+    // second offer starts with.
+    for _ in 0..4 {
+        w.alice
+            .dispatch()
+            .fail_next(pubky_dispatch_client::testing::Fault::Error {
+                path: "/ops".into(),
+                code: pubky_dispatch_core::http::ErrorCode::Conflict,
+                current: json!({}),
+            });
+    }
     wallet.flush().await.unwrap();
     let second = Box::pin(offered_and_accepted(&w, &mut wallet, &mut shop)).await;
+    assert!(Box::pin(value(&wallet, &first.record)).await["end"].is_null());
+    assert_eq!(
+        w.record_writes(&w.alice, &first.record),
+        writes,
+        "the end was recorded before the restore"
+    );
     drop(wallet);
 
     let mut restored = Box::pin(restored_unreceived(&w, &backup)).await;
