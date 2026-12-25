@@ -1294,7 +1294,11 @@ fn place_with(
     } else {
         activity::place(&mut record, role, stored.clone())
     };
-    if !placed {
+    // One sent again that the copy over a delete has opens its record again all the same, from
+    // that copy: the copy goes once a file accounts for it, and the request with it (Paykit spec
+    // 6.1, "A request that arrives").
+    let opens_again = role == Role::Request && held.as_ref().is_some_and(|held| held.deleted);
+    if !placed && !opens_again {
         return Ok(());
     }
     if manual_only && !reads {
