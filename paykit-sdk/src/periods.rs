@@ -1406,51 +1406,39 @@ impl Paykit {
         period: &PeriodRef,
         payer: PeriodPayer,
         options: PayOptions,
-        authorize: Option<ExecutorAuthorizer<'_>>,
+        mut authorize: Option<ExecutorAuthorizer<'_>>,
         commit: Option<StagedCommit<'_>>,
     ) -> PayResult {
         let mut public_failures = Vec::new();
-        let again = (payer == PeriodPayer::User).then(|| options.clone().after_judging());
-        let plan = on_heap(|| {
-            self.plan_period_payment(
-                request,
-                period,
-                payer,
-                options,
-                authorize,
-                Reads::Writing,
-                &mut public_failures,
-            )
-        })
-        .await;
         // Lives as long as the payment, which then doesn't look the payee up twice.
-        let _judging;
-        let plan = match (plan, again) {
-            (Ok(Planned::JudgeFirst(judging)), Some(options)) => {
-                _judging = judging;
-                match on_heap(|| self.judge_before_payment()).await {
-                    Ok(()) => {
-                        on_heap(|| {
-                            self.plan_period_payment(
-                                request,
-                                period,
-                                payer,
-                                options,
-                                None,
-                                Reads::Writing,
-                                &mut public_failures,
-                            )
-                        })
-                        .await
+        let mut _judging = None;
+        let plan = loop {
+            let planned = on_heap(|| {
+                self.plan_period_payment(
+                    request,
+                    period,
+                    payer,
+                    options.clone(),
+                    authorize.take(),
+                    Reads::Writing,
+                    &mut public_failures,
+                )
+            })
+            .await;
+            match planned {
+                Ok(Planned::Pay(plan)) => break Ok(plan),
+                Ok(Planned::JudgeFirst(judging)) => {
+                    _judging = Some(judging);
+                    if let Err(error) = on_heap(|| self.judge_before_payment()).await {
+                        break Err(error);
                     }
-                    Err(error) => Err(error),
                 }
+                Ok(Planned::Shown(_)) => break Err(PaykitError::corrupt()),
+                Err(error) => break Err(error),
             }
-            (plan, _) => plan,
         };
         let outcome = match plan {
-            Ok(Planned::Pay(plan)) => on_heap(|| self.execute_with_commit(*plan, commit)).await,
-            Ok(Planned::Shown(_) | Planned::JudgeFirst(_)) => Err(PaykitError::corrupt()),
+            Ok(plan) => on_heap(|| self.execute_with_commit(*plan, commit)).await,
             Err(error) => Err(error),
         };
         self.finish_pay_result(outcome, public_failures).await

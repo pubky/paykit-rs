@@ -197,8 +197,6 @@ pub struct PayOptions {
     /// list only when one is due ([`Paykit::request_destination_preview`],
     /// [`Paykit::period_destination_preview`], [`Paykit::contact_destination_preview`]).
     pub(crate) previewing: bool,
-    /// The payment is planned anew after [`Paykit::judge_before_payment`].
-    pub(crate) messages_judged: bool,
     /// The destination the user was shown, taken from `expected_payload_hash` for a payment
     /// to a Private Payment List or to a request's or a period's own endpoints: selection only
     /// looks it up, asking no app for a list, and refuses it replaced before the method is
@@ -230,14 +228,6 @@ pub struct PayOptions {
 }
 
 impl PayOptions {
-    /// These options for the plan after [`Paykit::judge_before_payment`].
-    pub(crate) fn after_judging(self) -> Self {
-        Self {
-            messages_judged: true,
-            ..self
-        }
-    }
-
     /// The Payment Endpoint Identifier to pay; the first usable one when not set.
     #[must_use]
     pub fn with_endpoint(mut self, endpoint: PaymentEndpointIdentifier) -> Self {
@@ -3257,47 +3247,34 @@ impl Paykit {
         options: PayOptions,
         by: Initiator,
         allowance: Option<[u8; 32]>,
-        authorize: Option<ExecutorAuthorizer<'_>>,
+        mut authorize: Option<ExecutorAuthorizer<'_>>,
         commit: Option<StagedCommit<'_>>,
         public_failures: &mut Vec<PublicAppFailure>,
     ) -> Result<PayOutcome> {
-        let again = (by == Initiator::User).then(|| options.clone().after_judging());
-        // Finish the request reads before polling the payment and its outgoing messages.
-        let planned = on_heap(|| {
-            self.plan_request(
-                request,
-                options,
-                by,
-                allowance,
-                authorize,
-                Reads::Writing,
-                public_failures,
-            )
-        })
-        .await?;
         // Lives as long as the payment, which then doesn't look the payee up twice.
-        let _judging;
-        let planned = match (planned, again) {
-            (Planned::JudgeFirst(judging), Some(options)) => {
-                _judging = judging;
-                on_heap(|| self.judge_before_payment()).await?;
-                on_heap(|| {
-                    self.plan_request(
-                        request,
-                        options,
-                        by,
-                        allowance,
-                        None,
-                        Reads::Writing,
-                        public_failures,
-                    )
-                })
-                .await?
+        let mut _judging = None;
+        // Finish the request reads before polling the payment and its outgoing messages.
+        let plan = loop {
+            let planned = on_heap(|| {
+                self.plan_request(
+                    request,
+                    options.clone(),
+                    by,
+                    allowance,
+                    authorize.take(),
+                    Reads::Writing,
+                    public_failures,
+                )
+            })
+            .await?;
+            match planned {
+                Planned::Pay(plan) => break plan,
+                Planned::JudgeFirst(judging) => {
+                    _judging = Some(judging);
+                    on_heap(|| self.judge_before_payment()).await?;
+                }
+                Planned::Shown(_) => return Err(PaykitError::corrupt()),
             }
-            (planned, _) => planned,
-        };
-        let Planned::Pay(plan) = planned else {
-            return Err(PaykitError::corrupt());
         };
         on_heap(|| self.execute_with_commit(*plan, commit)).await
     }
@@ -12275,8 +12252,9 @@ impl Paykit {
     /// this app has judged it (Paykit spec 8.1, "Messages not judged yet"; 8.2): on its feed, for
     /// whatever reason; stored because its sender couldn't be checked, or not readable; or their
     /// cancellation or `allowance_end`, stored for whatever reason before this app keeps its
-    /// stop ([`Paykit::stores_unkept_stop`]). `None` when none waits. A payment the user starts is
-    /// never refused for it: it judges the message first ([`Paykit::judges_first`]).
+    /// stop ([`Paykit::stores_unkept_stop`]). `None` when none waits. What the user starts
+    /// is never refused for it: a payment for a request or a Billing Period judges the message
+    /// first ([`Paykit::judges_first`]), any other payment goes on as if nothing waited.
     ///
     /// Answered from this app's own state, asking no service. The refusal is temporary: it ends
     /// once the message is judged or no longer stored. A sender not verified yet may be named

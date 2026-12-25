@@ -52,16 +52,29 @@ pub(crate) struct Payees {
     turn: Option<Turn>,
     /// What a payment that runs in no turn asked its payee before it judged a waiting message
     /// ([`Paykit::judges_first`]), so that it doesn't ask again before it writes.
-    judging: Option<Judged>,
+    judging: Option<JudgingState>,
     /// Marks the look-ups that belong to this value.
     load: Arc<()>,
 }
 
-struct Judged {
+struct JudgingState {
     /// Dead once the payment is over.
     mark: Weak<()>,
     payee: [u8; 32],
     asked: Asked,
+    judged: Judged,
+}
+
+/// How far a payment the user starts has judged the payee's waiting messages
+/// ([`Paykit::judges_first`]).
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Judged {
+    #[default]
+    Not,
+    /// With no look-up of the payee, as the payment made none.
+    WithoutLookUp,
+    /// After its look-up of the payee, whether or not that brought an answer.
+    AfterLookUp,
 }
 
 /// A payment that first judges a waiting message of its payee: while it lives, what was asked
@@ -112,9 +125,8 @@ pub struct PayeeLookUp {
     asked: BTreeMap<[u8; 32], Asked>,
     /// What the last turn lacked.
     wanted: Option<Wanted>,
-    /// Whether a turn read the feed for the payee's waiting messages
-    /// ([`Paykit::judge_before_payment`]).
-    judged: bool,
+    /// How far the turns judged the payee's waiting messages.
+    judged: Judged,
 }
 
 /// What a turn of a call came to ([`Paykit::payee_turn`]).
@@ -445,13 +457,18 @@ impl Paykit {
             return Ok(());
         }
         self.look_up_for_payment(payee, own_endpoints, destination, options, by)
-            .await
+            .await?;
+        Ok(())
     }
 
-    /// Whether a payment the user starts first has [`Paykit::judge_before_payment`] judge a
-    /// waiting message of `payee`, which may cancel what is paid (Paykit spec 8.1, "Messages
-    /// not judged yet"). The payee is then looked up here as the payment does anyway, so that
-    /// the judging can go by the answer. With nothing of theirs waiting, no request is made.
+    /// Whether a payment for a request or a Billing Period the user starts first has
+    /// [`Paykit::judge_before_payment`] judge a waiting message of `payee`, which may cancel
+    /// what is paid, and is then planned anew (Paykit spec 8.1, "Messages not judged yet"). The
+    /// payee is then looked up here as the payment does anyway, so that the judging can go by
+    /// the answer. With nothing of theirs waiting, no request is made.
+    ///
+    /// A payment judges once. It judges a second time, the last, where the first had no look-up
+    /// to go by and what it read, such as the payee's first list, has the payment make one.
     pub(crate) async fn judges_first(
         &mut self,
         payee: &[u8; 32],
@@ -459,43 +476,57 @@ impl Paykit {
         destination: Option<&RequestDestination>,
         options: &PayOptions,
     ) -> Result<Option<Judging>> {
-        if options.messages_judged || !self.has_unjudged_message_from(payee).await? {
+        let earlier = self.judged(payee);
+        if earlier == Judged::AfterLookUp || !self.has_unjudged_message_from(payee).await? {
             return Ok(None);
         }
-        let mark = Arc::new(());
-        self.payees.judging = Some(Judged {
-            mark: Arc::downgrade(&mark),
-            payee: *payee,
-            asked: Asked::default(),
-        });
-        self.look_up_for_payment(payee, own_endpoints, destination, options, Initiator::User)
+        let mark = match self
+            .judging(payee)
+            .and_then(|judging| judging.mark.upgrade())
+        {
+            Some(mark) => mark,
+            None => {
+                let mark = Arc::new(());
+                self.payees.judging = Some(JudgingState {
+                    mark: Arc::downgrade(&mark),
+                    payee: *payee,
+                    asked: Asked::default(),
+                    judged: Judged::Not,
+                });
+                mark
+            }
+        };
+        let looked_up = self
+            .look_up_for_payment(payee, own_endpoints, destination, options, Initiator::User)
             .await?;
+        let now = if looked_up {
+            Judged::AfterLookUp
+        } else {
+            Judged::WithoutLookUp
+        };
+        if now == earlier {
+            return Ok(None);
+        }
+        self.note_judged(payee, now);
         Ok(Some(Judging(mark)))
     }
 
     /// Judge what waits on the feed or in local storage, as a [`Paykit::receive`] that doesn't
     /// wait, before a payment the user starts is planned (Paykit spec 8.1, "Messages not judged
     /// yet"). The host gets the summary with its next receive. A read that fails holds the
-    /// payment back no more than the message did, unless it stops the wallet. A call that runs
-    /// in turns does this once.
+    /// payment back no more than the message did, unless it stops the wallet.
     pub(crate) async fn judge_before_payment(&mut self) -> Result<()> {
-        if let Some(turn) = self.payee_turn_open() {
-            if std::mem::replace(&mut turn.look_up.judged, true) {
-                return Ok(());
-            }
-        }
         // The read is no part of the turn: nothing in it may stop to ask.
         let (turn, judging) = (self.payees.turn.take(), self.payees.judging.take());
-        let read = on_heap(|| self.receive_inner(None)).await;
+        let read = on_heap(|| self.receive_for_payment()).await;
         (self.payees.turn, self.payees.judging) = (turn, judging);
         match read {
-            Ok(summary) => self.remember_read(summary),
-            Err(error) if stops_resume(&error) => return Err(error),
-            Err(_) => {}
+            Err(error) if stops_resume(&error) => Err(error),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
+    /// Whether the payment looks `payee` up, which was done then, with or without an answer.
     async fn look_up_for_payment(
         &mut self,
         payee: &[u8; 32],
@@ -503,7 +534,7 @@ impl Paykit {
         destination: Option<&RequestDestination>,
         options: &PayOptions,
         by: Initiator,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let app = match destination {
             Some(RequestDestination::RequiredApp(app)) => Some(*app),
             _ => options.list_app,
@@ -515,7 +546,7 @@ impl Paykit {
             (Need::FreshCopy, Records::None)
         };
         if !public && !own_endpoints && !self.holds_a_list_of(payee).await? {
-            return Ok(());
+            return Ok(false);
         }
         let wanted = Wanted {
             payee: *payee,
@@ -527,7 +558,7 @@ impl Paykit {
         let _ = self
             .payee_identity_with(wanted, confirmed.map(Confirmation::any))
             .await?;
-        Ok(())
+        Ok(true)
     }
 
     /// Look up what the payment of `request`, of its Billing Period `period`, or without a
@@ -621,8 +652,33 @@ impl Paykit {
     }
 
     fn asked_to_judge(&mut self, payee: &[u8; 32]) -> Option<&mut Asked> {
-        let judged = self.payees.judging.as_mut()?;
-        (judged.mark.strong_count() > 0 && judged.payee == *payee).then_some(&mut judged.asked)
+        self.judging(payee).map(|judging| &mut judging.asked)
+    }
+
+    /// The payment to `payee` under way that judged, or judges, their waiting messages.
+    fn judging(&mut self, payee: &[u8; 32]) -> Option<&mut JudgingState> {
+        let judging = self.payees.judging.as_mut()?;
+        (judging.mark.strong_count() > 0 && judging.payee == *payee).then_some(judging)
+    }
+
+    /// How far the payment to `payee` under way judged their waiting messages: in its turns, or
+    /// in the one call it is.
+    fn judged(&mut self, payee: &[u8; 32]) -> Judged {
+        match self.payee_turn_open() {
+            Some(turn) => turn.look_up.judged,
+            None => self
+                .judging(payee)
+                .map(|judging| judging.judged)
+                .unwrap_or_default(),
+        }
+    }
+
+    fn note_judged(&mut self, payee: &[u8; 32], judged: Judged) {
+        if let Some(turn) = self.payee_turn_open() {
+            turn.look_up.judged = judged;
+        } else if let Some(judging) = self.judging(payee) {
+            judging.judged = judged;
+        }
     }
 
     /// Look `wanted` up, on from what `asked` has: what is held, or what the payee's servers
