@@ -803,6 +803,10 @@ async fn test_period_destination_shown_before_accepting_then_accepted_and_paid()
     let shown = preview(&mut wallet, &request, january(), PayOptions::default())
         .await
         .unwrap();
+    assert_eq!(
+        handed_for(&w),
+        [(EndpointSource::Request, PaidFor::BillingPeriod)]
+    );
     assert_eq!(payloads(&shown), ["lnbc1invoice"]);
     assert_eq!(shown[0].app_id, shop.app_id());
     assert_eq!(shown[0].amount, btc("1"));

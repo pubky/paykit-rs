@@ -14,8 +14,8 @@
 //!   replies copy it (Paykit spec 3.1, 3.3).
 
 use paykit_lib::bodies::{
-    Conversion, PaymentDeadline, PaymentReceipt, PaymentRequest, PaymentRequestAcceptance,
-    RequestDestination, RequestReply,
+    Conversion, PaymentDeadline, PaymentProof, PaymentReceipt, PaymentRequest,
+    PaymentRequestAcceptance, PeriodDetails, RequestDestination, RequestReply,
 };
 use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
@@ -908,6 +908,22 @@ pub(crate) fn request_of(record: &ActivityRecord) -> Option<(&StoredMessage, &Pa
     }
 }
 
+/// The period details of `record`, valid against `request`, that the proof `stored` names
+/// beside its request (Paykit wire 4.10), with their body.
+fn named_details<'a>(
+    record: &'a ActivityRecord,
+    request: &PaymentRequest,
+    stored: &StoredMessage,
+) -> Option<(&'a StoredMessage, &'a PeriodDetails)> {
+    let named = stored.message().refs.get(1)?;
+    crate::periods::valid_details(record, request)
+        .into_iter()
+        .find_map(|details| match details.body() {
+            Body::PaymentPeriodDetails(body) if details.hash() == *named => Some((details, body)),
+            _ => None,
+        })
+}
+
 /// The payer's acceptance the record holds (Paykit spec 8.1).
 fn acceptance(record: &ActivityRecord) -> Option<&StoredMessage> {
     record
@@ -1464,6 +1480,77 @@ impl Paykit {
         Ok(held)
     }
 
+    /// The amount the payer computed for the endpoint its `proof` names, by the same rule
+    /// (Paykit spec 7.2 step 1), with this app's payment method's unit, and the interval its
+    /// rates hold in: the request's amount, rounded up once to the unit of an endpoint of its
+    /// asset; under fixed rates or those of the period details `named`, only the computed
+    /// amount is credited. `None` for an endpoint the terms leave unusable.
+    fn amount_owed(
+        &self,
+        stored_request: &StoredMessage,
+        request: &PaymentRequest,
+        named: Option<&StoredMessage>,
+        proof: &PaymentProof,
+    ) -> Option<(PaymentAmount, Option<(u64, u64)>)> {
+        let request_ref = RequestRef {
+            payee: self.identity(),
+            request_hash: stored_request.hash(),
+        };
+        let mut pricing = crate::pay::Pricing::of_request(
+            request,
+            request_ref,
+            proof.billing_period,
+            pubky_dispatch_client::app::Initiator::User,
+        );
+        if let (Some(Conversion::PerPeriod), Some(stored)) = (request.conversion.as_ref(), named) {
+            pricing = pricing.with_period_rates(vec![stored]);
+        }
+        let (price, source) =
+            pricing.price(&*self.rail, &proof.payment_endpoint_identifier, |_| true);
+        match price {
+            crate::conversion::Priced::Plain(amount)
+            | crate::conversion::Priced::ByHand(amount) => Some((amount, None)),
+            crate::conversion::Priced::ByRate { amount, .. } => {
+                Some((amount, source.and_then(crate::periods::rate_window)))
+            }
+            crate::conversion::Priced::Unusable(_)
+            | crate::conversion::Priced::AwaitsPeriodRates => None,
+        }
+    }
+
+    /// The amount the payment of `proof`, the body of the proof message `stored`, must have
+    /// reached: the one its request asks, as a credit expects it, or the proof's own for a
+    /// payment without a request. `None` while the app holds no record that shows it.
+    pub(crate) async fn amount_proven(
+        &self,
+        stored: &StoredMessage,
+        proof: &PaymentProof,
+    ) -> Result<Option<PaymentAmount>> {
+        let Some(request_hash) = stored.message().refs.first() else {
+            return Ok(proof.amount.clone());
+        };
+        let own = self.identity();
+        let target = ActivityTarget::payee(
+            natural_key::request_record(&own, request_hash),
+            proof.label.as_ref(),
+        );
+        let Some(parent) = self.held_activity(&target).await? else {
+            return Ok(None);
+        };
+        let at = crate::receive::period_or_request(&own, &target, &parent, stored, request_hash);
+        let period = match at {
+            Some(at) if at != target => self.held_activity(&at).await?,
+            Some(_) => None,
+            None => return Ok(None),
+        };
+        let Some((stored_request, request)) = request_of(&parent) else {
+            return Ok(None);
+        };
+        let named = named_details(period.as_ref().unwrap_or(&parent), request, stored);
+        let owed = self.amount_owed(stored_request, request, named.map(|(d, _)| d), proof);
+        Ok(owed.map(|(amount, _)| amount))
+    }
+
     /// [`Paykit::verify_payment`], the "can't tell" hold skipped when the user
     /// `maybe_credited_confirmed`.
     async fn verified(
@@ -1545,16 +1632,7 @@ impl Paykit {
                 }
                 // Invalid details have no effect (Paykit wire 4.9, 5.3). The request
                 // still supplies a destination where its period rules permit it.
-                let named_details = proof_stored.message().refs.get(1).and_then(|hash| {
-                    crate::periods::valid_details(&bound, request)
-                        .into_iter()
-                        .find_map(|d| match d.body() {
-                            Body::PaymentPeriodDetails(details) if d.hash() == *hash => {
-                                Some((d, details))
-                            }
-                            _ => None,
-                        })
-                });
+                let named_details = named_details(&bound, request, proof_stored);
                 // With per-period endpoints, the request's own serve only its first Billing
                 // Period: a later one is credited only for a payment to the destination of
                 // the period details its proof names (Paykit spec 8.2).
@@ -1605,38 +1683,15 @@ impl Paykit {
                     }
                     None => None,
                 };
-                // The amount the payer computed for the endpoint its proof names, by the same
-                // rule (Paykit spec 7.2 step 1), with this app's payment method's unit: the
-                // request's amount, rounded up once to the unit of an endpoint of its asset;
-                // under fixed or named per-period rates, only the computed amount is
-                // credited. An endpoint the terms leave unusable is not credited.
-                let request_ref = RequestRef {
-                    payee: self.identity(),
-                    request_hash: stored_request.hash(),
-                };
-                let mut pricing = crate::pay::Pricing::of_request(
-                    &request.amount,
-                    request_ref,
-                    proof.billing_period,
-                    request.conversion.as_ref(),
-                    pubky_dispatch_client::app::Initiator::User,
-                );
-                if let (Some(Conversion::PerPeriod), Some((stored, _))) =
-                    (request.conversion.as_ref(), named_details)
-                {
-                    pricing = pricing.with_period_rates(vec![stored]);
-                }
                 // The payee checks the method's verified payment time below, even when
                 // the proof arrives after the period rate expired.
-                let (price, source) = pricing.price(&*self.rail, id, |_| true);
-                let (amount, rate_window) = match price {
-                    crate::conversion::Priced::Plain(amount)
-                    | crate::conversion::Priced::ByHand(amount) => (amount, None),
-                    crate::conversion::Priced::ByRate { amount, .. } => {
-                        (amount, source.and_then(crate::periods::rate_window))
-                    }
-                    crate::conversion::Priced::Unusable(_)
-                    | crate::conversion::Priced::AwaitsPeriodRates => return Ok(None),
+                let Some((amount, rate_window)) = self.amount_owed(
+                    stored_request,
+                    request,
+                    named_details.map(|(stored, _)| stored),
+                    proof,
+                ) else {
+                    return Ok(None);
                 };
                 // The last payment time the occurrence allows, inclusive: a Billing Period's
                 // deadline, or a one-time request's payment deadline (Paykit spec 7.1). The
