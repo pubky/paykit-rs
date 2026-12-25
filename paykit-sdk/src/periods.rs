@@ -601,32 +601,24 @@ impl Paykit {
             })
     }
 
-    /// Read the parent's or period's record at `target` once for a handoff of a Billing Period
-    /// that `by` starts, before the journal shows the payment starting (Paykit spec 8.2; 14,
-    /// "Payment checks"). Whether the copy the app holds is then the Dispatch's and can be
-    /// judged ([`Paykit::judge_handoff`]): not for a record that isn't there, was deleted or
-    /// doesn't read.
+    /// Read the parent's or period's record at `target` once for a handoff of a Billing Period,
+    /// before the journal shows the payment starting (Paykit spec 8.2; 14, "Payment checks").
+    /// Whether the copy the app holds is then the Dispatch's and can be judged
+    /// ([`Paykit::judge_handoff`]): not for a record that isn't there, was deleted or doesn't
+    /// read.
     ///
     /// # Errors
     ///
-    /// By hand, the read's failure, which shows nothing of the record: an automatic handoff is
-    /// held on it, but for a wallet-wide stop. The store's.
+    /// The read's failure, which shows nothing of the record, and the store's.
     pub(crate) async fn read_period_for_handoff(
         &mut self,
         target: &ActivityTarget,
         crossing_payee: Option<[u8; 32]>,
-        by: Initiator,
     ) -> Result<bool> {
         match self.read_period_activity(target, crossing_payee).await {
             Ok(Ok(record)) => Ok(record.is_some()),
-            Ok(Err(reason)) if by == Initiator::User => {
-                Err(read_failure(&reason).unwrap_or_else(period_record_unread))
-            }
-            Ok(Err(_)) | Err(PaykitError::Refused(_)) => Ok(false),
-            Err(error) if by == Initiator::Automatic => {
-                crate::pay::unless_stop(error)?;
-                Ok(false)
-            }
+            Ok(Err(reason)) => Err(read_failure(&reason).unwrap_or_else(period_record_unread)),
+            Err(PaykitError::Refused(_)) => Ok(false),
             Err(error) => Err(error),
         }
     }
@@ -1414,25 +1406,39 @@ impl Paykit {
         period: &PeriodRef,
         payer: PeriodPayer,
         options: PayOptions,
-        authorize: Option<ExecutorAuthorizer<'_>>,
+        mut authorize: Option<ExecutorAuthorizer<'_>>,
         commit: Option<StagedCommit<'_>>,
     ) -> PayResult {
         let mut public_failures = Vec::new();
-        let plan = on_heap(|| {
-            self.plan_period_payment(
-                request,
-                period,
-                payer,
-                options,
-                authorize,
-                Reads::Writing,
-                &mut public_failures,
-            )
-        })
-        .await;
+        // Lives as long as the payment, which then doesn't look the payee up twice.
+        let mut _judging = None;
+        let plan = loop {
+            let planned = on_heap(|| {
+                self.plan_period_payment(
+                    request,
+                    period,
+                    payer,
+                    options.clone(),
+                    authorize.take(),
+                    Reads::Writing,
+                    &mut public_failures,
+                )
+            })
+            .await;
+            match planned {
+                Ok(Planned::Pay(plan)) => break Ok(plan),
+                Ok(Planned::JudgeFirst(judging)) => {
+                    _judging = Some(judging);
+                    if let Err(error) = on_heap(|| self.judge_before_payment()).await {
+                        break Err(error);
+                    }
+                }
+                Ok(Planned::Shown(_)) => break Err(PaykitError::corrupt()),
+                Err(error) => break Err(error),
+            }
+        };
         let outcome = match plan {
-            Ok(Planned::Pay(plan)) => on_heap(|| self.execute_with_commit(*plan, commit)).await,
-            Ok(Planned::Shown(_)) => Err(PaykitError::corrupt()),
+            Ok(plan) => on_heap(|| self.execute_with_commit(*plan, commit)).await,
             Err(error) => Err(error),
         };
         self.finish_pay_result(outcome, public_failures).await
@@ -1547,6 +1553,18 @@ impl Paykit {
             }
         }
         if !late && !self.deadline_passed(deadline) {
+            if !automatic && first_reads == Reads::Writing {
+                let judging = Box::pin(self.judges_first(
+                    &request.payee,
+                    own_endpoints,
+                    Some(&body.destination),
+                    &options,
+                ))
+                .await?;
+                if let Some(judging) = judging {
+                    return Ok(Planned::JudgeFirst(judging));
+                }
+            }
             Box::pin(self.look_ahead_payment(
                 &request.payee,
                 own_endpoints,

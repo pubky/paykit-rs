@@ -512,14 +512,26 @@ impl Paykit {
     /// keeps for the record (Paykit spec 8.1, 8.3). True as well for a cancellation that stops
     /// no payment of this identity, whatever becomes of it: a payer's, of a request this
     /// identity sent, or one from an app that can't cancel the request held (Paykit spec 3.4);
+    /// for an `allowance_end` at an app without `paykit_allowance`, which pays under none, or
+    /// of another proposal than the Allowance held has (Paykit wire 4.16);
     /// and for one past its 30 days of a request the payer's records don't hold, whose kept
     /// stop has gone as any does by then ([`Paykit::place_kept_cancellations`]).
     async fn keeps_stop_of(&mut self, stop: &StoredMessage) -> Result<bool> {
         if let Some(id) = crate::allowances::named_allowance(stop.body()) {
+            if !self.holds("paykit_allowance") {
+                return Ok(true);
+            }
             let target = crate::allowances::allowance_target(&stop.sender(), id);
             let record = self.app.record_key(&target)?;
-            return Ok(Box::pin(self.stopped_as(&record)).await?.is_some()
-                || Box::pin(self.allowance_stopped(&record)).await?);
+            if Box::pin(self.stopped_as(&record)).await?.is_some()
+                || Box::pin(self.allowance_stopped(&record)).await?
+            {
+                return Ok(true);
+            }
+            let held = Box::pin(self.held_allowance(&record)).await?;
+            return Ok(
+                held.is_some_and(|held| stop.message().refs.first() != Some(&held.proposal.hash()))
+            );
         }
         if !crate::requests::payee_cancels(stop) {
             return Ok(true);
@@ -1001,6 +1013,25 @@ impl Paykit {
         Ok((!earlier).then_some((at, kept)))
     }
 
+    /// Keep the stop of `stored`, whose entry `note` names, unless it is kept already.
+    async fn keep_stop_of_entry(
+        &mut self,
+        note: &StoredNote,
+        stored: &StoredMessage,
+    ) -> Result<()> {
+        let Some(entry) = self.app.parked_entry(note.stored_id).await? else {
+            return Ok(());
+        };
+        let position = pubky_dispatch_client::app::FeedPosition {
+            generation: entry.generation,
+            seq: entry.seq,
+        };
+        if let Some((held, kept)) = self.stop_to_keep(stored, position).await? {
+            self.local_put(&held, &kept).await?;
+        }
+        Ok(())
+    }
+
     /// What `stored`, a cancellation naming `request`, cancels here, as the receive step
     /// decides it (Paykit spec 3.3, 3.4): a cancellation that may be of either side is of the
     /// one whose record holds the request, the payer's first, and of both while neither does.
@@ -1363,7 +1394,12 @@ impl Paykit {
                         }
                         Placed::Done
                     }
-                    Some(Place::Stop) => Placed::Done,
+                    // Not kept with its note where the app's certificate then didn't let it
+                    // stop anything here: one renewed with a wider scope keeps it now.
+                    Some(Place::Stop) => {
+                        self.keep_stop_of_entry(&note, &stored).await?;
+                        Placed::Done
+                    }
                     Some(Place::Allowance) => {
                         Box::pin(self.place_allowance_note(
                             stored.clone(),
@@ -2405,11 +2441,9 @@ impl Paykit {
             |attempt| self.payment_obligation(attempt),
         );
         let journaled = self.journal_entry_on(&attempt_id, &obligation).await?;
-        let kept = self
-            .app
-            .claim_evidence(&obligation)
-            .await?
-            .map(|kept| kept.view);
+        let evidence = self.app.claim_evidence(&obligation).await?;
+        let gone = evidence.as_ref().is_some_and(|kept| kept.gone);
+        let kept = evidence.map(|kept| kept.view);
         if self.app.cert().has_permission(Permission::ClaimsWrite)
             && !receipt_repeats(&found, journaled.as_ref(), kept.as_ref(), &attempt_id)
         {
@@ -2423,7 +2457,7 @@ impl Paykit {
             // it asks for it, with no view kept, past the window or where the kept view can't
             // decide. A read the Dispatch refuses for good writes nothing on the claim.
             let service_time = self.service_time();
-            let mut view = failure_view(kept.clone(), None, service_time, &attempt_id);
+            let mut view = failure_view(kept.clone(), gone, None, service_time, &attempt_id);
             if matches!(view, FailureView::ReadDispatch) {
                 let read = self
                     .read_claim(&obligation)
@@ -2433,7 +2467,7 @@ impl Paykit {
                     Ok(read) => read,
                     Err(placed) => return Ok(placed),
                 };
-                view = failure_view(kept, Some(read), service_time, &attempt_id);
+                view = failure_view(kept, gone, Some(read), service_time, &attempt_id);
             }
             // The notice is raised at the service time the read verified, not before it.
             let service_time = self.service_time();

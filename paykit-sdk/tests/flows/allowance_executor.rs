@@ -13,6 +13,8 @@ mod resume;
 mod shown;
 mod sightings;
 
+pub(crate) use receive_read::settles;
+
 use paykit_lib::allowances::{AllowanceTerms, EntryOutcome, Ledger};
 use paykit_lib::records::AllowanceRecord;
 use paykit_sdk::{AllowanceRole, AllowanceStatus, AppScopes};
@@ -8664,7 +8666,7 @@ async fn proposal_across_a_move(establish: bool) {
     }
 }
 
-async fn assert_pays_under(
+pub(crate) async fn assert_pays_under(
     world: &World,
     shop: &mut paykit_sdk::Paykit,
     payer: &mut paykit_sdk::Paykit,
