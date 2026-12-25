@@ -3,10 +3,10 @@
 //! - **Answering** a `resend_request`, kept by the receive step with the cursor move and
 //!   answered by [`crate::Paykit::receive`]: the sender re-sends, from the messages it keeps (the
 //!   client keeps each for 30 days from its first acceptance, Dispatch spec 11), those the
-//!   request selects, of kinds the requesting app's certificate receives, and a payer's
-//!   replies only to an app that takes them under their label (Paykit spec 3.4). It re-sends
-//!   one message to one requester identity at most once an hour, and at most a daily number
-//!   of messages per requester identity.
+//!   request selects, of kinds its own certificate still sends and the requesting app's
+//!   receives, and a payer's replies only to an app that takes them under their label (Paykit
+//!   spec 3.3, 3.4). It re-sends one message to one requester identity at most once an hour,
+//!   and at most a daily number of messages per requester identity.
 //! - **Asking**: entries the app can't read, `missed` items and a provider loss queue
 //!   `resend_request`s, which [`crate::Paykit::receive`] sends; the client bounds their times
 //!   (Paykit spec 9, "What an app asks for"). The marks of messages dropped before they were
@@ -14,7 +14,7 @@
 //!   grant.
 
 use paykit_lib::bodies::ResendRequest;
-use paykit_lib::kinds::{holds_role, targets_app, Kind, Side, OPAQUE_MEMBERS};
+use paykit_lib::kinds::{check_sender_scopes, holds_role, targets_app, Kind, Side, OPAQUE_MEMBERS};
 use paykit_lib::scopes::verify_certificate;
 use pubky_dispatch_client::app::{Delivery, SENT_RETENTION_MS};
 use pubky_dispatch_core::enc::unb64_array;
@@ -496,7 +496,9 @@ impl Paykit {
             if !selected {
                 continue;
             }
-            if !self.requester_takes(&message, cert.scopes()).await? {
+            if !self.still_sends(&message).await?
+                || !self.requester_takes(&message, cert.scopes()).await?
+            {
                 continue;
             }
             if message.kind == Kind::AllowanceEnd.as_str()
@@ -528,6 +530,25 @@ impl Paykit {
             }
         }
         Ok(resent)
+    }
+
+    /// Whether this app's certificate still sends `message`, which it sent under an earlier
+    /// one: a renewal can take scopes away, `paykit_contacts` among them (Paykit spec 3.1,
+    /// 3.3). Every delivery is checked the same way (`PaykitProtocol::goes_now`), so a re-send
+    /// queued without this would wait in the outbox until its 30 days end, its message shown
+    /// as queued again although it was delivered.
+    async fn still_sends(&self, message: &Message) -> Result<bool> {
+        let scopes = self.app.cert().scopes();
+        if check_sender_scopes(message, scopes).is_err() {
+            return Ok(false);
+        }
+        if message.kind != Kind::PaymentRequestCancellation.as_str() {
+            return Ok(true);
+        }
+        let kept = self
+            .local_get::<KeptSide>(&key::side(&message.msg_id))
+            .await?;
+        Ok(crate::send_holds::sends_cancellation(kept.as_ref(), scopes))
     }
 
     /// Whether the requesting app takes `message` (Paykit wire 4.12): its kind is one its
