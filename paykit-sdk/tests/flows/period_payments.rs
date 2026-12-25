@@ -2889,8 +2889,13 @@ async fn test_period_payments_seller_stop_between_policy_reads_finishes_the_open
 }
 
 #[tokio::test]
-async fn test_period_payments_seller_stop_between_policy_reads_keeps_an_independent_mark() {
-    Box::pin(seller_stop_after_attempt(StopAt::PolicyReadMarked)).await;
+async fn test_period_payments_mark_before_the_policy_read_holds_and_after_it_is_too_late() {
+    // The seller's stop crosses the first handoff, but a `manual_only` mark another payer app
+    // sets with it holds the payment when the handoff's one read of the subscription shows
+    // it. Set right after that read, it is too late for this payment (Paykit spec 14,
+    // "Payment checks").
+    Box::pin(seller_stop_after_attempt(StopAt::PolicyMarkedBeforeRead)).await;
+    Box::pin(seller_stop_after_attempt(StopAt::PolicyMarkedAfterRead)).await;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2898,7 +2903,8 @@ enum StopAt {
     Manual,
     Policy,
     PolicyRead,
-    PolicyReadMarked,
+    PolicyMarkedBeforeRead,
+    PolicyMarkedAfterRead,
 }
 
 async fn seller_stop_after_attempt(stop_at: StopAt) {
@@ -2948,7 +2954,10 @@ async fn seller_stop_after_attempt(stop_at: StopAt) {
                         tablet.request(&request).await.unwrap().status,
                         RequestStatus::Cancelled
                     );
-                    if stop_at == StopAt::PolicyReadMarked {
+                    if matches!(
+                        stop_at,
+                        StopAt::PolicyMarkedBeforeRead | StopAt::PolicyMarkedAfterRead
+                    ) {
                         let natural =
                             natural_key::request_record(&request.payee, &request.request_hash);
                         let key = tablet.app().record_key(&natural_target(&natural)).unwrap();
@@ -2980,13 +2989,12 @@ async fn seller_stop_after_attempt(stop_at: StopAt) {
         "/records/{}",
         pubky_dispatch_core::enc::b64(&payer.app().record_key(&parent).unwrap())
     );
-    if matches!(stop_at, StopAt::PolicyRead | StopAt::PolicyReadMarked) {
-        base.on_stage("paying", move || {
-            let next = reads.clone();
-            reads.after_read("/allow", move || next.after_read(&path, cancel));
-        });
-    } else {
-        base.on_stage("paying", cancel);
+    match stop_at {
+        StopAt::PolicyRead | StopAt::PolicyMarkedAfterRead => {
+            base.on_stage("attempted", move || reads.after_read(&path, cancel));
+        }
+        StopAt::PolicyMarkedBeforeRead => base.on_stage("attempted", cancel),
+        StopAt::Manual | StopAt::Policy => base.on_stage("paying", cancel),
     }
     let paid = if stop_at == StopAt::Manual {
         by_user(&mut payer, &request, january(), PayOptions::default()).await
@@ -2994,7 +3002,7 @@ async fn seller_stop_after_attempt(stop_at: StopAt) {
         by_policy(&mut payer, &request, january()).await
     }
     .unwrap();
-    if stop_at == StopAt::PolicyReadMarked {
+    if stop_at == StopAt::PolicyMarkedBeforeRead {
         assert!(matches!(paid, PayOutcome::Pending { .. }), "{paid:?}");
         assert_eq!(w.rail.pay_calls(&paid.attempt_id()), 0);
         assert!(period_record(&w, &payer, &request, january())
@@ -3865,26 +3873,33 @@ async fn handoff_past_the_window(
 
 #[tokio::test]
 async fn test_period_payments_by_policy_window_ended_before_the_handoff_fails_the_attempt() {
-    // The hour's automatic window ends after its attempt is journaled, once before the
-    // `Paying` commit and once just after it: the attempt isn't handed off, it is written
-    // `failed`, and the user pays the hour by hand (Paykit spec 8.2).
-    for stage in ["attempted", "paying"] {
-        let (w, mut wallet, request, outcome) = Box::pin(handoff_past_the_window(stage)).await;
-        let refused = outcome.unwrap_err();
-        assert!(
-            matches!(refusal(&refused), Refusal::AttemptFailed(why)
-                if matches!(*why, Refusal::NotAutomatic(_))),
-            "{stage}: {refused:?}"
-        );
-        assert!(w.rail.all_executions().is_empty(), "{stage}");
-        let outcome = by_user(&mut wallet, &request, first_hour(), PayOptions::default())
-            .await
-            .unwrap();
-        assert!(
-            matches!(outcome, PayOutcome::Paid { .. }),
-            "{stage}: {outcome:?}"
-        );
-    }
+    // The hour's automatic window ends after its attempt is journaled and before the reads its
+    // handoff goes by, which show it: the attempt isn't handed off, it is written `failed`, and
+    // the user pays the hour by hand (Paykit spec 8.2).
+    let (w, mut wallet, request, outcome) = Box::pin(handoff_past_the_window("attempted")).await;
+    let refused = outcome.unwrap_err();
+    assert!(
+        matches!(refusal(&refused), Refusal::AttemptFailed(why)
+            if matches!(*why, Refusal::NotAutomatic(_))),
+        "{refused:?}"
+    );
+    assert!(w.rail.all_executions().is_empty());
+    let outcome = by_user(&mut wallet, &request, first_hour(), PayOptions::default())
+        .await
+        .unwrap();
+    assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
+}
+
+#[tokio::test]
+async fn test_period_payments_by_policy_window_is_judged_on_verified_service_time() {
+    // Only the device clock passes the window's end, while `Paying` is journaled. The window is
+    // judged again right before the handoff, but "on the highest service time it has verified"
+    // (Paykit spec 8.2), which no answer moved since the reads: the hour is paid, once.
+    let (w, _, _, outcome) = Box::pin(handoff_past_the_window("paying")).await;
+    let paid = outcome.unwrap();
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+    assert_eq!(w.rail.pay_calls(&paid.attempt_id()), 1);
+    assert_eq!(w.rail.all_executions().len(), 1);
 }
 
 #[tokio::test]
@@ -3919,7 +3934,8 @@ async fn test_period_payments_by_policy_repeat_completes_past_the_window() {
 async fn test_period_payments_by_policy_reads_the_deny_list_fresh() {
     // Bob is blocked by another own app after the wallet read the lists: the user's payment
     // judges the copy read less than 10 minutes ago, the payment by policy reads the list
-    // again and pays nothing (Paykit spec 8.1).
+    // again before its handoff and pays nothing (Paykit spec 8.1; 14, "Payment checks"). Its
+    // attempt ends at the next resume, and the month is paid once bob is unblocked.
     let w = World::new();
     let mut shop = w.shop().await;
     let mut wallet = w
@@ -3945,6 +3961,15 @@ async fn test_period_payments_by_policy_reads_the_deny_list_fresh() {
         .await;
     let (request, _) = subscribed(&w, &mut shop, &mut wallet).await;
     manager.block(&w.bob_id()).await.unwrap();
+    let held = by_policy(&mut wallet, &request, january()).await.unwrap();
+    assert!(matches!(held, PayOutcome::Pending { .. }), "{held:?}");
+    let payment = wallet.payments().await.unwrap().remove(0);
+    assert_eq!(payment.stage, paykit_sdk::Stage::Attempted);
+    let ended = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(ended.as_slice(), [PayOutcome::Failed { attempt_id, .. }] if *attempt_id == held.attempt_id()),
+        "{ended:?}"
+    );
     let refused = by_policy(&mut wallet, &request, january())
         .await
         .unwrap_err();
@@ -3952,10 +3977,12 @@ async fn test_period_payments_by_policy_reads_the_deny_list_fresh() {
         matches!(refusal(&refused), Refusal::Blocked { .. }),
         "{refused:?}"
     );
-    assert!(w.rail.all_executions().is_empty());
+    assert!(w.rail.all_pay_calls().is_empty());
     manager.unblock(&w.bob_id()).await.unwrap();
+    wallet.receive(None).await.unwrap();
     let outcome = by_policy(&mut wallet, &request, january()).await.unwrap();
     assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
+    assert_eq!(w.rail.all_executions().len(), 1);
 }
 
 #[tokio::test]
