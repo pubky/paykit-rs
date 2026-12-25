@@ -418,7 +418,8 @@ After `quota_exceeded`, a full limit at the Dispatch, the answer is kept too and
 things end that, and leave the request to the user as above: a payment of the request
 attempted since by any of the user's wallets, and the loss of the identity's provider, after
 which the wallet can't tell whether there was one. Then the user answers again. An answer the
-user gives meanwhile takes the kept one's place.
+user gives meanwhile takes the kept one's place. A request that was `manual_only` before the
+user answered is no different.
 
 An answer can come after the wallet's own automatic step. A payment under an Allowance that
 wasn't handed off yet, such as a staged one, ends `failed`: the call's error is

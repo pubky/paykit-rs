@@ -38,6 +38,17 @@ impl Setup {
             .count()
     }
 
+    /// The phone marks the request to be paid only by hand, as one that came back after its
+    /// payee was unblocked is, and the wallet reads it.
+    async fn left_to_the_user_before(&mut self) {
+        let mut record = request_record(&self.w, &self.phone, &self.request).await;
+        record.manual_only = true;
+        let natural = natural_key::request_record(&self.request.payee, &self.request.request_hash);
+        write_payer_record(&mut self.phone, &natural, &record).await;
+        self.receive().await;
+        assert!(self.record().await.manual_only);
+    }
+
     async fn record(&self) -> ActivityRecord {
         request_record(&self.w, &self.wallet, &self.request).await
     }
@@ -100,6 +111,107 @@ async fn test_answer_refused_for_a_full_limit_is_recorded_once_there_is_room() {
                 s.receive().await;
                 assert_eq!(s.batches(), sent + 1, "{case}");
                 s.only_by_hand(&case).await;
+                s.receive().await;
+                s.is_recorded(stop, &case).await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_answer_refused_for_a_full_limit_goes_over_a_request_already_left_to_the_user() {
+    // The record held `manual_only` before the user answered, so the mark says nothing of the
+    // answer: it is recorded and sent once there is room, as any other.
+    for (stop, recurring) in [
+        (Stop::Rejection, false),
+        (Stop::Cancellation, false),
+        (Stop::Rejection, true),
+    ] {
+        for kept_first in [false, true] {
+            let case = format!("{stop:?}, recurring: {recurring}, kept first: {kept_first}");
+            let mut s = Setup::with(recurring).await;
+            s.left_to_the_user_before().await;
+            if kept_first {
+                stop.kept(&mut s).await;
+                s.refuses(ErrorCode::QuotaExceeded);
+                s.refuses(ErrorCode::QuotaExceeded);
+                s.receive().await;
+            } else {
+                s.refused_full(stop).await;
+            }
+            assert_eq!(s.kept_answers().await, 1, "{case}");
+            s.receive().await;
+            s.is_recorded(stop, &case).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_answer_whose_later_write_is_refused_otherwise_is_a_stop_alone() {
+    // A full limit refused it, and its next write gets no answer and is refused for good
+    // afterwards: that ends the tries. A refusal of the record as it was then doesn't.
+    for stop in Stop::BOTH {
+        for (code, ends) in [
+            (ErrorCode::PermissionMissing, true),
+            (ErrorCode::Conflict, false),
+            (ErrorCode::QuotaExceeded, false),
+        ] {
+            let case = format!("{stop:?}, {code}");
+            let mut s = Setup::new().await;
+            s.refused_full(stop).await;
+            s.unanswered(0);
+            s.receive().await;
+            s.only_by_hand(&case).await;
+            s.refuses(code);
+            s.wallet.flush().await.unwrap();
+            if !ends {
+                s.receive().await;
+                s.is_recorded(stop, &case).await;
+                continue;
+            }
+            let sent = s.batches();
+            for _ in 0..2 {
+                s.receive().await;
+                s.only_by_hand(&case).await;
+            }
+            assert_eq!(s.batches(), sent, "{case}: it is still written again");
+            stop.send(&mut s).await.unwrap();
+            s.is_recorded(stop, &case).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_answer_restored_is_written_again_only_if_the_wallet_knew_it_refused_for_a_full_limit()
+{
+    // The backup is made while the client keeps the answer's batch, or after a receive that
+    // noted the full limit. A restore carries no batch, nor what became of one: in the first
+    // case the request stays open and paid only by hand, until its user answers again.
+    for stop in Stop::BOTH {
+        for noted in [false, true] {
+            for in_place in [false, true] {
+                let case = format!("{stop:?}, noted: {noted}, in place: {in_place}");
+                let mut s = Setup::new().await;
+                stop.kept(&mut s).await;
+                if noted {
+                    s.refuses(ErrorCode::QuotaExceeded);
+                    s.refuses(ErrorCode::QuotaExceeded);
+                    s.receive().await;
+                }
+                let backup = s.wallet.backup().await.unwrap();
+                s = s.restore(in_place, &backup).await;
+                assert!(s.pay_automatically().await.is_err(), "{case}");
+                if !noted {
+                    for _ in 0..2 {
+                        s.receive().await;
+                        let view = s.wallet.request(&s.request).await.unwrap();
+                        assert_eq!(view.status, RequestStatus::Open, "{case}");
+                        assert!(view.manual_only, "{case}");
+                        assert_eq!(s.kept_answers().await, 1, "{case}");
+                        assert!(s.pay_automatically().await.is_err(), "{case}");
+                    }
+                    stop.send(&mut s).await.unwrap();
+                }
                 s.receive().await;
                 s.is_recorded(stop, &case).await;
             }
@@ -177,14 +289,19 @@ async fn test_answer_refused_for_a_full_limit_is_not_recorded_over_a_later_attem
     // by hand leaves the request to the user on every own app, so it settles the answer.
     // After an automatic one the answer stays as a stop.
     for stop in Stop::BOTH {
-        for attempt in [
-            Attempt::ByHandHere,
-            Attempt::ByHandElsewhere,
-            Attempt::AutomaticElsewhere,
+        for (attempt, by_hand_before) in [
+            (Attempt::ByHandHere, false),
+            (Attempt::ByHandHere, true),
+            (Attempt::ByHandElsewhere, false),
+            (Attempt::ByHandElsewhere, true),
+            (Attempt::AutomaticElsewhere, false),
         ] {
-            let case = format!("{stop:?}, {attempt:?}");
+            let case = format!("{stop:?}, {attempt:?}, by hand before: {by_hand_before}");
             let automatic = attempt == Attempt::AutomaticElsewhere;
             let mut s = Setup::new().await;
+            if by_hand_before {
+                s.left_to_the_user_before().await;
+            }
             if automatic {
                 // The executor is the other app here.
                 std::mem::swap(&mut s.wallet, &mut s.phone);
