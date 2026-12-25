@@ -21,6 +21,7 @@ use pubky_dispatch_client::store::{
 };
 use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_core::claims::Outcome;
+use pubky_dispatch_core::enc::b64;
 use pubky_dispatch_core::ops::{Condition, SignedOp};
 use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
 use serde_json::json;
@@ -566,7 +567,7 @@ async fn test_allowance_after_loss_divergent_ledger_waits_for_its_user() {
 #[tokio::test]
 async fn test_allowance_seen_divergent_at_the_handoff_stays_paused_once_its_view_clears() {
     // The read before the handoff shows the Allowance's record divergent, or the app holds its
-    // ledger's so by then. The payment is held, and a newer view doesn't end the pause: its
+    // ledger's so once that read is answered. The payment is held, and a newer view doesn't end the pause: its
     // user confirms the record first (Paykit spec 6, Divergent records; 8.3).
     for of_ledger in [false, true] {
         let stages = Arc::new(StageStore::default());
@@ -584,17 +585,19 @@ async fn test_allowance_seen_divergent_at_the_handoff_stays_paused_once_its_view
         let reads = Arc::new(ReadHook::new(Arc::clone(&w.router)));
         let loaded = w.load_with_transport(&w.alice, disk.clone(), app_id, reads.clone());
         let mut payer = Box::pin(loaded).await;
-        // The attempt's own check ends with the read of its claim: what is written after that
-        // is first seen by the read before the handoff.
+        // Nothing is read between the attempt's batch and the reads before the handoff, the
+        // Allowance's first: what is written by then is first seen there.
         let (dispatch, held_on, armed) = (w.alice.dispatch().clone(), disk.clone(), reads.clone());
+        let allowance = format!("/records/{}", b64(&key));
         stages.on_stage("attempted", move || {
-            armed.after_read("/claims/", move || {
+            if !of_ledger {
+                dispatch
+                    .make_divergent([0x5a; 16], record, [1; 32])
+                    .unwrap();
+            }
+            armed.after_read(&allowance, move || {
                 if of_ledger {
                     crate::divergent::set_divergent_for(&held_on, &app_id, &record, true);
-                } else {
-                    dispatch
-                        .make_divergent([0x5a; 16], record, [1; 32])
-                        .unwrap();
                 }
             });
         });

@@ -1024,7 +1024,7 @@ impl Paykit {
     }
 
     /// The Allowance and the ledger as this app holds them, with no request; `None` where it
-    /// doesn't hold both.
+    /// doesn't hold both, or the service reported one gone since.
     async fn held_base(
         &self,
         allowance: &RecordTarget,
@@ -1032,6 +1032,9 @@ impl Paykit {
     ) -> Result<Option<(SharedRecord, SharedRecord)>> {
         let allowance = self.app.record_key(allowance)?;
         let ledger = self.app.record_key(ledger)?;
+        if self.record_gone(&allowance).await? || self.record_gone(&ledger).await? {
+            return Ok(None);
+        }
         Ok(self
             .app
             .shared_record(&allowance)

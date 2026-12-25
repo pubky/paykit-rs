@@ -188,6 +188,25 @@ async fn test_allowance_receive_copies_a_late_done_the_kept_claim_shows() {
 }
 
 #[tokio::test]
+async fn test_allowance_receive_reads_again_after_a_conflict_over_an_outcome() {
+    // The batch that copies the outcome is refused as a conflict: the receive writes nothing
+    // over the ledger, and the next one reads it from the service and copies the outcome, once.
+    let (world, mut payer, _shop, key, id, obligation) = Box::pin(one_failed()).await;
+    Box::pin(settles(&mut payer, obligation, id)).await;
+    world.alice.dispatch().fail_next(Fault::Error {
+        path: "/ops".into(),
+        code: pubky_dispatch_core::http::ErrorCode::Conflict,
+        current: serde_json::Value::Null,
+    });
+    Box::pin(payer.receive(None)).await.unwrap();
+    assert_eq!(outcome_of(&payer, &id).await, Some(EntryOutcome::Failed));
+    assert!(read_in_a_receive(&world, &mut payer).await > 0);
+    assert_eq!(outcome_of(&payer, &id).await, Some(EntryOutcome::Done));
+    assert_eq!(lifetime(&mut payer, &key).await, "60");
+    assert_eq!(read_in_a_receive(&world, &mut payer).await, 0);
+}
+
+#[tokio::test]
 async fn test_allowance_receive_reads_a_compacted_failure_only_once_its_claim_changed() {
     // As above for a failure the ledger moved out of its entries.
     paykit_sdk::with_early_ledger_compaction(Box::pin(compacted_failure_settled())).await;

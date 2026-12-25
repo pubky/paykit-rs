@@ -116,7 +116,7 @@ async fn test_allowance_outcome_on_a_ledger_changed_since_is_read_again() {
 
 #[tokio::test]
 async fn test_allowance_outcome_batch_sent_again_counts_once() {
-    // The answer of the outcome's batch is lost, whether it was applied or never arrived: the
+    // Guards that a lost answer never adds a second outcome: applied or never arrived, the
     // same batch goes again, and the payment is counted once.
     for applied in [true, false] {
         let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
@@ -148,6 +148,45 @@ async fn test_allowance_outcome_batch_sent_again_counts_once() {
         world.clock.advance_ms(60_001);
         Box::pin(assert_pays_under(&world, &mut shop, &mut payer, &key, "1")).await;
         assert_eq!(lifetime(&mut payer, &key).await, "8", "applied: {applied}");
+    }
+}
+
+#[tokio::test]
+async fn test_allowance_resume_writes_every_outcome_on_the_ledger_held() {
+    // A resume that finishes several attempts writes each outcome on the ledger the one
+    // before left held: it reads the ledger as often for three attempts as for one.
+    for paid in [true, false] {
+        let mut counts = Vec::new();
+        for attempts in [1, 3] {
+            let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+            world.rail.set_history_payer(payer.identity());
+            let mut open = Vec::new();
+            for _ in 0..attempts {
+                let opened = open_attempt(&world, &mut payer, &mut shop, &key, "5");
+                open.push(Box::pin(opened).await.0);
+                world.clock.advance_ms(60_001);
+            }
+            for attempt in &open {
+                world.rail.settle(attempt, paid);
+            }
+            let ledger = ledger_key(&payer).await;
+            let from = world.router.log().len();
+            Box::pin(payer.resume_payments()).await.unwrap();
+            let sent = since(&world, from);
+            assert_eq!(batches(&world, &sent), attempts, "{paid}: {sent:#?}");
+            counts.push(reads(&sent, &ledger));
+            let outcome = if paid {
+                EntryOutcome::Done
+            } else {
+                EntryOutcome::Failed
+            };
+            for attempt in &open {
+                assert_eq!(outcome_of(&payer, attempt).await, Some(outcome), "{paid}");
+            }
+            let spent = if paid { 5 * attempts } else { 0 };
+            assert_eq!(lifetime(&mut payer, &key).await, spent.to_string());
+        }
+        assert_eq!(counts[0], counts[1], "paid: {paid}");
     }
 }
 
