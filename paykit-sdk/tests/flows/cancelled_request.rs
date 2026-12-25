@@ -15,9 +15,11 @@ use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::StateStore;
 use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_core::enc::b64;
+use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::records::AppCert;
 use serde_json::{json, Value};
 
+use crate::certificate::Recording;
 use crate::common::{
     draft, inject_raw_value, refuse_writes, request_from, store, FailingRecordReads, FinishRestore,
     World, ALICE_ORIGIN, HOUR_MS,
@@ -876,9 +878,114 @@ async fn test_cancelled_request_goes_again_for_a_proof_placed_later() {
     }
 }
 
-/// Bob's shop with `scopes`, which read alice's proof of January and whose store then failed
-/// before the lost cancellation went again: it is still owed. Returns the shop, the
-/// subscription and the shop's record of it.
+#[tokio::test]
+async fn test_cancelled_request_goes_again_once_for_a_reply_that_waits() {
+    // Alice's proof waits over several receives, since the shop's writes of it are refused:
+    // from its first read, or once the shop's record of the request reads. It counts when it
+    // is placed, once, also when the answer to that write is lost: nothing goes before, and
+    // one cancellation after, though her service refuses it for good (Paykit spec 8.1,
+    // "Messages that cross").
+    for (unread, lost) in [(false, false), (false, true), (true, false), (true, true)] {
+        let w = World::new();
+        let mut wallet = blocking_wallet(&w).await;
+        let seen = Arc::new(NoSeenMarks::default());
+        let written = Arc::new(Recording::default());
+        let kept_by: Arc<dyn StateStore> = if unread {
+            seen.clone()
+        } else {
+            written.clone()
+        };
+        let mut shop = seller(&w, "shop", kept_by).await;
+        let mut till = seller(&w, "till", store()).await;
+        let (request, sale) = lost_cancellation(&w, &mut shop, &mut wallet).await;
+        till.receive(None).await.unwrap();
+        // Whatever else the shop's app owes its service goes first.
+        shop.receive(None).await.unwrap();
+        let family = if unread { "pr/" } else { "se/" };
+        if unread {
+            let held = till.app().shared_record(&sale).await.unwrap().unwrap();
+            let value = held.content.value().unwrap().to_vec();
+            let target = payee_request_at(&request);
+            seen.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+            inject_raw_value(&w.bob, "till", &mut till, &target, b"{}").await;
+            paid_unread(&w, &shop, &request, january()).await;
+            shop.receive(None).await.unwrap();
+            assert_eq!(kept(&shop, family).await.len(), 1);
+            till.receive(None).await.unwrap();
+            inject_raw_value(&w.bob, "till", &mut till, &target, &value).await;
+        } else {
+            paid_unread(&w, &shop, &request, january()).await;
+            // The step's own write is refused too.
+            refuse_writes(&w.bob, 1);
+        }
+        let from = w.router.log().len();
+        let sent = || {
+            let to_alice = |line: &&String| line.contains(ALICE_ORIGIN) && line.contains("/inbox");
+            w.router.log()[from..].iter().filter(to_alice).count()
+        };
+        written.keys.lock().unwrap().clear();
+        for _ in 0..3 {
+            refuse_writes(&w.bob, 1);
+            shop.receive(None).await.unwrap();
+            assert_eq!(kept(&shop, family).await.len(), 1, "{unread}");
+        }
+        let marked = |key: &String| key.contains("cg/");
+        assert!(!written.keys.lock().unwrap().iter().any(marked));
+        assert_eq!(sent(), 0, "{unread}");
+
+        for _ in 0..3 {
+            w.alice.dispatch().fail_next(Fault::Error {
+                path: "/inbox".into(),
+                code: ErrorCode::PermissionMissing,
+                current: Value::Null,
+            });
+        }
+        if lost {
+            let path = "/ops".into();
+            w.bob.dispatch().fail_next(Fault::LoseAnswer { path });
+            assert!(shop.receive(None).await.is_err());
+            w.clock.advance_ms(HOUR_MS);
+        }
+        for _ in 0..3 {
+            shop.receive(None).await.unwrap();
+        }
+        assert!(kept(&shop, family).await.is_empty(), "{unread} {lost}");
+        assert_eq!(
+            (sent(), to_go_again(&shop).await),
+            (1, 0),
+            "{unread} {lost}"
+        );
+        assert!(shop.payee_activity().await.unwrap()[0].periods[0].paid);
+    }
+}
+
+#[tokio::test]
+async fn test_cancelled_request_doesnt_go_again_for_a_proof_kept_for_its_details() {
+    // Alice's proof names period details the shop doesn't hold, so it is kept until they
+    // come, and counts only then. Her next proof, which names none, counts at once.
+    let w = World::new();
+    let mut wallet = blocking_wallet(&w).await;
+    let mut shop = w.shop().await;
+    let (request, _) = lost_cancellation(&w, &mut shop, &mut wallet).await;
+    let body = period_proof(&w, shop.app_id(), january()).await;
+    let refs = vec![request.request_hash, [5; 32]];
+    let kind = "paykit.payment_proof";
+    let shops = [shop.app_id()];
+    w.inject(&w.alice, "wallet", &w.bob, &shops, kind, refs, body);
+    let before = from_bob(&w);
+    for _ in 0..2 {
+        shop.receive(None).await.unwrap();
+        assert_eq!(kept(&shop, "pr/").await.len(), 1);
+    }
+    assert_eq!(from_bob(&w), before);
+    paid_unread(&w, &shop, &request, february()).await;
+    shop.receive(None).await.unwrap();
+    assert_eq!(from_bob(&w), before + 1);
+}
+
+/// Bob's shop, which read alice's proof of January and whose store then failed before the lost
+/// cancellation went again: it is still owed. Returns the shop, the subscription and the
+/// shop's record of it.
 async fn owing_again(w: &World, wallet: &mut Paykit) -> (Paykit, RequestRef, [u8; 32]) {
     let base = Arc::new(FailingRecordReads::default());
     let kept = Arc::clone(&base) as Arc<dyn StateStore>;

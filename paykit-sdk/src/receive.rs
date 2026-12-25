@@ -1970,12 +1970,6 @@ fn payer_reply(
                     "Paykit spec 8.1: a reply from someone other than the request's payer".into(),
                 ));
             }
-            if shows_cancellation_missed(&own, &cx.app_id(), &bound, stored) {
-                let again =
-                    key::cancellation_again(&cx.record_key(&request_target.record_target())?);
-                let row = CancellationAgain::owed_beside(state::cx_get(cx, &again)?);
-                keep_local(cx, local(&again, &row)?);
-            }
             // A request can be paid from this app's list too (Paykit spec 8.4). As for a
             // payment without a request, only a sender admitted now gives evidence.
             if let Body::PaymentProof(proof) = stored.body() {
@@ -2010,6 +2004,13 @@ fn payer_reply(
                     keep_reply(cx, &request_target, stored, position)?;
                     return Ok(true);
                 }
+            }
+            // One kept above to be placed later counts then ([`Paykit::count_later_reply`]).
+            if shows_cancellation_missed(&own, &cx.app_id(), &bound, stored) {
+                let again =
+                    key::cancellation_again(&cx.record_key(&request_target.record_target())?);
+                let row = CancellationAgain::owed_beside(state::cx_get(cx, &again)?);
+                keep_local(cx, local(&again, &row)?);
             }
             // A period record is of the request record's side, whose hold was judged above,
             // and `place` holds the entry while its value waits for its key.
@@ -4381,9 +4382,10 @@ impl Paykit {
                         .await?
                     {
                         PeriodPlace::Record { into, creates } => {
-                            Box::pin(self.note_kept_reply(&reply)).await?;
+                            Box::pin(self.note_kept_proof(&reply)).await?;
                             let mut tx = Tx::default();
                             tx.delete(&kept_key);
+                            self.count_later_reply(&reply, &mut tx).await?;
                             // The write goes on the heap, as `receive`'s steps do: it nests
                             // deep.
                             Box::pin(self.place_note(

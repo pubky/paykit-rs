@@ -2740,29 +2740,33 @@ impl Paykit {
         Ok(!matches!(delivery, None | Some(Delivery::Failed { .. })))
     }
 
-    /// What a payer's reply kept until now tells beside its own record, told once it is placed
-    /// as the receive step tells it at the first read, for a stored entry and a reply kept
-    /// before its record alike: which list version its payer held
-    /// ([`Paykit::note_kept_proof`]), and that the payer may not have this app's cancellation
-    /// ([`crate::receive::shows_cancellation_missed`]).
-    pub(crate) async fn note_kept_reply(&mut self, stored: &StoredMessage) -> Result<()> {
-        Box::pin(self.note_kept_proof(stored)).await?;
+    /// Mark in `tx`, the commit that places `stored`, a payer's reply stored or kept until
+    /// now, that the payer may not have this app's cancellation, where the reply shows it
+    /// ([`crate::receive::shows_cancellation_missed`]), as the receive step does for one it
+    /// places itself. So each reply counts once, when it is placed, however often a write of
+    /// it failed before. Returns whether it counts.
+    pub(crate) async fn count_later_reply(
+        &self,
+        stored: &StoredMessage,
+        tx: &mut Tx,
+    ) -> Result<bool> {
         let (Body::PaymentRequestAcceptance(_) | Body::PaymentProof(_), Some(request)) =
             (stored.body(), stored.message().refs.first())
         else {
-            return Ok(());
+            return Ok(false);
         };
         let own = self.identity();
         let target = crate::receive::kept_request_target(&own, stored, request);
         let Some(bound) = self.held_activity(&target).await? else {
-            return Ok(());
+            return Ok(false);
         };
-        if crate::receive::shows_cancellation_missed(&own, &self.app_id(), &bound, stored) {
-            let at = key::cancellation_again(&self.activity_key(&target)?);
-            let row = CancellationAgain::owed_beside(self.local_get(&at).await?);
-            self.local_put(&at, &row).await?;
+        if !crate::receive::shows_cancellation_missed(&own, &self.app_id(), &bound, stored) {
+            return Ok(false);
         }
-        Ok(())
+        let at = key::cancellation_again(&self.activity_key(&target)?);
+        let row = CancellationAgain::owed_beside(self.local_get(&at).await?);
+        tx.put(&at, &row)?;
+        Ok(true)
     }
 
     /// The cancellation this app recorded in `bound`, the payee's record at `target`, signed
