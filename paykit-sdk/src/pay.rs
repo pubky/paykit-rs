@@ -12806,15 +12806,17 @@ impl Paykit {
 
     /// Checks 5 and 6 of [`Paykit::pay_gate`], on the own `identity.json` held.
     fn own_identity_authorizes(&self, entry: &JournalEntry) -> std::result::Result<(), Held> {
+        // Check 6 first: an attempt of another generation or service is left alone whatever
+        // became of the certificate.
+        self.attempt_served_here(entry)
+            .map_err(|why| Held::NoWrite(Refusal::NotCurrent(why)))?;
         self.own_certificate_current().map_err(|refusal| {
             if self.app_removed() {
                 Held::NoWrite(refusal)
             } else {
                 Held::Check(refusal)
             }
-        })?;
-        self.attempt_served_here(entry)
-            .map_err(|why| Held::NoWrite(Refusal::NotCurrent(why)))
+        })
     }
 
     /// Check 6 of [`Paykit::pay_gate`], on the own `identity.json` held.
@@ -15237,13 +15239,12 @@ mod judged_plan_tests {
         assert_eq!(stage, Stage::Finished);
     }
 
-    #[tokio::test]
-    async fn test_pay_period_certificate_closed_at_the_last_check_fails_the_attempt() {
-        // A renewal Paykit refuses closes the certificate the wallet holds, read once `Paying`
-        // is journaled: the method isn't called, and the attempt is written `failed` (Paykit
-        // spec 4, 7.2 step 1; Dispatch spec 3.2).
+    /// The payment whose wallet reads, once `Paying` is journaled, a renewal Paykit refuses
+    /// that closes the certificate it holds (Dispatch spec 3.2), with the identity `moved` to
+    /// the next generation or not.
+    async fn closed_while_paying(moved: bool) -> Paying {
         use pubky_dispatch_client::testing::{issue_cert, AppSpec};
-        use pubky_dispatch_core::records::{ListedApp, RenewedCert};
+        use pubky_dispatch_core::records::{Inbox, ListedApp, RenewedCert, ServiceKeyEntry};
         let mut p = Box::pin(Paying::new()).await;
         assert_eq!(p.fence().await, FinalCheck::Pay);
         let (alice, now) = (&p.r.w.alice, p.r.w.clock.now_ms());
@@ -15268,11 +15269,27 @@ mod judged_plan_tests {
                 cert: held,
                 until: Some(now + CLOCK_TOLERANCE_MS),
             });
+            if moved {
+                body.service_keys.push(ServiceKeyEntry {
+                    generation: body.generation,
+                    key: body.inbox.service_key,
+                });
+                body.generation += 1;
+                let service = alice.dispatch().change_key_into([74; 32]);
+                body.inbox = Inbox::new(alice.origin(), service.service_key());
+            }
         };
-        alice.next_doc(closing).unwrap();
+        alice.sign_next(closing).unwrap();
         p.r.wallet.app.refresh_identity().await.unwrap();
         assert_eq!(p.r.wallet.app.cert().hash(), held);
+        p
+    }
 
+    #[tokio::test]
+    async fn test_pay_period_certificate_closed_at_the_last_check_fails_the_attempt() {
+        // The method isn't called, and the attempt is written `failed` (Paykit spec 4, 7.2
+        // step 1).
+        let mut p = Box::pin(closed_while_paying(false)).await;
         let stopped = p.fence().await;
         assert!(
             matches!(stopped, FinalCheck::Refused(Refusal::NotCurrent(_))),
@@ -15285,6 +15302,25 @@ mod judged_plan_tests {
             "{ended:?}"
         );
         assert_eq!(stage, Stage::Finished);
+    }
+
+    #[tokio::test]
+    async fn test_pay_period_certificate_closed_as_the_identity_moved_leaves_the_attempt() {
+        // The attempt is of the earlier generation, so nothing is written over it, whatever
+        // became of the certificate (Paykit spec 4; Dispatch spec 12.5).
+        let mut p = Box::pin(closed_while_paying(true)).await;
+        assert!(matches!(
+            p.r.wallet.own_identity_authorizes(&p.entry),
+            Err(Held::NoWrite(Refusal::NotCurrent(_)))
+        ));
+        let stopped = p.fence().await;
+        assert_eq!(stopped, FinalCheck::Hold);
+        let (ended, stage) = p.end(stopped).await;
+        assert!(
+            !matches!(&ended, Err(PaykitError::Refused(Refusal::AttemptFailed(_)))),
+            "{ended:?}"
+        );
+        assert_ne!(stage, Stage::Finished);
     }
 
     #[tokio::test]
