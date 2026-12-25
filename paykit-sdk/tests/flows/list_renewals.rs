@@ -897,6 +897,44 @@ async fn test_list_answer_replaces_no_accepted_list_after_a_failed_repeat() {
     }
 }
 
+/// A backup misses the repeats sent after it. So the restored app sends no list again in its
+/// first hour (Paykit spec 8.4, "Answering a list request").
+#[tokio::test]
+async fn test_list_answer_repeats_nothing_in_the_hour_after_a_restore() {
+    let w = World::new();
+    let mut buyer = w.wallet("wallet").await;
+    let payer = buyer.identity();
+    let mut shop = w.shop().await;
+    let publisher = shop.app_id();
+    shop.app_mut().invite(&payer).await.unwrap();
+    shop.publish_list_to(payer, offered("lno1first"))
+        .await
+        .unwrap();
+    let backup = shop.backup().await.unwrap();
+    drop(shop);
+    let mut shop = Paykit::restore(
+        w.env(&w.bob, store()),
+        PaykitConfig::default(),
+        &backup,
+        w.rail.clone(),
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        receive_and_send(&mut shop).await;
+    }
+    shop.publish_list_to(payer, offered("lno1again"))
+        .await
+        .unwrap();
+    for (elapsed, repeats) in [(1, 0), (HOUR_MS, 1)] {
+        w.clock.advance_ms(elapsed);
+        request_list(&mut buyer, &mut shop, publisher, Some(version(1))).await;
+        let newest = published(&shop, &buyer).await.pop().unwrap();
+        assert_eq!((newest.version, newest.repeats), (version(3), repeats));
+    }
+}
+
 /// The version before the newest went again, and the newest was given up before it left the app.
 /// What is known of that repeat says nothing of the newest: it stays undelivered, so it is
 /// renewed without the user (Paykit spec 8.4, "Publishing"; 9).
