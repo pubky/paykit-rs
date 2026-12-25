@@ -42,6 +42,7 @@
 //! | `side/<msg_id>` | the side a cancellation is sent from, kept with the batch that queues it | |
 //! | `ex/<msg_id>` | why an acceptance this app sent may go while sends to its payee are held: a payment handed off, or the user's confirmation of that blocked subscription, bound to its payee and request; kept before or with the batch that queues it (`send_holds.rs`) | |
 //! | `qs/<msg_id>` | a held message this app queued (a rejection or payer's cancellation, a payment request, period details, a list request or a subscription acceptance): its kind, counterparty, request, signed hash, `created_at` and the activity record that holds it, written in the commit that queues it, so the receive step ends its outbox copy past 30 days, telling the host as its request record decides, with that decision; gone once neither the outbox nor a report of its end the host hasn't acknowledged names it (`send_holds.rs`); restored whole, since a restored outbox can hold the copy and a restored client an unacknowledged report of its end | |
+//! | `cg/<record key>` | a mark: a payer's proof or acceptance came for this request, which this app cancelled, so the cancellation goes again if the payer may not have it; written with the cursor move, gone at the end of that receive or the next (`requests.rs`, Paykit spec 8.1); restored | |
 //! | `cr/<request hash>` | a mark: this request of the identity's is cancelled, so no first delivery of it or of its period details goes, and the host is told of none; written in the commit that takes the cancelled record, whichever own app cancelled it and whatever waits then, and gone once no `qs/` entry names the request and no kept batch can still queue a message of it (`send_holds.rs`, Paykit spec 8.1); restored | |
 //! | `ar/<payee>/<app_id>` | a payee app's records that took part in its comparison, for its public endpoints | |
 //! | `ct` | the acceptance time of the last Paykit entry the receive step passed | |
@@ -549,18 +550,6 @@ impl Paykit {
             .into_iter()
             .map(|(key, bytes)| publication_entry(&key, &bytes, &self.identity()))
             .collect()
-    }
-
-    pub(crate) async fn retain_publication_ids(
-        &mut self,
-        key: &PublicationKey,
-        ids: &PublicationIds,
-    ) -> Result<()> {
-        let write = key.write(ids)?;
-        self.app
-            .protocol_commit(crate::protocol::BACKUP_NAME, &[write])
-            .await?;
-        Ok(())
     }
 
     /// Commit `tx` on its own, in one store commit.
@@ -1288,6 +1277,7 @@ impl Stored for bool {
             | StateKey::FlaggedBehind
             | StateKey::PeriodRecorded { .. }
             | StateKey::CancelledRequest(_)
+            | StateKey::CancellationAgain(_)
             | StateKey::ShortListed(..)
                 if *self =>
             {
@@ -3295,6 +3285,8 @@ pub(crate) mod key {
     pub(crate) const QUEUED_STOPS: &str = "qs/";
     /// `cr/<request hash>`: the own requests a cancellation gives up.
     pub(crate) const CANCELLED_REQUESTS: &str = "cr/";
+    /// `cg/<record key>`: the own cancelled requests a payer still acts on.
+    pub(crate) const CANCELLATIONS_AGAIN: &str = "cg/";
     /// `ex/<msg_id>`: why an outgoing acceptance may go while sends are held.
     pub(crate) const SEND_EXEMPTIONS: &str = "ex/";
     pub(crate) const LISTED_CERT: &str = "lc";
@@ -3685,6 +3677,10 @@ pub(crate) mod key {
 
     pub(crate) fn cancelled_request(request_hash: &[u8; 32]) -> String {
         format!("{CANCELLED_REQUESTS}{}", b64(request_hash))
+    }
+
+    pub(crate) fn cancellation_again(record: &[u8; 32]) -> String {
+        format!("{CANCELLATIONS_AGAIN}{}", b64(record))
     }
 
     pub(crate) fn seen_records(payee: &[u8; 32], app_id: &[u8; 16]) -> String {
@@ -4107,6 +4103,8 @@ pub(crate) enum StateKey {
     QueuedStop(String),
     /// `cr/<request hash>`: a request of this identity's whose record holds a cancellation.
     CancelledRequest([u8; 32]),
+    /// `cg/<record key>`: a request this app cancelled that its payer still acts on.
+    CancellationAgain([u8; 32]),
     /// `ar/<payee>/<app>`: a payee app's records a reader has seen.
     SeenRecords {
         payee: [u8; 32],
@@ -4579,6 +4577,7 @@ impl StateKey {
                     "ex" => Self::SendExemption(msg_id(rest)?),
                     "qs" => Self::QueuedStop(msg_id(rest)?),
                     "cr" => Self::CancelledRequest(b64_32(rest)?),
+                    "cg" => Self::CancellationAgain(b64_32(rest)?),
                     "ha" => {
                         let (payee, id) = rest.split_once('/')?;
                         Self::HeldAnswer {
@@ -6061,6 +6060,10 @@ mod tests {
             (
                 key::cancelled_request(&pubky),
                 StateKey::CancelledRequest(pubky),
+            ),
+            (
+                key::cancellation_again(&pubky),
+                StateKey::CancellationAgain(pubky),
             ),
             (
                 key::held_answer(&pubky, id),

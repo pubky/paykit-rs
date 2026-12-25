@@ -9648,7 +9648,8 @@ impl Paykit {
         if let Some(proof) = proof {
             if let PaidProof::New(proof) = proof {
                 let proof = self.own_copy(proof)?;
-                if activity::names_details_not_held(&record, &proof) {
+                // Only a proof the record stores needs its details there.
+                if record.proof.is_none() && activity::names_details_not_held(&record, &proof) {
                     let details = entry
                         .selected_period_details(&self.identity())?
                         .ok_or_else(PaykitError::corrupt)?;
@@ -9661,7 +9662,8 @@ impl Paykit {
             }
             if entry.billing_period.is_some() {
                 // The claim can expire. The payer must then be able to bind the
-                // period at this key and find the proof of the payment just recorded.
+                // period at this key and find the proof of the payment just recorded, or
+                // the one of another payment of the period, which stays in its place.
                 let value = record.to_json()?;
                 let bound = crate::records::bind_activity(
                     &value,
@@ -9671,11 +9673,12 @@ impl Paykit {
                     &key,
                     |target| self.app.record_key(target).ok(),
                 );
-                if !bound
-                    .as_ref()
-                    .and_then(|r| r.proof.as_ref())
-                    .is_some_and(|stored| stored.hash() == proof.hash())
-                {
+                let attempt = entry.attempt()?;
+                if !bound.as_ref().is_some_and(|bound| {
+                    let stored = bound.proof.as_ref().map(StoredMessage::hash);
+                    stored == Some(proof.hash())
+                        || activity::holds_proof_of_another_attempt(bound, attempt)
+                }) {
                     return Ok(OutcomeRecord::Held);
                 }
                 if !changed && matches!(proof, PaidProof::Original(_)) {
@@ -9857,7 +9860,11 @@ impl Paykit {
         ))
     }
 
-    /// The proof (Paykit spec 7.2 step 4, Paykit wire 4.10), signed for the outcome's batch.
+    /// The proof (Paykit spec 7.2 step 4, Paykit wire 4.10), signed for the outcome's batch. A
+    /// Billing Period's record that holds a proof of this attempt already supplies it, or, where
+    /// that proof says otherwise than the journal, `None`: the outcome waits. A proof of another
+    /// attempt there is another payment's, and this one's is signed and sent as well, as for a
+    /// one-time request (Paykit spec 6, "One message per role").
     async fn outcome_proof(
         &self,
         entry: &JournalEntry,
@@ -9865,18 +9872,20 @@ impl Paykit {
     ) -> Result<Option<PaidProof>> {
         let (proof, refs) = self.payment_proof_fields(entry)?;
         if entry.billing_period.is_some() {
-            if let Some(record) = self.held_activity(target).await? {
-                if let Some(original) = record.proof {
-                    let matches = matches_paid_proof(
-                        &original,
-                        self.identity(),
-                        self.app_id(),
-                        entry.payee,
-                        &refs,
-                        &proof,
-                    );
-                    return Ok(matches.then(|| PaidProof::Original(Box::new(original))));
-                }
+            let held = self.held_activity(target).await?;
+            let own = held.filter(|record| {
+                !activity::holds_proof_of_another_attempt(record, proof.attempt_id)
+            });
+            if let Some(original) = own.and_then(|record| record.proof) {
+                let matches = matches_paid_proof(
+                    &original,
+                    self.identity(),
+                    self.app_id(),
+                    entry.payee,
+                    &refs,
+                    &proof,
+                );
+                return Ok(matches.then(|| PaidProof::Original(Box::new(original))));
             }
         }
         let body = proof.to_body(refs.len())?;
