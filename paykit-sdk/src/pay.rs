@@ -3333,7 +3333,12 @@ impl Paykit {
         // after the terminal refusals, which answer first as in `wait_ended` and
         // `requests()`, and before any journal entry, claim or reservation.
         if by == Initiator::Automatic {
-            if self.floor_settled(&stored).await? {
+            let request_key = self.activity_key(&target)?;
+            // The user's rejection or cancellation, not recorded yet, leaves the payment to the
+            // user (Paykit spec 8.1, "An answer not recorded yet").
+            if self.floor_settled(&stored).await?
+                || self.keeps_unrecorded_answer(&request_key, &record).await?
+            {
                 return Err(
                     Refusal::HeldForUser(crate::HeldForUserReason::HeldFromAutomatic).into(),
                 );
@@ -5046,6 +5051,17 @@ impl Paykit {
         }
         restored.sort();
         Ok(EarlierAttempts { entries, restored })
+    }
+
+    /// Whether an automatic attempt of `obligation` that this app opened stands before its
+    /// handoff. A restored one may have been handed off since the backup, so it doesn't count.
+    pub(crate) async fn automatic_attempt_waits(&self, obligation: &[u8; 32]) -> Result<bool> {
+        let entries = self.journal_for_obligation(obligation).await?;
+        Ok(entries.iter().any(|entry| {
+            matches!(entry.stage, Stage::Recorded | Stage::Attempted)
+                && !entry.restored
+                && !entry.user_started
+        }))
     }
 
     /// Keep the SETTLED mark of `claim_key` (`so/`) from the evidence the client keeps of
@@ -11606,7 +11622,8 @@ impl Paykit {
     /// Allowance has ended or expired, an automatic Billing Period's automatic window has
     /// passed, or the request record or the payment's own record, read again, holds a
     /// payment, a rejection, a cancellation or, for an attempt the user did not start,
-    /// `manual_only`, or the app keeps a cancellation of the request (Paykit spec 8.1, 8.2,
+    /// `manual_only`, or the app keeps a cancellation of the request or, for an attempt the
+    /// user did not start, the user's answer to it not recorded yet (Paykit spec 8.1, 8.2,
     /// 8.3). Every stop that ends the wait is judged before a hold is returned.
     /// [`WaitStop::Held`] while a record isn't there or doesn't read, or a hold placed after a
     /// restore or a `missed` item holds the request and the user hasn't confirmed it since:
@@ -11869,6 +11886,9 @@ impl Paykit {
             return ended(held_from_automatic());
         }
         let key = self.activity_key(target)?;
+        if !entry.user_started && self.keeps_unrecorded_answer(&key, &record).await? {
+            return ended(held_from_automatic());
+        }
         let reads = &mut judged.reads;
         if judged.held.is_none() && self.held_with(reads, &key, &record).await? {
             judged.held = Some(Refusal::HeldAfterRestore {
