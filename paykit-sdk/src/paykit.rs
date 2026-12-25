@@ -1948,8 +1948,8 @@ impl Paykit {
     /// ([`App::receive_until_called`]).
     ///
     /// The call also goes between two counterparties whose Private Payment Lists the receive
-    /// publishes, answers or renews at its end. Before it, the read tries one list that is owed
-    /// and one renewal, where they are due; the others stay due (Paykit spec 8.4).
+    /// publishes, answers or renews at its end. The others stay due, and the next read goes on
+    /// after the last one it looked at, so none keeps another from its turn (Paykit spec 8.4).
     ///
     /// The report of a receive that ended so says `more`, and the host reads on at once, after
     /// the calls that waited. Until a read got to the end of the feed, no automatic payment goes
@@ -2073,6 +2073,9 @@ impl Paykit {
         // Each read counts its own try of a raise or a rewrite left unwritten, whichever call
         // makes it and whether or not it reads the lists ([`crate::floor::RaiseRetry`]).
         self.raise_tried_in_read = false;
+        // Until this read shows the end of the feed, one that fails or is dropped included.
+        self.feed_reads.at_end = false;
+        self.feed_reads.all_read = false;
         // Taken first, in the poll that set it, so no other read carries it.
         let for_record_edit = std::mem::take(&mut self.read_for_record_edit);
         // A held message's deadline waits for nothing Paykit reads: one too old is given up
@@ -2153,9 +2156,6 @@ impl Paykit {
         }
         self.floor_seen_unsettled = true;
         self.sync_continuity();
-        // Until this read shows the end of the feed, one that fails or is dropped included.
-        self.feed_reads.at_end = false;
-        self.feed_reads.all_read = false;
         let received = Box::pin(self.read_feed(wait, calls)).await;
         self.keep_removal_known();
         // A read that ends well committed every write `observe_record` told the continuity

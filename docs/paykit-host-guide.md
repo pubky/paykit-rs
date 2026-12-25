@@ -1941,9 +1941,9 @@ each call that has to wait, drops the `WaitingCall` it returns once that call ha
 and reads with `Paykit::receive_until_called`. While a call waits, that read ends after the
 message in hand and says `more`: run the calls that wait, then read on at once. The same goes
 between two contacts whose Private Payment Lists the read publishes, answers or renews at its
-end, once it tried one list that is owed and one renewal, where they are due; the other lists
-stay owed, and the next read goes on with them. Don't count
-the read itself. The Kotlin and Swift wallets do this by themselves in `receive`.
+end: the other lists stay owed, and the next read goes on with them, so a contact whose list
+fails keeps no other from its turn. Don't count the read itself. The Kotlin and Swift wallets
+do this by themselves in `receive`.
 
 If
 `records_unlisted` says the listing has more to read, call `receive(None)` again. The wallet can still be listing

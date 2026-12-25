@@ -890,7 +890,8 @@ async fn test_list_renewals_go_on_beside_lists_that_fail_while_calls_wait() {
             assert!(chosen.is_err());
         }
         w.clock.advance_ms(HALF_LIFETIME_MS + 1);
-        for _ in 0..4 {
+        // Each read ends at one of the two that fail, so three rounds over both renew the rest.
+        for _ in 0..6 {
             assert!(receive_while_called(&mut shop).await);
         }
         for (n, key) in lists.iter().enumerate() {
