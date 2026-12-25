@@ -6205,13 +6205,16 @@ impl Paykit {
         // judged against the payee's identity.json below, like a readable list, before its
         // pause counts.
         let mut paused_held: Vec<([u8; 16], ListVersion, [u8; 32])> = Vec::new();
-        // A held list that doesn't read, or is kept under another record's key, gives no
-        // hint here and stops nothing: placing it reports it (Paykit wire 5.4).
+        // A held list that doesn't read may replace the list of the record it is held over:
+        // that list isn't paid to below, and no other payee's payment stops. One kept under
+        // another record's key gives no hint: placing it reports it (Paykit wire 5.4).
+        let mut held_unread: Vec<String> = Vec::new();
         for (rest, kept) in self
-            .local_scan_readable::<KeptMessage>(key::HELD_LISTS)
+            .local_scan_or_damaged::<KeptMessage>(key::HELD_LISTS)
             .await?
         {
-            let Ok(stored) = kept.stored(&own) else {
+            let Some(stored) = kept.and_then(|kept| kept.stored(&own).ok()) else {
+                held_unread.push(format!("{}{rest}", key::HELD_LISTS));
                 continue;
             };
             let app_id = stored.message().from.app_id;
@@ -6369,6 +6372,9 @@ impl Paykit {
                 paused_lists.push(record);
                 paused_apps.push(list.app_id);
                 continue;
+            }
+            if held_unread.contains(&key::held_list(&record)) {
+                return Err(PaykitError::corrupt());
             }
             if let Some(pair) = held_over.iter().find(|(app, _)| *app == list.app_id) {
                 replaced.push(*pair);
