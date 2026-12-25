@@ -2209,7 +2209,7 @@ impl Paykit {
     /// # Errors
     ///
     /// A read that says nothing of the record now ([`unread`]).
-    async fn read_before_write(&mut self, target: &ActivityTarget) -> Result<()> {
+    pub(crate) async fn read_before_write(&mut self, target: &ActivityTarget) -> Result<()> {
         match self.app.read_record_fresh(&target.record_target()).await? {
             RecordRead::Fresh(_) => Ok(()),
             RecordRead::Kept { reason, .. } => unread(&reason).map_or(Ok(()), Err),
@@ -4180,15 +4180,13 @@ impl Paykit {
         // After a provider loss only a read shows the request's record divergent, and an
         // acceptance by hand would write over that: it is read first, and judged as read. One
         // under an Allowance reads it below, in every case.
-        let read = if answer == Answer::Accept && allowance.is_none() && self.lost_a_provider() {
+        if answer == Answer::Accept && allowance.is_none() && self.lost_a_provider() {
             self.read_before_write(&ActivityTarget::payer(natural_key::request_record(
                 &request.payee,
                 &request.request_hash,
             )))
-            .await
-        } else {
-            Ok(())
-        };
+            .await?;
+        }
         let (target, mut record) = on_heap(|| self.payer_request(request)).await?;
         let (_, body) = request_of(&record).ok_or(Refusal::NotFound)?;
         let recurring = body.is_recurring();
@@ -4210,7 +4208,6 @@ impl Paykit {
             // kept messages wait, waits for the user's confirmation: the payee may have
             // cancelled it (Paykit spec 6). Refused naming the record, nothing recorded.
             Box::pin(self.refuse_while_paused(&[record_key])).await?;
-            read?;
             end_hold = self
                 .pass_hold(
                     &record_key,

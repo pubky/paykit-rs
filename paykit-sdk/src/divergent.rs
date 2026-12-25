@@ -2232,9 +2232,9 @@ impl Paykit {
     ///
     /// [`PaykitError::Conflict`] when the record the app holds is another write than the one
     /// shown, is no longer held, or shows divergent now and was shown not to: the host shows
-    /// it again; [`Refusal::NotFound`] for a record the app neither has seen divergent nor
-    /// holds divergent now, or one shown not divergent whose pause has ended since, whatever a
-    /// later read reported of it: the record's next check pauses it again;
+    /// it again. [`Refusal::NotFound`] when the record has no mark and its current view
+    /// doesn't show it divergent, even if it was shown divergent. A waiting report then
+    /// pauses the record at its next check.
     /// [`Refusal::CertificateRefused`] while the app's certificate fails Paykit's checks; a
     /// store failure, or a mark that doesn't read.
     pub async fn confirm_divergent(
@@ -2258,17 +2258,14 @@ impl Paykit {
             )
             .into());
         }
-        let (mut marked, mut view) = self.mark_and_view(record).await?;
-        if marked == Marked::Clear && shown.divergent {
-            // Shown by its view alone, as the list shows it, with no mark that took the
-            // client's report: taken now, or it would pause the record again. Any other report
-            // may be of a later divergence than the one shown, and asks again: one beside a
-            // mark, and one of a record shown not divergent, whose mark has ended since. The
-            // version tells neither, as an upload conflicts with a write and leaves it.
-            self.take_waiting_reports(&[*record]).await?;
-            (marked, view) = self.mark_and_view(record).await?;
-        }
+        let (mut marked, view) = self.mark_and_view(record).await?;
         let divergent = view.is_some_and(|view| view.divergent);
+        if marked == Marked::Clear && shown.divergent && divergent {
+            // The view alone showed the divergence. Once it clears, a waiting report may
+            // be of a later divergence at the same write (Paykit spec 6).
+            self.take_waiting_reports(&[*record]).await?;
+            marked = self.marked(record, view.as_ref()).await?;
+        }
         if marked == Marked::Clear && !divergent {
             return Err(Refusal::NotFound.into());
         }

@@ -948,6 +948,7 @@ impl Paykit {
                 RecordRead::Kept {
                     reason:
                         reason @ (KeptReason::Unreachable(_)
+                        | KeptReason::DispatchRefused { .. }
                         | KeptReason::Inconclusive
                         | KeptReason::Overtaken { .. }),
                     ..
