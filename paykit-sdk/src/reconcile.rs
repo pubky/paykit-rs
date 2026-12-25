@@ -72,6 +72,11 @@ const READS_SHORT_OF_FEED: u32 = 5;
 /// move meanwhile ([`Paykit::resolve_attempt`]).
 const DONE_TRIES: usize = 3;
 
+/// The reason of a [`Refusal::NotNow`] for the user's `done` of an attempt no claim shows,
+/// while the claim shows one open that this installation doesn't hold.
+const ANOTHER_APP_IS_PAYING: &str =
+    "Paykit spec 7.2: another app's attempt to pay the same is open, and may still pay";
+
 /// How the user resolves a doubtful attempt (Paykit spec 7.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -1029,7 +1034,11 @@ impl Paykit {
     /// record's update, and writes no claim entry (Paykit spec 7.2, 8.4), while `unknown` is
     /// refused; [`Refusal::NotNow`] for one from before a provider loss until the loss's window
     /// is over ([`crate::LossBoundary::uncertain_until_ms`]), since another own app may still
-    /// bring its claim: receive, then call again after it; [`Refusal::AlreadyPaid`] for
+    /// bring its claim: receive, then call again after it; [`Refusal::NotNow`] too for `done`
+    /// on a handoff no claim shows while another app's attempt on the claim is open: call again
+    /// once that one ended. An open attempt of this installation's own doesn't refuse it, since
+    /// the `done` is what keeps that one from being handed off, or handed off again, while it
+    /// stops nothing in another app; [`Refusal::AlreadyPaid`] for
     /// `failed` or `unknown` on an own attempt the method reported paid, and for `failed` on
     /// any attempt this installation saw paid; [`Refusal::RecordHeld`] for a
     /// `done` whose record can't be updated, with nothing written; [`PaykitError::Conflict`]
@@ -1164,7 +1173,11 @@ impl Paykit {
             // `failed` finishes its journal entry, `done` with the record's update, and writes
             // no claim entry, there being none to write on. The backup of a restored one may
             // be older than its claim's end; one of this installation has lost its claim only
-            // with the service ([`Paykit::refuse_unless_claim_lost`]).
+            // with the service ([`Paykit::refuse_unless_claim_lost`]). The claim may show
+            // another attempt open. The `done` keeps one of this installation from being handed
+            // off (`paid_beside`), so it must be taken beside it, but stops nothing in another
+            // app, so there it waits for that attempt's end. One that paid doesn't hold it:
+            // both payments were made.
             None => {
                 let open = entry.as_ref().filter(|e| e.open());
                 let resolves = |e: &JournalEntry| match resolution {
@@ -1173,8 +1186,22 @@ impl Paykit {
                     Resolution::Unknown => false,
                 };
                 match open {
-                    Some(e) if resolves(e) && e.restored => {}
-                    Some(e) if resolves(e) => self.refuse_unless_claim_lost(e).await?,
+                    Some(e) if resolves(e) => {
+                        if !e.restored {
+                            self.refuse_unless_claim_lost(e).await?;
+                        }
+                        let attempts = read.iter().flat_map(|read| &read.view.attempts);
+                        let open = attempts.filter(|a| a.outcome == Outcome::Open);
+                        for id in open.map(|a| AttemptId::from_bytes(a.attempt_id)) {
+                            let held = self.journal_entry_on(&id, obligation).await?;
+                            if resolution == Resolution::Done && held.is_none() {
+                                return Err(Refusal::NotNow(crate::NotNowReason::ReadAgain(
+                                    ANOTHER_APP_IS_PAYING,
+                                ))
+                                .into());
+                            }
+                        }
+                    }
                     // A handoff the method reported paid holds its proof: never `failed` nor
                     // `unknown` (Paykit spec 7.2, "Failed means definitively not paid").
                     Some(e) if e.rail_proof.is_some() => return Err(Refusal::AlreadyPaid.into()),

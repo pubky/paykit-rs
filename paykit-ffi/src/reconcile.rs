@@ -158,7 +158,9 @@ impl NativeWallet {
     /// already have paid. A paid decision also updates the payer's activity record.
     /// If no claim shows the attempt, only an open handoff that was restored, or made before a
     /// provider loss, can still be resolved, as paid or failed. For one made before a loss it
-    /// is refused `not_now` until the loss's window is over: receive, then call it again.
+    /// is refused `not_now` until the loss's window is over: receive, then call it again. Paid
+    /// is refused `not_now` too while another app's attempt to pay the same is open: call it
+    /// again once that one ended.
     /// Call it only with the user's answer (Paykit spec 7.2, 7.3).
     pub async fn resolve_confirmed_attempt(
         &self,
