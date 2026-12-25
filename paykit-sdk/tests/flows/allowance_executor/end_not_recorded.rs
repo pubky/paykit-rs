@@ -544,6 +544,12 @@ async fn test_allowance_end_kept_holds_an_acceptance_still_queued() {
         Box::pin(wallet.flush()).await.unwrap();
     }
     assert_eq!(taken, [0; 3]);
+    // Recorded, the end withdrew it: nothing of it is left to go.
+    let left = wallet.app().delivery(&accepted).await.unwrap();
+    assert!(
+        matches!(left, None | Some(Delivery::Failed { .. })),
+        "{left:?}"
+    );
     let view = wallet.allowance(&key).await.unwrap();
     assert_eq!(view.status, AllowanceStatus::Ended);
     assert!(!view.end_not_recorded);
