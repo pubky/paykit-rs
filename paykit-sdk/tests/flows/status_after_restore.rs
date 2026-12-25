@@ -718,18 +718,14 @@ async fn test_status_running_doubt_of_an_attempt_no_entry_holds() {
     assert!(shown.is_ok(), "{shown:?}");
 }
 
-#[tokio::test]
-async fn test_status_period_in_doubt_shown_though_no_record_listed_it() {
-    // The backup holds an automatic payment whose batch never reached the Dispatch, so no
-    // record lists its period and no claim shows it. The method shows it running. The user
-    // can't say that the period was paid without its proof (Paykit spec 7.2), and ends the
-    // payment as failed: only the finished journal entry then names the period in doubt
-    // (Paykit spec 7.2, "What a restore loses").
-    let w = World::new();
+/// A wallet restored from a backup that holds an automatic payment whose batch never reached
+/// the Dispatch, so no record lists its period and no claim shows it. The method shows it
+/// running.
+async fn period_no_record_lists(w: &World) -> (Paykit, RequestRef, paykit_sdk::PaymentView) {
     let asked = Asked::PeriodByPolicy;
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
-    let request = asked.request(&w, &mut shop, &mut wallet).await;
+    let request = asked.request(w, &mut shop, &mut wallet).await;
     w.alice
         .dispatch()
         .fail_next(pubky_dispatch_client::testing::Fault::Unanswered {
@@ -744,9 +740,37 @@ async fn test_status_period_in_doubt_shown_though_no_record_listed_it() {
     drop(wallet);
     w.rail.report_lookup_pending(&payment.attempt_id);
 
-    let mut wallet = restore_on(&w, &backup, store()).await;
-    finish_after_refusals(&w, &mut wallet).await;
-    let said = wallet
+    let mut wallet = restore_on(w, &backup, store()).await;
+    finish_after_refusals(w, &mut wallet).await;
+    let listed = asked.listed(&wallet, &request).await;
+    assert_eq!(listed, RequestStatus::MayBePaid);
+    (wallet, request, payment)
+}
+
+#[tokio::test]
+async fn test_status_period_in_doubt_shown_though_no_record_listed_it() {
+    // The user ends the payment as failed: only the finished journal entry then names the
+    // period in doubt (Paykit spec 7.2, "What a restore loses").
+    let w = World::new();
+    let (mut wallet, request, payment) = period_no_record_lists(&w).await;
+    crate::paid_after_failure::user_resolved_failed(&mut wallet, payment.attempt_id).await;
+    let record = request_record(&w, &wallet, &request).await;
+    assert!(record.attempted_periods.is_empty(), "{record:?}");
+    let shown = agreed(Asked::PeriodByPolicy, &mut wallet, &request)
+        .await
+        .unwrap();
+    assert_eq!(shown.pending_at_method, [payment.attempt_id]);
+}
+
+#[tokio::test]
+async fn test_status_period_the_user_said_was_paid_shown_so_without_a_claim() {
+    // The user says instead that it was paid: with no claim to settle, the finished journal
+    // entry alone shows the period paid, and stops another payment of it (Paykit spec 7.2,
+    // 7.3).
+    let w = World::new();
+    let asked = Asked::PeriodByPolicy;
+    let (mut wallet, request, payment) = period_no_record_lists(&w).await;
+    wallet
         .resolve_attempt(
             &payment.obligation,
             payment.attempt_id,
@@ -754,19 +778,13 @@ async fn test_status_period_in_doubt_shown_though_no_record_listed_it() {
             UserConfirmed::new(),
         )
         .await
-        .unwrap_err();
-    assert!(
-        matches!(said.refusal(), Some(Refusal::RecordHeld(_))),
-        "{said:?}"
-    );
+        .unwrap();
     let listed = asked.listed(&wallet, &request).await;
-    assert_eq!(listed, RequestStatus::MayBePaid);
-
-    crate::paid_after_failure::user_resolved_failed(&mut wallet, payment.attempt_id).await;
-    let record = request_record(&w, &wallet, &request).await;
-    assert!(record.attempted_periods.is_empty(), "{record:?}");
-    let shown = agreed(asked, &mut wallet, &request).await.unwrap();
-    assert_eq!(shown.pending_at_method, [payment.attempt_id]);
+    assert_eq!(listed, RequestStatus::Paid);
+    let options = PayOptions::default();
+    already_paid(asked.pay(&mut wallet, &request, options.clone()).await);
+    already_paid(Asked::Period.pay(&mut wallet, &request, options).await);
+    assert_eq!(w.rail.all_pay_calls().len(), 0);
 }
 
 #[tokio::test]

@@ -51,7 +51,7 @@ async fn call_waits_for_no_contact(
     }
     soon(wallet.publish_list_to(silent.into(), list("lno1away"))).await?;
     if also_payee {
-        homes.silence(world, seller.identity());
+        homes.silence_with_dispatch(world, seller.identity());
     }
     account.lookup_pending.store(false, Ordering::SeqCst);
 
@@ -163,7 +163,7 @@ async fn proof_of_a_kept_outcome_goes_after_the_resume(world: &World) -> TestRes
         PaymentOutcome::PaidOutcomeUnwritten { .. }
     ));
 
-    homes.silence(world, seller.identity());
+    homes.silence_with_dispatch(world, seller.identity());
     let outcomes = soon(Box::pin(wallet.resume_payments())).await?;
     assert!(matches!(outcomes.as_slice(), [PaymentOutcome::Paid { .. }]));
     let payments = soon(wallet.payments()).await?;

@@ -1352,6 +1352,29 @@ async fn test_allowances_list_shows_a_kept_end_on_its_own_allowance_alone() {
 }
 
 #[tokio::test]
+async fn test_allowances_list_refuses_an_unreadable_end_key() {
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    let mut wallet = Box::pin(wallet(&w)).await;
+    let (theirs, mine) = Box::pin(proposed(&w, &mut shop, &mut wallet)).await;
+    Box::pin(accepted(&w, &mut wallet, &mine, &mut shop, &theirs)).await;
+    shop.receive(None).await.unwrap();
+    shop.end_allowance(&theirs).await.unwrap();
+    refuse_writes(&w, 1);
+    wallet.receive(None).await.unwrap();
+    assert!(Box::pin(value(&wallet, &mine)).await["end"].is_null());
+    assert_eq!(
+        wallet.allowances().await.unwrap()[0].status,
+        AllowanceStatus::Ended
+    );
+    crate::local_state::damage_stop_key(&mut wallet, b"ae/").await;
+    let error = wallet.allowance(&mine).await.unwrap_err();
+    assert!(crate::local_state::corrupt(&error), "{error:?}");
+    let error = wallet.allowances().await.unwrap_err();
+    assert!(crate::local_state::corrupt(&error), "{error:?}");
+}
+
+#[tokio::test]
 async fn test_allowances_list_shows_a_kept_conflict_on_its_own_allowance_alone() {
     // Bob accepted alice's proposal, then rejects it: a second response (Paykit spec 8.3,
     // "Conflicted").
