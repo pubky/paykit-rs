@@ -54,7 +54,8 @@ use paykit_lib::{
 use pubky_dispatch_client::app::{
     claim_conflict, AppError, ClaimAttempt, ClaimEvidence, ClaimOp, ClaimRead, DispatchCopy,
     Initiator, KeptBatch, KeptBatchStatus, LocalWrite, ObligationDeadline, OpBatch, PeerIdentity,
-    RecordContent, Refusal as ClientRefusal, SignedMessage, UserConfirmed, REVALIDATION_MS,
+    RecordContent, RecordRead, Refusal as ClientRefusal, SignedMessage, UserConfirmed,
+    REVALIDATION_MS,
 };
 use pubky_dispatch_client::transport::BoxFuture;
 use pubky_dispatch_core::chain::TransitionProof;
@@ -84,7 +85,8 @@ use crate::rail::{
 };
 use crate::records::{list_target, KeptMessage};
 use crate::requests::{
-    cancelled, payment_ended, rejected, request_of, unreadable_request, Fresh, RequestRef,
+    cancelled, payment_ended, read_failure, rejected, request_of, unreadable_request, Fresh,
+    RequestRef,
 };
 use crate::state::{self, key};
 
@@ -7365,6 +7367,9 @@ impl Paykit {
                 let key = self
                     .app
                     .record_key(&list_target(&list.payee, &list.app_id))?;
+                if entry.destination.single_use && self.lost_a_provider() {
+                    on_heap(|| self.read_list_before_attempt(key, &list, version, by)).await?;
+                }
                 conditions.push(self.list_condition(key, &list, version).await?);
                 entry.destination.single_use.then_some(list)
             }
@@ -11329,6 +11334,42 @@ impl Paykit {
             read?;
         }
         Ok(())
+    }
+
+    /// Read the `payment_lists` record at `key` that an attempt to a single-use endpoint of
+    /// `list`, selected at `version`, writes over to mark the endpoint used, for an identity
+    /// that has lost a provider: as [`Paykit::read_period_before_attempt`] does a Billing
+    /// Period's records. An endpoint of a list the Dispatch no longer holds as selected, such
+    /// as one used or withdrawn since, isn't paid (Paykit spec 8.4).
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Divergent`]; [`PaykitError::Conflict`] for another list, or none, there now;
+    /// a read that fails. Nothing of the attempt is written.
+    async fn read_list_before_attempt(
+        &mut self,
+        key: [u8; 32],
+        list: &PaymentListRecord,
+        version: RecordVersion,
+        by: Initiator,
+    ) -> Result<()> {
+        let target = list_target(&list.payee, &list.app_id);
+        let read = on_heap(|| self.app.read_record_fresh(&target)).await;
+        on_heap(|| self.refuse_payment_over(&[key], by)).await?;
+        match read? {
+            RecordRead::Fresh(_) if self.holds_list_as_read(&key, list, version).await? => {
+                return Ok(())
+            }
+            RecordRead::Kept { reason, .. } => {
+                if let Some(error) = read_failure(&reason) {
+                    return Err(error);
+                }
+            }
+            _ => {}
+        }
+        Err(PaykitError::Conflict(
+            "Paykit spec 7.2: the payee's list changed while planning its payment".into(),
+        ))
     }
 
     /// The one pass of the payer's own records before a handoff of `entry` (Paykit spec 14,
