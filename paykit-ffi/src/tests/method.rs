@@ -71,6 +71,10 @@ pub(super) struct Account {
     pub fail_pay: AtomicBool,
     /// The verified time every `Paid` answer carries.
     pub paid_at_ms: std::sync::Mutex<Option<u64>>,
+    /// The record of calls the hosts over this account share, as those of one process do. Each
+    /// test has its own, since other tests pay as the same identity, whose history has to hold
+    /// them all.
+    pub flights: crate::flights::Flights,
     /// The next lookup lets the parked `pay` answer, waits until that late answer is kept, and
     /// answers this: what the history held before the answer.
     pub answers_in_lookup: std::sync::Mutex<Option<Option<MethodOutcome>>>,
@@ -136,6 +140,7 @@ impl Account {
             freeze: AtomicBool::new(false),
             fail_pay: AtomicBool::new(false),
             paid_at_ms: std::sync::Mutex::new(None),
+            flights: Default::default(),
             answers_in_lookup: std::sync::Mutex::new(None),
             entered: Notify::new(),
             finish: Notify::new(),
@@ -230,6 +235,7 @@ impl Account {
             Self::endpoints_at(self.pays, self.states_payer),
         )
         .with_pay_limit(self.pay_limit)
+        .with_flights(self.flights.clone())
     }
     /// A rail over this account whose lookups last for good but whose history doesn't
     /// survive a restore: the method an Allowance resume after a restore serves (Paykit spec
@@ -243,6 +249,7 @@ impl Account {
             Self::endpoints_at(self.pays, self.states_payer),
         )
         .with_pay_limit(self.pay_limit)
+        .with_flights(self.flights.clone())
     }
     /// A rail over this account declared without a history.
     pub fn rail_without_history(self: &Arc<Self>) -> HostRail {
@@ -252,6 +259,7 @@ impl Account {
             Self::endpoints_at(self.pays, self.states_payer),
         )
         .with_pay_limit(self.pay_limit)
+        .with_flights(self.flights.clone())
     }
     /// Record a charge for `attempt` in the account, as a payment the host completed outside
     /// the call that answers late: its lookup then shows it paid.
@@ -361,7 +369,7 @@ impl PaymentMethod for Account {
             self.park.store(false, Ordering::SeqCst);
             self.finish.notify_one();
             for _ in 0..1000 {
-                if crate::flights::Flights::process().late(&id).is_some() {
+                if self.flights.late(&id).is_some() {
                     return Ok(listed);
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;

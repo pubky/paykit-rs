@@ -167,7 +167,11 @@ async fn test_host_calls_running_pay_stops_counting_as_in_flight() {
     // record can't be built outside it. The host's `pay` never answers: past its limit the
     // wallet stops waiting, possibly sent.
     let never = std::future::pending::<Result<MethodOutcome, MethodError>>();
-    let waited = within(rail.flights().handoff(id.to_text(), None, never, limit)).await;
+    let waited = within(
+        rail.flights()
+            .handoff(id.to_text(), None, PAYER, never, limit),
+    )
+    .await;
     assert!(matches!(waited, Waited::StillRunning));
     // Until its bound, the running attempt's own answer is pending, and its history lookup
     // can't answer now, without asking the host, whose lookup would never answer here: never
@@ -541,7 +545,7 @@ async fn kept_after_limit(app: Option<[u8; 16]>, answer: MethodOutcome) -> Optio
             reason: "gone".into(),
         })
     };
-    let waited = within(flights.handoff("late-attempt".into(), app, pay, limit)).await;
+    let waited = within(flights.handoff("late-attempt".into(), app, PAYER, pay, limit)).await;
     assert!(matches!(waited, Waited::StillRunning));
     let _ = answered.send(answer);
     for _ in 0..100 {
@@ -580,7 +584,12 @@ async fn test_host_calls_payments_in_flight_are_shared_by_every_host() {
     let attempt = AttemptId::from_bytes([6; 16]).to_text();
     let never = std::future::pending::<Result<MethodOutcome, MethodError>>();
     let limit = std::time::Duration::from_secs(1);
-    within(first.flights().handoff(attempt.clone(), None, never, limit)).await;
+    within(
+        first
+            .flights()
+            .handoff(attempt.clone(), None, PAYER, never, limit),
+    )
+    .await;
     // Another host in the same process sees the attempt in flight and never asks its method:
     // the handoff's own answer is pending, and nothing is answered in its history's name.
     assert!(second.flights().in_flight(&attempt));
@@ -635,8 +644,8 @@ struct Scripted {
     lookups: std::sync::atomic::AtomicUsize,
     /// The lookup fails, as a host whose history can't be read now.
     failing: std::sync::atomic::AtomicBool,
-    /// The attempts the account history lists as pending, or no complete history for `None`.
-    history: std::sync::Mutex<Option<Vec<AttemptId>>>,
+    /// The attempts the account history lists, or no complete history for `None`.
+    history: std::sync::Mutex<Option<Vec<(AttemptId, MethodOutcome)>>>,
     /// Holds each lookup, which reads its answer first.
     gate: Option<Gate>,
 }
@@ -687,14 +696,16 @@ impl PaymentMethod for Scripted {
         }
         let history = self.history.lock().unwrap().clone();
         Ok(history.map(|attempts| {
-            let handoffs = attempts.into_iter().map(|attempt| MethodHandoff {
-                attempt_id: attempt.to_text(),
-                amount: Amount {
-                    asset: "btc".into(),
-                    value: "1".into(),
-                },
-                outcome: MethodOutcome::Pending,
-            });
+            let handoffs = attempts
+                .into_iter()
+                .map(|(attempt, outcome)| MethodHandoff {
+                    attempt_id: attempt.to_text(),
+                    amount: Amount {
+                        asset: "btc".into(),
+                        value: "1".into(),
+                    },
+                    outcome,
+                });
             handoffs.collect()
         }))
     }
@@ -711,6 +722,8 @@ impl PaymentMethod for Scripted {
 
 /// The wallet the late answers below are kept for.
 const WALLET: [u8; 16] = [1; 16];
+/// The identity the payments below are made for.
+const PAYER: [u8; 32] = [4; 32];
 
 fn paid_answer(attempt: &str) -> MethodOutcome {
     MethodOutcome::Paid {
@@ -734,7 +747,7 @@ async fn rail_with_kept(attempt: AttemptId, answer: MethodOutcome) -> (Arc<Scrip
     };
     let waited = within(
         rail.flights()
-            .handoff(attempt.to_text(), Some(WALLET), pay, limit),
+            .handoff(attempt.to_text(), Some(WALLET), PAYER, pay, limit),
     )
     .await;
     assert!(matches!(waited, Waited::StillRunning));
@@ -762,7 +775,7 @@ async fn rail_with_overdue(
     };
     let limit = std::time::Duration::from_secs(1);
     let flights = rail.flights();
-    let waited = within(flights.handoff(attempt.to_text(), None, pay, limit)).await;
+    let waited = within(flights.handoff(attempt.to_text(), Some(WALLET), PAYER, pay, limit)).await;
     assert!(matches!(waited, crate::flights::Waited::StillRunning));
     flights.set_in_flight(&attempt.to_text(), false);
     (host, rail, end)
@@ -801,22 +814,24 @@ async fn test_host_calls_empty_lookup_is_no_answer_until_the_pay_returns() {
 }
 
 /// The same for the account's history: one that lacks a `pay` that hasn't returned isn't
-/// complete, so it is no answer. A payment another wallet makes isn't missed in it (Paykit
+/// complete, so it is no answer, whichever wallet of the payer asks: the call is `WALLET`'s,
+/// and the history is read outside it. A payment of another payer isn't missed in it (Paykit
 /// spec 8.3).
 #[tokio::test(start_paused = true)]
 async fn test_host_calls_history_without_a_running_pay_is_no_answer() {
     let attempt = AttemptId::from_bytes([32; 16]);
     let (host, rail, end) = rail_with_overdue(attempt).await;
-    let history = async || within(rail.allowance_history([4; 32])).await;
+    let history = async || within(rail.allowance_history(PAYER)).await;
     *host.history.lock().unwrap() = Some(Vec::new());
     assert!(matches!(history().await, Err(RailError::Unavailable(_))));
-    *host.history.lock().unwrap() = Some(vec![attempt]);
+    *host.history.lock().unwrap() = Some(vec![(attempt, MethodOutcome::Pending)]);
     assert_eq!(history().await.unwrap().unwrap().len(), 1);
 
     let other = AttemptId::from_bytes([33; 16]).to_text();
     let never = std::future::pending::<Result<MethodOutcome, MethodError>>();
     let limit = std::time::Duration::from_secs(1);
-    within(rail.flights().handoff(other, Some(WALLET), never, limit)).await;
+    let flights = rail.flights();
+    within(flights.handoff(other, Some(WALLET), [5; 32], never, limit)).await;
     assert_eq!(history().await.unwrap().unwrap().len(), 1);
 
     end.send(()).unwrap();
@@ -825,6 +840,70 @@ async fn test_host_calls_history_without_a_running_pay_is_no_answer() {
     }
     *host.history.lock().unwrap() = Some(Vec::new());
     assert_eq!(history().await.unwrap(), Some(Vec::new()));
+}
+
+/// A `pay` answered `Paid` after its wallet stopped waiting: until that wallet has recorded it,
+/// an account history that lacks the payment or shows it failed is older than that answer, so
+/// it is none, whichever wallet of the payer asks: the answer is kept for `WALLET`, and the
+/// history is read outside it. For another payer nothing is missing (Paykit spec 8.3).
+#[tokio::test(start_paused = true)]
+async fn test_host_calls_history_older_than_a_kept_paid_is_no_answer() {
+    let attempt = AttemptId::from_bytes([34; 16]);
+    let paid = paid_answer(&attempt.to_text());
+    let (host, rail) = rail_with_kept(attempt, paid.clone()).await;
+    let read = async |payer, listed: Vec<(AttemptId, MethodOutcome)>| {
+        *host.history.lock().unwrap() = Some(listed);
+        within(rail.allowance_history(payer)).await
+    };
+    let failed = || vec![(attempt, MethodOutcome::Failed)];
+    for older in [Vec::new(), failed()] {
+        let answer = read(PAYER, older).await;
+        assert!(matches!(answer, Err(RailError::Unavailable(_))));
+    }
+    for outcome in [MethodOutcome::Pending, paid] {
+        let answer = read(PAYER, vec![(attempt, outcome)]).await;
+        assert_eq!(answer.unwrap().unwrap().len(), 1);
+    }
+    assert_eq!(read([5; 32], Vec::new()).await.unwrap(), Some(Vec::new()));
+
+    rail.flights().recorded(&attempt.to_text());
+    assert_eq!(read(PAYER, Vec::new()).await.unwrap(), Some(Vec::new()));
+    assert_eq!(read(PAYER, failed()).await.unwrap().unwrap().len(), 1);
+}
+
+/// The same where the `pay` answers while the history is read: what is kept is looked at once
+/// the history is in.
+#[tokio::test(start_paused = true)]
+async fn test_host_calls_history_read_while_the_pay_answers_paid_is_no_answer() {
+    let attempt = AttemptId::from_bytes([35; 16]);
+    let host = Arc::new(Scripted {
+        gate: Some(Gate::closed()),
+        ..Default::default()
+    });
+    *host.history.lock().unwrap() = Some(vec![(attempt, MethodOutcome::Failed)]);
+    let gate = host.gate.as_ref().unwrap();
+    let rail = HostRail::new(host.clone(), declared(true), Vec::new()).with_own_flights();
+    let (answered, pay) = tokio::sync::oneshot::channel::<MethodOutcome>();
+    let pay = async move {
+        pay.await.map_err(|_| MethodError::Unknown {
+            reason: "gone".into(),
+        })
+    };
+    let limit = std::time::Duration::from_secs(1);
+    let flights = rail.flights();
+    within(flights.handoff(attempt.to_text(), Some(WALLET), PAYER, pay, limit)).await;
+    let answers = async {
+        while gate.started() == 0 {
+            tokio::task::yield_now().await;
+        }
+        assert!(answered.send(paid_answer(&attempt.to_text())).is_ok());
+        while flights.running(&attempt.to_text()) {
+            tokio::task::yield_now().await;
+        }
+        gate.go.add_permits(1);
+    };
+    let (history, ()) = tokio::join!(within(rail.allowance_history(PAYER)), answers);
+    assert!(matches!(history, Err(RailError::Unavailable(_))));
 }
 
 /// A payment reported failed may still complete: a kept `Failed` is the method's answer to the
@@ -898,11 +977,12 @@ async fn test_host_calls_kept_answer_answers_only_its_own_handoff() {
     let answer = paid_answer(&attempt.to_text());
     let again = async move { Ok(answer) };
     let limit = std::time::Duration::from_secs(1);
-    let waited = within(
-        rail.flights()
-            .handoff(attempt.to_text(), Some(WALLET), again, limit),
-    )
-    .await;
+    let waited =
+        within(
+            rail.flights()
+                .handoff(attempt.to_text(), Some(WALLET), PAYER, again, limit),
+        )
+        .await;
     assert!(matches!(
         waited,
         Waited::Answered(Ok(MethodOutcome::Paid { .. }))
@@ -925,7 +1005,11 @@ async fn handed_off_again(
         answer
     };
     let limit = std::time::Duration::from_secs(1);
-    let waited = within(rail.flights().handoff(attempt.to_text(), app, again, limit)).await;
+    let waited = within(
+        rail.flights()
+            .handoff(attempt.to_text(), app, PAYER, again, limit),
+    )
+    .await;
     for _ in 0..100 {
         tokio::task::yield_now().await;
     }
@@ -998,7 +1082,7 @@ async fn test_host_calls_attempt_never_holds_two_answers() {
     let limit = std::time::Duration::from_secs(1);
     let again = rail
         .flights()
-        .handoff(text.clone(), Some(WALLET), pay, limit);
+        .handoff(text.clone(), Some(WALLET), PAYER, pay, limit);
     assert!(matches!(within(again).await, Waited::StillRunning));
     rail.flights().set_in_flight(&text, false);
     assert!(rail.flights().own_late(&text, &WALLET).is_none());

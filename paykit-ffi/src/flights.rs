@@ -21,10 +21,12 @@
 //! nothing while the call runs, and neither does an account history that lacks it: the system
 //! may have frozen the app before the host saved the attempt, and the call goes on and sends
 //! once the app runs again. So a `pay` that never returns, for an attempt the host doesn't
-//! know, keeps that attempt open until the process ends. Everything here is in memory: a kept
-//! answer, with its proof, stays until a wallet of that app records it or the user signs out,
-//! and the entry of a `pay` that never answers until the process ends. After a restart the
-//! host's lookup alone answers.
+//! know, keeps that attempt open until the process ends. An account history that lacks an
+//! attempt a `Paid` is kept for, or shows it failed, decides nothing either. That history covers
+//! every wallet of the payer, so the calls and kept answers it is held against are found by the
+//! payer, whichever app made them. Everything here is in memory: a kept answer, with its proof,
+//! stays until a wallet of that app records it or the user signs out, and the entry of a `pay`
+//! that never answers until the process ends. After a restart the host's lookup alone answers.
 use crate::{MethodError, MethodOutcome};
 use std::{
     collections::HashMap,
@@ -38,6 +40,9 @@ type Answer = Result<MethodOutcome, MethodError>;
 /// An App ID: the wallet, and the store namespace, an attempt belongs to.
 pub(crate) type AppId = [u8; 16];
 
+/// The identity a payment is made for.
+pub(crate) type Payer = [u8; 32];
+
 /// A running `pay` counts as in flight for this many times its limit.
 pub(crate) const STALE_AFTER: u32 = 4;
 
@@ -46,16 +51,24 @@ pub(crate) type Wake = Arc<dyn Fn() + Send + Sync>;
 
 struct Running {
     app: Option<AppId>,
+    payer: Payer,
     stale_at: Instant,
     /// The command waiting for the answer, while it still waits.
     waiting: Option<oneshot::Sender<Answer>>,
+}
+
+/// An outcome that came after its command stopped waiting.
+struct Late {
+    app: Option<AppId>,
+    payer: Payer,
+    outcome: MethodOutcome,
 }
 
 #[derive(Default)]
 struct State {
     running: HashMap<String, Running>,
     /// Outcomes that came after their command stopped waiting, until the journal records them.
-    late: HashMap<String, (Option<AppId>, MethodOutcome)>,
+    late: HashMap<String, Late>,
     /// The wallets open in this process, by App ID.
     open: HashMap<AppId, Wake>,
 }
@@ -72,6 +85,12 @@ pub(crate) enum Waited {
     AlreadyRunning,
 }
 
+impl Late {
+    fn paid(&self) -> bool {
+        matches!(self.outcome, MethodOutcome::Paid { .. })
+    }
+}
+
 impl Flights {
     /// The record every `WalletHost` in this process shares.
     pub(crate) fn process() -> Self {
@@ -83,12 +102,14 @@ impl Flights {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Run `pay` for `app`'s attempt as its own task and wait for it at most `limit`, unless a
-    /// `Paid` kept for `app`'s attempt already answers it: then `pay` is not run.
+    /// Run `pay` for `app`'s attempt, which pays for `payer`, as its own task and wait for it at
+    /// most `limit`, unless a `Paid` kept for `app`'s attempt already answers it: then `pay` is
+    /// not run.
     pub(crate) async fn handoff<F>(
         &self,
         attempt: String,
         app: Option<AppId>,
+        payer: Payer,
         pay: F,
         limit: Duration,
     ) -> Waited
@@ -107,13 +128,16 @@ impl Flights {
             // longer answers: this call's own answer comes back or is kept in its place. An
             // answer kept for another app, or for none, is neither given here nor dropped
             // (Paykit spec 7.1, No new attempt once paid; 7.2).
-            match state.late.get(&attempt) {
-                Some((Some(owner), paid @ MethodOutcome::Paid { .. }))
-                    if app.as_ref() == Some(owner) =>
-                {
-                    return Waited::Answered(Ok(paid.clone()));
-                }
-                Some((owner, MethodOutcome::Failed)) if owner.is_some() && *owner == app => {
+            let own = state.late.get(&attempt);
+            match own.filter(|late| late.app.is_some() && late.app == app) {
+                Some(Late {
+                    outcome: paid @ MethodOutcome::Paid { .. },
+                    ..
+                }) => return Waited::Answered(Ok(paid.clone())),
+                Some(Late {
+                    outcome: MethodOutcome::Failed,
+                    ..
+                }) => {
                     state.late.remove(&attempt);
                 }
                 _ => {}
@@ -121,6 +145,7 @@ impl Flights {
             let stale_at = Instant::now() + limit.saturating_mul(STALE_AFTER);
             let running = Running {
                 app,
+                payer,
                 stale_at,
                 waiting: Some(waiter),
             };
@@ -166,12 +191,13 @@ impl Flights {
         self.state().running.contains_key(attempt)
     }
 
-    /// The attempts of `app` whose `pay` hasn't returned yet, however long it has been running.
-    pub(crate) fn running_of(&self, app: Option<AppId>) -> Vec<String> {
+    /// The attempts of `payer`, by whichever app, whose `pay` hasn't returned yet, however long
+    /// it has been running.
+    pub(crate) fn running_of(&self, payer: &Payer) -> Vec<String> {
         let state = self.state();
         let running = state.running.iter();
         running
-            .filter(|(_, running)| running.app == app)
+            .filter(|(_, running)| running.payer == *payer)
             .map(|(attempt, _)| attempt.clone())
             .collect()
     }
@@ -191,11 +217,16 @@ impl Flights {
 
     /// Whether a late `pay` answered `Paid` for this attempt and the answer is still kept.
     pub(crate) fn kept_paid(&self, attempt: &str) -> bool {
+        self.state().late.get(attempt).is_some_and(Late::paid)
+    }
+
+    /// The attempts of `payer`, by whichever app, for which a late `Paid` is kept.
+    pub(crate) fn kept_paid_of(&self, payer: &Payer) -> Vec<String> {
         let state = self.state();
-        matches!(
-            state.late.get(attempt),
-            Some((_, MethodOutcome::Paid { .. }))
-        )
+        let late = state.late.iter();
+        late.filter(|(_, late)| late.payer == *payer && late.paid())
+            .map(|(attempt, _)| attempt.clone())
+            .collect()
     }
 
     /// The outcome a late `pay` answered for this attempt, kept until it is recorded.
@@ -204,7 +235,7 @@ impl Flights {
         self.state()
             .late
             .get(attempt)
-            .map(|(_, outcome)| outcome.clone())
+            .map(|late| late.outcome.clone())
     }
 
     /// The outcome a late `pay` of `app` answered for this attempt, while no `pay` of it runs:
@@ -218,15 +249,15 @@ impl Flights {
         if running {
             return None;
         }
-        let (owner, outcome) = state.late.get(attempt)?;
-        (owner.as_ref() == Some(app)).then(|| outcome.clone())
+        let late = state.late.get(attempt)?;
+        (late.app.as_ref() == Some(app)).then(|| late.outcome.clone())
     }
 
     /// The attempts of `app` whose late outcome is kept.
     pub(crate) fn late_of(&self, app: &AppId) -> Vec<String> {
         let state = self.state();
         let late = state.late.iter();
-        late.filter(|(_, (owner, _))| owner.as_ref() == Some(app))
+        late.filter(|(_, late)| late.app.as_ref() == Some(app))
             .map(|(attempt, _)| attempt.clone())
             .collect()
     }
@@ -296,13 +327,16 @@ impl Answering {
         // Only a definitive outcome the SDK can read, for a wallet that can record it, is kept:
         // otherwise the host's lookup decides, as for any open attempt. The wallet resumes its
         // payments either way.
-        if let (Some(owner), Ok(outcome @ (MethodOutcome::Paid { .. } | MethodOutcome::Failed))) =
+        if let (Some(_), Ok(outcome @ (MethodOutcome::Paid { .. } | MethodOutcome::Failed))) =
             (app, answer)
         {
             if outcome.clone().into_rail().is_ok() {
-                state
-                    .late
-                    .insert(self.attempt.clone(), (Some(owner), outcome));
+                let late = Late {
+                    app,
+                    payer: running.payer,
+                    outcome,
+                };
+                state.late.insert(self.attempt.clone(), late);
             }
         }
         drop(state);
@@ -334,11 +368,13 @@ mod tests {
     #[test]
     fn test_flights_own_late_only_for_its_app_and_while_no_pay_runs() {
         let flights = Flights::default();
-        let (mine, other) = ([1; 16], [2; 16]);
-        flights
-            .state()
-            .late
-            .insert("a".into(), (Some(mine), MethodOutcome::Failed));
+        let (mine, other, payer) = ([1; 16], [2; 16], [3; 32]);
+        let late = Late {
+            app: Some(mine),
+            payer,
+            outcome: MethodOutcome::Failed,
+        };
+        flights.state().late.insert("a".into(), late);
         assert!(matches!(
             flights.own_late("a", &mine),
             Some(MethodOutcome::Failed)
@@ -351,6 +387,7 @@ mod tests {
             "a".into(),
             Running {
                 app: Some(mine),
+                payer,
                 stale_at: Instant::now() + Duration::from_secs(60),
                 waiting: None,
             },

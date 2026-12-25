@@ -730,8 +730,10 @@ wallets under the same identity and payments made without a request.
 The bindings' calls don't show all of it. `requests` and `recurringRequests` show
 which requests and Billing Periods were paid, by whichever wallet. `payments`
 lists only this installation's own payments, and a restore into an empty store
-doesn't bring back those made after the backup. No call shows a payment without a
-request that another wallet made.
+doesn't bring back those made after the backup. `receipts` lists the receipts the
+payees signed, whichever wallet paid, also for payments without a request.
+Before its receipt has come, no call shows a payment without a request that
+another wallet made.
 
 We recommend that the signer or host explain this access in its own words
 before the user approves the grant. This applies to direct payer grants,
