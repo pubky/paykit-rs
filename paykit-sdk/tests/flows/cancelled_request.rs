@@ -1098,6 +1098,7 @@ async fn test_cancelled_request_goes_again_once_for_a_stored_reply_the_host_rele
             Released::NotPlaced | Released::MovesToKept => {}
         }
         assert_eq!(kept(&shop, "se/").await.len(), 1, "{case:?}");
+        assert_eq!(sent_since(&w, from), 0, "{case:?}");
         let entry = shop.app_mut().parked_entries().await.unwrap().remove(0);
         let released = shop.app_mut().release_parked(entry.stored_id, &entry.hash);
         released.await.unwrap();
@@ -1209,6 +1210,9 @@ async fn test_cancelled_request_doesnt_go_again_without_a_copy_of_its_record() {
         assert_eq!(kept(&shop, "pr/").await.len(), 1);
         assert_eq!((sent_since(&w, from), to_go_again(&shop).await), (0, 0));
     }
+    let key = shop.app().record_key(&payee_request_at(&request)).unwrap();
+    let held = shop.app().shared_record(&key).await.unwrap();
+    assert!(held.is_none_or(|held| held.content.value().is_none()));
 }
 
 /// Bob's shop, which read alice's proof of January and whose store then failed before the lost
