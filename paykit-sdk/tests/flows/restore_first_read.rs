@@ -1089,8 +1089,10 @@ async fn test_restore_first_read_contact_changes_need_the_scope_of_the_renewed_c
 #[tokio::test]
 async fn test_restore_first_read_contact_changes_go_once_it_takes_the_scope() {
     // The certificate in the backup has no `paykit_manage_contacts`; the renewal the first
-    // read takes has it (Paykit spec 3.1). That read ends with the renewal, and the call goes
-    // once the next one, its own too, has listed the records.
+    // read takes has it, so the call goes (Paykit spec 3.1). That read ends with the renewal,
+    // and the call has another one to go on with: with few enough collections for one read, it
+    // would ask for another try instead.
+    assert!(crate::common::first_call_reads() > 1);
     let scopes = paykit_sdk::AppScopes::new;
     let renewed = || Some(scopes().pay().manage_contacts());
     let w = World::new();
