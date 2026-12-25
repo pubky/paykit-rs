@@ -13,12 +13,15 @@ use pubky_dispatch_core::enc::{b64, hash, pubky_id, unb64};
 use pubky_dispatch_core::keys::AppKeys;
 use pubky_dispatch_core::message::{Message, Sender};
 use pubky_dispatch_core::records::{app_record_path, AppCert, AppCertBody, AppRecord};
-use pubky_dispatch_core::records::{AppRecordBody, IdentityDoc, ListedApp, IDENTITY_PATH};
+use pubky_dispatch_core::records::{
+    AppRecordBody, IdentityDoc, ListedApp, RenewedCert, IDENTITY_PATH,
+};
 use pubky_dispatch_harness::{Backend, World};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
+use swap_protocol::client::check_certificate;
 use swap_protocol::frame::{authenticate_frame, sign_frame, FrameDoc, Reader};
 use swap_protocol::SwapProtocol;
 
@@ -666,27 +669,70 @@ fn test_swap_quote_reads_the_identity_again_after_a_failed_check() {
     });
 }
 
-/// A listed app whose certificate lacks a permission that providing swaps takes offers nothing.
+/// The app IDs of the offers `wallet` finds.
+async fn offering(wallet: &Arc<NativeWallet>, provider: &Provider) -> Res<Vec<Vec<u8>>> {
+    let offers = wallet.clone().swap_offers(provider.id()).await?.offers;
+    Ok(offers.into_iter().map(|offer| offer.app_id).collect())
+}
+
+/// An offer needs only `swap_provide` of its certificate: a scope this version doesn't know, and
+/// an extra or a missing permission, don't hide it (Section 2).
 #[test]
-fn test_swap_offers_skip_a_certificate_without_its_permissions() {
+fn test_swap_offers_need_only_the_scope_that_provides_swaps() {
     run(Backend::Scripted, async |world: &World| {
         let (wallet, owner) = wallet(world, "asker", true).await?;
         let mut provider = Provider::start(world, owner).await?;
         let (keys, full) = unlisted(world, &provider)?;
         let mut body = full.body().clone();
-        body.permissions
-            .retain(|permission| permission != "reply.add");
-        assert_ne!(body.permissions, full.body().permissions);
+        body.scopes.push("swap_later".into());
+        body.permissions.retain(|held| held != "reply.add");
+        body.permissions.insert(0, "claims.read".into());
         let cert = AppCert::issue(provider.identity.key(), body)?;
+        assert!(check_certificate(&cert).is_err());
         list(world, &provider, &cert)?;
-        let listed = provider.cert.app_id();
         (provider.keys, provider.cert) = (keys, cert);
         provider.publish(world, &json!({}))?;
-        let offers = wallet.clone().swap_offers(provider.id()).await?.offers;
-        let apps: Vec<_> = offers.into_iter().map(|offer| offer.app_id).collect();
-        assert_eq!(apps, [listed]);
+        assert_eq!(offering(&wallet, &provider).await?.len(), 2);
         Ok(())
     });
+}
+
+/// An offer counts while its certificate is current and unexpired: under an open renewal until
+/// it expires, and under a closed one never (Section 3).
+#[test]
+fn test_swap_offers_end_with_their_certificate() {
+    for closed in [false, true] {
+        run(Backend::Scripted, async move |world: &World| {
+            let (wallet, owner) = wallet(world, "asker", true).await?;
+            let mut provider = Provider::start(world, owner).await?;
+            let listed = provider.cert.app_id();
+            let (keys, full) = unlisted(world, &provider)?;
+            let mut body = full.body().clone();
+            body.expires_at = world.now_ms() + 120_000;
+            let cert = AppCert::issue(provider.identity.key(), body)?;
+            // The provider's `identity.json` lists the later certificate, and this one as renewed.
+            list(world, &provider, &full)?;
+            let doc = world.files().identity_doc(&provider.public());
+            let mut body = doc.ok_or("no identity.json")?.body().clone();
+            body.version += 1;
+            body.renewed.push(RenewedCert {
+                app_id: cert.app_id(),
+                cert: cert.hash(),
+                until: closed.then(|| world.now_ms()),
+            });
+            let later = IdentityDoc::sign(provider.identity.key(), body)?;
+            world.files().publish(&later)?;
+            let renewed = cert.app_id();
+            (provider.keys, provider.cert) = (keys, cert);
+            provider.publish(world, &json!({}))?;
+            let found = offering(&wallet, &provider).await?;
+            assert_eq!(found.contains(&renewed.to_vec()), !closed);
+            assert!(found.contains(&listed.to_vec()));
+            world.advance_ms(120_000);
+            assert_eq!(offering(&wallet, &provider).await?, [listed.to_vec()]);
+            Ok(())
+        });
+    }
 }
 
 /// A quote without an invite code is kept in the bytes it came in, which the provider returns

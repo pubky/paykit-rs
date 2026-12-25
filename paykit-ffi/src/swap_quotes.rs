@@ -30,7 +30,6 @@ use serde_json::{Map, Value};
 use std::collections::{hash_map::Entry, HashMap};
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
-use swap_protocol::client::check_certificate;
 use swap_protocol::frame::{authenticate_frame, FrameDoc, Reader, FRAME_KIND, FRAME_LABEL};
 use swap_protocol::kinds::{self, Dir, Kind, Quote, Refusal, Rfq, Sats};
 use swap_protocol::PROTOCOL;
@@ -245,11 +244,10 @@ fn verified(provider: &[u8; 32], app_id: &[u8; 16], bytes: &[u8], now: u64) -> O
     (record.body().app_id == *app_id && !record.is_ahead(now)).then_some(record)
 }
 
-/// Whether `record` offers swaps at `now`: it is live, and its certificate provides swaps and
-/// holds the permissions that takes (Section 2).
+/// Whether `record` offers swaps at `now`: it is live, and its certificate provides swaps.
+/// Nothing else the certificate lists or lacks counts (Section 2).
 fn usable(record: &AppRecord, doc: &IdentityDoc, now: u64) -> bool {
-    let cert = record.cert();
-    cert.holds_scope("swap_provide") && check_certificate(cert).is_ok() && live(record, doc, now)
+    record.cert().holds_scope("swap_provide") && live(record, doc, now)
 }
 
 /// Whether `record` may still be acted on at `now`: its certificate is current and it is within

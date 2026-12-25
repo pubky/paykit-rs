@@ -12,6 +12,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   to 5). Nothing that existed changes.
 - `swap_fail_payment` answers `swap_resolved` also for a `disputed` reverse swap whose record
   shows its lockup, since the provider may have been paid.
+- `swap_offers` and `swap_quote` take a provider's app by its `swap_provide` scope alone,
+  whatever else its certificate lists or lacks (swap spec Section 2).
 
 ## [0.2.0-rc8] - 2026-12-24
 

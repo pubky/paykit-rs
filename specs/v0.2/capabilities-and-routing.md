@@ -792,13 +792,17 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
   6. **Definitive failure (`#302`; swap spec Section 10):** the adapter answers `Failed`, or the
      SDK writes `failed`, only in these cases, each on evidence in the `swap.swaps` record or on
      chain, so a restored wallet reads the same answer; on a disputed record, only as
-     item 5 says:
+     item 5 says, and for an attempt ended before its handoff, below:
      - Nothing was funded:
        - the adapter failed the attempt on proof that no swap exists, or the quote expired with no
          contract in the record (item 2), outside uploads and `user_resolved` records (item 5);
        - the funder recorded `unfunded`: `fund_staged_attempt` stopped before the handoff, or
          found the attempt ended before its handoff (item 3), or the contract's funding deadline
          passed unfunded (item 2);
+       - past the contract's funding deadline, the app that made the attempt ends one that its own
+         journal shows waiting and never handed off (item 3), on a disputed record too: that app
+         alone could fund it, so nothing was. An entry restored from a backup shows no such thing
+         (item 7);
        - a read's service time is past the contract's funding deadline and the record shows no
          funding started (`funding_started`, or a submarine `observed.funding_txid`), on a
          record never filled from an upload or rebuilt after a provider loss (item 5): it can never
