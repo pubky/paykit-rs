@@ -236,7 +236,7 @@ impl TryFrom<AllowanceTerms> for rules::AllowanceTerms {
     }
 }
 
-/// A signed proposal and its delivery state (Paykit spec 8.3.1).
+/// A signed proposal, queued for delivery (Paykit spec 8.3.1).
 #[derive(uniffi::Record)]
 pub struct SentAllowance {
     /// The stable key for reading or acting on the proposal (Paykit spec 8.3.1).
@@ -245,7 +245,8 @@ pub struct SentAllowance {
     pub allowance_id: String,
     /// The signed proposal's message ID (Dispatch wire 5.1).
     pub msg_id: String,
-    /// Where the proposal is in delivery (Dispatch spec 11).
+    /// `Queued`, or `Kept` while its batch waits to be accepted. What becomes of the proposal,
+    /// [`NativeWallet::message_delivery_after_try`] tells (Dispatch spec 11).
     pub delivery: MessageDelivery,
 }
 
@@ -257,12 +258,6 @@ impl From<sdk::SentAllowance> for SentAllowance {
             msg_id: sent.msg_id,
             delivery: sent.delivery.into(),
         }
-    }
-}
-
-impl crate::senders::Sent for SentAllowance {
-    fn message(&mut self) -> (&str, &mut MessageDelivery) {
-        (&self.msg_id, &mut self.delivery)
     }
 }
 
@@ -425,6 +420,11 @@ impl NativeWallet {
     /// that queues it. A blocked peer or unknown deny list refuses the send before signing.
     /// A kept batch retries the same proposal, which grants no spending authority
     /// (Paykit spec 8.3.1, Paykit wire 4.15).
+    ///
+    /// The call returns once the proposal is queued, but looks the payer up before that: the
+    /// terms name the payer's generation. A server that doesn't answer holds it up until its
+    /// time limit, 10 seconds for the payer's Homeserver and then up to 40 for their Dispatch.
+    /// The wallet's other calls go on meanwhile.
     pub async fn propose_allowance(
         &self,
         to: Vec<u8>,
@@ -434,14 +434,15 @@ impl NativeWallet {
         let to = fixed(to, "to")?;
         let role = role.try_into()?;
         let terms = terms.try_into()?;
-        self.send_with_payee(move |app| {
+        self.with_payee(move |app| {
             Box::pin(async move { Ok(app.propose_allowance(to, role, terms).await?.into()) })
         })
         .await
     }
 
     /// Propose as payer with execution authority. Authorize this wallet as first executor only
-    /// after the user confirms the counterparty, terms and automatic payments by this app.
+    /// after the user confirms the counterparty, terms and automatic payments by this app. It
+    /// returns once the proposal is queued, and asks no server of the seller's before.
     /// A false confirmation returns `InvalidInput` for `user_confirmed` (Paykit spec 8.3.1).
     pub async fn propose_executable_allowance(
         &self,
@@ -452,7 +453,7 @@ impl NativeWallet {
         let consent = confirmed(user_confirmed)?;
         let to = fixed(to, "to")?;
         let terms = terms.try_into()?;
-        self.send_with_wallet(move |app| {
+        self.with_wallet(move |app| {
             Box::pin(async move {
                 Ok(app
                     .propose_executable_allowance(to, terms, consent)
