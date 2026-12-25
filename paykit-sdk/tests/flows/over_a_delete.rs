@@ -5,6 +5,8 @@
 //! credit a kept proof by hand. An app that holds none opens a request's record again for payment
 //! by hand only, whatever its date ("A request that arrives").
 
+use std::sync::Arc;
+
 use paykit_lib::bodies::PaymentReceipt;
 use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
@@ -13,15 +15,18 @@ use paykit_lib::records::{ActivityRecord, ActivitySide};
 use paykit_lib::AttemptId;
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
-    HeldForUserReason, Notice, NoticeKind, PayOptions, PayOutcome, PayeeStatus, Paykit,
-    PaykitError, ReceiptDetails, Refusal, RequestStatus, Resolution, Stage, UserConfirmed,
+    AppScopes, HeldForUserReason, Notice, NoticeKind, PayOptions, PayOutcome, PayeeStatus, Paykit,
+    PaykitConfig, PaykitError, ReceiptDetails, Refusal, RequestStatus, Resolution, Stage,
+    UserConfirmed,
 };
 use pubky_dispatch_client::app::{
     Collection as DispatchCollection, OpBatch, RecordContent, RecordTarget, SharedRecord,
+    DOC_CACHE_MS,
 };
 use pubky_dispatch_client::clock::Clock;
-use pubky_dispatch_client::testing::{AppSpec, TestSigner};
+use pubky_dispatch_client::testing::{AppSpec, ScriptedDispatch, TestSigner};
 use pubky_dispatch_core::claims::{ClaimStatus, ClaimView, Outcome, MAX_CLAIM_AGE_MS};
+use pubky_dispatch_core::message::MessagePlaintext;
 use pubky_dispatch_core::ops::{IdInputs, OpKind, RecordPut, RecordVersion};
 use pubky_dispatch_core::records::DAY_MS;
 use pubky_dispatch_core::sealed::SealedValue;
@@ -31,7 +36,8 @@ use crate::common::{
     as_listed, endpoint, finish_listing, list_version, reconcile_listed, refuse_writes,
     request_from, store, FinishRestore, World,
 };
-use crate::credit_once::selling;
+use crate::credit_once::{paid_request, selling};
+use crate::divergent::{confirm_refused, edit_held, refused_records};
 use crate::not_here::{
     is_paid, moved_doubt, moved_some, on_day_75, one_time, pay, sent_again, signed, Paid,
 };
@@ -42,7 +48,7 @@ use crate::period_payments::{
 };
 use crate::periods::period_proof;
 use crate::protected_records::inject_proved_delete;
-use crate::provider_loss::executions;
+use crate::provider_loss::{declare_loss, executions, follow_loss};
 use crate::publishing::pays;
 use crate::recovery::idempotent_without_history;
 use crate::stored::kept;
@@ -798,6 +804,129 @@ async fn test_over_a_delete_proof_of_a_period_an_app_never_held_is_credited_only
     let shown = till.payee_activity().await.unwrap();
     assert_eq!(shown[0].periods.len(), 1);
     credited_by_hand(&mut till, &shown[0].periods[0].record).await;
+}
+
+/// `next`, the service alice uses since her provider loss, takes `proof` from the wallet of bob
+/// for her `app`.
+fn proof_comes(w: &World, next: &ScriptedDispatch, app: &Paykit, proof: &MessagePlaintext) {
+    let keys = w.bob.identity().app_keys("wallet");
+    let cert = w.bob.dispatch().app(&keys.app_id_bytes()).cert.unwrap();
+    next.send_plaintext(w.bob_id(), &cert, proof, &[app.app_id()])
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_over_a_delete_after_loss_proof_of_a_period_never_held_is_credited_by_hand() {
+    // The shop is alice's here, and hers is the loss. The credit reads the record's place again
+    // before it writes there, so it waits for a divergence only that read shows.
+    for divergent in [false, true] {
+        let w = World::new();
+        let mut shop = w.join(&w.alice, "shop", selling()).await;
+        let pays = AppScopes::new().pay().build().unwrap();
+        let mut wallet = w.join(&w.bob, "wallet", pays).await;
+        wallet.app_mut().invite(&w.alice_id()).await.unwrap();
+        shop.app_mut().invite(&w.bob_id()).await.unwrap();
+        let request = request_from(&mut shop, w.bob_id(), monthly()).await;
+        wallet.receive(None).await.unwrap();
+        wallet.accept_subscription(&request).await.unwrap();
+        shop.receive(None).await.unwrap();
+        let sale = shop.payee_activity().await.unwrap()[0].record;
+        let first = details(january(), "lnbc1january", january().ends_at);
+        shop.send_period_details(&sale, first).await.unwrap();
+        let natural = period_natural(&request, january());
+        let side = Collection::PayeeActivity;
+        let target = moved_away(&w.alice, &mut shop, side, &natural).await;
+        let mut till = w.join(&w.alice, "till", selling()).await;
+        finish_listing(&mut till).await;
+        till.app_mut().read_record(&target).await.unwrap();
+        assert_eq!(held(&till, &target).await.content, RecordContent::Deleted);
+        let next = declare_loss(&w);
+        follow_loss(&mut till).await;
+        assert_eq!(held(&till, &target).await.content, RecordContent::Deleted);
+        till.app_mut().invite(&w.bob_id()).await.unwrap();
+        let body = period_proof(&w, shop.app_id(), january()).await;
+        let (kind, refs) = ("paykit.payment_proof", vec![request.request_hash]);
+        let proof = w.sign_as(&w.bob, "wallet", &w.alice, kind, refs, body);
+        proof_comes(&w, &next, &till, &proof);
+        till.receive(None).await.unwrap();
+        assert_eq!(kept(&till, "pr/").await.len(), 1);
+        let shown = till.payee_activity().await.unwrap();
+        let record = shown[0].periods[0].record;
+        if divergent {
+            next.make_divergent([0x5a; 16], record, [7; 32]).unwrap();
+            let seen = ReceiptDetails::new().with_maybe_credited_confirmed(UserConfirmed::new());
+            let refused = till.confirm_payment_with(&record, seen).await.unwrap_err();
+            assert_eq!(refused_records(&refused), vec![(record, true, true)]);
+            confirm_refused(&mut till, &refused).await;
+        }
+        credited_by_hand(&mut till, &record).await;
+        assert!(kept(&till, "pr/").await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn test_over_a_delete_holds_no_other_credit_of_an_app_that_never_held_the_record() {
+    // Another own app credited a payment and moved its record. An app that joins later credits
+    // other payments, with a request and without one, and asks its user nothing. The moved
+    // payment it never credits again: its settlement's mark says so. The same goes while nothing
+    // proves which version the delete has.
+    for proved in [true, false] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        let attempt = paid(&w, &mut wallet, &mut shop).await;
+        shop.receive(None).await.unwrap();
+        let sale = shop.payee_activity().await.unwrap()[0].record;
+        assert!(shop.confirm_payment(&sale).await.unwrap().is_some());
+        let copy = shop.app().shared_record(&sale).await.unwrap().unwrap();
+        let copy = copy.content.value().unwrap();
+        let record = ActivityRecord::read(copy, &w.bob_id(), ActivitySide::Payee).unwrap();
+        let moved = record.proof.unwrap().message().body.clone();
+        let on = endpoint("btc-lightning-bolt12");
+        let natural = natural_key::payee_payment_record(&on, &settlement_of(&w, attempt).await);
+        let side = Collection::PayeeActivity;
+        let target = moved_away(&w.bob, &mut shop, side, &natural).await;
+        let (disk, config) = (store(), PaykitConfig::default());
+        let mut till = w
+            .join_with(&w.bob, "till", selling(), config, Arc::clone(&disk))
+            .await;
+        finish_listing(&mut till).await;
+        till.app_mut().read_record(&target).await.unwrap();
+        if !proved {
+            edit_held(&disk, &till.app_id(), &sale, |row| {
+                row["authenticated"] = false.into();
+            });
+            let care = till.app().records_needing_care(side.name()).await.unwrap();
+            assert_eq!(care.len(), 1);
+        }
+        let deleted = held(&till, &target).await;
+        assert_eq!(deleted.content, RecordContent::Deleted);
+        assert_eq!(deleted.authenticated, proved);
+
+        w.clock.advance_ms(DOC_CACHE_MS);
+        paid(&w, &mut wallet, &mut till).await;
+        till.receive(None).await.unwrap();
+        let shown = till.payee_activity().await.unwrap();
+        assert_eq!(shown.entries.len(), 1, "{proved}");
+        let credit = till.confirm_payment(&shown[0].record).await;
+        assert!(matches!(credit, Ok(Some(_))), "{proved}: {credit:?}");
+        let bolt11 = "btc-lightning-bolt11";
+        let (_, requested) = paid_request(&w, &mut till, &mut wallet, bolt11, [0x52; 32]).await;
+        let credit = till.confirm_payment(&requested).await;
+        assert!(matches!(credit, Ok(Some(_))), "{proved}: {credit:?}");
+        let asked = till.notices().await.unwrap();
+        let asks = |notice: &Notice| notice.kind == NoticeKind::CreditNeedsUser;
+        assert!(!asked.iter().any(asks), "{proved}: {asked:?}");
+
+        let (to, kind) = ([till.app_id()], "paykit.payment_proof");
+        w.inject(&w.alice, "wallet", &w.bob, &to, kind, vec![], moved);
+        for _ in 0..2 {
+            till.receive(None).await.unwrap();
+        }
+        assert!(kept(&till, "pr/").await.is_empty(), "{proved}");
+        assert!(till.confirm_payment(&sale).await.is_err(), "{proved}");
+        assert_eq!(till.payee_activity().await.unwrap().entries.len(), 2);
+    }
 }
 
 #[tokio::test]
