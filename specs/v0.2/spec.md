@@ -257,7 +257,7 @@ Kind strings are `paykit.` followed by the names below, or extension kinds `<pre
 
 The Dispatch holds what is in use. A finished payer or payee activity record moves to a sealed file at the user's Homeserver and is then deleted at the Dispatch. The files, their index, the order of the writes, the look-up and the joining of indexes are a mechanism of the Dispatch for any protocol (Pubky Dispatch spec, Section 10.4; Dispatch wire 3.14). This section says which records move, and what a record that isn't at the Dispatch means for a payment.
 
-The Dispatch revision this specification names defines that mechanism ([Pubky Dispatch spec, Section 10.4](https://github.com/pubky/pubky-dispatch/blob/DISPATCH_COMMIT/spec/spec.md)), so an app may move finished records by the rules below. Every app keeps the rules for readers, whether it moves records or not. Where nothing was ever moved, they change nothing, except for subjects dated before the end of a provider loss's window (Histories and Here counts, below).
+The Dispatch revision this specification names defines that mechanism ([Pubky Dispatch spec, Section 10.4](https://github.com/pubky/pubky-dispatch/blob/DISPATCH_COMMIT/spec/spec.md)), so an app may move the records that Which records move, below, names, by the rules of this section, and no others. Every app keeps the rules for readers, whether it moves records or not. Where nothing was ever moved, they change nothing, except for subjects dated before the end of a provider loss's window (Histories and Here counts, below).
 
 **Histories**
 
