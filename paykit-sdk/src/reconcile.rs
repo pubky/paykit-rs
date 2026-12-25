@@ -1586,8 +1586,7 @@ impl Paykit {
     /// call, since no read ends the wait: [`ClientRefusal::Stopped`],
     /// [`ClientRefusal::Left`], [`ClientRefusal::Gone`] for an app the Dispatch no longer
     /// takes or whose account is gone, [`ClientRefusal::RecoveryRequired`]; and
-    /// [`crate::Refusal::AppRemoved`] for one its signer removed. While the certificate held is
-    /// one Paykit refuses, [`crate::Refusal::CertificateRefused`].
+    /// [`crate::Refusal::AppRemoved`] for one its signer removed.
     ///
     /// An error ends nothing, except a store failure right after the end: the payer pass's mark
     /// stays then, and the next call runs the pass again and answers `Done`. The reconciliation
@@ -1621,7 +1620,6 @@ impl Paykit {
             self.sync_continuity();
             return Ok(ReconcileFinish::Done(None));
         }
-        // Before a read is waited for: none ends a wait under a certificate Paykit refuses.
         self.refresh_own()?;
         if self.reads_or_listing_owed().await? {
             self.refuse_while_reads_fall_short().await?;

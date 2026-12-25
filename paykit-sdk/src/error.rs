@@ -316,8 +316,10 @@ pub enum Refusal {
     /// The own `identity.json` doesn't authorize the payment: it doesn't list this app with
     /// the certificate it holds, or names another service or generation than the one the
     /// attempt was written at, after a provider change (Paykit spec 4, Dispatch spec 12.5,
-    /// 12.6). Nothing is paid; the attempt is resolved by the move rules: the claim at the
-    /// service followed, or else "may be paid".
+    /// 12.6). Nothing is paid. A payment refused at its start wrote no attempt. One already
+    /// written that never reached the payment method ends `failed` where the signer closed the
+    /// certificate, this refusal inside [`Refusal::AttemptFailed`]. After a provider change it
+    /// is resolved by the move rules: the claim at the service followed, or else "may be paid".
     #[error("not current here: {0}")]
     NotCurrent(String),
     /// The identity's signer removed this app: the identity's newest `identity.json`, verified,
@@ -370,12 +372,6 @@ pub enum Refusal {
     /// trusts, or is gone with nothing to rebuild it from. Nothing was written.
     #[error("the payer's activity record can't be updated now: {0}")]
     RecordHeld(String),
-    /// The app's certificate fails Paykit's checks (Paykit wire 3.1), though the Dispatch took
-    /// it: at a join, before anything is written, or after a renewal the client adopted. The
-    /// app takes no Paykit action under it until a certificate that passes replaces it.
-    /// Nothing was written.
-    #[error("Paykit wire 3.1: the app's certificate fails Paykit's checks: {0}")]
-    CertificateRefused(String),
     /// The app's own Dispatch doesn't answer: the network, a `503`, a `5xx` its key didn't sign,
     /// or, while the account may have been erased, the wait before the app takes it as gone
     /// (`AppError::NotAnsweringAsAccount`, Dispatch spec 12.7). Paykit spec 8.4 lets a payment

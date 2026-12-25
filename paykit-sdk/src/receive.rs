@@ -156,19 +156,13 @@ impl std::fmt::Debug for QueuedAnswer {
     }
 }
 
-/// Check the receiving app's certificate, and the payer's floor before taking any further
-/// one-time request, `one_time_request`, from a sender it saw unblocked (Paykit spec 8.1).
+/// Check the payer's floor before taking any further one-time request, `one_time_request`,
+/// from a sender it saw unblocked (Paykit spec 8.1).
 pub(crate) fn check_before_effect(
     cx: &ReceiveContext<'_>,
     sender: &[u8; 32],
     one_time_request: bool,
 ) -> Result<(), Fail> {
-    // No Paykit effect under an own certificate Paykit refuses, such as a renewal's the
-    // Dispatch took (Paykit wire 3.1): the entry is held, never consumed, and tried again at
-    // later reads, once a certificate that passes replaces it.
-    if paykit_lib::scopes::check_own_certificate(cx.cert()).is_err() {
-        return Err(Fail::wait_for("Paykit certificate refused"));
-    }
     let pay = cx
         .cert()
         .scopes()
@@ -3800,8 +3794,7 @@ impl Paykit {
     /// `shown` (show [`Paykit::held_lists`] again); [`crate::Refusal::NotNow`] while the
     /// payer's shared records aren't listed yet; [`crate::Refusal::Usage`] when a
     /// `payment_lists` record already exists at the key (including unreadable, deleted, or
-    /// divergent); [`crate::Refusal::CertificateRefused`] while the app's certificate fails
-    /// Paykit's checks; or client/store errors.
+    /// divergent); or client/store errors.
     pub async fn confirm_held_list(
         &mut self,
         shown: &HeldList,
@@ -4360,9 +4353,7 @@ impl Paykit {
     /// and is never told of that batch, which isn't its own. A store failure or an alarm is an
     /// error.
     pub(crate) async fn refresh_lists_when_due(&mut self) -> crate::error::Result<()> {
-        // No Paykit action under a certificate Paykit refuses, a read made as the app and a
-        // local write included (Paykit spec 7.2, "The restored certificate").
-        if self.certificate_refused().is_some() || !reads_lists(self.app.cert().scopes()) {
+        if !reads_lists(self.app.cert().scopes()) {
             return Ok(());
         }
         let now = self.now();
@@ -4419,7 +4410,7 @@ impl Paykit {
     ///
     /// A store failure or an alarm.
     pub(crate) async fn read_lists_now(&mut self) -> crate::error::Result<bool> {
-        if self.certificate_refused().is_some() || !reads_lists(self.app.cert().scopes()) {
+        if !reads_lists(self.app.cert().scopes()) {
             return Ok(false);
         }
         let now = self.now();
@@ -4498,7 +4489,7 @@ impl Paykit {
     /// first (`lf`), and only the commit that keeps the read (`record_lists`) clears the
     /// mark: a read that fails, isn't kept, or is kept only by the client never leaves a
     /// stored request judged on a copy older than the client's (Paykit spec 8.1, "When it is
-    /// judged"; Paykit wire 4.1). Under a certificate Paykit refuses nothing is written.
+    /// judged"; Paykit wire 4.1).
     ///
     /// # Errors
     ///
@@ -4526,11 +4517,9 @@ impl Paykit {
         >,
     > {
         self.refuse_removed()?;
-        if self.certificate_refused().is_none() {
-            let mut behind = Tx::default();
-            behind.put(key::FLAGGED_BEHIND, &true)?;
-            self.local_commit(behind).await?;
-        }
+        let mut behind = Tx::default();
+        behind.put(key::FLAGGED_BEHIND, &true)?;
+        self.local_commit(behind).await?;
         Ok(self.allow_list_with_owed_denies().await)
     }
 
@@ -4576,7 +4565,7 @@ impl Paykit {
         &mut self,
     ) -> crate::error::Result<pubky_dispatch_client::client::answers::AllowList> {
         self.refuse_removed()?;
-        let keeps = self.certificate_refused().is_none() && reads_lists(self.app.cert().scopes());
+        let keeps = reads_lists(self.app.cert().scopes());
         let now = self.now();
         let mut lists = self.read_lists().await??;
         if keeps && !self.floor_write_is_kept().await? && self.lists_read_adds().await? {

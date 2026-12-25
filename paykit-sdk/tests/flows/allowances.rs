@@ -17232,7 +17232,7 @@ async fn test_prepared_withdrawal_uses_its_original_signature_after_certificate_
 }
 
 #[tokio::test]
-async fn test_allowances_end_and_executor_notice_wait_under_a_renewal_paykit_refuses() {
+async fn test_allowances_end_and_executor_notice_wait_under_a_renewal_without_allowances() {
     let w = World::new();
     let (_shop, mut wallet, _exec, _phone, _, mine) = Box::pin(executed(&w)).await;
     wallet.app_mut().hold_queued(&w.bob_id()).await.unwrap();
@@ -17273,24 +17273,19 @@ async fn test_allowances_end_and_executor_notice_wait_under_a_renewal_paykit_ref
         ]
     };
     assert_eq!(verdicts(&wallet).await, both(true));
-    // Renewed without a permission its scopes need, which its app refuses: neither the
-    // user's end nor its executor notice goes (Paykit spec 3.1 to 3.3, 7.2).
+    // Renewed without `paykit_allowance`, which sends both kinds: neither the user's end nor
+    // its executor notice goes (Paykit spec 3.3).
     let scopes = AppScopes::new().pay().allowance().build().unwrap();
     let app_id = wallet.app_id();
     let old = wallet.app().cert().clone();
-    let refused = renew(
-        &w,
-        app_id,
-        &crate::certificate::refused(scopes.clone()),
-        1_000,
-    );
-    list(&w, app_id, &old, &refused);
+    let narrow = renew(&w, app_id, &AppScopes::new().pay().build().unwrap(), 1_000);
+    list(&w, app_id, &old, &narrow);
     wallet.receive(None).await.unwrap();
-    assert!(wallet.certificate_refused().is_some());
+    assert_eq!(wallet.app().cert().hash(), narrow.hash());
     assert_eq!(verdicts(&wallet).await, both(false));
-    // Renewed again with one that passes, both go.
-    let passing = renew(&w, app_id, &scopes, 2_000);
-    list(&w, app_id, &refused, &passing);
+    // Renewed again with the scope, both go.
+    let again = renew(&w, app_id, &scopes, 2_000);
+    list(&w, app_id, &narrow, &again);
     wallet.receive(None).await.unwrap();
     assert_eq!(verdicts(&wallet).await, both(true));
 }

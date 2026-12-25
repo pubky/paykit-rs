@@ -46,6 +46,7 @@ impl Paykit {
             )
             .await??;
         self.end_look_up()?;
+        self.own_certificate_current()?;
         self.own_certificate_lasts(self.now())?;
         entry.offline = Some(OfflineRecording::AwaitingRecording);
         entry.keep_carrier(&carrier);
@@ -157,8 +158,7 @@ impl Paykit {
             )
             .into());
         }
-        self.own_identity_lists_app(now)
-            .map_err(Refusal::NotCurrent)?;
+        self.own_certificate_current()?;
         self.own_certificate_lasts(now)?;
         self.destination_valid(
             &entry.payee,

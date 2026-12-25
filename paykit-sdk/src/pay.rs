@@ -853,6 +853,9 @@ pub(crate) enum Held {
     Client(ClientRefusal),
     /// The own `identity.json` isn't confirmed in the last 60 s (check 4).
     OwnIdentity(Refusal),
+    /// The own `identity.json` removes this app, or names another generation or service than
+    /// the attempt's (checks 5 and 6): this app writes nothing more of the attempt.
+    NoWrite(Refusal),
     /// Any other check.
     Check(Refusal),
 }
@@ -1401,7 +1404,7 @@ fn first_handoff_hold(held: Held) -> FirstHold {
             FirstHold::Fail(attempt_not_now(&refusal))
         }
         Held::Client(refusal) => FirstHold::Return(held_back(refusal)),
-        Held::Check(refusal @ Refusal::NotCurrent(_)) => FirstHold::Return(refusal.into()),
+        Held::NoWrite(refusal) => FirstHold::Return(refusal.into()),
         Held::OwnIdentity(refusal) | Held::Check(refusal) => FirstHold::Fail(refusal),
     }
 }
@@ -1446,7 +1449,7 @@ fn repeat_hold(held: Held, attempt_id: AttemptId) -> Result<PayOutcome> {
         Held::Client(refusal) => Err(held_back(refusal)),
         // A destination refused, an attempt the claim or the identity no longer backs: "may
         // be paid", for a receipt or the user.
-        Held::Check(_) => Ok(PayOutcome::Uncertain { attempt_id }),
+        Held::NoWrite(_) | Held::Check(_) => Ok(PayOutcome::Uncertain { attempt_id }),
     }
 }
 
@@ -1639,7 +1642,6 @@ fn refusal_waits(refusal: &Refusal) -> bool {
         | Refusal::Usage(_)
         | Refusal::MessageTooLarge { .. }
         | Refusal::RecordHeld(_)
-        | Refusal::CertificateRefused(_)
         | Refusal::Blocked { .. }
         | Refusal::Divergent { .. } => false,
     }
@@ -3231,9 +3233,10 @@ impl Paykit {
 
     /// What holds back a payment started by `by`, before anything of it is read (Paykit spec
     /// 7.2, 7.3): an alarm, an app that left, a restore's first read or listing still owed, a
-    /// missing scope, reconcile mode and a payer pass a reconcile owes. A payment makes the
-    /// reads owed first. They can write, so with [`Reads::Only`] a preview is refused until they
-    /// are made, as a quote is.
+    /// missing scope, reconcile mode, a payer pass a reconcile owes and an own certificate its
+    /// signer closed ([`Paykit::own_certificate_current`]), which is asked again once the
+    /// payment has read the own `identity.json`. A payment makes the reads owed first. They can
+    /// write, so with [`Reads::Only`] a preview is refused until they are made, as a quote is.
     pub(crate) async fn payment_gates(&mut self, reads: Reads, by: Initiator) -> Result<()> {
         self.refuse_held_back()?;
         self.refresh_own()?;
@@ -3249,6 +3252,7 @@ impl Paykit {
         self.app
             .may_attempt(by == Initiator::Automatic)
             .map_err(may_not_attempt)?;
+        self.own_certificate_current()?;
         self.refuse_while_payer_pass_owed().await
     }
 
@@ -7542,8 +7546,10 @@ impl Paykit {
         // that is 60 s ago. After the reads above and before any write: what follows builds
         // the batch from this app's own store.
         self.own_identity_confirmed(false).await??;
-        // Either read may have shown this app removed, or renewed its certificate.
+        // Either read may have shown this app removed, renewed its certificate, or closed the
+        // one it holds. Every attempt passes here, before its batch is built.
         self.refresh_own()?;
+        self.own_certificate_current()?;
         if let Some(under) = &allowance {
             conditions.push(under.grant());
         }
@@ -12587,10 +12593,15 @@ impl Paykit {
         };
         // An alarm or a pause raised during any await holds the payment back (Dispatch spec
         // 3.6, 10.1).
-        let clear_but_the_copy = may_attempt
-            && destination
-            && own_fresh
-            && self.own_identity_authorizes(entry, now).is_ok();
+        let authorized = match self.own_identity_authorizes(entry) {
+            Ok(()) => true,
+            // A first handoff submitted nothing: its attempt ends, as at the pay gate.
+            Err(Held::Check(refusal)) if matches!(kind, Handoff::First { .. }) => {
+                return Ok(FinalCheck::Refused(refusal));
+            }
+            Err(_) => false,
+        };
+        let clear_but_the_copy = may_attempt && destination && own_fresh && authorized;
         Ok(if !clear_but_the_copy {
             FinalCheck::Hold
         } else if self.payee_source_current(&carrier, payee, by, confirmed, now) {
@@ -12646,14 +12657,15 @@ impl Paykit {
     ///    `identity.json`, for the initiator (Paykit spec 4, 7.2; Dispatch spec 4.3);
     /// 4. the own `identity.json` is confirmed in the last 60 s, read again first with
     ///    `refresh`, judged on the clock after the read (Paykit spec 4);
-    /// 5. that copy lists this app, not removed, with the certificate it holds counting now
-    ///    (Paykit spec 4, Dispatch spec 3.2);
+    /// 5. that copy lists this app, not removed, and the certificate it holds is current now
+    ///    ([`Paykit::own_certificate_current`]);
     /// 6. that copy names the generation the attempt was written at, and the service whose
     ///    key signed the attempt's transition proof (Paykit spec 4, "Fresh before paying";
     ///    Dispatch spec 12.5, 12.6).
     ///
     /// `Err` inside holds the first refusal, as [`Held::Client`] for 1, [`Held::OwnIdentity`]
-    /// for 4, and [`Refusal::NotCurrent`] for 5 and 6.
+    /// for 4, and [`Refusal::NotCurrent`] for 5 and 6, as [`Held::NoWrite`] for 6 and for a
+    /// removed app.
     pub(crate) async fn pay_gate(
         &mut self,
         entry: &mut JournalEntry,
@@ -12713,35 +12725,44 @@ impl Paykit {
         if let Err(refusal) = self.current_rate_details(entry, &doc)? {
             return Ok(Err(Held::Check(refusal)));
         }
-        if let Err(why) = self.own_identity_authorizes(entry, self.now()) {
-            return Ok(Err(Held::Check(Refusal::NotCurrent(why))));
+        if let Err(held) = self.own_identity_authorizes(entry) {
+            return Ok(Err(held));
         }
         Ok(Ok(doc))
     }
 
-    fn own_identity_lists_app(&self, now: u64) -> std::result::Result<(), String> {
+    /// The certificate this app holds makes it current now by the own `identity.json` held:
+    /// listed there, or in a renewal still open (Paykit spec 4; Dispatch wire 3.8, "Current
+    /// now"). No clock is asked: one its signer closed, as a reduction does at once, is
+    /// current nowhere, and its `until` dates only the messages accepted before (Dispatch spec
+    /// 3.2). An app holds such a certificate while it leaves the renewal that closed it, whose
+    /// certificate fails Paykit's checks (Paykit spec 3.2).
+    fn own_certificate_current(&self) -> std::result::Result<(), Refusal> {
         let doc = self.app.own_identity();
-        let me = self.app_id();
-        let cert = self.app.cert().hash();
-        if doc.lists_removed(&me)
-            || doc.listed_cert(&me).is_none()
-            || !doc.counts_at(&me, &cert, now)
-        {
-            return Err(
-                "Paykit spec 4: the own identity.json doesn't list this app with its certificate"
-                    .into(),
-            );
+        if doc.current_now(&self.app_id(), &self.app.cert().hash()) {
+            return Ok(());
         }
-        Ok(())
+        Err(Refusal::NotCurrent(
+            "Paykit spec 4: the own identity.json doesn't list this app with its certificate"
+                .into(),
+        ))
     }
 
     /// Checks 5 and 6 of [`Paykit::pay_gate`], on the own `identity.json` held.
-    fn own_identity_authorizes(
-        &self,
-        entry: &JournalEntry,
-        now: u64,
-    ) -> std::result::Result<(), String> {
-        self.own_identity_lists_app(now)?;
+    fn own_identity_authorizes(&self, entry: &JournalEntry) -> std::result::Result<(), Held> {
+        self.own_certificate_current().map_err(|refusal| {
+            if self.app_removed() {
+                Held::NoWrite(refusal)
+            } else {
+                Held::Check(refusal)
+            }
+        })?;
+        self.attempt_served_here(entry)
+            .map_err(|why| Held::NoWrite(Refusal::NotCurrent(why)))
+    }
+
+    /// Check 6 of [`Paykit::pay_gate`], on the own `identity.json` held.
+    fn attempt_served_here(&self, entry: &JournalEntry) -> std::result::Result<(), String> {
         let doc = self.app.own_identity();
         let Some(signed) = &entry.attempt_proof else {
             return Err("Paykit spec 4: the attempt's proof isn't kept".into());
@@ -15155,6 +15176,56 @@ mod judged_plan_tests {
         assert!(
             matches!(&ended, Err(PaykitError::Refused(Refusal::AttemptFailed(why)))
                 if matches!(**why, Refusal::NotAutomatic(_))),
+            "{ended:?}"
+        );
+        assert_eq!(stage, Stage::Finished);
+    }
+
+    #[tokio::test]
+    async fn test_pay_period_certificate_closed_at_the_last_check_fails_the_attempt() {
+        // A renewal Paykit refuses closes the certificate the wallet holds, read once `Paying`
+        // is journaled: the method isn't called, and the attempt is written `failed` (Paykit
+        // spec 4, 7.2 step 1; Dispatch spec 3.2).
+        use pubky_dispatch_client::testing::{issue_cert, AppSpec};
+        use pubky_dispatch_core::records::{ListedApp, RenewedCert};
+        let mut p = Box::pin(Paying::new()).await;
+        assert_eq!(p.fence().await, FinalCheck::Pay);
+        let (alice, now) = (&p.r.w.alice, p.r.w.clock.now_ms());
+        let (app_id, held) = (p.r.wallet.app_id(), p.r.wallet.app.cert().hash());
+        let mut scopes = AppScopes::new().pay().build().unwrap();
+        scopes.permissions.pop().unwrap();
+        let names: Vec<&str> = scopes.scopes.iter().map(String::as_str).collect();
+        let spec = AppSpec::new(&names).with_permissions(&scopes.permissions);
+        let keys = alice.identity().app_keys("wallet");
+        let renewed = issue_cert(alice.identity().key(), &keys, &spec, now).unwrap();
+        let stored = OpKind::CertPut {
+            target_app_id: app_id,
+            cert: renewed.signed().clone(),
+        };
+        alice.dispatch().signer_op(stored).unwrap();
+        let closing = |body: &mut pubky_dispatch_core::records::IdentityBody| {
+            body.apps.retain(|listed| listed.app_id != app_id);
+            let cert = renewed.hash();
+            body.apps.push(ListedApp { app_id, cert });
+            body.renewed.push(RenewedCert {
+                app_id,
+                cert: held,
+                until: Some(now + CLOCK_TOLERANCE_MS),
+            });
+        };
+        alice.next_doc(closing).unwrap();
+        p.r.wallet.app.refresh_identity().await.unwrap();
+        assert_eq!(p.r.wallet.app.cert().hash(), held);
+
+        let stopped = p.fence().await;
+        assert!(
+            matches!(stopped, FinalCheck::Refused(Refusal::NotCurrent(_))),
+            "{stopped:?}"
+        );
+        let (ended, stage) = p.end(stopped).await;
+        assert!(
+            matches!(&ended, Err(PaykitError::Refused(Refusal::AttemptFailed(why)))
+                if matches!(**why, Refusal::NotCurrent(_))),
             "{ended:?}"
         );
         assert_eq!(stage, Stage::Finished);

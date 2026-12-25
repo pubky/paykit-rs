@@ -1163,8 +1163,7 @@ impl Paykit {
     /// # Errors
     ///
     /// [`Refusal::IdentityUnavailable`] or [`Refusal::IdentityUnconfirmed`] for the payee's
-    /// `identity.json`, including when repeated record reads outlast each fresh identity;
-    /// [`Refusal::CertificateRefused`] under a certificate Paykit refuses.
+    /// `identity.json`, including when repeated record reads outlast each fresh identity.
     pub async fn public_endpoints(
         &mut self,
         payee: &[u8; 32],

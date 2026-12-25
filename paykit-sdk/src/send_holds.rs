@@ -153,9 +153,7 @@ pub(crate) fn deny_decision(delivery: &DeliveryView<'_>) -> Result<DenyDecision>
 ///   each payment reported by its proof.
 pub(crate) fn may_deliver(delivery: &DeliveryView<'_>, kind: Kind) -> Result<bool> {
     let cert = delivery.cert();
-    if paykit_lib::scopes::check_own_certificate(cert).is_err()
-        || paykit_lib::kinds::check_sender_scopes(delivery.message(), cert.scopes()).is_err()
-    {
+    if paykit_lib::kinds::check_sender_scopes(delivery.message(), cert.scopes()).is_err() {
         return Ok(false);
     }
     let message = delivery.message();
@@ -860,7 +858,6 @@ impl Paykit {
             .is_some_and(|at| receive::lists_read_is_fresh(at, self.now()));
         if (self.protocol.delivery.observed(self.now()).is_some() && fresh)
             || self.protocol.delivery.has_failed()
-            || self.certificate_refused().is_some()
             || !receive::reads_lists(self.app.cert().scopes())
         {
             return Ok(false);
@@ -922,9 +919,6 @@ impl Paykit {
         let Some(told) = self.local_get::<u64>(key::LISTS_TOLD).await? else {
             return Ok(());
         };
-        if self.certificate_refused().is_some() {
-            return Ok(());
-        }
         // Changes before a read this call already made are in the copy it took: that read
         // isn't made again, nor the raise it left owed tried twice in one call (Paykit wire
         // 5.6, Raising). One at the read's own time may not be, so it is read again.
