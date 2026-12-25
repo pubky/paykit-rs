@@ -444,8 +444,9 @@ impl Paykit {
         })
     }
 
-    /// [`Paykit::local_scan`], skipping unreadable keys and values that don't read or bind.
-    /// Only for hints where missing one can't release a hold.
+    /// [`Paykit::local_scan`], leaving out a value that doesn't read or bind to its key: for
+    /// a scan that gathers hints across counterparties, where one entry's damage must not
+    /// stop the action for another.
     pub(crate) async fn local_scan_readable<T: BoundRead>(
         &self,
         prefix: &str,
@@ -506,8 +507,9 @@ impl Paykit {
     }
 
     /// The counterparties with an unresolved publication batch, each named as in the rest of
-    /// its other list keys (`lrec/`, `lres/`). An unreadable key is a corrupt store. Every
-    /// value counts until [`Paykit::publication_batches`] judges it (Paykit spec 8.4.1).
+    /// its other list keys (`lrec/`, `lres/`). A key that names no publication is a corrupt
+    /// store. Every value counts until [`Paykit::publication_batches`] judges it (Paykit
+    /// spec 8.4.1).
     pub(crate) async fn publication_recipients(
         &self,
     ) -> Result<std::collections::BTreeSet<String>> {
@@ -516,10 +518,11 @@ impl Paykit {
             .protocol_scan(crate::protocol::BACKUP_NAME, key::PUBLICATIONS.as_bytes())
             .await?;
         held.iter()
-            .map(|(key, _)| {
-                let rest =
-                    rest_of(key, key::PUBLICATIONS.as_bytes()).ok_or_else(PaykitError::corrupt)?;
-                Ok(rest.split('/').next().unwrap_or_default().to_owned())
+            .map(|(key, _)| match StateKey::parse(key) {
+                Some(StateKey::Publication(original)) => {
+                    Ok(pubky_dispatch_core::enc::b64(&original.recipient))
+                }
+                _ => Err(PaykitError::corrupt()),
             })
             .collect()
     }
