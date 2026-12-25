@@ -4016,7 +4016,12 @@ async fn restored_queued_reply_before_wider_keys(listing: RestoreListing) {
     let wider = renew(
         &w,
         me,
-        &AppScopes::new().pay().request().build().unwrap(),
+        &AppScopes::new()
+            .pay()
+            .request()
+            .manage_contacts()
+            .build()
+            .unwrap(),
         1_000,
     );
     wallet.receive(None).await.unwrap();

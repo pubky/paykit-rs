@@ -5926,6 +5926,34 @@ async fn test_blocked_flush_reports_a_store_failure_raising_the_floor() {
     );
 }
 
+#[tokio::test]
+async fn test_blocked_changes_need_the_manage_contacts_scope() {
+    // The wallet's certificate holds `lists.manage`, as beside another protocol's scope, and no
+    // `paykit_manage_contacts`: the permission alone changes no list in Paykit (Paykit spec
+    // 3.1, 3.2).
+    let w = World::new();
+    let mut scopes = AppScopes::new().pay().build().unwrap();
+    scopes.permissions = pubky_dispatch_core::scopes::Permission::ALL.to_vec();
+    let mut wallet = w.join(&w.alice, "wallet", scopes).await;
+    wallet.receive(None).await.unwrap();
+    let tip = w.alice.dispatch().tip_seq();
+    for refused in [
+        wallet.block(&w.bob_id()).await,
+        wallet.unblock(&w.bob_id()).await,
+    ] {
+        assert!(
+            matches!(
+                &refused,
+                Err(paykit_sdk::PaykitError::Refused(Refusal::ScopeMissing(scope)))
+                    if scope == "paykit_manage_contacts"
+            ),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(w.alice.dispatch().tip_seq(), tip);
+    assert!(wallet.blocked_counterparties().await.unwrap().is_empty());
+}
+
 /// Renew `signer`'s app `name`, `app`, to `scopes`, `after_ms` from now, and take it, then
 /// the scope keys its signer stores for the new certificate, with the receives after.
 pub(crate) async fn renew_with_keys(

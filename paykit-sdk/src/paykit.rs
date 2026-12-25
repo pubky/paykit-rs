@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use paykit_lib::derive::request_obligation_blinded;
-use paykit_lib::scopes::acts_as_payee;
+use paykit_lib::scopes::{acts_as_payee, MANAGE_CONTACTS};
 use paykit_lib::Label;
 use pubky_dispatch_client::app::{
     App, AppBackup, AppConfig, AppEnv, AppError, AppEvent, HeldCursor, IdentityRefresh,
@@ -1667,6 +1667,24 @@ impl Paykit {
             Ok(())
         } else {
             Err(Refusal::ScopeMissing("paykit_pay".into()).into())
+        }
+    }
+
+    /// Refuse a change of the contacts or the deny list in an app without
+    /// `paykit_manage_contacts`, the scope that allows it (Paykit spec 3.1). `lists.manage`
+    /// alone doesn't: the certificate may hold it for another protocol's scope, which
+    /// authorizes nothing in Paykit (Paykit spec 3.2). [`Paykit::block`] and
+    /// [`Paykit::unblock`] ask this themselves; a host asks it before the client's calls that
+    /// change contacts for Paykit, such as [`App::keep_peer`].
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::ScopeMissing`].
+    pub fn require_manage_contacts(&self) -> Result<()> {
+        if self.holds(MANAGE_CONTACTS) {
+            Ok(())
+        } else {
+            Err(Refusal::ScopeMissing(MANAGE_CONTACTS.into()).into())
         }
     }
 

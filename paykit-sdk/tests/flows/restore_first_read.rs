@@ -4,10 +4,71 @@ use std::sync::Arc;
 
 use paykit_sdk::{MessageDelivery, Paykit, PaykitConfig, Rail, Refusal};
 use pubky_dispatch_client::clock::Clock;
-use pubky_dispatch_client::testing::Fault;
+use pubky_dispatch_client::testing::{Fault, Router, ScriptedDispatch};
 use pubky_dispatch_core::http::ErrorCode;
 
 use crate::common::{draft, request_from, store, ScriptedIdentityReads, World};
+
+/// The world's Dispatch services, where alice's refuses every block for good and applies
+/// nothing of it.
+struct BlocksRefused {
+    inner: Arc<Router>,
+    dispatch: Arc<ScriptedDispatch>,
+}
+
+impl BlocksRefused {
+    /// The environment of alice's app on `store`, its requests going through these.
+    fn env(
+        w: &World,
+        store: Arc<dyn pubky_dispatch_client::store::StateStore>,
+    ) -> pubky_dispatch_client::app::AppEnv {
+        let mut env = w.env(&w.alice, store);
+        env.transport = Arc::new(Self {
+            inner: Arc::clone(&w.router),
+            dispatch: Arc::clone(w.alice.dispatch()),
+        });
+        env
+    }
+}
+
+impl pubky_dispatch_client::transport::Transport for BlocksRefused {
+    fn send(
+        &self,
+        request: pubky_dispatch_client::transport::Request,
+    ) -> pubky_dispatch_client::transport::BoxFuture<
+        '_,
+        Result<
+            pubky_dispatch_client::transport::Response,
+            pubky_dispatch_client::error::TransportError,
+        >,
+    > {
+        if request.method == "POST" && request.path_and_query.ends_with("/ops") {
+            let batch = pubky_dispatch_client::client::Batch::from_body(request.body.clone());
+            let blocks = batch.unwrap().ops().iter().any(|op| {
+                matches!(
+                    op.body().kind,
+                    pubky_dispatch_core::ops::OpKind::DenyPut { .. }
+                )
+            });
+            if blocks {
+                self.dispatch.fail_next(Fault::Error {
+                    path: "/ops".into(),
+                    code: ErrorCode::PermissionMissing,
+                    current: serde_json::Value::Null,
+                });
+            }
+        }
+        self.inner.send(request)
+    }
+}
+
+/// Alice's app `wallet`, which pays and manages her contacts, with bob's shop invited.
+async fn managing_wallet(w: &World) -> Paykit {
+    let scopes = paykit_sdk::AppScopes::new().pay().manage_contacts();
+    let mut wallet = w.join(&w.alice, "wallet", scopes.build().unwrap()).await;
+    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+    wallet
+}
 
 async fn queued_request(w: &World, shop: &mut Paykit) -> String {
     w.alice.dispatch().fail_next(Fault::Error {
@@ -361,7 +422,7 @@ async fn test_restore_first_read_does_not_confirm_a_held_request() {
 #[tokio::test]
 async fn test_restore_first_read_block_refusal_keeps_other_current_blocks() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
+    let mut wallet = managing_wallet(&w).await;
     let backup = wallet.backup().await.unwrap();
     let mut manager = w
         .join(
@@ -375,7 +436,7 @@ async fn test_restore_first_read_block_refusal_keeps_other_current_blocks() {
         .await;
     manager.block(&w.carol_id()).await.unwrap();
     let mut restored = Paykit::restore(
-        w.env(&w.alice, store()),
+        BlocksRefused::env(&w, store()),
         PaykitConfig::default(),
         &backup,
         Arc::clone(&w.rail) as Arc<dyn Rail>,
@@ -385,11 +446,9 @@ async fn test_restore_first_read_block_refusal_keeps_other_current_blocks() {
     .unwrap();
     assert_eq!(restored.app().restore_held_cursor(), None);
     let error = restored.block(&w.bob_id()).await.unwrap_err();
-    assert!(
-        matches!(
-            error,
-            paykit_sdk::PaykitError::Client(pubky_dispatch_client::app::AppError::Refused(_))
-        ),
+    assert_eq!(
+        error.code(),
+        Some(ErrorCode::PermissionMissing),
         "{error:?}"
     );
     assert!(restored.app().restore_held_cursor().is_some());
@@ -416,7 +475,7 @@ async fn test_restore_first_read_block_refusal_keeps_other_current_blocks() {
 #[tokio::test]
 async fn test_restore_first_read_block_refusal_preserves_the_page_report() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
+    let mut wallet = managing_wallet(&w).await;
     let mut shop = w.shop().await;
     let backup = wallet.backup().await.unwrap();
     let sent = shop
@@ -425,7 +484,7 @@ async fn test_restore_first_read_block_refusal_preserves_the_page_report() {
         .unwrap();
     assert!(matches!(sent.delivery, MessageDelivery::Accepted { .. }));
     let mut restored = Paykit::restore(
-        w.env(&w.alice, store()),
+        BlocksRefused::env(&w, store()),
         PaykitConfig::default(),
         &backup,
         Arc::clone(&w.rail) as Arc<dyn Rail>,
@@ -434,10 +493,11 @@ async fn test_restore_first_read_block_refusal_preserves_the_page_report() {
     .await
     .unwrap();
     let error = restored.block(&w.carol_id()).await.unwrap_err();
-    assert!(matches!(
-        error,
-        paykit_sdk::PaykitError::Client(pubky_dispatch_client::app::AppError::Refused(_))
-    ));
+    assert_eq!(
+        error.code(),
+        Some(ErrorCode::PermissionMissing),
+        "{error:?}"
+    );
     assert!(restored.app().restore_held_cursor().is_some());
     let summary = restored.receive(None).await.unwrap();
     assert_eq!(
@@ -843,28 +903,12 @@ impl BlockFailureStore {
     }
 }
 
-async fn block_after_first_page(failure: BlockFailure, manages: bool, finalization_fails: bool) {
+async fn block_after_first_page(failure: BlockFailure, refused: bool, finalization_fails: bool) {
     use pubky_dispatch_client::error::StoreError;
     use pubky_dispatch_client::store::StateStore;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let w = World::new();
-    let mut wallet = if manages {
-        w.join(
-            &w.alice,
-            "wallet",
-            paykit_sdk::AppScopes::new()
-                .pay()
-                .manage_contacts()
-                .build()
-                .unwrap(),
-        )
-        .await
-    } else {
-        w.wallet("wallet").await
-    };
-    if manages {
-        wallet.app_mut().invite(&w.bob_id()).await.unwrap();
-    }
+    let mut wallet = managing_wallet(&w).await;
     let mut shop = w.shop().await;
     let backup = wallet.backup().await.unwrap();
     let sent = shop
@@ -885,8 +929,14 @@ async fn block_after_first_page(failure: BlockFailure, manages: bool, finalizati
         armed: AtomicBool::new(false),
         failures: AtomicUsize::new(0),
     });
+    let kept = Arc::clone(&faults) as Arc<dyn StateStore>;
+    let env = if refused {
+        BlocksRefused::env(&w, kept)
+    } else {
+        w.env(&w.alice, kept)
+    };
     let mut restored = Paykit::restore(
-        w.env(&w.alice, Arc::clone(&faults) as Arc<dyn StateStore>),
+        env,
         PaykitConfig::default(),
         &backup,
         Arc::clone(&w.rail) as Arc<dyn Rail>,
@@ -946,25 +996,25 @@ async fn block_after_first_page(failure: BlockFailure, manages: bool, finalizati
 
 #[tokio::test]
 async fn test_restore_first_read_block_success_reports_the_page_once() {
-    Box::pin(block_after_first_page(BlockFailure::None, true, false)).await;
+    Box::pin(block_after_first_page(BlockFailure::None, false, false)).await;
 }
 
 #[tokio::test]
 async fn test_restore_first_read_block_store_error_reports_the_page_once() {
-    Box::pin(block_after_first_page(BlockFailure::Keep, true, false)).await;
+    Box::pin(block_after_first_page(BlockFailure::Keep, false, false)).await;
 }
 
 #[tokio::test]
 async fn test_restore_first_read_block_commit_error_reports_the_page_once() {
-    Box::pin(block_after_first_page(BlockFailure::Commit, true, false)).await;
-}
-
-#[tokio::test]
-async fn test_restore_first_read_block_rollback_error_reports_the_page_once() {
     Box::pin(block_after_first_page(BlockFailure::Commit, false, false)).await;
 }
 
 #[tokio::test]
+async fn test_restore_first_read_block_rollback_error_reports_the_page_once() {
+    Box::pin(block_after_first_page(BlockFailure::Commit, true, false)).await;
+}
+
+#[tokio::test]
 async fn test_restore_first_read_finalization_error_precedes_block_error() {
-    Box::pin(block_after_first_page(BlockFailure::Commit, false, true)).await;
+    Box::pin(block_after_first_page(BlockFailure::Commit, true, true)).await;
 }
