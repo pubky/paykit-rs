@@ -10,6 +10,7 @@ mod gone_claims;
 mod held_list;
 mod notice;
 mod settled_mark;
+mod unclaimed_attempts;
 mod unseen_divergence;
 
 use std::sync::Arc;

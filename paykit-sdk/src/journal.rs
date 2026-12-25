@@ -442,7 +442,7 @@ pub(crate) struct JournalEntry {
     /// This device ended the Allowance attempt before entering the payment method.
     /// Restore clears the evidence because the original device may have continued.
     pub(crate) never_dispatched: bool,
-    /// The user resolved this restored handoff as paid while no claim showed it, so its
+    /// The user resolved this handoff as paid while no claim showed it, so its
     /// `done` went on no claim (Paykit spec 7.2, 8.4): no payment of its obligation goes
     /// again while it is journaled, as `done` on a claim would settle it.
     pub(crate) user_paid: bool,
@@ -481,7 +481,7 @@ pub(crate) struct JournalEntry {
     /// came to apply, and on the `RailFailed` entry a refusal leaves.
     pub(crate) failed_before_call: bool,
     /// How the user resolved this attempt ([`crate::Resolution`]), on its claim or, for a
-    /// restored handoff no claim shows, off it (Paykit spec 7.3). Set in the journal copy the
+    /// handoff no claim shows, off it (Paykit spec 7.3). Set in the journal copy the
     /// resolution's batch carries, so the entry holds it however that batch came to apply.
     #[serde(deserialize_with = "Option::deserialize")]
     pub(crate) user_resolved: Option<UserResolution>,
@@ -971,7 +971,6 @@ impl JournalEntry {
             record_held: self.record_held,
             user_resolved: self.user_resolved,
             user_paid: self.user_paid,
-            restored: self.restored,
         }
     }
 
@@ -1021,7 +1020,6 @@ pub(crate) struct EntryMembers {
     pub(crate) record_held: bool,
     pub(crate) user_resolved: Option<UserResolution>,
     pub(crate) user_paid: bool,
-    pub(crate) restored: bool,
 }
 
 /// Whether an entry holds these members together, as the journal's writers leave them
@@ -1044,10 +1042,10 @@ pub(crate) struct EntryMembers {
 ///    payment made after all, the user's resolution kept beside it (Paykit spec 7.2, "What a
 ///    payment method declares"). Never on an open entry without a proof, which would finish
 ///    reported resolved over what the method said.
-/// 6. The user's `done` off the claim ([`JournalEntry::user_paid`]) only on a restored
-///    entry, and never beside the user's resolution as failed or unknown: the same
-///    resolution writes it as done. Without a resolution beside it, which no writer leaves,
-///    it is held all the same: it can only withhold a payment, never make one.
+/// 6. The user's `done` off the claim ([`JournalEntry::user_paid`]) never beside the user's
+///    resolution as failed or unknown: the same resolution writes it as done. Without a
+///    resolution beside it, which no writer leaves, it is held all the same: it can only
+///    withhold a payment, never make one.
 pub(crate) fn members_hold(m: &EntryMembers) -> bool {
     let Some(stage) = m.stage else {
         return false;
@@ -1071,7 +1069,7 @@ pub(crate) fn members_hold(m: &EntryMembers) -> bool {
     let resolution_placed =
         m.user_resolved.is_none() && !m.user_paid || stage == Stage::Finished || m.proof;
     let user_paid_placed =
-        !m.user_paid || m.restored && matches!(m.user_resolved, None | Some(UserResolution::Done));
+        !m.user_paid || matches!(m.user_resolved, None | Some(UserResolution::Done));
     proof_placed
         && failure_placed
         && ask_method_placed
@@ -1847,7 +1845,7 @@ impl JournalEntry {
 
     /// Whether this entry alone shows its obligation paid, whatever the claim shows (Paykit spec
     /// 7.1, No new attempt once paid; 7.2, "What a restore loses"): the user said that a
-    /// restored handoff no claim shows was paid, or the entry holds the method's proof. Its
+    /// handoff no claim shows was paid, or the entry holds the method's proof. Its
     /// outcome may have settled no claim, as after a provider loss where this app held none to
     /// take to the new service, so the entry counts by itself once finished, and a restored
     /// one also while its outcome is still to be written. One of this installation whose
@@ -2500,7 +2498,6 @@ pub(crate) mod tests {
                         record_held: bit(4),
                         user_resolved,
                         user_paid: bit(5),
-                        restored: bit(6),
                     };
                     if !members_hold(&members) {
                         continue;
@@ -2514,7 +2511,7 @@ pub(crate) mod tests {
                     entry.record_held = members.record_held;
                     entry.user_resolved = user_resolved;
                     entry.user_paid = members.user_paid;
-                    entry.restored = members.restored;
+                    entry.restored = bit(6);
                     // Owed by a payment of a request, at any stage; required at AcceptanceOwed.
                     entry.request_hash = bit(7).then(|| pubky_dispatch_core::enc::b64(&[3; 32]));
                     entry.acceptance_owed = stage == Stage::AcceptanceOwed || bit(8);
@@ -2672,7 +2669,6 @@ pub(crate) mod tests {
         };
         let paid_off_claim = |m: EntryMembers, resolution| EntryMembers {
             user_paid: true,
-            restored: true,
             user_resolved: resolution,
             ..m
         };
@@ -2845,14 +2841,6 @@ pub(crate) mod tests {
             (
                 "paid off the claim on an open entry without a proof",
                 paid_off_claim(at(RailFailed), None),
-                false,
-            ),
-            (
-                "paid off the claim, not restored",
-                EntryMembers {
-                    restored: false,
-                    ..paid_off_claim(at(Finished), Some(Done))
-                },
                 false,
             ),
         ];

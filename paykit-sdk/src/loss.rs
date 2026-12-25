@@ -76,6 +76,12 @@ pub use reports::{RecoveryMembers, RecoveryReport};
 pub(crate) const LOSS_DOUBT: &str =
     "Paykit spec 7.3: payable before a provider loss, and not SETTLED at the new service";
 
+/// The reason of a [`Refusal::NotNow`] for an attempt from before a provider loss whose claim
+/// may still come.
+const CLAIM_MAY_COME: &str =
+    "Paykit spec 7.3: another own app may bring the attempt's claim to the new service until the \
+     provider loss's window is over";
+
 /// Whether the loss bound of `window`, the loss window the app keeps or the client's view of
 /// the loss it follows, is unknown: its declaration time isn't known, so no bound holds, and
 /// the floor needs rewriting until it is (Paykit wire 5.6, Rewriting the floor). The client's
@@ -183,6 +189,12 @@ impl LossBoundary {
                 .max(kept.map_or(0, |kept| kept.uncertain_until_ms)),
             ..self
         }
+    }
+
+    /// Whether the residual window is over by `service_time`, the highest one verified. Never
+    /// while either time isn't known.
+    fn window_over(&self, service_time: Option<u64>) -> bool {
+        self.declared_at_ms != 0 && service_time.is_some_and(|now| now >= self.uncertain_until_ms)
     }
 
     /// Whether it is one the protocol's loss step writes: recovered at a generation after
@@ -496,6 +508,14 @@ fn statement_refused(state: LossState, loss: &LossBoundary) -> Option<Refusal> {
             "Paykit spec 7.3: no provider loss is kept, so nothing is in doubt after one".into(),
         )),
     }
+}
+
+/// The generation of the service `entry`'s attempt was written at, by the proof the entry
+/// holds; `None` for an entry with none, or one that doesn't read.
+fn attempt_generation(entry: &JournalEntry) -> Option<u64> {
+    let signed = entry.attempt_proof.as_ref()?;
+    let proof = TransitionProof::peek(signed).ok()?;
+    Some(proof.envelope().generation)
 }
 
 /// Continuity snapshot of the Dispatch client's in-memory state, mirrored onto
@@ -909,12 +929,39 @@ impl Paykit {
             LossState::Unverified { .. } => return Ok(true),
             LossState::Decisive(loss) => loss,
         };
-        let generation = entry
-            .attempt_proof
-            .as_ref()
-            .and_then(|signed| TransitionProof::peek(signed).ok())
-            .map(|proof| proof.envelope().generation);
-        Ok(generation.is_none_or(|generation| generation < loss.boundary.generation))
+        Ok(
+            attempt_generation(entry)
+                .is_none_or(|generation| generation < loss.boundary.generation),
+        )
+    }
+
+    /// Refuses the user's resolution of `entry`, a handoff of this installation no claim
+    /// shows, unless a provider loss took its claim (Paykit spec 7.2, "What a payment method
+    /// declares"; 7.3): the attempt was written before the newest loss the app keeps. The
+    /// residual window is over too, since until then another own app may still bring the claim
+    /// to the new service (Dispatch spec 12.6), and the boundary is kept only once this app
+    /// brought what it holds.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::NotFound`] where no loss took the claim: the attempt is resolved on it, as long
+    /// as its service keeps it. [`Refusal::NotNow`] for one a loss took, until the loss's
+    /// window is over or while the app's history isn't verified.
+    pub(crate) async fn refuse_unless_claim_lost(&self, entry: &JournalEntry) -> Result<()> {
+        let state = self.loss_state().await?;
+        let before_loss = state.real_boundary().is_some_and(|loss| {
+            attempt_generation(entry).is_some_and(|generation| generation < loss.generation)
+        });
+        if !before_loss {
+            return Err(Refusal::NotFound.into());
+        }
+        match state {
+            LossState::Decisive(Decisive {
+                boundary,
+                statements_count: true,
+            }) if boundary.window_over(self.service_time()) => Ok(()),
+            _ => Err(Refusal::NotNow(crate::NotNowReason::ReadAgain(CLAIM_MAY_COME)).into()),
+        }
     }
 
     /// Record the user's statement about a one-time obligation before `loss`, the provider loss its

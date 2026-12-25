@@ -736,7 +736,7 @@ async fn test_local_state_refuses_journal_and_facts_disagreement() {
 #[tokio::test]
 async fn test_local_state_entry_paid_off_the_claim_and_resolved_otherwise_is_corrupt() {
     // The user's `done` off the claim is written with the user's resolution as done, in one
-    // transition: a restored entry paid off the claim but resolved failed or unknown would
+    // transition: an entry paid off the claim but resolved failed or unknown would
     // answer "already paid" and withhold a repeat on a word the user never gave. Each is a
     // corrupt store at load; resolved done, or with no resolution beside it, it reads.
     let w = World::new();
@@ -756,19 +756,22 @@ async fn test_local_state_entry_paid_off_the_claim_and_resolved_otherwise_is_cor
     let key = journal(&attempt_id);
     let mut entry = held_json(&wallet, &key).await;
     entry["d"]["stage"] = json!("finished");
-    entry["d"]["restored"] = json!(true);
     entry["d"]["user_paid"] = json!(true);
-    for resolution in [json!("failed"), json!("unknown")] {
-        entry["d"]["user_resolved"] = resolution.clone();
-        put(&mut wallet, &key, &entry).await;
-        let read = wallet.payments().await.unwrap_err();
-        assert!(corrupt(&read), "{resolution}: {read:?}");
-    }
-    for resolution in [json!("done"), Value::Null] {
-        entry["d"]["user_resolved"] = resolution.clone();
-        put(&mut wallet, &key, &entry).await;
-        let read = wallet.payments().await.unwrap();
-        assert_eq!(read[0].stage, paykit_sdk::Stage::Finished, "{resolution}");
+    // Restored, or of this installation, as one whose claim a provider loss took.
+    for restored in [true, false] {
+        entry["d"]["restored"] = json!(restored);
+        for resolution in [json!("failed"), json!("unknown")] {
+            entry["d"]["user_resolved"] = resolution.clone();
+            put(&mut wallet, &key, &entry).await;
+            let read = wallet.payments().await.unwrap_err();
+            assert!(corrupt(&read), "{resolution}: {read:?}");
+        }
+        for resolution in [json!("done"), Value::Null] {
+            entry["d"]["user_resolved"] = resolution.clone();
+            put(&mut wallet, &key, &entry).await;
+            let read = wallet.payments().await.unwrap();
+            assert_eq!(read[0].stage, paykit_sdk::Stage::Finished, "{resolution}");
+        }
     }
 }
 

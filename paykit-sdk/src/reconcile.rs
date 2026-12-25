@@ -1024,10 +1024,12 @@ impl Paykit {
     /// # Errors
     ///
     /// [`Refusal::NotFound`] for a claim without the attempt, unless it is this app's own
-    /// restored handoff still open, which no claim shows, as after a provider loss: the
-    /// user's `done` or `failed` then finishes its journal entry, `done` with the record's
-    /// update, and writes no claim entry (Paykit spec 7.2, 8.4), while `unknown` is refused;
-    /// [`Refusal::AlreadyPaid`] for
+    /// handoff still open, which no claim shows: a restored one, or one from before a provider
+    /// loss. The user's `done` or `failed` then finishes its journal entry, `done` with the
+    /// record's update, and writes no claim entry (Paykit spec 7.2, 8.4), while `unknown` is
+    /// refused; [`Refusal::NotNow`] for one from before a provider loss until the loss's window
+    /// is over ([`crate::LossBoundary::uncertain_until_ms`]), since another own app may still
+    /// bring its claim: receive, then call again after it; [`Refusal::AlreadyPaid`] for
     /// `failed` or `unknown` on an own attempt the method reported paid, and for `failed` on
     /// any attempt this installation saw paid; [`Refusal::RecordHeld`] for a
     /// `done` whose record can't be updated, with nothing written; [`PaykitError::Conflict`]
@@ -1157,28 +1159,29 @@ impl Paykit {
                 (basis, Some(op))
             }
             // No claim shows the attempt, as after a provider loss or once the claim is gone
-            // past its window: an own restored handoff still open stays "potentially paid",
-            // and only a receipt or the user can resolve it (Paykit spec 7.2, 8.4). The user's
-            // `done` or `failed` finishes its journal entry, `done` with the record's update,
-            // and writes no claim entry, there being none to write on.
-            None if resolution != Resolution::Unknown
-                && entry.as_ref().is_some_and(|e| {
-                    e.restored
-                        && e.open()
-                        && (e.may_have_handed_off() || e.stage == Stage::RailPaid)
-                }) =>
-            {
+            // past its window: an own handoff still open stays "potentially paid", and only a
+            // receipt or the user can resolve it (Paykit spec 7.2, 8.4). The user's `done` or
+            // `failed` finishes its journal entry, `done` with the record's update, and writes
+            // no claim entry, there being none to write on. The backup of a restored one may
+            // be older than its claim's end; one of this installation has lost its claim only
+            // with the service ([`Paykit::refuse_unless_claim_lost`]).
+            None => {
+                let open = entry.as_ref().filter(|e| e.open());
+                let resolves = |e: &JournalEntry| match resolution {
+                    Resolution::Done => e.may_have_handed_off() || e.stage == Stage::RailPaid,
+                    Resolution::Failed => e.may_have_handed_off(),
+                    Resolution::Unknown => false,
+                };
+                match open {
+                    Some(e) if resolves(e) && e.restored => {}
+                    Some(e) if resolves(e) => self.refuse_unless_claim_lost(e).await?,
+                    // A handoff the method reported paid holds its proof: never `failed` nor
+                    // `unknown` (Paykit spec 7.2, "Failed means definitively not paid").
+                    Some(e) if e.rail_proof.is_some() => return Err(Refusal::AlreadyPaid.into()),
+                    _ => return Err(Refusal::NotFound.into()),
+                }
                 (Basis::Owner, None)
             }
-            // A restored handoff the method reported paid is never marked `unknown`: it
-            // holds its proof (Paykit spec 7.2, "Failed means definitively not paid").
-            None if entry
-                .as_ref()
-                .is_some_and(|e| e.restored && e.open() && e.rail_proof.is_some()) =>
-            {
-                return Err(Refusal::AlreadyPaid.into())
-            }
-            None => return Err(Refusal::NotFound.into()),
         };
         // An own payment the method reported made is never `failed` or `unknown`: either
         // would free the claim for a second payment, and its proof would never go (Paykit
