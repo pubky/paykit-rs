@@ -23,11 +23,12 @@ use tokio::sync::Semaphore;
 use crate::common::{
     draft, list_version, request_from, store, World, ALICE_ORIGIN, BOB_ORIGIN, HOUR_MS,
 };
+use crate::destinations::list_from;
 use crate::final_check::{
     change_shop_on_the_dispatch_only, equivocate, paid_once, publish_newer, shop_removed,
 };
 use crate::local_state::{lists_of, put, shop_list_at};
-use crate::period_payments::{february, monthly, subscribed_to};
+use crate::period_payments::{february, january, monthly, subscribed_to};
 use crate::public::{one_endpoint, public_to_bob, publish};
 
 /// Bob's Homeserver and Dispatch as alice's wallet reaches them, noting what they are asked
@@ -635,21 +636,11 @@ impl Waiting {
     /// The user pays `p`'s request, in turns or with the wallet held.
     async fn paid(self, mut p: Payer, options: PayOptions, in_turns: bool) -> ByHand {
         let (request, began) = (p.request, p.w.clock.now_ms());
-        let outcome = if in_turns {
-            let mut look_up = PayeeLookUp::default();
-            loop {
-                let options = options.clone();
-                let turn = p.wallet.payee_turn(look_up, move |app| {
-                    Box::pin(async move { app.pay_request(&request, options).await })
-                });
-                look_up = match turn.await {
-                    PayeeTurn::Ask(ask) => ask.ask().await,
-                    PayeeTurn::Done(paid) => break paid.outcome,
-                };
-            }
-        } else {
-            p.wallet.pay_request(&request, options).await.outcome
-        };
+        let paid = calling(&mut p.wallet, in_turns, |app| {
+            let options = options.clone();
+            Box::pin(async move { app.pay_request(&request, options).await })
+        });
+        let outcome = paid.await.outcome;
         let waited_ms = p.w.clock.now_ms() - began;
         let sent = p.servers.sent();
         ByHand {
@@ -658,6 +649,24 @@ impl Waiting {
             sent,
             waited_ms,
         }
+    }
+}
+
+/// What `call` on the wallet comes to, made in turns or with the wallet held.
+async fn calling(
+    wallet: &mut Paykit,
+    in_turns: bool,
+    call: impl for<'a> Fn(&'a mut Paykit) -> BoxFuture<'a, PayResult>,
+) -> PayResult {
+    if !in_turns {
+        return call(wallet).await;
+    }
+    let mut look_up = PayeeLookUp::default();
+    loop {
+        look_up = match wallet.payee_turn(look_up, &call).await {
+            PayeeTurn::Ask(ask) => ask.ask().await,
+            PayeeTurn::Done(told) => return told,
+        };
     }
 }
 
@@ -721,6 +730,75 @@ async fn test_payee_turns_waiting_message_costs_at_most_one_read_of_the_feed() {
         let bob = paid[2].p.w.bob_id();
         let waits = paid[2].p.wallet.app_mut().has_undecided_from(&bob).await;
         assert!(!waits.unwrap(), "{in_turns}");
+    }
+}
+
+/// The wallet holds no list of bob's, so the payment looks nobody up before it judges what
+/// waits. That read brings his first list, which another app of alice's recorded, and the
+/// payment then looks him up for it: his waiting cancellation is judged with that answer
+/// (Paykit spec 8.1, "Messages not judged yet"). A payment that isn't cancelled goes.
+#[tokio::test]
+async fn test_payee_turns_list_read_while_judging_has_the_messages_judged_again() {
+    for (one_time, in_turns) in [(true, true), (true, false), (false, true), (false, false)] {
+        for cancelled in [true, false] {
+            let case = format!("one-time {one_time}, in turns {in_turns}, {cancelled}");
+            let mut p = Payer::of_request(async |w, shop, wallet| {
+                let mut asked = draft("1", w.clock.now_ms());
+                if !one_time {
+                    asked = monthly();
+                }
+                asked.destination = RequestDestination::Any;
+                let request = if one_time {
+                    let request = request_from(shop, w.alice_id(), asked).await;
+                    wallet.receive(None).await.unwrap();
+                    request
+                } else {
+                    subscribed_to(w, shop, wallet, asked).await.0
+                };
+                if cancelled {
+                    let sale = shop.payee_activity().await.unwrap()[0].record;
+                    shop.cancel_sent_request(&sale, None).await.unwrap();
+                } else {
+                    request_from(shop, w.alice_id(), draft("2", w.clock.now_ms())).await;
+                }
+                request
+            })
+            .await;
+            p.wallet.send_apart(true);
+            p.wallet.receive(None).await.unwrap();
+            let mut phone = p.w.wallet("phone").await;
+            phone.app_mut().invite(&p.w.bob_id()).await.unwrap();
+            let (list, id) = (list_version(1, 1), "btc-lightning-bolt12");
+            list_from(&p.w, "shop", phone.app_id(), list, id, "lno1phone");
+            phone.receive(None).await.unwrap();
+            let bob = p.w.bob_id();
+            assert!(p.wallet.has_unjudged_message_from(&bob).await.unwrap());
+
+            p.servers.sent();
+            let request = p.request;
+            let paid = calling(&mut p.wallet, in_turns, |app| {
+                let options = PayOptions::default();
+                Box::pin(async move {
+                    if one_time {
+                        app.pay_request(&request, options).await
+                    } else {
+                        app.pay_period(&request, &january(), options).await
+                    }
+                })
+            });
+            let outcome = paid.await.outcome;
+            let sent = p.servers.sent();
+            let asked = |what: &str| sent.iter().filter(|sent| sent.contains(what)).count();
+            assert_eq!(asked("bob read identity.json"), 1, "{case}: {sent:?}");
+            assert!(!p.wallet.has_unjudged_message_from(&bob).await.unwrap());
+            if cancelled {
+                let error = outcome.unwrap_err();
+                assert_eq!(error.refusal(), Some(&Refusal::Cancelled), "{case}");
+                p.unpaid().await;
+            } else {
+                paid_once(&p.w, &outcome);
+            }
+        }
     }
 }
 
@@ -810,13 +888,7 @@ async fn requests_in_turns(
         put(&mut p.wallet, &format!("lh/{}", b64(&record)), &list).await;
     }
     p.servers.sent();
-    let mut look_up = PayeeLookUp::default();
-    let told = loop {
-        look_up = match p.wallet.payee_turn(look_up, &call).await {
-            PayeeTurn::Ask(ask) => ask.ask().await,
-            PayeeTurn::Done(told) => break told,
-        };
-    };
+    let told = calling(&mut p.wallet, true, call).await;
     (p.servers.sent(), told)
 }
 

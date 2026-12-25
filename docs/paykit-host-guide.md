@@ -1250,12 +1250,12 @@ the message may be their cancellation (Paykit spec 8.1). The same holds while th
 cancellation or `allowance_end` is stored locally because it couldn't be processed yet, until
 the SDK keeps its stop, and while a stored message of theirs can't be read. The call answers
 `NotNowReason::ReadAgain` (`read_again`, `RetryLater` in the bindings) and opens no attempt.
-Ask the user nothing: call `receive`, then make the payment again. A payment by hand isn't held
-back: it first judges what its own look-up of the payee allows, and is refused as `Cancelled`
-if that shows their cancellation. The next `receive` reports what it read. An acceptance by
-hand goes on as if nothing waited. `resume_payments` likewise
-repeats no payment to them meanwhile, also none the user started, and reports it `Uncertain`.
-Payments to others go on, and so does a payment the user starts.
+Ask the user nothing: call `receive`, then make the payment again. What the user starts isn't
+held back. A payment for a request or a Billing Period first judges what its own look-up of
+the payee allows, and is refused as `Cancelled` if that shows their cancellation. The next
+`receive` reports what it read. Any other payment and an acceptance go on as if nothing
+waited. `resume_payments` likewise repeats no payment to them meanwhile, also none the user
+started, and reports it `Uncertain`. Payments to others go on.
 
 ### Cancelling a subscription
 
