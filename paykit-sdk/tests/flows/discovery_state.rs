@@ -193,7 +193,7 @@ async fn produced(w: &World, family: Family) -> Held {
     } else {
         let app_id = (!matches!(family, Family::GenericAsk)).then_some(app);
         let held_version = matches!(family, Family::HeldAsk).then_some(list_version(1, 7));
-        assert_eq!(value["d"].as_object().unwrap().len(), 4);
+        assert_eq!(value["d"].as_object().unwrap().len(), 5);
         assert_eq!(value["d"]["payee"], b64(&w.bob_id()));
         assert_eq!(value["d"]["app_id"], json!(app_id));
         assert_eq!(value["d"]["held_version"], json!(held_version));
@@ -204,6 +204,7 @@ async fn produced(w: &World, family: Family) -> Held {
             .await
             .unwrap();
         assert_eq!(sent.len(), 1);
+        assert_eq!(value["d"]["msg_id"], sent[0].msg_id);
         let signed: Value = serde_json::from_slice(sent[0].plaintext.json()).unwrap();
         assert_eq!(signed["kind"], "paykit.private_payment_list_request");
         assert_eq!(
