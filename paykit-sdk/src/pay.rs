@@ -84,7 +84,7 @@ use crate::rail::{
     CandidateId, EndpointSource, PaidFor, PaymentEndpointCandidate, RailDeclaration, RailError,
     RailOutcome, RailPaid, RailPayment, Transfer,
 };
-use crate::records::{list_target, KeptMessage};
+use crate::records::{bind_list, list_target, KeptMessage};
 use crate::requests::{
     cancelled, payment_ended, read_failure, rejected, request_of, unreadable_request, Fresh,
     RequestRef,
@@ -1058,6 +1058,14 @@ pub(crate) enum MethodHistory {
     Ask,
     /// Asked nothing, as a preview judges it (Paykit spec 8.1, "Showing the destination").
     AsKept,
+}
+
+/// Whether a payee whose verified `identity.json` is at `generation` has reached the one `list`
+/// names. A number an app signs is no evidence of the identity's generation, so a Private
+/// Payment List of a higher one plays no part yet: a payer neither pays from it nor takes a
+/// withdrawal from it (Paykit spec 7.2, 8.4; Paykit wire 4.13).
+fn generation_reached(list: ListVersion, generation: u64) -> bool {
+    list.generation() <= generation
 }
 
 impl Chosen {
@@ -6318,7 +6326,7 @@ impl Paykit {
                     return false;
                 }
                 match crate::receive::list_version(&l.list) {
-                    Some(v) if v.generation() <= identity.doc.generation() => true,
+                    Some(v) if generation_reached(v, identity.doc.generation()) => true,
                     Some(v) => {
                         ahead.push((l.app_id, newest(l.app_id, v)));
                         false
@@ -6339,7 +6347,7 @@ impl Paykit {
                 {
                     continue;
                 }
-                if version.generation() > identity.doc.generation() {
+                if !generation_reached(version, identity.doc.generation()) {
                     installed.push((app_id, version));
                     ahead.push((app_id, version));
                     continue;
@@ -8022,7 +8030,7 @@ impl Paykit {
             orphan_after_s,
             read_at: (read_service_ms, read_instant),
         };
-        if let Some(refusal) = on_heap(|| self.wait_over(&entry, &judged)).await? {
+        if let Some(refusal) = on_heap(|| self.wait_over(&entry, &judged, None)).await? {
             return on_heap(|| self.fail_attempt(&mut entry, refusal)).await;
         }
         let carrier = entry.kept_carrier(&self.identity())?;
@@ -11206,7 +11214,7 @@ impl Paykit {
         on_heap(|| self.pauses_at(&records)).await?;
         if paid_beside(&earlier, &entry)
             || self.unjudged_message(&entry.payee).await?.is_some()
-            || self.repeat_withheld(&entry).await?
+            || self.repeat_withheld(&entry, None).await?
         {
             return Ok(Some(PayOutcome::Uncertain { attempt_id }));
         }
@@ -11302,14 +11310,18 @@ impl Paykit {
     /// since it was seen so, as a repeat is an automatic payment whoever started the attempt
     /// (Paykit spec 6); or the request has ended, by a stop this app keeps for it or by its
     /// record as held (Paykit spec 8.1, 8.2); or the payee withdrew the Private Payment List it
-    /// pays ([`Paykit::list_withdrawn`]). An end never comes undone, so it needs no fresher copy,
-    /// and a withdrawal counts once this app holds it. A payment without a request has nothing
-    /// else a payee cancels.
-    async fn repeat_withheld(&self, entry: &JournalEntry) -> Result<bool> {
+    /// pays ([`Paykit::list_withdrawn`], which says what `payee_generation` is). An end never
+    /// comes undone, so it needs no fresher copy, and a withdrawal counts once this app holds
+    /// it. A payment without a request has nothing else a payee cancels.
+    async fn repeat_withheld(
+        &self,
+        entry: &JournalEntry,
+        payee_generation: Option<u64>,
+    ) -> Result<bool> {
         if self.obligation_seen_paid(&entry.obligation).await?
             || self.handed_off_before_loss(entry).await?
             || self.divergent_withholds(entry).await?
-            || self.list_withdrawn(entry).await?
+            || self.list_withdrawn(entry, payee_generation).await?
         {
             return Ok(true);
         }
@@ -11526,7 +11538,7 @@ impl Paykit {
         if let Some(stop) = on_heap(|| self.read_for_handoff(entry, by, kind)).await? {
             return Ok((stop, payee));
         }
-        if let Some(stop) = on_heap(|| self.judge_handoff(entry, by, kind)).await? {
+        if let Some(stop) = on_heap(|| self.judge_handoff(entry, &payee, by, kind)).await? {
             return Ok((stop, payee));
         }
         let check = self.final_gates(entry, &payee, by, confirmed, kind)?;
@@ -11684,7 +11696,9 @@ impl Paykit {
         let automatic = by == Initiator::Automatic;
         let renewed = WaitClaim::renewed(kind);
         if let Some(claim) = &renewed {
-            match on_heap(|| self.wait_ended(entry, claim)).await? {
+            // The payee's copy verified for the handoff judges the wait again after the reads
+            // ([`Paykit::judge_handoff`]).
+            match on_heap(|| self.wait_ended(entry, claim, None)).await? {
                 Some(WaitStop::Ended(refusal)) => return Ok(Some(FinalCheck::Refused(refusal))),
                 Some(WaitStop::Held(refusal)) => return Ok(Some(FinalCheck::Held(refusal))),
                 None => {}
@@ -11747,8 +11761,9 @@ impl Paykit {
         Ok(None)
     }
 
-    /// Judge a handoff of `entry` by its initiator's rules on what this app holds, with no
-    /// request (Paykit spec 6, 7.2 step 1, 8.1, 8.3): right after the pass of reads
+    /// Judge a handoff of `entry` by its initiator's rules on what this app holds, `payee`, the
+    /// copy of the payee's `identity.json` verified for it, included, with no request (Paykit
+    /// spec 6, 7.2 step 1, 8.1, 8.3): right after the pass of reads
     /// ([`Paykit::read_for_handoff`]), and again once `Paying` is journaled. User consent
     /// authorizes only the selected first handoff. `None` lets it go; [`FinalCheck::Hold`]
     /// holds it, and [`FinalCheck::Lapsed`] a repeat that its request withholds
@@ -11758,22 +11773,29 @@ impl Paykit {
     async fn judge_handoff(
         &self,
         entry: &JournalEntry,
+        payee: &PeerIdentity,
         by: Initiator,
         kind: Handoff,
     ) -> Result<Option<FinalCheck>> {
         const HOLD: Option<FinalCheck> = Some(FinalCheck::Hold);
+        let payee_generation = Some(payee.doc.generation());
         // A handoff that ends a wait goes on a renewed view: a rejection or cancellation the
         // record holds or the app keeps stops it, and no payee stop crosses it (Paykit spec
         // 7.2 step 1, 8.1 "Messages that cross"). Its records are judged with the wait.
         let renewed = WaitClaim::renewed(kind);
         if let Some(claim) = &renewed {
-            match self.wait_ended_as_read(entry, claim).await? {
+            match self
+                .wait_ended_as_read(entry, claim, payee_generation)
+                .await?
+            {
                 Some(WaitStop::Ended(refusal)) => return Ok(Some(FinalCheck::Refused(refusal))),
                 Some(WaitStop::Held(_)) => return Ok(HOLD),
                 None => {}
             }
         }
-        if matches!(kind, Handoff::Repeat { .. }) && self.repeat_withheld(entry).await? {
+        if matches!(kind, Handoff::Repeat { .. })
+            && self.repeat_withheld(entry, payee_generation).await?
+        {
             return Ok(Some(withheld(kind)));
         }
         if self.payment_base_changed(entry).await? {
@@ -11917,12 +11939,14 @@ impl Paykit {
     ///
     /// Each record is read once here, and the round's other checks take this judgment for
     /// it ([`Paykit::read_for_handoff`]), so that nothing read is left unjudged.
+    /// `payee_generation` is as [`Paykit::list_withdrawn`] takes it.
     pub(crate) async fn wait_ended(
         &mut self,
         entry: &JournalEntry,
         claim: &WaitClaim<'_>,
+        payee_generation: Option<u64>,
     ) -> Result<Option<WaitStop>> {
-        if let Some(refusal) = self.wait_over(entry, claim).await? {
+        if let Some(refusal) = self.wait_over(entry, claim, payee_generation).await? {
             return Ok(Some(WaitStop::Ended(refusal)));
         }
         let mut judged = self.wait_records(entry).await?;
@@ -11963,7 +11987,8 @@ impl Paykit {
         };
         let records = self.records_that_pause(entry)?;
         on_heap(|| self.pauses_at(&records)).await?;
-        let ended = on_heap(|| self.wait_ended(entry, &judged)).await;
+        let generation = self.payee_generation_held(entry).await?;
+        let ended = on_heap(|| self.wait_ended(entry, &judged, generation)).await;
         on_heap(|| self.pauses_at(&records)).await?;
         ended
     }
@@ -11974,8 +11999,9 @@ impl Paykit {
         &self,
         entry: &JournalEntry,
         claim: &WaitClaim<'_>,
+        payee_generation: Option<u64>,
     ) -> Result<Option<WaitStop>> {
-        if let Some(refusal) = self.wait_over(entry, claim).await? {
+        if let Some(refusal) = self.wait_over(entry, claim, payee_generation).await? {
             return Ok(Some(WaitStop::Ended(refusal)));
         }
         let mut judged = self.wait_records(entry).await?;
@@ -11994,11 +12020,13 @@ impl Paykit {
     }
 
     /// What ends the wait of `entry`'s attempt before its records are looked at
-    /// ([`Paykit::wait_ended`]), judged with no request.
+    /// ([`Paykit::wait_ended`]), judged with no request. `payee_generation` is as
+    /// [`Paykit::list_withdrawn`] takes it.
     async fn wait_over(
         &self,
         entry: &JournalEntry,
         claim: &WaitClaim<'_>,
+        payee_generation: Option<u64>,
     ) -> Result<Option<Refusal>> {
         let ended = |refusal| Ok(Some(refusal));
         let paid = claim.read.is_some_and(|(view, earlier)| {
@@ -12040,7 +12068,7 @@ impl Paykit {
         ) {
             return ended(Refusal::Destination(why));
         }
-        if self.list_withdrawn(entry).await? {
+        if self.list_withdrawn(entry, payee_generation).await? {
             return ended(Refusal::Destination(
                 "Paykit spec 8.4: the payee withdrew its Private Payment List".into(),
             ));
@@ -12091,34 +12119,90 @@ impl Paykit {
         Ok(None)
     }
 
-    /// Whether this app holds a withdrawal of the Private Payment List `entry` pays: an empty
-    /// newer list of the same payee app, in its `payment_lists` record or held aside
-    /// ([`Paykit::held_lists`]). It stops payments to endpoints the payee no longer wants paid
-    /// (Paykit spec 7.2, 8.4). A newer list with other endpoints stops none already started:
-    /// renewals and answers offer new payloads too. One kept over a divergent record needs no
-    /// look here: that record's pause withholds the payment. Judged with no request.
-    async fn list_withdrawn(&self, entry: &JournalEntry) -> Result<bool> {
-        let paid = &entry.destination;
-        let Some(version) = paid.list_version else {
+    /// Whether the payee withdrew the Private Payment List `entry` pays, as far as this app
+    /// holds it: an empty newer list of the same payee app ([`Paykit::withdrawals_held`]). It
+    /// stops payments to endpoints the payee no longer wants paid (Paykit spec 7.2, 8.4). A
+    /// newer list with other endpoints stops none already started: renewals and answers offer
+    /// new payloads too. Judged with no request.
+    ///
+    /// A withdrawal counts once the payee's `identity.json` has reached its generation
+    /// ([`generation_reached`]). `payee_generation` is that of the copy at hand: the one
+    /// verified for a handoff, by which it is judged before money moves, or the one held at a
+    /// resume. Without one it is the generation of the list paid, which the copy verified for
+    /// the attempt had reached.
+    async fn list_withdrawn(
+        &self,
+        entry: &JournalEntry,
+        payee_generation: Option<u64>,
+    ) -> Result<bool> {
+        let Some(paid) = entry.destination.list_version else {
             return Ok(false);
         };
-        let withdraws = |list: &StoredMessage| {
-            list.sender() == entry.payee
-                && list.message().from.app_id == paid.app_id
-                && matches!(list.body(), Body::PrivatePaymentList(list)
-                    if list.version > version && list.payment_endpoints.is_empty())
+        let verified = payee_generation.unwrap_or(paid.generation());
+        let held = self.withdrawals_held(entry).await?;
+        Ok(held.iter().any(|list| generation_reached(*list, verified)))
+    }
+
+    /// The versions of the empty lists this app holds of the payee app whose list `entry`
+    /// pays, newer than that one: in its `payment_lists` record, or held over it. One kept over
+    /// a divergent record needs no look here: that record's pause withholds the payment.
+    async fn withdrawals_held(&self, entry: &JournalEntry) -> Result<Vec<ListVersion>> {
+        let (Some(paid), Some(record)) = (
+            entry.destination.list_version,
+            self.destination_list(entry)?,
+        ) else {
+            return Ok(Vec::new());
         };
-        let installed = self.lists_of(&entry.payee).await?;
-        if installed.iter().any(|record| withdraws(&record.list)) {
-            return Ok(true);
-        }
         let own = self.identity();
-        let held = self
-            .local_scan_readable::<KeptMessage>(key::HELD_LISTS)
-            .await?;
-        Ok(held
+        let installed = self.app.shared_record(&record).await?;
+        let installed = installed
+            .as_ref()
+            .and_then(|held| held.content.value())
+            .and_then(|value| bind_list(value, &own, &record, |t| self.app.record_key(t).ok()))
+            .map(|installed| installed.list);
+        // Read bound to its key, which names the payee app. One that doesn't read stops
+        // nothing: placing it reports it (Paykit wire 5.4).
+        let over = self
+            .local_get_or_damaged::<KeptMessage>(&key::held_list(&record))
+            .await?
+            .flatten()
+            .and_then(|kept| kept.stored(&own).ok());
+        Ok([installed, over]
             .iter()
-            .any(|(_, kept)| kept.stored(&own).is_ok_and(|list| withdraws(&list))))
+            .flatten()
+            .filter_map(|list| match list.body() {
+                Body::PrivatePaymentList(list)
+                    if list.version > paid && list.payment_endpoints.is_empty() =>
+                {
+                    Some(list.version)
+                }
+                _ => None,
+            })
+            .collect())
+    }
+
+    /// The generation of the payee's `identity.json` a resume judges a withdrawal by
+    /// ([`Paykit::list_withdrawn`]), with no request: that of a fresh copy held, looked at only
+    /// where the withdrawal names a later one than the list `entry` pays. Without a fresh copy
+    /// the attempt waits on, and its handoff verifies one.
+    async fn payee_generation_held(&mut self, entry: &JournalEntry) -> Result<Option<u64>> {
+        let Some(paid) = entry.destination.list_version else {
+            return Ok(None);
+        };
+        let held = self.withdrawals_held(entry).await?;
+        if held
+            .iter()
+            .all(|list| generation_reached(*list, paid.generation()))
+        {
+            return Ok(None);
+        }
+        match self.app.begin_identity_lookup(&entry.payee, false).await {
+            Ok(lookup) => Ok(lookup.identity.map(|copy| copy.doc.generation())),
+            Err(error) => {
+                unless_local_stop(error)?;
+                Ok(None)
+            }
+        }
     }
 
     /// What the records of `entry`'s waiting attempt are judged with.
@@ -12376,7 +12460,7 @@ impl Paykit {
         loop {
             // A check that fails here is the caller's error, not a hold
             // ([`Paykit::unread_at_the_fence`]): it asks only the store.
-            let aged = match on_heap(|| self.judge_handoff(entry, by, kind)).await? {
+            let aged = match on_heap(|| self.judge_handoff(entry, &payee, by, kind)).await? {
                 None => false,
                 // Read again only when the checks below let the handoff go.
                 Some(FinalCheck::AgedCopy) => true,

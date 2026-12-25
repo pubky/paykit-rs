@@ -457,6 +457,78 @@ async fn withdrawn_while_waiting(aside: bool, by_resume: bool) {
     assert_eq!(wallet.payments().await.unwrap()[0].stage, Stage::Finished);
 }
 
+/// Bob's identity moves to its next generation, his Dispatch the same.
+fn next_generation(w: &World) {
+    let old = w.homeserver.identity_doc(&w.bob_id()).unwrap();
+    w.bob
+        .sign_next(|body| {
+            body.service_keys
+                .push(pubky_dispatch_core::records::ServiceKeyEntry {
+                    generation: old.generation(),
+                    key: old.body().inbox.service_key,
+                });
+            body.generation = old.generation() + 1;
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_staged_payment_to_a_list_withdrawn_in_a_generation_not_reached_goes_on() {
+    // An app signs an empty list of a generation the payee's `identity.json` hasn't reached. A
+    // number an app signs is no evidence of the identity's generation: that list plays no part,
+    // as in the choice of a list to pay, and the payment that waits goes on (Paykit spec 7.2
+    // step 1, 8.4; wire 4.13). Once the identity has reached it, it ends the wait.
+    for reached in [false, true] {
+        for by_resume in [false, true] {
+            Box::pin(withdrawn_in_a_later_generation(reached, by_resume)).await;
+        }
+    }
+}
+
+async fn withdrawn_in_a_later_generation(reached: bool, by_resume: bool) {
+    let case = format!("reached {reached}, at a resume {by_resume}");
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let to = [wallet.app_id()];
+    w.list_to_alice(&mut shop, &to, list_version(1, 1)).await;
+    wallet.receive(None).await.unwrap();
+    let attempt = staged_to_list(&w, &mut wallet, LIGHTNING).await;
+    list_with(&w, &mut shop, &to, list_version(2, 1), &[]).await;
+    wallet.receive(None).await.unwrap();
+    if reached {
+        next_generation(&w);
+        let copy = wallet.app_mut().identity_of(&w.bob_id(), true).await;
+        assert_eq!(copy.unwrap().doc.generation(), 2, "{case}");
+    }
+
+    if by_resume {
+        let resumed = wallet.resume_payments().await.unwrap();
+        let ends = matches!(resumed.as_slice(), [PayOutcome::Failed { .. }]);
+        let waits = matches!(resumed.as_slice(), [PayOutcome::Pending { .. }]);
+        assert!(if reached { ends } else { waits }, "{case}: {resumed:?}");
+    }
+    if reached && !by_resume {
+        let refused = wallet.fund_staged_attempt(attempt).await.unwrap_err();
+        assert!(
+            matches!(refused.refusal(), Some(Refusal::AttemptFailed(why))
+                if matches!(**why, Refusal::Destination(_))),
+            "{case}: {refused:?}"
+        );
+    }
+    if reached {
+        assert_eq!(wallet.payments().await.unwrap()[0].stage, Stage::Finished);
+    } else {
+        let funded = wallet.fund_staged_attempt(attempt).await.unwrap();
+        assert!(
+            matches!(funded, PayOutcome::Paid { .. }),
+            "{case}: {funded:?}"
+        );
+    }
+    let calls = u64::from(!reached);
+    assert_eq!(w.rail.pay_calls(&attempt), calls, "{case}");
+}
+
 #[tokio::test]
 async fn test_staged_payment_to_a_list_goes_on_under_a_newer_list() {
     // A newer list that isn't empty ends no wait, whether it offers the endpoint again, with
@@ -504,9 +576,16 @@ async fn test_staged_payment_to_a_list_goes_on_under_a_newer_list() {
 async fn test_repeat_of_a_payment_to_a_list_withdrawn_since_not_made() {
     // The method says nothing of a payment it was handed, and would be asked again under the
     // same attempt. Once the contact withdrew the list it isn't: the first call may have paid,
-    // so the attempt stays open, never `failed`. A newer list that isn't empty stops no repeat
-    // (Paykit spec 7.2, No second execution; 8.4).
-    for withdrawn in [true, false] {
+    // so the attempt stays open, never `failed`. A newer list that isn't empty stops no
+    // repeat, nor does an empty one of a generation the contact's identity hasn't reached
+    // (Paykit spec 7.2, No second execution; 8.4; wire 4.13).
+    let other: &[(&str, &str)] = &[(LIGHTNING, "lno1other")];
+    for (version, offered) in [
+        (list_version(1, 2), &[][..]),
+        (list_version(1, 2), other),
+        (list_version(2, 1), &[][..]),
+    ] {
+        let withdrawn = offered.is_empty() && version == list_version(1, 2);
         let w = World::new();
         w.rail.set_declaration(
             paykit_sdk::RailDeclaration::new(
@@ -524,9 +603,7 @@ async fn test_repeat_of_a_payment_to_a_list_withdrawn_since_not_made() {
         let paid = wallet.pay_without_request(to_list(&w, LIGHTNING)).await;
         let attempt = paid.outcome.unwrap().attempt_id();
 
-        let other = [(LIGHTNING, "lno1other")];
-        let offered: &[(&str, &str)] = if withdrawn { &[] } else { &other };
-        list_with(&w, &mut shop, &to, list_version(1, 2), offered).await;
+        list_with(&w, &mut shop, &to, version, offered).await;
         wallet.receive(None).await.unwrap();
         let resumed = wallet.resume_payments().await.unwrap();
         if withdrawn {
