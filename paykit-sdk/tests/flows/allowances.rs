@@ -3313,6 +3313,81 @@ async fn test_allowances_second_response_conflicts_and_nothing_is_sent() {
 }
 
 #[tokio::test]
+async fn test_allowances_rejection_kept_before_the_acceptance_applies_conflicts() {
+    Box::pin(rejection_kept_before_the_acceptance_applies(false)).await;
+}
+
+#[tokio::test]
+async fn test_allowances_rejection_kept_before_a_restore_lists_the_acceptance_conflicts() {
+    Box::pin(rejection_kept_before_the_acceptance_applies(true)).await;
+}
+
+/// The shop accepts the wallet's proposal, and the write that opens the Allowance doesn't
+/// reach the Dispatch and stays kept. Meanwhile a rejection of the same proposal arrives. The
+/// kept write then applies: the Allowance is conflicted, not accepted, and pays nothing. So it
+/// is at a wallet restored from a backup made before that, which lists both records at once
+/// (Paykit spec 8.3, "Conflicted").
+async fn rejection_kept_before_the_acceptance_applies(restored: bool) {
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    let mut wallet = Box::pin(paying_wallet(&w)).await;
+    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+    let offer = wallet
+        .propose_executable_allowance(w.bob_id(), terms(), UserConfirmed::new())
+        .await
+        .unwrap();
+    shop.receive(None).await.unwrap();
+    let theirs = shop.allowances().await.unwrap().entries[0].record;
+    let proposal = Box::pin(pending_at(&shop, &theirs)).await.proposal().hash();
+    shop.accept_allowance(&theirs).await.unwrap();
+    let unreachable = || {
+        w.alice
+            .dispatch()
+            .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
+                path: "/ops".into(),
+                after: 0,
+            });
+    };
+    unreachable();
+    let _ = wallet.receive(None).await;
+    let held = wallet.app().shared_record(&offer.record).await.unwrap();
+    assert!(held.is_none());
+    w.inject(
+        &w.bob,
+        "shop",
+        &w.alice,
+        &[wallet.app_id()],
+        "paykit.allowance_rejection",
+        vec![proposal],
+        json!({ "allowance_id": offer.allowance_id.as_str() })
+            .as_object()
+            .cloned()
+            .unwrap(),
+    );
+    unreachable();
+    let _ = wallet.receive(None).await;
+    let held = wallet.app().shared_record(&offer.record).await.unwrap();
+    assert!(held.is_none());
+    assert_eq!(Box::pin(kept_under(&wallet, b"pc/")).await, 1);
+    let backup = wallet.backup().await.unwrap();
+
+    for _ in 0..2 {
+        wallet.receive(None).await.unwrap();
+    }
+    if restored {
+        drop(wallet);
+        wallet = Box::pin(restored_unreceived(&w, &backup)).await;
+        Box::pin(read_restored_records(&mut wallet)).await;
+    }
+    let held = wallet.app().shared_record(&offer.record).await.unwrap();
+    assert!(held.is_some());
+    assert_eq!(
+        wallet.allowance(&offer.record).await.unwrap().status,
+        AllowanceStatus::Conflicted
+    );
+}
+
+#[tokio::test]
 async fn test_allowances_second_end_is_reflected_not_conflicted() {
     // A second, different end is processed but not stored: the Allowance is ended, never
     // conflicted (Paykit spec 8.3).

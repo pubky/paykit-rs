@@ -537,7 +537,9 @@ pub(crate) enum RecordSide {
 }
 
 impl RecordSide {
-    /// The collections of the side.
+    /// The collections of the side, in the order a listing reads them: an Allowance before the
+    /// proposal it opened from, whose end is read with it
+    /// ([`crate::allowances::lifetime_ended`]).
     pub(crate) fn collections(self) -> Vec<DispatchCollection> {
         let payer = crate::activity::family(Collection::PayerActivity);
         let payee = crate::activity::family(Collection::PayeeActivity);
@@ -550,14 +552,14 @@ impl RecordSide {
         match self {
             Self::Payer => vec![payer, lists, floor],
             Self::Payee => vec![payee, settlements],
-            Self::Allowances => vec![proposals, allowances, ledgers],
+            Self::Allowances => vec![allowances, proposals, ledgers],
             Self::All => vec![
                 payer,
                 payee,
                 lists,
                 floor,
-                proposals,
                 allowances,
+                proposals,
                 ledgers,
                 settlements,
             ],

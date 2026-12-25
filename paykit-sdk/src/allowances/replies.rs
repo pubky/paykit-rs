@@ -876,9 +876,48 @@ pub(crate) fn lifetime_ended(
             )
             .map_err(view_failure)?,
         );
+        writes.extend(accepted_despite(cx, &permanent, &stop)?);
     }
 
     Ok(writes)
+}
+
+/// The writes that carry the pending conflict `stop` over to the Allowance at `permanent`,
+/// where its proposal ended by being accepted: the message that contradicts the proposal or
+/// its acceptance stays the Allowance's stop (`cf/`), in the commit that sees the end, so the
+/// Allowance shows as conflicted and nothing is paid under it (Paykit spec 8.3,
+/// "Conflicted"). None where the proposal ended without an Allowance.
+fn accepted_despite(
+    cx: &ReceiveContext<'_>,
+    permanent: &[u8; 32],
+    stop: &PendingConflict,
+) -> std::result::Result<Vec<LocalWrite>, StoreFailure> {
+    let own = cx.identity();
+    let evidence = stop
+        .second
+        .as_ref()
+        .or(stop.replies.as_ref().map(|replies| &replies.rejection))
+        .ok_or_else(|| view_failure(PaykitError::corrupt()))?;
+    let message = evidence.stored(&own).map_err(view_failure)?;
+    let accepted = cx
+        .record_at(permanent)
+        .map_err(store_failure)?
+        .filter(|held| held.policy == Collection::Allowances.fixed_policy())
+        .and_then(|held| super::AllowanceRecord::read(held.content.value()?, &own).ok());
+    if !accepted.is_some_and(|record| super::conflicts(&record, &message)) {
+        return Ok(Vec::new());
+    }
+    let kept = state::cx_get::<KeptMessage>(cx, &key::conflict(permanent)).map_err(step_failure)?;
+    let consent = state::cx_get(cx, &key::consent(permanent)).map_err(step_failure)?;
+    super::conflict_writes(
+        permanent,
+        &message,
+        evidence,
+        kept.is_some(),
+        consent.as_ref(),
+        cx.cert().holds_scope("paykit_allowance_execute"),
+    )
+    .map_err(view_failure)
 }
 
 impl Paykit {
