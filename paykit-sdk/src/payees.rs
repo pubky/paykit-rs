@@ -390,8 +390,10 @@ impl Paykit {
                 ..PayeeLookUp::default()
             };
         }
-        // The answers may name more to ask. An error is the call's to meet.
-        if let Some(wanted) = look_up.wanted.take() {
+        // The answers may name more to ask. An error is the call's to meet, and so is the app's
+        // removal: a removed app takes no answer and asks nobody (Dispatch spec 12.2).
+        let wanted = look_up.wanted.take();
+        if let Some(wanted) = wanted.filter(|_| !self.app_removed()) {
             let mut asked = look_up.asked.remove(&wanted.payee).unwrap_or_default();
             let next = Box::pin(self.next_ask(&wanted, &mut asked)).await;
             look_up.asked.insert(wanted.payee, asked);
@@ -572,13 +574,14 @@ impl Paykit {
     /// Look up what the payment of `request`, of its Billing Period `period`, or without a
     /// request may need of `payee`, for a call that makes requests of its own to the user's
     /// Dispatch before it pays, so that they are made once ([`Paykit::payee_turn`]). It
-    /// refuses nothing: the payment judges everything itself, a period of a one-time request
-    /// included, and asks for what it lacks.
+    /// refuses only a removed app: the payment judges everything else itself, a period of a
+    /// one-time request included, and asks for what it lacks.
     ///
     /// # Errors
     ///
-    /// A failure of the store or of a read. In a turn that has to ask first also an error that
-    /// means only that: the call returns it at once, and nobody sees it.
+    /// [`Refusal::AppRemoved`]; a failure of the store or of a read. In a turn that has to ask
+    /// first also an error that means only that: the call returns it at once, and nobody sees
+    /// it.
     pub async fn look_payee_up(
         &mut self,
         payee: &[u8; 32],
@@ -586,6 +589,7 @@ impl Paykit {
         period: Option<&PeriodRef>,
         options: &PayOptions,
     ) -> Result<()> {
+        self.refuse_removed()?;
         let mut own_endpoints = false;
         let mut destination = None;
         if let Some(request) = request {

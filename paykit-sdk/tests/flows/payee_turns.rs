@@ -1247,6 +1247,35 @@ async fn test_payee_turns_removed_app_takes_no_late_answer() {
     }
 }
 
+/// The user's signer removed the wallet between two turns of a payment. The next turn takes no
+/// answer and asks bob for nothing more: the payment answers the removal. So does a look-up
+/// that begins after it.
+#[tokio::test]
+async fn test_payee_turns_removed_app_goes_on_with_no_look_up() {
+    let mut p = Payer::new().await;
+    let first = asking(p.public_turn(PayeeLookUp::default()).await);
+    let look_up = first.ask().await;
+    remove(&p.w, p.wallet.app_id());
+    p.wallet.receive(None).await.unwrap_err();
+    assert!(p.wallet.app_removed());
+    p.servers.asked();
+    let refused = done(p.public_turn(look_up).await).unwrap_err();
+    assert_eq!(refused.refusal(), Some(&Refusal::AppRemoved));
+    let (bob, request) = (p.w.bob_id(), p.request);
+    let looking = p.wallet.payee_turn(PayeeLookUp::default(), move |app| {
+        Box::pin(async move {
+            let options = PayOptions::default();
+            app.look_payee_up(&bob, Some(&request), None, &options)
+                .await
+        })
+    });
+    let PayeeTurn::Done(told) = looking.await else {
+        panic!("the turn asks");
+    };
+    assert_eq!(told.unwrap_err().refusal(), Some(&Refusal::AppRemoved));
+    assert!(p.servers.asked().is_empty());
+}
+
 /// A look-up that nobody makes, as the host dropped its task, never took it or leaves the
 /// requests to the calls, doesn't use its grace up: the next payment asks anew, and bob's
 /// Dispatch confirms the copy.
