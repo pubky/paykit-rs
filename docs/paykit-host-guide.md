@@ -59,8 +59,9 @@ payer. The wallet keeps what each version offered until 30 days after the list's
 so a method needs no record of its own of which address or invoice went to which payer.
 Compare the payment with it. It is absent where the wallet knows none: a proof of a public
 endpoint, of a list another of the identity's apps shared, or one that arrives after those
-30 days. Then check that the payment went to one of the payee's own destinations (Paykit
-spec 7.2, 8.4).
+30 days, as can happen for a request to a required app or to any destination and for a
+payment without a request. Then check that the payment went to one of the payee's own
+endpoints for that identifier, earlier ones included (Paykit spec 7.2, 8.4).
 
 ## Open a wallet and pay a one-time request
 
@@ -376,6 +377,18 @@ time plus the 5-minute clock tolerance opens `manual_only`, whatever its sender,
 blocked before or not: it is paid only by hand. One created later opens without it,
 unless a higher floor or a hold covers it too, or it may be an old request sent again
 ([Restoring a backup](#restoring-a-backup)).
+
+When `reject_request`, or `cancel_request` of a one-time request, fails and the error's
+`kept_batch()` names a batch, don't call it again: the wallet sends that batch by itself.
+Until the request record shows the answer, `manual_only` is set, and this wallet neither
+pays nor accepts the request automatically. If the Dispatch refuses the batch, the request
+stays so: the user rejects or cancels it again, or pays or accepts it after all.
+
+An answer can come after the wallet's own automatic step. A payment under an Allowance that
+wasn't handed off yet, such as a staged one, ends `failed`: `Refusal::PaymentInProgress` is
+the call's error, and `manual_only` is set as above. A subscription accepted under an
+Allowance stays accepted: `Refusal::Subscribed` is the error, its Billing Periods are paid
+only by hand, and the user ends it with `cancel_request`.
 
 ## Publish a public endpoint
 
@@ -2131,7 +2144,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `destination_changed` | `HeldForUserReason::DestinationChanged` | `NeedsUser` | A payment, of a request or without one, named the destination the user was shown (`request_destination_preview`, `period_destination_preview`, `contact_destination_preview`), and that can't be paid as shown any more: the payee replaced its list, a single-use endpoint was used, a list expired, the method would transfer another amount than the one shown, the method pays nothing the payee offers any more, or the name was never one the payee offered. No attempt, activity record or journal entry was made and nothing was paid. Preview again, show the destinations listed now and pay one only once the user approves it. |
 | `not_now` | a `NotNowReason` the bindings don't know | `RetryLater` | Call again later. |
 | `counterparty_blocked` | `HeldForUserReason::CounterpartyBlocked` | `NeedsUser` | The deny list holds the counterparty: the user unblocks it, then call again. |
-| `held_from_automatic` | `HeldForUserReason::HeldFromAutomatic` | `NeedsUser` | A block or a pause holds the request from automatic payment: the user unblocks or confirms the record, or pays it by hand. |
+| `held_from_automatic` | `HeldForUserReason::HeldFromAutomatic` | `NeedsUser` | A block or a pause holds the request from automatic payment: the user unblocks or confirms the record, or pays it by hand. So does the user's own rejection or cancellation of the request that isn't recorded: the user answers it again, accepts it, pays it or cancels it. |
 | `held_for_user` | a `HeldForUserReason` the bindings don't know | `NeedsUser` | Show `reason()` to the user. |
 | `attempt_check` | `HeldForUserReason::AttemptCheck` | `NeedsUser` | Inside `attempt_failed`: a check before money moved failed and nothing was paid. A new payment is the user's decision once the check can pass, for a certificate expiring soon after the signer renews it. |
 | `reload_required` | `HeldForUserReason::ReloadRequired` | `NeedsUser` | The host reloads the wallet before editing its record. Show nothing. |

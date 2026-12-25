@@ -68,7 +68,8 @@ pub struct OneTimeRequest {
     pub held: Option<Arc<PaymentRefusal>>,
     /// A formerly blocked request can be paid only after an explicit user action. So can one
     /// that may be an old request sent again after a restore or a `missed` item (Paykit spec
-    /// 7.2): it isn't `held`, and needs no confirmation of a possible cancellation.
+    /// 7.2): it isn't `held`, and needs no confirmation of a possible cancellation. So can one
+    /// whose rejection or cancellation by the user isn't recorded yet (Paykit spec 8.1).
     pub manual_only: bool,
     /// Its request record is paused after a view showed it divergent, or its latest view shows it
     /// divergent (Paykit spec 6): shown whatever the status (`Paykit::divergent_records`).

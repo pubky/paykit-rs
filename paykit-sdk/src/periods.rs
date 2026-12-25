@@ -1577,6 +1577,12 @@ impl Paykit {
         {
             return Err(Refusal::ManualOnly.into());
         }
+        // The user's rejection, not recorded, over an acceptance under an Allowance: the
+        // subscription's periods are paid by hand (Paykit spec 8.1, "An answer not recorded
+        // yet").
+        if automatic && self.keeps_unrecorded_answer(&record_key, &record).await? {
+            return Err(Refusal::HeldForUser(crate::HeldForUserReason::HeldFromAutomatic).into());
+        }
         if automatic
             && held_period
                 .as_ref()

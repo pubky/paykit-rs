@@ -56,7 +56,7 @@ async fn applied_put(
         .expect("signed record write and applied service proof")
 }
 
-fn terms() -> AllowanceTerms {
+pub(crate) fn terms() -> AllowanceTerms {
     AllowanceTerms::from_json(&json!({
         "asset": "btc", "lifetime_amount_limit": "100", "period_limits": [],
         "per_payment_amount": null, "active_from": null, "expires_at": null,

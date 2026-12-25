@@ -78,7 +78,10 @@ pub struct RecurringRequest {
     /// a restore or a `missed` item (Paykit spec 7.2). It isn't `held`, and needs no
     /// confirmation of a possible cancellation. Accepting it by hand clears this, and its later
     /// Billing Periods can then be paid automatically. An accepted request marked manual only
-    /// in its record stays so: its Billing Periods are paid by hand (Paykit spec 8.3).
+    /// in its record stays so: its Billing Periods are paid by hand (Paykit spec 8.3). It is
+    /// also set while the user's rejection isn't recorded (Paykit spec 8.1): the user accepts
+    /// the request or rejects it again, or, when this app had accepted it under an Allowance,
+    /// pays its Billing Periods by hand or cancels it.
     pub manual_only: bool,
     /// Whether the request record shows divergence or was paused for it (Paykit spec 6).
     pub divergent: bool,

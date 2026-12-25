@@ -205,6 +205,7 @@ private func checkPayContact(fixture: CheckoutFixture, wallet: NativeWallet, met
     precondition(refusal.code() == "public_endpoint_changed" && method.handed.count == handed)
     let paid = try await wallet.payWithoutRequest(payee: payee, amount: amount, options: approved(destination.payloadHash))
     guard case .outcome(.paid) = paid.decision else { preconditionFailure("the contact was not paid") }
+    precondition(paid.publicFailures.isEmpty)
     precondition(Array(method.handed.dropFirst(handed)) == [destination.payload])
 }
 

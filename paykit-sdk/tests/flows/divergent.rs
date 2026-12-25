@@ -90,7 +90,7 @@ pub async fn confirm(app: &mut Paykit, record: &[u8; 32]) -> paykit_sdk::Result<
 }
 
 /// The divergent records a refusal names, as `(record, paused, divergent)`.
-fn refused_records(error: &paykit_sdk::PaykitError) -> Vec<([u8; 32], bool, bool)> {
+pub(crate) fn refused_records(error: &paykit_sdk::PaykitError) -> Vec<([u8; 32], bool, bool)> {
     match error.refusal() {
         Some(Refusal::Divergent { records }) => records
             .iter()
