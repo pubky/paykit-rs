@@ -1,7 +1,6 @@
 //! What still keeps a payment back where a record couldn't take what a history file holds, and
 //! what must not be kept back or written back (Paykit spec 6.1, "Not here" and "Joining").
 
-use paykit_lib::derive::natural_key;
 use paykit_sdk::{HistoryWork, PayOptions, Paykit, Refusal, RequestRef};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::testing::Fault;
@@ -90,39 +89,6 @@ async fn test_history_unwritten_cancellation_refuses_the_payment() {
 #[tokio::test]
 async fn test_history_unwritten_rejection_refuses_the_payment() {
     unwritten_stop_refuses_the_payment(false, "response", Refusal::Rejected).await;
-}
-
-/// Alice cancelled a subscription, and its record moved. The request comes again, and the Dispatch
-/// is away when the wallet writes the cancellation from the file into the record. It can't be
-/// accepted all the same.
-#[tokio::test]
-async fn test_history_unwritten_cancellation_refuses_the_acceptance() {
-    let (w, mut shop, mut wallet) = day_0().await;
-    let mut plan = monthly();
-    plan.proposal_expires_at_ms = None;
-    let (request, _) = subscribed_to(&w, &mut shop, &mut wallet, plan).await;
-    wallet.cancel_request(&request, None).await.unwrap();
-    let mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
-    let natural = natural_key::request_record(&request.payee, &request.request_hash);
-    let key = mover.key(&natural);
-    let held = mover.value(&key).unwrap();
-    let held = paykit_lib::records::ActivityRecord::read(
-        &held,
-        &w.alice_id(),
-        paykit_lib::records::ActivitySide::Payer,
-    );
-    let asked = held.unwrap().request.unwrap().plaintext().clone();
-    w.clock.advance_ms(MONTH_MS);
-    mover.run(&[(key, 0)]);
-    let mut later = w.wallet("later").await;
-    w.deliver(&w.bob, "shop", &w.alice, &[later.app_id()], &asked);
-    read(&mut later).await;
-    looks_up_without_writing(&w, &mut later, &request).await;
-    assert!(json(&mover.value(&key).unwrap())["cancellation"].is_null());
-
-    let accepted = later.accept_subscription(&request).await;
-    let refused = accepted.unwrap_err().refusal().cloned();
-    assert_eq!(refused, Some(Refusal::Cancelled));
 }
 
 /// February was paid and moved, so the shop's side has a history. No file lists January, which

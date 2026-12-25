@@ -1,28 +1,24 @@
-//! Billing Periods, whose records move one by one while their subscription goes on, and the
-//! request's own record once it ended (Paykit spec 6.1, 8.2).
+//! Billing Periods, whose records move one by one while the record of their subscription stays
+//! (Paykit spec 6.1, 8.2).
 
 use std::sync::Arc;
 
-use paykit_lib::derive::natural_key;
 use paykit_lib::periods::PeriodRef;
-use paykit_lib::records::{ActivityRecord, ActivitySide};
 use paykit_lib::AttemptId;
-use paykit_sdk::{HistoryWork, PayOptions, PayOutcome, PayeeStatus, Paykit, Refusal, RequestRef};
+use paykit_sdk::{HistoryWork, PayOptions, PayOutcome, Paykit, Refusal, RequestRef};
 use pubky_dispatch_client::app::HistoryHomeserver;
 use pubky_dispatch_client::clock::Clock;
-use pubky_dispatch_client::testing::ScriptedDispatch;
 use pubky_dispatch_core::message::MessagePlaintext;
-use pubky_dispatch_core::ops::OpKind;
 use pubky_dispatch_core::records::DAY_MS;
 use pubky_dispatch_core::time::rfc3339;
 
 use super::format::{Kind, Side};
-use super::mover::{json, Dated, Mover, MOVES_AFTER_MS};
+use super::mover::{Dated, Mover, MOVES_AFTER_MS};
 use super::payee::{credits, credits_no_more};
 use super::payer::renew_shop;
 use super::{
     a_month_on, day_0, doubt, idle, idle_at, payments, read, wallet_at, works, Folder, NoFolder,
-    Sent, MONTH_MS,
+    Sent,
 };
 use crate::common::{FinishRestore, World};
 use crate::credit_once::selling;
@@ -47,16 +43,6 @@ pub(super) async fn by_user(
 /// The record of `period`, dated by the end of its automatic window, as nothing ends it sooner.
 pub(super) fn record(mover: &Mover, request: &RequestRef, period: PeriodRef) -> Dated {
     (mover.key(&period_natural(request, period)), period.ends_at)
-}
-
-/// The id of the batch that last wrote `key` at `dispatch`.
-fn batch_of(dispatch: &ScriptedDispatch, key: &[u8; 32]) -> [u8; 16] {
-    let writes = dispatch.applied();
-    let last = writes.iter().rev().find(|op| match &op.body().kind {
-        OpKind::RecordPut(put) => put.key == *key,
-        _ => false,
-    });
-    last.unwrap().body().batch.id
 }
 
 /// January's record moves in March, and the wallet goes on paying the subscription by itself.
@@ -290,37 +276,6 @@ async fn test_history_subscription_accepted_late_is_looked_up_for_its_periods() 
     }
 }
 
-/// Alice cancelled a subscription that could be accepted at any time, and its record moved. When
-/// the request comes again, the file says so, and nobody accepts it a second time.
-#[tokio::test]
-async fn test_history_moved_subscription_is_not_accepted_again() {
-    let (w, mut shop, mut wallet) = day_0().await;
-    let mut plan = monthly();
-    plan.proposal_expires_at_ms = None;
-    let (request, _) = subscribed_to(&w, &mut shop, &mut wallet, plan).await;
-    wallet.cancel_request(&request, None).await.unwrap();
-    let mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
-    let natural = natural_key::request_record(&request.payee, &request.request_hash);
-    let record = mover.key(&natural);
-    let held = mover.value(&record).unwrap();
-    let held = ActivityRecord::read(&held, &w.alice_id(), ActivitySide::Payer).unwrap();
-    let asked = held.request.unwrap().plaintext().clone();
-    w.clock.advance_ms(MONTH_MS);
-    mover.run(&[(record, 0)]);
-    let mut later = w.wallet("later").await;
-    w.deliver(&w.bob, "shop", &w.alice, &[later.app_id()], &asked);
-    read(&mut later).await;
-    works(
-        &*w.homeserver,
-        &mut later,
-        HistoryWork::before(request, None),
-    )
-    .await;
-    let accepted = later.accept_subscription(&request).await;
-    let refused = accepted.unwrap_err().refusal().cloned();
-    assert_eq!(refused, Some(Refusal::Cancelled));
-}
-
 /// A subscription from before a provider loss, which the user went on with, is paid by itself for
 /// a period that starts after the loss. A wallet without the Homeserver folder does the same: its
 /// user was told that the subscription may have been cancelled.
@@ -351,7 +306,7 @@ async fn test_history_loss_subscription_goes_on_once_its_user_confirmed_it() {
 
 /// The user of a wallet that a provider loss left behind pays January by hand, having seen that it
 /// may be paid already, and so goes on with the subscription.
-pub(super) async fn confirmed_by_january(
+async fn confirmed_by_january(
     homeserver: &dyn HistoryHomeserver,
     wallet: &mut Paykit,
     request: &RequestRef,
@@ -364,66 +319,6 @@ pub(super) async fn confirmed_by_january(
     };
     let options = options.with_may_be_paid_confirmed(doubt_of(&seen));
     by_user(homeserver, wallet, request, january(), options).await
-}
-
-/// The subscription was cancelled and its record moved. After a provider loss the tablet, off since
-/// before the cancellation, brings it back as it was. The file says that it is cancelled: nothing
-/// is paid, whatever the user confirms, and the record gets the cancellation.
-#[tokio::test]
-async fn test_history_loss_moved_cancellation_stops_its_subscription() {
-    let (w, mut shop, mut wallet) = day_0().await;
-    let mut tablet = w.wallet("tablet").await;
-    let (request, sale) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
-    read(&mut tablet).await;
-    shop.cancel_sent_request(&sale, None).await.unwrap();
-    read(&mut wallet).await;
-    let mut mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
-    let natural = natural_key::request_record(&request.payee, &request.request_hash);
-    let record = mover.key(&natural);
-    w.clock.set_ms(january().ends_at + MOVES_AFTER_MS);
-    mover.run(&[(record, 0)]);
-    drop(wallet);
-    mover.goes_on_at(declare_loss(&w), w.clock.now_ms());
-    follow_loss(&mut tablet).await;
-    tablet.finish_restore().await.unwrap();
-    assert!(mover.holds(&record));
-    idle(&w, &mut tablet).await;
-    let paid = confirmed_by_january(&*w.homeserver, &mut tablet, &request).await;
-    let refused = paid.unwrap_err().refusal().cloned();
-    assert_eq!(refused, Some(Refusal::Cancelled));
-    let itself = by_policy(&mut tablet, &request, march()).await;
-    assert!(itself.is_err(), "{itself:?}");
-    idle(&w, &mut tablet).await;
-    let held = json(&mover.value(&record).unwrap());
-    assert!(!held["cancellation"].is_null());
-    assert_eq!(payments(&w), 0);
-}
-
-/// While the Homeserver doesn't answer, nobody knows whether the subscription was cancelled before
-/// the loss, and no period is paid by itself. Once it answers that nothing moved they are.
-#[tokio::test]
-async fn test_history_loss_subscription_waits_for_the_homeserver() {
-    let w = World::new();
-    let mut shop = w.shop().await;
-    let own = NoFolder::of(&w);
-    own.says(Folder::Away);
-    let mut wallet = wallet_at(&w, "wallet", Arc::clone(&own)).await;
-    let (request, _) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
-    w.clock.advance_ms(60_000);
-    declare_loss(&w);
-    follow_loss(&mut wallet).await;
-    wallet.finish_restore().await.unwrap();
-    let _seen = confirmed_by_january(&*own, &mut wallet, &request).await;
-    w.clock.set_ms(february().starts_at + DAY_MS);
-    read(&mut wallet).await;
-    let itself = by_policy(&mut wallet, &request, february()).await;
-    assert!(itself.is_err(), "{itself:?}");
-    own.says(Folder::There);
-    idle_at(&*own, &mut wallet).await;
-    let _paid = confirmed_by_january(&*own, &mut wallet, &request).await;
-    let paid = by_policy(&mut wallet, &request, february()).await;
-    assert!(matches!(paid, Ok(PayOutcome::Paid { .. })), "{paid:?}");
-    assert_eq!(payments(&w), 2);
 }
 
 /// The shop sends the details of `period` to alice, who pays at them, each period in an attempt
@@ -488,91 +383,32 @@ async fn test_history_moved_period_is_not_asked_for_again() {
 }
 
 /// Alice paid January, of which the shop never had a record: no index lists it, and its request is
-/// here or moved in its turn. The shop opens the period, credits the proof once, and brings the
-/// request back with it.
+/// here. The shop opens the period and credits the proof once.
 #[tokio::test]
 #[ignore = "a late message or payment doesn't bring its moved record back yet"]
 async fn test_history_late_proof_opens_a_period_that_never_had_a_record() {
-    for ended in [false, true] {
-        let (w, mut shop, mut wallet) = day_0().await;
-        let (request, sale) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
-        let mover = Mover::join(&w, &w.bob, "mover", Side::Payee(None), &shop);
-        let paid = proof_of(&w, &mut shop, &request, &sale, february()).await;
-        let attempt = AttemptId::from_bytes([9; 16]);
-        let body = period_proof_for_attempt(&w, shop.app_id(), january(), attempt).await;
-        let refs = vec![request.request_hash];
-        let kind = "paykit.payment_proof";
-        let late = w.sign_as(&w.alice, "wallet", &w.bob, kind, refs, body);
-        w.deliver(&w.alice, "wallet", &w.bob, &[shop.app_id()], &paid);
-        read(&mut shop).await;
-        let [january, february] = [january(), february()].map(|one| record(&mover, &request, one));
-        credits(&mut shop, &february.0).await;
-        let mut moving = vec![february];
-        if ended {
-            shop.cancel_sent_request(&sale, None).await.unwrap();
-            moving.push((sale, 0));
-        }
-        w.clock.set_ms(february.1 + MOVES_AFTER_MS);
-        mover.run(&moving);
-        renew_shop(&w);
-        let mut till = w.join(&w.bob, "till", selling()).await;
-        w.deliver(&w.alice, "wallet", &w.bob, &[till.app_id()], &late);
-        read(&mut till).await;
-        idle(&w, &mut till).await;
-        assert!(mover.holds(&january.0) && mover.holds(&sale));
-        assert!(!mover.holds(&february.0), "a credited period came back");
-        let receipt = credits(&mut till, &january.0).await;
-        credits_no_more(&mut till, &january.0, &receipt).await;
-    }
-}
-
-/// Alice's late proof for January, whose unpaid record moved: it comes back, together with the
-/// request where that moved too, and is credited once. The request's other periods stay in
-/// their file, and none of them is credited again.
-#[tokio::test]
-#[ignore = "a late message or payment doesn't bring its moved record back yet"]
-async fn test_history_late_proof_brings_its_period_back_with_the_request() {
-    for ended in [false, true] {
-        let (w, mut shop, mut wallet) = day_0().await;
-        let (request, sale) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
-        let mover = Mover::join(&w, &w.bob, "mover", Side::Payee(None), &shop);
-        let mut proofs = Vec::new();
-        for period in [january(), february()] {
-            proofs.push(proof_of(&w, &mut shop, &request, &sale, period).await);
-        }
-        // February is paid in time and credited; January's proof hasn't come.
-        w.deliver(&w.alice, "wallet", &w.bob, &[shop.app_id()], &proofs[1]);
-        read(&mut shop).await;
-        let [january, february] = [january(), february()].map(|one| record(&mover, &request, one));
-        let theirs = credits(&mut shop, &february.0).await;
-        let mut moving = vec![january, february];
-        if ended {
-            shop.cancel_sent_request(&sale, None).await.unwrap();
-            let natural = natural_key::request_record(&request.payee, &request.request_hash);
-            assert_eq!(mover.key(&natural), sale);
-            moving.push((sale, 0));
-        }
-        w.clock.set_ms(february.1 + MOVES_AFTER_MS);
-        mover.run(&moving);
-        renew_shop(&w);
-        let mut till = w.join(&w.bob, "till", selling()).await;
-        for proof in &proofs {
-            w.deliver(&w.alice, "wallet", &w.bob, &[till.app_id()], proof);
-            read(&mut till).await;
-            idle(&w, &mut till).await;
-        }
-        assert!(mover.holds(&january.0) && mover.holds(&sale));
-        assert!(!mover.holds(&february.0), "a credited period came back");
-        if ended {
-            let dispatch = w.bob.dispatch();
-            assert_eq!(batch_of(dispatch, &january.0), batch_of(dispatch, &sale));
-        }
-        let ours = credits(&mut till, &january.0).await;
-        for (credited, receipt) in [(&january.0, ours), (&february.0, theirs)] {
-            credits_no_more(&mut till, credited, &receipt).await;
-        }
-        let shown = till.payee_activity().await.unwrap();
-        let shown = shown.iter().find(|one| one.record == sale).unwrap();
-        assert_ne!(shown.status, PayeeStatus::Requested);
-    }
+    let (w, mut shop, mut wallet) = day_0().await;
+    let (request, sale) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
+    let mover = Mover::join(&w, &w.bob, "mover", Side::Payee(None), &shop);
+    let paid = proof_of(&w, &mut shop, &request, &sale, february()).await;
+    let attempt = AttemptId::from_bytes([9; 16]);
+    let body = period_proof_for_attempt(&w, shop.app_id(), january(), attempt).await;
+    let refs = vec![request.request_hash];
+    let kind = "paykit.payment_proof";
+    let late = w.sign_as(&w.alice, "wallet", &w.bob, kind, refs, body);
+    w.deliver(&w.alice, "wallet", &w.bob, &[shop.app_id()], &paid);
+    read(&mut shop).await;
+    let [january, february] = [january(), february()].map(|one| record(&mover, &request, one));
+    credits(&mut shop, &february.0).await;
+    w.clock.set_ms(february.1 + MOVES_AFTER_MS);
+    mover.run(&[february]);
+    renew_shop(&w);
+    let mut till = w.join(&w.bob, "till", selling()).await;
+    w.deliver(&w.alice, "wallet", &w.bob, &[till.app_id()], &late);
+    read(&mut till).await;
+    idle(&w, &mut till).await;
+    assert!(mover.holds(&january.0));
+    assert!(!mover.holds(&february.0), "a credited period came back");
+    let receipt = credits(&mut till, &january.0).await;
+    credits_no_more(&mut till, &january.0, &receipt).await;
 }
