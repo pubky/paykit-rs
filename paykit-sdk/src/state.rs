@@ -541,18 +541,6 @@ impl Paykit {
             .collect()
     }
 
-    pub(crate) async fn retain_publication_ids(
-        &mut self,
-        key: &PublicationKey,
-        ids: &PublicationIds,
-    ) -> Result<()> {
-        let write = key.write(ids)?;
-        self.app
-            .protocol_commit(crate::protocol::BACKUP_NAME, &[write])
-            .await?;
-        Ok(())
-    }
-
     /// Commit `tx` on its own, in one store commit.
     pub(crate) async fn local_commit(&mut self, tx: Tx) -> Result<()> {
         if tx.writes.is_empty() {

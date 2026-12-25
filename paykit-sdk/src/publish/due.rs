@@ -57,7 +57,7 @@ impl SignedLists {
             Some(None) => return Some(ListDue::Unreadable),
             Some(Some(issue)) => issue,
         };
-        if issue.choice != recipient.choice || issue.revision != recipient.revision() {
+        if !issue.signs(recipient) {
             return Some(ListDue::Changed);
         }
         if recipient.withdraw {
