@@ -404,13 +404,20 @@ pub trait PaymentMethod: Send + Sync {
     /// is still submitting, once Paykit asks again after four times the pay limit, lets the
     /// payment be made twice.
     async fn payment(&self, attempt_id: String) -> Result<Option<MethodOutcome>, MethodError>;
-    /// Complete account-wide handoff inventory, including manual, failed and pending attempts.
-    /// Return null for incomplete coverage and an empty list only for proven empty history.
-    /// A method whose own lookups last (no history retention) and answer for every
-    /// installation of its App ID returns null. One whose lookups expire supplies this history
-    /// if it has one; without it an Allowance can't go on after a restore. Once supplied, the
-    /// history counts for every automatic payment, and in this version a failed or still
-    /// pending payment the user made by hand in it holds automatic payment.
+    /// Complete account-wide handoff inventory, including manual, failed and pending attempts. A
+    /// list: the complete history, for a host that supplies one, empty only for proven empty
+    /// history. An error: the host supplies one but can't read it now; it holds automatic
+    /// payment. Null: the host supplies none, whether or not the wallet keeps one.
+    ///
+    /// Which to choose: with a history supplied, an Allowance can go on after a restore even
+    /// where the method's own lookups expire, and without asking the user where the history
+    /// explains everything since the backup and no resume was confirmed before. But it then
+    /// counts for every automatic payment, and in this version a failed or still pending payment
+    /// the user made by hand in it holds automatic payment. A host whose method's own lookups
+    /// last, for every installation that uses the App ID, can do without one: after each restore
+    /// the user confirms a resume, and again if another installation moves the ledger on by more
+    /// than one write before this app reads it.
+    ///
     /// While it is null, an executor can still pay automatically by asking `payment` about each
     /// attempt of its Allowance ledger that isn't `done`, where null means that an attempt this
     /// installation made never went out; any other attempt answered null stays reserved until it
@@ -419,9 +426,8 @@ pub trait PaymentMethod: Send + Sync {
     /// installation journaled after it), its app has held every grant of the Allowance
     /// and written no repair, the method keeps its history for good (no history retention), and
     /// `payment` answers for every installation that uses its App ID (a wallet sharing its App
-    /// ID across installations answers for all of them, or supplies this history). Otherwise null holds automatic payment. An error is no answer: it holds
-    /// automatic payment and never falls back to `payment`; return null only when the wallet
-    /// keeps no complete history.
+    /// ID across installations answers for all of them, or supplies this history). Otherwise null holds automatic payment. An error never falls
+    /// back to `payment`.
     async fn allowance_history(
         &self,
         payer: Vec<u8>,

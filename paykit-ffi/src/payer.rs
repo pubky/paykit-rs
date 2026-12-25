@@ -96,17 +96,17 @@ impl NativeWallet {
     /// the first destination that needs no confirmation. The result carries the outcome or
     /// refusal as `pay_request`'s does.
     ///
-    /// Every call is a new payment with a fresh attempt ID: an earlier one to the same payee
-    /// that is still open doesn't stop it. A call whose Kotlin wait is cancelled, or whose
-    /// Rust future is dropped, while the payee's servers are asked has written and paid
-    /// nothing. Cancelling a Swift task doesn't stop the call: it goes on, and money can
-    /// move. A call cancelled at another time may also run to its end with nobody to hear the
-    /// answer. So after a pending result, a time limit of the host's own, a cancelled call or
-    /// no answer, the host reads `payments` and `payment_outcomes` first, and doesn't call
-    /// again by itself. It resolves any open attempt through `payments` and `resume_payments`
-    /// before it pays a reusable endpoint again: the attempt is journaled before the payment
-    /// method is called, so an empty `payment_outcomes` doesn't show that nothing was handed
-    /// off (Paykit spec 7.2).
+    /// Every call is a new payment with a fresh attempt ID: an earlier one to the same payee that
+    /// is still open doesn't stop it. A call whose Kotlin wait is cancelled, or whose Rust future
+    /// is dropped, while the payee's servers are asked for the first time, before the payment is in
+    /// `payments`, has written and paid nothing. Later it goes on: once the payment is recorded,
+    /// the payee may be looked up once more, and the call runs to its end with nobody to hear the
+    /// answer. Cancelling a Swift task doesn't stop the call: it goes on, and money can move. So
+    /// after a pending result, a time limit of the host's own, a cancelled call or no answer, the
+    /// host reads `payments` and `payment_outcomes` first, and doesn't call again by itself. It
+    /// resolves any open attempt through `payments` and `resume_payments` before it pays a reusable
+    /// endpoint again: the attempt is journaled before the payment method is called, so an empty
+    /// `payment_outcomes` doesn't show that nothing was handed off (Paykit spec 7.2).
     pub async fn pay_without_request(
         &self,
         payee: Vec<u8>,

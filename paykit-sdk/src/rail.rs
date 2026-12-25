@@ -810,16 +810,22 @@ pub trait Rail: Send + Sync {
     /// through one consistent current wallet snapshot. The wallet establishes coverage
     /// using its own history. A Dispatch timestamp cannot date a wallet handoff.
     ///
-    /// A method whose own lookups last (no [`RailDeclaration::history_retention_ms`]) and
-    /// answer for every installation that uses its App ID returns `None`. One whose lookups
-    /// expire supplies this history if it has one; without it an Allowance can't go on after a
-    /// restore. Once supplied, the history counts for every automatic payment, and in this
-    /// version a failed or still pending payment the user made by hand in it holds automatic
-    /// payment.
+    /// `Some`: the complete history, for a host that supplies one. An error: the host supplies
+    /// one but can't read it now; it holds automatic payment. `None`: the host supplies none,
+    /// whether or not the wallet keeps one.
     ///
-    /// Return `None` when any account, path, original attempt ID, transfer amount or part
-    /// of that history cannot be accounted for. Only a complete scan may return `Some`,
-    /// including `Some(vec![])` for an account that has never submitted a payment.
+    /// Which to choose: with a history supplied, an Allowance can go on after a restore even
+    /// where the method's own lookups expire, and without asking the user where the history
+    /// explains everything since the backup and no resume was confirmed before. But it then
+    /// counts for every automatic payment, and in this version a failed or still pending payment
+    /// the user made by hand in it holds automatic payment. A host whose method's own lookups
+    /// last, for every installation that uses the App ID, can do without one: after each restore
+    /// the user confirms a resume, and again if another installation moves the ledger on by more
+    /// than one write before this app reads it.
+    ///
+    /// Only a complete scan may return `Some`, including `Some(vec![])` for an account that has
+    /// never submitted a payment. A wallet where an account, path, original attempt ID, transfer
+    /// amount or part of that history can never be accounted for supplies none.
     ///
     /// While it answers `None`, an executor can still pay automatically from its own method's
     /// lookups instead (Paykit spec 8.3, Own lookups outside a restore): it asks
@@ -838,9 +844,7 @@ pub trait Rail: Send + Sync {
     ///   its App ID across installations answers it for all of them, or supplies this history
     ///   (Paykit spec 11, App IDs across installations).
     ///
-    /// An `Err` is no answer: it holds automatic payment and never falls back to those lookups,
-    /// so return one when the history exists but can't be read now, and `None` only when the
-    /// wallet keeps no complete history.
+    /// An `Err` never falls back to those lookups.
     ///
     /// It is asked only of a method whose declaration has both [`RailDeclaration::history`]
     /// and [`RailDeclaration::history_survives_restore`]; any other method supplies no complete

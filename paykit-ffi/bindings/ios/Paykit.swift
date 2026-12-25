@@ -2177,17 +2177,17 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
      * the first destination that needs no confirmation. The result carries the outcome or
      * refusal as `pay_request`'s does.
      *
-     * Every call is a new payment with a fresh attempt ID: an earlier one to the same payee
-     * that is still open doesn't stop it. A call whose Kotlin wait is cancelled, or whose
-     * Rust future is dropped, while the payee's servers are asked has written and paid
-     * nothing. Cancelling a Swift task doesn't stop the call: it goes on, and money can
-     * move. A call cancelled at another time may also run to its end with nobody to hear the
-     * answer. So after a pending result, a time limit of the host's own, a cancelled call or
-     * no answer, the host reads `payments` and `payment_outcomes` first, and doesn't call
-     * again by itself. It resolves any open attempt through `payments` and `resume_payments`
-     * before it pays a reusable endpoint again: the attempt is journaled before the payment
-     * method is called, so an empty `payment_outcomes` doesn't show that nothing was handed
-     * off (Paykit spec 7.2).
+     * Every call is a new payment with a fresh attempt ID: an earlier one to the same payee that
+     * is still open doesn't stop it. A call whose Kotlin wait is cancelled, or whose Rust future
+     * is dropped, while the payee's servers are asked for the first time, before the payment is in
+     * `payments`, has written and paid nothing. Later it goes on: once the payment is recorded,
+     * the payee may be looked up once more, and the call runs to its end with nobody to hear the
+     * answer. Cancelling a Swift task doesn't stop the call: it goes on, and money can move. So
+     * after a pending result, a time limit of the host's own, a cancelled call or no answer, the
+     * host reads `payments` and `payment_outcomes` first, and doesn't call again by itself. It
+     * resolves any open attempt through `payments` and `resume_payments` before it pays a reusable
+     * endpoint again: the attempt is journaled before the payment method is called, so an empty
+     * `payment_outcomes` doesn't show that nothing was handed off (Paykit spec 7.2).
      */
     func payWithoutRequest(payee: Data, amount: Amount, options: PaymentOptions) async throws  -> PaymentResult
     
@@ -4365,17 +4365,17 @@ open func payUnderAllowance(id: RequestId, allowance: Data, endpoint: String?)as
      * the first destination that needs no confirmation. The result carries the outcome or
      * refusal as `pay_request`'s does.
      *
-     * Every call is a new payment with a fresh attempt ID: an earlier one to the same payee
-     * that is still open doesn't stop it. A call whose Kotlin wait is cancelled, or whose
-     * Rust future is dropped, while the payee's servers are asked has written and paid
-     * nothing. Cancelling a Swift task doesn't stop the call: it goes on, and money can
-     * move. A call cancelled at another time may also run to its end with nobody to hear the
-     * answer. So after a pending result, a time limit of the host's own, a cancelled call or
-     * no answer, the host reads `payments` and `payment_outcomes` first, and doesn't call
-     * again by itself. It resolves any open attempt through `payments` and `resume_payments`
-     * before it pays a reusable endpoint again: the attempt is journaled before the payment
-     * method is called, so an empty `payment_outcomes` doesn't show that nothing was handed
-     * off (Paykit spec 7.2).
+     * Every call is a new payment with a fresh attempt ID: an earlier one to the same payee that
+     * is still open doesn't stop it. A call whose Kotlin wait is cancelled, or whose Rust future
+     * is dropped, while the payee's servers are asked for the first time, before the payment is in
+     * `payments`, has written and paid nothing. Later it goes on: once the payment is recorded,
+     * the payee may be looked up once more, and the call runs to its end with nobody to hear the
+     * answer. Cancelling a Swift task doesn't stop the call: it goes on, and money can move. So
+     * after a pending result, a time limit of the host's own, a cancelled call or no answer, the
+     * host reads `payments` and `payment_outcomes` first, and doesn't call again by itself. It
+     * resolves any open attempt through `payments` and `resume_payments` before it pays a reusable
+     * endpoint again: the attempt is journaled before the payment method is called, so an empty
+     * `payment_outcomes` doesn't show that nothing was handed off (Paykit spec 7.2).
      */
 open func payWithoutRequest(payee: Data, amount: Amount, options: PaymentOptions)async throws  -> PaymentResult  {
     return
@@ -6271,13 +6271,20 @@ public protocol PaymentMethod: AnyObject, Sendable {
     func payment(attemptId: String) async throws  -> MethodOutcome?
     
     /**
-     * Complete account-wide handoff inventory, including manual, failed and pending attempts.
-     * Return null for incomplete coverage and an empty list only for proven empty history.
-     * A method whose own lookups last (no history retention) and answer for every
-     * installation of its App ID returns null. One whose lookups expire supplies this history
-     * if it has one; without it an Allowance can't go on after a restore. Once supplied, the
-     * history counts for every automatic payment, and in this version a failed or still
-     * pending payment the user made by hand in it holds automatic payment.
+     * Complete account-wide handoff inventory, including manual, failed and pending attempts. A
+     * list: the complete history, for a host that supplies one, empty only for proven empty
+     * history. An error: the host supplies one but can't read it now; it holds automatic
+     * payment. Null: the host supplies none, whether or not the wallet keeps one.
+     *
+     * Which to choose: with a history supplied, an Allowance can go on after a restore even
+     * where the method's own lookups expire, and without asking the user where the history
+     * explains everything since the backup and no resume was confirmed before. But it then
+     * counts for every automatic payment, and in this version a failed or still pending payment
+     * the user made by hand in it holds automatic payment. A host whose method's own lookups
+     * last, for every installation that uses the App ID, can do without one: after each restore
+     * the user confirms a resume, and again if another installation moves the ledger on by more
+     * than one write before this app reads it.
+     *
      * While it is null, an executor can still pay automatically by asking `payment` about each
      * attempt of its Allowance ledger that isn't `done`, where null means that an attempt this
      * installation made never went out; any other attempt answered null stays reserved until it
@@ -6286,9 +6293,8 @@ public protocol PaymentMethod: AnyObject, Sendable {
      * installation journaled after it), its app has held every grant of the Allowance
      * and written no repair, the method keeps its history for good (no history retention), and
      * `payment` answers for every installation that uses its App ID (a wallet sharing its App
-     * ID across installations answers for all of them, or supplies this history). Otherwise null holds automatic payment. An error is no answer: it holds
-     * automatic payment and never falls back to `payment`; return null only when the wallet
-     * keeps no complete history.
+     * ID across installations answers for all of them, or supplies this history). Otherwise null holds automatic payment. An error never falls
+     * back to `payment`.
      */
     func allowanceHistory(payer: Data) async throws  -> [MethodHandoff]?
     
@@ -6480,13 +6486,20 @@ open func payment(attemptId: String)async throws  -> MethodOutcome?  {
 }
     
     /**
-     * Complete account-wide handoff inventory, including manual, failed and pending attempts.
-     * Return null for incomplete coverage and an empty list only for proven empty history.
-     * A method whose own lookups last (no history retention) and answer for every
-     * installation of its App ID returns null. One whose lookups expire supplies this history
-     * if it has one; without it an Allowance can't go on after a restore. Once supplied, the
-     * history counts for every automatic payment, and in this version a failed or still
-     * pending payment the user made by hand in it holds automatic payment.
+     * Complete account-wide handoff inventory, including manual, failed and pending attempts. A
+     * list: the complete history, for a host that supplies one, empty only for proven empty
+     * history. An error: the host supplies one but can't read it now; it holds automatic
+     * payment. Null: the host supplies none, whether or not the wallet keeps one.
+     *
+     * Which to choose: with a history supplied, an Allowance can go on after a restore even
+     * where the method's own lookups expire, and without asking the user where the history
+     * explains everything since the backup and no resume was confirmed before. But it then
+     * counts for every automatic payment, and in this version a failed or still pending payment
+     * the user made by hand in it holds automatic payment. A host whose method's own lookups
+     * last, for every installation that uses the App ID, can do without one: after each restore
+     * the user confirms a resume, and again if another installation moves the ledger on by more
+     * than one write before this app reads it.
+     *
      * While it is null, an executor can still pay automatically by asking `payment` about each
      * attempt of its Allowance ledger that isn't `done`, where null means that an attempt this
      * installation made never went out; any other attempt answered null stays reserved until it
@@ -6495,9 +6508,8 @@ open func payment(attemptId: String)async throws  -> MethodOutcome?  {
      * installation journaled after it), its app has held every grant of the Allowance
      * and written no repair, the method keeps its history for good (no history retention), and
      * `payment` answers for every installation that uses its App ID (a wallet sharing its App
-     * ID across installations answers for all of them, or supplies this history). Otherwise null holds automatic payment. An error is no answer: it holds
-     * automatic payment and never falls back to `payment`; return null only when the wallet
-     * keeps no complete history.
+     * ID across installations answers for all of them, or supplies this history). Otherwise null holds automatic payment. An error never falls
+     * back to `payment`.
      */
 open func allowanceHistory(payer: Data)async throws  -> [MethodHandoff]?  {
     return
