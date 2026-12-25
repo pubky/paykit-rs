@@ -459,6 +459,8 @@ mod tests {
         content: RecordContent,
     ) -> pubky_dispatch_client::app::SharedRecord {
         pubky_dispatch_client::app::SharedRecord {
+            may_be_deleted: false,
+            deleted: false,
             key,
             collection: target.collection.name.clone(),
             policy: target.collection.policy.clone(),

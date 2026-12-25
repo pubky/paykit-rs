@@ -19,7 +19,7 @@ use paykit_lib::{
 use paykit_lib::{Label, PaymentReference};
 use paykit_sdk::rail::FakeRail;
 use paykit_sdk::{AppScopes, Paykit, PaykitConfig, RequestDraft, RequestRef, RequestedScopes};
-use pubky_dispatch_client::app::RecordTarget;
+use pubky_dispatch_client::app::{PeerIdentity, RecordTarget};
 use pubky_dispatch_client::clock::{Clock, TestClock};
 use pubky_dispatch_client::store::{MemoryStore, StateStore};
 use pubky_dispatch_client::testing::{
@@ -259,7 +259,7 @@ pub async fn share_keys(first: &mut Paykit, second: &Paykit) {
 /// scripted after it meets Paykit's own writes.
 pub async fn first_client_read(app: &mut Paykit) {
     app.app_mut().refresh_identity().await.unwrap();
-    app.app_mut().receive(None).await.unwrap();
+    app.app_mut().receive_and_look_up(None).await.unwrap();
     app.app_mut().flush_cursor().await.unwrap();
 }
 
@@ -346,6 +346,7 @@ pub async fn enrolled_wallet(
     let timer = Arc::new(TestTimer {
         clock: world.clock().clone(),
     });
+    paykit_sdk::send_before_return();
     let mut app = Box::pin(Paykit::join(
         world.app_env(storage),
         config,
@@ -381,11 +382,17 @@ pub async fn receive_message(wallet: &mut Paykit, msg_id: &str) {
     panic!("the accepted message {msg_id} did not reach its wallet");
 }
 
+/// `app` reads the `identity.json` of `peer` now, so its next read of the feed judges their
+/// messages by it. A read that has to look them up first goes over the feed twice.
+pub async fn look_up(app: &mut Paykit, peer: [u8; 32]) {
+    app.app_mut().identity_of(&peer, false).await.unwrap();
+}
+
 /// One turn of a host's loop: a receive, then flushes until each queued message had its try,
 /// which send the Private Payment Lists the receive queued. Returns the receive's summary.
 pub async fn receive_and_send(app: &mut Paykit) -> paykit_sdk::ReceiveSummary {
     let summary = app.receive(None).await.unwrap();
-    while app.flush().await.unwrap() {}
+    app.flush().await.unwrap();
     summary
 }
 
@@ -433,15 +440,15 @@ pub struct World {
     pub competing: std::sync::Mutex<std::collections::BTreeMap<[u8; 32], Vec<u8>>>,
 }
 
-/// The host's timer in the tests: its sleep moves the test clock on and resolves at once.
+/// The host's timer in the tests: its sleep moves the test clock on and resolves once polled.
 pub struct TestTimer {
     pub clock: Arc<TestClock>,
 }
 
 impl paykit_sdk::Timer for TestTimer {
     fn sleep(&self, ms: u64) -> pubky_dispatch_client::transport::BoxFuture<'static, ()> {
-        self.clock.advance_ms(ms);
-        Box::pin(async {})
+        let clock = Arc::clone(&self.clock);
+        Box::pin(async move { clock.advance_ms(ms) })
     }
 }
 
@@ -577,6 +584,7 @@ impl World {
         signer: &TestSigner,
         store: Arc<dyn StateStore>,
     ) -> pubky_dispatch_client::app::AppEnv {
+        paykit_sdk::send_before_return();
         signer.env_with(store, Arc::clone(&self.router) as Arc<dyn Transport>)
     }
 
@@ -740,6 +748,7 @@ pub fn store() -> Arc<dyn StateStore> {
 #[derive(Default)]
 pub struct FailingRecordReads {
     inner: MemoryStore,
+    duty_scans: std::sync::atomic::AtomicUsize,
     armed: std::sync::atomic::AtomicBool,
     /// Once set, the read of a held record that brings it to 1 fails, alone.
     countdown: std::sync::atomic::AtomicU64,
@@ -761,9 +770,22 @@ pub struct FailingRecordReads {
     failing_record_listing: std::sync::atomic::AtomicBool,
     /// A read of this key fails once, after the given number of reads of it pass.
     failing_get: std::sync::Mutex<Option<(Vec<u8>, u32)>>,
+    /// How many scans of the payment journal were started.
+    journal_scans: std::sync::atomic::AtomicUsize,
 }
 
 impl FailingRecordReads {
+    /// Full listings of duty events started since the last count.
+    pub fn take_duty_scans(&self) -> usize {
+        self.duty_scans
+            .swap(0, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How many scans of the payment journal were started so far, one read in pages as one.
+    pub fn journal_scans(&self) -> usize {
+        self.journal_scans.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub fn limit_next_record(&self, key: &[u8; 32]) {
         *self.limited_key.lock().unwrap() =
             Some(format!("rec/{}", pubky_dispatch_core::enc::b64(key)));
@@ -903,6 +925,14 @@ impl StateStore for FailingRecordReads {
         limit: u32,
     ) -> Result<Vec<pubky_dispatch_client::store::KeyValue>, pubky_dispatch_client::error::StoreError>
     {
+        if prefix == b"duty/" && after.is_none() {
+            self.duty_scans
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if prefix == b"p/paykit/j/" && after.is_none() {
+            self.journal_scans
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         // The client lists a collection's records by their index (`recc/`), and all of them
         // by their own keys (`rec/`).
         if (prefix.starts_with(b"recc/") || prefix.starts_with(b"rec/"))
@@ -1247,6 +1277,18 @@ pub fn recorded_settlement(
     let id = paykit_sdk::rail::fake_settlement_id(&proof.proof).unwrap();
     let id = paykit_lib::SettlementId::new(id).unwrap();
     Some(paykit_lib::records::RecordedSettlement::Named(id))
+}
+
+/// The copy of `peer`'s `identity.json` once its Homeserver was read if a read is due, or
+/// with `refresh`; its Dispatch isn't asked.
+pub async fn homeserver_copy(app: &mut Paykit, peer: &[u8; 32], refresh: bool) -> PeerIdentity {
+    let app = app.app_mut();
+    let mut lookup = app.begin_identity_lookup(peer, refresh).await.unwrap();
+    if lookup.identity.is_none() {
+        let answer = lookup.ask.unwrap().ask().await;
+        lookup = app.continue_identity_lookup(answer).await.unwrap();
+    }
+    lookup.identity.unwrap()
 }
 
 /// Bob sends alice a request from `shop`; alice's `wallets` receive it. Returns the request.
@@ -1867,7 +1909,7 @@ pub async fn send_request_again(w: &World, shop: &mut Paykit, request: &RequestR
 pub async fn restore_with_unknown_cursor(app: &mut Paykit) {
     // A wallet with many records lists them in its first reads, before it gets to the feed.
     for _ in 0..8 {
-        app.app_mut().receive(None).await.unwrap();
+        app.app_mut().receive_and_look_up(None).await.unwrap();
         app.app_mut().flush_cursor().await.unwrap();
         if app.app().restore_held_cursor().is_some() {
             break;

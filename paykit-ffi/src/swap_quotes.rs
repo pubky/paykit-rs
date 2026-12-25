@@ -8,12 +8,14 @@ use crate::error::{
     SWAP_QUOTE_UNANSWERED,
 };
 use crate::relay::RelayClient;
-use crate::swap::{other_identity, reconciling, refuse_blocked, runs_swap};
+use crate::swap::{
+    lasts_no_longer, other_identity, quote_bounded, reconciling, refuse_blocked, runs_swap,
+};
 use crate::{NativeWallet, WalletError};
 use paykit_sdk::{Paykit, PaykitError, Refusal as PaykitRefusal, IDENTITY_GRACE_MS};
 use pubky_dispatch_client::app::{
-    AppError, DispatchAnswer, DispatchCopy, DispatchLookup, HomeserverCopy, HomeserverReader,
-    IdentityLookup, Initiator, MayAct, PeerIdentity, Refusal as AppRefusal,
+    AppError, DispatchCopy, HomeserverCopy, HomeserverReader, IdentityLookup, Initiator, MayAct,
+    PeerAnswer, PeerAsk, PeerIdentity, Refusal as AppRefusal,
 };
 use pubky_dispatch_client::approval::InboxHttp;
 use pubky_dispatch_client::clock::Clock;
@@ -30,7 +32,6 @@ use serde_json::{Map, Value};
 use std::collections::{hash_map::Entry, HashMap};
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
-use swap_protocol::client::check_certificate;
 use swap_protocol::frame::{authenticate_frame, FrameDoc, Reader, FRAME_KIND, FRAME_LABEL};
 use swap_protocol::kinds::{self, Dir, Kind, Quote, Refusal, Rfq, Sats};
 use swap_protocol::PROTOCOL;
@@ -40,24 +41,8 @@ use tokio::task::JoinSet;
 /// the clock tolerance added, since the provider judges it by its own clock.
 const ANSWER_LIMIT: Duration = Duration::from_secs(30);
 
-/// The longest a quote lasts, in seconds (`specs/swap/spec.md` Section 7.1 step 1), from the
-/// provider's signed `created_at`: `valid_until` is a time of the provider's clock.
-const QUOTE_LIFETIME_S: u64 = 300;
-
-/// Seconds a block takes on average.
-const BLOCK_S: u64 = 600;
-
 /// The most bytes a quote frame takes (`specs/swap/spec.md` Section 4.2 step 0).
 const MAX_FRAME: usize = swap_protocol::frame::MAX_FRAME;
-
-/// Blocks a reverse swap leaves between the lockup's expected confirmation and the last height
-/// a first claim is broadcast at, and those that height is before the timeout
-/// (`specs/swap/spec.md` Section 5, Timeout and confirmation bounds; Section 7.1, Abort).
-const REVERSE_CLAIM_BLOCKS: u64 = 36 + 6;
-
-/// Blocks a submarine swap leaves between the lockup's expected confirmation and its timeout
-/// (`specs/swap/spec.md` Section 5, Timeout and confirmation bounds).
-const SUBMARINE_BLOCKS: u64 = 102;
 
 /// The networks an offer names (`specs/swap/spec.md` Section 3).
 const NETWORKS: [&str; 4] = ["bitcoin", "testnet", "signet", "regtest"];
@@ -245,11 +230,10 @@ fn verified(provider: &[u8; 32], app_id: &[u8; 16], bytes: &[u8], now: u64) -> O
     (record.body().app_id == *app_id && !record.is_ahead(now)).then_some(record)
 }
 
-/// Whether `record` offers swaps at `now`: it is live, and its certificate provides swaps and
-/// holds the permissions that takes (Section 2).
+/// Whether `record` offers swaps at `now`: it is live, and its certificate provides swaps.
+/// Nothing else the certificate lists or lacks counts (Section 2).
 fn usable(record: &AppRecord, doc: &IdentityDoc, now: u64) -> bool {
-    let cert = record.cert();
-    cert.holds_scope("swap_provide") && check_certificate(cert).is_ok() && live(record, doc, now)
+    record.cert().holds_scope("swap_provide") && live(record, doc, now)
 }
 
 /// Whether `record` may still be acted on at `now`: its certificate is current and it is within
@@ -295,19 +279,6 @@ fn without_invite(frame: &[u8]) -> Option<Vec<u8>> {
     Some([before, &kept.join(&b','), space, after].concat())
 }
 
-/// The quote's bounds that need the lockup's expected confirmation, counted from the contract's
-/// height (Section 5, Timeout and confirmation bounds).
-fn leaves_time(quote: &Quote) -> bool {
-    let after_lockup = match quote.dir {
-        Dir::Reverse => REVERSE_CLAIM_BLOCKS,
-        Dir::Submarine => SUBMARINE_BLOCKS,
-    };
-    quote
-        .required_confirmations
-        .checked_add(after_lockup)
-        .is_some_and(|needed| needed <= quote.htlc_timeout_blocks)
-}
-
 fn now_ms(app: &Paykit) -> u64 {
     app.app().clock().now_ms()
 }
@@ -348,10 +319,10 @@ fn identity_refused(error: AppError) -> WalletError {
 }
 
 /// Run the Dispatch's half of a lookup, if there is one, until the set is dropped.
-fn beside(dispatch: Option<DispatchLookup>) -> JoinSet<DispatchAnswer> {
+fn beside(dispatch: Option<PeerAsk>) -> JoinSet<PeerAnswer> {
     let mut running = JoinSet::new();
     if let Some(dispatch) = dispatch {
-        running.spawn(dispatch);
+        running.spawn(dispatch.ask());
     }
     running
 }
@@ -438,14 +409,14 @@ struct Asked {
 }
 
 impl NativeWallet {
-    /// The first half of a lookup of the provider's `identity.json`, with what the rest of it
-    /// reads by: the copy held while it is under 10 minutes old, unless `refresh`, or the
-    /// Homeserver's, with the Dispatch's half to run beside the wallet's worker.
+    /// The first half of a lookup of the provider's `identity.json`: the copy held while it is
+    /// under 10 minutes old, unless `refresh`, or the Homeserver's, read beside the wallet's
+    /// worker. With it the Dispatch's half, which runs there too, and what the rest reads by.
     async fn begin_lookup(
         &self,
         provider: [u8; 32],
         refresh: bool,
-    ) -> Result<(IdentityLookup, Reads), WalletError> {
+    ) -> Result<(PeerIdentity, JoinSet<PeerAnswer>, Reads), WalletError> {
         let (lookup, reads) = self
             .with_wallet(move |app| {
                 Box::pin(async move {
@@ -461,7 +432,16 @@ impl NativeWallet {
                 })
             })
             .await?;
-        Ok((lookup.map_err(identity_refused)?, reads))
+        let mut lookup = lookup.map_err(identity_refused)?;
+        loop {
+            match (lookup.identity, lookup.ask) {
+                (Some(identity), dispatch) => return Ok((identity, beside(dispatch), reads)),
+                (None, Some(homeserver)) => {
+                    lookup = self.take_answer(homeserver.ask().await).await?;
+                }
+                (None, None) => return Err(unanswered()),
+            }
+        }
     }
 
     /// Take the Dispatch's half of a lookup, which `dispatch` runs, or `identity` as it is
@@ -470,7 +450,7 @@ impl NativeWallet {
     async fn end_lookup(
         self: &Arc<Self>,
         identity: PeerIdentity,
-        mut dispatch: JoinSet<DispatchAnswer>,
+        mut dispatch: JoinSet<PeerAnswer>,
     ) -> Result<PeerIdentity, WalletError> {
         let grace = Duration::from_millis(IDENTITY_GRACE_MS);
         let answer = match tokio::time::timeout(grace, dispatch.join_next()).await {
@@ -488,14 +468,15 @@ impl NativeWallet {
                 return Ok(identity);
             }
         };
-        self.take_answer(answer).await
+        let lookup = self.take_answer(answer).await?;
+        lookup.identity.ok_or_else(unanswered)
     }
 
-    async fn take_answer(&self, answer: DispatchAnswer) -> Result<PeerIdentity, WalletError> {
+    async fn take_answer(&self, answer: PeerAnswer) -> Result<IdentityLookup, WalletError> {
         self.with_wallet(move |app| {
             Box::pin(async move {
-                let identity = app.app_mut().finish_identity_lookup(answer).await;
-                identity.map_err(identity_refused)
+                let lookup = app.app_mut().continue_identity_lookup(answer).await;
+                lookup.map_err(identity_refused)
             })
         })
         .await
@@ -533,14 +514,14 @@ impl NativeWallet {
         client: &RelayClient,
         refresh: bool,
     ) -> Result<Found, WalletError> {
-        let (lookup, Reads { homeserver, clock }) = self.begin_lookup(provider, refresh).await?;
-        let dispatch = beside(lookup.dispatch);
+        let (identity, dispatch, Reads { homeserver, clock }) =
+            self.begin_lookup(provider, refresh).await?;
         let mut read = HashMap::new();
-        for listed in &lookup.identity.doc.body().apps {
+        for listed in &identity.doc.body().apps {
             let path = app_record_path(&listed.app_id);
             read.insert(listed.app_id, homeserver.get(provider, path).await);
         }
-        let identity = self.end_lookup(lookup.identity, dispatch).await?;
+        let identity = self.end_lookup(identity, dispatch).await?;
         // The Dispatch's copy may be newer, and list another app.
         for listed in &identity.doc.body().apps {
             if let Entry::Vacant(entry) = read.entry(listed.app_id) {
@@ -683,14 +664,10 @@ impl NativeWallet {
         let now_s = now / 1000;
         let created_at = checked.message.created_at_ms;
         if quote.check_answers(rfq).is_err()
-            || quote.check_bounds().is_err()
-            || !leaves_time(&quote)
+            || !quote_bounded(&quote)
             || quote.valid_until <= now_s
             || created_at.abs_diff(now) > CLOCK_TOLERANCE_MS
-            || quote.valid_until > (created_at / 1000).saturating_add(QUOTE_LIFETIME_S)
-            // Nothing can be funded within no time, nor once the contract has timed out.
-            || !(1..=quote.htlc_timeout_blocks.saturating_mul(BLOCK_S))
-                .contains(&quote.fund_within_secs)
+            || !lasts_no_longer(&quote, created_at)
         {
             return Err(unusable());
         }
@@ -724,9 +701,8 @@ impl NativeWallet {
         provider: [u8; 32],
         refresh: bool,
     ) -> Result<PeerIdentity, WalletError> {
-        let (lookup, _) = self.begin_lookup(provider, refresh).await?;
-        self.end_lookup(lookup.identity, beside(lookup.dispatch))
-            .await
+        let (identity, dispatch, _) = self.begin_lookup(provider, refresh).await?;
+        self.end_lookup(identity, dispatch).await
     }
 
     /// Refuse a quote request the wallet couldn't commit on, and name the provider's identity.
@@ -781,11 +757,9 @@ impl NativeWallet {
     /// side.
     ///
     /// Several providers can be asked at once: the wallet takes other calls while it waits for a
-    /// provider's quote, its app records and its Dispatch. Only the read of a provider's
-    /// `identity.json` from its Homeserver holds them up, at most once in 10 minutes unless a
-    /// check fails. An app of the provider has 30 seconds to answer, then the next one that offers
-    /// the swap is asked. A caller that stops waiting ends the request, though the provider may
-    /// have got it.
+    /// provider's quote, its Homeserver and its Dispatch. An app of the provider has 30 seconds to
+    /// answer, then the next one that offers the swap is asked. A caller that stops waiting ends
+    /// the request, though the provider may have got it.
     ///
     /// Refused as invalid input for a request that isn't a swap edge or has no amount; with
     /// `swap_provider_equivocated` for a provider seen signing two versions of one

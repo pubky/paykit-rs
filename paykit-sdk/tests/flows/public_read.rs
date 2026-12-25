@@ -2,6 +2,7 @@
 //! other apps' usable endpoints stay available, and the read is bounded over all the apps.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use paykit_sdk::app_records::{
@@ -16,7 +17,7 @@ use pubky_dispatch_client::transport::BoxFuture;
 use pubky_dispatch_core::records::{app_record_path, IDENTITY_PATH};
 use serde_json::{json, Map, Value};
 
-use crate::common::{btc, request_from, store, World, HOUR_MS};
+use crate::common::{btc, homeserver_copy, request_from, store, World, BOB_ORIGIN, HOUR_MS};
 use crate::public::{one_endpoint, public_to_bob, publish_app_at};
 
 const DAY_MS: u64 = 24 * HOUR_MS;
@@ -343,9 +344,10 @@ async fn test_public_read_one_time_judges_every_app() {
 #[tokio::test]
 async fn test_public_read_identity_source_covers_both_ends_of_every_app_read() {
     // The second app read moves the clock back inside the observation and changes
-    // the first app's offer. Both ends of every GET must fit before its bytes are used.
+    // the first app's offer. Both ends of every GET must fit before its bytes are used. Before
+    // the observation no GET begins: the records wait for a look-up at that time.
     for (start_offset, end_offset, expected) in [
-        (-60_000, 0, "lnbc1current"),
+        (-60_000, 0, "lnbc1before"),
         (0, -60_000, "lnbc1current"),
         (0, 599_999, "lnbc1before"),
         (0, 600_000, "lnbc1current"),
@@ -373,15 +375,10 @@ async fn test_public_read_identity_source_covers_both_ends_of_every_app_read() {
         let start = observed.checked_add_signed(start_offset).unwrap();
         let end = observed.checked_add_signed(end_offset).unwrap();
         w.clock.set_ms(start);
-        let started = wallet
-            .app_mut()
-            .begin_identity_lookup(&w.bob_id(), false)
-            .await
-            .unwrap();
-        assert_eq!(started.identity.doc.hash(), initial.doc.hash());
-        assert_eq!(started.identity.read_at_ms, Some(observed));
+        let started = homeserver_copy(&mut wallet, &w.bob_id(), false).await;
+        assert_eq!(started.doc.hash(), initial.doc.hash());
+        assert_eq!(started.read_at_ms, Some(observed));
         assert_eq!(w.clock.now_ms(), start);
-        drop(started);
         let clock = Arc::clone(&w.clock);
         reads.on_read(&first_app, move || clock.set_ms(end));
         let changed = Arc::clone(&w);
@@ -410,7 +407,7 @@ async fn test_public_read_identity_source_covers_both_ends_of_every_app_read() {
 }
 
 #[tokio::test]
-async fn test_public_read_identity_source_rereads_a_directory_only_pass() {
+async fn test_public_read_identity_source_reads_no_record_under_a_directory_copy() {
     let w = Arc::new(World::new());
     let (mut wallet, reads) = wallet_reading_through(&w).await;
     let apps = bob_apps(&w, &["shop", "seller-wallet"]).await;
@@ -421,23 +418,17 @@ async fn test_public_read_identity_source_rereads_a_directory_only_pass() {
         one_endpoint("btc-lightning-bolt11", "lnbc1before"),
     );
     let higher = w.bob_directory_version(&mut wallet).await;
-    let started = wallet
-        .app_mut()
-        .begin_identity_lookup(&w.bob_id(), false)
-        .await
-        .unwrap();
-    assert_eq!(started.identity.doc.hash(), higher.hash());
-    assert_eq!(started.identity.read_at_ms, None);
-    // Records and the Dispatch read run together. The second app's read happens after the
-    // first app's old bytes have returned. The Dispatch then qualifies the very same hash.
-    let changed = Arc::clone(&w);
-    reads.on_read(&apps[1].1, move || {
-        changed.clock.advance_ms(1);
-        publish_now(
-            &changed,
-            name,
-            one_endpoint("btc-lightning-bolt11", "lnbc1current"),
-        );
+    let started = homeserver_copy(&mut wallet, &w.bob_id(), false).await;
+    assert_eq!(started.doc.hash(), higher.hash());
+    assert_eq!(started.read_at_ms, None);
+    // The copy vouches for no record until bob's Dispatch qualifies the very same hash.
+    let asked = Arc::new(AtomicBool::new(false));
+    let (world, noted) = (Arc::clone(&w), Arc::clone(&asked));
+    let before = w.router.log().len();
+    reads.on_read(&first, move || {
+        let log = world.router.log();
+        let of_bob = log[before..].iter().any(|line| line.contains(BOB_ORIGIN));
+        noted.store(of_bob, Ordering::SeqCst);
     });
     let read = wallet.public_endpoints(&w.bob_id(), None).await.unwrap();
     let endpoint = read
@@ -445,8 +436,8 @@ async fn test_public_read_identity_source_rereads_a_directory_only_pass() {
         .iter()
         .find(|endpoint| endpoint.app_id == first)
         .unwrap();
-    assert_eq!(endpoint.payload.as_str(), "lnbc1current");
-    assert!(w.rail.all_executions().is_empty());
+    assert_eq!(endpoint.payload.as_str(), "lnbc1before");
+    assert!(asked.load(Ordering::SeqCst));
 }
 
 #[tokio::test]
@@ -723,11 +714,7 @@ async fn test_public_read_refreshes_after_a_newly_listed_apps_slow_read() {
         world.clock.advance_ms(HOUR_MS);
         let scopes = paykit_sdk::AppScopes::new().request().build().unwrap();
         world.approve(&world.bob, "kiosk", &scopes);
-    });
-    // That read outlasts the new identity too. The final document no longer lists the seller wallet.
-    let world = Arc::clone(&w);
-    reads.on_read(&kiosk, move || {
-        world.clock.advance_ms(HOUR_MS);
+        // The final document no longer lists the seller wallet.
         world
             .bob
             .next_doc(|body| {
@@ -739,6 +726,7 @@ async fn test_public_read_refreshes_after_a_newly_listed_apps_slow_read() {
             })
             .unwrap();
     });
+    reads.on_read(&kiosk, || {});
     let read = wallet.public_endpoints(&w.bob_id(), None).await.unwrap();
     assert!(reads.on_read.lock().unwrap().is_empty());
     assert!(!offering(&read).contains(&seller_wallet.1), "{read:?}");

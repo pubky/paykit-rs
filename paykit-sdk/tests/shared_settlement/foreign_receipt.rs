@@ -316,7 +316,7 @@ async fn receipt_after_loss(w: &World, source: Recovery) -> TestResult {
         Box::pin(witness.app_mut().refresh_identity()).await?;
         Box::pin(witness.app_mut().follow_provider()).await?;
     }
-    Box::pin(phone.app_mut().receive(None)).await?;
+    Box::pin(phone.app_mut().receive_and_look_up(None)).await?;
     phone.app_mut().read_record_fresh(&target).await?;
     let uploaded = phone
         .app()

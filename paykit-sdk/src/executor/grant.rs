@@ -16,6 +16,7 @@ use super::checkpoint::{ledger_target, ExecutorCheckpoint, ExecutorHistory, Gran
 use super::evidence::AppliedRecord;
 use super::spend::{standing, Standing};
 use crate::allowances::{allowance_target, Consent, ConsentEntry};
+use crate::divergent::Pause;
 use crate::state::{self, key, Tx};
 use crate::{AllowanceRole, AllowanceStatus, Paykit, Refusal, Result};
 
@@ -351,6 +352,7 @@ impl Paykit {
         }
         let allow = allowance_target(&view.counterparty, &view.allowance_id);
         let led = ledger_target(&view.counterparty, &view.allowance_id);
+        let ledger_key = self.app.record_key(&led)?;
         let (a, _) = self.current_executor_record(&allow).await?;
         let (l, _) = self.current_executor_record(&led).await?;
         Box::pin(self.still_standing(record)).await?;
@@ -364,17 +366,16 @@ impl Paykit {
         .ok_or_else(held)?;
         if a.revision != opening.permanent.revision
             || l.revision != opening.ledger.revision
-            || self.pause_at(record).await?.blocks_automatic()
             || self
-                .pause_at(&self.app.record_key(&led)?)
+                .pauses_at(&[*record, ledger_key])
                 .await?
-                .blocks_automatic()
+                .into_iter()
+                .any(Pause::blocks_automatic)
         {
             return Err(held().into());
         }
         let own = self.identity();
         let mut next = AllowanceRecord::bind(&a.value, &own, self.app.naming_key(), record)?;
-        let ledger_key = self.app.record_key(&led)?;
         let Body::AllowanceProposal(proposal) = next.proposal.body() else {
             return Err(held().into());
         };

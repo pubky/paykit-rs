@@ -5,7 +5,8 @@
 use std::sync::Arc;
 
 use paykit_sdk::{
-    AppScopes, Paykit, PaykitBackup, PaykitConfig, PaykitError, Rail, Refusal, RequestedScopes,
+    AppScopes, MessageDelivery, Paykit, PaykitBackup, PaykitConfig, PaykitError, PeerWork, Rail,
+    Refusal, RequestedScopes,
 };
 use pubky_dispatch_client::app::{AppError, AppEvent, Refusal as ClientRefusal};
 use pubky_dispatch_client::clock::Clock;
@@ -16,7 +17,8 @@ use pubky_dispatch_core::records::{AppCert, ListedApp, RenewedCert};
 use pubky_dispatch_core::scopes::Permission;
 use serde_json::json;
 
-use crate::common::{store, FinishRestore, World};
+use crate::common::{draft, store, FinishRestore, World};
+use crate::sends::finish;
 
 /// `paykit_pay` without one Dispatch permission its scopes need: the Dispatch takes such a
 /// certificate, and its app refuses it (Paykit wire 3.1).
@@ -104,6 +106,15 @@ pub(crate) fn list_for(
 
 /// Bob's shop sends alice's `wallet` a payment request, entered at her Dispatch directly.
 fn request_to(w: &World, wallet: [u8; 16]) {
+    request_from_signer(w, &w.bob, wallet);
+}
+
+/// [`request_to`] from `signer`'s shop.
+fn request_from_signer(
+    w: &World,
+    signer: &pubky_dispatch_client::testing::TestSigner,
+    wallet: [u8; 16],
+) {
     let body = json!({
         "amount": { "asset": "btc", "value": "1" },
         "payment_reference": "order-1",
@@ -111,7 +122,7 @@ fn request_to(w: &World, wallet: [u8; 16]) {
         "payment_endpoints": { "btc-lightning-bolt11": "lnbc1invoice" }
     });
     w.inject(
-        &w.bob,
+        signer,
         "shop",
         &w.alice,
         &[wallet],
@@ -248,6 +259,119 @@ async fn test_certificate_renewal_paykit_refuses_holds_entries_and_refuses_calls
     );
     assert_eq!(wallet.requests().await.unwrap().len(), 1);
     assert_eq!(wallet.certificate_refused(), None);
+}
+
+/// Under a certificate Paykit refuses, a sender is looked up all the same: the message may be
+/// another protocol's of the app.
+#[tokio::test]
+async fn test_certificate_paykit_refuses_looks_senders_up_all_the_same() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let _shop = w.shop().await;
+    let me = wallet.app_id();
+    let old = wallet.app().cert().clone();
+    let refused = renew(&w, me, &refused_scopes(), 1_000);
+    wallet.receive(None).await.unwrap();
+    list(&w, me, &old, &refused);
+    wallet.receive(None).await.unwrap();
+    assert!(wallet.certificate_refused().is_some());
+    wallet.send_apart(true);
+    w.clock.advance_ms(pubky_dispatch_client::app::DOC_CACHE_MS);
+    request_to(&w, me);
+    let report = wallet.receive(None).await.unwrap().report;
+    assert_eq!(report.senders_awaited, 1);
+    let reads = w.homeserver.identity_reads(&w.bob_id());
+    wallet.send_now().await.unwrap();
+    assert_eq!(w.homeserver.identity_reads(&w.bob_id()), reads + 1);
+    let report = wallet.receive(None).await.unwrap().report;
+    assert_eq!(report.senders_awaited, 0);
+    assert!(report
+        .events
+        .iter()
+        .any(|event| matches!(event, AppEvent::ProtocolDeferred { .. })));
+}
+
+/// No more senders are looked up at once than the client allows. Once the first of them is, the
+/// next has its place, also when a message to that first one stays under the refused certificate.
+#[tokio::test]
+async fn test_certificate_paykit_refuses_looks_up_the_sender_past_the_places() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let (me, bob) = (wallet.app_id(), w.bob_id());
+    let sold = draft("1", w.clock.now_ms());
+    let request = crate::common::request_from(&mut shop, w.alice_id(), sold).await;
+    wallet.receive(None).await.unwrap();
+    // The message to bob is noted, and the certificate changes before its turn.
+    wallet.send_apart(true);
+    let unsent = wallet.reject_request(&request, None).await.unwrap();
+    let old = wallet.app().cert().clone();
+    let refused = renew(&w, me, &refused_scopes(), 1_000);
+    list(&w, me, &old, &refused);
+    wallet.receive(None).await.unwrap();
+    assert!(wallet.certificate_refused().is_some());
+    w.clock.advance_ms(pubky_dispatch_client::app::DOC_CACHE_MS);
+    request_to(&w, me);
+    let places = pubky_dispatch_client::app::PEERS_ASKED_AT_ONCE;
+    for n in 0..places {
+        let name = format!("sender-{n}");
+        let sender = w.signer(&name, &format!("https://{name}.example"));
+        let scopes = AppScopes::new().request().build().unwrap();
+        w.join(&sender, "shop", scopes).await;
+        request_from_signer(&w, &sender, me);
+    }
+    let report = wallet.receive(None).await.unwrap().report;
+    assert_eq!(report.senders_awaited, places + 1);
+
+    let (looked_up, sent): (Vec<_>, Vec<_>) =
+        wallet.work_due().into_iter().partition(PeerWork::looks_up);
+    assert_eq!(looked_up.len(), places);
+    assert!(sent.len() == 1 && sent[0].contact() == bob);
+    let refused = wallet.peer_step(&sent[0], None).await.unwrap_err();
+    assert!(is_cert_refused(&refused), "{refused:?}");
+    let delivery = wallet.message_delivery(&unsent).await.unwrap();
+    assert!(matches!(delivery, Some(MessageDelivery::Queued { .. })));
+    let bobs = looked_up.iter().find(|work| work.contact() == bob);
+    finish(&mut wallet, bobs.unwrap(), None).await;
+    let mut next = wallet.work_due();
+    next.retain(|work| !looked_up.contains(work));
+    assert!(next.len() == 1 && next[0].looks_up(), "{next:?}");
+}
+
+/// A message queued before the app took a certificate Paykit refuses stays queued, and nothing
+/// reaches its recipient's servers, though the certificate has the scope the message needs.
+#[tokio::test]
+async fn test_certificate_paykit_refuses_sends_no_message_queued_before() {
+    let w = World::new();
+    let scopes = AppScopes::new().pay().request().build().unwrap();
+    let mut wallet = w.join(&w.alice, "wallet", scopes.clone()).await;
+    let _shop = w.shop().await;
+    let me = wallet.app_id();
+    let old = wallet.app().cert().clone();
+    let refused = renew(&w, me, &refused(scopes), 1_000);
+    wallet.receive(None).await.unwrap();
+    wallet.send_apart(true);
+    let request = draft("1", w.clock.now_ms());
+    let sent = wallet.send_request(w.bob_id(), request).await.unwrap();
+    list(&w, me, &old, &refused);
+    wallet.receive(None).await.unwrap();
+    assert!(wallet.certificate_refused().is_some());
+    assert!(wallet.messages_to_send().contains(&sent.msg_id));
+
+    let (requests, reads) = (
+        w.router.log().len(),
+        w.homeserver.identity_reads(&w.bob_id()),
+    );
+    let ended = wallet.send_now().await;
+    assert_eq!(w.router.log().len(), requests);
+    assert_eq!(w.homeserver.identity_reads(&w.bob_id()), reads);
+    let is_refused = ended.as_ref().is_err_and(is_cert_refused);
+    assert!(is_refused, "{ended:?}");
+    let delivery = wallet.message_delivery(&sent.msg_id).await.unwrap();
+    assert!(
+        matches!(delivery, Some(MessageDelivery::Queued { tries: 0, .. })),
+        "{delivery:?}"
+    );
 }
 
 #[tokio::test]
@@ -1602,14 +1726,25 @@ async fn test_certificate_restored_payee_ends_reconcile_and_requests() {
 /// renewed to hold `paykit_request` too, with the scope keys it needs, and listed: the wallet's
 /// next read takes it. Returns the wallet, on `base`, and the renewed certificate.
 async fn renewed_to_read_more_on(w: &World, base: Arc<dyn StateStore>) -> (Paykit, AppCert) {
-    let (wallet, wider, _) = renewed_to_read_more_with_seller_wallet(w, base).await;
+    let wider = AppScopes::new().pay().request();
+    let (wallet, wider, _) = renewed_to_read_more_with_seller_wallet(w, base, wider).await;
     (wallet, wider)
 }
 
-/// [`renewed_to_read_more_on`], with the seller wallet that sent the request.
+/// Scopes that read more collections than the client lists in one read.
+fn scopes_past_one_read() -> AppScopes {
+    AppScopes::new()
+        .allowance_execute()
+        .request()
+        .manage_contacts()
+}
+
+/// [`renewed_to_read_more_on`] with the scopes `wider`, and the seller wallet that sent the
+/// request.
 async fn renewed_to_read_more_with_seller_wallet(
     w: &World,
     base: Arc<dyn StateStore>,
+    wider: AppScopes,
 ) -> (Paykit, AppCert, Paykit) {
     let mut wallet = w.wallet_on("wallet", base).await;
     let me = wallet.app_id();
@@ -1627,12 +1762,7 @@ async fn renewed_to_read_more_with_seller_wallet(
     wallet.receive(None).await.unwrap();
     assert!(wallet.payee_activity().await.unwrap().is_empty());
     let old = wallet.app().cert().clone();
-    let wider = renew(
-        w,
-        me,
-        &AppScopes::new().pay().request().build().unwrap(),
-        1_000,
-    );
+    let wider = renew(w, me, &wider.build().unwrap(), 1_000);
     // The signer stores a bundle with the scope keys the renewed certificate needs.
     let epoch = w.alice.dispatch().identity_doc().unwrap().data_epoch();
     let parts = pubky_dispatch_core::records::seal_bundle_parts(
@@ -1964,7 +2094,8 @@ async fn test_certificate_renewal_reading_more_listing_refused_holds_reads_until
     // The client's listing the wider certificate owes is refused for good: the read is
     // refused, and the records stay unlisted until a later read lists them.
     let w = World::new();
-    let (mut wallet, wider) = renewed_to_read_more(&w).await;
+    let (mut wallet, wider, _) =
+        renewed_to_read_more_with_seller_wallet(&w, store(), scopes_past_one_read()).await;
     wallet.receive(None).await.unwrap();
     w.alice
         .dispatch()
@@ -2179,6 +2310,240 @@ async fn test_certificate_join_first_receive_lists_before_taking_its_entries() {
     assert!(!value["receipt"].is_null(), "{value}");
 }
 
+/// Alice's wallet with `scopes`, joined on `base` and not read yet: the client owes its first
+/// listing.
+async fn joined_unread(w: &World, base: Arc<dyn StateStore>, scopes: AppScopes) -> Paykit {
+    let wallet = Paykit::join(
+        w.env(&w.alice, base),
+        PaykitConfig::default(),
+        w.approve(&w.alice, "wallet", &scopes.build().unwrap()),
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    assert!(wallet.app().listing_owed().await.unwrap());
+    assert!(!listed_kept(&wallet).await);
+    wallet
+}
+
+/// Whether the wallet keeps a certificate as the one its records were listed under.
+async fn listed_kept(wallet: &Paykit) -> bool {
+    let kept = wallet.app().protocol_get("paykit", b"lc").await.unwrap();
+    kept.is_some()
+}
+
+/// The listing requests made to `origin` since the log held `before` requests.
+fn listings_since(w: &World, origin: &str, before: usize) -> usize {
+    w.router.log()[before..]
+        .iter()
+        .filter(|request| request.contains(origin) && request.contains("records?collection"))
+        .count()
+}
+
+#[tokio::test]
+async fn test_certificate_join_takes_the_clients_first_listing_without_another() {
+    // The client lists every collection before its first feed page (Dispatch spec 12.1): the
+    // wallet asks for none of them again, nor after a reload. Of a listing longer than one read
+    // of the client's, it makes the rest only.
+    use crate::common::ALICE_ORIGIN;
+    for scopes in [AppScopes::new().pay(), scopes_past_one_read()] {
+        let w = World::new();
+        let base = store();
+        let mut wallet = joined_unread(&w, Arc::clone(&base), scopes).await;
+        let me = wallet.app_id();
+        let collections = client_listing_requests(wallet.app().cert());
+        let before = w.router.log().len();
+        for _ in 0..2 {
+            wallet.receive(None).await.unwrap();
+            assert!(listed_kept(&wallet).await);
+            drop(wallet);
+            wallet = w
+                .load_on_clock(&w.alice, Arc::clone(&base), me, Arc::clone(&w.clock))
+                .await;
+        }
+        assert_eq!(listings_since(&w, ALICE_ORIGIN, before), collections);
+        wallet.receive(None).await.unwrap();
+        assert_eq!(listings_since(&w, ALICE_ORIGIN, before), collections);
+        assert!(wallet.requests().await.unwrap().is_empty());
+    }
+}
+
+/// The route to a service that runs `act` just before the first feed request: so what it does
+/// comes after the client's first listing, in the same read.
+struct BeforeFirstFeed {
+    inner: Arc<dyn pubky_dispatch_client::transport::Transport>,
+    act: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl pubky_dispatch_client::transport::Transport for BeforeFirstFeed {
+    fn send(
+        &self,
+        request: pubky_dispatch_client::transport::Request,
+    ) -> pubky_dispatch_client::transport::BoxFuture<
+        '_,
+        Result<
+            pubky_dispatch_client::transport::Response,
+            pubky_dispatch_client::error::TransportError,
+        >,
+    > {
+        if request.path_and_query.contains("/feed?") {
+            if let Some(act) = self.act.lock().unwrap().take() {
+                act();
+            }
+        }
+        self.inner.send(request)
+    }
+}
+
+/// Run `act` in the wallet's next read, between its listing and its first feed page.
+fn before_first_feed(w: &World, act: impl FnOnce() + Send + 'static) {
+    let route = BeforeFirstFeed {
+        inner: w.alice.dispatch().transport(),
+        act: std::sync::Mutex::new(Some(Box::new(act))),
+    };
+    w.router.add(w.alice.origin(), Arc::new(route));
+}
+
+#[tokio::test]
+async fn test_certificate_join_lists_again_under_a_certificate_the_read_took() {
+    // The client finishes its first listing, and the same read then takes a renewal: that
+    // listing was made under the certificate before, so Paykit makes its own.
+    use crate::common::ALICE_ORIGIN;
+    let w = Arc::new(World::new());
+    let mut wallet = joined_unread(&w, store(), AppScopes::new().pay().request()).await;
+    let me = wallet.app_id();
+    let old = wallet.app().cert().clone();
+    let reduced = renew(&w, me, &AppScopes::new().pay().build().unwrap(), 1_000);
+    {
+        let (world, old, reduced) = (Arc::clone(&w), old.clone(), reduced.clone());
+        before_first_feed(&w, move || list(&world, me, &old, &reduced));
+    }
+    let before = w.router.log().len();
+    let summary = wallet.receive(None).await.unwrap();
+    assert_eq!(wallet.app().cert().hash(), reduced.hash(), "{summary:?}");
+    assert!(listed_kept(&wallet).await);
+    assert_eq!(
+        listings_since(&w, ALICE_ORIGIN, before),
+        client_listing_requests(&old) + client_listing_requests(&reduced)
+    );
+}
+
+#[tokio::test]
+async fn test_certificate_join_lists_again_at_a_service_the_read_followed() {
+    // The client finishes its first listing, and the first page of the same read shows that
+    // the service was lost: the read goes on at the new one, and nothing listed before it is
+    // taken as Paykit's first listing.
+    use crate::provider_loss::declare_loss;
+    use pubky_dispatch_client::testing::DISPATCH_ORIGIN;
+    let w = Arc::new(World::new());
+    let mut wallet = joined_unread(&w, store(), AppScopes::new().pay()).await;
+    let generation = wallet.app().cursor().generation;
+    {
+        let world = Arc::clone(&w);
+        before_first_feed(&w, move || {
+            let _next = declare_loss(&world);
+            let doc = world.homeserver.identity_doc(&world.alice_id()).unwrap();
+            world.alice.dispatch().deliver_identity(&doc).unwrap();
+        });
+    }
+    let before = w.router.log().len();
+    wallet.receive(None).await.unwrap();
+    assert!(wallet.app().cursor().generation > generation);
+    assert!(!wallet.app().listing_owed().await.unwrap());
+    assert!(!listed_kept(&wallet).await);
+    wallet.receive(None).await.unwrap();
+    assert!(listed_kept(&wallet).await);
+    assert_eq!(
+        listings_since(&w, DISPATCH_ORIGIN, before),
+        client_listing_requests(wallet.app().cert())
+    );
+}
+
+#[tokio::test]
+async fn test_certificate_join_takes_no_listing_an_earlier_read_finished() {
+    // The client finished its first listing in a read Paykit has no word of, and the
+    // certificate was renewed since: Paykit makes its own under the one it holds.
+    use crate::common::ALICE_ORIGIN;
+    let w = World::new();
+    let mut wallet = joined_unread(&w, store(), AppScopes::new().pay().request()).await;
+    let me = wallet.app_id();
+    wallet.app_mut().receive_and_look_up(None).await.unwrap();
+    assert!(!wallet.app().listing_owed().await.unwrap());
+    let old = wallet.app().cert().clone();
+    let reduced = renew(&w, me, &AppScopes::new().pay().build().unwrap(), 1_000);
+    list(&w, me, &old, &reduced);
+    wallet.app_mut().receive_and_look_up(None).await.unwrap();
+    assert_eq!(wallet.app().cert().hash(), reduced.hash());
+    assert!(!wallet.app().listing_owed().await.unwrap());
+    let before = w.router.log().len();
+    wallet.receive(None).await.unwrap();
+    assert!(listed_kept(&wallet).await);
+    assert_eq!(
+        listings_since(&w, ALICE_ORIGIN, before),
+        client_listing_requests(&reduced)
+    );
+}
+
+#[tokio::test]
+async fn test_certificate_join_takes_no_listing_from_before_a_provider_loss() {
+    // What the client listed at the lost service says nothing of the new one's records
+    // (Dispatch spec 12.6): the certificate is kept as listed under only once every
+    // collection was listed at the new service.
+    use crate::provider_loss::declare_loss;
+    use pubky_dispatch_client::testing::DISPATCH_ORIGIN;
+    for listed_earlier in [true, false] {
+        let w = World::new();
+        let mut wallet = joined_unread(&w, store(), AppScopes::new().pay()).await;
+        if listed_earlier {
+            wallet.app_mut().receive_and_look_up(None).await.unwrap();
+            assert!(!wallet.app().listing_owed().await.unwrap());
+        }
+        let generation = wallet.app().cursor().generation;
+        let _next = declare_loss(&w);
+        wallet.app_mut().refresh_identity().await.unwrap();
+        let before = w.router.log().len();
+        for _ in 0..8 {
+            if listed_kept(&wallet).await {
+                break;
+            }
+            wallet.receive(None).await.unwrap();
+        }
+        assert!(listed_kept(&wallet).await);
+        assert!(wallet.app().cursor().generation > generation);
+        let made = listings_since(&w, DISPATCH_ORIGIN, before);
+        let collections = client_listing_requests(wallet.app().cert());
+        assert!(made >= collections, "{listed_earlier}: {made}");
+    }
+}
+
+#[tokio::test]
+async fn test_certificate_join_takes_no_listing_begun_without_a_scope_key() {
+    // The wider certificate's keys come in the read that lists (Dispatch spec 3.5): that
+    // listing isn't taken as Paykit's first, and Paykit makes its own with the keys held.
+    use crate::common::ALICE_ORIGIN;
+    let w = World::new();
+    let mut wallet = joined_unread(&w, store(), AppScopes::new().pay()).await;
+    let me = wallet.app_id();
+    let old = wallet.app().cert().clone();
+    let scopes = AppScopes::new().pay().request().build().unwrap();
+    let wider = renew(&w, me, &scopes, 1_000);
+    list(&w, me, &old, &wider);
+    wallet.app_mut().refresh_identity().await.unwrap();
+    wallet.receive(None).await.unwrap();
+    assert_eq!(wallet.app().cert().hash(), wider.hash());
+    assert!(wallet.app().listing_owed().await.unwrap());
+    assert!(!listed_kept(&wallet).await);
+    store_bundle(&w, me, &wider);
+    let before = w.router.log().len();
+    wallet.receive(None).await.unwrap();
+    assert!(listed_kept(&wallet).await);
+    assert_eq!(
+        listings_since(&w, ALICE_ORIGIN, before),
+        2 * client_listing_requests(&wider)
+    );
+}
+
 #[tokio::test]
 async fn test_certificate_stored_entry_the_app_cant_keep_stays_for_the_host() {
     // A request's step is refused for good, and the app is renewed without `paykit_pay` before
@@ -2194,6 +2559,7 @@ async fn test_certificate_stored_entry_the_app_cant_keep_stays_for_the_host() {
         crate::common::draft("1", w.clock.now_ms()),
     )
     .await;
+    crate::common::look_up(&mut wallet, w.bob_id()).await;
     let first = wallet.app().cert().clone();
     let reduced = renew(&w, me, &AppScopes::new().contacts().build().unwrap(), 1_000);
     list(&w, me, &first, &reduced);
@@ -2204,8 +2570,8 @@ async fn test_certificate_stored_entry_the_app_cant_keep_stays_for_the_host() {
             code: pubky_dispatch_core::http::ErrorCode::PermissionMissing,
             current: serde_json::Value::Null,
         });
-    let _ = wallet.app_mut().receive(None).await;
-    let _ = wallet.app_mut().receive(None).await;
+    let _ = wallet.app_mut().receive_and_look_up(None).await;
+    let _ = wallet.app_mut().receive_and_look_up(None).await;
     assert_eq!(wallet.app().cert().hash(), reduced.hash());
     wallet.receive(None).await.unwrap();
     let events = wallet.app_mut().unacknowledged_events().await.unwrap();
@@ -3124,7 +3490,8 @@ async fn test_certificate_duty_event_raised_by_the_sdks_listing_reaches_a_report
     let w = World::new();
     let base = store();
     let (wallet, wider, seller_wallet) =
-        renewed_to_read_more_with_seller_wallet(&w, Arc::clone(&base)).await;
+        renewed_to_read_more_with_seller_wallet(&w, Arc::clone(&base), scopes_past_one_read())
+            .await;
     let me = wallet.app_id();
     drop(wallet);
     let sale = seller_wallet
@@ -3179,6 +3546,7 @@ async fn stored_entry_reported_under_a_refused_certificate(host_acks: bool) {
     let old = wallet.app().cert().clone();
     let refused = renew(&w, me, &refused_scopes(), 1_000);
     wallet.receive(None).await.unwrap();
+    crate::common::look_up(&mut wallet, w.bob_id()).await;
     let request = crate::common::request_from(
         &mut shop,
         w.alice_id(),
@@ -3879,12 +4247,7 @@ async fn wallet_with_multiple_listing_pages(w: &World, storage: Arc<dyn StateSto
     w.join_with(
         &w.alice,
         "wallet",
-        AppScopes::new()
-            .allowance_execute()
-            .request()
-            .manage_contacts()
-            .build()
-            .unwrap(),
+        scopes_past_one_read().build().unwrap(),
         PaykitConfig::default(),
         storage,
     )
