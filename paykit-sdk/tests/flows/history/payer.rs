@@ -6,7 +6,7 @@ use std::sync::Arc;
 use paykit_lib::bodies::{ListEndpoint, PrivatePaymentList};
 use paykit_lib::derive::natural_key;
 use paykit_lib::records::{ActivityRecord, ActivitySide};
-use paykit_lib::PaymentEndpointPayload;
+use paykit_lib::{AttemptId, PaymentEndpointPayload};
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
     PayOptions, PayOutcome, Paykit, PaykitBackup, PaykitConfig, Rail, Refusal, RequestStatus,
@@ -27,6 +27,8 @@ use crate::allowance_executor::first_grant;
 use crate::common::{
     btc, draft, endpoint, list_version, request_from, store, FinishRestore, World,
 };
+use crate::over_a_delete::receipt_naming;
+use crate::stored::kept;
 
 const HOUR_MS: u64 = 3_600_000;
 
@@ -285,6 +287,28 @@ async fn test_history_receipt_brings_its_moved_payment_back() {
     let shown = later.request(&request).await.unwrap().status;
     assert_eq!(shown, RequestStatus::Paid);
     assert_eq!(payments(&w), 1);
+}
+
+/// A receipt for a request that no app of alice's ever had names no payment. Her wallet drops it
+/// once it has the whole index, which lists nothing of that request, as where nothing ever moved.
+/// One that can't tell keeps the receipt.
+#[tokio::test]
+async fn test_history_receipt_is_dropped_where_the_index_lists_no_payment_of_it() {
+    for folder in [Folder::There, Folder::Away, Folder::NotApproved] {
+        let w = World::new();
+        let _shop = w.shop().await;
+        let own = NoFolder::of(&w);
+        own.says(folder);
+        let mut wallet = wallet_at(&w, "wallet", Arc::clone(&own)).await;
+        let unseen = Sent::new(&w, "unseen", None);
+        let _mover = a_month_on(&w, &mut wallet).await;
+        idle_at(&*own, &mut wallet).await;
+        let refs = vec![[8; 32], unseen.request.request_hash];
+        receipt_naming(&w, &w.bob, &wallet, AttemptId::from_bytes([9; 16]), refs);
+        read(&mut wallet).await;
+        let waiting = kept(&wallet, "pr/").await.len();
+        assert_eq!(waiting, usize::from(folder != Folder::There));
+    }
 }
 
 /// A payment by hand that failed leaves the request to its user, who tries again a month later

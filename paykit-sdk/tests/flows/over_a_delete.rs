@@ -517,7 +517,7 @@ async fn test_over_a_delete_receipt_settles_the_claim_of_a_payment_marked_failed
 }
 
 /// The `shop` of `payee` sends `wallet` a receipt with `refs` that names `attempt`.
-fn receipt_naming(
+pub(crate) fn receipt_naming(
     w: &World,
     payee: &TestSigner,
     wallet: &Paykit,
