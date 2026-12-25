@@ -43,7 +43,7 @@ fn refused<T>(result: Result<T, WalletError>, case: &str, code: &str) -> TestRes
 
 pub(super) async fn receive(wallet: &NativeWallet, generation: u64) -> TestResult {
     for _ in 0..12 {
-        let page = wallet.receive().await?;
+        let page = wallet.receive_and_look_up().await?;
         if page.generation >= generation
             && !page.stopped
             && !page.more
@@ -61,7 +61,7 @@ pub(super) async fn finish(wallet: &NativeWallet) -> TestResult {
         match wallet.finish_reconciliation().await? {
             ReconciliationFinish::Done { .. } => return Ok(()),
             ReconciliationFinish::Later => {
-                wallet.receive().await?;
+                wallet.receive_and_look_up().await?;
             }
         }
     }
@@ -719,7 +719,7 @@ async fn another_copy_took_over(world: &World) -> TestResult {
     assert_eq!(copy.paused().await?, None);
 
     assert_eq!(wallet.paused().await?, None);
-    assert!(wallet.receive().await?.stopped);
+    assert!(wallet.receive_and_look_up().await?.stopped);
     let pause = wallet
         .paused()
         .await?
@@ -728,7 +728,7 @@ async fn another_copy_took_over(world: &World) -> TestResult {
     let wallet = host.load(id.clone()).await?;
     assert_eq!(wallet.paused().await?, Some(pause));
     for refused in [
-        wallet.receive().await.err(),
+        wallet.receive_and_look_up().await.err(),
         wallet.backup().await.err(),
         wallet.flush().await.err(),
     ] {

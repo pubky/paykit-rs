@@ -1463,6 +1463,8 @@ pub(crate) fn restore_paykit_layer(
             StateKey::OpeningBatch { .. } => continue,
             // How a raise was last tried belongs to the installation that tried it.
             StateKey::RaiseRetry => continue,
+            // The restored marks are looked at anew.
+            StateKey::SettledSinceLoss => continue,
             // Nor the service time the delivery hook judges by: the restore's first read
             // writes it again, and until then the device clock alone judges.
             StateKey::ServiceTime => continue,
@@ -1486,6 +1488,7 @@ pub(crate) fn restore_paykit_layer(
             // restore's listing, which comes before any request is judged, observes every
             // record again (`open_requests.rs`).
             StateKey::OpenRequest { .. }
+            | StateKey::PaidSender(_)
             | StateKey::AllowerOf(_)
             | StateKey::PeriodRecorded { .. } => continue,
             // A stored request left out stays left out across a backup taken before its
@@ -2799,42 +2802,7 @@ fn keep_installation_stops(
     Ok(())
 }
 
-impl Protocol for PaykitProtocol {
-    fn name(&self) -> String {
-        BACKUP_NAME.to_owned()
-    }
-
-    /// Paykit's layer is its whole local state, as the client's default writes it; a
-    /// restore checks the certificate it installs, and checks and marks the journal in the
-    /// layer, before anything is written.
-    fn restore_layer(
-        &self,
-        layer: Option<&ProtocolLayer>,
-        restoring: &RestoreContext<'_>,
-    ) -> Result<Vec<LocalWrite>, String> {
-        // The certificate the restore installs passes Paykit's checks as every other does
-        // (Paykit wire 3.1). Checked here, before the restore's one commit, a backup whose
-        // certificate the Dispatch takes and Paykit refuses writes nothing.
-        // Each call leaves its own answer: a store failure only when one refused this call.
-        self.take_restore_store_failure();
-        check_own_certificate(restoring.cert())
-            .map_err(|error| format!("the backup's certificate: {error}"))?;
-        let restoring = Restoring::new(restoring);
-        let restored = restore_paykit_layer(
-            layer,
-            &restoring,
-            self.restore_unblock_bound
-                .load(std::sync::atomic::Ordering::SeqCst),
-        );
-        if restored.is_err() {
-            *self
-                .restore_store_failure
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = restoring.store_failure.take();
-        }
-        restored
-    }
-
+impl PaykitProtocol {
     /// Check the applied original before delivering any Allowance reply (Paykit spec
     /// 8.3.1). Proposals, acceptances, rejections,
     /// re-send requests and extensions require current sender scopes and a permitting
@@ -2846,7 +2814,7 @@ impl Protocol for PaykitProtocol {
     /// cancellation and a payment's acceptance, proof and receipt still go when first
     /// sent, under a certificate that sends them, but not as a re-send (Paykit spec 3.1,
     /// 8.1, 9).
-    fn may_send(
+    fn goes_now(
         &self,
         delivery: &pubky_dispatch_client::app::DeliveryView<'_>,
     ) -> Result<bool, StoreFailure> {
@@ -2909,6 +2877,55 @@ impl Protocol for PaykitProtocol {
             // A message whose role can't be established waits (Paykit spec 8.1).
             Err(_) => Ok(false),
         }
+    }
+}
+
+impl Protocol for PaykitProtocol {
+    fn name(&self) -> String {
+        BACKUP_NAME.to_owned()
+    }
+
+    /// Paykit's layer is its whole local state, as the client's default writes it; a
+    /// restore checks the certificate it installs, and checks and marks the journal in the
+    /// layer, before anything is written.
+    fn restore_layer(
+        &self,
+        layer: Option<&ProtocolLayer>,
+        restoring: &RestoreContext<'_>,
+    ) -> Result<Vec<LocalWrite>, String> {
+        // The certificate the restore installs passes Paykit's checks as every other does
+        // (Paykit wire 3.1). Checked here, before the restore's one commit, a backup whose
+        // certificate the Dispatch takes and Paykit refuses writes nothing.
+        // Each call leaves its own answer: a store failure only when one refused this call.
+        self.take_restore_store_failure();
+        check_own_certificate(restoring.cert())
+            .map_err(|error| format!("the backup's certificate: {error}"))?;
+        let restoring = Restoring::new(restoring);
+        let restored = restore_paykit_layer(
+            layer,
+            &restoring,
+            self.restore_unblock_bound
+                .load(std::sync::atomic::Ordering::SeqCst),
+        );
+        if restored.is_err() {
+            *self
+                .restore_store_failure
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = restoring.store_failure.take();
+        }
+        restored
+    }
+
+    /// Whether the message may go now (`PaykitProtocol::goes_now`).
+    fn may_send(
+        &self,
+        delivery: &pubky_dispatch_client::app::DeliveryView<'_>,
+    ) -> Result<bool, StoreFailure> {
+        let goes = self.goes_now(delivery)?;
+        if !goes && !delivery.resend() {
+            self.delivery.held_back(&delivery.message().msg_id);
+        }
+        Ok(goes)
     }
 
     fn append_records(
@@ -3138,6 +3155,7 @@ impl Protocol for PaykitProtocol {
                     cx,
                     &stored,
                     message.position(),
+                    message.conflict.as_ref(),
                     self.continuity(),
                     &|proof| self.step_settled(&stored, proof),
                     &|endpoint| {

@@ -82,6 +82,11 @@ pub struct WalletReceiveReport {
     pub more: bool,
     /// The authenticated status of the restored cursor, when being reconciled.
     pub held_cursor: Option<CursorStatus>,
+    /// How many contacts have a message that waits until the wallet has looked them up. It does
+    /// so by itself, apart from this call: once a message can be processed, `feed_wait` ends as
+    /// `Ready`, and the next receive brings it. An app woken only for a moment calls `flush`,
+    /// which waits for the look-ups under way, then receives again.
+    pub senders_awaited: u32,
     /// Dispatch events in their reported order.
     pub events: Vec<WalletEvent>,
     /// The `msg_id`s of the messages received, each with its effect committed with the cursor
@@ -122,8 +127,8 @@ pub struct WalletReceiveReport {
 /// What a wait for the feed ended in (`FeedWait::wait`).
 #[derive(Clone, Copy, uniffi::Enum)]
 pub enum FeedWake {
-    /// The feed shows something past the position waited from: the host calls `App::receive` with
-    /// no wait.
+    /// The feed shows something past the position waited from, or a message whose sender was
+    /// looked up can be processed now: the host calls `App::receive` with no wait.
     Ready,
     /// The wait passed with nothing to show: the host takes a fresh handle and waits again.
     Quiet,
@@ -193,6 +198,8 @@ impl NativeWallet {
         self.pace.lock().await.after_failed_read().as_millis() as u64
     }
     /// Process one bounded receive. Persist the handled effects before acknowledging their prefix.
+    /// It waits for no contact's Homeserver: a message whose sender has to be looked up first
+    /// comes with a later receive (`WalletReceiveReport::senders_awaited`).
     pub async fn receive(&self) -> Result<WalletReceiveReport, WalletError> {
         self.with_wallet(move |app| {
             Box::pin(async move {
@@ -265,6 +272,7 @@ fn receive_report(
         stopped: r.stopped,
         more: r.more,
         held_cursor: r.held_cursor.map(Into::into),
+        senders_awaited: u32::try_from(r.senders_awaited).unwrap_or(u32::MAX),
         events: r.events.into_iter().map(event).collect(),
         applied: s.applied,
         held_messages: WalletHeldMessages {

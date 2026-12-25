@@ -301,6 +301,21 @@ impl ListRecipient {
         Ok(next)
     }
 
+    /// A version for this choice is reserved: the withdrawal it may have been is owed no more,
+    /// and nor is what a restore owes. Not before: the app can stop in between, and must still
+    /// know then that it was restored. Whether anything changed.
+    fn settle_reserved(&mut self, now: Option<u64>) -> bool {
+        let withdrew = std::mem::take(&mut self.withdraw);
+        let Some(now) = now.filter(|_| self.await_repeat_time) else {
+            return withdrew;
+        };
+        // A repeat after the backup advances no permanent counter. A time read since supplies
+        // the upper bound on the missing hour independently of fresh issues.
+        self.answers.bound_repeat(now);
+        self.await_repeat_time = false;
+        true
+    }
+
     fn restored(recipient: [u8; 32]) -> Result<Self> {
         let mut state = Self::new(recipient, BTreeMap::new())?;
         state.await_repeat_time = true;
@@ -744,7 +759,7 @@ pub enum ListCall {
 /// What brings a counterparty its list, which decides whether it is tried at once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PublishedBy {
-    /// A call of the host, which tries to deliver the list at once.
+    /// A call of the host, which has the list sent right after.
     Host,
     /// A receive's pass over the lists, or [`Paykit::queue_list`]. It only queues them for the
     /// next flush: a try reads the counterparty's `identity.json`, so it would wait for each
@@ -925,8 +940,9 @@ impl Paykit {
     /// counterparty already chosen is kept and goes at a later receive, and a first share,
     /// to a counterparty not chosen, stores nothing: the host calls again once sharing is
     /// allowed. Once the set is stored, a failure of its publication leaves it stored, and a
-    /// later receive queues it. This call tries at once to deliver its list; once that is
-    /// queued, a failed try is no failure of the call, and [`Paykit::flush`] tries it again.
+    /// later receive queues it. The list goes with the steps the host makes next
+    /// ([`Paykit::work_due`]); a failed try leaves it queued, and [`Paykit::flush`] has it
+    /// tried again.
     ///
     /// # Errors
     ///
@@ -957,10 +973,9 @@ impl Paykit {
             .await
     }
 
-    /// Make `call` without a try to deliver its list, which reads the counterparty's
-    /// `identity.json` and takes seconds when that can't be reached: the choice is stored, and
-    /// the list signed, recorded and queued. The next [`Paykit::flush`] sends it. Everything
-    /// else is as in `call`'s own method.
+    /// Make `call` without having its list sent right after: the choice is stored, and the list
+    /// signed, recorded and queued. The next [`Paykit::flush`] sends it, with those of other
+    /// calls. Everything else is as in `call`'s own method.
     ///
     /// # Errors
     ///
@@ -1060,6 +1075,8 @@ impl Paykit {
     }
 
     /// Stop sharing with this counterparty. A fresh, empty list supersedes what it may hold.
+    /// Lists still queued are taken back, and when none has ever left the app nothing is sent
+    /// (Paykit spec 8.4, "Withdrawing a list").
     /// If the client confirms first non-delivery, later receives can reserve a replacement
     /// after an hour, then hourly for the first day and daily while an earlier offer may be paid.
     /// Choosing the counterparty again ends this withdrawal.
@@ -1089,8 +1106,7 @@ impl Paykit {
         };
         if prior.chosen {
             // The current list's delivery and acceptance settle under the choice it was sent
-            // for. A chosen counterparty's list is never empty, so the fresh withdrawal always
-            // goes, and the write erases the endpoints.
+            // for. The write erases the endpoints and owes the withdrawal.
             self.unknown_issue(&mut prior).await?;
             let left = ListRecipient::choose(Some(prior), recipient, BTreeMap::new())?;
             self.local_put(&at, &left).await?;
@@ -1405,8 +1421,7 @@ impl Paykit {
                         self.local_put(&at, held).await?;
                     }
                 }
-                if recipient.withdraw {
-                    recipient.withdraw = false;
+                if recipient.settle_reserved(self.service_time()) {
                     self.local_put(&key::list_recipient(&recipient.recipient), &recipient)
                         .await?;
                 }
@@ -1489,6 +1504,11 @@ impl Paykit {
             None => BTreeMap::new(),
         };
         if let Some(issue) = prior.as_mut() {
+            // After a restore the empty version always goes, and what the backup carried is
+            // decided with the other messages it did (Paykit spec 7.2).
+            if recipient.withdraw && !recipient.await_repeat_time {
+                self.take_back_lists(issue).await?;
+            }
             if issue.delivery == FirstDelivery::Open
                 && recipient.answers.first(issue).is_none()
                 && self.take_delivery_duty(&issue.id).await?.is_some()
@@ -1503,7 +1523,7 @@ impl Paykit {
             }
         }
         let Some(issue) = Box::pin(self.reserve_private_list(
-            &mut recipient,
+            &recipient,
             revision,
             &endpoints,
             reason,
@@ -1512,6 +1532,12 @@ impl Paykit {
         ))
         .await?
         else {
+            // The counterparty can hold no version, so it is as one never chosen.
+            if recipient.withdraw {
+                self.local_delete(&key::list_recipient(&recipient.recipient))
+                    .await?;
+                return Ok(None);
+            }
             // Another copy of the app reserved a newer version since.
             if reason == IssueFor::Answer {
                 self.leave_requests(&mut recipient).await?;
@@ -1522,8 +1548,7 @@ impl Paykit {
             }
             return Err(counter_unavailable().into());
         };
-        if recipient.withdraw {
-            recipient.withdraw = false;
+        if recipient.settle_reserved(self.service_time()) {
             self.local_put(&key::list_recipient(&recipient.recipient), &recipient)
                 .await?;
         }
@@ -1664,10 +1689,11 @@ impl Paykit {
 
     /// Reserve a new version of a Private Payment List for its chosen recipient. The signed
     /// message enters the outbox in the same client commit as the applied counter. `None`,
-    /// with nothing signed, when it would repeat a version that is no longer the app's newest.
+    /// with nothing signed, when it would repeat a version that is no longer the app's newest,
+    /// or withdraw from a counterparty that can hold no version.
     async fn reserve_private_list(
         &mut self,
-        choice: &mut ListRecipient,
+        choice: &ListRecipient,
         revision: Option<[u8; 16]>,
         endpoints: &BTreeMap<PaymentEndpointIdentifier, ListEndpoint>,
         reason: IssueFor,
@@ -1706,17 +1732,12 @@ impl Paykit {
                 prior.payable_after(accepted)
             }
             None if counter == 0 && generation == 1 && !choice.await_repeat_time => {
-                Payable::Until(0)
+                Payable::NeverSent
             }
             _ => Payable::Unknown,
         };
-        if choice.await_repeat_time {
-            // A repeat after the backup advances no permanent counter. This covering read
-            // supplies the upper bound on the missing hour independently of fresh issues.
-            choice.answers.bound_repeat(now);
-            choice.await_repeat_time = false;
-            self.local_put(&key::list_recipient(&recipient), choice)
-                .await?;
+        if revision.is_none() && predecessors == Payable::NeverSent && !choice.await_repeat_time {
+            return Ok(None);
         }
         let version = ListVersion::new(generation, counter + 1)?;
         let list = PrivatePaymentList {
@@ -1870,6 +1891,8 @@ mod tests {
 
     fn record(publication: &ListPublicationRecord, writer: [u8; 16]) -> SharedRecord {
         SharedRecord {
+            may_be_deleted: false,
+            deleted: false,
             key: [4; 32],
             collection: COLLECTION.into(),
             policy: target(

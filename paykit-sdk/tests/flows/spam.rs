@@ -536,13 +536,18 @@ async fn test_spam_lists_read_at_most_every_ten_minutes() {
     w.clock.advance_ms(LISTS_REFRESH_MS - 1);
     wallet.receive(None).await.unwrap();
     assert_eq!(transport.reads.load(Ordering::SeqCst), 0);
-    // The next receive refreshes them. The client also reads the lists for the gap
-    // that replacing its copy owes to every protocol (Dispatch spec 8.3).
+    // The next receive refreshes them. The gap that replacing the client's copy owes to
+    // every protocol is told from the same answer (Dispatch spec 8.3).
     w.clock.advance_ms(1);
     wallet.receive(None).await.unwrap();
     wallet.receive(None).await.unwrap();
-    assert_eq!(transport.reads.load(Ordering::SeqCst), 2);
+    assert_eq!(transport.reads.load(Ordering::SeqCst), 1);
     w.clock.advance_ms(LISTS_REFRESH_MS - 1);
+    wallet.receive(None).await.unwrap();
+    assert_eq!(transport.reads.load(Ordering::SeqCst), 1);
+    // Ten minutes after that read they are due again, and are read once more.
+    w.clock.advance_ms(1);
+    wallet.receive(None).await.unwrap();
     wallet.receive(None).await.unwrap();
     assert_eq!(transport.reads.load(Ordering::SeqCst), 2);
 }

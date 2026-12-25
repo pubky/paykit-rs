@@ -71,10 +71,16 @@ async fn test_own_record_restored_change_tells_the_account_is_gone() {
     let mut shop = restored(&w, &backup, store(), transport as Arc<dyn Transport>).await;
     // The client takes the account as gone once it has not been hosted for a day.
     for _ in 0..4 {
-        shop.app_mut().receive(None).await.unwrap_err();
+        shop.app_mut().receive_and_look_up(None).await.unwrap_err();
         w.clock.advance_ms(6 * HOUR_MS);
     }
-    assert!(shop.app_mut().receive(None).await.unwrap().stopped);
+    assert!(
+        shop.app_mut()
+            .receive_and_look_up(None)
+            .await
+            .unwrap()
+            .stopped
+    );
     every_change_tells(&mut shop, |told| client_refusal(told, &ClientRefusal::Gone)).await;
 }
 
@@ -140,7 +146,7 @@ async fn test_own_record_restored_change_tells_the_certificate_is_refused() {
     let scopes = crate::certificate::refused(AppScopes::new().request().build().unwrap());
     let renewed = crate::certificate::renew_for(&w, &w.alice, "shop", me, &scopes, 1_000);
     shop.app_mut().refresh_identity().await.unwrap();
-    shop.app_mut().receive(None).await.unwrap();
+    shop.app_mut().receive_and_look_up(None).await.unwrap();
     crate::certificate::list_for(&w.alice, me, &old, &renewed);
     shop.app_mut().refresh_identity().await.unwrap();
     assert_eq!(shop.app().cert().hash(), renewed.hash());

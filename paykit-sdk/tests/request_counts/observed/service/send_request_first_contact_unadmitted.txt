@@ -11,33 +11,32 @@ what: the shop sends its first request to a payer that has not admitted it: the 
 latency: 80 ms per request
 
 totals
-  requests: 4
-  requests by callee: own-dispatch 2, peer-dispatch 1, own-homeserver 0, peer-homeserver 1
+  requests: 3
+  requests by callee: own-dispatch 1, peer-dispatch 1, own-homeserver 0, peer-homeserver 1
   requests still open at the end: 0
-  virtual time: 320 ms
-  rounds: 4
-  wire bytes: up 5891, down 3137
-  store calls: get 103, scan 15, commit 10, commit_if 0, acquire 0
-  store bytes: read 6815, scanned 1608, written 38999
+  virtual time: 240 ms
+  rounds: 3
+  wire bytes: up 5419, down 2072
+  store calls: get 93, scan 8, commit 5, commit_if 0, acquire 0
+  store bytes: read 9401, scanned 848, written 34252
   timers armed: none
   rail calls: none
 
 marks
   start: 0 ms, rounds 0, requests 0
-  user_sees_result: 320 ms, rounds 4, requests 4
-  background_done: 320 ms, rounds 4, requests 4
+  user_sees_result: 240 ms, rounds 3, requests 3
+  background_done: 240 ms, rounds 3, requests 3
 
 store bytes scanned by key family
   chain/: 0
   ocert/: 848
-  opq/: 760
+  opq/: 0
   p/paykit/bw/: 0
 
 calls in order
   0 ms | mark start
   round 1, 0 ms | shop -> own-dispatch POST /v1/{seller}/ops [ops] -> 200, up 4613, down 1209
-  round 2, 80 ms | shop -> own-dispatch POST /v1/{seller}/ops [ops] -> 200, up 472, down 1065
-  round 3, 160 ms | shop -> peer-homeserver GET /{payer}/pub/pubky-dispatch/v1/identity.json -> found, up 0, down 805
-  round 4, 240 ms | shop -> peer-dispatch PUT /v1/{payer}/peers [put_peers] -> 403, up 806, down 58
-  320 ms | mark user_sees_result
-  320 ms | mark background_done
+  round 2, 80 ms | shop -> peer-homeserver GET /{payer}/pub/pubky-dispatch/v1/identity.json -> found, up 0, down 805
+  round 3, 160 ms | shop -> peer-dispatch PUT /v1/{payer}/peers [put_peers] -> 403, up 806, down 58
+  240 ms | mark user_sees_result
+  240 ms | mark background_done

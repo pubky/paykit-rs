@@ -238,7 +238,8 @@ impl NativeWallet {
     /// Allowance's view names a resume needed again. Beside a complete history with no resume
     /// confirmed since the restore, it first checks Resuming the same executor: an ordinary
     /// recording read of the ledger, which can change the stored executor checkpoint and keep the
-    /// payments it sees made. The read of the checkpoint a confirmation would keep keeps nothing.
+    /// payments it sees made. The read of the checkpoint a confirmation would keep keeps only
+    /// that an obligation is settled, where it reads its claim so.
     /// Where the offer would also confirm the Allowance, it refuses as
     /// `confirm_allowance_executor` refuses from local state, such as `PayerPassOwed` before the
     /// first reconcile after the restore.

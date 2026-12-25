@@ -1653,21 +1653,21 @@ async fn cut_off_at_every_commit(held: bool, phone_writes: bool, resumes: bool) 
 #[tokio::test]
 async fn test_subscription_cancellation_cut_off_anywhere_is_finished() {
     for resumes in [false, true] {
-        cut_off_at_every_commit(false, false, resumes).await;
+        Box::pin(cut_off_at_every_commit(false, false, resumes)).await;
     }
 }
 
 #[tokio::test]
 async fn test_subscription_cancellation_cut_off_then_refused_is_made_again() {
     for resumes in [false, true] {
-        cut_off_at_every_commit(false, true, resumes).await;
+        Box::pin(cut_off_at_every_commit(false, true, resumes)).await;
     }
 }
 
 #[tokio::test]
 async fn test_subscription_cancellation_cut_off_while_sends_are_held_is_finished() {
     for phone_writes in [false, true] {
-        cut_off_at_every_commit(true, phone_writes, phone_writes).await;
+        Box::pin(cut_off_at_every_commit(true, phone_writes, phone_writes)).await;
     }
 }
 

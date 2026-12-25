@@ -5,7 +5,7 @@ use super::{
     refusal::categorized,
     signer,
     storage::DeviceStore,
-    wallet::{enrolled_payer, enrolled_wallet, host, run},
+    wallet::{enrolled_payer, enrolled_wallet, host, load_app, run},
 };
 use crate::{
     AllowanceResume, AllowanceRole, AllowanceStatus, CursorStatus, DispatchAlarm, HostRail,
@@ -61,7 +61,7 @@ fn decision(result: PaymentResult) -> Result<PaymentOutcome, WalletError> {
 
 async fn receive(wallet: &NativeWallet) -> TestResult {
     for _ in 0..8 {
-        let report = wallet.receive().await?;
+        let report = wallet.receive_and_look_up().await?;
         if !report.more && report.records_unlisted.is_none() {
             return Ok(());
         }
@@ -118,6 +118,12 @@ struct Parties {
 
 impl Parties {
     async fn open(world: &World) -> TestResult<Self> {
+        Box::pin(Self::open_with(world, false)).await
+    }
+
+    /// [`Self::open`], the payer also a payee with `sells`: it then reads more collections
+    /// than the client lists in one read.
+    async fn open_with(world: &World, sells: bool) -> TestResult<Self> {
         let directory = tempfile::tempdir()?;
         let account = Arc::new(Account::open(directory.path(), world.clock().clone()));
         let (host, payer, _, signer) = Box::pin(enrolled_wallet(
@@ -126,6 +132,7 @@ impl Parties {
             account.clone(),
             WalletScopes {
                 pay: true,
+                request: sells,
                 allowance: true,
                 allowance_execute: true,
                 manage_contacts: true,
@@ -417,7 +424,7 @@ async fn stopped_after_paying(world: &World) -> TestResult {
             let store = Arc::new(FaultStore::new(env.store.store().clone(), Fault::None));
             env.store = StoreHandle::new(store.clone());
             faults = Some(store);
-            Ok(host.load_app(env, app_id).await?)
+            Ok(load_app(&host, env, app_id).await?)
         })
         .await?;
     let store = faults.ok_or("the wallet opened without its store")?;
@@ -456,7 +463,12 @@ async fn stopped_after_paying(world: &World) -> TestResult {
             "{stop:?}"
         );
         if matches!(stop, WalletStop::AppRemoved) {
-            let failure = p.payer.receive().await.err().and_then(categorized);
+            let failure = p
+                .payer
+                .receive_and_look_up()
+                .await
+                .err()
+                .and_then(categorized);
             let (case, failure) = failure.ok_or("the removal is not told")?;
             assert_eq!(
                 (case, failure.code().as_str()),
@@ -657,7 +669,7 @@ fn test_allowance_resume_confirms_both_holds_after_a_restore() {
 /// listing, seconds after the restore, and the restore is clean all the same (Dispatch spec
 /// 12.4, "The held cursor"), so no request waits for the user.
 async fn restored_after_payment(world: &World) -> TestResult {
-    let mut p = Box::pin(Parties::open(world)).await?;
+    let mut p = Box::pin(Parties::open_with(world, true)).await?;
     let record = Box::pin(p.accept()).await?;
     let request = Box::pin(p.checkout("1")).await?;
     let result = p
@@ -674,12 +686,12 @@ async fn restored_after_payment(world: &World) -> TestResult {
     let restoring = host(world, directory.path(), p.account.clone());
     let restored = restoring.restore(id, backup).await?;
     world.advance_ms(3_000);
-    let report = restored.receive().await?;
+    let report = restored.receive_and_look_up().await?;
     assert!(report.more && report.held_cursor.is_none());
     assert!(restored.restore_state().await?.cursor.is_none());
     for _ in 0..8 {
         world.advance_ms(3_000);
-        if !restored.receive().await?.more {
+        if !restored.receive_and_look_up().await?.more {
             break;
         }
     }
@@ -1052,7 +1064,7 @@ async fn never_granted_before_loss(world: &World) -> TestResult {
 async fn after_loss(wallet: &NativeWallet, generation: u64) -> TestResult {
     let mut listed = false;
     for _ in 0..12 {
-        let page = wallet.receive().await?;
+        let page = wallet.receive_and_look_up().await?;
         if page.generation >= generation
             && !page.stopped
             && !page.more
@@ -1132,7 +1144,7 @@ async fn unknown_alarm(world: &World) -> TestResult {
         .open_wallet(id, async |mut env| {
             let store = FaultStore::new(env.store.store().clone(), Fault::FailAfter(1));
             env.store = StoreHandle::new(Arc::new(store));
-            Ok(host.load_app(env, id).await?)
+            Ok(load_app(&host, env, id).await?)
         })
         .await?;
     assert!(payer.ledger_alarm().await?.is_none());

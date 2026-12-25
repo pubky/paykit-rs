@@ -2291,6 +2291,11 @@ impl Paykit {
         execution: Option<crate::UserConfirmed>,
     ) -> Result<SentAllowance> {
         self.refresh_own()?;
+        // The payer's generation is theirs to say: looked up here first, so that a turn that
+        // stops for it has asked the user's Dispatch for nothing.
+        if role == AllowanceRole::Allowee {
+            Box::pin(self.look_ahead_anew(&to)).await?;
+        }
         let count = Box::pin(self.own_pending_count(&to)).await?;
         self.require_first_read()?;
         self.refresh_own()?;
@@ -2318,8 +2323,12 @@ impl Paykit {
         };
         let allower_generation = match role {
             AllowanceRole::Allower => self.app.own_identity().generation(),
-            AllowanceRole::Allowee => self.app.identity_of(&to, true).await?.doc.generation(),
+            AllowanceRole::Allowee => {
+                let payer = Box::pin(self.payee_identity_anew(&to)).await??;
+                payer.doc.generation()
+            }
         };
+        self.end_look_up()?;
         // The writer reads back what it writes by the recipient's rules (Paykit wire 4.15).
         let body = AllowanceProposal {
             allowance_id: allowance_id.clone(),

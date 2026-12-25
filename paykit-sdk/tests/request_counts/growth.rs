@@ -737,7 +737,7 @@ async fn idle_receive(lab: &Lab, contacts: usize, items: usize) -> TestResult<Co
         }
     }
     Box::pin(read_all(&mut wallet)).await?;
-    while Box::pin(wallet.flush()).await? {}
+    Box::pin(wallet.flush()).await?;
     Box::pin(read_all(&mut wallet)).await?;
     let (read, span, calls) = Box::pin(lab.measure_unfiled(&IDLE_RECEIVE.action, async {
         Ok(Box::pin(wallet.receive(None)).await?)

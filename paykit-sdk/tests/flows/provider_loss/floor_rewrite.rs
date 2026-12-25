@@ -762,6 +762,18 @@ async fn request_in_the_window(
 
 /// An Allowance `payer` proposes to `shop`, which accepts it, and `payer` executes.
 pub(super) async fn allowance(payer: &mut Paykit, shop: &mut Paykit) -> [u8; 32] {
+    let (record, _) = accepted_allowance(payer, shop).await;
+    Box::pin(payer.resume_allowance_executor(&record))
+        .await
+        .unwrap();
+    record
+}
+
+/// An Allowance `payer` proposes to `shop`, which accepts it: its record and its ID.
+pub(super) async fn accepted_allowance(
+    payer: &mut Paykit,
+    shop: &mut Paykit,
+) -> ([u8; 32], paykit_lib::AllowanceId) {
     let terms = paykit_lib::allowances::AllowanceTerms::from_json(&serde_json::json!({
         "asset": "btc", "lifetime_amount_limit": "100", "period_limits": [],
         "per_payment_amount": null, "active_from": null, "expires_at": null,
@@ -784,10 +796,7 @@ pub(super) async fn allowance(payer: &mut Paykit, shop: &mut Paykit) -> [u8; 32]
         .await
         .unwrap();
     Box::pin(payer.receive(None)).await.unwrap();
-    Box::pin(payer.resume_allowance_executor(&proposal.record))
-        .await
-        .unwrap();
-    proposal.record
+    (proposal.record, proposal.allowance_id)
 }
 
 /// The time past which `payer` holds no request in doubt for the loss and its floor holds

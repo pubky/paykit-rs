@@ -15,10 +15,10 @@ use crate::{
     fixed, Amount, BillingPeriod, NativeWallet, PaymentOptions, PaymentOutcome, PaymentResult,
     RequestId, SwapWrite, WalletError,
 };
-use paykit_lib::{AttemptId, PaymentAmount};
+use paykit_lib::{periods::PeriodRef, AttemptId, PaymentAmount};
 use paykit_sdk::{
     orphan_floor_s, CommitOutcome, NotNowReason, PayOptions, PayOutcome, Paykit, PaymentView, Rail,
-    RailDeclaration, Stage, StagedAttempt, UnrequestedPayment, PRE_HANDOFF_BUDGET_MS,
+    RailDeclaration, RequestRef, Stage, StagedAttempt, UnrequestedPayment, PRE_HANDOFF_BUDGET_MS,
 };
 use pubky_dispatch_client::app::{
     KeptBatchDrop, KeptBatchStatus, LocalWrite, RecordContent, SharedRecord,
@@ -200,7 +200,7 @@ impl NativeWallet {
         let quote = quote_of(&quote).ok_or_else(|| WalletError::invalid("quote"))?;
         let payment = Opening::new(payment, &quote.body.to)?;
         let rail = self.rail();
-        self.with_wallet(move |app| {
+        self.with_payee(move |app| {
             Box::pin(async move {
                 if !rail.has_lookup() {
                     return Err(WalletError::PaymentMethodWithoutLookup);
@@ -210,6 +210,8 @@ impl NativeWallet {
                 if app.app().reconcile_mode() {
                     return Err(reconciling());
                 }
+                let (payee, request, period, options) = payment.pays();
+                app.look_payee_up(payee, request, period, options).await?;
                 app.read_first_after_restore().await?;
                 let provider = other_identity(app, &pubky_id(&quote.from))?;
                 if quote.to != app.app().identity() {
@@ -587,17 +589,30 @@ const AWAITS_RECOVERY: &str = "the swap's record waits for its recovery";
 const AWAITS_THE_USER: &str = "the swap's record is disputed until the user resolves it";
 
 /// A [`SwapPayment`], checked against the endpoint the quote delivers to.
+#[derive(Clone)]
 enum Opening {
-    Request(paykit_sdk::RequestRef, PayOptions),
-    Period(
-        paykit_sdk::RequestRef,
-        paykit_lib::periods::PeriodRef,
-        PayOptions,
-    ),
+    Request(RequestRef, PayOptions),
+    Period(RequestRef, PeriodRef, PayOptions),
     WithoutRequest(UnrequestedPayment),
 }
 
 impl Opening {
+    /// Whom it pays, for which request and period, with which options.
+    fn pays(
+        &self,
+    ) -> (
+        &[u8; 32],
+        Option<&RequestRef>,
+        Option<&PeriodRef>,
+        &PayOptions,
+    ) {
+        match self {
+            Self::Request(id, options) => (&id.payee, Some(id), None, options),
+            Self::Period(id, period, options) => (&id.payee, Some(id), Some(period), options),
+            Self::WithoutRequest(payment) => (&payment.payee, None, None, &payment.options),
+        }
+    }
+
     fn new(payment: SwapPayment, endpoint: &str) -> Result<Self, WalletError> {
         let delivered = |mut options: PaymentOptions| {
             if options.endpoint.get_or_insert_with(|| endpoint.into()) != endpoint {

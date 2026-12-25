@@ -59,6 +59,7 @@ struct AppSpec {
 async fn signer(world: &World, name: &str, origin: &str) -> TestResult<Signer> {
     let identity = world.identity(name)?;
     world.add_dispatch(origin, &[&identity]).await?;
+    paykit_sdk::send_before_return();
     let mut env = world.signer_env(&identity, Arc::new(MemoryStore::new()))?;
     env.protocols = Protocols::new(vec![Arc::new(paykit_lib::signer::PaykitProtocol)])?;
     let mut signer = Box::pin(Signer::create(env, world.keyring(&identity)?, origin)).await?;
