@@ -1249,8 +1249,7 @@ fn place_with(
     }
     let read = held_bound_record(cx, target, held.as_ref())?;
     // Whatever is held that doesn't read may have held this message or its answer: nothing is
-    // opened over it, a delete included, which never reads as never written (Paykit spec 6,
-    // "A delete is never taken").
+    // opened over it, a delete included, which never reads as never written (Paykit spec 6).
     if read.is_none() && held.is_some() {
         return hold_until_it_reads(cx, stored);
     }

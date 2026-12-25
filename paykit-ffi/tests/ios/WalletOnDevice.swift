@@ -69,9 +69,10 @@ final class WalletOnDeviceTests: XCTestCase {
         let reference = Data(repeating: 23, count: 16)
         let secret = Data(repeating: 9, count: 32)
         let owner = WalletEnrollment(store: store)
-        let info = try await owner.beginEnrollment(reference: reference)
+        let scopes = WalletScopes(pay: true)
+        let info = try await owner.beginEnrollment(reference: reference, scopes: scopes)
         let request = try await owner.prepareEnrollment(reference: reference, clientId: "wallet.example",
-            clientKey: Data(repeating: 8, count: 32), capabilities: info.appRecordPath + ":rw", authSecret: secret, scopes: WalletScopes(pay: true))
+            clientKey: Data(repeating: 8, count: 32), capabilities: info.capabilities, authSecret: secret, scopes: scopes)
         let approval = try await fixture.approve(request: request.signedRequest, secret: secret)
         try await owner.acceptApproval(reference: reference, identity: fixture.identity(), claim: approval)
         let wallet = try await fixture.host().completeEnrollment(reference: reference)

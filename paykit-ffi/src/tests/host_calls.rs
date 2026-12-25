@@ -610,10 +610,12 @@ fn test_reentrant_call_from_a_host_callback_is_refused() {
     let root = tempfile::tempdir().unwrap();
     let enrollment = WalletEnrollment::new(Arc::new(DeviceStore::open(root.path())));
     // From inside a synchronous callback the call is refused before it is sent.
-    let refused = runtime::in_callback(|| first_poll(enrollment.begin_enrollment(vec![1; 16])));
+    let refused = runtime::in_callback(|| {
+        first_poll(enrollment.begin_enrollment(vec![1; 16], super::paying()))
+    });
     assert!(matches!(refused, Poll::Ready(Err(WalletError::Reentrant))));
     // The same call from an ordinary host thread starts and waits for its answer.
-    let mut started = std::pin::pin!(enrollment.begin_enrollment(vec![1; 16]));
+    let mut started = std::pin::pin!(enrollment.begin_enrollment(vec![1; 16], super::paying()));
     assert!(first_poll(started.as_mut()).is_pending());
     // A started call runs on the wallet runtime to its end even when nobody waits. Finish it
     // before `root` is removed: a write after that panics inside the test store, and every

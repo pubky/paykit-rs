@@ -1963,6 +1963,7 @@ impl Paykit {
                 match on_heap(|| {
                     self.settlement_credit(
                         id.as_bytes(),
+                        paid_at,
                         &target,
                         bound.counterparty,
                         binding,

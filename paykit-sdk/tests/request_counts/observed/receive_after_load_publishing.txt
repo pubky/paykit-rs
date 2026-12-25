@@ -13,9 +13,9 @@ totals
   requests still open at the end: 0
   virtual time: 400 ms
   rounds: 5
-  wire bytes: up 4637, down 18479
+  wire bytes: up 4597, down 18439
   store calls: get 141, scan 80, commit 6, commit_if 0, acquire 0
-  store bytes: read 38051, scanned 2084, written 27147
+  store bytes: read 37795, scanned 2084, written 27030
   timers armed: none
   rail calls: none
 
@@ -79,9 +79,9 @@ store bytes scanned by key family
 
 calls in order
   0 ms | mark start
-  round 1, 0 ms | wallet -> own-dispatch GET /v1/{payer}/feed?after&limit [feed] -> 200, up 0, down 8699
+  round 1, 0 ms | wallet -> own-dispatch GET /v1/{payer}/feed?after&limit [feed] -> 200, up 0, down 8659
   round 2, 80 ms | wallet -> own-dispatch GET /v1/{payer}/directory [directory] -> 200, up 0, down 3302
-  round 3, 160 ms | wallet -> own-dispatch POST /v1/{payer}/ops [ops] -> 200, up 4637, down 1215
+  round 3, 160 ms | wallet -> own-dispatch POST /v1/{payer}/ops [ops] -> 200, up 4597, down 1215
   round 4, 240 ms | wallet -> own-homeserver GET /{payer}/pub/pubky-dispatch/v1/apps/{payer/wallet}.json -> found, up 0, down 1961
   round 5, 320 ms | wallet -> own-dispatch GET /v1/{payer}/directory [directory] -> 200, up 0, down 3302
   400 ms | mark user_sees_result

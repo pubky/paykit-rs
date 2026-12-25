@@ -5,7 +5,7 @@ use std::{
     collections::BTreeMap,
     fs::File,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Mutex, MutexGuard, PoisonError},
 };
 
 /// A connection to a test database file. The file is in WAL mode, set when it is created, so a
@@ -53,19 +53,23 @@ fn scan_sql(after: bool, open: bool) -> String {
 /// Device files opened independently by each host instance.
 pub(super) struct DeviceStore {
     root: PathBuf,
+    /// The store's one connection to its database, held open for as long as the store is:
+    /// closing a database's last connection checkpoints and syncs it, on every call.
+    db: Mutex<Connection>,
     leases: Mutex<BTreeMap<String, (Vec<u8>, File)>>,
 }
 impl DeviceStore {
     pub(super) fn open(root: &Path) -> Self {
-        let store = Self {
-            root: root.to_owned(),
-            leases: Mutex::new(BTreeMap::new()),
-        };
+        let path = root.join("wallet.sqlite");
         create(
-            &root.join("wallet.sqlite"),
+            &path,
             "PRAGMA secure_delete=ON; CREATE TABLE IF NOT EXISTS wallet(ns TEXT,k BLOB,v BLOB,PRIMARY KEY(ns,k));",
         );
-        store
+        Self {
+            root: root.to_owned(),
+            db: Mutex::new(connect(&path)),
+            leases: Mutex::new(BTreeMap::new()),
+        }
     }
     pub(super) fn hold_enrollment_completion(root: &Path, hold: bool) {
         let db = connect(&root.join("wallet.sqlite"));
@@ -120,8 +124,9 @@ impl DeviceStore {
         db.execute_batch(statement).unwrap();
     }
 
-    fn db(&self) -> Connection {
-        connect(&self.root.join("wallet.sqlite"))
+    /// A call that panicked leaves no transaction open, so the connection goes on.
+    fn db(&self) -> MutexGuard<'_, Connection> {
+        self.db.lock().unwrap_or_else(PoisonError::into_inner)
     }
     fn reserve(&self, ns: &str) -> Result<Option<File>, StorageError> {
         let path = self.root.join(b64(&hash(ns.as_bytes())));
