@@ -467,8 +467,8 @@ impl Paykit {
     /// all the app lacks to say whether it was moved: a read ahead of the feed found it gone
     /// later than the app knows the history record, so it may have moved in between (Dispatch
     /// spec 10.4). One request to the Dispatch at most, none for a subject that isn't old, and
-    /// none to the Homeserver. A call of the host's asks once for a record, and goes by that
-    /// answer to its end ([`Told`]). A Dispatch that doesn't answer leaves it untold.
+    /// none to the Homeserver. A call of the host's goes by the first answer for a record to its
+    /// end ([`Told`]). A Dispatch that doesn't answer leaves it untold.
     ///
     /// Its future's type is erased: inside those of the steps that lead here the compiler gives
     /// up on whether a host may send them between threads.
@@ -481,20 +481,14 @@ impl Paykit {
             if self.moved(target, date_ms).await? != (Moved::CantTell { later: true }) {
                 return Ok(());
             }
-            let (call, key) = (
-                self.protocol.delivery.current(),
-                self.app.record_key(target)?,
-            );
-            if self.told.of(call, &key).is_some() {
-                return Ok(());
-            }
             let wanted = self.to_look_up(target.clone(), date_ms)?;
             // The client reads the record at the start of the run, where it is behind. What the
             // run would read at the Homeserver next is the host's ([`HistoryWork`]).
             let mut run = HistoryRun::index_of(&[wanted]);
             self.app.next_history_task(&mut run).await?;
             let moved = self.moved(target, date_ms).await?;
-            self.told.keep(call, key, moved);
+            let key = self.app.record_key(target)?;
+            self.told.keep(self.protocol.delivery.current(), key, moved);
             Ok(())
         })
     }
@@ -971,6 +965,13 @@ mod tests {
                 wallet.absent(&target, None, old).await.unwrap(),
                 Absent::New
             );
+            // One answer is enough for the call, and a subject that isn't old needs none.
+            let sent = w.router.log().len();
+            for date in [old, old + 60_000] {
+                wallet.app.read_record_fresh(&target).await.unwrap();
+                wallet.read_history_again(&target, date).await.unwrap();
+            }
+            assert_eq!(w.router.log().len(), sent + 2);
         }
         drop(call);
         assert_eq!(

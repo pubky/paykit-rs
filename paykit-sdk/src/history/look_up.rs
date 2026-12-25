@@ -74,6 +74,13 @@ pub(crate) struct Filed {
     untold: bool,
 }
 
+impl Filed {
+    /// Whether these are the files that were read.
+    fn is_of(&self, files: &[[u8; 32]]) -> bool {
+        self.files == files.iter().copied().collect()
+    }
+}
+
 /// One step of a [`HistoryWork`], for [`HistoryStep::run`].
 pub struct HistoryStep(Step);
 
@@ -350,9 +357,6 @@ impl Paykit {
             let target = occurrence_target(stored, record);
             let held = self.app.shared_record(&self.activity_key(&target)?).await?;
             let read = self.read_activity(&target, held.as_ref());
-            if read.as_ref().is_some_and(ActivityRecord::shows_paid) {
-                continue;
-            }
             let date = occurrence_date(stored, record)?;
             let manual_only = read.as_ref().map(|read| read.manual_only);
             let may_be_moved = self
@@ -396,10 +400,7 @@ impl Paykit {
             return Ok(false);
         };
         let moved = self.moved(&target.record_target(), dated_ms).await?;
-        let Moved::Listed(files) = moved else {
-            return Ok(false);
-        };
-        Ok(filed.files == files.into_iter().collect())
+        Ok(matches!(moved, Moved::Listed(files) if filed.is_of(&files)))
     }
 
     fn wanted(&self, target: ActivityTarget, dated_ms: u64) -> Result<(ActivityTarget, Wanted)> {
@@ -462,19 +463,15 @@ impl Paykit {
     pub(crate) async fn subscription_untold(&self, request: &StoredMessage) -> Result<bool> {
         let date = occurrence_date(request, None)?;
         let target = occurrence_target(request, None);
-        if let Some(filed) = self.filed.get(&self.activity_key(&target)?) {
-            // The record here has these from then on, unless they couldn't be written.
-            if filed.records.values().any(|f| stopped(f) || f.manual_only) {
-                return Ok(true);
-            }
-            if !filed.untold {
-                return Ok(false);
-            }
+        let filed = self.filed.get(&self.activity_key(&target)?);
+        // The record here has these from then on, unless they couldn't be written.
+        if filed.is_some_and(|f| f.records.values().any(|f| stopped(f) || f.manual_only)) {
+            return Ok(true);
         }
         Ok(match self.moved(&target.record_target(), date).await? {
             Moved::NoHistory | Moved::NotListed => false,
-            // Only the record of a stopped or ended one moves.
-            Moved::Listed(_) => true,
+            // Only the record of a stopped or ended one moves. Its files tell, once all were read.
+            Moved::Listed(files) => filed.is_none_or(|f| f.untold || !f.is_of(&files)),
             Moved::CantTell { later } => later,
         })
     }

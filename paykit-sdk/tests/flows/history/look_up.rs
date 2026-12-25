@@ -332,6 +332,39 @@ async fn test_history_loss_file_without_a_record_is_read_once() {
     }
 }
 
+/// The files that the tablet read after a provider loss show no stop, so the later periods go on.
+/// Then another own app joins the index it knew, which lists a file with the cancellation. The
+/// periods wait until the tablet read that one too, and are refused from then on.
+#[tokio::test]
+async fn test_history_loss_periods_wait_for_a_file_that_is_listed_later() {
+    let mut it = Behind::new(true).await;
+    let accepted = it.mover.value(&it.record).unwrap();
+    it.wallet.cancel_request(&it.request, None).await.unwrap();
+    let mut cancelled = it.mover.begin(&[(it.record, 0)]);
+    it.overwrite(&accepted);
+    it.moves(&[(it.record, 0)]);
+    it.lose_provider().await;
+    idle_at(&*it.own, &mut it.tablet).await;
+    let paid = confirmed_by_january(&*it.own, &mut it.tablet, &it.request).await;
+    assert!(matches!(paid, Ok(PayOutcome::Paid { .. })), "{paid:?}");
+
+    let file = it.mover.write_file(&cancelled);
+    let begun = it.mover.begin(&[]);
+    cancelled.roots = begun.roots.clone();
+    let root = it.mover.write_index(&cancelled, &file);
+    it.mover.point(&begun, &root).unwrap();
+    let july = periods(7)[6];
+    it.w.clock.set_ms(july.starts_at + DAY_MS);
+    read(&mut it.tablet).await;
+    let itself = by_policy(&mut it.tablet, &it.request, july).await;
+    assert!(itself.is_err(), "{itself:?}");
+    idle_at(&*it.own, &mut it.tablet).await;
+    let itself = by_policy(&mut it.tablet, &it.request, july).await;
+    let refused = itself.unwrap_err().refusal().cloned();
+    assert_eq!(refused, Some(Refusal::Cancelled));
+    assert_eq!(payments(&it.w), 1);
+}
+
 /// January was paid, and the subscription is for payment by hand alone. Both are in a file that the
 /// tablet reads before its user pays January. The Dispatch is away when the tablet writes what its
 /// record of the subscription lacks. It still knows of January's proof, and writes the rest later.
