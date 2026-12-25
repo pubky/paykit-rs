@@ -865,8 +865,10 @@ impl NativeWallet {
     }
 
     /// Verify the payment, record its signed receipt and send it unless storing only. Return the
-    /// existing receipt ID on repeat, or no ID when this call credits nothing. Only a settlement
-    /// already credited to another occurrence raises the `SettlementCreditedElsewhere` notice
+    /// existing receipt ID on repeat, also when another own app credited the payment and this
+    /// app's payment method can't tell of it, or no ID when this call credits nothing. Only a
+    /// settlement already credited to another occurrence raises the
+    /// `SettlementCreditedElsewhere` notice
     /// (Paykit spec 8.1 step 4); no ID without it doesn't say why, as for `verify_payment`.
     /// A requested payment uses the request's reference (Paykit spec 8.1, Paykit wire
     /// 4.11).
@@ -906,7 +908,8 @@ impl NativeWallet {
     /// Cancel the sent request and return the cancellation's message ID. It goes to the payer's
     /// paying apps without a label. A crossing proof still counts (Paykit spec 3.4, 8.1, Paykit wire 4.8).
     /// A request still waiting to be delivered never goes, and the cancellation isn't sent when no
-    /// try of the request can have reached the payer.
+    /// try of the request can have reached the payer. A subscription's cancellation that the payer
+    /// never got goes again once the payer accepts or pays after all.
     pub async fn cancel_sent_request(
         &self,
         record: Vec<u8>,
