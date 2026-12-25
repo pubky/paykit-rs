@@ -231,6 +231,13 @@ fn test_swap_claim_records_a_spend_nobody_took_the_claim_for() {
         let closed = SwapClaimClosed::Closed;
         assert_eq!(wallet.close(spend(false), false).await?, closed);
         assert_eq!(phone.read().await?.0, SwapClaimState::Settled);
+        // The user's own identity provides no swap, so it has no claim to close.
+        let own = Device {
+            wallet: wallet.wallet.clone(),
+            provider: world.identity("driver")?.public(),
+        };
+        assert!(own.read().await.is_err());
+        assert!(own.close(spend(false), false).await.is_err());
         Ok(())
     });
 }

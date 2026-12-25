@@ -3,7 +3,7 @@
 //! the spend. The host knows the chain; which attempt is whose, what a restore or a provider
 //! loss leaves in doubt, and when an attempt is orphaned come from here.
 
-use crate::swap::{disputed, is_conflict, later, runs_swap};
+use crate::swap::{disputed, is_conflict, later, other_identity, runs_swap};
 use crate::swap_requests::{read_now, ReadNow};
 use crate::{fixed, NativeWallet, WalletError};
 use paykit_lib::AttemptId;
@@ -12,7 +12,7 @@ use pubky_dispatch_client::app::{
     AppError, ClaimDoubt, ClaimOp, ClaimRead, LocalWrite, ObligationDeadline, OpBatch, Refusal,
 };
 use pubky_dispatch_core::claims::{AttemptView, Basis, ClaimStatus, ClaimView, EntryKind, Outcome};
-use pubky_dispatch_core::enc::{b64, pubky_key, unb64};
+use pubky_dispatch_core::enc::{b64, unb64};
 use pubky_dispatch_core::message::Message;
 use swap_protocol::kinds::{uuid_bytes, Contract, Dir};
 use swap_protocol::record::SwapRecord;
@@ -326,7 +326,7 @@ async fn ready(
     // A claim write whose answer was lost is settled first, so the claim read next shows it with
     // what this app keeps of it.
     app.app_mut().send_kept_batches().await?;
-    let provider = pubky_key(provider).map_err(|_| WalletError::invalid("provider"))?;
+    let provider = other_identity(app, provider)?;
     let quote = uuid_bytes(quote_id).ok_or_else(|| WalletError::invalid("quote_id"))?;
     let key = app.app().blind(&collection::claim_input(&provider, &quote));
     Ok((provider, key))
