@@ -1491,10 +1491,9 @@ impl Paykit {
             request_hash: stored_request.hash(),
         };
         let mut pricing = crate::pay::Pricing::of_request(
-            &request.amount,
+            request,
             request_ref,
             proof.billing_period,
-            request.conversion.as_ref(),
             pubky_dispatch_client::app::Initiator::User,
         );
         if let (Some(Conversion::PerPeriod), Some(stored)) = (request.conversion.as_ref(), named) {
