@@ -552,7 +552,9 @@ async fn test_lists_waiting_names_one_list_on_the_counterpartys_word() {
     // until a payment from either of the two shows, whichever it is, before or after its
     // proof (Paykit spec 8.4, "Answering a list request").
     let used = |payer| [(payer, ListWaitReason::Used)];
-    for paid_from_first in [true, false] {
+    for (paid_from_first, proof_first) in
+        [(true, true), (true, false), (false, true), (false, false)]
+    {
         let w = World::new();
         let (mut shop, buyer, first) = second_on_its_word(&w).await;
         let payer = buyer.identity();
@@ -562,9 +564,16 @@ async fn test_lists_waiting_names_one_list_on_the_counterpartys_word() {
             shop.receive(None).await.unwrap();
             assert_eq!(waiting(&w, &shop).await, []);
         }
-        w.confirm_proof(if paid_from_first { &first } else { &second });
+        if proof_first {
+            w.confirm_proof(if paid_from_first { &first } else { &second });
+        } else {
+            // Another payment, confirmed before its proof arrives.
+            let paid_from = if paid_from_first { 1 } else { 2 };
+            proof_naming(&w, shop.app_id(), Some(version(paid_from)), "t4");
+        }
         shop.receive(None).await.unwrap();
-        assert_eq!(waiting(&w, &shop).await, used(payer), "{paid_from_first}");
+        let case = format!("{paid_from_first} {proof_first}");
+        assert_eq!(waiting(&w, &shop).await, used(payer), "{case}");
         shop.publish_list_to(payer, reserved("lno1third"))
             .await
             .unwrap();
@@ -604,8 +613,8 @@ async fn test_lists_waiting_names_the_next_list_for_a_payment_to_what_was_offere
 
 #[tokio::test]
 async fn test_lists_waiting_asks_the_method_only_while_a_request_waits() {
-    // The method is asked about the latest proof for each endpoint of the two lists, at each
-    // receive while a request is held, and not at all while none is.
+    // The method is asked about the latest proof for the one endpoint of each of the two lists,
+    // at each receive while a request is held, and not at all while none is.
     let w = World::new();
     let (mut shop, _buyer, first) = second_on_its_word(&w).await;
     let mut checks = w.rail.proof_checks().len();
@@ -1205,6 +1214,80 @@ async fn test_lists_waiting_names_the_next_list_for_a_new_payment_after_lists_gi
         assert!(pays(&w, &mut buyer).await);
         shop.receive(None).await.unwrap();
         assert_eq!(waiting(&w, &shop).await, [(payer, ListWaitReason::Used)]);
+    }
+}
+
+#[tokio::test]
+async fn test_lists_waiting_counts_a_payment_to_the_list_held_while_later_ones_do_not_arrive() {
+    // The second list goes for another reason than the counterparty's word and doesn't arrive,
+    // so the counterparty pays the first one, which it holds. It then asks naming that list,
+    // and the third doesn't arrive either. Its payment still brings the next one.
+    for (unknown, confirmed_first) in [(true, true), (true, false), (false, true), (false, false)] {
+        let case = format!("{unknown} {confirmed_first}");
+        let w = World::new();
+        w.rail.declare_no_payer(true);
+        let mut buyer = w.wallet("wallet").await;
+        let payer = buyer.identity();
+        let mut shop = w.shop().await;
+        let publisher = shop.app_id();
+        shop.app_mut().invite(&payer).await.unwrap();
+        if unknown {
+            // The first list arrives, but the shop can't tell.
+            unknown_list(&w, &mut shop, payer, async |shop| {
+                shop.publish_list_to(payer, reserved("lno1first"))
+                    .await
+                    .unwrap();
+            })
+            .await;
+            shop.receive(None).await.unwrap();
+            assert_eq!(
+                waiting(&w, &shop).await,
+                [(payer, ListWaitReason::NotDelivered)]
+            );
+        } else {
+            shop.publish_list_to(payer, reserved("lno1first"))
+                .await
+                .unwrap();
+            w.clock.advance_ms(HALF_LIFETIME_MS + 1);
+            shop.receive(None).await.unwrap();
+            assert_eq!(
+                waiting(&w, &shop).await,
+                [(payer, ListWaitReason::Expiring)]
+            );
+        }
+        let publish = async |shop: &mut Paykit, payload: &str| {
+            refuse_the_next_list(&w);
+            shop.publish_list_to(payer, reserved(payload))
+                .await
+                .unwrap();
+            shop.receive(None).await.unwrap();
+        };
+        publish(&mut shop, "lno1second").await;
+        // The first list after one that arrived is named by itself.
+        let not_delivered = [(payer, ListWaitReason::NotDelivered)];
+        let named = if unknown { &[][..] } else { &not_delivered };
+        assert_eq!(waiting(&w, &shop).await, named, "{case}");
+        let unconfirmed = if confirmed_first {
+            proof_naming(&w, publisher, Some(version(1)), "t1");
+            None
+        } else {
+            Some(unpaid_proof_naming(&w, publisher, version(1), "t1"))
+        };
+        request_list(&mut buyer, &mut shop, publisher, Some(version(1))).await;
+        let requested = [(payer, ListWaitReason::Requested)];
+        assert_eq!(waiting(&w, &shop).await, requested, "{case}");
+        publish(&mut shop, "lno1third").await;
+        if let Some(proof) = unconfirmed {
+            assert_eq!(waiting(&w, &shop).await, [], "{case}");
+            w.confirm_proof(&proof);
+            shop.receive(None).await.unwrap();
+        }
+        assert_eq!(waiting(&w, &shop).await, requested, "{case}");
+        // The payment counts once: the next one goes on the counterparty's word.
+        publish(&mut shop, "lno1fourth").await;
+        proof_naming(&w, publisher, Some(version(1)), "t1");
+        request_list(&mut buyer, &mut shop, publisher, Some(version(1))).await;
+        assert_eq!(waiting(&w, &shop).await, [], "{case}");
     }
 }
 

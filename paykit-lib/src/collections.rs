@@ -10,7 +10,7 @@
 use pubky_dispatch_core::ident::{collection_id, NamingKey, Policy};
 
 use crate::error::Result;
-use crate::scopes::{Label, PaykitScope, ScopeName, PRUNE};
+use crate::scopes::{Label, PaykitScope, ScopeName};
 
 /// One of Paykit's collections (Paykit spec 6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -80,16 +80,10 @@ impl Collection {
     /// The collection's fixed policy (Paykit wire 5.1).
     pub fn fixed_policy(self) -> Policy {
         match self {
-            // Protected in v0.2: `paykit_prune` is held by no app, so the service refuses
-            // every delete of these records (Paykit spec 6, Paykit wire 5.1).
-            Self::PayerActivity | Self::PaymentLists => {
-                Policy::new("paykit_pay", &["paykit_pay"]).with_delete_scope(PRUNE)
-            }
+            Self::PayerActivity | Self::PaymentLists => Policy::new("paykit_pay", &["paykit_pay"]),
             // Permanent in every generation: the service refuses a delete (Paykit wire 5.1, 5.6).
             Self::BlockFloor => Policy::new("paykit_pay", &["paykit_pay"]).permanent(None),
-            Self::PayeeActivity => {
-                Policy::new("paykit_request", &["paykit_request"]).with_delete_scope(PRUNE)
-            }
+            Self::PayeeActivity => Policy::new("paykit_request", &["paykit_request"]),
             Self::Allowances => {
                 Policy::new("paykit_allowance", &["paykit_allowance"]).permanent(None)
             }
@@ -108,15 +102,14 @@ impl Collection {
 
     /// The policy of a record about a request sent under `label` (Paykit spec 6): a
     /// `payee_activity` record of a labelled request has its label's policy, `read_scope =
-    /// paykit_request:<label>`, `write_scopes = ["paykit_request:<label>"]` and
-    /// `delete_scope = paykit_prune`; every other record keeps its collection's fixed policy, a
-    /// `payer_activity` record whatever the request's label, and a `settlements` bucket one
-    /// policy for every label.
+    /// paykit_request:<label>` and `write_scopes = ["paykit_request:<label>"]`; every other
+    /// record keeps its collection's fixed policy, a `payer_activity` record whatever the
+    /// request's label, and a `settlements` bucket one policy for every label.
     pub fn policy(self, label: Option<&Label>) -> Policy {
         match (self, label) {
             (Self::PayeeActivity, Some(label)) => {
                 let scope = label.scope();
-                Policy::new(&scope, &[scope.as_str()]).with_delete_scope(PRUNE)
+                Policy::new(&scope, &[scope.as_str()])
             }
             _ => self.fixed_policy(),
         }
@@ -176,15 +169,15 @@ mod tests {
     fn test_collections_fixed_policies() {
         assert_eq!(
             Collection::PayerActivity.fixed_policy(),
-            Policy::new("paykit_pay", &["paykit_pay"]).with_delete_scope(PRUNE)
+            Policy::new("paykit_pay", &["paykit_pay"])
         );
         assert_eq!(
             Collection::PayeeActivity.fixed_policy(),
-            Policy::new("paykit_request", &["paykit_request"]).with_delete_scope(PRUNE)
+            Policy::new("paykit_request", &["paykit_request"])
         );
         assert_eq!(
             Collection::PaymentLists.fixed_policy(),
-            Policy::new("paykit_pay", &["paykit_pay"]).with_delete_scope(PRUNE)
+            Policy::new("paykit_pay", &["paykit_pay"])
         );
         assert_eq!(
             Collection::AllowanceProposals.fixed_policy(),
@@ -212,13 +205,25 @@ mod tests {
         assert_eq!(Collection::from_name("other"), None);
     }
 
+    /// Whoever may write a record may delete it, unless the policy is permanent: no policy of
+    /// Paykit's names a scope of its own for deletes (Paykit wire 5.1, Dispatch spec 10.3).
+    #[test]
+    fn test_collections_policies_name_no_delete_scope() {
+        let label = Label::parse("shop1").unwrap();
+        for c in Collection::ALL {
+            for label in [None, Some(&label)] {
+                assert_eq!(c.policy(label).delete_scope, None, "{c:?} {label:?}");
+            }
+        }
+    }
+
     #[test]
     fn test_collections_labelled_policy_only_for_payee_activity() {
         let label = Label::parse("shop1").unwrap();
         let labelled = Collection::PayeeActivity.policy(Some(&label));
         assert_eq!(
             labelled,
-            Policy::new("paykit_request:shop1", &["paykit_request:shop1"]).with_delete_scope(PRUNE)
+            Policy::new("paykit_request:shop1", &["paykit_request:shop1"])
         );
         assert_eq!(
             Collection::PayeeActivity.policy_label(&labelled),
@@ -233,13 +238,14 @@ mod tests {
 
     #[test]
     fn test_collections_refuse_other_policies() {
+        let request = Policy::new("paykit_request", &["paykit_request"]);
         for policy in [
             Policy::new("paykit_request:shop1", &["paykit_request"]),
-            Policy::new("paykit_request:shop1", &["paykit_request:shop1"]),
-            Policy::new("paykit_request:Shop1", &["paykit_request:Shop1"]).with_delete_scope(PRUNE),
+            Policy::new("paykit_request:Shop1", &["paykit_request:Shop1"]),
             Policy::new("paykit_pay", &["paykit_pay", "paykit_request"]),
             Policy::new("paykit_request", &["paykit_pay"]),
-            Policy::new("paykit_request", &["paykit_request"]),
+            request.clone().with_delete_scope("paykit_request"),
+            request.permanent(None),
         ] {
             assert_eq!(
                 Collection::PayeeActivity.policy_label(&policy),
@@ -248,11 +254,8 @@ mod tests {
             );
         }
         assert_eq!(
-            Collection::PayerActivity.policy_label(&Policy::new("paykit_pay", &["paykit_pay"])),
-            None
-        );
-        assert_eq!(
-            Collection::PaymentLists.policy_label(&Policy::new("paykit_pay", &["paykit_pay"])),
+            Collection::PayerActivity
+                .policy_label(&Policy::new("paykit_request", &["paykit_request"])),
             None
         );
     }
