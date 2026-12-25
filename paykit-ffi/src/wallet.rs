@@ -520,9 +520,10 @@ const SETTLE_RETRY_CAP: Duration = Duration::from_secs(60);
 /// stays). Until then it stays kept. Returns whether the settle is done. It isn't, and is
 /// retried, after a resume that stopped early, on a lookup or a store write, with or without
 /// kept answers, and while the wallet can't record an answer, as without `paykit_pay`. It is
-/// for a payment the journal lacks, as after a restore from an older backup: no resume records its answer, and the
-/// reconciliation that does settles again ([`Flights::settle_kept`]). It is in a removed app
-/// too, and in one another copy took over from: every later resume of this handle is refused.
+/// for a payment the journal lacks, as after a restore from an older backup: no resume records
+/// its answer, and the reconciliation that does settles again ([`Flights::settle_kept`]). It is
+/// in a removed app too, and in one another copy took over from: every later resume of this
+/// handle is refused.
 /// What is kept stays for the wallet a restore opens here (Dispatch spec 3.6).
 pub(crate) async fn settle(app: &mut Paykit, flights: &Flights, id: &AppId) -> bool {
     if records_no_more(app) {
