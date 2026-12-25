@@ -12,12 +12,11 @@ use super::{
     wallet::{enrolled_payer, recorded_paid, run},
 };
 use crate::{
-    flights::Flights, Amount, ConfirmedResolution, LeaveOutcome, NativeWallet, PaymentDecision,
-    PaymentEntry, PaymentOptions, PaymentOutcome, PaymentResult, PaymentStage, WalletError,
-    WalletHost,
+    Amount, ConfirmedResolution, LeaveOutcome, NativeWallet, PaymentDecision, PaymentEntry,
+    PaymentOptions, PaymentOutcome, PaymentResult, PaymentStage, WalletError, WalletHost,
 };
 use paykit_lib::{bodies::ListEndpoint, PaymentEndpointIdentifier, PaymentEndpointPayload};
-use paykit_sdk::Paykit;
+use paykit_sdk::{Paykit, Rail, RailError};
 use pubky_dispatch_harness::{Backend, World};
 use std::{
     collections::BTreeMap,
@@ -214,6 +213,69 @@ async fn other_calls_go_on_without_a_request(world: &World) -> TestResult {
 #[test]
 fn test_slow_pay_without_a_request_holds_up_no_other_call() {
     run(Backend::Scripted, other_calls_go_on_without_a_request);
+}
+
+/// The wallet went on, and the method hasn't saved the payment yet when its history is read:
+/// neither what a resume finds there nor the payer's whole history says that the payment was
+/// never made. It stays open, isn't handed off again, and is paid once the method answers
+/// (Paykit spec 7.2, 8.3).
+async fn history_lacks_the_running_payment(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Account::open(root.path(), world.clock().clone()).held_for(NEVER);
+    account.park.store(false, Ordering::SeqCst);
+    account.freeze.store(true, Ordering::SeqCst);
+    let account = Arc::new(account);
+    let (_host, wallet, ..) = Box::pin(enrolled_payer(world, root.path(), account.clone())).await?;
+    let (_shop, request) = Box::pin(requested_by_shop(world, &wallet, draft()?)).await?;
+    let request = crate::RequestId::from(request);
+    let call = tokio::spawn({
+        let (wallet, request) = (wallet.clone(), request.clone());
+        async move { wallet.pay_request(request, PaymentOptions::default()).await }
+    });
+    soon(async {
+        while account.calls.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    let attempt = shown_paying(&wallet).await?.attempt_id;
+
+    // The call outlives its in-flight window, so the history is read beside it.
+    account.flights.set_in_flight(&attempt, false);
+    let resumed = soon(wallet.resume_payments()).await?;
+    assert!(matches!(
+        resumed.as_slice(),
+        [PaymentOutcome::Pending { attempt_id }] if *attempt_id == attempt
+    ));
+    assert!(account.lookups.load(Ordering::SeqCst) > 0);
+    let payer = world.identity("buyer")?.public();
+    assert!(matches!(
+        soon(wallet.rail().allowance_history(payer)).await,
+        Err(RailError::Unavailable(_))
+    ));
+    let options = PaymentOptions::default();
+    let again = soon(wallet.pay_request(request, options)).await?;
+    let PaymentDecision::Error { error } = again.decision else {
+        return Err("the request was paid again".into());
+    };
+    let (_, failure) = categorized(error).ok_or("expected a refusal")?;
+    assert_eq!(failure.code(), "payment_in_progress");
+    shown_paying(&wallet).await?;
+    assert_eq!(account.count(), 0);
+    assert!(!call.is_finished());
+
+    account.finish.notify_one();
+    assert!(is_paid(&told(call).await?, &attempt));
+    recorded(&wallet, &attempt).await?;
+    assert_eq!(account.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(account.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn test_slow_pay_missing_in_the_history_stays_open_and_is_paid_once() {
+    run(Backend::Scripted, history_lacks_the_running_payment);
+    run(Backend::Service, history_lacks_the_running_payment);
 }
 
 /// How the method answers a payment it doesn't make.
@@ -492,7 +554,7 @@ async fn a_resume_goes_on(world: &World, refused: bool) -> TestResult {
         // The host's next resume, after the refusal, is behind the wallet's own.
         account.park.store(false, Ordering::SeqCst);
         account.finish.notify_one();
-        while Flights::process().in_flight(&attempt) {
+        while account.flights.in_flight(&attempt) {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         soon(wallet.resume_payments()).await?;

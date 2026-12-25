@@ -14,15 +14,24 @@
 //! the method's answer to that handoff, given to whoever judges the attempt without asking the
 //! host. So is the refusal of a first handoff. It stays kept, and the resume is retried, until
 //! the journal of a wallet open for that App ID holds what it says, for a paid one its proof,
-//! or lets the payment go past its time.
-//! An answer for a payment that journal lacks, as after a restore, waits for the wallet's next
-//! reconciliation, with no resume retried. A new handoff of the attempt by that App ID is
-//! answered with a kept `Paid`, and the attempt is not paid again; any other is dropped, and
-//! the new call's own answer comes back or is kept in its place. A `pay` that never answers
-//! stops counting as in flight after [`STALE_AFTER`] times its limit: the host's lookup then
-//! decides. Everything here is in memory: a kept answer, with its proof, stays until a wallet of
-//! that app records it or the user signs out, and the entry of a `pay` that never answers until
-//! the process ends. After a restart the host's lookup answers instead.
+//! or lets the payment go past its time. An answer for a payment that journal lacks, as after a
+//! restore, waits for the wallet's next reconciliation, with no resume retried. A new handoff of
+//! the attempt by that App ID is answered with a kept `Paid`, and the attempt is not paid again;
+//! any other is dropped, and the new call's own answer comes back or is kept in its place. A
+//! `pay` that never answers stops counting as in flight after [`STALE_AFTER`] times its limit:
+//! the host's lookup is then asked, and an outcome it gives decides, unless the call answered
+//! during the lookup. A lookup that knows nothing of the attempt decides nothing while the call
+//! runs: the system may have frozen the app before the host saved the attempt, and the call goes
+//! on and sends once the app runs again. So a `pay` that never returns, for an attempt the host doesn't know, keeps that attempt open until the process
+//! ends. An account history that lacks an attempt whose call runs, or that a `Paid` is kept for,
+//! or shows it failed, decides nothing either. That history covers every wallet of the payer, so
+//! the calls and kept answers it is held against are found by the payer, whichever app made
+//! them. What a lookup or that history says is held against those there were when the host was
+//! asked too, not only those there are once it has answered: a wallet may have recorded a `Paid`
+//! meanwhile that the host's word is older than. Everything here is in memory: a kept answer,
+//! with its proof, stays until a wallet of that app records it or the user signs out, and the
+//! entry of a `pay` that never answers until the process ends. After a restart the host's lookup
+//! alone answers.
 use crate::{MethodError, MethodOutcome};
 use std::{
     collections::HashMap,
@@ -37,6 +46,9 @@ pub(crate) type Answer = Result<MethodOutcome, MethodError>;
 /// An App ID: the wallet, and the store namespace, an attempt belongs to.
 pub(crate) type AppId = [u8; 16];
 
+/// The identity a payment is made for.
+pub(crate) type Payer = [u8; 32];
+
 /// A running `pay` counts as in flight for this many times its limit.
 pub(crate) const STALE_AFTER: u32 = 4;
 
@@ -45,6 +57,7 @@ pub(crate) type Wake = Arc<dyn Fn() + Send + Sync>;
 
 struct Running {
     app: Option<AppId>,
+    payer: Payer,
     stale_at: Instant,
     /// The command waiting for the answer, while it still waits.
     waiting: Option<oneshot::Sender<Answer>>,
@@ -56,7 +69,8 @@ struct Running {
 
 /// An answer kept until the journal of its wallet holds it.
 struct Late {
-    owner: Option<AppId>,
+    app: Option<AppId>,
+    payer: Payer,
     /// `Paid`, `Failed`, or the refusal of the attempt's first handoff.
     answer: Answer,
 }
@@ -103,6 +117,12 @@ impl StillPaying {
     }
 }
 
+impl Late {
+    fn paid(&self) -> bool {
+        matches!(self.answer, Ok(MethodOutcome::Paid { .. }))
+    }
+}
+
 impl Flights {
     /// The record every `WalletHost` in this process shares.
     pub(crate) fn process() -> Self {
@@ -114,15 +134,17 @@ impl Flights {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Run `pay` for `app`'s attempt as its own task and wait for it at most `limit`, and only
-    /// until another command waits for the wallet ([`crate::wallet::called`]). A `Paid` kept for
-    /// `app`'s attempt already answers it: then `pay` is not run. `first` says that nothing was
-    /// handed off for the attempt before: only then is a late refusal kept, since one of a
-    /// repeat says nothing of the handoff before it (Paykit spec 7.2).
+    /// Run `pay` for `app`'s attempt, which pays for `payer`, as its own task and wait for it at
+    /// most `limit`, and only until another command waits for the wallet
+    /// ([`crate::wallet::called`]). A `Paid` kept for `app`'s attempt already answers it: then
+    /// `pay` is not run. `first` says that nothing was handed off for the attempt before: only
+    /// then is a late refusal kept, since one of a repeat says nothing of the handoff before it
+    /// (Paykit spec 7.2).
     pub(crate) async fn handoff<F>(
         &self,
         attempt: String,
         app: Option<AppId>,
+        payer: Payer,
         pay: F,
         limit: Duration,
         first: bool,
@@ -145,8 +167,8 @@ impl Flights {
             // answer kept for another app, or for none, is neither given here nor dropped
             // (Paykit spec 7.1, No new attempt once paid; 7.2).
             match state.late.get(&attempt) {
-                Some(late) if late.owner.is_some() && late.owner == app => {
-                    if let Ok(MethodOutcome::Paid { .. }) = &late.answer {
+                Some(late) if late.app.is_some() && late.app == app => {
+                    if late.paid() {
                         return Waited::Answered(late.answer.clone());
                     }
                     state.late.remove(&attempt);
@@ -155,6 +177,7 @@ impl Flights {
             }
             let running = Running {
                 app,
+                payer,
                 stale_at: began + limit.saturating_mul(STALE_AFTER),
                 waiting: Some(waiter),
                 outside: None,
@@ -205,6 +228,11 @@ impl Flights {
             .is_some_and(|running| Instant::now() < running.stale_at)
     }
 
+    /// Whether this attempt's `pay` hasn't returned yet, however long it has been running.
+    pub(crate) fn running(&self, attempt: &str) -> bool {
+        self.state().running.contains_key(attempt)
+    }
+
     /// Set whether this attempt's running `pay` still counts as in flight, so a test decides
     /// which side of the in-flight window a lookup falls on instead of the wall clock.
     #[cfg(test)]
@@ -216,6 +244,27 @@ impl Flights {
                 Instant::now()
             };
         }
+    }
+
+    /// Whether a late `pay` answered `Paid` for this attempt and the answer is still kept.
+    pub(crate) fn kept_paid(&self, attempt: &str) -> bool {
+        self.state().late.get(attempt).is_some_and(Late::paid)
+    }
+
+    /// The attempts of `payer`, by whichever app, that its account history has to list, and not
+    /// as failed: those whose `pay` hasn't returned yet, however long it has been running, and
+    /// those a late `Paid` is kept for.
+    pub(crate) fn owed_by_history(&self, payer: &Payer) -> Vec<String> {
+        let state = self.state();
+        let running = state.running.iter();
+        let running = running.filter(|(_, running)| running.payer == *payer);
+        let late = state.late.iter();
+        let paid = late.filter(|(_, late)| late.payer == *payer && late.paid());
+        let running = running.map(|(attempt, _)| attempt);
+        running
+            .chain(paid.map(|(attempt, _)| attempt))
+            .cloned()
+            .collect()
     }
 
     /// What a late `pay` answered for this attempt, kept until it is recorded.
@@ -239,14 +288,14 @@ impl Flights {
             return None;
         }
         let late = state.late.get(attempt)?;
-        (late.owner.as_ref() == Some(app)).then(|| late.answer.clone())
+        (late.app.as_ref() == Some(app)).then(|| late.answer.clone())
     }
 
     /// The attempts of `app` whose late answer is kept.
     pub(crate) fn late_of(&self, app: &AppId) -> Vec<String> {
         let state = self.state();
         let late = state.late.iter();
-        late.filter(|(_, late)| late.owner.as_ref() == Some(app))
+        late.filter(|(_, late)| late.app.as_ref() == Some(app))
             .map(|(attempt, _)| attempt.clone())
             .collect()
     }
@@ -321,10 +370,14 @@ impl Answering {
             Ok(outcome) => outcome.clone().into_rail().is_ok(),
             Err(error) => running.first && matches!(error, MethodError::NotSubmitted { .. }),
         };
-        let kept = decides && app.is_some();
-        let paid = kept && matches!(answer, Ok(MethodOutcome::Paid { .. }));
-        if kept {
-            let late = Late { owner: app, answer };
+        let mut paid = false;
+        if decides && app.is_some() {
+            let late = Late {
+                app,
+                payer: running.payer,
+                answer,
+            };
+            paid = late.paid();
             state.late.insert(self.attempt.clone(), late);
         }
         drop(state);
@@ -358,9 +411,10 @@ mod tests {
     #[test]
     fn test_flights_own_late_only_for_its_app_and_while_no_pay_runs() {
         let flights = Flights::default();
-        let (mine, other) = ([1; 16], [2; 16]);
+        let (mine, other, payer) = ([1; 16], [2; 16], [3; 32]);
         let late = Late {
-            owner: Some(mine),
+            app: Some(mine),
+            payer,
             answer: Ok(MethodOutcome::Failed),
         };
         flights.state().late.insert("a".into(), late);
@@ -376,6 +430,7 @@ mod tests {
             "a".into(),
             Running {
                 app: Some(mine),
+                payer,
                 stale_at: Instant::now() + Duration::from_secs(60),
                 waiting: None,
                 outside: None,
@@ -394,6 +449,7 @@ mod tests {
             "a".into(),
             Running {
                 app: Some([1; 16]),
+                payer: [3; 32],
                 stale_at: Instant::now(),
                 waiting: None,
                 outside: Some(outside),

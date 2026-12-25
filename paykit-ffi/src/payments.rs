@@ -415,12 +415,27 @@ impl NativeWallet {
         })
         .await
     }
+    /// Read every signed receipt the identity's payment records hold, for a payment made
+    /// without a request too, whose receipt has no `request_hash`. The identity's own apps
+    /// share the records: a receipt stays readable after `payments` has forgotten its payment,
+    /// and in another of the identity's wallets that may read them (Paykit spec 6). Refused as
+    /// `RetryLater` with `records_not_listed` until the records are listed after a restore.
+    pub async fn receipts(&self) -> Result<Vec<Receipt>, WalletError> {
+        self.receipts_of(paykit_sdk::ReceiptsOf::All).await
+    }
     /// Read the seller's signed receipts for the original one-time request.
     pub async fn request_receipts(&self, id: RequestId) -> Result<Vec<Receipt>, WalletError> {
         let request = id.try_into()?;
+        self.receipts_of(paykit_sdk::ReceiptsOf::Request(request))
+            .await
+    }
+}
+
+impl NativeWallet {
+    async fn receipts_of(&self, of: paykit_sdk::ReceiptsOf) -> Result<Vec<Receipt>, WalletError> {
         self.read_wallet(move |app| {
             Box::pin(async move {
-                app.receipts(paykit_sdk::ReceiptsOf::Request(request))
+                app.receipts(of)
                     .await?
                     .into_iter()
                     .map(TryInto::try_into)
