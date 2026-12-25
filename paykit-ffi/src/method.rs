@@ -339,7 +339,10 @@ pub struct MethodProof {
     /// The payload the payment must have been made to, when the payee knows it: the one the
     /// request or the period details gave, or the one this app offered the payer at the
     /// Private Payment List version the proof names, kept until 30 days after that list's
-    /// expiry.
+    /// expiry. Absent where this app knows none, as for some proofs of a request to a required
+    /// app or to any destination, or of a payment without a request: the method then checks
+    /// that the payment went to one of the payee's own endpoints for `endpoint`, earlier ones
+    /// included.
     pub payload: Option<String>,
     /// The amount the payee expects: the request's, or the proof's own for a payment without a
     /// request.
