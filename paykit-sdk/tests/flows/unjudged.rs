@@ -13,6 +13,7 @@ use pubky_dispatch_client::app::{AppError, AppEvent, ParkReason, UserConfirmed};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::error::StoreError;
 use pubky_dispatch_client::store::{client_namespace, StateStore, WriteBatch};
+use pubky_dispatch_client::testing::Fault;
 use serde_json::{json, Value};
 
 use crate::allowance_executor::{first_grant_on, repeat_without_method_history, terms};
@@ -576,6 +577,70 @@ async fn test_unjudged_cancellation_refuses_a_payment_by_hand_that_can_judge_it(
             assert_eq!(view.status, RequestStatus::Cancelled, "{case}");
         }
     }
+}
+
+/// The next batch at alice's Dispatch doesn't reach it. Her client sends it again with the
+/// next one.
+fn next_write_fails(s: &Setup) {
+    s.w.alice.dispatch().fail_next(Fault::Unreachable {
+        path: "/ops".into(),
+        after: 0,
+    });
+}
+
+#[tokio::test]
+async fn test_unjudged_cancellation_whose_write_failed_refuses_every_payment() {
+    // Bob's cancellation is kept, and its write into the request's record doesn't reach the
+    // Dispatch: in a receive before the payment, or in the read the user's payment makes. The
+    // payment sends that write again, and goes by the record it leaves.
+    let in_a_receive = [
+        Pays::RequestUnderAllowance,
+        Pays::RequestByHand,
+        Pays::PeriodByPolicy,
+        Pays::PeriodUnderAllowance,
+        Pays::PeriodByHand,
+    ]
+    .map(|pays| (pays, false));
+    let in_the_payment = [Pays::RequestByHand, Pays::PeriodByHand].map(|pays| (pays, true));
+    let mut not_refused = Vec::new();
+    for (pays, in_the_payment) in in_a_receive.into_iter().chain(in_the_payment) {
+        let case = format!("{pays:?}, in the payment: {in_the_payment}");
+        let mut s = Setup::new().await;
+        let (request, sale) = pays.request(&mut s).await;
+        s.receive().await;
+        s.cancel(&sale).await;
+        let unreached = s.w.alice.dispatch().unreached_bodies().len();
+        if in_the_payment {
+            s.receive_unjudged().await;
+            next_write_fails(&s);
+        } else {
+            next_write_fails(&s);
+            s.receive().await;
+            assert_eq!(s.kept_stops().await, 1, "{case}");
+        }
+        let paid = pays.pay(&mut s, &request).await;
+        let failed = s.w.alice.dispatch().unreached_bodies().len() - unreached;
+        assert_eq!(failed, 1, "{case}");
+        let refused = matches!(&paid, Err(error) if error.refusal() == Some(&Refusal::Cancelled));
+        if !refused || !s.nothing_paid().await {
+            not_refused.push((case, paid));
+        }
+    }
+    assert!(not_refused.is_empty(), "{not_refused:#?}");
+}
+
+#[tokio::test]
+async fn test_unjudged_cancellation_whose_write_failed_refuses_an_acceptance() {
+    let mut s = Setup::new().await;
+    let (request, sale) = s.requested(monthly()).await;
+    s.receive().await;
+    s.cancel(&sale).await;
+    next_write_fails(&s);
+    s.receive().await;
+    assert_eq!(s.kept_stops().await, 1);
+    let accepted = Box::pin(s.wallet.accept_subscription(&request)).await;
+    let error = accepted.map(drop).unwrap_err();
+    assert_eq!(error.refusal(), Some(&Refusal::Cancelled), "{error:?}");
 }
 
 #[tokio::test]

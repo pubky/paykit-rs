@@ -2626,15 +2626,14 @@ impl Paykit {
         request: &RequestRef,
     ) -> Result<(ActivityTarget, ActivityRecord)> {
         let (target, record) = self.read_payer_request(request).await?;
-        // The kept stop refuses whatever this placement does; it is tried again later.
-        if on_heap(|| self.place_kept_cancellation(&target))
-            .await
-            .unwrap_or(false)
-        {
-            let record = self.activity(&target).await?.ok_or(Refusal::NotFound)?;
-            return Ok((target, record));
+        // The kept stop refuses whatever this placement does; it is tried again later. A
+        // placement that failed may have sent an earlier one the client kept, which puts the
+        // cancellation into the record and drops the kept stop: only the record read again
+        // shows it then.
+        match on_heap(|| self.place_kept_cancellation(&target)).await {
+            Ok(false) => Ok((target, record)),
+            Ok(true) | Err(_) => self.read_payer_request(request).await,
         }
-        Ok((target, record))
     }
 
     /// Place the cancellation kept for the request record at `target`, if one stops it, and
