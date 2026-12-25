@@ -1079,7 +1079,8 @@ impl Paykit {
 
     /// Read again the two records the user's `done` of `attempt` on a Billing Period's
     /// `obligation` is conditioned on: its period record and its request record
-    /// ([`Paykit::done_record`]). Returns whether the obligation is a Billing Period's.
+    /// ([`Paykit::done_record`]). Returns false for any other obligation without a
+    /// Dispatch read, so the caller can return the original conflict.
     async fn period_records_read_again(
         &mut self,
         obligation: &[u8; 32],
@@ -1087,7 +1088,7 @@ impl Paykit {
     ) -> Result<bool> {
         let entry = self.journal_entry_on(attempt, obligation).await?;
         let target = self
-            .done_target(obligation, attempt, entry.as_ref())
+            .held_done_target(obligation, attempt, entry.as_ref())
             .await?;
         let Some(record) = self.held_activity(&target).await? else {
             return Ok(false);
@@ -1419,17 +1420,15 @@ impl Paykit {
         Ok(())
     }
 
-    /// The payer's activity record a user's `done` without a proof updates
-    /// ([`Paykit::done_record`]): the record of `obligation`, from the journal entry, the
-    /// attempt of a payment without a request, or the request records this app holds.
+    /// The payer's activity record a user's `done` without a proof updates, found in what this
+    /// app holds: from the journal entry, the attempt of a payment without a request, or the
+    /// request records. Nothing is read at the Dispatch.
     ///
     /// # Errors
     ///
-    /// [`Refusal::RecordHeld`] when no record can be found; [`Refusal::NotNow`] naming the
-    /// scope keys while the record's value is sealed under a key the app doesn't hold yet:
-    /// it opens once the key comes, and is never written over meanwhile.
-    async fn done_target(
-        &mut self,
+    /// [`Refusal::RecordHeld`] when no record can be found.
+    async fn held_done_target(
+        &self,
         obligation: &[u8; 32],
         attempt: &AttemptId,
         entry: Option<&JournalEntry>,
@@ -1453,7 +1452,24 @@ impl Paykit {
         let Some(natural) = natural else {
             return Err(held("no payer record names the obligation"));
         };
-        let target = ActivityTarget::payer(natural);
+        Ok(ActivityTarget::payer(natural))
+    }
+
+    /// The record of [`Paykit::held_done_target`], ready for the write of a user's `done`
+    /// without a proof ([`Paykit::done_record`]): after a provider loss it is read again first.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::RecordHeld`] when no record can be found; [`Refusal::NotNow`] naming the
+    /// scope keys while the record's value is sealed under a key the app doesn't hold yet:
+    /// it opens once the key comes, and is never written over meanwhile.
+    async fn done_target(
+        &mut self,
+        obligation: &[u8; 32],
+        attempt: &AttemptId,
+        entry: Option<&JournalEntry>,
+    ) -> Result<ActivityTarget> {
+        let target = self.held_done_target(obligation, attempt, entry).await?;
         let key = self.activity_key(&target)?;
         // A write of `paid` would end a divergence only this read shows (Paykit spec 6).
         if self.lost_a_provider() {

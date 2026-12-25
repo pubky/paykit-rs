@@ -1134,6 +1134,43 @@ async fn test_unseen_divergence_stops_the_users_done() {
 }
 
 #[tokio::test]
+async fn test_provider_loss_one_time_done_returns_the_record_conflict_without_another_read() {
+    use pubky_dispatch_core::http::ErrorCode;
+
+    let mut after = Box::pin(AfterLoss::one_time()).await;
+    after.w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending { attempt_id, .. } = after.pay(By::User).await.unwrap() else {
+        panic!("in flight");
+    };
+    let obligation = after.wallet.payments().await.unwrap()[0].obligation;
+    after.service.fail_next(Fault::Error {
+        path: "/ops".into(),
+        code: ErrorCode::Conflict,
+        current: serde_json::Value::Null,
+    });
+    let from = after.w.router.log().len();
+    let error = after
+        .wallet
+        .resolve_attempt(
+            &obligation,
+            attempt_id,
+            paykit_sdk::Resolution::Done,
+            UserConfirmed::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::Conflict), "{error:?}");
+    // The request is read before the write for divergence (Paykit spec 6).
+    // Only a Billing Period calls for reading records again after a conflict.
+    let log = after.w.router.log().split_off(from);
+    let reads = log
+        .iter()
+        .filter(|line| line.starts_with("GET") && line.contains("/records/"))
+        .count();
+    assert_eq!(reads, 1, "{log:?}");
+}
+
+#[tokio::test]
 async fn test_unseen_divergence_holds_the_outcome_of_a_payment_made() {
     // The payment was handed off before the upload. Its outcome writes over the record, so it
     // waits for the user, also when another read showed the divergence and it has ended since.
