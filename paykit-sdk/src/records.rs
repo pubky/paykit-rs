@@ -1175,7 +1175,6 @@ mod list_condition_tests {
     fn test_list_condition_names_only_the_write_the_list_was_read_from() {
         let version = RecordVersion::new(1, 2);
         let held = SharedRecord {
-            may_be_deleted: false,
             deleted: false,
             key: [4; 32],
             collection: Collection::PaymentLists.name().into(),

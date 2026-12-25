@@ -519,7 +519,6 @@ mod tests {
         let key = SettlementBucket::record_key(number, &own, &naming).unwrap();
         let seen = SeenMarks::new(number);
         let held = |version| SharedRecord {
-            may_be_deleted: false,
             deleted: false,
             key,
             collection: Collection::Settlements.name().to_owned(),
