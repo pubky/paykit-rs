@@ -868,9 +868,8 @@ pub struct Paykit {
     /// where a call that waits ends each pass early, none keeps the others from their turn
     /// (`Paykit::tend_private_lists`). Held in memory only: what is due is in the store.
     pub(crate) last_list_visited: Option<[u8; 32]>,
-    /// Whether the last pass over the lists left some for a call that waited
-    /// (`Paykit::tend_private_lists`): the host reads on at once for them.
-    pub(crate) lists_left: bool,
+    /// Whether the last read ended well and left more to do now ([`Paykit::reads_on`]).
+    pub(crate) reads_on: bool,
     /// When, in service time, this handle last dropped the list offers it no longer keeps:
     /// once a day is enough, so a receive doesn't read them all (`publish/offers.rs`).
     pub(crate) offers_pruned_at: Option<u64>,
@@ -1001,7 +1000,7 @@ impl Paykit {
             raise_unwritten: false,
             failed_renewals: BTreeMap::new(),
             last_list_visited: None,
-            lists_left: false,
+            reads_on: false,
             offers_pruned_at: None,
             floor_rewrite_due: false,
             floor_seen_unsettled: false,
@@ -1050,6 +1049,14 @@ impl Paykit {
     #[cfg(feature = "test-support")]
     pub fn read_claims_singly(&mut self) {
         self.claims_read_singly = true;
+    }
+
+    /// Take the feed as read to its end, as after a receive that brought nothing. For tests of
+    /// what else holds a repeat, which a receive before it would change.
+    #[cfg(feature = "test-support")]
+    pub fn take_feed_as_read(&mut self) {
+        self.feed_reads = self.feed_reads();
+        self.feed_reads.all_read = true;
     }
 
     /// Move this handle's last unwritten floor raise try `ms` back on its monotonic clock, as
@@ -1943,12 +1950,11 @@ impl Paykit {
     }
 
     /// Whether the last read left more to do now (`report.more` of its summary): the host reads
-    /// on at once instead of waiting for the feed.
+    /// on at once instead of waiting for the feed. Not after a read that failed or stopped: the
+    /// host pauses before the next one.
     #[must_use]
     pub fn reads_on(&self) -> bool {
-        self.last_read
-            .as_ref()
-            .is_some_and(|read| (read.more || self.lists_left) && !read.stopped)
+        self.reads_on
     }
 
     /// What a receive answers for `read`, with the summaries of the reads other calls made.
@@ -2054,6 +2060,7 @@ impl Paykit {
         // Until this read shows the end of the feed, one that fails or is dropped included.
         self.feed_reads.at_end = false;
         self.feed_reads.all_read = false;
+        self.reads_on = false;
         // Taken first, in the poll that set it, so no other read carries it.
         let for_record_edit = std::mem::take(&mut self.read_for_record_edit);
         // A held message's deadline waits for nothing Paykit reads: one too old is given up
@@ -2175,11 +2182,10 @@ impl Paykit {
         // Taken at the generation the read ended at, which may be of a provider loss it
         // followed (Dispatch spec 12.6).
         self.feed_reads = self.feed_reads.at(report.cursor.generation);
+        self.reads_on = report.more && !report.stopped;
         let mut last_read = report.clone();
         last_read.events.clear();
         self.last_read = Some(last_read);
-        // Known once this read's own pass over the lists ends, which it may not reach.
-        self.lists_left = false;
         self.feed_reads.key_awaited = report
             .events
             .iter()
@@ -2543,8 +2549,8 @@ impl Paykit {
         let divergent = on_heap(|| self.newly_paused(&paused_before)).await?;
         // Lists left for a call that waits: the host reads on at once for them, though the feed
         // may be read to its end, which `Paykit::feed_reads` says on its own.
-        self.lists_left = on_heap(|| self.tend_private_lists(Some(&report), calls)).await?;
-        report.more |= self.lists_left;
+        report.more |= on_heap(|| self.tend_private_lists(Some(&report), calls)).await?;
+        self.reads_on = report.more && !report.stopped;
         Ok(ReceiveSummary {
             report,
             applied,

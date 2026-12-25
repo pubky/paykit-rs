@@ -825,7 +825,7 @@ async fn test_host_calls_empty_lookup_is_no_answer_until_the_pay_returns() {
 
     *host.lookup.lock().unwrap() = None;
     end.send(()).unwrap();
-    while rail.flights().running(&attempt.to_text()) {
+    while rail.flights().standing(&attempt.to_text()).running {
         tokio::task::yield_now().await;
     }
     assert_eq!(within(rail.payment(attempt)).await.unwrap(), None);
@@ -856,7 +856,7 @@ async fn test_host_calls_history_without_a_running_pay_is_no_answer() {
     assert_eq!(history().await.unwrap().unwrap().len(), 1);
 
     end.send(()).unwrap();
-    while rail.flights().running(&attempt.to_text()) {
+    while rail.flights().standing(&attempt.to_text()).running {
         tokio::task::yield_now().await;
     }
     *host.history.lock().unwrap() = failed();
@@ -942,10 +942,10 @@ async fn read_beside<T>(
     flights.set_in_flight(&id, false);
     let mut answer = Some(async {
         assert!(answered.send(paid_answer(&id)).is_ok());
-        while flights.running(&id) {
+        while flights.standing(&id).running {
             tokio::task::yield_now().await;
         }
-        assert!(flights.kept_paid(&id));
+        assert!(flights.standing(&id).paid);
     });
     if meanwhile == Meanwhile::IsRecorded {
         answer.take().unwrap().await;
@@ -1021,7 +1021,7 @@ async fn test_host_calls_lookup_older_than_a_refusal_is_no_answer() {
                 tokio::task::yield_now().await;
             }
             refuse.send(()).unwrap();
-            while flights.running(&id) {
+            while flights.standing(&id).running {
                 tokio::task::yield_now().await;
             }
             gate.go.add_permits(1);

@@ -712,8 +712,7 @@ impl Rail for HostRail {
             // The host's lookup answers, never the late answer of its own `pay`: that one is
             // the method's answer to the handoff, given only by `handoff_answer`, and is no
             // word of its history (Paykit spec 7.2).
-            let running = self.flights.running(&attempt);
-            let paid = self.flights.kept_paid(&attempt);
+            let before = self.flights.standing(&attempt);
             let method = self.method.clone();
             let asked = attempt.clone();
             let lookup = async move { method.payment(asked).await };
@@ -727,11 +726,9 @@ impl Rail for HostRail {
             // or leave, before the read is in, and nothing is kept then: a `Paid` kept as the
             // read began counts too, and so does a call that ended since, whatever it answered:
             // a refusal kept meanwhile is newer than the read as well.
-            if matches!(listed, None | Some(MethodOutcome::Failed))
-                && (paid
-                    || self.flights.kept_paid(&attempt)
-                    || (running && !self.flights.running(&attempt)))
-            {
+            let after = self.flights.standing(&attempt);
+            let answered = before.paid || after.paid || (before.running && !after.running);
+            if answered && matches!(listed, None | Some(MethodOutcome::Failed)) {
                 return Err(RailError::Unavailable(
                     "the host's pay answered while its history was read".into(),
                 ));
@@ -740,7 +737,7 @@ impl Rail for HostRail {
                 // A call that hasn't returned may have been frozen with the app before the host
                 // saved the attempt, and may still submit it: an empty lookup is no word that
                 // the payment was never made.
-                if running || self.flights.running(&attempt) {
+                if after.running {
                     return Err(RailError::Unavailable(
                         "the host's pay for this attempt hasn't returned, and its lookup \
                          doesn't know the attempt"
