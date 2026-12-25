@@ -18,7 +18,7 @@ mod pending;
 pub use paid_periods::{PaidPeriods, PaidRange, MAX_PAID_RANGES};
 pub use pending::PendingAllowanceRecord;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use pubky_dispatch_core::enc::{b64, pubky_id, unb64, zbase32_encode};
 use pubky_dispatch_core::ident::NamingKey;
@@ -142,30 +142,31 @@ impl PartialEq for Origin {
 
 impl Eq for Origin {}
 
-/// The origins of the elements of one value as read, by JSON pointer.
+/// The origins of the elements of one value as read, by JSON pointer. A value may hold any number
+/// of elements, so each is found without a scan of the others.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Origins(Vec<(String, Place)>);
+pub(crate) struct Origins {
+    places: BTreeMap<String, Place>,
+    /// How many elements of each kind were read.
+    counts: BTreeMap<&'static str, u32>,
+}
 
 impl Origins {
     /// The origin of the element read at `pointer`.
     pub(crate) fn at(&self, pointer: &str) -> Origin {
-        Origin(
-            self.0
-                .iter()
-                .find(|(p, _)| p == pointer)
-                .map(|(_, place)| *place),
-        )
+        Origin(self.places.get(pointer).copied())
     }
 
     /// The place of the next element of `kind` read, after those already read.
     fn next(&mut self, read: [u8; 32], kind: &'static str, pointer: &str) -> Place {
-        let before = self.0.iter().filter(|(_, p)| p.kind == kind).count();
+        let count = self.counts.entry(kind).or_default();
         let place = Place {
             read,
             kind,
-            index: u32::try_from(before).unwrap_or(u32::MAX),
+            index: *count,
         };
-        self.0.push((pointer.to_owned(), place));
+        *count = count.saturating_add(1);
+        self.places.insert(pointer.to_owned(), place);
         place
     }
 }
@@ -183,7 +184,7 @@ struct HeldMembers {
 }
 
 /// How an object is found by itself.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Anchor {
     /// By its shape's name and its identity.
     Identity(&'static str, Value),
@@ -191,6 +192,19 @@ enum Anchor {
     Origin(&'static str, u32),
     /// An element without an origin, built in code: nothing of what was read goes into it.
     New,
+}
+
+/// Where an object sits: what it is found by, and the path from there.
+type Sits<'a> = (Option<&'a Anchor>, &'a [&'static str]);
+
+/// What a writer puts back into a value, each found without a scan of the others.
+struct PutBack<'a> {
+    /// The read the members come from.
+    read: Option<[u8; 32]>,
+    /// The members of each object.
+    members: HashMap<Sits<'a>, &'a Map<String, Value>>,
+    /// The origin of each carried element written, by its JSON pointer.
+    origins: BTreeMap<&'a str, Origin>,
 }
 
 /// The members a writer knows in one object of a shared record value (Paykit wire 5).
@@ -296,7 +310,7 @@ impl UnknownMembers {
             let map: Map<String, Value> = serde_json::from_slice(bytes)
                 .map_err(|_| Error::Invalid("Paykit wire 5: the record doesn't read".into()))?;
             let (members, origins) = Self::read(&map, shape);
-            if !origins.0.is_empty() {
+            if !origins.places.is_empty() {
                 return invalid("Paykit wire 5: carried origins cannot be merged by identity");
             }
             Ok(members)
@@ -343,12 +357,25 @@ impl UnknownMembers {
         let Value::Object(map) = &mut value else {
             return Err(cant());
         };
-        if !self.apply(map, shape, None, Vec::new(), "", origins) {
+        let mut members = HashMap::new();
+        for held in &self.held {
+            let at = (held.anchor.as_ref(), held.path.as_slice());
+            members.entry(at).or_insert(&held.members);
+        }
+        let put_back = PutBack {
+            read: self.read,
+            members,
+            origins: origins.iter().map(|(at, of)| (at.as_str(), *of)).collect(),
+        };
+        if !put_back.apply(map, shape, None, Vec::new(), "") {
             return Ok(json);
         }
         serde_json::to_vec(&value).map_err(|_| cant())
     }
+}
 
+impl PutBack<'_> {
+    /// Put the members of `obj` and of what it holds back. Returns whether there were any.
     fn apply(
         &self,
         obj: &mut Map<String, Value>,
@@ -356,15 +383,11 @@ impl UnknownMembers {
         anchor: Option<Anchor>,
         path: Vec<&'static str>,
         pointer: &str,
-        origins: &[(String, Origin)],
     ) -> bool {
         let (anchor, path) = if shape.carried {
             // Only an element of the read this record holds takes members back.
-            let place = origins
-                .iter()
-                .find(|(p, _)| p == pointer)
-                .and_then(|(_, o)| o.0)
-                .filter(|place| Some(place.read) == self.read);
+            let place = self.origins.get(pointer).and_then(|origin| origin.0);
+            let place = place.filter(|place| Some(place.read) == self.read);
             (
                 Some(place.map_or(Anchor::New, |p| Anchor::Origin(p.kind, p.index))),
                 Vec::new(),
@@ -376,12 +399,8 @@ impl UnknownMembers {
             }
         };
         let mut inserted = false;
-        if let Some(held) = self
-            .held
-            .iter()
-            .find(|h| h.anchor == anchor && h.path == path)
-        {
-            for (name, value) in &held.members {
+        if let Some(members) = self.members.get(&(anchor.as_ref(), path.as_slice())) {
+            for (name, value) in *members {
                 obj.entry(name.clone()).or_insert_with(|| {
                     inserted = true;
                     value.clone()
@@ -394,14 +413,13 @@ impl UnknownMembers {
             let at = format!("{pointer}/{name}");
             match (member, obj.get_mut(*name)) {
                 (Member::Object(s), Some(Value::Object(child))) => {
-                    inserted |= self.apply(child, s, anchor.clone(), below, &at, origins);
+                    inserted |= self.apply(child, s, anchor.clone(), below, &at);
                 }
                 (Member::Array(s), Some(Value::Array(items))) if s.found_alone() => {
                     for (i, item) in items.iter_mut().enumerate() {
                         if let Value::Object(child) = item {
                             let at = format!("{at}/{i}");
-                            inserted |=
-                                self.apply(child, s, anchor.clone(), below.clone(), &at, origins);
+                            inserted |= self.apply(child, s, anchor.clone(), below.clone(), &at);
                         }
                     }
                 }
@@ -1572,7 +1590,10 @@ impl ActivityRecord {
                 .map(|text| SettlementId::parse(text).map(RecordedSettlement::Named))
                 .transpose()?,
         };
+        // Checked before anything is collected of its ranges.
+        let mut paid_periods = PaidPeriods::read(&obj)?;
         let (unknown, origins) = UnknownMembers::read(&map, &ACTIVITY_SHAPE);
+        paid_periods.set_origins(&origins);
         let record = Self {
             side,
             counterparty,
@@ -1597,7 +1618,7 @@ impl ActivityRecord {
                 .map(AllowanceId::parse)
                 .transpose()?,
             attempted_periods: read_attempted_periods(&obj)?,
-            paid_periods: PaidPeriods::read(&obj, &origins)?,
+            paid_periods,
             earlier_details,
             reassociations: read_reassociations(&obj)?,
             manual_only,

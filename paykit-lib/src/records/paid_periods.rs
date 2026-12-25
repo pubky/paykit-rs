@@ -37,16 +37,15 @@ pub struct PaidRange {
 pub struct PaidPeriods(Vec<PaidRange>);
 
 impl PaidPeriods {
-    /// Read the member, each range with its origin of `origins`; none where it is absent.
-    pub(super) fn read(obj: &Obj<'_>, origins: &Origins) -> Result<Self> {
+    /// Read the member; none where it is absent.
+    pub(super) fn read(obj: &Obj<'_>) -> Result<Self> {
         let mut ranges = Vec::new();
-        let items = obj.opt_arr("paid_periods")?.into_iter().flatten();
-        for (i, item) in items.enumerate() {
+        for item in obj.opt_arr("paid_periods")?.into_iter().flatten() {
             let range = Obj::of(item, ACTIVITY, "paid_periods")?;
             ranges.push(PaidRange {
                 first: range.req_int("first")?,
                 last: range.req_int("last")?,
-                origin: origins.at(&pointer(i)),
+                origin: Origin::default(),
             });
         }
         ensure(
@@ -57,6 +56,13 @@ impl PaidPeriods {
             "Paykit wire 5.3: paid_periods is ascending, each range from its first to its last",
         )?;
         Ok(Self(ranges))
+    }
+
+    /// Give each range its origin of `origins`, those of the value the ranges were just read from.
+    pub(super) fn set_origins(&mut self, origins: &Origins) {
+        for (i, range) in self.0.iter_mut().enumerate() {
+            range.origin = origins.at(&pointer(i));
+        }
     }
 
     /// The origin of each range, by where the record writes it.
@@ -78,9 +84,8 @@ impl PaidPeriods {
     /// Whether the Billing Period starting at `start`, in Unix seconds, is noted. It was paid
     /// then: no app pays it, and no payee app credits it again (Paykit spec 6.1).
     pub fn notes(&self, start: u64) -> bool {
-        self.0
-            .iter()
-            .any(|range| range.first <= start && start <= range.last)
+        let at = self.0.partition_point(|range| range.last < start);
+        self.0.get(at).is_some_and(|range| range.first <= start)
     }
 
     /// Note the Billing Period of `recurrence` starting at `start`, in Unix seconds. Periods that
@@ -127,9 +132,9 @@ impl PaidPeriods {
     /// (Paykit wire 5.3 "Paid periods").
     pub(super) fn keeps(&self, seen: &Self) -> bool {
         seen.0.iter().all(|seen| {
-            self.0
-                .iter()
-                .any(|range| range.first <= seen.first && seen.last <= range.last)
+            let at = self.0.partition_point(|range| range.last < seen.last);
+            let range = self.0.get(at);
+            range.is_some_and(|range| range.first <= seen.first)
         })
     }
 }
@@ -141,6 +146,7 @@ fn pointer(i: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{UnknownMembers, ACTIVITY_SHAPE};
     use super::*;
     use crate::periods::{AnchoredRule, Unit};
     use serde_json::{json, Map, Value};
@@ -168,7 +174,7 @@ mod tests {
     }
 
     fn read_member(record: &Map<String, Value>) -> Result<PaidPeriods> {
-        PaidPeriods::read(&Obj::new(record, ACTIVITY), &Origins::default())
+        PaidPeriods::read(&Obj::new(record, ACTIVITY))
     }
 
     #[test]
@@ -288,6 +294,34 @@ mod tests {
         ] {
             assert!(read(refused.clone()).is_err(), "{refused}");
         }
+    }
+
+    /// A reader takes any number of ranges (Paykit wire 5.3), so what a record costs to read and
+    /// to write again grows with its size alone: compared each with each, these take minutes.
+    #[test]
+    fn test_paid_periods_many_ranges_keep_their_members_without_comparing_all() {
+        const RANGES: u64 = 100_000;
+        let ranges = (0..RANGES).map(|k| json!({ "first": 2 * k, "last": 2 * k, "note": k }));
+        let read = json!({ "paid_periods": ranges.collect::<Vec<_>>() });
+        let record = read.as_object().unwrap();
+        let mut noted = read_member(record).unwrap();
+        let (unknown, origins) = UnknownMembers::read(record, &ACTIVITY_SHAPE);
+        noted.set_origins(&origins);
+        assert!(
+            noted.keeps(&noted)
+                && !noted.keeps(&PaidPeriods(vec![PaidRange {
+                    first: 0,
+                    last: 2,
+                    origin: Origin::default(),
+                }]))
+        );
+        // Without the first, each of the others keeps its own.
+        noted.0.remove(0);
+        let written = serde_json::to_vec(&json!({ "paid_periods": noted })).unwrap();
+        let written = unknown.write_into(written, &ACTIVITY_SHAPE, &noted.origins());
+        let written: Value = serde_json::from_slice(&written.unwrap()).unwrap();
+        let ranges = read["paid_periods"].as_array().unwrap();
+        assert!(written["paid_periods"].as_array().unwrap()[..] == ranges[1..]);
     }
 
     #[test]
