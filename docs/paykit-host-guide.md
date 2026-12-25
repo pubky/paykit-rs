@@ -1409,6 +1409,8 @@ When the user's own Dispatch doesn't answer, the first call that writes is saved
 
 The wallet bindings send what was saved by themselves, in order, while no other call waits. They go on until all of it went or one can't go now, which the next `receive` tries again. A Rust host does the same: after each call, and while `Paykit::kept_to_send` is true, it calls `Paykit::send_kept`. It can drop that future when another call comes.
 
+The Dispatch can still refuse a saved write once it answers, such as a request for a full limit. A later `receive` then reports `DeliveryEvent::BatchRefused` (`AppEvent::BatchRefused` in Rust) with the `batch_id` that `Kept` named: nothing of it was recorded or sent, so show the send as failed. The wallet records an answer to a received request, or the end of an Allowance, again by itself when a full limit refused it, once there is room.
+
 A message that a call sends goes at once, however many contacts are being asked at that moment. The messages of a `flush` share a limited number of requests at the same time, so one of them can wait while many contacts don't answer.
 
 A received message is checked against its sender's `identity.json`, and the wallet looks a sender up again when its copy is more than 10 minutes old. That goes the same way: `receive` waits for no contact, and brings the messages of all others. Its report counts the contacts being looked up in `sendersAwaited`. The host does nothing for it: once a message can be processed, `feedWait` ends as `Ready`, and the next `receive` brings it. An app that a push woke only for a moment, and whose report counts some, calls `flush`, then `receive` once more. A message of a contact that can't be reached waits, and each `receive` has the contact looked up again.
