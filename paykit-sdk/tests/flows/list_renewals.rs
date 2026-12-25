@@ -846,6 +846,60 @@ async fn test_list_upkeep_goes_on_after_the_counterparty_a_call_ended_it_at() {
     }
 }
 
+/// Lists that can't be brought keep no renewal from its turn while calls wait all the time,
+/// wherever they come in the order.
+#[tokio::test]
+async fn test_list_renewals_go_on_beside_lists_that_fail_while_calls_wait() {
+    for failing in [[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]] {
+        let w = World::new();
+        let storage = store();
+        let scopes = AppScopes::new().request().build().unwrap();
+        let config = PaykitConfig::default();
+        let mut shop = w
+            .join_with(&w.bob, "shop", scopes, config, storage.clone())
+            .await;
+        let mut contacts = Vec::new();
+        for n in 0..4 {
+            contacts.push(contact(&w, &mut shop, &format!("contact{n}")).await);
+        }
+        contacts.sort_unstable();
+        for to in &contacts {
+            shop.publish_list_to(*to, offered("lno1offer"))
+                .await
+                .unwrap();
+        }
+        let lists: Vec<_> = contacts
+            .iter()
+            .map(|to| shop.app().record_key(&target(&shop, to, 1)).unwrap())
+            .collect();
+        let app_id = shop.app_id();
+        drop(shop);
+        let records = Arc::new(UnreachableRecords {
+            inner: Arc::clone(&w.router),
+            keys: Mutex::default(),
+        });
+        let mut shop = w
+            .load_with_transport(&w.bob, storage, app_id, records.clone())
+            .await;
+        shop.receive(None).await.unwrap();
+        records.set(&failing.map(|n| lists[n]));
+        for n in failing {
+            let chosen = shop
+                .publish_list_to(contacts[n], offered("lno1other"))
+                .await;
+            assert!(chosen.is_err());
+        }
+        w.clock.advance_ms(HALF_LIFETIME_MS + 1);
+        for _ in 0..4 {
+            assert!(receive_while_called(&mut shop).await);
+        }
+        for (n, key) in lists.iter().enumerate() {
+            let writes = if failing.contains(&n) { 1 } else { 2 };
+            assert_eq!(w.record_writes(&w.bob, key), writes, "{failing:?}: {n}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_list_upkeep_a_call_ended_holds_no_automatic_payment() {
     let w = World::new();
