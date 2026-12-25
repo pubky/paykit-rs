@@ -30,9 +30,8 @@ use paykit_lib::{
     AttemptId, Body, Label, PaymentAmount, PaymentEndpointIdentifier, PaymentReference,
 };
 use pubky_dispatch_client::app::{
-    claim_conflict, AppError, Delivery, FeedPosition, Initiator, KeptBatchDrop, KeptBatchStatus,
-    KeptReason, OpBatch, OutgoingMessage, RecordContent, RecordRead, SignedMessage,
-    UndeliverableReason,
+    claim_conflict, AppError, Delivery, FeedPosition, KeptBatchDrop, KeptBatchStatus, KeptReason,
+    OpBatch, OutgoingMessage, RecordContent, RecordRead, SignedMessage, UndeliverableReason,
 };
 use pubky_dispatch_client::error::{ClientError, StoreError};
 use pubky_dispatch_core::claims::{ClaimStatus, Outcome};
@@ -3685,16 +3684,10 @@ impl Paykit {
             }
         }
         // The record of a recurring request that may have been moved puts each of its periods in
-        // doubt ([`Paykit::record_may_be_moved`]); an old one-time request opened again over the
+        // doubt ([`Paykit::record_shown_as_moved`]); an old one-time request opened again over the
         // place of one is itself in doubt (Paykit spec 6.1, "Not here").
         let may_be_moved = self
-            .record_may_be_moved(
-                stored,
-                None,
-                held,
-                Some(record.manual_only),
-                Initiator::User,
-            )
+            .record_shown_as_moved(stored, None, held, Some(record.manual_only))
             .await?;
         for period in periods.iter_mut().filter(|period| !period.paid) {
             let named = period.billing_period;
@@ -3721,13 +3714,7 @@ impl Paykit {
                 let marked = own.map(|own| own.manual_only);
                 period.may_be_paid = may_be_moved
                     || self
-                        .record_may_be_moved(
-                            stored,
-                            Some(named),
-                            held.as_ref(),
-                            marked,
-                            Initiator::User,
-                        )
+                        .record_shown_as_moved(stored, Some(named), held.as_ref(), marked)
                         .await?;
             }
         }

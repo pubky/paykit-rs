@@ -498,6 +498,35 @@ impl Paykit {
         Ok(absent.doubtful(by, kept))
     }
 
+    /// [`Paykit::record_may_be_moved`] by hand, as a view shows it: as of what the app has read.
+    /// While it knows no history record, none of the side's records moved as far as that goes. A
+    /// payment first reads that record again where it may be behind
+    /// ([`Paykit::record_moved_for_payment`]), as it always is for a record this app has just
+    /// opened. A delete it read still counts, and so does a provider loss, which the history record
+    /// may have gone with.
+    pub(crate) async fn record_shown_as_moved(
+        &self,
+        request: &StoredMessage,
+        period: Option<PeriodRef>,
+        held: Option<&SharedRecord>,
+        manual_only: Option<bool>,
+    ) -> Result<bool> {
+        let by = Initiator::User;
+        let moved = self.record_may_be_moved(request, period, held, manual_only, by);
+        if !moved.await? {
+            return Ok(false);
+        }
+        if held.is_some_and(read_deleted)
+            || self.lost_a_provider()
+            || self.side_unlisted(RecordSide::Payer).await?
+        {
+            return Ok(true);
+        }
+        let history = history_target(&self.identity(), Collection::PayerHistory, None);
+        let history = self.app.record_key(&history)?;
+        Ok(self.app.shared_record(&history).await?.is_some())
+    }
+
     /// [`Paykit::record_may_be_moved`] for a payment about to be made or a step of it, once the
     /// history record is read again where that may tell ([`Paykit::read_history_again`]).
     pub(crate) async fn record_moved_for_payment(
