@@ -412,8 +412,9 @@ mod tests {
         let mut actual = issue(9, false);
         actual.publisher = publisher.cert.app_id();
         let reservation = ListReservation {
-            answer: Default::default(),
-            missing: None,
+            answers: Vec::new(),
+            word: None,
+            paid: false,
             expires: 1000,
             publisher: actual.publisher,
             predecessors: Payable::Unknown,
