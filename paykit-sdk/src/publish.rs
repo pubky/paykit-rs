@@ -1266,8 +1266,10 @@ impl Paykit {
     /// due costs no store call of its own.
     ///
     /// A call that waits in `calls` goes before the next counterparty, once a visit asked the
-    /// own Dispatch: the others stay due, as the store shows them, and the next pass goes on
-    /// after the last one visited. Returns whether it left some so.
+    /// own Dispatch and one renewal due among those visited was tried: the others stay due, as
+    /// the store shows them, and the next pass goes on after the last one visited. So lists that
+    /// can't be brought now keep no renewal from its turn, however many calls keep coming.
+    /// Returns whether it left some so.
     pub(crate) async fn tend_private_lists(
         &mut self,
         report: Option<&ReceiveReport>,
@@ -1323,10 +1325,7 @@ impl Paykit {
                 Ok(Visit::Asked) | Err(_) => asked = true,
             }
         }
-        left |= asked && !renewals.is_empty() && call_waits(calls);
-        if !left {
-            left = self.renew_lists(renewals, report, calls).await?;
-        }
+        left |= self.renew_lists(renewals, report, calls).await?;
         self.prune_list_offers().await?;
         self.prune_list_notices().await?;
         Ok(left)
@@ -1340,8 +1339,8 @@ impl Paykit {
     /// aren't (Paykit spec 8.4, "Blocked counterparties"). Neither does one that another copy
     /// of the app sent a list or withdrawal in a later generation.
     ///
-    /// A call that waits in `calls` goes before the next renewal. Returns whether it left some
-    /// so.
+    /// A call that waits in `calls` goes before the next renewal, once one was tried. Returns
+    /// whether it left some so.
     async fn renew_lists(
         &mut self,
         mut due: Vec<DueRenewal>,

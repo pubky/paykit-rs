@@ -872,6 +872,9 @@ pub struct Paykit {
     /// where a call that waits ends each pass early, none keeps the others from their turn
     /// (`Paykit::tend_private_lists`). Held in memory only: what is due is in the store.
     pub(crate) last_list_visited: Option<[u8; 32]>,
+    /// Whether the last pass over the lists left some for a call that waited
+    /// (`Paykit::tend_private_lists`): the host reads on at once for them.
+    pub(crate) lists_left: bool,
     /// When, in service time, this handle last dropped the list offers it no longer keeps:
     /// once a day is enough, so a receive doesn't read them all (`publish/offers.rs`).
     pub(crate) offers_pruned_at: Option<u64>,
@@ -1009,6 +1012,7 @@ impl Paykit {
             raise_unwritten: false,
             failed_renewals: BTreeMap::new(),
             last_list_visited: None,
+            lists_left: false,
             offers_pruned_at: None,
             floor_rewrite_due: false,
             floor_seen_unsettled: false,
@@ -1944,8 +1948,8 @@ impl Paykit {
     /// ([`App::receive_until_called`]).
     ///
     /// The call also goes between two counterparties whose Private Payment Lists the receive
-    /// publishes, answers or renews at its end: it brings one its list at least, and the others
-    /// stay due (Paykit spec 8.4).
+    /// publishes, answers or renews at its end. Before it, the read tries one list that is owed
+    /// and one renewal, where they are due; the others stay due (Paykit spec 8.4).
     ///
     /// The report of a receive that ended so says `more`, and the host reads on at once, after
     /// the calls that waited. Until a read got to the end of the feed, no automatic payment goes
@@ -1966,7 +1970,7 @@ impl Paykit {
     pub fn reads_on(&self) -> bool {
         self.last_read
             .as_ref()
-            .is_some_and(|read| read.more && !read.stopped)
+            .is_some_and(|read| (read.more || self.lists_left) && !read.stopped)
     }
 
     /// What a receive answers for `read`, with the summaries of the reads other calls made.
@@ -2579,12 +2583,8 @@ impl Paykit {
         let divergent = on_heap(|| self.newly_paused(&paused_before)).await?;
         // Lists left for a call that waits: the host reads on at once for them, though the feed
         // may be read to its end, which `Paykit::feed_reads` says on its own.
-        if on_heap(|| self.tend_private_lists(Some(&report), calls)).await? {
-            report.more = true;
-            if let Some(last) = self.last_read.as_mut() {
-                last.more = true;
-            }
-        }
+        self.lists_left = on_heap(|| self.tend_private_lists(Some(&report), calls)).await?;
+        report.more |= self.lists_left;
         Ok(ReceiveSummary {
             report,
             applied,
