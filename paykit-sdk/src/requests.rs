@@ -3389,7 +3389,10 @@ impl Paykit {
         let mut left_out = 0;
         for held in self.app.records_of(collection.name()).await? {
             match self.bind_held(&held, ActivitySide::Payer, None) {
-                Some(record) => bound.push((held, record)),
+                Some(record) => {
+                    let record = self.with_files(&held.key, record);
+                    bound.push((held, record));
+                }
                 // A record that doesn't open or bind isn't acted on (Paykit wire 5.3).
                 None => left_out += 1,
             }
@@ -3456,6 +3459,7 @@ impl Paykit {
                 .find(|view| view.request == *request)
                 .ok_or_else(|| Refusal::NotFound.into());
         };
+        let record = self.with_files(&key, record);
         // Only a recurring request has Billing Periods (Paykit wire 4.4): a one-time request is
         // shown without reading the payer's other records. A period record's key is a hash of
         // its request and start, so a recurring request's are found only among all of them.
