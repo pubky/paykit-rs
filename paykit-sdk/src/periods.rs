@@ -1596,7 +1596,10 @@ impl Paykit {
         // (Paykit spec 7.2 step 1), judged once, as for a one-time request.
         let late = self.payment_deadline_passed(body.period_payment_deadline(&period)?, self.now());
         if automatic {
-            if let Some(refusal) = self.unjudged_message(&request.payee).await? {
+            if let Some(refusal) = self
+                .unjudged_message(&request.payee, Initiator::Automatic)
+                .await?
+            {
                 return Err(refusal.into());
             }
             for key in [record_key, period_record_key] {

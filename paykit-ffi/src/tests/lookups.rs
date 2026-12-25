@@ -40,6 +40,7 @@ use tokio::{
 
 mod resume;
 mod silent;
+mod waiting;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 

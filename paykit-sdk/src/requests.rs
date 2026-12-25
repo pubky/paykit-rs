@@ -30,8 +30,8 @@ use paykit_lib::{
     AttemptId, Body, Label, PaymentAmount, PaymentEndpointIdentifier, PaymentReference,
 };
 use pubky_dispatch_client::app::{
-    claim_conflict, AppError, Delivery, FeedPosition, KeptBatchStatus, KeptReason, OpBatch,
-    OutgoingMessage, RecordContent, RecordRead, UndeliverableReason,
+    claim_conflict, AppError, Delivery, FeedPosition, Initiator, KeptBatchStatus, KeptReason,
+    OpBatch, OutgoingMessage, RecordContent, RecordRead, UndeliverableReason,
 };
 use pubky_dispatch_client::error::{ClientError, StoreError};
 use pubky_dispatch_core::claims::{ClaimStatus, Outcome};
@@ -3910,7 +3910,10 @@ impl Paykit {
             }
             // An acceptance under an Allowance waits as a payment under it does (Paykit spec
             // 8.2). Only a receive changes the answer, and none runs before the batch.
-            if let Some(refusal) = self.unjudged_message(&request.payee).await? {
+            if let Some(refusal) = self
+                .unjudged_message(&request.payee, Initiator::Automatic)
+                .await?
+            {
                 return Err(refusal.into());
             }
             let conditions = self.app.record_condition(&request_key).await?;

@@ -3274,7 +3274,10 @@ impl Paykit {
             if matches!(floor, crate::floor::SharedFloor::Rewrite(_)) {
                 return Err(AutomaticHold::Floor(floor).refusal().into());
             }
-            if let Some(refusal) = self.unjudged_message(&request.payee).await? {
+            if let Some(refusal) = self
+                .unjudged_message(&request.payee, Initiator::Automatic)
+                .await?
+            {
                 return Err(refusal.into());
             }
         }
@@ -7631,11 +7634,7 @@ impl Paykit {
     /// the attempt `unknown` is answered `failed` by its owner, as nothing was handed off.
     pub(crate) async fn end_wait(&mut self, mut entry: JournalEntry) -> Result<PayOutcome> {
         let attempt_id = entry.attempt()?;
-        let by = if entry.user_started {
-            Initiator::User
-        } else {
-            Initiator::Automatic
-        };
+        let by = entry.started_by();
         self.app
             .may_attempt(by == Initiator::Automatic)
             .map_err(may_not_attempt)?;
@@ -10933,7 +10932,11 @@ impl Paykit {
         }
         // A repeat is an automatic payment, whoever started the attempt: none while a message
         // of the payee waits to be judged (Paykit spec 8.1, "Messages not judged yet").
-        if self.unjudged_message(&entry.payee).await?.is_some() {
+        if self
+            .unjudged_message(&entry.payee, entry.started_by())
+            .await?
+            .is_some()
+        {
             return Ok(true);
         }
         // A repeat is an automatic payment: none while its request record or its list's
@@ -11639,20 +11642,30 @@ impl Paykit {
     /// this app has judged it (Paykit spec 8.1, "Messages not judged yet"; 8.2): on its feed, for
     /// whatever reason; stored because its sender couldn't be checked, or not readable; or their
     /// cancellation or `allowance_end`, stored for whatever reason before this app keeps its
-    /// stop ([`Paykit::stores_unkept_stop`]). `None` when none waits. What the user starts never
-    /// asks.
+    /// stop ([`Paykit::stores_unkept_stop`]). What the user starts never asks.
+    ///
+    /// A first handoff or a plan `by` the app also waits, whoever its payee, until a read of
+    /// this load got to the end of the feed: a read that failed, stopped or left more may have
+    /// left a stop there, and nothing tells whose. The repeat of a payment the user started
+    /// doesn't wait for that.
     ///
     /// Answered from this app's own state, asking no service. The refusal is temporary: it ends
     /// once the message is judged or no longer stored. A sender not verified yet may be named
     /// falsely, which delays what is automatic to the payee until then, and does no more.
-    pub(crate) async fn unjudged_message(&mut self, payee: &[u8; 32]) -> Result<Option<Refusal>> {
-        let waits =
-            self.app.has_undecided_from(payee).await? || self.stores_unkept_stop(payee).await?;
-        Ok(
-            waits.then_some(Refusal::NotNow(crate::NotNowReason::ReadAgain(
-                "Paykit spec 8.1: a message from the payee waits to be judged",
-            ))),
-        )
+    pub(crate) async fn unjudged_message(
+        &mut self,
+        payee: &[u8; 32],
+        by: Initiator,
+    ) -> Result<Option<Refusal>> {
+        let why =
+            if self.app.has_undecided_from(payee).await? || self.stores_unkept_stop(payee).await? {
+                "Paykit spec 8.1: a message from the payee waits to be judged"
+            } else if by == Initiator::Automatic && !self.feed_reads().all_read {
+                "Paykit spec 8.1: the feed isn't read to its end, and a cancellation may wait there"
+            } else {
+                return Ok(None);
+            };
+        Ok(Some(Refusal::NotNow(crate::NotNowReason::ReadAgain(why))))
     }
 
     /// Whether `entry` is held from an automatic handoff, a first handoff or a repeat, as
@@ -11706,7 +11719,10 @@ impl Paykit {
         crossing_payee: Option<[u8; 32]>,
     ) -> Result<bool> {
         if self.counted_by_a_resume(entry).await?
-            || self.unjudged_message(&entry.payee).await?.is_some()
+            || self
+                .unjudged_message(&entry.payee, entry.started_by())
+                .await?
+                .is_some()
         {
             return Ok(true);
         }

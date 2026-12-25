@@ -78,7 +78,9 @@ pub struct WalletReceiveReport {
     pub sequence: u64,
     /// Whether processing stopped at an input that still needs attention.
     pub stopped: bool,
-    /// Whether more feed or inventory work remains.
+    /// Whether more feed or inventory work remains, also where the receive ended for a call that
+    /// waited: receive again at once. Until a receive says neither this nor `stopped`, no
+    /// automatic payment goes out (`read_again`), since a cancellation may still lie unread.
     pub more: bool,
     /// The authenticated status of the restored cursor, when being reconciled.
     pub held_cursor: Option<CursorStatus>,
@@ -127,8 +129,9 @@ pub struct WalletReceiveReport {
 /// What a wait for the feed ended in (`FeedWait::wait`).
 #[derive(Clone, Copy, uniffi::Enum)]
 pub enum FeedWake {
-    /// The feed shows something past the position waited from, or a message whose sender was
-    /// looked up can be processed now: the host calls `App::receive` with no wait.
+    /// The last receive said `more`, the feed shows something past the position waited from, or
+    /// a message whose sender was looked up can be processed now: the host calls `App::receive`
+    /// with no wait.
     Ready,
     /// The wait passed with nothing to show: the host takes a fresh handle and waits again.
     Quiet,
@@ -155,9 +158,13 @@ impl NativeWallet {
     /// `app_removed`, as `receive` does: the host ends its feed loop.
     /// [`NativeWallet::leave_dispatch`] ends it with [`WalletError::Closed`].
     pub async fn feed_wait(&self, seconds: u32) -> Result<FeedWake, WalletError> {
-        let wait = self
-            .with_wallet(move |app| Box::pin(async move { Ok(app.app().feed_wait(seconds)) }))
-            .await?;
+        let wait = self.with_wallet(move |app| {
+            Box::pin(async move { Ok((app.app().feed_wait(seconds), app.reads_on())) })
+        });
+        let (wait, reads_on) = wait.await?;
+        if reads_on {
+            return Ok(FeedWake::Ready);
+        }
         let pace = self.pace.clone();
         // A host that stops waiting (a cancelled Kotlin coroutine) ends the long poll and the
         // pause, so a restarted feed loop never holds two reads at once. A cancelled Swift task
@@ -198,12 +205,17 @@ impl NativeWallet {
         self.pace.lock().await.after_failed_read().as_millis() as u64
     }
     /// Process one bounded receive. Persist the handled effects before acknowledging their prefix.
+    /// While another call of this wallet waits, it ends after the message in hand, so that call
+    /// waits for one message and not for all that came while the wallet was away. The report then
+    /// says `more`, and the next `receive` goes on from there: nothing is lost, reordered or
+    /// handled twice, and each one handles at least one message more.
+    ///
     /// It waits for no contact's Homeserver: a message whose sender has to be looked up first
     /// comes with a later receive (`WalletReceiveReport::senders_awaited`).
     pub async fn receive(&self) -> Result<WalletReceiveReport, WalletError> {
-        self.with_wallet(move |app| {
+        self.read_feed(|app, calls| {
             Box::pin(async move {
-                let s = app.receive(None).await?;
+                let s = app.receive_until_called(&calls).await?;
                 Ok(receive_report(s, |e| event(app, e)))
             })
         })

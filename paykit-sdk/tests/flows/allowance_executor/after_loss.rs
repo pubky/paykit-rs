@@ -1003,6 +1003,8 @@ async fn test_allowance_after_loss_second_copy_is_refused() {
     let copied = copy_of(&installed, app_id);
     let mut first = load(&w, installed, app_id).await;
     let mut second = load(&w, copied, app_id).await;
+    // An automatic payment waits for a read of this load (Paykit spec 8.1).
+    Box::pin(second.receive(None)).await.unwrap();
     let late = Box::pin(offered(&mut second, &key)).await;
     Box::pin(resumed(&mut first, &key)).await;
     Box::pin(assert_pays_under(&w, &mut shop, &mut first, &key, "2")).await;

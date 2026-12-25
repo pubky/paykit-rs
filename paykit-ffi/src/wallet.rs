@@ -1,9 +1,11 @@
 use crate::flights::{AppId, Flights, Wake};
-use crate::senders::{Senders, Sent};
+use crate::senders::{Senders, Sent, Turn};
 use crate::{
     fixed, runtime, MethodOutcome, PaymentDecision, PaymentResult, WalletError, WalletHost,
 };
-use paykit_sdk::{AppEnv, Paykit, PaykitError, PaykitProtocol, PaymentView, Stage};
+use paykit_sdk::{
+    AppEnv, Paykit, PaykitError, PaykitProtocol, PaymentView, Stage, WaitingCall, WaitingCalls,
+};
 use pubky_dispatch_client::app::{
     AppError, LeaveMode, LeaveReport, Protocol, ProtocolSet, Refusal, UserConfirmed,
 };
@@ -28,9 +30,32 @@ enum Command {
     Shutdown(oneshot::Sender<Result<(), WalletError>>),
     /// Leave the identity, then stop.
     Leave,
+    /// Read the feed until a call waits. This is the one command that doesn't count as one.
+    Receive(Job),
     /// Hand the SDK value to a test and wait for it to come back.
     #[cfg(test)]
     Lend(oneshot::Sender<Paykit>, oneshot::Receiver<Paykit>),
+}
+
+/// The commands sent to the wallet's worker, and which of its calls wait.
+struct Commands {
+    queue: mpsc::UnboundedSender<Waiting>,
+    /// Ends the read under way after the message in hand while a call waits
+    /// ([`Paykit::receive_until_called`]).
+    calls: WaitingCalls,
+}
+
+/// A command in the queue. The worker drops the count as it takes the command, and a closed
+/// wallet as it drops the queue.
+type Waiting = (Command, Option<WaitingCall>);
+
+impl Commands {
+    fn send(&self, command: Command) -> Result<(), WalletError> {
+        let waiting = (!matches!(command, Command::Receive(_))).then(|| self.calls.add());
+        self.queue
+            .send((command, waiting))
+            .map_err(|_| WalletError::Closed)
+    }
 }
 
 /// When the newest record read of each app was signed, and the hash of its body, by identity
@@ -51,7 +76,7 @@ pub struct NativeWallet {
     /// Fixed while the wallet is open, so read once, at the opening.
     app_id: AppId,
     identity: [u8; 32],
-    commands: mpsc::UnboundedSender<Command>,
+    commands: Commands,
     /// When the worker stops whatever it is doing, once the user signs out.
     pub(crate) leave_by: watch::Sender<Option<Instant>>,
     /// Set once the wallet was asked to leave or to shut down: its sends end then, and what
@@ -80,12 +105,13 @@ impl NativeWallet {
         ownership: Option<Arc<crate::LeaseOwner>>,
     ) -> Result<Arc<Self>, WalletError> {
         let (commands, queue) = mpsc::unbounded_channel();
+        let calls = WaitingCalls::default();
         let (leave_by, cut) = watch::channel(None);
         let (outcome, left) = watch::channel(None);
         let flights = rail.flights().clone();
-        let own = commands.downgrade();
+        let own = (commands.downgrade(), calls.clone());
         let closing = watch::Sender::new(false);
-        let (senders, turns) = Senders::new(closing.subscribe());
+        let (senders, turns) = Senders::new(closing.subscribe(), calls.clone());
         let work_senders = senders.clone();
         let (app_id, identity) = (app.app_id(), app.identity());
         runtime::spawn(async move {
@@ -98,7 +124,10 @@ impl NativeWallet {
         Ok(Arc::new(Self {
             app_id,
             identity,
-            commands,
+            commands: Commands {
+                queue: commands,
+                calls,
+            },
             leave_by,
             closing,
             senders,
@@ -184,16 +213,41 @@ impl NativeWallet {
         Ok(sent)
     }
 
+    /// [`Self::with_wallet`] for a read of the feed, which `call` ends while one of the calls it
+    /// is given waits.
+    pub(crate) async fn read_feed<T, F>(&self, call: F) -> Result<T, WalletError>
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a mut Paykit, WaitingCalls) -> BoxFuture<'a, Result<T, WalletError>>
+            + Send
+            + 'static,
+    {
+        let calls = self.commands.calls.clone();
+        self.queue(|app| call(app, calls), true, Command::Receive)
+            .await
+    }
+
     async fn run<T, F>(&self, call: F, needs_approval: bool) -> Result<T, WalletError>
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
+    {
+        self.queue(call, needs_approval, Command::Run).await
+    }
+
+    async fn queue<T, F>(
+        &self,
+        call: F,
+        needs_approval: bool,
+        command: fn(Job) -> Command,
+    ) -> Result<T, WalletError>
     where
         T: Send + 'static,
         F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
     {
         runtime::refuse_reentry()?;
         let (job, answered) = job(self.senders.clone(), call, needs_approval);
-        self.commands
-            .send(Command::Run(job))
-            .map_err(|_| WalletError::Closed)?;
+        self.commands.send(command(job))?;
         answered.await.map_err(|_| WalletError::Closed)?
     }
 
@@ -205,9 +259,7 @@ impl NativeWallet {
     ) -> Result<T, WalletError> {
         let (lent, received) = oneshot::channel();
         let (give_back, back) = oneshot::channel();
-        self.commands
-            .send(Command::Lend(lent, back))
-            .map_err(|_| WalletError::Closed)?;
+        self.commands.send(Command::Lend(lent, back))?;
         let mut app = received.await.map_err(|_| WalletError::Closed)?;
         let result = call(&mut app).await;
         give_back.send(app).map_err(|_| WalletError::Closed)?;
@@ -359,6 +411,12 @@ enum Stopped {
     Left(LeaveOutcome),
 }
 
+/// The calls of a wallet and the turns of its sends, as its worker takes them.
+type Queues = (
+    mpsc::UnboundedReceiver<Waiting>,
+    mpsc::UnboundedReceiver<Turn>,
+);
+
 /// The wallet's worker. It stops after a shutdown or a leave, or once every handle is gone and
 /// the calls already sent have run; then it drops the SDK value and releases the store. Once
 /// the time of a leave is over it stops where it is, whatever it is doing: the SDK takes a call
@@ -367,11 +425,8 @@ enum Stopped {
 async fn work(
     app: Paykit,
     flights: Flights,
-    own: mpsc::WeakUnboundedSender<Command>,
-    queues: (
-        mpsc::UnboundedReceiver<Command>,
-        mpsc::UnboundedReceiver<Job>,
-    ),
+    (own, calls): (mpsc::WeakUnboundedSender<Waiting>, WaitingCalls),
+    queues: Queues,
     senders: Senders,
     cut: watch::Receiver<Option<Instant>>,
     ownership: Option<Arc<crate::LeaseOwner>>,
@@ -384,8 +439,9 @@ async fn work(
             if queued.swap(true, Ordering::SeqCst) {
                 return;
             }
-            if let Some(commands) = own.upgrade() {
-                let _ = commands.send(Command::Settle);
+            if let Some(queue) = own.upgrade() {
+                let calls = calls.clone();
+                let _ = Commands { queue, calls }.send(Command::Settle);
             }
         })
     };
@@ -439,10 +495,7 @@ async fn serve(
     id: AppId,
     flights: &Flights,
     queued: &AtomicBool,
-    (mut queue, mut turns): (
-        mpsc::UnboundedReceiver<Command>,
-        mpsc::UnboundedReceiver<Job>,
-    ),
+    (mut queue, mut turns): Queues,
     senders: &Senders,
 ) -> Stopped {
     // Answers that came while no wallet for this App ID was open are settled before the first
@@ -464,14 +517,28 @@ async fn serve(
         let command = tokio::select! {
             biased;
             command = queue.recv() => command,
-            () = settle_at => Some(Command::Settle),
-            Some(turn) = turns.recv() => Some(Command::Run(turn)),
+            () = settle_at => Some((Command::Settle, None)),
+            Some((turn, waiting)) = turns.recv() => Some((Command::Run(turn), Some(waiting))),
         };
-        let Some(command) = command else {
+        let Some((command, waiting)) = command else {
             return Stopped::Dropped;
         };
+        // What was taken waits no more.
+        drop(waiting);
         match command {
             Command::Run(job) => CURRENT.scope(id, job(&mut app)).await,
+            Command::Receive(job) => {
+                // The turns that wait now go first: the read would end for them, and the host's
+                // next read could come before them each time.
+                for _ in 0..turns.len() {
+                    let Ok((turn, waiting)) = turns.try_recv() else {
+                        break;
+                    };
+                    drop(waiting);
+                    CURRENT.scope(id, turn(&mut app)).await;
+                }
+                CURRENT.scope(id, job(&mut app)).await;
+            }
             Command::Settle => {
                 queued.store(false, Ordering::SeqCst);
                 let done = CURRENT.scope(id, settle(&mut app, flights, &id)).await;

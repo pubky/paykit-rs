@@ -3728,6 +3728,24 @@ async fn test_pay_whose_store_fails_once_paid_is_paid_and_unreported() {
             );
         }
         store.restart();
+        // Her policy waits for a read that gets to the end of the feed (Paykit spec 8.1). By
+        // hand the call meets the open payment.
+        let payable = match payable {
+            Payable::AutomaticPeriod(request, period) => {
+                let held = pay(&w, &mut wallet, payable).await.unwrap_err();
+                assert!(
+                    matches!(
+                        held.refusal(),
+                        Some(paykit_sdk::Refusal::NotNow(
+                            paykit_sdk::NotNowReason::ReadAgain(_)
+                        ))
+                    ),
+                    "{held:?}"
+                );
+                Payable::Period(request, period)
+            }
+            other => other,
+        };
         still_open_then_paid_once(&w, &mut wallet, payable).await;
     }
 }
@@ -5116,7 +5134,9 @@ async fn aging_subscriber(
     subscriber.accept_subscription(&request).await.unwrap();
     shop.receive(None).await.unwrap();
     drop(subscriber);
-    let (reads, wallet) = aging_wallet_on(w, &store, app_id, None, async |_| {}).await;
+    let (reads, mut wallet) = aging_wallet_on(w, &store, app_id, None, async |_| {}).await;
+    // An automatic payment waits for a read of this load (Paykit spec 8.1).
+    wallet.receive(None).await.unwrap();
     (store, reads, wallet, request, period)
 }
 
@@ -5264,7 +5284,9 @@ async fn aging_executor(
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     Box::pin(executor.receive(None)).await.unwrap();
     drop(executor);
-    let (reads, wallet) = aging_wallet_on(w, &store, app_id, None, async |_| {}).await;
+    let (reads, mut wallet) = aging_wallet_on(w, &store, app_id, None, async |_| {}).await;
+    // An automatic payment waits for a read of this load (Paykit spec 8.1).
+    wallet.receive(None).await.unwrap();
     (store, reads, wallet, request, key)
 }
 
