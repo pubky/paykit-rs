@@ -11,6 +11,9 @@
 //! the service, so none counts only once the app found the folder empty (Paykit spec 6.1,
 //! "Histories").
 //!
+//! What a payer pays automatically doesn't go by the history: an old request that nothing shows
+//! to be new opens its record for payment by hand only ([`step_opens_by_hand`]).
+//!
 //! The rule comes after the checks of continuous history (Paykit spec 6, "Continuous
 //! history"), which the callers make first: a delete the app hasn't read yet is theirs.
 //!
@@ -283,31 +286,42 @@ pub(crate) fn step_absent(
     Ok(Absent::of(held, &moved, old))
 }
 
-/// Whether the record `stored` goes into at `target`, which isn't at the Dispatch, may have
-/// been moved ([`step_absent`]): `held` is what the client keeps of it, and `request` the request
-/// a message naming a Billing Period is about. Not over the place of a request or period details,
-/// the entry at `seq`, that [`never_moved`].
+/// Whether the payee's record `stored` goes into at `target`, which isn't at the Dispatch, may
+/// have been moved ([`step_absent`]): `held` is what the client keeps of it, and `request` the
+/// request a message naming a Billing Period is about.
 pub(crate) fn step_may_be_moved(
     cx: &ReceiveContext<'_>,
     target: &RecordTarget,
     held: Option<&SharedRecord>,
     stored: &StoredMessage,
-    seq: u64,
     request: Option<&StoredMessage>,
     recovery_from: Option<u64>,
 ) -> std::result::Result<bool, Fail> {
-    let date = subject_date(stored, request)
-        .map_err(|_| Fail::Drop("Paykit spec 6.1: a Billing Period without a date".into()))?;
-    let Some(date) = date else {
-        return Ok(false);
-    };
-    Ok(match step_absent(cx, target, held, date, recovery_from)? {
-        Absent::New => false,
-        Absent::NotListed | Absent::MayBeMoved | Absent::Untold => {
-            !never_moved(cx.held_cursor(), stored, seq, date)
-        }
-        Absent::Deleted { .. } => true,
+    Ok(match step_subject_date(stored, request)? {
+        Some(date) => step_absent(cx, target, held, date, recovery_from)?.may_be_moved(),
+        None => false,
     })
+}
+
+/// Whether the request or period details `stored`, the entry at `seq`, open the payer's record,
+/// which isn't at the Dispatch, for payment by hand only (`manual_only`, Paykit wire 5.3): the
+/// app read a delete of it, of which the client keeps `held`, or its subject is old and the entry
+/// doesn't show that it was [`never_moved`]. The history isn't asked: an app that is wrong about
+/// it, or a record deleted without a file, must not lead to a second automatic payment (Paykit
+/// spec 6.1, "A request that arrives"). `request` is the request period details are about.
+pub(crate) fn step_opens_by_hand(
+    cx: &ReceiveContext<'_>,
+    held: Option<&SharedRecord>,
+    stored: &StoredMessage,
+    seq: u64,
+    request: Option<&StoredMessage>,
+) -> std::result::Result<bool, Fail> {
+    let date = step_subject_date(stored, request)?;
+    Ok(held.is_some_and(read_deleted)
+        || date.is_some_and(|date| {
+            old(date, 0, cx.highest_service_time())
+                && !never_moved(cx.held_cursor(), stored, seq, date)
+        }))
 }
 
 /// Whether the payer's record at `target` that a receipt names, of which the client keeps
@@ -339,6 +353,15 @@ fn never_moved(held_cursor: Option<u64>, stored: &StoredMessage, seq: u64, date:
         Body::PaymentRequest(_) | Body::PaymentPeriodDetails(_)
     ) && held_cursor.is_some_and(|held| held < seq)
         && stored.accepted_at().is_some_and(|at| !old(date, at, None))
+}
+
+/// [`subject_date`] in the receive step.
+fn step_subject_date(
+    stored: &StoredMessage,
+    request: Option<&StoredMessage>,
+) -> std::result::Result<Option<u64>, Fail> {
+    subject_date(stored, request)
+        .map_err(|_| Fail::Drop("Paykit spec 6.1: a Billing Period without a date".into()))
 }
 
 /// The date of what the record `stored` goes into is about (Paykit spec 6.1): the signed
@@ -702,10 +725,10 @@ impl Paykit {
         })
     }
 
-    /// Whether `stored`, a request or period details whose later write opens the payer's record
-    /// at `target`, opens it over the place of one that may have been moved: it is then paid
-    /// only by hand (`manual_only`, Paykit wire 5.3), as at its first read (`receive.rs`).
-    pub(crate) async fn opens_over_a_move(
+    /// [`step_opens_by_hand`] outside the receive step, for `stored`, a request or period details
+    /// whose later write opens the payer's record at `target`. The cursor has passed its entry,
+    /// so nothing shows that the record of an old subject was never moved.
+    pub(crate) async fn opens_by_hand(
         &self,
         target: &ActivityTarget,
         stored: &StoredMessage,
@@ -718,8 +741,10 @@ impl Paykit {
             _ => None,
         };
         let request = parent.as_ref().and_then(|record| record.request.as_ref());
-        self.may_be_moved(&target.record_target(), stored, request)
-            .await
+        let held = self.app.shared_record(&self.activity_key(target)?).await?;
+        Ok(held.as_ref().is_some_and(read_deleted)
+            || subject_date(stored, request)?
+                .is_some_and(|date| old(date, self.now(), self.service_time())))
     }
 }
 

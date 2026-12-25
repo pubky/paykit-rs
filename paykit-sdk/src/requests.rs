@@ -651,8 +651,10 @@ pub struct RequestView {
     /// item, it is also set for a request past the hold that may be an old one sent again:
     /// one the inbox accepted more than 5 minutes before or after its `created_at` (Paykit
     /// spec 7.2, "What a restore loses"). This app never pays or accepts that one
-    /// automatically; the user does, with no confirmation for the hold. This app also sets it
-    /// while the user's rejection of the request, or cancellation of a one-time one, isn't
+    /// automatically; the user does, with no confirmation for the hold. A request 30 days old or
+    /// older opens so too, unless the inbox accepted it before that and this app reads it for
+    /// the first time (Paykit spec 6.1, "A request that arrives"). This app also sets it while
+    /// the user's rejection of the request, or cancellation of a one-time one, isn't
     /// recorded ([`Paykit::reject_request`]).
     pub manual_only: bool,
     /// A recurring request's period records this app holds, in period order, as its copy

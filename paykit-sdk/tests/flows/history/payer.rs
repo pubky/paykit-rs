@@ -26,7 +26,8 @@ use super::{
 };
 use crate::allowance_executor::first_grant;
 use crate::common::{
-    btc, draft, endpoint, list_version, request_from, store, FinishRestore, ListsStore, World,
+    btc, draft, endpoint, list_version, refuse_writes, request_from, store, FinishRestore,
+    ListsStore, World,
 };
 use crate::open_requests::{requests, told};
 use crate::over_a_delete::receipt_naming;
@@ -44,20 +45,71 @@ pub(super) async fn a_year_on(w: &World, sent: &Sent) -> Paykit {
     later
 }
 
-/// While nothing of alice's ever moved, a wallet pays the oldest request as it always did, and
-/// looks nothing up.
+/// While nothing of alice's ever moved, an old request that comes only now is for her to pay all
+/// the same: the date decides, not the history. She sees no warning, and nothing is looked up
+/// (Paykit spec 6.1, "A request that arrives").
 #[tokio::test]
-async fn test_history_old_request_is_paid_by_itself_where_nothing_ever_moved() {
+async fn test_history_old_request_is_paid_by_hand_where_nothing_ever_moved() {
     let w = World::new();
     let _shop = w.shop().await;
     let folder = NoFolder::of(&w);
     let mut wallet = wallet_at(&w, "wallet", Arc::clone(&folder)).await;
     let sent = Sent::new(&w, "old", None);
-    w.clock.advance_ms(OLD_MS + DAY_MS);
+    w.clock.advance_ms(OLD_MS);
     sent.comes_to(&w, &mut wallet).await;
-    assert!(pays_by_itself(&mut wallet, &sent.request).await);
+    assert!(!pays_by_itself(&mut wallet, &sent.request).await);
+    let shown = wallet.request(&sent.request).await.unwrap();
+    assert_eq!(shown.status, RequestStatus::Open);
+    assert!(shown.manual_only);
+    let options = PayOptions::default();
+    let paid = by_hand_over(&*folder, &mut wallet, &sent.request, options).await;
+    paid.unwrap();
     assert_eq!(payments(&w), 1);
     assert!(!folder.asked());
+}
+
+/// Another own app deleted the record of a paid request and filed nothing. No history says that
+/// anything moved, and the claim is gone too when the request comes again: it isn't paid a second
+/// time by itself.
+#[tokio::test]
+async fn test_history_paid_request_deleted_without_a_file_is_not_paid_again_by_itself() {
+    let (w, _shop, mut wallet) = day_0().await;
+    let sent = Sent::new(&w, "paid", None);
+    sent.comes_to(&w, &mut wallet).await;
+    by_hand(&w, &mut wallet, &sent.request).await.unwrap();
+    let other = Mover::join(&w, &w.alice, "other", Side::Payer, &wallet);
+    w.clock.advance_ms(MONTH_MS);
+    let (record, _) = sent.payer_record(&other);
+    let deleted = other.delete_if(&record, other.version(&record), Vec::new());
+    deleted.unwrap();
+    let mut later = a_year_on(&w, &sent).await;
+    assert!(!pays_by_itself(&mut later, &sent.request).await);
+    assert_eq!(payments(&w), 1);
+}
+
+/// The wallet read a request in time, but the service refused the record, and the wallet kept the
+/// request for a later write. By then it is old, and the cursor has passed it: it is for the user
+/// to pay.
+#[tokio::test]
+async fn test_history_request_kept_until_it_is_old_is_paid_by_hand() {
+    let (w, _shop, mut wallet) = day_0().await;
+    let sent = Sent::new(&w, "kept", None);
+    refuse_writes(&w.alice, 2);
+    w.deliver(
+        &w.bob,
+        "shop",
+        &w.alice,
+        &[wallet.app_id()],
+        &sent.plaintext,
+    );
+    wallet.receive(None).await.unwrap();
+    assert_eq!(kept(&wallet, "se/").await.len(), 1);
+    w.clock.advance_ms(OLD_MS);
+    read(&mut wallet).await;
+    assert!(kept(&wallet, "se/").await.is_empty());
+    assert!(!pays_by_itself(&mut wallet, &sent.request).await);
+    by_hand(&w, &mut wallet, &sent.request).await.unwrap();
+    assert_eq!(payments(&w), 1);
 }
 
 /// A request less than 30 days old is new, with a history record too, and needs no look-up.
@@ -504,21 +556,26 @@ async fn test_history_own_late_payment_counts_under_its_allowance() {
     assert_eq!(spent, ["0", "1"]);
 }
 
-/// Records were moved before, and the phone knows it. The inbox took the request in time, and the
-/// phone was off for a month. Nothing at its key then says that there never was a record, and it
-/// is paid by itself as on time (Paykit spec 6.1, "A request that arrives").
+/// The inbox took the request in time, and the phone was off for a month. Nothing at its key then
+/// says that there never was a record, and it is paid by itself as on time, whether or not records
+/// were moved before (Paykit spec 6.1, "A request that arrives").
 #[tokio::test]
 async fn test_history_request_read_late_is_paid_by_itself() {
-    let (w, _shop, mut wallet) = day_0().await;
-    let mut phone = w.wallet("phone").await;
-    let _mover = a_month_on(&w, &mut wallet).await;
-    read(&mut phone).await;
-    let sent = Sent::new(&w, "read late", None);
-    w.deliver(&w.bob, "shop", &w.alice, &[phone.app_id()], &sent.plaintext);
-    w.clock.advance_ms(MONTH_MS);
-    read(&mut phone).await;
-    assert!(pays_by_itself(&mut phone, &sent.request).await);
-    assert_eq!(payments(&w), 1);
+    for moved_before in [true, false] {
+        let (w, _shop, mut wallet) = day_0().await;
+        let mut phone = w.wallet("phone").await;
+        if moved_before {
+            a_month_on(&w, &mut wallet).await;
+        }
+        read(&mut phone).await;
+        let sent = Sent::new(&w, "read late", None);
+        w.deliver(&w.bob, "shop", &w.alice, &[phone.app_id()], &sent.plaintext);
+        w.clock.advance_ms(MONTH_MS);
+        read(&mut phone).await;
+        let itself = pays_by_itself(&mut phone, &sent.request).await;
+        assert!(itself, "moved before: {moved_before}");
+        assert_eq!(payments(&w), 1);
+    }
 }
 
 /// The same, where the wallet got it too, paid it, and its record moved meanwhile: the service

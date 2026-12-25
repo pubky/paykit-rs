@@ -2,7 +2,8 @@
 //! Homeserver (Paykit spec 6.1, "Not here"; Paykit wire 5.11). Its old payments are never made
 //! automatically, and by hand over the doubt that they may already be paid, unless a deadline
 //! shows that their record never moved; its payee opens no second record of an old Billing Period or of a
-//! credited payment. An account that moved none goes on as ever.
+//! credited payment. An account that moved none goes on as ever, but for an old request that nothing
+//! shows to be new: its user pays it, with no doubt.
 
 use paykit_lib::bodies::PaymentDeadline;
 use paykit_lib::collections::Collection;
@@ -132,16 +133,20 @@ pub(crate) fn moved_doubt(paid: &Paid) -> PayOptions {
 
 #[tokio::test]
 async fn test_not_here_old_request_is_paid_only_by_hand_over_the_doubt() {
-    for (moved, after_ms, doubtful) in [
-        (true, MOVED_AFTER_MS, true),
-        (true, MOVED_AFTER_MS - 1, false),
-        (false, 2 * MOVED_AFTER_MS, false),
+    // Where nothing was moved the date alone decides who pays it, and there is no doubt.
+    for (moved, after_ms) in [
+        (true, MOVED_AFTER_MS),
+        (true, MOVED_AFTER_MS - 1),
+        (false, MOVED_AFTER_MS),
+        (false, MOVED_AFTER_MS - 1),
     ] {
         let w = World::new();
         let (mut wallet, _shop, request) = sent_again(&w, one_time(&w), after_ms, moved).await;
         wallet.receive(None).await.unwrap();
         let shown = as_listed(&wallet, &request).await;
-        assert_eq!(shown.manual_only, doubtful, "{moved} {after_ms}");
+        let old = after_ms == MOVED_AFTER_MS;
+        assert_eq!(shown.manual_only, old, "{moved} {after_ms}");
+        let doubtful = moved && old;
         let mut paid = pay(&mut wallet, &request, PayOptions::default()).await;
         if doubtful {
             assert_eq!(shown.status, RequestStatus::MayBePaid);
@@ -219,29 +224,34 @@ async fn test_not_here_a_request_that_grew_old_here_is_paid_as_ever() {
 
 #[tokio::test]
 async fn test_not_here_old_request_paid_before_is_refused_by_its_claim() {
-    // Another own app paid the request, and its record is gone from the Dispatch. The copy
-    // sent again opens a new record, and the claim still says that it was paid.
-    let w = World::new();
-    let mut phone = w.wallet("phone").await;
-    let mut shop = w.shop().await;
-    shop.app_mut().invite(&w.alice_id()).await.unwrap();
-    let (plaintext, request) = signed(&w, one_time(&w));
-    w.deliver(&w.bob, "shop", &w.alice, &[phone.app_id()], &plaintext);
-    phone.receive(None).await.unwrap();
-    let paid = pay(&mut phone, &request, PayOptions::default()).await;
-    assert!(is_paid(&paid), "{paid:?}");
-    let record = as_listed(&phone, &request).await.record;
-    w.alice.dispatch().drop_record(&record).unwrap();
-    w.clock.advance_ms(MOVED_AFTER_MS);
-    let mut wallet = w.wallet("wallet").await;
-    moved_some(&mut wallet, Collection::PayerHistory).await;
-    w.deliver(&w.bob, "shop", &w.alice, &[wallet.app_id()], &plaintext);
-    wallet.receive(None).await.unwrap();
-    assert!(as_listed(&wallet, &request).await.manual_only);
-    let refused = pay(&mut wallet, &request, PayOptions::default()).await;
-    let refused = refused.as_ref().err().and_then(PaykitError::refusal);
-    assert_eq!(refused, Some(&Refusal::AlreadyPaid));
-    assert_eq!(executions(&w), 1);
+    // Another own app paid the request, and its record is gone from the Dispatch, also without a
+    // history record that says so. The copy sent again opens a new record, never for an automatic
+    // payment, and the claim still says that it was paid.
+    for moved in [true, false] {
+        let w = World::new();
+        let mut phone = w.wallet("phone").await;
+        let mut shop = w.shop().await;
+        shop.app_mut().invite(&w.alice_id()).await.unwrap();
+        let (plaintext, request) = signed(&w, one_time(&w));
+        w.deliver(&w.bob, "shop", &w.alice, &[phone.app_id()], &plaintext);
+        phone.receive(None).await.unwrap();
+        let paid = pay(&mut phone, &request, PayOptions::default()).await;
+        assert!(is_paid(&paid), "{paid:?}");
+        let record = as_listed(&phone, &request).await.record;
+        w.alice.dispatch().drop_record(&record).unwrap();
+        w.clock.advance_ms(MOVED_AFTER_MS);
+        let mut wallet = w.wallet("wallet").await;
+        if moved {
+            moved_some(&mut wallet, Collection::PayerHistory).await;
+        }
+        w.deliver(&w.bob, "shop", &w.alice, &[wallet.app_id()], &plaintext);
+        wallet.receive(None).await.unwrap();
+        assert!(as_listed(&wallet, &request).await.manual_only, "{moved}");
+        let refused = pay(&mut wallet, &request, PayOptions::default()).await;
+        let refused = refused.as_ref().err().and_then(PaykitError::refusal);
+        assert_eq!(refused, Some(&Refusal::AlreadyPaid), "{moved}");
+        assert_eq!(executions(&w), 1);
+    }
 }
 
 #[tokio::test]
@@ -249,7 +259,7 @@ async fn test_not_here_old_request_written_later_is_paid_only_by_hand() {
     // Its first read can't write the record, so it is stored and written by a later one: shown
     // the same before, and opened with the same mark, also where it came in time. The app's
     // cursor has passed it by then.
-    for (moved, in_time) in [(true, false), (true, true), (false, false)] {
+    for (moved, in_time) in [(true, false), (true, true), (false, false), (false, true)] {
         let w = World::new();
         let mut wallet = w.wallet("wallet").await;
         let mut shop = w.shop().await;
@@ -270,12 +280,12 @@ async fn test_not_here_old_request_written_later_is_paid_only_by_hand() {
         wallet.receive(None).await.unwrap();
         let shown = as_listed(&wallet, &request).await;
         assert_eq!(shown.status, RequestStatus::Unrecorded);
-        assert_eq!(shown.manual_only, moved);
+        assert!(shown.manual_only, "{moved} {in_time}");
         wallet.receive(None).await.unwrap();
         let shown = as_listed(&wallet, &request).await;
         assert_eq!(shown.status == RequestStatus::MayBePaid, moved);
         let record = request_record(&w, &wallet, &request).await;
-        assert_eq!(record.manual_only, moved);
+        assert!(record.manual_only, "{moved} {in_time}");
     }
 }
 
@@ -283,14 +293,43 @@ async fn test_not_here_old_request_written_later_is_paid_only_by_hand() {
 async fn test_not_here_request_read_late_is_paid_as_ever() {
     // It came a millisecond before it was old, and the app reads it a month later, on day 62,
     // in March: had another app moved its record, the delete would still be there.
+    for moved in [true, false] {
+        let w = World::new();
+        let in_time = MOVED_AFTER_MS - 1;
+        let (mut wallet, _shop, request) = sent_again(&w, monthly(), in_time, moved).await;
+        w.clock.advance_ms(32 * DAY_MS + 1);
+        wallet.receive(None).await.unwrap();
+        assert!(!as_listed(&wallet, &request).await.manual_only, "{moved}");
+        wallet.accept_subscription(&request).await.unwrap();
+        let paid = by_policy(&mut wallet, &request, march()).await;
+        assert!(is_paid(&paid), "{moved}: {paid:?}");
+    }
+}
+
+#[tokio::test]
+async fn test_not_here_subscription_goes_on_when_its_request_comes_again() {
+    // Its record is here, so the age of the copy sent again changes nothing: neither at the wallet
+    // that accepted it, nor at a phone that joined only now.
     let w = World::new();
-    let (mut wallet, _shop, request) = sent_again(&w, monthly(), MOVED_AFTER_MS - 1, true).await;
-    w.clock.advance_ms(32 * DAY_MS + 1);
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    let (plaintext, request) = signed(&w, monthly());
+    w.deliver(&w.bob, "shop", &w.alice, &[wallet.app_id()], &plaintext);
     wallet.receive(None).await.unwrap();
-    assert!(!as_listed(&wallet, &request).await.manual_only);
     wallet.accept_subscription(&request).await.unwrap();
-    let paid = by_policy(&mut wallet, &request, march()).await;
-    assert!(is_paid(&paid), "{paid:?}");
+    w.clock.advance_ms(MOVED_AFTER_MS);
+    let mut phone = w.wallet("phone").await;
+    let apps = [wallet.app_id(), phone.app_id()];
+    w.deliver(&w.bob, "shop", &w.alice, &apps, &plaintext);
+    for (app, period) in [(&mut wallet, february()), (&mut phone, march())] {
+        w.clock.set_ms(w.clock.now_ms().max(period.starts_at));
+        app.receive(None).await.unwrap();
+        assert!(!as_listed(app, &request).await.manual_only);
+        let paid = by_policy(app, &request, period).await;
+        assert!(is_paid(&paid), "{paid:?}");
+    }
+    assert_eq!(executions(&w), 2);
 }
 
 #[tokio::test]
@@ -374,25 +413,23 @@ async fn test_not_here_old_subscription_is_never_paid_automatically() {
         let shown = as_listed(&wallet, &request).await;
         assert_eq!(shown.status, RequestStatus::Open);
         wallet.accept_subscription(&request).await.unwrap();
-        let paid = by_policy(&mut wallet, &request, february()).await;
-        if moved {
+        let shown = as_listed(&wallet, &request).await;
+        assert_eq!(shown.status, RequestStatus::Subscribed);
+        for period in [february(), march()] {
+            w.clock.set_ms(w.clock.now_ms().max(period.starts_at));
+            wallet.receive(None).await.unwrap();
+            let paid = by_policy(&mut wallet, &request, period).await;
             let refused = paid.as_ref().err().and_then(PaykitError::refusal);
             assert!(matches!(refused, Some(Refusal::ManualOnly)), "{paid:?}");
-            // A cancellation of it may have been moved: its user is told before each payment.
-            let shown = as_listed(&wallet, &request).await;
-            assert_eq!(shown.status, RequestStatus::Subscribed);
-            for period in [february(), march()] {
-                w.clock.set_ms(w.clock.now_ms().max(period.starts_at));
-                wallet.receive(None).await.unwrap();
-                let paid = by_user(&mut wallet, &request, period, PayOptions::default()).await;
+            let mut paid = by_user(&mut wallet, &request, period, PayOptions::default()).await;
+            if moved {
+                // A cancellation of it may have been moved: its user is told before each payment.
                 let over = moved_doubt(&paid);
-                let paid = by_user(&mut wallet, &request, period, over).await;
-                assert!(is_paid(&paid), "{paid:?}");
+                paid = by_user(&mut wallet, &request, period, over).await;
             }
-            assert_eq!(executions(&w), 2);
-        } else {
-            assert!(is_paid(&paid), "{paid:?}");
+            assert!(is_paid(&paid), "{moved}: {paid:?}");
         }
+        assert_eq!(executions(&w), 2);
     }
 }
 
@@ -609,7 +646,7 @@ async fn test_not_here_details_of_an_old_period_open_it_for_payment_by_hand() {
         }
         wallet.receive(None).await.unwrap();
         let record = period_record(&w, &wallet, &request, january()).await;
-        assert_eq!(record.unwrap().manual_only, moved, "{later}");
+        assert!(record.unwrap().manual_only, "{moved} {later}");
         let mut paid = by_user(&mut wallet, &request, january(), PayOptions::default()).await;
         if moved {
             let over = moved_doubt(&paid);
@@ -862,21 +899,17 @@ async fn test_not_here_list_that_grew_old_while_it_was_held_stays_held() {
 async fn test_not_here_old_period_opens_by_hand_while_the_history_record_may_be_missing() {
     // Entries were deleted before the wallet read them, so its copy may lack the history
     // record until it has listed the records again.
-    for unlisted in [true, false] {
-        let w = World::new();
-        let (mut wallet, mut shop, request, sale) = on_day_75(&w, false, false).await;
-        if unlisted {
-            crate::allowances::missed_and_listing_fails(&w, &wallet);
-        }
-        let until = w.clock.now_ms() + DAY_MS;
-        let details = details(january(), "lnbc1january", until);
-        shop.send_period_details(&sale, details).await.unwrap();
-        for _ in 0..3 {
-            wallet.receive(None).await.unwrap();
-        }
-        let record = period_record(&w, &wallet, &request, january()).await;
-        assert_eq!(record.unwrap().manual_only, unlisted);
+    let w = World::new();
+    let (mut wallet, mut shop, request, sale) = on_day_75(&w, false, false).await;
+    crate::allowances::missed_and_listing_fails(&w, &wallet);
+    let until = w.clock.now_ms() + DAY_MS;
+    let details = details(january(), "lnbc1january", until);
+    shop.send_period_details(&sale, details).await.unwrap();
+    for _ in 0..3 {
+        wallet.receive(None).await.unwrap();
     }
+    let record = period_record(&w, &wallet, &request, january()).await;
+    assert!(record.unwrap().manual_only);
 }
 
 #[tokio::test]
@@ -896,4 +929,6 @@ async fn test_not_here_a_history_record_that_does_not_read_counts() {
     w.deliver(&w.bob, "shop", &w.alice, &[wallet.app_id()], &plaintext);
     wallet.receive(None).await.unwrap();
     assert!(as_listed(&wallet, &request).await.manual_only);
+    let paid = pay(&mut wallet, &request, PayOptions::default()).await;
+    moved_doubt(&paid);
 }
