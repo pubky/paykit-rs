@@ -883,6 +883,10 @@ pub struct Paykit {
     /// Whether the lists were read since this handle's last receive or flush began: a raise
     /// owed asks for no second read before the next one ([`Paykit::raise_owed`]).
     pub(crate) lists_read_this_pass: bool,
+    /// When this handle's newest read of the lists was asked, app clock: its list shows every
+    /// own block (`bk/`) the client had applied before, unless another own app lifted it since
+    /// ([`Paykit::judged_deny`]).
+    pub(crate) lists_asked_at: u64,
     /// Whether this handle's last receive read the feed and stopped early: what waits on a
     /// read of the lists waits for the next receive ([`Paykit::read_lists_if_behind`]).
     pub(crate) read_stopped: bool,
@@ -1005,6 +1009,7 @@ impl Paykit {
             floor_rewrite_due: false,
             floor_seen_unsettled: false,
             lists_read_this_pass: false,
+            lists_asked_at: 0,
             read_stopped: false,
             removal_seen: false,
             removal_kept: false,

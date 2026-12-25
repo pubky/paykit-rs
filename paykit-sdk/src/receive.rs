@@ -4551,6 +4551,7 @@ impl Paykit {
             behind.put(key::FLAGGED_BEHIND, &true)?;
             self.local_commit(behind).await?;
         }
+        self.lists_asked_at = self.now();
         Ok(self.allow_list_with_owed_denies().await)
     }
 
@@ -4771,7 +4772,8 @@ impl Paykit {
     /// adds its counterparty, an unblock whose batch the client still keeps takes it out.
     /// The marks the list shows landed go, in the returned commit, and so does an unblock
     /// that counts no more ([`Paykit::own_change`]), so a block another own app made since
-    /// isn't overridden by it.
+    /// isn't overridden by it. So does a block applied before the list was asked for that
+    /// the list doesn't show: another own app lifted it since, and the list decides.
     pub(crate) async fn judged_deny(
         &self,
         mut deny: Vec<[u8; 32]>,
@@ -4788,11 +4790,27 @@ impl Paykit {
                 Some(blocked) if listed == blocked => {
                     tx.delete(&key::own_block(&pubky));
                 }
+                Some(true) if self.block_landed(&mark).await? => {
+                    tx.delete(&key::own_block(&pubky));
+                }
                 Some(true) => deny.push(pubky),
                 Some(false) => deny.retain(|other| *other != pubky),
             }
         }
         Ok((deny, tx))
+    }
+
+    /// Whether the client applied the batch `mark`, a block, rides on before the newest read
+    /// of the lists was asked. Applied later, or at that very time, it may be missing from that
+    /// read's list though it stands.
+    async fn block_landed(&self, mark: &OwnBlockMark) -> crate::error::Result<bool> {
+        let Some(batch) = mark.batch() else {
+            return Ok(false);
+        };
+        Ok(matches!(
+            self.app.kept_batch(batch).await?,
+            Some(KeptBatchStatus::Applied { applied_at_ms }) if applied_at_ms < self.lists_asked_at
+        ))
     }
 
     /// What this app's own mark of a block or unblock counts as now
@@ -4882,7 +4900,8 @@ impl Paykit {
     /// payments by holds it at once, whatever its age (Paykit spec 8.1). A `deny.put` the
     /// client keeps unanswered ([`AppError::Kept`]) counts at once all the same: the copy
     /// holds it, and so does every fresh read of the list before an automatic payment until
-    /// the list shows it (`bk/`). A block made through the client directly is seen at the
+    /// the list shows it, or a list asked for once the block was applied doesn't, another own
+    /// app having lifted it (`bk/`). A block made through the client directly is seen at the
     /// next read of the lists.
     ///
     /// # Errors
@@ -5179,7 +5198,8 @@ impl Paykit {
     /// or one a restore brought back: the client's kept batch that would have sent it
     /// belongs to the device that kept it. An unblock isn't written again: it counts only
     /// while its batch is kept ([`Paykit::own_change`]). Each is one call per receive until
-    /// the client keeps or applies it, or a read of the lists shows it and its mark goes.
+    /// the client keeps or applies it, or a read of the lists settles it and its mark goes
+    /// ([`Paykit::judged_deny`]).
     /// One the Dispatch refuses, or that can't be sent now, keeps its mark, so it still
     /// counts. Only a store failure or an alarm is an error.
     pub(crate) async fn send_own_blocks_again(&mut self) -> crate::error::Result<()> {
