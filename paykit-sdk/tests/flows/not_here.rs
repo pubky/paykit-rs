@@ -802,6 +802,30 @@ async fn test_not_here_old_list_is_held_for_a_newer_one() {
 }
 
 #[tokio::test]
+async fn test_not_here_old_list_read_after_a_listing_is_judged_once_the_feed_was_read() {
+    // The wallet lists its records before it reads the list, and can't tell then whether a
+    // history record comes further on in its feed.
+    for moved in [false, true] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        if moved {
+            moved_some(&mut wallet, Collection::PayerHistory).await;
+        }
+        let now = w.clock.now_ms();
+        w.alice.dispatch().push_missed(1, now - 1_000, now);
+        w.list_to_alice(&mut shop, &[wallet.app_id()], list_version(1, 1))
+            .await;
+        w.clock.advance_ms(MOVED_AFTER_MS);
+        for _ in 0..2 {
+            wallet.receive(None).await.unwrap();
+        }
+        let shown = list_held_or_placed(&wallet, &shop).await;
+        assert_eq!(shown, (moved, !moved), "{moved}");
+    }
+}
+
+#[tokio::test]
 async fn test_not_here_list_that_grew_old_while_it_was_held_stays_held() {
     // Its first write was refused, so it waits for a later one.
     for (moved, after_ms) in [

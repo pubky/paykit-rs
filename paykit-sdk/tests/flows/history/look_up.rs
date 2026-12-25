@@ -16,8 +16,8 @@ use super::mover::{json, Dated, Mover, MOVES_AFTER_MS};
 use super::payer::a_year_on;
 use super::periods::{by_user, confirmed_by_january, record as period_record};
 use super::{
-    by_hand, day_0, doubt, idle, idle_at, payments, pays_by_itself, read, wallet_at, works, Folder,
-    NoFolder, Sent, MONTH_MS,
+    by_hand, by_hand_over, day_0, doubt, idle, idle_at, payments, pays_by_itself, read, wallet_at,
+    works, Folder, NoFolder, Sent, MONTH_MS,
 };
 use crate::common::{FinishRestore, World};
 use crate::divergent::confirm;
@@ -203,6 +203,63 @@ async fn test_history_file_without_a_record_hides_no_proof_of_another() {
     }
 }
 
+/// A paid request is in two files, one of them from before the payment, and the later wallet gets
+/// only one: the other is lost, or doesn't come now. The proof counts where it is in the one that
+/// came. Where that one shows none, it may be in the other, so the doubt stays (Paykit spec 6.1,
+/// "Not here" and "Joining").
+#[tokio::test]
+async fn test_history_file_counts_for_what_it_shows_beside_one_that_doesnt_come() {
+    for (paid_comes, is_lost) in [(true, true), (true, false), (false, true), (false, false)] {
+        let (w, _shop, mut wallet) = day_0().await;
+        let sent = Sent::new(&w, "paid", None);
+        sent.comes_to(&w, &mut wallet).await;
+        let mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
+        let record = sent.payer_record(&mover);
+        let unpaid = mover.value(&record.0).unwrap();
+        by_hand(&w, &mut wallet, &sent.request).await.unwrap();
+        let paid = mover.value(&record.0).unwrap();
+        let mut values = [paid, unpaid];
+        if !paid_comes {
+            values.reverse();
+        }
+        let mut files = Vec::new();
+        for value in values {
+            mover.overwrite(&Side::Payer.record(&sent.natural_key()), &value);
+            w.clock.advance_ms(MONTH_MS);
+            mover.run(&[record]);
+            let listed = mover.files_of(&mover.root().unwrap(), &record.0);
+            files.extend(listed.into_iter().find(|file| !files.contains(file)));
+        }
+        let own = NoFolder::of(&w);
+        own.says(Folder::There);
+        if is_lost {
+            mover.lose(Kind::Records, &files[1]);
+        } else {
+            own.holds_back(Side::Payer.path(Kind::Records, &files[1]));
+        }
+        let mut later = a_year_on(&w, &sent).await;
+        let options = PayOptions::default();
+        let again = by_hand_over(&*own, &mut later, &sent.request, options).await;
+        if paid_comes {
+            assert_eq!(again, Err(Refusal::AlreadyPaid), "{is_lost}");
+        } else {
+            assert!(doubt(again).may_be_moved, "{is_lost}");
+            assert!(!pays_by_itself(&mut later, &sent.request).await);
+        }
+        assert_eq!(payments(&w), 1);
+        // One that didn't come is asked for again.
+        *own.held_back.lock().unwrap() = None;
+        let options = PayOptions::default();
+        let again = by_hand_over(&*own, &mut later, &sent.request, options).await;
+        if paid_comes || !is_lost {
+            assert_eq!(again, Err(Refusal::AlreadyPaid), "{is_lost}");
+        } else {
+            assert!(doubt(again).may_be_moved);
+        }
+        assert_eq!(payments(&w), 1);
+    }
+}
+
 /// A subscription that alice's wallet accepted. Her tablet was off since before another own app
 /// moves its record.
 struct Behind {
@@ -289,19 +346,31 @@ enum InFile {
     Nothing,
 }
 
-/// After a provider loss the later periods of a subscription wait until its files were read. A
-/// file is read once, however often the wallet is idle, also one that isn't there or has something
-/// else at the subscription's key. The periods go on waiting then, whatever another file holds.
+/// After a provider loss the later periods of a subscription are never paid by themselves where a
+/// file lists it, whatever the file holds: only the record of a subscription that is over moves.
+/// Where the files list other records alone, its user's confirmation lets them go on. A file is
+/// read once, however often the wallet is idle, also one that isn't there or has something else at
+/// the subscription's key.
 #[tokio::test]
-async fn test_history_loss_file_without_a_record_is_read_once() {
+async fn test_history_loss_listed_subscription_pays_no_period_by_itself() {
     for files in [
-        &[InFile::Record][..],
+        &[][..],
+        &[InFile::Record],
         &[InFile::Another],
         &[InFile::Nothing],
         &[InFile::Record, InFile::Another],
     ] {
         let mut it = Behind::new(true).await;
         let accepted = it.mover.value(&it.record).unwrap();
+        if files.is_empty() {
+            let other = Sent::new(&it.w, "other", None);
+            other.comes_to(&it.w, &mut it.wallet).await;
+            by_hand(&it.w, &mut it.wallet, &other.request)
+                .await
+                .unwrap();
+            it.moves(&[other.payer_record(&it.mover)]);
+        }
+        let before = payments(&it.w);
         for file in files {
             it.overwrite(match file {
                 InFile::Another => NO_RECORD,
@@ -327,16 +396,16 @@ async fn test_history_loss_file_without_a_record_is_read_once() {
         read(&mut it.tablet).await;
         let itself = by_policy(&mut it.tablet, &it.request, july).await;
         let goes_on = matches!(itself, Ok(PayOutcome::Paid { .. }));
-        assert_eq!(goes_on, files == [InFile::Record], "{files:?} {itself:?}");
-        assert_eq!(payments(&it.w), if goes_on { 2 } else { 1 });
+        assert_eq!(goes_on, files.is_empty(), "{files:?} {itself:?}");
+        assert_eq!(payments(&it.w) - before, if goes_on { 2 } else { 1 });
     }
 }
 
-/// The files that the tablet read after a provider loss show no stop, so the later periods go on.
-/// Then another own app joins the index it knew, which lists a file with the cancellation. The
-/// periods wait until the tablet read that one too, and are refused from then on.
+/// The files that the tablet read after a provider loss show no stop. Then another own app joins
+/// the index it knew, which lists a file with the cancellation. The tablet reads that one too, and
+/// shows the subscription as cancelled from then on.
 #[tokio::test]
-async fn test_history_loss_periods_wait_for_a_file_that_is_listed_later() {
+async fn test_history_loss_file_that_is_listed_later_is_read_too() {
     let mut it = Behind::new(true).await;
     let accepted = it.mover.value(&it.record).unwrap();
     it.wallet.cancel_request(&it.request, None).await.unwrap();

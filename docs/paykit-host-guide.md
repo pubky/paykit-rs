@@ -1346,7 +1346,7 @@ A Rust host does the same with `HistoryWork::idle`: `Paykit::next_history_step` 
 - Nothing about it was moved: the call goes on as for any request. An automatic payment of a request that old is refused all the same, so its user pays it.
 - The wallet can't tell, as when the Homeserver doesn't answer or the user didn't approve Paykit's folder: a payment is refused `may_be_paid`, with the doubt to show, and a payment made with that doubt confirmed goes on. An acceptance goes on without a question.
 
-After a provider loss, a subscription that its user went on with waits with its later Billing Periods until the wallet has read whether it was cancelled before the loss. So automatic payments of it need `updateHistory` too.
+After a provider loss, a subscription that its user went on with waits with its later Billing Periods until the wallet can tell whether its record was moved before the loss, as that of a cancelled one is. So automatic payments of it need `updateHistory` too.
 
 ### Paying with a swap
 

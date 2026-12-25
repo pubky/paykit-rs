@@ -216,6 +216,30 @@ async fn test_history_restore_from_before_the_credit_credits_nothing_again() {
     assert_eq!(shown(&shop).await[&record.0], PayeeStatus::Receipted);
 }
 
+/// A record that opens but doesn't read is counted among those in doubt while the till has it.
+/// Once it moved and a file accounts for the copy, nothing of it is left to count.
+#[tokio::test]
+async fn test_history_moved_record_that_doesnt_read_is_in_doubt_no_more() {
+    let (w, mut shop, _wallet) = day_0().await;
+    let mover = Mover::join(&w, &w.bob, "mover", Side::Payee(None), &shop);
+    let sale = Sale::new(&w, &mut shop).await;
+    let natural = natural_key::request_record(&sale.request.payee, &sale.request.request_hash);
+    let target = Side::Payee(None).record(&natural);
+    mover.overwrite(&target, crate::outcome_record::INVALID);
+    let mut till = w.join(&w.bob, "till", crate::credit_once::selling()).await;
+    read(&mut till).await;
+    let unread = till.app().protocol_scan("paykit", b"ur").await.unwrap();
+    assert_eq!(unread.len(), 2, "the number and the record");
+
+    w.clock.advance_ms(MONTH_MS);
+    mover.run(&[sale.record(&mover)]);
+    idle(&w, &mut till).await;
+    let record = sale.record(&mover).0;
+    assert_eq!(till.app().shared_record(&record).await.unwrap(), None);
+    let unread = till.app().protocol_scan("paykit", b"ur").await.unwrap();
+    assert!(unread.is_empty(), "{unread:?}");
+}
+
 /// The shop that kept its copy over the delete keeps the proof with it. While its Homeserver is
 /// away the payment may be credited already, and the shop writes nothing: its user credits it by
 /// hand, having seen that.

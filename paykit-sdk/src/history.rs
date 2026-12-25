@@ -68,6 +68,9 @@ pub(crate) enum Absent {
     /// Its subject is old and records of its side were moved, so it may have been too, with a
     /// payment in it: the index lists it, or the app can't tell.
     MayBeMoved,
+    /// As [`Absent::MayBeMoved`], and the app may tell later: at its feed's end, or once the
+    /// Homeserver answers.
+    Untold,
     /// The app read its delete: there was a record, whatever its date.
     Deleted {
         /// Its subject is old.
@@ -98,7 +101,8 @@ impl Absent {
         match moved {
             Moved::NoHistory => Self::New,
             Moved::NotListed => Self::NotListed,
-            Moved::Listed(_) | Moved::CantTell { .. } => Self::MayBeMoved,
+            Moved::CantTell { later: true } => Self::Untold,
+            Moved::Listed(_) | Moved::CantTell { later: false } => Self::MayBeMoved,
         }
     }
 
@@ -116,7 +120,7 @@ impl Absent {
         match self {
             Self::New => false,
             Self::NotListed => by == Initiator::Automatic,
-            Self::MayBeMoved => by == Initiator::Automatic || !kept,
+            Self::MayBeMoved | Self::Untold => by == Initiator::Automatic || !kept,
             Self::Deleted { .. } => true,
         }
     }
@@ -128,7 +132,7 @@ impl Absent {
     pub(crate) fn outdates_a_list(self) -> bool {
         matches!(
             self,
-            Self::NotListed | Self::MayBeMoved | Self::Deleted { old: true }
+            Self::NotListed | Self::MayBeMoved | Self::Untold | Self::Deleted { old: true }
         )
     }
 }
@@ -234,24 +238,43 @@ fn history_of(own: &[u8; 32], target: &RecordTarget) -> Option<(RecordTarget, Re
     Some((history_target(own, history, label.as_ref()), side))
 }
 
+/// Whether the date of a record's subject may say what `moved`, the index's answer, doesn't:
+/// after a provider loss (`lost`), where the Homeserver refuses the app the folder. While no
+/// history record is there, a subject dated after the end of the loss's window wasn't moved: it
+/// could only have been at the new service, which then shows one (Paykit spec 6.1, "Histories").
+/// An app that left its identity gets this answer too, and the client lets it make no payment.
+fn left_to_the_date(moved: &Moved, lost: bool) -> bool {
+    lost && *moved == Moved::CantTell { later: false }
+}
+
 /// [`Paykit::absent`] in the receive step, which has no device clock: the highest service time
 /// verified, this read's included, decides alone. A record is deleted at the Dispatch only
-/// once its subject is old by that clock (Paykit wire 5.11).
+/// once its subject is old by that clock (Paykit wire 5.11). `recovery_from` is
+/// `identity.json`'s.
 pub(crate) fn step_absent(
     cx: &ReceiveContext<'_>,
     target: &RecordTarget,
     held: Option<&SharedRecord>,
     date_ms: u64,
+    recovery_from: Option<u64>,
 ) -> std::result::Result<Absent, Fail> {
     let old = old(date_ms, 0, cx.highest_service_time());
     let moved = match history_of(&cx.identity(), target) {
-        Some((_, side)) if old => {
+        Some((history, side)) if old => {
             if crate::receive::side_may_lack(cx, side)? {
                 Moved::CantTell { later: true }
             } else {
                 let RecordTarget { collection, .. } = target;
                 let key = cx.record_key(target)?;
-                cx.moved(&collection.name, &collection.policy, &key, date_ms)?
+                let moved = cx.moved(&collection.name, &collection.policy, &key, date_ms)?;
+                if left_to_the_date(&moved, recovery_from.is_some())
+                    && cx.record(&history)?.is_none()
+                    && !crate::loss::step_dated_before_a_loss(cx, recovery_from, date_ms)?
+                {
+                    Moved::NoHistory
+                } else {
+                    moved
+                }
             }
         }
         _ => Moved::NoHistory,
@@ -270,15 +293,18 @@ pub(crate) fn step_may_be_moved(
     stored: &StoredMessage,
     seq: u64,
     request: Option<&StoredMessage>,
+    recovery_from: Option<u64>,
 ) -> std::result::Result<bool, Fail> {
     let date = subject_date(stored, request)
         .map_err(|_| Fail::Drop("Paykit spec 6.1: a Billing Period without a date".into()))?;
     let Some(date) = date else {
         return Ok(false);
     };
-    Ok(match step_absent(cx, target, held, date)? {
+    Ok(match step_absent(cx, target, held, date, recovery_from)? {
         Absent::New => false,
-        Absent::NotListed | Absent::MayBeMoved => !never_moved(cx.held_cursor(), stored, seq, date),
+        Absent::NotListed | Absent::MayBeMoved | Absent::Untold => {
+            !never_moved(cx.held_cursor(), stored, seq, date)
+        }
         Absent::Deleted { .. } => true,
     })
 }
@@ -290,10 +316,11 @@ pub(crate) fn step_receipt_may_be_moved(
     cx: &ReceiveContext<'_>,
     target: &RecordTarget,
     held: Option<&SharedRecord>,
+    recovery_from: Option<u64>,
 ) -> std::result::Result<bool, Fail> {
     Ok(matches!(
-        step_absent(cx, target, held, UNDATED)?,
-        Absent::MayBeMoved | Absent::Deleted { .. }
+        step_absent(cx, target, held, UNDATED, recovery_from)?,
+        Absent::MayBeMoved | Absent::Untold | Absent::Deleted { .. }
     ))
 }
 
@@ -374,10 +401,10 @@ impl Paykit {
     /// What the index on the device says of the record at `target`, its subject dated `date_ms`:
     /// [`Moved::NoHistory`] where it can't have been moved, its subject not being old. A copy of
     /// the side's records that may lack the history record can't tell, nor can one without it
-    /// after a provider loss, until the app found the folder empty (Paykit spec 6.1,
-    /// "Histories").
+    /// after a provider loss, until the app found the folder empty. Where the Homeserver refuses
+    /// it the folder, the date decides ([`left_to_the_date`]; Paykit spec 6.1, "Histories").
     async fn moved(&self, target: &RecordTarget, date_ms: u64) -> Result<Moved> {
-        let Some((_, side)) = history_of(&self.identity(), target)
+        let Some((history, side)) = history_of(&self.identity(), target)
             .filter(|_| old(date_ms, self.now(), self.service_time()))
         else {
             return Ok(Moved::NoHistory);
@@ -387,13 +414,21 @@ impl Paykit {
         }
         let RecordTarget { collection, .. } = target;
         let key = self.app.record_key(target)?;
-        let moved = self
+        let mut moved = self
             .app
             .moved(&collection.name, &collection.policy, &key, date_ms)
             .await?;
         if moved == (Moved::CantTell { later: true }) {
             if let Some(told) = self.told.of(self.protocol.delivery.current(), &key) {
-                return Ok(told.clone());
+                moved = told.clone();
+            }
+        }
+        if left_to_the_date(&moved, self.lost_a_provider()) {
+            let history = self.app.record_key(&history)?;
+            if self.app.shared_record(&history).await?.is_none()
+                && !self.dated_before_a_loss(date_ms).await?
+            {
+                return Ok(Moved::NoHistory);
             }
         }
         Ok(moved)
@@ -798,7 +833,7 @@ mod tests {
             (Moved::NoHistory, Absent::New),
             (Moved::NotListed, Absent::NotListed),
             (Moved::Listed(vec![[1; 32]]), Absent::MayBeMoved),
-            (Moved::CantTell { later: true }, Absent::MayBeMoved),
+            (Moved::CantTell { later: true }, Absent::Untold),
             (Moved::CantTell { later: false }, Absent::MayBeMoved),
         ] {
             // Nor does a write the app doesn't take, which is no delete, change what it says.
@@ -807,6 +842,21 @@ mod tests {
                     assert_eq!(Absent::of(held, &moved, old), absent);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_history_date_decides_only_after_a_loss_without_the_folder() {
+        let refused = Moved::CantTell { later: false };
+        assert!(left_to_the_date(&refused, true));
+        assert!(!left_to_the_date(&refused, false));
+        for moved in [
+            Moved::NoHistory,
+            Moved::NotListed,
+            Moved::Listed(vec![[1; 32]]),
+            Moved::CantTell { later: true },
+        ] {
+            assert!(!left_to_the_date(&moved, true), "{moved:?}");
         }
     }
 
@@ -859,6 +909,7 @@ mod tests {
             (Absent::New, false),
             (Absent::NotListed, true),
             (Absent::MayBeMoved, true),
+            (Absent::Untold, true),
             (Absent::Deleted { old: true }, true),
             (Absent::Deleted { old: false }, false),
         ] {
@@ -873,6 +924,8 @@ mod tests {
             (Absent::NotListed, false, false),
             (Absent::MayBeMoved, true, false),
             (Absent::MayBeMoved, false, true),
+            (Absent::Untold, true, false),
+            (Absent::Untold, false, true),
             (Absent::Deleted { old: false }, true, true),
             (Absent::Deleted { old: true }, true, true),
         ] {
@@ -885,7 +938,8 @@ mod tests {
         let deleted = Absent::Deleted { old: false };
         for kept in [true, false] {
             assert!(!Absent::New.doubtful(Initiator::Automatic, kept));
-            for absent in [Absent::NotListed, Absent::MayBeMoved, deleted] {
+            let old = [Absent::NotListed, Absent::MayBeMoved, Absent::Untold];
+            for absent in old.into_iter().chain([deleted]) {
                 assert!(absent.doubtful(Initiator::Automatic, kept));
             }
         }
@@ -938,7 +992,7 @@ mod tests {
         let mut tx = Tx::default();
         tx.put(key::RECORDS_UNLISTED, &true).unwrap();
         wallet.local_commit(tx).await.unwrap();
-        for (date, absent) in [(old, Absent::MayBeMoved), (old + 60_000, Absent::New)] {
+        for (date, absent) in [(old, Absent::Untold), (old + 60_000, Absent::New)] {
             assert_eq!(wallet.absent(&target, None, date).await.unwrap(), absent);
         }
     }
@@ -954,7 +1008,7 @@ mod tests {
         let target = ActivityTarget::payer(request).record_target();
         let old = w.clock.now_ms() - paykit_lib::history::MOVED_AFTER_MS;
         let call = wallet.delivery_operation();
-        for (payee, absent) in [(4, Absent::MayBeMoved), (5, Absent::New)] {
+        for (payee, absent) in [(4, Absent::Untold), (5, Absent::New)] {
             // A write moves the feed on: the record is found gone later than the wallet knows the
             // history record.
             wallet.block(&[payee; 32]).await.unwrap();
@@ -976,7 +1030,7 @@ mod tests {
         drop(call);
         assert_eq!(
             wallet.absent(&target, None, old).await.unwrap(),
-            Absent::MayBeMoved
+            Absent::Untold
         );
     }
 

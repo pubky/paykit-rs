@@ -24,6 +24,8 @@ use crate::error::{Refusal, Result};
 use crate::heap::on_heap;
 use crate::paykit::Paykit;
 use crate::requests::{cancelled, rejected, request_of, RequestRef};
+use crate::short_list::ShortList;
+use crate::state::Tx;
 use crate::stored::submitted;
 
 /// Work at the user's Homeserver on the records that were moved there (Paykit spec 6.1), one
@@ -69,9 +71,6 @@ pub(crate) struct Filed {
     files: BTreeSet<[u8; 32]>,
     /// The record as each file has it, by its value there. What a file once showed stays.
     records: BTreeMap<Vec<u8>, ActivityRecord>,
-    /// Whether nobody can tell what one of `files` held: it isn't there, or has something else at
-    /// the record's key. That takes nothing from what the others hold.
-    untold: bool,
 }
 
 impl Filed {
@@ -167,7 +166,10 @@ impl Paykit {
             }
             work.stage = Stage::Done;
             let wanted = match &work.about {
-                About::Idle => self.subscriptions_before_a_loss().await?,
+                About::Idle => {
+                    self.forget_unread().await?;
+                    self.subscriptions_before_a_loss().await?
+                }
                 About::Act(request, period) => self.before_acting(request, *period).await?,
             };
             let mut reading = Vec::with_capacity(wanted.len());
@@ -200,6 +202,22 @@ impl Paykit {
         Ok(None)
     }
 
+    /// Take the records the app holds no more off its list of those that open but don't read
+    /// ([`ShortList::UnreadRecords`]): the copy of one that moved goes once a file accounts for
+    /// it, and no observation tells of that.
+    async fn forget_unread(&mut self) -> Result<()> {
+        for record in self.short_list(ShortList::UnreadRecords).await? {
+            if self.app.shared_record(&record).await?.is_some() {
+                continue;
+            }
+            let mut tx = Tx::default();
+            self.leave_short_list(ShortList::UnreadRecords, &record, &mut tx)
+                .await?;
+            self.local_commit(tx).await?;
+        }
+        Ok(())
+    }
+
     /// Take what came of a step. A Homeserver that doesn't answer is no error: what it would have
     /// told stays untold until later work.
     ///
@@ -226,15 +244,13 @@ impl Paykit {
             (Answer::Files(read), Stage::Files(reading)) => {
                 let found = self.app.finish_look_up(read).await?;
                 for ((target, files), found) in reading.iter().zip(found) {
-                    match found {
-                        Found::Values(values) => self.take_filed(target, files, values, false)?,
-                        Found::NotListed => self.take_filed(target, files, Vec::new(), false)?,
-                        // Reading these files again would say no more.
-                        Found::CantTell { later: false } => {
-                            self.take_filed(target, files, Vec::new(), true)?;
-                        }
-                        Found::NoHistory | Found::CantTell { later: true } => {}
-                    }
+                    let (values, later) = match found {
+                        Found::Values(values) => (values, false),
+                        Found::NotListed => (Vec::new(), false),
+                        Found::CantTell { values, later } => (values, later),
+                        Found::NoHistory => continue,
+                    };
+                    self.take_filed(target, files, values, later)?;
                 }
             }
             // An answer of other work says nothing here.
@@ -244,37 +260,39 @@ impl Paykit {
     }
 
     /// Keep what the index's `files` hold of the record at `target`, `values`, for the call the user
-    /// makes next. Each that is a record of that key counts, whatever another file has there
-    /// (Paykit spec 6.1, "Joining"). Any other leaves the app unable to tell, as `untold` says of
-    /// a file that isn't there.
+    /// makes next. Each that is a record of that key counts, whatever another file has there or
+    /// whether it could be read (Paykit spec 6.1, "Joining"). While one may be read `later`, all of
+    /// them are read again.
+    ///
+    /// They only ever show what happened to the record, never that nothing else did: what may be
+    /// paid without a doubt is the index's to say ([`Paykit::moved`]).
     fn take_filed(
         &mut self,
         target: &ActivityTarget,
         files: &[[u8; 32]],
         values: Vec<Vec<u8>>,
-        mut untold: bool,
+        later: bool,
     ) -> Result<()> {
-        if files.is_empty() {
+        if files.is_empty() || later && values.is_empty() {
             return Ok(());
         }
         let key = self.activity_key(target)?;
         let (side, label) = (target.side.side(), target.label());
         let mut read = Vec::with_capacity(values.len());
         for value in values {
-            match self.bind_value(&value, side, label.as_ref(), &key) {
-                Some(record) => read.push((value, record)),
-                None => untold = true,
+            if let Some(record) = self.bind_value(&value, side, label.as_ref(), &key) {
+                read.push((value, record));
             }
         }
         let filed = self.filed.entry(key).or_insert_with(|| Filed {
             target: target.clone(),
             files: BTreeSet::new(),
             records: BTreeMap::new(),
-            untold,
         });
-        filed.files = files.iter().copied().collect();
         filed.records.extend(read);
-        filed.untold = untold;
+        if !later {
+            filed.files = files.iter().copied().collect();
+        }
         Ok(())
     }
 
@@ -370,8 +388,8 @@ impl Paykit {
     }
 
     /// The payer's request records of the subscriptions from before a provider loss that are at
-    /// the Dispatch and in a file nobody read since the app was opened: their later Billing
-    /// Periods wait for it ([`Paykit::subscription_untold`]).
+    /// the Dispatch and in a file nobody read since the app was opened, which may hold a stop that
+    /// they lack.
     async fn subscriptions_before_a_loss(&self) -> Result<Vec<(ActivityTarget, Wanted)>> {
         let mut wanted = Vec::new();
         if !self.dated_before_a_loss(0).await? {
@@ -456,22 +474,21 @@ impl Paykit {
     }
 
     /// Whether the later Billing Periods of the subscription `request`, which its user confirmed
-    /// after a provider loss, wait: its record at the new service may lack a stop that was moved,
-    /// and the app hasn't looked it up yet (Paykit spec 6.1, "Automatic payments"). Where nobody
-    /// can tell, without the folder or with that part of the index lost, the confirmation alone
-    /// decides.
-    pub(crate) async fn subscription_untold(&self, request: &StoredMessage) -> Result<bool> {
+    /// after a provider loss, wait: its record at the new service may lack a stop that was moved
+    /// (Paykit spec 6.1, "Automatic payments"). They wait until the app can tell, and for good
+    /// where a file lists the record, whatever it could read of it: only the record of a
+    /// subscription that was stopped or has ended moves. Where nobody can tell, without the folder
+    /// or with that part of the index lost, the confirmation alone decides.
+    pub(crate) async fn subscription_may_be_over(&self, request: &StoredMessage) -> Result<bool> {
         let date = occurrence_date(request, None)?;
         let target = occurrence_target(request, None);
-        let filed = self.filed.get(&self.activity_key(&target)?);
-        // The record here has these from then on, unless they couldn't be written.
-        if filed.is_some_and(|f| f.records.values().any(|f| stopped(f) || f.manual_only)) {
+        // Listed when it was looked up, whatever became of that part of the index since.
+        if self.filed.contains_key(&self.activity_key(&target)?) {
             return Ok(true);
         }
         Ok(match self.moved(&target.record_target(), date).await? {
             Moved::NoHistory | Moved::NotListed => false,
-            // Only the record of a stopped or ended one moves. Its files tell, once all were read.
-            Moved::Listed(files) => filed.is_none_or(|f| f.untold || !f.is_of(&files)),
+            Moved::Listed(_) => true,
             Moved::CantTell { later } => later,
         })
     }

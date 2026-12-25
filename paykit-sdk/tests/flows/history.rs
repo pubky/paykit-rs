@@ -139,6 +139,8 @@ enum Folder {
 struct NoFolder {
     homeserver: Arc<TestHomeserver>,
     says: Mutex<Folder>,
+    /// The path of a file it doesn't answer for.
+    held_back: Mutex<Option<String>>,
     /// What the app asked for in the folders.
     asked: Mutex<Vec<String>>,
 }
@@ -149,6 +151,7 @@ impl NoFolder {
         Arc::new(Self {
             homeserver: Arc::clone(&w.homeserver),
             says: Mutex::new(Folder::NotApproved),
+            held_back: Mutex::default(),
             asked: Mutex::default(),
         })
     }
@@ -156,6 +159,11 @@ impl NoFolder {
     /// It says `folder` from now on.
     fn says(&self, folder: Folder) {
         *self.says.lock().unwrap() = folder;
+    }
+
+    /// It doesn't answer for the file at `path` from now on.
+    fn holds_back(&self, path: String) {
+        *self.held_back.lock().unwrap() = Some(path);
     }
 
     /// Whether the app ever asked for a file in one of the folders.
@@ -186,8 +194,10 @@ impl NoFolder {
             return there(&self.homeserver);
         }
         self.asked.lock().unwrap().push(path.to_owned());
+        let is_held_back = self.held_back.lock().unwrap().as_deref() == Some(path);
         let folder = *self.says.lock().unwrap();
         match folder {
+            _ if is_held_back => Box::pin(async { Err(TransportError::Timeout) }),
             Folder::NotApproved => Box::pin(async { Err(TransportError::Refused("403".into())) }),
             Folder::Away => Box::pin(async { Err(TransportError::Timeout) }),
             Folder::There => there(&self.homeserver),

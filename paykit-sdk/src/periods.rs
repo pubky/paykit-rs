@@ -972,7 +972,7 @@ impl Paykit {
                     self.read_history_again(&target, date).await?;
                     if matches!(
                         self.absent(&target, None, date).await?,
-                        Absent::MayBeMoved | Absent::Deleted { .. }
+                        Absent::MayBeMoved | Absent::Untold | Absent::Deleted { .. }
                     ) {
                         return Err(period_record_moved());
                     }

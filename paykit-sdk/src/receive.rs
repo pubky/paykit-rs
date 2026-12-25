@@ -62,6 +62,7 @@ use crate::activity::{self, ActivityTarget, Role};
 use crate::history::{step_may_be_moved, step_receipt_may_be_moved};
 use crate::hold::RecordSide;
 use crate::journal::JournalEntry;
+use crate::loss::ListHistory;
 use crate::marks::{count_dropped, MarkFamily};
 use crate::notices::{KeptNotice, NoticeKind};
 use crate::paykit::Paykit;
@@ -287,6 +288,7 @@ pub(crate) fn effect(
                             stored,
                             seq,
                             None,
+                            continuity.recovery_from,
                         )?)
                 {
                     place_manual_only(
@@ -1839,6 +1841,7 @@ fn period_details_effect(
             stored,
             seq,
             record.request.as_ref(),
+            recovery_from,
         )?;
     // The period record is of the request record's side, whose hold was judged above, and
     // `place_with` holds the entry while its value waits for its key.
@@ -1993,6 +1996,7 @@ fn payer_reply(
                         stored,
                         position.seq,
                         bound.request.as_ref(),
+                        recovery_from,
                     )? =>
                     {
                         keep_reply(cx, &request_target, stored, position)?;
@@ -2223,7 +2227,7 @@ fn receipt_effect(
         }
         // Never written, the record says the receipt has nowhere to go.
         let held = held.as_ref();
-        if !step_receipt_may_be_moved(cx, &target.record_target(), held)? {
+        if !step_receipt_may_be_moved(cx, &target.record_target(), held, recovery_from)? {
             return Ok(());
         }
         return receipt_not_here(cx, &target, stored, position, attempt_id, false);
@@ -3161,12 +3165,14 @@ fn list_effect(
         ListPlace::Disappeared => return hold_list(cx, &target, stored, true),
         // Rather than a fresh record with empty single-use marks (Paykit spec 6, "Missing
         // history").
-        ListPlace::NotHere(_)
-            if !crate::loss::continuous_history_for_list_in_cx(cx, continuity, stored)? =>
-        {
-            return hold_list(cx, &target, stored, true)
+        ListPlace::NotHere(next) => {
+            match crate::loss::history_for_list_in_cx(cx, continuity, stored)? {
+                ListHistory::Continuous => next,
+                ListHistory::Untold => return hold_list(cx, &target, stored, false),
+                ListHistory::Missing => return hold_list(cx, &target, stored, true),
+            }
         }
-        ListPlace::NotHere(next) | ListPlace::Here(next) => next,
+        ListPlace::Here(next) => next,
     };
     cx.put_record(&target, &next.to_json()?, Vec::new())?;
     Ok(())

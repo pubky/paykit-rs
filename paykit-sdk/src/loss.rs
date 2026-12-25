@@ -64,6 +64,7 @@ use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{PaykitError, Refusal, Result};
+use crate::history::Absent;
 use crate::journal::JournalEntry;
 use crate::paykit::Paykit;
 use crate::state::{self, key};
@@ -542,11 +543,23 @@ pub(crate) struct FloorVerdict {
     pub(crate) refused_lower: bool,
 }
 
-/// Whether the history at an absent `paykit.payment_lists` key is continuous for `list`
+/// What the history at an absent `paykit.payment_lists` key says for a list that arrives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ListHistory {
+    /// It is continuous for the list, whose record was never written.
+    Continuous,
+    /// The app can't tell yet whether the record was moved. Each receive asks again
+    /// ([`Paykit::continuous_history_for_list`]).
+    Untold,
+    /// It isn't continuous (Paykit spec 6, "Missing history").
+    Missing,
+}
+
+/// What the history at an absent `paykit.payment_lists` key says for `list`
 /// inside a receive step (Paykit spec 6, "Continuous history" and "Missing history";
 /// Paykit spec 7.3).
 ///
-/// Requires no unverified chain gap (read directly from `cx` so mid-receive
+/// To be continuous it requires no unverified chain gap (read directly from `cx` so mid-receive
 /// transitions such as a provider move's chain gap take effect in the same `App::receive`),
 /// complete listing, and either no provider loss or a known `LossBoundary` covering the
 /// recorded loss and `identity.json`'s `recovery_from` whose residual window
@@ -557,37 +570,41 @@ pub(crate) struct FloorVerdict {
 /// "First creation"`), so we check `cx.chain_gap()` rather than `cx.reconcile_mode()`. An alarm
 /// needs no check: the client runs no step while one stands, and the read that ends one goes on
 /// with the feed (Dispatch spec 10.1, "What ends an alarm").
-pub(crate) fn continuous_history_for_list_in_cx(
+pub(crate) fn history_for_list_in_cx(
     cx: &ReceiveContext<'_>,
     continuity: Continuity,
     list: &StoredMessage,
-) -> std::result::Result<bool, crate::receive::Fail> {
+) -> std::result::Result<ListHistory, crate::receive::Fail> {
     let target = crate::records::list_target(&list.sender(), &list.message().from.app_id);
     let held = cx.record(&target)?;
     let created_at = list.message().created_at_ms;
-    let absent = crate::history::step_absent(cx, &target, held.as_ref(), created_at)?;
-    if cx.chain_gap() || absent.outdates_a_list() {
-        return Ok(false);
+    let recovery_from = continuity.recovery_from;
+    let absent =
+        crate::history::step_absent(cx, &target, held.as_ref(), created_at, recovery_from)?;
+    let told = match absent {
+        Absent::Untold => ListHistory::Untold,
+        absent if absent.outdates_a_list() => return Ok(ListHistory::Missing),
+        _ => ListHistory::Continuous,
+    };
+    if cx.chain_gap() {
+        return Ok(ListHistory::Missing);
     }
     let kept = state::cx_get::<LossBoundary>(cx, key::LOSS_BOUNDARY)?;
     let recorded = state::cx_get::<u64>(cx, key::LOSS_RECORDED)?;
-    let has_loss = continuity.recovery_from.is_some() || recorded.is_some() || kept.is_some();
+    let has_loss = recovery_from.is_some() || recorded.is_some() || kept.is_some();
     if !has_loss {
-        return Ok(true);
+        return Ok(told);
     }
     let Some(boundary) = kept else {
-        return Ok(false);
+        return Ok(ListHistory::Missing);
     };
-    if recorded.is_some_and(|gen| gen > boundary.generation) {
-        return Ok(false);
-    }
-    if continuity
-        .recovery_from
-        .is_some_and(|from| boundary.generation <= from)
+    if recorded.is_some_and(|gen| gen > boundary.generation)
+        || recovery_from.is_some_and(|from| boundary.generation <= from)
+        || boundary.uncertain(Some(list))
     {
-        return Ok(false);
+        return Ok(ListHistory::Missing);
     }
-    Ok(!boundary.uncertain(Some(list)))
+    Ok(told)
 }
 
 /// Whether what is dated `date_ms` is from before the end of the residual window of the newest
@@ -611,6 +628,19 @@ fn first_generation_after(
 ) -> Option<u64> {
     let named = lost.map(|lost| lost.saturating_add(1));
     known.max(recorded).max(named)
+}
+
+/// [`Paykit::dated_before_a_loss`] in the receive step, with `identity.json`'s `recovery_from`.
+pub(crate) fn step_dated_before_a_loss(
+    cx: &ReceiveContext<'_>,
+    recovery_from: Option<u64>,
+    date_ms: u64,
+) -> std::result::Result<bool, crate::receive::Fail> {
+    let kept = state::cx_get::<LossBoundary>(cx, key::LOSS_BOUNDARY)?;
+    let recorded = state::cx_get::<u64>(cx, key::LOSS_RECORDED)?;
+    let known = kept.as_ref().map(|loss| loss.generation);
+    let start = first_generation_after(known, recorded, recovery_from);
+    Ok(before_a_loss(kept.as_ref(), start, date_ms))
 }
 
 impl Paykit {
@@ -878,7 +908,7 @@ impl Paykit {
                             Some(subscription)
                                 if by == pubky_dispatch_client::app::Initiator::Automatic =>
                             {
-                                self.subscription_untold(subscription).await?
+                                self.subscription_may_be_over(subscription).await?
                             }
                             _ => false,
                         };
