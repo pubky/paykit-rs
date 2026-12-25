@@ -20,6 +20,7 @@ use super::ExecutorHistory;
 use crate::allowances::{
     allowance_target, bind_at, named_allowance, Consent, ConsentEnd, ConsentEntry, ConsentState,
 };
+use crate::divergent::Pause;
 use crate::journal::JournalEntry;
 use crate::marks::{DropMark, MarkFamily};
 use crate::pay::Handoff;
@@ -966,10 +967,8 @@ impl Paykit {
         let ledger = self
             .app
             .record_key(&ledger_target(payee, &view.allowance_id))?;
-        Box::pin(self.take_waiting_reports(&[*record, ledger])).await?;
-        if self.pause_at(record).await?.blocks_automatic()
-            || self.pause_at(&ledger).await?.blocks_automatic()
-        {
+        let pauses = Box::pin(self.pauses_at(&[*record, ledger])).await?;
+        if pauses.into_iter().any(Pause::blocks_automatic) {
             return Err(Refusal::HeldForUser(crate::HeldForUserReason::HeldFromAutomatic).into());
         }
         let checked = Box::pin(self.paying_base(record, LedgerRead::Inventory))
