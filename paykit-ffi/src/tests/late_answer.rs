@@ -697,7 +697,8 @@ fn test_late_answer_failed_recorded_only_once_the_attempt_is_over() {
 
 /// The held `pay` answers, paid, while a resume reads the history, which still holds `listed`
 /// from before that answer. The older read doesn't fail the payment: the same resume journals
-/// the kept proof (Paykit spec 7.1, No new attempt once paid; 7.2).
+/// the kept proof. A `Pending` read is still kept as the history listing the attempt (Paykit
+/// spec 7.1, No new attempt once paid; 7.2).
 async fn late_paid_while_the_history_is_read(
     world: &World,
     listed: Option<MethodOutcome>,
@@ -713,6 +714,7 @@ async fn late_paid_while_the_history_is_read(
 
     // The call outlives its in-flight window, so a resume asks the history.
     Flights::process().set_in_flight(&attempt, false);
+    let pending = matches!(listed, Some(MethodOutcome::Pending));
     *account.answers_in_lookup.lock().unwrap() = Some(listed);
     let outcomes = Box::pin(wallet.resume_payments()).await?;
     assert!(account.answers_in_lookup.lock().unwrap().is_none());
@@ -723,9 +725,17 @@ async fn late_paid_while_the_history_is_read(
         ),
         "the resume didn't report the payment made"
     );
-    for failed in [r#""method_failed":true"#, r#""outcome":"failed""#] {
-        assert!(DeviceStore::values_with(root.path(), failed).is_empty());
-    }
+    assert!(DeviceStore::values_with(root.path(), r#""method_failed":true"#).is_empty());
+    let told = wallet.payment_outcomes().await?;
+    assert!(
+        matches!(
+            told.as_slice(),
+            [PaymentOutcome::Paid { attempt_id, .. }] if *attempt_id == attempt
+        ),
+        "the wallet doesn't hold the payment as made"
+    );
+    let listings = DeviceStore::values_with(root.path(), r#""history_listed":true"#);
+    assert_eq!(!listings.is_empty(), pending);
     recorded_once(&wallet, &app, &account, &attempt).await?;
     wallet.shutdown().await?;
     Ok(())
@@ -739,11 +749,16 @@ async fn late_paid_over_a_failure_listed(world: &World) -> TestResult {
     late_paid_while_the_history_is_read(world, Some(MethodOutcome::Failed)).await
 }
 
+async fn late_paid_over_a_payment_listed_running(world: &World) -> TestResult {
+    late_paid_while_the_history_is_read(world, Some(MethodOutcome::Pending)).await
+}
+
 #[test]
 fn test_late_answer_paid_stands_over_a_history_read_before_it() {
     for backend in [Backend::Scripted, Backend::Service] {
         run(backend, late_paid_over_nothing_listed);
         run(backend, late_paid_over_a_failure_listed);
+        run(backend, late_paid_over_a_payment_listed_running);
     }
 }
 
@@ -773,15 +788,20 @@ async fn late_paid_to_a_repeat_the_store_refuses(world: &World) -> TestResult {
     world.advance_ms(61_000);
     DeviceStore::refuse_values_with(root.path(), Some(marker));
     world.hold_back("GET", "/claims/");
+    // Bounded: a resume that fails before it reads the claim ends the test.
     let answered = async {
-        while world.held_back_now() == 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        account.park.store(false, Ordering::SeqCst);
-        account.finish.notify_one();
-        while !keeps_paid(&attempt) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while world.held_back_now() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            account.park.store(false, Ordering::SeqCst);
+            account.finish.notify_one();
+            while !keeps_paid(&attempt) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the claim was read and the late answer kept");
         world.let_go();
     };
     let (resumed, ()) = tokio::join!(Box::pin(wallet.resume_payments()), answered);
