@@ -8890,7 +8890,7 @@ impl Paykit {
         let attempt_id = entry.attempt()?;
         let attempt = attempt_id.to_bytes();
         let target = ActivityTarget::payer(entry.natural_key.clone());
-        for _ in 0..OUTCOME_TRIES {
+        for tried in 0..OUTCOME_TRIES {
             // A batch kept from before may have been applied since: it finished the entry.
             // Read bound to its key and to the entry's claim: a value of another attempt or
             // claim at its key is a corrupt store, never this payment finished.
@@ -9024,7 +9024,10 @@ impl Paykit {
                 );
             }
             if step.is_some() {
-                batch = on_heap(|| self.executor_outcome(entry, paid, batch)).await?;
+                // The Allowance and its ledger as held at the first try, read again after a
+                // `409 conflict`. A repair has one try only, so it reads them.
+                let held = tried == 0 && !overwrite;
+                batch = on_heap(|| self.executor_outcome(entry, paid, held, batch)).await?;
                 // The ledger's read may have seen the payment made: no failure goes over it.
                 if !paid && self.paid_seen(&entry.attempt()?).await?.is_some() {
                     return Ok(Written::PaidSeen);

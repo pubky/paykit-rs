@@ -10,7 +10,7 @@ use crate::{
     fixture_relay::sign_in_url, read_app_request, self_enroll::map_signer_error, AppPermission,
     AppReviewView, AppScope, AppStandingView, GrantPathView, NativeWallet, PathAccessKind,
     SelfEnrollmentApproval, StorageError, StoreEntry, StoreWrite, TakenLabel, WalletEnrollment,
-    WalletError, WalletHost, WalletScopes, WalletStore,
+    WalletError, WalletHost, WalletStore,
 };
 use pubky_dispatch_client::{
     app::HomeserverWriter,
@@ -125,16 +125,14 @@ impl OwnRequest {
 
     async fn prepare(root: &Path) -> TestResult<Self> {
         let enrollment = WalletEnrollment::new(Arc::new(DeviceStore::open(root)));
-        let info = enrollment.begin_enrollment(Self::REFERENCE.into()).await?;
+        let info = enrollment
+            .begin_enrollment(Self::REFERENCE.into(), super::paying())
+            .await?;
         let auth = AuthRequest {
             client_id: "wallet.example".into(),
             client_key: [7; 32],
-            caps: format!("{}:rw", info.app_record_path),
+            caps: info.capabilities,
             secret: [13; 32],
-        };
-        let scopes = WalletScopes {
-            pay: true,
-            ..Default::default()
         };
         let request = enrollment
             .prepare_enrollment(
@@ -143,7 +141,7 @@ impl OwnRequest {
                 auth.client_key.into(),
                 auth.caps.clone(),
                 auth.secret.into(),
-                scopes,
+                super::paying(),
             )
             .await?;
         Ok(Self {
@@ -307,6 +305,39 @@ async fn review_shows_the_request(world: &World) -> TestResult {
         path: path.into(),
         access,
         purpose: None,
+    });
+    assert!(review.grant_paths == shown);
+
+    // The folder of each role it asks for is shown with what it is for (Paykit spec 3.4).
+    let scopes: Vec<String> = [&["paykit_pay"][..], LABELLED]
+        .concat()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let mut auth = books.auth.clone();
+    auth.caps =
+        paykit_sdk::RequestedScopes::new(scopes.clone(), vec![]).capabilities(&keys.app_id_bytes());
+    let request = AppRequest::sign(&keys, AppRequestBody::new(&keys, scopes, &auth))?;
+    let signed = serde_json::to_vec(request.signed())?;
+    let review = own.review(&link(&auth, &signed, None, None)?).await?;
+    let shown = [
+        (
+            "/priv/paykit/v1/payer/",
+            "Keep the history of payments you made",
+        ),
+        (
+            "/priv/paykit/v1/payee/labels/books/",
+            "Keep the history of payments received through this app",
+        ),
+        (
+            "/priv/paykit/v1/settlements/",
+            "Keep track of which payments were credited",
+        ),
+    ]
+    .map(|(path, purpose)| GrantPathView {
+        path: path.into(),
+        access: edited,
+        purpose: Some(purpose.into()),
     });
     assert!(review.grant_paths == shown);
 

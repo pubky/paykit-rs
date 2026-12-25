@@ -108,7 +108,7 @@ axis: records
     rcare/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcdiv/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcread/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    rec/: 11 at N, 11 at 8N; 1 at N, 1 at 8N; 9440 at N, 9440 at 8N
+    rec/: 11 at N, 11 at 8N; 1 at N, 1 at 8N; 9376 at N, 9376 at 8N
     reopen: 6 at N, 6 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     retell: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rexp: 7 at N, 7 at 8N; 7 at N, 7 at 8N; 210 at N, 210 at 8N
@@ -216,7 +216,7 @@ axis: messages
     rcare/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcdiv/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcread/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    rec/: 11 at N, 11 at 8N; 1 at N, 1 at 8N; 9440 at N, 9440 at 8N
+    rec/: 11 at N, 11 at 8N; 1 at N, 1 at 8N; 9376 at N, 9376 at 8N
     reopen: 6 at N, 6 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     retell: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rexp: 7 at N, 7 at 8N; 7 at N, 7 at 8N; 210 at N, 210 at 8N
@@ -324,7 +324,7 @@ axis: journal
     rcare/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcdiv/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcread/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    rec/: 11 at N, 11 at 8N; 1 at N, 1 at 8N; 9440 at N, 9448 at 8N
+    rec/: 11 at N, 11 at 8N; 1 at N, 1 at 8N; 9376 at N, 9384 at 8N
     reopen: 6 at N, 6 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     retell: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rexp: 7 at N, 7 at 8N; 7 at N, 7 at 8N; 210 at N, 210 at 8N

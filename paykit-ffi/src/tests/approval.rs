@@ -31,13 +31,6 @@ async fn asked(
     wallet: &WalletEnrollment,
     reference: [u8; 16],
 ) -> TestResult<(AuthRequest, EnrollmentRequest)> {
-    let info = wallet.begin_enrollment(reference.into()).await?;
-    let auth = AuthRequest {
-        client_id: "wallet.example".into(),
-        client_key: [8; 32],
-        caps: format!("{}:rw", info.app_record_path),
-        secret: enc::hash(&reference),
-    };
     let scopes = WalletScopes {
         pay: true,
         request: true,
@@ -46,6 +39,15 @@ async fn asked(
         manage_contacts: true,
         recovery: true,
         ..Default::default()
+    };
+    let info = wallet
+        .begin_enrollment(reference.into(), scopes.clone())
+        .await?;
+    let auth = AuthRequest {
+        client_id: "wallet.example".into(),
+        client_key: [8; 32],
+        caps: info.capabilities,
+        secret: enc::hash(&reference),
     };
     let request = wallet
         .prepare_enrollment(

@@ -340,17 +340,17 @@ fun main() = runBlocking {
     val secret = ByteArray(32) { 9 }
     fun host() = WalletEnrollment(store)
     val original = host().use { wallet ->
-        val entry = wallet.beginEnrollment(reference)
+        val entry = wallet.beginEnrollment(reference, WalletScopes(pay = true))
         try {
             wallet.prepareEnrollment(reference, "wallet.example", clientKey, "/pub/another.json:rw", secret, WalletScopes(pay = true))
             error("invalid app capabilities were pinned")
         } catch (error: WalletException.InvalidInput) { check(error.field == "capabilities") }
-        wallet.prepareEnrollment(reference, "wallet.example", clientKey, entry.appRecordPath + ":rw", secret, WalletScopes(pay = true))
+        wallet.prepareEnrollment(reference, "wallet.example", clientKey, entry.capabilities, secret, WalletScopes(pay = true))
     }
     host().use { wallet ->
-        val entry = wallet.beginEnrollment(reference)
+        val entry = wallet.beginEnrollment(reference, WalletScopes(pay = true))
         check(entry.appId.contentEquals(original.appId))
-        val caps = entry.appRecordPath + ":rw"
+        val caps = entry.capabilities
         val resumed = wallet.prepareEnrollment(reference, "wallet.example", clientKey, caps, secret, WalletScopes(pay = true))
         check(resumed.requestHash.contentEquals(original.requestHash))
         check(resumed.signedRequest.contentEquals(original.signedRequest))
@@ -368,7 +368,7 @@ fun main() = runBlocking {
         check(hash.size == 32)
         check(hash.contentEquals(readAppRequest(link).requestHash))
         val otherReference = ByteArray(16) { 13 }
-        val otherCaps = wallet.beginEnrollment(otherReference).appRecordPath + ":rw"
+        val otherCaps = wallet.beginEnrollment(otherReference, WalletScopes(pay = true)).capabilities
         val other = wallet.prepareEnrollment(otherReference, "wallet.example", clientKey, otherCaps, secret, WalletScopes(pay = true))
         val otherHash = readAppRequest(approvalLink(otherCaps, other)).requestHash
         check(otherHash.size == 32 && !hash.contentEquals(otherHash))
