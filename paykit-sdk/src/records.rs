@@ -664,7 +664,11 @@ impl Paykit {
         for record in self.app.records_of(Collection::PaymentLists.name()).await? {
             // A copy over a delete isn't used: the payer asks for a newer list (Paykit spec
             // 6.1, "A copy over a delete").
-            let Some(value) = record.content.value().filter(|_| !record.deleted) else {
+            let Some(value) = record
+                .content
+                .value()
+                .filter(|_| !crate::history::is_over_a_delete(&record))
+            else {
                 continue;
             };
             let Some(list) = bind_list(value, &own, &record.key, |t| self.app.record_key(t).ok())
@@ -1164,6 +1168,7 @@ mod list_condition_tests {
             doubtful: false,
             flagged: false,
             not_taken: false,
+            may_be_deleted: false,
             different_write_at_held_version: false,
             divergent: false,
         };

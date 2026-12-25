@@ -2090,7 +2090,7 @@ impl Paykit {
             }
         }
         let disputed = held.as_ref().is_some_and(crate::records::content_disputed);
-        let kept_over_a_delete = held.as_ref().is_some_and(|record| record.deleted);
+        let kept_over_a_delete = held.as_ref().is_some_and(crate::history::is_over_a_delete);
         let content = held.map(|record| record.content);
         // Absent or deleted while the copy of its side may lack records: the copy decides
         // nothing yet (Paykit spec 8.1, "Records not listed yet"), whatever key the record's

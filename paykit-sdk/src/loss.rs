@@ -64,7 +64,6 @@ use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{PaykitError, Refusal, Result};
-use crate::history::Absent;
 use crate::journal::JournalEntry;
 use crate::paykit::Paykit;
 use crate::state::{self, key};
@@ -552,9 +551,8 @@ pub(crate) struct FloorVerdict {
 /// complete listing, and either no provider loss or a known `LossBoundary` covering the
 /// recorded loss and `identity.json`'s `recovery_from` whose residual window
 /// (`accepted_at >= uncertain_until_ms` and `created_at >= uncertain_until_ms + CLOCK_TOLERANCE_MS`)
-/// `list` is past; and that the list's record can't have been moved
-/// ([`crate::history::step_absent`]; Paykit spec 6.1, "Not here"), or that the app read its
-/// delete, over which a newer list is written ("A copy over a delete"). Note: a clean backup
+/// `list` is past; and that no newer list can have been moved with the record
+/// ([`crate::history::step_absent`]; Paykit spec 6.1, "Not here"). Note: a clean backup
 /// restore without a chain gap or provider loss still has continuous history (`Paykit spec 6,
 /// "First creation"`), so we check `cx.chain_gap()` rather than `cx.reconcile_mode()`. An alarm
 /// needs no check: the client runs no step while one stands, and the read that ends one goes on
@@ -568,7 +566,7 @@ pub(crate) fn continuous_history_for_list_in_cx(
     let held = cx.record(&target)?;
     let created_at = list.message().created_at_ms;
     let absent = crate::history::step_absent(cx, &target, held.as_ref(), created_at)?;
-    if cx.chain_gap() || absent == Absent::MayBeMoved {
+    if cx.chain_gap() || absent.outdates_a_list() {
         return Ok(false);
     }
     let kept = state::cx_get::<LossBoundary>(cx, key::LOSS_BOUNDARY)?;
@@ -757,9 +755,8 @@ impl Paykit {
     /// rollback/other alarm, no unverified chain gap, complete listing of the payer's side,
     /// and either no provider loss or `list`'s inbox acceptance is at or after
     /// `uncertain_until_ms` and its signed `created_at` is at or after `uncertain_until_ms`
-    /// plus the clock tolerance; and that the list's record can't have been moved
-    /// ([`Paykit::absent`]; Paykit spec 6.1, "Not here"), or that the app read its delete, over
-    /// which a newer list is written ("A copy over a delete").
+    /// plus the clock tolerance; and that no newer list can have been moved with the record
+    /// ([`Paykit::absent`]; Paykit spec 6.1, "Not here").
     pub(crate) async fn continuous_history_for_list(&self, list: &StoredMessage) -> Result<bool> {
         if self.app.alarm().is_some() || self.chain_gap() {
             return Ok(false);
@@ -777,7 +774,7 @@ impl Paykit {
         let absent = self
             .absent(&target, held.as_ref(), list.message().created_at_ms)
             .await?;
-        if absent == Absent::MayBeMoved {
+        if absent.outdates_a_list() {
             return Ok(false);
         }
         match self.loss_state().await? {

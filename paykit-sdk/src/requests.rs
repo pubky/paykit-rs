@@ -1001,13 +1001,6 @@ pub(crate) fn cancelled(record: &ActivityRecord) -> bool {
     record.cancellation.is_some()
 }
 
-/// A deleted payer record may have held the only proof of payment (Paykit spec 6).
-pub(crate) fn payment_history_lost() -> Refusal {
-    Refusal::RecordHeld(
-        "Paykit spec 6: a deleted activity record may have held the payment's proof".into(),
-    )
-}
-
 /// A payment stops for a proof, rejection or cancellation. An accepted attempt finishes
 /// across its payee's cancellation of the parent request (Paykit spec 8.1).
 pub(crate) fn payment_ended(record: &ActivityRecord, crossing_payee: Option<[u8; 32]>) -> bool {
@@ -1407,7 +1400,7 @@ impl Paykit {
                 // unpaid (Paykit spec 6.1, "A copy over a delete"). A recurring request's own
                 // record never says whether something was paid.
                 Ok((_, record))
-                    if held.deleted
+                    if crate::history::is_over_a_delete(&held)
                         && record.proof.is_none()
                         && !rejected(&record)
                         && !cancelled(&record)
@@ -1529,7 +1522,10 @@ impl Paykit {
         key: &[u8; 32],
     ) -> Result<Option<pubky_dispatch_client::app::SharedRecord>> {
         let held = self.activity_write_base(key).await?;
-        if held.as_ref().is_some_and(|r| r.flagged || r.not_taken) {
+        let refused = |r: &pubky_dispatch_client::app::SharedRecord| {
+            r.flagged || r.not_taken && !crate::history::is_over_a_delete(r)
+        };
+        if held.as_ref().is_some_and(refused) {
             return Err(payee_activity_not_accepted());
         }
         Ok(held)
@@ -3279,6 +3275,11 @@ impl Paykit {
     pub(crate) async fn fresh_request(&mut self, target: &ActivityTarget) -> Result<Fresh> {
         let record = match self.app.read_record_fresh(&target.record_target()).await? {
             RecordRead::Fresh(record) => record,
+            // The delete the app can't take yet, read as one it took is.
+            RecordRead::Kept {
+                record: Some(copy),
+                reason: KeptReason::Refused,
+            } if crate::history::is_over_a_delete(&copy) => return Ok(Fresh::Missing),
             RecordRead::Kept { reason, .. } => return fresh_kept(&reason),
             // A read a later client names: nothing shows the Dispatch's write held now.
             _ => return Ok(Fresh::Unreadable),

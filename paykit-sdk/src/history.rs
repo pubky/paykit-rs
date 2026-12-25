@@ -48,7 +48,10 @@ pub(crate) enum Absent {
     /// payment in it.
     MayBeMoved,
     /// The app read its delete: there was a record, whatever its date.
-    Deleted,
+    Deleted {
+        /// Its subject is old.
+        old: bool,
+    },
 }
 
 /// A proof kept for a payee's record that isn't here, which its user may credit by hand
@@ -63,12 +66,11 @@ pub(crate) struct CreditByHand {
 }
 
 impl Absent {
-    /// The one rule. `deleted`: the app read a delete of the record, so there was one, whatever
-    /// its date. `history`: records of its side were moved, or the app can't tell. `old`: the
-    /// record's subject is old ([`old`]).
-    fn of(deleted: bool, history: bool, old: bool) -> Self {
-        if deleted {
-            Self::Deleted
+    /// The one rule, for the record of which the client keeps `held`. `history`: records of its
+    /// side were moved, or the app can't tell. `old`: the record's subject is old ([`old`]).
+    fn of(held: Option<&SharedRecord>, history: bool, old: bool) -> Self {
+        if held.is_some_and(read_deleted) {
+            Self::Deleted { old }
         } else if history && old {
             Self::MayBeMoved
         } else {
@@ -89,8 +91,16 @@ impl Absent {
         match self {
             Self::New => false,
             Self::MayBeMoved => by == Initiator::Automatic || !kept,
-            Self::Deleted => true,
+            Self::Deleted { .. } => true,
         }
+    }
+
+    /// Whether the Private Payment List this is about, dated by its `created_at`, may be older
+    /// than the one in the moved record, or its endpoints used there: it isn't used (Paykit
+    /// spec 6.1, "Not here"). A list that isn't old is newer than any in a moved record, which
+    /// was moved only 30 days after its list's date and its last write (Paykit wire 5.11).
+    pub(crate) fn outdates_a_list(self) -> bool {
+        matches!(self, Self::MayBeMoved | Self::Deleted { old: true })
     }
 }
 
@@ -131,24 +141,32 @@ pub(crate) fn history(own: &[u8; 32], collection: &str, policy: &Policy) -> Opti
 /// copy over a delete"): paid only by hand (`manual_only`, Paykit wire 5.3), as is the record
 /// that a later write puts back from the copy.
 pub(crate) fn over_a_delete(mut record: ActivityRecord, held: &SharedRecord) -> ActivityRecord {
-    if held.deleted && record.side == ActivitySide::Payer && record.unrequested.is_none() {
+    if is_over_a_delete(held) && record.side == ActivitySide::Payer && record.unrequested.is_none()
+    {
         record.manual_only = true;
     }
     record
 }
 
-/// Whether the app read a delete of the record it holds `held` of: with a copy it keeps, or
-/// with none.
+/// Whether the app keeps the copy `held` over the record's delete: one it took, or one it can't
+/// take yet, for want of its key or of what shows its certificate in force (Dispatch spec 8.2).
+/// Either way the record isn't at the Dispatch, and its file may hold more than the copy, so
+/// Paykit treats them alike.
+pub(crate) fn is_over_a_delete(held: &SharedRecord) -> bool {
+    held.deleted || held.may_be_deleted
+}
+
+/// Whether the app read a delete of the record it holds `held` of: with a copy it keeps
+/// ([`is_over_a_delete`]), or with none.
 pub(crate) fn read_deleted(held: &SharedRecord) -> bool {
-    held.deleted || held.content == RecordContent::Deleted
+    is_over_a_delete(held) || held.content == RecordContent::Deleted
 }
 
 /// Whether the payer's record the app holds as `held` was there from the start
 /// ([`Paykit::record_may_be_moved`]). Not so with `manual_only`, `None` for a record that doesn't
-/// read, nor under a write at the Dispatch that the app doesn't take: that may be the delete of
-/// the moved record, for which the app has no date, certificate or key yet (Dispatch spec 8.2).
+/// read, nor for one the app read a delete of ([`read_deleted`]).
 fn from_the_start(held: Option<&SharedRecord>, manual_only: Option<bool>) -> bool {
-    manual_only == Some(false) && held.is_some_and(|held| !held.not_taken)
+    manual_only == Some(false) && held.is_some_and(|held| !read_deleted(held))
 }
 
 /// The history record that speaks for the record at `target`, under the same label, with the
@@ -173,7 +191,6 @@ pub(crate) fn step_absent(
     held: Option<&SharedRecord>,
     date_ms: u64,
 ) -> std::result::Result<Absent, Fail> {
-    let deleted = held.is_some_and(read_deleted);
     let old = old(date_ms, 0, cx.highest_service_time());
     let history = match history_of(&cx.identity(), target) {
         Some((record, side)) if old => {
@@ -181,7 +198,7 @@ pub(crate) fn step_absent(
         }
         _ => false,
     };
-    Ok(Absent::of(deleted, history, old))
+    Ok(Absent::of(held, history, old))
 }
 
 /// Whether the record `stored` goes into at `target`, which isn't at the Dispatch, may have
@@ -204,7 +221,7 @@ pub(crate) fn step_may_be_moved(
     Ok(match step_absent(cx, target, held, date)? {
         Absent::New => false,
         Absent::MayBeMoved => !never_moved(cx.held_cursor(), stored, seq, date),
-        Absent::Deleted => true,
+        Absent::Deleted { .. } => true,
     })
 }
 
@@ -253,18 +270,15 @@ impl Paykit {
         held: Option<&SharedRecord>,
         date_ms: u64,
     ) -> Result<Absent> {
-        let deleted = held.is_some_and(read_deleted);
         let old = old(date_ms, self.now(), self.service_time());
         let history = match history_of(&self.identity(), target) {
-            // Its delete may be the write the app doesn't take ([`from_the_start`]).
-            Some(_) if old && held.is_some_and(|held| held.not_taken) => true,
             Some((record, side)) if old => {
                 let key = self.app.record_key(&record)?;
                 self.app.shared_record(&key).await?.is_some() || self.side_unlisted(side).await?
             }
             _ => false,
         };
-        Ok(Absent::of(deleted, history, old))
+        Ok(Absent::of(held, history, old))
     }
 
     /// Whether the payee's record at `target` of a Billing Period dated `date_ms`, of which the
@@ -329,16 +343,20 @@ impl Paykit {
     /// its subject is old. The outcome of the payment then writes nothing into it (Paykit spec
     /// 6.1, "A late message or payment"). A payment without a request has no date of its own;
     /// its record was written no earlier than its entry, and no record moves before 30 days
-    /// after its last write (Paykit wire 5.11).
+    /// after its last write (Paykit wire 5.11). Nor has one with no `entry`, an attempt of
+    /// another app or from a store lost since: none held was moved once any record was.
     pub(crate) async fn payment_record_moved(
         &self,
-        entry: &JournalEntry,
+        entry: Option<&JournalEntry>,
         target: &ActivityTarget,
         held: Option<&SharedRecord>,
     ) -> Result<bool> {
         if let Some(held) = held {
             return Ok(read_deleted(held));
         }
+        let Some(entry) = entry else {
+            return self.side_moved(target).await;
+        };
         let date = match &entry.request {
             None => entry.journaled_at_ms,
             Some(kept) => occurrence_date(&kept.stored(&self.identity())?, entry.period()?)?,
@@ -349,10 +367,20 @@ impl Paykit {
     /// Whether records of the side of `target` were moved, by the history record in a copy of
     /// that side that lacks none.
     async fn side_moved(&self, target: &ActivityTarget) -> Result<bool> {
-        let Some((history, side)) = history_of(&self.identity(), &target.record_target()) else {
-            return Ok(false);
-        };
-        let history = self.app.record_key(&history)?;
+        match history_of(&self.identity(), &target.record_target()) {
+            Some((history, side)) => self.records_moved(&history, side).await,
+            None => Ok(false),
+        }
+    }
+
+    /// [`Paykit::side_moved`] for the payer's side, of a payment no record at hand names.
+    pub(crate) async fn payer_records_moved(&self) -> Result<bool> {
+        let history = history_target(&self.identity(), Collection::PayerHistory, None);
+        self.records_moved(&history, RecordSide::Payer).await
+    }
+
+    async fn records_moved(&self, history: &RecordTarget, side: RecordSide) -> Result<bool> {
+        let history = self.app.record_key(history)?;
         Ok(self.app.shared_record(&history).await?.is_some() && !self.side_unlisted(side).await?)
     }
 
@@ -367,7 +395,7 @@ impl Paykit {
     ) -> Result<bool> {
         let held = self.app.shared_record(&self.activity_key(target)?).await?;
         let moved = match &held {
-            Some(held) if held.deleted => true,
+            Some(held) if is_over_a_delete(held) => true,
             held if holds_activity(held.as_ref()) => false,
             _ => self.side_moved(target).await?,
         };
@@ -379,7 +407,7 @@ impl Paykit {
     /// "Manual only").
     pub(crate) async fn kept_over_a_delete(&self, target: &ActivityTarget) -> Result<bool> {
         let held = self.app.shared_record(&self.activity_key(target)?).await?;
-        Ok(held.is_some_and(|held| held.deleted))
+        Ok(held.as_ref().is_some_and(is_over_a_delete))
     }
 
     /// The kept proofs whose record may have been moved, credited already: the earliest of
@@ -429,7 +457,7 @@ impl Paykit {
             }
             let held = self.app.shared_record(&record).await?;
             let mut activity = match self.read_activity(&target, held.as_ref()) {
-                Some(copy) if held.as_ref().is_some_and(|held| held.deleted) => copy,
+                Some(copy) if held.as_ref().is_some_and(is_over_a_delete) => copy,
                 Some(_) => continue,
                 None => {
                     let at = target.record_target();
@@ -523,25 +551,109 @@ fn occurrence_target(request: &StoredMessage, period: Option<PeriodRef>) -> Acti
 mod tests {
     use super::*;
     use crate::testkit::{object, Party, NOW};
+    use pubky_dispatch_core::ops::RecordVersion;
 
     const OWN: [u8; 32] = [7; 32];
 
+    /// What the client keeps of a record whose delete the app read: with no copy, with its copy
+    /// over the delete, or over one it can't take yet.
+    fn read_deletes() -> [SharedRecord; 3] {
+        let none = SharedRecord {
+            content: RecordContent::Deleted,
+            ..held_value()
+        };
+        let taken = SharedRecord {
+            deleted: true,
+            ..held_value()
+        };
+        let not_taken = SharedRecord {
+            not_taken: true,
+            may_be_deleted: true,
+            ..held_value()
+        };
+        [none, taken, not_taken]
+    }
+
+    /// What the client keeps of a record under a write that is no delete, which the app doesn't
+    /// take.
+    fn under_a_write_not_taken() -> SharedRecord {
+        SharedRecord {
+            not_taken: true,
+            ..held_value()
+        }
+    }
+
+    /// What the client keeps of a record at the Dispatch.
+    fn held_value() -> SharedRecord {
+        SharedRecord {
+            deleted: false,
+            key: [1; 32],
+            collection: Collection::PayerActivity.name().to_owned(),
+            policy: Collection::PayerActivity.fixed_policy(),
+            version: RecordVersion::new(1, 1),
+            authenticated: true,
+            writer: [5; 16],
+            written_at_ms: None,
+            content: RecordContent::Value(b"{}".to_vec()),
+            doubtful: false,
+            flagged: false,
+            not_taken: false,
+            may_be_deleted: false,
+            different_write_at_held_version: false,
+            divergent: false,
+        }
+    }
+
     #[test]
     fn test_history_absent_is_new_without_a_history_record() {
-        assert_eq!(Absent::of(false, false, true), Absent::New);
-        assert_eq!(Absent::of(false, false, false), Absent::New);
+        // Nor does a write the app doesn't take make it one: nothing was ever moved.
+        for held in [None, Some(&under_a_write_not_taken())] {
+            for old in [true, false] {
+                assert_eq!(Absent::of(held, false, old), Absent::New);
+            }
+        }
     }
 
     #[test]
     fn test_history_absent_may_be_moved_once_old() {
-        assert_eq!(Absent::of(false, true, false), Absent::New);
-        assert_eq!(Absent::of(false, true, true), Absent::MayBeMoved);
+        for held in [None, Some(&held_value())] {
+            assert_eq!(Absent::of(held, true, false), Absent::New);
+            assert_eq!(Absent::of(held, true, true), Absent::MayBeMoved);
+        }
     }
 
     #[test]
     fn test_history_absent_after_a_delete_whatever_its_date() {
         for (history, old) in [(false, false), (false, true), (true, false), (true, true)] {
-            assert_eq!(Absent::of(true, history, old), Absent::Deleted);
+            for held in read_deletes() {
+                let absent = Absent::of(Some(&held), history, old);
+                assert_eq!(absent, Absent::Deleted { old });
+            }
+        }
+    }
+
+    #[test]
+    fn test_history_record_from_the_start_only_without_the_mark_or_a_delete() {
+        for held in [held_value(), under_a_write_not_taken()] {
+            assert!(from_the_start(Some(&held), Some(false)));
+            assert!(!from_the_start(Some(&held), Some(true)));
+            assert!(!from_the_start(Some(&held), None));
+        }
+        for held in read_deletes() {
+            assert!(!from_the_start(Some(&held), Some(false)));
+        }
+        assert!(!from_the_start(None, Some(false)));
+    }
+
+    #[test]
+    fn test_history_absent_outdates_a_list_only_once_old() {
+        for (absent, outdates) in [
+            (Absent::New, false),
+            (Absent::MayBeMoved, true),
+            (Absent::Deleted { old: true }, true),
+            (Absent::Deleted { old: false }, false),
+        ] {
+            assert_eq!(absent.outdates_a_list(), outdates, "{absent:?}");
         }
     }
 
@@ -551,7 +663,8 @@ mod tests {
             (Absent::New, false, false),
             (Absent::MayBeMoved, true, false),
             (Absent::MayBeMoved, false, true),
-            (Absent::Deleted, true, true),
+            (Absent::Deleted { old: false }, true, true),
+            (Absent::Deleted { old: true }, true, true),
         ] {
             assert_eq!(absent.doubtful(Initiator::User, kept), doubtful);
         }
@@ -559,10 +672,11 @@ mod tests {
 
     #[test]
     fn test_history_absent_doubtful_for_every_automatic_payment_but_of_a_new_one() {
+        let deleted = Absent::Deleted { old: false };
         for kept in [true, false] {
             assert!(!Absent::New.doubtful(Initiator::Automatic, kept));
             assert!(Absent::MayBeMoved.doubtful(Initiator::Automatic, kept));
-            assert!(Absent::Deleted.doubtful(Initiator::Automatic, kept));
+            assert!(deleted.doubtful(Initiator::Automatic, kept));
         }
     }
 

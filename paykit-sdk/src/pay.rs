@@ -7522,10 +7522,14 @@ impl Paykit {
                 // A batch on a Billing Period writes its period record at the version read,
                 // marking it `manual_only` when paid by hand, or is conditioned on it (Paykit spec 8.3, "Manual
                 // only"): one another own app wrote since fails it, and is read again, so the
-                // next attempt builds on that write, not on the same stale copy.
+                // next attempt builds on that write, not on the same stale copy. So is the
+                // request's record, which the batch names too: the app may know only that it is
+                // gone, while the Dispatch still has its delete.
                 if entry.period()?.is_some() {
                     let period = ActivityTarget::payer(entry.natural_key.clone());
-                    self.app.read_record(&period.record_target()).await?;
+                    for target in [&period, &record] {
+                        self.app.read_record(&target.record_target()).await?;
+                    }
                 }
                 let changed = PaykitError::Conflict(
                     "Paykit spec 7.2: the request or list record changed meanwhile".into(),
@@ -8250,7 +8254,9 @@ impl Paykit {
         self.release_acceptance(entry, None).await?;
         let held = self.app.shared_record(&key).await?;
         // A copy over a delete is one that is gone (Paykit spec 6.1, "Joining").
-        let here = held.as_ref().filter(|held| !held.deleted);
+        let here = held
+            .as_ref()
+            .filter(|held| !crate::history::is_over_a_delete(held));
         let write = match here.map(|r| &r.content) {
             Some(RecordContent::Value(value)) => {
                 let Some(mut record) = activity::read(Some(value), &own, ActivitySide::Payer)
@@ -9241,7 +9247,7 @@ impl Paykit {
         let key = self.activity_key(target)?;
         let held = self.app.shared_record(&key).await?;
         if self
-            .payment_record_moved(entry, target, held.as_ref())
+            .payment_record_moved(Some(entry), target, held.as_ref())
             .await?
         {
             return Ok(if paid {

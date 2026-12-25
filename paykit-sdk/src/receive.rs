@@ -1783,7 +1783,7 @@ fn period_details_effect(
     }
     let held = cx.record(&target.record_target())?;
     let period = match activity_bytes(held.as_ref()) {
-        _ if held.as_ref().is_some_and(|held| held.deleted) => {
+        _ if held.as_ref().is_some_and(crate::history::is_over_a_delete) => {
             return keep_until_placed(cx, stored, position, scopes, &request_target);
         }
         None if holds_activity(held.as_ref()) => {
@@ -1954,7 +1954,9 @@ fn payer_reply(
             // A copy over a delete takes nothing, since the record's file may hold more than the
             // copy (Paykit spec 6.1, "Joining"): of the request here, of its period below.
             let of_the_request = target == request_target;
-            if disputed || of_the_request && held.as_ref().is_some_and(|held| held.deleted) {
+            if disputed
+                || of_the_request && held.as_ref().is_some_and(crate::history::is_over_a_delete)
+            {
                 keep_reply(cx, &request_target, stored, position)?;
                 return Ok(true);
             }
@@ -1963,7 +1965,7 @@ fn payer_reply(
                 // activity the app holds: kept outside the spam rule ([`keep_reply`]).
                 let kept = intake_activity(cx, &target, RecordSide::Payee)?;
                 let held = match activity_bytes(kept.as_ref()) {
-                    _ if kept.as_ref().is_some_and(|kept| kept.deleted) => {
+                    _ if kept.as_ref().is_some_and(crate::history::is_over_a_delete) => {
                         keep_reply(cx, &request_target, stored, position)?;
                         return Ok(true);
                     }
@@ -2076,7 +2078,7 @@ fn payer_reply(
             // record only once it may (Paykit spec 8.4, "Opened once verified";
             // `Paykit::open_waiting_proofs`). So is one for a copy over a delete, which nothing
             // is written into (Paykit spec 6.1, "Joining").
-            let here = held.filter(|held| !held.deleted);
+            let here = held.filter(|held| !crate::history::is_over_a_delete(held));
             let evidence = if activity_bytes(here.as_ref()).is_some() {
                 place(cx, &target, sender, role, stored, position, recovery_from)?;
                 sender_admitted(cx, &sender, scopes)? == Some(true)
@@ -2209,7 +2211,7 @@ fn receipt_effect(
     };
     if found.waits_for_proof
         || waits_for_requested_record(stored, held.as_ref())
-        || held.as_ref().is_some_and(|held| held.deleted)
+        || held.as_ref().is_some_and(crate::history::is_over_a_delete)
     {
         return keep_reply(cx, &target, stored, position);
     }
@@ -2997,7 +2999,7 @@ pub(crate) fn record_disappeared_without_loss(
     recovery_from: Option<u64>,
 ) -> bool {
     record_gone(condition)
-        && !held.deleted
+        && !crate::history::is_over_a_delete(held)
         && held.content.value().is_some()
         && !recovery_from.is_some_and(|from| held.version.generation <= from)
 }
@@ -3024,60 +3026,77 @@ fn list_effect(
         }
     }
     let record_key = cx.record_key(&target)?;
-    let held = match existing {
-        // Absent when history at this key is not continuous (Paykit spec 6, "Continuous
-        // history" and "Missing history"): keep the list held rather than creating a fresh
-        // record with empty single-use marks.
-        None if !crate::loss::continuous_history_for_list_in_cx(cx, continuity, stored)? => {
-            return hold_list(cx, &target, stored, true);
+    let bound = existing.as_ref().and_then(|held| {
+        let value = held.content.value()?;
+        crate::records::bind_list(value, &own, &record_key, |t| cx.record_key(t).ok())
+    });
+    let condition = cx.record_condition(&record_key)?;
+    let recovery_from = continuity.recovery_from;
+    let next = match list_place(existing.as_ref(), bound, &condition, recovery_from, stored) {
+        ListPlace::Reflected => return Ok(()),
+        ListPlace::Unread => return hold_list(cx, &target, stored, false),
+        ListPlace::Disappeared => return hold_list(cx, &target, stored, true),
+        // Rather than a fresh record with empty single-use marks (Paykit spec 6, "Missing
+        // history").
+        ListPlace::NotHere(_)
+            if !crate::loss::continuous_history_for_list_in_cx(cx, continuity, stored)? =>
+        {
+            return hold_list(cx, &target, stored, true)
         }
-        None => None,
-        // A value is taken only if it binds at this key (Paykit wire 5.4) and hasn't
-        // disappeared from the service (Paykit spec 6, "A record that disappears").
-        Some(record) => match &record.content {
-            RecordContent::Value(value) => {
-                let condition = cx.record_condition(&record_key)?;
-                let bound =
-                    crate::records::bind_list(value, &own, &record_key, |t| cx.record_key(t).ok());
-                if record_disappeared_without_loss(&record, &condition, continuity.recovery_from) {
-                    // A list no newer than (or already reflected in) the kept copy changes
-                    // nothing and must not create a hold that cannot be confirmed.
-                    if let Some(old) = bound {
-                        if next_list_record(Some(old), stored).is_none() {
-                            return Ok(());
-                        }
-                    }
-                    return hold_list(cx, &target, stored, true);
-                }
-                if record_gone(&condition) {
-                    // Gone at a generation covered by a declared provider loss: treat as absent
-                    // on the new service under Missing history. A list no newer than the
-                    // one held changes nothing.
-                    if let Some(old) = &bound {
-                        if next_list_record(Some(old.clone()), stored).is_none() {
-                            return Ok(());
-                        }
-                    }
-                    if !crate::loss::continuous_history_for_list_in_cx(cx, continuity, stored)? {
-                        return hold_list(cx, &target, stored, true);
-                    }
-                    bound
-                } else {
-                    match bound {
-                        Some(held) => Some(held),
-                        None => return hold_list(cx, &target, stored, false),
-                    }
-                }
-            }
-            RecordContent::Deleted | RecordContent::Unreadable(_) => {
-                return hold_list(cx, &target, stored, false)
-            }
-        },
+        ListPlace::NotHere(next) | ListPlace::Here(next) => next,
     };
-    if let Some(record) = next_list_record(held, stored) {
-        cx.put_record(&target, &record.to_json()?, Vec::new())?;
-    }
+    cx.put_record(&target, &next.to_json()?, Vec::new())?;
     Ok(())
+}
+
+/// What becomes of a Private Payment List that arrives, or is held, for its `payment_lists`
+/// record ([`list_place`]).
+enum ListPlace {
+    /// The record is at the Dispatch, and becomes this one.
+    Here(PaymentListRecord),
+    /// The record isn't at the Dispatch: never written, deleted, or gone in a provider loss.
+    /// It becomes this one only while the history at its key is continuous for the list
+    /// (Paykit spec 6, "Continuous history"; 6.1, "Not here").
+    NotHere(PaymentListRecord),
+    /// Nothing changes: the list is no newer than the one the app holds. It isn't held either,
+    /// since its user could never confirm it.
+    Reflected,
+    /// The record's value doesn't open, read or bind (Paykit wire 5.4): the list is held.
+    Unread,
+    /// The record disappeared from the service with no delete and no loss that covers it: the
+    /// list is held until the user confirms it (Paykit spec 6, "A record that disappears").
+    Disappeared,
+}
+
+/// Where `list` goes: `held` is what the app holds of its record, `bound` its value where that
+/// binds at the key, and `condition` the one a write of it carries.
+fn list_place(
+    held: Option<&SharedRecord>,
+    bound: Option<PaymentListRecord>,
+    condition: &pubky_dispatch_core::ops::Condition,
+    recovery_from: Option<u64>,
+    list: &StoredMessage,
+) -> ListPlace {
+    let away = match held {
+        None => true,
+        Some(held) if matches!(held.content, RecordContent::Unreadable(_)) => {
+            return ListPlace::Unread
+        }
+        Some(held) => record_gone(condition) || crate::history::read_deleted(held),
+    };
+    if bound.is_none() && !away {
+        return ListPlace::Unread;
+    }
+    let Some(next) = next_list_record(bound, list) else {
+        return ListPlace::Reflected;
+    };
+    if held.is_some_and(|held| record_disappeared_without_loss(held, condition, recovery_from)) {
+        ListPlace::Disappeared
+    } else if away {
+        ListPlace::NotHere(next)
+    } else {
+        ListPlace::Here(next)
+    }
 }
 
 /// The `payment_lists` record after `stored`, a list, on `held`; `None` when nothing
@@ -3810,16 +3829,17 @@ impl Paykit {
         Ok(out)
     }
 
-    /// Confirm a held Private Payment List over an absent `payment_lists` key (Paykit spec 6,
-    /// "Missing history"): after showing the user that an earlier list from this publisher may
-    /// have been used up or withdrawn across a provider loss or unverified chain stretch,
-    /// places the exact held list `shown` at version `{0, 0}` and clears its hold. A list from
+    /// Confirm a held Private Payment List over an absent or deleted `payment_lists` key (Paykit
+    /// spec 6, "Missing history"; 6.1, "Not here"): after showing the user that an earlier list
+    /// from this publisher may have been used up or withdrawn across a provider loss, an
+    /// unverified chain stretch or a move of the record, places the exact held list `shown` at
+    /// version `{0, 0}`, or over the delete, and clears its hold. A list from
     /// before a provider loss stays one: only its reusable endpoints are paid, by hand
     /// (Paykit spec 6, A list from before a provider loss).
     ///
-    /// Never overwrites an existing `payment_lists` record (readable, unreadable, deleted, or
-    /// divergent); the write is conditional on `{0, 0}` so a concurrent write by another own
-    /// app is not clobbered.
+    /// Never overwrites an existing `payment_lists` record (readable, unreadable, or
+    /// divergent); the write is conditional on the version named so a concurrent write by
+    /// another own app is not clobbered.
     ///
     /// # Errors
     ///
@@ -3827,7 +3847,7 @@ impl Paykit {
     /// [`crate::PaykitError::Conflict`] when a newer or different list is now held than
     /// `shown` (show [`Paykit::held_lists`] again); [`crate::Refusal::NotNow`] while the
     /// payer's shared records aren't listed yet; [`crate::Refusal::Usage`] when a
-    /// `payment_lists` record already exists at the key (including unreadable, deleted, or
+    /// `payment_lists` record already exists at the key (including unreadable or
     /// divergent); [`crate::Refusal::CertificateRefused`] while the app's certificate fails
     /// Paykit's checks; or client/store errors.
     pub async fn confirm_held_list(
@@ -3861,28 +3881,19 @@ impl Paykit {
             None => None,
             Some(held) => {
                 let condition = self.app.record_condition(&record_key).await?;
-                if record_gone(&condition) {
-                    if let RecordContent::Value(value) = &held.content {
-                        let app = &self.app;
-                        crate::records::bind_list(value, &own, &record_key, |t| {
-                            app.record_key(t).ok()
-                        })
-                    } else {
-                        return Err(crate::Refusal::Usage(
-                            "Paykit spec 6: only a held list over an absent or disappeared \
-                             payment_lists key can be confirmed; an existing record must read first"
-                                .into(),
-                        )
-                        .into());
-                    }
-                } else {
+                let away = record_gone(&condition) || crate::history::read_deleted(&held);
+                if !away || matches!(held.content, RecordContent::Unreadable(_)) {
                     return Err(crate::Refusal::Usage(
-                        "Paykit spec 6: only a held list over an absent or disappeared \
+                        "Paykit spec 6: only a held list over an absent, deleted or disappeared \
                          payment_lists key can be confirmed; an existing record must read first"
                             .into(),
                     )
                     .into());
                 }
+                let app = &self.app;
+                held.content.value().and_then(|value| {
+                    crate::records::bind_list(value, &own, &record_key, |t| app.record_key(t).ok())
+                })
             }
         };
         let Some(record) = next_list_record(base, &list) else {
@@ -3957,51 +3968,35 @@ impl Paykit {
             return Ok(());
         }
         let recovery_from = self.app.own_identity().body().recovery_from;
-        let held = match self.app.shared_record(&record_key).await? {
-            // Absent while the copy of the payer's side may lack records, as after a join
-            // or a restore before the first listing: the absence decides nothing yet, so the
-            // list stays held (Paykit spec 8.1, "Records not listed yet").
-            None if self.side_unlisted(RecordSide::Payer).await? => return Ok(()),
+        let held = self.app.shared_record(&record_key).await?;
+        // Absent while the copy of the payer's side may lack records, as after a join or a
+        // restore before the first listing: the absence decides nothing yet, so the list stays
+        // held (Paykit spec 8.1, "Records not listed yet").
+        if held.is_none() && self.side_unlisted(RecordSide::Payer).await? {
+            return Ok(());
+        }
+        let app = &self.app;
+        let bound = held.as_ref().and_then(|held| {
+            let value = held.content.value()?;
+            crate::records::bind_list(value, &own, &record_key, |t| app.record_key(t).ok())
+        });
+        let condition = app.record_condition(&record_key).await?;
+        let next = match list_place(held.as_ref(), bound, &condition, recovery_from, &list) {
+            ListPlace::Unread | ListPlace::Disappeared => return Ok(()),
             // A list held under Missing history (chain gap, alarm, or disappeared record)
-            // stays held over an absent key even after reconciliation ends, until the user
-            // confirms it (`confirm_held_list`), a newer list arrives on a continuous history,
-            // or a readable record appears at the key (Paykit spec 6, "Missing history").
-            None if kept.missing_history => return Ok(()),
-            // Absent when history at this key is not continuous (Paykit spec 6, "Continuous
-            // history" and "Missing history"): keep the list held.
-            None if !self.continuous_history_for_list(&list).await? => return Ok(()),
-            // Absent on a continuous history: create the record at version `{0, 0}`
-            // (Paykit spec 6, "First creation").
-            None => None,
-            // Only a value that binds at this key (Paykit wire 5.4) and hasn't disappeared.
-            Some(record) => match &record.content {
-                RecordContent::Value(value) => {
-                    let condition = self.app.record_condition(&record_key).await?;
-                    if record_disappeared_without_loss(&record, &condition, recovery_from) {
-                        return Ok(());
-                    }
-                    if record_gone(&condition) {
-                        if kept.missing_history || !self.continuous_history_for_list(&list).await? {
-                            return Ok(());
-                        }
-                        let app = &self.app;
-                        crate::records::bind_list(value, &own, &record_key, |t| {
-                            app.record_key(t).ok()
-                        })
-                    } else {
-                        let app = &self.app;
-                        match crate::records::bind_list(value, &own, &record_key, |t| {
-                            app.record_key(t).ok()
-                        }) {
-                            Some(held) => Some(held),
-                            None => return Ok(()),
-                        }
-                    }
-                }
-                RecordContent::Deleted | RecordContent::Unreadable(_) => return Ok(()),
-            },
+            // stays held while its record isn't here even after reconciliation ends, until the
+            // user confirms it (`confirm_held_list`), a newer list arrives on a continuous
+            // history, or a readable record appears at the key (Paykit spec 6, "Missing
+            // history").
+            ListPlace::NotHere(_)
+                if kept.missing_history || !self.continuous_history_for_list(&list).await? =>
+            {
+                return Ok(())
+            }
+            ListPlace::NotHere(next) | ListPlace::Here(next) => Some(next),
+            ListPlace::Reflected => None,
         };
-        match next_list_record(held, &list) {
+        match next {
             // The write carries no local write: a batch that settles late could otherwise
             // drop a newer hold. The hold goes at a later pass, once the record holds the list.
             Some(record) => {

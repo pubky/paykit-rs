@@ -717,7 +717,8 @@ impl Paykit {
         if crate::hold::awaits_key(&held.content) {
             return Err(crate::hold::value_awaits_key());
         }
-        if held.flagged || held.not_taken || held.different_write_at_held_version {
+        let not_taken = held.not_taken && !crate::history::is_over_a_delete(held);
+        if held.flagged || not_taken || held.different_write_at_held_version {
             return Err(period_record_unread());
         }
         let record = self
@@ -970,7 +971,7 @@ impl Paykit {
                 return Err(period_record_unread());
             }
             // Another own app may have credited the period since the copy was written.
-            if held.as_ref().is_some_and(|held| held.deleted) {
+            if held.as_ref().is_some_and(crate::history::is_over_a_delete) {
                 return Err(period_record_moved());
             }
             let held = match held.map(|held| held.content) {
