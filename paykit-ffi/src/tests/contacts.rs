@@ -497,15 +497,15 @@ fn test_contacts_restore_runs_first_read_before_write() {
 
 #[test]
 fn test_contacts_restore_changes_need_the_scope_of_the_renewed_certificate() {
-    run(Backend::Scripted, |world| {
-        contacts_restore_goes_by_the_renewed_scopes(world, false)
+    run(Backend::Scripted, async |world: &World| {
+        contacts_restore_goes_by_the_renewed_scopes(world, false).await
     });
 }
 
 #[test]
 fn test_contacts_restore_changes_go_once_the_first_read_takes_the_scope() {
-    run(Backend::Scripted, |world| {
-        contacts_restore_goes_by_the_renewed_scopes(world, true)
+    run(Backend::Scripted, async |world: &World| {
+        contacts_restore_goes_by_the_renewed_scopes(world, true).await
     });
 }
 
