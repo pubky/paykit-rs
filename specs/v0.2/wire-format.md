@@ -1299,7 +1299,7 @@ The activity record of a finished payment moves to a sealed history file at the 
 | Payment without a request | none | none |
 
 - A subject with a date is **old** exactly when `now >= date + 2,592,000,000`, `now` being the later of the device clock and the highest service time the app has verified (spec 6.1). A sum past 64 bits is never reached.
-- **A move's delete** carries the condition `server_time_in` with `start` = the latest of the date and the deadline, where the subject has them, and the service time of the record's last write, plus 2,592,600,000 ms, and `end` null (Dispatch wire 6.3). The number is 30 days and 10 minutes. So a subject whose deadline hasn't passed was never moved, and a payment or an acceptance of it by hand needs no look-up, unless the app has read a delete of its record (spec 6.1, Not here).
+- **A move's delete** carries the condition `server_time_in` with `start` = the latest of the date and the deadline, where the subject has them, and the service time of the record's last write, plus 2,592,600,000 ms, and `end` null (Dispatch wire 6.3). The number is 30 days and 10 minutes. So a subject whose deadline hasn't passed was never moved, and a payment of it by hand needs no look-up, unless the app has read a delete of its record (spec 6.1, Not here).
 
 Vectors: `identifiers.json` `policies` holds the permanent policies and their hashes, a label's among them. `periods.json` `history_dates` gives dates of each kind and whether each subject is old, by either clock, at the limit, a millisecond before it and after it. The files' vectors are the Dispatch's.
 

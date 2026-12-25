@@ -315,7 +315,7 @@ A subject is **old** from 30 days after its date, by the later of the device clo
 An app writes a record over a delete, or a record that may have been moved, only so joined, and nothing if the files hold everything already. While it can't tell, it keeps what it has and writes nothing: its own copy may be older than what was moved. Two things don't wait:
 
 - **A request that arrives** opens its record (above).
-- **What its user does by hand:** a payer's payment, acceptance, rejection or cancellation, and a payee's credit of a proof (below). The app writes what it holds, a payer app with `manual_only`, and joins the record as soon as it can tell. The files keep what they hold meanwhile.
+- **What its user does by hand:** a payer's payment, rejection or cancellation, and a payee's credit of a proof (below). The app writes what it holds, a payer app with `manual_only`, and joins the record as soon as it can tell. The files keep what they hold meanwhile. The user's acceptance of a recurring request whose record may have been moved is written at once as well, with `manual_only`, and isn't joined later: the app reads no file for that record (Not here, above).
 
 **When an app can't tell.** The Homeserver doesn't answer or refuses, a file of the index or one that lists the record is missing, changed or can't be opened, the index isn't complete, or a part of it was lost after the subject's date (Pubky Dispatch spec, Section 10.4, A lost part). Then the record may have been moved, and it never counts as not listed. An old payment that isn't here is then shown as one that can't be read now, never as unpaid. The user is asked nothing new, no other payment waits, and a lost part doesn't stop later moves.
 
