@@ -176,7 +176,7 @@ impl Transport for StripProofTransport {
 /// Out-of-band signer-approved app holding `paykit_prune` (which no Paykit app ever requests,
 /// Paykit spec 3.1) submitting a proved delete (`record.put` with sealed empty plaintext) for
 /// `target` at its current version.
-async fn inject_proved_delete(
+pub(crate) async fn inject_proved_delete(
     signer: &TestSigner,
     reader: &Paykit,
     target: &RecordTarget,
