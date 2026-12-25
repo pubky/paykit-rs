@@ -3658,12 +3658,14 @@ impl Paykit {
     /// call's, the batches kept go again, and one refused is judged on the request record read
     /// again ([`Paykit::finish_cancellations`]), so no second batch is made beside it. It asks
     /// the own Dispatch only, but for the delivery of a cancellation made again to its payee.
-    /// Whatever else it meets isn't the call's error: the request record decides.
+    /// Whatever else it meets isn't the call's error, but for a wallet-wide stop
+    /// ([`crate::pay::stops_resume`]): the request record decides.
     ///
     /// # Errors
     ///
     /// The error of a kept batch ([`PaykitError::kept_batch`]) while one still waits, the
-    /// earlier cancellation as it was; as [`Paykit::records_known`]; a store failure.
+    /// earlier cancellation as it was; as [`Paykit::records_known`]; a wallet-wide stop, a
+    /// store failure or a corrupt store included.
     async fn finish_earlier_cancellation(&mut self, request: &RequestRef) -> Result<()> {
         let target = request.record();
         let record_key = self.activity_key(&target)?;
@@ -3672,20 +3674,28 @@ impl Paykit {
         }
         let mut met = on_heap(|| self.send_kept_batches()).await;
         if self.cancellation_batch(&record_key).await?.is_none() {
-            // Applied, it took the user's cancellation with it.
-            let at = key::own_cancellation(&record_key);
-            if self.local_holds(&at).await? {
-                self.refresh_own()?;
-                self.records_known().await?;
-                // The copy held is the one the batch was refused over. Should this read fail,
-                // the next batch is refused over it too, or kept.
-                let _ = on_heap(|| self.fresh_request(&target)).await;
-                met = self.finish_cancellations(Some(request)).await;
+            if let Err(error) = met {
+                crate::pay::unless_stop(error.of_an_earlier_step())?;
             }
+            // Applied, it took the user's cancellation with it.
+            if !self
+                .local_holds(&key::own_cancellation(&record_key))
+                .await?
+            {
+                return Ok(());
+            }
+            self.refresh_own()?;
+            self.records_known().await?;
+            // The copy held is the one the batch was refused over. Should this read fail,
+            // the next batch is refused over it too, or kept.
+            if let Err(error) = on_heap(|| self.fresh_request(&target)).await {
+                crate::pay::unless_stop(error)?;
+            }
+            met = self.finish_cancellations(Some(request)).await;
         }
         let error = met.err().map(PaykitError::of_an_earlier_step);
         let Some(batch_id) = self.cancellation_batch(&record_key).await? else {
-            return Ok(());
+            return error.map_or(Ok(()), crate::pay::unless_stop);
         };
         let error = match error {
             Some(PaykitError::Client(error)) => error,

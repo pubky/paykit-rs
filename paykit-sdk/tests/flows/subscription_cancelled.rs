@@ -1706,6 +1706,26 @@ async fn test_subscription_cancellation_kept_shows_in_a_list_as_alone() {
 }
 
 #[tokio::test]
+async fn test_subscription_cancellation_made_again_over_a_damaged_one_is_an_error() {
+    // The phone's write has the first batch refused, so the call finishes the kept
+    // cancellation first: one that doesn't read is a corrupt store, never passed over.
+    // Nothing is written. Read again, the next receive makes it as the user first did.
+    let mut s = subscribed().await;
+    s.cancels_with_no_answer().await;
+    s.phone_writes().await;
+    let writes = request_puts(&s.w, &s.wallet, &s.request).len();
+    let kept = s.damages_its_cancellation().await;
+    let error = s.wallet.cancel_request(&s.request, None).await.unwrap_err();
+    assert!(is_corrupt(&error), "{error:?}");
+    let sent = request_puts(&s.w, &s.wallet, &s.request).len();
+    assert!(sent <= writes + 1, "only the first batch goes: {sent}");
+    s.keeps_its_cancellation(kept).await;
+    s.wallet.receive(None).await.unwrap();
+    s.is_cancelled(&s.wallet).await;
+    s.shop_is_told(false).await;
+}
+
+#[tokio::test]
 async fn test_subscription_cancellation_kept_past_the_proposal_expiry_shows_cancelled() {
     // A subscription never accepted, past its proposal expiry, is cancelled as any other, and
     // shows it before the cancellation is recorded too.
