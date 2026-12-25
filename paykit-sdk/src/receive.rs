@@ -406,6 +406,15 @@ pub(crate) fn effect(
                 return keep_cancellation(cx, &payer_target, stored, position, true);
             }
             if reply {
+                // A record of this sale the app holds sealed under a scope key it doesn't hold
+                // yet is no new state: counted for the sender's block or flag, its payer's
+                // cancellation would be lost, so the entry waits for the key, as at an app
+                // that only sells (Paykit spec 8.1, "Stored entries"). The stop of a request
+                // to pay waits for no key: owed, it is kept below, and of a request not held
+                // it is new state, which a sender not admitted adds none of.
+                if !owed && sender_admitted(cx, &sender, &scopes)? == Some(false) {
+                    wait_for_key(cx, &payee_target)?;
+                }
                 hold_while_unlisted(cx, RecordSide::Payee)?;
             }
             let admitted = admits_new_state(cx, &sender, &scopes, stored)?;

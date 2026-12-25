@@ -2603,7 +2603,7 @@ async fn test_stored_entry_dropped_unverified_mark_gone_stays_gone_after_a_resto
 }
 
 /// The data epochs the wallet's entries stored for a key wait for, in order.
-async fn awaiting(wallet: &mut Paykit) -> Vec<u64> {
+pub(super) async fn awaiting(wallet: &mut Paykit) -> Vec<u64> {
     wallet
         .app_mut()
         .parked_entries()
