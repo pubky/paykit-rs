@@ -32,6 +32,7 @@
 //! | `mi/<from>` | entries missed while lagging, a `missed` item's: the counterparties of open requests and unfinished payments are asked to re-send; kept, with those asked already, while a record whose counterparty it may ask is sealed | |
 //! | `off/<attempt_id>` | the original batch ID for an unresolved offline recording, committed with its signed operations before first submission (Paykit spec 8.4) | yes |
 //! | `j/<attempt_id>` | the payment journal: one payment, from before its `attempt` | yes |
+//! | `jo/<obligation>/<attempt_id>` | the row of a journal entry (`JournalRow`), which finds it by the claim it pays and tells a resume whether to read it: put as open with every write of the entry, in its commit (`journal_puts`), taken off that list only by a resume that read the entry and its facts, and deleted with the entry; built again by a restore. What the entry says decides: a row whose entry is missing or pays another claim is a corrupt store | |
 //! | `jf/<attempt_id>` | what the payment method said of that payment (`AttemptFacts`): its proof and the message it was sent under, its failure, the claim's failure the proof was learned with, and the recheck's flag, and where the payment was first seen made, whether the method's history listed the attempt (`history_listed`) and the doubt a payment it showed running left, settled by the method's history since or not (`running_seen`); of the attempt its key names; written only by local commits that read it first, beside the entry by `Paykit::learn`, with or without one by `Paykit::saw_paid`, and by `Paykit::ledger_dropped` in the commit that accepts an Allowance ledger read no longer listing the attempt; no batch carries it; it only grows, and it is laid over every read of the entry; deleted with the entry, except a strong sighting of an attempt under an Allowance, which outlives it until that ledger read, facts a `ps/` record names, which go no sooner than it, and facts keeping `running_seen`, which go once `Paykit::retire_doubts` ends that doubt; an in-place restore merges both copies | yes |
 //! | `po/<attempt_id>` | a payment outcome kept per attempt until acknowledged by the host, and kept acknowledged while its journal entry stays (`outcomes.rs`, Paykit spec 7.2) | |
 //! | `rq/<request record key>` | the signed request of a recurring request, which the receipts kept (`rc/`) of its Billing Periods are checked against (`deletions.rs`, Paykit spec 6, "Verified receipts"); written in the commit that takes its request record, whichever of the records comes first, and never changed or deleted; a restore takes it from both copies | |
@@ -41,6 +42,7 @@
 //! | `side/<msg_id>` | the side a cancellation is sent from, kept with the batch that queues it | |
 //! | `ex/<msg_id>` | why an acceptance this app sent may go while sends to its payee are held: a payment handed off, or the user's confirmation of that blocked subscription, bound to its payee and request; kept before or with the batch that queues it (`send_holds.rs`) | |
 //! | `qs/<msg_id>` | a held message this app queued (a rejection or payer's cancellation, a payment request, period details, a list request or a subscription acceptance): its kind, counterparty, request, signed hash, `created_at` and the activity record that holds it, written in the commit that queues it, so the receive step ends its outbox copy past 30 days, telling the host as its request record decides, with that decision; gone once neither the outbox nor a report of its end the host hasn't acknowledged names it (`send_holds.rs`); restored whole, since a restored outbox can hold the copy and a restored client an unacknowledged report of its end | |
+//! | `cg/<record key>` | a mark: a payer's proof or acceptance came for this request, which this app cancelled, so the cancellation goes again if the payer may not have it; written with the cursor move, gone at the end of that receive or the next (`requests.rs`, Paykit spec 8.1); restored | |
 //! | `cr/<request hash>` | a mark: this request of the identity's is cancelled, so no first delivery of it or of its period details goes, and the host is told of none; written in the commit that takes the cancelled record, whichever own app cancelled it and whatever waits then, and gone once no `qs/` entry names the request and no kept batch can still queue a message of it (`send_holds.rs`, Paykit spec 8.1); restored | |
 //! | `ar/<payee>/<app_id>` | a payee app's records that took part in its comparison, for its public endpoints | |
 //! | `ct` | the acceptance time of the last Paykit entry the receive step passed | |
@@ -81,7 +83,7 @@
 //! | `hm` | carried lists or held messages still need attention after restore (Paykit spec 7.2, Dispatch spec 12.4) |  |
 //! | `pp` | set by a restore: a payer pass is owed, so no new attempt is made and nothing is handed off; cleared only after a reconcile under `paykit_pay` ran that pass (`hold.rs`); never restored | |
 //! | `rm` | the identity's signer removed this app, shown by an `identity.json` the client no longer reads; never restored (Dispatch spec 12.2) | |
-//! | `lq/<payee>[/<app_id>]` | a `private_payment_list_request` asked of a payee's app, or of none: the version it named and when (Paykit spec 8.4) | |
+//! | `lq/<payee>[/<app_id>]` | the last `private_payment_list_request` asked of a payee's app, or of none: the version it named, its `msg_id` and when (Paykit spec 8.4) | |
 //! | `nt/outgoing/<recipient>/<msg_id>/<hash>` | the disposition of an exact original delivery is unknown: after restore, or a counterparty's current list given up with an unknown outcome. Acknowledgment is retained for repeated imports; a list's notice goes once a newer version supersedes it | |
 //! | `nt/<attempt_id>/<kind>`, `nt/<sender>/<msg_id>`, `nt/<tag>` | a notice for the host about a payment, a message given up, or the identity as a whole, until acknowledged (`notices.rs`); an identity-wide one is never restored and is told again at each load while what it tells stands | |
 //! | `xm/<sender>/<msg_id>` | an extension message from `sender` of a kind the host registered, kept from its receive step until the host takes it (`extensions.rs`, Paykit spec 3.3); at most 64 per sender and 128 in all | yes |
@@ -164,13 +166,13 @@ use crate::requests::RequestRef;
 use crate::short_list::ShortList;
 use crate::stored::{BoundNote, StoredNote};
 
-/// The schema version of Paykit's local records: 9. A record of another version, such as
+/// The schema version of Paykit's local records: 10. A record of another version, such as
 /// state an earlier development build or release candidate wrote, is refused where it is
 /// read, as a stored value that doesn't read; no earlier format is read or converted. Every
 /// way in refuses such state before it reads or writes anything else of Paykit's
 /// ([`Paykit::refuse_other_version`], and [`other_version_held`] at a restore): start from
 /// an empty store, or from a backup this build made.
-pub(crate) const LOCAL_VERSION: u32 = 9;
+pub(crate) const LOCAL_VERSION: u32 = 10;
 
 #[derive(Serialize)]
 struct Out<'a, T: Serialize> {
@@ -271,6 +273,12 @@ impl Tx {
     /// Put `value` at `key`.
     pub(crate) fn put<T: Serialize>(&mut self, key: &str, value: &T) -> Result<&mut Self> {
         self.writes.push(local_put(key, value)?);
+        Ok(self)
+    }
+
+    /// Journal `entry` ([`journal_puts`]).
+    pub(crate) fn journal(&mut self, entry: &JournalEntry) -> Result<&mut Self> {
+        self.writes.extend(journal_puts(entry)?);
         Ok(self)
     }
 
@@ -472,7 +480,7 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// A store failure.
+    /// A store failure, including a corrupt store if a key doesn't decode.
     pub(crate) async fn local_scan_or_damaged<T: BoundRead>(
         &self,
         prefix: &str,
@@ -482,13 +490,12 @@ impl Paykit {
             .protocol_scan(crate::protocol::BACKUP_NAME, prefix.as_bytes())
             .await?;
         self.binding(|binder| {
-            Ok(held
-                .iter()
-                .filter_map(|(key, value)| {
-                    let rest = rest_of(key, prefix.as_bytes())?;
-                    Some((rest, bound(key, value, binder).ok()))
+            held.iter()
+                .map(|(key, value)| {
+                    let rest = rest_of(key, prefix.as_bytes()).ok_or_else(PaykitError::corrupt)?;
+                    Ok((rest, bound(key, value, binder).ok()))
                 })
-                .collect())
+                .collect()
         })
     }
 
@@ -497,7 +504,7 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// A store failure.
+    /// A store failure, including a corrupt store if a key doesn't decode.
     pub(crate) async fn local_by_record<T: BoundRead>(&self, prefix: &str) -> Result<ByRecord<T>> {
         let mut held = HashMap::<_, Vec<_>>::new();
         for (rest, value) in self.local_scan_or_damaged(prefix).await? {
@@ -508,8 +515,9 @@ impl Paykit {
     }
 
     /// The counterparties with an unresolved publication batch, each named as in the rest of
-    /// its other list keys (`lrec/`, `lres/`). An entry counts whether or not it reads:
-    /// [`Paykit::publication_batches`] judges it.
+    /// its other list keys (`lrec/`, `lres/`). A key that names no publication is a corrupt
+    /// store. Every value counts until [`Paykit::publication_batches`] judges it (Paykit
+    /// spec 8.4.1).
     pub(crate) async fn publication_recipients(
         &self,
     ) -> Result<std::collections::BTreeSet<String>> {
@@ -517,11 +525,14 @@ impl Paykit {
             .app
             .protocol_scan(crate::protocol::BACKUP_NAME, key::PUBLICATIONS.as_bytes())
             .await?;
-        Ok(held
-            .iter()
-            .filter_map(|(key, _)| rest_of(key, key::PUBLICATIONS.as_bytes()))
-            .filter_map(|rest| rest.split('/').next().map(str::to_owned))
-            .collect())
+        held.iter()
+            .map(|(key, _)| match StateKey::parse(key) {
+                Some(StateKey::Publication(original)) => {
+                    Ok(pubky_dispatch_core::enc::b64(&original.recipient))
+                }
+                _ => Err(PaykitError::corrupt()),
+            })
+            .collect()
     }
 
     pub(crate) async fn publication_batches(
@@ -539,18 +550,6 @@ impl Paykit {
             .into_iter()
             .map(|(key, bytes)| publication_entry(&key, &bytes, &self.identity()))
             .collect()
-    }
-
-    pub(crate) async fn retain_publication_ids(
-        &mut self,
-        key: &PublicationKey,
-        ids: &PublicationIds,
-    ) -> Result<()> {
-        let write = key.write(ids)?;
-        self.app
-            .protocol_commit(crate::protocol::BACKUP_NAME, &[write])
-            .await?;
-        Ok(())
     }
 
     /// Commit `tx` on its own, in one store commit.
@@ -1278,6 +1277,7 @@ impl Stored for bool {
             | StateKey::FlaggedBehind
             | StateKey::PeriodRecorded { .. }
             | StateKey::CancelledRequest(_)
+            | StateKey::CancellationAgain(_)
             | StateKey::ShortListed(..)
                 if *self =>
             {
@@ -1749,15 +1749,16 @@ impl Stored for crate::publish::offers::ListOffer {
 
 impl sealed::Sealed for ListAsk {}
 
-/// A list request asked: of the payee, and the app or none, its key names.
-/// A held version names the app whose list was held (Paykit spec 8.4).
+/// A list request asked: of the payee, and the app or none, its key names, with a message ID as
+/// the client gives them. A held version names the app whose list was held (Paykit spec 8.4).
 impl Stored for ListAsk {
     fn bind(&self, _: &str, family: &StateKey, _: &Binder<'_>) -> Result<()> {
         match family {
             StateKey::ListAsk { payee, app_id }
                 if self.payee == *payee
                     && self.app_id == *app_id
-                    && (self.held_version.is_none() || self.app_id.is_some()) =>
+                    && (self.held_version.is_none() || self.app_id.is_some())
+                    && pubky_dispatch_core::json::check_uuid_v4(&self.msg_id).is_ok() =>
             {
                 Ok(())
             }
@@ -2106,7 +2107,7 @@ impl StoredEntry {
         )
     }
 
-    /// Whether the user resolved this restored handoff as paid with no claim to show it
+    /// Whether the user resolved this handoff as paid with no claim to show it
     /// ([`JournalEntry::user_paid`]): a mark the method's word never changes.
     pub(crate) fn user_paid(&self) -> bool {
         self.0.user_paid
@@ -2329,6 +2330,77 @@ impl ListedEntry {
     pub(crate) fn names_request(&self, payee: &[u8; 32], hash: &[u8; 32]) -> bool {
         self.entry.payee == *payee && self.entry.request_hash().ok().flatten() == Some(*hash)
     }
+}
+
+/// The row of a journal entry, at `jo/<obligation>/<attempt ID>`: it finds the entries of a
+/// claim, finished ones included, without reading the others, and tells a resume which to
+/// read. It decides nothing about a payment, which the entry it names does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum JournalRow {
+    /// A resume reads the entry: it was written since a resume last found nothing left to do
+    /// for it. Every write of an entry puts this, whatever the entry says, so a batch sent
+    /// late, which writes an older copy, lists it again.
+    Open,
+    /// A resume found the payment over with nothing left to ask about it
+    /// ([`JournalRow::of`]).
+    Over {
+        /// From when the entry may be pruned ([`ListedEntry::prune_from`]).
+        prune_from_ms: Option<u64>,
+    },
+}
+
+impl JournalRow {
+    /// The row `listed`, read through the method's word, may have once a resume went over it.
+    /// Over is an abandoned payment, or a finished one that holds the method's proof and that
+    /// the recheck doesn't ask about: a finished one without a proof stays open, since the
+    /// method may still answer that it was paid, whenever that comes (Paykit spec 7.2, "What
+    /// a payment method declares").
+    pub(crate) fn of(listed: &ListedEntry) -> Self {
+        if listed.entry.settled() {
+            Self::Over {
+                prune_from_ms: listed.prune_from(),
+            }
+        } else {
+            Self::Open
+        }
+    }
+}
+
+/// The claim and the attempt that the row at `rest`, its key after [`key::JOURNAL_ROWS`],
+/// names.
+pub(crate) fn journal_row_names(rest: &str) -> Result<([u8; 32], AttemptId)> {
+    match StateKey::parse(format!("{}{rest}", key::JOURNAL_ROWS).as_bytes()) {
+        Some(StateKey::JournalRow {
+            obligation,
+            attempt,
+        }) => Ok((obligation, attempt)),
+        _ => Err(PaykitError::corrupt()),
+    }
+}
+
+impl sealed::Sealed for JournalRow {}
+
+impl Stored for JournalRow {
+    fn bind(&self, _: &str, family: &StateKey, _: &Binder<'_>) -> Result<()> {
+        match family {
+            StateKey::JournalRow { .. } => Ok(()),
+            _ => corrupt(),
+        }
+    }
+}
+
+/// The writes that journal `entry`, for one commit: the entry, and its row put as open
+/// ([`JournalRow`]). Every write of an entry is made here, so no entry is without a row.
+pub(crate) fn journal_puts(entry: &JournalEntry) -> Result<[LocalWrite; 2]> {
+    let attempt = entry.attempt()?;
+    Ok([
+        local_put(&key::journal(&attempt), entry)?,
+        local_put(
+            &key::journal_row(&entry.obligation, &attempt),
+            &JournalRow::Open,
+        )?,
+    ])
 }
 
 impl sealed::Sealed for ListedEntry {}
@@ -3151,6 +3223,7 @@ pub(crate) mod key {
     pub(crate) const MISSED: &str = "missed/";
     pub(crate) const MISSED_ITEMS: &str = "mi/";
     pub(crate) const JOURNAL: &str = "j/";
+    pub(crate) const JOURNAL_ROWS: &str = "jo/";
     pub(crate) const ATTEMPT_FACTS: &str = "jf/";
     pub(crate) const PAYMENT_OUTCOMES: &str = "po/";
     pub(crate) const PEERS: &str = "peer/";
@@ -3213,6 +3286,8 @@ pub(crate) mod key {
     pub(crate) const QUEUED_STOPS: &str = "qs/";
     /// `cr/<request hash>`: the own requests a cancellation gives up.
     pub(crate) const CANCELLED_REQUESTS: &str = "cr/";
+    /// `cg/<record key>`: the own cancelled requests a payer still acts on.
+    pub(crate) const CANCELLATIONS_AGAIN: &str = "cg/";
     /// `ex/<msg_id>`: why an outgoing acceptance may go while sends are held.
     pub(crate) const SEND_EXEMPTIONS: &str = "ex/";
     pub(crate) const LISTED_CERT: &str = "lc";
@@ -3558,6 +3633,15 @@ pub(crate) mod key {
         format!("{JOURNAL}{}", attempt_id.to_text())
     }
 
+    /// The rows of the journal entries that pay `obligation` ([`super::JournalRow`]).
+    pub(crate) fn journal_rows_of(obligation: &[u8; 32]) -> String {
+        format!("{JOURNAL_ROWS}{}/", b64(obligation))
+    }
+
+    pub(crate) fn journal_row(obligation: &[u8; 32], attempt_id: &AttemptId) -> String {
+        format!("{}{}", journal_rows_of(obligation), attempt_id.to_text())
+    }
+
     pub(crate) fn attempt_facts(attempt_id: &AttemptId) -> String {
         format!("{ATTEMPT_FACTS}{}", attempt_id.to_text())
     }
@@ -3594,6 +3678,10 @@ pub(crate) mod key {
 
     pub(crate) fn cancelled_request(request_hash: &[u8; 32]) -> String {
         format!("{CANCELLED_REQUESTS}{}", b64(request_hash))
+    }
+
+    pub(crate) fn cancellation_again(record: &[u8; 32]) -> String {
+        format!("{CANCELLATIONS_AGAIN}{}", b64(record))
     }
 
     pub(crate) fn seen_records(payee: &[u8; 32], app_id: &[u8; 16]) -> String {
@@ -3879,6 +3967,13 @@ pub(crate) enum StateKey {
     ShortListed(ShortList, [u8; 32]),
     /// `j/<attempt ID>`: a journal entry.
     Journal(AttemptId),
+    /// `jo/<obligation>/<attempt ID>`: the row of a journal entry.
+    JournalRow {
+        /// The claim the entry pays.
+        obligation: [u8; 32],
+        /// The attempt it is of.
+        attempt: AttemptId,
+    },
     /// `jf/<attempt ID>`: what the payment method said of an attempt.
     AttemptFacts(AttemptId),
     /// `po/<attempt ID>`: a payment outcome kept until acknowledged by the host.
@@ -4009,6 +4104,8 @@ pub(crate) enum StateKey {
     QueuedStop(String),
     /// `cr/<request hash>`: a request of this identity's whose record holds a cancellation.
     CancelledRequest([u8; 32]),
+    /// `cg/<record key>`: a request this app cancelled that its payer still acts on.
+    CancellationAgain([u8; 32]),
     /// `ar/<payee>/<app>`: a payee app's records a reader has seen.
     SeenRecords {
         payee: [u8; 32],
@@ -4380,6 +4477,17 @@ impl StateKey {
                             _ => Self::PaymentOutcome(attempt),
                         }
                     }
+                    "jo" => {
+                        let (obligation, text) = rest.split_once('/')?;
+                        let attempt = AttemptId::parse(text).ok()?;
+                        if attempt.to_text() != text {
+                            return None;
+                        }
+                        Self::JournalRow {
+                            obligation: b64_32(obligation)?,
+                            attempt,
+                        }
+                    }
                     "ask" => {
                         let (sender, from) = rest.split_once('/')?;
                         Self::Ask {
@@ -4470,6 +4578,7 @@ impl StateKey {
                     "ex" => Self::SendExemption(msg_id(rest)?),
                     "qs" => Self::QueuedStop(msg_id(rest)?),
                     "cr" => Self::CancelledRequest(b64_32(rest)?),
+                    "cg" => Self::CancellationAgain(b64_32(rest)?),
                     "ha" => {
                         let (payee, id) = rest.split_once('/')?;
                         Self::HeldAnswer {
@@ -4848,6 +4957,42 @@ mod tests {
         }
     }
 
+    /// The uses of a journal entry's key in `code` that neither read nor delete the entry.
+    fn journal_key_writes(code: &str) -> Vec<String> {
+        let code: String = code.split_whitespace().collect();
+        let uses = code.match_indices("key::journal(");
+        uses.map(|(at, _)| code[..at].rsplit(';').next().unwrap_or_default())
+            .filter(|before| {
+                let call = before.trim_end_matches('&');
+                let call = call.strip_suffix("cx,").unwrap_or(call);
+                let read = ["local_get::<", "cx_get::<"]
+                    .iter()
+                    .filter_map(|read| Some(&call[call.rfind(read)?..]))
+                    .any(|read| read.ends_with(">(") && !read.contains(")"));
+                !read && !call.ends_with(".delete(")
+            })
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn test_state_journal_entry_is_written_only_with_its_row() {
+        // `journal_puts` alone writes an entry, so none is without the row that finds it.
+        for (path, code) in sources() {
+            let writes = journal_key_writes(&code);
+            assert!(writes.is_empty(), "{path}: {writes:?}");
+        }
+        for write in [
+            "tx.put(&key::journal(&attempt), entry)?;",
+            "local_put(&key::journal(&attempt), entry)?;",
+            "let key = key::journal(&attempt);",
+        ] {
+            assert_eq!(journal_key_writes(write).len(), 1, "{write}");
+        }
+        let read = "self.local_get::<state::StoredEntry>(&key::journal(a)).await?";
+        assert!(journal_key_writes(read).is_empty());
+    }
+
     #[test]
     fn test_state_raw_read_scan_finds_a_raw_call() {
         let code = "let v = cx\n    .local_get(key::journal(&a).as_bytes())?;\nview.local_scan(b\"peer/\")";
@@ -4888,7 +5033,7 @@ mod tests {
 
     /// `value` read at `key` as a `T`, through a reader without the naming key.
     fn reads<T: Stored>(key: &str, value: serde_json::Value) -> bool {
-        let bytes = serde_json::to_vec(&serde_json::json!({ "v": 9, "d": value })).unwrap();
+        let bytes = serde_json::to_vec(&serde_json::json!({ "v": 10, "d": value })).unwrap();
         bound::<T>(key.as_bytes(), &bytes, &Binder::unblinded([1; 32])).is_ok()
     }
 
@@ -4939,7 +5084,7 @@ mod tests {
             null[member] = serde_json::Value::Null;
             assert!(!reads::<LossBoundary>(key::LOSS_BOUNDARY, null));
             let bytes = format!(
-                r#"{{"v":9,"d":{{"generation":2,"declared_at_ms":5,"uncertain_until_ms":9,"{member}":7}}}}"#
+                r#"{{"v":10,"d":{{"generation":2,"declared_at_ms":5,"uncertain_until_ms":9,"{member}":7}}}}"#
             );
             assert!(bound::<LossBoundary>(
                 key::LOSS_BOUNDARY.as_bytes(),
@@ -5436,7 +5581,8 @@ mod tests {
         // A list ask of the payee and app its key names.
         let asked = |app: Option<[u8; 16]>| {
             serde_json::json!({
-                "payee": sender, "app_id": app, "held_version": null, "asked_at_ms": 1,
+                "payee": sender, "app_id": app, "held_version": null, "msg_id": id,
+                "asked_at_ms": 1,
             })
         };
         assert!(reads::<ListAsk>(&key::list_ask(&pubky, None), asked(None)));
@@ -5448,6 +5594,9 @@ mod tests {
             &key::list_ask(&[4; 32], None),
             asked(None)
         ));
+        let mut unnamed = asked(None);
+        unnamed["msg_id"] = serde_json::json!("not-a-uuid");
+        assert!(!reads::<ListAsk>(&key::list_ask(&pubky, None), unnamed));
         // The `missed` item's consent mark, set only `true`.
         assert!(reads::<bool>(key::MISSED_CONSENTS, serde_json::json!(true)));
         assert!(!reads::<bool>(
@@ -5496,8 +5645,8 @@ mod tests {
         assert!(decode::<u64>(br#"{"v":2,"d":7}"#).is_err());
         assert!(decode::<u64>(br#"{"v":3,"d":7}"#).is_err());
         assert!(decode::<u64>(br#"{"v":7,"d":7}"#).is_err());
-        assert!(decode::<u64>(br#"{"v":8,"d":7}"#).is_err());
-        assert!(decode::<u64>(br#"{"v":10,"d":7}"#).is_err());
+        assert!(decode::<u64>(br#"{"v":9,"d":7}"#).is_err());
+        assert!(decode::<u64>(br#"{"v":11,"d":7}"#).is_err());
         assert!(decode::<u64>(b"not json").is_err());
     }
 
@@ -5508,8 +5657,8 @@ mod tests {
         assert!(!other_version_held([(ct, current.as_slice())]));
         for other in [
             br#"{"v":3,"d":7}"#.as_slice(),
-            br#"{"v":8,"d":7}"#,
-            br#"{"v":10,"d":7}"#,
+            br#"{"v":9,"d":7}"#,
+            br#"{"v":11,"d":7}"#,
         ] {
             assert!(other_version_held([(ct, current.as_slice()), (ct, other)]));
         }
@@ -5527,7 +5676,7 @@ mod tests {
     #[test]
     fn test_local_version_leaves_raw_batch_ids_and_damage_to_their_reads() {
         // Sixteen bytes that also read as an envelope of another version.
-        let id = br#"{"v":10,"d":123}"#;
+        let id = br#"{"v":11,"d":123}"#;
         assert_eq!(id.len(), 16);
         let off = key::offline_batch(&AttemptId::from_bytes([5; 16]));
         assert!(!other_version_held([(off.as_bytes(), id.as_slice())]));
@@ -5562,12 +5711,12 @@ mod tests {
             // Any other length is the applied record, judged by its envelope.
             assert!(!other_version_held([(
                 at,
-                br#"{"v":9,"d":{"applied":1}}"#.as_slice()
+                br#"{"v":10,"d":{"applied":1}}"#.as_slice()
             )]));
             for other in [
                 br#"{"v":3,"d":{"applied":1}}"#.as_slice(),
-                br#"{"v":8,"d":{"applied":1}}"#,
-                br#"{"v":10,"d":{"applied":1}}"#,
+                br#"{"v":9,"d":{"applied":1}}"#,
+                br#"{"v":11,"d":{"applied":1}}"#,
             ] {
                 assert!(other_version_held([(at, other)]));
             }
@@ -5577,7 +5726,7 @@ mod tests {
     #[test]
     fn test_local_version_leaves_batch_ids_of_any_length_to_their_reads() {
         // Two IDs' worth of bytes that also read as an envelope of another version.
-        let ids = br#"{"v":10,"d":"abcdefghijklmnopq"}"#;
+        let ids = br#"{"v":11,"d":"abcdefghijklmnopq"}"#;
         assert_eq!(ids.len(), 32);
         let publication = PublicationKey {
             recipient: [1; 32],
@@ -5624,7 +5773,7 @@ mod tests {
 
     #[test]
     fn test_local_state_scalar_refuses_unknown_envelope_members() {
-        assert!(decode::<u64>(br#"{"v":9,"d":7,"extra":{"nested":[1]}}"#).is_err());
+        assert!(decode::<u64>(br#"{"v":10,"d":7,"extra":{"nested":[1]}}"#).is_err());
     }
 
     #[test]
@@ -5632,7 +5781,7 @@ mod tests {
         assert_eq!(decode::<u64>(&encode(&7u64).unwrap()).unwrap(), 7);
         for bytes in [
             br#"{"d":7}"#.as_slice(),
-            br#"{"v":9}"#,
+            br#"{"v":10}"#,
             br#"{"v":null,"d":7}"#,
             br#"{"v":2,"d":7}"#,
         ] {
@@ -5756,6 +5905,13 @@ mod tests {
                 },
             ),
             (key::journal(&attempt), StateKey::Journal(attempt)),
+            (
+                key::journal_row(&pubky, &attempt),
+                StateKey::JournalRow {
+                    obligation: pubky,
+                    attempt,
+                },
+            ),
             (key::kept_request(&pubky), StateKey::KeptRequest(pubky)),
             (
                 key::receipts_of_settlement(&[5; 32]),
@@ -5909,6 +6065,10 @@ mod tests {
             (
                 key::cancelled_request(&pubky),
                 StateKey::CancelledRequest(pubky),
+            ),
+            (
+                key::cancellation_again(&pubky),
+                StateKey::CancellationAgain(pubky),
             ),
             (
                 key::held_answer(&pubky, id),
@@ -6186,6 +6346,9 @@ mod tests {
             "mi/1",
             "j/",
             "jf/",
+            "jo/BQUFBQUFBQUFBQUFBQUFBQ",
+            "jo/AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM/",
+            "jo/not-base64/BQUFBQUFBQUFBQUFBQUFBQ",
             "ctx",
             "side/123E4567-E89B-42D3-A456-426614174000",
             "lq/AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM/not-an-app",
@@ -6212,6 +6375,7 @@ mod tests {
             payee: [3; 32],
             app_id: None,
             held_version: Some(paykit_lib::ListVersion::new(1, 9).unwrap()),
+            msg_id: "123e4567-e89b-42d3-a456-426614174000".into(),
             asked_at_ms: 7,
         })
         .unwrap();
@@ -6227,6 +6391,7 @@ mod tests {
                 payee: [3; 32],
                 app_id: Some([4; 16]),
                 held_version: Some(paykit_lib::ListVersion::new(1, 9).unwrap()),
+                msg_id: "123e4567-e89b-42d3-a456-426614174000".into(),
                 asked_at_ms: 7,
             })
             .unwrap(),
@@ -6260,6 +6425,7 @@ mod tests {
                 payee: [3; 32],
                 app_id,
                 held_version,
+                msg_id: "123e4567-e89b-42d3-a456-426614174000".into(),
                 asked_at_ms: u64::MAX,
             })
             .unwrap();
