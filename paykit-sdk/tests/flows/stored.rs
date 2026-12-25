@@ -4264,7 +4264,9 @@ mod admission {
         let storage = store();
         let mut wallet = w.wallet_on("wallet", Arc::clone(&storage)).await;
         wallet.app_mut().invite(&w.carol_id()).await.unwrap();
-        let _asked = w.shop().await;
+        // Bob admits alice, so an ask reaches him.
+        let mut bob = w.shop().await;
+        bob.app_mut().invite(&w.alice_id()).await.unwrap();
         let request = AppScopes::new().request().build().unwrap();
         let mut shop = w.join(&w.carol, "shop", request).await;
         // Bob's mark is the newest, and he was asked for all it covers.
