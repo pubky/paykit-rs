@@ -10,16 +10,22 @@ use paykit_sdk::{
     MessageDelivery, PayOptions, PayOutcome, PayeeStatus, Paykit, PaykitConfig, Refusal,
     RequestDraft, RequestRef, RequestStatus, SentRequest,
 };
-use pubky_dispatch_client::app::{AppEvent, UNDELIVERABLE_TRY_SPACING_MS};
+use pubky_dispatch_client::app::{AppEvent, OpBatch, UNDELIVERABLE_TRY_SPACING_MS};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::StateStore;
 use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_core::enc::b64;
+use pubky_dispatch_core::records::AppCert;
 use serde_json::{json, Value};
 
-use crate::common::{draft, request_from, store, FinishRestore, World, ALICE_ORIGIN, HOUR_MS};
+use crate::common::{
+    draft, inject_raw_value, refuse_writes, request_from, store, FailingRecordReads, FinishRestore,
+    World, ALICE_ORIGIN, HOUR_MS,
+};
 use crate::period_payments::{by_policy, february, january, march, monthly, periods, requested};
-use crate::periods::period_proof;
+use crate::periods::{payee_request_at, period_proof};
+use crate::stored::kept;
+use crate::unrequested::store_bundle_at;
 
 /// Alice's wallet, which hasn't invited bob: her Dispatch admits none of his messages.
 pub(crate) async fn uninviting_wallet(w: &World) -> Paykit {
@@ -807,6 +813,151 @@ async fn test_cancelled_request_sent_again_waits_for_the_payer_to_read_it() {
         paid_unread(&w, &shop, &request, periods(4)[3]).await;
         shop.receive(None).await.unwrap();
         assert_eq!((from_bob(&w), to_go_again(&shop).await), (before + 2, 0));
+    }
+}
+
+/// A subscription alice accepted, whose cancellation bob's `shop` gave up while she had him
+/// blocked. Returns it and the shop's record of it.
+async fn lost_cancellation(
+    w: &World,
+    shop: &mut Paykit,
+    wallet: &mut Paykit,
+) -> (RequestRef, [u8; 32]) {
+    let request = requested(w, shop, wallet, monthly()).await;
+    wallet.accept_subscription(&request).await.unwrap();
+    shop.receive(None).await.unwrap();
+    let sale = cancelled_while_blocked(w, shop, wallet).await;
+    (request, sale)
+}
+
+#[tokio::test]
+async fn test_cancelled_request_goes_again_for_a_proof_placed_later() {
+    // The shop can't place alice's proof when it reads it: its writes are refused, or its
+    // record of the request doesn't read for now. Once the proof is placed, the lost
+    // cancellation has gone again, once, as for a proof placed at once.
+    for unread in [false, true] {
+        let w = World::new();
+        let mut wallet = blocking_wallet(&w).await;
+        let mut shop = w.shop().await;
+        let mut till = seller(&w, "till", store()).await;
+        let (request, sale) = lost_cancellation(&w, &mut shop, &mut wallet).await;
+        till.receive(None).await.unwrap();
+        let held = till.app().shared_record(&sale).await.unwrap().unwrap();
+        let value = held.content.value().unwrap().to_vec();
+        let target = payee_request_at(&request);
+        if unread {
+            inject_raw_value(&w.bob, "till", &mut till, &target, b"{}").await;
+        }
+        paid_unread(&w, &shop, &request, january()).await;
+        let before = from_bob(&w);
+        if !unread {
+            // The step's own write: the client stores the proof, and the shop places it later.
+            refuse_writes(&w.bob, 1);
+        }
+        shop.receive(None).await.unwrap();
+        if unread {
+            assert_eq!(kept(&shop, "pr/").await.len(), 1);
+            till.receive(None).await.unwrap();
+            inject_raw_value(&w.bob, "till", &mut till, &target, &value).await;
+        }
+        for _ in 0..2 {
+            shop.receive(None).await.unwrap();
+        }
+        for family in ["pr/", "se/"] {
+            assert!(kept(&shop, family).await.is_empty(), "{unread}");
+        }
+        assert_eq!(from_bob(&w), before + 1, "{unread}");
+        assert_eq!(to_go_again(&shop).await, 0);
+        assert!(shop.payee_activity().await.unwrap()[0].periods[0].paid);
+    }
+}
+
+/// Bob's shop with `scopes`, which read alice's proof of January and whose store then failed
+/// before the lost cancellation went again: it is still owed. Returns the shop, the
+/// subscription and the shop's record of it.
+async fn owing_again(w: &World, wallet: &mut Paykit) -> (Paykit, RequestRef, [u8; 32]) {
+    let base = Arc::new(FailingRecordReads::default());
+    let kept = Arc::clone(&base) as Arc<dyn StateStore>;
+    let mut shop = seller(w, "shop", kept).await;
+    let (request, sale) = lost_cancellation(w, &mut shop, wallet).await;
+    paid_unread(w, &shop, &request, january()).await;
+    let before = from_bob(w);
+    base.fail_next_scan(b"cg/");
+    assert!(shop.receive(None).await.is_err());
+    assert_eq!((from_bob(w), to_go_again(&shop).await), (before, 1));
+    (shop, request, sale)
+}
+
+#[tokio::test]
+async fn test_cancelled_request_owed_again_waits_for_a_sealed_records_key() {
+    // A backup still owes the lost cancellation, and the till wrote the record of the request
+    // again under a key the shop never got. The restored shop can't read what it recorded, and
+    // sends the cancellation once the key comes.
+    let w = World::new();
+    let mut wallet = blocking_wallet(&w).await;
+    let mut till = seller(&w, "till", store()).await;
+    let (mut shop, request, sale) = owing_again(&w, &mut wallet).await;
+    till.receive(None).await.unwrap();
+    let held = till.app().shared_record(&sale).await.unwrap().unwrap();
+    let value = held.content.value().unwrap().to_vec();
+    let next_epoch = |app: [u8; 16], cert: &AppCert, first: u64| {
+        w.bob.next_doc(|body| body.data_epoch += 1).unwrap();
+        store_bundle_at(&w.bob, w.bob.dispatch(), app, cert, first);
+    };
+    next_epoch(till.app_id(), &till.app().cert().clone(), 1);
+    for _ in 0..2 {
+        till.receive(None).await.unwrap();
+    }
+    let target = payee_request_at(&request);
+    inject_raw_value(&w.bob, "till", &mut till, &target, &value).await;
+    let (app_id, cert) = (shop.app_id(), shop.app().cert().clone());
+    let newest = w.bob.dispatch().identity_doc().unwrap().data_epoch() + 1;
+    next_epoch(app_id, &cert, newest);
+    let before = from_bob(&w);
+    let backup = shop.backup().await.unwrap();
+    drop(shop);
+    let mut shop = restored(&w, store(), &backup).await;
+    for _ in 0..3 {
+        shop.receive(None).await.unwrap();
+    }
+    let held = shop.app().shared_record(&sale).await.unwrap().unwrap();
+    assert!(held.content.value().is_none(), "{:?}", held.content);
+    assert_eq!((from_bob(&w), to_go_again(&shop).await), (before, 1));
+    store_bundle_at(&w.bob, w.bob.dispatch(), app_id, &cert, 1);
+    for _ in 0..3 {
+        shop.receive(None).await.unwrap();
+    }
+    assert_eq!((from_bob(&w), to_go_again(&shop).await), (before + 1, 0));
+}
+
+#[tokio::test]
+async fn test_cancelled_request_owed_again_waits_until_its_record_reads() {
+    // The shop's record of the request doesn't read when the lost cancellation is to go
+    // again. It goes once the record reads, and never once the record is deleted.
+    for deleted in [false, true] {
+        let w = World::new();
+        let mut wallet = blocking_wallet(&w).await;
+        let mut till = seller(&w, "till", store()).await;
+        let (mut shop, request, sale) = owing_again(&w, &mut wallet).await;
+        till.receive(None).await.unwrap();
+        let held = till.app().shared_record(&sale).await.unwrap().unwrap();
+        let value = held.content.value().unwrap().to_vec();
+        let target = payee_request_at(&request);
+        let before = from_bob(&w);
+        inject_raw_value(&w.bob, "till", &mut till, &target, b"{}").await;
+        shop.receive(None).await.unwrap();
+        assert_eq!((from_bob(&w), to_go_again(&shop).await), (before, 1));
+        till.receive(None).await.unwrap();
+        if deleted {
+            let gone = till.app_mut().record_op(&target, None, Vec::new());
+            let gone = OpBatch::for_protocol("paykit").entry(gone.await.unwrap());
+            till.app_mut().submit_batch(gone).await.unwrap();
+        } else {
+            inject_raw_value(&w.bob, "till", &mut till, &target, &value).await;
+        }
+        shop.receive(None).await.unwrap();
+        let sent = from_bob(&w) - before;
+        assert_eq!((sent, to_go_again(&shop).await), (usize::from(!deleted), 0));
     }
 }
 

@@ -121,6 +121,16 @@ pub(crate) struct CancellationAgain {
     pub(crate) sent: Option<String>,
 }
 
+impl CancellationAgain {
+    /// The row once the payer accepted or paid again, `held` before it.
+    pub(crate) fn owed_beside(held: Option<Self>) -> Self {
+        Self {
+            owed: true,
+            sent: held.and_then(|held| held.sent),
+        }
+    }
+}
+
 /// The user's rejection of a request, or cancellation of a one-time one, not recorded yet
 /// (`us/<record key>`): written before the batch that records it is submitted, and gone in the
 /// commit that applies it. While it is kept, this app makes no automatic payment of the
@@ -2675,8 +2685,9 @@ impl Paykit {
     ///   asks for what it lost (Paykit spec 9). So the row names the last one sent again, and
     ///   no further one goes, however often the payer pays, until that one is gone too.
     /// - The row changes in the commit that queues the cancellation, so a message of the
-    ///   payer's sends at most one. A record that doesn't open now, or whose sale this app's
-    ///   scopes no longer cover, sends none: the payer's next message marks it again.
+    ///   payer's sends at most one. It waits until the record is held and reads, as after a
+    ///   restore. A record deleted, or whose sale this app's scopes no longer cover, sends
+    ///   none.
     ///
     /// # Errors
     ///
@@ -2696,10 +2707,22 @@ impl Paykit {
                     continue;
                 }
             }
-            let anew = if owed {
-                self.cancellation_anew(&record).await?
-            } else {
-                None
+            if !owed {
+                self.local_delete(&at).await?;
+                continue;
+            }
+            let Some(held) = self.app.shared_record(&record).await? else {
+                continue;
+            };
+            let anew = match self.bound_payee_record(&held) {
+                Ok((target, bound)) => self.cancellation_anew(&target, &bound).await?,
+                Err(PaykitError::Refused(Refusal::NotFound) | PaykitError::Lib(_)) => {
+                    if held.content != RecordContent::Deleted {
+                        continue;
+                    }
+                    None
+                }
+                Err(error) => return Err(error),
             };
             let Some((signed, mut tx)) = anew else {
                 self.local_delete(&at).await?;
@@ -2723,24 +2746,45 @@ impl Paykit {
         Ok(!matches!(delivery, None | Some(Delivery::Failed { .. })))
     }
 
-    /// The cancellation this app recorded in the payee's record at `record`, signed anew, when
-    /// it is to go again ([`Paykit::send_cancellations_again`]).
-    async fn cancellation_anew(&self, record: &[u8; 32]) -> Result<Option<(SignedMessage, Tx)>> {
-        let Some(held) = self.app.shared_record(record).await? else {
-            return Ok(None);
+    /// What a payer's reply kept until now tells beside its own record, told once it is placed
+    /// as the receive step tells it at the first read, for a stored entry and a reply kept
+    /// before its record alike: which list version its payer held
+    /// ([`Paykit::note_kept_proof`]), and that the payer may not have this app's cancellation
+    /// ([`crate::receive::shows_cancellation_missed`]).
+    pub(crate) async fn note_kept_reply(&mut self, stored: &StoredMessage) -> Result<()> {
+        Box::pin(self.note_kept_proof(stored)).await?;
+        let (Body::PaymentRequestAcceptance(_) | Body::PaymentProof(_), Some(request)) =
+            (stored.body(), stored.message().refs.first())
+        else {
+            return Ok(());
         };
-        let (target, bound) = match self.bound_payee_record(&held) {
-            Ok(bound) => bound,
-            Err(PaykitError::Refused(Refusal::NotFound) | PaykitError::Lib(_)) => return Ok(None),
-            Err(error) => return Err(error),
+        let own = self.identity();
+        let target = crate::receive::kept_request_target(&own, stored, request);
+        let Some(bound) = self.held_activity(&target).await? else {
+            return Ok(());
         };
+        if crate::receive::shows_cancellation_missed(&own, &self.app_id(), &bound, stored) {
+            let at = key::cancellation_again(&self.activity_key(&target)?);
+            let row = CancellationAgain::owed_beside(self.local_get(&at).await?);
+            self.local_put(&at, &row).await?;
+        }
+        Ok(())
+    }
+
+    /// The cancellation this app recorded in `bound`, the payee's record at `target`, signed
+    /// anew, when it is to go again ([`Paykit::send_cancellations_again`]).
+    async fn cancellation_anew(
+        &self,
+        target: &ActivityTarget,
+        bound: &ActivityRecord,
+    ) -> Result<Option<(SignedMessage, Tx)>> {
         let own = |stored: &&StoredMessage| {
             crate::hold::own_signed(stored, &self.identity(), &self.app_id())
         };
         let Some(cancellation) = bound.cancellation.as_ref().filter(own) else {
             return Ok(None);
         };
-        let Some((request, _)) = request_of(&bound) else {
+        let Some((request, _)) = request_of(bound) else {
             return Ok(None);
         };
         let message = cancellation.message();
@@ -2748,7 +2792,7 @@ impl Paykit {
             return Ok(None);
         }
         match self.sign_payee_cancellation(
-            &target,
+            target,
             bound.counterparty,
             request.hash(),
             message.body.clone(),

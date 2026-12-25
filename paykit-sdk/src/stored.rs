@@ -1396,7 +1396,7 @@ impl Paykit {
                 // list included: told now, also while the proof waits. A proof that names no
                 // settlement says nothing.
                 if matches!(place, Some(Place::Record { .. } | Place::AwaitsWrite)) {
-                    Box::pin(self.note_kept_proof(&stored)).await?;
+                    Box::pin(self.note_kept_reply(&stored)).await?;
                 }
                 let placed = match place {
                     Some(Place::List(hold)) => {

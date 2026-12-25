@@ -1881,17 +1881,21 @@ fn keeps_stored_of(
 /// pay too. A one-time request's come with its one payment, which leaves nothing to stop.
 /// Only the app that signed the cancellation knows its delivery, so it alone sends it again
 /// ([`crate::Paykit::send_cancellations_again`]; Paykit spec 8.1, "Messages that cross").
-fn shows_cancellation_missed(
-    cx: &ReceiveContext<'_>,
+pub(crate) fn shows_cancellation_missed(
+    own: &[u8; 32],
+    app_id: &[u8; 16],
     bound: &paykit_lib::records::ActivityRecord,
     stored: &StoredMessage,
 ) -> bool {
     matches!(
         stored.body(),
         Body::PaymentRequestAcceptance(_) | Body::PaymentProof(_)
-    ) && bound.cancellation.as_ref().is_some_and(|cancellation| {
-        crate::hold::own_signed(cancellation, &cx.identity(), &cx.app_id())
-    }) && crate::requests::request_of(bound).is_some_and(|(_, sent)| sent.recurrence.is_some())
+    ) && bound.counterparty == stored.sender()
+        && bound
+            .cancellation
+            .as_ref()
+            .is_some_and(|cancellation| crate::hold::own_signed(cancellation, own, app_id))
+        && crate::requests::request_of(bound).is_some_and(|(_, sent)| sent.recurrence.is_some())
 }
 
 /// A payer's acceptance, rejection, cancellation or proof, at the payee (Paykit spec 3.4,
@@ -1966,11 +1970,11 @@ fn payer_reply(
                     "Paykit spec 8.1: a reply from someone other than the request's payer".into(),
                 ));
             }
-            if shows_cancellation_missed(cx, &bound, stored) {
+            if shows_cancellation_missed(&own, &cx.app_id(), &bound, stored) {
                 let again =
                     key::cancellation_again(&cx.record_key(&request_target.record_target())?);
-                let sent = state::cx_get::<CancellationAgain>(cx, &again)?.and_then(|a| a.sent);
-                keep_local(cx, local(&again, &CancellationAgain { owed: true, sent })?);
+                let row = CancellationAgain::owed_beside(state::cx_get(cx, &again)?);
+                keep_local(cx, local(&again, &row)?);
             }
             // A request can be paid from this app's list too (Paykit spec 8.4). As for a
             // payment without a request, only a sender admitted now gives evidence.
@@ -4377,7 +4381,7 @@ impl Paykit {
                         .await?
                     {
                         PeriodPlace::Record { into, creates } => {
-                            Box::pin(self.note_kept_proof(&reply)).await?;
+                            Box::pin(self.note_kept_reply(&reply)).await?;
                             let mut tx = Tx::default();
                             tx.delete(&kept_key);
                             // The write goes on the heap, as `receive`'s steps do: it nests
