@@ -275,8 +275,9 @@ impl Paykit {
     /// `identity.json`, the Allowance record and its ledger afresh.
     ///
     /// Beside a complete history, the read of the checkpoint a confirmation would keep, which
-    /// judges as every later read does, keeps nothing. The call as a whole writes only what
-    /// any read of the Allowance writes: it deletes this installation's ledger preparations
+    /// judges as every later read does, keeps nothing of what it judges. The call as a whole
+    /// writes only what any read of the Allowance writes: it marks each obligation whose claim
+    /// it reads SETTLED (Paykit spec 7.2), deletes this installation's ledger preparations
     /// found refused or never sent, raises the rollback alarm on a rollback it sees, and ends
     /// a resume confirmed since the restore that it finds behind the ledger, read at one
     /// head, so the Allowance's view names a resume needed again. Where it first checks
@@ -800,7 +801,7 @@ impl Paykit {
         // every later read reads it, by the same rules, on that same history, with the
         // preparations the confirmation deletes taken as deleted: an offer is made only where
         // that read establishes usage, so no confirmation answers `Resumed` and leaves usage
-        // unknown. The read keeps nothing (Paykit spec 8.3, Resuming on confirmation).
+        // unknown. The read keeps no judgement (Paykit spec 8.3, Resuming on confirmation).
         let (at, settled, unkept) = match complete {
             Some(complete) => {
                 let trial = Box::pin(self.restore_executor_ledger(

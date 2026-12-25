@@ -261,7 +261,7 @@ impl Paykit {
     /// again from a claim that is gone would keep the key for good. A claim the read hasn't
     /// read yet is read once for its deadline and kept in `reads`. Returns the deadline the
     /// sighting names, or `None` where there is nothing to keep (Paykit spec 7.1, No new
-    /// attempt once paid). It writes nothing.
+    /// attempt once paid). It writes no sighting.
     async fn sighting_to_keep(
         &mut self,
         id: &paykit_lib::AttemptId,
@@ -981,7 +981,8 @@ impl Paykit {
     /// Read the ledger of the Allowance at `permanent_key` from `checkpoint` (Paykit spec
     /// 8.3). Where `trial` is set, this is the read of the checkpoint a resume confirmation
     /// would keep, beside the preparations that confirmation deletes, taken as deleted
-    /// ([`Self::prepared_ledger`]): it judges by the rules of every read and keeps nothing.
+    /// ([`Self::prepared_ledger`]): it judges by the rules of every read and keeps nothing of
+    /// what it judges, only the mark of a claim it reads SETTLED ([`Paykit::read_claim`]).
     pub(super) async fn restore_executor_ledger(
         &mut self,
         permanent_key: &[u8; 32],
@@ -991,8 +992,8 @@ impl Paykit {
         complete: Option<Vec<crate::rail::AllowanceHandoff>>,
         trial: Option<&[String]>,
     ) -> Result<Option<ReconciledLedger>> {
-        // A trial keeps nothing: what it sees is what the read after the confirmation sees and
-        // keeps, judged by the same rules ([`Paykit::resume_read`]).
+        // A trial keeps no judgement: what it sees is what the read after the confirmation sees
+        // and keeps, judged by the same rules ([`Paykit::resume_read`]).
         let recording = trial.is_none();
         let mut payer_history = PayerHistory::default();
         let Some(accepted) = checkpoint.accepted(&self.app, permanent_key, approval) else {
