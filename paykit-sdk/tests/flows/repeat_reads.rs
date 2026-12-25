@@ -573,7 +573,11 @@ async fn earlier_attempt_paid_between_the_reads() {
     assert!(hook.fired());
     assert_eq!(s.w.rail.pay_calls(&waiting), 0, "{refused:?}");
     let error = refused.unwrap_err();
-    assert_eq!(error.refusal(), Some(&Refusal::AlreadyPaid), "{error:?}");
+    assert!(
+        matches!(error.refusal(), Some(Refusal::AttemptFailed(why))
+            if matches!(why.as_ref(), Refusal::AlreadyPaid)),
+        "{error:?}"
+    );
 }
 
 #[tokio::test]
