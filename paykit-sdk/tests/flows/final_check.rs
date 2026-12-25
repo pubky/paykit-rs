@@ -5419,9 +5419,8 @@ async fn test_final_check_allowance_ended_or_payee_blocked_around_its_reads() {
         for before in [true, false] {
             let w = World::new();
             let store = Arc::new(HookedStore::default());
-            let reads = Arc::new(crate::common::ReadHook::new(Arc::clone(&w.router)));
             let (mut wallet, request, key) =
-                Box::pin(executor_on(&w, &store, reads.clone(), None)).await;
+                Box::pin(executor_on(&w, &store, w.router.clone(), None)).await;
             let (mut manager, bob) = (Box::pin(manager(&w)).await, w.bob_id());
             let hook: Hook = Box::new(move || {
                 std::thread::spawn(move || {
@@ -5434,8 +5433,8 @@ async fn test_final_check_allowance_ended_or_payee_blocked_around_its_reads() {
                 .unwrap();
             });
             if before {
-                // The claim is read once the batch's reservation is, and before the pass.
-                store.on_attempted(Box::new(move || reads.after_read("/claims/", hook)));
+                // Nothing is read between the batch and the pass.
+                store.on_attempted(hook);
             } else {
                 store.on_paying(hook);
             }
