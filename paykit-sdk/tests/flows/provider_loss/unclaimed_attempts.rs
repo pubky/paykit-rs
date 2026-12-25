@@ -442,6 +442,7 @@ async fn test_unclaimed_attempt_no_loss_took_the_claim_of_is_the_users_to_close(
         let settled = resolve(&mut phone, &obligation, attempt, Resolution::Done).await;
         settled.unwrap();
         w.clock.set_ms(deadline + RECONCILIATION_MS + HOUR_MS);
+        wallet.receive(None).await.unwrap();
         assert!(no_claim(&mut wallet, &obligation).await, "{after_a_loss}");
         let resolved = resolve(&mut wallet, &obligation, attempt, resolution).await;
         assert!(
