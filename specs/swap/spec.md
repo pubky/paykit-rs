@@ -251,7 +251,7 @@ Every message has the Dispatch's common fields (Dispatch spec 5.3). A reply name
 
 ### 7.1 Reverse (owner pays Lightning, receives on chain)
 
-1. The owner reads the providers' records, asks the fitting ones for quotes, and the user picks one. Quotes last at most 300 seconds.
+1. The owner reads the providers' records, asks the fitting ones for quotes, and the user picks one. A quote lasts at most 300 seconds from its signed `created_at`: the owner refuses one whose `valid_until` is later than that or has passed, or whose `created_at` is more than 5 minutes from its clock, when it reads the quote and again before it opens an attempt or commits.
 2. The owner writes its record and its reply grant, and appends `swap.commit`, with the code on first contact.
 3. The provider creates the hold invoice and appends `swap.contract`.
 4. The owner checks the contract (Section 5), records it with the lockup, and pays the hold invoice.
