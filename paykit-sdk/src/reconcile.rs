@@ -1029,7 +1029,8 @@ impl Paykit {
     /// handoff still open, which no claim shows, as for a payment made offline or after a
     /// provider loss: the user's `done` or `failed` then finishes its journal entry, `done`
     /// with the record's update, and writes no claim entry (Paykit spec 7.2, 8.4), while
-    /// `unknown` is refused;
+    /// `unknown` is refused. An offline payment not recorded yet gets no record from `done`
+    /// either: a proof the method shows later is still recorded and sent;
     /// [`Refusal::Usage`] for `done` on an own attempt this app knows no payment started for,
     /// such as one that still waits before its handoff: it goes on or ends `failed` (Paykit
     /// spec 7.2); [`Refusal::AlreadyPaid`] for
@@ -1246,8 +1247,15 @@ impl Paykit {
         // The record `done` goes with is found first, and a value there only waiting for its
         // scope key refuses the call before anything is released: the acceptance goes only
         // with a `done` that can be written now.
+        // An offline payment not recorded yet takes the user's word in the journal alone: it is
+        // recorded once the method shows it made, with the proof the payee is sent, and only
+        // where no record of it is (Paykit spec 8.4, Late recording).
+        let recorded_later = op.is_none()
+            && entry
+                .as_ref()
+                .is_some_and(JournalEntry::awaits_first_recording);
         let done_target = match resolution {
-            Resolution::Done => Some(
+            Resolution::Done if !recorded_later => Some(
                 self.done_target(obligation, &attempt, entry.as_ref())
                     .await?,
             ),

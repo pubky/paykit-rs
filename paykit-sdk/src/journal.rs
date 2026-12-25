@@ -1899,6 +1899,19 @@ impl JournalEntry {
             && !self.failed_by_method
     }
 
+    /// Whether this is an offline payment whose recording at the Dispatch still waits for the
+    /// method's proof of it, and that this app is known never to have submitted (Paykit spec
+    /// 8.4, Late recording): then nothing else may create its payer record meanwhile, as one
+    /// found there stops the recording. A restore can hide a recording submitted since the
+    /// backup, unless the installation went on uninterrupted ([`OfflineRecording`]).
+    pub(crate) fn awaits_first_recording(&self) -> bool {
+        match self.offline {
+            Some(OfflineRecording::AwaitingRecording) => !self.restored,
+            Some(OfflineRecording::AwaitingRecordingUninterrupted) => true,
+            Some(OfflineRecording::Applied) | None => false,
+        }
+    }
+
     /// Whether this app knows that no payment started for this attempt: it stands before its
     /// handoff or was given up there, or it ended with none ([`JournalEntry::no_payment_started`]).
     /// A restored entry before its handoff doesn't tell: the installation the backup is of may
