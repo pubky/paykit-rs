@@ -2480,6 +2480,7 @@ impl Paykit {
         on_heap(|| self.finish_users_ends()).await?;
         on_heap(|| self.place_allowance_stops(&listing)).await?;
         on_heap(|| self.send_owed_ends()).await?;
+        on_heap(|| self.send_cancellations_again()).await?;
         on_heap(|| self.confirm_consents_again()).await?;
         on_heap(|| self.sweep_consents()).await?;
         on_heap(|| self.sweep_notice_targets()).await?;

@@ -2363,6 +2363,71 @@ async fn test_divergent_receipt_kept_before_its_record_read_moves_over_it_once_i
     assert!(s.wallet.notices().await.unwrap().is_empty());
 }
 
+/// 19 receipts of one request reach alice's wallet over her payer record, the second for the
+/// attempt her wallet made, the third for its attempt at another request, and every other for
+/// an attempt it knows nothing of: taken over the record once it is paused, or, when `moved`,
+/// kept before the record read and moved over it.
+async fn receipts_past_the_bound(moved: bool) {
+    let w = World::new();
+    let mut s = over_unread(&w, true).await;
+    let other = request_from(&mut s.shop, w.alice_id(), draft("2", w.clock.now_ms())).await;
+    s.wallet.receive(None).await.unwrap();
+    let paid = s.wallet.pay_request(&other, PayOptions::default()).await;
+    let elsewhere = paid.outcome.unwrap().attempt_id();
+    if !moved {
+        set_divergent(&s.store, &s.wallet, &s.record, true);
+    }
+    let mut sent = Vec::new();
+    for n in 0..19 {
+        w.clock.advance_ms(1);
+        let attempt = match n {
+            1 => s.attempt_id,
+            2 => elsewhere,
+            _ => paykit_lib::AttemptId::from_bytes([100 + n; 16]),
+        };
+        let proof = crate::receipts::requested_proof(&w, &s.wallet, &s.shop, &s.request, attempt);
+        let receipt = crate::receipts::signed_receipt(&w, &s.shop, &s.request, &proof);
+        let wallet = [s.wallet.app_id()];
+        w.deliver(&w.bob, "shop", &w.alice, &wallet, receipt.plaintext());
+        sent.push((receipt.message().msg_id.clone(), w.clock.now_ms()));
+    }
+    s.wallet.receive(None).await.unwrap();
+    if moved {
+        assert_eq!(s.kept("pr/").await, 19);
+        s.phone_writes_back().await;
+        w.alice
+            .dispatch()
+            .make_divergent(OTHER_UPLOADER, s.record, [1; 32])
+            .unwrap();
+        s.wallet.receive(None).await.unwrap();
+        assert_eq!(s.kept("pr/").await, 0);
+    }
+    // The bound drops the earliest after the first of those naming no attempt at this request
+    // that anything here shows, and never the first receipt of the wallet's own attempt at it.
+    let kept = crate::stored::kept(&s.wallet, "dw/").await;
+    let dropped: Vec<usize> = (0..sent.len())
+        .filter(|n| !kept.iter().any(|key| key.ends_with(sent[*n].0.as_bytes())))
+        .collect();
+    assert_eq!(dropped, [2], "moved: {moved}");
+    // Bob is asked, once, for what he sent from the one dropped on.
+    s.wallet.receive(None).await.unwrap();
+    assert_eq!(
+        crate::common::asked(&s.wallet, &w.bob_id()).await,
+        [(Some(sent[2].1), None)],
+        "moved: {moved}"
+    );
+}
+
+#[tokio::test]
+async fn test_divergent_receipts_past_the_bound_keep_an_attempts_first_and_ask_for_the_dropped() {
+    // The first receipt of an attempt settles it where the payer doesn't know its fate, so no
+    // bound drops it, and a receipt the bound does drop is asked for again (Paykit spec 8.1,
+    // "Stored entries"; 9, "Messages dropped for a bound").
+    for moved in [false, true] {
+        receipts_past_the_bound(moved).await;
+    }
+}
+
 /// A receipt of a payment without a request names a record whose counterparty can't be read
 /// while its value can't. Over such a record paused as divergent it is kept over the
 /// divergent record only under the spam rule a reply before its record takes: from bob,
@@ -3800,6 +3865,58 @@ async fn test_divergent_proof_after_a_confirmation_leaves_the_kept_one_credited(
         sale(&shop, &request).await.status,
         PayeeStatus::ProofReceived
     );
+}
+
+#[tokio::test]
+async fn test_divergent_second_payment_kept_is_told_once_it_is_written() {
+    // The proof of a payment is kept over the divergent record, and so is one of a second
+    // payment. Once the user confirms, both are written: the record keeps the first, and the
+    // shop's host is told of the second (Paykit spec 6, "One message per role").
+    let w = World::new();
+    let (_base, mut shop, wallet, request, record) = kept_at_the_shop(&w).await;
+    let sent = wallet
+        .app()
+        .sent_to(&w.bob_id(), 0, u64::MAX)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|sent| sent.kind == "paykit.payment_proof")
+        .unwrap();
+    let message = pubky_dispatch_core::message::Message::parse(
+        sent.plaintext.json(),
+        paykit_lib::kinds::OPAQUE_MEMBERS,
+    )
+    .unwrap();
+    let mut body = message.body.clone();
+    let attempt = paykit_lib::AttemptId::from_bytes([9; 16]).to_text();
+    body.insert("attempt_id".into(), attempt.into());
+    body.insert("proof".into(), serde_json::json!({ "tx": "another" }));
+    w.clock.advance_ms(1_000);
+    w.inject(
+        &w.alice,
+        "wallet",
+        &w.bob,
+        &[shop.app_id()],
+        "paykit.payment_proof",
+        vec![request.request_hash],
+        body,
+    );
+    shop.receive(None).await.unwrap();
+    assert!(!told_paid_twice(&shop, &record).await);
+    confirm(&mut shop, &record).await.unwrap();
+    shop.receive(None).await.unwrap();
+    assert_eq!(
+        in_role(&shop, &record, "proof").await,
+        Some(message.msg_id.clone())
+    );
+    assert!(told_paid_twice(&shop, &record).await);
+}
+
+/// Whether `shop`'s host is told that the occurrence of `record` was paid twice.
+async fn told_paid_twice(shop: &Paykit, record: &[u8; 32]) -> bool {
+    let subject = paykit_sdk::SettlementSubject::DuplicateProof { record: *record };
+    let notices = shop.notices().await.unwrap();
+    notices.iter().any(|n| n.settlement == Some(subject))
 }
 
 #[tokio::test]

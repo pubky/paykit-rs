@@ -550,6 +550,72 @@ fn test_recurring_requests_manual_period_and_receipt() {
     run(Backend::Service, manual_period);
 }
 
+/// A Billing Period that hasn't started is neither shown nor paid until the user chose to pay
+/// it early, and then once (Paykit spec 8.2).
+async fn early_period(world: &World) -> TestResult {
+    let w = Box::pin(Wallets::open(world, false)).await?;
+    let payer = &w.payer;
+    let id = w.send_request("btc", true).await?;
+    payer.accept_subscription(id.clone(), None).await?;
+    let first = w.first()?;
+    let next = BillingPeriod {
+        starts_at: first.ends_at,
+        ends_at: first.ends_at + 3_600_000,
+    };
+    let preview = |options| payer.period_destination_preview(id.clone(), next.clone(), options);
+    let pay = |options| payer.pay_period(id.clone(), next.clone(), options);
+    refusal(
+        preview(PaymentOptions::default()).await,
+        "needs_user",
+        "period_not_started",
+    )?;
+    refusal(
+        decision(pay(PaymentOptions::default()).await?),
+        "needs_user",
+        "period_not_started",
+    )?;
+    assert_eq!(w.account.count(), 0);
+
+    let early = PaymentOptions {
+        early_payment_confirmed: true,
+        ..PaymentOptions::default()
+    };
+    let shown = preview(early).await?;
+    let [shown] = shown.as_slice() else {
+        return Err("expected one destination".into());
+    };
+    let approved = |early_payment_confirmed| PaymentOptions {
+        endpoint: Some(shown.identifier.clone()),
+        list_app: Some(shown.app_id.clone()),
+        expected_payload_hash: Some(shown.payload_hash.clone()),
+        expected_amount: Some(shown.amount.clone()),
+        early_payment_confirmed,
+        ..PaymentOptions::default()
+    };
+    // Approving the destination isn't the choice to pay early.
+    refusal(
+        decision(pay(approved(false)).await?),
+        "needs_user",
+        "period_not_started",
+    )?;
+    assert_eq!(w.account.count(), 0);
+    paid(pay(approved(true)).await?)?;
+    assert_eq!(w.account.count(), 1);
+    let subscription = w.request(&id).await?;
+    let [view] = subscription.periods.as_slice() else {
+        return Err("expected one period".into());
+    };
+    assert_eq!(view.billing_period.starts_at, next.starts_at);
+    assert!(view.paid);
+    w.close().await
+}
+
+#[test]
+fn test_recurring_requests_early_period_only_by_the_users_choice() {
+    run(Backend::Scripted, early_period);
+    run(Backend::Service, early_period);
+}
+
 /// After the payer's provider loss, the wallet pays one Billing Period of an earlier
 /// subscription by passing back the refusal it showed for it, and the next one, which starts
 /// after the loss's window, with nothing to confirm.

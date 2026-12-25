@@ -42,6 +42,7 @@
 //! | `side/<msg_id>` | the side a cancellation is sent from, kept with the batch that queues it | |
 //! | `ex/<msg_id>` | why an acceptance this app sent may go while sends to its payee are held: a payment handed off, or the user's confirmation of that blocked subscription, bound to its payee and request; kept before or with the batch that queues it (`send_holds.rs`) | |
 //! | `qs/<msg_id>` | a held message this app queued (a rejection or payer's cancellation, a payment request, period details, a list request or a subscription acceptance): its kind, counterparty, request, signed hash, `created_at` and the activity record that holds it, written in the commit that queues it, so the receive step ends its outbox copy past 30 days, telling the host as its request record decides, with that decision; gone once neither the outbox nor a report of its end the host hasn't acknowledged names it (`send_holds.rs`); restored whole, since a restored outbox can hold the copy and a restored client an unacknowledged report of its end | |
+//! | `cg/<record key>` | a mark: a payer's proof or acceptance came for this request, which this app cancelled, so the cancellation goes again if the payer may not have it; written with the cursor move, gone at the end of that receive or the next (`requests.rs`, Paykit spec 8.1); restored | |
 //! | `cr/<request hash>` | a mark: this request of the identity's is cancelled, so no first delivery of it or of its period details goes, and the host is told of none; written in the commit that takes the cancelled record, whichever own app cancelled it and whatever waits then, and gone once no `qs/` entry names the request and no kept batch can still queue a message of it (`send_holds.rs`, Paykit spec 8.1); restored | |
 //! | `ar/<payee>/<app_id>` | a payee app's records that took part in its comparison, for its public endpoints | |
 //! | `ct` | the acceptance time of the last Paykit entry the receive step passed | |
@@ -83,7 +84,7 @@
 //! | `hm` | carried lists or held messages still need attention after restore (Paykit spec 7.2, Dispatch spec 12.4) |  |
 //! | `pp` | set by a restore: a payer pass is owed, so no new attempt is made and nothing is handed off; cleared only after a reconcile under `paykit_pay` ran that pass (`hold.rs`); never restored | |
 //! | `rm` | the identity's signer removed this app, shown by an `identity.json` the client no longer reads; never restored (Dispatch spec 12.2) | |
-//! | `lq/<payee>[/<app_id>]` | a `private_payment_list_request` asked of a payee's app, or of none: the version it named and when (Paykit spec 8.4) | |
+//! | `lq/<payee>[/<app_id>]` | the last `private_payment_list_request` asked of a payee's app, or of none: the version it named, its `msg_id` and when (Paykit spec 8.4) | |
 //! | `nt/outgoing/<recipient>/<msg_id>/<hash>` | the disposition of an exact original delivery is unknown: after restore, or a counterparty's current list given up with an unknown outcome. Acknowledgment is retained for repeated imports; a list's notice goes once a newer version supersedes it | |
 //! | `nt/<attempt_id>/<kind>`, `nt/<sender>/<msg_id>`, `nt/<tag>` | a notice for the host about a payment, a message given up, or the identity as a whole, until acknowledged (`notices.rs`); an identity-wide one is never restored and is told again at each load while what it tells stands | |
 //! | `xm/<sender>/<msg_id>` | an extension message from `sender` of a kind the host registered, kept from its receive step until the host takes it (`extensions.rs`, Paykit spec 3.3); at most 64 per sender and 128 in all | yes |
@@ -550,18 +551,6 @@ impl Paykit {
             .into_iter()
             .map(|(key, bytes)| publication_entry(&key, &bytes, &self.identity()))
             .collect()
-    }
-
-    pub(crate) async fn retain_publication_ids(
-        &mut self,
-        key: &PublicationKey,
-        ids: &PublicationIds,
-    ) -> Result<()> {
-        let write = key.write(ids)?;
-        self.app
-            .protocol_commit(crate::protocol::BACKUP_NAME, &[write])
-            .await?;
-        Ok(())
     }
 
     /// Commit `tx` on its own, in one store commit.
@@ -1289,6 +1278,7 @@ impl Stored for bool {
             | StateKey::FlaggedBehind
             | StateKey::PeriodRecorded { .. }
             | StateKey::CancelledRequest(_)
+            | StateKey::CancellationAgain(_)
             | StateKey::ShortListed(..)
                 if *self =>
             {
@@ -1760,15 +1750,16 @@ impl Stored for crate::publish::offers::ListOffer {
 
 impl sealed::Sealed for ListAsk {}
 
-/// A list request asked: of the payee, and the app or none, its key names.
-/// A held version names the app whose list was held (Paykit spec 8.4).
+/// A list request asked: of the payee, and the app or none, its key names, with a message ID as
+/// the client gives them. A held version names the app whose list was held (Paykit spec 8.4).
 impl Stored for ListAsk {
     fn bind(&self, _: &str, family: &StateKey, _: &Binder<'_>) -> Result<()> {
         match family {
             StateKey::ListAsk { payee, app_id }
                 if self.payee == *payee
                     && self.app_id == *app_id
-                    && (self.held_version.is_none() || self.app_id.is_some()) =>
+                    && (self.held_version.is_none() || self.app_id.is_some())
+                    && pubky_dispatch_core::json::check_uuid_v4(&self.msg_id).is_ok() =>
             {
                 Ok(())
             }
@@ -3315,6 +3306,8 @@ pub(crate) mod key {
     pub(crate) const QUEUED_STOPS: &str = "qs/";
     /// `cr/<request hash>`: the own requests a cancellation gives up.
     pub(crate) const CANCELLED_REQUESTS: &str = "cr/";
+    /// `cg/<record key>`: the own cancelled requests a payer still acts on.
+    pub(crate) const CANCELLATIONS_AGAIN: &str = "cg/";
     /// `ex/<msg_id>`: why an outgoing acceptance may go while sends are held.
     pub(crate) const SEND_EXEMPTIONS: &str = "ex/";
     pub(crate) const LISTED_CERT: &str = "lc";
@@ -3705,6 +3698,10 @@ pub(crate) mod key {
 
     pub(crate) fn cancelled_request(request_hash: &[u8; 32]) -> String {
         format!("{CANCELLED_REQUESTS}{}", b64(request_hash))
+    }
+
+    pub(crate) fn cancellation_again(record: &[u8; 32]) -> String {
+        format!("{CANCELLATIONS_AGAIN}{}", b64(record))
     }
 
     pub(crate) fn seen_records(payee: &[u8; 32], app_id: &[u8; 16]) -> String {
@@ -4134,6 +4131,8 @@ pub(crate) enum StateKey {
     QueuedStop(String),
     /// `cr/<request hash>`: a request of this identity's whose record holds a cancellation.
     CancelledRequest([u8; 32]),
+    /// `cg/<record key>`: a request this app cancelled that its payer still acts on.
+    CancellationAgain([u8; 32]),
     /// `ar/<payee>/<app>`: a payee app's records a reader has seen.
     SeenRecords {
         payee: [u8; 32],
@@ -4608,6 +4607,7 @@ impl StateKey {
                     "ex" => Self::SendExemption(msg_id(rest)?),
                     "qs" => Self::QueuedStop(msg_id(rest)?),
                     "cr" => Self::CancelledRequest(b64_32(rest)?),
+                    "cg" => Self::CancellationAgain(b64_32(rest)?),
                     "ha" => {
                         let (payee, id) = rest.split_once('/')?;
                         Self::HeldAnswer {
@@ -5611,7 +5611,8 @@ mod tests {
         // A list ask of the payee and app its key names.
         let asked = |app: Option<[u8; 16]>| {
             serde_json::json!({
-                "payee": sender, "app_id": app, "held_version": null, "asked_at_ms": 1,
+                "payee": sender, "app_id": app, "held_version": null, "msg_id": id,
+                "asked_at_ms": 1,
             })
         };
         assert!(reads::<ListAsk>(&key::list_ask(&pubky, None), asked(None)));
@@ -5623,6 +5624,9 @@ mod tests {
             &key::list_ask(&[4; 32], None),
             asked(None)
         ));
+        let mut unnamed = asked(None);
+        unnamed["msg_id"] = serde_json::json!("not-a-uuid");
+        assert!(!reads::<ListAsk>(&key::list_ask(&pubky, None), unnamed));
         // The `missed` item's consent mark, set only `true`.
         assert!(reads::<bool>(key::MISSED_CONSENTS, serde_json::json!(true)));
         assert!(!reads::<bool>(
@@ -6094,6 +6098,10 @@ mod tests {
                 StateKey::CancelledRequest(pubky),
             ),
             (
+                key::cancellation_again(&pubky),
+                StateKey::CancellationAgain(pubky),
+            ),
+            (
                 key::held_answer(&pubky, id),
                 StateKey::HeldAnswer {
                     payee: pubky,
@@ -6398,6 +6406,7 @@ mod tests {
             payee: [3; 32],
             app_id: None,
             held_version: Some(paykit_lib::ListVersion::new(1, 9).unwrap()),
+            msg_id: "123e4567-e89b-42d3-a456-426614174000".into(),
             asked_at_ms: 7,
         })
         .unwrap();
@@ -6413,6 +6422,7 @@ mod tests {
                 payee: [3; 32],
                 app_id: Some([4; 16]),
                 held_version: Some(paykit_lib::ListVersion::new(1, 9).unwrap()),
+                msg_id: "123e4567-e89b-42d3-a456-426614174000".into(),
                 asked_at_ms: 7,
             })
             .unwrap(),
@@ -6446,6 +6456,7 @@ mod tests {
                 payee: [3; 32],
                 app_id,
                 held_version,
+                msg_id: "123e4567-e89b-42d3-a456-426614174000".into(),
                 asked_at_ms: u64::MAX,
             })
             .unwrap();
