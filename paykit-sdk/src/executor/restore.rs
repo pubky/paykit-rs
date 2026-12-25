@@ -899,9 +899,12 @@ impl Paykit {
             return Err(super::not_resumed().into());
         }
         // Held copies stand for a read only in an app that followed this ledger up to now: a
-        // restored one can hold copies older than its last use.
+        // restored one can hold copies older than its last use. Nor do they for an identity that
+        // lost a provider: a conflicting upload leaves the version as it is, so only a read
+        // shows it (Paykit spec 6, Divergent records).
         let mut read = Ok(None);
         if checkpoint.followed()
+            && !self.lost_a_provider()
             && matches!(
                 source_kind,
                 LedgerRead::Applied(_) | LedgerRead::Outcome { held: true }
