@@ -476,6 +476,16 @@ impl Paykit {
         usable_activity(self.app.shared_record(key).await?)
     }
 
+    /// Whether the Dispatch held no record at `key` when the app last read it: the copy the
+    /// app may still hold is then of a record gone since.
+    pub(crate) async fn record_gone(&self, key: &[u8; 32]) -> Result<bool> {
+        let gone = Condition::RecordVersion {
+            key: *key,
+            version: RecordVersion::NONE,
+        };
+        Ok(self.app.record_condition(key).await? == gone)
+    }
+
     /// The activity record the app holds at `target`, bound to its key (Paykit wire 5.3);
     /// `None` when it holds none, or one that doesn't bind.
     pub(crate) async fn held_activity(
@@ -964,7 +974,7 @@ pub(crate) fn bind_activity(
 
 /// The value and label of `record`, a `payee_activity` record the client takes, for what is
 /// kept in the commit that takes it: `None` for one not taken or flagged, a delete, and a
-/// value that doesn't read under its policy's label. The caller binds it to its key.
+/// value that doesn't read under its policy's label. A taken one is bound to its key (Paykit wire 5.3).
 pub(crate) fn observed_payee(
     record: &SharedRecord,
     own: &[u8; 32],
@@ -1456,7 +1466,7 @@ mod own_message_tests {
         let request = body(text("requests.rs"), "send_request_inner");
         assert!(request.contains("self.own_copy(&signed)"));
         assert!(request.contains(".queue(signed)"));
-        let answer = body(text("requests.rs"), "answer_request");
+        let answer = body(text("requests.rs"), "record_answer");
         assert!(answer.contains("self.own_copy(&signed)"));
         assert!(answer.contains("self.queue_activity_write(signed, &target, Some(write),"));
         let receipt = body(text("requests.rs"), "confirm_payment_with_inner");

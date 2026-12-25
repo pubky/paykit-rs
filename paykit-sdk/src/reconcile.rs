@@ -31,7 +31,7 @@
 //! Only the payee's yes counts: a receipt settles an attempt; nothing from the payee shows an
 //! attempt wasn't paid (Paykit spec 7.3).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use paykit_lib::app_record::PROTOCOL_NAME;
 use paykit_lib::bodies::RequestDestination;
@@ -41,8 +41,8 @@ use paykit_lib::periods::{BillingPeriod, PeriodRef};
 use paykit_lib::records::{ActivityRecord, ActivitySide, DestinationSource, RecordBinding};
 use paykit_lib::{AttemptId, Body};
 use pubky_dispatch_client::app::{
-    claim_conflict, AppError, ClaimOp, ObligationDeadline, OpBatch, RecordContent,
-    Refusal as ClientRefusal, UserConfirmed,
+    claim_conflict, AppError, ClaimLookup, ClaimOp, ClaimRead, ObligationDeadline, OpBatch,
+    RecordContent, Refusal as ClientRefusal, UserConfirmed,
 };
 use pubky_dispatch_core::claims::{Basis, ClaimStatus, Outcome};
 use pubky_dispatch_core::http::ErrorCode;
@@ -140,6 +140,15 @@ pub(crate) struct ClaimSeen {
     attempts: Vec<[u8; 16]>,
 }
 
+impl ClaimSeen {
+    fn of(read: &ClaimRead) -> Self {
+        Self {
+            settled: read.view.status == ClaimStatus::Settled,
+            attempts: read.view.attempts.iter().map(|a| a.attempt_id).collect(),
+        }
+    }
+}
+
 /// An obligation of the payer's records.
 struct Obligation {
     claim_key: [u8; 32],
@@ -222,14 +231,21 @@ impl Paykit {
         }
         periods.sort_unstable();
         periods.dedup();
+        // Each request by its payee and hash, the first record that holds it.
+        let mut requests = HashMap::new();
+        if !periods.is_empty() {
+            for record in records {
+                if let Some((stored, body)) = request_of(record) {
+                    requests
+                        .entry((record.counterparty, stored.hash()))
+                        .or_insert((record, body));
+                }
+            }
+        }
         for (payee, request_hash, start) in periods {
             // The period of a request the app holds, by its recurrence; a start that names
             // no Billing Period of it is no period's (Paykit wire 5.3).
-            let Some((record, body)) = records.iter().find_map(|record| {
-                let (stored, body) = request_of(record)?;
-                (stored.hash() == request_hash && record.counterparty == payee)
-                    .then_some((record, body))
-            }) else {
+            let Some(&(record, body)) = requests.get(&(payee, request_hash)) else {
                 continue;
             };
             let period = match body
@@ -430,8 +446,24 @@ impl Paykit {
         let declaration = self.rail.declaration();
         // Each claim this pass read, for the doubts it may retire.
         let mut claims_read: HashMap<[u8; 32], Option<ClaimSeen>> = HashMap::new();
-        for obligation in self.obligations(&records)? {
-            let mut read = self.app.read_claim(&obligation.claim_key).await?;
+        // The claims are read together, before any is judged. From then on
+        // ([`Paykit::claim_in`]):
+        //
+        // - a finished claim is taken as read: SETTLED never goes back (Dispatch spec 10.2);
+        // - so is a claim that wasn't there: only an `attempt` creates one, and the pass makes
+        //   none. One in a batch kept from before, which a write here may send, is in the
+        //   journal, and a payment reads its claim itself before its `attempt` (Paykit spec 7.2);
+        // - an unfinished claim is read again once the pass asked the method or wrote
+        //   something: that takes time, and a write may send such a batch first. Until then
+        //   only local work came after the read;
+        // - a claim the call didn't reach in its time says nothing: it is read at its turn.
+        let obligations = self.obligations(&records)?;
+        let claims = self.claims_of(&obligations).await?;
+        let mut asked_or_written = false;
+        for obligation in obligations {
+            let mut read = self
+                .claim_in(&claims, &obligation.claim_key, asked_or_written)
+                .await?;
             let attempts = read
                 .as_ref()
                 .map(|read| read.view.attempts.clone())
@@ -479,6 +511,9 @@ impl Paykit {
                     // skip a history that shows it paid since.
                     // Judged as the claim shows the attempt, with no journaling time: the
                     // history's silence decides nothing here, as past its retention.
+                    // Every outcome written below follows this question, so the flag is set
+                    // for both here, before either.
+                    asked_or_written = true;
                     let verdict = self
                         .verdict(id, me, &obligation.claim_key, restored, None)
                         .await?;
@@ -559,13 +594,7 @@ impl Paykit {
             let settled = read
                 .as_ref()
                 .is_some_and(|read| read.view.status == ClaimStatus::Settled);
-            claims_read.insert(
-                obligation.claim_key,
-                read.as_ref().map(|read| ClaimSeen {
-                    settled,
-                    attempts: read.view.attempts.iter().map(|a| a.attempt_id).collect(),
-                }),
-            );
+            claims_read.insert(obligation.claim_key, read.as_ref().map(ClaimSeen::of));
             // A claim read SETTLED keeps its mark, after this obligation's own work, as the
             // feed's read of it does: it outlasts the claim and the client's evidence of it
             // (Paykit spec 7.2, Kept proofs).
@@ -618,7 +647,8 @@ impl Paykit {
             });
         }
         // The doubts no reader can consult any more go (Paykit spec 7.2).
-        self.retire_doubts(loose, claims_read, payer_pass).await?;
+        self.retire_doubts(loose, claims_read, &claims, payer_pass)
+            .await?;
         // Every own attempt on the payer's obligations was read: new attempts may follow
         // once reconcile mode ends.
         if payer_pass && !finishing {
@@ -628,13 +658,52 @@ impl Paykit {
         Ok(report)
     }
 
+    /// The claims of `obligations`, read together (Dispatch spec 12.4 step 2): a finished one
+    /// costs a share of a page of the list, not a request. A read that fails ends the pass, as
+    /// a failed read of one claim does. A claim the map lacks wasn't reached in the call's time,
+    /// which doesn't mean that nobody wrote it.
+    async fn claims_of(
+        &mut self,
+        obligations: &[Obligation],
+    ) -> Result<BTreeMap<[u8; 32], ClaimLookup>> {
+        #[cfg(feature = "test-support")]
+        if self.claims_read_singly {
+            return Ok(BTreeMap::new());
+        }
+        if obligations.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let keys: Vec<_> = obligations.iter().map(|o| o.claim_key).collect();
+        Ok(self.app.read_claims(&keys).await?)
+    }
+
+    /// The claim `claim_key`, as a read of it now shows it, taken from `claims` where they hold
+    /// it finished or not there, or where nothing was asked or written since
+    /// (`asked_or_written`): the rule and its reasons are at the loop of
+    /// [`Paykit::reconcile`]. Any other claim is read here, one `claims` lack included.
+    async fn claim_in(
+        &mut self,
+        claims: &BTreeMap<[u8; 32], ClaimLookup>,
+        claim_key: &[u8; 32],
+        asked_or_written: bool,
+    ) -> Result<Option<ClaimRead>> {
+        match claims.get(claim_key) {
+            Some(ClaimLookup::Found { read, .. }) if read.view.tombstone || !asked_or_written => {
+                Ok(Some(read.clone()))
+            }
+            Some(ClaimLookup::Absent | ClaimLookup::DeletedAfterFinish(_)) => Ok(None),
+            _ => Ok(self.app.read_claim(claim_key).await?),
+        }
+    }
+
     /// Retire each doubt a running payment left that no reader can consult any more
     /// ([`crate::journal::AttemptFacts::running_seen`]), for an attempt no journal entry
     /// holds (`loose`, read with the journal): its claim is settled, by this app's settled
     /// mark or a claim read, or no longer lists the attempt, or is gone. A doubt raised later
     /// in the same pass is on an attempt the claim shows open or `unknown`, which no end
-    /// retires yet. `read` holds the claims this pass read; any other
-    /// claim a doubt names is read here, where the app may read claims (`may_read`).
+    /// retires yet. `read` holds the claims this pass judged; any other claim a doubt names is
+    /// taken from `claims` or read here ([`Paykit::claim_in`]), where the app may read claims
+    /// (`may_read`).
     /// Nothing else ends a doubt: not age, and not the attempt showing `failed` on a claim
     /// not settled, which the check before a new payment still judges with it (Paykit spec
     /// 7.2; Dispatch spec 6.3). An attempt a journal entry holds keeps its doubt with the
@@ -643,6 +712,7 @@ impl Paykit {
         &mut self,
         loose: Vec<crate::journal::AttemptFacts>,
         mut read: HashMap<[u8; 32], Option<ClaimSeen>>,
+        claims: &BTreeMap<[u8; 32], ClaimLookup>,
         may_read: bool,
     ) -> Result<()> {
         // Only which attempts held a doubt, and on which claim, is taken from the facts read
@@ -667,18 +737,12 @@ impl Paykit {
                 let seen = match read.get(&claim) {
                     Some(seen) => seen.clone(),
                     None if may_read => {
-                        let seen =
-                            self.read_claim_and_keep_mark(&claim)
-                                .await?
-                                .map(|read| ClaimSeen {
-                                    settled: read.view.status == ClaimStatus::Settled,
-                                    attempts: read
-                                        .view
-                                        .attempts
-                                        .iter()
-                                        .map(|a| a.attempt_id)
-                                        .collect(),
-                                });
+                        let shown = self.claim_in(claims, &claim, true).await?;
+                        let seen = shown.as_ref().map(ClaimSeen::of);
+                        if seen.as_ref().is_some_and(|seen| seen.settled) {
+                            self.keep_settled_mark(&claim, shown.as_ref().map(|read| &read.view))
+                                .await?;
+                        }
                         read.insert(claim, seen.clone());
                         seen
                     }

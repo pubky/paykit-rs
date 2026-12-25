@@ -6,6 +6,7 @@ use super::{
 use crate::error::Result;
 use crate::notices::{KeptNotice, NoticeKind};
 use crate::protocol::BACKUP_NAME;
+use crate::restore_held::HeldPass;
 use crate::send_holds::first_delivery_end;
 use crate::state::{key, StateKey, Tx};
 use crate::Paykit;
@@ -191,22 +192,26 @@ impl Paykit {
     /// an empty version after it (Paykit spec 8.4, "Withdrawing a list"). Once `newest` took
     /// the place of `replaced`, each older one that can't have left: it is never sent, and no
     /// deadline would end it (Dispatch spec 11). One that may have left keeps its delivery.
-    /// What a restore holds is decided with the other messages it held (Paykit spec 7.2).
     ///
     /// What the client reports of them is kept with `newest` at once, since the recipient's
     /// counter may not be readable until later. The host withdrew or replaced them, so it is
     /// told of none.
+    ///
+    /// A list a restore carried isn't taken back: the restore ends it, and the host is told
+    /// (Paykit spec 7.2). Its first pass ends every list that isn't current, held or not, so
+    /// none is taken back until that pass is done.
     pub(super) async fn take_back_lists(
         &mut self,
         newest: &mut ListReservation,
         replaced: Option<&ListReservation>,
     ) -> Result<()> {
+        let pass = self.local_get::<HeldPass>(key::HELD_MESSAGES_OWED).await?;
+        if pass == Some(HeldPass::CarriedLists) {
+            return Ok(());
+        }
         let mut taken = BTreeSet::new();
         for queued in self.app.queued_messages(BACKUP_NAME).await? {
-            if queued.to != newest.recipient
-                || queued.kind != Kind::PrivatePaymentList.as_str()
-                || queued.restore_held
-            {
+            if queued.to != newest.recipient || queued.kind != Kind::PrivatePaymentList.as_str() {
                 continue;
             }
             let id = &queued.msg_id;
