@@ -647,7 +647,13 @@ async fn test_not_here_payee_credits_by_hand_only_the_payers_own_valid_proof() {
 
 #[tokio::test]
 async fn test_not_here_payee_keeps_nothing_of_a_payment_credited_before_its_move() {
-    for (moved, marked) in [(true, true), (true, false), (false, true)] {
+    // Records of the shop's were moved, this one was deleted and nothing else known, or neither.
+    for (moved, deleted, marked) in [
+        (true, false, true),
+        (true, false, false),
+        (false, true, true),
+        (false, false, true),
+    ] {
         let w = World::new();
         let mut wallet = w.wallet("wallet").await;
         let mut shop = w.shop().await;
@@ -655,12 +661,19 @@ async fn test_not_here_payee_keeps_nothing_of_a_payment_credited_before_its_move
         if moved {
             moved_some(&mut shop, Collection::PayeeHistory).await;
         }
+        if deleted {
+            let settlement = crate::waiting_proofs::settlement_of(&w, attempt).await;
+            let endpoint = crate::common::endpoint("btc-lightning-bolt12");
+            let natural = natural_key::payee_payment_record(&endpoint, &settlement);
+            crate::over_a_delete::written_and_deleted(&w, &mut shop, &natural).await;
+        }
         if marked {
             crate::waiting_proofs::mark_credited(&w, &mut shop, attempt).await;
         }
         shop.receive(None).await.unwrap();
         let opened = shop.payee_activity().await.unwrap().len();
-        assert_eq!(opened, usize::from(!(moved && marked)), "{moved} {marked}");
+        let nothing = marked && (moved || deleted);
+        assert_eq!(opened, usize::from(!nothing), "{moved} {deleted} {marked}");
         assert!(shop.waiting_proofs().await.unwrap().is_empty());
         assert!(crate::stored::kept(&shop, "pr/").await.is_empty());
         let given_up = paykit_sdk::NoticeKind::MessageGivenUp;

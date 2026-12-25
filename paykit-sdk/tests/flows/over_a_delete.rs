@@ -5,25 +5,28 @@
 //! credit a kept proof by hand. An app that holds none opens a request's record again for payment
 //! by hand only, whatever its date ("A request that arrives").
 
+use paykit_lib::bodies::PaymentReceipt;
 use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
 use paykit_lib::history::MOVED_AFTER_MS;
 use paykit_lib::records::{ActivityRecord, ActivitySide};
+use paykit_lib::AttemptId;
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
-    NoticeKind, PayOptions, PayOutcome, PayeeStatus, Paykit, PaykitError, ReceiptDetails, Refusal,
-    RequestStatus, Resolution, Stage, UserConfirmed,
+    HeldForUserReason, NoticeKind, PayOptions, PayOutcome, PayeeStatus, Paykit, PaykitError,
+    ReceiptDetails, Refusal, RequestStatus, Resolution, Stage, UserConfirmed,
 };
 use pubky_dispatch_client::app::{
     Collection as DispatchCollection, OpBatch, RecordContent, RecordTarget, SharedRecord,
 };
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::testing::{AppSpec, TestSigner};
-use pubky_dispatch_core::claims::{ClaimStatus, MAX_CLAIM_AGE_MS};
+use pubky_dispatch_core::claims::{ClaimStatus, Outcome, MAX_CLAIM_AGE_MS};
 use pubky_dispatch_core::ops::{IdInputs, OpKind, RecordPut, RecordVersion};
 use pubky_dispatch_core::records::DAY_MS;
 use pubky_dispatch_core::sealed::SealedValue;
 
+use crate::allowance_executor::first_grant;
 use crate::common::{
     as_listed, endpoint, finish_listing, list_version, reconcile_listed, refuse_writes,
     request_from, store, FinishRestore, World,
@@ -35,7 +38,7 @@ use crate::not_here::{
 use crate::paid_after_failure::{self, handed_off_with, holds, orphan, renew_all};
 use crate::period_payments::{
     by_policy, by_user, details, february, january, march, monthly, period_natural, period_record,
-    request_record, subscribed_to, write_payer_record,
+    request_record, requested, subscribed_to, write_payer_record,
 };
 use crate::periods::period_proof;
 use crate::protected_records::inject_proved_delete;
@@ -425,6 +428,192 @@ async fn test_over_a_delete_receipt_waits() {
     }
 }
 
+/// How the record of a payment went before its receipt comes, and what the app has of it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Went {
+    /// The app keeps its copy over the delete.
+    CopyKept,
+    /// The app keeps its copy over a delete it can't open yet.
+    Unopened,
+    /// The app read the delete with no copy of its own.
+    NoCopy,
+    /// The Dispatch forgot the delete, and the app has nothing but the history record.
+    Forgotten,
+}
+
+/// The method said that a payment failed, and made it after its record had moved. The payee's
+/// receipt settles the claim, which still says `failed`, and is kept for the record.
+#[tokio::test]
+async fn test_over_a_delete_receipt_settles_the_claim_of_a_payment_marked_failed() {
+    for went in [
+        Went::CopyKept,
+        Went::Unopened,
+        Went::NoCopy,
+        Went::Forgotten,
+    ] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        let draft = paid_after_failure::undated();
+        let (request, attempt) = handed_off_with(&w, &mut wallet, &mut shop, draft).await;
+        w.rail.settle(&attempt, false);
+        let told = wallet.resume_payments().await.unwrap();
+        assert!(matches!(told[..], [PayOutcome::Failed { .. }]), "{told:?}");
+        let backup = wallet.backup().await.unwrap();
+        let natural = natural_key::request_record(&request.payee, &request.request_hash);
+        let activity = Collection::PayerActivity;
+        let target = match went {
+            Went::Unopened => deleted_unopened(&w.alice, &mut wallet, activity, &natural).await,
+            _ => moved_away(&w.alice, &mut wallet, activity, &natural).await,
+        };
+        if matches!(went, Went::NoCopy | Went::Forgotten) {
+            if went == Went::Forgotten {
+                w.clock.advance_ms(MOVED_AFTER_MS);
+                moved_some(&mut wallet, Collection::PayerHistory).await;
+                let key = wallet.app().record_key(&target).unwrap();
+                w.alice.dispatch().drop_record(&key).unwrap();
+            }
+            drop(wallet);
+            wallet = crate::provider_loss::restored(&w, &backup).await;
+            reconcile_listed(&mut wallet).await;
+            wallet.finish_restore().await.unwrap();
+        }
+        w.rail.complete_after_failure(&attempt);
+        let paid = wallet.resume_payments().await.unwrap();
+        assert!(matches!(paid[..], [PayOutcome::Paid { .. }]), "{paid:?}");
+        let made = executions(&w);
+        let obligation = wallet.payments().await.unwrap()[0].obligation;
+        let claim = wallet.app_mut().read_claim(&obligation).await.unwrap();
+        assert!(claim.unwrap().view.status != ClaimStatus::Settled);
+        shop.receive(None).await.unwrap();
+        // One for another request settles nothing, and holds nothing up.
+        let refs = vec![[8; 32], [9; 32]];
+        receipt_naming(&w, &w.bob, &wallet, attempt, refs);
+        wallet.receive(None).await.unwrap();
+        let claim = wallet.app_mut().read_claim(&obligation).await.unwrap();
+        assert!(claim.unwrap().view.status != ClaimStatus::Settled);
+        let waiting = kept(&wallet, "pr/").await.len();
+        let sale = shop.payee_activity().await.unwrap()[0].record;
+        assert!(shop.confirm_payment(&sale).await.unwrap().is_some());
+        for _ in 0..2 {
+            wallet.receive(None).await.unwrap();
+            let kept = kept(&wallet, "pr/").await.len();
+            assert_eq!(kept, waiting + 1, "{went:?}");
+        }
+        let claim = wallet.app_mut().read_claim(&obligation).await.unwrap();
+        let claim = claim.unwrap().view;
+        assert_eq!(claim.status, ClaimStatus::Settled, "{went:?}");
+        let outcome = claim.attempt(&attempt.to_bytes()).unwrap().outcome;
+        assert_eq!(outcome, Outcome::Done, "{went:?}");
+        let entry = crate::local_state::journal(&attempt);
+        let entry = crate::local_state::held_json(&wallet, &entry).await;
+        assert_ne!(entry["d"]["failed_on_claim"], true, "{went:?}");
+        // Nothing was written into the record.
+        let content = wallet.app().record_key(&target).unwrap();
+        let content = wallet.app().shared_record(&content).await.unwrap();
+        assert!(content.is_none_or(|held| over(&held) || held.content == RecordContent::Deleted));
+        assert_eq!(executions(&w), made);
+    }
+}
+
+/// The `shop` of `payee` sends `wallet` a receipt with `refs` that names `attempt`.
+fn receipt_naming(
+    w: &World,
+    payee: &TestSigner,
+    wallet: &Paykit,
+    attempt: AttemptId,
+    refs: Vec<[u8; 32]>,
+) {
+    let body = PaymentReceipt {
+        attempt_id: attempt,
+        billing_period: None,
+        metadata: None,
+        payment_reference: None,
+    };
+    let body = body.to_body(refs.len()).unwrap();
+    let to = [wallet.app_id()];
+    w.inject(
+        payee,
+        "shop",
+        &w.alice,
+        &to,
+        "paykit.payment_receipt",
+        refs,
+        body,
+    );
+}
+
+/// A receipt of a payment without a request names the attempt alone. Without the record, the
+/// app's own journal says whose it is: one from someone else settles nothing.
+#[tokio::test]
+async fn test_over_a_delete_receipt_from_someone_else_settles_nothing() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let sells = paykit_sdk::AppScopes::new().request().build().unwrap();
+    let _carol = w.join(&w.carol, "shop", sells).await;
+    w.list_to_alice(&mut shop, &[wallet.app_id()], list_version(1, 1))
+        .await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let on = PayOptions::default().with_endpoint(endpoint("btc-lightning-bolt12"));
+    let payment = paykit_sdk::UnrequestedPayment::new(w.bob_id(), crate::common::btc("0.0015"));
+    let started = Box::pin(wallet.pay_without_request(payment.with_options(on))).await;
+    let attempt = started.outcome.unwrap().attempt_id();
+    w.rail.settle(&attempt, false);
+    wallet.resume_payments().await.unwrap();
+    let backup = wallet.backup().await.unwrap();
+    let natural = natural_key::payer_payment_record(&w.alice_id(), &attempt);
+    moved_away(&w.alice, &mut wallet, Collection::PayerActivity, &natural).await;
+    drop(wallet);
+    let mut wallet = crate::provider_loss::restored(&w, &backup).await;
+    reconcile_listed(&mut wallet).await;
+    wallet.finish_restore().await.unwrap();
+    w.rail.complete_after_failure(&attempt);
+    let paid = wallet.resume_payments().await.unwrap();
+    assert!(matches!(paid[..], [PayOutcome::Paid { .. }]), "{paid:?}");
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    for (payee, settled) in [(&w.carol, false), (&w.bob, true)] {
+        receipt_naming(&w, payee, &wallet, attempt, vec![[8; 32]]);
+        wallet.receive(None).await.unwrap();
+        let claim = wallet.app_mut().read_claim(&obligation).await.unwrap();
+        let status = claim.unwrap().view.status;
+        assert_eq!(status == ClaimStatus::Settled, settled);
+    }
+    assert_eq!(kept(&wallet, "pr/").await.len(), 2);
+}
+
+/// A receipt for a payment that the app has no record of is kept once records were moved, and
+/// has nowhere to go before. From someone the user blocked it creates nothing.
+#[tokio::test]
+async fn test_over_a_delete_receipt_with_no_record_is_kept_once_records_were_moved() {
+    for (moved, blocked, waiting) in [(true, false, 1), (false, false, 0), (true, true, 0)] {
+        let w = World::new();
+        let scopes = paykit_sdk::AppScopes::new().pay().manage_contacts();
+        let mut wallet = w.join(&w.alice, "wallet", scopes.build().unwrap()).await;
+        let mut shop = w.shop().await;
+        shop.app_mut().invite(&w.alice_id()).await.unwrap();
+        if moved {
+            moved_some(&mut wallet, Collection::PayerHistory).await;
+        }
+        let (_, request) = signed(&w, one_time(&w));
+        let attempt = AttemptId::from_bytes([9; 16]);
+        let refs = vec![[8; 32], request.request_hash];
+        receipt_naming(&w, &w.bob, &wallet, attempt, refs);
+        if blocked {
+            wallet.block(&w.bob_id()).await.unwrap();
+        }
+        for _ in 0..2 {
+            wallet.receive(None).await.unwrap();
+            assert_eq!(
+                kept(&wallet, "pr/").await.len(),
+                waiting,
+                "{moved} {blocked}"
+            );
+        }
+    }
+}
+
 /// Whether `held` is a copy over a delete, one the app can't open yet too.
 fn over(held: &SharedRecord) -> bool {
     held.deleted || held.may_be_deleted
@@ -665,21 +854,54 @@ async fn test_over_a_delete_period_details_wait() {
 
 #[tokio::test]
 async fn test_over_a_delete_payee_sends_no_details() {
-    let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let (request, sale) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
-    let until = january().ends_at;
-    let first = details(january(), "lnbc1january", until);
-    shop.send_period_details(&sale, first).await.unwrap();
-    let natural = period_natural(&request, january());
-    moved_away(&w.bob, &mut shop, Collection::PayeeActivity, &natural).await;
-    let again = details(january(), "lnbc1again", until);
-    let refused = shop.send_period_details(&sale, again).await.unwrap_err();
-    assert!(
-        matches!(refused.refusal(), Some(Refusal::HeldForUser(_))),
-        "{refused:?}"
-    );
+    for opens in [Opens::Now, Opens::NotYet] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        let (request, sale) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
+        let until = january().ends_at;
+        let first = details(january(), "lnbc1january", until);
+        shop.send_period_details(&sale, first).await.unwrap();
+        let natural = period_natural(&request, january());
+        let sales = Collection::PayeeActivity;
+        match opens {
+            Opens::Now => moved_away(&w.bob, &mut shop, sales, &natural).await,
+            Opens::NotYet => deleted_unopened(&w.bob, &mut shop, sales, &natural).await,
+        };
+        let again = details(january(), "lnbc1again", until);
+        let refused = shop.send_period_details(&sale, again).await.unwrap_err();
+        // Told apart from a record that doesn't read.
+        let moved = Refusal::HeldForUser(HeldForUserReason::RecordUnreadable(
+            "Paykit spec 6.1: the period's record may have been moved",
+        ));
+        assert_eq!(refused.refusal(), Some(&moved), "{opens:?}");
+    }
+}
+
+/// A subscription is accepted under an Allowance over the delete of its first period's record,
+/// also one the app can't open yet, and that period isn't paid under it.
+#[tokio::test]
+async fn test_over_a_delete_period_is_not_paid_under_an_allowance() {
+    for opens in [Opens::Now, Opens::NotYet] {
+        let (w, mut wallet, mut shop, allowance) = Box::pin(first_grant()).await;
+        let request = Box::pin(requested(&w, &mut shop, &mut wallet, monthly())).await;
+        let mut record = ActivityRecord::new(ActivitySide::Payer, request.payee);
+        record.request_hash = Some(request.request_hash);
+        record.billing_period = Some(january());
+        let natural = period_natural(&request, january());
+        write_payer_record(&mut wallet, &natural, &record).await;
+        let activity = Collection::PayerActivity;
+        match opens {
+            Opens::Now => moved_away(&w.alice, &mut wallet, activity, &natural).await,
+            Opens::NotYet => deleted_unopened(&w.alice, &mut wallet, activity, &natural).await,
+        };
+        Box::pin(wallet.accept_subscription_under_allowance(&request, &allowance))
+            .await
+            .unwrap();
+        let paid = Box::pin(wallet.pay_period_under_allowance(&request, &january())).await;
+        assert!(is_manual_only(&paid.outcome), "{opens:?}: {paid:?}");
+        assert_eq!(executions(&w), 0);
+    }
 }
 
 #[tokio::test]
@@ -860,6 +1082,38 @@ async fn deleted_unopened(
     let copy = held(app, &target).await;
     assert!(copy.may_be_deleted && !copy.deleted && copy.content.value().is_some());
     target
+}
+
+/// Another own app of bob's writes his `shop`'s record at `natural` and deletes it, and the shop
+/// reads only the delete.
+pub(crate) async fn written_and_deleted(w: &World, shop: &mut Paykit, natural: &[u8]) {
+    let target = target(Collection::PayeeActivity, natural);
+    let key = shop.app().record_key(&target).unwrap();
+    let read_scope = target.collection.policy.read_scope.as_str();
+    let mover = w.bob.identity().app_keys("mover");
+    w.bob
+        .register_app(&mover, &AppSpec::new(&[read_scope]))
+        .unwrap();
+    let collection = shop.app().collection_id(&target.collection.name);
+    let epoch = shop.app().data_epoch();
+    let scope_key = shop.app().scope_key(epoch, read_scope).unwrap();
+    let blinded_key = shop.app().naming_key().record_blind(&collection, natural);
+    for value in [b"{}".as_slice(), &[]] {
+        let own = shop.identity();
+        let sealed = SealedValue::seal(&scope_key, &own, epoch, read_scope, &key, value);
+        let current = w.bob.dispatch().record(&key);
+        let put = OpKind::RecordPut(RecordPut {
+            key,
+            collection,
+            policy: target.collection.policy.clone(),
+            expected_version: current.map_or(RecordVersion::NONE, |held| held.state.version),
+            value_sealed: sealed.unwrap(),
+            id_inputs: IdInputs { blinded_key },
+        });
+        w.bob.dispatch().app_op(&mover, put).unwrap();
+    }
+    shop.receive(None).await.unwrap();
+    assert_eq!(held(shop, &target).await.content, RecordContent::Deleted);
 }
 
 /// `signer` gives `app` the keys of its data epochs from `first` on.
