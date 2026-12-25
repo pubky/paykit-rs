@@ -1717,19 +1717,6 @@ impl Paykit {
             true => on_heap(|| self.credit_by_hand(record)).await?,
             false => None,
         };
-        // Over a delete, only the request's record read after it shows whether the period was
-        // credited (Paykit spec 6.1, "Not here"). The proof is then taken at the next receive.
-        if let Some(one) = by_hand.as_ref().filter(|_| deleted) {
-            let parent = self.payee_period_parent(&one.target, &one.activity);
-            let named = one.kept.stored.body().billing_period().copied();
-            if let (Some(parent), Some(named)) = (parent, named) {
-                let read = on_heap(|| self.read_note_after_delete(&parent, &one.target, named));
-                let read = read.await?;
-                if read.is_some_and(|now| now.paid_periods.notes(named.start_secs())) {
-                    return Ok(None);
-                }
-            }
-        }
         let may_be_moved = deleted || by_hand.is_some();
         // A record not open yet is opened by this credit, at version 0, from its earliest
         // waiting proof that may open it, the receipt and the mark in the same batch (Paykit
@@ -1761,21 +1748,29 @@ impl Paykit {
                 (one.target, bound, Some(kept))
             }
         };
-        let parent = self.payee_period_parent(&target, &bound);
-        if let Some(parent) = &parent {
-            let key = self.activity_key(parent)?;
-            conditions.push(self.app.record_condition(&key).await?);
-        }
         let proof_stored = bound.proof.as_ref().ok_or(Refusal::NotFound)?;
         let Body::PaymentProof(proof) = proof_stored.body() else {
             return Err(Refusal::NotFound.into());
         };
+        let parent = self.payee_period_parent(&target, &bound);
+        let binding = bound.binding()?;
+        if let Some(parent) = &parent {
+            // Over a delete, only the request's record read after it shows whether the period
+            // was credited (Paykit spec 6.1, "Not here"). With a receipt, the copy shows it.
+            if let RecordBinding::Period { billing_period, .. } = &binding {
+                if deleted && bound.receipt.is_none() {
+                    on_heap(|| self.read_note_after_delete(parent, &target, *billing_period))
+                        .await?;
+                }
+            }
+            let key = self.activity_key(parent)?;
+            conditions.push(self.app.record_condition(&key).await?);
+        }
         // A Billing Period's proof is of its request, whose record is the request's own; the
         // request decides whether its own destination or the named period details'
         // destination serves this occurrence (Paykit spec 8.2).
         let request_record = self.payee_request_record(&target, &bound).await?;
         let id = &proof.payment_endpoint_identifier;
-        let binding = bound.binding()?;
         // A payment without a request is credited only to a sender this app's own method
         // states paid it, for the payment it confirms: one that doesn't declare that it
         // states who paid is asked nothing, and nothing is credited, marked, receipted or

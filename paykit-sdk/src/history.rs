@@ -234,8 +234,8 @@ pub(crate) fn shows_none(read: &RecordRead) -> bool {
 /// decides for a Billing Period it doesn't note, of whose own record the client keeps `period`: a
 /// history record then says nothing of the period, whatever its date (Paykit spec 6.1, "Not
 /// here"). `None` while the app doesn't take the current write of the request's record, which may
-/// hold the note, and once it read a delete of the period's: only a request's record read after
-/// that delete can show the note ([`Paykit::read_note_after_delete`]).
+/// hold the note, or doubts it, and once it read a delete of the period's: only a request's record
+/// read after that delete can show the note ([`Paykit::read_note_after_delete`]).
 ///
 /// What puts the request's record itself in doubt still counts for the period: a provider loss
 /// since the request was sent, as its record may be an older copy without the note, and a copy of
@@ -248,7 +248,8 @@ pub(crate) fn note_decides(
 ) -> Option<u64> {
     let current = |parent: &SharedRecord| {
         let refused = parent.flagged || parent.not_taken || parent.different_write_at_held_version;
-        parent.content.value().is_some() && !refused && !parent.divergent && !read_deleted(parent)
+        let in_doubt = parent.divergent || parent.doubtful;
+        parent.content.value().is_some() && !refused && !in_doubt && !read_deleted(parent)
     };
     let decides = parent.is_some_and(current) && !period.is_some_and(read_deleted);
     decides.then_some(request.message().created_at_ms)
@@ -1134,6 +1135,18 @@ mod tests {
         }
     }
 
+    /// A request sent at `NOW`, which the inbox accepted at `accepted_at`.
+    fn request_accepted(accepted_at: Option<u64>) -> StoredMessage {
+        let scopes = ["paykit_pay", "paykit_request", "paykit_contacts"];
+        let [alice, bob] = ["alice", "bob"].map(|name| Party::new(name, "app", &scopes));
+        let body = object(serde_json::json!({
+            "amount": { "asset": "btc", "value": "1" },
+            "payment_reference": "order-1",
+            "proposal_expires_at": null
+        }));
+        bob.message_accepted(&alice, "paykit.payment_request", body, NOW, accepted_at)
+    }
+
     #[test]
     fn test_history_read_shows_none_of_a_record_deleted_or_never_written() {
         let kept = |record: Option<SharedRecord>, reason| RecordRead::Kept { record, reason };
@@ -1227,6 +1240,32 @@ mod tests {
     }
 
     #[test]
+    fn test_history_note_decides_only_from_a_request_record_the_app_takes() {
+        let request = request_accepted(None);
+        let sent = Some(NOW);
+        let here = held_value();
+        assert_eq!(note_decides(&request, Some(&here), None), sent);
+        assert_eq!(note_decides(&request, Some(&here), Some(&here)), sent);
+        assert_eq!(note_decides(&request, None, None), None);
+        for deleted in read_deletes() {
+            assert_eq!(note_decides(&request, Some(&deleted), None), None);
+            assert_eq!(note_decides(&request, Some(&here), Some(&deleted)), None);
+        }
+        let changed: [fn(&mut SharedRecord); 5] = [
+            |record| record.flagged = true,
+            |record| record.not_taken = true,
+            |record| record.different_write_at_held_version = true,
+            |record| record.divergent = true,
+            |record| record.doubtful = true,
+        ];
+        for change in changed {
+            let mut parent = held_value();
+            change(&mut parent);
+            assert_eq!(note_decides(&request, Some(&parent), None), None);
+        }
+    }
+
+    #[test]
     fn test_history_files_join_no_record_that_is_deleted_or_under_an_unknown_write() {
         assert!(takes_from_files(&held_value()));
         let unknown = SharedRecord {
@@ -1283,16 +1322,6 @@ mod tests {
 
     #[test]
     fn test_history_request_read_first_and_accepted_in_time_was_never_moved() {
-        let scopes = ["paykit_pay", "paykit_request", "paykit_contacts"];
-        let [alice, bob] = ["alice", "bob"].map(|name| Party::new(name, "app", &scopes));
-        let request = |accepted_at| {
-            let body = object(serde_json::json!({
-                "amount": { "asset": "btc", "value": "1" },
-                "payment_reference": "order-1",
-                "proposal_expires_at": null
-            }));
-            bob.message_accepted(&alice, "paykit.payment_request", body, NOW, accepted_at)
-        };
         let in_time = NOW + paykit_lib::history::MOVED_AFTER_MS - 1;
         for (held_cursor, accepted_at, never) in [
             (Some(6), Some(in_time), true),
@@ -1303,7 +1332,7 @@ mod tests {
             (Some(6), Some(in_time + 1), false),
             (Some(6), None, false),
         ] {
-            let stored = request(accepted_at);
+            let stored = request_accepted(accepted_at);
             assert_eq!(never_moved(held_cursor, &stored, 7, NOW), never);
         }
     }

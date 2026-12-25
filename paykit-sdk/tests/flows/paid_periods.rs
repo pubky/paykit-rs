@@ -493,6 +493,49 @@ async fn test_paid_periods_credit_by_hand_reads_the_note_first() {
     assert!(is_noted(&shown[0].periods, january()), "{shown:?}");
 }
 
+/// The same where the shop's own copy holds the proof, and the app that moved the record credited
+/// it: the shop's user isn't asked, and isn't told of a second payment. Without a note, nobody
+/// knows.
+#[tokio::test]
+async fn test_paid_periods_proof_in_a_copy_over_a_delete_reads_the_note_first() {
+    for noted in [true, false] {
+        let mut s = ahead(Side::Payee).await;
+        let request = s.request;
+        let body = period_proof(&s.w, s.mover.app_id(), january()).await;
+        let (kind, to) = ("paykit.payment_proof", [s.app.app_id()]);
+        let refs = vec![request.request_hash];
+        let w = &s.w;
+        w.inject(&w.alice, "wallet", &w.bob, &to, kind, refs, body);
+        s.app.receive(None).await.unwrap();
+        let shown = s.app.payee_activity().await.unwrap();
+        let record = shown[0].periods[0].record;
+        if noted {
+            s.mover.receive(None).await.unwrap();
+            let credited = s.mover.confirm_payment(&record).await.unwrap();
+            assert!(credited.is_some());
+        }
+        moves(&s.w, &mut s.mover, Side::Payee, &request, january(), noted).await;
+        let period = Side::Payee.target(&period_natural(&request, january()));
+        s.app.app_mut().read_record(&period).await.unwrap();
+        let held = s.app.app().shared_record(&record).await.unwrap().unwrap();
+        assert!(held.deleted && held.content.value().is_some(), "{held:?}");
+        let checked = [
+            s.app.verify_payment(&record).await.map(|at| at.is_some()),
+            s.app.confirm_payment(&record).await.map(|r| r.is_some()),
+        ];
+        for checked in checked {
+            match noted {
+                true => assert!(!checked.unwrap()),
+                false => assert_eq!(
+                    checked.unwrap_err().refusal(),
+                    Some(&Refusal::MaybeCredited)
+                ),
+            }
+        }
+        assert!(paid_twice(&s.app).await.is_empty());
+    }
+}
+
 /// A note written once the attempt is made stops the handoff.
 #[tokio::test]
 async fn test_paid_periods_note_written_before_the_handoff_stops_it() {
