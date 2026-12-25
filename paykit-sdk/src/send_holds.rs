@@ -14,7 +14,7 @@
 //! A request its payee cancelled isn't held but given up, with its period details: the
 //! commit that takes the cancelled record marks the request ([`observe_cancelled`]), no
 //! first delivery passes the mark ([`may_deliver`]), and each copy is then ended with the
-//! host told nothing ([`Paykit::end_cancelled`]; Paykit spec 8.1, "Cancelled before
+//! host told nothing ([`Paykit::end_untold`]; Paykit spec 8.1, "Cancelled before
 //! delivery").
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -514,7 +514,8 @@ pub(crate) fn past_replay_window(created_at_ms: u64, now_ms: u64) -> bool {
 /// the receive step needs to end that copy past its 30 days and tell the host, which the
 /// outbox doesn't show (Paykit spec 8.1, "Messages already queued"): its counterparty, its
 /// request, its signed hash and time, and the activity record that holds it, if any.
-/// `given_up` is set before the client ends the copy, with whether the host is told. The
+/// `given_up` is set before the client ends the copy, with whether the host is told; for a
+/// `resend_request` only a backup carries, by its restore ([`QueuedStop::at_restore`]). The
 /// entry stays, a backup and restore included, until neither the outbox nor an
 /// unacknowledged report names its message and, once told, the host has acknowledged its
 /// given-up notice and its activity record no longer holds the message, so a report a
@@ -571,8 +572,8 @@ pub(crate) enum HeldKind {
     ListRequest,
     /// A subscription acceptance that reports no payment.
     SubscriptionAcceptance,
-    /// A `resend_request`, which no activity record holds: its end settles the delivery
-    /// evidence of an overlapping recovery request (Paykit spec 7.2).
+    /// A `resend_request`, which no activity record holds and whose end the host is never
+    /// told of (Paykit spec 9, "Deliveries of unknown outcome").
     ResendRequest,
 }
 
@@ -685,6 +686,22 @@ impl QueuedStop {
         (self.given_up.is_some(), self.told)
     }
 
+    /// Whether this names a `resend_request` whose delivery is still owed, unless it ended
+    /// since the last receive.
+    pub(crate) fn owes_an_ask(&self) -> bool {
+        self.held == HeldKind::ResendRequest && self.given_up.is_none()
+    }
+
+    /// The entry of a message only a backup carries, as its restore keeps it: a
+    /// `resend_request` is given up, so its copy is taken out of the restored outbox, and what
+    /// it asked for is asked anew (Paykit spec 7.2, "What a restore loses").
+    pub(crate) fn at_restore(mut self) -> Self {
+        if self.held == HeldKind::ResendRequest {
+            self.given_up = Some(GivenUp::Silent);
+        }
+        self
+    }
+
     /// The request of this identity's the message belongs to: the message is given up once
     /// that request is cancelled ([`observe_cancelled`]). `None` for a message about a
     /// counterparty's request or none.
@@ -721,8 +738,8 @@ impl QueuedStop {
     }
 
     /// Put in `tx` the entry of `signed`, a `resend_request` just signed, in the commit that
-    /// queues it: held past its window it is never sent, and its end is what lets an
-    /// overlapping recovery request go (Paykit spec 7.2, 8.1).
+    /// queues it: held past its window it is never sent (Paykit spec 8.1), and the entry tells
+    /// the client's report of its end as one the host isn't shown.
     pub(crate) fn put_resend_request(
         tx: &mut Tx,
         signed: &pubky_dispatch_client::app::SignedMessage,
@@ -973,7 +990,7 @@ impl Paykit {
     /// holds, delivered, refused or ended otherwise, goes, and so does an acceptance's
     /// exemption once the outbox no longer holds the acceptance. A copy of a cancelled
     /// request or of its period details is ended whatever its age
-    /// ([`Paykit::end_cancelled`]), and the request's mark goes once no entry names it and
+    /// ([`Paykit::end_untold`]), and the request's mark goes once no entry names it and
     /// no kept batch holds a message it stops: a batch writes the entry of the message it
     /// queues only when it settles.
     pub(crate) async fn give_up_expired_stops(&mut self) -> Result<()> {
@@ -1052,8 +1069,9 @@ impl Paykit {
                 }
                 // One given up keeps its entry while a report of its end isn't
                 // acknowledged, which is taken, or taken again after a restore, as it was
-                // decided.
-                if stop.given_up.is_some() || cancelled {
+                // decided; a `resend_request` whoever ended it, since the entry is what says
+                // that the host isn't told.
+                if stop.given_up.is_some() || cancelled || stop.held == HeldKind::ResendRequest {
                     if reported.is_none() {
                         reported = Some(self.reported_ends().await?);
                     }
@@ -1112,7 +1130,7 @@ impl Paykit {
         }
         self.local_commit(gone).await?;
         for stop in ended {
-            self.end_cancelled(&stop).await?;
+            self.end_untold(&stop).await?;
         }
         for mut stop in expired {
             let at = key::queued_stop(&stop.msg_id);
@@ -1151,14 +1169,32 @@ impl Paykit {
         Ok(())
     }
 
+    /// Take the `resend_request`s only a backup carried out of the restored outbox, `queued` as
+    /// it lists it, with nothing told to the host: a mark one was made for asks anew (Paykit
+    /// spec 7.2, "What a restore loses").
+    pub(crate) async fn end_restored_asks(&mut self, queued: &[QueuedMessage]) -> Result<()> {
+        for copy in queued
+            .iter()
+            .filter(|copy| copy.kind == Kind::ResendRequest.as_str())
+        {
+            let stop = self
+                .local_get::<QueuedStop>(&key::queued_stop(&copy.msg_id))
+                .await?;
+            if let Some(stop) = stop.filter(|stop| stop.given_up.is_some()) {
+                self.end_untold(&stop).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// End what this app still owes of the cancelled request `request_hash`
-    /// ([`Paykit::end_cancelled`]), as the next receive would.
+    /// ([`Paykit::end_untold`]), as the next receive would.
     pub(crate) async fn end_cancelled_request(&mut self, request_hash: &[u8; 32]) -> Result<()> {
         for (_, stop) in self.local_scan::<QueuedStop>(key::QUEUED_STOPS).await? {
             if stop.own_request().as_ref() == Some(request_hash)
                 && self.given_up_with_request(&stop).await?
             {
-                self.end_cancelled(&stop).await?;
+                self.end_untold(&stop).await?;
             }
         }
         Ok(())
@@ -1177,12 +1213,13 @@ impl Paykit {
     }
 
     /// End the outbox copy of `stop`, given up with its request
-    /// ([`Paykit::given_up_with_request`]), with nothing told to the host; the next receive
+    /// ([`Paykit::given_up_with_request`]) or by a restore ([`QueuedStop::at_restore`]), with
+    /// nothing told to the host; the next receive
     /// acknowledges the client's report. When that shows that no try of the request can have
     /// reached the payer's Dispatch, this app's own cancellation of it has nothing to stop
     /// and, while it is still owed, is ended as well. A crash before that leaves the
     /// cancellation to go, which a payer without the request keeps.
-    async fn end_cancelled(&mut self, stop: &QueuedStop) -> Result<()> {
+    async fn end_untold(&mut self, stop: &QueuedStop) -> Result<()> {
         if !self
             .app
             .withdraw_message(crate::protocol::BACKUP_NAME, &stop.msg_id)
@@ -1227,10 +1264,11 @@ impl Paykit {
         Ok(())
     }
 
-    /// Whether `event` is the end of a delivery given up with its request, which the host is
-    /// never told of (Paykit spec 8.1, "Cancelled before delivery"). One the host was told of
-    /// before the cancellation isn't.
-    pub(crate) async fn ended_by_cancellation(&self, event: &AppEvent) -> Result<bool> {
+    /// Whether `event` is the end of a delivery the host is never told of: one given up with
+    /// its request, unless the host was told of it before the cancellation (Paykit spec 8.1,
+    /// "Cancelled before delivery"), and a `resend_request`, which changes no request, record
+    /// or claim whether it arrived or not (Paykit spec 9, "Deliveries of unknown outcome").
+    pub(crate) async fn ended_untold(&self, event: &AppEvent) -> Result<bool> {
         let Some((msg_id, _)) = first_delivery_end(event) else {
             return Ok(false);
         };
@@ -1238,13 +1276,14 @@ impl Paykit {
             .local_get::<QueuedStop>(&key::queued_stop(msg_id))
             .await?
         {
+            Some(stop) if stop.held == HeldKind::ResendRequest => Ok(true),
             Some(stop) if !stop.told => self.given_up_with_request(&stop).await,
             _ => Ok(false),
         }
     }
 
-    /// The events of `events` the host is shown: all but the ends of deliveries a
-    /// cancellation gave up ([`Paykit::ended_by_cancellation`]), as taken, or as they will be.
+    /// The events of `events` the host is shown: all but the ends of deliveries it is never
+    /// told of ([`Paykit::ended_untold`]), as taken, or as they will be.
     pub(crate) async fn shown_events(&self, events: Vec<AppEvent>) -> Result<Vec<AppEvent>> {
         let mut shown = Vec::with_capacity(events.len());
         for event in events {
@@ -1253,7 +1292,7 @@ impl Paykit {
                     // Also once Paykit acknowledged it, when it has no owner any more.
                     Some(show) => show,
                     None if self.app.event_is_for(&event, crate::protocol::BACKUP_NAME) => {
-                        !self.ended_by_cancellation(&event).await?
+                        !self.ended_untold(&event).await?
                     }
                     None => true,
                 },

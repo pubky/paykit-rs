@@ -98,7 +98,7 @@
 //! | `oa/<record key>` | an Allowance under which the user is the Allower: its Allowee, whether its record holds its acceptance with no end, rejection or conflict, and its terms' window, for the count of all senders (`open_requests.rs`); never restored | |
 //! | `on/<sender>` | the host was told that a request of `sender` was left out for the limit on requests not yet accepted, and the app has recorded none of its requests since (`open_requests.rs`) | |
 //! | `bk/<pubky>` | this app's block or unblock of `pubky` not yet shown by the list (`OwnBlockMark`): a block from before the Dispatch is asked, an unblock only with the batch the client keeps; a block counts until a read of the list shows it, or one asked once the client had applied its batch doesn't, as after another own app's unblock, and is written again at a receive while the client neither keeps nor applied its batch, a restored one too, since the kept batch stays with the device that kept it; an unblock counts for payments and held sends only while the client still keeps its batch, never for the spam rule, and isn't restored (Paykit spec 8.1) | |
-//! | `ra/<sender>` | signed recovery requests for dropped replies, their first-delivery outcomes and any unresolved original missing from a restore | |
+//! | `ra/<sender>` | the requests for a sender's dropped replies the outbox owes or delivered, and the windows retired meanwhile | |
 //! | `pd/<sender>` | a mark of a sender's replies dropped for the bounds on kept replies: the earliest and the latest acceptance among them, and when it was last asked to send them again (`marks.rs`); at most `MAX_DROPPED_MARKS` in each family of marks (`pd/`, `ud/`, `kw/`, `bd/`), and a restore refuses a backup holding more | |
 //! | `bd/<sender>` | a mark of a sender's messages dropped for the user's block, each as one never processed (its pair forgotten), as `pd/` holds; it asks that sender once it is neither blocked nor flagged (`marks.rs`, Paykit spec 8.1) | |
 //! | `bl/<sender>/<msg_id>` | a notice of lost messages owed on a block's mark the receive step dropped for the bound while it named a request as queued: the mark's window, when the notice was raised, and the request's `msg_id` and hash; settled in the pass after the read from the outbox's answer on that request, told or dropped (`marks.rs`, `Paykit::settle_lost_owed`); at most `MAX_LOST_OWED`, the receive step holding the next entry that would owe one more; restored, and a restore refuses a backup holding more | |
@@ -2628,9 +2628,9 @@ impl Stored for Vec<[u8; 32]> {
 impl sealed::Sealed for crate::reply_asks::ReplyAsks {}
 
 impl Stored for crate::reply_asks::ReplyAsks {
-    fn bind(&self, _: &str, family: &StateKey, binder: &Binder<'_>) -> Result<()> {
+    fn bind(&self, _: &str, family: &StateKey, _: &Binder<'_>) -> Result<()> {
         match family {
-            StateKey::ReplyAsks { sender } => self.check(sender, binder),
+            StateKey::ReplyAsks { .. } => self.check(),
             _ => corrupt(),
         }
     }

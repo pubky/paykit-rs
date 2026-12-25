@@ -494,7 +494,7 @@ async fn test_replies_dropped_leave_one_mark_per_sender_with_the_earliest_and_th
 }
 
 #[tokio::test]
-async fn test_replies_dropped_restore_holds_a_window_widened_after_its_last_ask() {
+async fn test_replies_dropped_window_widened_after_its_last_ask_asked_for_after_a_restore() {
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
@@ -503,24 +503,24 @@ async fn test_replies_dropped_restore_holds_a_window_widened_after_its_last_ask(
     assert_eq!(asked(&shop, &w.alice_id()).await, vec![(Some(at), None)]);
     assert_eq!(marks(&shop).await, vec![(at, at)]);
 
-    // Another reply displaces one accepted after the original ask's covered drops.
+    // Another reply displaces one accepted after the drops the ask covered.
     w.clock.advance_ms(60_000);
     unmatched_replies(&w, &shop, 1);
     shop.receive(None).await.unwrap();
     assert_eq!(marks(&shop).await, vec![(at, at + 1)]);
+    // The restored mark asks by the times it holds, a day after its last ask, and the host
+    // can ask at any time (Paykit spec 9).
     let mut shop = shop_restored(&w, shop).await;
-    w.clock.advance_ms(DAY_MS);
     assert_eq!(shop.receive(None).await.unwrap().resends, 0);
-    let overlap = paykit_sdk::ResendSelection::default().with_accepted_from_ms(at);
-    assert!(matches!(
-        shop.request_resend(w.alice_id(), overlap)
-            .await
-            .unwrap_err()
-            .refusal(),
-        Some(paykit_sdk::Refusal::HeldForUser(
-            paykit_sdk::HeldForUserReason::Unresolved(_)
-        ))
-    ));
+    w.clock.advance_ms(DAY_MS);
+    assert_eq!(shop.receive(None).await.unwrap().resends, 1);
+    assert_eq!(asked(&shop, &w.alice_id()).await, vec![(Some(at), None)]);
+    let all = paykit_sdk::ResendSelection::default().with_accepted_from_ms(at);
+    shop.request_resend(w.alice_id(), all).await.unwrap();
+    assert_eq!(
+        asked(&shop, &w.alice_id()).await,
+        vec![(Some(at), None), (Some(at), None)]
+    );
 }
 
 /// Bob's shop holds the paid request's replies, accepted at the time returned, and drops them
@@ -854,27 +854,126 @@ async fn dropped_reply_after_unblock(
     (shop, storage, at)
 }
 
+/// Whether `event` is the end of the first delivery of a message of `app`'s, given up.
+fn given_up(event: &pubky_dispatch_client::app::AppEvent) -> bool {
+    use pubky_dispatch_client::app::AppEvent;
+    matches!(
+        event,
+        AppEvent::DeliveryUnknown { .. } | AppEvent::MessageUndelivered { .. }
+    )
+}
+
 #[tokio::test]
-async fn test_replies_dropped_terminal_refusal_of_a_sealed_ask_keeps_the_window_held() {
+async fn test_replies_dropped_ask_refused_for_good_goes_again_after_a_day_untold() {
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
     let n = paykit_sdk::MAX_KEPT_REPLIES_PER_SENDER;
-    let (request, _) = unmatched_after_payment(&w, &mut wallet, &mut shop, n).await;
+    let (_, at) = unmatched_after_payment(&w, &mut wallet, &mut shop, n).await;
     refuse_next_delivery(&w, ErrorCode::PermissionMissing);
     assert_eq!(shop.receive(None).await.unwrap().resends, 1);
-    record_request(&w, &mut shop, &request).await;
+    assert!(queued_asks(&shop).await.is_empty());
     assert!(asked(&shop, &w.alice_id()).await.is_empty());
-    // Dispatch committed the envelope before the POST. A terminal refusal of that
-    // try carries no assurance that the original was never accepted.
-    let duties = shop.app_mut().unacknowledged_events().await.unwrap();
-    assert!(duties.iter().any(|d| matches!(
-        d,
-        pubky_dispatch_client::app::AppEvent::DeliveryUnknown { .. }
-    )));
+    // The client gave it up as possibly delivered. The host is told nothing of it: no request,
+    // record or claim depends on it, and another may follow (Paykit spec 9, "Deliveries of
+    // unknown outcome").
+    let raised = shop.app_mut().unacknowledged_events().await.unwrap();
+    assert!(raised.iter().any(given_up), "{raised:?}");
+    assert!(!shop
+        .unacknowledged_events()
+        .await
+        .unwrap()
+        .iter()
+        .any(given_up));
+    let read = shop.receive(None).await.unwrap();
+    assert_eq!(read.resends, 0);
+    assert!(!read.report.events.iter().any(given_up), "{read:?}");
+    assert!(shop.notices().await.unwrap().is_empty());
+    let raised = shop.app_mut().unacknowledged_events().await.unwrap();
+    assert!(!raised.iter().any(given_up), "{raised:?}");
+    // It counts for the 24 hours as a delivered one does.
+    w.clock.advance_ms(DAY_MS - 1);
     assert_eq!(shop.receive(None).await.unwrap().resends, 0);
     assert!(asked(&shop, &w.alice_id()).await.is_empty());
-    assert_eq!(shop.receive(None).await.unwrap().resends, 0);
+    w.clock.advance_ms(1);
+    assert_eq!(shop.receive(None).await.unwrap().resends, 1);
+    assert_eq!(asked(&shop, &w.alice_id()).await, vec![(Some(at), None)]);
+}
+
+#[tokio::test]
+async fn test_replies_dropped_mark_of_a_contact_refusing_every_ask_asks_once_a_day() {
+    refused_asks_once_a_day("pd/").await;
+}
+
+#[tokio::test]
+async fn test_unverified_mark_of_a_contact_refusing_every_ask_asks_once_a_day() {
+    refused_asks_once_a_day("ud/").await;
+}
+
+#[tokio::test]
+async fn test_key_wait_mark_of_a_contact_refusing_every_ask_asks_once_a_day() {
+    refused_asks_once_a_day("kw/").await;
+}
+
+#[tokio::test]
+async fn test_block_mark_of_a_contact_refusing_every_ask_asks_once_a_day() {
+    refused_asks_once_a_day("bd/").await;
+}
+
+/// Bob's shop holds a mark of alice's in `family`, and her Dispatch refuses each ask for good:
+/// she is asked at most once in any 24 hours while the mark lives, and no more once it is gone
+/// (Paykit spec 9, "Messages dropped for a bound"). The host is told of no ask.
+async fn refused_asks_once_a_day(family: &str) {
+    let w = World::new();
+    let _wallet = w.wallet("wallet").await;
+    let mut shop = w
+        .join_with(
+            &w.bob,
+            "shop",
+            paykit_sdk::AppScopes::new()
+                .request()
+                .manage_contacts()
+                .build()
+                .unwrap(),
+            PaykitConfig::default(),
+            store(),
+        )
+        .await;
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    shop.receive(None).await.unwrap();
+    let latest = w.clock.now_ms();
+    let mut mark = json!({
+        "sender": pubky_dispatch_core::enc::b64(&w.alice_id()),
+        "earliest_ms": latest, "latest_ms": latest, "due": family != "kw/",
+        "asked_at_ms": null, "queued": null,
+    });
+    if family == "kw/" {
+        mark["epochs"] = json!([shop.app().data_epoch()]);
+    }
+    let key = format!("{family}{}", pubky_dispatch_core::enc::b64(&w.alice_id()));
+    keep_loss_fixture(
+        &mut shop,
+        vec![(key.into_bytes(), json!({ "v": 10, "d": mark }))],
+    )
+    .await;
+    refuse_next_delivery(&w, ErrorCode::PermissionMissing);
+    let mut asks = Vec::new();
+    let step = 5 * 3_600_000;
+    while w.clock.now_ms() < latest + paykit_sdk::KEPT_MESSAGE_MS + 3 * DAY_MS {
+        let read = shop.receive(None).await.unwrap();
+        assert!(!read.report.events.iter().any(given_up), "{read:?}");
+        if read.resends == 1 {
+            asks.push(w.clock.now_ms() - latest);
+            refuse_next_delivery(&w, ErrorCode::PermissionMissing);
+        }
+        assert!(queued_asks(&shop).await.is_empty());
+        w.clock.advance_ms(step);
+    }
+    // The receives come every 5 hours, so an ask goes with each fifth one of the 30 days.
+    let expected: Vec<u64> = (0..29).map(|n| n * 5 * step).collect();
+    assert_eq!(asks, expected);
+    assert!(asked(&shop, &w.alice_id()).await.is_empty());
+    assert!(mark_senders(&shop, family).await.is_empty());
 }
 
 /// The `msg_id`s of the `resend_request`s `app`'s outbox holds.
@@ -913,8 +1012,7 @@ async fn test_replies_dropped_ask_held_past_its_window_given_up_untold() {
         .unwrap()
         .iter()
         .any(|notice| notice.msg_id.as_deref() == Some(ask[0].as_str())));
-    // Its outcome is known, so an overlapping recovery request may be asked (Paykit spec
-    // 7.2).
+    // The host can still ask by itself.
     shop.request_resend(
         w.alice_id(),
         paykit_sdk::ResendSelection::default().with_accepted_from_ms(at),
@@ -947,6 +1045,120 @@ async fn test_replies_dropped_marks_carried_through_a_restore_unreset() {
     w.clock.advance_ms(DAY_MS);
     assert_eq!(shop.receive(None).await.unwrap().resends, 1);
     assert_eq!(marks(&shop).await, vec![(at, at)]);
+}
+
+#[tokio::test]
+async fn test_replies_dropped_ask_only_the_backup_owes_taken_out_untold_and_asked_anew() {
+    // What became of the ask since the backup nothing shows, so the restore takes it out, and
+    // the restored mark asks anew by its own times (Paykit spec 7.2, "What a restore loses").
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let n = paykit_sdk::MAX_KEPT_REPLIES_PER_SENDER;
+    let (_, at) = unmatched_after_payment(&w, &mut wallet, &mut shop, n).await;
+    refuse_next_delivery(&w, ErrorCode::Unavailable);
+    assert_eq!(shop.receive(None).await.unwrap().resends, 1);
+    let ask = queued_asks(&shop).await;
+    assert_eq!(mark_values(&shop).await[0]["queued"]["msg_id"], ask[0]);
+    let mut shop = shop_restored(&w, shop).await;
+    assert!(mark_values(&shop).await[0]["queued"].is_null());
+    let mut told = Vec::new();
+    let mut anew = 0;
+    for _ in 0..3 {
+        let read = shop.receive(None).await.unwrap();
+        anew += read.resends;
+        let held = read.held_messages;
+        assert_eq!((held.released, held.withdrawn), (0, 0), "{held:?}");
+        told.extend(read.report.events);
+        told.extend(shop.unacknowledged_events().await.unwrap());
+    }
+    assert_eq!(anew, 1);
+    assert!(!told.iter().any(given_up), "{told:?}");
+    assert!(shop.notices().await.unwrap().is_empty());
+    assert!(queued_asks(&shop).await.is_empty());
+    // Alice gets the new one alone.
+    assert_eq!(asked(&shop, &w.alice_id()).await, vec![(Some(at), None)]);
+    let read = asks_read(&mut wallet).await;
+    assert!(read.len() == 1 && read != ask, "{read:?}");
+}
+
+#[tokio::test]
+async fn test_replies_dropped_ask_the_replaced_store_owes_goes_on_after_a_restore_in_place() {
+    // The store restored in place still owes the ask, whether the backup carries it too or was
+    // taken before it: it is known to be pending, so it goes on, and none is made beside it
+    // (Paykit spec 7.2, "What a restore loses").
+    for carried in [true, false] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let storage = store();
+        let mut shop = w
+            .join_with(
+                &w.bob,
+                "shop",
+                paykit_sdk::AppScopes::new().request().build().unwrap(),
+                PaykitConfig::default(),
+                Arc::clone(&storage),
+            )
+            .await;
+        let n = paykit_sdk::MAX_KEPT_REPLIES_PER_SENDER;
+        let (_, at) = unmatched_after_payment(&w, &mut wallet, &mut shop, n).await;
+        shop.app_mut().receive_and_look_up(None).await.unwrap();
+        assert_eq!(marks(&shop).await, vec![(at, at)]);
+        let earlier = shop.backup().await.unwrap();
+        refuse_next_delivery(&w, ErrorCode::Unavailable);
+        assert_eq!(shop.receive(None).await.unwrap().resends, 1);
+        let ask = queued_asks(&shop).await;
+        assert_eq!(ask.len(), 1);
+        let backup = if carried {
+            shop.backup().await.unwrap()
+        } else {
+            earlier
+        };
+        drop(shop);
+        let mut shop = Paykit::restore(
+            w.env(&w.bob, storage),
+            PaykitConfig::default(),
+            &backup,
+            Arc::clone(&w.rail) as Arc<dyn Rail>,
+            w.timer(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(queued_asks(&shop).await, ask);
+        let (mut anew, mut released) = (0, 0);
+        for _ in 0..3 {
+            let read = shop.receive(None).await.unwrap();
+            shop.flush().await.unwrap();
+            anew += read.resends;
+            released += read.held_messages.released;
+            assert_eq!(read.held_messages.withdrawn, 0, "{read:?}");
+        }
+        assert_eq!((anew, released), (0, u32::from(!carried)));
+        assert_eq!(asked(&shop, &w.alice_id()).await, vec![(Some(at), None)]);
+        assert_eq!(asks_read(&mut wallet).await, ask);
+        // Its delivery starts the 24 hours of the restored mark.
+        w.clock.advance_ms(DAY_MS - 1);
+        assert_eq!(shop.receive(None).await.unwrap().resends, 0);
+        w.clock.advance_ms(1);
+        assert_eq!(shop.receive(None).await.unwrap().resends, 1);
+    }
+}
+
+/// The `msg_id`s of the `resend_request`s `wallet` reads now.
+async fn asks_read(wallet: &mut Paykit) -> Vec<String> {
+    let read = wallet.receive(None).await.unwrap();
+    read.report
+        .events
+        .into_iter()
+        .filter_map(|event| match event {
+            pubky_dispatch_client::app::AppEvent::MessageReceived { msg_id, kind, .. }
+                if kind == "paykit.resend_request" =>
+            {
+                Some(msg_id)
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 #[tokio::test]
@@ -2642,7 +2854,7 @@ async fn test_replies_dropped_before_their_record_are_asked_after_a_live_block_e
 }
 
 #[tokio::test]
-async fn test_replies_dropped_before_their_record_hold_an_unidentified_ask_after_restore() {
+async fn test_replies_dropped_before_their_record_asked_for_again_after_a_restore() {
     dropped_before_record_after_unblock(true).await;
 }
 
@@ -2690,33 +2902,23 @@ async fn check_dropped_replies(
     shop.app_mut().receive_and_look_up(None).await.unwrap();
     assert_eq!(marks(&shop).await, vec![(accepted, accepted)]);
     shop.block(&payer).await.unwrap();
+    let mut first_ask = None;
     if restore {
         let backup = shop.backup().await.unwrap();
-        // The original installation delivered the ask, lost its reply and gave up that ID.
+        // The original installation's ask was delivered, but its answer was lost and it was
+        // given up. Alice hasn't read it.
         shop.unblock(&payer).await.unwrap();
         w.alice.dispatch().fail_next(Fault::LoseAnswer {
             path: "/inbox".into(),
         });
         shop.receive(None).await.unwrap();
-        let original = shop
-            .app()
-            .queued_messages("paykit")
-            .await
-            .unwrap()
-            .into_iter()
-            .find(|m| m.kind == "paykit.resend_request")
-            .unwrap()
-            .msg_id;
-        let seen = wallet.app_mut().receive_and_look_up(None).await.unwrap();
-        assert!(seen.events.iter().any(|e| matches!(e,
-            pubky_dispatch_client::app::AppEvent::MessageReceived {msg_id, ..} if msg_id == &original)));
+        let original = queued_asks(&shop).await.remove(0);
+        first_ask = Some(original.clone());
         assert!(shop
             .app_mut()
             .withdraw_message("paykit", &original)
             .await
             .unwrap());
-        assert!(shop.app_mut().unacknowledged_events().await.unwrap().iter().any(|e| matches!(e,
-            pubky_dispatch_client::app::AppEvent::DeliveryUnknown {msg_id, ..} if msg_id == &original)));
         shop.block(&payer).await.unwrap();
         drop(shop);
         shop = Paykit::restore(
@@ -2740,142 +2942,24 @@ async fn check_dropped_replies(
         .into_iter()
         .filter(|(_, until)| until.is_none())
         .collect::<Vec<_>>();
-    if restore {
-        assert!(reply_asks.is_empty());
-        let overlap = paykit_sdk::ResendSelection::default().with_accepted_from_ms(accepted);
-        assert!(matches!(
-            shop.request_resend(payer, overlap)
-                .await
-                .unwrap_err()
-                .refusal(),
-            Some(paykit_sdk::Refusal::HeldForUser(
-                paykit_sdk::HeldForUserReason::Unresolved(_)
-            ))
-        ));
-        let earlier = paykit_sdk::ResendSelection::default()
-            .with_accepted_from_ms(accepted - 1)
-            .with_accepted_until_ms(accepted - 1);
-        let id = shop.request_resend(payer, earlier).await.unwrap();
-        assert!(matches!(
-            shop.app().delivery(&id).await.unwrap(),
-            Some(pubky_dispatch_client::app::Delivery::Accepted { .. })
-        ));
-        let body = paykit_lib::bodies::ResendRequest {
-            accepted_from: Some(accepted),
-            ..Default::default()
-        };
-        let raw = shop
-            .app()
-            .sign_message(OutgoingMessage::new(
-                payer,
-                "paykit.resend_request",
-                body.to_body().unwrap(),
-            ))
-            .unwrap();
-        let id = shop.app_mut().queue_signed(raw).await.unwrap();
-        shop.flush().await.unwrap();
-        assert!(matches!(
-            shop.app().delivery(&id).await.unwrap(),
-            Some(pubky_dispatch_client::app::Delivery::Queued { .. })
-        ));
-        // The counterparty can still return the exact proof. It settles the sale alone.
-        record_request(&w, &mut shop, &request).await;
-        let proof = wallet
-            .app()
-            .sent_to(&w.bob_id(), 0, u64::MAX)
-            .await
-            .unwrap()
-            .into_iter()
-            .find(|m| m.kind == "paykit.payment_proof")
-            .unwrap();
-        wallet.app_mut().resend(&proof.msg_id).await.unwrap();
-        shop.receive(None).await.unwrap();
-        assert_eq!(
-            shop.payee_activity().await.unwrap()[0].status,
-            PayeeStatus::ProofReceived
-        );
-        let overlapping = paykit_sdk::ResendSelection::default().with_msg_ids(vec![proof.msg_id]);
-        assert!(matches!(
-            shop.request_resend(payer, overlapping)
-                .await
-                .unwrap_err()
-                .refusal(),
-            Some(paykit_sdk::Refusal::HeldForUser(
-                paykit_sdk::HeldForUserReason::Unresolved(_)
-            ))
-        ));
-
-        let mut carol = w
-            .join(
-                &w.carol,
-                "other-wallet",
-                paykit_sdk::AppScopes::new()
-                    .pay()
-                    .manage_contacts()
-                    .build()
-                    .unwrap(),
-            )
-            .await;
-        carol.app_mut().allow_connect(&w.bob_id()).await.unwrap();
-        let unrelated = shop
-            .request_resend(
-                w.carol_id(),
-                paykit_sdk::ResendSelection::default().with_accepted_from_ms(accepted),
-            )
-            .await
-            .unwrap();
-        assert!(matches!(
-            shop.app().delivery(&unrelated).await.unwrap(),
-            Some(pubky_dispatch_client::app::Delivery::Accepted { .. })
-        ));
-        w.clock.advance_ms(paykit_sdk::KEPT_MESSAGE_MS + 1);
-        shop.receive(None).await.unwrap();
-        assert!(marks(&shop).await.is_empty());
-        let lost: Vec<_> = shop
-            .notices()
-            .await
-            .unwrap()
-            .into_iter()
-            .filter(|notice| {
-                notice.kind == paykit_sdk::NoticeKind::DroppedMessagesLost
-                    && notice.counterparty == Some(payer)
-            })
-            .collect();
-        assert_eq!(lost.len(), 1);
-        assert_eq!(
-            (lost[0].lost_from_ms, lost[0].lost_until_ms),
-            (Some(accepted), Some(accepted))
-        );
-        shop.acknowledge_notice(&lost[0].id).await.unwrap();
-        shop.receive(None).await.unwrap();
-        assert!(!shop
-            .notices()
-            .await
-            .unwrap()
-            .iter()
-            .any(|n| n.kind == paykit_sdk::NoticeKind::DroppedMessagesLost));
-        let overlapping = paykit_sdk::ResendSelection::default().with_accepted_from_ms(accepted);
-        assert!(matches!(
-            shop.request_resend(payer, overlapping)
-                .await
-                .unwrap_err()
-                .refusal(),
-            Some(paykit_sdk::Refusal::HeldForUser(
-                paykit_sdk::HeldForUserReason::Unresolved(_)
-            ))
-        ));
-        assert_eq!(w.rail.all_executions().len(), 1);
-        return;
-    }
+    // The restored mark can't tell that it was asked for: it asks at once, and alice answers
+    // both asks. Her replies are taken once (Paykit spec 9, "Messages dropped for a bound").
     assert_eq!(reply_asks, vec![(Some(accepted), None)]);
-    wallet.receive(None).await.unwrap();
+    let read = asks_read(&mut wallet).await;
+    assert!(read.len() > usize::from(restore), "{read:?}");
+    assert!(first_ask.is_none_or(|ask| read.contains(&ask)));
     record_request(&w, &mut shop, &request).await;
     shop.receive(None).await.unwrap();
-    assert_eq!(
-        shop.payee_activity().await.unwrap()[0].status,
-        PayeeStatus::ProofReceived
-    );
+    let records = shop.payee_activity().await.unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].status, PayeeStatus::ProofReceived);
     assert_eq!(w.rail.all_executions().len(), 1);
+    assert!(!shop
+        .notices()
+        .await
+        .unwrap()
+        .iter()
+        .any(|n| n.kind == paykit_sdk::NoticeKind::DroppedMessagesLost));
 }
 
 #[tokio::test]
@@ -3005,7 +3089,7 @@ pub(super) fn retired_windows(
         .collect();
     (
         format!("ra/{}", pubky_dispatch_core::enc::b64(sender)).into_bytes(),
-        json!({"v":10,"d":{"unidentified_from":null,"originals":[],"retired":retired}}),
+        json!({"v":10,"d":{"asks":[],"retired":retired}}),
     )
 }
 

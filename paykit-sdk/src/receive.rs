@@ -719,12 +719,12 @@ fn mark_blocked(
         crate::marks::BlockedCount::Put { mut mark, evicted } => {
             if let Some(gone) = evicted {
                 let mut tx = Tx::default();
-                match (&gone.asked_at_ms, &gone.queued) {
+                match (gone.delivered, &gone.queued) {
                     // Whether the request it names was delivered is the outbox's to answer,
                     // which this step can't read: the notice is owed, in this commit, so the
                     // mark goes now and the bounds hold. Nothing is written before the bound
                     // on notices owed is checked: an entry held there changes nothing.
-                    (None, Some(queued)) => {
+                    (false, Some(queued)) => {
                         let owed = state::cx_scan::<crate::marks::LostOwed>(cx, key::LOST_OWED)?;
                         if owed.len() >= crate::marks::MAX_LOST_OWED {
                             return Err(held_entry());

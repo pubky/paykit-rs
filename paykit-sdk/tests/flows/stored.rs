@@ -272,14 +272,8 @@ async fn test_mark_state_produced_marks_reload_restore_and_recover() {
         ))
         .await
         .unwrap();
-        assert_eq!(
-            restored
-                .app()
-                .protocol_scan("paykit", prefix)
-                .await
-                .unwrap(),
-            held
-        );
+        let marks = restored.app().protocol_scan("paykit", prefix).await;
+        assert_restored_without_requests(&marks.unwrap(), &held);
         drop(restored);
         w.homeserver.set_down(false);
         if key_wait {
@@ -294,6 +288,20 @@ async fn test_mark_state_produced_marks_reload_restore_and_recover() {
             wallet.request(&request).await.unwrap().status,
             RequestStatus::Open
         );
+    }
+}
+
+/// `restored` holds the rows `held`, of marks or of asks, whole but naming no request, since
+/// one the outbox still owed is taken out at a restore (Paykit spec 7.2, "What a restore
+/// loses").
+fn assert_restored_without_requests(restored: &[(Vec<u8>, Vec<u8>)], held: &[(Vec<u8>, Vec<u8>)]) {
+    let parse = |value: &[u8]| serde_json::from_slice::<serde_json::Value>(value).unwrap();
+    assert_eq!(restored.len(), held.len());
+    for ((key, value), (held_key, held)) in restored.iter().zip(held) {
+        assert_eq!(key, held_key);
+        let mut held = parse(held);
+        held["d"]["queued"] = serde_json::Value::Null;
+        assert_eq!(parse(value), held);
     }
 }
 
@@ -356,14 +364,10 @@ async fn test_mark_state_queued_request_reload_restore_and_send() {
     ))
     .await
     .unwrap();
-    assert_eq!(
-        restored
-            .app()
-            .protocol_scan("paykit", b"bd/")
-            .await
-            .unwrap(),
-        held
-    );
+    let mark: serde_json::Value = serde_json::from_slice(&held[0].1).unwrap();
+    assert!(!mark["d"]["queued"].is_null());
+    let marks = restored.app().protocol_scan("paykit", b"bd/").await;
+    assert_restored_without_requests(&marks.unwrap(), &held);
     restored.receive(None).await.unwrap();
     restored.receive(None).await.unwrap();
     assert_eq!(asked(&restored, &w.bob_id()).await.len(), 1);
@@ -739,14 +743,8 @@ async fn test_mark_state_callback_asks_reload_restore_and_send() {
             ))
             .await
             .unwrap();
-            assert_eq!(
-                restored
-                    .app()
-                    .protocol_scan("paykit", b"ask/")
-                    .await
-                    .unwrap(),
-                held
-            );
+            let asks = restored.app().protocol_scan("paykit", b"ask/").await;
+            assert_restored_without_requests(&asks.unwrap(), &held);
             drop(restored);
             wallet.unblock(&w.bob_id()).await.unwrap();
             wallet.receive(None).await.unwrap();
@@ -1102,7 +1100,9 @@ async fn test_stored_uncertain_entry_goes_with_its_events_past_a_host_duty() {
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
-    // A message bob's Dispatch never admits, bob having blocked alice, is given up first: a
+    let earlier = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    // A rejection bob's Dispatch never admits, bob having blocked alice, is given up first: a
     // duty event for the host, which the SDK doesn't acknowledge. It holds back none of the
     // stored entry's events, which the SDK took and acknowledges one by one.
     let mut manager = w
@@ -1116,15 +1116,9 @@ async fn test_stored_uncertain_entry_goes_with_its_events_past_a_host_duty() {
         )
         .await;
     manager.app_mut().deny(&w.alice_id()).await.unwrap();
-    let asked = wallet
-        .request_resend(
-            w.bob_id(),
-            paykit_sdk::ResendSelection::default().with_accepted_from_ms(1),
-        )
-        .await
-        .unwrap();
+    let rejection = wallet.reject_request(&earlier, None).await.unwrap();
     assert!(matches!(
-        wallet.message_delivery(&asked).await.unwrap(),
+        wallet.message_delivery(&rejection).await.unwrap(),
         Some(paykit_sdk::MessageDelivery::WaitingForAdmission { .. })
     ));
     let request = uncertain_request(&w, &mut wallet, &mut shop, async |wallet| {
@@ -1138,9 +1132,9 @@ async fn test_stored_uncertain_entry_goes_with_its_events_past_a_host_duty() {
     // with its events, which the SDK took and acknowledged past it.
     let events = wallet.app_mut().unacknowledged_events().await.unwrap();
     assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, AppEvent::MessageUndelivered { .. })),
+        events.iter().any(
+            |e| matches!(e, AppEvent::MessageUndelivered { msg_id, .. } if *msg_id == rejection)
+        ),
         "{events:?}"
     );
     assert!(!about_stored(&events), "{events:?}");

@@ -55,11 +55,12 @@
 //! one.
 //!
 //! **Cadence.** Once asked, a sender is asked again at most once in any 24 hours while its
-//! mark lives, on the device clock. Asking doesn't change the mark's times. A request that
-//! doesn't reach the sender's inbox counts as not sent: one still queued is tried again at
-//! the next receive. A request for dropped replies can be replaced after confirmed first
-//! non-delivery. If the outcome is uncertain, overlapping asks wait for reconciliation.
-//! The 24 hours count from the last request the outbox delivered.
+//! mark lives, on the device clock. Asking doesn't change the mark's times. A request the
+//! outbox still owes is tried again at the next receive, and no other is made meanwhile. The
+//! 24 hours count from the end of the last one, delivered or given up: one given up may have
+//! been delivered. A repeat does no harm, since the sender limits what it re-sends and a copy
+//! of a message already processed is dropped. Only a delivered request counts as an ask when a
+//! mark goes (below).
 //!
 //! **Expiry and bounds.** A mark goes [`crate::KEPT_MESSAGE_MS`] after its latest time, on the
 //! highest service time verified, once its sender keeps none of the messages it covers.
@@ -70,12 +71,13 @@
 //!
 //! **Backups** carry the marks whole, their times and when they were last asked, so a
 //! restore neither loses nor resets them; a restore takes each mark bound to its key's
-//! sender. They carry the notices owed too ([`LostOwed`]), and the client's backup carries
-//! the outbox's records under their `msg_id`s, not its sent messages: the restored outbox
-//! holds the request a notice names as the backup's outbox did, and the pass after the read
-//! settles the notice from its answer. A request delivered within the window after the
-//! restore tells nothing; one still queued, refused, or delivered before the backup and gone
-//! from the outbox then tells the window lost.
+//! sender. A request the outbox still owed is taken out, since nothing shows what became of it
+//! since the backup, and the mark asks anew by its times; at a restore in place, one the
+//! replaced store still owes goes on (Paykit spec 7.2, 9). Backups carry the notices owed too
+//! ([`LostOwed`]), and the client's backup carries the outbox's records under their `msg_id`s,
+//! not its sent messages: the pass after the read settles a notice from the restored outbox's
+//! answer. One whose request was delivered in time, as a restore in place can show, tells
+//! nothing; any other tells the window lost.
 
 use pubky_dispatch_client::app::Delivery;
 use pubky_dispatch_client::app::Protocol as _;
@@ -142,10 +144,10 @@ pub(crate) struct DropMark {
     /// Whether the mark was recorded as due. Reply marks ask as soon as sends are
     /// permitted. A key wait is due when the app holds its keys ([`KeyWaitMark`]).
     pub(crate) due: bool,
-    /// When the outbox last delivered a request for this mark, on the device clock.
+    /// When the last request for this mark ended, delivered or given up, on the device clock.
     #[serde(deserialize_with = "Option::deserialize")]
     pub(crate) asked_at_ms: Option<u64>,
-    /// A request queued for this mark and not yet seen delivered.
+    /// A request queued for this mark and not yet seen to have ended.
     #[serde(deserialize_with = "Option::deserialize")]
     pub(crate) queued: Option<QueuedRequest>,
     /// For a block's mark: the messages counted whose processed pair is still to be
@@ -155,6 +157,9 @@ pub(crate) struct DropMark {
     /// [`MAX_PENDING_FORGETS`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) pending_forget: Vec<String>,
+    /// For a block's mark: a request for its window was delivered.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) delivered: bool,
     /// For a block's mark: its window comes only from a restore's or a `missed` item's
     /// widening, no message counted in it. The bound drops such a mark first.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -387,6 +392,7 @@ pub(crate) fn count_dropped(
         asked_at_ms: None,
         queued: None,
         pending_forget: Vec::new(),
+        delivered: false,
         speculative: false,
         late_told: false,
     };
@@ -452,12 +458,13 @@ pub(crate) fn count_blocked(
 ) -> BlockedCount {
     let (from, until) = window;
     if let Some(mut mark) = held {
-        if mark.asked_at_ms.is_some() {
+        if mark.delivered {
             // A new window, which never lowers the mark's latest time: a request of the old
             // window may still be on its way back, and is judged by it.
             mark.earliest_ms = from;
             mark.latest_ms = mark.latest_ms.max(until);
             mark.asked_at_ms = None;
+            mark.delivered = false;
             mark.late_told = false;
             mark.speculative = !real;
         } else {
@@ -479,6 +486,7 @@ pub(crate) fn count_blocked(
         asked_at_ms: None,
         queued: None,
         pending_forget: Vec::new(),
+        delivered: false,
         speculative: !real,
         late_told: false,
     };
@@ -488,14 +496,7 @@ pub(crate) fn count_blocked(
             evicted: None,
         };
     }
-    let rank = |m: &DropMark| {
-        (
-            !m.speculative,
-            m.asked_at_ms.is_none(),
-            m.latest_ms,
-            m.sender,
-        )
-    };
+    let rank = |m: &DropMark| (!m.speculative, !m.delivered, m.latest_ms, m.sender);
     let mut candidates: Vec<&DropMark> = others
         .iter()
         .filter(|m| m.pending_forget.is_empty())
@@ -714,7 +715,7 @@ impl Paykit {
 
     /// Whether a block's mark is ready to ask, as it is kept now: every pair it names is
     /// forgotten, no block or unblock of its sender this app wrote is still to be shown by
-    /// the lists (`bk/`), it would send now (a request queued, or none delivered in the last
+    /// the lists (`bk/`), it would send now (a request queued, or none ended in the last
     /// 24 hours), and it isn't past its expiry, which only lets it go.
     async fn block_mark_ready(&self, mark: &DropMark) -> Result<bool> {
         let now = self.now();
@@ -949,9 +950,7 @@ impl Paykit {
                 }
                 BlockedCount::Put { mark, evicted } => {
                     if let Some(mut gone) = evicted {
-                        if gone.asked_at_ms.is_none() {
-                            gone.asked_at_ms = self.delivered_in_time(&gone).await?;
-                        }
+                        gone.delivered = gone.delivered || self.delivered_in_time(&gone).await?;
                         tell_lost_if_unasked(tx, &gone, raised)?;
                         tx.delete(&family.key(&gone.sender));
                         marks.retain(|m| m.sender != gone.sender);
@@ -987,9 +986,7 @@ impl Paykit {
             // into the mark may not have been made, as after a crash.
             if family == MarkFamily::Blocked {
                 let mut gone = mark.drop_mark().clone();
-                if gone.asked_at_ms.is_none() {
-                    gone.asked_at_ms = self.delivered_in_time(&gone).await?;
-                }
+                gone.delivered = gone.delivered || self.delivered_in_time(&gone).await?;
                 tell_lost_if_unasked(&mut tx, &gone, self.service_time().unwrap_or(0))?;
             }
             if family == MarkFamily::Replies {
@@ -1027,16 +1024,7 @@ impl Paykit {
         key: &str,
         mut held: M,
     ) -> Result<u64> {
-        let mark = held.drop_mark();
-        let sender = mark.sender;
-        let selection = family.selection(mark);
-        let pending = mark.queued.as_ref().map(|q| (q.msg_id.as_str(), q.hash));
-        if !self
-            .recovery_request_permitted(&sender, &selection.request(), pending)
-            .await?
-        {
-            return Ok(0);
-        }
+        let sender = held.drop_mark().sender;
         if let Some(queued) = held.drop_mark().queued.clone() {
             let msg_id = &queued.msg_id;
             if matches!(
@@ -1062,27 +1050,9 @@ impl Paykit {
                     crate::pay::unless_stop(error)?;
                 }
             }
-            match self.app.delivery(msg_id).await? {
-                Some(Delivery::Queued { .. }) => return Ok(0),
-                // Delivered counts only once the message delivered is shown to be this
-                // request: a `msg_id` naming another message is a corrupt store, never a
-                // request delivered.
-                Some(Delivery::Accepted { .. }) => {
-                    self.delivered_request(&sender, &queued).await?;
-                    if family == MarkFamily::Replies {
-                        self.reconcile_reply_asks().await?;
-                        return Ok(0);
-                    }
-                    held.drop_mark().asked_at_ms = Some(self.now());
-                }
-                // A reply ask waits for its exact first-delivery duty. A later refusal,
-                // or an absent queue entry after a crash, cannot establish non-delivery.
-                _ if family == MarkFamily::Replies => return Ok(0),
-                // Other marks follow their usual retry rule.
-                _ => {}
-            }
-            held.drop_mark().queued = None;
-            self.local_put(key, &held).await?;
+            // Ended or not, nothing more goes now: its 24 hours start as it ends.
+            self.settle_ask(family, key, held).await?;
+            return Ok(0);
         }
         let now = self.now();
         // A time ahead of the clock (restored, or the clock set back) is due: it never holds
@@ -1102,7 +1072,7 @@ impl Paykit {
                     .saturating_sub(crate::KEPT_MESSAGE_MS)
                     .saturating_add(pubky_dispatch_core::records::CLOCK_TOLERANCE_MS);
                 let mark = held.drop_mark();
-                if mark.asked_at_ms.is_none() && !mark.late_told && mark.earliest_ms < kept_from {
+                if !mark.delivered && !mark.late_told && mark.earliest_ms < kept_from {
                     let lost = (mark.earliest_ms, kept_from.min(mark.latest_ms));
                     mark.earliest_ms = lost.1;
                     mark.late_told = true;
@@ -1132,12 +1102,6 @@ impl Paykit {
                 .filter(|ask| ask.queued.is_none() && ask.until_ms.is_none());
             if covering.is_some() {
                 selection = ResendSelection::default().with_accepted_from_ms(mark.earliest_ms);
-                if !self
-                    .recovery_request_permitted(&sender, &selection.request(), None)
-                    .await?
-                {
-                    return Ok(0);
-                }
             }
         }
         let signed = self.resend_request_message(sender, selection)?;
@@ -1160,39 +1124,75 @@ impl Paykit {
         if let Err(error) = self.send_message(&msg_id).await {
             crate::pay::unless_stop(error)?;
         }
-        if matches!(
-            self.app.delivery(&msg_id).await?,
-            Some(Delivery::Accepted { .. })
-        ) {
-            let mark = held.drop_mark();
-            mark.queued = None;
-            mark.asked_at_ms = Some(self.now());
-            self.local_put(key, &held).await?;
-        }
+        self.settle_ask(family, key, held).await?;
         Ok(1)
     }
 
-    /// When the request `mark` names as queued was delivered, as the outbox shows it, if
-    /// that was before the mark expired and the message delivered is shown to be that
-    /// request ([`Paykit::delivered_request`]); `None` for a request still queued or kept, one
-    /// not sent, one delivered too late, or none. Nothing is sent or tried.
+    /// Record in the mark `held`, at `key`, what became of the request it names as queued.
+    /// Nothing while the outbox owes it. Once it ended, the 24 hours to the next one count from
+    /// now, whether it was delivered or given up as possibly delivered (Paykit spec 9). A reply
+    /// mark's is recorded with its evidence ([`Paykit::settle_reply_asks`]).
     ///
     /// # Errors
     ///
     /// A store failure; a corrupt store when the message delivered under its `msg_id` is
     /// another one.
-    async fn delivered_in_time(&self, mark: &DropMark) -> Result<Option<u64>> {
+    async fn settle_ask<M: MarkValue>(
+        &mut self,
+        family: MarkFamily,
+        key: &str,
+        mut held: M,
+    ) -> Result<()> {
+        let sender = held.drop_mark().sender;
+        if family == MarkFamily::Replies {
+            let asks = self.local_get(&key::reply_asks(&sender)).await?;
+            return self
+                .settle_reply_asks(&sender, asks.unwrap_or_default())
+                .await;
+        }
+        let Some(queued) = held.drop_mark().queued.clone() else {
+            return Ok(());
+        };
+        let delivered = match self.app.delivery(&queued.msg_id).await? {
+            Some(Delivery::Queued { .. } | Delivery::Kept { .. }) => return Ok(()),
+            // Delivered counts only once the message delivered is shown to be this
+            // request: a `msg_id` naming another message is a corrupt store, never a
+            // request delivered.
+            Some(Delivery::Accepted { .. }) => {
+                self.delivered_request(&sender, &queued).await?;
+                true
+            }
+            _ => false,
+        };
+        let now = self.now();
+        let mark = held.drop_mark();
+        mark.asked_at_ms = Some(now);
+        mark.queued = None;
+        mark.delivered |= delivered && family == MarkFamily::Blocked;
+        self.local_put(key, &held).await
+    }
+
+    /// Whether the request `mark` names as queued was delivered, as the outbox shows it,
+    /// before the mark expired, and the message delivered is shown to be that request
+    /// ([`Paykit::delivered_request`]): not for a request still queued or kept, one not sent,
+    /// one delivered too late, or none. Nothing is sent or tried.
+    ///
+    /// # Errors
+    ///
+    /// A store failure; a corrupt store when the message delivered under its `msg_id` is
+    /// another one.
+    async fn delivered_in_time(&self, mark: &DropMark) -> Result<bool> {
         let Some(queued) = &mark.queued else {
-            return Ok(None);
+            return Ok(false);
         };
         self.delivered_by(&mark.sender, mark.latest_ms, queued)
             .await
     }
 
-    /// When `queued`, a request to `sender` for a mark whose latest time is `latest_ms`, was
-    /// delivered, as the outbox shows it, if that was before such a mark expired and the
-    /// message delivered is shown to be that request; `None` otherwise
-    /// ([`Paykit::delivered_in_time`]). Nothing is sent or tried.
+    /// Whether `queued`, a request to `sender` for a mark whose latest time is `latest_ms`,
+    /// was delivered, as the outbox shows it, before such a mark expired, and the message
+    /// delivered is shown to be that request ([`Paykit::delivered_in_time`]). Nothing is sent
+    /// or tried.
     ///
     /// # Errors
     ///
@@ -1203,16 +1203,16 @@ impl Paykit {
         sender: &[u8; 32],
         latest_ms: u64,
         queued: &QueuedRequest,
-    ) -> Result<Option<u64>> {
+    ) -> Result<bool> {
         let Some(Delivery::Accepted { accepted_at_ms }) = self.app.delivery(&queued.msg_id).await?
         else {
-            return Ok(None);
+            return Ok(false);
         };
         if latest_ms.saturating_add(crate::KEPT_MESSAGE_MS) <= accepted_at_ms {
-            return Ok(None);
+            return Ok(false);
         }
         self.delivered_request(sender, queued).await?;
-        Ok(Some(accepted_at_ms))
+        Ok(true)
     }
 
     /// Settle every notice owed on a block's mark the receive step dropped for the bound
@@ -1246,7 +1246,7 @@ impl Paykit {
                 .delivered_by(&owed.sender, owed.latest_ms, &queued)
                 .await?;
             let mut tx = crate::state::Tx::default();
-            if delivered.is_none() {
+            if !delivered {
                 tx.put(
                     &key::blocked_lost(&owed.sender, owed.earliest_ms),
                     &crate::notices::KeptNotice::blocked_lost(
@@ -1300,7 +1300,7 @@ pub(crate) fn tell_lost_if_unasked(
     gone: &DropMark,
     raised: u64,
 ) -> Result<()> {
-    if gone.asked_at_ms.is_none() {
+    if !gone.delivered {
         tx.put(
             &key::blocked_lost(&gone.sender, gone.earliest_ms),
             &crate::notices::KeptNotice::blocked_lost(
@@ -1489,6 +1489,7 @@ mod tests {
             asked_at_ms: Some(3),
             queued: None,
             pending_forget: Vec::new(),
+            delivered: true,
             speculative: false,
             late_told: false,
         }
@@ -1499,6 +1500,7 @@ mod tests {
         (0..n)
             .map(|i| DropMark {
                 asked_at_ms: None,
+                delivered: false,
                 due: true,
                 speculative,
                 ..mark(u8::try_from(i + 100).unwrap(), latest, latest + i as u64)
@@ -1522,22 +1524,25 @@ mod tests {
         };
         assert_eq!((next.earliest_ms, next.latest_ms), (50, 50));
         assert_eq!((next.asked_at_ms, next.queued, evicted), (None, None, None));
-        // Unasked, the window widens, and a request in flight is forgotten.
-        let mut unasked = mark(1, 10, 20);
-        unasked.asked_at_ms = None;
-        unasked.queued = Some(QueuedRequest {
-            msg_id: "m".into(),
-            hash: [0; 32],
-        });
-        let BlockedCount::Put { mark: next, .. } =
-            count_blocked(Some(unasked), &[], [1; 32], (5, 30), true)
-        else {
-            panic!("counted");
-        };
-        assert_eq!(
-            (next.earliest_ms, next.latest_ms, next.queued),
-            (5, 30, None)
-        );
+        assert!(!next.delivered);
+        // With no ask delivered, the window widens, and a request in flight is forgotten. One
+        // given up still counts for the 24 hours.
+        for asked_at_ms in [None, Some(3)] {
+            let mut owed = mark(1, 10, 20);
+            owed.asked_at_ms = asked_at_ms;
+            owed.delivered = false;
+            owed.queued = Some(QueuedRequest {
+                msg_id: "m".into(),
+                hash: [0; 32],
+            });
+            let BlockedCount::Put { mark: next, .. } =
+                count_blocked(Some(owed), &[], [1; 32], (5, 30), true)
+            else {
+                panic!("counted");
+            };
+            assert_eq!((next.earliest_ms, next.latest_ms), (5, 30));
+            assert_eq!((next.asked_at_ms, next.queued), (asked_at_ms, None));
+        }
     }
 
     #[test]
@@ -1582,7 +1587,9 @@ mod tests {
         // An ask for the newest mark's window was delivered: that mark goes for the bound,
         // though every other one is older, since theirs still have to be asked for.
         let mut others = block_marks(MAX_DROPPED_MARKS, 10, false);
-        others[MAX_DROPPED_MARKS - 1].asked_at_ms = Some(3);
+        others[MAX_DROPPED_MARKS - 1].delivered = true;
+        // One given up doesn't count as one asked for.
+        others[7].asked_at_ms = Some(3);
         let BlockedCount::Put { evicted, .. } =
             count_blocked(None, &others, [1; 32], (2_000, 2_000), true)
         else {
@@ -1593,11 +1600,11 @@ mod tests {
             Some(others[MAX_DROPPED_MARKS - 1].sender)
         );
         // Of two asked for, and of none asked for, the one whose latest time is earliest.
-        others[5].asked_at_ms = Some(4);
+        others[5].delivered = true;
         let earliest_asked = others[5].sender;
         let mut unasked = others.clone();
         for mark in &mut unasked {
-            mark.asked_at_ms = None;
+            mark.delivered = false;
         }
         let earliest = unasked[0].sender;
         for (marks, gone) in [(others, earliest_asked), (unasked, earliest)] {

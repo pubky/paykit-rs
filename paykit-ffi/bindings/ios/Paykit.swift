@@ -2483,8 +2483,8 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
     
     /**
      * Ask the counterparty to re-send selected messages and return the request's message ID.
-     * A reply is best effort. Holds on sends, owed floor raises and unresolved overlapping
-     * requests can prevent queuing (Paykit spec 8.1, 9, Paykit wire 4.12).
+     * A reply is best effort. Holds on sends and owed floor raises can prevent queuing
+     * (Paykit spec 8.1, 9, Paykit wire 4.12).
      */
     func requestResend(counterparty: Data, selection: ResendSelection) async throws  -> String
     
@@ -5120,8 +5120,8 @@ open func requestReceipts(id: RequestId)async throws  -> [Receipt]  {
     
     /**
      * Ask the counterparty to re-send selected messages and return the request's message ID.
-     * A reply is best effort. Holds on sends, owed floor raises and unresolved overlapping
-     * requests can prevent queuing (Paykit spec 8.1, 9, Paykit wire 4.12).
+     * A reply is best effort. Holds on sends and owed floor raises can prevent queuing
+     * (Paykit spec 8.1, 9, Paykit wire 4.12).
      */
 open func requestResend(counterparty: Data, selection: ResendSelection)async throws  -> String  {
     return
