@@ -676,7 +676,8 @@ async fn offering(wallet: &Arc<NativeWallet>, provider: &Provider) -> Res<Vec<Ve
 }
 
 /// An offer needs only `swap_provide` of its certificate: a scope this version doesn't know, and
-/// an extra or a missing permission, don't hide it (Section 2).
+/// an extra or a missing permission, neither hide it nor refuse its quote, and a certificate
+/// without that scope offers nothing (Section 2).
 #[test]
 fn test_swap_offers_need_only_the_scope_that_provides_swaps() {
     run(Backend::Scripted, async |world: &World| {
@@ -690,9 +691,36 @@ fn test_swap_offers_need_only_the_scope_that_provides_swaps() {
         let cert = AppCert::issue(provider.identity.key(), body)?;
         assert!(check_certificate(&cert).is_err());
         list(world, &provider, &cert)?;
+        provider.answers(Answer {
+            signer: Some((
+                world.app_keys(&provider.identity, "unlisted")?,
+                cert.clone(),
+            )),
+            ..Default::default()
+        });
+        let listed = provider.cert.app_id().to_vec();
         (provider.keys, provider.cert) = (keys, cert);
         provider.publish(world, &json!({}))?;
         assert_eq!(offering(&wallet, &provider).await?.len(), 2);
+        let answer = wallet.clone().swap_quote(provider.id(), reverse()).await?;
+        assert!(matches!(answer, SwapQuoteAnswer::Quoted { .. }));
+
+        let mut body = full.body().clone();
+        body.scopes = vec!["swap".into()];
+        let buyer = AppCert::issue(provider.identity.key(), body)?;
+        let doc = world.files().identity_doc(&provider.public());
+        let mut body = doc.ok_or("no identity.json")?.body().clone();
+        body.version += 1;
+        body.apps.retain(|app| app.app_id != buyer.app_id());
+        body.apps.push(ListedApp {
+            app_id: buyer.app_id(),
+            cert: buyer.hash(),
+        });
+        let later = IdentityDoc::sign(provider.identity.key(), body)?;
+        world.files().publish(&later)?;
+        provider.cert = buyer;
+        provider.publish(world, &json!({}))?;
+        assert_eq!(offering(&wallet, &provider).await?, [listed]);
         Ok(())
     });
 }
