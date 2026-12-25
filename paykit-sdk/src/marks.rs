@@ -64,8 +64,9 @@
 //! **Expiry and bounds.** A mark goes [`crate::KEPT_MESSAGE_MS`] after its latest time, on the
 //! highest service time verified, once its sender keeps none of the messages it covers.
 //! Past [`MAX_DROPPED_MARKS`] marks in a family, the mark whose latest time is earliest goes,
-//! on a tie the one of the lower sender identity. A mark that goes leaves nothing to ask
-//! for.
+//! on a tie the one of the lower sender identity. Among a block's marks, one whose window an
+//! ask was delivered for goes before one still to ask for (Paykit spec 9). A mark that goes
+//! leaves nothing to ask for.
 //!
 //! **Backups** carry the marks whole, their times and when they were last asked, so a
 //! restore neither loses nor resets them; a restore takes each mark bound to its key's
@@ -90,8 +91,8 @@ use crate::state::key;
 /// How many marks of each family the app keeps (module docs: replies dropped for the bounds,
 /// entries dropped unverified, entries dropped while they waited for a scope key, messages
 /// dropped for the user's block): past it, the mark whose latest time is earliest goes, a tie
-/// going to the lower sender identity. For a block's mark, a speculative one goes first, and
-/// one with pairs still to forget never goes.
+/// going to the lower sender identity. For a block's mark, a speculative one goes first, then
+/// one already asked for, and one with pairs still to forget never goes.
 pub const MAX_DROPPED_MARKS: usize = 128;
 
 /// The most flagged senders the app keeps a copy of (`fg`): past it, the copy isn't kept,
@@ -422,8 +423,9 @@ pub(crate) enum BlockedCount {
 ///   window widens. A request queued for it and not yet seen delivered is forgotten: the
 ///   next ask covers the whole window.
 /// - A new mark past [`MAX_DROPPED_MARKS`] takes the place of another. Only a mark with no
-///   pair left to forget may go; a speculative one goes before a real one, then the one
-///   whose latest time is earliest, a tie going to the lower sender identity. A real
+///   pair left to forget may go; a speculative one goes before a real one, then one whose
+///   window an ask was delivered for before one still to ask for (Paykit spec 9), then the
+///   one whose latest time is earliest, a tie going to the lower sender identity. A real
 ///   message's new mark is never the one dropped: it waits instead ([`BlockedCount::Held`])
 ///   while no other may go. A speculative new mark may be the one dropped.
 pub(crate) fn count_blocked(
@@ -471,7 +473,14 @@ pub(crate) fn count_blocked(
             evicted: None,
         };
     }
-    let rank = |m: &DropMark| (!m.speculative, m.latest_ms, m.sender);
+    let rank = |m: &DropMark| {
+        (
+            !m.speculative,
+            m.asked_at_ms.is_none(),
+            m.latest_ms,
+            m.sender,
+        )
+    };
     let mut candidates: Vec<&DropMark> = others
         .iter()
         .filter(|m| m.pending_forget.is_empty())
@@ -1541,6 +1550,39 @@ mod tests {
             count_blocked(None, &real, [1; 32], (5, 3_000), false),
             BlockedCount::Dropped
         );
+    }
+
+    #[test]
+    fn test_count_blocked_marks_already_asked_go_before_those_still_to_ask() {
+        // An ask for the newest mark's window was delivered: that mark goes for the bound,
+        // though every other one is older, since theirs still have to be asked for.
+        let mut others = block_marks(MAX_DROPPED_MARKS, 10, false);
+        others[MAX_DROPPED_MARKS - 1].asked_at_ms = Some(3);
+        let BlockedCount::Put { evicted, .. } =
+            count_blocked(None, &others, [1; 32], (2_000, 2_000), true)
+        else {
+            panic!("counted");
+        };
+        assert_eq!(
+            evicted.map(|m| m.sender),
+            Some(others[MAX_DROPPED_MARKS - 1].sender)
+        );
+        // Of two asked for, and of none asked for, the one whose latest time is earliest.
+        others[5].asked_at_ms = Some(4);
+        let earliest_asked = others[5].sender;
+        let mut unasked = others.clone();
+        for mark in &mut unasked {
+            mark.asked_at_ms = None;
+        }
+        let earliest = unasked[0].sender;
+        for (marks, gone) in [(others, earliest_asked), (unasked, earliest)] {
+            let BlockedCount::Put { evicted, .. } =
+                count_blocked(None, &marks, [1; 32], (2_000, 2_000), true)
+            else {
+                panic!("counted");
+            };
+            assert_eq!(evicted.map(|m| m.sender), Some(gone));
+        }
     }
 
     #[test]
