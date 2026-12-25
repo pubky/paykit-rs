@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use paykit_lib::allowances::AllowanceTerms;
 use paykit_lib::bodies::{ListEndpoint, RequestDestination};
+use paykit_lib::history::MOVED_AFTER_MS;
 use paykit_lib::identifiers::{PaymentEndpointIdentifier, PaymentEndpointPayload};
 use paykit_lib::periods::{AnchoredRule, PeriodRef, Recurrence, Unit};
 use paykit_lib::{Asset, Decimal, PaymentAmount, PaymentReference};
@@ -114,6 +115,12 @@ const PAY_FIRST_PERIOD_BY_HAND: Action = Action {
 const PAY_LATER_PERIOD_BY_HAND: Action = Action {
     name: "pay_later_period_by_hand",
     what: "the user pays the second Billing Period of the subscription of pay_first_period_by_hand, the first one paid (Paykit::pay_period); clock: at the period's start, right after the wallet paid a one-time request of the seller, so its copies are fresh",
+    window: false,
+    store_bytes_vary: true,
+};
+const PAY_OLD_PERIOD_BY_HAND: Action = Action {
+    name: "pay_old_period_by_hand",
+    what: "the user pays a Billing Period of the subscription of pay_first_period_by_hand that is more than 30 days old and of which the wallet has no record, while none of its records was ever moved to the Homeserver (Paykit::pay_period); clock: right after the wallet paid a one-time request of the seller, so its copies are fresh, but another request came in that it hasn't read",
     window: false,
     store_bytes_vary: true,
 };
@@ -697,19 +704,19 @@ fn terms() -> TestResult<AllowanceTerms> {
     }))?)
 }
 
-/// An hourly request for 0.00025 btc from now, and its first two Billing Periods.
-fn hourly(lab: &Lab) -> TestResult<(RequestDraft, [PeriodRef; 2])> {
+/// An hourly request for 0.00025 btc from now, and its first three Billing Periods.
+fn hourly(lab: &Lab) -> TestResult<(RequestDraft, [PeriodRef; 3])> {
     const DAY_MS: u64 = 86_400_000;
     let start = lab.world.now_ms() / 1000 * 1000;
     let recurrence = Recurrence::new(AnchoredRule::new(start, 1, Unit::Hour)?, start, None)?;
     let periods: Vec<PeriodRef> = recurrence
-        .periods(2)?
+        .periods(3)?
         .into_iter()
         .map(PeriodRef::from)
         .collect();
     let periods = periods
         .try_into()
-        .map_err(|_| "the recurrence has no two periods")?;
+        .map_err(|_| "the recurrence has no three periods")?;
     let draft = RequestDraft::new(
         PaymentAmount {
             asset: Asset::new("btc")?,
@@ -785,7 +792,7 @@ async fn allowance(lab: &Lab) -> TestResult {
     Box::pin(shop.receive(None)).await?;
     Box::pin(wallet.receive(None)).await?;
 
-    let (draft, [first, second]) = hourly(lab)?;
+    let (draft, [first, second, _]) = hourly(lab)?;
     let sent = Box::pin(shop.send_request(wallet.identity(), draft)).await?;
     let subscription = sent.request.ok_or("the request was not recorded")?;
     Box::pin(wallet.receive(None)).await?;
@@ -855,12 +862,13 @@ async fn period_paid_under(
     Ok(())
 }
 
-/// The user pays the first two Billing Periods of a subscription by hand, each at its start.
+/// The user pays the first two Billing Periods of a subscription by hand, each at its start, and
+/// the third more than 30 days later.
 async fn periods_by_hand(lab: &Lab) -> TestResult {
     let mut checkout = Box::pin(lab.checkout(true)).await?;
     let (wallet, shop) = (&mut checkout.wallet, &mut checkout.shop);
     Box::pin(warm_up(wallet, shop)).await?;
-    let (draft, [first, second]) = hourly(lab)?;
+    let (draft, [first, second, third]) = hourly(lab)?;
     let sent = Box::pin(shop.send_request(wallet.identity(), draft)).await?;
     let request = sent.request.ok_or("the request was not recorded")?;
     Box::pin(wallet.receive(None)).await?;
@@ -883,6 +891,24 @@ async fn periods_by_hand(lab: &Lab) -> TestResult {
     Box::pin(lab.measure(
         &PAY_LATER_PERIOD_BY_HAND,
         period_paid(wallet, &request, &second),
+    ))
+    .await?;
+
+    lab.world
+        .advance_ms(MOVED_AFTER_MS + 2 * (second.starts_at - first.starts_at));
+    // What each app keeps up over a month is done before the wallet's copies are made fresh.
+    Box::pin(shop.receive(None)).await?;
+    let other = Box::pin(request_received(wallet, shop, "order-3")).await?;
+    Box::pin(paid(wallet, &other)).await?;
+    Box::pin(shop.receive(None)).await?;
+    Box::pin(wallet.receive(None)).await?;
+    // The wallet's feed is behind, and the period old enough that its record may have moved
+    // since: it reads the history record too, once for the whole payment (Paykit spec 6.1).
+    let unread = invoice("0.0003", "order-4", "lnbc-order-4")?;
+    Box::pin(shop.send_request(wallet.identity(), unread)).await?;
+    Box::pin(lab.measure(
+        &PAY_OLD_PERIOD_BY_HAND,
+        period_paid(wallet, &request, &third),
     ))
     .await
 }

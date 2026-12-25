@@ -295,6 +295,11 @@ impl DeliveryClock {
         true
     }
 
+    /// The operation under way: a whole call of the host's.
+    pub(crate) fn current(&self) -> Option<u64> {
+        self.state.lock().ok().and_then(|state| state.current)
+    }
+
     fn end(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.current = None;

@@ -21,6 +21,8 @@ mod look_up;
 
 pub use look_up::{HistoryStep, HistoryStepAnswer, HistoryWork};
 
+use std::collections::BTreeMap;
+
 use paykit_lib::bodies::Body;
 use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
@@ -320,6 +322,31 @@ fn subject_date(stored: &StoredMessage, request: Option<&StoredMessage>) -> Resu
     }
 }
 
+/// What the history record, read again for a call of the host's, says of records by their keys. It
+/// stands for the rest of that call, however often it finds a record gone again: one written since
+/// can't have been moved, as none moves before 30 days after its last write (Paykit wire 5.11).
+#[derive(Default)]
+pub(crate) struct Told {
+    /// The call, as its delivery operation is numbered.
+    call: Option<u64>,
+    records: BTreeMap<[u8; 32], Moved>,
+}
+
+impl Told {
+    fn of(&self, call: Option<u64>, record: &[u8; 32]) -> Option<&Moved> {
+        call.filter(|_| call == self.call)
+            .and_then(|_| self.records.get(record))
+    }
+
+    fn keep(&mut self, call: Option<u64>, record: [u8; 32], moved: Moved) {
+        if call != self.call {
+            self.records.clear();
+            self.call = call;
+        }
+        self.records.insert(record, moved);
+    }
+}
+
 impl Paykit {
     /// What the record at `target`, which isn't at the Dispatch, says, its subject dated
     /// `date_ms`, with what the client keeps of it as `held` (Paykit spec 6.1, "Not here"). It
@@ -351,10 +378,16 @@ impl Paykit {
         }
         let RecordTarget { collection, .. } = target;
         let key = self.app.record_key(target)?;
-        Ok(self
+        let moved = self
             .app
             .moved(&collection.name, &collection.policy, &key, date_ms)
-            .await?)
+            .await?;
+        if moved == (Moved::CantTell { later: true }) {
+            if let Some(told) = self.told.of(self.protocol.delivery.current(), &key) {
+                return Ok(told.clone());
+            }
+        }
+        Ok(moved)
     }
 
     /// Whether the payer's record of `request`, or of its Billing Period `period`, may have
@@ -425,7 +458,8 @@ impl Paykit {
     /// all the app lacks to say whether it was moved: a read ahead of the feed found it gone
     /// later than the app knows the history record, so it may have moved in between (Dispatch
     /// spec 10.4). One request to the Dispatch at most, none for a subject that isn't old, and
-    /// none to the Homeserver. A Dispatch that doesn't answer leaves it untold.
+    /// none to the Homeserver. A call of the host's asks once for a record, and goes by that
+    /// answer to its end ([`Told`]). A Dispatch that doesn't answer leaves it untold.
     ///
     /// Its future's type is erased: inside those of the steps that lead here the compiler gives
     /// up on whether a host may send them between threads.
@@ -438,11 +472,20 @@ impl Paykit {
             if self.moved(target, date_ms).await? != (Moved::CantTell { later: true }) {
                 return Ok(());
             }
+            let (call, key) = (
+                self.protocol.delivery.current(),
+                self.app.record_key(target)?,
+            );
+            if self.told.of(call, &key).is_some() {
+                return Ok(());
+            }
             let wanted = self.to_look_up(target.clone(), date_ms)?;
             // The client reads the record at the start of the run, where it is behind. What the
             // run would read at the Homeserver next is the host's ([`HistoryWork`]).
             let mut run = HistoryRun::index_of(&[wanted]);
             self.app.next_history_task(&mut run).await?;
+            let moved = self.moved(target, date_ms).await?;
+            self.told.keep(call, key, moved);
             Ok(())
         })
     }
@@ -882,6 +925,36 @@ mod tests {
         for (date, absent) in [(old, Absent::MayBeMoved), (old + 60_000, Absent::New)] {
             assert_eq!(wallet.absent(&target, None, date).await.unwrap(), absent);
         }
+    }
+
+    #[tokio::test]
+    async fn test_history_record_read_again_tells_for_the_whole_call() {
+        use pubky_dispatch_client::clock::Clock;
+
+        let w = crate::testkit::Dispatches::new();
+        let scopes = crate::AppScopes::new().pay().manage_contacts();
+        let mut wallet = w.join(&w.alice, "wallet", scopes.build().unwrap()).await;
+        let request = natural_key::request_record(&[2; 32], &[3; 32]);
+        let target = ActivityTarget::payer(request).record_target();
+        let old = w.clock.now_ms() - paykit_lib::history::MOVED_AFTER_MS;
+        let call = wallet.delivery_operation();
+        for (payee, absent) in [(4, Absent::MayBeMoved), (5, Absent::New)] {
+            // A write moves the feed on: the record is found gone later than the wallet knows the
+            // history record.
+            wallet.block(&[payee; 32]).await.unwrap();
+            wallet.app.read_record_fresh(&target).await.unwrap();
+            assert_eq!(wallet.absent(&target, None, old).await.unwrap(), absent);
+            wallet.read_history_again(&target, old).await.unwrap();
+            assert_eq!(
+                wallet.absent(&target, None, old).await.unwrap(),
+                Absent::New
+            );
+        }
+        drop(call);
+        assert_eq!(
+            wallet.absent(&target, None, old).await.unwrap(),
+            Absent::MayBeMoved
+        );
     }
 
     #[tokio::test]
