@@ -1157,6 +1157,44 @@ async fn test_finish_reconcile_reads_a_record_once_its_key_comes() {
 }
 
 #[tokio::test]
+async fn test_finish_reconcile_after_each_receive_reports_a_payment_whose_key_comes_later() {
+    // The host calls the finish after each receive, also once it answered `Done`, as the guide
+    // says. While the key is missing such a call sends and writes nothing. The call after the
+    // receive that brings the key reports the payment, and the ones after it do nothing again
+    // (Paykit spec 7.2, 7.3).
+    let w = World::new();
+    let (mut app, mut shop, [first, _]) =
+        restored_beside_a_record_awaiting_its_key(&w, Sealed::PaidAfterBackup, false).await;
+    done(finish_after_receives(&mut app).await);
+    for _ in 0..3 {
+        app.receive(None).await.unwrap();
+        let requests = w.router.log().len();
+        assert_eq!(done(app.finish_reconcile().await.unwrap()), None);
+        assert_eq!(w.router.log().len(), requests);
+    }
+    let cert = app.app().cert().clone();
+    crate::unrequested::store_bundle(&w, app.app_id(), &cert);
+    let mut reports = Vec::new();
+    for _ in 0..4 {
+        app.receive(None).await.unwrap();
+        reports.extend(done(app.finish_reconcile().await.unwrap()));
+        app.flush().await.unwrap();
+    }
+    assert!(
+        matches!(reports.as_slice(), [report]
+            if matches!(report.resolved.as_slice(), [PayOutcome::Paid { .. }])),
+        "{reports:?}"
+    );
+    shop.receive(None).await.unwrap();
+    let sales = shop.payee_activity().await.unwrap();
+    let sale = sales
+        .iter()
+        .find(|sale| sale.request_hash == Some(first.request_hash));
+    assert!(sale.is_some_and(|s| s.attempt_id.is_some()), "{sales:?}");
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
+#[tokio::test]
 async fn test_finish_reconcile_payer_pass_not_owed_without_the_pay_scope() {
     // The key of a sealed payer record came, so a payer pass is due for it, and the wallet was
     // renewed without `paykit_pay`, under which none runs. The finish has nothing to do, however

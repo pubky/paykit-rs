@@ -44,6 +44,12 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - A backup restored in place tells the host of a receipt the installation sent
   after it whose answer was lost, as one that may have been delivered
   (`NoticeKind::PossiblyDelivered`). Before, nothing told of it (Paykit spec 7.2).
+- Hosts call `Paykit::finish_reconcile` (`finishReconciliation` in the bindings) after
+  each `receive`, always, also once it has answered `Done`. A payment made after the
+  backup can be named only by a record whose scope key comes later: the call after that
+  receive reports it and sends its proof, not the receive or a resume (Paykit spec 7.2,
+  7.3). With nothing due the call sends no request and writes nothing. It no longer
+  reads every payer record while one waits for its key, only those that wait.
 
 ## [0.2.0-rc9] - 2026-12-25
 

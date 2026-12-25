@@ -1626,8 +1626,15 @@ impl Paykit {
     /// Finish Paykit's reconciliation by itself (Paykit spec 7.3; Dispatch spec 8.3, 12.4
     /// step 2.4). It reconciles as [`Paykit::reconcile`] does, but over what the receives
     /// read: it never reads the feed or lists the records itself. Then it ends Paykit's part
-    /// of reconcile mode with no confirmation once nothing holds it. A host whose restore is
-    /// unfinished calls it after each [`Paykit::receive`]:
+    /// of reconcile mode with no confirmation once nothing holds it.
+    ///
+    /// A host calls it after each [`Paykit::receive`], always, also once it has answered
+    /// `Done`, and so keeps no state of its own about a restore. A payment record sealed under
+    /// a scope key the app doesn't hold can open at any later receive: a payment made after
+    /// the backup that only that record names is reported, and its proof sent, by the call
+    /// after it, not by the receive or a resume. With nothing due a call sends no request and
+    /// writes nothing: it reads the events not acknowledged yet, two marks, and each record
+    /// that still waits for its key, from the store. It answers:
     ///
     /// - [`ReconcileFinish::Done`]: Paykit's part is over, or there was nothing to finish
     ///   (outside reconcile mode, with no payer pass owed, it sends nothing). It carries the
