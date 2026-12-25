@@ -108,7 +108,7 @@ impl DispatchLookUp {
     }
 }
 
-struct Turn {
+pub(crate) struct Turn {
     /// Dead once the turn's future is dropped.
     mark: Weak<()>,
     look_up: PayeeLookUp,
@@ -424,7 +424,7 @@ impl Paykit {
     }
 
     /// The turn under way, while its call may still stop to ask.
-    fn payee_turn_open(&mut self) -> Option<&mut Turn> {
+    pub(crate) fn payee_turn_open(&mut self) -> Option<&mut Turn> {
         let turn = self.payees.turn.as_mut()?;
         (turn.mark.strong_count() > 0).then_some(turn)
     }

@@ -8,9 +8,9 @@ use futures_util::FutureExt;
 use paykit_lib::bodies::RequestDestination;
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
-    AllowanceRole, AppScopes, AttemptId, PayOptions, PayOutcome, PayResult, PayeeAsk, PayeeLookUp,
-    PayeeTurn, Paykit, PaykitConfig, PaymentMode, PeriodPrice, Refusal, RequestRef, SentAllowance,
-    Timer, IDENTITY_GRACE_MS,
+    AllowanceRole, AppScopes, AttemptId, HeldForUserReason, PayOptions, PayOutcome, PayResult,
+    PayeeAsk, PayeeLookUp, PayeeTurn, Paykit, PaykitConfig, PaymentMode, PeriodPrice, Refusal,
+    RequestRef, SentAllowance, Timer, IDENTITY_GRACE_MS,
 };
 use pubky_dispatch_client::app::{AppEvent, HomeserverReader, UserConfirmed, DOC_CACHE_MS};
 use pubky_dispatch_client::clock::{Clock, TestClock};
@@ -554,6 +554,62 @@ async fn proposer(w: &World, scopes: AppScopes, store: Arc<dyn StateStore>) -> P
     wallet.app_mut().invite(&bob).await.unwrap();
     wallet.app_mut().identity_of(&bob, true).await.unwrap();
     wallet
+}
+
+/// Bob is looked up only for a proposal the app may send him, and only after its first read.
+#[tokio::test]
+async fn test_payee_turns_proposal_looks_up_only_for_an_app_that_may_send_it() {
+    let w = World::new();
+    let mut wallet = proposer(&w, AppScopes::new().pay(), store()).await;
+    let PayeeTurn::Done(refused) = proposing(&w, &mut wallet, PayeeLookUp::default()).await else {
+        panic!("the turn asks");
+    };
+    let refused = refused.unwrap_err();
+    let lacks = matches!(refused.refusal(), Some(Refusal::ScopeMissing(scope)) if scope == "paykit_allowance");
+    assert!(lacks, "{refused:?}");
+
+    let w = World::new();
+    let scopes = AppScopes::new().pay().allowance().manage_contacts();
+    let mut wallet = proposer(&w, scopes, store()).await;
+    wallet.receive(None).await.unwrap();
+    wallet.block(&w.bob_id()).await.unwrap();
+    let PayeeTurn::Done(refused) = proposing(&w, &mut wallet, PayeeLookUp::default()).await else {
+        panic!("the turn asks");
+    };
+    let refused = refused.unwrap_err();
+    let blocked = matches!(
+        refused.refusal(),
+        Some(Refusal::HeldForUser(
+            HeldForUserReason::CounterpartyBlocked(_)
+        ))
+    );
+    assert!(blocked, "{refused:?}");
+
+    // Restored, it asks after its first read, and not while its own Dispatch doesn't answer.
+    let w = World::new();
+    let mut wallet = proposer(&w, AppScopes::new().pay().allowance(), store()).await;
+    let backup = wallet.backup().await.unwrap();
+    drop(wallet);
+    let rail = Arc::clone(&w.rail) as Arc<dyn paykit_sdk::Rail>;
+    let env = w.env(&w.alice, store());
+    let mut wallet = Paykit::restore(env, PaykitConfig::default(), &backup, rail, w.timer())
+        .await
+        .unwrap();
+    let feed = || {
+        w.router
+            .log()
+            .iter()
+            .filter(|m| m.contains("/feed"))
+            .count()
+    };
+    w.router.remove(ALICE_ORIGIN);
+    let turn = proposing(&w, &mut wallet, PayeeLookUp::default()).await;
+    assert!(matches!(turn, PayeeTurn::Done(Err(_))));
+    w.router.add(ALICE_ORIGIN, w.alice.dispatch().transport());
+    let read = feed();
+    let turn = proposing(&w, &mut wallet, PayeeLookUp::default()).await;
+    assert!(matches!(turn, PayeeTurn::Ask(_)));
+    assert!(feed() > read);
 }
 
 /// The proposal made to its end from `look_up` on, by a host that makes the requests between the
