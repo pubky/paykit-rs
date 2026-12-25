@@ -132,7 +132,11 @@ pub(crate) async fn subscribed_to(
     (request, sale)
 }
 
-async fn subscribed(w: &World, shop: &mut Paykit, wallet: &mut Paykit) -> (RequestRef, [u8; 32]) {
+pub(crate) async fn subscribed(
+    w: &World,
+    shop: &mut Paykit,
+    wallet: &mut Paykit,
+) -> (RequestRef, [u8; 32]) {
     subscribed_to(w, shop, wallet, monthly()).await
 }
 
@@ -2699,6 +2703,160 @@ async fn test_period_payments_paid_after_failure_no_second_payment_by_policy_or_
         .unwrap_err();
     assert_eq!(refusal(&manual), Refusal::AlreadyPaid);
     assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
+/// Alice's user pays January by hand from `wallet`, whose method leaves the payment pending,
+/// confirms that it failed, and pays January again over that doubt from `again`, or from
+/// `wallet` when there is no other. Returns the two attempts, the second one paid.
+pub(crate) async fn paid_over_a_pending_payment(
+    w: &World,
+    wallet: &mut Paykit,
+    again: Option<&mut Paykit>,
+    request: &RequestRef,
+) -> (paykit_lib::AttemptId, paykit_lib::AttemptId) {
+    w.rail.next(Behaviour::Hang);
+    let first = by_user(wallet, request, january(), PayOptions::default())
+        .await
+        .unwrap();
+    assert!(matches!(first, PayOutcome::Pending { .. }), "{first:?}");
+    crate::paid_after_failure::user_resolved_failed(wallet, first.attempt_id()).await;
+    let payer = again.unwrap_or(wallet);
+    payer.receive(None).await.unwrap();
+    let shown = by_user(payer, request, january(), PayOptions::default()).await;
+    let confirmed = PayOptions::default().with_may_be_paid_confirmed(doubt_of(&shown));
+    let second = by_user(payer, request, january(), confirmed).await.unwrap();
+    assert!(matches!(second, PayOutcome::Paid { .. }), "{second:?}");
+    (first.attempt_id(), second.attempt_id())
+}
+
+#[tokio::test]
+async fn test_period_payments_second_payment_of_a_period_sends_its_proof() {
+    // The user pays January again over a payment left pending, and that payment completes
+    // after all: January is paid twice. The late payment's proof goes to the payee as the
+    // other's did, also when another own wallet made the other. The period record keeps the
+    // proof it holds and lists the second by its message ID, and nothing is left to finish
+    // (Paykit spec 6, "One message per role"; 7.2).
+    for by_another_wallet in [false, true] {
+        let w = World::new();
+        let mut shop = w.shop().await;
+        let mut wallet = w.wallet("wallet").await;
+        let mut phone = w.wallet("phone").await;
+        let (request, _) = subscribed(&w, &mut shop, &mut wallet).await;
+        let other = by_another_wallet.then_some(&mut phone);
+        let (first, second) = paid_over_a_pending_payment(&w, &mut wallet, other, &request).await;
+        wallet.receive(None).await.unwrap();
+        w.rail.settle(&first, true);
+        let resumed = wallet.resume_payments().await.unwrap();
+        let sent = resumed.iter().find_map(|outcome| match outcome {
+            PayOutcome::Paid {
+                attempt_id,
+                proof_msg_id,
+                ..
+            } if *attempt_id == first => proof_msg_id.as_ref(),
+            _ => None,
+        });
+        let Some(proof) = sent else {
+            panic!("{by_another_wallet}: {resumed:?}");
+        };
+        let held = period_record(&w, &wallet, &request, january())
+            .await
+            .unwrap();
+        assert_eq!(proof_of(&held).1.attempt_id, second);
+        assert!(held.msg_ids.contains(proof), "{:?}", held.msg_ids);
+        // Both proofs reach the shop, which credits January once.
+        for app in [&mut wallet, &mut phone] {
+            app.flush().await.unwrap();
+        }
+        shop.receive(None).await.unwrap();
+        let sold = shop.payee_activity().await.unwrap()[0].periods[0].record;
+        let taken = shop.app().shared_record(&sold).await.unwrap().unwrap();
+        let taken: serde_json::Value =
+            serde_json::from_slice(taken.content.value().unwrap()).unwrap();
+        assert!(
+            taken["msg_ids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|id| id == proof),
+            "{taken}"
+        );
+        assert!(shop.confirm_payment(&sold).await.unwrap().is_some());
+        // Finished: a later resume writes nothing and sends no other proof, and nothing is
+        // paid again.
+        let natural = period_natural(&request, january());
+        let writes = puts(&w, &wallet, &natural).len();
+        let sent = w.bob.dispatch().entries_from(&w.alice_id());
+        wallet.resume_payments().await.unwrap();
+        wallet.flush().await.unwrap();
+        let payments = wallet.payments().await.unwrap();
+        assert!(payments
+            .iter()
+            .all(|p| p.stage == paykit_sdk::Stage::Finished));
+        assert_eq!(puts(&w, &wallet, &natural).len(), writes);
+        assert_eq!(w.bob.dispatch().entries_from(&w.alice_id()), sent);
+        assert_eq!(w.rail.all_pay_calls().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn test_period_payments_another_proof_of_the_same_attempt_holds_its_outcome() {
+    // The period record holds a proof naming the pending payment's own attempt, with other
+    // evidence than the method gives once the payment completes. It is no other payment's:
+    // the outcome waits, held, and no second proof of one attempt is sent.
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let (request, _) = subscribed(&w, &mut shop, &mut wallet).await;
+    w.rail.next(Behaviour::Hang);
+    let attempt = by_user(&mut wallet, &request, january(), PayOptions::default())
+        .await
+        .unwrap()
+        .attempt_id();
+    let mut evidence = serde_json::Map::new();
+    evidence.insert("tx".into(), "other".into());
+    let body = PaymentProof {
+        attempt_id: attempt,
+        billing_period: Some(january()),
+        payment_endpoint_identifier: endpoint("btc-lightning-bolt11"),
+        payment_app_id: shop.app_id(),
+        list_version: None,
+        amount: None,
+        allowance_id: None,
+        label: None,
+        payment_reference: None,
+        proof: evidence,
+    };
+    let signed = w.sign_as(
+        &w.alice,
+        "wallet",
+        &w.bob,
+        "paykit.payment_proof",
+        vec![request.request_hash],
+        body.to_body(1).unwrap(),
+    );
+    let signed = StoredMessage::new(
+        w.alice_id(),
+        wallet.app().cert().signed(),
+        signed,
+        None,
+        &w.bob_id(),
+    )
+    .unwrap();
+    let mut record = period_record(&w, &wallet, &request, january())
+        .await
+        .unwrap();
+    record.msg_ids.push(signed.message().msg_id.clone());
+    record.proof = Some(signed);
+    write_payer_record(&mut wallet, &period_natural(&request, january()), &record).await;
+    let sent = w.bob.dispatch().entries_from(&w.alice_id());
+    w.rail.settle(&attempt, true);
+    let resumed = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(resumed.as_slice(), [PayOutcome::RecordHeld { .. }]),
+        "{resumed:?}"
+    );
+    wallet.flush().await.unwrap();
+    assert_eq!(w.bob.dispatch().entries_from(&w.alice_id()), sent);
 }
 
 #[tokio::test]
