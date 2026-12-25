@@ -710,7 +710,9 @@ impl StartAgain {
 
     /// Ask the Dispatch before another start is made, over one that wasn't finished or over the
     /// account the wallet's loss names: that start leaves behind whatever the Dispatch holds.
-    /// `error` where it serves the account past the loss.
+    /// `error` where it serves the account past the loss, or serves it at all with nothing lost:
+    /// a start the operator had the account back after, or one whose answer got lost, leaves
+    /// nothing to start again.
     ///
     /// A notice that isn't permanent is about data the operator may still bring back. It allows
     /// a start only for a generation that is given up already: one the loss covers or, with no
@@ -723,7 +725,11 @@ impl StartAgain {
         error: WalletError,
     ) -> Result<(), WalletError> {
         match self.ask(held, survey).await? {
-            Told::Serves((generation, _)) if past_the_loss(lost, survey, generation) => Err(error),
+            Told::Serves((generation, _))
+                if lost.is_none() || past_the_loss(lost, survey, generation) =>
+            {
+                Err(error)
+            }
             Told::Notice {
                 generation,
                 permanent: false,

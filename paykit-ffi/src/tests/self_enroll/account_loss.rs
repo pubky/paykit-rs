@@ -1206,7 +1206,8 @@ fn test_start_account_again_past_a_loss_no_copy_shows() {
 
 /// The Dispatch's operator started it empty, where the user's start stopped at its delivery, and
 /// then had the old data back. The account goes on where it was, with its messages and records:
-/// the next tap makes no other start, on the device that began that one or on a new phone.
+/// the next tap makes no other start, on the device that began that one or on a new phone, nor
+/// where an intermediary answers in the Dispatch's place.
 async fn an_account_that_came_back(world: &World) -> TestResult {
     let names = ["the device that began it", "new phone"];
     for (case, id) in names.into_iter().zip(identities(world, names).await?) {
@@ -1238,6 +1239,15 @@ async fn an_account_that_came_back(world: &World) -> TestResult {
         let begun = backup.open(id.key())?.identity_doc().generation();
         assert_eq!(begun, 2, "{case}");
         own.host = host;
+        if case != "new phone" {
+            world.refuse("PUT", "/identity", 404, "refused");
+            world.refuse("PUT", "/identity", 404, "refused");
+            let stopped = own.start(Some(&saved), ORIGIN, None).await;
+            let again = matches!(stopped, Err(WalletError::RetryLater { .. }));
+            assert!(again, "{case}: {stopped:?}");
+            assert_eq!(world.faults_left(), 0, "{case}");
+            assert_eq!(at_dispatch(world, &id).await?.hash(), held.hash(), "{case}");
+        }
 
         let phone = Installation::new(world, &id)?;
         let (here, saved) = match case {
