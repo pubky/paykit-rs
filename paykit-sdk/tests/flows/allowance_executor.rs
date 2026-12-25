@@ -3687,6 +3687,55 @@ async fn write_owner_failure(
 }
 
 #[tokio::test]
+async fn test_executor_keeps_a_failure_it_wrote_once_its_claim_shows_the_payment_made() {
+    // The method answers that a payment failed, and the answer to the write that records it,
+    // in the claim and in the ledger, is lost. Before the executor has read its ledger again,
+    // the payee's word shows that the payment was made, and the app writes the attempt `done`.
+    // The executor still takes its own ledger write, counts the payment as spent, and goes on
+    // paying (Paykit spec 8.3, `failed` releases).
+    use paykit_lib::allowances::EntryOutcome;
+    use pubky_dispatch_client::testing::Fault;
+
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    world.rail.set_history_payer(payer.identity());
+    let request = Box::pin(request_from(
+        &mut shop,
+        payer.identity(),
+        draft("9", world.clock.now_ms()),
+    ))
+    .await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    world.rail.next(paykit_sdk::rail::Behaviour::Fail);
+    world.alice.dispatch().fail_next(Fault::LoseAnswerAfter {
+        path: "/ops".into(),
+        after: 1,
+    });
+    let _ = Box::pin(payer.pay_under_allowance(&request, &key)).await;
+    let (reserved, _) = only_ledger(&payer).await;
+    let entry = &reserved.entries[0];
+    assert_eq!(entry.outcome, None);
+    Box::pin(settles(&mut payer, entry.obligation, entry.attempt_id)).await;
+
+    assert_eq!(
+        Box::pin(payer.reconcile_allowance(&key))
+            .await
+            .unwrap()
+            .expect("its own ledger write accounts")
+            .lifetime()
+            .as_str(),
+        "9"
+    );
+    Box::pin(payer.receive(None)).await.unwrap();
+    let (written, _) = only_ledger(&payer).await;
+    assert_eq!(written.entries[0].outcome, Some(EntryOutcome::Done));
+    let paid = Box::pin(pays_under(&world, &mut shop, &mut payer, &key, "1")).await;
+    assert!(
+        matches!(paid.outcome, Ok(paykit_sdk::PayOutcome::Paid { .. })),
+        "{paid:?}"
+    );
+}
+
+#[tokio::test]
 async fn test_executor_restores_applied_batch_after_predecessor_key_retirement() {
     use paykit_lib::allowances::EntryOutcome;
     use pubky_dispatch_client::testing::Fault;

@@ -873,13 +873,14 @@ impl AppliedRecord {
         ))
     }
 
-    pub(super) fn applied_outcome(
-        &self,
-        app: &App,
-        kept: &KeptOp,
-        entry: &LedgerEntry,
-        read: &pubky_dispatch_client::app::ClaimRead,
-    ) -> Option<()> {
+    /// Whether `kept` is the outcome of `entry` this ledger's own batch wrote on its claim.
+    /// The batch's proof establishes both together: what the claim shows since then changes
+    /// neither ([`still_as_written`]).
+    pub(super) fn applied_outcome(&self, app: &App, kept: &KeptOp, entry: &LedgerEntry) -> bool {
+        self.outcome_in_batch(app, kept, entry).is_some()
+    }
+
+    fn outcome_in_batch(&self, app: &App, kept: &KeptOp, entry: &LedgerEntry) -> Option<()> {
         let applied = AppliedOperation::outcome(
             app,
             kept,
@@ -890,26 +891,39 @@ impl AppliedRecord {
         )?;
         let b = applied.op.body();
         let writer = self.op.body().app_id?;
-        let attempt = read.view.attempt(&entry.attempt_id.to_bytes())?;
-        let matches = matches!(
-            (entry.outcome?, attempt.outcome),
-            (EntryOutcome::Done, Outcome::Done) | (EntryOutcome::Failed, Outcome::Failed)
-        );
-        (matches
-            && read.view.claim_key == entry.obligation
-            && !read.view.divergent
-            && !read.view.rebuilt
-            && !attempt.duplicate
-            && !attempt.possibly_duplicate
-            && attempt.owner == writer
-            && attempt.resolved_by == Some(writer)
-            && b.app_id == Some(writer)
+        (b.app_id == Some(writer)
             && b.batch == self.op.body().batch
             && applied.proof.envelope().server_time == self.at_ms
             && self.revision.seq != applied.proof.envelope().seq
             && self.revision.seq.abs_diff(applied.proof.envelope().seq) < b.batch.count)
             .then_some(())
     }
+}
+
+/// Whether the claim `read` shows the attempt of `entry` as the outcome `writer` wrote with
+/// the entry left it. It may show more since, as a `done` written over a failure: then the
+/// entry alone doesn't say what is spent (Paykit spec 8.3, `failed` releases).
+pub(super) fn still_as_written(
+    entry: &LedgerEntry,
+    read: &pubky_dispatch_client::app::ClaimRead,
+    writer: [u8; 16],
+) -> bool {
+    read.view.claim_key == entry.obligation
+        && !read.view.divergent
+        && !read.view.rebuilt
+        && read
+            .view
+            .attempt(&entry.attempt_id.to_bytes())
+            .is_some_and(|attempt| {
+                matches!(
+                    (entry.outcome, attempt.outcome),
+                    (Some(EntryOutcome::Done), Outcome::Done)
+                        | (Some(EntryOutcome::Failed), Outcome::Failed)
+                ) && !attempt.duplicate
+                    && !attempt.possibly_duplicate
+                    && attempt.owner == writer
+                    && attempt.resolved_by == Some(writer)
+            })
 }
 
 #[cfg(test)]
