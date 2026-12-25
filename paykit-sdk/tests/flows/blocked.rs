@@ -3064,6 +3064,20 @@ async fn test_blocked_request_queued_before_the_list_showed_the_block_is_held() 
     }
 }
 
+/// An old copy of the deny list that shows no block is read again with the request, which so
+/// reaches alice in the same call.
+#[tokio::test]
+async fn test_blocked_request_over_an_old_copy_goes_with_its_read() {
+    let w = World::new();
+    let _wallet = w.wallet("wallet").await;
+    let mut seller_wallet = contacts_seller_wallet(&w, crate::common::store()).await;
+    w.clock.advance_ms(paykit_sdk::LISTS_REFRESH_MS);
+    let asked = draft("1", w.clock.now_ms());
+    let sent = seller_wallet.send_request(w.alice_id(), asked).await;
+    let told = sent.unwrap().delivery;
+    assert!(matches!(told, MessageDelivery::Accepted { .. }), "{told:?}");
+}
+
 /// An old copy of the deny list that shows alice blocked is read again before a request to her,
 /// and refuses it while that read fails: nothing is recorded.
 #[tokio::test]
