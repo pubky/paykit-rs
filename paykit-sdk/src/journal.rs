@@ -1845,6 +1845,19 @@ impl JournalEntry {
         )
     }
 
+    /// Whether the payment is over with nothing left to ask or take, read through the method's
+    /// word: abandoned, or finished with the method's proof and not asked about
+    /// ([`JournalEntry::ask_method`], [`JournalEntry::failed_by_method`]).
+    pub(crate) fn settled(&self) -> bool {
+        match self.stage {
+            Stage::Abandoned => true,
+            Stage::Finished => {
+                self.rail_proof.is_some() && !self.ask_method && !self.failed_by_method
+            }
+            _ => false,
+        }
+    }
+
     /// Whether this entry alone shows its obligation paid, whatever the claim shows (Paykit spec
     /// 7.1, No new attempt once paid; 7.2, "What a restore loses"): the user said that a
     /// restored handoff no claim shows was paid, or the entry holds the method's proof. Its

@@ -788,7 +788,7 @@ fn test_swap_payment_held_before_its_handoff_is_not_called_funded() {
 async fn hold(world: &World, wallet: &NativeWallet, epoch: u8) -> TestResult {
     let kept = |key: &str, data: Value| LocalWrite::Put {
         key: key.into(),
-        value: json!({ "v": 9, "d": data }).to_string().into_bytes(),
+        value: json!({ "v": 10, "d": data }).to_string().into_bytes(),
     };
     let writes = [
         kept("he", json!(b64(&[epoch; 16]))),
