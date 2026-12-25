@@ -11,18 +11,18 @@ totals
   requests: 5
   requests by callee: own-dispatch 0, peer-dispatch 1, own-homeserver 0, peer-homeserver 4
   requests still open at the end: 0
-  virtual time: 320 ms
-  rounds: 4
+  virtual time: 160 ms
+  rounds: 2
   wire bytes: up 0, down 5801
-  store calls: get 22, scan 0, commit 6, commit_if 0, acquire 0
-  store bytes: read 4047, scanned 0, written 7101
+  store calls: get 28, scan 0, commit 6, commit_if 0, acquire 0
+  store bytes: read 7539, scanned 0, written 7101
   timers armed: 2000 ms (not fired)
   rail calls: none
 
 marks
   start: 0 ms, rounds 0, requests 0
-  user_sees_result: 320 ms, rounds 4, requests 5
-  background_done: 320 ms, rounds 4, requests 5
+  user_sees_result: 160 ms, rounds 2, requests 5
+  background_done: 160 ms, rounds 2, requests 5
 
 store bytes scanned by key family
   none
@@ -33,7 +33,7 @@ calls in order
   80 ms | timer 2000 ms armed
   round 2, 80 ms | wallet -> peer-dispatch GET /v1/{seller}/identity [get_identity] -> 200, up 0, down 1067
   round 2, 80 ms | wallet -> peer-homeserver GET /{seller}/pub/pubky-dispatch/v1/apps/{seller/shop}.json -> found, up 0, down 1912
-  round 3, 160 ms | wallet -> peer-homeserver GET /{seller}/pub/pubky-dispatch/v1/apps/{seller/stall}.json -> found, up 0, down 1768
-  round 4, 240 ms | wallet -> peer-homeserver GET /{seller}/pub/pubky-dispatch/v1/apps/{seller/till}.json -> missing, up 0, down 0
-  320 ms | mark user_sees_result
-  320 ms | mark background_done
+  round 2, 80 ms | wallet -> peer-homeserver GET /{seller}/pub/pubky-dispatch/v1/apps/{seller/stall}.json -> found, up 0, down 1768
+  round 2, 80 ms | wallet -> peer-homeserver GET /{seller}/pub/pubky-dispatch/v1/apps/{seller/till}.json -> missing, up 0, down 0
+  160 ms | mark user_sees_result
+  160 ms | mark background_done

@@ -3129,12 +3129,13 @@ fn test_swap_flush_returns_its_first_error() {
         // Two providers are looked up already, so the flush sends to both in one turn.
         for provider in &providers[..2] {
             let provider = world.identity(provider)?.public();
+            let lookup = wallet.with_wallet(move |app| {
+                Box::pin(async move { Ok(app.app_mut().recipient_lookup(&provider).await?) })
+            });
+            let copy = lookup.await?.expect("never looked up").ask().await;
             let turn = wallet.with_wallet(move |app| {
                 Box::pin(async move {
-                    let app = app.app_mut();
-                    let lookup = app.recipient_lookup(&provider).await?;
-                    let copy = lookup.expect("never looked up").ask().await;
-                    let _held = app.take_recipient(copy).await?;
+                    let _held = app.app_mut().take_recipient(copy).await?;
                     Ok(())
                 })
             });

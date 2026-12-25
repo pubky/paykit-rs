@@ -53,6 +53,7 @@ mod other_app_failed;
 mod outcome_record;
 mod own_record;
 mod paid_after_failure;
+mod payee_turns;
 mod payment_time;
 mod period_credit;
 mod period_destination;

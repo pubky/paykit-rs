@@ -19,7 +19,7 @@ use paykit_lib::{
 use paykit_lib::{Label, PaymentReference};
 use paykit_sdk::rail::FakeRail;
 use paykit_sdk::{AppScopes, Paykit, PaykitConfig, RequestDraft, RequestRef, RequestedScopes};
-use pubky_dispatch_client::app::RecordTarget;
+use pubky_dispatch_client::app::{PeerIdentity, RecordTarget};
 use pubky_dispatch_client::clock::{Clock, TestClock};
 use pubky_dispatch_client::store::{MemoryStore, StateStore};
 use pubky_dispatch_client::testing::{
@@ -442,15 +442,15 @@ pub struct World {
     pub competing: std::sync::Mutex<std::collections::BTreeMap<[u8; 32], Vec<u8>>>,
 }
 
-/// The host's timer in the tests: its sleep moves the test clock on and resolves at once.
+/// The host's timer in the tests: its sleep moves the test clock on and resolves once polled.
 pub struct TestTimer {
     pub clock: Arc<TestClock>,
 }
 
 impl paykit_sdk::Timer for TestTimer {
     fn sleep(&self, ms: u64) -> pubky_dispatch_client::transport::BoxFuture<'static, ()> {
-        self.clock.advance_ms(ms);
-        Box::pin(async {})
+        let clock = Arc::clone(&self.clock);
+        Box::pin(async move { clock.advance_ms(ms) })
     }
 }
 
@@ -1268,6 +1268,18 @@ pub fn recorded_settlement(
     let id = paykit_sdk::rail::fake_settlement_id(&proof.proof).unwrap();
     let id = paykit_lib::SettlementId::new(id).unwrap();
     Some(paykit_lib::records::RecordedSettlement::Named(id))
+}
+
+/// The copy of `peer`'s `identity.json` once its Homeserver was read if a read is due, or
+/// with `refresh`; its Dispatch isn't asked.
+pub async fn homeserver_copy(app: &mut Paykit, peer: &[u8; 32], refresh: bool) -> PeerIdentity {
+    let app = app.app_mut();
+    let mut lookup = app.begin_identity_lookup(peer, refresh).await.unwrap();
+    if lookup.identity.is_none() {
+        let answer = lookup.ask.unwrap().ask().await;
+        lookup = app.continue_identity_lookup(answer).await.unwrap();
+    }
+    lookup.identity.unwrap()
 }
 
 /// Bob sends alice a request from `shop`; alice's `wallets` receive it. Returns the request.

@@ -27,9 +27,11 @@
 //! A removed app's destinations are ignored, even if its messages or its record are still
 //! held (Paykit spec 4).
 //!
-//! The payee's Dispatch is asked beside the Homeserver's reads, and waited on for at most
-//! [`IDENTITY_GRACE_MS`] after them, on the host's [`crate::Timer`]; a lookup still running
-//! is kept, and its answer taken at the next check before money moves (Paykit spec 4, 14).
+//! The payee's Dispatch is asked beside the reads of the app records. A user's call waits
+//! for it at most [`IDENTITY_GRACE_MS`], counted from the request, on the host's
+//! [`crate::Timer`], and an automatic payment until it answers; a lookup still running is
+//! kept, and its answer taken at the next check before money moves (Paykit spec 4, 14).
+//! How the payee's servers are asked, also while the wallet is free, is `crate::payees`'s.
 //!
 //! A request's or a Private Payment List's endpoint is a verified message's: it needs a copy
 //! of the payee's `identity.json` read in the last 10 minutes, from its Homeserver or its
@@ -46,11 +48,6 @@
 //!
 //! [`PeerIdentity::may_act`]: pubky_dispatch_client::app::PeerIdentity::may_act
 
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::{Mutex, PoisonError};
-use std::task::{Context, Poll};
-
 use paykit_lib::app_record::PaykitMember;
 use paykit_lib::bodies::RequestDestination;
 use paykit_lib::kinds::check_sender_scopes;
@@ -58,15 +55,15 @@ use paykit_lib::records::{DestinationSource, StoredMessage};
 use paykit_lib::scopes::{acts_as_payee, holds, PaykitScope};
 use paykit_lib::Body;
 use pubky_dispatch_client::app::{
-    DispatchAnswer, DispatchCopy, Initiator, MayAct, PeerIdentity, UserConfirmed, DOC_CACHE_MS,
+    DispatchCopy, Initiator, MayAct, PeerIdentity, UserConfirmed, DOC_CACHE_MS,
 };
-use pubky_dispatch_client::transport::BoxFuture;
 use pubky_dispatch_core::records::{AppCert, AppRecord, IdentityDoc, Standing};
 use serde::{Deserialize, Serialize};
 
 use crate::app_records::PublicAppFailureReason;
 use crate::error::{Refusal, Result};
 use crate::journal::{Destination, JournalEntry};
+use crate::payees::{Asked, Payee, Records, Wanted};
 use crate::paykit::Paykit;
 
 /// How long a payment waits for the payee's Dispatch to answer a lookup that is still running
@@ -156,10 +153,46 @@ fn confirms(confirmed: Option<Confirmation>, identity: &PeerIdentity) -> bool {
     confirmed.is_some_and(|confirmed| confirmed.covers(identity))
 }
 
-/// The payee's copy of `identity.json` may still be acted on now, on the clock (Paykit
+/// Whether a payee's copy of `identity.json` may be acted on ([`judge_copy`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Judged {
+    Usable,
+    /// Only on the user's confirmation, which `by` hasn't given for this copy.
+    Unconfirmed,
+    LookUpAgain,
+}
+
+/// The payee's copy of `identity.json` may be acted on now, on the clock (Paykit
 /// spec 4, 7.2; Dispatch spec 4.3): read in the last 10 minutes, for a destination a
 /// verified message carries; for a public endpoint, as the Dispatch's rules let `by`
 /// act, `confirmed` standing for the user's confirmation when it covers that copy.
+fn judge_copy(
+    now: u64,
+    identity: &PeerIdentity,
+    need: Need,
+    by: Initiator,
+    confirmed: Option<Confirmation>,
+) -> Judged {
+    let usable = match need {
+        Need::FreshCopy => identity
+            .read_at_ms
+            .and_then(|at| now.checked_sub(at))
+            .is_some_and(|age| age < DOC_CACHE_MS),
+        Need::DispatchCopy => match public_action(identity, now, by) {
+            MayAct::Now => true,
+            MayAct::IfUserConfirms if confirms(confirmed, identity) => true,
+            MayAct::IfUserConfirms => return Judged::Unconfirmed,
+            _ => false,
+        },
+    };
+    if usable {
+        Judged::Usable
+    } else {
+        Judged::LookUpAgain
+    }
+}
+
+/// The payee's copy may still be acted on now ([`judge_copy`]).
 pub(crate) fn payee_copy_usable(
     now: u64,
     identity: &PeerIdentity,
@@ -167,23 +200,13 @@ pub(crate) fn payee_copy_usable(
     by: Initiator,
     confirmed: Option<Confirmation>,
 ) -> bool {
-    match need {
-        Need::FreshCopy => identity
-            .read_at_ms
-            .and_then(|at| now.checked_sub(at))
-            .is_some_and(|age| age < DOC_CACHE_MS),
-        Need::DispatchCopy => match public_action(identity, now, by) {
-            MayAct::Now => true,
-            MayAct::IfUserConfirms => confirms(confirmed, identity),
-            _ => false,
-        },
-    }
+    judge_copy(now, identity, need, by, confirmed) == Judged::Usable
 }
 
 impl Paykit {
     /// The payee's `identity.json` for acting on its destinations (Paykit spec 4, 7.2; Dispatch
     /// spec 4.3, "The Dispatch's copy"), as [`Paykit::payee_identity_with`] takes it, with no
-    /// other reads beside the Dispatch's lookup.
+    /// app records.
     pub(crate) async fn payee_identity(
         &mut self,
         payee: &[u8; 32],
@@ -191,145 +214,70 @@ impl Paykit {
         by: Initiator,
         confirmed: Option<Confirmation>,
     ) -> Result<std::result::Result<PeerIdentity, Refusal>> {
-        let (identity, _) = self
-            .payee_identity_with::<()>(payee, need, by, confirmed, |_| None)
-            .await?;
-        Ok(identity)
+        let wanted = Wanted {
+            payee: *payee,
+            need,
+            by,
+            records: Records::None,
+        };
+        let found = self.payee_identity_with(wanted, confirmed).await?;
+        Ok(found.map(|(identity, _)| identity))
     }
 
     /// The payee's `identity.json` for acting on its destinations (Paykit spec 4, 7.2; Dispatch
     /// spec 4.3, "The Dispatch's copy"): the copy held while it and its last Dispatch lookup are
     /// fresh, else the Homeserver's copy and then the payee's Dispatch's, through the client's
-    /// version floor and equivocation check.
+    /// version floor and equivocation check; and the app records wanted, read under it.
     ///
-    /// The Dispatch's lookup runs beside `reads`, the Homeserver reads started from this copy.
     /// For a public endpoint a user may confirm the exact Homeserver observation after the
     /// lookup fails or the grace period on the host timer passes. An automatic payment waits
-    /// for an answer. An outstanding lookup stays with this payee for the next check
-    /// before money moves (Paykit spec 4, 14; Dispatch spec 4.3, "No added latency").
-    /// `Err` inside holds the refusal; the reads' result comes with it.
-    pub(crate) async fn payee_identity_with<R: Send + 'static>(
+    /// for an answer, and looks up once more after a failure. An outstanding lookup stays with
+    /// this payee for the next check before money moves (Paykit spec 4, 14; Dispatch spec 4.3,
+    /// "No added latency"). `Err` inside holds the refusal.
+    pub(crate) async fn payee_identity_with(
         &mut self,
-        payee: &[u8; 32],
-        need: Need,
-        by: Initiator,
+        wanted: Wanted,
         confirmed: Option<Confirmation>,
-        reads: impl FnOnce(&PeerIdentity) -> Option<BoxFuture<'static, R>>,
-    ) -> Result<(std::result::Result<PeerIdentity, Refusal>, Option<R>)> {
-        let mut reads = Some(reads);
-        let mut read: Option<R> = None;
-        let mut refresh = false;
+    ) -> Result<std::result::Result<Payee, Refusal>> {
+        let mut asked = self.take_asked(&wanted.payee);
+        let found = self.payee_identity_on(&wanted, confirmed, &mut asked).await;
+        self.keep_asked(&wanted.payee, asked);
+        found
+    }
+
+    /// [`Paykit::payee_identity_with`], on from what the call `asked` for so far.
+    pub(crate) async fn payee_identity_on(
+        &mut self,
+        wanted: &Wanted,
+        confirmed: Option<Confirmation>,
+        asked: &mut Asked,
+    ) -> Result<std::result::Result<Payee, Refusal>> {
         loop {
-            // A lookup still running from an earlier check goes on: its copy and its answer,
-            // while the copy is fresh.
-            // Apply an answer already received, including one for a copy whose
-            // time window has since expired. Its signed document still sets the floor.
-            if let Err(refusal) = self.take_kept_lookup(payee).await? {
-                return Ok((Err(refusal), read));
-            }
-            let kept = self.lookups.remove(payee).filter(|kept| {
-                public_read_window(&kept.identity)
-                    .is_some_and(|window| window.contains(&self.now()))
+            let found = match self.look_up(wanted, asked).await? {
+                Ok(found) => found,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            let judged = found.as_ref().map(|(identity, _)| {
+                judge_copy(self.now(), identity, wanted.need, wanted.by, confirmed)
             });
-            let (identity, dispatch) = match kept {
-                Some(kept) => (kept.identity, Some(kept.dispatch)),
-                None => match self.app.begin_identity_lookup(payee, refresh).await {
-                    Ok(lookup) => (lookup.identity, lookup.dispatch.map(PendingLookup::new)),
-                    Err(error) => {
-                        let why = format!(
-                            "Dispatch spec 4.3: the payee's identity.json can't be read now: {error}"
-                        );
-                        crate::pay::unless_local_stop(error)?;
-                        return Ok((Err(Refusal::IdentityUnavailable(why)), read));
-                    }
-                },
-            };
-            let started = reads.take().and_then(|start| start(&identity));
-            let identity = match dispatch {
-                None => {
-                    if let Some(started) = started {
-                        read = Some(started.await);
-                    }
-                    identity
-                }
-                Some(dispatch) => {
-                    // A destination a verified message carries doesn't wait on the dispatch:
-                    // its answer is taken only if it is there already.
-                    let sleep: BoxFuture<'static, ()> = match (need, by) {
-                        (Need::DispatchCopy, Initiator::Automatic) => {
-                            Box::pin(std::future::pending())
-                        }
-                        (Need::DispatchCopy, _) => self.timer.sleep(IDENTITY_GRACE_MS),
-                        (Need::FreshCopy, _) => Box::pin(async {}),
-                    };
-                    let (lookup, done) = race(dispatch, started, sleep).await;
-                    if done.is_some() {
-                        read = done;
-                    }
-                    match lookup {
-                        Lookup::Answered(answer) => {
-                            match self.app.finish_identity_lookup(answer).await {
-                                Ok(identity) => identity,
-                                Err(error) => {
-                                    let refusal = not_taken(&error);
-                                    crate::pay::unless_local_stop(error)?;
-                                    return Ok((Err(refusal), read));
-                                }
-                            }
-                        }
-                        Lookup::Running(dispatch) => {
-                            self.lookups.insert(
-                                *payee,
-                                KeptLookup {
-                                    identity: identity.clone(),
-                                    dispatch,
-                                },
-                            );
-                            identity
-                        }
-                    }
-                }
-            };
-            if need == Need::FreshCopy {
-                // A copy read in the last 10 minutes, from the Homeserver or the Dispatch, is
-                // the one acted on (Paykit spec 7.2); the Dispatch's confirmation isn't needed.
-                if payee_copy_usable(self.now(), &identity, need, by, confirmed) {
-                    return Ok((Ok(identity), read));
-                }
-                if !refresh {
-                    refresh = true;
-                    continue;
-                }
-                return Ok((
-                    Err(Refusal::IdentityUnavailable(
-                        "Paykit spec 7.2: no copy of the payee's identity.json read in the last \
-                         10 minutes"
-                            .into(),
-                    )),
-                    read,
-                ));
-            }
-            match public_action(&identity, self.now(), by) {
-                MayAct::Now => return Ok((Ok(identity), read)),
-                MayAct::IfUserConfirms if confirms(confirmed, &identity) => {
-                    return Ok((Ok(identity), read))
-                }
-                MayAct::IfUserConfirms => return Ok((Err(Refusal::IdentityUnconfirmed), read)),
-                MayAct::No | MayAct::LookUpAgain | MayAct::WaitForLookup | MayAct::WaitUntil(_)
-                    if !refresh =>
-                {
-                    refresh = true;
-                }
+            match (found, judged) {
+                (Some(found), Some(Judged::Usable)) => return Ok(Ok(found)),
+                (_, Some(Judged::Unconfirmed)) => return Ok(Err(Refusal::IdentityUnconfirmed)),
+                _ if asked.repeat(wanted.by) => {}
                 _ => {
-                    return Ok((
-                        Err(Refusal::IdentityUnavailable(
+                    let why = match wanted.need {
+                        // The Dispatch's confirmation isn't needed (Paykit spec 7.2).
+                        Need::FreshCopy => {
+                            "Paykit spec 7.2: no copy of the payee's identity.json read in the \
+                             last 10 minutes"
+                        }
+                        Need::DispatchCopy => {
                             "Dispatch spec 4.3: no fresh copy of the payee's identity.json that \
                              its dispatch confirmed; an automatic payment never acts on the \
                              Homeserver's copy alone"
-                                .into(),
-                        )),
-                        read,
-                    ))
+                        }
+                    };
+                    return Ok(Err(Refusal::IdentityUnavailable(why.into())));
                 }
             }
         }
@@ -506,62 +454,6 @@ impl Paykit {
             .map(|()| identity))
     }
 
-    /// The payee's Dispatch lookup kept from an earlier check, taken if its answer has come,
-    /// without waiting for one that hasn't (Paykit spec 4): the copy it gives, or `None`
-    /// when none was kept or it still runs, kept again. `Err` inside: the client refused
-    /// the answer, and nothing is paid on it.
-    pub(crate) async fn take_kept_lookup(
-        &mut self,
-        payee: &[u8; 32],
-    ) -> Result<std::result::Result<Option<PeerIdentity>, Refusal>> {
-        let Some(kept) = self.lookups.remove(payee) else {
-            return Ok(Ok(None));
-        };
-        match race::<()>(kept.dispatch, None, Box::pin(async {})).await {
-            (Lookup::Answered(answer), _) => match self.app.finish_identity_lookup(answer).await {
-                Ok(identity) => Ok(Ok(Some(identity))),
-                // An answer the client refuses to take is no answer to ignore: it may show
-                // the payee's identity.json equivocating, and then nothing is paid to it
-                // (Dispatch wire 3.3). It refuses as it does anywhere else.
-                Err(error) => {
-                    let refusal = not_taken(&error);
-                    crate::pay::unless_local_stop(error)?;
-                    Ok(Err(refusal))
-                }
-            },
-            (Lookup::Running(dispatch), _) => {
-                self.lookups.insert(
-                    *payee,
-                    KeptLookup {
-                        identity: kept.identity,
-                        dispatch,
-                    },
-                );
-                Ok(Ok(None))
-            }
-        }
-    }
-
-    /// Inspect an arrived Dispatch answer without waiting or taking it. The owner still
-    /// finishes that exact answer through the client before acting on it (Paykit spec 7.2).
-    pub(crate) fn inspect_ready_lookup<T>(
-        &mut self,
-        payee: &[u8; 32],
-        inspect: impl FnOnce(&DispatchAnswer) -> T,
-    ) -> Option<T> {
-        use std::task::Waker;
-        let kept = self.lookups.get_mut(payee)?;
-        let mut cx = Context::from_waker(Waker::noop());
-        match Pin::new(&mut kept.dispatch).poll(&mut cx) {
-            Poll::Ready(answer) => {
-                let result = inspect(&answer);
-                kept.dispatch = PendingLookup::new(std::future::ready(answer));
-                Some(result)
-            }
-            Poll::Pending => None,
-        }
-    }
-
     /// The checks of a destination that need no network, on the clock now and the payee's
     /// `identity.json` taken (Paykit spec 4, 5, 7.2): the carrier carries it and hasn't
     /// expired, nor passed the payment's `limits`, and its app is current. Run again after
@@ -600,7 +492,7 @@ impl Paykit {
 /// version, equivocation (Dispatch wire 3.3), for which the client also raises
 /// `AppEvent::PeerEquivocation` for the host to alert the user, and refuses every later
 /// lookup of that identity.
-fn not_taken(error: &pubky_dispatch_client::app::AppError) -> Refusal {
+pub(crate) fn not_taken(error: &pubky_dispatch_client::app::AppError) -> Refusal {
     Refusal::IdentityUnavailable(format!(
         "Dispatch spec 4.3: the payee's identity.json can't be taken: {error}"
     ))
@@ -624,90 +516,6 @@ impl Need {
             Carrier::Message(_) => Self::FreshCopy,
             Carrier::Record(_) => Self::DispatchCopy,
         }
-    }
-}
-
-/// A payee's Dispatch lookup still running after its grace, with the copy it began from. An
-/// answer the payment fence saw come is kept in it, as a lookup that answers at once.
-pub(crate) struct KeptLookup {
-    pub(crate) identity: PeerIdentity,
-    pub(crate) dispatch: PendingLookup,
-}
-
-/// A Dispatch lookup's answer to come.
-///
-/// The boxed future is `Send` but not `Sync`, and [`Paykit`] keeps it, so it sits in a
-/// `Mutex`: `Paykit` is then `Sync`, and the future of a call awaiting a `&self` method is
-/// `Send`, for a host to spawn on a multi-threaded runtime. The `Mutex` is never locked: the
-/// future is polled only through `&mut`.
-pub(crate) struct PendingLookup(Mutex<BoxFuture<'static, DispatchAnswer>>);
-
-impl PendingLookup {
-    fn new(future: impl Future<Output = DispatchAnswer> + Send + 'static) -> Self {
-        Self(Mutex::new(Box::pin(future)))
-    }
-}
-
-impl Future for PendingLookup {
-    type Output = DispatchAnswer;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<DispatchAnswer> {
-        // Never locked, so never poisoned; a poisoned `Mutex` would still hold the future.
-        let future = self
-            .get_mut()
-            .0
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner);
-        future.as_mut().poll(cx)
-    }
-}
-
-/// Where a Dispatch lookup stands after [`race`].
-enum Lookup {
-    Answered(DispatchAnswer),
-    Running(PendingLookup),
-}
-
-/// Run the Dispatch's lookup beside `reads` until they finish, then wait on it at most until
-/// `grace` resolves (Dispatch spec 4.3, "No added latency"). Both are polled in turn on the
-/// caller's task: nothing is spawned, and a lookup not answered is handed back to be kept.
-async fn race<R>(
-    mut dispatch: PendingLookup,
-    reads: Option<BoxFuture<'static, R>>,
-    mut grace: BoxFuture<'static, ()>,
-) -> (Lookup, Option<R>) {
-    let mut answer = None;
-    let mut done = None;
-    if let Some(mut reads) = reads {
-        std::future::poll_fn(|cx| {
-            if answer.is_none() {
-                if let Poll::Ready(a) = Pin::new(&mut dispatch).poll(cx) {
-                    answer = Some(a);
-                }
-            }
-            match reads.as_mut().poll(cx) {
-                Poll::Ready(value) => {
-                    done = Some(value);
-                    Poll::Ready(())
-                }
-                Poll::Pending => Poll::Pending,
-            }
-        })
-        .await;
-    }
-    if let Some(answer) = answer {
-        return (Lookup::Answered(answer), done);
-    }
-    let answered = std::future::poll_fn(|cx| {
-        if let Poll::Ready(a) = Pin::new(&mut dispatch).poll(cx) {
-            return Poll::Ready(Some(a));
-        }
-        grace.as_mut().poll(cx).map(|()| None)
-    })
-    .await;
-    match answered {
-        Some(answer) => (Lookup::Answered(answer), done),
-        None => (Lookup::Running(dispatch), done),
     }
 }
 

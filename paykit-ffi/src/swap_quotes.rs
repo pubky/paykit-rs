@@ -12,8 +12,8 @@ use crate::swap::{other_identity, reconciling, refuse_blocked, runs_swap};
 use crate::{NativeWallet, WalletError};
 use paykit_sdk::{Paykit, PaykitError, Refusal as PaykitRefusal, IDENTITY_GRACE_MS};
 use pubky_dispatch_client::app::{
-    AppError, DispatchAnswer, DispatchCopy, DispatchLookup, HomeserverCopy, HomeserverReader,
-    IdentityLookup, Initiator, MayAct, PeerIdentity, Refusal as AppRefusal,
+    AppError, DispatchCopy, HomeserverCopy, HomeserverReader, IdentityLookup, Initiator, MayAct,
+    PeerAnswer, PeerAsk, PeerIdentity, Refusal as AppRefusal,
 };
 use pubky_dispatch_client::approval::InboxHttp;
 use pubky_dispatch_client::clock::Clock;
@@ -348,10 +348,10 @@ fn identity_refused(error: AppError) -> WalletError {
 }
 
 /// Run the Dispatch's half of a lookup, if there is one, until the set is dropped.
-fn beside(dispatch: Option<DispatchLookup>) -> JoinSet<DispatchAnswer> {
+fn beside(dispatch: Option<PeerAsk>) -> JoinSet<PeerAnswer> {
     let mut running = JoinSet::new();
     if let Some(dispatch) = dispatch {
-        running.spawn(dispatch);
+        running.spawn(dispatch.ask());
     }
     running
 }
@@ -438,14 +438,14 @@ struct Asked {
 }
 
 impl NativeWallet {
-    /// The first half of a lookup of the provider's `identity.json`, with what the rest of it
-    /// reads by: the copy held while it is under 10 minutes old, unless `refresh`, or the
-    /// Homeserver's, with the Dispatch's half to run beside the wallet's worker.
+    /// The first half of a lookup of the provider's `identity.json`: the copy held while it is
+    /// under 10 minutes old, unless `refresh`, or the Homeserver's, read beside the wallet's
+    /// worker. With it the Dispatch's half, which runs there too, and what the rest reads by.
     async fn begin_lookup(
         &self,
         provider: [u8; 32],
         refresh: bool,
-    ) -> Result<(IdentityLookup, Reads), WalletError> {
+    ) -> Result<(PeerIdentity, JoinSet<PeerAnswer>, Reads), WalletError> {
         let (lookup, reads) = self
             .with_wallet(move |app| {
                 Box::pin(async move {
@@ -461,7 +461,16 @@ impl NativeWallet {
                 })
             })
             .await?;
-        Ok((lookup.map_err(identity_refused)?, reads))
+        let mut lookup = lookup.map_err(identity_refused)?;
+        loop {
+            match (lookup.identity, lookup.ask) {
+                (Some(identity), dispatch) => return Ok((identity, beside(dispatch), reads)),
+                (None, Some(homeserver)) => {
+                    lookup = self.take_answer(homeserver.ask().await).await?;
+                }
+                (None, None) => return Err(unanswered()),
+            }
+        }
     }
 
     /// Take the Dispatch's half of a lookup, which `dispatch` runs, or `identity` as it is
@@ -470,7 +479,7 @@ impl NativeWallet {
     async fn end_lookup(
         self: &Arc<Self>,
         identity: PeerIdentity,
-        mut dispatch: JoinSet<DispatchAnswer>,
+        mut dispatch: JoinSet<PeerAnswer>,
     ) -> Result<PeerIdentity, WalletError> {
         let grace = Duration::from_millis(IDENTITY_GRACE_MS);
         let answer = match tokio::time::timeout(grace, dispatch.join_next()).await {
@@ -488,14 +497,15 @@ impl NativeWallet {
                 return Ok(identity);
             }
         };
-        self.take_answer(answer).await
+        let lookup = self.take_answer(answer).await?;
+        lookup.identity.ok_or_else(unanswered)
     }
 
-    async fn take_answer(&self, answer: DispatchAnswer) -> Result<PeerIdentity, WalletError> {
+    async fn take_answer(&self, answer: PeerAnswer) -> Result<IdentityLookup, WalletError> {
         self.with_wallet(move |app| {
             Box::pin(async move {
-                let identity = app.app_mut().finish_identity_lookup(answer).await;
-                identity.map_err(identity_refused)
+                let lookup = app.app_mut().continue_identity_lookup(answer).await;
+                lookup.map_err(identity_refused)
             })
         })
         .await
@@ -533,14 +543,14 @@ impl NativeWallet {
         client: &RelayClient,
         refresh: bool,
     ) -> Result<Found, WalletError> {
-        let (lookup, Reads { homeserver, clock }) = self.begin_lookup(provider, refresh).await?;
-        let dispatch = beside(lookup.dispatch);
+        let (identity, dispatch, Reads { homeserver, clock }) =
+            self.begin_lookup(provider, refresh).await?;
         let mut read = HashMap::new();
-        for listed in &lookup.identity.doc.body().apps {
+        for listed in &identity.doc.body().apps {
             let path = app_record_path(&listed.app_id);
             read.insert(listed.app_id, homeserver.get(provider, path).await);
         }
-        let identity = self.end_lookup(lookup.identity, dispatch).await?;
+        let identity = self.end_lookup(identity, dispatch).await?;
         // The Dispatch's copy may be newer, and list another app.
         for listed in &identity.doc.body().apps {
             if let Entry::Vacant(entry) = read.entry(listed.app_id) {
@@ -724,9 +734,8 @@ impl NativeWallet {
         provider: [u8; 32],
         refresh: bool,
     ) -> Result<PeerIdentity, WalletError> {
-        let (lookup, _) = self.begin_lookup(provider, refresh).await?;
-        self.end_lookup(lookup.identity, beside(lookup.dispatch))
-            .await
+        let (identity, dispatch, _) = self.begin_lookup(provider, refresh).await?;
+        self.end_lookup(identity, dispatch).await
     }
 
     /// Refuse a quote request the wallet couldn't commit on, and name the provider's identity.
@@ -781,11 +790,9 @@ impl NativeWallet {
     /// side.
     ///
     /// Several providers can be asked at once: the wallet takes other calls while it waits for a
-    /// provider's quote, its app records and its Dispatch. Only the read of a provider's
-    /// `identity.json` from its Homeserver holds them up, at most once in 10 minutes unless a
-    /// check fails. An app of the provider has 30 seconds to answer, then the next one that offers
-    /// the swap is asked. A caller that stops waiting ends the request, though the provider may
-    /// have got it.
+    /// provider's quote, its Homeserver and its Dispatch. An app of the provider has 30 seconds to
+    /// answer, then the next one that offers the swap is asked. A caller that stops waiting ends
+    /// the request, though the provider may have got it.
     ///
     /// Refused as invalid input for a request that isn't a swap edge or has no amount; with
     /// `swap_provider_equivocated` for a provider seen signing two versions of one
