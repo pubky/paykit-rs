@@ -1,16 +1,16 @@
 //! Allowance proposals, replies and local views (Paykit spec 8.3).
 
 use super::{
-    finish_sends,
+    delivered, finish_sends,
     method::Account,
     refusal::categorized,
     signer,
     wallet::{enrolled_payer, enrolled_wallet, run},
+    QUEUED,
 };
 use crate::{
     AllowanceRole, AllowanceStatus, AllowanceTerms, AllowanceView, Amount, LimitPeriod,
-    MessageDelivery, NativeWallet, PerPaymentRange, PeriodLimit, RuntimeTimer, WalletError,
-    WalletScopes,
+    NativeWallet, PerPaymentRange, PeriodLimit, RuntimeTimer, WalletError, WalletScopes,
 };
 use paykit_lib::{allowances::AllowanceTerms as SignedTerms, PaymentReference};
 use paykit_sdk::{self as sdk, AppScopes, Paykit, RequestDestination, RequestDraft, UserConfirmed};
@@ -181,11 +181,8 @@ async fn proposals(world: &World) -> TestResult {
         check_uuid_v4(&sent.allowance_id)?;
         check_uuid_v4(&sent.msg_id)?;
         assert_eq!(sent.record.len(), 32);
-        assert!(matches!(sent.delivery, MessageDelivery::Accepted { .. }));
-        assert_eq!(
-            wallet.message_delivery(sent.msg_id).await?,
-            Some(sent.delivery)
-        );
+        assert_eq!(sent.delivery, QUEUED);
+        delivered(&wallet, sent.msg_id).await?;
         let view = wallet.allowance(sent.record.clone()).await?;
         assert_eq!(view.record, sent.record);
         assert_eq!(view.counterparty, peer);
