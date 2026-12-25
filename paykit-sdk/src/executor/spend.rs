@@ -20,6 +20,7 @@ use super::ExecutorHistory;
 use crate::allowances::{
     allowance_target, bind_at, named_allowance, Consent, ConsentEnd, ConsentEntry, ConsentState,
 };
+use crate::divergent::Pause;
 use crate::journal::JournalEntry;
 use crate::marks::{DropMark, MarkFamily};
 use crate::pay::Handoff;
@@ -578,9 +579,10 @@ impl AllowanceReservation {
     }
 
     /// Refused as already paid when this Allowance's ledger lists an attempt of
-    /// `obligation` this installation has seen paid ([`Paykit::paid_seen`]). Reading the
-    /// account inventory to build the reservation keeps a payment it shows made
-    /// ([`Paykit::saw_paid`]), which may be one the claim's check, read before, didn't yet
+    /// `obligation` this installation has seen paid ([`Paykit::paid_seen`]), or one its read
+    /// of the claim shows `done` ([`ReconciledLedger::shown_done`]). Reading the account
+    /// inventory to build the reservation keeps a payment it shows made
+    /// ([`Paykit::saw_paid`]). Either may be one the claim's check, read before, didn't yet
     /// see answered paid (Paykit spec 7.1, No new attempt once paid; 7.2, "a payment reported
     /// failed may still complete").
     ///
@@ -615,7 +617,11 @@ impl AllowanceReservation {
         if attempts.is_empty() {
             return Ok(());
         }
-        if seen_paid_for(obligation, &app.paid_seen_of(&attempts).await?)? {
+        if attempts
+            .iter()
+            .any(|id| self.checked.shown_done.contains(id))
+            || seen_paid_for(obligation, &app.paid_seen_of(&attempts).await?)?
+        {
             return Err(crate::Refusal::AlreadyPaid.into());
         }
         Ok(())
@@ -834,7 +840,7 @@ impl Paykit {
         else {
             return Ok(None);
         };
-        let Some(read) = self.app.read_claim(obligation).await? else {
+        let Some(read) = self.read_claim(obligation).await? else {
             return Ok(None);
         };
         let Some(application) = super::evidence::AppliedRecord::retained(
@@ -966,10 +972,8 @@ impl Paykit {
         let ledger = self
             .app
             .record_key(&ledger_target(payee, &view.allowance_id))?;
-        Box::pin(self.take_waiting_reports(&[*record, ledger])).await?;
-        if self.pause_at(record).await?.blocks_automatic()
-            || self.pause_at(&ledger).await?.blocks_automatic()
-        {
+        let pauses = Box::pin(self.pauses_at(&[*record, ledger])).await?;
+        if pauses.into_iter().any(Pause::blocks_automatic) {
             return Err(Refusal::HeldForUser(crate::HeldForUserReason::HeldFromAutomatic).into());
         }
         let checked = Box::pin(self.paying_base(record, LedgerRead::Inventory))
@@ -1032,9 +1036,10 @@ impl Paykit {
 
     /// Read the Allowance `entry` was reserved under once for its handoff (Paykit spec 8.3,
     /// "Executor"; 14, "Payment checks"), and whether the handoff is held already: a record
-    /// that can't be read or doesn't read pays nothing. A first handoff that ends a wait
-    /// also reads the payment method's account inventory, which is judged here alone. What the
-    /// record then allows is [`Paykit::allowance_withholds`]'s to judge.
+    /// that can't be read or doesn't read pays nothing. A first handoff that ends a wait reads
+    /// it with the ledger and the payment method's account inventory ([`Paykit::paying_base`]),
+    /// which are judged here alone. What the record then allows is
+    /// [`Paykit::allowance_withholds`]'s to judge.
     ///
     /// # Errors
     ///
@@ -1054,14 +1059,6 @@ impl Paykit {
         let id = under.id()?;
         let target = allowance_target(&entry.payee, &id);
         let key = self.app.record_key(&target)?;
-        if let Err(error) = self.current_executor_record(&target).await {
-            crate::pay::unless_stop(error)?;
-            return Ok(true);
-        }
-        let repeat = matches!(kind, Handoff::Repeat { .. });
-        if repeat && Box::pin(self.approved_opening(&key)).await?.is_none() {
-            return Ok(true);
-        }
         let renewed = matches!(
             kind,
             Handoff::First {
@@ -1069,6 +1066,32 @@ impl Paykit {
                 ..
             }
         );
+        // A first handoff that ends a wait reads the account inventory as the attempt's
+        // opening did, through the same reservation: an earlier attempt of the obligation it
+        // shows paid ends the wait, one it shows still pending holds it, whatever a lookup of
+        // that attempt answered, and an inventory that can't be read holds it (Paykit spec
+        // 7.1, No new attempt once paid; 7.2, "a payment reported failed may still complete").
+        let read = if renewed {
+            Box::pin(self.paying_base(&key, LedgerRead::Inventory)).await
+        } else {
+            self.current_executor_record(&target).await.map(|_| None)
+        };
+        let inventory = match read {
+            Ok(inventory) => inventory,
+            Err(error) => {
+                crate::pay::unless_stop(error)?;
+                if !renewed {
+                    return Ok(true);
+                }
+                None
+            }
+        };
+        let repeat = matches!(kind, Handoff::Repeat { .. });
+        if repeat && Box::pin(self.approved_opening(&key)).await?.is_none() {
+            return Ok(true);
+        }
+        // Judged first: an Allowance the read shows ended or conflicted ends the wait, and
+        // gives no inventory.
         if renewed && Box::pin(self.allowance_withholds(entry, kind)).await? {
             return Ok(true);
         }
@@ -1079,21 +1102,8 @@ impl Paykit {
         {
             return Ok(true);
         }
-        if !renewed {
-            return Ok(false);
-        }
-        // A first handoff that ends a wait reads the account inventory as the attempt's
-        // opening did, through the same reservation: an earlier attempt of the obligation it
-        // shows paid ends the wait, one it shows still pending holds it, whatever a lookup of
-        // that attempt answered, and an inventory that can't be read holds it (Paykit spec
-        // 7.1, No new attempt once paid; 7.2, "a payment reported failed may still complete").
-        let checked = match Box::pin(self.paying_base(&key, LedgerRead::Inventory)).await {
-            Ok(Some(checked)) => checked,
-            Ok(None) => return Ok(true),
-            Err(error) => {
-                crate::pay::unless_stop(error)?;
-                return Ok(true);
-            }
+        let Some(checked) = inventory else {
+            return Ok(renewed);
         };
         let reservation = AllowanceReservation { key, id, checked };
         match reservation.refuse_seen_paid(self, &entry.obligation).await {

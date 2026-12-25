@@ -24,7 +24,7 @@ async fn recovery(world: &World) -> TestResult {
     let (host, payer, app, mut signer) =
         Box::pin(enrolled_payer(world, root.path(), account.clone())).await?;
     let generation = loop {
-        let report = Box::pin(payer.receive()).await?;
+        let report = Box::pin(payer.receive_and_look_up()).await?;
         if !report.more {
             assert!(!report.stopped);
             break report.generation;
@@ -33,7 +33,7 @@ async fn recovery(world: &World) -> TestResult {
     let owner = world.identity("buyer")?;
     let origin = "https://buyer.payments.test";
     Box::pin(world.set_account_missing(origin, &owner, true)).await?;
-    let report = Box::pin(payer.receive()).await?;
+    let report = Box::pin(payer.receive_and_look_up()).await?;
     assert!(report.stopped);
     let notice = payer
         .recovery_required()
@@ -70,7 +70,7 @@ async fn recovery(world: &World) -> TestResult {
     assert!(recovered.generation() > generation);
     let mut cleared = None;
     for _ in 0..8 {
-        let report = Box::pin(payer.receive()).await?;
+        let report = Box::pin(payer.receive_and_look_up()).await?;
         for event in report.events {
             if let WalletEventData::Recovery {
                 event: RecoveryEvent::RecoveryNoticeCleared { generation: lost },

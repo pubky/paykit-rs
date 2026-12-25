@@ -22,14 +22,18 @@
 //! cannot reach an app holding only a labelled selling scope. It is used only until the
 //! earlier of its `expires_at` and its `updated_at` plus the identity's record age limit,
 //! and not while its `updated_at` is
-//! ahead of the payer's clock (Paykit spec 4, Paykit wire 3.2).
+//! ahead of the payer's clock (Paykit spec 4, Paykit wire 3.2). The certificate it carries
+//! must make the app current now, listed or under a renewal still open, and not have expired
+//! either way (Dispatch wire 3.8, checks 3 and 5).
 //!
 //! A removed app's destinations are ignored, even if its messages or its record are still
 //! held (Paykit spec 4).
 //!
-//! The payee's Dispatch is asked beside the Homeserver's reads, and waited on for at most
-//! [`IDENTITY_GRACE_MS`] after them, on the host's [`crate::Timer`]; a lookup still running
-//! is kept, and its answer taken at the next check before money moves (Paykit spec 4, 14).
+//! The payee's Dispatch is asked beside the reads of the app records. A user's call waits
+//! for it at most [`IDENTITY_GRACE_MS`], counted from the request, on the host's
+//! [`crate::Timer`], and an automatic payment until it answers; a lookup still running is
+//! kept, and its answer taken at the next check before money moves (Paykit spec 4, 14).
+//! How the payee's servers are asked, also while the wallet is free, is `crate::payees`'s.
 //!
 //! A request's or a Private Payment List's endpoint is a verified message's: it needs a copy
 //! of the payee's `identity.json` read in the last 10 minutes, from its Homeserver or its
@@ -46,11 +50,6 @@
 //!
 //! [`PeerIdentity::may_act`]: pubky_dispatch_client::app::PeerIdentity::may_act
 
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::{Mutex, PoisonError};
-use std::task::{Context, Poll};
-
 use paykit_lib::app_record::PaykitMember;
 use paykit_lib::bodies::RequestDestination;
 use paykit_lib::kinds::check_sender_scopes;
@@ -58,15 +57,15 @@ use paykit_lib::records::{DestinationSource, StoredMessage};
 use paykit_lib::scopes::{acts_as_payee, holds, PaykitScope};
 use paykit_lib::Body;
 use pubky_dispatch_client::app::{
-    DispatchAnswer, DispatchCopy, Initiator, MayAct, PeerIdentity, UserConfirmed, DOC_CACHE_MS,
+    DispatchCopy, Initiator, MayAct, PeerIdentity, UserConfirmed, DOC_CACHE_MS,
 };
-use pubky_dispatch_client::transport::BoxFuture;
-use pubky_dispatch_core::records::{AppCert, AppRecord, IdentityDoc, Standing};
+use pubky_dispatch_core::records::{AppCert, AppRecord, AppRecordBody, IdentityDoc, Standing};
 use serde::{Deserialize, Serialize};
 
 use crate::app_records::PublicAppFailureReason;
 use crate::error::{Refusal, Result};
 use crate::journal::{Destination, JournalEntry};
+use crate::payees::{Asked, Payee, Records, Wanted};
 use crate::paykit::Paykit;
 
 /// How long a payment waits for the payee's Dispatch to answer a lookup that is still running
@@ -156,10 +155,46 @@ fn confirms(confirmed: Option<Confirmation>, identity: &PeerIdentity) -> bool {
     confirmed.is_some_and(|confirmed| confirmed.covers(identity))
 }
 
-/// The payee's copy of `identity.json` may still be acted on now, on the clock (Paykit
+/// Whether a payee's copy of `identity.json` may be acted on ([`judge_copy`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Judged {
+    Usable,
+    /// Only on the user's confirmation, which `by` hasn't given for this copy.
+    Unconfirmed,
+    LookUpAgain,
+}
+
+/// The payee's copy of `identity.json` may be acted on now, on the clock (Paykit
 /// spec 4, 7.2; Dispatch spec 4.3): read in the last 10 minutes, for a destination a
 /// verified message carries; for a public endpoint, as the Dispatch's rules let `by`
 /// act, `confirmed` standing for the user's confirmation when it covers that copy.
+fn judge_copy(
+    now: u64,
+    identity: &PeerIdentity,
+    need: Need,
+    by: Initiator,
+    confirmed: Option<Confirmation>,
+) -> Judged {
+    let usable = match need {
+        Need::FreshCopy => identity
+            .read_at_ms
+            .and_then(|at| now.checked_sub(at))
+            .is_some_and(|age| age < DOC_CACHE_MS),
+        Need::DispatchCopy => match public_action(identity, now, by) {
+            MayAct::Now => true,
+            MayAct::IfUserConfirms if confirms(confirmed, identity) => true,
+            MayAct::IfUserConfirms => return Judged::Unconfirmed,
+            _ => false,
+        },
+    };
+    if usable {
+        Judged::Usable
+    } else {
+        Judged::LookUpAgain
+    }
+}
+
+/// The payee's copy may still be acted on now ([`judge_copy`]).
 pub(crate) fn payee_copy_usable(
     now: u64,
     identity: &PeerIdentity,
@@ -167,23 +202,13 @@ pub(crate) fn payee_copy_usable(
     by: Initiator,
     confirmed: Option<Confirmation>,
 ) -> bool {
-    match need {
-        Need::FreshCopy => identity
-            .read_at_ms
-            .and_then(|at| now.checked_sub(at))
-            .is_some_and(|age| age < DOC_CACHE_MS),
-        Need::DispatchCopy => match public_action(identity, now, by) {
-            MayAct::Now => true,
-            MayAct::IfUserConfirms => confirms(confirmed, identity),
-            _ => false,
-        },
-    }
+    judge_copy(now, identity, need, by, confirmed) == Judged::Usable
 }
 
 impl Paykit {
     /// The payee's `identity.json` for acting on its destinations (Paykit spec 4, 7.2; Dispatch
     /// spec 4.3, "The Dispatch's copy"), as [`Paykit::payee_identity_with`] takes it, with no
-    /// other reads beside the Dispatch's lookup.
+    /// app records.
     pub(crate) async fn payee_identity(
         &mut self,
         payee: &[u8; 32],
@@ -191,145 +216,70 @@ impl Paykit {
         by: Initiator,
         confirmed: Option<Confirmation>,
     ) -> Result<std::result::Result<PeerIdentity, Refusal>> {
-        let (identity, _) = self
-            .payee_identity_with::<()>(payee, need, by, confirmed, |_| None)
-            .await?;
-        Ok(identity)
+        let wanted = Wanted {
+            payee: *payee,
+            need,
+            by,
+            records: Records::None,
+        };
+        let found = self.payee_identity_with(wanted, confirmed).await?;
+        Ok(found.map(|(identity, _)| identity))
     }
 
     /// The payee's `identity.json` for acting on its destinations (Paykit spec 4, 7.2; Dispatch
     /// spec 4.3, "The Dispatch's copy"): the copy held while it and its last Dispatch lookup are
     /// fresh, else the Homeserver's copy and then the payee's Dispatch's, through the client's
-    /// version floor and equivocation check.
+    /// version floor and equivocation check; and the app records wanted, read under it.
     ///
-    /// The Dispatch's lookup runs beside `reads`, the Homeserver reads started from this copy.
     /// For a public endpoint a user may confirm the exact Homeserver observation after the
     /// lookup fails or the grace period on the host timer passes. An automatic payment waits
-    /// for an answer. An outstanding lookup stays with this payee for the next check
-    /// before money moves (Paykit spec 4, 14; Dispatch spec 4.3, "No added latency").
-    /// `Err` inside holds the refusal; the reads' result comes with it.
-    pub(crate) async fn payee_identity_with<R: Send + 'static>(
+    /// for an answer, and looks up once more after a failure. An outstanding lookup stays with
+    /// this payee for the next check before money moves (Paykit spec 4, 14; Dispatch spec 4.3,
+    /// "No added latency"). `Err` inside holds the refusal.
+    pub(crate) async fn payee_identity_with(
         &mut self,
-        payee: &[u8; 32],
-        need: Need,
-        by: Initiator,
+        wanted: Wanted,
         confirmed: Option<Confirmation>,
-        reads: impl FnOnce(&PeerIdentity) -> Option<BoxFuture<'static, R>>,
-    ) -> Result<(std::result::Result<PeerIdentity, Refusal>, Option<R>)> {
-        let mut reads = Some(reads);
-        let mut read: Option<R> = None;
-        let mut refresh = false;
+    ) -> Result<std::result::Result<Payee, Refusal>> {
+        let mut asked = self.take_asked(&wanted.payee);
+        let found = self.payee_identity_on(&wanted, confirmed, &mut asked).await;
+        self.keep_asked(&wanted.payee, asked);
+        found
+    }
+
+    /// [`Paykit::payee_identity_with`], on from what the call `asked` for so far.
+    pub(crate) async fn payee_identity_on(
+        &mut self,
+        wanted: &Wanted,
+        confirmed: Option<Confirmation>,
+        asked: &mut Asked,
+    ) -> Result<std::result::Result<Payee, Refusal>> {
         loop {
-            // A lookup still running from an earlier check goes on: its copy and its answer,
-            // while the copy is fresh.
-            // Apply an answer already received, including one for a copy whose
-            // time window has since expired. Its signed document still sets the floor.
-            if let Err(refusal) = self.take_kept_lookup(payee).await? {
-                return Ok((Err(refusal), read));
-            }
-            let kept = self.lookups.remove(payee).filter(|kept| {
-                public_read_window(&kept.identity)
-                    .is_some_and(|window| window.contains(&self.now()))
+            let found = match self.look_up(wanted, asked).await? {
+                Ok(found) => found,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            let judged = found.as_ref().map(|(identity, _)| {
+                judge_copy(self.now(), identity, wanted.need, wanted.by, confirmed)
             });
-            let (identity, dispatch) = match kept {
-                Some(kept) => (kept.identity, Some(kept.dispatch)),
-                None => match self.app.begin_identity_lookup(payee, refresh).await {
-                    Ok(lookup) => (lookup.identity, lookup.dispatch.map(PendingLookup::new)),
-                    Err(error) => {
-                        let why = format!(
-                            "Dispatch spec 4.3: the payee's identity.json can't be read now: {error}"
-                        );
-                        crate::pay::unless_local_stop(error)?;
-                        return Ok((Err(Refusal::IdentityUnavailable(why)), read));
-                    }
-                },
-            };
-            let started = reads.take().and_then(|start| start(&identity));
-            let identity = match dispatch {
-                None => {
-                    if let Some(started) = started {
-                        read = Some(started.await);
-                    }
-                    identity
-                }
-                Some(dispatch) => {
-                    // A destination a verified message carries doesn't wait on the dispatch:
-                    // its answer is taken only if it is there already.
-                    let sleep: BoxFuture<'static, ()> = match (need, by) {
-                        (Need::DispatchCopy, Initiator::Automatic) => {
-                            Box::pin(std::future::pending())
-                        }
-                        (Need::DispatchCopy, _) => self.timer.sleep(IDENTITY_GRACE_MS),
-                        (Need::FreshCopy, _) => Box::pin(async {}),
-                    };
-                    let (lookup, done) = race(dispatch, started, sleep).await;
-                    if done.is_some() {
-                        read = done;
-                    }
-                    match lookup {
-                        Lookup::Answered(answer) => {
-                            match self.app.finish_identity_lookup(answer).await {
-                                Ok(identity) => identity,
-                                Err(error) => {
-                                    let refusal = not_taken(&error);
-                                    crate::pay::unless_local_stop(error)?;
-                                    return Ok((Err(refusal), read));
-                                }
-                            }
-                        }
-                        Lookup::Running(dispatch) => {
-                            self.lookups.insert(
-                                *payee,
-                                KeptLookup {
-                                    identity: identity.clone(),
-                                    dispatch,
-                                },
-                            );
-                            identity
-                        }
-                    }
-                }
-            };
-            if need == Need::FreshCopy {
-                // A copy read in the last 10 minutes, from the Homeserver or the Dispatch, is
-                // the one acted on (Paykit spec 7.2); the Dispatch's confirmation isn't needed.
-                if payee_copy_usable(self.now(), &identity, need, by, confirmed) {
-                    return Ok((Ok(identity), read));
-                }
-                if !refresh {
-                    refresh = true;
-                    continue;
-                }
-                return Ok((
-                    Err(Refusal::IdentityUnavailable(
-                        "Paykit spec 7.2: no copy of the payee's identity.json read in the last \
-                         10 minutes"
-                            .into(),
-                    )),
-                    read,
-                ));
-            }
-            match public_action(&identity, self.now(), by) {
-                MayAct::Now => return Ok((Ok(identity), read)),
-                MayAct::IfUserConfirms if confirms(confirmed, &identity) => {
-                    return Ok((Ok(identity), read))
-                }
-                MayAct::IfUserConfirms => return Ok((Err(Refusal::IdentityUnconfirmed), read)),
-                MayAct::No | MayAct::LookUpAgain | MayAct::WaitForLookup | MayAct::WaitUntil(_)
-                    if !refresh =>
-                {
-                    refresh = true;
-                }
+            match (found, judged) {
+                (Some(found), Some(Judged::Usable)) => return Ok(Ok(found)),
+                (_, Some(Judged::Unconfirmed)) => return Ok(Err(Refusal::IdentityUnconfirmed)),
+                _ if asked.repeat(wanted.by) => {}
                 _ => {
-                    return Ok((
-                        Err(Refusal::IdentityUnavailable(
+                    let why = match wanted.need {
+                        // The Dispatch's confirmation isn't needed (Paykit spec 7.2).
+                        Need::FreshCopy => {
+                            "Paykit spec 7.2: no copy of the payee's identity.json read in the \
+                             last 10 minutes"
+                        }
+                        Need::DispatchCopy => {
                             "Dispatch spec 4.3: no fresh copy of the payee's identity.json that \
                              its dispatch confirmed; an automatic payment never acts on the \
                              Homeserver's copy alone"
-                                .into(),
-                        )),
-                        read,
-                    ))
+                        }
+                    };
+                    return Ok(Err(Refusal::IdentityUnavailable(why.into())));
                 }
             }
         }
@@ -506,62 +456,6 @@ impl Paykit {
             .map(|()| identity))
     }
 
-    /// The payee's Dispatch lookup kept from an earlier check, taken if its answer has come,
-    /// without waiting for one that hasn't (Paykit spec 4): the copy it gives, or `None`
-    /// when none was kept or it still runs, kept again. `Err` inside: the client refused
-    /// the answer, and nothing is paid on it.
-    pub(crate) async fn take_kept_lookup(
-        &mut self,
-        payee: &[u8; 32],
-    ) -> Result<std::result::Result<Option<PeerIdentity>, Refusal>> {
-        let Some(kept) = self.lookups.remove(payee) else {
-            return Ok(Ok(None));
-        };
-        match race::<()>(kept.dispatch, None, Box::pin(async {})).await {
-            (Lookup::Answered(answer), _) => match self.app.finish_identity_lookup(answer).await {
-                Ok(identity) => Ok(Ok(Some(identity))),
-                // An answer the client refuses to take is no answer to ignore: it may show
-                // the payee's identity.json equivocating, and then nothing is paid to it
-                // (Dispatch wire 3.3). It refuses as it does anywhere else.
-                Err(error) => {
-                    let refusal = not_taken(&error);
-                    crate::pay::unless_local_stop(error)?;
-                    Ok(Err(refusal))
-                }
-            },
-            (Lookup::Running(dispatch), _) => {
-                self.lookups.insert(
-                    *payee,
-                    KeptLookup {
-                        identity: kept.identity,
-                        dispatch,
-                    },
-                );
-                Ok(Ok(None))
-            }
-        }
-    }
-
-    /// Inspect an arrived Dispatch answer without waiting or taking it. The owner still
-    /// finishes that exact answer through the client before acting on it (Paykit spec 7.2).
-    pub(crate) fn inspect_ready_lookup<T>(
-        &mut self,
-        payee: &[u8; 32],
-        inspect: impl FnOnce(&DispatchAnswer) -> T,
-    ) -> Option<T> {
-        use std::task::Waker;
-        let kept = self.lookups.get_mut(payee)?;
-        let mut cx = Context::from_waker(Waker::noop());
-        match Pin::new(&mut kept.dispatch).poll(&mut cx) {
-            Poll::Ready(answer) => {
-                let result = inspect(&answer);
-                kept.dispatch = PendingLookup::new(std::future::ready(answer));
-                Some(result)
-            }
-            Poll::Pending => None,
-        }
-    }
-
     /// The checks of a destination that need no network, on the clock now and the payee's
     /// `identity.json` taken (Paykit spec 4, 5, 7.2): the carrier carries it and hasn't
     /// expired, nor passed the payment's `limits`, and its app is current. Run again after
@@ -600,7 +494,7 @@ impl Paykit {
 /// version, equivocation (Dispatch wire 3.3), for which the client also raises
 /// `AppEvent::PeerEquivocation` for the host to alert the user, and refuses every later
 /// lookup of that identity.
-fn not_taken(error: &pubky_dispatch_client::app::AppError) -> Refusal {
+pub(crate) fn not_taken(error: &pubky_dispatch_client::app::AppError) -> Refusal {
     Refusal::IdentityUnavailable(format!(
         "Dispatch spec 4.3: the payee's identity.json can't be taken: {error}"
     ))
@@ -627,90 +521,6 @@ impl Need {
     }
 }
 
-/// A payee's Dispatch lookup still running after its grace, with the copy it began from. An
-/// answer the payment fence saw come is kept in it, as a lookup that answers at once.
-pub(crate) struct KeptLookup {
-    pub(crate) identity: PeerIdentity,
-    pub(crate) dispatch: PendingLookup,
-}
-
-/// A Dispatch lookup's answer to come.
-///
-/// The boxed future is `Send` but not `Sync`, and [`Paykit`] keeps it, so it sits in a
-/// `Mutex`: `Paykit` is then `Sync`, and the future of a call awaiting a `&self` method is
-/// `Send`, for a host to spawn on a multi-threaded runtime. The `Mutex` is never locked: the
-/// future is polled only through `&mut`.
-pub(crate) struct PendingLookup(Mutex<BoxFuture<'static, DispatchAnswer>>);
-
-impl PendingLookup {
-    fn new(future: impl Future<Output = DispatchAnswer> + Send + 'static) -> Self {
-        Self(Mutex::new(Box::pin(future)))
-    }
-}
-
-impl Future for PendingLookup {
-    type Output = DispatchAnswer;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<DispatchAnswer> {
-        // Never locked, so never poisoned; a poisoned `Mutex` would still hold the future.
-        let future = self
-            .get_mut()
-            .0
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner);
-        future.as_mut().poll(cx)
-    }
-}
-
-/// Where a Dispatch lookup stands after [`race`].
-enum Lookup {
-    Answered(DispatchAnswer),
-    Running(PendingLookup),
-}
-
-/// Run the Dispatch's lookup beside `reads` until they finish, then wait on it at most until
-/// `grace` resolves (Dispatch spec 4.3, "No added latency"). Both are polled in turn on the
-/// caller's task: nothing is spawned, and a lookup not answered is handed back to be kept.
-async fn race<R>(
-    mut dispatch: PendingLookup,
-    reads: Option<BoxFuture<'static, R>>,
-    mut grace: BoxFuture<'static, ()>,
-) -> (Lookup, Option<R>) {
-    let mut answer = None;
-    let mut done = None;
-    if let Some(mut reads) = reads {
-        std::future::poll_fn(|cx| {
-            if answer.is_none() {
-                if let Poll::Ready(a) = Pin::new(&mut dispatch).poll(cx) {
-                    answer = Some(a);
-                }
-            }
-            match reads.as_mut().poll(cx) {
-                Poll::Ready(value) => {
-                    done = Some(value);
-                    Poll::Ready(())
-                }
-                Poll::Pending => Poll::Pending,
-            }
-        })
-        .await;
-    }
-    if let Some(answer) = answer {
-        return (Lookup::Answered(answer), done);
-    }
-    let answered = std::future::poll_fn(|cx| {
-        if let Poll::Ready(a) = Pin::new(&mut dispatch).poll(cx) {
-            return Poll::Ready(Some(a));
-        }
-        grace.as_mut().poll(cx).map(|()| None)
-    })
-    .await;
-    match answered {
-        Some(answer) => (Lookup::Answered(answer), done),
-        None => (Lookup::Running(dispatch), done),
-    }
-}
-
 /// What carries a destination (Paykit spec 4, 7.2): a verified message from the payee, a
 /// request or a Private Payment List, or the payee app's verified record, for a public
 /// endpoint.
@@ -720,25 +530,6 @@ pub(crate) enum Carrier {
     Message(Box<StoredMessage>),
     /// An app record, read from the Homeserver.
     Record(Box<AppRecord>),
-}
-
-impl Carrier {
-    /// The certificate the carrier came with.
-    fn cert(&self) -> &AppCert {
-        match self {
-            Self::Message(message) => message.cert(),
-            Self::Record(record) => record.cert(),
-        }
-    }
-
-    /// When the certificate must count: when the inbox accepted the message, or now for a
-    /// record, read now.
-    fn counts_at(&self, now: u64) -> u64 {
-        match self {
-            Self::Message(message) => message.accepted_at().unwrap_or(now),
-            Self::Record(_) => now,
-        }
-    }
 }
 
 /// The clocks a destination's expiry is judged by (Paykit spec 7.2, check the destination):
@@ -1114,10 +905,10 @@ impl ReadLimits {
 
     /// Whether these limits are no looser than `kept`'s own, the record they were kept
     /// for: they only ever bring its limits sooner.
-    pub(crate) fn within(self, kept: &AppRecord) -> bool {
-        self.updated_at <= kept.updated_at()
+    pub(crate) fn within(self, kept: &AppRecordBody) -> bool {
+        self.updated_at <= kept.updated_at
             && kept
-                .expires_at()
+                .expires_at
                 .is_none_or(|at| self.expires_at.is_some_and(|limit| limit <= at))
     }
 }
@@ -1169,10 +960,12 @@ fn known(expired: Option<String>, refusal: Refusal) -> Refusal {
 }
 
 /// The app `app_id` that sent the carrier, or whose record it is, is current in the payee's
-/// `identity.json`, with a certificate that allows the destination and, when listed, hasn't
-/// expired. Nothing else of the certificate counts (Paykit wire 3.1). Requests and period
-/// details may come from a labelled selling app. A list or public record requires plain
-/// `paykit_request`. The record stays within the identity's age limit (Paykit spec 4).
+/// `identity.json`, with a certificate that allows the destination. A message's certificate
+/// counts at the time its inbox accepted it, and hasn't expired when listed; a record's is
+/// judged as it stands now ([`record_speaks`]). Nothing else of the certificate counts
+/// (Paykit wire 3.1). Requests and period details may come from a labelled selling app. A
+/// list or public record requires plain `paykit_request`. The record stays within the
+/// identity's age limit (Paykit spec 4).
 pub(crate) fn current(
     doc: &IdentityDoc,
     app_id: &[u8; 16],
@@ -1180,7 +973,6 @@ pub(crate) fn current(
     clocks: Clocks,
 ) -> std::result::Result<(), String> {
     let now = clocks.device;
-    let cert = carrier.cert();
     let message = match carrier {
         Carrier::Message(message) => message,
         Carrier::Record(record) => {
@@ -1197,15 +989,23 @@ pub(crate) fn current(
             return Ok(());
         }
     };
+    let cert = message.cert();
     let allowed = check_sender_scopes(message.message(), cert.scopes()).is_ok()
         && acts_as_payee(cert.scopes());
-    current_app(doc, app_id, cert, allowed, carrier.counts_at(now), now)
+    let accepted_at = message.accepted_at().unwrap_or(now);
+    message_app(doc, app_id, cert, allowed, accepted_at, now)
 }
 
+const NOT_ALLOWED: &str = "Paykit spec 4: the certificate doesn't allow this destination";
+const NOT_CURRENT: &str =
+    "Paykit spec 4: the sending app isn't current in the payee's identity.json";
+
 /// `record`, of the app `app_id`, may speak for the payee whatever its time (Paykit spec 4,
-/// Paykit wire 3.1): its certificate allows public endpoints (plain `paykit_request`), and is
-/// the app's in `doc` at `now`, listed and not expired or still within a renewal. Every check
-/// of a record used ([`current`]) but its time limits.
+/// Paykit wire 3.1): its certificate allows public endpoints (plain `paykit_request`), hasn't
+/// expired at `now`, listed or renewed, and makes the app current now in `doc` (Dispatch wire
+/// 3.8, checks 3 and 5): listed, or under a renewal still open. A closed renewal's `until`
+/// lets earlier messages count, never a record. Every check of a record used ([`current`])
+/// but its time limits.
 pub(crate) fn record_speaks(
     doc: &IdentityDoc,
     app_id: &[u8; 16],
@@ -1213,14 +1013,16 @@ pub(crate) fn record_speaks(
     now: u64,
 ) -> std::result::Result<(), String> {
     let cert = record.cert();
-    current_app(
-        doc,
-        app_id,
-        cert,
-        holds(cert.scopes(), &PaykitScope::Request),
-        now,
-        now,
-    )
+    if !holds(cert.scopes(), &PaykitScope::Request) {
+        return Err(NOT_ALLOWED.into());
+    }
+    if cert.expired_at(now) {
+        return Err("Paykit spec 4: the certificate the record carries has expired".into());
+    }
+    if !doc.current_now(app_id, &cert.hash()) {
+        return Err(NOT_CURRENT.into());
+    }
+    Ok(())
 }
 
 /// A rates-only Period Details message can be signed by a different payee app than
@@ -1231,7 +1033,7 @@ pub(crate) fn current_rate_source(
     now: u64,
 ) -> std::result::Result<(), String> {
     let cert = details.cert();
-    current_app(
+    message_app(
         doc,
         &details.message().from.app_id,
         cert,
@@ -1241,25 +1043,26 @@ pub(crate) fn current_rate_source(
     )
 }
 
-fn current_app(
+/// The app `app_id` that sent a message under `cert` is listed in `doc`, and `cert` counts
+/// for a message accepted at `accepted_at`, and hasn't expired at `now` when it is the listed
+/// one (Paykit spec 4; Dispatch wire 3.8, check 5).
+fn message_app(
     doc: &IdentityDoc,
     app_id: &[u8; 16],
     cert: &AppCert,
     allowed: bool,
-    at: u64,
+    accepted_at: u64,
     now: u64,
 ) -> std::result::Result<(), String> {
     if !allowed {
-        return Err("Paykit spec 4: the certificate doesn't allow this destination".into());
+        return Err(NOT_ALLOWED.into());
     }
     let standing = doc.standing(app_id, &cert.hash());
     if standing == Standing::Listed && cert.expired_at(now) {
         return Err("Paykit spec 4: the sending app's listed certificate has expired".into());
     }
-    if doc.listed_cert(app_id).is_none() || !standing.counts_at(at) {
-        return Err(
-            "Paykit spec 4: the sending app isn't current in the payee's identity.json".into(),
-        );
+    if doc.listed_cert(app_id).is_none() || !standing.counts_at(accepted_at) {
+        return Err(NOT_CURRENT.into());
     }
     Ok(())
 }
@@ -1267,7 +1070,7 @@ fn current_app(
 #[cfg(test)]
 mod tests {
     use paykit_lib::{PaymentEndpointIdentifier, PaymentEndpointPayload};
-    use pubky_dispatch_core::records::{IdentityBody, RemovedApp};
+    use pubky_dispatch_core::records::{IdentityBody, RemovedApp, RenewedCert};
     use serde_json::json;
 
     use super::*;
@@ -1373,6 +1176,71 @@ mod tests {
         assert!(refused.contains("doesn't allow"), "{refused}");
     }
 
+    /// `party`'s `identity.json` after a renewal of its app: another certificate is listed,
+    /// and `party`'s own is renewed until `until`, open when `None` (Dispatch wire 3.8).
+    fn renewed_doc(party: &Party, until: Option<u64>) -> IdentityDoc {
+        let mut body = party.doc(&[party]).body().clone();
+        body.version += 1;
+        body.apps[0].cert = [9; 32];
+        body.renewed.push(RenewedCert {
+            app_id: party.app_id(),
+            cert: party.cert.hash(),
+            until,
+        });
+        IdentityDoc::sign(&party.key, body).unwrap()
+    }
+
+    #[test]
+    fn test_destination_record_under_a_closed_renewal_refused_before_its_until() {
+        let (_, bob) = parties();
+        let carrier = Carrier::Record(Box::new(timed_record(&bob, NOW, None)));
+        // More than the 5-minute clock tolerance ahead, where a message still counts.
+        for until in [NOW + 6 * 60_000, NOW + 3_600_000] {
+            let doc = renewed_doc(&bob, Some(until));
+            assert!(doc.counts_at(&bob.app_id(), &bob.cert.hash(), NOW));
+            let refused = current(&doc, &bob.app_id(), &carrier, NOW).unwrap_err();
+            assert!(refused.contains("isn't current"), "{until}: {refused}");
+        }
+    }
+
+    #[test]
+    fn test_destination_record_under_an_expired_renewed_certificate_refused() {
+        let (_, bob) = parties();
+        let expiry = bob.cert.expires_at();
+        let carrier = Carrier::Record(Box::new(timed_record(&bob, expiry - 60_000, None)));
+        let doc = renewed_doc(&bob, None);
+        let refused = current(&doc, &bob.app_id(), &carrier, expiry).unwrap_err();
+        assert!(refused.contains("has expired"), "{refused}");
+    }
+
+    #[test]
+    fn test_destination_record_under_an_open_renewal_used_until_its_certificate_expires() {
+        let (_, bob) = parties();
+        let expiry = bob.cert.expires_at();
+        let carrier = Carrier::Record(Box::new(timed_record(&bob, expiry - 60_000, None)));
+        let doc = renewed_doc(&bob, None);
+        assert_eq!(current(&doc, &bob.app_id(), &carrier, expiry - 1), Ok(()));
+    }
+
+    #[test]
+    fn test_destination_message_before_a_closed_renewal_still_counts() {
+        let (alice, bob) = parties();
+        let request = bob.message(&alice, "paykit.payment_request", vec![], request_body());
+        assert_eq!(request.accepted_at(), Some(NOW));
+        let carrier = Carrier::Message(Box::new(request));
+        let tolerance = 5 * 60_000;
+        // Judged long after the renewal closed, by the time the inbox accepted the message.
+        let later = NOW + 3_600_000;
+        let judged = |until| {
+            let doc = renewed_doc(&bob, Some(until));
+            current(&doc, &bob.app_id(), &carrier, later)
+        };
+        assert_eq!(judged(NOW + tolerance + 1), Ok(()));
+        // Accepted no more than the tolerance before `until`.
+        let refused = judged(NOW + tolerance).unwrap_err();
+        assert!(refused.contains("isn't current"), "{refused}");
+    }
+
     #[test]
     fn test_destination_read_limits_within_the_kept_record_only() {
         let (_, bob) = parties();
@@ -1381,7 +1249,7 @@ mod tests {
             expires_at: Some(NOW + 600_000),
             updated_at: NOW - 60_000,
         };
-        assert!(sooner.within(&kept));
+        assert!(sooner.within(kept.body()));
         // A later deadline, a later `updated_at`, or none where the kept record signs one,
         // would loosen the kept record's own.
         for looser in [
@@ -1398,7 +1266,7 @@ mod tests {
                 ..sooner
             },
         ] {
-            assert!(!looser.within(&kept), "{looser:?}");
+            assert!(!looser.within(kept.body()), "{looser:?}");
         }
         // A kept record that signs no deadline takes limits without one.
         let open = timed_record(&bob, NOW, None);
@@ -1406,7 +1274,7 @@ mod tests {
             expires_at: None,
             ..sooner
         }
-        .within(&open));
+        .within(open.body()));
     }
 
     #[test]

@@ -167,6 +167,7 @@ impl World {
     /// The environment of an app of `signer` on `store`, reaching the Dispatches through the
     /// router.
     fn env(&self, signer: &TestSigner, store: Arc<dyn StateStore>) -> AppEnv {
+        paykit_sdk::send_before_return();
         signer.env_with(store, Arc::clone(&self.router) as Arc<_>)
     }
 

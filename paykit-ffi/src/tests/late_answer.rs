@@ -254,9 +254,9 @@ async fn late_paid_in_the_background(world: &World) -> TestResult {
     let (mut shop, request) = Box::pin(requested_by_shop(world, &wallet, draft()?)).await?;
     let attempt = Box::pin(pay_held(&wallet, &request)).await?;
     // The feed is read to its end, and nothing waits to be sent.
-    while wallet.flush().await? {}
+    wallet.flush().await?;
     receive(&wallet, 0).await?;
-    let before = wallet.receive().await?;
+    let before = wallet.receive_and_look_up().await?;
     assert!(!before.more);
 
     answer(&account, &attempt).await?;
@@ -282,7 +282,7 @@ async fn late_paid_in_the_background(world: &World) -> TestResult {
     }
     assert!(proven, "the proof did not reach the payee");
 
-    let after = wallet.receive().await?;
+    let after = wallet.receive_and_look_up().await?;
     assert_eq!(after.generation, before.generation);
     assert!(after.sequence > before.sequence);
     assert_eq!(account.count(), 1);
@@ -490,7 +490,7 @@ async fn late_paid_once_another_copy_took_over(world: &World) -> TestResult {
     receive(&copy, 0).await?;
     let newest = copy.backup().await?;
     copy.shutdown().await?;
-    assert!(wallet.receive().await?.stopped);
+    assert!(wallet.receive_and_look_up().await?.stopped);
     assert!(wallet.paused().await?.is_some());
 
     answer(&account, &attempt).await?;

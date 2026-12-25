@@ -509,7 +509,7 @@ async fn test_notices_late_receipt_written_later_raised_by_an_own_app_from_its_k
     other.receive(None).await.unwrap();
     w.clock.advance_ms(PAST_THE_CLAIM_MS);
     // The client's own read first takes what is due at the Dispatch past the window.
-    other.app_mut().receive(None).await.unwrap();
+    other.app_mut().receive_and_look_up(None).await.unwrap();
     receipt(&mut shop).await;
     refuse_writes(&w, 2);
     other.receive(None).await.unwrap();
@@ -553,6 +553,34 @@ async fn receipt_read_met_with(w: &World, fault: Fault) -> (Paykit, [u8; 32], Pa
     receipt(&mut shop).await;
     w.alice.dispatch().fail_next(fault);
     (other, obligation, shop)
+}
+
+#[tokio::test]
+async fn test_notices_receipt_claim_read_settled_keeps_its_mark() {
+    // The second wallet joins once the payment settled the claim, so only bob's receipt makes
+    // it read the claim, within the receive step. It keeps the mark of a claim seen SETTLED
+    // then, as of any read, though the client tells no change of the claim (Paykit spec 7.2,
+    // Kept proofs).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let paid = wallet.pay_request(&request, PayOptions::default()).await;
+    assert!(matches!(paid.outcome, Ok(PayOutcome::Paid { .. })));
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    shop.receive(None).await.unwrap();
+    let mut other = w.wallet("second").await;
+    other.receive(None).await.unwrap();
+    let kept = other.app().claim_evidence(&obligation).await.unwrap();
+    assert_eq!(kept, None);
+
+    receipt(&mut shop).await;
+    other.receive(None).await.unwrap();
+    let kept = other.app().claim_evidence(&obligation).await.unwrap();
+    assert_eq!(kept.unwrap().view.status, ClaimStatus::Settled);
+    let mark = format!("so/{}", pubky_dispatch_core::enc::b64(&obligation));
+    assert!(crate::paid_after_failure::holds(&other, &mark).await);
 }
 
 #[tokio::test]
@@ -645,6 +673,7 @@ async fn test_notices_receipt_claim_read_never_passing_given_up_at_its_window() 
     );
     assert!(other.notices().await.unwrap().is_empty());
     w.clock.advance_ms(paykit_sdk::KEPT_MESSAGE_MS);
+    crate::common::look_up(&mut other, w.bob_id()).await;
     let mut notices = Vec::new();
     for _ in 0..3 {
         w.alice.dispatch().fail_next(Fault::Error {

@@ -160,7 +160,7 @@ impl NativeWallet {
         let options = options.for_preview()?;
         let payment = UnrequestedPayment::new(payee, amount).with_options(options);
         let rail = self.rail();
-        self.with_wallet(move |app| {
+        self.with_payee(move |app| {
             Box::pin(async move {
                 // Refused as the payment would be, on Paykit's thread like every callback.
                 if !rail.has_lookup() {
@@ -195,7 +195,7 @@ impl NativeWallet {
     ) -> Result<PayeePublicEndpoints, WalletError> {
         let payee = fixed(payee, "payee identity")?;
         let confirmed = unconfirmed_identity_confirmed.then(UserConfirmed::new);
-        self.with_wallet(move |app| {
+        self.with_payee(move |app| {
             Box::pin(async move {
                 let list = app.public_endpoints(&payee, confirmed).await?;
                 Ok(PayeePublicEndpoints {
