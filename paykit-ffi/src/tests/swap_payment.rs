@@ -746,9 +746,9 @@ fn test_swap_payment_fails_once_the_quote_expired_with_no_contract() {
 }
 
 /// The attempt of a recorded swap ends in time also where its quote is one no wallet takes
-/// now, as another version may have recorded it: it lasts too long, and leaves the claim too
-/// few blocks.
-fn ends_whatever_its_quote(contracted: bool) {
+/// now, as another version may have recorded it: it lasts too long, and its `member` is out of
+/// bounds.
+fn ends_whatever_its_quote(contracted: bool, member: &'static str, value: u64) {
     run(Backend::Scripted, async move |world: &World| {
         let buyer = buyer(world, Dir::Reverse).await?;
         let attempt = if contracted {
@@ -761,7 +761,7 @@ fn ends_whatever_its_quote(contracted: bool) {
         let owner = world.identity("buyer")?.public();
         let now_ms = world.now_ms();
         let mut body = quote(Dir::Reverse, now_ms / 1000 + 400);
-        body["required_confirmations"] = json!(144 - 42 + 1);
+        body[member] = json!(value);
         let other = record_with(&buyer.wallet, buyer.provider, owner, now_ms, body).await?;
         let other: Value = serde_json::from_str(&other)?;
         buyer
@@ -784,14 +784,26 @@ fn ends_whatever_its_quote(contracted: bool) {
     });
 }
 
+/// Confirmations that leave the claim too few blocks, and a timeout and confirmations below the
+/// least a quote may have (swap spec Section 5).
+const OUT_OF_BOUNDS: [(&str, u64); 3] = [
+    ("required_confirmations", 144 - 42 + 1),
+    ("required_confirmations", 0),
+    ("htlc_timeout_blocks", 71),
+];
+
 #[test]
 fn test_swap_payment_with_a_contract_ends_whatever_its_quote() {
-    ends_whatever_its_quote(true);
+    for (member, value) in OUT_OF_BOUNDS {
+        ends_whatever_its_quote(true, member, value);
+    }
 }
 
 #[test]
 fn test_swap_payment_with_no_contract_ends_whatever_its_quote() {
-    ends_whatever_its_quote(false);
+    for (member, value) in OUT_OF_BOUNDS {
+        ends_whatever_its_quote(false, member, value);
+    }
 }
 
 #[test]
@@ -1300,8 +1312,8 @@ fn test_swap_payment_commits_to_no_quote_that_ended() {
     });
 }
 
-/// Opens the attempt for the shop's request, or for a payment without one, and again after
-/// the quote ended: it waits already. Once it ended too, the quote opens no other.
+/// Opens the attempt for the shop's request, or for a payment without one, and again before and
+/// after the quote ended: it waits already. Once it ended too, the quote opens no other.
 fn opened_again(requested: bool) {
     run(Backend::Scripted, async move |world: &World| {
         let mut buyer = buyer(world, Dir::Reverse).await?;
@@ -1336,9 +1348,7 @@ fn opened_again(requested: bool) {
                     if error.failure().is_some_and(|f| f.code() == "payment_in_progress"))
         };
         let attempt = open().await??.attempt.ok_or("no attempt")?.attempt_id;
-        if requested {
-            assert!(in_progress(open().await??));
-        }
+        assert!(in_progress(open().await??));
         world.advance_ms(VALID_MS);
         assert!(in_progress(open().await??));
         let payments = buyer.wallet.payments().await?;
