@@ -41,7 +41,7 @@ use crate::stored::kept;
 
 /// The records of one side of a subscription: alice's as its payer, or bob's as its payee.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Side {
+pub(crate) enum Side {
     Payer,
     Payee,
 }
@@ -77,7 +77,12 @@ fn already_paid<T: std::fmt::Debug>(result: &paykit_sdk::Result<T>) -> bool {
 
 /// `app`, of the `side` of `request`, notes `periods` as paid in the request's record, as the app
 /// that moves their records does first.
-async fn notes(app: &mut Paykit, side: Side, request: &RequestRef, periods: &[PeriodRef]) {
+pub(crate) async fn notes(
+    app: &mut Paykit,
+    side: Side,
+    request: &RequestRef,
+    periods: &[PeriodRef],
+) {
     let target = side.target(&request_natural(request));
     let key = app.app().record_key(&target).unwrap();
     app.app_mut().read_record(&target).await.unwrap();
