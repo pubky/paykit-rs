@@ -2624,7 +2624,9 @@ async fn test_waiting_proofs_unreadable_opening_marker_of_a_kept_batch_holds() {
     let batch = String::from_utf8(batch.clone()).unwrap();
     let recorded = crate::local_state::held(&shop, &batch).await.unwrap();
     damage(&mut shop, &batch).await;
-    shop.receive(None).await.unwrap();
+    // The receive goes over the markers, and ends at its own read of that batch.
+    let error = shop.receive(None).await.unwrap_err();
+    assert!(crate::local_state::corrupt(&error), "{error:?}");
     assert_eq!(crate::stored::kept(&shop, "ob/").await.len(), 1);
     let put = pubky_dispatch_client::app::LocalWrite::Put {
         key: batch.into_bytes(),
