@@ -840,7 +840,7 @@ impl Paykit {
         else {
             return Ok(None);
         };
-        let Some(read) = self.app.read_claim(obligation).await? else {
+        let Some(read) = self.read_claim(obligation).await? else {
             return Ok(None);
         };
         let Some(application) = super::evidence::AppliedRecord::retained(

@@ -556,6 +556,34 @@ async fn receipt_read_met_with(w: &World, fault: Fault) -> (Paykit, [u8; 32], Pa
 }
 
 #[tokio::test]
+async fn test_notices_receipt_claim_read_settled_keeps_its_mark() {
+    // The second wallet joins once the payment settled the claim, so only bob's receipt makes
+    // it read the claim, within the receive step. It keeps the mark of a claim seen SETTLED
+    // then, as of any read, though the client tells no change of the claim (Paykit spec 7.2,
+    // Kept proofs).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let paid = wallet.pay_request(&request, PayOptions::default()).await;
+    assert!(matches!(paid.outcome, Ok(PayOutcome::Paid { .. })));
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    shop.receive(None).await.unwrap();
+    let mut other = w.wallet("second").await;
+    other.receive(None).await.unwrap();
+    let kept = other.app().claim_evidence(&obligation).await.unwrap();
+    assert_eq!(kept, None);
+
+    receipt(&mut shop).await;
+    other.receive(None).await.unwrap();
+    let kept = other.app().claim_evidence(&obligation).await.unwrap();
+    assert_eq!(kept.unwrap().view.status, ClaimStatus::Settled);
+    let mark = format!("so/{}", pubky_dispatch_core::enc::b64(&obligation));
+    assert!(crate::paid_after_failure::holds(&other, &mark).await);
+}
+
+#[tokio::test]
 async fn test_notices_receipt_claim_read_to_try_again_settles_it_once_read() {
     // `409 conflict` says nothing of the claim: the receipt waits on the feed, and once the
     // claim reads, it settles it. Settled as refused instead, the claim would stay unsettled.

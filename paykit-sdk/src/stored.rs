@@ -165,15 +165,16 @@ pub(crate) fn submitted<T>(result: std::result::Result<T, AppError>) -> Result<P
 /// 8.1, Stored entries). A Dispatch that doesn't answer, a wallet-wide stop and a failure that
 /// isn't the Dispatch's answer are the error (`receive::claim_read_after`).
 fn claim_read_for_write(
-    read: std::result::Result<Option<pubky_dispatch_core::claims::ClaimView>, AppError>,
+    read: Result<Option<pubky_dispatch_core::claims::ClaimView>>,
 ) -> Result<std::result::Result<DispatchClaim, Placed>> {
     match read {
         Ok(view) => Ok(Ok(DispatchClaim::Read(view))),
-        Err(error) => match crate::receive::claim_read_after(&error) {
+        Err(PaykitError::Client(error)) => match crate::receive::claim_read_after(&error) {
             crate::receive::ClaimReadAfter::Refused => Ok(Ok(DispatchClaim::Refused)),
             crate::receive::ClaimReadAfter::ReadAgain => Ok(Err(Placed::Not)),
             crate::receive::ClaimReadAfter::Error => Err(error.into()),
         },
+        Err(error) => Err(error),
     }
 }
 
@@ -511,14 +512,26 @@ impl Paykit {
     /// keeps for the record (Paykit spec 8.1, 8.3). True as well for a cancellation that stops
     /// no payment of this identity, whatever becomes of it: a payer's, of a request this
     /// identity sent, or one from an app that can't cancel the request held (Paykit spec 3.4);
+    /// for an `allowance_end` at an app without `paykit_allowance`, which pays under none, or
+    /// of another proposal than the Allowance held has (Paykit wire 4.16);
     /// and for one past its 30 days of a request the payer's records don't hold, whose kept
     /// stop has gone as any does by then ([`Paykit::place_kept_cancellations`]).
     async fn keeps_stop_of(&mut self, stop: &StoredMessage) -> Result<bool> {
         if let Some(id) = crate::allowances::named_allowance(stop.body()) {
+            if !self.holds("paykit_allowance") {
+                return Ok(true);
+            }
             let target = crate::allowances::allowance_target(&stop.sender(), id);
             let record = self.app.record_key(&target)?;
-            return Ok(Box::pin(self.stopped_as(&record)).await?.is_some()
-                || Box::pin(self.allowance_stopped(&record)).await?);
+            if Box::pin(self.stopped_as(&record)).await?.is_some()
+                || Box::pin(self.allowance_stopped(&record)).await?
+            {
+                return Ok(true);
+            }
+            let held = Box::pin(self.held_allowance(&record)).await?;
+            return Ok(
+                held.is_some_and(|held| stop.message().refs.first() != Some(&held.proposal.hash()))
+            );
         }
         if !crate::requests::payee_cancels(stop) {
             return Ok(true);
@@ -1000,6 +1013,25 @@ impl Paykit {
         Ok((!earlier).then_some((at, kept)))
     }
 
+    /// Keep the stop of `stored`, whose entry `note` names, unless it is kept already.
+    async fn keep_stop_of_entry(
+        &mut self,
+        note: &StoredNote,
+        stored: &StoredMessage,
+    ) -> Result<()> {
+        let Some(entry) = self.app.parked_entry(note.stored_id).await? else {
+            return Ok(());
+        };
+        let position = pubky_dispatch_client::app::FeedPosition {
+            generation: entry.generation,
+            seq: entry.seq,
+        };
+        if let Some((held, kept)) = self.stop_to_keep(stored, position).await? {
+            self.local_put(&held, &kept).await?;
+        }
+        Ok(())
+    }
+
     /// What `stored`, a cancellation naming `request`, cancels here, as the receive step
     /// decides it (Paykit spec 3.3, 3.4): a cancellation that may be of either side is of the
     /// one whose record holds the request, the payer's first, and of both while neither does.
@@ -1362,7 +1394,12 @@ impl Paykit {
                         }
                         Placed::Done
                     }
-                    Some(Place::Stop) => Placed::Done,
+                    // Not kept with its note where the app's certificate then didn't let it
+                    // stop anything here: one renewed with a wider scope keeps it now.
+                    Some(Place::Stop) => {
+                        self.keep_stop_of_entry(&note, &stored).await?;
+                        Placed::Done
+                    }
                     Some(Place::Allowance) => {
                         Box::pin(self.place_allowance_note(
                             stored.clone(),
@@ -2425,7 +2462,6 @@ impl Paykit {
             let mut view = failure_view(kept.clone(), None, service_time, &attempt_id);
             if matches!(view, FailureView::ReadDispatch) {
                 let read = self
-                    .app
                     .read_claim(&obligation)
                     .await
                     .map(|read| read.map(|read| read.view));
@@ -2705,7 +2741,7 @@ pub(crate) mod tests {
     fn test_stored_receipt_claim_read_decides_its_write() {
         use pubky_dispatch_core::http::ErrorCode;
         let answered = |code: ErrorCode| {
-            Err(AppError::Dispatch(
+            Err(PaykitError::Client(AppError::Dispatch(
                 pubky_dispatch_client::error::ClientError::Dispatch {
                     status: code.status(),
                     code,
@@ -2715,7 +2751,7 @@ pub(crate) mod tests {
                     retry_after: None,
                     head_present: false,
                 },
-            ))
+            )))
         };
         // A later read may pass: not written now, read again within the 30 days.
         assert_eq!(

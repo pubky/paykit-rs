@@ -268,7 +268,7 @@ impl Paykit {
     /// again from a claim that is gone would keep the key for good. A claim the read hasn't
     /// read yet is read once for its deadline and kept in `reads`. Returns the deadline the
     /// sighting names, or `None` where there is nothing to keep (Paykit spec 7.1, No new
-    /// attempt once paid). It writes nothing.
+    /// attempt once paid). It writes no sighting.
     async fn sighting_to_keep(
         &mut self,
         id: &paykit_lib::AttemptId,
@@ -286,7 +286,7 @@ impl Paykit {
             return Ok(None);
         }
         let counted = reads.counts(id);
-        let read = reads.read(&mut self.app, &obligation, counted).await?;
+        let read = reads.read(self, &obligation, counted).await?;
         let lists = read
             .as_ref()
             .is_some_and(|read| read.view.attempt(&id.to_bytes()).is_some());
@@ -384,36 +384,36 @@ impl Paykit {
             Err(error) => error.into(),
         }
     }
-}
 
-/// A claim read for the restore read: `Some` with what the claim shows, or `None` where the
-/// claim couldn't be reached. Only a read for attempts a confirmed resume all counted spent
-/// (`counted`) tolerates an unreachable Dispatch service: what the confirmation counted spends
-/// whatever the claim shows, so it never holds the read (Paykit spec 8.3, Resuming on
-/// confirmation). That is no completed read: an attempt the confirmation didn't count needs
-/// its claim read even where another attempt of the same obligation was counted. Every other
-/// failure is the read's.
-pub(super) async fn claim_read_counted(
-    app: &mut pubky_dispatch_client::app::App,
-    obligation: &[u8; 32],
-    counted: bool,
-) -> Result<Option<Option<pubky_dispatch_client::app::ClaimRead>>> {
-    match app.read_claim(obligation).await {
-        Err(error)
-            if counted
-                && matches!(
-                    error.unkept(),
-                    pubky_dispatch_client::app::AppError::Transport(_)
-                ) =>
-        {
-            Ok(None)
+    /// A claim read for the restore read: `Some` with what the claim shows, or `None` where the
+    /// claim couldn't be reached. Only a read for attempts a confirmed resume all counted spent
+    /// (`counted`) tolerates an unreachable Dispatch service: what the confirmation counted spends
+    /// whatever the claim shows, so it never holds the read (Paykit spec 8.3, Resuming on
+    /// confirmation). That is no completed read: an attempt the confirmation didn't count needs
+    /// its claim read even where another attempt of the same obligation was counted. Every other
+    /// failure is the read's.
+    pub(super) async fn claim_read_counted(
+        &mut self,
+        obligation: &[u8; 32],
+        counted: bool,
+    ) -> Result<Option<Option<pubky_dispatch_client::app::ClaimRead>>> {
+        match self.read_claim(obligation).await {
+            Err(crate::PaykitError::Client(error))
+                if counted
+                    && matches!(
+                        error.unkept(),
+                        pubky_dispatch_client::app::AppError::Transport(_)
+                    ) =>
+            {
+                Ok(None)
+            }
+            read => Ok(Some(read?)),
         }
-        read => Ok(Some(read?)),
     }
 }
 
 /// The restore read's claim reads, by obligation, the obligations whose claim couldn't be
-/// reached for attempts a confirmation counted ([`claim_read_counted`]), and those attempts.
+/// reached for attempts a confirmation counted ([`Paykit::claim_read_counted`]), and those attempts.
 struct ClaimReads {
     reads: HashMap<[u8; 32], Option<pubky_dispatch_client::app::ClaimRead>>,
     unreached: HashSet<[u8; 32]>,
@@ -438,7 +438,7 @@ impl ClaimReads {
     /// and read again for any attempt that isn't where the earlier read didn't reach it.
     async fn read(
         &mut self,
-        app: &mut pubky_dispatch_client::app::App,
+        wallet: &mut Paykit,
         obligation: &[u8; 32],
         counted: bool,
     ) -> Result<Option<pubky_dispatch_client::app::ClaimRead>> {
@@ -447,7 +447,7 @@ impl ClaimReads {
                 return Ok(read.clone());
             }
         }
-        let read = claim_read_counted(app, obligation, counted).await?;
+        let read = wallet.claim_read_counted(obligation, counted).await?;
         self.unreached.remove(obligation);
         let read = read.unwrap_or_else(|| {
             self.unreached.insert(*obligation);
@@ -727,7 +727,8 @@ pub(super) enum ReadFrom<'a> {
     Service,
     /// The service, for the checkpoint a resume confirmation would keep, beside the
     /// preparations that confirmation deletes, taken as deleted
-    /// ([`Paykit::prepared_ledger`]): it judges by the rules of every read and keeps nothing.
+    /// ([`Paykit::prepared_ledger`]): it judges by the rules of every read and keeps nothing of
+    /// what it judges, only the mark of a claim it reads SETTLED ([`Paykit::read_claim`]).
     Trial(&'a [String]),
 }
 
@@ -1061,8 +1062,8 @@ impl Paykit {
         complete: Option<Vec<crate::rail::AllowanceHandoff>>,
         from: ReadFrom<'_>,
     ) -> Result<Option<ReconciledLedger>> {
-        // A trial keeps nothing: what it sees is what the read after the confirmation sees and
-        // keeps, judged by the same rules ([`Paykit::resume_read`]).
+        // A trial keeps no judgement: what it sees is what the read after the confirmation sees
+        // and keeps, judged by the same rules ([`Paykit::resume_read`]).
         let (recording, resolved) = match from {
             ReadFrom::Trial(resolved) => (false, resolved),
             ReadFrom::Held | ReadFrom::Service => (true, Default::default()),
@@ -1075,7 +1076,7 @@ impl Paykit {
         let id = AllowanceId::parse(&checkpoint.allowance_id)?;
         // What every confirmed resume counted spent for good: an unreachable claim of one of
         // those attempts never holds the read, since what it counted spends whatever the claim
-        // shows ([`claim_read_counted`]).
+        // shows ([`Paykit::claim_read_counted`]).
         let spent_for_good = match &checkpoint.resumed {
             Some(resumed) => resumed.attempts().ok_or_else(crate::PaykitError::corrupt)?,
             None => Vec::new(),
@@ -1227,7 +1228,7 @@ impl Paykit {
                         if !current.opens_in_window(&proposed.terms, entry)? {
                             return Ok(None);
                         }
-                        let claim = reads.read(&mut self.app, &entry.obligation, false).await?;
+                        let claim = reads.read(self, &entry.obligation, false).await?;
                         let Some(claim) = claim else {
                             return Ok(None);
                         };
@@ -1293,7 +1294,7 @@ impl Paykit {
                             &counted_attempts,
                         ) => {}
                     Some(LedgerChange::Outcome(entry)) => {
-                        let claim = reads.read(&mut self.app, &entry.obligation, false).await?;
+                        let claim = reads.read(self, &entry.obligation, false).await?;
                         let joined = if let Some(claim) = &claim {
                             self.app.shared_evidence().await?.ops.iter().any(|op| {
                                 current
@@ -1694,7 +1695,7 @@ impl Paykit {
             *uncounted.entry(obligation).or_default() |= !counted_attempts.contains(&attempt);
         }
         for (obligation, uncounted) in &uncounted {
-            reads.read(&mut self.app, obligation, !uncounted).await?;
+            reads.read(self, obligation, !uncounted).await?;
         }
         if !entries.is_empty() || !failed.is_empty() {
             let ops = self.app.shared_evidence().await?;
@@ -1903,7 +1904,7 @@ impl Paykit {
             // Resuming on confirmation).
             let counted = counted_attempts.contains(&id);
             if counted {
-                reads.read(&mut self.app, &obligation, true).await?;
+                reads.read(self, &obligation, true).await?;
             }
             let pending = corroborating.contains(&id);
             let proof = crate::journal::PaidSource::MethodProof;
@@ -2207,7 +2208,7 @@ impl Paykit {
                     // for the payment. A later attempt of the same obligation isn't counted, so
                     // its claim must be read (Paykit spec 8.3, Resuming on confirmation).
                     let counted = resume_spent.contains(&handoff.attempt_id);
-                    reads.read(&mut self.app, &obligation, counted).await?;
+                    reads.read(self, &obligation, counted).await?;
                     if self.app.shared_evidence().await?.ops.iter().any(|op| {
                         accepted.application.opening_after(
                             &self.app,

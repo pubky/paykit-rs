@@ -15,6 +15,7 @@ use pubky_dispatch_client::store::{client_namespace, StateStore, WriteBatch};
 use serde_json::{json, Value};
 
 use crate::allowance_executor::{first_grant_on, repeat_without_method_history, terms};
+use crate::blocked::renew_with_keys;
 use crate::common::{day_window, draft, refuse_writes, request_from, FailingRecordReads, World};
 use crate::outcome_record::payer_record;
 use crate::period_payments::{by_policy, by_user, january, monthly, request_record};
@@ -1154,5 +1155,86 @@ async fn test_unjudged_cancellation_stored_for_good_at_an_app_that_also_sells() 
             matches!(paid, Ok(PayOutcome::Paid { .. })),
             "{case}: {paid:?}"
         );
+    }
+}
+
+#[tokio::test]
+async fn test_unjudged_cancellation_stored_before_the_app_may_pay_is_kept_once_it_may() {
+    // The wallet only sells when bob's cancellation is stored for good, so it is no stop of
+    // its own then. Renewed to pay as well, it holds the request the cancellation names, which
+    // the phone took: the stop is kept before the stored entry goes.
+    let store = Arc::new(FailingRecordReads::default());
+    let w = World::new();
+    let selling = AppScopes::new().request().build().unwrap();
+    let join = w.join_with(&w.alice, "wallet", selling, day_window(), store.clone());
+    let mut wallet = Box::pin(join).await;
+    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+    let mut phone = Box::pin(w.wallet("phone")).await;
+    let both = || AppScopes::new().pay().request().build().unwrap();
+    let mut shop = Box::pin(w.join(&w.bob, "shop", both())).await;
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    let mut asked = draft("1", w.clock.now_ms());
+    asked.proposal_expires_at_ms = None;
+    let request = Box::pin(request_from(&mut shop, w.alice_id(), asked)).await;
+    Box::pin(phone.receive(None)).await.unwrap();
+    w.inject(
+        &w.bob,
+        "shop",
+        &w.alice,
+        &[wallet.app_id()],
+        "paykit.payment_request_cancellation",
+        vec![request.request_hash],
+        serde_json::Map::new(),
+    );
+    let mut s = Setup {
+        w,
+        store,
+        wallet,
+        shop,
+        allowance: [0; 32],
+    };
+    s.store_unjudged().await;
+    let mut s = s.stored_for_good("Refused").await;
+    s.receive().await;
+    assert_eq!(s.stored().await.len(), 1);
+    assert_eq!(s.kept_stops().await, 0);
+
+    let alice = &s.w.alice;
+    renew_with_keys(&s.w, alice, "wallet", &mut s.wallet, both(), 1_000).await;
+    s.receive().await;
+    let paid = s
+        .wallet
+        .pay_request_automatically(&request, PayOptions::default());
+    let error = Box::pin(paid).await.outcome.unwrap_err();
+    assert_eq!(error.refusal(), Some(&Refusal::Cancelled), "{error:?}");
+    let view = s.wallet.request(&request).await.unwrap();
+    assert_eq!(view.status, RequestStatus::Cancelled);
+    assert!(s.nothing_paid().await);
+}
+
+#[tokio::test]
+async fn test_unjudged_allowance_end_that_stops_nothing_holds_no_payment() {
+    // At an app that pays under no Allowance, and at one whose Allowance is of another
+    // proposal than the end names: bob's payments go before the entry is even placed.
+    for executes in [false, true] {
+        let case = format!("executes: {executes}");
+        let mut s = if executes {
+            Setup::new().await
+        } else {
+            Setup::both_ways().await
+        };
+        let (request, _) = Pays::PeriodByPolicy.request(&mut s).await;
+        let id = if executes {
+            let held = s.wallet.allowance(&s.allowance).await.unwrap();
+            held.allowance_id.as_str().to_owned()
+        } else {
+            let id = paykit_lib::AllowanceId::generate().unwrap();
+            id.as_str().to_owned()
+        };
+        s.send_of_none_held("paykit.allowance_end", 2, json!({ "allowance_id": id }));
+        s.store_unjudged().await;
+        let mut s = s.stored_for_good("Refused").await;
+        let paid = Pays::PeriodByPolicy.pay(&mut s, &request).await.unwrap();
+        assert!(matches!(paid, PayOutcome::Paid { .. }), "{case}: {paid:?}");
     }
 }

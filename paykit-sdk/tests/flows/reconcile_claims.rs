@@ -511,6 +511,35 @@ async fn test_reconcile_claims_requests_dont_grow_with_the_records() {
     }
 }
 
+#[tokio::test]
+async fn test_reconcile_claims_keep_the_mark_of_each_claim_the_list_shows_settled() {
+    // Another own app settles a request's claim, and one the wallet has only seen, which no
+    // record of its names. The read of the list shows both, and keeps the mark of each, before
+    // the feed is read again (Paykit spec 7.2, Kept proofs).
+    let w = World::new();
+    let phone = phone(&w).await;
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), long_draft(&w)).await;
+    wallet.receive(None).await.unwrap();
+    wallet.reconcile().await.unwrap();
+    let deadline = w.clock.now_ms() + 30 * DAY_MS;
+    let claims = [claim_of(&wallet, &request), [0x5a; 32]];
+    for claim in claims {
+        leave(&w, &phone, claim, Left::Open, deadline);
+        wallet.app_mut().read_claim(&claim).await.unwrap().unwrap();
+        let settled = done(claim, 1, [claim[0]; 16]);
+        w.alice.dispatch().app_op(&phone, settled.kind()).unwrap();
+    }
+    let from = w.router.log().len();
+    wallet.reconcile().await.unwrap();
+    assert_eq!(claim_reads(&w, from), (1, 0));
+    for claim in claims {
+        let mark = held(&wallet, &format!("so/{}", b64(&claim))).await;
+        assert!(mark.is_some(), "{claim:?}");
+    }
+}
+
 /// The doubt `app` keeps of the payment `running` ([`left_running`]), kept of `attempt` on
 /// `claim` too, which no payer record names. Returns its key.
 async fn doubt_beside(
