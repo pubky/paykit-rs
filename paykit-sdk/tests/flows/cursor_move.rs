@@ -9,6 +9,7 @@ use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::error::TransportError;
 use pubky_dispatch_client::testing::{Fault, Router};
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport};
+use pubky_dispatch_core::http::ErrorCode;
 
 use crate::common::{draft, request_from, send_request_again, store, World};
 
@@ -89,6 +90,19 @@ async fn test_flush_keeps_a_cursor_move_it_cannot_send_owed() {
     assert_eq!(held_at(&w, &wallet), held);
     assert!(!wallet.flush().await.unwrap());
     assert!(held_at(&w, &wallet) > held);
+}
+
+#[tokio::test]
+async fn test_flush_returns_a_stop_of_the_wallet_met_by_its_cursor_move() {
+    let w = World::new();
+    let (mut wallet, _, ()) = deferred(&w, async |_| ()).await;
+    w.alice.dispatch().fail_next(Fault::Error {
+        path: "/ops".into(),
+        code: ErrorCode::CertExpired,
+        current: serde_json::Value::Null,
+    });
+    let stopped = wallet.flush().await.unwrap_err();
+    assert_eq!(stopped.code(), Some(ErrorCode::CertExpired), "{stopped:?}");
 }
 
 #[tokio::test]

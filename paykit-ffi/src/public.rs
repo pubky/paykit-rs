@@ -295,8 +295,8 @@ impl NativeWallet {
     /// 4.4); one whose grant can't be written now, or that isn't delivered, waits for the next
     /// flush, which checks it again. The messages and the swap requests have a time budget each,
     /// 20 seconds, after which no further one is started; what is left goes at the next flush.
-    /// The call that ends the pass also tells the Dispatch how far the wallet has read, if a
-    /// read left that for later; failing to doesn't fail the call.
+    /// The call that ends the pass also tells the Dispatch how far the wallet has read, where
+    /// it doesn't know yet; a Dispatch that can't be told now doesn't fail the call.
     ///
     /// One call tries at most four of the messages. It returns true while messages are left that
     /// this pass over the queue hasn't tried: call it again at once, letting other calls go in

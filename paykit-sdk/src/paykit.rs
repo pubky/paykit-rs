@@ -2502,9 +2502,10 @@ impl Paykit {
     /// is `true` ends after one pass, also with messages still queued because their recipient
     /// can't be reached. Those go with a later flush.
     ///
-    /// The call that returns `false` then sends a cursor move a read deferred, so a host that
-    /// goes to the background leaves none behind (Dispatch spec 8.2). With none deferred it
-    /// makes no request for this; one that can't be sent stays owed and fails nothing here.
+    /// The call that returns `false` then tells the Dispatch how far this app has read, so a
+    /// host that goes to the background leaves no cursor move behind (Dispatch spec 8.2). It
+    /// makes no request for a Dispatch that knows; one that can't be told now fails nothing
+    /// here and is told after a later read or flush.
     ///
     /// For a host that sends apart ([`Paykit::send_apart`]) it asks no contact's Homeserver: a
     /// message to a contact that has to be looked up first, or that has a [`crate::Sending`]
@@ -2541,8 +2542,10 @@ impl Paykit {
         // once Paykit has verified the applied operation and its service result.
         on_heap(|| self.recover_pending_replies()).await?;
         if !more {
-            // Its failure is the next read's to meet: the move stays deferred.
-            let _ = on_heap(|| self.app.flush_cursor()).await;
+            // Any failure but a wallet-wide stop is the next read's to meet.
+            if let Err(error) = on_heap(|| self.app.flush_cursor()).await {
+                crate::pay::unless_stop(error)?;
+            }
         }
         Ok(more)
     }
