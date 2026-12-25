@@ -189,6 +189,15 @@ impl Flights {
         }
     }
 
+    /// Whether a late `pay` answered `Paid` for this attempt and the answer is still kept.
+    pub(crate) fn kept_paid(&self, attempt: &str) -> bool {
+        let state = self.state();
+        matches!(
+            state.late.get(attempt),
+            Some((_, MethodOutcome::Paid { .. }))
+        )
+    }
+
     /// The outcome a late `pay` answered for this attempt, kept until it is recorded.
     #[cfg(test)]
     pub(crate) fn late(&self, attempt: &str) -> Option<MethodOutcome> {

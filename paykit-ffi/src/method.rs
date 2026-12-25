@@ -684,8 +684,23 @@ impl Rail for HostRail {
             // word of its history (Paykit spec 7.2).
             let running = self.flights.running(&attempt);
             let method = self.method.clone();
-            let lookup = async move { method.payment(attempt).await };
-            let Some(outcome) = bounded(self.lookup_limit, lookup).await? else {
+            let asked = attempt.clone();
+            let lookup = async move { method.payment(asked).await };
+            let listed = bounded(self.lookup_limit, lookup).await?;
+            // The `pay` can answer `Paid` while its history is read, which is then older than
+            // that answer. Only a read that would fail the payment, nothing listed or
+            // `Failed`, is withheld, so the payment isn't taken for one never made:
+            // `handoff_answer` gives the kept `Paid` to the next step. `Pending` passes, as
+            // the SDK keeps from it that the history listed the attempt, which is then never
+            // handed off again (Paykit spec 7.2).
+            if matches!(listed, None | Some(MethodOutcome::Failed))
+                && self.flights.kept_paid(&attempt)
+            {
+                return Err(RailError::Unavailable(
+                    "the host's pay answered while its history was read".into(),
+                ));
+            }
+            let Some(outcome) = listed else {
                 // A call that hasn't returned may have been frozen with the app before the host
                 // saved the attempt, and may still submit it: an empty lookup is no word that
                 // the payment was never made.

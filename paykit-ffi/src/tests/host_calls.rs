@@ -932,33 +932,90 @@ async fn handed_off_again(
     (waited, ran.load(std::sync::atomic::Ordering::SeqCst))
 }
 
+/// A `Paid` naming `payment`, verified at `at`.
+fn paid_at(payment: &str, at: u64) -> MethodOutcome {
+    MethodOutcome::Paid {
+        proof_json: format!(r#"{{"payment":"{payment}"}}"#).into_bytes(),
+        paid_at_ms: Some(at),
+    }
+}
+
+/// The proof and the verified time of a `Paid`.
+fn proof_and_time(outcome: &MethodOutcome) -> (&[u8], Option<u64>) {
+    let MethodOutcome::Paid {
+        proof_json,
+        paid_at_ms,
+    } = outcome
+    else {
+        panic!("not a paid answer");
+    };
+    (proof_json, *paid_at_ms)
+}
+
 /// A verified `Paid` kept for the attempt is the method's answer to it: handed off again by
 /// the wallet that made it, the attempt is not paid a second time, the kept `Paid` is the
-/// answer, and it stays kept for the settle that records it (Paykit spec 7.1, No new attempt
-/// once paid; 7.2).
+/// answer, with its own proof and time, and it stays kept for the settle that records it
+/// (Paykit spec 7.1, No new attempt once paid; 7.2).
 #[tokio::test(start_paused = true)]
 async fn test_host_calls_repeat_handoff_answers_with_a_kept_paid() {
     use crate::flights::Waited;
     let attempt = AttemptId::from_bytes([16; 16]);
-    let (host, rail) = rail_with_kept(attempt, paid_answer(&attempt.to_text())).await;
-    let unknown = Err(MethodError::Unknown {
-        reason: "repeat".into(),
-    });
-    let (waited, ran) = handed_off_again(&rail, attempt, Some(WALLET), unknown).await;
-    assert!(matches!(
-        waited,
-        Waited::Answered(Ok(MethodOutcome::Paid { .. }))
-    ));
+    let first = paid_at(&attempt.to_text(), 1_000);
+    let (host, rail) = rail_with_kept(attempt, first.clone()).await;
+    let later = Ok(paid_at("a later answer", 2_000));
+    let (waited, ran) = handed_off_again(&rail, attempt, Some(WALLET), later).await;
+    let Waited::Answered(Ok(answer)) = waited else {
+        panic!("the kept answer was not given");
+    };
     assert!(!ran);
-    assert!(matches!(
-        rail.flights().late(&attempt.to_text()),
-        Some(MethodOutcome::Paid { .. })
-    ));
-    assert!(matches!(
-        rail.handoff_answer(attempt, WALLET),
-        Some(paykit_sdk::RailOutcome::Paid(_))
-    ));
+    assert_eq!(proof_and_time(&answer), proof_and_time(&first));
+    let kept = rail.flights().late(&attempt.to_text()).unwrap();
+    assert_eq!(proof_and_time(&kept), proof_and_time(&first));
+    let Some(paykit_sdk::RailOutcome::Paid(own)) = rail.handoff_answer(attempt, WALLET) else {
+        panic!("the kept answer is not the method's answer to the handoff");
+    };
+    let proof = serde_json::to_vec(&own.proof).unwrap();
+    assert_eq!((&proof[..], own.paid_at_ms), proof_and_time(&first));
     assert_eq!(host.lookups.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+/// An attempt never has one answer kept and another still to come, so the answer a settle
+/// judges and drops is the only one there is. Handing it off again drops a kept `Failed`
+/// before the new call runs, and while that call runs, even past its in-flight window, no
+/// other is started (Paykit spec 7.2).
+#[tokio::test(start_paused = true)]
+async fn test_host_calls_attempt_never_holds_two_answers() {
+    use crate::flights::Waited;
+    let attempt = AttemptId::from_bytes([20; 16]);
+    let (_, rail) = rail_with_kept(attempt, MethodOutcome::Failed).await;
+    let text = attempt.to_text();
+    let (answered, pay) = tokio::sync::oneshot::channel::<MethodOutcome>();
+    let pay = async move {
+        pay.await.map_err(|_| MethodError::Unknown {
+            reason: "gone".into(),
+        })
+    };
+    let limit = std::time::Duration::from_secs(1);
+    let again = rail
+        .flights()
+        .handoff(text.clone(), Some(WALLET), pay, limit);
+    assert!(matches!(within(again).await, Waited::StillRunning));
+    rail.flights().set_in_flight(&text, false);
+    assert!(rail.flights().own_late(&text, &WALLET).is_none());
+
+    let other = Ok(paid_at("another call", 2_000));
+    let (waited, ran) = handed_off_again(&rail, attempt, Some(WALLET), other).await;
+    assert!(matches!(waited, Waited::AlreadyRunning));
+    assert!(!ran);
+    assert!(rail.flights().own_late(&text, &WALLET).is_none());
+
+    let second = paid_at(&text, 1_000);
+    assert!(answered.send(second.clone()).is_ok());
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    let kept = rail.flights().own_late(&text, &WALLET).unwrap();
+    assert_eq!(proof_and_time(&kept), proof_and_time(&second));
 }
 
 /// A kept `Failed` answers only for the handoff it came from: handed off again, the earlier
