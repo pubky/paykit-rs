@@ -387,6 +387,11 @@ pub(crate) async fn called() {
     std::future::pending().await
 }
 
+/// Whether this runs in a call that pays ([`NativeWallet::with_payment`]).
+pub(crate) fn in_payment() -> bool {
+    LEFT_PAYING.try_with(|_| ()).is_ok()
+}
+
 /// Inside a wallet command: the wallet goes on while the method still pays. A payment nobody
 /// called for, as in a resume, has no call that waits for it.
 pub(crate) fn left_paying(paying: StillPaying) {

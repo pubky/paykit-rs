@@ -167,7 +167,11 @@ async fn test_host_calls_running_pay_stops_counting_as_in_flight() {
     // record can't be built outside it. The host's `pay` never answers: past its limit the
     // wallet stops waiting, possibly sent.
     let never = std::future::pending::<Result<MethodOutcome, MethodError>>();
-    let waited = within(rail.flights().handoff(id.to_text(), None, never, limit)).await;
+    let waited = within(
+        rail.flights()
+            .handoff(id.to_text(), None, never, limit, false),
+    )
+    .await;
     assert!(matches!(waited, Waited::StillRunning));
     // Until its bound, the running attempt's own answer is pending, and its history lookup
     // can't answer now, without asking the host, whose lookup would never answer here: never
@@ -541,7 +545,7 @@ async fn kept_after_limit(app: Option<[u8; 16]>, answer: MethodOutcome) -> Optio
             reason: "gone".into(),
         })
     };
-    let waited = within(flights.handoff("late-attempt".into(), app, pay, limit)).await;
+    let waited = within(flights.handoff("late-attempt".into(), app, pay, limit, false)).await;
     assert!(matches!(waited, Waited::StillRunning));
     let _ = answered.send(answer);
     for _ in 0..100 {
@@ -580,7 +584,12 @@ async fn test_host_calls_payments_in_flight_are_shared_by_every_host() {
     let attempt = AttemptId::from_bytes([6; 16]).to_text();
     let never = std::future::pending::<Result<MethodOutcome, MethodError>>();
     let limit = std::time::Duration::from_secs(1);
-    within(first.flights().handoff(attempt.clone(), None, never, limit)).await;
+    within(
+        first
+            .flights()
+            .handoff(attempt.clone(), None, never, limit, false),
+    )
+    .await;
     // Another host in the same process sees the attempt in flight and never asks its method:
     // the handoff's own answer is pending, and nothing is answered in its history's name.
     assert!(second.flights().in_flight(&attempt));
@@ -719,7 +728,7 @@ async fn rail_with_kept(attempt: AttemptId, answer: MethodOutcome) -> (Arc<Scrip
     };
     let waited = within(
         rail.flights()
-            .handoff(attempt.to_text(), Some(WALLET), pay, limit),
+            .handoff(attempt.to_text(), Some(WALLET), pay, limit, false),
     )
     .await;
     assert!(matches!(waited, Waited::StillRunning));
@@ -802,11 +811,12 @@ async fn test_host_calls_kept_answer_answers_only_its_own_handoff() {
     let answer = paid_answer(&attempt.to_text());
     let again = async move { Ok(answer) };
     let limit = std::time::Duration::from_secs(1);
-    let waited = within(
-        rail.flights()
-            .handoff(attempt.to_text(), Some(WALLET), again, limit),
-    )
-    .await;
+    let waited =
+        within(
+            rail.flights()
+                .handoff(attempt.to_text(), Some(WALLET), again, limit, false),
+        )
+        .await;
     assert!(matches!(
         waited,
         Waited::Answered(Ok(MethodOutcome::Paid { .. }))
@@ -829,7 +839,11 @@ async fn handed_off_again(
         answer
     };
     let limit = std::time::Duration::from_secs(1);
-    let waited = within(rail.flights().handoff(attempt.to_text(), app, again, limit)).await;
+    let waited = within(
+        rail.flights()
+            .handoff(attempt.to_text(), app, again, limit, false),
+    )
+    .await;
     for _ in 0..100 {
         tokio::task::yield_now().await;
     }

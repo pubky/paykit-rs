@@ -12,8 +12,9 @@ use super::{
     wallet::{enrolled_payer, recorded_paid, run},
 };
 use crate::{
-    Amount, ConfirmedResolution, LeaveOutcome, NativeWallet, PaymentDecision, PaymentEntry,
-    PaymentOptions, PaymentOutcome, PaymentResult, PaymentStage, WalletError, WalletHost,
+    flights::Flights, Amount, ConfirmedResolution, LeaveOutcome, NativeWallet, PaymentDecision,
+    PaymentEntry, PaymentOptions, PaymentOutcome, PaymentResult, PaymentStage, WalletError,
+    WalletHost,
 };
 use paykit_lib::{bodies::ListEndpoint, PaymentEndpointIdentifier, PaymentEndpointPayload};
 use paykit_sdk::Paykit;
@@ -22,7 +23,10 @@ use std::{
     collections::BTreeMap,
     error::Error,
     path::Path,
-    sync::{atomic::Ordering, Arc},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 use tokio::task::JoinHandle;
@@ -116,6 +120,25 @@ async fn recorded(wallet: &NativeWallet, attempt: &str) -> TestResult {
     Ok(())
 }
 
+/// The calls that meet `attempt`, the running payment of `request`: a resume, a reconcile and
+/// another payment of the request.
+async fn meet(wallet: &NativeWallet, request: &crate::RequestId, attempt: &str) -> TestResult {
+    let resumed = soon(wallet.resume_payments()).await?;
+    assert!(matches!(
+        resumed.as_slice(),
+        [PaymentOutcome::Pending { attempt_id }] if attempt_id == attempt
+    ));
+    assert!(soon(wallet.reconcile()).await?.doubtful.is_empty());
+    let options = PaymentOptions::default();
+    let again = soon(wallet.pay_request(request.clone(), options)).await?;
+    let PaymentDecision::Error { error } = again.decision else {
+        return Err("the request was paid again".into());
+    };
+    let (_, failure) = categorized(error).ok_or("expected a refusal")?;
+    assert_eq!(failure.code(), "payment_in_progress");
+    Ok(())
+}
+
 /// While the method pays, the wallet shows the payment, receives another request, rejects it,
 /// and runs the calls that meet the payment itself. None of them pays again, and the payment's
 /// call answers that it was paid.
@@ -132,19 +155,7 @@ async fn other_calls_go_on(world: &World) -> TestResult {
     soon(receive(wallet, 0)).await?;
     soon(wallet.reject_request(other.into(), None)).await?;
 
-    let resumed = soon(wallet.resume_payments()).await?;
-    assert!(matches!(
-        resumed.as_slice(),
-        [PaymentOutcome::Pending { attempt_id }] if *attempt_id == attempt
-    ));
-    assert!(soon(wallet.reconcile()).await?.doubtful.is_empty());
-    let options = PaymentOptions::default();
-    let again = soon(wallet.pay_request(paying.request.clone(), options)).await?;
-    let PaymentDecision::Error { error } = again.decision else {
-        return Err("the request was paid again".into());
-    };
-    let (_, failure) = categorized(error).ok_or("expected a refusal")?;
-    assert_eq!(failure.code(), "payment_in_progress");
+    meet(wallet, &paying.request, &attempt).await?;
     assert!(!paying.call.is_finished());
 
     account.finish.notify_one();
@@ -204,32 +215,70 @@ fn test_slow_pay_without_a_request_holds_up_no_other_call() {
     run(Backend::Scripted, other_calls_go_on_without_a_request);
 }
 
-/// The method's failure and its refusal come after the wallet went on: the payment's call
-/// answers that it failed, and the request can be paid again.
-async fn not_paid_while_another_call_waited(world: &World, refused: bool) -> TestResult {
+/// How the method answers a payment it doesn't make.
+#[derive(Clone, Copy, PartialEq)]
+enum NotPaid {
+    Failed,
+    /// Refused, and the history then says so (nothing), something else, or can't be read.
+    Refused {
+        lookup: Lookup,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Lookup {
+    Nothing,
+    Pending,
+    Throws,
+}
+
+/// The method fails or refuses the payment after the wallet went on. Meanwhile the wallet
+/// resumed its payments, reconciled and was asked to pay the request again, and all of them
+/// met the payment still running. Its call answers that it failed, and the request can be paid
+/// again. A refusal is the method's own word that it never had the payment, so its history
+/// isn't asked.
+async fn not_paid_while_other_calls_met_it(world: &World, how: NotPaid) -> TestResult {
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()).held_for(NEVER));
-    let fails = if refused {
-        &account.refuse_pay
-    } else {
-        &account.fail_pay
+    let fails = match how {
+        NotPaid::Failed => &account.fail_pay,
+        NotPaid::Refused { .. } => &account.refuse_pay,
     };
     fails.store(true, Ordering::SeqCst);
     let paying = Box::pin(paying(world, root.path(), &account)).await?;
-    let attempt = shown_paying(&paying.wallet).await?.attempt_id;
-    account.finish.notify_one();
-    assert!(matches!(
-        told(paying.call).await?,
-        PaymentOutcome::Failed { attempt_id, .. } if attempt_id == attempt
-    ));
+    let wallet = &paying.wallet;
+    let attempt = shown_paying(wallet).await?.attempt_id;
+    meet(wallet, &paying.request, &attempt).await?;
+    assert_eq!(account.lookups.load(Ordering::SeqCst), 0);
 
-    fails.store(false, Ordering::SeqCst);
-    let again = pay(&paying.wallet, &account, paying.request).await;
+    if let NotPaid::Refused { lookup } = how {
+        let set = |flag: &AtomicBool, to| flag.store(lookup == to, Ordering::SeqCst);
+        set(&account.lookup_silent, Lookup::Nothing);
+        set(&account.lookup_pending, Lookup::Pending);
+        set(&account.lookup_throws, Lookup::Throws);
+    }
+    account.finish.notify_one();
+    let outcome = told(paying.call).await?;
+    assert!(matches!(outcome, PaymentOutcome::Failed { attempt_id, .. } if attempt_id == attempt));
+    if how != NotPaid::Failed {
+        assert_eq!(account.lookups.load(Ordering::SeqCst), 0);
+    }
+
+    for flag in [
+        fails,
+        &account.lookup_silent,
+        &account.lookup_pending,
+        &account.lookup_throws,
+    ] {
+        flag.store(false, Ordering::SeqCst);
+    }
+    let again = pay(wallet, &account, paying.request).await;
     account.finish.notify_one();
     let PaymentOutcome::Paid { attempt_id, .. } = told(again).await? else {
         return Err("the request was not paid again".into());
     };
     assert_ne!(attempt_id, attempt);
+    assert_eq!(account.calls.load(Ordering::SeqCst), 2);
     assert_eq!(account.count(), 1);
     Ok(())
 }
@@ -237,15 +286,17 @@ async fn not_paid_while_another_call_waited(world: &World, refused: bool) -> Tes
 #[test]
 fn test_slow_pay_that_fails_answers_failed() {
     run(Backend::Scripted, async |world: &World| {
-        not_paid_while_another_call_waited(world, false).await
+        not_paid_while_other_calls_met_it(world, NotPaid::Failed).await
     });
 }
 
 #[test]
-fn test_slow_pay_that_is_refused_answers_failed() {
-    run(Backend::Scripted, async |world: &World| {
-        not_paid_while_another_call_waited(world, true).await
-    });
+fn test_slow_pay_that_is_refused_answers_failed_whatever_the_lookup_says() {
+    for lookup in [Lookup::Nothing, Lookup::Pending, Lookup::Throws] {
+        run(Backend::Scripted, async move |world: &World| {
+            not_paid_while_other_calls_met_it(world, NotPaid::Refused { lookup }).await
+        });
+    }
 }
 
 /// The method still pays at the wallet's limit: the call answers that the payment is pending,
@@ -402,7 +453,10 @@ fn test_slow_pay_holds_up_no_sign_out() {
 /// A resume makes the handoff of a payment again that the method's history forgot, and the
 /// method takes long: the resume goes on without it once another call waits, and the answer is
 /// recorded when it comes. Nobody waits for this payment by itself.
-async fn a_resume_goes_on(world: &World) -> TestResult {
+///
+/// Refused instead (`refused`), the repeat says nothing of the first handoff, which charged the
+/// account: the payment stays open until the history shows it (Paykit spec 7.2).
+async fn a_resume_goes_on(world: &World, refused: bool) -> TestResult {
     let root = tempfile::tempdir()?;
     let account = Account::open(root.path(), world.clock().clone())
         .held_for(NEVER)
@@ -419,6 +473,7 @@ async fn a_resume_goes_on(world: &World) -> TestResult {
         PaymentOutcome::Pending { .. }
     ));
     account.throw_after_charge.store(false, Ordering::SeqCst);
+    account.refuse_pay.store(refused, Ordering::SeqCst);
 
     let wallet = paying.wallet;
     let resuming = tokio::spawn({
@@ -431,6 +486,19 @@ async fn a_resume_goes_on(world: &World) -> TestResult {
         soon(resuming).await??.as_slice(),
         [PaymentOutcome::Pending { attempt_id }] if *attempt_id == attempt
     ));
+    if refused {
+        // The host's next resume, after the refusal, is behind the wallet's own.
+        account.park.store(false, Ordering::SeqCst);
+        account.finish.notify_one();
+        while Flights::process().in_flight(&attempt) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        soon(wallet.resume_payments()).await?;
+        shown_paying(&wallet).await?;
+        account.lookup_silent.store(false, Ordering::SeqCst);
+        soon(wallet.resume_payments()).await?;
+        return recorded(&wallet, &attempt).await;
+    }
     account.finish.notify_one();
     recorded(&wallet, &attempt).await?;
     assert_eq!(account.calls.load(Ordering::SeqCst), 2);
@@ -440,7 +508,16 @@ async fn a_resume_goes_on(world: &World) -> TestResult {
 
 #[test]
 fn test_slow_pay_in_a_resume_holds_up_no_other_call() {
-    run(Backend::Scripted, a_resume_goes_on);
+    run(Backend::Scripted, async |world: &World| {
+        a_resume_goes_on(world, false).await
+    });
+}
+
+#[test]
+fn test_slow_pay_repeated_and_refused_leaves_the_payment_open() {
+    run(Backend::Scripted, async |world: &World| {
+        a_resume_goes_on(world, true).await
+    });
 }
 
 /// As [`other_calls_go_on`], for a billing period paid under an Allowance.

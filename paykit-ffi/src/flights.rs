@@ -12,8 +12,9 @@
 //! host's `pay` answers after that wait, the wallet open for that App ID resumes its payments.
 //! A paid or failed outcome the SDK can read is kept under its attempt ID for that App ID, as
 //! the method's answer to that handoff, given to whoever judges the attempt without asking the
-//! host. It stays kept, and the resume is retried, until the journal of a wallet open for that
-//! App ID holds what it says, for a paid one its proof, or lets the payment go past its time.
+//! host. So is the refusal of a first handoff, as a failure. It stays kept, and the resume is
+//! retried, until the journal of a wallet open for that App ID holds what it says, for a paid
+//! one its proof, or lets the payment go past its time.
 //! An answer for a payment that journal lacks, as after a restore, waits for the wallet's next
 //! reconciliation, with no resume retried. A new handoff of the attempt by that App ID is
 //! answered with a kept `Paid`, and the attempt is not paid again; a kept `Failed` is dropped,
@@ -48,13 +49,24 @@ struct Running {
     waiting: Option<oneshot::Sender<Answer>>,
     /// The call waiting for the answer since the wallet went on ([`StillPaying::ended`]).
     outside: Option<oneshot::Sender<bool>>,
+    /// Whether nothing was handed off for the attempt before ([`Flights::handoff`]).
+    first: bool,
+}
+
+/// An answer kept until the journal of its wallet holds it.
+struct Late {
+    owner: Option<AppId>,
+    outcome: MethodOutcome,
+    /// The method refused the attempt's first handoff, so it never had the payment
+    /// ([`Flights::refused`]). `outcome` is then `Failed`.
+    refused: bool,
 }
 
 #[derive(Default)]
 struct State {
     running: HashMap<String, Running>,
     /// Outcomes that came after their command stopped waiting, until the journal records them.
-    late: HashMap<String, (Option<AppId>, MethodOutcome)>,
+    late: HashMap<String, Late>,
     /// The wallets open in this process, by App ID.
     open: HashMap<AppId, Wake>,
 }
@@ -105,13 +117,16 @@ impl Flights {
 
     /// Run `pay` for `app`'s attempt as its own task and wait for it at most `limit`, and only
     /// until another command waits for the wallet ([`crate::wallet::called`]). A `Paid` kept for
-    /// `app`'s attempt already answers it: then `pay` is not run.
+    /// `app`'s attempt already answers it: then `pay` is not run. `first` says that nothing was
+    /// handed off for the attempt before: only then is a late refusal its failure, since one of
+    /// a repeat says nothing of the handoff before it (Paykit spec 7.2).
     pub(crate) async fn handoff<F>(
         &self,
         attempt: String,
         app: Option<AppId>,
         pay: F,
         limit: Duration,
+        first: bool,
     ) -> Waited
     where
         F: std::future::Future<Output = Answer> + Send + 'static,
@@ -131,14 +146,15 @@ impl Flights {
             // answer kept for another app, or for none, is neither given here nor dropped
             // (Paykit spec 7.1, No new attempt once paid; 7.2).
             match state.late.get(&attempt) {
-                Some((Some(owner), paid @ MethodOutcome::Paid { .. }))
-                    if app.as_ref() == Some(owner) =>
-                {
-                    return Waited::Answered(Ok(paid.clone()));
-                }
-                Some((owner, MethodOutcome::Failed)) if owner.is_some() && *owner == app => {
-                    state.late.remove(&attempt);
-                }
+                Some(late) if late.owner.is_some() && late.owner == app => match &late.outcome {
+                    paid @ MethodOutcome::Paid { .. } => {
+                        return Waited::Answered(Ok(paid.clone()));
+                    }
+                    MethodOutcome::Failed => {
+                        state.late.remove(&attempt);
+                    }
+                    MethodOutcome::Pending => {}
+                },
                 _ => {}
             }
             let running = Running {
@@ -146,6 +162,7 @@ impl Flights {
                 stale_at: began + limit.saturating_mul(STALE_AFTER),
                 waiting: Some(waiter),
                 outside: None,
+                first,
             };
             state.running.insert(attempt.clone(), running);
         }
@@ -211,7 +228,7 @@ impl Flights {
         self.state()
             .late
             .get(attempt)
-            .map(|(_, outcome)| outcome.clone())
+            .map(|late| late.outcome.clone())
     }
 
     /// The outcome a late `pay` of `app` answered for this attempt, while no `pay` of it runs:
@@ -225,15 +242,23 @@ impl Flights {
         if running {
             return None;
         }
-        let (owner, outcome) = state.late.get(attempt)?;
-        (owner.as_ref() == Some(app)).then(|| outcome.clone())
+        let late = state.late.get(attempt)?;
+        (late.owner.as_ref() == Some(app)).then(|| late.outcome.clone())
+    }
+
+    /// Whether a kept answer says that the method never had this attempt's payment.
+    pub(crate) fn refused(&self, attempt: &str) -> bool {
+        self.state()
+            .late
+            .get(attempt)
+            .is_some_and(|late| late.refused)
     }
 
     /// The attempts of `app` whose late outcome is kept.
     pub(crate) fn late_of(&self, app: &AppId) -> Vec<String> {
         let state = self.state();
         let late = state.late.iter();
-        late.filter(|(_, (owner, _))| owner.as_ref() == Some(app))
+        late.filter(|(_, late)| late.owner.as_ref() == Some(app))
             .map(|(attempt, _)| attempt.clone())
             .collect()
     }
@@ -300,6 +325,13 @@ impl Answering {
         let Some(answer) = unsent else {
             return;
         };
+        // A first handoff refused is a payment that never began.
+        let refused = running.first && matches!(answer, Err(MethodError::NotSubmitted { .. }));
+        let answer = if refused {
+            Ok(MethodOutcome::Failed)
+        } else {
+            answer
+        };
         // Only a definitive outcome the SDK can read, for a wallet that can record it, is kept:
         // otherwise the host's lookup decides, as for any open attempt. The wallet resumes its
         // payments either way.
@@ -309,9 +341,12 @@ impl Answering {
         {
             if outcome.clone().into_rail().is_ok() {
                 paid = matches!(outcome, MethodOutcome::Paid { .. });
-                state
-                    .late
-                    .insert(self.attempt.clone(), (Some(owner), outcome));
+                let late = Late {
+                    owner: Some(owner),
+                    outcome,
+                    refused,
+                };
+                state.late.insert(self.attempt.clone(), late);
             }
         }
         drop(state);
@@ -346,10 +381,12 @@ mod tests {
     fn test_flights_own_late_only_for_its_app_and_while_no_pay_runs() {
         let flights = Flights::default();
         let (mine, other) = ([1; 16], [2; 16]);
-        flights
-            .state()
-            .late
-            .insert("a".into(), (Some(mine), MethodOutcome::Failed));
+        let late = Late {
+            owner: Some(mine),
+            outcome: MethodOutcome::Failed,
+            refused: false,
+        };
+        flights.state().late.insert("a".into(), late);
         assert!(matches!(
             flights.own_late("a", &mine),
             Some(MethodOutcome::Failed)
@@ -365,6 +402,7 @@ mod tests {
                 stale_at: Instant::now() + Duration::from_secs(60),
                 waiting: None,
                 outside: None,
+                first: true,
             },
         );
         assert!(flights.own_late("a", &mine).is_none());
@@ -382,6 +420,7 @@ mod tests {
                 stale_at: Instant::now(),
                 waiting: None,
                 outside: Some(outside),
+                first: true,
             },
         );
         let call = Answering {

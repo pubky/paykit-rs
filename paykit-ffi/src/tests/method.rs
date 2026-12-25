@@ -61,6 +61,8 @@ pub(super) struct Account {
     /// A payment lookup answers nothing, as a history that doesn't hold the payment, such as
     /// one another app made.
     pub lookup_silent: AtomicBool,
+    /// `payment` fails: the history can't be read.
+    pub lookup_throws: AtomicBool,
     /// `pay` waits for `finish` before it answers. Set from the start on an account opened
     /// with [`Account::open_held`].
     pub park: AtomicBool,
@@ -128,6 +130,7 @@ impl Account {
             throw_callbacks: AtomicBool::new(false),
             lookup_pending: AtomicBool::new(false),
             lookup_silent: AtomicBool::new(false),
+            lookup_throws: AtomicBool::new(false),
             park: AtomicBool::new(false),
             fail_pay: AtomicBool::new(false),
             refuse_pay: AtomicBool::new(false),
@@ -371,6 +374,11 @@ impl PaymentMethod for Account {
     }
     async fn payment(&self, id: String) -> Result<Option<MethodOutcome>, MethodError> {
         self.lookups.fetch_add(1, Ordering::SeqCst);
+        if self.lookup_throws.load(Ordering::SeqCst) {
+            return Err(MethodError::Unknown {
+                reason: "the history can't be read now".into(),
+            });
+        }
         if self.lookup_pending.load(Ordering::SeqCst) {
             return Ok(Some(MethodOutcome::Pending));
         }

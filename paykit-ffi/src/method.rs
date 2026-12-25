@@ -635,9 +635,12 @@ impl Rail for HostRail {
             let method = self.method.clone();
             let pay = async move { method.pay(payment).await };
             let app = crate::wallet::current_app();
+            // A call that pays makes a new attempt or funds one that waits; only a resume
+            // repeats a handoff.
+            let first = crate::wallet::in_payment();
             match self
                 .flights
-                .handoff(attempt, app, pay, self.pay_limit)
+                .handoff(attempt, app, pay, self.pay_limit, first)
                 .await
             {
                 Waited::Answered(answer) => return answer?.into_rail(),
@@ -668,9 +671,15 @@ impl Rail for HostRail {
                         .into(),
                 ));
             }
-            // The host's lookup answers, never the late answer of its own `pay`: that one is
-            // the method's answer to the handoff, given only by `handoff_answer`, and is no
-            // word of its history (Paykit spec 7.2).
+            // The method said itself that it never had this payment, and never will: its history
+            // has no other word, so it isn't asked (Paykit spec 7.2, Installed wallet
+            // bindings).
+            if self.flights.refused(&attempt) {
+                return Ok(Some(RailOutcome::Failed));
+            }
+            // Otherwise the host's lookup answers, never the late answer of its own `pay`: that
+            // one is the method's answer to the handoff, given only by `handoff_answer`, and is
+            // no word of its history (Paykit spec 7.2).
             let method = self.method.clone();
             let lookup = async move { method.payment(attempt).await };
             bounded(self.lookup_limit, lookup)

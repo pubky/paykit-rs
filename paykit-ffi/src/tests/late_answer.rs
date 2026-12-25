@@ -424,7 +424,7 @@ async fn late_paid_while_the_payer_side_waits(world: &World) -> TestResult {
         let _ = answer.await;
         Ok(paid)
     };
-    let waited = flights.handoff(attempt.clone(), Some(app), pay, Duration::ZERO);
+    let waited = flights.handoff(attempt.clone(), Some(app), pay, Duration::ZERO, false);
     assert!(matches!(waited.await, Waited::StillRunning));
     answered.send(()).map_err(|()| "the payment is gone")?;
     for _ in 0..1000 {
@@ -710,7 +710,7 @@ async fn leave_with_a_late_answer(world: &World) -> TestResult {
         })
     };
     let flights = Flights::process();
-    let waited = flights.handoff(attempt.clone(), Some(app), pay, Duration::ZERO);
+    let waited = flights.handoff(attempt.clone(), Some(app), pay, Duration::ZERO, false);
     assert!(matches!(waited.await, Waited::StillRunning));
     assert!(answered.send(account.paid(&attempt)).is_ok());
     for _ in 0..1000 {
