@@ -314,10 +314,13 @@ async fn test_history_credit_of_a_record_here_reads_no_kept_proof() {
     let (w, mut shop, _wallet) = day_0().await;
     let mut tablet = w.join(&w.bob, "tablet", selling()).await;
     let mover = Mover::join(&w, &w.bob, "mover", Side::Payee(None), &shop);
-    let (mut moved, mut late) = (Vec::new(), Vec::new());
+    let mut sales = Vec::new();
     for attempt in [1, 3, 5] {
-        let sale = Sale::new(&w, &mut shop).await;
-        read(&mut tablet).await;
+        sales.push((attempt, Sale::new(&w, &mut shop).await));
+    }
+    read(&mut tablet).await;
+    let (mut moved, mut late) = (Vec::new(), Vec::new());
+    for (attempt, sale) in sales {
         let first = sale.paid(&w, &shop, attempt).await;
         late.push(sale.paid(&w, &shop, attempt + 1).await);
         comes_to(&w, &mut shop, &first).await;
