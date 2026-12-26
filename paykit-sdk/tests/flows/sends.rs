@@ -385,6 +385,50 @@ async fn test_sends_two_requests_go_in_order_past_an_old_deny_copy() {
     assert_eq!(received(&mut wallet).await, [first, second]);
 }
 
+/// While the own Dispatch owes the answer to a write of the block floor, a fresh deny list can't be
+/// kept, so a request waits (Paykit spec 8.1). It keeps no other from its turn: the step ends, and
+/// both go in their order once the write is settled.
+#[tokio::test]
+async fn test_sends_request_still_held_after_a_read_isnt_tried_over_and_over() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let scopes = AppScopes::new().request().pay().manage_contacts().build();
+    let config = PaykitConfig::default();
+    let mut shop = w
+        .join_with(&w.bob, "shop", scopes.unwrap(), config, store())
+        .await;
+    shop.send_apart(true);
+    let to = wallet.identity();
+    let carol = w.carol_id();
+    shop.block(&carol).await.unwrap();
+    let first = queue(&w, &mut shop, to, "1").await;
+    w.clock.advance_ms(1);
+    let second = queue(&w, &mut shop, to, "2").await;
+    w.bob.dispatch().fail_next(Fault::Unanswered {
+        path: "/ops".into(),
+        after: 0,
+    });
+    shop.unblock(&carol).await.unwrap_err();
+    w.clock.advance_ms(LISTS_REFRESH_MS);
+
+    let from = w.router.log().len();
+    let work = due(&shop);
+    let mut next = shop.peer_step(&work, None).await.unwrap();
+    for _ in 0..20 {
+        let Some(ask) = next.take() else { break };
+        let answer = ask.ask().await;
+        next = shop.peer_step(&work, Some(answer)).await.unwrap();
+    }
+    assert!(next.is_none(), "tried over and over");
+    assert_eq!(asked(&w, from, "/inbox"), 0);
+    assert_eq!(asked(&w, from, "/allow"), 1);
+
+    shop.receive(None).await.unwrap();
+    shop.flush().await.unwrap();
+    shop.send_now().await.unwrap();
+    assert_eq!(received(&mut wallet).await, [first, second]);
+}
+
 /// An app opened again knows no service time yet, so its first flush holds the queued messages
 /// until it read one. They go in the order they were queued all the same.
 #[tokio::test]

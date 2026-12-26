@@ -925,8 +925,9 @@ impl Paykit {
 
     /// Make the current delivery operation observe a service time for a message the hook held
     /// back, when it hasn't yet: one read of the lists, which a response answers (Paykit spec
-    /// 8.1). Whether it did, so that such a message may go now. A read that fails observes
-    /// nothing, and such messages wait for the next operation; the operation tries no other.
+    /// 8.1). Whether it did and the copy of the lists is one to go by, so that such a message may
+    /// go now. After a read that fails, or one whose lists can't be kept over an old copy, such
+    /// messages wait for the next operation; the operation tries no other.
     pub(crate) async fn observe_for_delivery(&mut self) -> Result<bool> {
         if self.protocol.delivery.has_failed() || !receive::reads_lists(self.app.cert().scopes()) {
             return Ok(false);
@@ -945,6 +946,7 @@ impl Paykit {
         // The lists read is the cheap authenticated read: its answer is observed whatever
         // becomes of the copy it carries, which a kept floor write leaves as it is.
         let now = self.now();
+        let mut is_kept = false;
         // The copy carries the deny entries a provider loss's list upload still owes, as every
         // read of it does (`Paykit::read_lists`).
         match self.read_lists().await? {
@@ -952,7 +954,7 @@ impl Paykit {
                 self.observe_service_time();
                 if !Box::pin(self.floor_write_is_kept()).await? {
                     match Box::pin(self.record_lists(lists, now)).await {
-                        Ok(_) => {}
+                        Ok(_) => is_kept = true,
                         // A store failure or an alarm is the call's, one a kept batch carries
                         // included, as the raise's write can leave it.
                         Err(PaykitError::Client(error))
@@ -973,6 +975,7 @@ impl Paykit {
             }
             Err(error) if crate::receive::lists_not_kept(&error) => {
                 self.lists_read_not_kept().await?;
+                return Ok(false);
             }
             Err(error @ (AppError::Alarm(_) | AppError::Store(_))) => return Err(error.into()),
             // A read that fails observes nothing, and leaves the copy of the lists not
@@ -982,6 +985,12 @@ impl Paykit {
                 self.local_delete(key::LISTS_READ).await?;
                 return Ok(false);
             }
+        }
+        // Without this read's lists the copy stays as it was. Where that is old, or a change was
+        // told since, another read brings what waits for it no further.
+        if !is_kept && (!fresh || self.local_get::<u64>(key::LISTS_TOLD).await?.is_some()) {
+            self.protocol.delivery.read_failed();
+            return Ok(false);
         }
         Ok(true)
     }
