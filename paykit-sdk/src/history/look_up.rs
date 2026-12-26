@@ -66,7 +66,8 @@ enum About {
 
 enum Stage {
     Begin,
-    /// Which records are finished, one in each step.
+    /// Which records are finished: one payment of the payer's, or the note of one request's paid
+    /// Billing Periods, in each step.
     Finished(Box<Finishing>),
     /// The index first: which files there are to read.
     Index(Box<HistoryRun>),
@@ -104,8 +105,8 @@ impl Filed {
 pub struct HistoryStep(Step);
 
 enum Step {
-    /// The app judged a record, which can take a request to its own Dispatch for a claim: other
-    /// calls to the wallet may go first.
+    /// The app asked its own Dispatch for a claim, or wrote a record there: other calls to the
+    /// wallet may go first.
     Nothing,
     Index(Box<HistoryTask>),
     Files(LookUp),

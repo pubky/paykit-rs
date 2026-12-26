@@ -393,7 +393,7 @@ pub(crate) fn undecidable(record: &SharedRecord) -> bool {
 /// Whether the app holds the write at `version` in `held` and its next write builds on that
 /// very write: not on one it refused or didn't take, nor on another upload at the same version
 /// (Dispatch spec 8.2, 12.6).
-fn builds_on_write_at(held: &SharedRecord, version: RecordVersion) -> bool {
+pub(crate) fn builds_on_write_at(held: &SharedRecord, version: RecordVersion) -> bool {
     !version.is_none()
         && held.version == version
         && !held.flagged

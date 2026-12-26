@@ -75,7 +75,7 @@ pub(crate) fn readable(record: &SharedRecord) -> bool {
 
 /// A record whose content is the Dispatch's current write, whether or not its view is
 /// divergent.
-fn taken(record: &SharedRecord) -> bool {
+pub(crate) fn taken(record: &SharedRecord) -> bool {
     !record.flagged
         && !record.not_taken
         && !record.different_write_at_held_version

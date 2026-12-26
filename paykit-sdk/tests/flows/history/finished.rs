@@ -3,6 +3,7 @@
 //! at a time (Paykit spec 6.1).
 
 mod payer;
+mod periods;
 
 use std::sync::{Arc, Mutex};
 
