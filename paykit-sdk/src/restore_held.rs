@@ -17,6 +17,7 @@ use crate::notices::{GivenUpOrigin, KeptNotice, StopSubject};
 use crate::protocol::BACKUP_NAME;
 use crate::records::KeptMessage;
 use crate::requests::{expiry_deadline, payment_ended, request_of, Fresh};
+use crate::send_holds::QueuedStop;
 use crate::state::key;
 use crate::{Paykit, Result};
 
@@ -173,7 +174,6 @@ fn decide(role: HeldRole, evidence: StopEvidence) -> Decision {
             | PaymentRequestAcceptance
             | PaymentPeriodDetails
             | PaymentReceipt
-            | ResendRequest
             | PrivatePaymentList
             | PrivatePaymentListRequest
             | AllowanceProposal
@@ -183,6 +183,10 @@ fn decide(role: HeldRole, evidence: StopEvidence) -> Decision {
         | HeldRole::ProposalWithdrawal
         | HeldRole::Extension
         | HeldRole::Unknown => Decision::Withdraw,
+        // One only a backup carried is taken out before any decision
+        // ([`Paykit::end_restored_asks`]): the store restored in place still owes this one, so
+        // it is known to be pending (Paykit spec 7.2).
+        Message(ResendRequest) => Decision::Release,
         // The spec gives an executor notice no exception (Paykit spec 7.2).
         Message(ExecutorNotice) => Decision::Withdraw,
         // A carried proof: released while the payer's record holds it and no receipt for
@@ -273,7 +277,9 @@ impl Paykit {
     /// Give up each held Paykit message past its deadline, telling the host, whatever the
     /// gate: the deadline doesn't wait for Paykit's first read. One past the 30 days from
     /// its `created_at` is withdrawn (`within_window`), and the client gives up one past its
-    /// own replay deadline. Local. A non-stop error makes the step best effort, tried again at
+    /// own replay deadline. The re-send requests only the backup carried go first, whatever
+    /// their age and untold ([`Paykit::end_restored_asks`]), so no path sends one or queues
+    /// another beside it. Local. A non-stop error makes the step best effort, tried again at
     /// the next call; a stop of the wallet is returned, typed.
     pub(crate) async fn give_up_expired_held(&mut self) -> Result<()> {
         let queued = match on_heap(|| self.carried_lists_owed()).await {
@@ -286,6 +292,9 @@ impl Paykit {
                 return Ok(());
             }
         };
+        if let Err(error) = on_heap(|| self.end_restored_asks(&queued)).await {
+            crate::pay::unless_stop(error)?;
+        }
         let held: Vec<String> = queued
             .iter()
             .filter(|q| q.restore_held && paykit_kind(&q.kind))
@@ -309,6 +318,14 @@ impl Paykit {
             .iter()
             .filter(|q| q.restore_held && paykit_kind(&q.kind))
         {
+            // An ask to a newly added contact never goes after a restore, and is no message
+            // the host is told of (Paykit spec 9).
+            let at = key::queued_stop(&q.msg_id);
+            let stop = self.local_get::<QueuedStop>(&at).await?;
+            if stop.is_some_and(|stop| stop.is_contact_ask()) {
+                self.withdraw_contact_ask(&q.msg_id).await?;
+                continue;
+            }
             // A held acceptance only ever ends withdrawn or given up, never released: its
             // payment is marked first, here, before every pass and flush that can end it,
             // so it is never replaced (`Paykit::acceptance_withdrawn_at_restore`).
@@ -734,7 +751,8 @@ impl Paykit {
     }
 
     /// The payer's record of a carried proof's payment, read afresh (Paykit spec 7.2): a
-    /// receipt for its attempt first, which leaves nothing owed, then the exact proof.
+    /// receipt for its attempt first, which leaves nothing owed, then the exact proof, or the
+    /// removed app's proof this app signed it in place of, which says the same (Paykit spec 7.3).
     async fn proof_evidence(&mut self, q: &QueuedMessage, msg: &Message) -> Result<StopEvidence> {
         use StopEvidence::*;
         let Body::PaymentProof(proof) = Body::parse(msg)? else {
@@ -770,11 +788,10 @@ impl Paykit {
             return Ok(Absent);
         }
         Ok(
-            if record
-                .proof
-                .as_ref()
-                .is_some_and(|held| exact_stop(held, q, self))
-            {
+            if record.proof.as_ref().is_some_and(|held| {
+                exact_stop(held, q, self)
+                    || (held.message().refs == msg.refs && held.message().body == msg.body)
+            }) {
                 Recorded
             } else {
                 Absent
@@ -918,10 +935,7 @@ impl Paykit {
         // 7.2): releasing the original proof or stop pays nothing again.
         if let Some(held) = self.app.shared_record(&key).await? {
             if !held.authenticated
-                || held.flagged
-                || held.not_taken
-                || held.doubtful
-                || crate::records::content_disputed(&held)
+                || crate::records::undecidable(&held)
                 || held.policy != target.record_target().collection.policy
             {
                 return Ok(Fresh::Unreadable);
@@ -1472,6 +1486,7 @@ mod tests {
         use HeldRole::Message;
         use Kind::{
             AllowanceEnd, PaymentProof, PaymentRequestCancellation, PaymentRequestRejection,
+            ResendRequest,
         };
         let roles = Kind::ALL.map(|kind| HeldRole::of(kind, 2));
         for role in roles.into_iter().chain([
@@ -1487,6 +1502,7 @@ mod tests {
                     [Release, StopNotRecorded(subject), Withdraw, Wait]
                 }
                 Message(PaymentProof) => [Release, Withdraw, Withdraw, Wait],
+                Message(ResendRequest) => [Release, Release, Release, Release],
                 _ => [Withdraw, Withdraw, Withdraw, Withdraw],
             };
             let evidence = [

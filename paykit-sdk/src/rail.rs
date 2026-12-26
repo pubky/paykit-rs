@@ -648,7 +648,8 @@ pub trait Rail: Send + Sync {
     /// expired or its version is used up, a single-use endpoint of it reserved, a newer list
     /// may serve: the payee is asked for it and the payment is refused as
     /// [`crate::Refusal::WaitingForList`] instead, unless a list of the payee is paused as
-    /// divergent, which refuses it as [`crate::Refusal::Divergent`] (Paykit spec 6, 8.4).
+    /// divergent, which refuses it as [`crate::Refusal::Divergent`] (Paykit spec 6, 8.4), or no
+    /// app of the payee's sends lists any more ([`crate::Refusal::NoPrivateLists`]).
     /// The endpoints of a used-up version are never handed in.
     ///
     /// An error for the whole call (`Err`) fails the payment with it, as
@@ -774,17 +775,35 @@ pub trait Rail: Send + Sync {
     /// read from its history (Paykit spec 7.2).
     ///
     /// The SDK asks this before any lookup of the attempt. `None` sends the SDK to
-    /// [`Rail::payment_by`], whose answer it reads as history. `Some` is the method's own
+    /// [`Rail::payment_by`], whose answer it reads as history. `Some(Ok(_))` is the method's own
     /// answer: only a `Paid` ends the question; after a `Pending` or a `Failed`, a method that
     /// declares a history ([`RailDeclaration::history`]) is still asked there, for a payment
     /// completed or running since, and the stronger answer stands, `Paid` over `Pending` over
-    /// `Failed` (Paykit spec 7.1, 7.2). A method's own answer to a handoff is definitive even for an attempt
+    /// `Failed` (Paykit spec 7.1, 7.2). `Some(Err(_))` with [`RailError::Refused`] says that the
+    /// method refused the attempt's first handoff, so nothing was and nothing will be submitted:
+    /// it is recorded as [`Rail::pay`]'s own refusal is, with no payment started, and the
+    /// history isn't asked, unless the payment was seen made or running, over which a refusal
+    /// stands no more than a `Failed` does. A method never gives a repeat's refusal here: it
+    /// says nothing of the handoff before it. Any other error is no answer.
+    ///
+    /// Such an answer, a refusal included, is newer than a read of the history that began before
+    /// it came. A method whose [`Rail::pay`] call can outlive the SDK's wait answers such a read
+    /// with [`RailError::Unavailable`] where the history lacks the attempt or shows it failed,
+    /// and a later step finds the answer here. While the call still runs, a history that lacks
+    /// the attempt is `Unavailable` too: the call may still submit it, so the payment stays
+    /// open (Paykit spec 7.2).
+    ///
+    /// A method's own answer to a handoff is definitive even for an attempt
     /// a restore left in doubt, while its history is not when it doesn't survive a restore of
     /// the paying device ([`RailDeclaration::history_survives_restore`]; Dispatch spec 12.4).
     /// The default, `None`, reads every answer as history, so a method that keeps no answer of
     /// its own needs nothing here. A `Rail` that wraps another forwards this too, or the inner
     /// method's own answers read as history.
-    fn handoff_answer(&self, idempotency_key: AttemptId, maker: [u8; 16]) -> Option<RailOutcome> {
+    fn handoff_answer(
+        &self,
+        idempotency_key: AttemptId,
+        maker: [u8; 16],
+    ) -> Option<Result<RailOutcome, RailError>> {
         let _ = (idempotency_key, maker);
         None
     }

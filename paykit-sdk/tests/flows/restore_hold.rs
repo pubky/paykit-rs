@@ -2,9 +2,11 @@
 //! the conformance case `restore_stale_backup_cancellation_stop`: a backup can predate the
 //! payee's cancellation of an open request. A restore with a clean held cursor resumes.
 //! Otherwise the request waits for the payee's cancellation or the user's confirmation. How
-//! far that hold reaches is in [`bound`].
+//! far that hold reaches is in [`bound`], and what a restore over an installation keeps of its
+//! holds in [`in_place`].
 
 mod bound;
+mod in_place;
 
 use std::sync::Arc;
 
@@ -543,20 +545,20 @@ async fn test_restore_hold_confirmation_is_asked_again_after_another_restore() {
 
 /// A `missed` item at alice's dispatch: entries accepted in the last second were deleted before
 /// the wallet read them (Dispatch spec 8.2).
-fn missed(w: &World) {
+pub(crate) fn missed(w: &World) {
     let now = w.clock.now_ms();
     w.alice.dispatch().push_missed(1, now - 1_000, now);
 }
 
 /// Fail Paykit's own listing at the end of the next receive, after a `missed` item: the
-/// client's listing after the item, of the wallet's three collections, goes through first. A
+/// client's listing after the item, of the wallet's four collections, goes through first. A
 /// listing that fails inside the client's read fails the read.
 fn fail_paykit_listing(w: &World) {
     w.alice
         .dispatch()
         .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
             path: "records?collection".into(),
-            after: 3,
+            after: 4,
         });
 }
 

@@ -52,7 +52,8 @@ use paykit_lib::records::{
 };
 use paykit_lib::{AllowanceId, Body, PaymentAmount};
 use pubky_dispatch_client::app::{
-    Delivery, LocalWrite, OpBatch, ReceiveContext, RecordContent, RecordTarget, SignedMessage,
+    Delivery, LocalWrite, OpBatch, ReceiveContext, RecordContent, RecordTarget,
+    ReplyGrantOnRelease, SignedMessage,
 };
 use pubky_dispatch_core::enc::serde_b64;
 use pubky_dispatch_core::http::ErrorCode;
@@ -65,7 +66,7 @@ use crate::hold::{Listing, RecordSide};
 use crate::paykit::Paykit;
 use crate::receive::{self, Fail};
 use crate::records::{conflict, KeptMessage};
-use crate::requests::{ActivityList, MessageDelivery};
+use crate::requests::MessageDelivery;
 use crate::state::{self, key, Tx};
 use crate::stored::{BoundNote, Placed};
 
@@ -120,10 +121,57 @@ pub enum AllowanceStatus {
     /// answered under it, for good (Paykit spec 8.3, "Conflicted"); the record holds the
     /// second message in `conflicted`, or this app keeps it as the stop, not yet there.
     Conflicted,
-    /// Ordinary placement expired while the record could still establish a conflict. Nothing
-    /// is paid automatically meanwhile, and the check may never settle; an accepted Allowance
-    /// can still be ended (Paykit spec 8.3, "Conflicted").
+    /// A message this app kept may contradict the Allowance: its ordinary placement expired
+    /// while the record could still establish a conflict, or the proposal ended before the app
+    /// could read the Allowance's record. Nothing is paid automatically meanwhile, and the
+    /// check may never settle; an accepted Allowance can still be ended (Paykit spec 8.3,
+    /// "Conflicted"; 8.3.1, "Two replies").
     AwaitingConflictCheck,
+}
+
+/// The Allowances this app holds, and how many records it leaves out, from one read
+/// ([`Paykit::allowances`]). It reads as the slice of its entries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AllowanceList {
+    /// Every Allowance and pending proposal the app can show.
+    pub entries: Vec<AllowanceView>,
+    /// How many Allowance records and pending proposals the app holds and can't open, bind or
+    /// verify as current (Paykit wire 5.4). Only while this is zero does an Allowance's absence
+    /// from the entries show that the app holds no record of it.
+    pub left_out: usize,
+    /// How many of [`AllowanceList::left_out`] can't be used until the record is written
+    /// again: the app read its current write, and refused it or found no Allowance of its key
+    /// in it, as a faulty own app could write it. Each of the others may still show with a
+    /// later read, or once the user confirms its divergent record. This app pays nothing under
+    /// any of them.
+    pub never_open: usize,
+}
+
+impl std::ops::Deref for AllowanceList {
+    type Target = [AllowanceView];
+
+    fn deref(&self) -> &[AllowanceView] {
+        &self.entries
+    }
+}
+
+impl IntoIterator for AllowanceList {
+    type Item = AllowanceView;
+    type IntoIter = std::vec::IntoIter<AllowanceView>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a AllowanceList {
+    type Item = &'a AllowanceView;
+    type IntoIter = std::slice::Iter<'a, AllowanceView>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.iter()
+    }
 }
 
 /// An Allowance this identity holds a record of, as this app's copy shows it.
@@ -174,7 +222,8 @@ pub struct AllowanceView {
     /// [`Paykit::confirm_allowance_executor`] (Paykit spec 8.3).
     pub consented: bool,
     /// The user must confirm this Allowance again before this app pays under it, after a
-    /// `missed` item, or a restore until it is judged clean or the user confirms: true
+    /// `missed` item, a restore until it is judged clean or the user confirms, or where the
+    /// user rejected or withdrew the proposal and its acceptance applied all the same: true
     /// exactly when the Allowance's own state refuses a payment under it with
     /// [`crate::Refusal::AllowanceConfirmationNeeded`], which
     /// [`Paykit::confirm_allowance_executor`] lifts. So the host can ask the user from the
@@ -2352,9 +2401,20 @@ impl Paykit {
     ) -> Result<SentAllowance> {
         self.refresh_own()?;
         // The payer's generation is theirs to say: looked up here first, so that a turn that
-        // stops for it has asked the user's Dispatch for nothing.
-        if role == AllowanceRole::Allowee {
-            Box::pin(self.look_ahead_anew(&to)).await?;
+        // stops for it has asked the user's Dispatch for nothing but a first read still owed.
+        // As for a payment, an app that can't make that read looks nobody up, and none looks
+        // up a payer the user blocked. An app whose certificate doesn't let it send the
+        // proposal looks nobody up either, and isn't refused yet: the read below can take a
+        // renewal that does (Dispatch spec 3.2).
+        if role == AllowanceRole::Allowee && self.payee_turn_open().is_some() {
+            on_heap(|| self.first_read_before_writing()).await?;
+            self.refresh_own()?;
+            if self.require_allowance_send(Kind::AllowanceProposal).is_ok() {
+                if self.deny_decides(&to).await? == Some(true) {
+                    self.require_sends_allowed(&to).await?;
+                }
+                Box::pin(self.look_ahead_anew(&to)).await?;
+            }
         }
         let count = Box::pin(self.own_pending_count(&to)).await?;
         self.require_first_read()?;
@@ -2428,7 +2488,7 @@ impl Paykit {
         // Each proposer keeps its own create in the service generation that applies it.
         tx.put(
             &key::original_allowance(&record_key),
-            &OriginalAllowance::new(
+            &OriginalAllowance::proposed(
                 to,
                 record.proposal(),
                 self.app.own_identity().generation(),
@@ -2439,7 +2499,8 @@ impl Paykit {
         let batch = OpBatch::for_protocol(crate::protocol::BACKUP_NAME)
             .entry(write)
             .queue(signed)
-            .locals(tx.into_writes());
+            .locals(tx.into_writes())
+            .may_wait();
         let delivery = match Box::pin(self.submit(batch)).await {
             Ok(submitted) => {
                 if role == AllowanceRole::Allower {
@@ -2505,7 +2566,7 @@ impl Paykit {
             if !Box::pin(self.may_queue_stored_end(end.message(), end.hash())).await? {
                 continue;
             }
-            Box::pin(self.queue_stored_again(end)).await?;
+            Box::pin(self.queue_stored_again(end, ReplyGrantOnRelease::IfOwed)).await?;
             Box::pin(self.local_delete(&mark)).await?;
         }
         // The reply placement step can create a proved withdrawal. Deliver it
@@ -2561,18 +2622,10 @@ impl Paykit {
             {
                 continue;
             }
-            if self
-                .local_get::<PreparedPendingReply>(&key::pending_reply(
-                    &origin.record,
-                    &origin.message_hash,
-                ))
-                .await?
-                .is_some_and(|prepared| {
-                    prepared
-                        .message
-                        .stored(&origin.counterparty)
-                        .is_ok_and(|signed| signed.hash() == origin.message_hash)
-                })
+            let prepared = self.prepared_answers(&origin.record).await?;
+            if prepared
+                .iter()
+                .any(|answer| answer.signed.hash() == origin.message_hash)
             {
                 continue;
             }
@@ -2611,7 +2664,9 @@ impl Paykit {
     /// # Errors
     ///
     /// A stale, stopped or conflicted proposal or an uncertain current record cannot be
-    /// accepted. A seller accepts using this method. The payer uses [`Self::accept_executable_allowance`].
+    /// accepted. [`Refusal::DispatchUnavailable`] while the Dispatch gives no answer about the
+    /// proposal, with nothing kept or sent: call again later.
+    /// A seller accepts using this method. The payer uses [`Self::accept_executable_allowance`].
     /// [`Refusal::AlreadyAccepted`] or [`Refusal::Rejected`] for one answered already, by this
     /// app or another own app.
     /// Both approval and contacts scopes are required to send the signed reply.
@@ -2729,7 +2784,14 @@ impl Paykit {
         let from_record =
             kind == Kind::AllowanceEnd && on_heap(|| self.held_allowance(record)).await?.is_some();
         if !from_record {
-            if let Some(msg_id) = on_heap(|| self.resume_pending_answer(record, kind)).await? {
+            // The user's no to automatic payments counts from here on, also where this answer
+            // is refused because an earlier acceptance is on its way or applied already.
+            if kind != Kind::AllowanceAcceptance {
+                on_heap(|| self.take_back_execution_approval(record)).await?;
+            }
+            let resumed =
+                on_heap(|| self.resume_pending_answer(record, kind, execution.as_ref())).await?;
+            if let Some(msg_id) = resumed {
                 return Ok(msg_id);
             }
             if let Some((selected, _)) = on_heap(|| self.pending_by_allowance_key(record)).await? {
@@ -2867,7 +2929,11 @@ impl Paykit {
                 .skip(1)
                 .map(|m| m.msg_id().to_owned())
                 .collect();
-            match on_heap(|| self.submit_with_record(&target, &next, queue, locals, None)).await {
+            match on_heap(|| {
+                self.submit_record_write(&target, &next, queue, locals, None, Origin::User)
+            })
+            .await
+            {
                 Ok(()) => return Ok(RecordedEnd { msg_id, notices }),
                 Err(error) if error.code() == Some(ErrorCode::Conflict) => {
                     tries += 1;
@@ -2975,13 +3041,10 @@ impl Paykit {
         locals: Vec<LocalWrite>,
         owed: Option<&OwedEnd>,
     ) -> Result<()> {
-        Box::pin(self.submit_record_write(target, next, queue, locals, owed, None)).await
+        Box::pin(self.submit_record_write(target, next, queue, locals, owed, Origin::Wallet)).await
     }
 
-    /// [`Paykit::submit_with_record`], for the later write of the kept message `held`, when
-    /// given: the client saves the ID of the batch it keeps of it
-    /// ([`crate::stored::holding`]), and a batch kept is the error, for the later write's rule
-    /// to judge ([`crate::stored::submitted`]), never a write made.
+    /// [`Paykit::submit_with_record`], made as `origin` says ([`Origin`]).
     async fn submit_record_write(
         &mut self,
         target: &RecordTarget,
@@ -2989,7 +3052,7 @@ impl Paykit {
         queue: Vec<SignedMessage>,
         mut locals: Vec<LocalWrite>,
         owed: Option<&OwedEnd>,
-        held: Option<&StoredMessage>,
+        origin: Origin<'_>,
     ) -> Result<()> {
         let before = Box::pin(self.held_allowance(&self.app.record_key(target)?)).await?;
         let mut queued: Vec<String> = queue.iter().map(|m| m.msg_id().to_owned()).collect();
@@ -3030,13 +3093,14 @@ impl Paykit {
         for message in queue {
             batch = batch.queue(message);
         }
-        let submitted = match held {
-            Some(stored) => Box::pin(self.submit_holding(batch, stored)).await,
-            None => Box::pin(self.submit(batch)).await,
+        let submitted = match origin {
+            Origin::Held(stored) => Box::pin(self.submit_holding(batch, stored)).await,
+            Origin::User => Box::pin(self.submit(batch.may_wait())).await,
+            Origin::Wallet => Box::pin(self.submit(batch)).await,
         };
         match submitted {
             Ok(_) => Ok(()),
-            Err(error) if kept_as_written(&error, held.is_some()) => Ok(()),
+            Err(error) if kept_as_written(&error, matches!(origin, Origin::Held(_))) => Ok(()),
             Err(error) => {
                 if error.code() == Some(ErrorCode::Conflict) {
                     Box::pin(self.app.read_record(target)).await?;
@@ -3089,7 +3153,7 @@ impl Paykit {
     /// Every Allowance this identity holds a record of, from the `allowances` records this
     /// app holds (Paykit spec 6, 8.3). A record that doesn't bind is left out, as a reader
     /// doesn't act on it (Paykit wire 5.4), and so is a pending proposal that can't be read or
-    /// verified as current; [`ActivityList::left_out`] counts both. A record held as deleted
+    /// verified as current; [`AllowanceList::left_out`] counts both. A record held as deleted
     /// over which this app keeps a conflicting proposal shows as conflicted, from that
     /// proposal, with no record behind the view, so the host can show it (Paykit spec 8.3,
     /// "Ending").
@@ -3100,7 +3164,7 @@ impl Paykit {
     /// or another certificate, or while one of them waits for its scope key; as
     /// [`Paykit::requests`] in a paused app; a store failure, also one reading a single
     /// record.
-    pub async fn allowances(&self) -> Result<ActivityList<AllowanceView>> {
+    pub async fn allowances(&self) -> Result<AllowanceList> {
         let mut views = Box::pin(self.allowances_inner()).await?;
         let mut writes = None;
         for view in &mut views.entries {
@@ -3110,7 +3174,7 @@ impl Paykit {
         Ok(views)
     }
 
-    async fn allowances_inner(&self) -> Result<ActivityList<AllowanceView>> {
+    async fn allowances_inner(&self) -> Result<AllowanceList> {
         Box::pin(self.refuse_while_unlisted()).await?;
         let stops = AllowanceStops {
             ends: Box::pin(self.local_by_record(key::ALLOWANCE_ENDS)).await?,
@@ -3119,7 +3183,7 @@ impl Paykit {
         };
         let stops = Some(&stops);
         let mut out = Vec::new();
-        let mut left_out = 0;
+        let (mut left_out, mut never_open) = (0, 0);
         for held in Box::pin(self.app.records_of(Collection::Allowances.name())).await? {
             // A record waiting for its scope key would be left out: the list would be
             // partial, so it is refused for now instead.
@@ -3136,6 +3200,7 @@ impl Paykit {
                 && held.policy == Collection::Allowances.fixed_policy()
             {
                 left_out += 1;
+                never_open += usize::from(pending::never_binds(&held));
             }
         }
         let pending = Box::pin(self.pending_views(None, stops)).await?;
@@ -3143,9 +3208,10 @@ impl Paykit {
             return Err(self.wait_unless_paused(crate::hold::value_awaits_key()));
         }
         out.extend(pending.views);
-        Ok(ActivityList {
+        Ok(AllowanceList {
             entries: out,
             left_out: left_out + pending.left_out,
+            never_open: never_open + pending.never_open,
         })
     }
 
@@ -4424,11 +4490,25 @@ impl Paykit {
                 Vec::new(),
                 locals,
                 None,
-                Some(&held),
+                Origin::Held(&held),
             ))
             .await,
         )
     }
+}
+
+/// What makes a write of an Allowance record ([`Paykit::submit_record_write`]).
+#[derive(Clone, Copy)]
+enum Origin<'a> {
+    /// The user, now: it is saved behind earlier batches the Dispatch hasn't answered
+    /// ([`OpBatch::may_wait`]).
+    User,
+    /// The wallet by itself, which makes it again.
+    Wallet,
+    /// The later write of this kept message: the client saves the ID of the batch it keeps of
+    /// it ([`crate::stored::holding`]), and a batch kept is the error, for the later write's
+    /// rule to judge ([`crate::stored::submitted`]), never a write made.
+    Held(&'a StoredMessage),
 }
 
 /// Whether `error`, the answer to an Allowance record write, counts as the write made: a batch

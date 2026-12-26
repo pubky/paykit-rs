@@ -58,6 +58,8 @@ mod activity;
 mod allowances;
 pub mod app_records;
 mod approval;
+mod backup_layer;
+mod contact_asks;
 mod conversion;
 mod deletions;
 mod destination;
@@ -68,8 +70,10 @@ mod extensions;
 mod feed_reads;
 mod floor;
 mod heap;
+mod history;
 mod hold;
 mod journal;
+mod list_senders;
 mod loss;
 mod marks;
 mod notices;
@@ -97,6 +101,7 @@ mod receipts;
 mod receive;
 mod reconcile;
 mod records;
+mod removed_proofs;
 mod reply_asks;
 mod requests;
 mod resend;
@@ -115,7 +120,7 @@ mod waiting;
 
 pub use activity::Role;
 pub use allowances::{
-    AllowanceRole, AllowanceStatus, AllowanceTotals, AllowanceView, SentAllowance,
+    AllowanceList, AllowanceRole, AllowanceStatus, AllowanceTotals, AllowanceView, SentAllowance,
 };
 pub use approval::{AppScopes, RequestedScopes};
 pub use conversion::{PricedPayment, RateSource};
@@ -124,6 +129,7 @@ pub use destination::IDENTITY_GRACE_MS;
 pub use divergent::DivergentRecord;
 pub use error::{PaykitError, Refusal, Result};
 pub use extensions::{ExtensionMessage, MAX_EXTENSION_MESSAGES, MAX_EXTENSION_MESSAGES_PER_SENDER};
+pub use history::{HistoryStep, HistoryStepAnswer, HistoryWork};
 pub use hold::{AllowanceHold, HeldRequest};
 pub use journal::{PaymentView, Stage};
 pub use loss::{LossBoundary, RecoveryMembers, RecoveryReport};
@@ -147,10 +153,12 @@ pub use paykit_lib::{
     PaymentEndpointPayload, PaymentReference,
 };
 pub use periods::{PeriodDetailsView, PeriodPrice, PeriodView};
+#[cfg(feature = "test-support")]
+pub use protocol::{read_backup_layer, write_backup_layer};
 pub use protocol::{PaykitProtocol, HANDLED_KINDS};
 pub use pubky_dispatch_client::app::{
     App, AppConfig, AppEnv, JoinRequest, Pause, PeerWork, ProtocolSet, StepAnswer, StepAsk,
-    UserConfirmed,
+    UserConfirmed, WaitingCall, WaitingCalls,
 };
 pub use publish::history::PublicationConflict;
 pub use publish::waiting::{ListWaitReason, ListWaitingForEndpoints};

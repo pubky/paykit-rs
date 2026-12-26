@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 
 use crate::common::{btc, draft, endpoint, request_from, World};
 use crate::paid_after_failure::{handed_off_with, user_resolved_failed};
-use crate::period_payments::{paid_over_a_pending_payment, subscribed};
+use crate::period_payments::{by_user, february, january, paid_over_a_pending_payment, subscribed};
 use crate::provider_loss::doubt_of;
 use crate::waiting_proofs::paid;
 
@@ -49,7 +49,7 @@ async fn finished(wallet: &mut Paykit, attempt: AttemptId) {
 }
 
 /// The records `shop` tells its host were paid twice by alice, and nothing else it tells.
-async fn told(w: &World, shop: &Paykit) -> Vec<[u8; 32]> {
+pub(crate) async fn told(w: &World, shop: &Paykit) -> Vec<[u8; 32]> {
     let notices = shop.notices().await.unwrap();
     notices
         .iter()
@@ -155,6 +155,33 @@ async fn test_paid_twice_payee_is_told_of_a_period_paid_again() {
     shop.receive(None).await.unwrap();
     let period = shop.payee_activity().await.unwrap()[0].periods[0].record;
     assert_eq!(told(&w, &shop).await, [period]);
+}
+
+#[tokio::test]
+async fn test_paid_twice_payee_is_told_of_a_period_paid_again_under_details_it_lacks() {
+    // The second proof names period details the period's record doesn't hold. The record
+    // stores the first proof only, so the second needs no details there: the payee is told at
+    // once. The first proof of February naming details it lacks waits for them (Paykit spec
+    // 6, "One message per role"; 8.1, "Replies before their record").
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let (request, _) = subscribed(&w, &mut shop, &mut wallet).await;
+    let paid = by_user(&mut wallet, &request, january(), PayOptions::default()).await;
+    assert!(matches!(paid, Ok(PayOutcome::Paid { .. })), "{paid:?}");
+    wallet.flush().await.unwrap();
+    shop.receive(None).await.unwrap();
+    assert!(told(&w, &shop).await.is_empty());
+    let january_record = shop.payee_activity().await.unwrap()[0].periods[0].record;
+    for (period, waiting) in [(january(), 0), (february(), 1)] {
+        let body = crate::periods::period_proof(&w, shop.app_id(), period).await;
+        let refs = vec![request.request_hash, [5; 32]];
+        let (kind, to) = ("paykit.payment_proof", [shop.app_id()]);
+        w.inject(&w.alice, "wallet", &w.bob, &to, kind, refs, body);
+        shop.receive(None).await.unwrap();
+        assert_eq!(crate::stored::kept(&shop, "pr/").await.len(), waiting);
+        assert_eq!(told(&w, &shop).await, [january_record]);
+    }
 }
 
 #[tokio::test]

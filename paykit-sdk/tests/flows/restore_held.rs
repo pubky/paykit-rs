@@ -10,7 +10,7 @@ use paykit_lib::AttemptId;
 use paykit_sdk::{
     AllowanceStatus, AppScopes, HeldMessages, NoticeKind, PayOptions, PayOutcome, PayeeStatus,
     Paykit, PaykitBackup, PaykitConfig, Rail, RailOutcome, ReceiptsOf, Refusal, RequestRef,
-    RequestStatus, StopSubject,
+    RequestStatus, ResendSelection, StopSubject,
 };
 use pubky_dispatch_client::app::{AppError, AppEvent, OutgoingMessage, SENT_RETENTION_MS};
 use pubky_dispatch_client::clock::Clock;
@@ -19,7 +19,9 @@ use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
 use pubky_dispatch_client::testing::{Fault, Router, ScriptedDispatch, TestSigner};
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport};
 
-use crate::common::{draft, endpoint, receive_message, request_from, store, World};
+use crate::common::{
+    asked, draft, endpoint, receive_message, request_from, store, FailingRecordReads, World,
+};
 use crate::{allowances, outcome_record, periods, publishing};
 
 pub(super) async fn restore(
@@ -44,6 +46,69 @@ fn nothing_held() -> HeldMessages {
     HeldMessages {
         still_held: Some(0),
         ..HeldMessages::default()
+    }
+}
+
+/// Whichever read of what the restore decides by fails, once, in the first receive after it: a
+/// re-send request only the backup carried, and one to a newly added contact, never go. The one
+/// the store restored in place still owes goes, once.
+#[tokio::test]
+async fn test_restore_held_resend_requests_when_the_store_fails_once() {
+    let cases = [(false, false), (false, true), (true, false), (true, true)];
+    for ((contact, in_place), read) in cases.iter().flat_map(|c| [(c, "qs/"), (c, "hm")]) {
+        for skip in 0.. {
+            let w = World::new();
+            let _wallet = w.wallet("wallet").await;
+            let mut storage = Arc::new(FailingRecordReads::default());
+            let mut shop = publishing::contacts_shop(&w, storage.clone()).await;
+            shop.receive(None).await.unwrap();
+            let mut backup = shop.backup().await.unwrap();
+            if *contact {
+                shop.send_apart(true);
+                shop.keep_peer(&w.alice_id()).await.unwrap();
+            } else {
+                w.alice.dispatch().fail_next(Fault::Error {
+                    path: "/inbox".into(),
+                    code: pubky_dispatch_core::http::ErrorCode::Unavailable,
+                    current: serde_json::Value::Null,
+                });
+                let all = ResendSelection::default().with_accepted_from_ms(0);
+                let _ = shop.request_resend(w.alice_id(), all).await;
+            }
+            let queued = shop.app().queued_messages("paykit").await.unwrap();
+            assert_eq!(queued.len(), 1);
+            if !in_place {
+                backup = shop.backup().await.unwrap();
+                storage = Arc::new(FailingRecordReads::default());
+            }
+            drop(shop);
+            let mut shop = restore(&w, &w.bob, storage.clone(), &backup).await;
+            let id = if read == "hm" { "" } else { &queued[0].msg_id };
+            storage.fail_get_after(format!("p/paykit/{read}{id}").as_bytes(), skip);
+            let first = shop.receive(None).await;
+            let failed = storage.get_failed();
+            let goes = *in_place && !contact;
+            let case = format!("contact {contact}, in place {in_place}, {read} {skip}");
+            for received in [first, shop.receive(None).await] {
+                shop.flush().await.unwrap();
+                let Ok(received) = received else { continue };
+                assert_eq!(received.held_messages.withdrawn, 0, "{case}");
+                let mut told = received.report.events;
+                told.extend(shop.unacknowledged_events().await.unwrap());
+                assert!(!told.iter().any(|event| matches!(
+                    event,
+                    AppEvent::MessageUndelivered { .. } | AppEvent::DeliveryUnknown { .. }
+                )));
+            }
+            let sent = asked(&shop, &w.alice_id()).await.len();
+            assert_eq!(sent, usize::from(goes), "{case}");
+            let left = shop.app().queued_messages("paykit").await.unwrap();
+            assert!(left.is_empty(), "{case}");
+            if !failed {
+                assert!(skip > 1, "{case}");
+                break;
+            }
+        }
     }
 }
 
@@ -664,14 +729,31 @@ async fn carried_list(in_place: bool) {
     receive_message(&mut wallet, &fresh).await;
 }
 
-/// Bob's shop, restored with a list for alice it still owed, onto its own store if `in_place`,
-/// and the list's `msg_id`. The rest of its feed keeps the list undecided for one receive more.
-async fn undecided_carried_list(w: &World, in_place: bool) -> (Paykit, String) {
+/// How a restore of bob's shop comes by a list for alice that was never sent.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Carried {
+    /// The backup owes it, and is restored into another store: held.
+    Elsewhere,
+    /// The store owes it too, the backup being restored in place: not held.
+    Both,
+    /// It was queued after the backup restored in place, so the store alone owes it: held,
+    /// though it never left.
+    SinceBackup,
+}
+
+impl Carried {
+    const ALL: [Self; 3] = [Self::Elsewhere, Self::Both, Self::SinceBackup];
+}
+
+/// Bob's shop restored with such a list, and the list's `msg_id`. The rest of its feed keeps
+/// the list undecided for one receive more.
+async fn undecided_carried_list(w: &World, carried: Carried) -> (Paykit, String) {
     use pubky_dispatch_client::app::{AppConfig, FEED_PAGES_PER_READ};
 
     let storage = store();
     let mut shop = shop_on(w, storage.clone()).await;
     let to = w.alice_id();
+    let before = shop.backup().await.unwrap();
     shop.app_mut().hold_queued(&to).await.unwrap();
     shop.publish_list_to(to, publishing::offered("lno1first"))
         .await
@@ -682,13 +764,19 @@ async fn undecided_carried_list(w: &World, in_place: bool) -> (Paykit, String) {
     };
     let original = original.msg_id.clone();
     shop.app_mut().release_queued(&to).await.unwrap();
-    let backup = shop.backup().await.unwrap();
+    let backup = match carried {
+        Carried::SinceBackup => before,
+        _ => shop.backup().await.unwrap(),
+    };
     drop(shop);
     let config = PaykitConfig::default().with_app(AppConfig {
         page_size: 1,
         ..Default::default()
     });
-    let target = if in_place { storage } else { store() };
+    let target = match carried {
+        Carried::Elsewhere => store(),
+        _ => storage,
+    };
     let mut shop = Box::pin(Paykit::restore(
         w.env(&w.bob, target),
         config,
@@ -713,8 +801,9 @@ async fn undecided_carried_list(w: &World, in_place: bool) -> (Paykit, String) {
 
     let read = shop.receive(None).await.unwrap();
     assert!(read.report.more && read.records_unlisted.is_none());
-    assert_eq!(read.held_messages.still_held, Some(u32::from(!in_place)));
-    assert_eq!(held(&shop, &original).await, !in_place);
+    let holds = carried != Carried::Both;
+    assert_eq!(read.held_messages.still_held, Some(u32::from(holds)));
+    assert_eq!(held(&shop, &original).await, holds, "{carried:?}");
     let queued = shop.app().queued_messages("paykit").await.unwrap();
     assert_eq!(queued.len(), 2, "the list and its withdrawal: {queued:?}");
     (shop, original)
@@ -722,7 +811,7 @@ async fn undecided_carried_list(w: &World, in_place: bool) -> (Paykit, String) {
 
 /// The receive of `shop` that reads its feed to the end ends `count` lists, the carried one
 /// `original` among them, and the host is told of that one once.
-async fn carried_list_told(shop: &mut Paykit, original: &str, count: u32) {
+async fn carried_list_told(shop: &mut Paykit, carried: Carried, original: &str, count: u32) {
     let mut read = shop.receive(None).await.unwrap();
     let mut reads = 1;
     // Alice's entries are judged only by a read that follows the one of her `identity.json`.
@@ -733,35 +822,40 @@ async fn carried_list_told(shop: &mut Paykit, original: &str, count: u32) {
         read = shop.receive(None).await.unwrap();
     }
     let ended = read.held_messages;
-    assert_eq!(ended.withdrawn, count, "{ended:?}");
+    assert_eq!(ended.withdrawn, count, "{carried:?}: {ended:?}");
     assert!(!held(shop, original).await);
     let next = shop.receive(None).await.unwrap();
-    let told = next.report.events.iter().filter(
-        |event| matches!(event, AppEvent::DeliveryUnknown { msg_id, .. } if msg_id == original),
-    );
-    assert_eq!(told.count(), 1);
+    let never_left = carried == Carried::SinceBackup;
+    let told = next.report.events.iter().filter(|event| match event {
+        AppEvent::DeliveryUnknown { msg_id, .. } => msg_id == original && !never_left,
+        AppEvent::MessageUndelivered { msg_id, .. } => msg_id == original && never_left,
+        _ => false,
+    });
+    assert_eq!(told.count(), 1, "{carried:?}");
 }
 
 /// The fresh withdrawal can go while the rest of the feed keeps the carried list undecided. It
-/// doesn't take that list back: the list stays held, and the host is told once it is withdrawn
+/// doesn't take that list back: the list stays, and the host is told once it is withdrawn
 /// (Paykit spec 7.2).
 #[tokio::test]
 async fn test_restore_held_list_is_told_after_its_withdrawal_went() {
-    let w = World::new();
-    let _wallet = w.wallet("wallet").await;
-    let (mut shop, original) = Box::pin(undecided_carried_list(&w, false)).await;
-    carried_list_told(&mut shop, &original, 1).await;
+    for carried in Carried::ALL {
+        let w = World::new();
+        let _wallet = w.wallet("wallet").await;
+        let (mut shop, original) = Box::pin(undecided_carried_list(&w, carried)).await;
+        carried_list_told(&mut shop, carried, &original, 1).await;
+    }
 }
 
 /// The host shares a list again and withdraws it before the carried one is decided. Its
-/// withdrawal leaves that one to the restore, whether the restore holds it or, with the store
-/// owing it too, doesn't (Paykit spec 7.2).
+/// withdrawal leaves that one to the restore, whether the restore holds it or not (Paykit spec
+/// 7.2).
 #[tokio::test]
 async fn test_restore_held_list_is_told_after_the_host_withdrew_a_newer_one() {
-    for in_place in [false, true] {
+    for carried in Carried::ALL {
         let w = World::new();
         let _wallet = w.wallet("wallet").await;
-        let (mut shop, original) = Box::pin(undecided_carried_list(&w, in_place)).await;
+        let (mut shop, original) = Box::pin(undecided_carried_list(&w, carried)).await;
         shop.publish_list_to(w.alice_id(), publishing::offered("lno1again"))
             .await
             .unwrap();
@@ -769,10 +863,10 @@ async fn test_restore_held_list_is_told_after_the_host_withdrew_a_newer_one() {
         let queued = shop.app().queued_messages("paykit").await.unwrap();
         assert!(
             queued.iter().any(|q| q.msg_id == original),
-            "in place {in_place}: {queued:?}"
+            "{carried:?}: {queued:?}"
         );
         // The withdrawal the restore owed is replaced since, and ends with it.
-        carried_list_told(&mut shop, &original, 2).await;
+        carried_list_told(&mut shop, carried, &original, 2).await;
     }
 }
 
@@ -1447,7 +1541,7 @@ async fn test_restore_held_rejection_waits_while_its_record_is_paused() {
 }
 
 /// The reply grants for `peer` written at `who`'s dispatch.
-fn reply_grants(who: &TestSigner, peer: [u8; 32]) -> usize {
+pub(crate) fn reply_grants(who: &TestSigner, peer: [u8; 32]) -> usize {
     use pubky_dispatch_core::admission::PeerReason;
     use pubky_dispatch_core::ops::OpKind;
     who.dispatch()

@@ -12,9 +12,12 @@ use crate::{
     AllowanceRole, AllowanceStatus, AllowanceTerms, AllowanceView, Amount, LimitPeriod,
     NativeWallet, PerPaymentRange, PeriodLimit, RuntimeTimer, WalletError, WalletScopes,
 };
-use paykit_lib::{allowances::AllowanceTerms as SignedTerms, PaymentReference};
+use paykit_lib::{
+    allowances::AllowanceTerms as SignedTerms, collections::Collection, derive::natural_key,
+    AllowanceId, PaymentReference,
+};
 use paykit_sdk::{self as sdk, AppScopes, Paykit, RequestDestination, RequestDraft, UserConfirmed};
-use pubky_dispatch_client::store::MemoryStore;
+use pubky_dispatch_client::{app, store::MemoryStore};
 use pubky_dispatch_core::json::check_uuid_v4;
 use pubky_dispatch_harness::{parties::Asking, Backend, World};
 use std::{error::Error, path::Path, sync::Arc};
@@ -234,6 +237,51 @@ async fn proposals(world: &World) -> TestResult {
 fn test_allowance_proposals_preserve_terms_roles_and_withdrawals() {
     run(Backend::Scripted, proposals);
     run(Backend::Service, proposals);
+}
+
+async fn unreadable(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (wallet, shop) = Box::pin(parties(world, root.path())).await?;
+    let peer = shop.identity();
+    // A value that binds to no Allowance, as a faulty own app could write it.
+    let collection = Collection::Allowances;
+    let target = app::RecordTarget::new(
+        app::Collection::new(collection.name(), collection.policy(None)),
+        &natural_key::allowance(&peer, &AllowanceId::generate()?),
+    );
+    wallet
+        .lend(async |app| -> Result<(), app::AppError> {
+            let write = app
+                .app_mut()
+                .record_op(&target, Some(br#"{"v":99}"#), Vec::new())
+                .await?;
+            app.app_mut()
+                .submit_batch(app::OpBatch::for_protocol("paykit").entry(write))
+                .await?;
+            Ok(())
+        })
+        .await??;
+    let listed = wallet.allowances().await?;
+    assert_eq!(
+        (listed.entries.len(), listed.left_out, listed.never_open),
+        (0, 1, 1)
+    );
+    wallet
+        .propose_executable_allowance(peer.into(), terms(), true)
+        .await?;
+    let listed = wallet.allowances().await?;
+    assert_eq!(
+        (listed.entries.len(), listed.left_out, listed.never_open),
+        (1, 1, 1)
+    );
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_allowance_list_counts_a_record_that_never_opens() {
+    run(Backend::Scripted, unreadable);
+    run(Backend::Service, unreadable);
 }
 
 async fn incoming(

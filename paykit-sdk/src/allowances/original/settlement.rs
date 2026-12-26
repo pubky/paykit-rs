@@ -194,7 +194,7 @@ impl OriginalAllowance {
     ) -> Result<()> {
         if let Some(mut value) = installed {
             if let Some(imported) = self.settlement.take() {
-                let own = self.decision.stored(&self.peer)?.sender();
+                let own = self.proposal()?.sender();
                 if value.create != imported.create
                     || value.installed_version != imported.installed_version
                     || value.application != imported.application

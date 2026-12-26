@@ -124,16 +124,16 @@ pub enum Refusal {
     /// refuses it, and [`crate::Paykit::pay_period`] pays it.
     #[error("Paykit spec 8.2: a recurring request is paid per Billing Period")]
     Recurring,
-    /// Whether this payment is credited already to another occurrence of the payer's can't
-    /// be told now: a record of the payee's the app holds can't be opened, or its copy of
-    /// them may lack records; or the settlement's bucket, as the Dispatch shows it, doesn't
-    /// say. One payment credits one occurrence, so nothing is credited or receipted. Tried
-    /// again once that clears; or credited when the user, shown that it may be credited
-    /// already, confirms ([`crate::ReceiptDetails::with_maybe_credited_confirmed`]). Never
-    /// for a bucket the app couldn't read for now, which is [`Refusal::DispatchUnavailable`].
-    #[error(
-        "Paykit spec 8.4: whether this payment is credited to another occurrence can't be told now"
-    )]
+    /// Whether this payment is credited already can't be told now. It may be credited to
+    /// another occurrence of the payer's: a record of the payee's the app holds can't be
+    /// opened, or its copy of them may lack records; or the settlement's bucket, as the
+    /// Dispatch shows it, doesn't say. Or its own record may have been moved to the Homeserver,
+    /// credited (Paykit spec 6.1, "A late message or payment"). One payment is credited once, so
+    /// nothing is credited or receipted. Tried again once that clears; or credited when the
+    /// user, shown that it may be credited already, confirms
+    /// ([`crate::ReceiptDetails::with_maybe_credited_confirmed`]). Never for a bucket the app
+    /// couldn't read for now, which is [`Refusal::DispatchUnavailable`].
+    #[error("Paykit spec 8.4: whether this payment is credited already can't be told now")]
     MaybeCredited,
     /// The payment method verified the payment, but its verified payment time, `paid_at_ms`,
     /// lies outside what the occurrence allows: before the request's time less the method's
@@ -238,6 +238,17 @@ pub enum Refusal {
     /// user can pay by hand (Paykit spec 7.2 step 1).
     #[error("no endpoint the payment method pays: {0}")]
     UnsupportedEndpoint(String),
+    /// The payee sends no Private Payment List that would serve: none of their current apps,
+    /// or not the one the payment names, holds plain `paykit_request` (Paykit spec 3.3, 8.4,
+    /// "No usable list"), as with only a shop's labelled selling app. This payment asked for no
+    /// list, wrote nothing, and waiting brings none. Told only on a copy of the payee's
+    /// `identity.json` that their Dispatch confirmed and the certificates of their apps; without
+    /// them the payment is refused as [`Refusal::WaitingForList`]. The app holds no certificates
+    /// of a payee it never sent anything to: the first payment is refused so too, and the send
+    /// of its request for a list brings them. The user may choose to pay to the payee's public
+    /// endpoints instead ([`crate::PaymentMode::Public`]), or pay a request of theirs.
+    #[error("Paykit spec 8.4: the payee sends no Private Payment Lists for this payment")]
+    NoPrivateLists,
     /// No usable Private Payment List from the payee: none held, or each one expired, of a
     /// version used up by a single-use endpoint of it reserved (but for this app's own definite
     /// failures, Paykit spec 8.4, "After a definite failure"), or of a generation above the
@@ -245,7 +256,8 @@ pub enum Refusal {
     /// 4.13); also when lists in use offer only endpoints the payment method, the conversion
     /// terms, the caller's endpoint or a request's accepted identifiers leave unusable,
     /// beside one used up, or, for the first two, beside one expired, whose newer list may
-    /// serve ([`crate::Rail::select_endpoints`]). The app asked the payee for its current list with a
+    /// serve ([`crate::Rail::select_endpoints`]). Not when no app of the payee's sends any
+    /// ([`Refusal::NoPrivateLists`]). The app asked the payee for its current list with a
     /// `paykit.private_payment_list_request`; the payee can't be forced to answer, so the
     /// user is told the app is waiting for the payee's list. For a while after a provider loss
     /// that request stays queued ([`crate::Paykit::flush`]). The user may choose to pay to
@@ -431,14 +443,15 @@ pub enum PaykitError {
     /// own refusals.
     #[error(transparent)]
     Client(AppError),
-    /// The original marked receipt is still pending and the store could not save its
-    /// bucket warning. Show the warning once for this bucket and follow the original
-    /// batch ID. The warning grants no consent to issue another receipt (Paykit wire 5.7).
-    #[error("the warning that settlement bucket {bucket} got no record key could not be saved ({storage}); the credit waits with its kept batch: {submission}")]
+    /// The Dispatch had no record slot for a new settlement bucket, so nothing was credited,
+    /// and the store could not save the bucket's warning. Show the warning once for this bucket
+    /// and make the call again once there is room. The warning grants no consent to issue a
+    /// receipt without a mark (Paykit wire 5.7).
+    #[error("the warning that settlement bucket {bucket} got no record key could not be saved ({storage}); the credit waits for room: {submission}")]
     SettlementNoticeUnavailable {
         /// The settlement bucket to which the verified record-slot refusal applies.
         bucket: u16,
-        /// The original Dispatch error, including the ID of the kept merchant submission.
+        /// The Dispatch's refusal of the credit's batch.
         #[source]
         submission: Box<AppError>,
         /// Why the warning could not be saved or its existing status checked.

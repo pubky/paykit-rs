@@ -2,7 +2,7 @@
 //! (Paykit spec 6 and 8.1 step 4, Paykit wire 5.7).
 
 use paykit_lib::collections::Collection;
-use paykit_lib::derive::{occurrence_tag, settlement_bucket, settlement_tag};
+use paykit_lib::derive::{mark_settlement_tag, occurrence_tag, settlement_bucket, settlement_tag};
 use paykit_lib::records::{
     CreditDecision, CurrentBucket, OccurrenceKind, RecordBinding, SeenMarks, SettlementBucket,
 };
@@ -92,6 +92,52 @@ impl Paykit {
             }
         }
         Ok(seen)
+    }
+
+    /// Whether a mark this app has seen credits the settlement `id` to the occurrence of `kind`
+    /// at `activity`, read from its own copy (Paykit wire 5.7, Reading).
+    pub(crate) async fn marked_as_credited(
+        &self,
+        id: &[u8],
+        kind: OccurrenceKind,
+        activity: &ActivityTarget,
+    ) -> Result<bool> {
+        let naming = self.app.naming_key();
+        let tag = settlement_tag(naming, id);
+        let number = settlement_bucket(&tag);
+        let key = self
+            .app
+            .record_key(&crate::settlement_marks::target(number))?;
+        let occurrence = occurrence_tag(naming, &activity.natural_key);
+        let seen = self.known_marks(number, &key).await?;
+        Ok(seen.marks().iter().any(|mark| {
+            mark.settlement == mark_settlement_tag(&tag) && mark.names(kind, &occurrence)
+        }))
+    }
+
+    /// Whether the settlement `id` is credited to the Billing Period at `activity`, by the marks
+    /// this app has seen, or else by its bucket read now. `None` while that read shows nothing of
+    /// the bucket's current write.
+    pub(crate) async fn credited_to_period(
+        &mut self,
+        id: &[u8],
+        activity: &ActivityTarget,
+    ) -> Result<Option<bool>> {
+        let kind = OccurrenceKind::BillingPeriod;
+        if self.marked_as_credited(id, kind, activity).await? {
+            return Ok(Some(true));
+        }
+        let number = settlement_bucket(&settlement_tag(self.app.naming_key(), id));
+        let target = crate::settlement_marks::target(number);
+        let key = self.app.record_key(&target)?;
+        let read = self.read_settlement_bucket(number, &target, &key).await?;
+        let shown = match &read {
+            RecordRead::Fresh(bucket) => readable(bucket) && bucket.content.value().is_some(),
+            RecordRead::Kept { reason, .. } => matches!(reason, KeptReason::NotFound),
+            _ => false,
+        };
+        let credited = self.marked_as_credited(id, kind, activity).await?;
+        Ok((credited || shown).then_some(credited))
     }
 
     /// Decide the credit of the settlement `id`, paid at the verified time `paid_at`, to the
@@ -184,6 +230,9 @@ impl Paykit {
                         json,
                         key: &record.key,
                     })?;
+                    if let CreditDecision::Credit { twice, .. } = &decision {
+                        self.note_credited_twice(number, &key, twice, &seen).await?;
+                    }
                 }
             }
         }
@@ -284,8 +333,8 @@ impl Paykit {
 
     /// Apply the receipt and the requested delivery in one batch. After a definite
     /// size refusal the user can omit the bucket and still compare its checked state.
-    /// A quota refusal leaves the batch kept and is never credited by hand, whatever
-    /// the user confirmed (Paykit wire 5.7).
+    /// After a quota refusal the credit waits for room and is decided again then: it is
+    /// never made by hand for that, whatever the user confirmed (Paykit wire 5.7).
     pub(crate) async fn submit_settlement_credit(
         &mut self,
         batch: OpBatch,
@@ -329,28 +378,24 @@ impl Paykit {
             Ok(submitted) => return Ok(submitted),
             Err(error) => error,
         };
-        if let AppError::Kept { error: cause, .. } = &error {
-            // The receipt updates its checked live occurrence. Only the new bucket
-            // needs another record slot (Paykit wire 5.7, Dispatch wire 6.4 and 9.3).
-            // A quota refusal leaves this batch kept with its receipt and mark, sent
-            // again once room frees (Dispatch spec 6.4).
-            if creates_bucket && refused_record_key(cause) {
-                if let Err(storage) = self
-                    .raise_settlement_notice(SettlementSubject::Bucket(write.number), write.payer)
-                    .await
-                {
-                    return Err(crate::PaykitError::SettlementNoticeUnavailable {
-                        bucket: write.number,
-                        submission: Box::new(error),
-                        storage: Box::new(storage),
-                    });
-                }
+        // The receipt updates its checked live occurrence. Only the new bucket needs another
+        // record slot (Paykit wire 5.7, Dispatch wire 6.4 and 9.3). The refused batch is over,
+        // its receipt and mark with it (Dispatch spec 6.4).
+        if creates_bucket && refused_record_key(&error) {
+            if let Err(storage) = self
+                .raise_settlement_notice(SettlementSubject::Bucket(write.number), write.payer)
+                .await
+            {
+                return Err(crate::PaykitError::SettlementNoticeUnavailable {
+                    bucket: write.number,
+                    submission: Box::new(error),
+                    storage: Box::new(storage),
+                });
             }
         } else if matches!(&error, AppError::Dispatch(answer)
             if answer.code() == Some(ErrorCode::TooLarge))
         {
-            // Only a size refusal is dropped by the client and arrives bare, and only
-            // it opens the receipt-only path (Paykit wire 5.7).
+            // Only a size refusal opens the receipt-only path (Paykit wire 5.7).
             self.bucket_full_notice(write.number, write.payer, write.kind)
                 .await?;
             if unmarked_confirmed {
@@ -514,7 +559,6 @@ mod tests {
         let key = SettlementBucket::record_key(number, &own, &naming).unwrap();
         let seen = SeenMarks::new(number);
         let held = |version| SharedRecord {
-            may_be_deleted: false,
             deleted: false,
             key,
             collection: Collection::Settlements.name().to_owned(),
@@ -527,6 +571,7 @@ mod tests {
             doubtful: false,
             flagged: false,
             not_taken: false,
+            may_be_deleted: false,
             different_write_at_held_version: false,
             divergent: false,
         };

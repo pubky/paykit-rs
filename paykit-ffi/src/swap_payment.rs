@@ -18,8 +18,8 @@ use crate::{
 };
 use paykit_lib::{periods::PeriodRef, AttemptId, PaymentAmount};
 use paykit_sdk::{
-    orphan_floor_s, CommitOutcome, NotNowReason, PayOptions, PayOutcome, Paykit, PaykitError,
-    PaymentView, Rail, RailDeclaration, Refusal, RequestRef, Stage, StagedAttempt,
+    orphan_floor_s, CommitOutcome, HistoryWork, NotNowReason, PayOptions, PayOutcome, Paykit,
+    PaykitError, PaymentView, Rail, RailDeclaration, Refusal, RequestRef, Stage, StagedAttempt,
     UnrequestedPayment, PRE_HANDOFF_BUDGET_MS,
 };
 use pubky_dispatch_client::app::{
@@ -210,7 +210,7 @@ impl NativeWallet {
         let (quote, created_at) = quote;
         let payment = Opening::new(payment, &quote.body.to)?;
         let rail = self.rail();
-        self.with_payee(move |app| {
+        self.once_looked_up(payment.to_look_up(), move |app| {
             Box::pin(async move {
                 if !rail.has_lookup() {
                     return Err(WalletError::PaymentMethodWithoutLookup);
@@ -234,11 +234,11 @@ impl NativeWallet {
                 }
                 let now_ms = service_time(app)?;
                 // The horizon counts from `valid_until`, which this bounds.
-                if !takes_quote(&quote.body, created_at, now_ms) {
-                    // Only a new attempt needs a quote to take: one that waits keeps its answer.
-                    if !waits_already(app, &payment, &quote).await? {
-                        return Err(WalletError::invalid("quote"));
-                    }
+                let takes = takes_quote(&quote.body, created_at, now_ms);
+                // Only a new attempt needs a quote to take: one that waits keeps its answer. The
+                // payment call finds the one of a request itself, but not one without a request.
+                let looks = !takes || matches!(payment, Opening::WithoutRequest(_));
+                if looks && waits_already(app, &payment, &quote).await? {
                     let error = PaykitError::from(Refusal::PaymentInProgress).into();
                     return Ok(SwapOpening {
                         result: PaymentResult {
@@ -247,6 +247,9 @@ impl NativeWallet {
                         },
                         attempt: None,
                     });
+                }
+                if !takes {
+                    return Err(WalletError::invalid("quote"));
                 }
                 let horizon = horizon_s(&quote.body, now_ms, &rail.declaration());
                 let opened = Arc::new(Mutex::new(None));
@@ -348,7 +351,7 @@ impl NativeWallet {
     ) -> Result<SwapFunding, WalletError> {
         let attempt =
             AttemptId::parse(&attempt_id).map_err(|_| WalletError::invalid("attempt_id"))?;
-        self.with_wallet(move |app| {
+        let funding = self.with_payment(move |app| {
             Box::pin(async move {
                 let link = ready(app, &attempt)
                     .await?
@@ -504,8 +507,14 @@ impl NativeWallet {
                     },
                 }
             })
-        })
-        .await
+        });
+        match funding.await? {
+            (SwapFunding::Funded { .. }, Some(outcome @ PaymentOutcome::Failed { .. })) => {
+                self.failed_late(attempt, outcome).await
+            }
+            (SwapFunding::Funded { .. }, Some(outcome)) => Ok(SwapFunding::Funded { outcome }),
+            (funding, _) => Ok(funding),
+        }
     }
 
     /// End the wait of `attempt_id` with nothing funded, on proof read from the Dispatch
@@ -599,6 +608,28 @@ impl NativeWallet {
     }
 }
 
+impl NativeWallet {
+    /// The answer for `attempt`, handed to the payment method and recorded `failed` once the
+    /// wallet had gone on: as [`Self::swap_fund_payment`] answers the same said at once.
+    async fn failed_late(
+        &self,
+        attempt: AttemptId,
+        outcome: PaymentOutcome,
+    ) -> Result<SwapFunding, WalletError> {
+        self.with_wallet(move |app| {
+            Box::pin(async move {
+                let link = ready(app, &attempt).await?;
+                let view = payment(app, &attempt).await?;
+                if !view.never_started {
+                    return Ok(SwapFunding::Funded { outcome });
+                }
+                ended(app, &attempt, link.as_ref(), told(&view, outcome)).await
+            })
+        })
+        .await
+    }
+}
+
 const PAST_DEADLINE: &str = "the time to fund the contract has passed";
 const NO_COMMIT: &str = "no commit was made for the attempt";
 /// A swap is compacted only 30 days after its end, past every deadline, and is final for good
@@ -616,6 +647,15 @@ enum Opening {
 }
 
 impl Opening {
+    /// What to read before the payment is judged: nothing for one without a request.
+    fn to_look_up(&self) -> Option<HistoryWork> {
+        match self {
+            Self::Request(request, _) => Some(HistoryWork::before(*request, None)),
+            Self::Period(request, period, _) => Some(HistoryWork::before(*request, Some(*period))),
+            Self::WithoutRequest(_) => None,
+        }
+    }
+
     /// Whom it pays, for which request and period, with which options.
     fn pays(
         &self,
@@ -828,6 +868,17 @@ async fn already_ended(
     .into())
 }
 
+/// Record the swap that `attempt` funds as unfunded, once the wallet recorded by itself that
+/// nothing was started: as its funding call would, which may be gone. Nothing for an attempt
+/// that funds no swap.
+pub(crate) async fn end_unfunded(app: &mut Paykit, attempt: &AttemptId) -> Result<(), WalletError> {
+    if link_of(app, attempt).await?.is_some() {
+        let link = ready(app, attempt).await?;
+        already_ended(app, attempt, link.as_ref()).await?;
+    }
+    Ok(())
+}
+
 /// A swap's record, read from the Dispatch now.
 struct ReadSwap {
     record: SwapRecord,
@@ -1021,6 +1072,8 @@ fn contract_quote(app: &Paykit, record: &SwapRecord) -> Result<Quote, WalletErro
         let quote = quote_of(record.quote.as_deref()?)?;
         let commit = Chained::<Commit>::parse(&json(record.commit.as_ref())?).ok()?;
         let contract = Chained::<Contract>::parse(&json(record.contract.as_ref())?).ok()?;
+        // A quote read back is judged by no bound ([`quote_of`]), but one to pay by is.
+        quote.body.check_bounds().ok()?;
         kinds::check_contract(&contract, &commit, &quote).ok()?;
         (record.commit.as_ref()?.app_id == own.app_id_text() && commit.from == own.identity)
             .then_some(quote.body)

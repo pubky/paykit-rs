@@ -41,9 +41,9 @@
 //! record is credited with its mark.
 
 use paykit_lib::identifiers::SettlementId;
-use paykit_lib::records::StoredMessage;
+use paykit_lib::records::{OccurrenceKind, StoredMessage};
 use paykit_lib::{Body, PaymentAmount, PaymentEndpointIdentifier};
-use pubky_dispatch_client::app::RecordContent;
+use pubky_dispatch_client::app::{RecordContent, SharedRecord};
 use serde::{Deserialize, Serialize};
 
 use crate::activity::{ActivityTarget, Role};
@@ -103,16 +103,26 @@ pub enum ProofWait {
     OpeningPending,
 }
 
-/// The receipt batch the client keeps that opens a record with one waiting proof
-/// (`ob/<sender>/<msg_id>`, [`Paykit::confirm_payment`]): `at` is the key the client keeps
-/// the batch's ID at. Written before the batch is submitted and removed by it when it
-/// applies; one whose batch the client no longer keeps goes when read. With the marker of
-/// a proof's own later write (`hw/`), it names exactly which proof a kept batch opens its
-/// record with (Paykit spec 8.4, "Opened once verified").
+/// The receipt batch the client keeps that writes a record with one kept proof
+/// (`ob/<sender>/<msg_id>`, [`Paykit::confirm_payment`], [`KeptProof`]): `at` is the key the
+/// client keeps the batch's ID at. Written before the batch is submitted and removed by it when
+/// it applies; one whose batch the client no longer keeps goes when read. With the marker of a
+/// proof's own later write (`hw/`), it names exactly which proof a kept batch writes its record
+/// with (Paykit spec 8.4, "Opened once verified").
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct OpeningBatch {
     pub(crate) at: String,
+}
+
+/// A kept proof whose record a credit writes, taken from the kept replies in the credit's own
+/// batch: one that opens the record of a payment without a request (Paykit spec 8.4, "Opened
+/// once verified"), or one its user credits by hand ([`crate::history::CreditByHand`]).
+#[derive(Clone, Debug)]
+pub(crate) struct KeptProof {
+    pub(crate) kept_key: String,
+    pub(crate) stored: StoredMessage,
+    pub(crate) order: KeptOrder,
 }
 
 /// Who a settlement stands for (Paykit spec 8.1 step 4; 8.4, "Who paid"): the records whose
@@ -363,9 +373,13 @@ enum StandingEntry {
     /// A different write at its held version: counted for no one, whatever its value says,
     /// as by every reader of a record's value; the credit's own check decides on it.
     Disputed,
-    /// A value this app can't open, or a delete, which is never taken (Paykit spec 6): its
-    /// credit can't be told.
+    /// A value this app can't open, or a delete with a later write the app didn't take or
+    /// with another upload: its credit can't be told.
     Unknown,
+    /// A delete the app took: it says nothing of other payments. A record moves only once the
+    /// app that moves it has seen its settlement's mark (Paykit spec 6.1, "Which records
+    /// move"), and every credit reads that mark.
+    Moved,
     /// A value to read and bind.
     Read,
 }
@@ -380,12 +394,15 @@ pub(crate) fn says_nothing(error: &PaykitError) -> bool {
     matches!(error, PaykitError::Refused(_) | PaykitError::Lib(_))
 }
 
-fn standing_entry(different_write: bool, content: &RecordContent) -> StandingEntry {
-    if different_write {
+fn standing_entry(held: &SharedRecord) -> StandingEntry {
+    if held.different_write_at_held_version {
         return StandingEntry::Disputed;
     }
-    match content {
+    match held.content {
         RecordContent::Value(_) => StandingEntry::Read,
+        RecordContent::Deleted if !held.flagged && !held.not_taken && !held.divergent => {
+            StandingEntry::Moved
+        }
         _ => StandingEntry::Unknown,
     }
 }
@@ -638,7 +655,7 @@ impl Paykit {
             else {
                 continue;
             };
-            match standing_entry(held.different_write_at_held_version, &held.content) {
+            match standing_entry(&held) {
                 StandingEntry::Disputed => {
                     standing.disputed.push(held.key);
                     continue;
@@ -647,6 +664,7 @@ impl Paykit {
                     standing.unknown.push(held.key);
                     continue;
                 }
+                StandingEntry::Moved => continue,
                 StandingEntry::Read => {}
             }
             let bound = match self.bound_payee_record(&held) {
@@ -698,9 +716,7 @@ impl Paykit {
     /// open, whose version isn't proven, whose latest write wasn't taken or that have
     /// divergent uploads, and those whose value opens but doesn't read
     /// ([`ShortList::UnreadRecords`]). None in ordinary use.
-    pub(crate) async fn records_in_doubt(
-        &self,
-    ) -> Result<Vec<pubky_dispatch_client::app::SharedRecord>> {
+    pub(crate) async fn records_in_doubt(&self) -> Result<Vec<SharedRecord>> {
         let mut records = self
             .app
             .records_needing_care(paykit_lib::collections::Collection::PayeeActivity.name())
@@ -844,11 +860,11 @@ impl Paykit {
         Some(self.begin_method_answers(false))
     }
 
-    /// Whether `one` is past its 30 days with the copy of the payee side listed: it is given
-    /// up, so no batch opens its record with it any more (Paykit spec 8.1, "Kept batch";
-    /// 8.4).
-    pub(crate) async fn past_its_window(&self, one: &Waiting) -> Result<bool> {
-        Ok(crate::stored::past_window(one.order.0, self.service_time())
+    /// Whether a kept proof, accepted as `order` says, is past its 30 days with the copy of the
+    /// payee side listed: it is given up, so no batch writes its record with it any more (Paykit
+    /// spec 8.1, "Kept batch"; 8.4).
+    pub(crate) async fn past_its_window(&self, order: KeptOrder) -> Result<bool> {
+        Ok(crate::stored::past_window(order.0, self.service_time())
             && !self.side_unlisted(crate::hold::RecordSide::Payee).await?)
     }
 
@@ -928,10 +944,11 @@ impl Paykit {
         }
     }
 
-    /// Why `one` waits, or that it may open its record now, judged anew; `None` when the
-    /// method rules its sender out ([`Paykit::method_says`]), so the app keeps nothing of it
-    /// (Paykit spec 8.4, "Who paid"). That is decided first, whatever else holds the opening:
-    /// left for later, such a proof would stay kept for as long as another's opening is
+    /// Why `one` waits, or that it may open its record now, judged anew; `None` when its
+    /// payment was credited under a record that was moved ([`Paykit::credited_then_moved`]), or
+    /// when the method rules its sender out ([`Paykit::method_says`]), so the app keeps nothing
+    /// of it (Paykit spec 8.4, "Who paid"). That is decided first, whatever else holds the
+    /// opening: left for later, such a proof would stay kept for as long as another's opening is
     /// pending, its sender is blocked or its record doesn't read, and be told as given up at
     /// its 30 days. On `None` it is ended at once, whichever call learns the answer
     /// ([`Paykit::keep_nothing_of`]): left until the next receive, a kept copy could take a
@@ -949,7 +966,21 @@ impl Paykit {
         if self.held_write_kept(&one.stored).await? {
             return Ok(Some(ProofWait::OpeningPending));
         }
-        let Some(wait) = self.method_says(one).await? else {
+        // Credited already, under a record that was moved since: one more proof of the payment
+        // changes nothing, and nothing is kept of it (Paykit spec 6.1, "Not here").
+        let credited = self
+            .credited_then_moved(
+                one.settlement.as_bytes(),
+                OccurrenceKind::PaymentWithoutRequest,
+                &one.target,
+            )
+            .await?;
+        let says = if credited {
+            None
+        } else {
+            self.method_says(one).await?
+        };
+        let Some(wait) = says else {
             if let Some(at) = one.kept_key.as_deref().or(one.note_key.as_deref()) {
                 self.keep_nothing_of(at, &one.stored).await?;
             }
@@ -1051,7 +1082,7 @@ impl Paykit {
             match wait {
                 Some(ProofWait::Opens) => {
                     // A proof past its 30 days is given up, not opened (Paykit spec 8.1).
-                    if self.past_its_window(one).await? {
+                    if self.past_its_window(one.order).await? {
                         continue;
                     }
                     // A stored entry's proof is opened by its own placement: nothing is
@@ -1140,7 +1171,7 @@ impl Paykit {
         match self.judge(own, &all).await? {
             None => return Ok(StoredOpening::KeepsNothing),
             // A proof past its 30 days is given up, not opened (Paykit spec 8.1).
-            Some(ProofWait::Opens) if !own.held && !self.past_its_window(own).await? => {}
+            Some(ProofWait::Opens) if !own.held && !self.past_its_window(own.order).await? => {}
             Some(
                 ProofWait::Opens
                 | ProofWait::OpeningPending
@@ -1151,7 +1182,7 @@ impl Paykit {
         }
         for one in all.iter().take(index).filter(|w| w.record == own.record) {
             match self.judge(one, &all).await? {
-                Some(ProofWait::Opens) if self.past_its_window(one).await? => {}
+                Some(ProofWait::Opens) if self.past_its_window(one.order).await? => {}
                 Some(ProofWait::Opens | ProofWait::OpeningPending) => {
                     return Ok(StoredOpening::Waits)
                 }
@@ -1176,7 +1207,7 @@ impl Paykit {
         for one in all.iter().filter(|w| w.record == *record && !w.held) {
             match self.judge(one, &all).await? {
                 // A proof past its 30 days is given up, not opened (Paykit spec 8.1).
-                Some(ProofWait::Opens) if self.past_its_window(one).await? => {}
+                Some(ProofWait::Opens) if self.past_its_window(one.order).await? => {}
                 Some(ProofWait::Opens) => return Ok(Some(one.clone())),
                 Some(ProofWait::OpeningPending) => return Ok(None),
                 Some(
@@ -1198,11 +1229,33 @@ impl Paykit {
 
 #[cfg(test)]
 mod tests {
-    use super::{standing_entry, RecordContent, StandingEntry};
+    use pubky_dispatch_client::app::Unopened;
+
+    use super::{standing_entry, RecordContent, SharedRecord, StandingEntry};
+    use paykit_lib::collections::Collection;
+
+    fn holding(content: RecordContent) -> SharedRecord {
+        SharedRecord {
+            key: [4; 32],
+            collection: Collection::PayeeActivity.name().into(),
+            policy: Collection::PayeeActivity.fixed_policy(),
+            version: pubky_dispatch_core::ops::RecordVersion::new(1, 2),
+            authenticated: true,
+            writer: [5; 16],
+            written_at_ms: None,
+            content,
+            doubtful: false,
+            flagged: false,
+            not_taken: false,
+            may_be_deleted: false,
+            deleted: false,
+            different_write_at_held_version: false,
+            divergent: false,
+        }
+    }
 
     #[test]
     fn test_settlement_standing_different_write_credits_no_one() {
-        use pubky_dispatch_client::app::Unopened;
         // A record holding a different write at its held version is counted for no one,
         // whatever its value or a delete says (Paykit spec 6; Dispatch spec 8.2).
         for content in [
@@ -1210,25 +1263,46 @@ mod tests {
             RecordContent::Deleted,
             RecordContent::Unreadable(Unopened::Refused),
         ] {
-            assert_eq!(standing_entry(true, &content), StandingEntry::Disputed);
+            let held = SharedRecord {
+                different_write_at_held_version: true,
+                ..holding(content)
+            };
+            assert_eq!(standing_entry(&held), StandingEntry::Disputed);
         }
     }
 
     #[test]
     fn test_settlement_standing_entry_without_a_different_write() {
-        use pubky_dispatch_client::app::Unopened;
-        assert_eq!(
-            standing_entry(false, &RecordContent::Value(b"{}".to_vec())),
-            StandingEntry::Read
-        );
-        assert_eq!(
-            standing_entry(false, &RecordContent::Deleted),
-            StandingEntry::Unknown
-        );
-        assert_eq!(
-            standing_entry(false, &RecordContent::Unreadable(Unopened::Refused)),
-            StandingEntry::Unknown
-        );
+        for (content, entry) in [
+            (RecordContent::Value(b"{}".to_vec()), StandingEntry::Read),
+            (
+                RecordContent::Unreadable(Unopened::Refused),
+                StandingEntry::Unknown,
+            ),
+        ] {
+            assert_eq!(standing_entry(&holding(content)), entry);
+        }
+    }
+
+    #[test]
+    fn test_settlement_standing_delete_alone_is_no_doubt() {
+        // A record moves with its settlement marked, so its delete holds no other credit. A
+        // write after it that the app didn't take may hold one again, and so may another
+        // upload.
+        for (flagged, not_taken, divergent, entry) in [
+            (false, false, false, StandingEntry::Moved),
+            (true, false, false, StandingEntry::Unknown),
+            (false, true, false, StandingEntry::Unknown),
+            (false, false, true, StandingEntry::Unknown),
+        ] {
+            let held = SharedRecord {
+                flagged,
+                not_taken,
+                divergent,
+                ..holding(RecordContent::Deleted)
+            };
+            assert_eq!(standing_entry(&held), entry, "{held:?}");
+        }
     }
 
     #[test]

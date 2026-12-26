@@ -8,7 +8,9 @@
 
 use std::collections::BTreeSet;
 
-use pubky_dispatch_client::app::{AppError, PeerWork, ReceiveReport, StepAnswer, StepAsk};
+use pubky_dispatch_client::app::{
+    AppError, PeerWork, ReceiveReport, StepAnswer, StepAsk, WaitingCalls,
+};
 
 use crate::error::Result;
 use crate::paykit::Paykit;
@@ -27,6 +29,8 @@ pub(crate) struct Sends {
     told: Option<u64>,
     /// A flush wants the cursor move the reads deferred to go once nothing is left to send.
     pub(crate) moves_cursor: bool,
+    /// The asks to newly added contacts (Paykit spec 9).
+    pub(crate) contact_asks: crate::contact_asks::ContactAsks,
     /// Whether a call sends what it noted before it returns ([`send_before_return`]).
     #[cfg(feature = "test-support")]
     before_return: bool,
@@ -78,18 +82,21 @@ impl Paykit {
     /// It lists no more contacts than may be asked at once
     /// ([`PEERS_ASKED_AT_ONCE`](pubky_dispatch_client::app::PEERS_ASKED_AT_ONCE)), so the host
     /// calls it again once one of them is done. A host about to stop goes on until nothing is
-    /// listed: a sender still to be looked up ([`PeerWork::looks_up`]) may be waiting for a
-    /// place.
+    /// listed but asks to newly added contacts ([`Paykit::asks_new_contact`]): a sender still to
+    /// be looked up ([`PeerWork::looks_up`]) may be waiting for a place.
     #[must_use]
     pub fn work_due(&self) -> Vec<PeerWork> {
         self.app.work_due()
     }
 
     /// The messages of earlier calls whose try hasn't ended yet, for a host that waits for the
-    /// try of one or all of them. It reads no store.
+    /// try of one or all of them. It reads no store. The message that asks a newly added
+    /// contact to send again isn't among them: nothing waits for it (Paykit spec 9).
     #[must_use]
     pub fn messages_to_send(&self) -> BTreeSet<String> {
-        self.app.messages_to_send()
+        let mut messages = self.app.messages_to_send();
+        messages.retain(|msg_id| !self.has_contact_ask(msg_id));
+        messages
     }
 
     /// One step of `work`: with no `answer`, what to ask the contact's server, and with the
@@ -98,7 +105,8 @@ impl Paykit {
     /// stays queued (Paykit spec 8.1, "Messages already queued").
     ///
     /// Dropping what a step gave, as a task that is cancelled or panics does, loses no message:
-    /// the work is due again. An answer given to another loaded [`Paykit`], such as the same app
+    /// the work is due again, but for an ask to a newly added contact, which has one try
+    /// ([`Paykit::keep_peer`]). An answer given to another loaded [`Paykit`], such as the same app
     /// closed and loaded again meanwhile, changes nothing there.
     ///
     /// A Rust host gives each contact a task, which holds the wallet only for the steps:
@@ -149,11 +157,16 @@ impl Paykit {
         work: &PeerWork,
         answer: Option<StepAnswer>,
     ) -> Result<Option<StepAsk>> {
+        self.judge_contact_ask(work, answer.is_none()).await;
         let step = Box::pin(self.peer_step_inner(work, answer)).await;
+        if let Ok(ask) = &step {
+            self.note_contact_ask(work, ask.is_some());
+        }
         if step.is_err() {
             // A wallet that can't go on would try the same over and over.
             self.app.put_off(work);
         }
+        self.settle_contact_asks().await;
         self.forget_time_once_sent();
         if step.is_ok() {
             self.move_cursor().await?;
@@ -174,7 +187,7 @@ impl Paykit {
     /// send: the app may stop reading then (Dispatch spec 8.2). A reply grant that went with a
     /// message has taken it along.
     pub(crate) async fn move_cursor(&mut self) -> Result<()> {
-        if self.sends.moves_cursor && self.app.messages_to_send().is_empty() {
+        if self.sends.moves_cursor && self.messages_to_send().is_empty() {
             self.sends.moves_cursor = false;
             // One that can't go now goes with a later write.
             if let Err(error) = Box::pin(self.app.flush_cursor()).await {
@@ -238,12 +251,17 @@ impl Paykit {
         self.observe_for_delivery().await
     }
 
-    /// Read the feed. The senders whose messages wait for their newest `identity.json` are the
-    /// host's to look up ([`Paykit::work_due`]).
+    /// Read the feed, or, with `calls`, until one of them waits
+    /// ([`Paykit::receive_until_called`]). The senders whose messages wait for their newest
+    /// `identity.json` are the host's to look up ([`Paykit::work_due`]).
     pub(crate) async fn read_feed(
         &mut self,
         wait: Option<u32>,
+        calls: Option<&WaitingCalls>,
     ) -> std::result::Result<ReceiveReport, AppError> {
+        if let Some(calls) = calls {
+            return self.app.receive_until_called(calls).await;
+        }
         #[cfg(feature = "test-support")]
         if self.sends.before_return {
             return self.app.receive_and_look_up(wait).await;

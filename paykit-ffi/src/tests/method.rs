@@ -61,6 +61,8 @@ pub(super) struct Account {
     /// A payment lookup answers nothing, as a history that doesn't hold the payment, such as
     /// one another app made.
     pub lookup_silent: AtomicBool,
+    /// `payment` fails: the history can't be read.
+    pub lookup_throws: AtomicBool,
     /// `pay` waits for `finish` before it answers. Set from the start on an account opened
     /// with [`Account::open_held`].
     pub park: AtomicBool,
@@ -69,6 +71,8 @@ pub(super) struct Account {
     pub freeze: AtomicBool,
     /// `pay` charges nothing and answers that the payment failed, definitively.
     pub fail_pay: AtomicBool,
+    /// `pay` refuses the payment: it charges nothing, and its history doesn't hold the attempt.
+    pub refuse_pay: AtomicBool,
     /// The verified time every `Paid` answer carries.
     pub paid_at_ms: std::sync::Mutex<Option<u64>>,
     /// The record of calls the hosts over this account share, as those of one process do. Each
@@ -92,6 +96,8 @@ pub(super) struct Account {
     /// The account's history lives only on the device, so a restore of the device may lose
     /// what it recorded after the backup ([`Account::rail`]).
     history_survives_restore: bool,
+    /// How long the account declares to keep its history, `None` for good.
+    history_retention_ms: Option<u64>,
     /// The endpoint identifier the account pays.
     pays: &'static str,
 }
@@ -136,9 +142,11 @@ impl Account {
             throw_callbacks: AtomicBool::new(false),
             lookup_pending: AtomicBool::new(false),
             lookup_silent: AtomicBool::new(false),
+            lookup_throws: AtomicBool::new(false),
             park: AtomicBool::new(false),
             freeze: AtomicBool::new(false),
             fail_pay: AtomicBool::new(false),
+            refuse_pay: AtomicBool::new(false),
             paid_at_ms: std::sync::Mutex::new(None),
             flights: Default::default(),
             answers_in_lookup: std::sync::Mutex::new(None),
@@ -148,6 +156,7 @@ impl Account {
             coverage: std::sync::Mutex::new(Coverage::Complete),
             pay_limit: PAY_LIMIT,
             history_survives_restore: true,
+            history_retention_ms: None,
             pays: LIGHTNING,
         }
     }
@@ -180,6 +189,22 @@ impl Account {
             park: AtomicBool::new(true),
             pay_limit: HELD_PAY_LIMIT,
             ..Self::open(root, clock)
+        }
+    }
+    /// The same account, whose `pay` starts parked, and a wallet over it that waits `limit` for
+    /// it.
+    pub fn held_for(self, limit: Duration) -> Self {
+        Self {
+            park: AtomicBool::new(true),
+            pay_limit: limit,
+            ..self
+        }
+    }
+    /// The same account, declared with a history that keeps a payment for `retention_ms`.
+    pub fn with_history_kept_for(self, retention_ms: u64) -> Self {
+        Self {
+            history_retention_ms: Some(retention_ms),
+            ..self
         }
     }
     /// The asset, amount and payload `pay` was handed for `attempt`, if it was called for it.
@@ -227,6 +252,7 @@ impl Account {
     pub fn rail(self: &Arc<Self>) -> HostRail {
         let declaration = MethodDeclaration {
             history_survives_restore: self.history_survives_restore,
+            history_retention_ms: self.history_retention_ms,
             ..Self::declaration(true)
         };
         HostRail::new(
@@ -331,10 +357,19 @@ impl PaymentMethod for Account {
         if self.freeze.load(Ordering::SeqCst) {
             self.finish.notified().await;
         }
-        if self.fail_pay.load(Ordering::SeqCst) {
+        let refuses = self.refuse_pay.load(Ordering::SeqCst);
+        // Read before the test is told, which may end the wait at once: its `finish` would be left
+        // over then, and the next payment not held.
+        let parked = self.park.load(Ordering::SeqCst);
+        if refuses || self.fail_pay.load(Ordering::SeqCst) {
             self.entered.notify_one();
-            if self.park.load(Ordering::SeqCst) {
+            if parked {
                 self.finish.notified().await;
+            }
+            if refuses {
+                return Err(MethodError::NotSubmitted {
+                    reason: "no route".into(),
+                });
             }
             return Ok(MethodOutcome::Failed);
         }
@@ -352,7 +387,7 @@ impl PaymentMethod for Account {
             )
             .unwrap();
         self.entered.notify_one();
-        if self.park.load(Ordering::SeqCst) {
+        if parked {
             self.finish.notified().await;
         }
         if self.throw_after_charge.load(Ordering::SeqCst) {
@@ -364,6 +399,11 @@ impl PaymentMethod for Account {
     }
     async fn payment(&self, id: String) -> Result<Option<MethodOutcome>, MethodError> {
         self.lookups.fetch_add(1, Ordering::SeqCst);
+        if self.lookup_throws.load(Ordering::SeqCst) {
+            return Err(MethodError::Unknown {
+                reason: "the history can't be read now".into(),
+            });
+        }
         let before_the_answer = self.answers_in_lookup.lock().unwrap().take();
         if let Some(listed) = before_the_answer {
             self.park.store(false, Ordering::SeqCst);

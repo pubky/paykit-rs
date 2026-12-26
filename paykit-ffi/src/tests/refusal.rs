@@ -517,6 +517,7 @@ fn every_refusal_kind() -> Vec<RefusalKind> {
                 early_pin: false,
                 before_loss: None,
                 unverified_history: false,
+                may_be_moved: false,
                 claim_deleted_by_age: false,
             }),
         },
@@ -582,6 +583,7 @@ fn every_refusal_kind() -> Vec<RefusalKind> {
         RefusalKind::AttemptFailed,
         RefusalKind::NoDestination,
         RefusalKind::UnsupportedEndpoint,
+        RefusalKind::NoPrivateLists,
         RefusalKind::EndpointReused {
             identifier: String::new(),
         },
@@ -704,6 +706,7 @@ fn every_refusal_kind() -> Vec<RefusalKind> {
             | K::AttemptFailed
             | K::NoDestination
             | K::UnsupportedEndpoint
+            | K::NoPrivateLists
             | K::EndpointReused { .. }
             | K::WaitingForList { .. }
             | K::IdentityUnavailable
@@ -1519,6 +1522,7 @@ fn test_wallet_errors_sdk_refusals_take_the_table_code_through_the_conversion() 
         ),
         (Refusal::NotFound, "permanent", "not_found"),
         (Refusal::Rejected, "permanent", "rejected"),
+        (Refusal::NoPrivateLists, "permanent", "no_private_lists"),
         (
             Refusal::RecordHeld("unreadable".into()),
             "needs_user",
@@ -1561,8 +1565,8 @@ fn test_wallet_errors_sdk_refusals_take_the_table_code_through_the_conversion() 
     }
 }
 
-/// A refused record slot for settlement bucket 176, kept, whose warning couldn't be saved
-/// for `storage`.
+/// A refused record slot for settlement bucket 176, whose warning couldn't be saved for
+/// `storage`.
 fn unsaved_settlement_warning(storage: PaykitError) -> PaykitError {
     let mut answer = dispatch_answer(ErrorCode::QuotaExceeded, None);
     if let AppError::Dispatch(ClientError::Dispatch { current, .. }) = &mut answer {
@@ -1570,16 +1574,13 @@ fn unsaved_settlement_warning(storage: PaykitError) -> PaykitError {
     }
     PaykitError::SettlementNoticeUnavailable {
         bucket: 176,
-        submission: Box::new(AppError::Kept {
-            batch_id: [4; 16],
-            error: Box::new(answer),
-        }),
+        submission: Box::new(answer),
         storage: Box::new(storage),
     }
 }
 
 #[test]
-fn test_wallet_errors_unsaved_settlement_warning_keeps_its_bucket_outcome_and_kept_batch() {
+fn test_wallet_errors_unsaved_settlement_warning_keeps_its_bucket_and_outcome() {
     use crate::SettlementWarningOutcome::{Failed, OutcomeUnknown};
     for (storage, outcome) in [
         (
@@ -1594,13 +1595,13 @@ fn test_wallet_errors_unsaved_settlement_warning_keeps_its_bucket_outcome_and_ke
     ] {
         let (case, failure) =
             categorized(unsaved_settlement_warning(storage).into()).expect("a categorized failure");
-        // The user is shown the bucket's warning; the kept submission may still apply.
+        // The user is shown the bucket's warning. The refused batch is over: none is named.
         assert_eq!(
             (case, failure.code().as_str()),
             ("needs_user", "settlement_warning_unsaved")
         );
         assert_eq!(failure.settlement_bucket(), Some(176));
-        assert_eq!(failure.kept_batch().as_deref(), Some(&[4; 16][..]));
+        assert_eq!(failure.kept_batch(), None);
         assert_eq!(failure.service_code().as_deref(), Some("quota_exceeded"));
         assert_eq!(failure.quota_limit().as_deref(), Some("record_keys"));
         // Whether the warning may already be saved.

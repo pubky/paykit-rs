@@ -118,12 +118,12 @@ impl Received {
     }
 }
 
-fn records_path(key: &[u8; 32]) -> String {
+pub(crate) fn records_path(key: &[u8; 32]) -> String {
     format!("/records/{}", pubky_dispatch_core::enc::b64(key))
 }
 
 /// Run `flow` to its end on a thread of its own: what another app does inside a hook.
-fn aside<T, F>(flow: impl FnOnce() -> F + Send + 'static) -> T
+pub(crate) fn aside<T, F>(flow: impl FnOnce() -> F + Send + 'static) -> T
 where
     T: Send + 'static,
     F: std::future::Future<Output = T>,

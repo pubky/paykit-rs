@@ -98,6 +98,10 @@ pub(crate) struct KeptMessage {
     /// a newer list on a continuous history, or merged onto a readable record (Paykit spec 6).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) missing_history: bool,
+    /// This payer's reply kept to be placed later (`pr/`) already made a lost cancellation owed
+    /// again, which each does once ([`crate::Paykit::count_later_reply`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) cancellation_counted: bool,
 }
 
 /// The order the inbox accepted a kept message in (Paykit spec 8.1): by acceptance time,
@@ -152,23 +156,6 @@ impl std::fmt::Debug for KeptMessage {
 }
 
 impl KeptMessage {
-    /// Keep the original signed by this app before it hands it to the outbox.
-    pub(crate) fn signed(sender: [u8; 32], cert: &SignedDoc, message: &SignedMessage) -> Self {
-        Self {
-            sender,
-            cert: cert.clone(),
-            plaintext: message.plaintext().encode(),
-            accepted_at: None,
-            seq: None,
-            generation: None,
-            pending_source: None,
-            pending_create: None,
-            ended_acceptance: None,
-            loss_reported: false,
-            missing_history: false,
-        }
-    }
-
     /// The authenticated carrier and inbox metadata of a delivered extension.
     pub(crate) fn received(message: &ReceivedMessage) -> Self {
         Self {
@@ -183,6 +170,7 @@ impl KeptMessage {
             ended_acceptance: None,
             loss_reported: false,
             missing_history: false,
+            cancellation_counted: false,
         }
     }
 
@@ -229,6 +217,7 @@ impl KeptMessage {
             ended_acceptance: None,
             loss_reported: false,
             missing_history: false,
+            cancellation_counted: false,
         }
     }
 
@@ -394,6 +383,13 @@ pub(crate) fn content_disputed(record: &SharedRecord) -> bool {
             ))
 }
 
+/// Whether nothing is decided on what `record` shows: its current write is one the app refused
+/// or couldn't take, a removed app's that nothing dates, or another than the one it reads
+/// ([`content_disputed`]).
+pub(crate) fn undecidable(record: &SharedRecord) -> bool {
+    record.flagged || record.not_taken || record.doubtful || content_disputed(record)
+}
+
 /// Whether the app holds the write at `version` in `held` and its next write builds on that
 /// very write: not on one it refused or didn't take, nor on another upload at the same version
 /// (Dispatch spec 8.2, 12.6).
@@ -515,13 +511,25 @@ impl Paykit {
         side: ActivitySide,
         label: Option<&Label>,
     ) -> Option<ActivityRecord> {
-        let value = held.content.value()?;
+        let bound = self.bind_value(held.content.value()?, side, label, &held.key)?;
+        Some(crate::history::over_a_delete(bound, held))
+    }
+
+    /// [`Paykit::bind_held`] for a `value` that isn't a held record's, such as one in a history
+    /// file, at the record key `key`.
+    pub(crate) fn bind_value(
+        &self,
+        value: &[u8],
+        side: ActivitySide,
+        label: Option<&Label>,
+        key: &[u8; 32],
+    ) -> Option<ActivityRecord> {
         #[cfg(feature = "test-support")]
         self.activity_binds
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let own = self.identity();
         let record = read_through(&self.certificates, self.app.cert(), value, &own, side).ok()?;
-        bind_read(record, &own, side, label, &held.key, |t| {
+        bind_read(record, &own, side, label, key, |t| {
             self.app.record_key(t).ok()
         })
     }
@@ -614,8 +622,10 @@ impl Paykit {
         if let Some(seen) = &held {
             Box::pin(self.pause_of(seen)).await?;
         }
-        let current = held.as_ref().and_then(|r| r.content.value());
-        let held_record = activity::read(current, &own, side);
+        let held_record = held.as_ref().and_then(|held| {
+            let record = activity::read(held.content.value(), &own, side)?;
+            Some(crate::history::over_a_delete(record, held))
+        });
         let opens = held_record.is_none();
         let mut record = held_record.unwrap_or_else(|| activity::opened(target, counterparty));
         let placed = if reflect_only {
@@ -664,7 +674,13 @@ impl Paykit {
         let own = self.identity();
         let mut out = Vec::new();
         for record in self.app.records_of(Collection::PaymentLists.name()).await? {
-            let Some(value) = record.content.value() else {
+            // A copy over a delete isn't used: the payer asks for a newer list (Paykit spec
+            // 6.1, "A copy over a delete").
+            let Some(value) = record
+                .content
+                .value()
+                .filter(|_| !crate::history::is_over_a_delete(&record))
+            else {
                 continue;
             };
             let Some(list) = bind_list(value, &own, &record.key, |t| self.app.record_key(t).ok())
@@ -854,12 +870,20 @@ impl Paykit {
                 false,
             )
             .await?;
-        self.queue_activity_write(signed, target, write, with.local, with.id_kept_at)
-            .await
+        self.queue_activity_write(
+            signed,
+            target,
+            write,
+            with.local,
+            with.id_kept_at,
+            with.may_wait,
+        )
+        .await
     }
 
     /// Queue the original message and the record write that makes it deliverable together, the
     /// client saving the ID of the batch it keeps at `marker`, when given ([`id_kept_at`]).
+    /// With `may_wait` the batch is saved behind earlier ones at once ([`WrittenWith::may_wait`]).
     pub(crate) async fn queue_activity_write(
         &mut self,
         signed: SignedMessage,
@@ -867,6 +891,7 @@ impl Paykit {
         write: Option<(Vec<Condition>, OpKind)>,
         local: Vec<LocalWrite>,
         marker: Option<String>,
+        may_wait: bool,
     ) -> Result<String> {
         let msg_id = signed.msg_id().to_owned();
         let mut batch = OpBatch::for_protocol(crate::protocol::BACKUP_NAME)
@@ -886,6 +911,9 @@ impl Paykit {
         }
         if let Some(marker) = marker {
             batch = id_kept_at(batch, marker);
+        }
+        if may_wait {
+            batch = batch.may_wait();
         }
         match self.submit(batch).await {
             Ok(_) => Ok(msg_id),
@@ -954,6 +982,9 @@ impl Paykit {
         if let Some(marker) = with.id_kept_at {
             batch = id_kept_at(batch, marker);
         }
+        if with.may_wait {
+            batch = batch.may_wait();
+        }
         match self.submit(batch).await {
             Ok(_) => Ok(msg_id),
             Err(error) => {
@@ -979,6 +1010,10 @@ pub(crate) struct WrittenWith {
     /// The local key at which the client saves the batch's ID ([`id_kept_at`]), for a caller
     /// that has to find the batch again without the call's answer.
     pub(crate) id_kept_at: Option<String>,
+    /// Whether the user made the write, so it is saved behind earlier batches the Dispatch
+    /// hasn't answered ([`OpBatch::may_wait`]). `false` for what the wallet writes by itself:
+    /// it comes again, and each try would save one more.
+    pub(crate) may_wait: bool,
 }
 
 /// `batch`, with the client saving its ID at the local key `marker` in the commit that keeps
@@ -1130,6 +1165,10 @@ pub(crate) fn value_target(
         // Bound whatever the value: one that doesn't read at another key is refused by its
         // binding too.
         Collection::BlockFloor => return Some(Ok(crate::floor::floor_target(own))),
+        // One history record per side and label, bound the same way (Paykit wire 5.11).
+        Collection::PayerHistory | Collection::PayeeHistory => {
+            return Some(Ok(crate::history::history_target(own, collection, label)));
+        }
         _ => return None,
     };
     Some(natural.map(|natural| RecordTarget::new(collection, &natural)))
@@ -1179,7 +1218,6 @@ mod list_condition_tests {
     fn test_list_condition_names_only_the_write_the_list_was_read_from() {
         let version = RecordVersion::new(1, 2);
         let held = SharedRecord {
-            may_be_deleted: false,
             deleted: false,
             key: [4; 32],
             collection: Collection::PaymentLists.name().into(),
@@ -1192,6 +1230,7 @@ mod list_condition_tests {
             doubtful: false,
             flagged: false,
             not_taken: false,
+            may_be_deleted: false,
             different_write_at_held_version: false,
             divergent: false,
         };
@@ -1406,10 +1445,43 @@ mod own_message_tests {
     }
 
     #[test]
+    fn test_records_only_the_users_own_sends_are_saved_in_a_stall() {
+        // What the wallet writes by itself comes again at each pass, so saved behind a batch
+        // the Dispatch doesn't answer it would fill the store. An attempt's proof is what a
+        // payment waits for, so it isn't saved either. A new place that saves its write here
+        // must be a call the user makes once.
+        let places = |needle: &str| -> Vec<(String, usize)> {
+            let count = |text: &str| {
+                text.lines()
+                    .filter(|line| !line.trim_start().starts_with("//"))
+                    .filter(|line| line.contains(needle))
+                    .count()
+            };
+            sources()
+                .iter()
+                .map(|(name, text)| (name.clone(), count(text)))
+                .filter(|(_, n)| *n > 0)
+                .collect()
+        };
+        let named = |pairs: &[(&str, usize)]| -> Vec<(String, usize)> {
+            pairs.iter().map(|(n, c)| ((*n).to_owned(), *c)).collect()
+        };
+        // A proposal, the user's end of an Allowance, the two writes with a flag, a request.
+        assert_eq!(
+            places(".may_wait()"),
+            named(&[("allowances.rs", 2), ("records.rs", 2), ("requests.rs", 1)])
+        );
+        assert_eq!(places("Origin::User)"), named(&[("allowances.rs", 1)]));
+        // The cancellation of a sent request, and an answer made by hand.
+        assert_eq!(places("may_wait: true"), named(&[("requests.rs", 2)]));
+    }
+
+    #[test]
     fn test_records_own_message_written_only_where_it_is_queued() {
         // Each stored copy of a message this app signed goes in the batch that queues or
         // owes it. A receipt's batch also checks the revisions its verification used,
-        // and an acceptance is placed only once released. A new place that
+        // and an acceptance is placed only once released. A proof in place of a removed app's is
+        // owed by `rp` until the client holds it. A new place that
         // stores an own message must queue or owe it in the same batch, so that an own
         // message in a record is always one to be sent (module docs).
         let sources = sources();
@@ -1446,6 +1518,7 @@ mod own_message_tests {
                 ("pay.rs", 1),
                 ("periods.rs", 1),
                 ("records.rs", 2),
+                ("removed_proofs.rs", 1),
                 ("requests.rs", 3),
             ]),
             "an own message's stored copy is made somewhere new: queue it in the same batch"
@@ -1479,7 +1552,7 @@ mod own_message_tests {
         // Each requested delivery is queued with the write of the signed message.
         let send = body(text("records.rs"), "send_with_record");
         assert!(send.contains("self.own_copy(&signed)"));
-        assert!(send.contains("self.queue_activity_write(signed, target, write, with.local"));
+        assert!(send.contains("self.queue_activity_write("));
         let queue = body(text("records.rs"), "queue_activity_write");
         assert!(queue.contains(".queue(signed.clone())"));
         // A message queued alone goes into the outbox in the commit of its local writes, such
@@ -1506,7 +1579,7 @@ mod own_message_tests {
         assert!(request.contains(".queue(signed)"));
         let answer = body(text("requests.rs"), "record_answer");
         assert!(answer.contains("self.own_copy(&signed)"));
-        assert!(answer.contains("self.queue_activity_write(signed, &target, Some(write),"));
+        assert!(answer.contains("self.queue_activity_write("));
         let receipt = body(text("requests.rs"), "confirm_payment_with_inner");
         assert!(receipt.contains("self.own_copy(&signed)"));
         let receipt = receipt.split_whitespace().collect::<String>();
@@ -1524,7 +1597,9 @@ mod own_message_tests {
         assert!(propose.contains(".queue(signed)"));
         let pending = body(text("allowances/pending.rs"), "answer_pending");
         assert!(pending.contains("self.own_copy(&reply)"));
-        assert!(pending.contains("message: KeptMessage::of(&q)"));
+        assert!(pending.contains("self.prepared_reply(selected, &q, &operations,"));
+        assert!(body(text("allowances/pending.rs"), "prepared_reply")
+            .contains("message: KeptMessage::of(reply)"));
         assert!(pending.contains("self.answer_writes(&pending, &q, delete)"));
         assert!(pending.contains("batch = batch.entry(operation)"));
         let (_, submission) = pending
@@ -1553,7 +1628,8 @@ mod own_message_tests {
         let answer = body(allowances, "record_users_end");
         assert!(answer.contains("self.own_copy(&signed)"));
         assert!(answer.contains("let mut queue = vec![signed];"));
-        assert!(answer.contains(".submit_with_record(&target, &next, queue, locals, None)"));
+        assert!(answer
+            .contains(".submit_record_write(&target, &next, queue, locals, None, Origin::User)"));
         let crossing = body(allowances, "record_end");
         assert!(crossing.contains("self.own_copy(&own_end)"));
         assert!(crossing.contains("queue.push(own_end);"));

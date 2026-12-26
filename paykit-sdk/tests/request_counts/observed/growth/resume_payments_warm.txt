@@ -12,12 +12,12 @@ axis: records
   history: records held: another seller sends the wallet and the shop each the items in requests, which they receive and leave open
   requests: 0 at N, 0 at 8N
   rounds: 0 at N, 0 at 8N
-  store calls: 23 at N, 23 at 8N
+  store calls: 25 at N, 25 at 8N
   entries read or scanned: 12 at N, 12 at 8N
   store bytes scanned: 1160 at N, 1160 at 8N
   reads by key family (calls; entries; bytes):
     loss: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    opq/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    opq/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/hm: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/jo/: 3 at N, 3 at 8N; 6 at N, 6 at 8N; 786 at N, 786 at 8N
     p/paykit/kc/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -36,12 +36,12 @@ axis: messages
   history: messages sent in the last 30 days: another seller sends the wallet and the shop each the items in requests, which they receive and reject
   requests: 0 at N, 0 at 8N
   rounds: 0 at N, 0 at 8N
-  store calls: 23 at N, 23 at 8N
+  store calls: 25 at N, 25 at 8N
   entries read or scanned: 12 at N, 12 at 8N
   store bytes scanned: 1160 at N, 1160 at 8N
   reads by key family (calls; entries; bytes):
     loss: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    opq/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    opq/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/hm: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/jo/: 3 at N, 3 at 8N; 6 at N, 6 at 8N; 786 at N, 786 at 8N
     p/paykit/kc/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -60,12 +60,12 @@ axis: journal
   history: payment journal entries: the wallet and the shop each pay the items in requests of another seller
   requests: 0 at N, 0 at 8N
   rounds: 0 at N, 0 at 8N
-  store calls: 23 at N, 23 at 8N
+  store calls: 25 at N, 25 at 8N
   entries read or scanned: 20 at N, 76 at 8N
   store bytes scanned: 2320 at N, 10440 at 8N
   reads by key family (calls; entries; bytes):
     loss: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    opq/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    opq/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/hm: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/jo/: 3 at N, 3 at 8N; 12 at N, 54 at 8N; 1572 at N, 7074 at 8N
     p/paykit/kc/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N

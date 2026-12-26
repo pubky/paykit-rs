@@ -52,6 +52,12 @@ export class ThrowingHomeserver implements WalletHomeserver {
   async delete_(): Promise<void> {
     throw THROWN_TEXT;
   }
+  async list(): Promise<Array<string>> {
+    throw new Error(THROWN_TEXT);
+  }
+  async sessionIsCurrent(): Promise<boolean> {
+    throw null;
+  }
 }
 
 export class ThrowingMethod implements PaymentMethod {

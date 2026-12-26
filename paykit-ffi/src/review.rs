@@ -75,6 +75,9 @@ pub struct PriorPaymentDoubt {
     pub before_loss: Option<ProviderLossBoundary>,
     /// Whether history continuity or the provider-loss boundary is unverified.
     pub unverified_history: bool,
+    /// Whether the record of this payment, or of its recurring request, may have been moved to
+    /// the user's Homeserver with a payment in it.
+    pub may_be_moved: bool,
     /// This has no deadline and is old enough that the Dispatch may have deleted an earlier
     /// claim of it: another of the user's apps may have settled it as paid without a proof,
     /// and nothing would show it any more.
@@ -257,6 +260,9 @@ pub enum RefusalKind {
     NoDestination,
     /// The method cannot pay the selected endpoint.
     UnsupportedEndpoint,
+    /// No current app of the payee, or not the one the payment names, sends Private Payment
+    /// Lists: this payment asked for none, and waiting brings none (Paykit spec 8.4).
+    NoPrivateLists,
     /// A changed Private Payment List offers a payload again, or twice, that is single-use.
     /// Nothing was stored or sent: every changed list with a single-use endpoint needs a new
     /// payload for each of them (Paykit spec 8.4, "Reusable and single-use endpoints").
@@ -346,6 +352,7 @@ impl PaymentRefusal {
                         .before_loss
                         .map(|loss| ProviderLossBoundary::for_payment(d.obligation, loss)),
                     unverified_history: d.unverified_history,
+                    may_be_moved: d.may_be_moved,
                     claim_deleted_by_age: d.claim_deleted_by_age,
                 }),
             },
@@ -422,6 +429,7 @@ impl PaymentRefusal {
             Refusal::AttemptFailed(_) => D::AttemptFailed,
             Refusal::NoDestination(_) => D::NoDestination,
             Refusal::UnsupportedEndpoint(_) => D::UnsupportedEndpoint,
+            Refusal::NoPrivateLists => D::NoPrivateLists,
             Refusal::EndpointReused { identifier } => D::EndpointReused {
                 identifier: identifier.as_str().into(),
             },
@@ -555,7 +563,8 @@ pub enum NotNowKind {
     FloorRaiseWaiting,
     /// No service time is verified yet; a read of the Dispatch clears this.
     NoServiceTime,
-    /// What the call relies on isn't verified or changed; a later read clears this.
+    /// What the call relies on isn't verified or changed, or an automatic payment waits for the
+    /// rest of the feed; a later read clears this.
     ReadAgain,
     /// An earlier write is unresolved; its answer clears this.
     EarlierWriteUnresolved,

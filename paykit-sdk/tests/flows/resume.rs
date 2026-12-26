@@ -893,14 +893,7 @@ async fn restored_attempt_after_backup(
     let mut shop = w.shop().await;
     let mut draft = draft("1", w.clock.now_ms());
     if !rebuildable {
-        let paykit_lib::bodies::RequestDestination::Endpoints(endpoints) = &mut draft.destination
-        else {
-            panic!("expected endpoint destinations");
-        };
-        endpoints.insert(
-            crate::common::endpoint("btc-lightning-bolt12"),
-            paykit_lib::PaymentEndpointPayload::new("lno1second").unwrap(),
-        );
+        draft = crate::common::with_two_endpoints(draft);
     }
     let request = request_from(&mut shop, w.alice_id(), draft).await;
     wallet.receive(None).await.unwrap();
@@ -1555,8 +1548,14 @@ async fn test_resume_retired_doubt_keeps_what_its_reconcile_learned() {
     .await
     .unwrap();
     crate::common::finish_listing(&mut restored).await;
-    // The history shows the payment running: the doubt is kept with no entry.
+    // The history shows the payment running, and the method doesn't vouch for it after a
+    // restore: the doubt is kept with no entry. A later version of the method does.
+    let vouches = w.rail.declaration();
+    w.rail
+        .set_declaration(vouches.with_history_survives_restore(false));
     restored.reconcile().await.unwrap();
+    assert!(restored.payments().await.unwrap().is_empty());
+    w.rail.set_declaration(vouches);
     let facts = format!("jf/{}", attempt_id.to_text());
     let held = crate::local_state::held_json(&restored, &facts).await;
     assert!(held["d"]["running_seen"].is_object(), "{held}");
@@ -2296,6 +2295,114 @@ async fn test_resume_own_pending_then_own_failed_answer_fails_the_attempt() {
         "{outcomes:?}"
     );
     assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
+/// What a payment that the method refuses, at once or `late`, leaves in the journal, once the
+/// request was paid again.
+async fn refused_first_handoff(late: bool) -> serde_json::Value {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    w.rail.during_next_lookup({
+        let asked = Arc::clone(&asked);
+        move || asked.store(true, std::sync::atomic::Ordering::SeqCst)
+    });
+    w.rail.next(if late {
+        Behaviour::LoseAnswer
+    } else {
+        Behaviour::Refuse
+    });
+    let mut outcome = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    let attempt_id = outcome.attempt_id();
+    if late {
+        assert!(matches!(outcome, PayOutcome::Pending { .. }), "{outcome:?}");
+        w.rail.forget_history(&attempt_id);
+        w.rail.keep_handoff_refusal(&attempt_id);
+        outcome = wallet.resume_payments().await.unwrap().remove(0);
+    }
+    assert!(matches!(outcome, PayOutcome::Failed { .. }), "{outcome:?}");
+    // Nor does a later resume ask the history.
+    wallet.resume_payments().await.unwrap();
+    assert!(!asked.load(std::sync::atomic::Ordering::SeqCst));
+
+    let view = wallet.payments().await.unwrap().remove(0);
+    assert!(view.never_started && !view.paid_by_method, "{view:?}");
+    let id = attempt_id.to_text();
+    let facts = crate::local_state::held(&wallet, &format!("jf/{id}")).await;
+    assert!(facts.is_none());
+    let entry = crate::local_state::held_json(&wallet, &format!("j/{id}")).await;
+    let again = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    assert!(matches!(again, PayOutcome::Paid { .. }), "{again:?}");
+    let member = |name: &str| (name.to_owned(), entry["d"][name].clone());
+    serde_json::Value::Object(
+        [
+            "stage",
+            "failed_before_call",
+            "failed_by_method",
+            "ask_method",
+            "ended_unfunded",
+            "never_dispatched",
+        ]
+        .map(member)
+        .into_iter()
+        .collect(),
+    )
+}
+
+/// A refusal of the first handoff says that no payment started, whenever it comes: a late one
+/// is journaled as one the call itself answered, the history isn't asked, and the request can
+/// be paid again (Paykit spec 7.2).
+#[tokio::test]
+async fn test_resume_late_refusal_recorded_as_an_immediate_one() {
+    let late = refused_first_handoff(true).await;
+    assert_eq!(late["failed_before_call"], true, "{late}");
+    assert_eq!(late, refused_first_handoff(false).await);
+}
+
+/// The history showed the payment running before the method's late refusal: the refusal stands
+/// over that no more than the method's `Failed` would, so the attempt stays open, and is paid
+/// once the history shows it (Paykit spec 7.1, 7.2).
+#[tokio::test]
+async fn test_resume_late_refusal_of_a_payment_seen_running_leaves_it_open() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let attempt_id = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+        .attempt_id();
+    wallet.resume_payments().await.unwrap();
+    w.rail.forget_history(&attempt_id);
+    w.rail.keep_handoff_refusal(&attempt_id);
+    let outcomes = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(outcomes.as_slice(), [PayOutcome::Uncertain { attempt_id: id, .. }] if *id == attempt_id),
+        "{outcomes:?}"
+    );
+    assert_eq!(stage(&wallet, &attempt_id).await, Stage::Paying);
+    w.rail.remember_history(&attempt_id);
+    w.rail.settle(&attempt_id, true);
+    let outcomes = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(outcomes.as_slice(), [PayOutcome::Paid { attempt_id: id, .. }] if *id == attempt_id),
+        "{outcomes:?}"
+    );
 }
 
 /// An idempotent method with a history showed the payment running, then no longer lists it
@@ -3209,6 +3316,34 @@ async fn test_resume_reports_a_method_refusal_whose_write_was_lost_as_failed() {
         wallet.acknowledge_payment_outcome(outcome).await.unwrap();
     }
     assert!(wallet.resume_payments().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn test_payment_outcome_reads_one_attempt_also_once_acknowledged() {
+    // A host may acknowledge the outcome before the call that paid reads it (Paykit spec 7.2).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let [paid, pending] = two_in_flight(&w, &mut wallet).await;
+    w.rail.settle(&paid, true);
+    let outcomes = wallet.resume_payments().await.unwrap();
+    let recorded = outcomes
+        .iter()
+        .find(
+            |outcome| matches!(outcome, PayOutcome::Paid { attempt_id, .. } if *attempt_id == paid),
+        )
+        .expect("the payment is reported paid");
+    wallet.acknowledge_payment_outcome(recorded).await.unwrap();
+    let unread = wallet.payment_outcomes().await.unwrap();
+    assert!(!unread.contains(recorded), "{unread:?}");
+    assert_eq!(
+        wallet.payment_outcome(&paid).await.unwrap().as_ref(),
+        Some(recorded)
+    );
+    // The other one is never read as paid, and an attempt never made has no outcome.
+    let other = wallet.payment_outcome(&pending).await.unwrap();
+    assert!(!matches!(other, Some(PayOutcome::Paid { .. })), "{other:?}");
+    let unknown = AttemptId::from_bytes([9; 16]);
+    assert_eq!(wallet.payment_outcome(&unknown).await.unwrap(), None);
 }
 
 #[tokio::test]
@@ -4943,7 +5078,7 @@ async fn test_resume_finished_handoff_keeps_asking_after_method_failed_and_stops
             &self,
             idempotency_key: paykit_lib::AttemptId,
             maker: [u8; 16],
-        ) -> Option<paykit_sdk::RailOutcome> {
+        ) -> Option<Result<paykit_sdk::RailOutcome, paykit_sdk::RailError>> {
             if self.hide.load(std::sync::atomic::Ordering::SeqCst) {
                 None
             } else {
@@ -5520,7 +5655,10 @@ async fn entry_less_doubt(
 ) {
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    let request = {
+        let draft = crate::common::with_two_endpoints(draft("1", w.clock.now_ms()));
+        request_from(&mut shop, w.alice_id(), draft).await
+    };
     wallet.receive(None).await.unwrap();
     let backup = wallet.backup().await.unwrap();
     w.rail.next(Behaviour::Hang);

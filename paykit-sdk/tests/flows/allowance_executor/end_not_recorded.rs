@@ -9,9 +9,11 @@ use paykit_lib::Collection;
 use paykit_sdk::{
     AllowanceRole, AllowanceStatus, AppScopes, CommitOutcome, ExecutorDecision, ExecutorPayOptions,
     PayOutcome, Paykit, PaykitBackup, PaykitConfig, Rail, ReceiveSummary, Refusal, RequestRef,
+    RequestStatus,
 };
 use pubky_dispatch_client::app::{
-    AppEvent, Delivery, RecordTarget, ReplyGrantOnRelease, UserConfirmed, KEPT_BATCH_ANSWER_MS,
+    AppEvent, Delivery, HeldCursor, RecordTarget, ReplyGrantOnRelease, UserConfirmed,
+    KEPT_BATCH_ANSWER_MS,
 };
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
@@ -19,7 +21,7 @@ use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_core::http::ErrorCode;
 
 use super::{finish_restored_reconciliation, first_grant_in, pays_under, terms};
-use crate::common::{draft, finish_listing, request_from, store, World};
+use crate::common::{draft, finish_listing, held, read_as_far, request_from, store, World};
 
 /// Alice's wallet with an Allowance bob's shop accepted, which it executes, her phone, and an
 /// open request of bob's the wallet could pay under it.
@@ -40,12 +42,19 @@ enum Fate {
     Conflict,
     /// The identity's data epoch changed, as when an app is removed: `409 stale_epoch`.
     StaleEpoch,
+    /// The identity's storage is full: `429 quota_exceeded`.
+    FullLimit,
     /// No answer came for 30 days: the client drops it.
     Dropped,
 }
 
 impl Fate {
-    const ALL: [Self; 3] = [Self::Conflict, Self::StaleEpoch, Self::Dropped];
+    const ALL: [Self; 4] = [
+        Self::Conflict,
+        Self::StaleEpoch,
+        Self::FullLimit,
+        Self::Dropped,
+    ];
 }
 
 impl Setup {
@@ -80,6 +89,15 @@ impl Setup {
         });
     }
 
+    /// The next batch to alice's Dispatch is refused, her storage being full.
+    fn refuse_over_a_limit(&self) {
+        self.w.alice.dispatch().fail_next(Fault::Error {
+            path: "/ops".into(),
+            code: ErrorCode::QuotaExceeded,
+            current: serde_json::json!({ "limit": "storage" }),
+        });
+    }
+
     /// The wallet's user ends the Allowance and the batch gets no answer: the client keeps it.
     async fn ends_unanswered(&mut self) -> String {
         self.unanswered();
@@ -99,6 +117,7 @@ impl Setup {
                     crate::unrequested::store_bundle(&self.w, app.app_id(), &cert);
                 }
             }
+            Fate::FullLimit => self.refuse_over_a_limit(),
             Fate::Dropped => self.w.clock.advance_ms(KEPT_BATCH_ANSWER_MS),
         }
         Box::pin(self.wallet.flush()).await.unwrap();
@@ -166,10 +185,13 @@ impl Setup {
         Box::pin(load).await
     }
 
+    /// The wallet loaded again, with nothing on its feed that would hold a payment before the
+    /// end of the Allowance is looked at.
     async fn reload(mut self) -> Self {
         let app_id = self.wallet.app_id();
         let wallet = self.load(self.store.clone(), app_id).await;
         self.wallet = wallet;
+        self.wallet.take_feed_as_read();
         self
     }
 
@@ -316,6 +338,26 @@ async fn test_allowance_end_whose_batch_is_lost_can_be_tried_again_by_its_user()
 }
 
 #[tokio::test]
+async fn test_allowance_end_refused_for_a_full_limit_pays_nothing_and_is_recorded() {
+    // The call says that the end isn't recorded; it holds all the same, and the app records
+    // it once there is room.
+    for reload in [false, true] {
+        let case = format!("reload: {reload}");
+        let mut s = Setup::new().await;
+        s.refuse_over_a_limit();
+        let refused = Box::pin(s.wallet.end_allowance(&s.key)).await.unwrap_err();
+        assert_eq!(refused.code(), Some(ErrorCode::QuotaExceeded), "{case}");
+        if reload {
+            s = s.reload().await;
+        }
+        s.pays_nothing(&case).await;
+        assert_eq!(s.recorded(&s.wallet).await, None, "{case}");
+        s.shows(true, &case).await;
+        s.records_once(&case).await;
+    }
+}
+
+#[tokio::test]
 async fn test_allowance_end_not_recorded_outlasts_a_restore() {
     // From the backup made meanwhile, in place or fresh, and over the installation's own copy
     // when the backup is older than the end. The batch isn't restored.
@@ -342,6 +384,45 @@ async fn test_allowance_end_not_recorded_outlasts_a_restore() {
         s.pays_nothing(&case).await;
         s.records_once(&case).await;
     }
+}
+
+#[tokio::test]
+async fn test_allowance_end_not_recorded_outlasts_a_clean_restore_over_a_hold() {
+    // The installation lost entries of its inbox, so each Allowance waits until its user
+    // confirms it again, and the user then ended this one. A backup from before both is
+    // restored over it and is clean. The hold comes back, and the user lets the open request go
+    // on. Nothing is asked about this Allowance, which pays nothing: its end is kept and
+    // recorded (Paykit spec 7.2, 8.3).
+    let case = "over a hold";
+    let mut s = Setup::new().await;
+    let before = s.wallet.backup().await.unwrap();
+    Box::pin(super::missed_item(&s.w, &mut s.wallet)).await;
+    let view = s.wallet.allowance(&s.key).await.unwrap();
+    assert!(view.confirmation_needed, "{view:?}");
+    s.ends_unanswered().await;
+    s.meets(Fate::Conflict).await;
+    let backup = read_as_far(&before, &s.wallet.backup().await.unwrap());
+    s = s.restore(true, &backup).await;
+    assert_eq!(s.kept().await, 1);
+    Box::pin(finish_listing(&mut s.wallet)).await;
+    assert_eq!(
+        s.wallet.app().restore_held_cursor(),
+        Some(HeldCursor::Clean)
+    );
+    Box::pin(finish_restored_reconciliation(&mut s.wallet)).await;
+    let request = s.wallet.request(&s.request).await.unwrap();
+    assert_eq!(request.status, RequestStatus::Held);
+    let hold = held(&s.wallet, &s.request).await;
+    let confirmed = UserConfirmed::new();
+    let let_go_on = s
+        .wallet
+        .confirm_possibly_cancelled(&s.request, &hold, confirmed);
+    Box::pin(let_go_on).await.unwrap();
+    let view = s.wallet.allowance(&s.key).await.unwrap();
+    assert_eq!(view.status, AllowanceStatus::Ended);
+    assert!(!view.consented && !view.confirmation_needed, "{view:?}");
+    s.pays_nothing(case).await;
+    s.records_once(case).await;
 }
 
 #[tokio::test]
@@ -486,6 +567,14 @@ async fn test_allowance_end_cut_off_pays_nothing_and_is_recorded() {
 
 #[tokio::test]
 async fn test_allowance_end_kept_holds_an_acceptance_still_queued() {
+    for sealed_again in [false, true] {
+        Box::pin(end_kept_holds_an_acceptance(sealed_again)).await;
+    }
+}
+
+/// `sealed_again`: the data epoch moves on as alice accepts, so what applied is her acceptance
+/// sealed again. The app takes it as the one it prepared, and still gives no executor grant.
+async fn end_kept_holds_an_acceptance(sealed_again: bool) {
     // Bob proposes and alice accepts, but his Dispatch takes nothing. She ends the Allowance,
     // and that batch is refused later: her acceptance, still queued, doesn't go once bob's
     // Dispatch is back, neither while the end is kept nor after it is recorded.
@@ -506,6 +595,11 @@ async fn test_allowance_end_kept_holds_an_acceptance_still_queued() {
             path: "/inbox".into(),
             after: 0,
         });
+    }
+    if sealed_again {
+        w.alice.next_doc(|doc| doc.data_epoch += 1).unwrap();
+        let cert = wallet.app().cert().clone();
+        crate::unrequested::store_bundle(&w, wallet.app_id(), &cert);
     }
     let accepted = wallet.accept_executable_allowance(&pending, UserConfirmed::new());
     let accepted = Box::pin(accepted).await.unwrap();
@@ -536,6 +630,8 @@ async fn test_allowance_end_kept_holds_an_acceptance_still_queued() {
     });
     Box::pin(wallet.flush()).await.unwrap();
     assert!(wallet.allowance(&key).await.unwrap().end_not_recorded);
+    // Neither a resume nor a read gives the Allowance its first grant.
+    let _ = Box::pin(wallet.resume_allowance_executor(&key)).await;
     let mut taken = Vec::new();
     for _ in 0..3 {
         let read = Box::pin(shop.receive(None)).await.unwrap();
@@ -553,4 +649,5 @@ async fn test_allowance_end_kept_holds_an_acceptance_still_queued() {
     let view = wallet.allowance(&key).await.unwrap();
     assert_eq!(view.status, AllowanceStatus::Ended);
     assert!(!view.end_not_recorded);
+    assert_eq!(view.executor_app_id, None, "sealed again: {sealed_again}");
 }
