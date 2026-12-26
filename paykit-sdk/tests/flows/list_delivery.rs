@@ -275,7 +275,7 @@ async fn looking_up(w: &World) -> (Paykit, Paykit, (PeerWork, StepAsk)) {
     (shop, wallet, ask)
 }
 
-fn share(recipient: [u8; 32], payload: &str) -> ListCall {
+pub(crate) fn share(recipient: [u8; 32], payload: &str) -> ListCall {
     ListCall::Publish {
         recipient,
         endpoints: offered(payload),
