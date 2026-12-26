@@ -324,12 +324,13 @@ async fn saved_requests_wait_for_no_question(world: &World) -> TestResult {
     way.line.send_replace(Line::Silent);
     way.taken();
     let second = soon(ask(&wallet, peer, "second")).await??;
-    way.asked_for(OPS).await;
+    // Before it sends a batch again that may have arrived, the wallet reads the service's time.
+    way.asked_for(FEED).await;
     way.taken();
     let reading = receive_beside(&wallet);
     // The question's first step ends the send, which begins again beside the question.
     way.asked_for(WAIT).await;
-    way.asked_for(OPS).await;
+    way.asked_for(FEED).await;
     let third = soon(ask(&wallet, peer, "third")).await??;
     assert!(!reading.is_finished());
     for sent in [&first, &second, &third] {
