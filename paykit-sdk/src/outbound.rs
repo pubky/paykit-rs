@@ -235,8 +235,8 @@ impl Paykit {
     /// have renewed it since the user asked, and so may any read since a block that is written
     /// again (Paykit spec 3.1).
     pub(crate) async fn deny_at_dispatch(&mut self, pubky: &[u8; 32]) -> Result<()> {
-        self.require_first_read()?;
         self.require_manage_contacts()?;
+        self.require_first_read()?;
         Ok(Box::pin(self.app.deny(pubky)).await?)
     }
 

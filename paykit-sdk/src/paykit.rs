@@ -22,6 +22,7 @@ use pubky_dispatch_client::app::{
     JoinRequest, ProtocolSet, ReceiveReport, WaitingCalls,
 };
 use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_client::transport::BoxFuture;
 use pubky_dispatch_core::records::{AppRecordBody, Approval, IdentityDoc, IDENTITY_PATH};
 use pubky_dispatch_core::scopes::owns_root;
 
@@ -2074,7 +2075,40 @@ impl Paykit {
 
     /// Complete the client's read before a caller's already-recorded block is sent.
     /// That block must precede the outgoing recovery work in `after_read`.
+    ///
+    /// A restore's first read that takes a renewal reads on once: the client ends such a read
+    /// before the feed, since the listing starts again under the new certificate (Dispatch
+    /// spec 8.2, 12.4). The report of the read it ended is kept for the host.
     pub(crate) async fn read_before_effects(
+        &mut self,
+        wait: Option<u32>,
+        calls: Option<&WaitingCalls>,
+    ) -> Result<ReadResult> {
+        let held = self.app.cert().hash();
+        let read = self.read_once(wait, calls).await?;
+        if !self.first_read_pending()
+            || self.app.cert().hash() == held
+            || !read.report.more
+            || read.report.stopped
+        {
+            return Ok(read);
+        }
+        // Nothing goes out for it: the first read is still owed.
+        Box::pin(self.finish_first_read(read)).await?;
+        self.read_once(wait, calls).await
+    }
+
+    /// One read of [`Paykit::read_before_effects`], boxed as a trait object: a read nests deep,
+    /// and the compiler would otherwise follow it whole through every caller.
+    fn read_once<'a>(
+        &'a mut self,
+        wait: Option<u32>,
+        calls: Option<&'a WaitingCalls>,
+    ) -> BoxFuture<'a, Result<ReadResult>> {
+        Box::pin(self.read_once_steps(wait, calls))
+    }
+
+    async fn read_once_steps(
         &mut self,
         wait: Option<u32>,
         calls: Option<&WaitingCalls>,

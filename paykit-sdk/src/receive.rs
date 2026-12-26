@@ -5139,10 +5139,11 @@ impl Paykit {
     /// restore's first read, with nothing sent and the copy as it was (Paykit spec 3.1). The
     /// block counts from the call on, during that read too, only under a certificate that holds
     /// the scope already; without it the read comes first, and its failure is the call's, with
-    /// nothing marked. The client's errors but a kept batch. On an answer that shows the
-    /// block was neither applied nor kept, such as the Dispatch's refusal for good, the copy
-    /// is then as it was; on any other, such as a store failure or an alarm,
-    /// whose fate is unknown, the block stays counted and is written again at a later
+    /// nothing marked. A read that fails once it took a renewal without the scope is the call's
+    /// failure too, with the copy as it was. The client's errors but a kept batch. On an
+    /// answer that shows the block was neither applied nor kept, such as the Dispatch's
+    /// refusal for good, the copy is then as it was; on any other, such as a store failure or
+    /// an alarm, whose fate is unknown, the block stays counted and is written again at a later
     /// receive. If this call makes a restore's first read, its deferred processing runs
     /// even when the block fails. A failure of that processing takes precedence over the
     /// block's error; otherwise the original error is returned and the completed read's
@@ -5157,8 +5158,8 @@ impl Paykit {
         let _delivery = self.delivery_operation();
         self.refresh_own()?;
         // Without the scope nothing may count before a restore's first read, which may bring
-        // the scope: a mark would have that read drop the messages of a sender the user may
-        // not block here, and would stay if the read fails.
+        // the scope: a mark would stay if that read fails, and the next ones would drop the
+        // messages of a sender the user may not block here.
         if self.require_manage_contacts().is_err() {
             Box::pin(self.first_read_before_writing()).await?;
             self.refresh_own()?;
@@ -5357,7 +5358,17 @@ impl Paykit {
         // as in a receive.
         let _answers = self.begin_read_answers();
         let first_read = if self.first_read_pending() {
-            Some(Box::pin(self.read_before_effects(None, None)).await?)
+            match Box::pin(self.read_before_effects(None, None)).await {
+                Ok(read) => Some(read),
+                Err(error) => {
+                    // One that fails may have taken such a renewal before it did. With the
+                    // scope still held the block stays counted, to be written again.
+                    if self.require_manage_contacts().is_err() {
+                        self.take_back_block(pubky, held, copy).await?;
+                    }
+                    return Err(error);
+                }
+            }
         } else {
             None
         };
@@ -5367,7 +5378,12 @@ impl Paykit {
         let blocked = async {
             if first_read.is_some() {
                 self.refresh_own()?;
-                self.require_first_read()?;
+                // While the first read is still owed, the block waits and stays counted, but not
+                // without the scope: this app could no longer lift it, so that refusal takes
+                // it back below.
+                if self.require_manage_contacts().is_ok() {
+                    self.require_first_read()?;
+                }
             }
             let mut tx = Tx::default();
             match self.deny_at_dispatch(pubky).await {
@@ -5405,35 +5421,17 @@ impl Paykit {
                 }
                 Err(error) => {
                     if first_read.is_some() {
-                        // The read may have taken a newer deny list. Restore only this call's
-                        // unchanged provisional mark and its counterparty; never overwrite
-                        // unrelated new blocks or a mark the authenticated list settled.
-                        let current = self.local_get::<OwnBlockMark>(&mark).await?;
-                        if current
-                            .as_ref()
-                            .is_some_and(|m| m.blocked() && m.batch().is_none())
-                        {
-                            match held {
-                                Some(held) => tx.put(&mark, &held)?,
-                                None => tx.delete(&mark),
-                            };
-                            self.copy_denied(
-                                &mut tx,
-                                pubky,
-                                copy.is_some_and(|d| d.contains(pubky)),
-                            )
-                            .await?;
-                        }
-                    } else {
-                        match held {
-                            Some(held) => tx.put(&mark, &held)?,
-                            None => tx.delete(&mark),
-                        };
-                        match copy {
-                            Some(copy) => tx.put(key::DENIED, &copy)?,
-                            None => tx.delete(key::DENIED),
-                        };
+                        self.take_back_block(pubky, held, copy).await?;
+                        return Err(error);
                     }
+                    match held {
+                        Some(held) => tx.put(&mark, &held)?,
+                        None => tx.delete(&mark),
+                    };
+                    match copy {
+                        Some(copy) => tx.put(key::DENIED, &copy)?,
+                        None => tx.delete(key::DENIED),
+                    };
                     self.local_commit(tx).await?;
                     return Err(error);
                 }
@@ -5445,6 +5443,32 @@ impl Paykit {
             Box::pin(self.finish_first_read(read)).await?;
         }
         blocked
+    }
+
+    /// Take back the block of `pubky` that [`Paykit::block_own`] counted before a restore's
+    /// first read, to the mark and the copy it found, `held` and `copy`. The read may have
+    /// taken a newer deny list: this restores only that call's unchanged provisional mark and
+    /// its counterparty, and never overwrites unrelated new blocks or a mark the authenticated
+    /// list settled.
+    async fn take_back_block(
+        &mut self,
+        pubky: &[u8; 32],
+        held: Option<OwnBlockMark>,
+        copy: Option<Vec<[u8; 32]>>,
+    ) -> crate::error::Result<()> {
+        let mark = key::own_block(pubky);
+        let current = self.local_get::<OwnBlockMark>(&mark).await?;
+        if !current.is_some_and(|m| m.blocked() && m.batch().is_none()) {
+            return Ok(());
+        }
+        let mut tx = Tx::default();
+        match held {
+            Some(held) => tx.put(&mark, &held)?,
+            None => tx.delete(&mark),
+        };
+        self.copy_denied(&mut tx, pubky, copy.is_some_and(|d| d.contains(pubky)))
+            .await?;
+        self.local_commit(tx).await
     }
 
     /// Write again, at a receive, each block this app counts (`bk/`) that may not reach the
