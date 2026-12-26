@@ -158,8 +158,54 @@ fn test_lookups_request_that_gave_way_to_a_refused_call_goes_by_itself() {
     run(Backend::Service, goes_after_a_refused_call);
 }
 
+/// A host that no longer waits for the first try of a request gets its answer, saved, and the
+/// payer gets the request once, though the Dispatch had applied it already. That is for this
+/// request alone, also when the host asks twice, or while no request is under way: one before
+/// and one after it have the answer to their own try.
+async fn host_stops_waiting(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let (wallet, _, host, _) = Box::pin(opened(world, root.path(), account)).await?;
+    let (peer, mut payer) = Box::pin(contact(world, &host, &wallet)).await?;
+    let kept = |sent: &SentRequest| matches!(sent.delivery, MessageDelivery::Kept { .. });
+    wallet.stop_waiting_for_first_try();
+    let before = soon(ask(&wallet, peer, "before")).await??;
+    assert!(!kept(&before), "{:?}", before.delivery);
+    received(&mut payer, REQUEST, 1).await?;
+    // Its delivery has ended too, so the next answer held back is that of the next request.
+    soon(wallet.flush()).await?;
+
+    world.hold_back("POST", "/ops");
+    let sent = ask(&wallet, peer, "in the stall");
+    held_back(world).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!sent.is_finished());
+    wallet.stop_waiting_for_first_try();
+    wallet.stop_waiting_for_first_try();
+    let sent = soon(sent).await??;
+    assert!(kept(&sent), "{:?}", sent.delivery);
+    world.let_go();
+    received(&mut payer, REQUEST, 1).await?;
+
+    // Asked again once the call has answered.
+    wallet.stop_waiting_for_first_try();
+    let after = soon(ask(&wallet, peer, "after")).await??;
+    assert!(!kept(&after), "{:?}", after.delivery);
+    received(&mut payer, REQUEST, 1).await?;
+    soon(wallet.flush()).await?;
+    assert_eq!(soon(wallet.payee_activity()).await?.entries.len(), 3);
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_lookups_host_stops_waiting_for_the_first_try_of_one_request() {
+    run(Backend::Scripted, host_stops_waiting);
+    run(Backend::Service, host_stops_waiting);
+}
+
 /// A cancellation and a payment under way keep their answer: a request made behind them waits
-/// for it.
+/// for it, also when the host no longer waits for a request.
 async fn others_keep_their_answer(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
@@ -176,6 +222,7 @@ async fn others_keep_their_answer(world: &World) -> TestResult {
     let cancelling = tokio::spawn(async move { cancels.cancel_sent_request(record, None).await });
     held_back(world).await;
     let behind = ask(&wallet, peer, "behind a cancellation");
+    wallet.stop_waiting_for_first_try();
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!cancelling.is_finished() && !behind.is_finished());
     world.let_go();
@@ -186,6 +233,7 @@ async fn others_keep_their_answer(world: &World) -> TestResult {
     let paying = tokio::spawn(pay(wallet.clone(), to_pay));
     held_back(world).await;
     let behind = ask(&wallet, peer, "behind a payment");
+    wallet.stop_waiting_for_first_try();
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!paying.is_finished() && !behind.is_finished());
     world.let_go();

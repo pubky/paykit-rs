@@ -817,7 +817,7 @@ impl NativeWallet {
         let transport = self.transport.clone();
         self.save_with_wallet(move |app| {
             Box::pin(async move {
-                let sent = app.send_request(to, draft).await?;
+                let sent = crate::wallet::first_try(app.send_request(to, draft)).await?;
                 if sent.gave_way {
                     transport.no_answer();
                 }
