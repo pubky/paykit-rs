@@ -16,7 +16,7 @@ use pubky_dispatch_core::{
 use pubky_dispatch_signer::{
     AddOutcome, Alert, Homeserver, IdentityKeyring, IdentitySecret, KeyError, KeyRecoveryStop,
     Protocols, RecordsFault, Refusal as SignerRefusal, SecretVault, Signer, SignerEnv, SignerError,
-    UserAction, VaultError,
+    SignerStatus, UserAction, VaultError,
 };
 use std::{fmt, sync::Arc};
 use tokio::sync::OwnedMutexGuard;
@@ -255,6 +255,13 @@ pub(crate) fn stored_origin(signer: &Signer) -> Result<Option<String>, SignerErr
     Ok(signer.first_enrollment_origin()?.map(str::to_owned))
 }
 
+/// Whether `signer` holds a first set-up that hasn't found an account yet, at another Dispatch
+/// than `origin`.
+fn stopped_elsewhere(signer: &Signer, origin: &str) -> bool {
+    signer.status() == SignerStatus::Enrolling
+        && matches!(signer.first_enrollment_origin(), Ok(Some(at)) if at != origin)
+}
+
 impl WalletHost {
     /// Wait for the other calls of this host that use the signer's records, which take one
     /// writer: until the answer is dropped, no other one starts. After [`SIGNER_TURN_LIMIT`] it
@@ -299,8 +306,12 @@ impl WalletHost {
     ///
     /// On first use for this identity, this enrolls the identity at `dispatch_origin` and
     /// publishes its initial `identity.json` and signer backup before approving the app
-    /// request. Records of a first use that stopped and no longer read are set up anew. When
-    /// this installation holds no signer records for an identity that already has a Dispatch
+    /// request. Records of a first use that stopped and no longer read are set up anew, and a
+    /// first use that stopped at another Dispatch, such as a wrong address or one that is gone,
+    /// goes on at this one. Once the identity is set up, its own Dispatch counts, whichever one
+    /// `dispatch_origin` names.
+    ///
+    /// When this installation holds no signer records for an identity that already has a Dispatch
     /// account, another installation finished the identity's first enrollment before this one,
     /// or its records are behind a newer version it signed itself or no longer read or verify,
     /// this returns `WalletError::SignerRestoreRequired`; call
@@ -309,21 +320,19 @@ impl WalletHost {
     /// after which only the user starts a take-over. What a newer version of the signer wrote
     /// is answered as `WalletError::UpdateRequired`.
     ///
-    /// The host gets `WalletError::EnrollmentConflict` if `dispatch_origin` differs from the
-    /// origin saved for this identity, if the signer is already set up when this call tries
-    /// to create it, or if the pending first enrollment cannot continue because the
+    /// The host gets `WalletError::EnrollmentConflict` if the signer is already set up when this
+    /// call tries to create it, or if the pending first enrollment cannot continue because the
     /// Dispatch now uses a different store.
     ///
     /// If another app of this identity holds a requested selling label, the call
     /// returns `WalletError::Permanent` with the code `label_taken`. On that failure,
     /// `taken_label()` returns the label and the App ID of the app that holds it.
     ///
-    /// When retrying after a crash or failure, use the same `signed_request` and
-    /// `dispatch_origin` to resume an unfinished signer step or get the original approval
-    /// claim again. If the first enrollment failed or expired and can still go ahead, each
-    /// call sends it again once and returns the service's own failure while that lasts. Pass the
-    /// returned `identity` and `claim` to `WalletEnrollment::accept_approval`, then call
-    /// `WalletHost::complete_enrollment`.
+    /// When retrying after a crash or failure, use the same `signed_request` to resume an
+    /// unfinished signer step or get the original approval claim again. If the first enrollment
+    /// failed or expired and can still go ahead, each call sends it again once and returns the
+    /// service's own failure while that lasts. Pass the returned `identity` and `claim` to
+    /// `WalletEnrollment::accept_approval`, then call `WalletHost::complete_enrollment`.
     ///
     /// The secret bytes are zeroized as soon as the call finishes and are never stored in
     /// the wallet store or included in errors or logs.
@@ -401,8 +410,14 @@ impl WalletHost {
             let signer_store = SignerStore::new(this.store.clone());
             let env = this.signer_env(identity, &signer_store, protocols);
 
-            let mut signer = match Signer::open(env.clone(), keyring).await {
-                Ok(signer) => signer,
+            let opened = match Signer::open(env.clone(), keyring).await {
+                // A first set-up that stopped at another Dispatch, such as one that is gone, goes
+                // on at the one the host names now (Dispatch account binding 3).
+                Ok(signer) if stopped_elsewhere(&signer, &dispatch_origin) => {
+                    let _ = signer.close().await;
+                    None
+                }
+                Ok(signer) => Some(signer),
                 // Records of a first set-up that no longer read are set up anew. Where more than
                 // that shows, `create` changes nothing.
                 Err(
@@ -413,8 +428,16 @@ impl WalletHost {
                         | RecordsFault::Incomplete
                         | RecordsFault::Damaged(_),
                     ),
-                ) => {
-                    // Drain any lease released by the failed open before acquiring for create.
+                ) => None,
+                Err(error) => {
+                    let _ = signer_store.finish_leases().await;
+                    return Err(map_signer_error(error));
+                }
+            };
+            let mut signer = match opened {
+                Some(signer) => signer,
+                None => {
+                    // Drain any lease the signer above released before acquiring for create.
                     let _ = signer_store.finish_leases().await;
                     let fresh_keyring = IdentityKeyring::open(vault)
                         .map_err(SignerError::from)
@@ -427,24 +450,10 @@ impl WalletHost {
                         }
                     }
                 }
-                Err(error) => {
-                    let _ = signer_store.finish_leases().await;
-                    return Err(map_signer_error(error));
-                }
             };
 
             let approval_result: Result<_, WalletError> = async {
-                if let Some(existing_origin) = stored_origin(&signer).map_err(map_signer_error)? {
-                    if existing_origin != dispatch_origin {
-                        return Err(WalletError::EnrollmentConflict);
-                    }
-                }
                 signer.resume().await.map_err(map_signer_error)?;
-                if let Some(existing_origin) = stored_origin(&signer).map_err(map_signer_error)? {
-                    if existing_origin != dispatch_origin {
-                        return Err(WalletError::EnrollmentConflict);
-                    }
-                }
                 let approved = match signer.approved(&request_hash).map_err(map_signer_error)? {
                     Some(existing) => existing,
                     None => {
