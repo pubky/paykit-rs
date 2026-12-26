@@ -4,13 +4,16 @@
 
 use std::sync::{Arc, Mutex};
 
+use paykit_lib::AttemptId;
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
-    AllowanceRole, AppScopes, MessageDelivery, PayOptions, PayOutcome, Paykit, Refusal, RequestRef,
-    RequestStatus, UserConfirmed,
+    AllowanceRole, AllowanceStatus, AppScopes, CommitOutcome, ExecutorDecision, ExecutorPayOptions,
+    HeldForUserReason, MessageDelivery, PayOptions, PayOutcome, Paykit, PaykitConfig, Refusal,
+    RequestRef, RequestStatus, UserConfirmed,
 };
 use pubky_dispatch_client::app::{AppError, AppEvent, KeptBatchStatus};
 use pubky_dispatch_client::clock::{Clock, TestClock};
+use pubky_dispatch_client::store::StateStore;
 use pubky_dispatch_client::testing::TestSigner;
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport, TransportError};
 
@@ -517,5 +520,241 @@ async fn test_saved_sends_of_a_removed_app_are_not_sent() {
         assert!(!seller.kept_to_send());
         assert_eq!(w.router.log().len(), sent);
         assert_batches(&seller, &batches, false).await;
+    }
+}
+
+/// Alice's wallet, which executes two Allowances with bob's shop, and what it pays under them
+/// with nothing asked of its user: a one-time request under each, and a subscription's first
+/// Billing Period under the first.
+struct Automatic {
+    w: World,
+    store: Arc<dyn StateStore>,
+    wallet: Paykit,
+    shop: Paykit,
+    allowances: [[u8; 32]; 2],
+    requests: [RequestRef; 2],
+    subscription: RequestRef,
+    /// The payments of the second request and of the period, where they wait before their
+    /// handoff already.
+    waiting: Option<[AttemptId; 2]>,
+}
+
+impl Automatic {
+    async fn new(waiting: bool) -> Self {
+        let store = crate::common::store();
+        let config = PaykitConfig::default();
+        let granted = crate::allowance_executor::first_grant_on(Arc::clone(&store), config);
+        let (w, mut wallet, mut shop, first) = Box::pin(granted).await;
+        let terms = crate::allowance_executor::terms();
+        let confirmed = UserConfirmed::new();
+        let second = wallet.propose_executable_allowance(w.bob_id(), terms, confirmed);
+        let second = Box::pin(second).await.unwrap();
+        received(&mut shop).await;
+        let offers = shop.allowances().await.unwrap().entries;
+        let mut offers = offers.iter();
+        let offer = offers.find(|offer| offer.allowance_id == second.allowance_id);
+        Box::pin(shop.accept_allowance(&offer.unwrap().record))
+            .await
+            .unwrap();
+        received(&mut wallet).await;
+        Box::pin(wallet.resume_allowance_executor(&second.record))
+            .await
+            .unwrap();
+        let now = w.clock.now_ms();
+        let mut requests = Vec::new();
+        for asked in [draft("1", now), draft("2", now), monthly(now, None)] {
+            requests.push(request_from(&mut shop, w.alice_id(), asked).await);
+        }
+        received(&mut wallet).await;
+        let [one, other, subscription] = requests.try_into().unwrap();
+        Box::pin(wallet.accept_subscription_under_allowance(&subscription, &first))
+            .await
+            .unwrap();
+        received(&mut shop).await;
+        let mut automatic = Self {
+            w,
+            store,
+            wallet,
+            shop,
+            allowances: [first, second.record],
+            requests: [one, other],
+            subscription,
+            waiting: None,
+        };
+        if waiting {
+            automatic.waiting = Some(automatic.staged().await);
+        }
+        automatic
+    }
+
+    /// The payments of the second request and of the period, left waiting before their handoff.
+    async fn staged(&mut self) -> [AttemptId; 2] {
+        let allow = |_ctx| async { ExecutorDecision::Allow(ExecutorPayOptions::default()) };
+        let waits = |_staged| async { CommitOutcome::Pending };
+        let (request, allowance) = (&self.requests[1], &self.allowances[1]);
+        let paid = self
+            .wallet
+            .pay_under_allowance_staged(request, allowance, allow, waits);
+        let request = Box::pin(paid).await.outcome.unwrap();
+        let (subscription, period) = (&self.subscription, january());
+        let paid =
+            self.wallet
+                .pay_period_under_allowance_staged(subscription, &period, allow, waits);
+        let period = Box::pin(paid).await.outcome.unwrap();
+        [request, period].map(|staged| {
+            assert!(matches!(staged, PayOutcome::Pending { .. }), "{staged:?}");
+            staged.attempt_id()
+        })
+    }
+
+    /// The user rejects the first request, ends the second Allowance and cancels the
+    /// subscription. Returns the batches that save the three.
+    async fn stops(&mut self) -> [[u8; 16]; 3] {
+        let rejected = Box::pin(self.wallet.reject_request(&self.requests[0], None)).await;
+        let rejected = rejected.unwrap_err().kept_batch();
+        self.w.clock.advance_ms(1);
+        let ended = Box::pin(self.wallet.end_allowance(&self.allowances[1])).await;
+        let ended = batch_of(&self.w, &self.wallet, &ended.unwrap()).await;
+        let cancelled = Box::pin(self.wallet.cancel_request(&self.subscription, None)).await;
+        let cancelled = cancelled.unwrap_err().kept_batch();
+        [
+            rejected.expect("the rejection is saved"),
+            ended,
+            cancelled.expect("the cancellation is saved"),
+        ]
+    }
+
+    /// The wallet closes and opens again.
+    async fn reopen(self) -> Self {
+        let id = self.wallet.app_id();
+        drop(self.wallet);
+        let (store, clock) = (Arc::clone(&self.store), Arc::clone(&self.w.clock));
+        let load = self.w.load_on_clock(&self.w.alice, store, id, clock);
+        let wallet = Box::pin(load).await;
+        Self { wallet, ..self }
+    }
+
+    /// Every automatic way to pay, once: the payment of each request and of the period, and a
+    /// resume. Returns what the three payments answered.
+    async fn pays(&mut self) -> [paykit_sdk::Result<PayOutcome>; 3] {
+        let [one, other] = &self.requests;
+        let paid = self.wallet.pay_under_allowance(one, &self.allowances[0]);
+        let one = Box::pin(paid).await.outcome;
+        let (other, period) = if let Some([other, period]) = self.waiting {
+            (
+                Box::pin(self.wallet.fund_staged_attempt(other)).await,
+                Box::pin(self.wallet.fund_staged_attempt(period)).await,
+            )
+        } else {
+            let paid = self.wallet.pay_under_allowance(other, &self.allowances[1]);
+            let other = Box::pin(paid).await.outcome;
+            let (subscription, period) = (&self.subscription, january());
+            let paid = self
+                .wallet
+                .pay_period_under_allowance(subscription, &period);
+            (other, Box::pin(paid).await.outcome)
+        };
+        Box::pin(self.wallet.resume_payments()).await.unwrap();
+        [one, other, period]
+    }
+
+    /// [`Automatic::pays`], none of the three being paid. Returns why.
+    async fn pays_nothing(&mut self, case: &str) -> [Option<Refusal>; 3] {
+        let answers = self.pays().await;
+        assert!(
+            self.w.rail.all_pay_calls().is_empty(),
+            "{case}: {answers:?}"
+        );
+        answers.map(|answer| answer.err().and_then(|error| error.refusal().cloned()))
+    }
+}
+
+/// The user stops three automatic payments in a stall: they reject a request, end an Allowance
+/// and cancel a subscription. The app closes before anything of it went. Opened again, it pays
+/// none of the three, while nothing is answered, while only reads are, and once all is, before
+/// the stops went and after. Each stop is recorded and reaches the payee once.
+#[tokio::test]
+async fn test_saved_sends_stop_automatic_payments_over_a_restart() {
+    let left_to_the_user = || Some(Refusal::HeldForUser(HeldForUserReason::HeldFromAutomatic));
+    for waiting in [false, true] {
+        let mut s = Box::pin(Automatic::new(waiting)).await;
+        let stall = Stall::before(&s.w, &s.w.alice, ALICE_ORIGIN);
+        stall.set(ALL);
+        let batches = s.stops().await;
+        let mut s = s.reopen().await;
+        for part in [ALL, WRITES, None] {
+            let case = format!("waiting: {waiting}, silent: {part:?}");
+            stall.set(part);
+            assert_batches(&s.wallet, &batches, false).await;
+            if part.is_some() {
+                Box::pin(s.wallet.receive(None)).await.unwrap();
+            }
+            let [rejected, ended, cancelled] = s.pays_nothing(&case).await;
+            // Once the feed was read, only the stops hold the payments back.
+            if part != ALL {
+                assert_eq!(rejected, left_to_the_user(), "{case}");
+            }
+            if part != ALL && !waiting {
+                assert_eq!(ended, Some(Refusal::AllowanceEnded), "{case}");
+                assert_eq!(cancelled, Some(Refusal::Cancelled), "{case}");
+            }
+        }
+
+        let case = format!("waiting: {waiting}, sent");
+        crate::common::receive_and_send(&mut s.wallet).await;
+        assert_batches(&s.wallet, &batches, true).await;
+        for (request, status) in [
+            (&s.requests[0], RequestStatus::Rejected),
+            (&s.subscription, RequestStatus::Cancelled),
+        ] {
+            let view = s.wallet.request(request).await.unwrap();
+            assert_eq!(view.status, status, "{case}");
+        }
+        let view = s.wallet.allowance(&s.allowances[1]).await.unwrap();
+        assert_eq!(view.status, AllowanceStatus::Ended, "{case}");
+        assert!(!view.end_not_recorded, "{case}");
+        // Of different things, the three have no order among them.
+        let mut told = received(&mut s.shop).await;
+        told.sort();
+        let stops = [
+            "paykit.allowance_end",
+            "paykit.payment_request_cancellation",
+            "paykit.payment_request_rejection",
+        ];
+        assert_eq!(told, stops, "{case}");
+        s.pays_nothing(&case).await;
+        crate::common::receive_and_send(&mut s.wallet).await;
+        s.pays_nothing(&case).await;
+        assert!(received(&mut s.shop).await.is_empty(), "{case}");
+    }
+}
+
+/// The same with no stop: the app pays each of the three once, by itself. A payment that waits
+/// before its handoff goes while only reads are answered.
+#[tokio::test]
+async fn test_saved_sends_automatic_payments_go_over_a_restart_without_a_stop() {
+    for waiting in [false, true] {
+        let s = Box::pin(Automatic::new(waiting)).await;
+        let stall = Stall::before(&s.w, &s.w.alice, ALICE_ORIGIN);
+        stall.set(ALL);
+        let mut s = s.reopen().await;
+        for part in [ALL, WRITES] {
+            stall.set(part);
+            Box::pin(s.wallet.receive(None)).await.unwrap();
+            let answers = s.pays().await;
+            let paid = !s.w.rail.all_pay_calls().is_empty();
+            assert_eq!(paid, waiting && part == WRITES, "{part:?}: {answers:?}");
+        }
+        stall.set(None);
+        // An attempt whose batch was saved in the stall ends first, with nothing paid.
+        let mut answers = Vec::new();
+        for _ in 0..2 {
+            crate::common::receive_and_send(&mut s.wallet).await;
+            answers.extend(s.pays().await);
+        }
+        let paid = s.w.rail.all_executions();
+        assert_eq!(paid.len(), 3, "waiting: {waiting}: {answers:?}");
+        assert!(paid.values().all(|times| *times == 1), "{paid:?}");
+        assert_eq!(s.w.rail.all_pay_calls(), paid, "waiting: {waiting}");
     }
 }
