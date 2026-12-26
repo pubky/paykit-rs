@@ -7,10 +7,6 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
-- A recovery backup is much smaller: a finished payment adds about 3 KB on each side, not
-  18 to 21 KB. The mark the app keeps of a seen activity record holds what a later write is
-  checked against, not the record, and Paykit's part of the backup is compressed. A restore
-  unpacks at most what it can commit and refuses more with `StoreError::TooLarge`.
 - `swap_offers` and `swap_quote` take a provider's app by its `swap_provide` scope alone,
   whatever else its certificate lists or lacks (swap spec Section 2).
 - `swap_open_payment` and `swap_commit` refuse a quote out of the bounds `swap_quote` holds
