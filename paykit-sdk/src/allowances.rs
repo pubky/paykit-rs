@@ -52,7 +52,8 @@ use paykit_lib::records::{
 };
 use paykit_lib::{AllowanceId, Body, PaymentAmount};
 use pubky_dispatch_client::app::{
-    Delivery, LocalWrite, OpBatch, ReceiveContext, RecordContent, RecordTarget, SignedMessage,
+    Delivery, LocalWrite, OpBatch, ReceiveContext, RecordContent, RecordTarget,
+    ReplyGrantOnRelease, SignedMessage,
 };
 use pubky_dispatch_core::enc::serde_b64;
 use pubky_dispatch_core::http::ErrorCode;
@@ -2519,7 +2520,7 @@ impl Paykit {
             if !Box::pin(self.may_queue_stored_end(end.message(), end.hash())).await? {
                 continue;
             }
-            Box::pin(self.queue_stored_again(end)).await?;
+            Box::pin(self.queue_stored_again(end, ReplyGrantOnRelease::IfOwed)).await?;
             Box::pin(self.local_delete(&mark)).await?;
         }
         // The reply placement step can create a proved withdrawal. Deliver it

@@ -1476,7 +1476,7 @@ async fn test_restore_held_rejection_waits_while_its_record_is_paused() {
 }
 
 /// The reply grants for `peer` written at `who`'s dispatch.
-fn reply_grants(who: &TestSigner, peer: [u8; 32]) -> usize {
+pub(crate) fn reply_grants(who: &TestSigner, peer: [u8; 32]) -> usize {
     use pubky_dispatch_core::admission::PeerReason;
     use pubky_dispatch_core::ops::OpKind;
     who.dispatch()

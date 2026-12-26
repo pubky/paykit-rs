@@ -20,8 +20,10 @@ use crate::list_reads::ReadStore;
 use crate::message_size::Recording;
 use crate::period_payments::{by_user, january, subscribed};
 use crate::removed_app::remove;
+use crate::restore_held::reply_grants;
 
 const DAY_MS: u64 = 24 * HOUR_MS;
+const MINUTE_MS: u64 = 60_000;
 
 /// What alice's app pays bob for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,6 +96,15 @@ async fn blocking_app(w: &World, name: &str, kept: Arc<dyn StateStore>) -> Payki
     let mut app = w.join_with(&w.alice, name, scopes, config, kept).await;
     app.app_mut().invite(&w.bob_id()).await.unwrap();
     reads(&mut app).await;
+    app
+}
+
+/// `app` of alice's, restored into a fresh store from a backup taken now.
+async fn again(w: &World, mut app: Paykit) -> Paykit {
+    let backup = app.backup().await.unwrap();
+    drop(app);
+    let mut app = crate::restore_held::restore(w, &w.alice, store(), &backup).await;
+    app.finish_restore().await.unwrap();
     app
 }
 
@@ -356,6 +367,51 @@ async fn test_removed_proofs_go_until_their_last_day() {
 }
 
 #[tokio::test]
+async fn test_removed_proofs_dated_after_the_removal_go_until_their_last_day() {
+    // The wallet's clock is two minutes fast, so its proof is dated after its removal. The
+    // proof's own 30 days end it, not the removal's.
+    let w = World::new();
+    let kept = store();
+    let id = w.wallet_on("wallet", Arc::clone(&kept)).await.app_id();
+    let fast = w.device_clock(w.clock.now_ms() + 2 * MINUTE_MS);
+    let mut wallet = w.load_on_clock(&w.alice, kept, id, fast).await;
+    let mut shop = w.shop().await;
+    pays(&w, &mut wallet, &mut shop, For::Request, false).await;
+    remove(&w, id);
+    w.clock.advance_ms(30 * DAY_MS - 4 * MINUTE_MS);
+    let _phone = app(&w, "phone").await;
+    assert_eq!(proofs(&mut shop).await, 1);
+    the_payment(&w, &shop).await;
+}
+
+#[tokio::test]
+async fn test_removed_proofs_dont_go_again_after_a_clock_was_corrected() {
+    // The phone sent its proof in place of the wallet's. Shortly before the 30 days end its clock
+    // runs four minutes fast, so they look over, and the tablet is removed. Once the clock is right
+    // again, the wallet's payment isn't looked for a second time.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    pays(&w, &mut wallet, &mut shop, For::Request, false).await;
+    let tablet = app(&w, "tablet").await;
+    let kept = store();
+    let id = w.wallet_on("phone", Arc::clone(&kept)).await.app_id();
+    let clock = w.device_clock(w.clock.now_ms());
+    let mut phone = w.load_on_clock(&w.alice, kept, id, clock.clone()).await;
+    reads(&mut phone).await;
+    removes(&w, &wallet, &[&tablet, &phone]);
+    reads(&mut phone).await;
+    assert_eq!(proofs(&mut shop).await, 1);
+    w.clock.advance_ms(30 * DAY_MS - 7 * MINUTE_MS);
+    clock.set_ms(w.clock.now_ms() + 4 * MINUTE_MS);
+    removes(&w, &tablet, &[&phone]);
+    reads(&mut phone).await;
+    clock.set_ms(w.clock.now_ms());
+    reads(&mut phone).await;
+    assert_eq!(proofs(&mut shop).await, 0);
+}
+
+#[tokio::test]
 async fn test_removed_proofs_wait_while_the_payee_is_blocked() {
     // A user who blocked the payee sends it nothing. The proof goes after the unblock, and an
     // app restored from a backup made in between still owes it.
@@ -370,10 +426,7 @@ async fn test_removed_proofs_wait_while_the_payee_is_blocked() {
         reads(&mut phone).await;
         assert_eq!(proofs(&mut shop).await, 0);
         if restored {
-            let backup = phone.backup().await.unwrap();
-            drop(phone);
-            phone = crate::restore_held::restore(&w, &w.alice, store(), &backup).await;
-            phone.finish_restore().await.unwrap();
+            phone = again(&w, phone).await;
             assert_eq!(proofs(&mut shop).await, 0);
         }
         phone.unblock(&w.bob_id()).await.unwrap();
@@ -409,8 +462,8 @@ async fn test_removed_proofs_wait_while_the_record_is_paused_as_divergent() {
 #[tokio::test]
 async fn test_removed_proofs_are_looked_for_until_30_days_after_the_removal() {
     // A record that never reads, here of an app purged since, waits while a proof of the tablet,
-    // removed after it, could still go. From then on the phone reads nothing for it, and an app
-    // approved later doesn't look for one.
+    // removed after it, could still go: 30 days and twice the clock tolerance. From then on the
+    // phone reads nothing for it, and an app approved later doesn't look for one.
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
@@ -425,13 +478,17 @@ async fn test_removed_proofs_are_looked_for_until_30_days_after_the_removal() {
     let row = phone.app().protocol_get("paykit", b"rp").await.unwrap();
     let row: serde_json::Value = serde_json::from_slice(&row.unwrap()).unwrap();
     assert_eq!(row["d"]["waiting"].as_array().unwrap().len(), 1, "{row}");
-    for (days, looks) in [(29, true), (1, false)] {
-        w.clock.advance_ms(days * DAY_MS);
+    for (later, looks) in [(30 * DAY_MS + 9 * MINUTE_MS, true), (2 * MINUTE_MS, false)] {
+        w.clock.advance_ms(later);
         reads(&mut phone).await;
         kept.take();
         phone.receive(None).await.unwrap();
         let read = kept.take();
-        assert_eq!(read.iter().any(|key| key == "p/paykit/rp"), looks, "{days}");
+        assert_eq!(
+            read.iter().any(|key| key == "p/paykit/rp"),
+            looks,
+            "{later}"
+        );
     }
     let late = app(&w, "late").await;
     assert!(kept_keys(&late, "rp").await.is_empty());
@@ -533,47 +590,76 @@ async fn test_removed_proofs_for_a_payee_blocked_throughout_tell_nothing() {
 #[tokio::test]
 async fn test_removed_proofs_queued_wait_while_the_payee_is_blocked() {
     // The new proof is queued, as bob's Dispatch can't be reached, and the user then blocks bob.
-    // An app's own proof goes all the same (Paykit spec 8.1); this one waits for the unblock.
+    // An app's own proof goes all the same (Paykit spec 8.1); this one waits for the unblock,
+    // also when a restored app carries it.
+    for restored in [false, true] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        pays(&w, &mut wallet, &mut shop, For::Request, false).await;
+        let mut phone = blocking_app(&w, "phone", store()).await;
+        removes(&w, &wallet, &[&phone]);
+        w.router.remove(BOB_ORIGIN);
+        reads(&mut phone).await;
+        phone.block(&w.bob_id()).await.unwrap();
+        w.router.add_dispatch(BOB_ORIGIN, w.bob.dispatch());
+        if restored {
+            phone = again(&w, phone).await;
+        }
+        reads(&mut phone).await;
+        assert_eq!(proofs(&mut shop).await, 0, "restored {restored}");
+        phone.unblock(&w.bob_id()).await.unwrap();
+        reads(&mut phone).await;
+        assert_eq!(proofs(&mut shop).await, 1, "restored {restored}");
+        the_payment(&w, &shop).await;
+    }
+}
+
+#[tokio::test]
+async fn test_removed_proofs_add_no_reply_grant() {
+    // The user removed bob's reply grant, so he can't write to her any more. The proof goes and
+    // doesn't give it back.
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
     pays(&w, &mut wallet, &mut shop, For::Request, false).await;
     let mut phone = blocking_app(&w, "phone", store()).await;
+    phone.app_mut().remove_reply(&w.bob_id()).await.unwrap();
+    let before = reply_grants(&w.alice, w.bob_id());
     removes(&w, &wallet, &[&phone]);
-    w.router.remove(BOB_ORIGIN);
-    reads(&mut phone).await;
-    phone.block(&w.bob_id()).await.unwrap();
-    w.router.add_dispatch(BOB_ORIGIN, w.bob.dispatch());
-    reads(&mut phone).await;
-    assert_eq!(proofs(&mut shop).await, 0);
-    phone.unblock(&w.bob_id()).await.unwrap();
     reads(&mut phone).await;
     assert_eq!(proofs(&mut shop).await, 1);
-    the_payment(&w, &shop).await;
+    assert_eq!(reply_grants(&w.alice, w.bob_id()), before);
 }
 
 #[tokio::test]
 async fn test_removed_proofs_queued_end_with_the_first_ones_30_days() {
     // Signed on the 29th day while bob's Dispatch can't be reached, the new proof isn't sent
-    // once the removed app's is 30 days old, and the host is told nothing of it.
-    let w = World::new();
-    let (mut phone, mut shop) = owed(&w, store()).await;
-    w.clock.advance_ms(29 * DAY_MS);
-    w.router.remove(BOB_ORIGIN);
-    reads(&mut phone).await;
-    w.clock.advance_ms(DAY_MS);
-    w.router.add_dispatch(BOB_ORIGIN, w.bob.dispatch());
-    phone.flush().await.unwrap();
-    let shown = phone.receive(None).await.unwrap().report.events;
-    assert!(!shown.iter().any(ended), "{shown:?}");
-    reads(&mut phone).await;
-    assert_eq!(proofs(&mut shop).await, 0);
-    assert!(proven(&shop).await.is_empty());
-    assert_eq!(phone.notices().await.unwrap(), []);
-    w.clock.advance_ms(31 * DAY_MS);
-    reads(&mut phone).await;
-    assert_eq!(proofs(&mut shop).await, 0);
-    assert_eq!(phone.notices().await.unwrap(), []);
+    // once the removed app's is 30 days old, also from a restored app, and the host is told
+    // nothing of it.
+    for restored in [false, true] {
+        let w = World::new();
+        let (mut phone, mut shop) = owed(&w, store()).await;
+        w.clock.advance_ms(29 * DAY_MS);
+        w.router.remove(BOB_ORIGIN);
+        reads(&mut phone).await;
+        if restored {
+            phone = again(&w, phone).await;
+        }
+        w.clock.advance_ms(DAY_MS);
+        w.router.add_dispatch(BOB_ORIGIN, w.bob.dispatch());
+        phone.flush().await.unwrap();
+        let shown = phone.receive(None).await.unwrap().report.events;
+        assert!(!shown.iter().any(ended), "{shown:?}");
+        reads(&mut phone).await;
+        assert_eq!(proofs(&mut shop).await, 0, "restored {restored}");
+        assert!(proven(&shop).await.is_empty());
+        assert_eq!(phone.notices().await.unwrap(), []);
+        w.clock.advance_ms(31 * DAY_MS);
+        reads(&mut phone).await;
+        assert_eq!(proofs(&mut shop).await, 0, "restored {restored}");
+        assert_eq!(phone.notices().await.unwrap(), []);
+    }
 }
 
 /// Whether `event` tells that a message ended undelivered or may have been delivered.
@@ -628,10 +714,7 @@ async fn test_removed_proofs_queued_in_a_backup_go_from_the_restored_app() {
     w.router.remove(BOB_ORIGIN);
     reads(&mut phone).await;
     w.router.add_dispatch(BOB_ORIGIN, w.bob.dispatch());
-    let backup = phone.backup().await.unwrap();
-    drop(phone);
-    let mut phone = crate::restore_held::restore(&w, &w.alice, store(), &backup).await;
-    phone.finish_restore().await.unwrap();
+    let mut phone = again(&w, phone).await;
     reads(&mut phone).await;
     assert_eq!(proofs(&mut shop).await, 1);
     the_payment(&w, &shop).await;

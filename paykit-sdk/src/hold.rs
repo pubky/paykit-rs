@@ -51,7 +51,7 @@ use paykit_lib::records::ActivityRecord;
 use pubky_dispatch_client::app::Protocol as _;
 use pubky_dispatch_client::app::{
     AppError, Collection as DispatchCollection, HeldCursor, PolicyFamily, RecordContent,
-    Refusal as ClientRefusal, Unopened,
+    Refusal as ClientRefusal, ReplyGrantOnRelease, Unopened,
 };
 use pubky_dispatch_core::enc::serde_b64;
 use pubky_dispatch_core::http::Retry;
@@ -1819,13 +1819,20 @@ impl Paykit {
     /// Queue `stored`, a message this app signed that a record stores, again with its signed
     /// plaintext, to be sent right after the call ([`Paykit::send_owed_ends`]). One the client
     /// refuses for good, or as not this app's own, is neither queued nor told, and isn't
-    /// asked for again; a store failure is the call's error.
+    /// asked for again; a store failure is the call's error. `reply_grant` says whether its
+    /// delivery may write the recipient's reply grant.
     pub(crate) async fn queue_stored_again(
         &mut self,
         stored: &paykit_lib::records::StoredMessage,
+        reply_grant: ReplyGrantOnRelease,
     ) -> Result<()> {
         match self.app.queue_stored(stored.plaintext()).await {
             Ok(msg_id) => {
+                if reply_grant == ReplyGrantOnRelease::Withheld {
+                    self.app
+                        .release_message(crate::protocol::BACKUP_NAME, &msg_id, reply_grant)
+                        .await?;
+                }
                 if let Err(error) = self.send_message(&msg_id).await {
                     crate::pay::unless_stop(error)?;
                 }

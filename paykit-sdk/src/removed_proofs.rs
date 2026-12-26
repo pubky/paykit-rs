@@ -10,14 +10,17 @@ use std::collections::BTreeSet;
 use paykit_lib::collections::Collection;
 use paykit_lib::kinds::Kind;
 use paykit_lib::records::{ActivitySide, StoredMessage};
-use pubky_dispatch_client::app::{RecordContent, SharedRecord};
+use pubky_dispatch_client::app::{
+    RecordContent, ReplyGrantOnRelease, SharedRecord, SENT_RETENTION_MS,
+};
 use pubky_dispatch_core::enc::serde_b64;
+use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
 use crate::paykit::Paykit;
 use crate::records::KeptMessage;
-use crate::send_holds::{past_replay_window, QueuedStop};
+use crate::send_holds::QueuedStop;
 use crate::state::{key, Tx};
 
 /// What this app does for the user's removed apps (`rp`).
@@ -70,12 +73,14 @@ impl Paykit {
     /// The client's errors. What is still to send is tried again at the next read.
     pub(crate) async fn send_removed_apps_proofs(&mut self) -> Result<()> {
         // An app signed its proofs before it was removed, so 30 days after that none goes any
-        // more, and nothing is looked for or waited for.
-        let now = self.window_now();
+        // more, and nothing is looked for or waited for. Twice the clock tolerance is added:
+        // once for a proof its app dated after its removal, and once so that an app forgotten
+        // here isn't looked through again when this device's fast clock is corrected.
+        let now = self.window_now().saturating_sub(2 * CLOCK_TOLERANCE_MS);
         let listed = &self.app.own_identity().body().removed;
         let removed: BTreeSet<_> = listed
             .iter()
-            .filter(|app| !past_replay_window(app.distrust_from, now))
+            .filter(|app| now <= app.distrust_from.saturating_add(SENT_RETENTION_MS))
             .map(|app| app.app_id)
             .collect();
         if removed.is_empty() || !self.holds("paykit_pay") {
@@ -134,7 +139,7 @@ impl Paykit {
     /// Queue the new proof `owed` keeps, if any, which the client does once however often it is
     /// asked. It is queued as a message signed before, not as an original, so a block of its
     /// payee and its 30 days, counted from the removed app's proof, hold it back at every try
-    /// too ([`crate::send_holds::held_past_window`], Paykit spec 7.3).
+    /// too ([`crate::send_holds::held_past_window`]), and it adds no reply grant (Paykit spec 7.3).
     async fn queue_proof_anew(&mut self, owed: &mut RemovedAppsProofs) -> Result<()> {
         let Some(signed) = &owed.signed else {
             return Ok(());
@@ -145,7 +150,8 @@ impl Paykit {
         tx.put(key::REMOVED_APPS_PROOFS, owed)?;
         tx.put(&key::queued_stop(&entry.msg_id), &entry)?;
         self.local_commit(tx).await?;
-        self.queue_stored_again(&stored).await?;
+        self.queue_stored_again(&stored, ReplyGrantOnRelease::Withheld)
+            .await?;
         owed.signed = None;
         self.local_put(key::REMOVED_APPS_PROOFS, owed).await
     }
