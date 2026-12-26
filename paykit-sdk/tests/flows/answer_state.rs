@@ -264,10 +264,10 @@ fn replace(backup: &PaykitBackup, key: &[u8], bytes: Vec<u8>) -> PaykitBackup {
     let mut value: Value = serde_json::from_slice(&backup.to_bytes().unwrap()).unwrap();
     let data =
         pubky_dispatch_core::enc::unb64(value["layers"][0]["data"].as_str().unwrap()).unwrap();
-    let mut layer = pubky_dispatch_client::app::decode_local_state(&data).unwrap();
+    let mut layer = paykit_sdk::read_backup_layer(&data).unwrap();
     layer.iter_mut().find(|(k, _)| k == key).unwrap().1 = bytes;
     value["layers"][0]["data"] = Value::String(pubky_dispatch_core::enc::b64(
-        &pubky_dispatch_client::app::encode_local_state(&layer),
+        &paykit_sdk::write_backup_layer(&layer),
     ));
     PaykitBackup::from_bytes(&serde_json::to_vec(&value).unwrap()).unwrap()
 }
