@@ -5762,9 +5762,11 @@ async fn confirm_foreign_failure_under(
         let issue =
             || crate::certificate::issue_for(&world, &world.alice, "second wallet", &scopes);
         world.clock.advance_ms(1_000);
-        while stored(&issue()) >= stored(&before) {
+        let sorts_first = (0..10_000).any(|_| {
             world.clock.advance_ms(1);
-        }
+            stored(&issue()) < stored(&before)
+        });
+        assert!(sorts_first);
         let renewed =
             crate::certificate::renew_for(&world, &world.alice, "second wallet", id, &scopes, 0);
         crate::certificate::list_for(&world.alice, id, &before, &renewed);
