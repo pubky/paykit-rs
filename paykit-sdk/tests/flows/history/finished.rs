@@ -2,6 +2,8 @@
 //! credited, whose date and last write are 30 days and 10 minutes back, oldest first and a full file
 //! at a time (Paykit spec 6.1).
 
+mod payer;
+
 use std::collections::BTreeSet;
 use std::future::{poll_fn, Future};
 use std::pin::pin;
@@ -207,43 +209,64 @@ impl StateStore for Opened {
 }
 
 /// By their sizes the records fill a file, but half of them can't move. Idle work judges them once:
-/// with nothing new the next one opens none of them. Once there are others, all are judged again,
-/// and a file moves.
+/// with nothing new the next one opens none of them and asks nobody. Once there are others, all
+/// are judged again, and a file moves.
 #[tokio::test]
 async fn test_history_idle_work_judges_nothing_again_until_something_is_new() {
-    let (w, _, mut wallet) = day_0().await;
-    let opened = Arc::new(Opened::default());
-    let kept: Arc<dyn StateStore> = opened.clone();
-    let mut shop = till_on(&w, &kept).await;
-    let keys = fill(&w, &mut shop, &mut wallet).await;
-    w.clock.advance_ms(MOVES_AFTER_MS + DAY_MS);
-    read(&mut shop).await;
-    let in_doubt = &keys[..FULL / 2];
-    for key in in_doubt {
-        set_divergent(&kept, &shop, key, true);
+    for payers in [true, false] {
+        // Another app pays, so that the wallet holds none of the claims.
+        let (w, mut shop, mut tablet) = day_0().await;
+        let opened = Arc::new(Opened::default());
+        let kept: Arc<dyn StateStore> = opened.clone();
+        let mut wallet = w.wallet_on("phone", Arc::clone(&kept)).await;
+        if !payers {
+            shop = till_on(&w, &kept).await;
+        }
+        let collection = match payers {
+            true => Collection::PayerActivity.name(),
+            false => Collection::PayeeActivity.name(),
+        };
+        fill(&w, &mut shop, &mut tablet).await;
+        w.clock.advance_ms(MOVES_AFTER_MS + DAY_MS);
+        let app = if payers { &mut wallet } else { &mut shop };
+        read(app).await;
+        let held = app.app().records_of(collection).await.unwrap();
+        let keys: Vec<_> = held.iter().map(|held| held.key).collect();
+        assert_eq!(keys.len(), FULL);
+        let in_doubt = &keys[..FULL / 2];
+        for key in in_doubt {
+            set_divergent(&kept, app, key, true);
+        }
+        let mut idle_work = Vec::new();
+        for _ in 0..3 {
+            let before = w.router.log().len();
+            opened.take(&[]);
+            works(&*w.homeserver, app, HistoryWork::idle()).await;
+            // The client opens those in doubt for itself.
+            let judged = opened.take(&keys[FULL / 2..]);
+            idle_work.push((judged, w.router.log().len() - before));
+        }
+        assert!(idle_work[0].0 >= FULL / 2, "{idle_work:?}");
+        assert_eq!(idle_work[0].1 >= FULL / 2, payers, "{idle_work:?}");
+        assert_eq!(idle_work[1..], [(0, 0); 2]);
+        // The shop credits nothing while one of its records is in doubt.
+        for key in in_doubt {
+            set_divergent(&kept, app, key, false);
+        }
+        fill(&w, &mut shop, &mut tablet).await;
+        w.clock.advance_ms(MOVES_AFTER_MS + DAY_MS);
+        let (app, dispatch) = match payers {
+            true => (&mut wallet, w.alice.dispatch()),
+            false => (&mut shop, w.bob.dispatch()),
+        };
+        for key in in_doubt {
+            set_divergent(&kept, app, key, true);
+        }
+        idle(&w, app).await;
+        let stays = live_each(dispatch, &keys);
+        assert!(stays[..FULL / 2].iter().all(|live| *live), "{stays:?}");
+        assert!(stays[FULL / 2..].iter().all(|live| !live), "{stays:?}");
     }
-    let mut judged = Vec::new();
-    for _ in 0..3 {
-        opened.take(&[]);
-        works(&*w.homeserver, &mut shop, HistoryWork::idle()).await;
-        // The client opens those in doubt for itself.
-        judged.push(opened.take(&keys[FULL / 2..]));
-    }
-    assert!(judged[0] >= FULL / 2, "{judged:?}");
-    assert_eq!(judged[1..], [0; 2]);
-    // The shop credits nothing while one of its records is in doubt.
-    for key in in_doubt {
-        set_divergent(&kept, &shop, key, false);
-    }
-    fill(&w, &mut shop, &mut wallet).await;
-    w.clock.advance_ms(MOVES_AFTER_MS + DAY_MS);
-    for key in in_doubt {
-        set_divergent(&kept, &shop, key, true);
-    }
-    idle(&w, &mut shop).await;
-    let stays = live_each(w.bob.dispatch(), &keys);
-    assert!(stays[..FULL / 2].iter().all(|live| *live), "{stays:?}");
-    assert!(stays[FULL / 2..].iter().all(|live| !live), "{stays:?}");
 }
 
 /// A full file that couldn't be written is tried again, though no other record is due since.
@@ -282,41 +305,52 @@ async fn test_history_record_kept_by_its_deadline_is_judged_again_after_it() {
 }
 
 /// Records that can't move hold back no other, though they are the oldest: one seen divergent, one
-/// that fits no file, one whose last write nothing dates and one in doubt.
+/// that fits no file, one whose last write nothing dates and one in doubt. The payer's and the
+/// payee's alike.
 #[tokio::test]
 async fn test_history_records_that_cant_move_hold_back_no_other() {
-    let (w, _, mut wallet) = day_0().await;
-    let kept = store();
-    let mut shop = till_on(&w, &kept).await;
-    let mut front = Vec::new();
-    for _ in 0..4 {
-        let sent = draft("1", w.clock.now_ms());
-        let (_, payees) = credited(&w, &mut shop, &mut wallet, sent).await;
-        front.push(payees);
+    for payers in [true, false] {
+        let (w, mut shop, _) = day_0().await;
+        let kept = store();
+        let mut wallet = w.wallet_on("phone", Arc::clone(&kept)).await;
+        if !payers {
+            shop = till_on(&w, &kept).await;
+        }
+        let mut front = Vec::new();
+        for _ in 0..4 {
+            let sent = draft("1", w.clock.now_ms());
+            let (request, payees) = credited(&w, &mut shop, &mut wallet, sent).await;
+            front.push(match payers {
+                true => payer::record_of(&wallet, &request),
+                false => payees,
+            });
+        }
+        fill(&w, &mut shop, &mut wallet).await;
+        w.clock.advance_ms(MOVES_AFTER_MS + DAY_MS);
+        let (moving, collection, dispatch) = match payers {
+            true => (&mut wallet, Collection::PayerActivity, w.alice.dispatch()),
+            false => (&mut shop, Collection::PayeeActivity, w.bob.dispatch()),
+        };
+        read(moving).await;
+        let held = moving.app().records_of(collection.name()).await.unwrap();
+        let behind = held.iter().map(|held| held.key);
+        let behind: Vec<_> = behind.filter(|key| !front.contains(key)).collect();
+        let long = "n".repeat(262_100);
+        let long = serde_json::json!({ "note": long, "proof": {}, "receipt": {} });
+        set_divergent(&kept, moving, &front[0], true);
+        edit_held(&kept, &moving.app_id(), &front[1], |row| {
+            row["content"]["Value"] = format!(":{long}").into();
+        });
+        edit_held(&kept, &moving.app_id(), &front[2], |row| {
+            row["written_at_ms"] = Value::Null;
+        });
+        edit_held(&kept, &moving.app_id(), &front[3], |row| {
+            row["doubtful"] = true.into();
+        });
+        works(&*w.homeserver, moving, HistoryWork::idle()).await;
+        assert_eq!(live_each(dispatch, &front), [true; 4], "{payers}");
+        assert!(live_each(dispatch, &behind).contains(&false), "{payers}");
     }
-    fill(&w, &mut shop, &mut wallet).await;
-    w.clock.advance_ms(MOVES_AFTER_MS + DAY_MS);
-    let dispatch = w.bob.dispatch();
-    read(&mut shop).await;
-    let held = shop.app().records_of(Collection::PayeeActivity.name());
-    let held = held.await.unwrap();
-    let behind = held.iter().map(|held| held.key);
-    let behind: Vec<_> = behind.filter(|key| !front.contains(key)).collect();
-    let long = "n".repeat(262_100);
-    let long = serde_json::json!({ "note": long, "proof": {}, "receipt": {} });
-    set_divergent(&kept, &shop, &front[0], true);
-    edit_held(&kept, &shop.app_id(), &front[1], |row| {
-        row["content"]["Value"] = format!(":{long}").into();
-    });
-    edit_held(&kept, &shop.app_id(), &front[2], |row| {
-        row["written_at_ms"] = Value::Null;
-    });
-    edit_held(&kept, &shop.app_id(), &front[3], |row| {
-        row["doubtful"] = true.into();
-    });
-    works(&*w.homeserver, &mut shop, HistoryWork::idle()).await;
-    assert_eq!(live_each(dispatch, &front), [true; 4]);
-    assert!(live_each(dispatch, &behind).contains(&false));
 }
 
 /// Of the payee's requests only one that is credited with its mark goes, however old the others are.

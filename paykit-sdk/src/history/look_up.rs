@@ -106,7 +106,8 @@ impl Filed {
 pub struct HistoryStep(Step);
 
 enum Step {
-    /// The app judged a record: other calls to the wallet may go first.
+    /// The app judged a record, which can take a request to its own Dispatch for a claim: other
+    /// calls to the wallet may go first.
     Nothing,
     Index(Box<HistoryTask>),
     Files(LookUp),

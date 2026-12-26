@@ -80,7 +80,7 @@ async fn wallet_history(rail: &dyn Rail, payer: [u8; 32]) -> Option<Option<Vec<A
 impl crate::Paykit {
     /// The wallet's complete history ([`wallet_history`]), keeping in memory whether it gave
     /// one, for the view (`complete_history_answer`).
-    async fn read_wallet_history(&mut self) -> Option<Option<Vec<AllowanceHandoff>>> {
+    pub(crate) async fn read_wallet_history(&mut self) -> Option<Option<Vec<AllowanceHandoff>>> {
         let read = wallet_history(&*self.rail, self.identity()).await;
         if let Some(answer) = &read {
             self.complete_history_answer = Some(answer.is_some());
