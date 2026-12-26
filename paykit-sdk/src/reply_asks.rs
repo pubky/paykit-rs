@@ -578,10 +578,9 @@ impl Paykit {
                         self.app.delivery(&original.id).await?
                     {
                         let expected = original.message.stored(&sender)?;
-                        let sent = self.app.sent_to(&sender, 0, u64::MAX).await?;
-                        if !sent.iter().any(|s| {
+                        let sent = self.app.sent_message(&original.id).await?;
+                        if !sent.is_some_and(|s| {
                             s.to == sender
-                                && s.msg_id == original.id
                                 && s.kind == expected.message().kind
                                 && &s.plaintext == expected.plaintext()
                                 && s.accepted_at_ms == accepted_at_ms

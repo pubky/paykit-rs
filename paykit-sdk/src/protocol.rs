@@ -2152,10 +2152,10 @@ pub(crate) fn restore_paykit_layer(
             state::restored::<state::StoredEntry>(&key, &value, &binder).map_err(|_| bad())?;
         // An in-place restore where the installation holds this attempt too keeps what only
         // the installation's journal entry holds, which no facts record carries:
-        // - the user's word that the payment was made with no claim to show it (`user_paid`),
-        //   given after the backup was taken: the installation's copy is that later state of
-        //   the same attempt, and the restore keeps it in place of the backup's (Paykit spec
-        //   7.2, 8.4);
+        // - that the payment was made with no claim to show it (`user_paid`), told by the user
+        //   or the payee's receipt after the backup was taken: the installation's copy is that
+        //   later state of the same attempt, and the restore keeps it in place of the backup's
+        //   (Paykit spec 7.2, 8.4);
         // - an offline payment this installation never submitted a recording batch for,
         //   whose uninterrupted history still lets it record its first attempt (Paykit spec
         //   8.4, "Without the dispatch").
@@ -2479,20 +2479,26 @@ pub(crate) fn restore_paykit_layer(
     for (key, value) in installation_stop_notices {
         writes.push(LocalWrite::Put { key, value });
     }
+    // An acknowledged notice or outcome goes with its journal entry (Paykit spec 7.2).
+    // Without that entry, `Paykit::prune_journal` would never reach it.
+    let without_entry = |key: &[u8]| {
+        matches!(
+            StateKey::parse(key),
+            Some(StateKey::Notice { attempt, .. } | StateKey::PaymentOutcome(attempt))
+                if !journaled.contains(&attempt)
+        )
+    };
     for (key, notice) in notices {
-        // An acknowledged one of a payment the restored journal doesn't hold has nothing left
-        // to keep it (`Paykit::acknowledge_notice`).
-        if let (true, Some(StateKey::Notice { attempt, .. })) =
-            (notice.acknowledged, StateKey::parse(&key))
-        {
-            if !journaled.contains(&attempt) {
-                continue;
-            }
+        if notice.acknowledged && without_entry(&key) {
+            continue;
         }
         let value = state::encode(&notice).map_err(|_| "a notice cannot be written")?;
         writes.push(LocalWrite::Put { key, value });
     }
     for (key, outcome) in payment_outcomes {
+        if outcome.acknowledged && without_entry(&key) {
+            continue;
+        }
         let value = state::encode(&outcome).map_err(|_| "a payment outcome cannot be written")?;
         writes.push(LocalWrite::Put { key, value });
     }
