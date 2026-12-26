@@ -5357,7 +5357,8 @@ impl Paykit {
         // delivery is judged on a fresh copy of the deny list, which the time spent recording
         // it may have aged (Paykit spec 8.1, "Messages already queued"); without one it waits.
         let fresh = answer == Answer::Accept || self.refresh_lists_when_due().await.is_ok();
-        let by = if allowance.is_some() {
+        // What a receive records again after a refusal is the wallet's to send.
+        let by = if allowance.is_some() || again.is_some() {
             Initiator::Automatic
         } else {
             Initiator::User

@@ -7,9 +7,10 @@ use crate::common::{
     draft, over_hold, request_from, store, World, ALICE_ORIGIN, BOB_ORIGIN, HOUR_MS,
 };
 use crate::publishing::{contacts_shop, lists_signed_to, offered, pays, queued, version};
+use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
-    AppScopes, MessageDelivery, PayOutcome, Paykit, PaykitConfig, PaykitError, PeerWork,
-    RequestRef, ResendSelection, StepAnswer, StepAsk, LISTS_REFRESH_MS,
+    AppScopes, MessageDelivery, PayOutcome, PayeeStatus, Paykit, PaykitConfig, PaykitError,
+    PeerWork, RequestRef, RequestStatus, ResendSelection, StepAnswer, StepAsk, LISTS_REFRESH_MS,
 };
 use pubky_dispatch_client::app::{
     AppError, AppEvent, Delivery, Refusal as ClientRefusal, DOC_CACHE_MS, PEERS_ASKED_AT_ONCE,
@@ -191,6 +192,101 @@ async fn test_sends_that_waited_for_a_rate_limit_go_on_after_a_receive() {
     let work = due(&shop);
     finish(&mut shop, &work, None).await;
     assert_eq!(received(&mut wallet).await, [waits]);
+}
+
+/// Bob's Dispatch refuses a message of alice's wallet, asking for a wait of a minute.
+async fn rate_limited(w: &World, wallet: &mut Paykit) {
+    w.bob.dispatch().fail_next(Fault::Error {
+        path: "/inbox".into(),
+        code: ErrorCode::RateLimited,
+        current: serde_json::Value::Null,
+    });
+    let selection = ResendSelection::default()
+        .with_msg_ids(vec![pubky_dispatch_core::message::new_msg_id().unwrap()]);
+    wallet.request_resend(w.bob_id(), selection).await.unwrap();
+    let work = due(wallet);
+    finish(wallet, &work, None).await;
+    assert!(wallet.work_due().is_empty());
+}
+
+/// What the last call left to send isn't tried: its turn ends without a request to bob's inbox.
+async fn waits_untried(w: &World, wallet: &mut Paykit) {
+    assert!(!wallet.messages_to_send().is_empty());
+    let from = w.router.log().len();
+    let work = due(wallet);
+    finish(wallet, &work, None).await;
+    assert_eq!(asked(w, from, "/inbox"), 0);
+    assert!(wallet.work_due().is_empty());
+}
+
+/// Alice's wallet, which sends apart and holds a request of bob's shop.
+async fn asked_to_pay(w: &World) -> (Paykit, Paykit, RequestRef) {
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let draft = draft("1", w.clock.now_ms());
+    let request = request_from(&mut shop, w.alice_id(), draft).await;
+    wallet.receive(None).await.unwrap();
+    wallet.send_apart(true);
+    (wallet, shop, request)
+}
+
+/// The method reported the user's payment failed, and a resume finds it made after all. The proof
+/// is the wallet's to send: it waits for the payee's rate limit, and goes after it (Dispatch spec
+/// 11).
+#[tokio::test]
+async fn test_sends_proof_a_resume_sends_waits_for_a_rate_limit() {
+    let w = World::new();
+    let (mut wallet, mut shop, request) = asked_to_pay(&w).await;
+    w.rail.next(Behaviour::Fail);
+    let options = over_hold(&wallet, &request).await;
+    let failed = wallet.pay_request(&request, options).await.outcome;
+    let Ok(PayOutcome::Failed { attempt_id, .. }) = failed else {
+        panic!("{failed:?}");
+    };
+    rate_limited(&w, &mut wallet).await;
+
+    w.rail.complete_after_failure(&attempt_id);
+    let resumed = wallet.resume_payments().await.unwrap();
+    assert!(matches!(resumed[..], [PayOutcome::Paid { .. }]));
+    waits_untried(&w, &mut wallet).await;
+
+    w.clock.advance_ms(MINUTE_MS);
+    wallet.receive(None).await.unwrap();
+    let work = due(&wallet);
+    finish(&mut wallet, &work, None).await;
+    shop.receive(None).await.unwrap();
+    let sold = shop.payee_activity().await.unwrap();
+    assert_eq!(sold[0].status, PayeeStatus::ProofReceived);
+}
+
+/// The user's rejection, which a full limit of the own Dispatch refused, is the wallet's to send
+/// once a receive records it: it waits for the payee's rate limit, and goes after it (Dispatch
+/// spec 11).
+#[tokio::test]
+async fn test_sends_answer_a_receive_records_waits_for_a_rate_limit() {
+    let w = World::new();
+    let (mut wallet, mut shop, request) = asked_to_pay(&w).await;
+    rate_limited(&w, &mut wallet).await;
+
+    w.alice.dispatch().fail_next(Fault::Error {
+        path: "/ops".into(),
+        code: ErrorCode::QuotaExceeded,
+        current: serde_json::json!({ "limit": "storage" }),
+    });
+    let refused = wallet.reject_request(&request, None).await.unwrap_err();
+    assert_eq!(refused.code(), Some(ErrorCode::QuotaExceeded));
+    wallet.receive(None).await.unwrap();
+    let view = wallet.request(&request).await.unwrap();
+    assert_eq!(view.status, RequestStatus::Rejected);
+    waits_untried(&w, &mut wallet).await;
+
+    w.clock.advance_ms(MINUTE_MS);
+    wallet.receive(None).await.unwrap();
+    let work = due(&wallet);
+    finish(&mut wallet, &work, None).await;
+    shop.receive(None).await.unwrap();
+    let sold = shop.payee_activity().await.unwrap();
+    assert_eq!(sold[0].status, PayeeStatus::Rejected);
 }
 
 #[tokio::test]
@@ -915,12 +1011,7 @@ async fn test_sends_lists_not_read_after_a_saved_unblock_cost_nothing_for_each_c
 /// Alice's wallet, which sends apart and just paid a request of the shop, whose
 /// `identity.json` it has to read again.
 async fn paid(w: &World) -> (Paykit, Paykit, RequestRef) {
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let draft = draft("1", w.clock.now_ms());
-    let request = request_from(&mut shop, w.alice_id(), draft).await;
-    wallet.receive(None).await.unwrap();
-    wallet.send_apart(true);
+    let (mut wallet, shop, request) = asked_to_pay(w).await;
     let from = w.router.log().len();
     let options = over_hold(&wallet, &request).await;
     let paid = wallet.pay_request(&request, options).await;
