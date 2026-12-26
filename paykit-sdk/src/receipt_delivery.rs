@@ -1,5 +1,7 @@
 //! An imported receipt batch can establish original delivery intent (Paykit spec 7.2).
 
+use std::collections::BTreeSet;
+
 use paykit_lib::collections::Collection;
 use paykit_lib::records::{ActivityRecord, ActivitySide, StoredMessage};
 use pubky_dispatch_client::app::{KeptOp, RecordRead, RecordTarget, SharedRecord};
@@ -176,6 +178,24 @@ impl Paykit {
             }
         }
         Ok(())
+    }
+
+    /// The keys of the payee's records with a receipt that a restore brought back and that this app
+    /// still has to tell the host of ([`Paykit::note_imported_receipt_batches`]), which takes the
+    /// record.
+    pub(crate) async fn records_with_imported_receipts(&self) -> Result<BTreeSet<[u8; 32]>> {
+        let prefix = key::IMPORTED_RECEIPT_BATCHES;
+        let markers = self
+            .local_scan_or_damaged::<ReceiptBatch>(prefix)
+            .await?
+            .into_iter()
+            .map(|(suffix, _)| StateKey::parse(format!("{prefix}{suffix}").as_bytes()));
+        Ok(markers
+            .filter_map(|marker| match marker {
+                Some(StateKey::ReceiptBatch { record, .. }) => Some(record),
+                _ => None,
+            })
+            .collect())
     }
 
     fn current_receipt_batch(&self, kept: &KeptOp, record: &SharedRecord, batch: [u8; 16]) -> bool {

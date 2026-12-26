@@ -180,7 +180,8 @@ struct Unplaced {
     /// The messages of stored entries not written into their records yet.
     notes: Vec<BoundNote>,
     /// The keys of the records with a message that still waits to be sent, as to a blocked
-    /// counterparty. Once it can't be sent any more, the record says what the host is told.
+    /// counterparty, or with a receipt of before a restore that the host isn't told of yet. Once
+    /// one can't be sent any more, the record says what the host is told.
     unsent: BTreeSet<[u8; 32]>,
 }
 
@@ -357,6 +358,7 @@ impl Paykit {
             let request = natural_key::request_record(&answer.payee, &answer.request_hash);
             unsent.insert(self.activity_key(&ActivityTarget::payer(request))?);
         }
+        unsent.extend(self.records_with_imported_receipts().await?);
         Ok(Unplaced {
             notes: notes.filter(|kept| !kept.note.placed).collect(),
             unsent,
@@ -448,12 +450,13 @@ mod tests {
         Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
         PaymentReference,
     };
-    use pubky_dispatch_client::app::OpBatch;
+    use pubky_dispatch_client::app::{LocalWrite, OpBatch};
     use pubky_dispatch_client::clock::Clock;
     use pubky_dispatch_core::records::DAY_MS;
 
     use super::*;
     use crate::hold::PayerPass;
+    use crate::protocol::BACKUP_NAME;
     use crate::send_holds::{HeldKind, HeldRecord, QueuedStop};
     use crate::stored::StoredNote;
     use crate::testkit::{object, Dispatches, Party};
@@ -668,6 +671,26 @@ mod tests {
             shop.local_put(&at, &unsent).await.unwrap();
             assert_eq!(finished(&mut shop).await.len(), ready);
         }
+    }
+
+    /// A credited record stays while the host isn't told that its receipt, sent before a restore,
+    /// may not have been delivered: the app finds the receipt in the record.
+    #[tokio::test]
+    async fn test_history_record_waits_for_its_restored_receipt() {
+        let (_w, mut shop, _wallet, _request) = a_month_after().await;
+        let past = past_records(&mut shop, ActivitySide::Payee).await;
+        let receipt = past[0].record.receipt.as_ref().unwrap();
+        let (record, id) = (past[0].held.key, &receipt.message().msg_id);
+        let marker = key::receipt_batch(&record, &receipt.hash(), id, true);
+        let kept = [LocalWrite::Put {
+            key: marker.clone().into_bytes(),
+            value: vec![7; 16],
+        }];
+        let app = shop.app_mut();
+        app.protocol_commit(BACKUP_NAME, &kept).await.unwrap();
+        assert!(finished(&mut shop).await.is_empty());
+        shop.local_delete(&marker).await.unwrap();
+        assert_eq!(finished(&mut shop).await.len(), 1);
     }
 
     /// Nothing moves while the app hasn't listed all of its records, and nothing of the payer's

@@ -4,6 +4,7 @@
 
 mod payer;
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use paykit_lib::bodies::RequestDestination;
@@ -15,6 +16,7 @@ use paykit_lib::records::{
     ActivityRecord, ActivitySide, OccurrenceKind, SettlementMark, MAX_SETTLEMENT_MARKS,
 };
 use paykit_lib::{PaymentEndpointPayload, PaymentReference, SettlementId};
+use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
     HistoryWork, PayOptions, PayOutcome, Paykit, PaykitConfig, ReceiptDetails, RequestDraft,
     RequestRef, UnrequestedPayment,
@@ -32,6 +34,7 @@ use pubky_dispatch_core::records::DAY_MS;
 use serde_json::Value;
 
 use super::format::Side;
+use super::losses::{comes_after_the_loss, follows_with_its_upload_refused, joins, paying};
 use super::mover::{json, Mover, MOVES_AFTER_MS};
 use super::payee::{credits, credits_no_more};
 use super::payer::restored;
@@ -39,9 +42,10 @@ use super::{day_0, idle, read, works};
 use crate::common::{
     btc, draft, endpoint, list_version, request_from, store, FinishRestore, World,
 };
-use crate::credit_once::{payee_target, selling};
+use crate::credit_once::{paid_request, payee_target, selling};
 use crate::divergent::{confirm_refused, edit_held, set_divergent};
 use crate::period_payments::monthly;
+use crate::provider_loss::{declare_loss, follow_loss};
 
 /// More requests than one file holds, each as long as [`long`] makes it.
 const FULL: usize = 30;
@@ -482,7 +486,7 @@ async fn all_credited(w: &World, shop: &mut Paykit, wallet: &mut Paykit) -> Vec<
         let receipt = credits(shop, &record).await;
         let held = shop.app().shared_record(&record).await.unwrap().unwrap();
         let value = held.content.value().unwrap();
-        let activity = ActivityRecord::read(value, &w.bob_id(), ActivitySide::Payee).unwrap();
+        let activity = ActivityRecord::read(value, &shop.identity(), ActivitySide::Payee).unwrap();
         records.push(Credited {
             record,
             value: json(value),
@@ -677,6 +681,65 @@ async fn test_history_payment_waits_for_its_mark_at_the_dispatch() {
         assert!(live_each(w.bob.dispatch(), &others).contains(&false));
         assert!(live(w.bob.dispatch(), &record), "{elsewhere}");
     }
+}
+
+/// Alice's Dispatch was lost, and her till brought her payments to the new one, but not the buckets
+/// with their marks. The shop still holds a copy of each bucket, and yet its payments stay. They
+/// move once another own app brought the buckets back, and an app that joins then finds the marks
+/// there: it credits neither a payment that moved nor another one paid in the same settlement.
+#[tokio::test]
+async fn test_history_loss_payment_waits_until_its_mark_is_back() {
+    const SETTLEMENT: [u8; 32] = [0x51; 32];
+    let w = World::new();
+    let mut shop = w.join(&w.alice, "shop", selling()).await;
+    let mut till = w.join(&w.alice, "till", selling()).await;
+    let mut phone = w.join(&w.alice, "phone", selling()).await;
+    let mut wallet = w.join(&w.bob, "wallet", paying()).await;
+    wallet.app_mut().invite(&w.alice_id()).await.unwrap();
+    w.rail.next(Behaviour::InSettlement(SETTLEMENT));
+    let records = all_credited(&w, &mut shop, &mut wallet).await;
+    read(&mut till).await;
+    read(&mut phone).await;
+    let mut buckets = BTreeSet::new();
+    for one in &records {
+        let payment = activity_at(&shop, &one.record).await;
+        let bucket = bucket_of(&shop, payment.settlement.as_ref().unwrap().id().unwrap());
+        buckets.insert(shop.app().record_key(&bucket).unwrap());
+    }
+
+    let next = declare_loss(&w);
+    follow_loss(&mut till).await;
+    for bucket in &buckets {
+        next.drop_record(bucket).unwrap();
+    }
+    follows_with_its_upload_refused(&next, &mut shop).await;
+    w.clock.advance_ms(MOVES_AFTER_MS + DAY_MS);
+    idle(&w, &mut shop).await;
+    for bucket in &buckets {
+        let copy = shop.app().shared_record(bucket).await.unwrap().unwrap();
+        assert!(copy.content.value().is_some() && !live(&next, bucket));
+    }
+    assert!(records.iter().all(|one| live(&next, &one.record)));
+
+    follow_loss(&mut phone).await;
+    assert!(buckets.iter().all(|bucket| live(&next, bucket)));
+    idle(&w, &mut phone).await;
+    assert!(!live(&next, &records[0].record));
+
+    let mut later = joins(&w, &next, "later", selling()).await;
+    let first = &records[0];
+    comes_after_the_loss(&w, &next, "wallet", &mut later, &first.proof).await;
+    credits_no_more(&mut later, &first.record, &first.receipt).await;
+    let (_, again) = paid_request(
+        &w,
+        &mut later,
+        &mut wallet,
+        "btc-lightning-bolt11",
+        SETTLEMENT,
+    )
+    .await;
+    let credit = later.confirm_payment(&again).await;
+    assert!(matches!(credit, Ok(None)), "{credit:?}");
 }
 
 /// Bob's till on a store that a test can change.
