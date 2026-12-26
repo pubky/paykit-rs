@@ -62,9 +62,14 @@ impl Watched {
 
 #[async_trait::async_trait]
 impl WalletHomeserver for Watched {
-    async fn get(&self, id: Vec<u8>, path: String) -> Result<Option<Vec<u8>>, HomeserverError> {
+    async fn get(
+        &self,
+        id: Vec<u8>,
+        path: String,
+        limit_ms: u64,
+    ) -> Result<Option<Vec<u8>>, HomeserverError> {
         self.passes(&path).await;
-        self.files.get(id, path).await
+        self.files.get(id, path, limit_ms).await
     }
     async fn put(&self, id: Vec<u8>, path: String, bytes: Vec<u8>) -> Result<(), HomeserverError> {
         self.files.put(id, path, bytes).await

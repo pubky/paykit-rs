@@ -70,7 +70,8 @@ impl Sends {
 impl Paykit {
     /// The contacts whose servers are to be asked for something now: those a call left a
     /// message to send to, and those whose own message waits for their newest `identity.json`.
-    /// It reads no store.
+    /// After a [`Paykit::receive`] both can be due: messages that waited because a contact's
+    /// Dispatch asked for it (`429 rate_limited`) go on then. It reads no store.
     ///
     /// The host calls it after every call on the wallet, [`Paykit::flush`] and
     /// [`Paykit::receive`] included, also one that failed, and takes up each contact it lists

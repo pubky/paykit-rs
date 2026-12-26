@@ -4162,12 +4162,12 @@ impl Paykit {
             GatheredEligibility::Limit(err) | GatheredEligibility::Error(err) => Err(err),
             GatheredEligibility::Unusable(why) => {
                 let err = Refusal::UnsupportedEndpoint(why.into()).into();
-                self.finish_no_private_list(payee, app, options, lists, Some(err))
+                self.finish_no_private_list(payee, app, options, lists, Some(err), pricing.by)
                     .await
                     .map(|_| ())
             }
             GatheredEligibility::NonePayable => self
-                .finish_no_private_list(payee, app, options, lists, None)
+                .finish_no_private_list(payee, app, options, lists, None, pricing.by)
                 .await
                 .map(|_| ()),
         }
@@ -4619,7 +4619,7 @@ impl Paykit {
         if let Some(msg_id) = entry.proof_msg_id.clone() {
             // The outcome is written and the proof queued with it: the payment is reported
             // `Paid`, and a delivery failure, a stop included, is the outbox's to meet again.
-            let _ = self.send_message(&msg_id).await;
+            let _ = self.send_message(&msg_id, Initiator::User).await;
         }
         Ok(PayOutcome::Paid {
             attempt_id: *attempt_id,
@@ -6346,7 +6346,7 @@ impl Paykit {
             gathered: Vec::new(),
             ..lists
         };
-        self.finish_no_private_list(payee, app, options, lists, unusable_by_terms)
+        self.finish_no_private_list(payee, app, options, lists, unusable_by_terms, pricing.by)
             .await
     }
 
@@ -6946,6 +6946,7 @@ impl Paykit {
         options: &PayOptions,
         lists: GatheredLists,
         unusable_by_terms: Option<PaykitError>,
+        by: Initiator,
     ) -> Result<Found> {
         let GatheredLists {
             held,
@@ -6990,6 +6991,7 @@ impl Paykit {
                     &[],
                     &paused_apps,
                     options.previewing,
+                    by,
                 )
                 .await?;
             }
@@ -7041,6 +7043,7 @@ impl Paykit {
                 &others,
                 &paused_apps,
                 options.previewing,
+                by,
             )
             .await?;
         // A list expired only by the service's time tells the user of the device clock, also
@@ -7454,6 +7457,7 @@ impl Paykit {
         others: &[[u8; 16]],
         paused: &[[u8; 16]],
         previewing: bool,
+        by: Initiator,
     ) -> Result<Option<Refusal>> {
         let held_of = |app: [u8; 16]| installed.iter().find(|(a, _)| *a == app).map(|(_, v)| *v);
         let asks: Vec<(Option<[u8; 16]>, Option<ListVersion>)> = match app {
@@ -7537,7 +7541,7 @@ impl Paykit {
                 .await?;
             // Queued, the request goes at the next flush if this one fails: the refusal still
             // tells the user the app waits for the payee.
-            if let Err(error) = self.send_message(&msg_id).await {
+            if let Err(error) = self.send_message(&msg_id, by).await {
                 unless_stop(error)?;
             }
         }
@@ -8188,13 +8192,15 @@ impl Paykit {
                 CommitOutcome::Pending => Ok(PayOutcome::Pending { attempt_id }),
                 CommitOutcome::Refused(why) => {
                     self.end_wait_unfunded(&mut entry).await?;
-                    self.report(&mut entry).await.map(|outcome| match outcome {
-                        PayOutcome::Failed { attempt_id, .. } => PayOutcome::Failed {
-                            attempt_id,
-                            reason: why,
-                        },
-                        other => other,
-                    })
+                    self.report(&mut entry, by)
+                        .await
+                        .map(|outcome| match outcome {
+                            PayOutcome::Failed { attempt_id, .. } => PayOutcome::Failed {
+                                attempt_id,
+                                reason: why,
+                            },
+                            other => other,
+                        })
                 }
                 // The agreement came: the wait ends with a handoff on a view renewed after it,
                 // whatever the view taken at the attempt showed.
@@ -8465,16 +8471,19 @@ impl Paykit {
             return Ok(answer);
         }
         entry.end_unfunded();
+        let by = entry.started_by();
         match self.attempt_state(&entry).await? {
             Some((step, Outcome::Open | Outcome::Unknown)) => {
                 entry.step = Some(step);
                 self.end_wait_unfunded(&mut entry).await?;
-                self.report(&mut entry).await.map(|outcome| match outcome {
-                    PayOutcome::Failed { attempt_id, .. } => {
-                        PayOutcome::Failed { attempt_id, reason }
-                    }
-                    other => other,
-                })
+                self.report(&mut entry, by)
+                    .await
+                    .map(|outcome| match outcome {
+                        PayOutcome::Failed { attempt_id, .. } => {
+                            PayOutcome::Failed { attempt_id, reason }
+                        }
+                        other => other,
+                    })
             }
             Some((_, outcome)) => {
                 entry.clear_staged_commit();
@@ -8792,7 +8801,7 @@ impl Paykit {
         self.save(entry).await?;
         if let Some(msg_id) = entry.acceptance_msg_id.clone() {
             // Not awaited for paying: a delivery failure leaves it queued.
-            if let Err(error) = self.send_message(&msg_id).await {
+            if let Err(error) = self.send_message(&msg_id, Initiator::Automatic).await {
                 unless_stop(error)?;
             }
         }
@@ -9073,7 +9082,8 @@ impl Paykit {
                 };
         }
         let outcome = self.rail.pay(payment).await;
-        let told = on_heap(|| self.take_call_answer(&mut entry, kind, outcome, acceptance)).await;
+        let told =
+            on_heap(|| self.take_call_answer(&mut entry, by, kind, outcome, acceptance)).await;
         match kind {
             Handoff::First { .. } => self.told_after_the_call(&entry, told).await,
             // A resume's repeat: a wallet-wide stop ends the resume, which returns it.
@@ -9127,10 +9137,12 @@ impl Paykit {
     }
 
     /// What the payment method answered to the call [`Paykit::handoff`] made for `entry`,
-    /// journaled and reported. `acceptance` is the one signed for this handoff.
+    /// journaled and reported. `by` started this handoff ([`Paykit::report`]), and `acceptance`
+    /// is the one signed for it.
     async fn take_call_answer(
         &mut self,
         entry: &mut JournalEntry,
+        by: Initiator,
         kind: Handoff,
         outcome: std::result::Result<RailOutcome, RailError>,
         acceptance: Option<SignedMessage>,
@@ -9154,13 +9166,13 @@ impl Paykit {
             acceptance
         };
         match outcome {
-            Ok(outcome) => on_heap(|| self.take_outcome(entry, outcome, acceptance)).await,
+            Ok(outcome) => on_heap(|| self.take_outcome(entry, by, outcome, acceptance)).await,
             // A refusal is authoritative: nothing was and nothing will be submitted, so a
             // first handoff is definitively not paid, written `failed`, and may be replaced
             // (Paykit spec 7.2). A repeat's refusal says nothing of the handoff before it,
             // which may have paid: the attempt stays open.
             Err(RailError::Refused(why)) if matches!(kind, Handoff::First { .. }) => {
-                self.report_refused(entry, &why).await
+                self.report_refused(entry, by, &why).await
             }
             // Any other error, once a payment may have been submitted, is nothing yet: the
             // attempt stays open (Paykit spec 7.2).
@@ -9182,10 +9194,11 @@ impl Paykit {
     pub(super) async fn report_refused(
         &mut self,
         entry: &mut JournalEntry,
+        by: Initiator,
         why: &str,
     ) -> Result<PayOutcome> {
         self.learn_refused(entry).await?;
-        self.report(entry).await.map(|outcome| match outcome {
+        self.report(entry, by).await.map(|outcome| match outcome {
             PayOutcome::Failed { attempt_id, .. } => PayOutcome::Failed {
                 attempt_id,
                 reason: format!("the payment method refused the call: {why}"),
@@ -9323,6 +9336,7 @@ impl Paykit {
     async fn take_outcome(
         &mut self,
         entry: &mut JournalEntry,
+        by: Initiator,
         outcome: RailOutcome,
         acceptance: Option<SignedMessage>,
     ) -> Result<PayOutcome> {
@@ -9350,7 +9364,7 @@ impl Paykit {
                 return Ok(PayOutcome::Pending { attempt_id });
             }
         }
-        self.report(entry).await
+        self.report(entry, by).await
     }
 
     /// Steps 3 and 4: the outcome, the activity record and the proof, in one batch, then
@@ -9358,8 +9372,15 @@ impl Paykit {
     /// [`PayOutcome::PaidOutcomeUnwritten`], never as the payment's error (Paykit spec 7.2),
     /// unless it stops the wallet, which a payment call tells as
     /// [`PayOutcome::PaidUnreported`] ([`Paykit::told_after_the_call`]).
-    pub(crate) async fn report(&mut self, entry: &mut JournalEntry) -> Result<PayOutcome> {
-        on_heap(|| self.report_as(entry, false)).await
+    ///
+    /// `by` started the call that reports, not the payment: a resume or a reconciliation that
+    /// finds a payment of the user made sends its proof by itself.
+    pub(crate) async fn report(
+        &mut self,
+        entry: &mut JournalEntry,
+        by: Initiator,
+    ) -> Result<PayOutcome> {
+        on_heap(|| self.report_as(entry, by, false)).await
     }
 
     /// [`Paykit::report`] for a resume: a failure of the Dispatch client to write a payment made
@@ -9367,10 +9388,15 @@ impl Paykit {
     /// [`PayOutcome::PaidOutcomeUnwritten`] and decides whether the failure is left for the
     /// next resume or returned to the host ([`left_for_next_resume`]).
     async fn resume_report(&mut self, entry: &mut JournalEntry) -> Result<PayOutcome> {
-        on_heap(|| self.report_as(entry, true)).await
+        on_heap(|| self.report_as(entry, Initiator::Automatic, true)).await
     }
 
-    async fn report_as(&mut self, entry: &mut JournalEntry, strict: bool) -> Result<PayOutcome> {
+    async fn report_as(
+        &mut self,
+        entry: &mut JournalEntry,
+        by: Initiator,
+        strict: bool,
+    ) -> Result<PayOutcome> {
         let attempt_id = entry.attempt()?;
         let paid = entry.rail_proof.is_some();
         if entry.offline.is_some() {
@@ -9449,7 +9475,7 @@ impl Paykit {
             // After the payment and its outcome's batch, which finished the entry: the payment
             // is reported `Paid`, as nothing later reports a finished entry, and a delivery
             // failure, a stop included, leaves the proof queued for the outbox to meet again.
-            let _ = self.send_message(&msg_id).await;
+            let _ = self.send_message(&msg_id, by).await;
         }
         Ok(PayOutcome::Paid {
             attempt_id,
@@ -11515,7 +11541,7 @@ impl Paykit {
             if self.resume_lookups.learned_paid(&attempt_id) {
                 if entry.stage == Stage::RailPaid && asked.insert(attempt_id) {
                     worked = true;
-                    out.push(self.report(&mut entry).await?);
+                    out.push(self.report(&mut entry, Initiator::Automatic).await?);
                 }
                 continue;
             }
@@ -11590,7 +11616,7 @@ impl Paykit {
                     // Where neither says it, the claim the outcome reads tells whether the
                     // attempt was written `failed` ([`Paykit::write_outcome`]).
                     self.learn_paid(&mut entry, proof, paid_at_ms).await?;
-                    out.push(self.report(&mut entry).await?);
+                    out.push(self.report(&mut entry, Initiator::Automatic).await?);
                 }
                 // Asking continues after a pending, failed or empty answer while the history
                 // window is open (Paykit spec 7.2, "What a payment method declares"); leaving
@@ -11639,12 +11665,17 @@ impl Paykit {
                 RailOutcome::Failed
             }
             // As the same answer to the call itself is recorded.
-            Verdict::Refused(why) => return self.report_refused(&mut entry, &why).await.map(Some),
+            Verdict::Refused(why) => {
+                let reported = self.report_refused(&mut entry, Initiator::Automatic, &why);
+                return reported.await.map(Some);
+            }
             // No second execution of a payment that may have been made (Paykit spec 7.2).
             Verdict::Doubt => return self.end_repeat_or_wait(entry, &declaration, false).await,
             Verdict::NoWord => return self.end_repeat_or_wait(entry, &declaration, true).await,
         };
-        self.take_outcome(&mut entry, outcome, None).await.map(Some)
+        self.take_outcome(&mut entry, Initiator::Automatic, outcome, None)
+            .await
+            .map(Some)
     }
 
     /// An attempt the method's word doesn't resolve ([`Verdict::Doubt`], [`Verdict::NoWord`]).

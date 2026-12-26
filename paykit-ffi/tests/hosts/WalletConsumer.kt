@@ -112,7 +112,7 @@ internal val testEndpoints = listOf(EndpointSupport("btc-lightning-bolt11", 8u, 
 
 internal open class ReceiptReader : WalletHomeserver, PaymentMethod {
     var transfers = 0
-    override suspend fun get(identity: ByteArray, path: String): ByteArray? = null
+    override suspend fun get(identity: ByteArray, path: String, limitMs: ULong): ByteArray? = null
     override suspend fun put(identity: ByteArray, path: String, bytes: ByteArray) = error("unexpected public write")
     override suspend fun delete(identity: ByteArray, path: String) = error("unexpected public delete")
     override suspend fun list(identity: ByteArray, folder: String): List<String> = emptyList()

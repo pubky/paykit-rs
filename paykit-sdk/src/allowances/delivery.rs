@@ -497,6 +497,7 @@ mod tests {
             may_be_deleted: false,
             flagged: false,
             divergent: false,
+            deleted_as_held: false,
             different_write_at_held_version: false,
         }
     }

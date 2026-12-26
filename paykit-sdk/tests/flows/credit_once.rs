@@ -688,6 +688,10 @@ impl EarlierAnswer {
 }
 
 impl Transport for EarlierAnswer {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         Box::pin(async move {
             let path = self.path.lock().unwrap().clone();

@@ -127,6 +127,10 @@ impl SilentInbox {
 }
 
 impl Transport for SilentInbox {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         if request.path_and_query.contains("/inbox?") {
             self.asked.store(true, Ordering::SeqCst);

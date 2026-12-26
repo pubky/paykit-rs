@@ -244,6 +244,7 @@ impl HomeserverReader for SlowPayee {
         &self,
         identity: [u8; 32],
         path: String,
+        limit_ms: Option<u64>,
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
         use std::sync::atomic::Ordering::SeqCst;
         if identity == self.bob && path == IDENTITY_PATH {
@@ -257,7 +258,7 @@ impl HomeserverReader for SlowPayee {
         if identity == self.alice && self.down.load(SeqCst) {
             return Box::pin(async { Err(TransportError::Connect("down".into())) });
         }
-        self.inner.get(identity, path)
+        self.inner.get(identity, path, limit_ms)
     }
 }
 

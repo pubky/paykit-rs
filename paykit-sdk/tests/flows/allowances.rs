@@ -10,7 +10,7 @@ use paykit_sdk::{
 };
 use pubky_dispatch_client::app::{
     AppError, AppEvent, LocalWrite, OpBatch, OutgoingMessage, RecordApplication,
-    Refusal as ClientRefusal,
+    Refusal as ClientRefusal, ReplyGrantOnRelease,
 };
 use pubky_dispatch_client::clock::Clock;
 use serde_json::{json, Value};
@@ -217,6 +217,25 @@ pub(crate) async fn proposed(
     let views = wallet.allowances().await.unwrap();
     assert_eq!(views.len(), 1);
     (sent.record, views[0].record)
+}
+
+/// A new proposal goes by every pending one (Paykit spec 8.3.1). After a provider loss the
+/// kept list is of the lost generation, and the one call that sends a proposal has the
+/// current one listed itself.
+#[tokio::test]
+async fn test_allowance_proposal_after_a_provider_loss_needs_one_call() {
+    let w = World::new();
+    let mut wallet = paying_wallet(&w).await;
+    let _shop = shop(&w).await;
+    wallet.receive(None).await.unwrap();
+    crate::provider_loss::declare_loss(&w);
+    wallet.app_mut().refresh_identity().await.unwrap();
+    wallet.receive(None).await.unwrap();
+    wallet.finish_restore().await.unwrap();
+    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+    propose_in_role(&mut wallet, w.bob_id(), AllowanceRole::Allower)
+        .await
+        .unwrap();
 }
 
 /// Sign an acceptance of the proposal at `record` and put it in the record for tests
@@ -1355,7 +1374,7 @@ async fn test_allowances_acceptance_in_the_outbox_never_delivered() {
     let acceptance = Box::pin(own_acceptance_recorded(&mut wallet, &mine)).await;
     let msg_id = wallet
         .app_mut()
-        .queue_stored(acceptance.plaintext())
+        .queue_stored(acceptance.plaintext(), ReplyGrantOnRelease::IfOwed)
         .await
         .unwrap();
     wallet.flush().await.unwrap();
@@ -12227,7 +12246,7 @@ async fn place_competing_proposal(change: PendingChange) {
     Box::pin(records_proposal(&mut shop, &other, &id)).await;
     let msg_id = shop
         .app_mut()
-        .queue_stored(other.plaintext())
+        .queue_stored(other.plaintext(), ReplyGrantOnRelease::IfOwed)
         .await
         .unwrap();
     assert_eq!(msg_id, other.message().msg_id);
@@ -12383,10 +12402,17 @@ async fn test_pending_proposal_conflict_restore_preserves_the_first_proposal_and
     Box::pin(read_listed_records(&mut wallet)).await;
     // Each original is recorded on its own account before either app reads the other's.
     Box::pin(records_proposal(&mut shop, &p2, &id)).await;
-    let original_id = wallet.app_mut().queue_stored(p.plaintext()).await.unwrap();
+    let original_id = wallet
+        .app_mut()
+        .queue_stored(p.plaintext(), ReplyGrantOnRelease::IfOwed)
+        .await
+        .unwrap();
     wallet.flush().await.unwrap();
     let before = wallet.backup().await.unwrap();
-    shop.app_mut().queue_stored(p2.plaintext()).await.unwrap();
+    shop.app_mut()
+        .queue_stored(p2.plaintext(), ReplyGrantOnRelease::IfOwed)
+        .await
+        .unwrap();
     shop.flush().await.unwrap();
     let received = shop.receive(None).await.unwrap();
     assert!(received
@@ -13246,11 +13272,7 @@ async fn queued_allowance_after_renewal(
     assert_eq!(payer.app().cert().hash(), narrower.hash());
     payer
         .app_mut()
-        .release_message(
-            "paykit",
-            &msg_id,
-            pubky_dispatch_client::app::ReplyGrantOnRelease::IfOwed,
-        )
+        .release_message("paykit", &msg_id, ReplyGrantOnRelease::IfOwed)
         .await
         .unwrap();
     let retried = payer.app_mut().flush_message(&msg_id).await.unwrap();
@@ -14314,7 +14336,11 @@ async fn held_pending_replies(by: PendingReplyCase) {
     let selected = wallet.app().shared_record(&key).await.unwrap().unwrap();
     assert_eq!(selected.content.value(), Some(original.as_slice()));
     // The shop receives the original envelope before either counterparty app responds.
-    let original_id = wallet.app_mut().queue_stored(p.plaintext()).await.unwrap();
+    let original_id = wallet
+        .app_mut()
+        .queue_stored(p.plaintext(), ReplyGrantOnRelease::IfOwed)
+        .await
+        .unwrap();
     assert_eq!(original_id, p.message().msg_id);
     wallet.flush().await.unwrap();
     for recipient in [&mut shop, &mut seller_wallet] {
@@ -14649,7 +14675,7 @@ async fn held_pending_replies(by: PendingReplyCase) {
         Box::pin(records_proposal(&mut shop, &second, &id)).await;
         let msg_id = shop
             .app_mut()
-            .queue_stored(second.plaintext())
+            .queue_stored(second.plaintext(), ReplyGrantOnRelease::IfOwed)
             .await
             .unwrap();
         assert_eq!(msg_id, second.message().msg_id);

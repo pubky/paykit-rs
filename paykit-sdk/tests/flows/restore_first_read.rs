@@ -32,6 +32,10 @@ impl BlocksRefused {
 }
 
 impl pubky_dispatch_client::transport::Transport for BlocksRefused {
+    fn sleep(&self, ms: u64) -> pubky_dispatch_client::transport::BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(
         &self,
         request: pubky_dispatch_client::transport::Request,
@@ -649,6 +653,7 @@ async fn test_restore_first_read_older_identity_holds_the_queued_request() {
         .get(
             w.bob_id(),
             pubky_dispatch_core::records::IDENTITY_PATH.into(),
+            None,
         )
         .await
         .unwrap()
@@ -701,6 +706,7 @@ async fn test_restore_first_read_newer_directory_identity_requires_confirmation(
         .get(
             w.bob_id(),
             pubky_dispatch_core::records::IDENTITY_PATH.into(),
+            None,
         )
         .await
         .unwrap()

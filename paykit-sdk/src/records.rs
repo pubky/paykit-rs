@@ -1231,6 +1231,7 @@ mod list_condition_tests {
             flagged: false,
             not_taken: false,
             may_be_deleted: false,
+            deleted_as_held: false,
             different_write_at_held_version: false,
             divergent: false,
         };
@@ -1615,7 +1616,7 @@ mod own_message_tests {
         );
         let (_, capture) = recovery.split_once("self.capture_loss_deletion(").unwrap();
         let (_, release) = capture.split_once("&[protected]").unwrap();
-        assert!(release.contains("self.app.queue_stored(msg.plaintext())"));
+        assert!(release.contains("queue_stored(msg.plaintext(), ReplyGrantOnRelease::IfOwed)"));
         let withdrawal = body(
             text("allowances/original/withdrawal.rs"),
             "withdraw_rejected_proposal<'a>",

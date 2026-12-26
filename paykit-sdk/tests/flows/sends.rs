@@ -6,20 +6,24 @@ use crate::cancelled_request::uninviting_wallet;
 use crate::common::{
     draft, over_hold, request_from, store, World, ALICE_ORIGIN, BOB_ORIGIN, HOUR_MS,
 };
+use crate::period_payments::monthly;
 use crate::publishing::{contacts_shop, lists_signed_to, offered, pays, queued, version};
+use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
-    AppScopes, MessageDelivery, PayOutcome, Paykit, PaykitConfig, PaykitError, PeerWork,
-    RequestRef, ResendSelection, StepAnswer, StepAsk, LISTS_REFRESH_MS,
+    AppScopes, MessageDelivery, PayOutcome, PayeeStatus, Paykit, PaykitConfig, PaykitError,
+    PeerWork, Refusal, RequestDraft, RequestRef, RequestStatus, ResendSelection, StepAnswer,
+    StepAsk, LISTS_REFRESH_MS,
 };
 use pubky_dispatch_client::app::{
-    AppError, AppEvent, Delivery, Refusal as ClientRefusal, DOC_CACHE_MS, UNDELIVERABLE_QUICK_MS,
+    AppError, AppEvent, Delivery, Refusal as ClientRefusal, DOC_CACHE_MS, PEERS_ASKED_AT_ONCE,
+    UNDELIVERABLE_QUICK_MS,
 };
 use pubky_dispatch_client::clock::{Clock, TestClock};
 use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore};
 use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport, TransportError};
 use pubky_dispatch_core::http::ErrorCode;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 
 const MINUTE_MS: u64 = 60_000;
@@ -33,6 +37,14 @@ pub(crate) fn due(app: &Paykit) -> PeerWork {
 /// The first request to the one contact whose servers are to be asked for something.
 pub(crate) async fn asking(app: &mut Paykit) -> (PeerWork, StepAsk) {
     let work = due(app);
+    let ask = app.peer_step(&work, None).await.unwrap().unwrap();
+    (work, ask)
+}
+
+/// The first request to `to`, which is to be asked now.
+async fn asking_of(app: &mut Paykit, to: [u8; 32]) -> (PeerWork, StepAsk) {
+    let work = app.work_due().into_iter().find(|work| work.contact() == to);
+    let work = work.unwrap();
     let ask = app.peer_step(&work, None).await.unwrap().unwrap();
     (work, ask)
 }
@@ -115,6 +127,225 @@ async fn test_sends_contact_that_cannot_be_reached_holds_up_no_other() {
     shop.flush().await.unwrap();
     let next = due(&shop);
     assert!(next.contact() == away && next.unreached());
+}
+
+/// As many contacts are being asked as there are places. What the wallet sends by itself waits for
+/// one, and what the user sends doesn't.
+#[tokio::test]
+async fn test_sends_what_the_user_sends_waits_for_no_place() {
+    let w = World::new();
+    let (mut shop, _wallet) = apart(&w).await;
+    let by_itself = ResendSelection::default()
+        .with_msg_ids(vec![pubky_dispatch_core::message::new_msg_id().unwrap()]);
+    let mut asks = Vec::new();
+    for n in 0..PEERS_ASKED_AT_ONCE {
+        let to = nobody(&w, &format!("away-{n}"));
+        shop.request_resend(to, by_itself.clone()).await.unwrap();
+        asks.push(asking_of(&mut shop, to).await);
+    }
+    let (waits, goes) = (nobody(&w, "waits"), nobody(&w, "goes"));
+    shop.request_resend(waits, by_itself).await.unwrap();
+    queue(&w, &mut shop, goes, "1").await;
+    let due = |shop: &Paykit| -> Vec<[u8; 32]> {
+        let all = shop.work_due().into_iter().map(|work| work.contact());
+        all.filter(|to| [waits, goes].contains(to)).collect()
+    };
+    assert_eq!(due(&shop), [goes]);
+    // Two of the others end, as the one that went at once counts as well.
+    for (work, ask) in asks.drain(..2) {
+        finish(&mut shop, &work, Some(ask.ask().await)).await;
+    }
+    assert_eq!(
+        BTreeSet::from_iter(due(&shop)),
+        BTreeSet::from([waits, goes])
+    );
+}
+
+/// A contact's Dispatch asks for a wait of a minute. Until it is over no flush and no receive has
+/// their message sent, and one the user sends goes all the same. The first receive after it leaves
+/// the waiting one to send, without a flush (Dispatch spec 11).
+#[tokio::test]
+async fn test_sends_that_waited_for_a_rate_limit_go_on_after_a_receive() {
+    let w = World::new();
+    let (mut shop, mut wallet) = apart(&w).await;
+    let to = wallet.identity();
+    w.alice.dispatch().fail_next(Fault::Error {
+        path: "/inbox".into(),
+        code: ErrorCode::RateLimited,
+        current: serde_json::Value::Null,
+    });
+    let waits = queue(&w, &mut shop, to, "1").await;
+    let work = due(&shop);
+    finish(&mut shop, &work, None).await;
+    let left = shop.app().delivery(&waits).await.unwrap();
+    assert!(matches!(left, Some(Delivery::Queued { tries: 1, .. })));
+    shop.flush().await.unwrap();
+    shop.receive(None).await.unwrap();
+    assert!(shop.work_due().is_empty());
+
+    let goes = queue(&w, &mut shop, to, "2").await;
+    let work = due(&shop);
+    finish(&mut shop, &work, None).await;
+    assert_eq!(received(&mut wallet).await, [goes]);
+    assert!(shop.work_due().is_empty());
+
+    w.clock.advance_ms(MINUTE_MS);
+    shop.receive(None).await.unwrap();
+    let work = due(&shop);
+    finish(&mut shop, &work, None).await;
+    assert_eq!(received(&mut wallet).await, [waits]);
+}
+
+/// Bob's Dispatch refuses a message of alice's wallet, asking for a wait of a minute.
+async fn rate_limited(w: &World, wallet: &mut Paykit) {
+    w.bob.dispatch().fail_next(Fault::Error {
+        path: "/inbox".into(),
+        code: ErrorCode::RateLimited,
+        current: serde_json::Value::Null,
+    });
+    let selection = ResendSelection::default()
+        .with_msg_ids(vec![pubky_dispatch_core::message::new_msg_id().unwrap()]);
+    wallet.request_resend(w.bob_id(), selection).await.unwrap();
+    let work = due(wallet);
+    finish(wallet, &work, None).await;
+    assert!(wallet.work_due().is_empty());
+}
+
+/// What the last call left to send isn't tried: its turn ends without a request to bob's inbox.
+async fn waits_untried(w: &World, wallet: &mut Paykit) {
+    assert!(!wallet.messages_to_send().is_empty());
+    let from = w.router.log().len();
+    let work = due(wallet);
+    finish(wallet, &work, None).await;
+    assert_eq!(asked(w, from, "/inbox"), 0);
+    assert!(wallet.work_due().is_empty());
+}
+
+/// Alice's Dispatch refuses the next batch of her wallet for a full limit.
+fn limit_is_full(w: &World) {
+    w.alice.dispatch().fail_next(Fault::Error {
+        path: "/ops".into(),
+        code: ErrorCode::QuotaExceeded,
+        current: serde_json::json!({ "limit": "storage" }),
+    });
+}
+
+/// Alice's wallet, which sends apart and holds a request of bob's shop for one payment.
+async fn asked_to_pay(w: &World) -> (Paykit, Paykit, RequestRef) {
+    asked_for(w, draft("1", w.clock.now_ms())).await
+}
+
+/// The same for the request `asked`.
+async fn asked_for(w: &World, asked: RequestDraft) -> (Paykit, Paykit, RequestRef) {
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), asked).await;
+    wallet.receive(None).await.unwrap();
+    wallet.send_apart(true);
+    (wallet, shop, request)
+}
+
+/// The method reported the user's payment failed, and a resume finds it made after all. The proof
+/// is the wallet's to send: it waits for the payee's rate limit, and goes after it (Dispatch spec
+/// 11).
+#[tokio::test]
+async fn test_sends_proof_a_resume_sends_waits_for_a_rate_limit() {
+    let w = World::new();
+    let (mut wallet, mut shop, request) = asked_to_pay(&w).await;
+    w.rail.next(Behaviour::Fail);
+    let options = over_hold(&wallet, &request).await;
+    let failed = wallet.pay_request(&request, options).await.outcome;
+    let Ok(PayOutcome::Failed { attempt_id, .. }) = failed else {
+        panic!("{failed:?}");
+    };
+    rate_limited(&w, &mut wallet).await;
+
+    w.rail.complete_after_failure(&attempt_id);
+    let resumed = wallet.resume_payments().await.unwrap();
+    assert!(matches!(resumed[..], [PayOutcome::Paid { .. }]));
+    waits_untried(&w, &mut wallet).await;
+
+    w.clock.advance_ms(MINUTE_MS);
+    wallet.receive(None).await.unwrap();
+    let work = due(&wallet);
+    finish(&mut wallet, &work, None).await;
+    shop.receive(None).await.unwrap();
+    let sold = shop.payee_activity().await.unwrap();
+    assert_eq!(sold[0].status, PayeeStatus::ProofReceived);
+}
+
+/// The user's rejection, which a full limit of the own Dispatch refused, is the wallet's to send
+/// once a receive records it: it waits for the payee's rate limit, and goes after it (Dispatch
+/// spec 11).
+#[tokio::test]
+async fn test_sends_answer_a_receive_records_waits_for_a_rate_limit() {
+    let w = World::new();
+    let (mut wallet, mut shop, request) = asked_to_pay(&w).await;
+    rate_limited(&w, &mut wallet).await;
+
+    limit_is_full(&w);
+    let refused = wallet.reject_request(&request, None).await.unwrap_err();
+    assert_eq!(refused.code(), Some(ErrorCode::QuotaExceeded));
+    wallet.receive(None).await.unwrap();
+    let view = wallet.request(&request).await.unwrap();
+    assert_eq!(view.status, RequestStatus::Rejected);
+    waits_untried(&w, &mut wallet).await;
+
+    w.clock.advance_ms(MINUTE_MS);
+    wallet.receive(None).await.unwrap();
+    let work = due(&wallet);
+    finish(&mut wallet, &work, None).await;
+    shop.receive(None).await.unwrap();
+    let sold = shop.payee_activity().await.unwrap();
+    assert_eq!(sold[0].status, PayeeStatus::Rejected);
+}
+
+/// The user's cancellation of a subscription, which a full limit of the own Dispatch refused. Once
+/// there is room a receive records it, and it is the wallet's to send: it waits for the payee's rate
+/// limit, and goes after it. One that another call of the user's records goes at once (Dispatch
+/// spec 11).
+#[tokio::test]
+async fn test_sends_cancellation_recorded_again_goes_by_who_records_it() {
+    for by_the_user in [false, true] {
+        let w = World::new();
+        let (mut wallet, mut shop, request) = asked_for(&w, monthly()).await;
+        wallet.accept_subscription(&request).await.unwrap();
+        let work = due(&wallet);
+        finish(&mut wallet, &work, None).await;
+        rate_limited(&w, &mut wallet).await;
+
+        if by_the_user {
+            // Kept without an answer, and refused as the next call sends it again.
+            w.alice.dispatch().fail_next(Fault::Unanswered {
+                path: "/ops".into(),
+                after: 0,
+            });
+            let kept = wallet.cancel_request(&request, None).await.unwrap_err();
+            assert!(kept.kept_batch().is_some(), "{kept:?}");
+            limit_is_full(&w);
+            let ended = wallet.cancel_request(&request, None).await.unwrap_err();
+            assert_eq!(ended.refusal(), Some(&Refusal::Cancelled), "{ended:?}");
+            let from = w.router.log().len();
+            let work = due(&wallet);
+            finish(&mut wallet, &work, None).await;
+            assert_eq!(asked(&w, from, "/inbox"), 1);
+        } else {
+            limit_is_full(&w);
+            let refused = wallet.cancel_request(&request, None).await.unwrap_err();
+            assert_eq!(refused.code(), Some(ErrorCode::QuotaExceeded));
+            assert!(wallet.messages_to_send().is_empty());
+            wallet.receive(None).await.unwrap();
+            waits_untried(&w, &mut wallet).await;
+
+            w.clock.advance_ms(MINUTE_MS);
+            wallet.receive(None).await.unwrap();
+            let work = due(&wallet);
+            finish(&mut wallet, &work, None).await;
+        }
+        shop.receive(None).await.unwrap();
+        let sold = shop.payee_activity().await.unwrap();
+        assert_eq!(sold[0].status, PayeeStatus::Cancelled, "{by_the_user}");
+    }
 }
 
 #[tokio::test]
@@ -452,6 +683,10 @@ struct SlowInbox {
 }
 
 impl Transport for SlowInbox {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         let slow = request.method == "POST" && request.path_and_query.contains("/inbox");
         Box::pin(async move {
@@ -835,12 +1070,7 @@ async fn test_sends_lists_not_read_after_a_saved_unblock_cost_nothing_for_each_c
 /// Alice's wallet, which sends apart and just paid a request of the shop, whose
 /// `identity.json` it has to read again.
 async fn paid(w: &World) -> (Paykit, Paykit, RequestRef) {
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let draft = draft("1", w.clock.now_ms());
-    let request = request_from(&mut shop, w.alice_id(), draft).await;
-    wallet.receive(None).await.unwrap();
-    wallet.send_apart(true);
+    let (mut wallet, shop, request) = asked_to_pay(w).await;
     let from = w.router.log().len();
     let options = over_hold(&wallet, &request).await;
     let paid = wallet.pay_request(&request, options).await;

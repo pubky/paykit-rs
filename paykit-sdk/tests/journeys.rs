@@ -70,6 +70,10 @@ impl Timer for HostTimer {
 struct ServiceTask(Arc<dyn Transport>);
 
 impl Transport for ServiceTask {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.0.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         let service = self.0.clone();
         Box::pin(async move {

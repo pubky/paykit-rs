@@ -67,6 +67,10 @@ impl CheckoutService {
 }
 
 impl Transport for CheckoutService {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.service.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         if request.method == "POST" && request.url() == PUSH_RELAY_REGISTER {
             let response = self.register_push(&request);
@@ -863,7 +867,7 @@ pub async fn test_callback_answers(
         let identity = vec![5; 32];
         let path = String::from("/pub/example");
         let (host, id, file) = (home.clone(), identity.clone(), path.clone());
-        let call = async move { host.get(id, file).await };
+        let call = async move { host.get(id, file, 2_000).await };
         answers.push(format!(
             "home.get={}",
             served(host_call(until(), call).await)

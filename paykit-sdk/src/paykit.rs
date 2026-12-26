@@ -1829,7 +1829,7 @@ impl Paykit {
         let read = self
             .app
             .homeserver_reader()
-            .get(identity, IDENTITY_PATH.into())
+            .get(identity, IDENTITY_PATH.into(), None)
             .await;
         let published = read
             .ok()
@@ -2297,7 +2297,7 @@ impl Paykit {
         Box::pin(self.mark_lists_behind_if_untold(&report, listing_owed)).await?;
         // A deny change or gap the read told takes effect before the sends that follow it.
         on_heap(|| self.take_learned_lists()).await?;
-        self.feed_reads.page_read |= report.held_cursor.is_some();
+        self.feed_reads.listed |= report.held_cursor.is_some() && !listing_owed;
         // A successful call can stop while keys or a listing wait, before any page.
         // Only a page's verdict under the confirmed current identity opens outgoing work.
         if report.held_cursor.is_some() && self.app.identity_confirmed_at().is_some() {
@@ -2686,7 +2686,9 @@ impl Paykit {
     /// Payment Lists a receive queued. It asks no contact's server: the messages go with the
     /// steps the host makes next ([`Paykit::work_due`]). One that can't be delivered then, as
     /// its recipient can't be reached, stays queued for a later flush, and
-    /// [`Paykit::message_delivery`] says so.
+    /// [`Paykit::message_delivery`] says so. While a recipient's Dispatch asked for a wait
+    /// (`429 rate_limited`), the messages to them stay queued without a try: the first flush or
+    /// [`Paykit::receive`] after it has them sent.
     ///
     /// Call it before the app stops reading, as when it goes to the background: once nothing
     /// is left to send, the cursor move the reads deferred goes too (Dispatch spec 8.2).

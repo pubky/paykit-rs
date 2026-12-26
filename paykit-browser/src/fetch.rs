@@ -337,6 +337,10 @@ impl FetchTransport {
 }
 
 impl Transport for FetchTransport {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        JsTimer.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         let transport = self.clone();
         Box::pin(async move {

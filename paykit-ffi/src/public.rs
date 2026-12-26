@@ -302,7 +302,10 @@ impl NativeWallet {
     /// isn't delivered no other of its kind.
     ///
     /// A message that isn't delivered, as when its recipient can't be reached, is no error: it
-    /// stays queued, and [`NativeWallet::message_delivery`] says so.
+    /// stays queued, and [`NativeWallet::message_delivery`] says so. While a recipient's Dispatch
+    /// asked for a wait (`429 rate_limited`), the messages to them stay queued without a try: the
+    /// first flush or [`NativeWallet::receive`] after it sends them, a swap request only a flush,
+    /// which checks its grant first.
     ///
     /// The wallet asks the recipients' servers, which takes long for one that doesn't answer.
     /// No other call and no message to another recipient waits for that. Only this call does:

@@ -548,6 +548,10 @@ mod native {
     }
 
     impl Transport for LoopbackListener {
+        fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+            self.inner.sleep(ms)
+        }
+
         fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
             match self.redirect(request) {
                 Ok(request) => self.inner.send(request),
@@ -576,7 +580,7 @@ mod native {
 
     impl Homeserver for OwnHomeserver {
         fn get(&self, path: &str) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
-            HomeserverReader::get(&*self.files, self.identity, path.to_owned())
+            HomeserverReader::get(&*self.files, self.identity, path.to_owned(), None)
         }
 
         fn put(&self, path: &str, bytes: Vec<u8>) -> BoxFuture<'_, Result<(), TransportError>> {

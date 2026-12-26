@@ -16,6 +16,7 @@ use crate::{
 use paykit_sdk::{AppScopes, PayOutcome, Paykit, RequestRef, LISTS_REFRESH_MS};
 use pubky_dispatch_client::{
     app::{AppConfig, AppEvent, HomeserverReader, DOC_CACHE_MS, PEERS_ASKED_AT_ONCE},
+    clock::{Clock, TestClock},
     transport::{BoxFuture, TransportError},
 };
 use pubky_dispatch_core::{enc::pubky_id, records::DAY_MS};
@@ -51,9 +52,11 @@ mod waiting;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
-/// Homeservers of which those of `silent` answer nothing until the test lets them.
+/// Homeservers of which those of `silent` answer nothing until the test lets them, or the read is
+/// over its limit.
 struct Homes {
     inner: Arc<dyn HomeserverReader>,
+    clock: Arc<TestClock>,
     silent: Mutex<Vec<[u8; 32]>>,
     /// Whether the host's reads of the silent ones panic.
     panics: AtomicBool,
@@ -81,6 +84,7 @@ impl HomeserverReader for Homes {
         &self,
         identity: [u8; 32],
         path: String,
+        limit_ms: Option<u64>,
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
         if current_app().is_some() {
             self.asked_in_turns.lock().unwrap().push(identity);
@@ -91,16 +95,27 @@ impl HomeserverReader for Homes {
                 let _waiting = Waiting(&self.waiting);
                 self.asked.lock().unwrap().push(identity);
                 assert!(!self.panics.load(Ordering::SeqCst), "the host panics");
-                if let Ok(permit) = self.gate.acquire().await {
-                    permit.forget();
+                tokio::select! {
+                    permit = self.gate.acquire() => if let Ok(permit) = permit {
+                        permit.forget();
+                    },
+                    () = self.passed(limit_ms) => return Err(TransportError::Timeout),
                 }
             }
-            self.inner.get(identity, path).await
+            self.inner.get(identity, path, limit_ms).await
         })
     }
 }
 
 impl Homes {
+    /// Wait until `limit_ms` passed, without one for good.
+    async fn passed(&self, limit_ms: Option<u64>) {
+        let ends_ms = limit_ms.map_or(u64::MAX, |limit_ms| self.clock.now_ms() + limit_ms);
+        while self.clock.now_ms() < ends_ms {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
     /// The Homeserver of `identity` answers nothing from now on, and the wallet has to read it
     /// again.
     fn silence(&self, world: &World, identity: [u8; 32]) {
@@ -213,6 +228,7 @@ async fn opened_with(
     let mut host = Arc::into_inner(configured_host(world, root, account, None)).unwrap();
     let homes = Arc::new(Homes {
         inner: host.home.clone(),
+        clock: world.clock().clone(),
         silent: Mutex::new(vec![silent]),
         panics: AtomicBool::new(false),
         asked: Mutex::default(),
@@ -955,48 +971,52 @@ fn test_lookups_flush_tries_every_message_once() {
     run(Backend::Service, flush_tries_every_message_once);
 }
 
-/// Of the contacts that couldn't be reached, 32 are looked up at once, and none of them takes
-/// the place of another contact. One that a call sends a message to needs no place.
-async fn unreached_contacts_have_places_of_their_own(world: &World) -> TestResult {
+/// Contacts that couldn't be reached are asked at every place that is free, and give half of them
+/// back after a first turn: the list for another contact goes then, though nobody answered. What
+/// the user sends waits for no place.
+async fn unreached_contacts_give_places_back(world: &World) -> TestResult {
+    const PLACES: usize = PEERS_ASKED_AT_ONCE;
+    /// How long a first turn is.
+    const TURN_MS: u64 = 2_000;
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
     let (wallet, homes, host, _) = Box::pin(opened(world, root.path(), account)).await?;
     let (peer, mut payer) = Box::pin(contact(world, &host, &wallet)).await?;
-    let away = silent_contacts(world, &homes, 34)?;
+    let away = silent_contacts(world, &homes, PLACES + 2)?;
     for to in &away {
         soon(wallet.publish_list_to((*to).into(), list("lno1away"))).await?;
     }
-    homes.gate.add_permits(34);
+    homes.gate.add_permits(PLACES + 2);
     soon(wallet.flush()).await?;
     homes.asked.lock().unwrap().clear();
     world.advance_ms(DOC_CACHE_MS);
 
     let flushing = flush(&wallet);
-    homes.asked(32).await;
-    soon(wallet.publish_list_to(peer.into(), list("lno1new"))).await?;
-    let also = flush(&wallet);
-    received(&mut payer, "paykit.private_payment_list", 1).await?;
-    homes.asked(32).await;
+    homes.asked(PLACES).await;
     let waits = {
         let asked = homes.asked.lock().unwrap();
         *away.iter().find(|to| !asked.contains(to)).unwrap()
     };
-    soon(ask(&wallet, waits, "sent alone")).await??;
-    homes.asked(33).await;
+    soon(ask(&wallet, waits, "sent at once")).await??;
+    homes.asked(PLACES + 1).await;
+    soon(wallet.publish_list_to(peer.into(), list("lno1new"))).await?;
+    let also = flush(&wallet);
+    world.advance_ms(TURN_MS);
+    received(&mut payer, "paykit.private_payment_list", 1).await?;
+    assert!(!flushing.is_finished() && !also.is_finished());
+
     homes.gate.close();
     soon(flushing).await??;
     soon(also).await??;
-    homes.asked(34).await;
+    let asked = BTreeSet::from_iter(homes.asked.lock().unwrap().iter().copied());
+    assert_eq!(asked, BTreeSet::from_iter(away));
     wallet.shutdown().await?;
     Ok(())
 }
 
 #[test]
-fn test_lookups_of_unreached_contacts_have_places_of_their_own() {
-    run(
-        Backend::Scripted,
-        unreached_contacts_have_places_of_their_own,
-    );
+fn test_lookups_of_unreached_contacts_give_places_back() {
+    run(Backend::Scripted, unreached_contacts_give_places_back);
 }
 
 /// Lookups that fail at once, or panic in the host, end: each flush makes one for each contact,

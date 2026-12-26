@@ -526,9 +526,10 @@ async fn test_certificate_renewal_paykit_refuses_leaves_a_shop_taking_proofs() {
     assert_eq!(renewals_refused(&mut shop).await, [refused.issued_at()]);
 }
 
-/// No more senders are looked up at once than the client allows. Once the first of them is, the
-/// next has its place, also when a message to that first one stays, its kind sent no more under
-/// the renewed certificate.
+/// No more contacts are asked at once than the client allows, for senders to look up and messages
+/// to send together. Once the first sender is looked up, the next has its place, and one more has
+/// that of a message to that first one, which stays, its kind sent no more under the renewed
+/// certificate.
 #[tokio::test]
 async fn test_certificate_without_a_kinds_scope_looks_up_the_sender_past_the_places() {
     let w = World::new();
@@ -562,7 +563,7 @@ async fn test_certificate_without_a_kinds_scope_looks_up_the_sender_past_the_pla
 
     let (looked_up, sent): (Vec<_>, Vec<_>) =
         wallet.work_due().into_iter().partition(PeerWork::looks_up);
-    assert_eq!(looked_up.len(), places);
+    assert_eq!(looked_up.len(), places - 1);
     assert!(sent.len() == 1 && sent[0].contact() == bob);
     finish(&mut wallet, &sent[0], None).await;
     let delivery = wallet.message_delivery(&unsent).await.unwrap();
@@ -571,7 +572,11 @@ async fn test_certificate_without_a_kinds_scope_looks_up_the_sender_past_the_pla
     finish(&mut wallet, bobs.unwrap(), None).await;
     let mut next = wallet.work_due();
     next.retain(|work| !looked_up.contains(work));
-    assert!(next.len() == 1 && next[0].looks_up(), "{next:?}");
+    // At the place of the message, which is left too, and at that of the first sender.
+    assert!(
+        next.len() == 2 && next.iter().all(PeerWork::looks_up),
+        "{next:?}"
+    );
 }
 
 #[tokio::test]
@@ -2391,6 +2396,10 @@ struct BeforeFirstFeed {
 }
 
 impl pubky_dispatch_client::transport::Transport for BeforeFirstFeed {
+    fn sleep(&self, ms: u64) -> pubky_dispatch_client::transport::BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(
         &self,
         request: pubky_dispatch_client::transport::Request,
@@ -2447,7 +2456,7 @@ async fn test_certificate_join_lists_again_under_a_certificate_the_read_took() {
 async fn test_certificate_join_lists_again_at_a_service_the_read_followed() {
     // The client finishes its first listing, and the first page of the same read shows that
     // the service was lost: the read goes on at the new one, and nothing listed before it is
-    // taken as Paykit's first listing.
+    // taken as Paykit's first listing. The one the client owes for the loss is.
     use crate::provider_loss::declare_loss;
     use pubky_dispatch_client::testing::DISPATCH_ORIGIN;
     let w = Arc::new(World::new());
@@ -2464,7 +2473,7 @@ async fn test_certificate_join_lists_again_at_a_service_the_read_followed() {
     let before = w.router.log().len();
     wallet.receive(None).await.unwrap();
     assert!(wallet.app().cursor().generation > generation);
-    assert!(!wallet.app().listing_owed().await.unwrap());
+    assert!(wallet.app().listing_owed().await.unwrap());
     assert!(!listed_kept(&wallet).await);
     wallet.receive(None).await.unwrap();
     assert!(listed_kept(&wallet).await);
@@ -3400,6 +3409,10 @@ struct DivergentBeforeSdkListing {
 }
 
 impl pubky_dispatch_client::transport::Transport for DivergentBeforeSdkListing {
+    fn sleep(&self, ms: u64) -> pubky_dispatch_client::transport::BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(
         &self,
         request: pubky_dispatch_client::transport::Request,

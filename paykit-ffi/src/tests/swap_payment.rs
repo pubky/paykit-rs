@@ -3734,9 +3734,7 @@ fn test_swap_records_are_not_complete_until_uploaded_after_a_provider_loss() {
         for _ in 0..8 {
             let _ = Box::pin(wallet.receive_and_look_up()).await;
         }
-        // The first answer after the upload makes the next read list the records anew.
-        assert!(!wallet.swap_records().await?.complete);
-        receive(&wallet, 0).await?;
+        // Once the upload is through, a read lists the records anew by itself.
         assert!(wallet.swap_records().await?.complete);
         Ok(())
     });

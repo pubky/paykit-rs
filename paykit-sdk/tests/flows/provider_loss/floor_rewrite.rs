@@ -453,6 +453,10 @@ struct Conflicts {
 }
 
 impl pubky_dispatch_client::transport::Transport for Conflicts {
+    fn sleep(&self, ms: u64) -> pubky_dispatch_client::transport::BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(
         &self,
         request: pubky_dispatch_client::transport::Request,

@@ -97,6 +97,10 @@ struct NoClaims {
 }
 
 impl Transport for NoClaims {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.router.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         Box::pin(async move {
             let mut response = self.router.send(request.clone()).await?;

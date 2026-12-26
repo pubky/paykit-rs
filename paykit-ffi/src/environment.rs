@@ -74,10 +74,15 @@ pub trait WalletHomeserver: Send + Sync {
     /// authenticated session. Return null only for a confirmed absent file: a refusal is an
     /// error, [`HomeserverError::Refused`] for HTTP 403 and else
     /// [`HomeserverError::Unavailable`].
+    ///
+    /// End the request after `limit_ms`, 10,000 at most, and answer [`HomeserverError::Timeout`]
+    /// then. A read holds one of the places in which Paykit asks other people's servers for as
+    /// long as it goes on, and others may wait for it.
     async fn get(
         &self,
         identity: Vec<u8>,
         path: String,
+        limit_ms: u64,
     ) -> Result<Option<Vec<u8>>, HomeserverError>;
     /// Write the file durably through the named identity's authenticated session.
     async fn put(
@@ -102,6 +107,9 @@ pub trait WalletHomeserver: Send + Sync {
     /// An error when it can't be told now.
     async fn session_is_current(&self, identity: Vec<u8>) -> Result<bool, HomeserverError>;
 }
+/// The longest a read of the app may take: as long as Paykit waits for it.
+const READ_LIMIT_MS: u64 = HOST_CALL_LIMIT.as_secs() * 1_000;
+
 struct Home(Arc<dyn WalletHomeserver>);
 
 /// A path of one identity's Homeserver.
@@ -161,9 +169,15 @@ impl HomeserverReader for Home {
         &self,
         identity: [u8; 32],
         path: String,
+        limit_ms: Option<u64>,
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
         let home = self.0.clone();
-        Box::pin(read(async move { home.get(identity.to_vec(), path).await }))
+        // The app ends its request after this. The wait stays as long as for any other call, so
+        // one the app doesn't end keeps its place as long as it may go on.
+        let limit_ms = limit_ms.unwrap_or(READ_LIMIT_MS).min(READ_LIMIT_MS);
+        Box::pin(read(async move {
+            home.get(identity.to_vec(), path, limit_ms).await
+        }))
     }
 }
 impl HomeserverWriter for Home {

@@ -55,7 +55,7 @@ use paykit_lib::collections::Collection;
 use paykit_lib::records::ActivityRecord;
 use pubky_dispatch_client::app::Protocol as _;
 use pubky_dispatch_client::app::{
-    AppError, Collection as DispatchCollection, HeldCursor, PolicyFamily, RecordContent,
+    AppError, Collection as DispatchCollection, HeldCursor, Initiator, PolicyFamily, RecordContent,
     Refusal as ClientRefusal, ReplyGrantOnRelease, Unopened,
 };
 use pubky_dispatch_core::enc::serde_b64;
@@ -1329,11 +1329,11 @@ impl Paykit {
         self.local_commit(tx).await
     }
 
-    /// The hash of the certificate the client's first listing is made under, `None` when it
-    /// owes none, or once a read of this load got a feed page: it lists before that page, so
-    /// later reads don't ask the store.
+    /// The hash of the certificate the client's first listing is made under, at the load or
+    /// after a provider loss, `None` when it owes none. Once a read got a feed page and left none
+    /// owed, later reads don't ask the store.
     pub(crate) async fn first_listing_owed(&self) -> Result<Option<[u8; 32]>> {
-        let owed = !self.feed_reads().page_read && self.app.listing_owed().await?;
+        let owed = !self.feed_reads().listed && self.app.listing_owed().await?;
         Ok(owed.then(|| self.app.cert().hash()))
     }
 
@@ -1639,9 +1639,12 @@ impl Paykit {
                         )
                         .await?;
                     }
-                    match self.app.queue_stored(stored.plaintext()).await {
+                    let (plaintext, grant) = (stored.plaintext(), ReplyGrantOnRelease::IfOwed);
+                    match self.app.queue_stored(plaintext, grant).await {
                         Ok(msg_id) => {
-                            if let Err(error) = self.send_message(&msg_id).await {
+                            if let Err(error) =
+                                self.send_message(&msg_id, Initiator::Automatic).await
+                            {
                                 crate::pay::unless_stop(error)?;
                             }
                         }
@@ -1862,14 +1865,10 @@ impl Paykit {
         stored: &paykit_lib::records::StoredMessage,
         reply_grant: ReplyGrantOnRelease,
     ) -> Result<()> {
-        match self.app.queue_stored(stored.plaintext()).await {
+        let queued = (self.app).queue_stored(stored.plaintext(), reply_grant);
+        match queued.await {
             Ok(msg_id) => {
-                if reply_grant == ReplyGrantOnRelease::Withheld {
-                    self.app
-                        .release_message(crate::protocol::BACKUP_NAME, &msg_id, reply_grant)
-                        .await?;
-                }
-                if let Err(error) = self.send_message(&msg_id).await {
+                if let Err(error) = self.send_message(&msg_id, Initiator::Automatic).await {
                     crate::pay::unless_stop(error)?;
                 }
                 Ok(())

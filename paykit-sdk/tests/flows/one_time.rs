@@ -3721,6 +3721,10 @@ async fn test_one_time_kept_settled_claim_evidence_refuses_payment_when_service_
     }
 
     impl Transport for ReplayClaimTransport {
+        fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+            self.inner.sleep(ms)
+        }
+
         fn send(
             &self,
             request: Request,
@@ -4006,6 +4010,10 @@ async fn test_one_time_proofless_settled_tombstone_view_refuses_payment_when_rec
     }
 
     impl Transport for ReplayClaimTransport {
+        fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+            self.inner.sleep(ms)
+        }
+
         fn send(
             &self,
             request: Request,

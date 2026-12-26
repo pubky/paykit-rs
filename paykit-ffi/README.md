@@ -129,6 +129,8 @@ A failure from the payment rules carries a `PaymentRefusal` in `failure.refusal`
 - `path` is the absolute path on that Homeserver. It starts with `/pub/` or `/priv/`. Pass it on as it is.
 - `folder` is such a path that ends with `/`.
 
+`get` also gets `limit_ms`, a number of milliseconds up to 10,000. End the request itself after that long, for example with the HTTP client's own timeout, and answer `Timeout`. Paykit asks the servers of only so many contacts at once. A read that goes on after its limit keeps its place until it ends, or until Paykit's 10 seconds are over, and other contacts can wait for that place.
+
 Use that identity's authenticated session for every `put`, every `delete`, every `list` and every `get` under `/priv/`. A `get` under `/pub/` may read publicly, and must when the session is refused for it, for that identity's own files too: a signer that removes this app usually revokes its session as well, and only `identity.json` then shows the removal (`app_removed`).
 
 Answer `get` with null only when the Homeserver confirmed that the file is absent (HTTP 404). Answer every other failure with a `HomeserverException` (`HomeserverError` in Swift), never with null:

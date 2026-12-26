@@ -4141,7 +4141,10 @@ async fn test_blocked_confirmed_exemption_releases_no_reconstructed_copy() {
         .unwrap();
     wallet
         .app_mut()
-        .queue_stored(reconstructed.plaintext())
+        .queue_stored(
+            reconstructed.plaintext(),
+            pubky_dispatch_client::app::ReplyGrantOnRelease::IfOwed,
+        )
         .await
         .unwrap();
     let queued = wallet.queued_in_delivery().await.unwrap();
@@ -7333,7 +7336,10 @@ async fn exempt_copies(
     }
     app.app_mut().queue_signed(original.clone()).await.unwrap();
     app.app_mut()
-        .queue_stored(reconstructed.plaintext())
+        .queue_stored(
+            reconstructed.plaintext(),
+            pubky_dispatch_client::app::ReplyGrantOnRelease::IfOwed,
+        )
         .await
         .unwrap();
     let may_send = |queued: &[pubky_dispatch_client::app::QueuedMessage],

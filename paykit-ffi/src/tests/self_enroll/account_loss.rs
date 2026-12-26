@@ -73,6 +73,10 @@ impl<F> Transport for Answers<F>
 where
     F: Fn(&Request) -> Option<(u16, serde_json::Value)> + Send + Sync,
 {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         Box::pin(async move {
             let said = (self.says)(&request);
@@ -161,6 +165,10 @@ struct Replays {
 }
 
 impl Transport for Replays {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         if request.method == "GET" && request.path_and_query.ends_with("/identity") {
             return Box::pin(async { Ok(self.earlier.clone()) });
@@ -179,6 +187,10 @@ struct Waits<F> {
 }
 
 impl<F: Fn(&Request) -> bool + Send + Sync> Transport for Waits<F> {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         Box::pin(async move {
             if (self.held)(&request) {
@@ -2132,6 +2144,10 @@ impl<F> Transport for Arrives<F>
 where
     F: Fn(&Request, Response) -> Result<Response, TransportError> + Send + Sync,
 {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         Box::pin(async move {
             let answer = self.inner.send(request.clone()).await?;

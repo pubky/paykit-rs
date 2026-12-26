@@ -2855,6 +2855,10 @@ struct RefusePlacement {
 }
 
 impl Transport for RefusePlacement {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.router.sleep(ms)
+    }
+
     fn send(
         &self,
         request: Request,

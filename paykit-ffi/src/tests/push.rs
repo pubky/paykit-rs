@@ -131,6 +131,10 @@ impl ScriptedRelay {
 }
 
 impl Transport for ScriptedRelay {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.world.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         if !self.note(&request) {
             return Box::pin(async { Err(TransportError::Connect("feed down".into())) });
