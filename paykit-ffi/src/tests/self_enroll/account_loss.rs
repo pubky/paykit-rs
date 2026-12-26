@@ -24,7 +24,10 @@ use pubky_dispatch_core::{
 };
 use pubky_dispatch_signer::{Alert, AppStanding, Source};
 use serde_json::json;
-use std::{collections::BTreeMap, sync::atomic::AtomicU32};
+use std::{
+    collections::BTreeMap,
+    sync::{atomic::AtomicU32, Mutex},
+};
 use tokio::sync::Notify;
 
 /// The generation a first enrollment gives.
@@ -2111,6 +2114,71 @@ async fn in_an_outage(world: &World) -> TestResult {
 fn test_start_account_again_changes_nothing_in_an_outage() {
     run(Backend::Scripted, in_an_outage);
     run(Backend::Service, in_an_outage);
+}
+
+/// The way to the Dispatch, on which the answer to each request that is `lost` never comes.
+struct Unanswered<F> {
+    inner: Arc<dyn Transport>,
+    lost: F,
+}
+
+impl<F: Fn(&Request) -> bool + Send + Sync> Transport for Unanswered<F> {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        Box::pin(async move {
+            let lost = (self.lost)(&request);
+            let answer = self.inner.send(request).await;
+            if lost {
+                return Err(TransportError::Timeout);
+            }
+            answer
+        })
+    }
+}
+
+/// The survey only reads, so whichever answer of the Dispatch never comes, the call is one to
+/// make again, never one that may have taken effect.
+async fn surveyed_without_an_answer(world: &World) -> TestResult {
+    let [id] = identities(world, ["unanswered"]).await?;
+    let (_own, wallet, saved) = joined(world, &id).await?;
+    wallet.shutdown().await?;
+    let (held, files) = (at_dispatch(world, &id).await?, published(world, &id).await?);
+    let lost = Arc::new(Mutex::new(Vec::new()));
+    for nth in 0..10 {
+        let mut phone = Installation::new(world, &id)?;
+        let (asked, paths) = (AtomicU32::new(0), lost.clone());
+        phone.through(|inner| Unanswered {
+            inner,
+            lost: move |request: &Request| {
+                let lost = asked.fetch_add(1, Ordering::SeqCst) == nth;
+                if lost {
+                    paths.lock().unwrap().push(request.path_and_query.clone());
+                }
+                lost
+            },
+        });
+        let shown = phone.survey(Some(&saved)).await;
+        assert_eq!(at_dispatch(world, &id).await?.hash(), held.hash());
+        assert!(published(world, &id).await? == files);
+        let lost = lost.lock().unwrap().clone();
+        if lost.len() <= nth as usize {
+            assert_eq!(shown?.loss.generation, FIRST);
+            // What the signer read, and the wallet's own question after it.
+            let of = |path| lost.iter().filter(|lost| lost.ends_with(path)).count();
+            assert!(of("/apps") > 1 && of("/account") > 0, "{lost:?}");
+            return Ok(());
+        }
+        assert!(
+            matches!(shown, Err(WalletError::RetryLater { .. })),
+            "{lost:?}: {shown:?}"
+        );
+    }
+    Err("no survey went through".into())
+}
+
+#[test]
+fn test_survey_account_start_without_an_answer_is_one_to_make_again() {
+    run(Backend::Scripted, surveyed_without_an_answer);
+    run(Backend::Service, surveyed_without_an_answer);
 }
 
 /// The wallet stopped over what the Dispatch showed, which still serves the account: only the

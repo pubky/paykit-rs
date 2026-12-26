@@ -5,7 +5,7 @@ use crate::{
     fixed,
     self_enroll::{
         clear_records_replaced, keyring_of, map_restore_error, map_signer_error, own_secret,
-        paykit_protocols, retry_later, stored_origin,
+        paykit_protocols, retry_later, stored_origin, NO_USABLE_ANSWER,
     },
     LocalSigner, NativeWallet, SignerStore, WalletError, WalletHost,
 };
@@ -91,7 +91,13 @@ impl WalletHost {
         dispatch_origin: String,
     ) -> Result<AccountStart, WalletError> {
         self.starting(identity_secret, signer_id, dispatch_origin, None, |start| {
-            Box::pin(async move { start.shown().await })
+            Box::pin(async move {
+                start.shown().await.map_err(|error| match error {
+                    // It only reads, so a request whose answer never came changed nothing.
+                    WalletError::OutcomeUnknown { .. } => retry_later(NO_USABLE_ANSWER),
+                    error => error,
+                })
+            })
         })
         .await
     }
@@ -424,7 +430,7 @@ impl StartAgain {
             }
             error => map_restore_error(error),
         })?;
-        // Its own alarms ended with its delivery (Dispatch spec 12.8).
+        // The alarms the signer held ended when it declared the loss (Dispatch spec 12.8).
         let generation = generation_of(&signer);
         if !matches!(generation, Ok(generation) if past_the_loss(lost, &survey, generation)) {
             let _ = signer.close().await;
