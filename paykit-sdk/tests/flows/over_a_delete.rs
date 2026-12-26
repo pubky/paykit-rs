@@ -11,8 +11,8 @@ use paykit_lib::bodies::PaymentReceipt;
 use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
 use paykit_lib::history::MOVED_AFTER_MS;
-use paykit_lib::records::{ActivityRecord, ActivitySide};
-use paykit_lib::AttemptId;
+use paykit_lib::records::{ActivityRecord, ActivitySide, PaymentListRecord};
+use paykit_lib::{AttemptId, Body, ListVersion};
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
     AppScopes, HeldForUserReason, Notice, NoticeKind, PayOptions, PayOutcome, PayeeStatus, Paykit,
@@ -65,6 +65,16 @@ fn target(collection: Collection, natural: &[u8]) -> RecordTarget {
 async fn held(app: &Paykit, target: &RecordTarget) -> SharedRecord {
     let key = app.app().record_key(target).unwrap();
     app.app().shared_record(&key).await.unwrap().unwrap()
+}
+
+/// The version of the Private Payment List in the record at `target`, as `app` holds it.
+async fn version_held(app: &Paykit, target: &RecordTarget) -> ListVersion {
+    let held = held(app, target).await;
+    let record = PaymentListRecord::read(held.content.value().unwrap(), &app.identity()).unwrap();
+    let Body::PrivatePaymentList(list) = record.list.body() else {
+        panic!("{record:?}");
+    };
+    list.version
 }
 
 /// Another own app of `signer`'s deletes the record `app` holds at `natural`, and `app` reads
@@ -1196,6 +1206,7 @@ async fn test_over_a_delete_newer_list_is_used() {
         wallet.receive(None).await.unwrap();
         let list = held(&wallet, &target).await;
         assert!(!list.deleted && !list.may_be_deleted, "{list:?}");
+        assert_eq!(version_held(&wallet, &target).await, list_version(1, 2));
         assert!(pays(&w, &mut wallet).await, "{opens:?} {forgotten}");
     }
 }
@@ -1240,6 +1251,7 @@ async fn test_over_a_delete_old_list_is_held_for_a_newer_one() {
             assert!(!held(&wallet, &target).await.deleted, "{held_before}");
             assert!(wallet.held_lists().await.unwrap().is_empty());
         }
+        assert_eq!(version_held(&wallet, &target).await, list_version(1, 2));
     }
 }
 
