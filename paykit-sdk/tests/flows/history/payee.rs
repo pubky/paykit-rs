@@ -736,6 +736,39 @@ async fn test_history_proof_credited_by_its_mark_is_never_credited_by_hand() {
     assert!(!shown(&tablet).await.contains_key(&record.0));
 }
 
+/// Alice paid the request twice, and the proof of the second payment comes to the tablet, which has
+/// an unpaid copy over the delete, while the Homeserver is away. Before its user credits that by
+/// hand, the file is read, which says that the request is credited: she isn't asked to confirm the
+/// doubt, and nothing is credited (Paykit spec 6.1, "Here counts").
+#[tokio::test]
+async fn test_history_kept_proof_is_looked_up_before_a_credit_by_hand() {
+    let (w, mut shop, _wallet) = day_0().await;
+    let mut tablet = w.join(&w.bob, "tablet", selling()).await;
+    let mover = Mover::join(&w, &w.bob, "mover", Side::Payee(None), &shop);
+    let sale = Sale::new(&w, &mut shop).await;
+    read(&mut tablet).await;
+    let [first, second] = [sale.paid(&w, &shop, 1).await, sale.paid(&w, &shop, 2).await];
+    comes_to(&w, &mut shop, &first).await;
+    let record = sale.record(&mover);
+    credits(&mut shop, &record.0).await;
+    w.clock.advance_ms(MONTH_MS);
+    mover.run(&[record]);
+    w.deliver(&w.alice, "wallet", &w.bob, &[tablet.app_id()], &second);
+    read(&mut tablet).await;
+    w.homeserver.set_down(true);
+    idle(&w, &mut tablet).await;
+    let before = shown(&tablet).await;
+    assert_eq!(before[&record.0], PayeeStatus::ProofReceived);
+    w.homeserver.set_down(false);
+    let work = HistoryWork::before_credit(&record.0);
+    works(&*w.homeserver, &mut tablet, work).await;
+    let seen = ReceiptDetails::new().with_maybe_credited_confirmed(UserConfirmed::new());
+    let again = tablet.confirm_payment_with(&record.0, seen).await;
+    assert!(!matches!(again, Ok(Some(_))), "{again:?}");
+    assert_eq!(told(&w, &tablet).await, [record.0]);
+    assert!(!mover.holds(&record.0));
+}
+
 /// A record that opens but doesn't read is counted among those in doubt while the till has it.
 /// Once it moved and a file accounts for the copy, nothing of it is left to count.
 #[tokio::test]

@@ -15,7 +15,9 @@ use paykit_sdk::{
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::StateStore;
 use pubky_dispatch_client::testing::TestSigner;
+use pubky_dispatch_client::transport::Transport;
 use pubky_dispatch_core::claims::ClaimStatus;
+use pubky_dispatch_core::enc::b64;
 use pubky_dispatch_core::message::MessagePlaintext;
 use pubky_dispatch_core::records::DAY_MS;
 
@@ -26,8 +28,8 @@ use super::{
     wallet_at, works, Folder, NoFolder, Sent, MONTH_MS, OLD_MS,
 };
 use crate::common::{
-    btc, draft, endpoint, list_version, reconcile_listed, refuse_writes, request_from, store,
-    FinishRestore, ListsStore, World,
+    btc, draft, endpoint, inject_value_sealed_at, list_version, reconcile_listed, refuse_writes,
+    request_from, store, FinishRestore, ListsStore, ReadHook, World,
 };
 use crate::open_requests::{requests, told};
 use crate::over_a_delete::{keys_from, receipt_naming};
@@ -550,6 +552,109 @@ async fn test_history_receipt_of_another_payment_brings_nothing_back() {
         receipt_naming(&w, payee, &wallet, attempt, refs);
         idle(&w, &mut wallet).await;
         assert!(!mover.holds(&record));
+    }
+}
+
+/// Another own app of alice's brought her payment back and moved it again, after her later wallet
+/// read the first file: before the wallet reads the record, or right after, where the service has
+/// forgotten each delete. The wallet writes nothing over what it doesn't know of (Paykit spec 6.1,
+/// "Joining").
+#[tokio::test]
+async fn test_history_receipt_brings_nothing_back_over_a_later_move() {
+    for after_the_read in [false, true] {
+        let Paid {
+            w,
+            mut shop,
+            wallet: _wallet,
+            mover,
+            request,
+            record,
+        } = paid().await;
+        let value = mover.value(&record).unwrap();
+        mover.run(&[(record, 0)]);
+        let on = store();
+        let later = w.wallet_on("later", Arc::clone(&on)).await.app_id();
+        let reads = Arc::new(ReadHook::new(Arc::clone(&w.router)));
+        let through = Arc::clone(&reads) as Arc<dyn Transport>;
+        let mut later = w.load_with_transport(&w.alice, on, later, through).await;
+        confirms(&mut shop).await;
+        read(&mut later).await;
+        let mover = Arc::new(mover);
+        let (moves, clock) = (Arc::clone(&mover), Arc::clone(&w.clock));
+        let moves_again = move || {
+            let natural = natural_key::request_record(&request.payee, &request.request_hash);
+            moves.overwrite(&Side::Payer.record(&natural), &value);
+            clock.advance_ms(MONTH_MS);
+            moves.run(&[(record, 0)]);
+        };
+        if after_the_read {
+            let service = Arc::clone(w.alice.dispatch());
+            service.drop_record(&record).unwrap();
+            reads.after_read(&format!("records/{}", b64(&record)), move || {
+                moves_again();
+                service.drop_record(&record).unwrap();
+            });
+        } else {
+            moves_again();
+        }
+        works(&*w.homeserver, &mut later, HistoryWork::idle()).await;
+        assert_eq!(reads.fired(), after_the_read);
+        assert!(!mover.holds(&record), "after the read: {after_the_read}");
+        assert_eq!(mover.files_of(&mover.root().unwrap(), &record).len(), 2);
+    }
+}
+
+/// Another own app wrote over the delete of alice's payment what no app can open. Her app, which
+/// has a copy of the payment, only its delete or nothing, writes nothing over it, before it reads
+/// that write from the feed or after, and keeps the receipt (Paykit spec 6.1, "Joining").
+#[tokio::test]
+async fn test_history_receipt_brings_nothing_back_over_a_write_the_wallet_refuses() {
+    for held in ["a copy", "a delete", "nothing"] {
+        let Paid {
+            w,
+            mut shop,
+            wallet,
+            mover,
+            request,
+            record,
+        } = paid().await;
+        let natural = natural_key::request_record(&request.payee, &request.request_hash);
+        let target = Side::Payer.record(&natural);
+        let value = mover.value(&record).unwrap();
+        mover.run(&[(record, 0)]);
+        let mut app = match held {
+            "a copy" => wallet,
+            _ => w.wallet("later").await,
+        };
+        if held == "a delete" {
+            // It comes back and moves again while the app is off.
+            read(&mut app).await;
+            mover.overwrite(&target, &value);
+            w.clock.advance_ms(MONTH_MS);
+            mover.run(&[(record, 0)]);
+        }
+        let mut tablet = w.wallet("tablet").await;
+        confirms(&mut shop).await;
+        read(&mut app).await;
+        let copy = app.app().shared_record(&record).await.unwrap();
+        let deleted = copy.map(|copy| (copy.deleted, copy.content.value().is_some()));
+        assert_eq!(
+            deleted,
+            match held {
+                "a copy" => Some((true, true)),
+                "a delete" => Some((false, false)),
+                _ => None,
+            }
+        );
+        let elsewhere = [9; 32];
+        inject_value_sealed_at(&w.alice, "tablet", &mut tablet, &target, b"{}", &elsewhere).await;
+        let version = || w.alice.dispatch().record(&record).unwrap().state.version;
+        let written = version();
+        works(&*w.homeserver, &mut app, HistoryWork::idle()).await;
+        assert_eq!(version(), written, "it holds {held}");
+        idle(&w, &mut app).await;
+        assert_eq!(version(), written, "it holds {held}");
+        assert_eq!(kept(&app, "pr/").await.len(), 1);
     }
 }
 
