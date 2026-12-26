@@ -1856,6 +1856,7 @@ The Kotlin and Swift wallet bindings run every wallet call on their own runtime 
 This is for the wallet bindings. Paykit waits for an async call into the host for a fixed time: 30 seconds for `pay`, 10 seconds for `payment`, `allowanceHistory`, `verify` and each `WalletHomeserver` call, and less than a minute for `approveGrant`. Past it the wallet call goes on or answers without that answer. `pay` holds up no other wallet call: the wallet serves them while the method pays, and only the payment's own call waits. Paykit never cancels the host's call: it may go on after Paykit stopped waiting, and after the wallet closed. A late answer is thrown away, except `pay`'s, which the wallet records.
 
 - **Answer a callback only when its request is really over.** Limit the request itself, never only the waiting for it. If a `put` callback gives up while its request still runs, Paykit takes that write as ended and starts the next one, and the old one can still land last.
+- **End a Homeserver `get` after its `limit_ms`.** It says how long this read may take, 10 seconds at most and often less. Paykit reads from only so many contacts' Homeservers at once, so a read that goes on past its limit can make other contacts wait.
 - **A callback may take longer than Paykit waits.** Paykit then treats the outcome as unknown, and later writes of that file wait for the call to end.
 - **Give every request some limit of its own.** A write that never ends blocks every later write of that file until the app restarts.
 

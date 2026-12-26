@@ -251,6 +251,10 @@ impl RecordingTransport {
 }
 
 impl Transport for RecordingTransport {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         Box::pin(async move {
             let call = self.call(&request, false);
@@ -318,13 +322,14 @@ impl HomeserverReader for RecordingReader {
         &self,
         identity: [u8; 32],
         path: String,
+        limit_ms: Option<u64>,
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
         Box::pin(async move {
             let call = homeserver_call(&self.recording, "GET", &identity, &path, 0);
             let inner = self.inner.clone();
             let answer = self
                 .recording
-                .on_own_task(async move { inner.get(identity, path).await });
+                .on_own_task(async move { inner.get(identity, path, limit_ms).await });
             self.recording.request(call, answer, found).await
         })
     }

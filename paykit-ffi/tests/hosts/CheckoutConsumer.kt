@@ -479,7 +479,7 @@ private class DyingCallbacks : ReceiptReader(), WalletStore, GrantApprover {
     override fun acquire(namespace: String, owner: ByteArray): Boolean = die("store.acquire")
     override fun release(namespace: String, owner: ByteArray) = die("store.release")
     override fun commitIf(namespace: String, owner: ByteArray, writes: List<StoreWrite>): Boolean = die("store.commit_if")
-    override suspend fun get(identity: ByteArray, path: String): ByteArray? = die("home.get")
+    override suspend fun get(identity: ByteArray, path: String, limitMs: ULong): ByteArray? = die("home.get")
     override suspend fun put(identity: ByteArray, path: String, bytes: ByteArray) = die("home.put")
     override suspend fun delete(identity: ByteArray, path: String) = die("home.delete")
     override suspend fun list(identity: ByteArray, folder: String): List<String> = die("home.list")

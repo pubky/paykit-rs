@@ -20,6 +20,10 @@ struct LateSeller {
 }
 
 impl Transport for LateSeller {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.transport.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         if request.origin != SELLER
             || request.method != "GET"

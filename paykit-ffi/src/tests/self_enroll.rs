@@ -457,13 +457,23 @@ struct SessionCheckedHome {
 
 #[async_trait::async_trait]
 impl WalletHomeserver for SessionCheckedHome {
-    async fn get(&self, id: Vec<u8>, path: String) -> Result<Option<Vec<u8>>, HomeserverError> {
+    async fn get(
+        &self,
+        id: Vec<u8>,
+        path: String,
+        limit_ms: u64,
+    ) -> Result<Option<Vec<u8>>, HomeserverError> {
         if path.starts_with("/priv/") && !self.allow_priv_reads.load(Ordering::SeqCst) {
             return Err(HomeserverError::Refused);
         }
-        HomeserverReader::get(self.files.as_ref(), id.try_into().unwrap(), path)
-            .await
-            .map_err(|_| HomeserverError::Unavailable)
+        HomeserverReader::get(
+            self.files.as_ref(),
+            id.try_into().unwrap(),
+            path,
+            Some(limit_ms),
+        )
+        .await
+        .map_err(|_| HomeserverError::Unavailable)
     }
 
     async fn put(&self, id: Vec<u8>, path: String, bytes: Vec<u8>) -> Result<(), HomeserverError> {
@@ -591,15 +601,19 @@ async fn self_enrollment_rejects_bad_scopes_and_caps_before_enrolling(world: &Wo
     ));
 
     // Neither identity.json nor signer-backup.json was published.
-    assert!(
-        HomeserverReader::get(world.files().as_ref(), id.public(), IDENTITY_PATH.into())
-            .await?
-            .is_none()
-    );
     assert!(HomeserverReader::get(
         world.files().as_ref(),
         id.public(),
-        SIGNER_BACKUP_PATH.into()
+        IDENTITY_PATH.into(),
+        None
+    )
+    .await?
+    .is_none());
+    assert!(HomeserverReader::get(
+        world.files().as_ref(),
+        id.public(),
+        SIGNER_BACKUP_PATH.into(),
+        None,
     )
     .await?
     .is_none());
@@ -1168,8 +1182,9 @@ async fn held_at(world: &World, origin: &str, id: &TestIdentity) -> TestResult<I
 
 /// `identity.json` and the signer backup on the Homeserver.
 async fn published(world: &World, id: &TestIdentity) -> TestResult<[Option<Vec<u8>>; 2]> {
-    let read =
-        |path: &str| HomeserverReader::get(world.files().as_ref(), id.public(), path.to_owned());
+    let read = |path: &str| {
+        HomeserverReader::get(world.files().as_ref(), id.public(), path.to_owned(), None)
+    };
     Ok([read(IDENTITY_PATH).await?, read(SIGNER_BACKUP_PATH).await?])
 }
 

@@ -113,7 +113,7 @@ struct SignerHomeserver {
 impl Homeserver for SignerHomeserver {
     fn get(&self, path: &str) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
         let path = path.to_owned();
-        Box::pin(async move { self.reader.get(self.identity, path).await })
+        Box::pin(async move { self.reader.get(self.identity, path, None).await })
     }
 
     fn put(&self, path: &str, bytes: Vec<u8>) -> BoxFuture<'_, Result<(), TransportError>> {

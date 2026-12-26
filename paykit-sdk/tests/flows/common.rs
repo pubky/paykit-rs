@@ -1593,6 +1593,7 @@ impl pubky_dispatch_client::app::HomeserverReader for ScriptedIdentityReads {
         &self,
         identity: [u8; 32],
         path: String,
+        limit_ms: Option<u64>,
     ) -> pubky_dispatch_client::transport::BoxFuture<
         '_,
         Result<Option<Vec<u8>>, pubky_dispatch_client::error::TransportError>,
@@ -1617,7 +1618,7 @@ impl pubky_dispatch_client::app::HomeserverReader for ScriptedIdentityReads {
                 });
             }
         }
-        self.inner.get(identity, path)
+        self.inner.get(identity, path, limit_ms)
     }
 }
 
@@ -1677,6 +1678,10 @@ impl ReadHook {
 }
 
 impl Transport for ReadHook {
+    fn sleep(&self, ms: u64) -> pubky_dispatch_client::transport::BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(
         &self,
         request: pubky_dispatch_client::transport::Request,
@@ -1752,6 +1757,10 @@ impl SlowDispatch {
 }
 
 impl Transport for SlowDispatch {
+    fn sleep(&self, ms: u64) -> pubky_dispatch_client::transport::BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(
         &self,
         request: pubky_dispatch_client::transport::Request,
@@ -1807,6 +1816,10 @@ impl SlowOps {
 }
 
 impl Transport for SlowOps {
+    fn sleep(&self, ms: u64) -> pubky_dispatch_client::transport::BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(
         &self,
         request: pubky_dispatch_client::transport::Request,

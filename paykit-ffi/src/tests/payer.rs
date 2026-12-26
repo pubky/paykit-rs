@@ -190,6 +190,10 @@ impl IdentityUnconfirmable {
 }
 
 impl Transport for IdentityUnconfirmable {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         if self.fails(&request) {
             return Box::pin(async { Err(TransportError::Connect("injected offline".into())) });

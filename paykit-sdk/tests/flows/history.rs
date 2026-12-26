@@ -230,8 +230,9 @@ impl HomeserverReader for NoFolder {
         &self,
         identity: [u8; 32],
         path: String,
+        limit_ms: Option<u64>,
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
-        self.answer(&path.clone(), |there| there.get(identity, path))
+        self.answer(&path.clone(), |there| there.get(identity, path, limit_ms))
     }
 }
 

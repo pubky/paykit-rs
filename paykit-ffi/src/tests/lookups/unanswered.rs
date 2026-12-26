@@ -107,6 +107,10 @@ impl Way {
 }
 
 impl Transport for Way {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         Box::pin(async move {
             match self.answer(&request).await? {

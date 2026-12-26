@@ -1829,7 +1829,7 @@ impl Paykit {
         let read = self
             .app
             .homeserver_reader()
-            .get(identity, IDENTITY_PATH.into())
+            .get(identity, IDENTITY_PATH.into(), None)
             .await;
         let published = read
             .ok()

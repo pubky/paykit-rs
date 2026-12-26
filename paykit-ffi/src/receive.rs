@@ -348,7 +348,7 @@ impl NativeWallet {
                 let (Woken::ReadNow, Some(error)) = (woken, unanswered) else {
                     return Ok(());
                 };
-                let published = files.get(identity, IDENTITY_PATH.into()).await;
+                let published = files.get(identity, IDENTITY_PATH.into(), None).await;
                 let newest = published.ok().flatten().and_then(|file| {
                     let signed = parse_json(&file).ok()?;
                     IdentityDoc::verify(&signed, &identity).ok()

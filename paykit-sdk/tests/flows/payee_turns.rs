@@ -96,6 +96,7 @@ impl HomeserverReader for Homeservers {
         &self,
         identity: [u8; 32],
         path: String,
+        limit_ms: Option<u64>,
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
         Box::pin(async move {
             let servers = &self.0;
@@ -107,7 +108,7 @@ impl HomeserverReader for Homeservers {
                     return Err(TransportError::Connect("unreachable".into()));
                 }
             }
-            servers.w.homeserver.get(identity, path).await
+            servers.w.homeserver.get(identity, path, limit_ms).await
         })
     }
 }
@@ -115,6 +116,10 @@ impl HomeserverReader for Homeservers {
 struct Dispatches(Arc<Servers>);
 
 impl Transport for Dispatches {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.0.w.router.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         Box::pin(async move {
             let servers = &self.0;

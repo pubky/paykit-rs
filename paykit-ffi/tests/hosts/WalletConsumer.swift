@@ -189,7 +189,7 @@ class ReceiptReader: WalletHomeserver, PaymentMethod, @unchecked Sendable {
     private let lock = NSLock()
     private var transfers = 0
     var transferCount: Int { lock.withLock { transfers } }
-    func get(identity: Data, path: String) async throws -> Data? { nil }
+    func get(identity: Data, path: String, limitMs: UInt64) async throws -> Data? { nil }
     func put(identity: Data, path: String, bytes: Data) async throws { preconditionFailure("unexpected public write") }
     func delete(identity: Data, path: String) async throws { preconditionFailure("unexpected public delete") }
     func list(identity: Data, folder: String) async throws -> [String] { [] }
