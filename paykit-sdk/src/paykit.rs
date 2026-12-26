@@ -113,6 +113,19 @@ pub struct PaykitConfig {
     pub extension_kinds: Vec<paykit_lib::kinds::ExtensionKind>,
 }
 
+/// What the client's restore or backup `answered`. Both check Paykit's layer, whose refusal
+/// the client gives only as text: a store failure behind it, one of reading the installation
+/// or a layer over the store's sizes, is answered as the store failure it is.
+fn layer_checked<T>(
+    answered: std::result::Result<T, AppError>,
+    protocol: &PaykitProtocol,
+) -> std::result::Result<T, AppError> {
+    match (answered, protocol.take_restore_store_failure()) {
+        (Err(AppError::InvalidData(_)), Some(failure)) => Err(AppError::Store(failure)),
+        (answered, _) => answered,
+    }
+}
+
 impl PaykitConfig {
     /// The client's choices.
     #[must_use]
@@ -1559,15 +1572,7 @@ impl Paykit {
         rail: Arc<dyn Rail>,
         timer: Arc<dyn Timer>,
     ) -> Result<Self> {
-        // A store failure while Paykit's layer read the installation is the caller's to
-        // retry, whatever text the client's restore gives for the refused layer.
-        let restore_store_failure = protocol.take_restore_store_failure();
-        let app = match (restored, restore_store_failure) {
-            (Err(AppError::InvalidData(_)), Some(failure)) => {
-                return Err(AppError::Store(failure).into())
-            }
-            (restored, _) => restored?,
-        };
+        let app = layer_checked(restored, &protocol)?;
         if app.already_restored() {
             // The store holds this very backup restored and what the app did since: nothing
             // was restored now, so the wallet opens as a load opens it, with no new hold and
@@ -1592,8 +1597,9 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// The client's errors, such as a backup over the store's sizes
-    /// (`AppEvent::BackupRefused`) or a journal Paykit's layer refuses; a store failure.
+    /// The client's errors, such as a backup over the store's sizes (`StoreError::TooLarge`,
+    /// with `AppEvent::BackupRefused` unless Paykit's state alone is over them) or a journal
+    /// Paykit's layer refuses; a store failure.
     pub async fn backup(&mut self) -> Result<PaykitBackup> {
         // A divergence of the block floor the client holds or reported goes into the backup
         // as the hold (`crate::floor`), whatever the receive that met it got to: it is this
@@ -1604,7 +1610,7 @@ impl Paykit {
             .set_restore_unblock_bound(taken_service_ms.map_or(u64::MAX, |time| {
                 time.saturating_add(pubky_dispatch_core::records::CLOCK_TOLERANCE_MS)
             }));
-        let app = self.app.backup_layered().await?;
+        let app = layer_checked(self.app.backup_layered().await, &self.protocol)?;
         Ok(PaykitBackup {
             app,
             taken_service_ms,

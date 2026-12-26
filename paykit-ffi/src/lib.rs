@@ -34,6 +34,7 @@ mod lists;
 mod method;
 mod notices;
 mod opaque;
+mod own_dispatch;
 mod payee;
 mod payer;
 mod payments;

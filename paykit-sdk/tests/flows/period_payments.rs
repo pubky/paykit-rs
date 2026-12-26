@@ -3788,7 +3788,7 @@ async fn restore_takes(
 ) -> bool {
     let data = backup["layers"][0]["data"].as_str().unwrap();
     let bytes = pubky_dispatch_core::enc::unb64(data).unwrap();
-    let mut state: Vec<(Vec<u8>, Vec<u8>)> = pubky_dispatch_client::app::decode_local_state(&bytes)
+    let mut state: Vec<(Vec<u8>, Vec<u8>)> = paykit_sdk::read_backup_layer(&bytes)
         .unwrap()
         .into_iter()
         .collect();
@@ -3804,7 +3804,7 @@ async fn restore_takes(
     assert!(found, "no journal entry");
     let mut out = backup.clone();
     out["layers"][0]["data"] = serde_json::Value::String(pubky_dispatch_core::enc::b64(
-        &pubky_dispatch_client::app::encode_local_state(&state),
+        &paykit_sdk::write_backup_layer(&state),
     ));
     let backup = PaykitBackup::from_bytes(&serde_json::to_vec(&out).unwrap()).unwrap();
     Paykit::restore(

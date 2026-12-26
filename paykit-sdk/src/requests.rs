@@ -31,7 +31,8 @@ use paykit_lib::{
 };
 use pubky_dispatch_client::app::{
     claim_conflict, AppError, Delivery, FeedPosition, KeptBatchDrop, KeptBatchStatus, KeptReason,
-    OpBatch, OutgoingMessage, RecordContent, RecordRead, SignedMessage, UndeliverableReason,
+    OpBatch, OutgoingMessage, RecordContent, RecordRead, RecordTarget, SignedMessage,
+    UndeliverableReason,
 };
 use pubky_dispatch_client::error::{ClientError, StoreError};
 use pubky_dispatch_core::claims::{ClaimStatus, Outcome};
@@ -197,7 +198,7 @@ pub(crate) struct WrittenAnswer {
     /// ([`key::end_batch`]).
     pub(crate) msg_id: String,
     /// Whether a full limit refused it (`429 quota_exceeded`): it is written again until that
-    /// is refused for another reason.
+    /// is refused for another reason ([`goes_again`]).
     pub(crate) refused_full: bool,
 }
 
@@ -1087,20 +1088,23 @@ pub(crate) fn rejected(record: &ActivityRecord) -> bool {
     )
 }
 
-/// Whether `record` settles an [`AnswerNotRecorded`] of its request (Paykit spec 8.1, "An answer
-/// not recorded yet"): it shows the request rejected, cancelled or paid, marked
-/// `manual_only`, or, for a recurring one, accepted under no Allowance, so by the user. An
-/// acceptance under an Allowance settles nothing, nor does a one-time request's, whose payment
-/// may have failed.
+/// Whether `record` settles an [`AnswerNotRecorded`] of its request as a stop (Paykit spec 8.1,
+/// "An answer not recorded yet"): it shows the request ended ([`ends_unrecorded_answer`]), or
+/// holds `manual_only`, which stops every automatic payment by itself. The mark doesn't say
+/// that the user answered, so an answer still to be written goes on over it.
 fn settles_unrecorded_answer(record: &ActivityRecord) -> bool {
+    ends_unrecorded_answer(record) || record.manual_only
+}
+
+/// Whether `record` ends an [`AnswerNotRecorded`] of its request, one still to be written too:
+/// it shows the request rejected, cancelled or paid, or, for a recurring one, accepted under no
+/// Allowance, so by the user. An acceptance under an Allowance ends nothing, nor does a
+/// one-time request's, whose payment may have failed.
+fn ends_unrecorded_answer(record: &ActivityRecord) -> bool {
     let accepted_by_user = record.allowance_id.is_none()
         && accepted(record)
         && request_of(record).is_some_and(|(_, body)| body.is_recurring());
-    rejected(record)
-        || cancelled(record)
-        || record.shows_paid()
-        || record.manual_only
-        || accepted_by_user
+    rejected(record) || cancelled(record) || record.shows_paid() || accepted_by_user
 }
 
 /// The record holds a cancellation from either side (Paykit spec 8.1).
@@ -2665,42 +2669,26 @@ impl Paykit {
                 }
                 None => self.submit(batch).await.map_err(PaykitError::from),
             };
-            if let Err(error) = &submitted {
-                match (error.kept_batch(), &delivery_marker) {
-                    // Preserve the original submission's ID even if saving its evidence fails.
-                    (Some(batch), Some(marker)) => {
-                        let _ =
-                            on_heap(|| self.remember_receipt_application(&target, marker, batch))
-                                .await;
-                    }
-                    // Kept: its ID stays where the client saved it, with the batch.
-                    (Some(_), None) => {}
-                    // Not kept: the ID goes from where it was saved, the receipt's delivery
-                    // marker or, for a receipt only stored, the kept proof's later-write
-                    // marker, which would otherwise keep that proof outside the bounds on
-                    // kept replies (`Paykit::submit_holding`, the same rule).
-                    (None, _) => {
-                        self.retire_refused_receipt_batch(kept_at.as_deref())
-                            .await?
-                    }
+            let released = match &submitted {
+                Ok(_) => Ok(()),
+                Err(error) => {
+                    on_heap(|| {
+                        self.release_failed_receipt(
+                            error,
+                            &target,
+                            kept_at.as_deref(),
+                            delivery_marker.as_deref(),
+                            opening_marker.as_deref(),
+                        )
+                    })
+                    .await
                 }
-            }
-            if let (Err(_), Some(marker)) = (&submitted, &delivery_marker) {
-                // The opening marker goes only once the batch is known not kept: its ID gone
-                // with a definite refusal. An error that leaves the outcome uncertain keeps
-                // the batch, and the marker with it (`ob/`).
-                if let Some(at) = &opening_marker {
-                    if self
-                        .local_get::<crate::receipt_delivery::ReceiptBatch>(marker)
-                        .await?
-                        .is_none()
-                    {
-                        self.local_delete(at).await?;
-                    }
-                }
-            }
+            };
             match submitted {
                 Ok(_) => break msg_id,
+                // The batch's own failure is the error, never the store's after it: what is
+                // left goes at a later read, as after a stop here.
+                Err(error) if released.is_err() => return Err(error),
                 // The bucket's write refused for the value limit: a payment without a request
                 // keeps its proof without a receipt, never credited by hand (Paykit spec 8.1
                 // step 4).
@@ -2727,6 +2715,45 @@ impl Paykit {
             self.delivered(&msg_id).await;
         }
         Ok(Some(msg_id))
+    }
+
+    /// Settle what the receipt's batch that failed with `error` left at its markers: the one
+    /// the client keeps its ID at, `kept_at`, the receipt's own when it is sent,
+    /// `delivery_marker`, and the opening proof's then, `opening_marker`.
+    async fn release_failed_receipt(
+        &mut self,
+        error: &PaykitError,
+        target: &RecordTarget,
+        kept_at: Option<&str>,
+        delivery_marker: Option<&str>,
+        opening_marker: Option<&str>,
+    ) -> Result<()> {
+        match (error.kept_batch(), delivery_marker) {
+            // Preserve the original submission's ID even if saving its evidence fails.
+            (Some(batch), Some(marker)) => {
+                let _ = on_heap(|| self.remember_receipt_application(target, marker, batch)).await;
+            }
+            // Kept: its ID stays where the client saved it, with the batch.
+            (Some(_), None) => {}
+            // Not kept: the ID goes from where it was saved, the receipt's delivery marker or,
+            // for a receipt only stored, the kept proof's later-write marker, which would
+            // otherwise keep that proof outside the bounds on kept replies
+            // (`Paykit::submit_holding`, the same rule).
+            (None, _) => self.retire_refused_receipt_batch(kept_at).await?,
+        }
+        // The opening marker goes only once the batch is known not kept: its ID gone with a
+        // definite refusal. An error that leaves the outcome uncertain keeps the batch, and
+        // the marker with it (`ob/`).
+        if let (Some(marker), Some(at)) = (delivery_marker, opening_marker) {
+            if self
+                .local_get::<crate::receipt_delivery::ReceiptBatch>(marker)
+                .await?
+                .is_none()
+            {
+                self.local_delete(at).await?;
+            }
+        }
+        Ok(())
     }
 
     /// The payee cancels a request it sent (Paykit spec 8.1, Paykit wire 4.8). The
@@ -3238,12 +3265,17 @@ impl Paykit {
 
     /// Finish the user's answers not recorded yet, after each receive and at a resume (Paykit
     /// spec 8.1, "An answer not recorded yet"). None is while this app's copy may lack records
-    /// of the payer's (Paykit spec 8.1, "Records not listed yet"). One that is settled goes
-    /// ([`Paykit::answer_settled`]). One a full limit refused, in its call or when its kept
+    /// of the payer's (Paykit spec 8.1, "Records not listed yet"). One whose request ended goes
+    /// ([`ends_unrecorded_answer`]). One a full limit refused, in its call or when its kept
     /// batch went again, is written again as the user's own call writes it, but conditioned on
     /// the claim as it was when the user answered. It stays for the next run while that can
-    /// still pass ([`answer_refused_otherwise`]), and is kept as a stop alone once it can't.
+    /// still pass ([`answer_refused_otherwise`]). Once it can't, it is a stop alone, and goes
+    /// as soon as the record settles that ([`settles_unrecorded_answer`]).
     async fn finish_unrecorded_answers(&mut self) -> Result<()> {
+        // A renewal without `paykit_pay` says nothing of an answer kept before it.
+        if !self.holds("paykit_pay") {
+            return Ok(());
+        }
         let kept = self
             .local_scan::<AnswerNotRecorded>(key::ANSWERS_NOT_RECORDED)
             .await?;
@@ -3254,13 +3286,8 @@ impl Paykit {
         for (rest, mut answer) in kept {
             let at = format!("{}{rest}", key::ANSWERS_NOT_RECORDED);
             let request = answer.request();
-            if self.answer_settled(&request, &mut reports).await? {
-                let mut tx = Tx::default();
-                tx.delete(&at);
-                if let Some(written) = &answer.written {
-                    tx.delete(&key::end_batch(&written.msg_id));
-                }
-                self.local_commit(tx).await?;
+            let ends = ends_unrecorded_answer;
+            if self.drop_settled(&at, &answer, ends, &mut reports).await? {
                 continue;
             }
             if let Some(written) = &mut answer.written {
@@ -3272,15 +3299,21 @@ impl Paykit {
                     }
                     // The refusal is the client's to keep, so a stop before this commit
                     // leaves the answer as it was, and the next run finds the same.
-                    written.refused_full |= refused_for_a_full_limit(status.as_ref());
+                    written.refused_full = goes_again(written.refused_full, status.as_ref());
                     let mut tx = Tx::default();
                     tx.delete(&marker).put(&at, &answer)?;
                     self.local_commit(tx).await?;
                 }
             }
-            let Some(written) = answer.written.filter(|written| {
-                written.refused_full && written.recovery_from == self.last_loss()
-            }) else {
+            let last_loss = self.last_loss();
+            let Some(written) = answer
+                .written
+                .clone()
+                .filter(|written| written.refused_full && written.recovery_from == last_loss)
+            else {
+                let settles = settles_unrecorded_answer;
+                self.drop_settled(&at, &answer, settles, &mut reports)
+                    .await?;
                 continue;
             };
             let kind = if written.cancels {
@@ -3307,6 +3340,13 @@ impl Paykit {
             let Some(mut answer) = self.local_get::<AnswerNotRecorded>(&at).await? else {
                 continue;
             };
+            let settles = settles_unrecorded_answer;
+            if self
+                .drop_settled(&at, &answer, settles, &mut reports)
+                .await?
+            {
+                continue;
+            }
             let mut tx = Tx::default();
             if let Some(written) = &mut answer.written {
                 written.refused_full = false;
@@ -3316,6 +3356,28 @@ impl Paykit {
             self.local_commit(tx).await?;
         }
         Ok(())
+    }
+
+    /// Drop `answer`, kept at `at`, with the marker of its batch, where the request record
+    /// settles it as `settles` judges ([`Paykit::answer_settled`]). Returns whether it did.
+    async fn drop_settled(
+        &mut self,
+        at: &str,
+        answer: &AnswerNotRecorded,
+        settles: fn(&ActivityRecord) -> bool,
+        reports: &mut crate::divergent::WaitingReports,
+    ) -> Result<bool> {
+        let request = answer.request();
+        if !self.answer_settled(&request, settles, reports).await? {
+            return Ok(false);
+        }
+        let mut tx = Tx::default();
+        tx.delete(at);
+        if let Some(written) = &answer.written {
+            tx.delete(&key::end_batch(&written.msg_id));
+        }
+        self.local_commit(tx).await?;
+        Ok(true)
     }
 
     /// The generation the identity last recovered from after losing a provider.
@@ -3342,7 +3404,7 @@ impl Paykit {
         recurring: bool,
     ) -> Result<()> {
         let request = own.request();
-        let ahead = matches!(error, PaykitError::Client(AppError::Ahead { .. }));
+        let ahead = never_sent(error);
         // An earlier answer's batch that applied meanwhile took what was kept with it.
         if may_still_apply(error) || !self.local_holds(at).await? {
             return Ok(());
@@ -3369,22 +3431,24 @@ impl Paykit {
         self.local_commit(tx).await
     }
 
-    /// Whether the record of `request`, as last read, settles an [`AnswerNotRecorded`] of it:
-    /// by what it shows ([`settles_unrecorded_answer`]), never on a copy that a payment couldn't
-    /// go by ([`Paykit::request_as_read`]), or by being gone, unless an automatic attempt on it
-    /// isn't over: the answer is what ends that one. A record that is divergent, or paused since
-    /// it was seen so, settles none either way: its upload may hold the request still open
-    /// (Paykit spec 6). After a provider loss another own app may still upload a record that is
-    /// only absent: a delete alone shows it gone then.
+    /// Whether the record of `request`, as last read, settles an [`AnswerNotRecorded`] of it: by
+    /// what it shows, as `settles` judges ([`ends_unrecorded_answer`] for one that may still be
+    /// written, [`settles_unrecorded_answer`] for one that is a stop alone), never on a copy
+    /// that a payment couldn't go by ([`Paykit::request_as_read`]), or by being gone, unless an
+    /// automatic attempt on it isn't over: the answer is what ends that one. A record that is
+    /// divergent, or paused since it was seen so, settles none either way: its upload may hold
+    /// the request still open (Paykit spec 6). After a provider loss another own app may still
+    /// upload a record that is only absent: a delete alone shows it gone then.
     async fn answer_settled(
         &mut self,
         request: &RequestRef,
+        settles: fn(&ActivityRecord) -> bool,
         reports: &mut crate::divergent::WaitingReports,
     ) -> Result<bool> {
         let target = request.record();
         let lost = self.lost_a_provider();
         let settled = match self.request_as_read(&target).await? {
-            Fresh::Held(record) => settles_unrecorded_answer(&record),
+            Fresh::Held(record) => settles(&record),
             Fresh::Missing if lost => false,
             Fresh::Missing | Fresh::Unreadable => {
                 let gone = self.request_gone(request).await?
@@ -4698,7 +4762,9 @@ impl Paykit {
                 break error;
             }
         };
-        let full = error.code() == Some(ErrorCode::QuotaExceeded);
+        // An earlier batch that meets a full limit is dropped and this one sent (Dispatch spec
+        // 6.4, "Full limits"), so a cancellation never sent isn't lost to one.
+        let full = !never_sent(&error) && error.code() == Some(ErrorCode::QuotaExceeded);
         if !found && !full && self.local_holds(&own).await? {
             self.local_delete(&own).await?;
         }
@@ -5180,6 +5246,9 @@ impl Paykit {
                     self.keep_failed_answer(&error, &at, own, earlier, recurring)
                         .await?;
                 }
+                if never_sent(&error) {
+                    return Err(error);
+                }
                 if let PaykitError::Client(client) = &error {
                     if let Some(view) = claim_conflict(client.unkept()) {
                         if !recurring {
@@ -5236,24 +5305,40 @@ fn may_still_apply(error: &PaykitError) -> bool {
         )
 }
 
-/// Whether the client dropped a batch refused for a full limit (Dispatch spec 6.4).
-fn refused_for_a_full_limit(status: Option<&KeptBatchStatus>) -> bool {
-    matches!(
-        status,
-        Some(KeptBatchStatus::Dropped {
-            reason: KeptBatchDrop::Refused { code },
-            ..
-        }) if code == ErrorCode::QuotaExceeded.as_str()
-    )
+/// Whether the batch of the call that failed with `error` was never sent, behind one kept
+/// earlier: the error is that one's, and says nothing of this one.
+fn never_sent(error: &PaykitError) -> bool {
+    matches!(error, PaykitError::Client(AppError::Ahead { .. }))
+}
+
+/// Whether an answer whose kept batch came to `status` is written again, `so_far` being what
+/// held before: the last refusal decides. A full limit's does (Dispatch spec 6.4); one the
+/// Dispatch gives whatever is read again ends the tries. A record or a claim that changed
+/// meanwhile ends none, since the next write is conditioned on the claim again, and starts
+/// none either. A batch that ended with no answer known says nothing.
+fn goes_again(so_far: bool, status: Option<&KeptBatchStatus>) -> bool {
+    let Some(KeptBatchStatus::Dropped {
+        reason: KeptBatchDrop::Refused { code },
+        ..
+    }) = status
+    else {
+        return so_far;
+    };
+    match ErrorCode::parse(code) {
+        Some(ErrorCode::QuotaExceeded) => true,
+        Some(code) => so_far && code.retry() != Retry::No,
+        None => false,
+    }
 }
 
 /// Whether the later write of the user's answer that failed with `error` can't pass at the
 /// next run either (Paykit spec 8.1, "An answer not recorded yet"): the request or its claim
 /// refused it, such as for an attempt made since the user answered, or the Dispatch refused it
 /// whatever is read again. A record that changed meanwhile was read again, and a full limit, a
-/// batch kept and a failure to reach the service end nothing.
+/// batch kept, one never sent and a failure to reach the service end nothing.
 fn answer_refused_otherwise(error: &PaykitError) -> bool {
     match error {
+        error if never_sent(error) => false,
         PaykitError::Refused(refusal) => !matches!(refusal, Refusal::NotNow(_)),
         PaykitError::Client(client) => {
             claim_conflict(client.unkept()).is_some()

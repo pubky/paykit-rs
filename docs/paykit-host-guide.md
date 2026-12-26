@@ -432,7 +432,8 @@ After `quota_exceeded`, a full limit at the Dispatch, the answer is kept too and
 things end that, and leave the request to the user as above: a payment of the request
 attempted since by any of the user's wallets, and the loss of the identity's provider, after
 which the wallet can't tell whether there was one. Then the user answers again. An answer the
-user gives meanwhile takes the kept one's place.
+user gives meanwhile takes the kept one's place. A request that was `manual_only` before the
+user answered is no different.
 
 An answer can come after the wallet's own automatic step. A payment under an Allowance that
 wasn't handed off yet, such as a staged one, ends `failed`: the call's error is
@@ -1058,6 +1059,14 @@ accepted all the same. Rejecting or withdrawing takes back the user's approval o
 automatic payments, so nothing is paid under it by itself: `consented` is
 `false`, `confirmation_needed` is `true`, and the user can confirm it
 (`Paykit::confirm_allowance_executor`) or end it (`Paykit::end_allowance`).
+
+The Dispatch can refuse an answer or a withdrawal, such as for a full limit
+(`quota_exceeded`). Either the call fails with that error, or the wallet had kept
+the write without an answer and it is refused when it goes again:
+`Paykit::message_delivery` then shows `MessageDelivery::Failed`. Either way
+nothing was recorded or sent, the Allowance still shows as `Proposed`, and the
+wallet doesn't try again by itself. The user can give the same answer or the
+other one once the cause is gone.
 
 On explicit acceptance, each party records the signed proposal and answer and
 removes its current pending proposal together. The payer’s write also creates

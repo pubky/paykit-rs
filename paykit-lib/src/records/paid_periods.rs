@@ -160,15 +160,22 @@ impl PaidPeriods {
         true
     }
 
-    /// Whether every period `seen` notes is noted here too, as in every later write of the record
-    /// (Paykit wire 5.3 "Paid periods").
-    pub(super) fn keeps(&self, seen: &Self) -> bool {
-        seen.0.iter().all(|seen| {
-            let at = self.0.partition_point(|range| range.last < seen.last);
-            let range = self.0.get(at);
-            range.is_some_and(|range| range.first <= seen.first)
-        })
+    /// The first and the last start of each run of noted periods, ascending.
+    pub(super) fn runs(&self) -> Vec<(u64, u64)> {
+        self.0
+            .iter()
+            .map(|range| (range.first, range.last))
+            .collect()
     }
+}
+
+/// Whether the runs `now` note every period the runs `seen` note, as in every later write of the
+/// record (Paykit wire 5.3 "Paid periods").
+pub(super) fn keep(now: &[(u64, u64)], seen: &[(u64, u64)]) -> bool {
+    seen.iter().all(|(first, last)| {
+        let at = now.partition_point(|(_, end)| end < last);
+        now.get(at).is_some_and(|(start, _)| start <= first)
+    })
 }
 
 /// Where the record holds its range `i`.
@@ -370,14 +377,7 @@ mod tests {
         let mut noted = read_member(record).unwrap();
         let (unknown, origins) = UnknownMembers::read(record, &ACTIVITY_SHAPE);
         noted.set_origins(&origins);
-        assert!(
-            noted.keeps(&noted)
-                && !noted.keeps(&PaidPeriods(vec![PaidRange {
-                    first: 0,
-                    last: 2,
-                    origin: Origin::default(),
-                }]))
-        );
+        assert!(keep(&noted.runs(), &noted.runs()) && !keep(&noted.runs(), &[(0, 2)]));
         // Without the first, each of the others keeps its own.
         noted.0.remove(0);
         let written = serde_json::to_vec(&json!({ "paid_periods": noted })).unwrap();
@@ -397,11 +397,11 @@ mod tests {
         };
         let seen = noting(&[1, 2, 5]);
         for later in [&[1, 2, 5][..], &[0, 1, 2, 5], &[1, 2, 3, 4, 5]] {
-            assert!(noting(later).keeps(&seen), "{later:?}");
+            assert!(keep(&noting(later).runs(), &seen.runs()), "{later:?}");
         }
         for later in [&[][..], &[1, 2], &[2, 5], &[0, 1, 5, 6]] {
-            assert!(!noting(later).keeps(&seen), "{later:?}");
+            assert!(!keep(&noting(later).runs(), &seen.runs()), "{later:?}");
         }
-        assert!(seen.keeps(&PaidPeriods::default()));
+        assert!(keep(&seen.runs(), &[]));
     }
 }

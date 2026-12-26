@@ -106,7 +106,6 @@ async fn test_new_contact_request_refused_before_arrives() {
 
 /// The same when the first never added the second: the reply grant of the request admits the ask.
 #[tokio::test]
-#[ignore = "the pinned client writes no reply grant when the recipient's directory refuses it"]
 async fn test_new_contact_request_of_one_who_added_nobody_arrives() {
     let (_, arrived) = request_refused_before(false, false).await;
     assert!(arrived.is_empty());
