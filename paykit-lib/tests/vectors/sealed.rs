@@ -2,6 +2,7 @@
 //! payee record, activity and settlement marks, and signed list publication counters
 //! (Paykit wire 5, 5.1, 5.3, 5.4, 5.5, 5.7, 5.8).
 
+mod paid_periods;
 pub(crate) mod publications;
 
 use paykit_lib::allowances::Ledger;
@@ -721,6 +722,9 @@ fn bind_activity(
 /// A case of `activity_records`: its name, the record and the key it sits at.
 type ActivityCase = (&'static str, ActivityRecord, [u8; 32]);
 
+/// A case of `activity_records` no writer writes: its name, side, value and key.
+type WrittenCase = (&'static str, ActivitySide, Vec<u8>, [u8; 32]);
+
 /// The cases of `activity_records`, accepted then refused.
 fn activity_cases(keys: &Keys) -> (Vec<ActivityCase>, Vec<ActivityCase>) {
     use paykit_lib::identifiers::AllowanceId;
@@ -893,10 +897,16 @@ settlement; and his record of the payment without a request, without a receipt a
 and with settlement IDs of 1 and of 1,024 bytes; refused, a payee's receipt with no \
 settlement_id, a settlement_id in a payee's request or period record without a receipt or in \
 a payer's record, and a payee's record of a payment without a request whose settlement_id is \
-missing, null, another than its key's, empty or of 1,025 bytes. later_writes holds pairs of \
+missing, null, another than its key's, empty or of 1,025 bytes. Appended after them, on the paid \
+Billing Periods a request record notes (wire 5.3, Paid periods): accepted, alice's request \
+record of the recurring request noting its January, February and April periods in two ranges, \
+bob's noting its January period, and alice's noting January and February in a range each; \
+refused, paid_periods in the request record of a one-time request and in a period record, and \
+with a range that ends before it starts, ranges that share a period, and ranges not ascending. \
+later_writes holds pairs of \
 versions of one record, the version a reader holds (held) and a later write (value), both of \
 which bind at record_key, with built_on_held true when the write builds on the held version \
-(wire 5.3 \"Seen roles\", \"Seen Allowance\", \"Seen marks\"). On alice's request record of \
+(wire 5.3 \"Seen roles\", \"Seen Allowance\", \"Seen marks\", \"Paid periods\"). On alice's request record of \
 the recurring request with its February period attempted early: accepted, a reassociation \
 from a period after every attempted period, and one from that period built on a later \
 version that dropped it, which a reader holding the older version takes; refused, built on \
@@ -905,7 +915,9 @@ period attempted early stays under the Allowance it was attempted under. Also re
 whatever the write builds on: a write dropping period details seen only in earlier_details. On bob's request record of the \
 one-time request: accepted, the write that stores the receipt with its settlement_id; \
 refused, one naming another settlement than the one seen, and one naming a settlement where \
-null was seen. \
+null was seen. On alice's request record of the recurring request again: accepted, a write \
+noting the paid period after the one seen noted; refused, one that doesn't note a period seen \
+noted. \
 reason is paykit-lib's wording, of the first check that refuses it.";
 
 /// Later period details for the February period of the recurring request: messages.json's
@@ -1222,7 +1234,7 @@ fn period_start_cases(keys: &Keys) -> (Vec<ActivityCase>, Vec<ActivityCase>) {
 }
 
 /// Member values the typed activity record writer cannot encode (wire 5.3).
-fn written_member_cases(keys: &Keys) -> Vec<(&'static str, ActivitySide, Vec<u8>, [u8; 32])> {
+fn written_member_cases(keys: &Keys) -> Vec<WrittenCase> {
     let b = bases(keys);
     let case = |name, record: &ActivityRecord, member: &str, field: Value| {
         let mut value: Value = serde_json::from_slice(&record.to_json().unwrap()).unwrap();
@@ -1246,12 +1258,13 @@ fn written_member_cases(keys: &Keys) -> Vec<(&'static str, ActivitySide, Vec<u8>
 /// version the reader holds, that version, the later write, and the key both sit at.
 type LaterWriteCase = (&'static str, bool, ActivityRecord, ActivityRecord, [u8; 32]);
 
-/// `activity_records`' later writes (wire 5.3 "Seen roles", "Seen Allowance", "Seen marks"):
+/// `activity_records`' later writes (wire 5.3 "Seen roles", "Seen Allowance", "Seen marks", "Paid periods"):
 /// alice's request record of the recurring request listing its February period as
 /// attempted, early, and writes that add a reassociation, built on that version or on a later
 /// one that dropped the period; and a later write that drops details seen only in
 /// earlier_details. Then, on bob's request record of the one-time request, the write that
-/// stores the receipt with its settlement_id, and writes that change it.
+/// stores the receipt with its settlement_id, and writes that change it. Last, on alice's again,
+/// writes that note a further paid period and that drop one noted.
 fn later_write_cases(keys: &Keys) -> (Vec<LaterWriteCase>, Vec<LaterWriteCase>) {
     use paykit_lib::identifiers::AllowanceId;
     use paykit_lib::records::Reassociation;
@@ -1290,6 +1303,7 @@ fn later_write_cases(keys: &Keys) -> (Vec<LaterWriteCase>, Vec<LaterWriteCase>) 
         settlement,
         ..paid.clone()
     };
+    let (noted, note_dropped) = paid_periods::later_writes(keys);
     (
         vec![
             (
@@ -1313,6 +1327,7 @@ fn later_write_cases(keys: &Keys) -> (Vec<LaterWriteCase>, Vec<LaterWriteCase>) 
                 paid.clone(),
                 paid_key,
             ),
+            noted,
         ],
         vec![
             (
@@ -1350,6 +1365,7 @@ fn later_write_cases(keys: &Keys) -> (Vec<LaterWriteCase>, Vec<LaterWriteCase>) 
                 paid.clone(),
                 paid_key,
             ),
+            note_dropped,
         ],
     )
 }
@@ -1476,6 +1492,7 @@ pub(crate) fn generate(keys: &Keys) {
         .chain(evidence_accepted)
         .chain(member_accepted)
         .chain(settlement_accepted)
+        .chain(paid_periods::accepted(keys))
         .collect();
     let mut refused: Vec<Value> = refused.iter().map(|c| write(c, false)).collect();
     for (name, m, cert) in unauthorized_stored(keys) {
@@ -1508,6 +1525,7 @@ pub(crate) fn generate(keys: &Keys) {
     refused.extend(written_member_cases(keys).into_iter().map(written_case));
     refused.extend(settlement_refused.iter().map(|c| write(c, false)));
     refused.extend(written_settlement_cases(keys).into_iter().map(written_case));
+    refused.extend(paid_periods::refused(keys).into_iter().map(written_case));
     let member = serde_json::json!({
         "accepted": accepted.iter().map(|c| write(c, true)).collect::<Vec<_>>(),
         "description": ACTIVITY_DESCRIPTION,
@@ -1839,6 +1857,7 @@ fn check_activity_records(keys: &Keys, v: &Value) {
             + evidence_cases(keys).0.len()
             + member_accepted.len()
             + settlement_accepted.len()
+            + paid_periods::accepted(keys).len()
     );
     assert_eq!(
         arr(m, "refused").len(),
@@ -1849,6 +1868,7 @@ fn check_activity_records(keys: &Keys, v: &Value) {
             + written_member_cases(keys).len()
             + settlement_refused.len()
             + written_settlement_cases(keys).len()
+            + paid_periods::refused(keys).len()
     );
     for (list, taken) in [("accepted", true), ("refused", false)] {
         for case in arr(m, list) {
@@ -2138,7 +2158,7 @@ fn with_settlement_id(record: &ActivityRecord, id: Value) -> Vec<u8> {
 
 /// The refused cases on `settlement_id` its writer has no value for: another settlement than
 /// the key's, and an ID of no byte or of one past the limit.
-fn written_settlement_cases(keys: &Keys) -> Vec<(&'static str, ActivitySide, Vec<u8>, [u8; 32])> {
+fn written_settlement_cases(keys: &Keys) -> Vec<WrittenCase> {
     let p = payee_bases(keys);
     let case = |name, id: &[u8]| {
         let id = serde_json::json!(b64(id));

@@ -7,8 +7,8 @@ use pubky_dispatch_core::enc::serde_b64;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    ensure, ActivityRecord, ActivitySide, Body, Error, RecordBinding, RecordedSettlement, Result,
-    StoredMessage, EARLIER_DETAILS,
+    ensure, paid_periods, ActivityRecord, ActivitySide, Body, Error, RecordBinding,
+    RecordedSettlement, Result, StoredMessage, EARLIER_DETAILS,
 };
 
 const SEEN: &str = "Paykit wire 5.3: what was seen of an activity record";
@@ -66,6 +66,9 @@ pub struct SeenActivity {
     manual_only: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     attempted_periods: Vec<u64>,
+    /// Each run of the Billing Periods noted as paid, its first and last start.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    paid_periods: Vec<(u64, u64)>,
 }
 
 impl std::fmt::Debug for SeenActivity {
@@ -121,6 +124,7 @@ impl SeenActivity {
                 .collect(),
             manual_only: record.manual_only,
             attempted_periods: record.attempted_periods.clone(),
+            paid_periods: record.paid_periods.runs(),
         })
     }
 
@@ -218,6 +222,10 @@ impl SeenActivity {
         ensure(
             later.reassociations.starts_with(&self.reassociations),
             "Paykit wire 5.3: a later write changes or drops a reassociation seen",
+        )?;
+        ensure(
+            paid_periods::keep(&later.paid_periods, &self.paid_periods),
+            "Paykit wire 5.3: a later write drops a paid period seen",
         )?;
         ensure(
             !self.manual_only || later.manual_only,
