@@ -6985,6 +6985,47 @@ async fn test_executor_restored_approval_dropped_by_a_missed_item_before_the_ver
 }
 
 #[tokio::test]
+async fn test_executor_clean_restore_in_place_of_a_hold_needs_a_new_confirmation() {
+    // The user approved the Allowance, and the backup holds that approval. The installation
+    // then took a `missed` item, whose hold ended it. The backup is restored in place and is
+    // clean: an answer given before the restore doesn't count, so nothing is granted until the
+    // user confirms again (Paykit spec 7.2, 8.3).
+    let storage = crate::common::store();
+    let (world, mut payer, _shop, key) = Box::pin(accepted_not_granted(storage.clone())).await;
+    let backup = payer.backup().await.unwrap();
+    assert_eq!(Box::pin(approvals(&payer)).await.len(), 1);
+    Box::pin(missed_item(&world, &mut payer)).await;
+    assert!(Box::pin(approvals(&payer)).await.is_empty());
+    let backup = crate::common::read_as_far(&backup, &payer.backup().await.unwrap());
+    drop(payer);
+    let mut restored = Box::pin(paykit_sdk::Paykit::restore(
+        world.env(&world.alice, storage),
+        paykit_sdk::PaykitConfig::default(),
+        &backup,
+        std::sync::Arc::clone(&world.rail) as std::sync::Arc<dyn paykit_sdk::Rail>,
+        world.timer(),
+    ))
+    .await
+    .unwrap();
+    Box::pin(restored.receive(None)).await.unwrap();
+    assert_eq!(
+        restored.app().restore_held_cursor(),
+        Some(pubky_dispatch_client::app::HeldCursor::Clean)
+    );
+    Box::pin(restored.reconcile()).await.unwrap();
+    Box::pin(restored.finish_restore()).await.unwrap();
+    Box::pin(restored.resume_allowance_executor(&key))
+        .await
+        .expect_err("the approval was given before the restore");
+    assert!(!restored.allowance(&key).await.unwrap().consented);
+    let hold = restored.allowance(&key).await.unwrap().hold;
+    Box::pin(restored.confirm_allowance_executor(&hold, UserConfirmed::new()))
+        .await
+        .unwrap();
+    assert!(restored.allowance(&key).await.unwrap().consented);
+}
+
+#[tokio::test]
 async fn test_executor_backup_approval_under_an_older_hold_is_not_carried() {
     // An approval kept under a hold that a `missed` item ended, still in the backup, is not
     // the backup's own hold's: a clean restore carries nothing from it (Paykit spec 7.2).

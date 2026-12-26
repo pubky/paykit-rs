@@ -384,9 +384,9 @@ const SEND_REQUEST_STALE_LISTS: Row = Row {
                 requests: 3,
                 rounds: 3,
             },
-            reason: "the shop reads its lists (`GET allow`) before its own record write, a \
-                     call the design rule doesn't list for a send, and the own write and the \
-                     append go one round after the other",
+            reason: "the shop reads its lists (`GET allow`) after its own record write, a \
+                     call the design rule doesn't list for a send, and the own write, that \
+                     read and the append go one round after the other",
             tracking: None,
         }),
     },
