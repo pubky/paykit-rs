@@ -622,7 +622,7 @@ async fn test_payee_turns_proposal_goes_by_the_certificate_its_read_takes() {
     let turn = proposing(&w, &mut wallet, PayeeLookUp::default()).await;
     assert!(lacks_allowance(turn));
     let held = wallet.app().cert().clone();
-    renewed_for(&w, wallet.app_id(), &held, with());
+    renewed_for(&w, wallet.app_id(), &held, with(), true);
     let turn = proposing(&w, &mut wallet, PayeeLookUp::default()).await;
     let PayeeTurn::Done(Err(waits)) = turn else {
         panic!("the turn ends before the records are listed");
