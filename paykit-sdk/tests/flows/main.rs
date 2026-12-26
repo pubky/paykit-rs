@@ -20,6 +20,7 @@ mod contact_destination;
 mod conversion;
 mod crash;
 mod credit_once;
+mod cursor_move;
 mod custom_rail;
 mod destinations;
 mod discovery_state;
