@@ -997,9 +997,9 @@ impl From<PaykitError> for WalletError {
             PaykitError::Conflict(_) => failure(NotSent, "conflict"),
             PaykitError::Homeserver(_) => failure(RetryLater, "homeserver"),
             // The Dispatch refused a new settlement bucket for lack of a record slot, and its
-            // warning couldn't be saved or checked. The marked receipt and its delivery are
-            // still kept, and the kept batch may still apply: the user is shown the bucket's
-            // warning, which grants no consent to issue another receipt.
+            // warning couldn't be saved or checked. Nothing was credited and no batch is kept:
+            // the user is shown the bucket's warning, which grants no consent to issue a
+            // receipt without a mark.
             PaykitError::SettlementNoticeUnavailable {
                 bucket,
                 submission,
