@@ -553,7 +553,7 @@ impl StateStore for MarkReads {
 
 /// The app keeps marks of `count` more obligations settled at alice's first service.
 async fn more_marks(app: &mut Paykit, count: u8) {
-    let mark = json!({ "v": 10, "d": { "deletable_from_ms": { "1": u64::MAX } } });
+    let mark = json!({ "v": 11, "d": { "deletable_from_ms": { "1": u64::MAX } } });
     let mark = serde_json::to_vec(&mark).unwrap();
     let writes: Vec<_> = (0..count)
         .map(|n| LocalWrite::Put {

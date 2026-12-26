@@ -337,7 +337,7 @@ pub async fn keep_sighting(
     let key = format!("jf/{}", attempt.to_text());
     let mut facts = match wallet.app().protocol_get("paykit", key.as_bytes()).await {
         Ok(Some(bytes)) => serde_json::from_slice(&bytes).unwrap(),
-        _ => serde_json::json!({ "v": 10, "d": {
+        _ => serde_json::json!({ "v": 11, "d": {
             "attempt_id": attempt.to_text(), "proof": null, "paid_at_ms": null,
             "proof_msg_id": null, "method_failed": false, "failed_on_claim": false, "ask_again": false,
             "paid_seen": null, "ledger_dropped": false,
@@ -1489,7 +1489,7 @@ impl World {
                 (id.as_str().to_owned(), offered)
             })
             .collect();
-        let offer = serde_json::json!({ "v": 10, "d": {
+        let offer = serde_json::json!({ "v": 11, "d": {
             "recipient": self.alice_id(), "version": version, "expires": expires_at,
             "endpoints": endpoints,
         }});
@@ -1934,7 +1934,7 @@ pub async fn seed_marks_of(app: &mut Paykit, prefix: &str, marks: &[([u8; 32], u
     let mut writes = Vec::new();
     for (sender, at) in marks {
         let value = serde_json::json!({
-            "v": 10,
+            "v": 11,
             "d": {
                 "sender": pubky_dispatch_core::enc::b64(sender),
                 "earliest_ms": at,
