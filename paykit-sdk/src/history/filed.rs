@@ -174,8 +174,10 @@ impl Paykit {
     /// A store failure.
     pub(crate) async fn filed_records(&self, side: ActivitySide) -> Result<FiledRecords> {
         let copies = self.app.filed_records(side.collection().name()).await?;
+        let copied = self.copied(side).await?;
+        self.make_room(copies.len().saturating_add(copied.len()));
         let mut filed = self.read_filed(copies, side).await?;
-        filed.copied = self.copied(side).await?;
+        filed.copied = copied;
         Ok(filed)
     }
 

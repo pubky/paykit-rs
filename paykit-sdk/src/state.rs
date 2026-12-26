@@ -321,7 +321,7 @@ impl Paykit {
         {
             binder.journal_checks = Some(&self.journal_checks);
         }
-        binder.verified = Some(&self.certificates);
+        binder.checked = Some(&self.checked);
         read(&binder)
     }
 
@@ -523,6 +523,20 @@ impl Paykit {
             held.entry(record).or_default().push(value);
         }
         Ok(ByRecord(held))
+    }
+
+    /// What the keys under `prefix` name first, up to the next `/`, whatever follows it and with no
+    /// value read: for a list that looks up only the records something is kept of.
+    pub(crate) async fn local_named_first(&self, prefix: &str) -> Result<Vec<Vec<u8>>> {
+        let held = self
+            .app
+            .protocol_scan(crate::protocol::BACKUP_NAME, prefix.as_bytes())
+            .await?;
+        let named = held.iter().filter_map(|(key, _)| {
+            let rest = key.get(prefix.len()..)?;
+            rest.split(|byte| *byte == b'/').next()
+        });
+        Ok(named.map(<[u8]>::to_vec).collect())
     }
 
     /// [`RecordCopy::tells_receipt`] of the copy at `key`; `false` where there is none.
@@ -754,8 +768,8 @@ pub(crate) struct Binder<'a> {
     /// Counts the journal entries checked in full ([`Paykit::journal_checks`]).
     #[cfg(feature = "test-support")]
     journal_checks: Option<&'a std::sync::atomic::AtomicU64>,
-    /// The certificates the handle verified, for a read through one ([`Paykit::binding`]).
-    verified: Option<&'a std::sync::Mutex<crate::records::Certificates>>,
+    /// What the handle checked of stored messages, for a read through one ([`Paykit::binding`]).
+    checked: Option<&'a std::sync::Mutex<crate::records::Checked>>,
 }
 
 impl<'a> Binder<'a> {
@@ -789,7 +803,7 @@ impl<'a> Binder<'a> {
             shown: None,
             #[cfg(feature = "test-support")]
             journal_checks: None,
-            verified: None,
+            checked: None,
         }
     }
 
@@ -803,7 +817,7 @@ impl<'a> Binder<'a> {
             shown: None,
             #[cfg(feature = "test-support")]
             journal_checks: None,
-            verified: None,
+            checked: None,
         }
     }
 
@@ -826,13 +840,13 @@ impl<'a> Binder<'a> {
         self.keys.ok_or_else(PaykitError::corrupt)
     }
 
-    /// The activity record `value` of `side`, read and checked in full, its certificates through
-    /// those the handle verified where the binding is a handle's.
+    /// The activity record `value` of `side`, read and checked in full, its messages through those
+    /// the handle checked before where the binding is a handle's.
     pub(crate) fn activity(&self, value: &[u8], side: ActivitySide) -> Result<ActivityRecord> {
         let own = &self.own;
-        Ok(match (self.verified, self.cert) {
-            (Some(verified), Some(cert)) => {
-                crate::records::read_through(verified, cert, value, own, side)?
+        Ok(match (self.checked, self.cert) {
+            (Some(checked), Some(cert)) => {
+                crate::records::read_through(checked, cert, value, own, side)?
             }
             _ => ActivityRecord::read(value, own, side)?,
         })
@@ -2982,6 +2996,10 @@ impl Stored for crate::divergent::DivergentWrite {
         else {
             return corrupt();
         };
+        #[cfg(feature = "test-support")]
+        if let Some(checked) = binder.checked {
+            crate::records::count_divergent_write(checked);
+        }
         self.bind_to(record, *role, sender, msg_id, &binder.own, &|target| {
             binder.record_key(target)
         })

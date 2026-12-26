@@ -4542,7 +4542,9 @@ impl Paykit {
     /// A store failure.
     pub async fn payments(&self) -> Result<Vec<PaymentView>> {
         let mut out = Vec::new();
-        for payment in self.shown_journal().await? {
+        let journal = self.shown_journal().await?;
+        self.make_room(journal.len());
+        for payment in journal {
             let state::ShownPayment {
                 mut view,
                 allowance,

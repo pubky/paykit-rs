@@ -19,9 +19,8 @@ use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
 use paykit_lib::kinds::{check_sender_for_request, may_send, Kind, Side};
 use paykit_lib::records::{
-    ActivityRecord, ActivitySide, AllowanceRecord, PaymentListRecord, StoredMessage,
+    ActivityRecord, ActivitySide, AllowanceRecord, MessageMemo, PaymentListRecord, StoredMessage,
 };
-use paykit_lib::scopes::CertificateMemo;
 use paykit_lib::Label;
 use pubky_dispatch_client::app::{
     LocalWrite, OpBatch, OutgoingMessage, ReceivedMessage, RecordTarget, SharedRecord,
@@ -420,41 +419,55 @@ fn usable_activity(held: Option<SharedRecord>) -> Result<Option<SharedRecord>> {
     Ok(held)
 }
 
-/// The handle's verified certificates, with the own certificate they were verified under:
-/// the memo is emptied when the handle takes another ([`read_through`]).
+/// The stored messages the handle checked and the certificates it verified, with the own
+/// certificate they were checked under: the memo is emptied when the handle takes another
+/// ([`read_through`]).
 #[derive(Debug, Default)]
-pub(crate) struct Certificates {
+pub(crate) struct Checked {
     own: Option<[u8; 32]>,
-    memo: CertificateMemo,
+    memo: MessageMemo,
     /// How many activity values were read through it ([`Paykit::activity_reads`]).
     #[cfg(feature = "test-support")]
     reads: u64,
+    /// How many messages kept over divergent records were read
+    /// ([`Paykit::divergent_write_reads`]).
+    #[cfg(feature = "test-support")]
+    divergent_writes: u64,
+}
+
+/// Count a message kept over a divergent record that is read and verified.
+#[cfg(feature = "test-support")]
+pub(crate) fn count_divergent_write(checked: &std::sync::Mutex<Checked>) {
+    let mut checked = checked
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    checked.divergent_writes = checked.divergent_writes.saturating_add(1);
 }
 
 /// `value` read as an activity record `identity` holds on `side`, every check in full but
-/// the certificates', which go through `certs` ([`CertificateMemo`]), emptied first when
-/// `own`, the app's own certificate, isn't the one it was filled under: the handle took a
-/// renewal since.
+/// those of the certificates and the signed messages, which go through `checked`
+/// ([`MessageMemo`]), emptied first when `own`, the app's own certificate, isn't the one it was
+/// filled under: the handle took a renewal since.
 pub(crate) fn read_through(
-    certs: &std::sync::Mutex<Certificates>,
+    checked: &std::sync::Mutex<Checked>,
     own: &AppCert,
     value: &[u8],
     identity: &[u8; 32],
     side: ActivitySide,
 ) -> paykit_lib::Result<ActivityRecord> {
-    let mut certs = certs
+    let mut checked = checked
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let own = own.hash();
-    if certs.own != Some(own) {
-        certs.memo.clear();
-        certs.own = Some(own);
+    if checked.own != Some(own) {
+        checked.memo.clear();
+        checked.own = Some(own);
     }
     #[cfg(feature = "test-support")]
     {
-        certs.reads = certs.reads.saturating_add(1);
+        checked.reads = checked.reads.saturating_add(1);
     }
-    ActivityRecord::read_with(value, identity, side, &mut certs.memo)
+    ActivityRecord::read_with(value, identity, side, &mut checked.memo)
 }
 
 impl Paykit {
@@ -546,21 +559,54 @@ impl Paykit {
         self.activity_binds
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let own = self.identity();
-        let record = read_through(&self.certificates, self.app.cert(), value, &own, side).ok()?;
+        let record = read_through(&self.checked, self.app.cert(), value, &own, side).ok()?;
         bind_read(record, &own, side, label, key, |t| {
             self.app.record_key(t).ok()
         })
     }
 
-    /// How many certificates this handle verified in full ([`CertificateMemo::verifications`]).
-    /// For tests that guard how often a read verifies one.
-    #[cfg(feature = "test-support")]
-    pub fn certificate_verifications(&self) -> u64 {
-        self.certificates
+    /// Have the handle keep what it checked of the messages of `records` activity records, as
+    /// many as a list is about to read ([`MessageMemo::make_room`]).
+    pub(crate) fn make_room(&self, records: usize) {
+        self.checked
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .memo
+            .make_room(records);
+    }
+
+    /// How many certificates this handle verified in full
+    /// ([`paykit_lib::scopes::CertificateMemo::verifications`]). For tests that guard how often a
+    /// read verifies one.
+    #[cfg(feature = "test-support")]
+    pub fn certificate_verifications(&self) -> u64 {
+        self.checked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .memo
+            .certificates()
             .verifications()
+    }
+
+    /// How many stored messages this handle checked in full, their signatures verified
+    /// ([`MessageMemo::checks`]). For tests that guard how often a read checks one.
+    #[cfg(feature = "test-support")]
+    pub fn message_checks(&self) -> u64 {
+        self.checked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .memo
+            .checks()
+    }
+
+    /// How many messages kept over divergent records this handle read, each verified. For tests
+    /// that guard whose a list reads.
+    #[cfg(feature = "test-support")]
+    pub fn divergent_write_reads(&self) -> u64 {
+        self.checked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .divergent_writes
     }
 
     /// How many activity values this handle read and checked since it was built: the records
@@ -568,7 +614,7 @@ impl Paykit {
     /// guard how often a credit reads one.
     #[cfg(feature = "test-support")]
     pub fn activity_reads(&self) -> u64 {
-        self.certificates
+        self.checked
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .reads
@@ -1327,9 +1373,9 @@ mod extension_tests {
             "proposal_expires_at": null
         });
         let good = stored_value(&bob, &signed("paykit.payment_request", request.clone()));
-        let mut memo = CertificateMemo::default();
+        let mut memo = MessageMemo::default();
         StoredMessage::read_with(&good, &alice.id(), &mut memo).unwrap();
-        assert_eq!(memo.verifications(), 1);
+        assert_eq!(memo.certificates().verifications(), 1);
 
         let mut expired = good.clone();
         expired["accepted_at"] = json!("2100-01-01T00:00:00Z");
@@ -1343,7 +1389,7 @@ mod extension_tests {
             assert!(StoredMessage::read(&bad, &alice.id()).is_err());
             assert!(StoredMessage::read_with(&bad, &alice.id(), &mut memo).is_err());
         }
-        assert_eq!(memo.verifications(), 1, "each was a hit");
+        assert_eq!(memo.certificates().verifications(), 1, "each was a hit");
     }
 
     #[test]

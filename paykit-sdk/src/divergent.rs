@@ -116,7 +116,7 @@ use pubky_dispatch_client::app::{
     Refusal as ClientRefusal, SharedRecord, UserConfirmed,
 };
 use pubky_dispatch_core::claims::ClaimView;
-use pubky_dispatch_core::enc::serde_b64;
+use pubky_dispatch_core::enc::{b64, serde_b64};
 use pubky_dispatch_core::ops::RecordVersion;
 use serde::{Deserialize, Serialize};
 
@@ -415,6 +415,13 @@ impl Marked {
             .is_some_and(|mark| confirmed_mark_ends(mark, view))
     }
 }
+
+/// The records of which the app keeps a mark or a message, for a list, which looks up only those
+/// ([`Paykit::pause_in_list`]). Each is as the keys name it first, `dv/<record>` and
+/// `dw/<record>/...`, byte for byte as the lookup of one record finds them: a record with a key or
+/// a value that is damaged after that is among them, so its lookup reports it, and a key that names
+/// no record is nobody's here.
+pub(crate) struct KeptPauses(std::collections::HashSet<Vec<u8>>);
 
 /// A record's view, as the pause rules read it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1627,6 +1634,33 @@ impl Paykit {
         self.pause_with(&held.key, &marked, view.as_ref()).await
     }
 
+    /// The records with a mark or a message kept over them, for one list ([`KeptPauses`]). No mark
+    /// or message is read here.
+    pub(crate) async fn kept_pauses(&self) -> Result<KeptPauses> {
+        let mut kept = self.local_named_first(key::DIVERGENT).await?;
+        kept.extend(self.local_named_first(key::DIVERGENT_WRITES).await?);
+        Ok(KeptPauses(kept.into_iter().collect()))
+    }
+
+    /// [`Paykit::pause_seen`] for a list that took `held` from the client at `record` a moment
+    /// before, `None` where it holds none there. A record without anything in `kept` has the pause
+    /// that its view alone gives.
+    pub(crate) async fn pause_in_list(
+        &self,
+        kept: &KeptPauses,
+        record: &[u8; 32],
+        held: Option<&SharedRecord>,
+    ) -> Result<Pause> {
+        if kept.0.contains(b64(record).as_bytes()) {
+            return match held {
+                Some(held) => self.pause_seen_held(held).await,
+                None => self.pause_seen(record).await,
+            };
+        }
+        let view = held.and_then(View::of);
+        Ok(Marked::Clear.pause(view.as_ref()))
+    }
+
     /// The host's view of the record at `record`, `pause` as it allows, shown for a credit
     /// when `credit` ([`DivergentRecord::may_hold_credit`]).
     async fn shown(&self, record: [u8; 32], pause: Pause, credit: bool) -> Result<DivergentRecord> {
@@ -2532,6 +2566,86 @@ mod tests {
         assert!(confirmed_mark_ends(&mark, Some(&view(false, 4))));
         assert!(confirmed_mark_ends(&mark, None));
         assert!(!Pause::of(Some(&mark), Some(&view(false, 4))).blocks_automatic());
+    }
+
+    /// Whatever the app keeps of a record, a list has the pause that its single lookup gives.
+    #[tokio::test]
+    async fn test_divergent_pause_in_a_list_is_that_of_the_single_lookup() {
+        use crate::testkit::Dispatches;
+        let w = Dispatches::new();
+        let pay = crate::AppScopes::new().pay().build().unwrap();
+        let mut wallet = w.join(&w.alice, "wallet", pay).await;
+        let ask = crate::AppScopes::new().request().build().unwrap();
+        let mut payee = w.join(&w.bob, "payee", ask).await;
+        wallet.app_mut().invite(&payee.identity()).await.unwrap();
+        for reference in ["order-1", "order-2", "order-3", "order-4"] {
+            let endpoint = paykit_lib::PaymentEndpointIdentifier::new("btc-lightning-bolt11");
+            let payload = paykit_lib::PaymentEndpointPayload::new("lnbc1invoice");
+            let draft = crate::RequestDraft::new(
+                paykit_lib::PaymentAmount {
+                    value: paykit_lib::Decimal::new("1").unwrap(),
+                    asset: paykit_lib::Asset::new("btc").unwrap(),
+                },
+                paykit_lib::PaymentReference::new(reference).unwrap(),
+                crate::RequestDestination::Endpoints(
+                    [(endpoint.unwrap(), payload.unwrap())].into(),
+                ),
+            );
+            payee.send_request(wallet.identity(), draft).await.unwrap();
+        }
+        wallet.receive(None).await.unwrap();
+        let name = Collection::PayerActivity.name();
+        let records = wallet.app.records_of(name).await.unwrap();
+        assert_eq!(records.len(), 4);
+        // One with a mark, one with a message waiting, one with both and one with nothing.
+        let kept = [(true, false), (false, true), (true, true), (false, false)];
+        for (held, (marked, waiting)) in records.iter().zip(kept) {
+            let view = View::of(held).unwrap();
+            if marked {
+                let mark = DivergentMark::paused(&view);
+                wallet.put_mark(&held.key, &mark).await.unwrap();
+            }
+            if waiting {
+                let side = paykit_lib::records::ActivitySide::Payer;
+                let record = wallet.bind_shown(held, side, None).unwrap();
+                let request = record.request.unwrap();
+                let role = WriteRole::Request;
+                let msg_id = &request.message().msg_id;
+                let at = key::divergent_write(&held.key, role, &request.sender(), msg_id);
+                let write = DivergentWrite {
+                    record: held.key,
+                    role,
+                    seen: view.version,
+                    settlement: None,
+                    message: KeptMessage::taken(&request, 1),
+                };
+                wallet.local_put(&at, &write).await.unwrap();
+            }
+        }
+        // And a mark of a record the app holds nothing of.
+        let gone = DivergentMark::paused(&view(false, 1));
+        wallet.put_mark(&RECORD, &gone).await.unwrap();
+
+        let kept_pauses = wallet.kept_pauses().await.unwrap();
+        for (held, (marked, waiting)) in records.iter().zip(kept) {
+            for divergent in [false, true] {
+                let held = SharedRecord {
+                    divergent,
+                    ..held.clone()
+                };
+                let listed = wallet.pause_in_list(&kept_pauses, &held.key, Some(&held));
+                let listed = listed.await.unwrap();
+                assert_eq!(listed, wallet.pause_seen_held(&held).await.unwrap());
+                let paused = (listed.paused, listed.divergent, listed.writes_waiting);
+                assert_eq!(paused, (marked || divergent, divergent, waiting));
+            }
+        }
+        for (record, paused) in [(RECORD, true), ([8; 32], false)] {
+            let listed = wallet.pause_in_list(&kept_pauses, &record, None).await;
+            let listed = listed.unwrap();
+            assert_eq!(listed, wallet.pause_seen(&record).await.unwrap());
+            assert_eq!(listed.paused, paused);
+        }
     }
 
     /// The client's event ID `counter` of one store.
