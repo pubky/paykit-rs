@@ -57,10 +57,12 @@
 //! **Cadence.** Once asked, a sender is asked again at most once in any 24 hours while its
 //! mark lives, on the device clock. Asking doesn't change the mark's times. A request the
 //! outbox still owes is tried again at the next receive, and none is made for any mark of that
-//! sender meanwhile ([`Paykit::owes_an_ask`]). The 24 hours count from the end of the last one,
-//! delivered or given up: one given up may have been delivered. A repeat does no harm, since
-//! the sender limits what it re-sends and a copy of a message already processed is dropped.
-//! Only a delivered request counts as an ask when a mark goes (below).
+//! sender meanwhile, whatever the one owed is for ([`Paykit::senders_owed_an_ask`]). So the
+//! marks take turns: the one asked longest ago goes first, and one never asked before any. The
+//! 24 hours count from the end of the last one, delivered or given up: one given up may have
+//! been delivered. A repeat does no harm, since the sender limits what it re-sends and a copy
+//! of a message already processed is dropped. Only a delivered request counts as an ask when a
+//! mark goes (below).
 //!
 //! **Expiry and bounds.** A mark goes [`crate::KEPT_MESSAGE_MS`] after its latest time, on the
 //! highest service time verified, once its sender keeps none of the messages it covers.
@@ -79,6 +81,8 @@
 //! answer. One whose request was delivered in time, as a restore in place can show, tells
 //! nothing; any other tells the window lost.
 
+use std::collections::BTreeSet;
+
 use pubky_dispatch_client::app::Delivery;
 use pubky_dispatch_client::app::Protocol as _;
 use pubky_dispatch_core::enc::serde_b64;
@@ -88,6 +92,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{PaykitError, Refusal, Result};
 use crate::paykit::Paykit;
 use crate::resend::ResendSelection;
+use crate::send_holds::{HeldKind, QueuedStop};
 use crate::state::key;
 
 /// How many marks of each family the app keeps (module docs: replies dropped for the bounds,
@@ -632,12 +637,11 @@ impl Paykit {
     /// Returns how many requests were queued.
     pub(crate) async fn ask_on_marks(&mut self, refused: &mut Option<Refusal>) -> Result<u64> {
         self.reconcile_reply_asks().await?;
-        let mut asked = 0u64;
+        let mut marks = Vec::new();
         for family in [MarkFamily::Replies, MarkFamily::Unverified] {
             for (rest, mark) in self.local_scan::<DropMark>(family.prefix()).await? {
                 let due = family == MarkFamily::Replies || mark.due;
-                asked =
-                    asked.saturating_add(self.on_mark(family, &rest, mark, due, refused).await?);
+                marks.push((mark.asked_at_ms, family, rest, due));
             }
         }
         // A mark of key waits asks only while the app holds every key its messages waited
@@ -648,16 +652,56 @@ impl Paykit {
                 .epochs
                 .iter()
                 .all(|epoch| self.holds_epoch_keys(*epoch));
-            asked = asked.saturating_add(self.on_mark(family, &rest, held, due, refused).await?);
+            marks.push((held.mark.asked_at_ms, family, rest, due));
         }
-        asked = asked.saturating_add(Box::pin(self.ask_on_block_marks(refused)).await?);
+        marks.extend(Box::pin(self.block_marks()).await?);
+        if marks.is_empty() {
+            return Ok(0);
+        }
+        let mut owed = self.senders_owed_an_ask().await?;
+        // One request at a time goes to a sender: the mark asked longest ago has its turn first,
+        // one never asked, or at a time ahead of the clock, before any.
+        let now = self.now();
+        marks.sort_by_key(|(asked_at_ms, ..)| asked_at_ms.filter(|at| *at <= now));
+        let mut asked = 0u64;
+        for (_, family, rest, due) in marks {
+            let key = format!("{}{rest}", family.prefix());
+            let sent = if family == MarkFamily::KeyWaits {
+                self.on_mark::<KeyWaitMark>(family, &key, due, refused, &mut owed)
+                    .await?
+            } else {
+                self.on_mark::<DropMark>(family, &key, due, refused, &mut owed)
+                    .await?
+            };
+            asked = asked.saturating_add(sent);
+        }
         Ok(asked)
     }
 
-    /// Ask on the block marks (module docs). A mark asks only once every pair it names is
-    /// forgotten and no block or unblock of its sender this app wrote is still to be shown
-    /// by the lists (`bk/`): asking for a blocked sender's messages is the permissive
-    /// direction, which no mark about an own write decides. Then the lists are read, once,
+    /// The senders the outbox still owes a `resend_request`, whatever each was made for: no
+    /// mark of theirs asks beside it (Paykit spec 9, "Messages dropped for a bound"). Each
+    /// request has its entry from the commit that queued it (`qs/`), which a restore in place
+    /// keeps, whether or not a restored mark names the request; the entry can stay a while
+    /// after the message ended, so the outbox answers.
+    async fn senders_owed_an_ask(&self) -> Result<BTreeSet<[u8; 32]>> {
+        let mut owed = BTreeSet::new();
+        for (_, stop) in self.local_scan::<QueuedStop>(key::QUEUED_STOPS).await? {
+            if stop.held == HeldKind::ResendRequest
+                && matches!(
+                    self.app.delivery(&stop.msg_id).await?,
+                    Some(Delivery::Queued { .. } | Delivery::Kept { .. })
+                )
+            {
+                owed.insert(stop.to);
+            }
+        }
+        Ok(owed)
+    }
+
+    /// The block marks, each with its last ask, its key's rest and whether it may ask now
+    /// (module docs). A mark asks only once every pair it names is forgotten and no block or
+    /// unblock of its sender this app wrote is still to be shown by the lists (`bk/`): asking
+    /// for a blocked sender's messages is the permissive direction, which no mark about an own write decides. Then the lists are read, once,
     /// after this receive's steps: the step judged the block by the client's view of the
     /// sender, which a copy read before may not show, so no older copy decides the ask. The
     /// read's copy must show the sender neither blocked nor flagged: a copy sent to a flagged
@@ -666,7 +710,7 @@ impl Paykit {
     /// a service time. The copy kept from a read under [`crate::LISTS_REFRESH_MS`] old only
     /// spares the read: while it shows every such sender denied or flagged, the read isn't
     /// made, as its answer could only hold the ask. It never decides that a mark asks.
-    async fn ask_on_block_marks(&mut self, refused: &mut Option<Refusal>) -> Result<u64> {
+    async fn block_marks(&mut self) -> Result<Vec<(Option<u64>, MarkFamily, String, bool)>> {
         let family = MarkFamily::Blocked;
         let now = self.now();
         let fresh_copy = self
@@ -702,15 +746,15 @@ impl Paykit {
         // adds a mark, and the bound on marks may drop one (`Paykit::apply_block_widenings`).
         // So the marks are read again after it, and each is judged as it is kept now: a mark
         // captured before the read is never expired, asked on or written back.
-        let mut asked = 0u64;
+        let mut marks = Vec::new();
         for (rest, mark) in self.local_scan::<DropMark>(family.prefix()).await? {
             let due = self.block_mark_ready(&mark).await?
                 && flagged
                     .as_ref()
                     .is_some_and(|flagged| !flagged.contains(&mark.sender));
-            asked = asked.saturating_add(self.on_mark(family, &rest, mark, due, refused).await?);
+            marks.push((mark.asked_at_ms, family, rest, due));
         }
-        Ok(asked)
+        Ok(marks)
     }
 
     /// Whether a block's mark is ready to ask, as it is kept now: every pair it names is
@@ -964,21 +1008,24 @@ impl Paykit {
         Ok(marked)
     }
 
-    /// Act on `mark`, of `family` at the key whose rest after the prefix is `rest`: it goes
-    /// past its expiry; otherwise, when `due`, it asks its sender (module docs). Returns how
-    /// many requests were queued: 1 or 0.
+    /// Act on the mark of `family` at `key`, if any: it goes past its expiry; otherwise, when
+    /// `due`, it asks its sender (module docs), unless that sender is `owed` a request. One
+    /// queued here and still in the outbox adds the sender to those. Returns how many requests
+    /// were queued: 1 or 0.
     async fn on_mark<M: MarkValue>(
         &mut self,
         family: MarkFamily,
-        rest: &str,
-        mut mark: M,
+        key: &str,
         due: bool,
         refused: &mut Option<Refusal>,
+        owed: &mut BTreeSet<[u8; 32]>,
     ) -> Result<u64> {
-        let key = format!("{}{rest}", family.prefix());
+        let Some(mut mark) = self.local_get::<M>(key).await? else {
+            return Ok(0);
+        };
         if mark.drop_mark().expired(self.service_time()) {
             let mut tx = crate::state::Tx::default();
-            tx.delete(&key);
+            tx.delete(key);
             // A block's window that expires before an ask for it was delivered: its messages
             // can no longer come back. One asked for in time tells nothing, the request the
             // mark still names as queued included, once the outbox shows it delivered before
@@ -1013,16 +1060,25 @@ impl Paykit {
         if !due || self.resend_held(&sender, refused).await? {
             return Ok(0);
         }
-        self.ask_on_mark(family, &key, mark).await
+        let owes = owed.contains(&sender);
+        let asked = self.ask_on_mark(family, key, mark, owes).await?;
+        if asked > 0 {
+            let kept = self.local_get::<M>(key).await?;
+            if kept.is_some_and(|mut mark| mark.drop_mark().queued.is_some()) {
+                owed.insert(sender);
+            }
+        }
+        Ok(asked)
     }
 
-    /// Ask the sender of `held`, at `key`, when its cadence allows (module docs). Returns
-    /// how many requests were queued: 1 or 0.
+    /// Ask the sender of `held`, at `key`, when its cadence allows (module docs) and the
+    /// outbox `owes` it no request. Returns how many requests were queued: 1 or 0.
     async fn ask_on_mark<M: MarkValue>(
         &mut self,
         family: MarkFamily,
         key: &str,
         mut held: M,
+        owes: bool,
     ) -> Result<u64> {
         let sender = held.drop_mark().sender;
         if let Some(queued) = held.drop_mark().queued.clone() {
@@ -1057,14 +1113,12 @@ impl Paykit {
         let now = self.now();
         // A time ahead of the clock (restored, or the clock set back) is due: it never holds
         // the next request back for longer than a day.
-        if held
-            .drop_mark()
-            .asked_at_ms
-            .is_some_and(|at| at <= now && now - at < DAY_MS)
+        if owes
+            || held
+                .drop_mark()
+                .asked_at_ms
+                .is_some_and(|at| at <= now && now - at < DAY_MS)
         {
-            return Ok(0);
-        }
-        if self.owes_an_ask(&sender).await? {
             return Ok(0);
         }
         // A block's window asks only for what its sender still keeps: at the window's first
@@ -1120,7 +1174,7 @@ impl Paykit {
         }
         held.drop_mark().queued = Some(queued);
         tx.put(key, &held)?;
-        crate::send_holds::QueuedStop::put_resend_request(&mut tx, &signed)?;
+        QueuedStop::put_resend_request(&mut tx, &signed)?;
         self.app
             .queue_signed_with(crate::protocol::BACKUP_NAME, signed, &tx.into_writes())
             .await?;

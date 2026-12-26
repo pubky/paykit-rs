@@ -377,7 +377,7 @@ pub(crate) fn restore(
 
 impl Paykit {
     /// Keep the signed request, its mark and its row in the same local outbox commit. The caller
-    /// made sure that the outbox owes none to that sender ([`Paykit::owes_an_ask`]).
+    /// made sure that the outbox owes none to that sender ([`Paykit::senders_owed_an_ask`]).
     pub(crate) async fn queue_reply_ask(
         &mut self,
         mut mark: DropMark,

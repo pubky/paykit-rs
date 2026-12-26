@@ -958,6 +958,12 @@ async fn marked_shop(w: &World, storage: Arc<dyn StateStore>, families: &[&str])
     let mut shop = w.join_with(&w.bob, "shop", scopes, config, storage).await;
     shop.app_mut().invite(&w.alice_id()).await.unwrap();
     shop.receive(None).await.unwrap();
+    keep_marks(w, &mut shop, families).await;
+    shop
+}
+
+/// Keep at bob's `shop` a mark of alice's in each of `families`, as [`marked_shop`] does.
+async fn keep_marks(w: &World, shop: &mut Paykit, families: &[&str]) {
     let latest = w.clock.now_ms();
     let alice = pubky_dispatch_core::enc::b64(&w.alice_id());
     let marks = families.iter().map(|family| {
@@ -973,42 +979,135 @@ async fn marked_shop(w: &World, storage: Arc<dyn StateStore>, families: &[&str])
         (key, json!({ "v": 10, "d": mark }))
     });
     let marks = marks.collect();
-    keep_loss_fixture(&mut shop, marks).await;
-    shop
+    keep_loss_fixture(shop, marks).await;
 }
 
-/// While alice's Dispatch can't be reached, bob's shop has more than one duty to ask her: a mark
-/// in each family, and an ask kept for her. One ask at a time is in the outbox, whatever it is
-/// for, and each duty has its ask once the one before ended (Paykit spec 9, "Messages dropped
-/// for a bound").
-#[tokio::test]
-async fn test_dropped_marks_and_kept_asks_of_one_sender_have_one_ask_in_the_outbox() {
-    let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = marked_shop(&w, store(), &["pd/", "ud/", "kw/", "bd/"]).await;
+/// Keep at bob's `shop` an ask of alice for what her inbox accepted from `from` on, as after a
+/// `missed` item.
+async fn keep_ask(w: &World, shop: &mut Paykit, from: u64) {
     let alice = pubky_dispatch_core::enc::b64(&w.alice_id());
-    let from = w.clock.now_ms() - 1;
     let ask = json!({ "sender": alice, "from_ms": from, "until_ms": null, "queued": null });
-    let kept = (
-        format!("ask/{alice}/{from:020}").into_bytes(),
-        json!({ "v": 10, "d": ask }),
-    );
-    keep_loss_fixture(&mut shop, vec![kept]).await;
+    let key = format!("ask/{alice}/{from:020}").into_bytes();
+    keep_loss_fixture(shop, vec![(key, json!({ "v": 10, "d": ask }))]).await;
+}
+
+/// The families of dropped messages.
+const FAMILIES: [&str; 4] = ["pd/", "ud/", "kw/", "bd/"];
+
+/// While alice's Dispatch can't be reached, the marks of hers in all four families have one ask in
+/// the outbox (Paykit spec 9, "Messages dropped for a bound").
+#[tokio::test]
+async fn test_dropped_marks_of_one_sender_have_one_ask_in_the_outbox() {
+    let w = World::new();
+    let _wallet = w.wallet("wallet").await;
+    let mut shop = marked_shop(&w, store(), &FAMILIES).await;
     for _ in 0..8 {
         refuse_next_delivery(&w, ErrorCode::Unavailable);
     }
-    let mut waited = Vec::new();
-    for _ in 0..20 {
-        shop.receive(None).await.unwrap();
-        let queued = queued_asks(&shop).await;
-        assert!(queued.len() <= 1, "{queued:?}");
-        waited.extend(queued);
-        w.clock.advance_ms(3_600_000);
+    assert_eq!(shop.receive(None).await.unwrap().resends, 1);
+    let queued = queued_asks(&shop).await;
+    assert_eq!(queued.len(), 1);
+    assert_eq!(shop.receive(None).await.unwrap().resends, 0);
+    assert_eq!(queued_asks(&shop).await, queued);
+}
+
+/// While an ask kept for alice waits in the outbox for bob's host to deliver it, no mark of hers
+/// asks beside it. Once it ended the marks ask, each after the one before ended (Paykit spec 9,
+/// "Messages dropped for a bound").
+#[tokio::test]
+async fn test_dropped_marks_wait_for_a_kept_ask_in_the_outbox() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = marked_shop(&w, store(), &[]).await;
+    shop.send_apart(true);
+    let from = w.clock.now_ms() - 1;
+    keep_ask(&w, &mut shop, from).await;
+    shop.receive(None).await.unwrap();
+    let kept = queued_asks(&shop).await;
+    assert_eq!(kept.len(), 1);
+    keep_marks(&w, &mut shop, &FAMILIES).await;
+    assert_eq!(shop.receive(None).await.unwrap().resends, 0);
+    assert_eq!(queued_asks(&shop).await, kept);
+    for family in FAMILIES {
+        shop.send_now().await.unwrap();
+        assert!(queued_asks(&shop).await.is_empty(), "{family}");
+        assert_eq!(shop.receive(None).await.unwrap().resends, 1, "{family}");
+        assert_eq!(queued_asks(&shop).await.len(), 1, "{family}");
     }
-    assert!(!waited.is_empty());
+    shop.send_now().await.unwrap();
+    assert_eq!(shop.receive(None).await.unwrap().resends, 0);
     assert_eq!(asks_read(&mut wallet).await.len(), 5);
     let asked = asked(&shop, &w.alice_id()).await;
     assert!(asked.contains(&(Some(from), None)), "{asked:?}");
+}
+
+/// An ask kept after a `missed` item goes into the outbox at once, also beside a mark's ask that
+/// waits there: only from the outbox does a restore in place keep it (Paykit spec 7.2).
+#[tokio::test]
+async fn test_dropped_marks_ask_in_the_outbox_holds_no_kept_ask() {
+    let w = World::new();
+    let _wallet = w.wallet("wallet").await;
+    let storage = store();
+    let mut shop = marked_shop(&w, Arc::clone(&storage), &["ud/"]).await;
+    let backup = shop.backup().await.unwrap();
+    for _ in 0..4 {
+        refuse_next_delivery(&w, ErrorCode::Unavailable);
+    }
+    assert_eq!(shop.receive(None).await.unwrap().resends, 1);
+    keep_ask(&w, &mut shop, w.clock.now_ms() - 1).await;
+    shop.receive(None).await.unwrap();
+    let owed = queued_asks(&shop).await;
+    assert_eq!(owed.len(), 2);
+    drop(shop);
+    let shop = Paykit::restore(
+        w.env(&w.bob, storage),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    );
+    assert_eq!(queued_asks(&shop.await.unwrap()).await, owed);
+}
+
+/// Bob's shop receives once every 25 hours, so each mark of alice's that was asked for is due
+/// again, and its host delivers each ask after the receive. The marks take turns: none waits
+/// for good behind the others, and neither does one whose last ask is `ahead` of the clock, as
+/// after the clock was set back (Paykit spec 9, "Messages dropped for a bound").
+#[tokio::test]
+async fn test_dropped_marks_of_one_sender_take_turns() {
+    for ahead in [false, true] {
+        let w = World::new();
+        let _wallet = w.wallet("wallet").await;
+        let mut shop = marked_shop(&w, store(), &FAMILIES).await;
+        if ahead {
+            let mut mark = kept_mark(&shop, "ud/").await;
+            mark["d"]["asked_at_ms"] = json!(w.clock.now_ms() + 40 * DAY_MS);
+            let key = format!("ud/{}", pubky_dispatch_core::enc::b64(&w.alice_id()));
+            keep_loss_fixture(&mut shop, vec![(key.into_bytes(), mark)]).await;
+        }
+        shop.send_apart(true);
+        let mut turns = Vec::new();
+        for _ in 0..8 {
+            assert_eq!(shop.receive(None).await.unwrap().resends, 1, "{turns:?}");
+            for family in FAMILIES {
+                if !kept_mark(&shop, family).await["d"]["queued"].is_null() {
+                    turns.push(family);
+                }
+            }
+            shop.send_now().await.unwrap();
+            assert!(queued_asks(&shop).await.is_empty());
+            w.clock.advance_ms(25 * 3_600_000);
+        }
+        assert_eq!(turns, [FAMILIES, FAMILIES].concat(), "{ahead}");
+    }
+}
+
+/// The one mark of `family` at `shop`, as stored.
+async fn kept_mark(shop: &Paykit, family: &str) -> serde_json::Value {
+    let marks = shop.app().protocol_scan("paykit", family.as_bytes()).await;
+    let marks = marks.unwrap();
+    assert_eq!(marks.len(), 1, "{family}");
+    serde_json::from_slice(&marks[0].1).unwrap()
 }
 
 /// The store restored in place still owes an ask that the restored mark doesn't name, since the
