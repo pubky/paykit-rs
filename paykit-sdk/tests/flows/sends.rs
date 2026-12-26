@@ -6,11 +6,13 @@ use crate::cancelled_request::uninviting_wallet;
 use crate::common::{
     draft, over_hold, request_from, store, World, ALICE_ORIGIN, BOB_ORIGIN, HOUR_MS,
 };
+use crate::period_payments::monthly;
 use crate::publishing::{contacts_shop, lists_signed_to, offered, pays, queued, version};
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
     AppScopes, MessageDelivery, PayOutcome, PayeeStatus, Paykit, PaykitConfig, PaykitError,
-    PeerWork, RequestRef, RequestStatus, ResendSelection, StepAnswer, StepAsk, LISTS_REFRESH_MS,
+    PeerWork, Refusal, RequestDraft, RequestRef, RequestStatus, ResendSelection, StepAnswer,
+    StepAsk, LISTS_REFRESH_MS,
 };
 use pubky_dispatch_client::app::{
     AppError, AppEvent, Delivery, Refusal as ClientRefusal, DOC_CACHE_MS, PEERS_ASKED_AT_ONCE,
@@ -219,12 +221,25 @@ async fn waits_untried(w: &World, wallet: &mut Paykit) {
     assert!(wallet.work_due().is_empty());
 }
 
-/// Alice's wallet, which sends apart and holds a request of bob's shop.
+/// Alice's Dispatch refuses the next batch of her wallet for a full limit.
+fn limit_is_full(w: &World) {
+    w.alice.dispatch().fail_next(Fault::Error {
+        path: "/ops".into(),
+        code: ErrorCode::QuotaExceeded,
+        current: serde_json::json!({ "limit": "storage" }),
+    });
+}
+
+/// Alice's wallet, which sends apart and holds a request of bob's shop for one payment.
 async fn asked_to_pay(w: &World) -> (Paykit, Paykit, RequestRef) {
+    asked_for(w, draft("1", w.clock.now_ms())).await
+}
+
+/// The same for the request `asked`.
+async fn asked_for(w: &World, asked: RequestDraft) -> (Paykit, Paykit, RequestRef) {
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
-    let draft = draft("1", w.clock.now_ms());
-    let request = request_from(&mut shop, w.alice_id(), draft).await;
+    let request = request_from(&mut shop, w.alice_id(), asked).await;
     wallet.receive(None).await.unwrap();
     wallet.send_apart(true);
     (wallet, shop, request)
@@ -268,11 +283,7 @@ async fn test_sends_answer_a_receive_records_waits_for_a_rate_limit() {
     let (mut wallet, mut shop, request) = asked_to_pay(&w).await;
     rate_limited(&w, &mut wallet).await;
 
-    w.alice.dispatch().fail_next(Fault::Error {
-        path: "/ops".into(),
-        code: ErrorCode::QuotaExceeded,
-        current: serde_json::json!({ "limit": "storage" }),
-    });
+    limit_is_full(&w);
     let refused = wallet.reject_request(&request, None).await.unwrap_err();
     assert_eq!(refused.code(), Some(ErrorCode::QuotaExceeded));
     wallet.receive(None).await.unwrap();
@@ -287,6 +298,54 @@ async fn test_sends_answer_a_receive_records_waits_for_a_rate_limit() {
     shop.receive(None).await.unwrap();
     let sold = shop.payee_activity().await.unwrap();
     assert_eq!(sold[0].status, PayeeStatus::Rejected);
+}
+
+/// The user's cancellation of a subscription, which a full limit of the own Dispatch refused. Once
+/// there is room a receive records it, and it is the wallet's to send: it waits for the payee's rate
+/// limit, and goes after it. One that another call of the user's records goes at once (Dispatch
+/// spec 11).
+#[tokio::test]
+async fn test_sends_cancellation_recorded_again_goes_by_who_records_it() {
+    for by_the_user in [false, true] {
+        let w = World::new();
+        let (mut wallet, mut shop, request) = asked_for(&w, monthly()).await;
+        wallet.accept_subscription(&request).await.unwrap();
+        let work = due(&wallet);
+        finish(&mut wallet, &work, None).await;
+        rate_limited(&w, &mut wallet).await;
+
+        if by_the_user {
+            // Kept without an answer, and refused as the next call sends it again.
+            w.alice.dispatch().fail_next(Fault::Unanswered {
+                path: "/ops".into(),
+                after: 0,
+            });
+            let kept = wallet.cancel_request(&request, None).await.unwrap_err();
+            assert!(kept.kept_batch().is_some(), "{kept:?}");
+            limit_is_full(&w);
+            let ended = wallet.cancel_request(&request, None).await.unwrap_err();
+            assert_eq!(ended.refusal(), Some(&Refusal::Cancelled), "{ended:?}");
+            let from = w.router.log().len();
+            let work = due(&wallet);
+            finish(&mut wallet, &work, None).await;
+            assert_eq!(asked(&w, from, "/inbox"), 1);
+        } else {
+            limit_is_full(&w);
+            let refused = wallet.cancel_request(&request, None).await.unwrap_err();
+            assert_eq!(refused.code(), Some(ErrorCode::QuotaExceeded));
+            assert!(wallet.messages_to_send().is_empty());
+            wallet.receive(None).await.unwrap();
+            waits_untried(&w, &mut wallet).await;
+
+            w.clock.advance_ms(MINUTE_MS);
+            wallet.receive(None).await.unwrap();
+            let work = due(&wallet);
+            finish(&mut wallet, &work, None).await;
+        }
+        shop.receive(None).await.unwrap();
+        let sold = shop.payee_activity().await.unwrap();
+        assert_eq!(sold[0].status, PayeeStatus::Cancelled, "{by_the_user}");
+    }
 }
 
 #[tokio::test]
