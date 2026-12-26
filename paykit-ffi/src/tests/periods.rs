@@ -154,7 +154,7 @@ impl Wallets {
         let seller = NativeWallet::opened(
             shop_app,
             payer.rail(),
-            world.transport(),
+            crate::own_dispatch::OwnDispatch::over(world.transport()),
             crate::relay::Relays::Loopback,
             None,
         )?;

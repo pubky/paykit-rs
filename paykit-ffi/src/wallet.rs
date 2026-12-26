@@ -1,4 +1,5 @@
 use crate::flights::{Answer, AppId, Flights, StillPaying, Wake};
+use crate::own_dispatch::OwnDispatch;
 use crate::senders::{Senders, Turn};
 use crate::{
     fixed, runtime, MethodOutcome, PaymentDecision, PaymentOutcome, PaymentResult, WalletError,
@@ -13,7 +14,7 @@ use pubky_dispatch_client::app::{
     AppError, LeaveMode, LeaveReport, Protocol, ProtocolSet, Refusal, UserConfirmed,
 };
 use pubky_dispatch_client::store::StoreHandle;
-use pubky_dispatch_client::transport::{BoxFuture, Transport};
+use pubky_dispatch_client::transport::BoxFuture;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{
@@ -119,7 +120,7 @@ type SeenRecords = HashMap<([u8; 32], [u8; 16]), (u64, [u8; 32])>;
 pub struct NativeWallet {
     /// Fixed while the wallet is open, so read once, at the opening.
     app_id: AppId,
-    identity: [u8; 32],
+    pub(crate) identity: [u8; 32],
     commands: Commands,
     /// When the worker stops whatever it is doing, once the user signs out.
     pub(crate) leave_by: watch::Sender<Option<Instant>>,
@@ -132,7 +133,7 @@ pub struct NativeWallet {
     rail: Arc<crate::HostRail>,
     pub(crate) pace: Arc<Mutex<pubky_dispatch_client::app::WaitPace>>,
     /// The transport of the host this wallet was opened with.
-    pub(crate) transport: Arc<dyn Transport>,
+    pub(crate) transport: Arc<OwnDispatch>,
     /// Which addresses that host contacts for another party's URL.
     pub(crate) relays: crate::relay::Relays,
     /// The app records of swap providers read while the wallet is open: one older than those isn't
@@ -144,7 +145,7 @@ impl NativeWallet {
     pub(crate) fn opened(
         app: Paykit,
         rail: Arc<crate::HostRail>,
-        transport: Arc<dyn Transport>,
+        transport: Arc<OwnDispatch>,
         relays: crate::relay::Relays,
         ownership: Option<Arc<crate::LeaseOwner>>,
     ) -> Result<Arc<Self>, WalletError> {
@@ -158,6 +159,7 @@ impl NativeWallet {
         let (senders, turns) = Senders::new(closing.subscribe(), calls.clone());
         let work_senders = senders.clone();
         let (app_id, identity) = (app.app_id(), app.identity());
+        let _ = transport.own.set(identity);
         let current = Current {
             app: app_id,
             calls: calls.clone(),
@@ -871,15 +873,13 @@ impl WalletHost {
         id: [u8; 16],
         open: impl AsyncFnOnce(AppEnv) -> Result<Paykit, WalletError>,
     ) -> Result<Arc<NativeWallet>, WalletError> {
-        let (env, owner) = self.session_env(id).await?;
+        let (mut env, owner) = self.session_env(id).await?;
+        let transport = OwnDispatch::over(env.transport);
+        env.transport = transport.clone();
         match open(env).await {
-            Ok(app) => NativeWallet::opened(
-                app,
-                self.rail.clone(),
-                self.transport.clone(),
-                self.relays,
-                Some(owner),
-            ),
+            Ok(app) => {
+                NativeWallet::opened(app, self.rail.clone(), transport, self.relays, Some(owner))
+            }
             Err(error) => {
                 // The failed SDK open has dropped its store. Wait for the physical
                 // writer to release before a host can act on the failure and retry.
