@@ -323,10 +323,10 @@ pub(crate) const SWAP_QUOTE_UNANSWERED: (Category, &str) =
 /// The provider's answer to a quote request fails a check: ask another provider.
 pub(crate) const SWAP_QUOTE_INVALID: (Category, &str) = (Category::Permanent, "swap_quote_invalid");
 
-/// The provider signed two versions of one `identity.json`, so nothing of it is acted on (Dispatch
-/// spec 4.3): ask another provider.
+/// The provider signed two bodies of one version of its `identity.json`, so nothing of it is acted
+/// on until it publishes a newer version (Dispatch spec 4.3, 11): ask another provider.
 pub(crate) const SWAP_PROVIDER_EQUIVOCATED: (Category, &str) =
-    (Category::Permanent, "swap_provider_equivocated");
+    (Category::RetryLater, "swap_provider_equivocated");
 
 /// The answers one call gives of its own ([`own_failure`], [`not_now_as`]), for the host guide's table.
 #[cfg(test)]

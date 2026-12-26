@@ -2,13 +2,11 @@
 //! ledger version; Paykit wire 5.5): one judgement for the payment read, the resume read, the
 //! kept checkpoint and the amounts an Allowance's view shows.
 
-use std::collections::HashMap;
-
 use paykit_lib::allowances::Ledger;
 use paykit_lib::records::{bind_ledger, AllowanceRecord};
 use paykit_lib::AllowanceId;
-use pubky_dispatch_client::app::{App, KeptOp, RecordTarget};
-use pubky_dispatch_core::ops::{Condition, OpKind, RecordVersion, SignedOp};
+use pubky_dispatch_client::app::{App, RecordTarget};
+use pubky_dispatch_core::ops::{Condition, RecordVersion};
 use pubky_dispatch_core::shared::ApplicationRef;
 
 use super::checkpoint::ledger_target;
@@ -96,19 +94,6 @@ fn built_on(permanent_key: &[u8; 32], conditions: &[Condition]) -> Option<Record
     })
 }
 
-/// The record writes this app holds, by record key, read once for every view of a list.
-pub(crate) struct HeldWrites(HashMap<[u8; 32], KeptOp>);
-
-impl HeldWrites {
-    pub(crate) fn of(ops: Vec<KeptOp>) -> Self {
-        let keyed = |kept: KeptOp| match &SignedOp::peek(&kept.op).ok()?.body().kind {
-            OpKind::RecordPut(put) => Some((put.key, kept)),
-            _ => None,
-        };
-        Self(ops.into_iter().filter_map(keyed).collect())
-    }
-}
-
 impl Paykit {
     /// The ledger of the Allowance `id` with `counterparty` as this app's copy shows it, where
     /// it may be believed ([`believed_ledger`]), for its views: from local state alone, by the
@@ -118,13 +103,12 @@ impl Paykit {
         &self,
         counterparty: &[u8; 32],
         id: &AllowanceId,
-        writes: &HeldWrites,
     ) -> Result<Option<Ledger>> {
         let permanent = allowance_target(counterparty, id);
         let target = ledger_target(counterparty, id);
         let (Some(allowance), Some(shown)) = (
-            Box::pin(self.applied_copy(&permanent, writes)).await?,
-            Box::pin(self.applied_copy(&target, writes)).await?,
+            Box::pin(self.applied_copy(&permanent)).await?,
+            Box::pin(self.applied_copy(&target)).await?,
         ) else {
             return Ok(None);
         };
@@ -159,11 +143,7 @@ impl Paykit {
 
     /// The write this app holds at `target`, with its proof and nothing in doubt about it,
     /// unless the record is paused until its user confirms it (Paykit spec 6).
-    async fn applied_copy(
-        &self,
-        target: &RecordTarget,
-        writes: &HeldWrites,
-    ) -> Result<Option<AppliedRecord>> {
+    async fn applied_copy(&self, target: &RecordTarget) -> Result<Option<AppliedRecord>> {
         let key = self.app.record_key(target)?;
         let Some(held) = self.app.shared_record(&key).await? else {
             return Ok(None);
@@ -171,10 +151,8 @@ impl Paykit {
         if self.pause_seen_held(&held).await?.paused {
             return Ok(None);
         }
-        Ok(writes
-            .0
-            .get(&key)
-            .and_then(|kept| AppliedRecord::current(&self.app, target, &held, kept)))
+        let kept = self.app.kept_record_op(&key).await?;
+        Ok(kept.and_then(|op| AppliedRecord::current(&self.app, target, &held, &op)))
     }
 }
 

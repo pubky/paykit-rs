@@ -5664,6 +5664,11 @@ async fn test_restore_from_before_the_copy_counts_the_copied_failure_once() {
 }
 
 #[tokio::test]
+async fn test_executor_copies_a_failure_confirmed_under_a_certificate_replaced_since() {
+    Box::pin(confirm_foreign_failure(ForeignFailure::ReplacedCertificate)).await;
+}
+
+#[tokio::test]
 async fn test_executor_recovers_the_copied_failure_after_a_lost_reply() {
     Box::pin(confirm_foreign_failure(ForeignFailure::LostCopy)).await;
 }
@@ -5674,6 +5679,9 @@ enum ForeignFailure {
     LostCopy,
     AfterHandoff,
     RestoredBeforeCopy,
+    /// The other wallet's certificate is renewed after it confirmed. Both certificates verify
+    /// the confirmation, and only the earlier one was in force for it.
+    ReplacedCertificate,
 }
 
 async fn confirm_foreign_failure(case: ForeignFailure) {
@@ -5764,6 +5772,27 @@ async fn confirm_foreign_failure_under(
     ))
     .await
     .unwrap();
+    if case == ForeignFailure::ReplacedCertificate {
+        // The renewed certificate stands before the old one in the executor's store.
+        let (id, before) = (other.app_id(), other.app().cert().clone());
+        let scopes = AppScopes::new().pay().build().unwrap();
+        let stored = |cert: &pubky_dispatch_core::records::AppCert| {
+            pubky_dispatch_core::enc::b64(&cert.hash())
+        };
+        let issue =
+            || crate::certificate::issue_for(&world, &world.alice, "second wallet", &scopes);
+        world.clock.advance_ms(1_000);
+        let sorts_first = (0..10_000).any(|_| {
+            world.clock.advance_ms(1);
+            stored(&issue()) < stored(&before)
+        });
+        assert!(sorts_first);
+        let renewed =
+            crate::certificate::renew_for(&world, &world.alice, "second wallet", id, &scopes, 0);
+        crate::certificate::list_for(&world.alice, id, &before, &renewed);
+        Box::pin(other.receive(None)).await.unwrap();
+        assert_eq!(other.app().cert().hash(), renewed.hash());
+    }
     let scopes = AppScopes::new().allowance_execute().build().unwrap();
     let id = payer.app_id();
     let renewed = crate::certificate::renew(&world, id, &scopes, 0);

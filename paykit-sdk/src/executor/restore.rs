@@ -1120,11 +1120,9 @@ impl Paykit {
             };
             (grant, ledger)
         };
-        let originals = self.app.shared_evidence().await?;
-        let Some(grant) = originals
-            .ops
-            .iter()
-            .find_map(|op| AppliedRecord::current(&self.app, &allowance, &current_grant, op))
+        let grant = self.app.kept_record_op(&current_grant.key).await?;
+        let Some(grant) =
+            grant.and_then(|op| AppliedRecord::current(&self.app, &allowance, &current_grant, &op))
         else {
             return Ok(None);
         };
@@ -1133,12 +1131,12 @@ impl Paykit {
         if grant.revision != accepted.grant.revision {
             return Ok(None);
         }
-        let Some((current, evidence)) = originals.ops.iter().find_map(|op| {
-            Some((
-                AppliedRecord::current(&self.app, &ledger_target, &current_ledger, op)?,
-                op,
-            ))
-        }) else {
+        let Some(evidence) = &self.app.kept_record_op(&current_ledger.key).await? else {
+            return Ok(None);
+        };
+        let Some(current) =
+            AppliedRecord::current(&self.app, &ledger_target, &current_ledger, evidence)
+        else {
             return Ok(None);
         };
         let mut claims = HashMap::new();
@@ -1237,29 +1235,23 @@ impl Paykit {
                         let Some(claim) = claim else {
                             return Ok(None);
                         };
-                        let with_claim = self.app.shared_evidence().await?;
-                        let Some(((opening, seq), original)) =
-                            with_claim.ops.iter().find_map(|op| {
-                                // The reservation this read was asked to establish is the
-                                // one being made; any other already applied.
-                                let just_made = matches!(source, LedgerRead::Applied(_));
-                                Some((
-                                    current.reservation(&self.app, op, entry, &claim, just_made)?,
-                                    op,
-                                ))
-                            })
-                        else {
+                        let of_claim = self.app.kept_claim_ops(&entry.obligation).await?;
+                        let Some(((opening, seq), original)) = of_claim.iter().find_map(|op| {
+                            // The reservation this read was asked to establish is the
+                            // one being made; any other already applied.
+                            let just_made = matches!(source, LedgerRead::Applied(_));
+                            Some((
+                                current.reservation(&self.app, op, entry, &claim, just_made)?,
+                                op,
+                            ))
+                        }) else {
                             return Ok(None);
                         };
                         // The state to count is the verified one: a later signed `done` wins
                         // over a read that still shows the failure (Paykit spec 8.3, `failed`
                         // releases), and a state that doesn't verify establishes nothing.
                         let results = super::evidence::ClaimResults::new(
-                            &self.app,
-                            &with_claim.ops,
-                            &signers,
-                            &accepted,
-                            &current,
+                            &self.app, &of_claim, &signers, &accepted, &current,
                         );
                         let ClaimClass::Verified(opening) = classify_claim(
                             Some(&claim),
@@ -1300,9 +1292,8 @@ impl Paykit {
                         ) => {}
                     Some(LedgerChange::Outcome(entry)) => {
                         let claim = reads.read(self, &entry.obligation, false).await?;
-                        let evidence = self.app.shared_evidence().await?;
-                        let joined = evidence
-                            .ops
+                        let of_claim = self.app.kept_claim_ops(&entry.obligation).await?;
+                        let joined = of_claim
                             .iter()
                             .any(|op| current.applied_outcome(&self.app, op, entry));
                         recovered_copy = !joined;
@@ -1704,10 +1695,10 @@ impl Paykit {
             reads.read(self, obligation, !uncounted).await?;
         }
         if !entries.is_empty() || !failed.is_empty() {
-            let ops = self.app.shared_evidence().await?;
+            let ops = self.claim_ops(uncounted.keys().copied()).await?;
             let results = super::evidence::ClaimResults::new(
                 &self.app,
-                &ops.ops,
+                &ops,
                 &checkpoint.signers,
                 &accepted,
                 &current,
@@ -1719,11 +1710,11 @@ impl Paykit {
                 .map(|e| (e.attempt_id, e))
                 .collect();
             let openings = || {
-                ops.ops.iter().map(|op| (op, Purpose::Evidence)).chain(
-                    compactions.iter().filter_map(|(receipt, purpose)| {
+                ops.iter()
+                    .map(|op| (op, Purpose::Evidence))
+                    .chain(compactions.iter().filter_map(|(receipt, purpose)| {
                         receipt.opening.as_ref().map(|op| (op, *purpose))
-                    }),
-                )
+                    }))
             };
             for entry in entries {
                 let read = reads.held(&entry.obligation);
@@ -2078,8 +2069,8 @@ impl Paykit {
                         return Err(stop);
                     }
                 }
-                let dated = self.app.shared_evidence().await?.ops.iter().any(|op| {
-                    AppliedRecord::retained(&self.app, &record, op)
+                let dated = self.app.kept_record_op(&expected).await?.is_some_and(|op| {
+                    AppliedRecord::retained(&self.app, &record, &op)
                         .is_some_and(|write| write.dates_payment_proof(&self.app, proof))
                 });
                 if !dated {
@@ -2215,7 +2206,8 @@ impl Paykit {
                     // its claim must be read (Paykit spec 8.3, Resuming on confirmation).
                     let counted = resume_spent.contains(&handoff.attempt_id);
                     reads.read(self, &obligation, counted).await?;
-                    if self.app.shared_evidence().await?.ops.iter().any(|op| {
+                    let of_claim = self.app.kept_claim_ops(&obligation).await?;
+                    if of_claim.iter().any(|op| {
                         accepted.application.opening_after(
                             &self.app,
                             op,
