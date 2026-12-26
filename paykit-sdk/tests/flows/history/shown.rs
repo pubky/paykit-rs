@@ -1009,46 +1009,89 @@ async fn test_history_shown_expired_request_with_an_open_attempt_stays_as_it_was
 /// The wallet shows an expired request by its file alone, or by its copy over the delete made of it.
 /// Then it is restored elsewhere, and pauses after a `missed` item: it goes on showing what it
 /// held, but its records may lack some for good, and with them what happened to the request since.
-/// So the request may be paid.
+/// So the request may be paid by its copy, and is only counted by its file.
 #[tokio::test]
 async fn test_history_shown_expired_request_is_in_doubt_while_records_are_unlisted() {
     for by_its_file in [true, false] {
-        expired_request_while_unlisted(by_its_file).await;
+        let (w, _shop, mut wallet) = day_0().await;
+        let sent = Sent::new(&w, "expired", Some(w.clock.now_ms() + DAY_MS));
+        sent.comes_to(&w, &mut wallet).await;
+        let mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
+        w.clock.advance_ms(MONTH_MS);
+        let record = sent.payer_record(&mover);
+        mover.run(&[record]);
+        renew_shop(&w);
+        reads_the_move(&w, &mut wallet, &record.0, by_its_file).await;
+        let one = wallet.request(&sent.request).await.unwrap();
+        assert_eq!(one.status, RequestStatus::Expired);
+
+        let mut elsewhere = goes_on_elsewhere(&w, &mut wallet).await;
+        let later = Sent::new(&w, "later", None);
+        later.comes_to(&w, &mut elsewhere).await;
+        pauses_unlisted(&mut wallet).await;
+        let requests = wallet.requests().await.unwrap();
+        let shown = requests.iter().find(|one| one.request == sent.request);
+        let one = wallet.request(&sent.request).await;
+        if by_its_file {
+            assert!(shown.is_none() && requests.not_loaded > 0);
+            assert_eq!(one.unwrap_err().refusal(), Some(&Refusal::NotFound));
+        } else {
+            assert_eq!(shown.unwrap().status, RequestStatus::MayBePaid);
+            assert_eq!(one.unwrap().status, RequestStatus::MayBePaid);
+        }
     }
 }
 
-async fn expired_request_while_unlisted(by_its_file: bool) {
-    let (w, _shop, mut wallet) = day_0().await;
-    let sent = Sent::new(&w, "expired", Some(w.clock.now_ms() + DAY_MS));
-    sent.comes_to(&w, &mut wallet).await;
-    let mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
-    w.clock.advance_ms(MONTH_MS);
-    let record = sent.payer_record(&mover);
-    mover.run(&[record]);
-    renew_shop(&w);
-    match by_its_file {
-        true => idle(&w, &mut wallet).await,
-        false => read(&mut wallet).await,
-    }
-    let held = wallet.app().shared_record(&record.0).await.unwrap();
-    let is_copy = held.is_some_and(|held| held.deleted_as_held && held.content.value().is_some());
-    assert_eq!(is_copy, !by_its_file);
-    let one = wallet.request(&sent.request).await.unwrap();
-    assert_eq!(one.status, RequestStatus::Expired);
+/// The same at the payee: its list counts the request then, and doesn't show it as one that waits
+/// for its payment.
+#[tokio::test]
+async fn test_history_shown_expired_request_of_a_payee_is_in_doubt_while_records_are_unlisted() {
+    for by_its_file in [true, false] {
+        let w = World::new();
+        let mut shop = w.join(&w.alice, "shop", selling()).await;
+        let _wallet = w.join(&w.bob, "wallet", paying()).await;
+        let mover = Mover::join(&w, &w.alice, "mover", Side::Payee(None), &shop);
+        let sale = Sale::new(&w, &mut shop).await;
+        w.clock.advance_ms(MONTH_MS);
+        let record = sale.record(&mover);
+        mover.run(&[record]);
+        reads_the_move(&w, &mut shop, &record.0, by_its_file).await;
+        assert_eq!(shown(&shop).await[&record.0], PayeeStatus::Requested);
 
-    let backup = wallet.backup().await.unwrap();
-    assert!(wallet.app_mut().rotate().await.unwrap());
-    let mut elsewhere = crate::restore::restored(&w, &backup).await;
-    let later = Sent::new(&w, "later", None);
-    later.comes_to(&w, &mut elsewhere).await;
-    pauses_once_listed(&mut wallet).await;
-    let missed = wallet.app().protocol_get("paykit", b"ml").await.unwrap();
+        let mut elsewhere = goes_on_elsewhere(&w, &mut shop).await;
+        Sale::new(&w, &mut elsewhere).await;
+        read(&mut elsewhere).await;
+        pauses_unlisted(&mut shop).await;
+        let requested = shop.payee_activity().await.unwrap();
+        assert!(requested.iter().all(|one| one.record != record.0));
+        assert!(requested.left_out + requested.not_loaded > 0);
+    }
+}
+
+/// `app` reads that the record at `key` moved: it has the record from the file then, or its own
+/// copy over the delete.
+async fn reads_the_move(w: &World, app: &mut Paykit, key: &[u8; 32], from_the_file: bool) {
+    match from_the_file {
+        true => idle(w, app).await,
+        false => read(app).await,
+    }
+    let held = app.app().shared_record(key).await.unwrap();
+    let is_copy = held.is_some_and(|held| held.deleted_as_held && held.content.value().is_some());
+    assert_eq!(is_copy, !from_the_file);
+}
+
+/// Alice's `app` is restored on another device.
+async fn goes_on_elsewhere(w: &World, app: &mut Paykit) -> Paykit {
+    let backup = app.backup().await.unwrap();
+    assert!(app.app_mut().rotate().await.unwrap());
+    crate::restore::restored(w, &backup).await
+}
+
+/// The old copy `app` pauses after a `missed` item, and lists nothing any more.
+async fn pauses_unlisted(app: &mut Paykit) {
+    pauses_once_listed(app).await;
+    let missed = app.app().protocol_get("paykit", b"ml").await.unwrap();
     assert!(missed.is_some());
-    let requests = wallet.requests().await.unwrap();
-    let shown = requests.iter().find(|one| one.request == sent.request);
-    assert_eq!(shown.unwrap().status, RequestStatus::MayBePaid);
-    let one = wallet.request(&sent.request).await.unwrap();
-    assert_eq!(one.status, RequestStatus::MayBePaid);
 }
 
 /// The provider is lost after an expired request moved, and with it what an app may have written
