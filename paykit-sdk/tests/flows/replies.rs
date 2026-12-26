@@ -771,6 +771,37 @@ async fn test_replies_dropped_first_ask_reopens_after_its_outbox_commit_failed()
 }
 
 #[tokio::test]
+async fn test_replies_dropped_ask_ends_the_receive_when_the_store_fails_as_it_goes() {
+    // The store fails to keep that the ask was accepted: the receive says so, as for every
+    // mark's ask, and a later one counts the ask as gone and makes no other.
+    use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore};
+
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let fault = Arc::new(FaultStore::new(store(), StoreFault::None));
+    let scopes = paykit_sdk::AppScopes::new().request().build().unwrap();
+    let config = PaykitConfig::default();
+    let mut shop = w
+        .join_with(&w.bob, "shop", scopes, config, fault.clone())
+        .await;
+    let n = paykit_sdk::MAX_KEPT_REPLIES_PER_SENDER;
+    let _ = unmatched_after_payment(&w, &mut wallet, &mut shop, n).await;
+    fault.fail_put_once(b"sent/");
+    let error = shop.receive(None).await.unwrap_err();
+    assert!(
+        matches!(&error, paykit_sdk::PaykitError::Client(client)
+            if matches!(client.unkept(), pubky_dispatch_client::app::AppError::Store(_))),
+        "{error:?}"
+    );
+    for _ in 0..2 {
+        assert_eq!(shop.receive(None).await.unwrap().resends, 0);
+        shop.flush().await.unwrap();
+    }
+    assert_eq!(asked(&shop, &w.alice_id()).await.len(), 1);
+    assert_eq!(asks_read(&mut wallet).await.len(), 1);
+}
+
+#[tokio::test]
 async fn test_replies_dropped_queue_after_the_applied_unblock_floor() {
     let w = World::new();
     let (mut shop, store, from) = dropped_reply_after_unblock(&w).await;
