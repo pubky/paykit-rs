@@ -381,6 +381,14 @@ async fn test_history_loss_period_waits_until_its_request_is_back() {
     next.drop_record(&noting).unwrap();
     w.clock.advance_ms(3 * MOVES_AFTER_MS);
     follows_unlisted(&next, &mut wallet).await;
+    // It has read the payments there, but doesn't know yet that the request's record is missing.
+    let paid = listed.iter().filter(|one| !one.recurring);
+    let paid =
+        paid.map(|one| natural_key::request_record(&one.request.payee, &one.request.request_hash));
+    for natural in paid.chain([period_natural(&request, january())]) {
+        let target = Side::Payer.record(&natural);
+        wallet.app_mut().read_record(&target).await.unwrap();
+    }
     works(&*w.homeserver, &mut wallet, HistoryWork::idle()).await;
     assert!(live(&next, &period));
     follow_loss(&mut wallet).await;
