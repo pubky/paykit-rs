@@ -693,6 +693,8 @@ async fn test_public_automatic_payment_waits_for_a_pending_dispatch() {
             Arc::clone(&slow) as Arc<dyn pubky_dispatch_client::transport::Transport>,
         )
         .await;
+    // An automatic payment waits for a read of this load (Paykit spec 8.1).
+    bounded(wallet.receive(None)).await.unwrap();
     let mut payment =
         Box::pin(wallet.pay_request_automatically(&request, public_to_bob(&w).options));
     bounded(poll_fn(|cx| {

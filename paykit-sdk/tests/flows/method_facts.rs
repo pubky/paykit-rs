@@ -165,6 +165,7 @@ async fn test_method_facts_resumed_attempt() {
     let mut wallet = w
         .load_on_clock(&w.alice, base, app_id, Arc::clone(&w.clock))
         .await;
+    wallet.take_feed_as_read();
     wallet.resume_payments().await.unwrap();
     assert_eq!(w.rail.pay_calls(&attempt_id), 2);
     assert_eq!(

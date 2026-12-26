@@ -5259,7 +5259,7 @@ impl Paykit {
         // as in a receive.
         let _answers = self.begin_read_answers();
         let first_read = if self.first_read_pending() {
-            match Box::pin(self.read_before_effects(None)).await {
+            match Box::pin(self.read_before_effects(None, None)).await {
                 Ok(read) => Some(read),
                 Err(error) => {
                     // One that fails may have taken such a renewal before it did. With the
