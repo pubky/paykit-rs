@@ -136,20 +136,25 @@ async fn test_history_payer_keeps_a_failed_attempt_its_method_isnt_done_with() {
 /// A restore can lose what the app knew of its own attempt, made since the backup, which the claim
 /// of a paid request still shows as `failed`. The record goes once a payment method whose history
 /// survives a restore says failed when asked. What another method says of it may be from before the
-/// restore, so the record stays, also where the method declares so only by the time it answers.
+/// restore, so the record stays, also where the method declares so only as it answers.
 #[tokio::test]
 async fn test_history_payer_keeps_a_failed_attempt_lost_in_a_restore() {
-    for survives in [[true, true], [true, false], [false, false]] {
+    for survives in [
+        [true; 3],
+        [true, false, false],
+        [true, false, true],
+        [false; 3],
+    ] {
         failed_attempt_lost_in_a_restore(survives).await;
     }
 }
 
-/// Whether the method declares that its history `survives` a restore, before it is asked and by the
-/// time it answers.
-async fn failed_attempt_lost_in_a_restore(survives: [bool; 2]) {
+/// Whether the method declares that its history `survives` a restore: before it is asked, when its
+/// answer is judged, and after that.
+async fn failed_attempt_lost_in_a_restore(survives: [bool; 3]) {
     let (w, mut shop, mut wallet) = day_0().await;
     let declared = w.rail.declaration();
-    let [before, after] = survives.map(|one| declared.with_history_survives_restore(one));
+    let [before, judged, after] = survives.map(|one| declared.with_history_survives_restore(one));
     w.rail.set_declaration(before);
     let sent = draft("1", w.clock.now_ms());
     let (request, _) = requested(&w, &mut shop, &mut wallet, sent).await;
@@ -166,13 +171,15 @@ async fn failed_attempt_lost_in_a_restore(survives: [bool; 2]) {
     w.clock.advance_ms(MOVES_AFTER_MS + DAY_MS);
     let asked = w.rail.lookups_asked(&failed.attempt_id());
     let rail = Arc::clone(&w.rail);
-    w.rail
-        .during_next_lookup(move || rail.set_declaration(after));
+    w.rail.during_next_lookup(move || {
+        rail.declare_once(judged);
+        rail.set_declaration(after);
+    });
     idle(&w, &mut wallet).await;
     let is_asked = w.rail.lookups_asked(&failed.attempt_id()) > asked;
     assert_eq!(is_asked, survives[0]);
     let keys = [request, other].map(|request| record_of(&wallet, &request));
-    let stays = survives != [true, true];
+    let stays = survives != [true; 3];
     assert_eq!(live_each(w.alice.dispatch(), &keys), [stays, false]);
 }
 

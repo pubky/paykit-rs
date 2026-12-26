@@ -259,13 +259,13 @@ impl Paykit {
         for attempt in others.into_keys() {
             let entry = self.journal_entry_on(&attempt, &obligation).await?;
             let is_lost = is_restored && entry.is_none();
-            let vouches = |app: &Self| history_vouches(&app.rail.declaration(), is_lost);
-            if !vouches(self) {
+            // Not asked where its answer can't decide: `Paid` or `Pending` would leave a doubt
+            // beside the attempt.
+            if !history_vouches(&self.rail.declaration(), is_lost) {
                 return Ok(false);
             }
-            let answer = Box::pin(self.own_verdict(attempt, &obligation)).await?;
-            // The method may declare something else by the time it answers.
-            if !matches!(answer, Ok((Verdict::NotMade, _))) || !vouches(self) {
+            let answer = Box::pin(self.own_verdict(attempt, &obligation, is_lost)).await?;
+            if !matches!(answer, Ok((Verdict::NotMade, _))) {
                 return Ok(false);
             }
         }
