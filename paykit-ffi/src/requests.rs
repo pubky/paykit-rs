@@ -101,7 +101,7 @@ pub struct OneTimeRequest {
     /// its record holds has it (Paykit wire 4.10): the same in every own wallet, after a restore
     /// and once the record moved to the user's Homeserver. Only the method can read it, and it
     /// stays out of logs. Absent while the record holds no proof, also where the user said that
-    /// the payment was made.
+    /// the payment was made, and where `receipt` is for another payment than the proof held.
     pub proof_json: Option<Vec<u8>>,
 }
 /// What the payer sees for a request (Paykit spec 8.5).

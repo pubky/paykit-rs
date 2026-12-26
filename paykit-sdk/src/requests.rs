@@ -712,7 +712,8 @@ pub struct RequestView {
     /// The proof the payment method gave of the payment, as the proof message its record holds
     /// has it (Paykit wire 4.10), so it is the same at every own app, after a restore and once the
     /// record moved to the user's Homeserver. Only the method can read it. `None` while the record
-    /// holds no proof, also where the user said that the payment was made, and for a recurring
+    /// holds no proof, also where the user said that the payment was made, where the
+    /// [`RequestView::receipt`] is for another payment than the proof held, and for a recurring
     /// request, whose payments are in [`RequestView::periods`].
     pub proof: Option<ShownProof>,
     /// The request is paid only by hand: its record holds `manual_only` (Paykit wire 5.3),
@@ -1081,9 +1082,15 @@ pub(crate) fn proof_of(record: &ActivityRecord) -> Option<&PaymentProof> {
     }
 }
 
-/// What the lists show of the proof in `record`.
-fn shown_proof(record: &ActivityRecord) -> Option<ShownProof> {
-    proof_of(record).map(|proof| ShownProof::new(proof.proof.clone()))
+/// The proof in `record` that the lists show beside `receipt`, the one they show of it: none of
+/// another attempt than the receipt confirms (Paykit wire 4.11). No record holds two such, but
+/// one joined from two copies can (Paykit spec 6.1, "Joining").
+fn shown_proof<'a>(
+    record: &'a ActivityRecord,
+    receipt: Option<&ReceivedReceipt>,
+) -> Option<&'a PaymentProof> {
+    proof_of(record)
+        .filter(|proof| receipt.is_none_or(|receipt| receipt.attempt_id == proof.attempt_id))
 }
 
 /// The period details of `record`, valid against `request`, that the proof `stored` names
@@ -4017,8 +4024,9 @@ impl Paykit {
         let mut periods = crate::periods::period_views(&periods, record);
         for period in &mut periods {
             if let Some(own) = period_records.get(&period.record) {
-                period.allowance = self.paid_under(own)?;
-                period.proof = shown_proof(own);
+                let proof = shown_proof(own, period.receipt.as_ref());
+                period.allowance = self.paid_under(&payee, proof)?;
+                period.proof = proof.map(ShownProof::of);
             }
         }
         let period_target =
@@ -4186,6 +4194,12 @@ impl Paykit {
             RequestStatus::Rejected => record.response.as_ref(),
             _ => None,
         };
+        let receipt = received_receipt(record_key, record, Some(request));
+        // The payments of a recurring request are its Billing Periods'.
+        let proof = match request.is_recurring() {
+            true => None,
+            false => shown_proof(record, receipt.as_ref()),
+        };
         Ok(Some(RequestView {
             request: RequestRef {
                 payee,
@@ -4211,21 +4225,23 @@ impl Paykit {
             status,
             held,
             divergent,
-            receipt: received_receipt(record_key, record, Some(request)),
-            allowance: self.paid_under(record)?,
-            proof: shown_proof(record),
+            receipt,
+            allowance: self.paid_under(&payee, proof)?,
+            proof: proof.map(ShownProof::of),
             manual_only,
             periods,
         }))
     }
 
-    /// The key of the Allowance the proof `record` holds names, `None` for no proof or one of
-    /// a payment by hand (Paykit wire 4.10).
-    fn paid_under(&self, record: &ActivityRecord) -> Result<Option<[u8; 32]>> {
-        let named = proof_of(record).and_then(|proof| proof.allowance_id.as_ref());
-        named
-            .map(|id| self.allowance_key(&record.counterparty, id))
-            .transpose()
+    /// The key of the Allowance of `payee` that `proof` names, `None` for no proof or one of a
+    /// payment by hand (Paykit wire 4.10).
+    fn paid_under(
+        &self,
+        payee: &[u8; 32],
+        proof: Option<&PaymentProof>,
+    ) -> Result<Option<[u8; 32]>> {
+        let named = proof.and_then(|proof| proof.allowance_id.as_ref());
+        named.map(|id| self.allowance_key(payee, id)).transpose()
     }
 
     /// Whether the highest service time verified is at or past `deadline`.

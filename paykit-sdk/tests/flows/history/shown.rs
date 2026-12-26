@@ -4,18 +4,21 @@
 
 use std::sync::Arc;
 
-use paykit_lib::bodies::PaymentDeadline;
+use paykit_lib::bodies::{Body, PaymentDeadline, PaymentReceipt};
 use paykit_lib::derive::natural_key;
+use paykit_lib::records::{ActivityRecord, ActivitySide, StoredMessage};
 use paykit_lib::{AttemptId, Label, PaymentEndpointPayload, PaymentReference};
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
     ActivityList, PayOptions, PayOutcome, PayeeActivity, PayeeStatus, Paykit, PaykitConfig,
     PaymentView, Rail, ReceiptsOf, ReceivedReceipt, Refusal, RequestDestination, RequestDraft,
-    RequestRef, RequestStatus, RequestView, UnrequestedPayment,
+    RequestRef, RequestStatus, RequestView, ShownProof, UnrequestedPayment,
 };
 use pubky_dispatch_client::app::RecordContent;
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::{Fault, FaultStore, StateStore};
+use pubky_dispatch_client::testing::TestSigner;
+use pubky_dispatch_core::message::MessagePlaintext;
 use pubky_dispatch_core::records::DAY_MS;
 use serde_json::{json, Value};
 
@@ -402,6 +405,103 @@ async fn test_history_shown_paid_request_stays_paid_when_it_comes_again() {
     assert!(!mover.has_proof(&record.0));
     let changed = difference(&before, &all(&wallet, &[sent.request]).await);
     assert!(changed.is_none(), "{}", changed.unwrap());
+}
+
+/// `plaintext` as a record of alice's stores it, sent by the app `app` of `by`, herself or bob.
+fn stored(w: &World, by: &TestSigner, app: &str, plaintext: MessagePlaintext) -> StoredMessage {
+    let keys = by.identity().app_keys(app);
+    let cert = by.dispatch().app(&keys.app_id_bytes()).cert.unwrap();
+    let from = by.identity().public();
+    let received = from != w.alice_id();
+    let to = if received { w.alice_id() } else { w.bob_id() };
+    let accepted_ms = received.then(|| w.clock.now_ms());
+    StoredMessage::new(from, cert.signed(), plaintext, accepted_ms, &to).unwrap()
+}
+
+/// The file of a moved payment has its proof and no receipt. The request's record comes back with
+/// the receipt of another payment, whose proof no own app has: the request is shown with that
+/// receipt, and not with the proof of the payment it isn't for. With the receipt of its own payment
+/// it is.
+#[tokio::test]
+async fn test_history_shown_proof_is_the_one_its_receipt_is_for() {
+    for its_own in [false, true] {
+        let (w, _shop, mut wallet) = day_0().await;
+        let sent = Sent::new(&w, "paid", None);
+        sent.comes_to(&w, &mut wallet).await;
+        by_hand(&w, &mut wallet, &sent.request).await.unwrap();
+        let mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
+        let record = sent.payer_record(&mover);
+        let paid = mover.value(&record.0).unwrap();
+        let paid = ActivityRecord::read(&paid, &w.alice_id(), ActivitySide::Payer).unwrap();
+        let signed = paid.proof.as_ref().unwrap();
+        let Body::PaymentProof(proof) = signed.body() else {
+            panic!("{signed:?}");
+        };
+        w.clock.advance_ms(MONTH_MS);
+        mover.run(&[record]);
+        idle(&w, &mut wallet).await;
+        let shown = wallet.request(&sent.request).await.unwrap();
+        assert_eq!(shown.proof.unwrap().members(), &proof.proof);
+
+        let (attempt_id, hash) = match its_own {
+            true => (proof.attempt_id, signed.hash()),
+            false => (AttemptId::from_bytes([7; 16]), [7; 32]),
+        };
+        let receipt = PaymentReceipt {
+            attempt_id,
+            billing_period: None,
+            metadata: None,
+            payment_reference: None,
+        };
+        let (kind, body) = ("paykit.payment_receipt", receipt.to_body(2).unwrap());
+        let refs = vec![hash, sent.request.request_hash];
+        let receipt = w.sign_as(&w.bob, "shop", &w.alice, kind, refs, body);
+        let mut now = ActivityRecord::new(ActivitySide::Payer, w.bob_id());
+        now.request.clone_from(&paid.request);
+        now.receipt = Some(stored(&w, &w.bob, "shop", receipt));
+        let target = Side::Payer.record(&sent.natural_key());
+        mover.overwrite(&target, &now.to_json().unwrap());
+        read(&mut wallet).await;
+        let shown = wallet.request(&sent.request).await.unwrap();
+        assert_eq!(shown.receipt.unwrap().attempt_id, attempt_id);
+        let members = shown.proof.as_ref().map(ShownProof::members);
+        assert_eq!(members, its_own.then_some(&proof.proof));
+    }
+}
+
+/// An own app writes a proof that names no Billing Period into a subscription's record. The
+/// subscription is shown without it: its payments are those of its periods.
+#[tokio::test]
+async fn test_history_shown_subscription_has_no_proof_of_its_own() {
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let subscribed = subscribed_to(&w, &mut shop, &mut wallet, monthly());
+    let (monthly, _) = Box::pin(subscribed).await;
+    let mut body = Box::pin(period_proof_for_attempt(
+        &w,
+        shop.app_id(),
+        january(),
+        AttemptId::from_bytes([9; 16]),
+    ))
+    .await;
+    body.remove("billing_period").unwrap();
+    let kind = "paykit.payment_proof";
+    let refs = vec![monthly.request_hash];
+    let proof = w.sign_as(&w.alice, "wallet", &w.bob, kind, refs, body);
+    let other = Mover::join(&w, &w.alice, "other", Side::Payer, &wallet);
+    let natural = natural_key::request_record(&monthly.payee, &monthly.request_hash);
+    let value = other.value(&other.key(&natural)).unwrap();
+    let mut value = ActivityRecord::read(&value, &w.alice_id(), ActivitySide::Payer).unwrap();
+    value.proof = Some(stored(&w, &w.alice, "wallet", proof));
+    other.overwrite(&Side::Payer.record(&natural), &value.to_json().unwrap());
+    read(&mut wallet).await;
+    let held = wallet.app().shared_record(&other.key(&natural)).await;
+    let held = held.unwrap().unwrap();
+    assert!(!held.not_taken && !held.flagged);
+    assert!(other.has_proof(&held.key));
+    let shown = wallet.request(&monthly).await.unwrap();
+    assert!(shown.recurring && shown.proof.is_none(), "{shown:?}");
 }
 
 /// A wallet has read the file of a payment. The request comes again more than a year on, when the

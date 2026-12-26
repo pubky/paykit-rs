@@ -446,6 +446,10 @@ impl ShownProof {
         Self(proof)
     }
 
+    pub(crate) fn of(proof: &paykit_lib::bodies::PaymentProof) -> Self {
+        Self(proof.proof.clone())
+    }
+
     /// The members of the proof.
     pub fn members(&self) -> &Map<String, Value> {
         &self.0
