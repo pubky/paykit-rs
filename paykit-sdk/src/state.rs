@@ -70,6 +70,7 @@
 //! | `uc/<record key>` | the user's cancellation of a subscription, not recorded yet: the request and the reason, written before its batch is submitted, so neither a crash nor a lost answer loses it; gone in the commit that applies the batch, once the request record shows the request ended, or when the call that wrote it changed nothing (Paykit spec 8.2, "Ending") | yes |
 //! | `ub/<record key>` | the ID of the batch the client keeps of that cancellation (`uc/`), saved by the client in the commit that keeps it and removed when it applies: while the client still keeps that batch, no other is made; never restored, since the client leaves its kept batches out of a restore | |
 //! | `us/<record key>` | the user's rejection of a request, or cancellation of a one-time one, not recorded yet: the request, written before its batch is submitted; only the user pays or accepts the request while it is kept; gone in the commit that applies the batch, once the request record settles it or the request is gone, or when the call that wrote it recorded nothing (Paykit spec 8.1, "An answer not recorded yet") | |
+//! | `ue/<record key>` | the user's end of an accepted Allowance, not recorded yet: the counterparty, the Allowance ID and the `msg_id` of the end last signed, kept before its batch is submitted; nothing is paid or accepted under the Allowance while it is kept, and it is written again after each receive and at a resume; gone in the commit that applies the batch, or once the Allowance record shows an end or a conflict, whatever becomes of the batch (Paykit spec 8.3, "Ending") | yes |
 //! | `peer/<pubky>` | a counterparty with Paykit activity, and when | |
 //! | `sv` | the highest service time the app verified, as the receive step and a flush last saw it, for the delivery hook's window of a held message, which judges by it, by the device clock only while none is kept; written also before every delivery Paykit starts. The client's own window for a message it queues again from signed plaintext, which ends a held answer released from its record, takes the later of the device clock and the service time instead, so under a fast device clock such an answer can be given up while a queued stop still goes (`send_holds.rs`, Paykit spec 8.1); never restored, a restore's first read writing it again | |
 //! | `lr` | when the app last read the lists, on the device clock; absent before the first read and after a due read failed, when new activity waits (Paykit wire 4.1); never restored, so a restored app reads the deny list again before any payment | |
@@ -476,11 +477,12 @@ impl Paykit {
 
     /// [`Paykit::local_scan`], with `None` for a value that doesn't read or bind to its key:
     /// for a scan whose reader judges each entry's damage by itself, as
-    /// [`Paykit::local_get_or_damaged`] does for one key.
+    /// [`Paykit::local_get_or_damaged`] does for one key. A key that names nothing says no
+    /// more than that an entry is damaged, not whose, so it is no entry's own damage.
     ///
     /// # Errors
     ///
-    /// A store failure, including a corrupt store if a key doesn't decode.
+    /// A store failure, including a corrupt store if a key names nothing.
     pub(crate) async fn local_scan_or_damaged<T: BoundRead>(
         &self,
         prefix: &str,
@@ -492,8 +494,9 @@ impl Paykit {
         self.binding(|binder| {
             held.iter()
                 .map(|(key, value)| {
+                    let (text, family) = named(key)?;
                     let rest = rest_of(key, prefix.as_bytes()).ok_or_else(PaykitError::corrupt)?;
-                    Ok((rest, bound(key, value, binder).ok()))
+                    Ok((rest, T::read_at(text, &family, value, binder).ok()))
                 })
                 .collect()
         })
@@ -504,7 +507,7 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// A store failure, including a corrupt store if a key doesn't decode.
+    /// A store failure, including a corrupt store if a key names nothing.
     pub(crate) async fn local_by_record<T: BoundRead>(&self, prefix: &str) -> Result<ByRecord<T>> {
         let mut held = HashMap::<_, Vec<_>>::new();
         for (rest, value) in self.local_scan_or_damaged(prefix).await? {
@@ -515,9 +518,9 @@ impl Paykit {
     }
 
     /// The counterparties with an unresolved publication batch, each named as in the rest of
-    /// its other list keys (`lrec/`, `lres/`). A key that names no publication is a corrupt
-    /// store. Every value counts until [`Paykit::publication_batches`] judges it (Paykit
-    /// spec 8.4.1).
+    /// its other list keys (`lrec/`, `lres/`). A key that names no publication to another
+    /// identity is a corrupt store ([`publication_key`]). Every value counts until
+    /// [`Paykit::publication_batches`] judges it (Paykit spec 8.4.1).
     pub(crate) async fn publication_recipients(
         &self,
     ) -> Result<std::collections::BTreeSet<String>> {
@@ -525,12 +528,11 @@ impl Paykit {
             .app
             .protocol_scan(crate::protocol::BACKUP_NAME, key::PUBLICATIONS.as_bytes())
             .await?;
+        let own = self.identity();
         held.iter()
-            .map(|(key, _)| match StateKey::parse(key) {
-                Some(StateKey::Publication(original)) => {
-                    Ok(pubky_dispatch_core::enc::b64(&original.recipient))
-                }
-                _ => Err(PaykitError::corrupt()),
+            .map(|(key, _)| {
+                let original = publication_key(key, &own)?;
+                Ok(pubky_dispatch_core::enc::b64(&original.recipient))
             })
             .collect()
     }
@@ -841,10 +843,17 @@ impl<T: Stored> BoundRead for T {
     }
 }
 
-/// Read and bind a value using the physical key returned by the store.
-pub(crate) fn bound<T: BoundRead>(key: &[u8], bytes: &[u8], binder: &Binder<'_>) -> Result<T> {
+/// A physical key returned by the store, with what it names: a corrupt store for one that
+/// names nothing.
+fn named(key: &[u8]) -> Result<(&str, StateKey)> {
     let text = std::str::from_utf8(key).map_err(|_| PaykitError::corrupt())?;
     let family = StateKey::parse(key).ok_or_else(PaykitError::corrupt)?;
+    Ok((text, family))
+}
+
+/// Read and bind a value using the physical key returned by the store.
+pub(crate) fn bound<T: BoundRead>(key: &[u8], bytes: &[u8], binder: &Binder<'_>) -> Result<T> {
+    let (text, family) = named(key)?;
     T::read_at(text, &family, bytes, binder)
 }
 
@@ -2107,8 +2116,8 @@ impl StoredEntry {
         )
     }
 
-    /// Whether the user resolved this handoff as paid with no claim to show it
-    /// ([`JournalEntry::user_paid`]): a mark the method's word never changes.
+    /// Whether this handoff was paid with no claim to show it, on the user's word or the
+    /// payee's receipt ([`JournalEntry::user_paid`]): a mark the method's word never changes.
     pub(crate) fn user_paid(&self) -> bool {
         self.0.user_paid
     }
@@ -2297,8 +2306,8 @@ impl ListedEntry {
     }
 
     /// From when the entry may be pruned ([`prune_bound`]), `None` for one that is kept. One
-    /// the user resolved as paid with no claim to settle and without a deadline is: nothing
-    /// else stops a second payment.
+    /// paid with no claim to settle ([`JournalEntry::user_paid`]) and without a deadline is:
+    /// nothing else stops a second payment.
     pub(crate) fn prune_from(&self) -> Option<u64> {
         let entry = &self.entry;
         if entry.user_paid && entry.deadline.is_none() {
@@ -2950,6 +2959,25 @@ impl Stored for crate::requests::OwnCancellation {
     }
 }
 
+impl sealed::Sealed for crate::allowances::UsersEnd {}
+
+/// The user's end of an Allowance, of the Allowance record its key names, with a `msg_id` a
+/// message carries.
+impl Stored for crate::allowances::UsersEnd {
+    fn bind(&self, _: &str, family: &StateKey, binder: &Binder<'_>) -> Result<()> {
+        let record_key = binder.record_key(&self.target()?)?;
+        match family {
+            StateKey::UsersEnd(record)
+                if *record == record_key
+                    && pubky_dispatch_core::json::check_uuid_v4(&self.msg_id).is_ok() =>
+            {
+                Ok(())
+            }
+            _ => corrupt(),
+        }
+    }
+}
+
 impl sealed::Sealed for crate::requests::AnswerNotRecorded {}
 
 /// The user's rejection or cancellation, of the request whose record its key names.
@@ -3158,17 +3186,21 @@ impl PublicationKey {
     }
 }
 
+/// The publication the physical key `key` names: a corrupt store for one that names none, or
+/// one to the `own` identity, which publishes no list to itself.
+fn publication_key(key: &[u8], own: &[u8; 32]) -> Result<PublicationKey> {
+    match StateKey::parse(key) {
+        Some(StateKey::Publication(original)) if &original.recipient != own => Ok(original),
+        _ => Err(PaykitError::corrupt()),
+    }
+}
+
 pub(crate) fn publication_entry(
     key: &[u8],
     bytes: &[u8],
     own: &[u8; 32],
 ) -> Result<(PublicationKey, PublicationIds)> {
-    let Some(StateKey::Publication(original)) = StateKey::parse(key) else {
-        return Err(PaykitError::corrupt());
-    };
-    if &original.recipient == own {
-        return Err(PaykitError::corrupt());
-    }
+    let original = publication_key(key, own)?;
     Ok((original, batch_ids(bytes)?.iter().copied().collect()))
 }
 
@@ -3873,6 +3905,13 @@ pub(crate) mod key {
         format!("ub/{}", b64(record_key))
     }
 
+    pub(crate) const USERS_ENDS: &str = "ue/";
+
+    /// The user's end of the Allowance whose record is `record_key`, until it is recorded.
+    pub(crate) fn users_end(record_key: &[u8; 32]) -> String {
+        format!("{USERS_ENDS}{}", b64(record_key))
+    }
+
     pub(crate) const ANSWERS_NOT_RECORDED: &str = "us/";
 
     /// The user's rejection, or cancellation of a one-time request, not recorded yet, of the
@@ -4341,6 +4380,8 @@ pub(crate) enum StateKey {
     /// `us/<record key>`: the user's rejection of a request, or cancellation of a one-time
     /// one, not recorded yet.
     AnswerNotRecorded([u8; 32]),
+    /// `ue/<record key>`: the user's end of an accepted Allowance, not recorded yet.
+    UsersEnd([u8; 32]),
     /// The exact own signed end recorded by the producer.
     EndOrigin(String),
     /// The unresolved native batch that will record an automatic end before queueing.
@@ -4641,6 +4682,7 @@ impl StateKey {
                     "uc" => Self::OwnCancellation(b64_32(rest)?),
                     "ub" => Self::CancellationBatch(b64_32(rest)?),
                     "us" => Self::AnswerNotRecorded(b64_32(rest)?),
+                    "ue" => Self::UsersEnd(b64_32(rest)?),
                     "rs" => {
                         let (requester, id) = rest.split_once('/')?;
                         Self::Resent {
@@ -5967,6 +6009,7 @@ mod tests {
                 key::answer_not_recorded(&pubky),
                 StateKey::AnswerNotRecorded(pubky),
             ),
+            (key::users_end(&pubky), StateKey::UsersEnd(pubky)),
             (
                 key::kept_cancellation(&pubky, &[5; 32], 1),
                 StateKey::KeptCancellation {
