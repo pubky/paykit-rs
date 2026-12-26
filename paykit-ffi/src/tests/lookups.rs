@@ -313,7 +313,7 @@ async fn contact_named(
 }
 
 /// A one-time request to pay one invoice.
-fn draft(reference: &str) -> RequestDraft {
+pub(super) fn draft(reference: &str) -> RequestDraft {
     RequestDraft {
         amount: Amount {
             asset: "btc".into(),
