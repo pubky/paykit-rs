@@ -76,7 +76,8 @@ pub(crate) use original::{restore_originals, OriginalAllowance, OriginalAllowanc
 pub(crate) use pending::PreparedPendingReply;
 pub(crate) use replies::holds_delivery as pending_conflict_holds_delivery;
 pub(crate) use replies::{
-    lifetime_ended, observe_reopened, restore_conflicts, PendingConflict, PendingRetirement,
+    lifetime_ended, observe_reopened, opened_despite, restore_conflicts, PendingConflict,
+    PendingRetirement,
 };
 mod application;
 mod delivery;
@@ -2352,9 +2353,20 @@ impl Paykit {
     ) -> Result<SentAllowance> {
         self.refresh_own()?;
         // The payer's generation is theirs to say: looked up here first, so that a turn that
-        // stops for it has asked the user's Dispatch for nothing.
-        if role == AllowanceRole::Allowee {
-            Box::pin(self.look_ahead_anew(&to)).await?;
+        // stops for it has asked the user's Dispatch for nothing but a first read still owed.
+        // As for a payment, an app that can't make that read looks nobody up, and none looks
+        // up a payer the user blocked. An app whose certificate doesn't let it send the
+        // proposal looks nobody up either, and isn't refused yet: the read below can take a
+        // renewal that does (Dispatch spec 3.2).
+        if role == AllowanceRole::Allowee && self.payee_turn_open().is_some() {
+            on_heap(|| self.first_read_before_writing()).await?;
+            self.refresh_own()?;
+            if self.require_allowance_send(Kind::AllowanceProposal).is_ok() {
+                if self.deny_decides(&to).await? == Some(true) {
+                    self.require_sends_allowed(&to).await?;
+                }
+                Box::pin(self.look_ahead_anew(&to)).await?;
+            }
         }
         let count = Box::pin(self.own_pending_count(&to)).await?;
         self.require_first_read()?;

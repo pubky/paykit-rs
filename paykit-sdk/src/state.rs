@@ -98,7 +98,7 @@
 //! | `oc/<window>/<record key>` | a request record that counts toward the limit on requests not yet accepted, by the window of 30 days its request's acceptance falls in: its sender and that acceptance time (`open_requests.rs`, Paykit spec 8.1); kept from the records as the client takes them, never restored, a restore's listing observing every record again | |
 //! | `oa/<record key>` | an Allowance under which the user is the Allower: its Allowee, whether its record holds its acceptance with no end, rejection or conflict, and its terms' window, for the count of all senders (`open_requests.rs`); never restored | |
 //! | `on/<sender>` | the host was told that a request of `sender` was left out for the limit on requests not yet accepted, and the app has recorded none of its requests since (`open_requests.rs`) | |
-//! | `bk/<pubky>` | this app's block or unblock of `pubky` not yet shown by the list (`OwnBlockMark`): a block from before the Dispatch is asked, an unblock only with the batch the client keeps; a block counts until a read of the list shows it, and is written again at a receive while the client neither keeps nor applied its batch, a restored one too, since the kept batch stays with the device that kept it; an unblock counts for payments and held sends only while the client still keeps its batch, never for the spam rule, and isn't restored (Paykit spec 8.1) | |
+//! | `bk/<pubky>` | this app's block or unblock of `pubky` not yet shown by the list (`OwnBlockMark`): a block from before the Dispatch is asked, an unblock only with the batch the client keeps; a block counts until a read of the list shows it, or one asked once the client had applied its batch doesn't, as after another own app's unblock, and is written again at a receive while the client neither keeps nor applied its batch, a restored one too, since the kept batch stays with the device that kept it; an unblock counts for payments and held sends only while the client still keeps its batch, never for the spam rule, and isn't restored (Paykit spec 8.1) | |
 //! | `ra/<sender>` | signed recovery requests for dropped replies, their first-delivery outcomes and any unresolved original missing from a restore | |
 //! | `pd/<sender>` | a mark of a sender's replies dropped for the bounds on kept replies: the earliest and the latest acceptance among them, and when it was last asked to send them again (`marks.rs`); at most `MAX_DROPPED_MARKS` in each family of marks (`pd/`, `ud/`, `kw/`, `bd/`), and a restore refuses a backup holding more | |
 //! | `bd/<sender>` | a mark of a sender's messages dropped for the user's block, each as one never processed (its pair forgotten), as `pd/` holds; it asks that sender once it is neither blocked nor flagged (`marks.rs`, Paykit spec 8.1) | |
@@ -477,11 +477,12 @@ impl Paykit {
 
     /// [`Paykit::local_scan`], with `None` for a value that doesn't read or bind to its key:
     /// for a scan whose reader judges each entry's damage by itself, as
-    /// [`Paykit::local_get_or_damaged`] does for one key.
+    /// [`Paykit::local_get_or_damaged`] does for one key. A key that names nothing says no
+    /// more than that an entry is damaged, not whose, so it is no entry's own damage.
     ///
     /// # Errors
     ///
-    /// A store failure, including a corrupt store if a key doesn't decode.
+    /// A store failure, including a corrupt store if a key names nothing.
     pub(crate) async fn local_scan_or_damaged<T: BoundRead>(
         &self,
         prefix: &str,
@@ -493,8 +494,9 @@ impl Paykit {
         self.binding(|binder| {
             held.iter()
                 .map(|(key, value)| {
+                    let (text, family) = named(key)?;
                     let rest = rest_of(key, prefix.as_bytes()).ok_or_else(PaykitError::corrupt)?;
-                    Ok((rest, bound(key, value, binder).ok()))
+                    Ok((rest, T::read_at(text, &family, value, binder).ok()))
                 })
                 .collect()
         })
@@ -505,7 +507,7 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// A store failure, including a corrupt store if a key doesn't decode.
+    /// A store failure, including a corrupt store if a key names nothing.
     pub(crate) async fn local_by_record<T: BoundRead>(&self, prefix: &str) -> Result<ByRecord<T>> {
         let mut held = HashMap::<_, Vec<_>>::new();
         for (rest, value) in self.local_scan_or_damaged(prefix).await? {
@@ -516,9 +518,9 @@ impl Paykit {
     }
 
     /// The counterparties with an unresolved publication batch, each named as in the rest of
-    /// its other list keys (`lrec/`, `lres/`). A key that names no publication is a corrupt
-    /// store. Every value counts until [`Paykit::publication_batches`] judges it (Paykit
-    /// spec 8.4.1).
+    /// its other list keys (`lrec/`, `lres/`). A key that names no publication to another
+    /// identity is a corrupt store ([`publication_key`]). Every value counts until
+    /// [`Paykit::publication_batches`] judges it (Paykit spec 8.4.1).
     pub(crate) async fn publication_recipients(
         &self,
     ) -> Result<std::collections::BTreeSet<String>> {
@@ -526,12 +528,11 @@ impl Paykit {
             .app
             .protocol_scan(crate::protocol::BACKUP_NAME, key::PUBLICATIONS.as_bytes())
             .await?;
+        let own = self.identity();
         held.iter()
-            .map(|(key, _)| match StateKey::parse(key) {
-                Some(StateKey::Publication(original)) => {
-                    Ok(pubky_dispatch_core::enc::b64(&original.recipient))
-                }
-                _ => Err(PaykitError::corrupt()),
+            .map(|(key, _)| {
+                let original = publication_key(key, &own)?;
+                Ok(pubky_dispatch_core::enc::b64(&original.recipient))
             })
             .collect()
     }
@@ -842,10 +843,17 @@ impl<T: Stored> BoundRead for T {
     }
 }
 
-/// Read and bind a value using the physical key returned by the store.
-pub(crate) fn bound<T: BoundRead>(key: &[u8], bytes: &[u8], binder: &Binder<'_>) -> Result<T> {
+/// A physical key returned by the store, with what it names: a corrupt store for one that
+/// names nothing.
+fn named(key: &[u8]) -> Result<(&str, StateKey)> {
     let text = std::str::from_utf8(key).map_err(|_| PaykitError::corrupt())?;
     let family = StateKey::parse(key).ok_or_else(PaykitError::corrupt)?;
+    Ok((text, family))
+}
+
+/// Read and bind a value using the physical key returned by the store.
+pub(crate) fn bound<T: BoundRead>(key: &[u8], bytes: &[u8], binder: &Binder<'_>) -> Result<T> {
+    let (text, family) = named(key)?;
     T::read_at(text, &family, bytes, binder)
 }
 
@@ -2108,8 +2116,8 @@ impl StoredEntry {
         )
     }
 
-    /// Whether the user resolved this handoff as paid with no claim to show it
-    /// ([`JournalEntry::user_paid`]): a mark the method's word never changes.
+    /// Whether this handoff was paid with no claim to show it, on the user's word or the
+    /// payee's receipt ([`JournalEntry::user_paid`]): a mark the method's word never changes.
     pub(crate) fn user_paid(&self) -> bool {
         self.0.user_paid
     }
@@ -2298,8 +2306,8 @@ impl ListedEntry {
     }
 
     /// From when the entry may be pruned ([`prune_bound`]), `None` for one that is kept. One
-    /// the user resolved as paid with no claim to settle and without a deadline is: nothing
-    /// else stops a second payment.
+    /// paid with no claim to settle ([`JournalEntry::user_paid`]) and without a deadline is:
+    /// nothing else stops a second payment.
     pub(crate) fn prune_from(&self) -> Option<u64> {
         let entry = &self.entry;
         if entry.user_paid && entry.deadline.is_none() {
@@ -2310,6 +2318,7 @@ impl ListedEntry {
             entry.failed_by_method
                 || entry.ask_method
                 || entry.failed_on_claim
+                || entry.record_not_here
                 || entry.unpaid_under_allowance(),
             entry.deadline,
             entry.journaled_at_ms,
@@ -3177,17 +3186,21 @@ impl PublicationKey {
     }
 }
 
+/// The publication the physical key `key` names: a corrupt store for one that names none, or
+/// one to the `own` identity, which publishes no list to itself.
+fn publication_key(key: &[u8], own: &[u8; 32]) -> Result<PublicationKey> {
+    match StateKey::parse(key) {
+        Some(StateKey::Publication(original)) if &original.recipient != own => Ok(original),
+        _ => Err(PaykitError::corrupt()),
+    }
+}
+
 pub(crate) fn publication_entry(
     key: &[u8],
     bytes: &[u8],
     own: &[u8; 32],
 ) -> Result<(PublicationKey, PublicationIds)> {
-    let Some(StateKey::Publication(original)) = StateKey::parse(key) else {
-        return Err(PaykitError::corrupt());
-    };
-    if &original.recipient == own {
-        return Err(PaykitError::corrupt());
-    }
+    let original = publication_key(key, own)?;
     Ok((original, batch_ids(bytes)?.iter().copied().collect()))
 }
 

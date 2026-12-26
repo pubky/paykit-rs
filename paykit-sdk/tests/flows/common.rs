@@ -207,15 +207,20 @@ pub fn taken_again(backup: &paykit_sdk::PaykitBackup) -> paykit_sdk::PaykitBacku
     paykit_sdk::PaykitBackup::from_bytes(&serde_json::to_vec(&later).unwrap()).unwrap()
 }
 
-/// Deliver the first collection page of each bounded read from before a newer directory.
-pub fn delay_listing_pages(signer: &TestSigner, earlier: u64) {
+/// How many reads a call may make for the first read a restore owes: as many as list every
+/// collection of Paykit's once.
+pub fn first_call_reads() -> usize {
     use pubky_dispatch_client::app::{Protocol, LISTING_PAGES_PER_READ};
-    assert!(signer.dispatch().tip_seq() > earlier);
-    let reads = paykit_sdk::PaykitProtocol::new()
+    paykit_sdk::PaykitProtocol::new()
         .collections()
         .len()
-        .div_ceil(LISTING_PAGES_PER_READ as usize);
-    for _ in 0..reads {
+        .div_ceil(LISTING_PAGES_PER_READ as usize)
+}
+
+/// Deliver the first collection page of each bounded read from before a newer directory.
+pub fn delay_listing_pages(signer: &TestSigner, earlier: u64) {
+    assert!(signer.dispatch().tip_seq() > earlier);
+    for _ in 0..first_call_reads() {
         signer
             .dispatch()
             .fail_next(pubky_dispatch_client::testing::Fault::Head {
@@ -243,6 +248,27 @@ impl FinishRestore for Paykit {
         }
         panic!("the finish never got past Later");
     }
+}
+
+/// Reconcile `app`, again while the listing of its records takes another read, as its host
+/// does. A client lists at most 4 collections at a read, and an app of all roles reads fewer
+/// than 16.
+pub async fn reconcile_listed(app: &mut Paykit) {
+    for _ in 0..4 {
+        let Err(error) = Box::pin(app.reconcile()).await else {
+            return;
+        };
+        assert!(
+            matches!(
+                error.refusal(),
+                Some(paykit_sdk::Refusal::NotNow(
+                    paykit_sdk::NotNowReason::RecordsUnlisted { .. }
+                ))
+            ),
+            "{error:?}"
+        );
+    }
+    panic!("the records were never listed");
 }
 
 /// Let `first` work on beside `second`, a copy of the same app restored from its backup: it
@@ -1824,15 +1850,26 @@ pub async fn asked(app: &Paykit, to: &[u8; 32]) -> Vec<(Option<u64>, Option<u64>
 /// `n` made-up senders `[i + 100; 32]`, the `i`-th with both times `latest + i`, not yet due.
 /// Returns the senders, in that order.
 pub async fn seed_marks(app: &mut Paykit, prefix: &str, n: usize, latest: u64) -> Vec<[u8; 32]> {
-    let mut senders = Vec::new();
+    let marks: Vec<_> = (0..n)
+        .map(|i| {
+            (
+                [u8::try_from(i + 100).unwrap(); 32],
+                latest + u64::try_from(i).unwrap(),
+            )
+        })
+        .collect();
+    seed_marks_of(app, prefix, &marks).await;
+    marks.into_iter().map(|(sender, _)| sender).collect()
+}
+
+/// [`seed_marks`] for `marks`, each a sender and both its mark's times.
+pub async fn seed_marks_of(app: &mut Paykit, prefix: &str, marks: &[([u8; 32], u64)]) {
     let mut writes = Vec::new();
-    for i in 0..n {
-        let sender = [u8::try_from(i + 100).unwrap(); 32];
-        let at = latest + u64::try_from(i).unwrap();
+    for (sender, at) in marks {
         let value = serde_json::json!({
             "v": 10,
             "d": {
-                "sender": pubky_dispatch_core::enc::b64(&sender),
+                "sender": pubky_dispatch_core::enc::b64(sender),
                 "earliest_ms": at,
                 "latest_ms": at,
                 "due": false,
@@ -1841,16 +1878,14 @@ pub async fn seed_marks(app: &mut Paykit, prefix: &str, n: usize, latest: u64) -
             }
         });
         writes.push(pubky_dispatch_client::app::LocalWrite::Put {
-            key: format!("{prefix}{}", pubky_dispatch_core::enc::b64(&sender)).into_bytes(),
+            key: format!("{prefix}{}", pubky_dispatch_core::enc::b64(sender)).into_bytes(),
             value: serde_json::to_vec(&value).unwrap(),
         });
-        senders.push(sender);
     }
     app.app_mut()
         .protocol_commit("paykit", &writes)
         .await
         .unwrap();
-    senders
 }
 
 /// The senders holding a mark under `prefix`.

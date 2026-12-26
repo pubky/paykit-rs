@@ -16,6 +16,30 @@ use std::collections::{HashMap, HashSet};
 
 use super::ReservationClaim;
 
+/// The records whose exact application this app's own opening of the attempt `id` on
+/// `obligation` names, where `kept` is that opening as `read` shows it. A payment under an
+/// Allowance names the Allowance's record, for its grant (Paykit spec 8.3, Executor).
+pub(super) fn named_by_opening(
+    app: &App,
+    kept: &KeptOp,
+    obligation: &[u8; 32],
+    id: AttemptId,
+    read: &pubky_dispatch_client::app::ClaimRead,
+) -> Option<Vec<[u8; 32]>> {
+    let applied = AppliedOperation::applied(app, kept, Purpose::Evidence)?;
+    applied.opened(&app.app_id(), obligation, id, read)?;
+    let conditions = &applied.op.body().conditions;
+    Some(
+        conditions
+            .iter()
+            .filter_map(|condition| match condition {
+                Condition::RecordCurrent { key, .. } => Some(*key),
+                _ => None,
+            })
+            .collect(),
+    )
+}
+
 /// What an applied operation is verified for ([`AppliedOperation::applied`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Purpose {
@@ -112,6 +136,39 @@ impl AppliedOperation {
             return None;
         }
         Some(Self { op, proof, cert })
+    }
+
+    /// The attempt `id` as `read` shows it on the claim of `obligation`, where this operation
+    /// is `writer`'s opening of it, undisputed (Paykit spec 8.3).
+    fn opened<'a>(
+        &self,
+        writer: &[u8; 16],
+        obligation: &[u8; 32],
+        id: paykit_lib::AttemptId,
+        read: &'a pubky_dispatch_client::app::ClaimRead,
+    ) -> Option<&'a pubky_dispatch_core::claims::AttemptView> {
+        let b = self.op.body();
+        let OpKind::Claim(fields) = &b.kind else {
+            return None;
+        };
+        let claim = fields.check().ok()?;
+        let opened = read.view.attempt(&claim.attempt_id)?;
+        if fields.kind != ClaimType::Attempt
+            || b.app_id != Some(*writer)
+            || opened.opened_at != self.proof.envelope().server_time
+            || opened.owner != *writer
+            || &claim.claim_key != obligation
+            || &read.view.claim_key != obligation
+            || read.view.rebuilt
+            || read.view.divergent
+            || opened.duplicate
+            || opened.possibly_duplicate
+            || paykit_lib::AttemptId::from_bytes(claim.attempt_id) != id
+        {
+            return None;
+        }
+        check_attempt_proof(&self.proof, &claim, writer, b.generation).ok()?;
+        Some(opened)
     }
 
     /// Verify the original authorization, named target, signed value and resulting state.
@@ -782,13 +839,8 @@ impl AppliedRecord {
                 .then_some(applied)
         })?;
         let b = applied.op.body();
-        let OpKind::Claim(fields) = &b.kind else {
-            return None;
-        };
         let writer = self.op.body().app_id?;
-        let claim = fields.check().ok()?;
         let at = applied.proof.envelope().server_time;
-        let opened = read.view.attempt(&claim.attempt_id)?;
         let bound = match accepted_under {
             Some((grant, earliest)) => {
                 b.conditions.contains(grant) && earliest <= at && at <= self.at_ms
@@ -800,22 +852,10 @@ impl AppliedRecord {
                     && self.revision.seq.abs_diff(applied.proof.envelope().seq) < b.batch.count
             }
         };
-        if fields.kind != ClaimType::Attempt
-            || b.app_id != Some(writer)
-            || !bound
-            || opened.opened_at != at
-            || opened.owner != writer
-            || &claim.claim_key != obligation
-            || &read.view.claim_key != obligation
-            || read.view.rebuilt
-            || read.view.divergent
-            || opened.duplicate
-            || opened.possibly_duplicate
-            || paykit_lib::AttemptId::from_bytes(claim.attempt_id) != id
-        {
+        if !bound {
             return None;
         }
-        check_attempt_proof(&applied.proof, &claim, &writer, b.generation).ok()?;
+        let opened = applied.opened(&writer, obligation, id, read)?;
         let state = match opened.outcome {
             Outcome::Open => ClaimState::Open,
             Outcome::Done => ClaimState::Done,
@@ -826,20 +866,21 @@ impl AppliedRecord {
         };
         Some((
             ReservationClaim {
-                obligation: claim.claim_key,
+                obligation: *obligation,
                 state,
             },
             applied.proof.envelope().seq,
         ))
     }
 
-    pub(super) fn applied_outcome(
-        &self,
-        app: &App,
-        kept: &KeptOp,
-        entry: &LedgerEntry,
-        read: &pubky_dispatch_client::app::ClaimRead,
-    ) -> Option<()> {
+    /// Whether `kept` is the outcome of `entry` this ledger's own batch wrote on its claim.
+    /// The batch's proof establishes both together: what the claim shows since then changes
+    /// neither ([`still_as_written`]).
+    pub(super) fn applied_outcome(&self, app: &App, kept: &KeptOp, entry: &LedgerEntry) -> bool {
+        self.outcome_in_batch(app, kept, entry).is_some()
+    }
+
+    fn outcome_in_batch(&self, app: &App, kept: &KeptOp, entry: &LedgerEntry) -> Option<()> {
         let applied = AppliedOperation::outcome(
             app,
             kept,
@@ -850,26 +891,39 @@ impl AppliedRecord {
         )?;
         let b = applied.op.body();
         let writer = self.op.body().app_id?;
-        let attempt = read.view.attempt(&entry.attempt_id.to_bytes())?;
-        let matches = matches!(
-            (entry.outcome?, attempt.outcome),
-            (EntryOutcome::Done, Outcome::Done) | (EntryOutcome::Failed, Outcome::Failed)
-        );
-        (matches
-            && read.view.claim_key == entry.obligation
-            && !read.view.divergent
-            && !read.view.rebuilt
-            && !attempt.duplicate
-            && !attempt.possibly_duplicate
-            && attempt.owner == writer
-            && attempt.resolved_by == Some(writer)
-            && b.app_id == Some(writer)
+        (b.app_id == Some(writer)
             && b.batch == self.op.body().batch
             && applied.proof.envelope().server_time == self.at_ms
             && self.revision.seq != applied.proof.envelope().seq
             && self.revision.seq.abs_diff(applied.proof.envelope().seq) < b.batch.count)
             .then_some(())
     }
+}
+
+/// Whether the claim `read` shows the attempt of `entry` as the outcome `writer` wrote with
+/// the entry left it. It may show more since, as a `done` written over a failure: then the
+/// entry alone doesn't say what is spent (Paykit spec 8.3, `failed` releases).
+pub(super) fn still_as_written(
+    entry: &LedgerEntry,
+    read: &pubky_dispatch_client::app::ClaimRead,
+    writer: [u8; 16],
+) -> bool {
+    read.view.claim_key == entry.obligation
+        && !read.view.divergent
+        && !read.view.rebuilt
+        && read
+            .view
+            .attempt(&entry.attempt_id.to_bytes())
+            .is_some_and(|attempt| {
+                matches!(
+                    (entry.outcome, attempt.outcome),
+                    (Some(EntryOutcome::Done), Outcome::Done)
+                        | (Some(EntryOutcome::Failed), Outcome::Failed)
+                ) && !attempt.duplicate
+                    && !attempt.possibly_duplicate
+                    && attempt.owner == writer
+                    && attempt.resolved_by == Some(writer)
+            })
 }
 
 #[cfg(test)]
@@ -918,7 +972,6 @@ mod tests {
             writer: [3; 16],
         };
         let read = |authenticated, version, written_at_ms, writer| SharedRecord {
-            may_be_deleted: false,
             deleted: false,
             key: [0; 32],
             collection: String::new(),
@@ -931,6 +984,7 @@ mod tests {
             doubtful: false,
             flagged: false,
             not_taken: false,
+            may_be_deleted: false,
             different_write_at_held_version: false,
             divergent: false,
         };

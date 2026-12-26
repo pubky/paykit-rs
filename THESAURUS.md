@@ -108,10 +108,15 @@
 - **Related terms**: History record, Moved record
 
 ### Moved record
-- **Definition**: A finished activity record that is in a history file and deleted at the Dispatch (Paykit spec 6.1).
+- **Definition**: The activity record of a finished payment that is in a history file and deleted at the Dispatch (Paykit spec 6.1).
 - **NOT**: An archived record, which its user hid and which stays where it is.
 - **Synonyms to AVOID**: pruned record
 - **Related terms**: Activity record, History file
+
+### Noted period
+- **Definition**: A Billing Period that the request's record lists in `paid_periods`: it was paid, on the payee's side credited, and its own record may have moved (Paykit spec 6.1, Paykit wire 5.3).
+- **NOT**: An attempted period, whose payment is still open or unknown.
+- **Related terms**: Billing Period, Moved record, Activity record
 
 ### Old subject
 - **Definition**: A Payment Request, Private Payment List or Billing Period at least 30 days past its date, so that its record may have been moved (Paykit spec 6.1, Paykit wire 5.11).

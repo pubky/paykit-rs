@@ -96,6 +96,61 @@ async fn assert_held_for_resume(wallet: &mut Paykit, key: &[u8; 32]) {
     );
 }
 
+#[tokio::test]
+async fn test_restore_finishes_a_period_paid_by_hand_outside_its_subscriptions_allowance() {
+    // The user pays a Billing Period of a subscription that goes under an Allowance by hand,
+    // after the backup. The restored wallet finds the payment in the method's history and
+    // finishes it as one made by hand: the seller gets its proof, naming no Allowance (Paykit
+    // spec 7.2, 8.3).
+    use paykit_lib::periods::PeriodRef;
+    use paykit_lib::records::{ActivityRecord, ActivitySide};
+
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), terms())).await;
+    world.rail.set_history_payer(payer.identity());
+    let (request, schedule) = Box::pin(super::after_loss::subscription(
+        &world, &mut shop, &mut payer,
+    ))
+    .await;
+    Box::pin(payer.accept_subscription_under_allowance(&request, &key))
+        .await
+        .unwrap();
+    Box::pin(shop.receive(None)).await.unwrap();
+    let backup = Box::pin(payer.backup()).await.unwrap();
+    let period = PeriodRef::from(schedule.periods(1).unwrap()[0]);
+    world.rail.next(paykit_sdk::rail::Behaviour::Hang);
+    let paid = Box::pin(payer.pay_period(&request, &period, paykit_sdk::PayOptions::default()))
+        .await
+        .outcome
+        .unwrap();
+    assert!(matches!(paid, PayOutcome::Pending { .. }), "{paid:?}");
+    drop(payer);
+    world.rail.settle(&paid.attempt_id(), true);
+
+    let _restored = Box::pin(restored_from(&world, &backup)).await;
+    Box::pin(shop.receive(None)).await.unwrap();
+    let sale = shop.payee_activity().await.unwrap();
+    let period = sale
+        .iter()
+        .flat_map(|sale| &sale.periods)
+        .find(|entry| entry.billing_period == period)
+        .expect("the proof reached the seller");
+    assert!(period.paid);
+    let held = shop.app().shared_record(&period.record).await.unwrap();
+    let record = ActivityRecord::read(
+        held.unwrap().content.value().unwrap(),
+        &shop.identity(),
+        ActivitySide::Payee,
+    )
+    .unwrap();
+    let proof = record.proof.unwrap();
+    let paykit_lib::Body::PaymentProof(proof) = proof.body() else {
+        panic!("not a proof: {proof:?}");
+    };
+    assert_eq!(proof.attempt_id, paid.attempt_id());
+    assert_eq!(proof.allowance_id, None);
+    assert_eq!(world.rail.pay_calls(&paid.attempt_id()), 1);
+}
+
 /// An attempt of `amount` under the Allowance at `key`, handed off and left unanswered,
 /// with the request it pays.
 pub(super) async fn open_attempt(
