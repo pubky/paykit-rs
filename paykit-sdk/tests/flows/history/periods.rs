@@ -506,6 +506,7 @@ async fn test_history_note_is_read_before_a_period_is_credited_by_hand() {
     renew_shop(&w);
     let mut till = w.join(&w.bob, "till", selling()).await;
     w.bob.dispatch().drop_record(&moved.0).unwrap();
+    idle(&w, &mut till).await;
     w.deliver(&w.alice, "wallet", &w.bob, &[till.app_id()], &proof);
     idle(&w, &mut till).await;
     assert_eq!(kept(&till, "pr/").await.len(), 1);
