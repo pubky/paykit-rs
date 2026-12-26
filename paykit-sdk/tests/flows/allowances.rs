@@ -16,7 +16,9 @@ use pubky_dispatch_client::clock::Clock;
 use serde_json::{json, Value};
 
 use crate::certificate::{is_not_now, list, renew, store_bundle};
-use crate::common::{list_version, FinishRestore, World, HOUR_MS};
+use crate::common::{
+    inject_raw_value, inject_value_sealed_at, list_version, FinishRestore, World, HOUR_MS,
+};
 
 fn terms() -> AllowanceTerms {
     AllowanceTerms::from_json(&json!({
@@ -824,15 +826,7 @@ async fn acceptance_refused(
         });
     let error = app.accept_allowance(record).await.unwrap_err();
     assert!(
-        matches!(
-            error.refusal(),
-            Some(Refusal::HeldForUser(
-                paykit_sdk::HeldForUserReason::Unresolved(_)
-            ))
-        ) || matches!(
-            error,
-            PaykitError::Client(pubky_dispatch_client::app::AppError::Transport(_))
-        ),
+        matches!(error.refusal(), Some(Refusal::DispatchUnavailable(_))),
         "{error:?}"
     );
     assert_eq!(w.record_writes(signer, record), writes);
@@ -889,6 +883,234 @@ async fn test_allowances_acceptance_waits_for_the_current_proposal_in_either_rol
         shop.allowance(&theirs).await.unwrap().status,
         AllowanceStatus::Proposed
     );
+}
+
+/// What the user does with a pending proposal.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum UsersAnswer {
+    Accept,
+    AcceptAndPay,
+    Reject,
+    Withdraw,
+    Discard,
+}
+
+impl UsersAnswer {
+    async fn give(self, app: &mut Paykit, record: &[u8; 32]) -> paykit_sdk::Result<()> {
+        match self {
+            Self::Accept => app.accept_allowance(record).await.map(|_| ()),
+            Self::AcceptAndPay => {
+                Box::pin(app.accept_executable_allowance(record, UserConfirmed::new()))
+                    .await
+                    .map(|_| ())
+            }
+            Self::Reject => app.reject_allowance(record).await.map(|_| ()),
+            Self::Withdraw => app.end_allowance(record).await.map(|_| ()),
+            Self::Discard => app.discard_pending_allowance(record).await,
+        }
+    }
+
+    /// The records the call reads before it answers the proposal `id` of or to `peer`: the
+    /// proposal's, the Allowance's and, where this app is to pay, the ledger's.
+    fn reads(
+        self,
+        peer: &[u8; 32],
+        id: &paykit_lib::AllowanceId,
+    ) -> Vec<pubky_dispatch_client::app::RecordTarget> {
+        let mut reads = vec![pending_target(peer, id), allowances_target(peer, id)];
+        if self == Self::AcceptAndPay {
+            let ledgers = paykit_lib::Collection::AllowanceLedgers;
+            reads.push(pubky_dispatch_client::app::RecordTarget::new(
+                pubky_dispatch_client::app::Collection::new(ledgers.name(), ledgers.fixed_policy()),
+                &paykit_lib::derive::natural_key::allowance(peer, id),
+            ));
+        }
+        reads
+    }
+
+    /// The message the counterparty gets.
+    fn sends(self) -> Option<&'static str> {
+        match self {
+            Self::Accept | Self::AcceptAndPay => Some("paykit.allowance_acceptance"),
+            Self::Reject => Some("paykit.allowance_rejection"),
+            Self::Withdraw => Some("paykit.allowance_end"),
+            Self::Discard => None,
+        }
+    }
+}
+
+/// The Dispatch leaves each read `answer` needs without an answer in turn. Each time the call
+/// says to try again later, and nothing is sent to the Dispatch or kept. Then the same call
+/// goes through.
+async fn answers_once_the_dispatch_does(
+    w: &World,
+    app: &mut Paykit,
+    record: &[u8; 32],
+    other: &mut Paykit,
+    answer: UsersAnswer,
+) {
+    let dispatch = signer_of(w, &app.identity()).dispatch();
+    let view = app.allowance(record).await.unwrap();
+    let pending = pending_key(app, &view.counterparty, &view.allowance_id);
+    let local = app.app().protocol_scan("paykit", b"").await.unwrap();
+    let queued = app.app().queued_messages("paykit").await.unwrap().len();
+    for read in answer.reads(&view.counterparty, &view.allowance_id) {
+        let asked = w.router.log().len();
+        let path = format!("records/{}", b64_of(&app.app().record_key(&read).unwrap()));
+        dispatch.fail_next(pubky_dispatch_client::testing::Fault::Unanswered {
+            path: path.clone(),
+            after: 0,
+        });
+        let refused = Box::pin(answer.give(app, record)).await.unwrap_err();
+        assert!(
+            matches!(refusal(&refused), Some(Refusal::DispatchUnavailable(_))),
+            "{answer:?}: {refused:?}"
+        );
+        let sent = &w.router.log()[asked..];
+        assert!(sent.iter().any(|r| r.contains(&path)), "{sent:?}");
+        assert!(!sent.iter().any(|r| r.contains("/ops")), "{sent:?}");
+        assert_eq!(app.app().protocol_scan("paykit", b"").await.unwrap(), local);
+        assert_eq!(
+            app.app().queued_messages("paykit").await.unwrap().len(),
+            queued
+        );
+        assert_eq!(app.allowance(record).await.unwrap().status, view.status);
+    }
+    Box::pin(answer.give(app, record)).await.unwrap();
+    assert!(Box::pin(held_deleted(app, &pending)).await);
+    let got = other.receive(None).await.unwrap();
+    for kind in [
+        "paykit.allowance_acceptance",
+        "paykit.allowance_rejection",
+        "paykit.allowance_end",
+    ] {
+        assert_eq!(received(&got, kind), answer.sends() == Some(kind), "{kind}");
+    }
+}
+
+#[tokio::test]
+async fn test_allowances_seller_accepts_once_the_dispatch_answers_again() {
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    let mut wallet = Box::pin(paying_wallet(&w)).await;
+    let sent = wallet
+        .propose_executable_allowance(w.bob_id(), terms(), UserConfirmed::new())
+        .await
+        .unwrap();
+    shop.receive(None).await.unwrap();
+    let offered = shop.allowances().await.unwrap().entries.pop().unwrap();
+    assert_eq!(offered.allowance_id, sent.allowance_id);
+    Box::pin(answers_once_the_dispatch_does(
+        &w,
+        &mut shop,
+        &offered.record,
+        &mut wallet,
+        UsersAnswer::Accept,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_allowances_payer_accepts_and_pays_once_the_dispatch_answers_again() {
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    let mut wallet = Box::pin(paying_wallet(&w)).await;
+    let (_, mine) = Box::pin(proposed(&w, &mut shop, &mut wallet)).await;
+    let answer = UsersAnswer::AcceptAndPay;
+    Box::pin(answers_once_the_dispatch_does(
+        &w,
+        &mut wallet,
+        &mine,
+        &mut shop,
+        answer,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_allowances_payer_rejects_once_the_dispatch_answers_again() {
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    let mut wallet = Box::pin(paying_wallet(&w)).await;
+    let (_, mine) = Box::pin(proposed(&w, &mut shop, &mut wallet)).await;
+    let answer = UsersAnswer::Reject;
+    Box::pin(answers_once_the_dispatch_does(
+        &w,
+        &mut wallet,
+        &mine,
+        &mut shop,
+        answer,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_allowances_proposer_withdraws_once_the_dispatch_answers_again() {
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    let mut wallet = Box::pin(paying_wallet(&w)).await;
+    let (theirs, _) = Box::pin(proposed(&w, &mut shop, &mut wallet)).await;
+    let answer = UsersAnswer::Withdraw;
+    Box::pin(answers_once_the_dispatch_does(
+        &w,
+        &mut shop,
+        &theirs,
+        &mut wallet,
+        answer,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_allowances_blocked_senders_proposal_is_discarded_once_the_dispatch_answers_again() {
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    let scopes = AppScopes::new().allowance_execute().manage_contacts();
+    let mut wallet = Box::pin(alice_app(&w, "wallet", scopes.build().unwrap())).await;
+    let (_, mine) = Box::pin(proposed(&w, &mut shop, &mut wallet)).await;
+    wallet.block(&w.bob_id()).await.unwrap();
+    let answer = UsersAnswer::Discard;
+    Box::pin(answers_once_the_dispatch_does(
+        &w,
+        &mut wallet,
+        &mine,
+        &mut shop,
+        answer,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_allowances_payers_acceptance_is_held_where_a_record_does_not_verify() {
+    // The Dispatch answers, but shows a write every app refuses at one of the records the call
+    // reads, or a record where there should be none: no later read clears that by itself.
+    let answer = UsersAnswer::AcceptAndPay;
+    for (at, opens) in [(0, false), (1, false), (2, false), (1, true), (2, true)] {
+        let w = World::new();
+        let mut shop = Box::pin(shop(&w)).await;
+        let mut wallet = Box::pin(paying_wallet(&w)).await;
+        let (_, mine) = Box::pin(proposed(&w, &mut shop, &mut wallet)).await;
+        let view = wallet.allowance(&mine).await.unwrap();
+        let target = &answer.reads(&view.counterparty, &view.allowance_id)[at];
+        if opens {
+            inject_raw_value(&w.alice, "wallet", &mut wallet, target, b"{}").await;
+        } else {
+            let elsewhere = &[0; 32];
+            inject_value_sealed_at(&w.alice, "wallet", &mut wallet, target, b"{}", elsewhere).await;
+        }
+        let held = Box::pin(answer.give(&mut wallet, &mine)).await.unwrap_err();
+        assert!(
+            matches!(
+                refusal(&held),
+                Some(Refusal::HeldForUser(
+                    paykit_sdk::HeldForUserReason::Unresolved(_)
+                ))
+            ),
+            "{at} {opens}: {held:?}"
+        );
+        let sent = Box::pin(taken(&mut shop, "paykit.allowance_acceptance")).await;
+        assert_eq!(sent, 0);
+    }
 }
 
 /// A first acceptance stays in custody when the service cannot confirm the
