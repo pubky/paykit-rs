@@ -451,14 +451,23 @@ async fn renewals_wait_for_no_contact(world: &World) -> TestResult {
     }
     let queued = || {
         wallet.with_wallet(|app| {
-            Box::pin(async move { Ok(app.app().queued_messages("paykit").await?.len()) })
+            Box::pin(async move {
+                let queued = app.app().queued_messages("paykit").await?;
+                Ok(queued
+                    .into_iter()
+                    .map(|list| list.msg_id)
+                    .collect::<Vec<_>>())
+            })
         })
     };
-    assert_eq!(queued().await?, 3);
-    // Half of the lists' 30 days has passed. A newer version is queued beside each.
+    let shared = queued().await?;
+    assert_eq!(shared.len(), 3);
+    // Half of the lists' 30 days has passed. A newer version is queued in the place of each.
     world.advance_ms(15 * DAY_MS + 1);
     while soon(wallet.receive()).await?.more {}
-    assert_eq!(queued().await?, 6);
+    let renewed = queued().await?;
+    assert_eq!(renewed.len(), 3);
+    assert!(renewed.iter().all(|list| !shared.contains(list)));
     homes.asked(0).await;
     wallet.shutdown().await?;
     Ok(())
