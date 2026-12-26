@@ -10,8 +10,8 @@ use crate::publishing::contacts_shop;
 use crate::sends::{asked, due, finish, nobody, queue, received};
 use paykit_lib::Kind;
 use paykit_sdk::{
-    AppScopes, HeldForUserReason, MessageDelivery, PayOptions, Paykit, PaykitBackup, PaykitConfig,
-    PaykitError, Refusal, ResendSelection, StepAnswer, LISTS_REFRESH_MS,
+    AppScopes, MessageDelivery, PayOptions, Paykit, PaykitBackup, PaykitConfig, PaykitError,
+    StepAnswer, LISTS_REFRESH_MS,
 };
 use pubky_dispatch_client::app::{AppError, AppEvent, PeerWork, DOC_CACHE_MS};
 use pubky_dispatch_client::clock::Clock;
@@ -613,48 +613,6 @@ async fn test_new_contacts_added_at_once_hold_up_no_other() {
     for contact in &away {
         assert_eq!(w.homeserver.identity_reads(contact), 1);
     }
-}
-
-/// A contact with an earlier recovery request of unknown outcome is added as any other. The ask
-/// overlaps that request, so the delivery holds it back, as every such request (Paykit spec 9),
-/// and nothing of it waits or is told.
-#[tokio::test]
-async fn test_new_contact_with_an_unresolved_recovery_request_is_not_asked() {
-    use pubky_dispatch_client::app::LocalWrite;
-    let w = World::new();
-    let (mut shop, _seller) = both(&w).await;
-    let window = serde_json::json!({
-        "v": 10,
-        "d": { "unidentified_from": w.clock.now_ms() - 1_000, "originals": [], "retired": [] },
-    });
-    let write = LocalWrite::Put {
-        key: format!("ra/{}", pubky_dispatch_core::enc::b64(&w.alice_id())).into_bytes(),
-        value: serde_json::to_vec(&window).unwrap(),
-    };
-    let writes = [write];
-    let commit = shop.app_mut().protocol_commit("paykit", &writes);
-    commit.await.unwrap();
-    // The app reads that state: the user's own overlapping request waits for its outcome.
-    let overlapping = ResendSelection::default().with_accepted_from_ms(w.clock.now_ms());
-    let refused = shop.request_resend(w.alice_id(), overlapping).await;
-    let error = refused.unwrap_err();
-    let unresolved = matches!(
-        error.refusal(),
-        Some(Refusal::HeldForUser(HeldForUserReason::Unresolved(_)))
-    );
-    assert!(unresolved, "{error:?}");
-    shop.send_apart(true);
-    let from = w.router.log().len();
-    shop.keep_peer(&w.alice_id()).await.unwrap();
-    assert!(shop.app().admits(&w.alice_id()).await.unwrap());
-    assert_eq!(queued(&shop).await, ["paykit.resend_request"]);
-    for _ in 0..2 {
-        shop.send_now().await.unwrap();
-        assert_eq!(asked(&w, from, "/inbox"), 0);
-        assert_eq!(queued(&shop).await, [""; 0]);
-        assert!(shop.work_due().is_empty());
-    }
-    assert!(!tell_an_end(&shop.unacknowledged_events().await.unwrap()));
 }
 
 /// With a copy of the lists that is old, they are read once more, and the ask goes.

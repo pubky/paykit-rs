@@ -1073,7 +1073,28 @@ pub(crate) fn restore_paykit_layer(
     let mut awaiting_recording = std::collections::BTreeSet::new();
     let mut journaled = std::collections::BTreeSet::new();
     let mut acknowledged = Vec::new();
-    let mut writes = crate::reply_asks::restore(restoring, &binder, &state)?;
+    // The installation's stops: a restore in place keeps the store's unacknowledged
+    // reports under their IDs, so the decision taken on them stays with them (Paykit spec
+    // 8.1, 9).
+    let mut previous_stops = std::collections::BTreeMap::new();
+    for (k, value) in restoring
+        .previous_local_scan(key::QUEUED_STOPS.as_bytes())
+        .map_err(|_| "the installation's queued stops cannot be read")?
+    {
+        let stop = state::restored::<crate::send_holds::QueuedStop>(&k, &value, &binder)
+            .map_err(|_| "the installation holds an invalid queued stop")?;
+        previous_stops.insert(k, stop);
+    }
+    // The re-send requests that store still owes go on, and what named one names it still. Any
+    // other is taken out of the restored outbox, and what it asked for is asked anew (Paykit
+    // spec 7.2, "What a restore loses").
+    let asks_owed: std::collections::BTreeSet<String> = previous_stops
+        .values()
+        .filter(|stop| stop.owes_an_ask())
+        .map(|stop| stop.msg_id.clone())
+        .collect();
+    let still_owed = |ask: &QueuedRequest| asks_owed.contains(&ask.msg_id);
+    let mut writes = crate::reply_asks::restore(restoring, &binder, &state, &still_owed)?;
     // An in-place restore from an earlier backup keeps the installation's divergence seen and
     // highest floor seen, its held floor record's included (Paykit wire 5.6).
     let mut floor_kept = previous_floor_kept(restoring, &binder)?;
@@ -1087,19 +1108,8 @@ pub(crate) fn restore_paykit_layer(
     let previous_loss = previous_loss_boundary(restoring, &binder)?;
     let mut backup_loss = None;
     let mut statements = Vec::new();
-    // The installation's stops: a restore in place keeps the store's unacknowledged
-    // reports under their IDs, so the decision taken on them stays with them (Paykit spec
-    // 8.1, 9).
-    let mut previous_stops = std::collections::BTreeMap::new();
-    for (k, value) in restoring
-        .previous_local_scan(key::QUEUED_STOPS.as_bytes())
-        .map_err(|_| "the installation's queued stops cannot be read")?
-    {
-        let stop = state::restored::<crate::send_holds::QueuedStop>(&k, &value, &binder)
-            .map_err(|_| "the installation holds an invalid queued stop")?;
-        previous_stops.insert(k, stop);
-    }
-    // With the marks of its cancelled requests, by which those reports aren't shown.
+    // The marks of the installation's cancelled requests, by which the reports of their
+    // deliveries aren't shown.
     let mut cancelled = std::collections::BTreeSet::new();
     for (key, value) in restoring
         .previous_local_scan(key::CANCELLED_REQUESTS.as_bytes())
@@ -1674,7 +1684,10 @@ pub(crate) fn restore_paykit_layer(
                 continue;
             }
             StateKey::Ask { .. } => {
-                state::restored::<QueuedAsk>(&key, &value, &binder).map_err(|_| unread())?;
+                let mut ask =
+                    state::restored::<QueuedAsk>(&key, &value, &binder).map_err(|_| unread())?;
+                ask.queued = ask.queued.filter(still_owed);
+                let value = state::encode(&ask).map_err(|_| unread())?;
                 writes.push(LocalWrite::Put { key, value });
                 continue;
             }
@@ -1695,15 +1708,22 @@ pub(crate) fn restore_paykit_layer(
             StateKey::DroppedReplies { .. }
             | StateKey::DroppedUnverified { .. }
             | StateKey::DroppedBlocked { .. } => {
-                // A mark is restored whole, its times and when it was last asked, so a restore
-                // neither loses nor resets it (Paykit spec 8.1), bound to its key's sender.
-                state::restored::<DropMark>(&key, &value, &binder).map_err(|_| unread())?;
+                // A mark is restored with its times and when it was last asked, so a restore
+                // neither loses nor resets it (Paykit spec 8.1), bound to its key's sender. By
+                // those times it asks anew for a request taken out.
+                let mut mark =
+                    state::restored::<DropMark>(&key, &value, &binder).map_err(|_| unread())?;
+                mark.queued = mark.queued.filter(still_owed);
+                let value = state::encode(&mark).map_err(|_| unread())?;
                 writes.push(LocalWrite::Put { key, value });
                 continue;
             }
             StateKey::KeyWaits { .. } => {
                 // So is a mark of key waits, with the epochs it waits for.
-                state::restored::<KeyWaitMark>(&key, &value, &binder).map_err(|_| unread())?;
+                let mut held =
+                    state::restored::<KeyWaitMark>(&key, &value, &binder).map_err(|_| unread())?;
+                held.mark.queued = held.mark.queued.filter(still_owed);
+                let value = state::encode(&held).map_err(|_| unread())?;
                 writes.push(LocalWrite::Put { key, value });
                 continue;
             }
@@ -1729,7 +1749,7 @@ pub(crate) fn restore_paykit_layer(
                 // is further on.
                 let stop = match previous_stops.remove(&key) {
                     Some(previous) if previous.progress() >= carried.progress() => previous,
-                    _ => carried,
+                    _ => carried.at_restore(),
                 };
                 let value = state::encode(&stop).map_err(|_| unread())?;
                 writes.push(LocalWrite::Put { key, value });
@@ -2089,9 +2109,8 @@ pub(crate) fn restore_paykit_layer(
             }
             // A notice of lost messages owed is carried as the marks and the notices are: the
             // mark it stands for is gone, so a backup without it would lose the notice. The
-            // restore writes back the outbox's records the backup carries, under the same
-            // `msg_id`s, and no sent messages: the pass after the read settles the notice from
-            // the restored outbox's answer on its request (`Paykit::settle_lost_owed`). Its
+            // pass after the read settles it from the restored outbox's answer on its request,
+            // which a restore in place may show delivered (`Paykit::settle_lost_owed`). Its
             // times identify the original window. The number of notices remains bounded.
             StateKey::LostOwed { .. } => {
                 state::restored::<crate::marks::LostOwed>(&key, &value, &binder)
@@ -2954,14 +2973,9 @@ impl PaykitProtocol {
             {
                 Ok(false)
             }
-            Ok(MessageKind::Paykit(Kind::ResendRequest)) => {
-                if !may_deliver_to_contact(delivery).map_err(view_failure)?
-                    || crate::floor::delivery_raise_holds(delivery).map_err(view_failure)?
-                {
-                    return Ok(false);
-                }
-                crate::reply_asks::may_deliver_request(delivery).map_err(view_failure)
-            }
+            Ok(MessageKind::Paykit(Kind::ResendRequest)) => Ok(may_deliver_to_contact(delivery)
+                .map_err(view_failure)?
+                && !crate::floor::delivery_raise_holds(delivery).map_err(view_failure)?),
             Ok(
                 MessageKind::Paykit(
                     Kind::AllowanceProposal | Kind::AllowanceAcceptance | Kind::AllowanceRejection,
