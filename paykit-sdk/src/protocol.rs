@@ -33,18 +33,19 @@ use paykit_lib::kinds::{
 };
 use paykit_lib::records::{
     ActivitySide, AllowanceRecord, BlockFloorRecord, PaymentListRecord, PendingAllowanceRecord,
-    StoredMessage,
+    SeenActivity, StoredMessage,
 };
 use paykit_lib::scopes::{acts_as_payee, check_own_certificate, PaykitScope, ScopeName};
 use paykit_lib::{Label, PaykitKindRules};
 use pubky_dispatch_client::app::{
-    decode_local_state, Collection as DispatchCollection, Effect, History, LocalView, LocalWrite,
-    LossActions, MissedEntries, OpaqueRule, Outcome, Protocol, ProtocolLayer, ProviderLoss,
-    PutBack, ReceiveContext, ReceivedMessage, RecordDeletion, RecordExpiry, RecordMarkContext,
-    ResendNeeded, RestoreContext, StoreFailure, WriteBase,
+    decode_local_state, encode_local_state, Collection as DispatchCollection, Effect, History,
+    LocalView, LocalWrite, LossActions, MissedEntries, OpaqueRule, Outcome, Protocol,
+    ProtocolLayer, ProviderLoss, PutBack, ReceiveContext, ReceivedMessage, RecordDeletion,
+    RecordExpiry, RecordMarkContext, ResendNeeded, RestoreContext, StoreFailure, WriteBase,
 };
 use pubky_dispatch_client::app::{AppBackup, AppError, DenyListChange, DenyListGap, SharedRecord};
 use pubky_dispatch_client::error::StoreError;
+use pubky_dispatch_client::store::KeyValue;
 use pubky_dispatch_core::enc::{serde_b64, unb64_array};
 use pubky_dispatch_core::ident::Policy;
 use pubky_dispatch_core::message::{Message, MessagePlaintext};
@@ -57,6 +58,7 @@ use serde_json::{Map, Value};
 use crate::activity::{self, KeptSide, SideTag};
 use crate::allowances::ConsentEntry;
 use crate::allowances::UsersEnd;
+use crate::backup_layer;
 use crate::hold::RestoreHold;
 use crate::marks::{DropMark, KeyWaitMark, QueuedRequest};
 use crate::notices::KeptNotice;
@@ -723,7 +725,7 @@ impl<'r, 'c> Restoring<'r, 'c> {
     pub(crate) fn previous_local_scan(
         &self,
         prefix: &[u8],
-    ) -> std::result::Result<Vec<pubky_dispatch_client::store::KeyValue>, AppError> {
+    ) -> std::result::Result<Vec<KeyValue>, AppError> {
         self.context
             .previous_local_scan(prefix)
             .inspect_err(|error| self.note(error))
@@ -765,7 +767,7 @@ pub(crate) fn refuse_backup_of_other_version(backup: &AppBackup) -> crate::Resul
     let held = layers
         .iter()
         .filter(|layer| layer.protocol == BACKUP_NAME)
-        .filter_map(|layer| decode_local_state(&layer.data))
+        .filter_map(|layer| layer_state(&layer.data).ok())
         .any(|state| {
             state::other_version_held(
                 state
@@ -780,6 +782,26 @@ pub(crate) fn refuse_backup_of_other_version(backup: &AppBackup) -> crate::Resul
         .into());
     }
     Ok(())
+}
+
+/// The keys and values in the bytes of Paykit's backup layer (`crate::backup_layer`).
+fn layer_state(layer: &[u8]) -> Result<Vec<KeyValue>, backup_layer::Unreadable> {
+    let state = backup_layer::unpack(layer)?;
+    decode_local_state(&state).ok_or(backup_layer::Unreadable::Corrupt)
+}
+
+/// The keys and values in the bytes of Paykit's backup layer. Tests only.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn read_backup_layer(layer: &[u8]) -> Option<Vec<KeyValue>> {
+    layer_state(layer).ok()
+}
+
+/// The bytes of a backup layer holding `state`. Tests only.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn write_backup_layer(state: &[KeyValue]) -> Vec<u8> {
+    backup_layer::pack(&encode_local_state(state))
 }
 
 /// A restore's refusal of a backup holding Paykit state of another version.
@@ -856,8 +878,13 @@ pub(crate) fn restore_paykit_layer(
     let Some(layer) = layer else {
         return Err("a Paykit App's backup carries Paykit's layer, with its journal".into());
     };
-    let state = decode_local_state(&layer.data)
-        .ok_or_else(|| String::from("Paykit's layer doesn't read as local state"))?;
+    let state = layer_state(&layer.data).map_err(|unreadable| {
+        // One too large is refused as the store refuses writes over its sizes.
+        if let Some(failure) = unreadable.store_failure() {
+            restoring.note(&AppError::Store(failure));
+        }
+        unreadable.to_string()
+    })?;
     if state::other_version_held(
         state
             .iter()
@@ -2978,8 +3005,13 @@ impl Protocol for PaykitProtocol {
         check_own_certificate(cert).map_err(|error| error.to_string())
     }
 
-    /// Paykit's layer is its whole local state, as the client's default writes it; a
-    /// restore checks and marks the journal in the layer, before anything is written.
+    /// Paykit's layer is its whole local state, as the client's default writes it,
+    /// compressed (`crate::backup_layer`).
+    fn backup_layer(&self, state: Vec<KeyValue>) -> Result<Vec<u8>, String> {
+        Ok(backup_layer::pack(&encode_local_state(&state)))
+    }
+
+    /// A restore checks and marks the journal in the layer, before anything is written.
     fn restore_layer(
         &self,
         layer: Option<&ProtocolLayer>,
@@ -3553,7 +3585,8 @@ impl Protocol for PaykitProtocol {
         if input.collection.name == Collection::AllowanceProposals.name() {
             return Some(self.pending_mark(input, seen, value));
         }
-        // The mark was bound to this key when it was taken, so the same value is too.
+        // A mark that is the value itself was bound to this key when it was taken, so the
+        // same value is too. An activity record's mark isn't its value.
         if seen == Some(value) {
             return None;
         }
@@ -3587,7 +3620,10 @@ impl Protocol for PaykitProtocol {
         })
     }
 
-    /// The roles the app has seen in a record (Paykit wire 5.3 "Seen roles", 5.4).
+    /// The roles the app has seen in a record (Paykit wire 5.3 "Seen roles", 5.4). Of an
+    /// activity record it keeps only what a later write is checked against
+    /// ([`SeenActivity`]): there is one for every payment, and a backup carries every mark
+    /// (Dispatch spec 12.4). Of the others it keeps the value.
     fn record_seen(
         &self,
         collection: &str,
@@ -3600,13 +3636,13 @@ impl Protocol for PaykitProtocol {
                 .and_then(|bytes| crate::publish::own_counter_mark(own.cert.app_id(), bytes))
                 .or_else(|| seen.map(<[u8]>::to_vec));
         }
-        let reads = match (Collection::from_name(collection)?, value) {
-            (Collection::PayerActivity, Some(v)) => {
-                activity::read(Some(v), &own.identity, ActivitySide::Payer).is_some()
-            }
-            (Collection::PayeeActivity, Some(v)) => {
-                activity::read(Some(v), &own.identity, ActivitySide::Payee).is_some()
-            }
+        let collection = Collection::from_name(collection)?;
+        if let Some(side) = activity_side(collection) {
+            return activity::read(value, &own.identity, side)
+                .and_then(|record| record.seen().ok()?.to_json().ok())
+                .or_else(|| seen.map(<[u8]>::to_vec));
+        }
+        let reads = match (collection, value) {
             (Collection::PaymentLists, Some(v)) => {
                 PaymentListRecord::read(v, &own.identity).is_ok()
             }
@@ -3727,7 +3763,8 @@ impl PaykitProtocol {
         Ok(mark)
     }
 
-    /// [`PaykitProtocol::regression_on`] for a write built on no version kept.
+    /// [`PaykitProtocol::regression_on`] for a write built on no version kept, over the mark
+    /// the app keeps of the value `seen`.
     #[cfg(test)]
     fn regression(
         &self,
@@ -3736,9 +3773,10 @@ impl PaykitProtocol {
         value: Option<&[u8]>,
         built_on: bool,
     ) -> Option<String> {
+        let mark = self.record_seen(collection, None, Some(seen));
         self.regression_on(
             collection,
-            seen,
+            mark.as_deref().unwrap_or(seen),
             value,
             built_on,
             pubky_dispatch_core::ops::RecordVersion::NONE,
@@ -3758,29 +3796,25 @@ impl PaykitProtocol {
         let own = self.own()?;
         let value = value?;
         let collection = Collection::from_name(collection)?;
+        if let Some(side) = activity_side(collection) {
+            let held = SeenActivity::read(seen).ok()?;
+            let Some(later) = activity::read(Some(value), &own.identity, side) else {
+                return Some("Paykit wire 5.3: an activity record that doesn't read".into());
+            };
+            // The mark is of the value the app saw. A write built on the version the app
+            // holds is checked as by a reader holding it, the reassociation rule of that
+            // version included; one built on a version it never took, such as one it
+            // skipped by listing only the latest values after a `missed` item, is checked
+            // only by the seen rules that hold whatever the base (Paykit wire 5.3 "Seen
+            // Allowance").
+            let checked = if built_on {
+                held.check_later_write_built_on(&later)
+            } else {
+                held.check_later_write(&later)
+            };
+            return checked.err().map(|e| e.to_string());
+        }
         match collection {
-            Collection::PayerActivity | Collection::PayeeActivity => {
-                let side = match collection {
-                    Collection::PayerActivity => ActivitySide::Payer,
-                    _ => ActivitySide::Payee,
-                };
-                let held = activity::read(Some(seen), &own.identity, side)?;
-                let Some(later) = activity::read(Some(value), &own.identity, side) else {
-                    return Some("Paykit wire 5.3: an activity record that doesn't read".into());
-                };
-                // The mark is the value the app saw. A write built on the version the app
-                // holds is checked as by a reader holding it, the reassociation rule of that
-                // version included; one built on a version it never took, such as one it
-                // skipped by listing only the latest values after a `missed` item, is checked
-                // only by the seen rules that hold whatever the base (Paykit wire 5.3 "Seen
-                // Allowance").
-                let checked = if built_on {
-                    held.check_later_write_built_on(&later)
-                } else {
-                    held.check_later_write(&later)
-                };
-                checked.err().map(|e| e.to_string())
-            }
             Collection::PaymentLists => {
                 let held = PaymentListRecord::read(seen, &own.identity).ok()?;
                 let Ok(later) = PaymentListRecord::read(value, &own.identity) else {
@@ -3854,6 +3888,15 @@ impl PaykitProtocol {
             }
             _ => None,
         }
+    }
+}
+
+/// Which side's activity records `collection` holds, if it holds any.
+fn activity_side(collection: Collection) -> Option<ActivitySide> {
+    match collection {
+        Collection::PayerActivity => Some(ActivitySide::Payer),
+        Collection::PayeeActivity => Some(ActivitySide::Payee),
+        _ => None,
     }
 }
 
@@ -5966,14 +6009,28 @@ mod receive_tests {
             p.regression(Collection::PayerActivity.name(), &seen, None, false),
             None
         );
-        // The mark follows the newest value that reads.
+        // The mark follows the newest value that reads, and is what a later write of it is
+        // checked against, not the value.
+        let mark = |value: &[u8]| {
+            let record = ActivityRecord::read(value, &alice.id(), ActivitySide::Payer).unwrap();
+            record.seen().unwrap().to_json().unwrap()
+        };
+        assert_ne!(mark(&seen), mark(&more));
         assert_eq!(
-            p.record_seen(Collection::PayerActivity.name(), Some(&seen), Some(&more)),
-            Some(more.clone())
+            p.record_seen(
+                Collection::PayerActivity.name(),
+                Some(&mark(&seen)),
+                Some(&more)
+            ),
+            Some(mark(&more))
         );
         assert_eq!(
-            p.record_seen(Collection::PayerActivity.name(), Some(&seen), Some(b"{}")),
-            Some(seen)
+            p.record_seen(
+                Collection::PayerActivity.name(),
+                Some(&mark(&seen)),
+                Some(b"{}")
+            ),
+            Some(mark(&seen))
         );
     }
 }

@@ -317,8 +317,12 @@ async fn test_payee_receipt_settlement_failing_during_an_own_write_keeps_the_mar
         .unwrap();
     rail.supplies_id.store(true, Ordering::SeqCst);
     assert_eq!(
-        shop.app().record_seen(&key).await.unwrap().as_deref(),
-        Some(later.as_slice())
+        shop.app().record_seen(&key).await.unwrap(),
+        Some(crate::protected_records::activity_mark(
+            &w.bob_id(),
+            paykit_lib::records::ActivitySide::Payee,
+            &later
+        ))
     );
 
     // So another app's write that drops the receipt is still refused.

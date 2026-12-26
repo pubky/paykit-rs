@@ -1352,7 +1352,7 @@ async fn backup_with_a_payment(w: &World) -> (serde_json::Value, [u8; 16]) {
 pub(crate) fn layer_of(backup: &serde_json::Value) -> Vec<(Vec<u8>, serde_json::Value)> {
     let data = backup["layers"][0]["data"].as_str().unwrap();
     let bytes = pubky_dispatch_core::enc::unb64(data).unwrap();
-    pubky_dispatch_client::app::decode_local_state(&bytes)
+    paykit_sdk::read_backup_layer(&bytes)
         .unwrap()
         .into_iter()
         .map(|(k, v)| (k, serde_json::from_slice(&v).unwrap()))
@@ -1370,7 +1370,7 @@ pub(crate) fn with_layer(
         .collect();
     let mut out = backup.clone();
     out["layers"][0]["data"] = serde_json::Value::String(pubky_dispatch_core::enc::b64(
-        &pubky_dispatch_client::app::encode_local_state(&state),
+        &paykit_sdk::write_backup_layer(&state),
     ));
     out
 }
@@ -6997,4 +6997,69 @@ async fn entry_of_facts(wallet: &Paykit, attempt_id: &paykit_lib::AttemptId) -> 
             .expect("the facts the record names"),
     )
     .unwrap()
+}
+
+#[tokio::test]
+async fn test_restore_refuses_a_layer_over_the_stores_sizes_as_a_store_failure() {
+    // A small backup whose Paykit layer unpacks to more than one commit takes: refused as
+    // the store refuses a restore of that size, before anything is written.
+    let w = World::new();
+    let (mut backup, app_id) = backup_with_a_payment(&w).await;
+    let cap = pubky_dispatch_client::store::MAX_BATCH_BYTES;
+    let row = (b"zz/".to_vec(), vec![b'0'; usize::try_from(cap).unwrap()]);
+    let layer = paykit_sdk::write_backup_layer(&[row]);
+    assert!(layer.len() < 100_000, "{}", layer.len());
+    backup["layers"][0]["data"] = pubky_dispatch_core::enc::b64(&layer).into();
+    let target = store();
+    let error = refused_restore(&w, backup, Arc::clone(&target)).await;
+    assert!(
+        matches!(
+            &error,
+            paykit_sdk::PaykitError::Client(pubky_dispatch_client::app::AppError::Store(
+                pubky_dispatch_client::error::StoreError::TooLarge { .. }
+            ))
+        ),
+        "{error:?}"
+    );
+    nothing_restored(&w, target, app_id).await;
+}
+
+#[tokio::test]
+async fn test_backup_layer_holds_none_of_the_apps_keys() {
+    // Paykit's layer is compressed, and its size tells about everything in it
+    // (`src/backup_layer.rs`): none of the client's secret members may be in it.
+    let w = World::new();
+    let (backup, _) = backup_with_a_payment(&w).await;
+    let layer = layer_of(&backup)
+        .into_iter()
+        .map(|(key, value)| format!("{} {value}", String::from_utf8_lossy(&key)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    // Something every payment holds, so an unread layer doesn't pass.
+    assert!(layer.contains("j/"), "no journal entry in the layer");
+    let mut checked = 0;
+    for member in [
+        "keys",
+        "receive_keys",
+        "scope_keys",
+        "naming",
+        "naming_part",
+    ] {
+        assert!(!backup[member].is_null(), "the client renamed `{member}`");
+        for secret in long_strings(&backup[member]) {
+            checked += 1;
+            assert!(!layer.contains(&secret), "a value of `{member}`");
+        }
+    }
+    assert!(checked >= 5, "{checked} values checked");
+}
+
+/// Every string in `value` long enough for a key.
+fn long_strings(value: &serde_json::Value) -> Vec<String> {
+    match value {
+        serde_json::Value::String(text) if text.len() >= 40 => vec![text.clone()],
+        serde_json::Value::Array(items) => items.iter().flat_map(long_strings).collect(),
+        serde_json::Value::Object(members) => members.values().flat_map(long_strings).collect(),
+        _ => Vec::new(),
+    }
 }

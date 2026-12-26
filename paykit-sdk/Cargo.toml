@@ -18,6 +18,8 @@ publish = false
 test-support = ["dep:tokio"]
 
 [dependencies]
+# Paykit's backup layer is compressed (src/backup_layer.rs).
+miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 paykit-lib.workspace = true
 pubky-dispatch-client.workspace = true
