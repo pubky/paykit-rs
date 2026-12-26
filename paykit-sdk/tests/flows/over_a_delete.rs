@@ -28,7 +28,7 @@ use pubky_dispatch_client::testing::{AppSpec, ScriptedDispatch, TestSigner};
 use pubky_dispatch_core::claims::{ClaimStatus, ClaimView, Outcome, MAX_CLAIM_AGE_MS};
 use pubky_dispatch_core::message::MessagePlaintext;
 use pubky_dispatch_core::ops::{IdInputs, OpKind, RecordPut, RecordVersion};
-use pubky_dispatch_core::records::DAY_MS;
+use pubky_dispatch_core::records::{RemovedApp, DAY_MS};
 use pubky_dispatch_core::sealed::SealedValue;
 
 use crate::allowance_executor::{executor_payment_failed, first_grant};
@@ -104,6 +104,37 @@ pub(crate) async fn moved_away_by(
     assert!(!copy.flagged && !copy.not_taken, "{copy:?}");
     assert_eq!(app.app().alarm(), None);
     target
+}
+
+/// [`moved_away`], by an own app that the user removes afterwards, distrusted from before the
+/// delete. `app` learns that first, so the delete leaves a doubt alone (Dispatch spec 8.2).
+async fn moved_by_a_removed_app(
+    w: &World,
+    signer: &TestSigner,
+    app: &mut Paykit,
+    collection: Collection,
+    natural: &[u8],
+) {
+    let target = target(collection, natural);
+    let removed = RemovedApp {
+        app_id: signer.identity().app_keys("mover").app_id_bytes(),
+        distrust_from: w.clock.now_ms(),
+    };
+    w.clock.advance_ms(1_000);
+    inject_proved_delete(signer, app, &target, natural, "mover").await;
+    signer
+        .next_doc(|body| {
+            body.apps.retain(|app| app.app_id != removed.app_id);
+            body.removed.push(removed);
+        })
+        .unwrap();
+    app.app_mut().refresh_identity().await.unwrap();
+    app.receive(None).await.unwrap();
+    let copy = held(app, &target).await;
+    assert!(copy.may_be_deleted && !copy.deleted, "{copy:?}");
+    assert!(copy.content.value().is_some(), "{copy:?}");
+    assert!(app.app().flagged_writes().await.unwrap().is_empty());
+    assert_eq!(app.app().alarm(), None);
 }
 
 /// The method pays what `started` handed off and it left in flight.
@@ -1038,6 +1069,34 @@ async fn test_over_a_delete_proof_in_the_payees_copy_is_credited_only_by_hand() 
     shop.receive(None).await.unwrap();
     let natural = natural_key::request_record(&request.payee, &request.request_hash);
     moved_away(&w.bob, &mut shop, Collection::PayeeActivity, &natural).await;
+    let shown = shop.payee_activity().await.unwrap();
+    assert_eq!((shown.entries.len(), shown.left_out), (1, 0));
+    assert_eq!(shown[0].status, PayeeStatus::ProofReceived);
+    credited_by_hand(&mut shop, &shown[0].record).await;
+}
+
+/// Whoever deleted the record may have moved it paid, or credited: also an app that the user
+/// distrusts since.
+#[tokio::test]
+async fn test_over_a_delete_by_a_removed_app_is_paid_and_credited_by_hand() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    let request = request_from(&mut shop, w.alice_id(), one_time(&w)).await;
+    wallet.receive(None).await.unwrap();
+    let natural = natural_key::request_record(&request.payee, &request.request_hash);
+    let of_payer = Collection::PayerActivity;
+    moved_by_a_removed_app(&w, &w.alice, &mut wallet, of_payer, &natural).await;
+    let shown = as_listed(&wallet, &request).await;
+    assert_eq!(shown.status, RequestStatus::MayBePaid);
+    assert!(shown.manual_only);
+    let over = moved_doubt(&pay(&mut wallet, &request, PayOptions::default()).await);
+    let paid = pay(&mut wallet, &request, over).await;
+    assert!(is_paid(&paid), "{paid:?}");
+    shop.receive(None).await.unwrap();
+    let of_payee = Collection::PayeeActivity;
+    moved_by_a_removed_app(&w, &w.bob, &mut shop, of_payee, &natural).await;
     let shown = shop.payee_activity().await.unwrap();
     assert_eq!((shown.entries.len(), shown.left_out), (1, 0));
     assert_eq!(shown[0].status, PayeeStatus::ProofReceived);
