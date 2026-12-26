@@ -20,7 +20,7 @@ use pubky_dispatch_client::app::{
 use super::join::join;
 use super::{occurrence_date, occurrence_target, request_decides, takes_from_files};
 use crate::activity::ActivityTarget;
-use crate::error::{Refusal, Result};
+use crate::error::{PaykitError, Refusal, Result};
 use crate::heap::on_heap;
 use crate::pay::unless_stop;
 use crate::paykit::Paykit;
@@ -352,15 +352,40 @@ impl Paykit {
         Ok(())
     }
 
+    /// After a provider loss, read the record at `target` again before this work writes it by
+    /// itself: another app's upload may conflict with it, which only a read shows, and a write
+    /// would end that unseen, also one at the version held (Paykit spec 6, "Divergent records").
+    /// Returns `false` where the Dispatch refuses that read: the write waits, and nothing else.
+    ///
+    /// # Errors
+    ///
+    /// A store failure, a Dispatch that doesn't answer, or a refusal that stops the whole wallet.
+    pub(super) async fn reads_again_after_a_loss(
+        &mut self,
+        target: &ActivityTarget,
+    ) -> Result<bool> {
+        if !self.lost_a_provider() {
+            return Ok(true);
+        }
+        match on_heap(|| self.read_before_write(target)).await {
+            Ok(()) => Ok(true),
+            Err(PaykitError::Client(error)) if error.code().is_some() => {
+                unless_stop(error)?;
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Write into the record at `target`, where it is at the Dispatch, what the files read of it
-    /// hold and it lacks (Paykit spec 6.1, "Joining"). After a provider loss it is read again
-    /// first: another app's upload may conflict with it, which only a read shows, and a write
-    /// would end that unseen (Paykit spec 6, "Divergent records").
+    /// hold and it lacks (Paykit spec 6.1, "Joining").
     async fn join_filed(&mut self, target: &ActivityTarget) -> Result<()> {
         let mut joined = self.joined(target).await?;
         if joined.is_some() && self.lost_a_provider() {
-            on_heap(|| self.read_before_write(target)).await?;
-            joined = self.joined(target).await?;
+            joined = match self.reads_again_after_a_loss(target).await? {
+                true => self.joined(target).await?,
+                false => None,
+            };
         }
         let Some(value) = joined else {
             return Ok(());

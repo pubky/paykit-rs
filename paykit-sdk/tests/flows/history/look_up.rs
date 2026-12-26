@@ -4,17 +4,17 @@
 use std::sync::Arc;
 
 use paykit_lib::records::{ActivityRecord, ActivitySide};
-use paykit_sdk::{PayOptions, Refusal};
+use paykit_sdk::{HistoryWork, PayOptions, Refusal};
 use pubky_dispatch_client::clock::Clock;
 
 use super::format::{Kind, Name, Side};
 use super::mover::{json, Mover};
 use super::payer::a_year_on;
 use super::{
-    by_hand, by_hand_over, day_0, doubt, idle, payments, pays_by_itself, read, Folder, NoFolder,
-    Sent, MONTH_MS,
+    by_hand, by_hand_over, day_0, doubt, idle, payments, pays_by_itself, read, works, Folder,
+    NoFolder, Sent, MONTH_MS,
 };
-use crate::common::World;
+use crate::common::{inject_value_sealed_at, World};
 use crate::divergent::confirm;
 use crate::provider_loss::{declare_loss, follow_loss};
 
@@ -139,6 +139,40 @@ async fn test_history_loss_file_joins_no_record_with_a_conflicting_upload() {
         };
         assert!(joined, "{stop:?}");
         assert_eq!(payments(&w), 0);
+    }
+}
+
+/// The record that a request opened again in the place of a moved one takes what the file has. Not
+/// so where another own app wrote it since and this wallet refuses that write, which may hold what
+/// the wallet never sees: it writes nothing over it by itself.
+#[tokio::test]
+async fn test_history_file_joins_no_record_under_a_refused_write() {
+    for is_refused in [false, true] {
+        let (w, _shop, mut wallet) = day_0().await;
+        let sent = Sent::new(&w, "paid", None);
+        sent.comes_to(&w, &mut wallet).await;
+        by_hand(&w, &mut wallet, &sent.request).await.unwrap();
+        let mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
+        let record = sent.payer_record(&mover);
+        w.clock.advance_ms(MONTH_MS);
+        mover.run(&[record]);
+        let mut later = a_year_on(&w, &sent).await;
+        let opened = mover.value(&record.0).unwrap();
+        if is_refused {
+            let mut tablet = w.wallet("tablet").await;
+            let at = Side::Payer.record(&sent.natural_key());
+            inject_value_sealed_at(&w.alice, "tablet", &mut tablet, &at, &opened, &[7; 32]).await;
+            read(&mut later).await;
+        }
+        let held = later.app().shared_record(&record.0).await.unwrap().unwrap();
+        assert_eq!(held.flagged, is_refused);
+        let version = || w.alice.dispatch().record(&record.0).unwrap().state.version;
+        let before = version();
+        for work in [HistoryWork::before(sent.request, None), HistoryWork::idle()] {
+            works(&*w.homeserver, &mut later, work).await;
+        }
+        assert_eq!(version() == before, is_refused);
+        assert_eq!(payments(&w), 1);
     }
 }
 
