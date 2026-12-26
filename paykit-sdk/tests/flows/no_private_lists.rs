@@ -7,6 +7,7 @@ use std::sync::Arc;
 use paykit_lib::Label;
 use paykit_sdk::{AppScopes, PayOptions, PayOutcome, Paykit, Refusal, UnrequestedPayment};
 use pubky_dispatch_client::app::DOC_CACHE_MS;
+use pubky_dispatch_client::clock::{Clock, TestClock};
 use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_core::enc::b64;
 use pubky_dispatch_core::records::{IdentityBody, ListedApp, IDENTITY_PATH};
@@ -206,6 +207,47 @@ async fn test_no_private_lists_leaves_a_paused_list_to_the_user() {
         buyer.send_now().await.unwrap();
     }
     assert!(list_requests_sent(&w, &buyer).await.is_empty());
+}
+
+/// The list of an app that sells under a label since expired by the service's time alone: the user
+/// is told that the device clock is behind, also once it is known that no newer list comes.
+#[tokio::test]
+async fn test_no_private_lists_keeps_the_warning_of_a_device_clock_behind() {
+    let w = World::new();
+    let base = store();
+    let mut buyer = w.wallet_on("wallet", Arc::clone(&base)).await;
+    let app_id = buyer.app_id();
+    let mut shop = w.shop().await;
+    let lists = [app_id];
+    w.list_to_alice(&mut shop, &lists, list_version(1, 1)).await;
+    let sent = w.clock.now_ms();
+    buyer.receive(None).await.unwrap();
+    drop(buyer);
+    let label = Label::parse("shop1").unwrap();
+    let scopes = AppScopes::new().request_label(&label).build().unwrap();
+    renew_with_keys(&w, &w.bob, "shop", &mut shop, scopes, 1_000).await;
+    let expires = sent + 30 * 24 * HOUR_MS;
+    w.clock.set_ms(expires);
+    let behind = Arc::new(TestClock::new(expires - 10_000));
+    let mut buyer = w.load_on_clock(&w.alice, base, app_id, behind).await;
+    buyer.send_apart(true);
+    buyer.receive(None).await.unwrap();
+    // The send of the first payment's request brings the certificates.
+    for _ in 0..2 {
+        let refusal = refused(&mut buyer, to_bob(&w)).await;
+        let warned = Refusal::WaitingForList {
+            device_clock_behind: true,
+        };
+        assert_eq!(refusal, warned);
+        buyer.send_now().await.unwrap();
+    }
+    let named = buyer.app().peer_certificates(&w.bob_id()).await.unwrap();
+    let scopes: Vec<_> = named.iter().map(|cert| cert.scopes().to_vec()).collect();
+    assert!(!scopes.is_empty());
+    assert!(scopes
+        .concat()
+        .iter()
+        .all(|scope| scope != "paykit_request"));
 }
 
 /// Beside an app that sends lists the payee is asked for one as before, and by the certificates

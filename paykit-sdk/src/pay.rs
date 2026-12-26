@@ -7017,6 +7017,9 @@ impl Paykit {
                 options.previewing,
             )
             .await?;
+        // A list expired only by the service's time tells the user of the device clock, also
+        // where no newer one comes (Paykit spec 7.2).
+        let none_comes = none_comes.filter(|_| !device_clock_behind);
         let waiting = Refusal::WaitingForList {
             device_clock_behind,
         };
