@@ -3,7 +3,8 @@
 //! from its turn (Paykit spec 8.4, 8.4.1; Paykit wire 4.13, Renewal).
 
 use crate::common::{
-    endpoint, inject_raw_value, receive_and_send, share_keys, store, World, BOB_ORIGIN, HOUR_MS,
+    draft, endpoint, inject_raw_value, receive_and_send, request_from, share_keys, store,
+    FailingRecordReads, World, BOB_ORIGIN, HOUR_MS,
 };
 use crate::publishing::{
     ask_shop, give_up_withdrawal, lists_signed_to, offered, pays, proof_naming, published,
@@ -13,10 +14,13 @@ use crate::publishing::{
 use paykit_lib::bodies::{ListEndpoint, PRIVATE_LIST_MAX_AGE_MS};
 use paykit_lib::records::ListPublicationRecord;
 use paykit_lib::ListVersion;
-use paykit_sdk::{AppScopes, Paykit, PaykitBackup, PaykitConfig};
-use pubky_dispatch_client::app::RecordApplication;
+use paykit_sdk::{
+    AppScopes, PayOptions, PayOutcome, Paykit, PaykitBackup, PaykitConfig, PaykitError,
+    WaitingCalls,
+};
+use pubky_dispatch_client::app::{AppError, RecordApplication};
 use pubky_dispatch_client::clock::Clock;
-use pubky_dispatch_client::error::TransportError;
+use pubky_dispatch_client::error::{StoreError, TransportError};
 use pubky_dispatch_client::testing::{Fault, Router, ScriptedDispatch};
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport};
 use pubky_dispatch_core::http::ErrorCode;
@@ -738,6 +742,226 @@ async fn test_list_renewals_that_fail_keep_no_other_list_from_its_turn() {
     for key in &failing {
         assert_eq!(w.record_writes(&w.bob, key), 2);
     }
+}
+
+/// Read while a call waits all the time. Returns whether the report says `more`.
+async fn receive_while_called(app: &mut Paykit) -> bool {
+    let calls = WaitingCalls::default();
+    let _call = calls.add();
+    let read = Box::pin(app.receive_until_called(&calls)).await.unwrap();
+    assert!(!read.report.stopped);
+    assert_eq!(app.reads_on(), read.report.more);
+    read.report.more
+}
+
+#[tokio::test]
+async fn test_list_renewals_let_a_waiting_call_go_after_one_counterparty() {
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut lists = Vec::new();
+    for n in 0..4 {
+        lists.push(shared_with_new_contact(&w, &mut shop, &format!("contact{n}"), 1).await);
+    }
+    shop.receive(None).await.unwrap();
+    w.clock.advance_ms(HALF_LIFETIME_MS + 1);
+    let renewed = || -> Vec<bool> {
+        lists
+            .iter()
+            .map(|key| w.record_writes(&w.bob, key) == 2)
+            .collect()
+    };
+    assert!(receive_while_called(&mut shop).await);
+    assert_eq!(renewed(), [true, false, false, false]);
+    assert!(receive_while_called(&mut shop).await);
+    assert_eq!(renewed(), [true, true, false, false]);
+    // With no call waiting the next read brings all that is left, and none goes twice.
+    for _ in 0..2 {
+        let read = shop.receive(None).await.unwrap();
+        assert!(!read.report.more);
+        assert_eq!(renewed(), [true; 4]);
+    }
+}
+
+#[tokio::test]
+async fn test_list_upkeep_goes_on_after_the_counterparty_a_call_ended_it_at() {
+    // Five lists the shop's host chose while its Dispatch showed none of their records: all are
+    // owed. One stays so, whichever comes first.
+    for failing in 0..5 {
+        let w = World::new();
+        let storage = store();
+        let scopes = AppScopes::new().request().build().unwrap();
+        let config = PaykitConfig::default();
+        let mut shop = w
+            .join_with(&w.bob, "shop", scopes, config, storage.clone())
+            .await;
+        let mut contacts = Vec::new();
+        for n in 0..5 {
+            contacts.push(contact(&w, &mut shop, &format!("contact{n}")).await);
+        }
+        contacts.sort_unstable();
+        let lists: Vec<_> = contacts
+            .iter()
+            .map(|to| shop.app().record_key(&target(&shop, to, 1)).unwrap())
+            .collect();
+        let app_id = shop.app_id();
+        drop(shop);
+        let records = Arc::new(UnreachableRecords {
+            inner: Arc::clone(&w.router),
+            keys: Mutex::default(),
+        });
+        let mut shop = w
+            .load_with_transport(&w.bob, storage.clone(), app_id, records.clone())
+            .await;
+        shop.receive(None).await.unwrap();
+        records.set(&lists);
+        for to in &contacts {
+            let chosen = shop.publish_list_to(*to, offered("lno1offer")).await;
+            assert!(chosen.is_err());
+        }
+        let published = |w: &World| -> Vec<usize> {
+            let writes = |key| w.record_writes(&w.bob, key);
+            lists.iter().map(writes).collect()
+        };
+        assert_eq!(published(&w), [0; 5]);
+
+        records.set(&lists[failing..=failing]);
+        for reads in 1..=5 {
+            receive_while_called(&mut shop).await;
+            let sent: usize = published(&w).iter().sum();
+            assert_eq!(sent, reads - usize::from(reads > failing), "{failing}");
+        }
+        let mut all_but_one = [1; 5];
+        all_but_one[failing] = 0;
+        assert_eq!(published(&w), all_but_one);
+
+        // What failed is owed still, also after a load.
+        drop(shop);
+        records.set(&[]);
+        let mut shop = w
+            .load_with_transport(&w.bob, storage, app_id, records.clone())
+            .await;
+        for _ in 0..2 {
+            assert!(!shop.receive(None).await.unwrap().report.more);
+            assert_eq!(published(&w), [1; 5]);
+        }
+    }
+}
+
+/// What a call left counts for the read that left it alone: once a read that fails before the
+/// lists replaced it, nothing says there is more to read at once. The next read brings it.
+#[tokio::test]
+async fn test_list_upkeep_left_by_a_read_ends_with_the_next_read() {
+    let w = World::new();
+    let storage = Arc::new(FailingRecordReads::default());
+    let scopes = AppScopes::new().request().build().unwrap();
+    let config = PaykitConfig::default();
+    let mut shop = w
+        .join_with(&w.bob, "shop", scopes, config, storage.clone())
+        .await;
+    let mut lists = Vec::new();
+    for n in 0..2 {
+        lists.push(shared_with_new_contact(&w, &mut shop, &format!("contact{n}"), 1).await);
+    }
+    shop.receive(None).await.unwrap();
+    w.clock.advance_ms(HALF_LIFETIME_MS + 1);
+    assert!(receive_while_called(&mut shop).await);
+    // The feed is read; the pass over the proofs' batches after it meets the failing store.
+    storage.fail_next_scan(b"p/paykit/ob/");
+    let error = shop.receive(None).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            PaykitError::Client(AppError::Store(StoreError::Unavailable))
+        ),
+        "{error}"
+    );
+    assert!(!shop.reads_on());
+    assert!(!shop.receive(None).await.unwrap().report.more);
+    for list in lists {
+        assert_eq!(w.record_writes(&w.bob, &list), 2);
+    }
+}
+
+/// Lists that can't be brought keep no renewal from its turn while calls wait all the time,
+/// wherever they come in the order.
+#[tokio::test]
+async fn test_list_renewals_go_on_beside_lists_that_fail_while_calls_wait() {
+    for failing in [[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]] {
+        let w = World::new();
+        let storage = store();
+        let scopes = AppScopes::new().request().build().unwrap();
+        let config = PaykitConfig::default();
+        let mut shop = w
+            .join_with(&w.bob, "shop", scopes, config, storage.clone())
+            .await;
+        let mut contacts = Vec::new();
+        for n in 0..4 {
+            contacts.push(contact(&w, &mut shop, &format!("contact{n}")).await);
+        }
+        contacts.sort_unstable();
+        for to in &contacts {
+            shop.publish_list_to(*to, offered("lno1offer"))
+                .await
+                .unwrap();
+        }
+        let lists: Vec<_> = contacts
+            .iter()
+            .map(|to| shop.app().record_key(&target(&shop, to, 1)).unwrap())
+            .collect();
+        let app_id = shop.app_id();
+        drop(shop);
+        let records = Arc::new(UnreachableRecords {
+            inner: Arc::clone(&w.router),
+            keys: Mutex::default(),
+        });
+        let mut shop = w
+            .load_with_transport(&w.bob, storage, app_id, records.clone())
+            .await;
+        shop.receive(None).await.unwrap();
+        records.set(&failing.map(|n| lists[n]));
+        for n in failing {
+            let chosen = shop
+                .publish_list_to(contacts[n], offered("lno1other"))
+                .await;
+            assert!(chosen.is_err());
+        }
+        w.clock.advance_ms(HALF_LIFETIME_MS + 1);
+        // Each read ends at one of the two that fail, so three rounds over both renew the rest.
+        for _ in 0..6 {
+            assert!(receive_while_called(&mut shop).await);
+        }
+        for (n, key) in lists.iter().enumerate() {
+            let writes = if failing.contains(&n) { 1 } else { 2 };
+            assert_eq!(w.record_writes(&w.bob, key), writes, "{failing:?}: {n}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_list_upkeep_a_call_ended_holds_no_automatic_payment() {
+    let w = World::new();
+    let scopes = || AppScopes::new().pay().request().build().unwrap();
+    let mut wallet = w.join(&w.bob, "wallet", scopes()).await;
+    let mut shop = w.join(&w.alice, "shop", scopes()).await;
+    wallet.app_mut().invite(&w.alice_id()).await.unwrap();
+    shop.app_mut().invite(&w.bob_id()).await.unwrap();
+    let mut lists = Vec::new();
+    for n in 0..3 {
+        lists.push(shared_with_new_contact(&w, &mut wallet, &format!("contact{n}"), 1).await);
+    }
+    let mut asked = draft("1", w.clock.now_ms());
+    asked.proposal_expires_at_ms = None;
+    let request = Box::pin(request_from(&mut shop, w.bob_id(), asked)).await;
+    wallet.receive(None).await.unwrap();
+    w.clock.advance_ms(HALF_LIFETIME_MS + 1);
+    // The feed holds nothing more, and lists are still to renew.
+    assert!(receive_while_called(&mut wallet).await);
+    assert_eq!(w.record_writes(&w.bob, &lists[2]), 1);
+    let paid = Box::pin(wallet.pay_request_automatically(&request, PayOptions::default())).await;
+    let paid = paid.outcome.unwrap();
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+    assert!(!wallet.receive(None).await.unwrap().report.more);
+    assert_eq!(w.record_writes(&w.bob, &lists[2]), 2);
 }
 
 #[tokio::test]

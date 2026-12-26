@@ -528,9 +528,10 @@ impl Paykit {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let own = self.identity();
         let record = read_through(&self.certificates, self.app.cert(), value, &own, side).ok()?;
-        bind_read(record, &own, side, label, &held.key, |t| {
+        let bound = bind_read(record, &own, side, label, &held.key, |t| {
             self.app.record_key(t).ok()
-        })
+        })?;
+        Some(crate::history::over_a_delete(bound, held))
     }
 
     /// How many certificates this handle verified in full ([`CertificateMemo::verifications`]).
@@ -621,8 +622,10 @@ impl Paykit {
         if let Some(seen) = &held {
             Box::pin(self.pause_of(seen)).await?;
         }
-        let current = held.as_ref().and_then(|r| r.content.value());
-        let held_record = activity::read(current, &own, side);
+        let held_record = held.as_ref().and_then(|held| {
+            let record = activity::read(held.content.value(), &own, side)?;
+            Some(crate::history::over_a_delete(record, held))
+        });
         let opens = held_record.is_none();
         let mut record = held_record.unwrap_or_else(|| activity::opened(target, counterparty));
         let placed = if reflect_only {
@@ -671,7 +674,13 @@ impl Paykit {
         let own = self.identity();
         let mut out = Vec::new();
         for record in self.app.records_of(Collection::PaymentLists.name()).await? {
-            let Some(value) = record.content.value() else {
+            // A copy over a delete isn't used: the payer asks for a newer list (Paykit spec
+            // 6.1, "A copy over a delete").
+            let Some(value) = record
+                .content
+                .value()
+                .filter(|_| !crate::history::is_over_a_delete(&record))
+            else {
                 continue;
             };
             let Some(list) = bind_list(value, &own, &record.key, |t| self.app.record_key(t).ok())
@@ -1137,6 +1146,10 @@ pub(crate) fn value_target(
         // Bound whatever the value: one that doesn't read at another key is refused by its
         // binding too.
         Collection::BlockFloor => return Some(Ok(crate::floor::floor_target(own))),
+        // One history record per side and label, bound the same way (Paykit wire 5.11).
+        Collection::PayerHistory | Collection::PayeeHistory => {
+            return Some(Ok(crate::history::history_target(own, collection, label)));
+        }
         _ => return None,
     };
     Some(natural.map(|natural| RecordTarget::new(collection, &natural)))
@@ -1186,7 +1199,6 @@ mod list_condition_tests {
     fn test_list_condition_names_only_the_write_the_list_was_read_from() {
         let version = RecordVersion::new(1, 2);
         let held = SharedRecord {
-            may_be_deleted: false,
             deleted: false,
             key: [4; 32],
             collection: Collection::PaymentLists.name().into(),
@@ -1199,6 +1211,7 @@ mod list_condition_tests {
             doubtful: false,
             flagged: false,
             not_taken: false,
+            may_be_deleted: false,
             different_write_at_held_version: false,
             divergent: false,
         };

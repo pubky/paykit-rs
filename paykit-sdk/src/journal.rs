@@ -27,6 +27,7 @@ use paykit_lib::{
     Asset, AttemptId, Decimal, Label, ListVersion, PaymentAmount, PaymentEndpointIdentifier,
     PaymentEndpointPayload, PaymentReference, Rate,
 };
+use pubky_dispatch_client::app::Initiator;
 use pubky_dispatch_core::chain::TransitionProof;
 use pubky_dispatch_core::enc::{serde_b64, serde_b64_vec};
 use pubky_dispatch_core::message::MessagePlaintext;
@@ -460,6 +461,11 @@ pub(crate) struct JournalEntry {
     /// for the host ([`PaymentView::record_held`]), until the record reads again or
     /// [`crate::Paykit::repair_activity_record`] writes it again.
     pub(crate) record_held: bool,
+    /// The payment was found made once its activity record had been moved, or may have been:
+    /// no record this app can write shows it. The entry and its proof are all this app has to
+    /// show the payment by, so they stay (Paykit spec 6.1, "A late message or payment").
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) record_not_here: bool,
     /// The transfer the attempt may make, as its planning allowed it. `None` only in an
     /// entry a reconcile rebuilt from its claim (`restored`), which is never handed off
     /// again.
@@ -636,6 +642,11 @@ pub(crate) struct AttemptFacts {
     /// cleared: a copy of the entry from before the proof takes it from here, while a copy
     /// holding the proof keeps its own flag, which the receipt clears.
     pub(crate) failed_on_claim: bool,
+    /// The outcome that sent the proof found the payment's record moved
+    /// ([`JournalEntry::record_not_here`]). Kept with the `msg_id`, and never cleared, so an
+    /// older copy of the entry that a restore puts back is kept as long as the entry was.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) record_not_here: bool,
     /// The recheck asks the method's history about that failure again, while the history
     /// keeps it. Only the recheck clears it.
     pub(crate) ask_again: bool,
@@ -787,6 +798,7 @@ impl AttemptFacts {
             && (self.proof_msg_id.is_none() || next.proof_msg_id == self.proof_msg_id)
             && (!self.method_failed || next.method_failed)
             && (!self.failed_on_claim || next.failed_on_claim)
+            && (!self.record_not_here || next.record_not_here)
             && match (&self.paid_seen, &next.paid_seen) {
                 (None, _) => true,
                 (Some(held), Some(next)) => held.grows_to(next),
@@ -853,6 +865,7 @@ impl AttemptFacts {
             proof_msg_id,
             method_failed: self.method_failed || other.method_failed,
             failed_on_claim: self.failed_on_claim || other.failed_on_claim,
+            record_not_here: self.record_not_here || other.record_not_here,
             paid_seen,
             ledger_dropped: self.ledger_dropped || other.ledger_dropped,
             running_seen,
@@ -861,12 +874,14 @@ impl AttemptFacts {
     }
 
     /// Whether these facts can be held: of an attempt; a time, a `msg_id` and the claim's
-    /// failure only with a proof; and the recheck asking only while no proof answers it.
+    /// failure only with a proof; a record not here only with the `msg_id` of the proof its
+    /// outcome sent; and the recheck asking only while no proof answers it.
     pub(crate) fn check(&self) -> Result<()> {
         if AttemptId::parse(&self.attempt_id).is_err()
             || (self.paid_at_ms.is_some() && self.proof.is_none())
             || (self.proof_msg_id.is_some() && self.proof.is_none())
             || (self.failed_on_claim && self.proof.is_none())
+            || (self.record_not_here && self.proof_msg_id.is_none())
             || (self.ask_again && self.proof.is_some())
         {
             return Err(PaykitError::corrupt());
@@ -931,6 +946,8 @@ impl JournalEntry {
             } else if !had_msg_id && self.proof_msg_id.is_some() && self.stage == Stage::RailPaid {
                 self.record_sent()?;
             }
+            // With the send recorded the entry is past `RailPaid` here, where it can hold this.
+            self.record_not_here |= facts.record_not_here;
         } else if facts.method_failed
             && matches!(
                 self.stage,
@@ -965,11 +982,13 @@ impl JournalEntry {
         EntryMembers {
             stage: Some(self.stage),
             proof: self.rail_proof.is_some(),
+            proof_sent: self.proof_msg_id.is_some(),
             failed_by_method: self.failed_by_method,
             ask_method: self.ask_method,
             failed_before_call: self.failed_before_call,
             failed_on_claim: self.failed_on_claim,
             record_held: self.record_held,
+            record_not_here: self.record_not_here,
             user_resolved: self.user_resolved,
             user_paid: self.user_paid,
         }
@@ -988,6 +1007,7 @@ impl JournalEntry {
         merge_immutable(self.rail_proof.as_ref(), other.rail_proof.as_ref())?;
         merge_immutable(self.paid_at_ms, other.paid_at_ms)?;
         self.proof_msg_id = other.proof_msg_id.clone();
+        self.record_not_here = other.record_not_here;
         if self.stage == Stage::RailPaid {
             self.record_sent()?;
         }
@@ -1014,11 +1034,13 @@ impl JournalEntry {
 pub(crate) struct EntryMembers {
     pub(crate) stage: Option<Stage>,
     pub(crate) proof: bool,
+    pub(crate) proof_sent: bool,
     pub(crate) failed_by_method: bool,
     pub(crate) ask_method: bool,
     pub(crate) failed_before_call: bool,
     pub(crate) failed_on_claim: bool,
     pub(crate) record_held: bool,
+    pub(crate) record_not_here: bool,
     pub(crate) user_resolved: Option<UserResolution>,
     pub(crate) user_paid: bool,
 }
@@ -1027,14 +1049,16 @@ pub(crate) struct EntryMembers {
 /// ([`JournalEntry::check`]). Anything else is a corrupt store.
 ///
 /// 1. The method's proof only at `RailPaid`, `AcceptanceOwed` or `Finished`, and always at
-///    the first two: it is journaled with `RailPaid`, and the outcome moves it on.
+///    the first two: it is journaled with `RailPaid`, and the outcome moves it on. Its message
+///    only beside it at the last two: the outcome that moves the entry on sends it.
 /// 2. The method's failure only at `RailFailed` or `Finished`, never beside its proof: the
 ///    recheck clears it before it journals a proof.
 /// 3. "No payment started" ([`JournalEntry::failed_before_call`]) only at `RailFailed`, as a
 ///    refused first call leaves it, or `Finished`, as this app's own `failed` or the user's
 ///    resolution before the method's call does; never with a proof or the method's failure.
 /// 4. A failure on the claim only beside a proof; a record held only beside a proof, at
-///    `RailPaid`, where the outcome waits for it.
+///    `RailPaid`, where the outcome waits for it; a record not here only beside the proof's
+///    message, which the outcome that found it so sent.
 /// 5. The user's resolution, on the claim ([`JournalEntry::user_resolved`]) or off it
 ///    ([`JournalEntry::user_paid`]), only at `Finished`, as the resolution finishes the entry
 ///    (Paykit spec 7.3), or beside the method's proof. One
@@ -1059,6 +1083,8 @@ pub(crate) fn members_hold(m: &EntryMembers) -> bool {
     } else {
         !matches!(stage, Stage::RailPaid | Stage::AcceptanceOwed)
     };
+    let sent_placed =
+        !m.proof_sent || m.proof && matches!(stage, Stage::AcceptanceOwed | Stage::Finished);
     let failure_placed =
         !m.failed_by_method || matches!(stage, Stage::RailFailed | Stage::Finished) && !m.proof;
     let ask_method_placed = !m.ask_method
@@ -1067,16 +1093,19 @@ pub(crate) fn members_hold(m: &EntryMembers) -> bool {
         || matches!(stage, Stage::RailFailed | Stage::Finished) && !m.proof && !m.failed_by_method;
     let claim_failure_placed = !m.failed_on_claim || m.proof;
     let record_held_placed = !m.record_held || m.proof && stage == Stage::RailPaid;
+    let not_here_placed = !m.record_not_here || m.proof_sent;
     let resolution_placed =
         m.user_resolved.is_none() && !m.user_paid || stage == Stage::Finished || m.proof;
     let user_paid_placed =
         !m.user_paid || matches!(m.user_resolved, None | Some(UserResolution::Done));
     proof_placed
+        && sent_placed
         && failure_placed
         && ask_method_placed
         && no_payment_started_placed
         && claim_failure_placed
         && record_held_placed
+        && not_here_placed
         && resolution_placed
         && user_paid_placed
 }
@@ -1101,6 +1130,15 @@ pub(crate) enum OfflineRecording {
 }
 
 impl JournalEntry {
+    /// Who started this payment.
+    pub(crate) fn started_by(&self) -> Initiator {
+        if self.user_started {
+            Initiator::User
+        } else {
+            Initiator::Automatic
+        }
+    }
+
     /// Clear the staged-commit pending marker and any staged manual confirmations bound to it.
     pub(crate) fn clear_staged_commit(&mut self) {
         self.commit_pending = false;
@@ -1139,8 +1177,7 @@ impl JournalEntry {
     ///
     /// - an acceptance's message and plaintext go together, only when owed; a released one
     ///   has its message; a withdrawn one is released and restored;
-    /// - a payment time or a proof message only with the proof; `AcceptanceOwed` only when
-    ///   owed;
+    /// - a payment time only with the proof; `AcceptanceOwed` only when owed;
     /// - `never_dispatched`, `commit_pending` and `ended_unfunded` only as their writers leave
     ///   them ([`JournalEntry::ended_unfunded_holds`]); staged confirmations only on a user's
     ///   waiting payment, and a confirmed doubt only on a user's payment open before or at
@@ -1153,7 +1190,6 @@ impl JournalEntry {
             && (self.acceptance_msg_id.is_none() || self.acceptance_owed)
             && (!self.acceptance_released || self.acceptance_msg_id.is_some())
             && (!self.acceptance_withdrawn || self.acceptance_released && self.restored);
-        let paid_members = self.paid_at_ms.is_some() || self.proof_msg_id.is_some();
         let never_dispatched = !self.never_dispatched
             || self.allowance.is_some()
                 && !self.restored
@@ -1180,7 +1216,7 @@ impl JournalEntry {
                     Stage::RailPaid | Stage::RailFailed | Stage::AcceptanceOwed | Stage::Finished
                 );
         acceptance
-            && !(paid_members && self.rail_proof.is_none())
+            && (self.paid_at_ms.is_none() || self.rail_proof.is_some())
             && (self.stage != Stage::AcceptanceOwed || self.acceptance_owed)
             && never_dispatched
             && waiting
@@ -2123,6 +2159,7 @@ pub(crate) mod tests {
             user_paid: false,
             request: None,
             record_held: false,
+            record_not_here: false,
             transfer_bound: None,
             price: None,
             failed_on_claim: false,
@@ -2523,17 +2560,19 @@ pub(crate) mod tests {
             Stage::Finished,
             Stage::Abandoned,
         ] {
-            for bits in 0u32..(1 << 11) {
+            for bits in 0u32..(1 << 13) {
                 let bit = |n: u32| bits & (1 << n) != 0;
                 for user_resolved in [None, Some(Done), Some(Unknown), Some(Failed)] {
                     let members = EntryMembers {
                         stage: Some(stage),
                         proof: bit(0),
+                        proof_sent: bit(12),
                         failed_by_method: bit(1),
                         ask_method: bit(10),
                         failed_before_call: bit(2),
                         failed_on_claim: bit(3),
                         record_held: bit(4),
+                        record_not_here: bit(11),
                         user_resolved,
                         user_paid: bit(5),
                     };
@@ -2547,6 +2586,7 @@ pub(crate) mod tests {
                     entry.failed_before_call = members.failed_before_call;
                     entry.failed_on_claim = members.failed_on_claim;
                     entry.record_held = members.record_held;
+                    entry.record_not_here = members.record_not_here;
                     entry.user_resolved = user_resolved;
                     entry.user_paid = members.user_paid;
                     entry.restored = bit(6);
@@ -2562,7 +2602,7 @@ pub(crate) mod tests {
                         && !members.ask_method;
                     if members.proof {
                         entry.paid_at_ms = Some(5);
-                        entry.proof_msg_id = (stage == Stage::Finished).then(|| "sent".into());
+                        entry.proof_msg_id = members.proof_sent.then(|| "sent".into());
                     } else if bit(9) && !entry.never_dispatched {
                         continue;
                     }
@@ -2595,13 +2635,14 @@ pub(crate) mod tests {
         let mut records = Vec::new();
         for proof_msg_id in [None, Some(None), Some(Some("sent"))] {
             for method_failed in [false, true] {
-                for ask_again in [false, true] {
+                for bits in 0..4 {
                     let facts = AttemptFacts {
                         proof: proof_msg_id.is_some().then(|| proof.clone()),
                         paid_at_ms: proof_msg_id.is_some().then_some(5),
                         proof_msg_id: proof_msg_id.flatten().map(Into::into),
                         method_failed,
-                        ask_again,
+                        ask_again: bits & 1 != 0,
+                        record_not_here: bits & 2 != 0,
                         ..none.clone()
                     };
                     if facts.check().is_ok() {
@@ -2611,7 +2652,7 @@ pub(crate) mod tests {
             }
         }
         assert!(
-            entries.len() > 100 && records.len() == 8,
+            entries.len() > 100 && records.len() == 10,
             "{} {}",
             entries.len(),
             records.len()
@@ -2647,6 +2688,7 @@ pub(crate) mod tests {
                     read.members()
                 );
                 assert!(read.stage != Stage::AcceptanceOwed || read.acceptance_owed);
+                assert!(read.record_not_here || !facts.record_not_here);
                 // A payment time and a message only with a proof; never_dispatched never
                 // beside the method's word; a proof laid over a copy without one rebuilds its
                 // outcome (no step kept); one with its message recorded is finished or owes
@@ -2817,6 +2859,47 @@ pub(crate) mod tests {
                 EntryMembers {
                     record_held: true,
                     ..at(RailFailed)
+                },
+                false,
+            ),
+            (
+                "a record not here once its proof went",
+                EntryMembers {
+                    record_not_here: true,
+                    proof_sent: true,
+                    ..paid(Finished)
+                },
+                true,
+            ),
+            (
+                "a record not here whose proof didn't go",
+                EntryMembers {
+                    record_not_here: true,
+                    ..paid(Finished)
+                },
+                false,
+            ),
+            (
+                "a proof sent once the acceptance is owed",
+                EntryMembers {
+                    proof_sent: true,
+                    ..paid(AcceptanceOwed)
+                },
+                true,
+            ),
+            (
+                "a proof sent before the outcome",
+                EntryMembers {
+                    proof_sent: true,
+                    ..paid(RailPaid)
+                },
+                false,
+            ),
+            (
+                "a proof sent that isn't there",
+                EntryMembers {
+                    proof_sent: true,
+                    ..at(Finished)
                 },
                 false,
             ),
@@ -3105,6 +3188,75 @@ pub(crate) mod tests {
         assert!(none.merged(listed.clone()).unwrap().history_listed);
         assert!(!listed.guards_without_entry());
         listed.check().unwrap();
+    }
+
+    /// An in-place restore keeps it where either copy holds it, and an older copy of the entry
+    /// reads with it.
+    #[test]
+    fn test_journal_facts_record_not_here_never_cleared() {
+        let attempt = paykit_lib::AttemptId::from_bytes([7; 16]);
+        let sent = AttemptFacts {
+            proof: Some(serde_json::from_str(r#"{"ref":"a"}"#).unwrap()),
+            paid_at_ms: Some(5),
+            proof_msg_id: Some("sent".into()),
+            ..AttemptFacts::of(&attempt)
+        };
+        let not_here = AttemptFacts {
+            record_not_here: true,
+            ..sent.clone()
+        };
+        assert!(sent.grows_to(&not_here));
+        assert!(!not_here.grows_to(&sent));
+        for merged in [
+            sent.clone().merged(not_here.clone()),
+            not_here.clone().merged(sent.clone()),
+            AttemptFacts::of(&attempt).merged(not_here.clone()),
+        ] {
+            assert!(merged.unwrap().record_not_here);
+        }
+        let written = serde_json::to_value(&sent).unwrap();
+        assert!(written.get("record_not_here").is_none(), "{written}");
+        let bytes = serde_json::to_vec(&not_here).unwrap();
+        let read: AttemptFacts = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(read, not_here);
+        // Of an outcome that sent the proof alone.
+        let unsent = AttemptFacts {
+            proof_msg_id: None,
+            ..not_here.clone()
+        };
+        assert!(unsent.check().is_err());
+        for older in [Stage::Paying, Stage::Finished] {
+            for (facts, kept) in [(&sent, false), (&not_here, true)] {
+                let read = an_entry(older).with_facts(Some(facts)).unwrap();
+                assert_eq!(read.stage, Stage::Finished);
+                assert_eq!(read.record_not_here, kept);
+            }
+        }
+    }
+
+    /// An in-place restore takes over that the record wasn't here with the send, whatever stage
+    /// the backup's copy is at.
+    #[test]
+    fn test_journal_send_record_brings_the_record_not_here() {
+        let proof: Map<String, Value> = serde_json::from_str(r#"{"ref":"a"}"#).unwrap();
+        let paid = |stage| {
+            let mut entry = an_entry(stage);
+            entry.transfer_bound = Some(TransferBound::Asked {});
+            entry.rail_proof = Some(proof.clone());
+            entry
+        };
+        for not_here in [false, true] {
+            let mut installed = paid(Stage::Finished);
+            installed.proof_msg_id = Some("sent".into());
+            installed.record_not_here = not_here;
+            assert!(installed.state_holds());
+            for stage in [Stage::RailPaid, Stage::Finished] {
+                let kept = paid(stage).with_send_record(&installed).unwrap();
+                assert_eq!(kept.record_not_here, not_here, "{stage:?}");
+                assert_eq!(kept.stage, Stage::Finished);
+                assert!(kept.state_holds());
+            }
+        }
     }
 
     /// An in-place restore keeps the doubt where either copy holds it.

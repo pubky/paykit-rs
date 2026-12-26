@@ -291,13 +291,22 @@ checked_files! {
             "/receipt_members/refused",
         ],
         inputs ["/payee_label_senders/proof", "/payee_label_senders/request_recurring"];
-    /// `periods.json`: recurrences, period details rates and destination expiry.
+    /// `periods.json`: recurrences, period details rates, destination expiry and the dates of
+    /// records that may have been moved.
     test_vector_set_periods: "periods.json" => periods::check,
-        cases ["/cases", "/destination_expiry/cases", "/details_rates/cases"],
+        cases [
+            "/cases",
+            "/destination_expiry/cases",
+            "/details_rates/cases",
+            "/history_dates/billing_periods",
+            "/history_dates/old",
+        ],
         inputs [
             "/destination_expiry/expires_at",
             "/details_rates/created_at",
             "/details_rates/expires_at",
+            "/history_dates/date",
+            "/history_dates/old_after_ms",
         ];
     /// `sealed.json`: sealed records, their bindings and their rules.
     test_vector_set_sealed: "sealed.json" => sealed::check,
