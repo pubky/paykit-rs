@@ -2151,10 +2151,10 @@ pub(crate) fn restore_paykit_layer(
             state::restored::<state::StoredEntry>(&key, &value, &binder).map_err(|_| bad())?;
         // An in-place restore where the installation holds this attempt too keeps what only
         // the installation's journal entry holds, which no facts record carries:
-        // - the user's word that the payment was made with no claim to show it (`user_paid`),
-        //   given after the backup was taken: the installation's copy is that later state of
-        //   the same attempt, and the restore keeps it in place of the backup's (Paykit spec
-        //   7.2, 8.4);
+        // - that the payment was made with no claim to show it (`user_paid`), told by the user
+        //   or the payee's receipt after the backup was taken: the installation's copy is that
+        //   later state of the same attempt, and the restore keeps it in place of the backup's
+        //   (Paykit spec 7.2, 8.4);
         // - an offline payment this installation never submitted a recording batch for,
         //   whose uninterrupted history still lets it record its first attempt (Paykit spec
         //   8.4, "Without the dispatch").

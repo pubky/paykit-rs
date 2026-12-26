@@ -72,6 +72,11 @@ const READS_SHORT_OF_FEED: u32 = 5;
 /// move meanwhile ([`Paykit::resolve_attempt`]).
 const DONE_TRIES: usize = 3;
 
+/// The reason of a [`Refusal::NotNow`] for the user's `done` of an attempt no claim shows,
+/// while the claim shows one open that this installation doesn't hold.
+const ANOTHER_APP_IS_PAYING: &str =
+    "Paykit spec 7.2: another app's attempt to pay the same is open, and may still pay";
+
 /// How the user resolves a doubtful attempt (Paykit spec 7.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -1027,6 +1032,13 @@ impl Paykit {
     /// with the record's update, and writes no claim entry (Paykit spec 7.2, 8.4), while
     /// `unknown` is refused. An offline payment not recorded yet gets no record from `done`
     /// either: a proof the method shows later is still recorded and sent;
+    /// [`Refusal::NotNow`] for one whose claim was lost with its provider, until the loss's
+    /// window is over ([`crate::LossBoundary::uncertain_until_ms`]), since another own app may
+    /// still bring that claim: receive, then call again after it; [`Refusal::NotNow`] too for its
+    /// `done`, which writes the record with no claim entry, while another app's attempt on the
+    /// claim is open: call again once that one ended. An open attempt of this
+    /// installation's own doesn't refuse it, since the `done` is what keeps that one from being
+    /// handed off, or handed off again, while it stops nothing in another app;
     /// [`Refusal::Usage`] for `done` on an own attempt this app knows no payment started for,
     /// such as one that still waits before its handoff, also once it was resolved `unknown`:
     /// it goes on or ends `failed` (Paykit spec 7.2); [`Refusal::AlreadyPaid`] for
@@ -1034,7 +1046,8 @@ impl Paykit {
     /// any attempt this installation saw paid; [`Refusal::RecordHeld`] for a
     /// `done` whose record can't be updated, with nothing written; [`PaykitError::Conflict`]
     /// when the claim changed between two tries of a `done`, with nothing written; the
-    /// Dispatch's refusal, such as `409 conflict`, for a resolution its rows don't allow now.
+    /// Dispatch's refusal, such as `409 conflict`, for a resolution its rows don't allow now, or
+    /// for a `done` with no claim entry when the claim changed since it was read.
     pub async fn resolve_attempt(
         &mut self,
         obligation: &[u8; 32],
@@ -1182,6 +1195,10 @@ impl Paykit {
                     e.may_have_handed_off() || e.restored && e.stage == Stage::RailPaid
                 }) =>
             {
+                // The backup of a restored one may be older than its claim's end.
+                if let Some(own) = entry.as_ref().filter(|e| !e.restored) {
+                    self.refuse_while_claim_may_come(own).await?;
+                }
                 (Basis::Owner, None)
             }
             // A restored handoff the method reported paid is never marked `unknown`: it
@@ -1244,6 +1261,19 @@ impl Paykit {
                     Written::Unsettled => Err(Refusal::AlreadyPaid.into()),
                 };
             }
+            // With no claim entry, the record would say paid while another app's open attempt can
+            // still pay, as nothing of this `done` stops it: it waits for that one's end. One this
+            // installation holds is kept from being handed off by the `done` (`paid_beside`).
+            if op.is_none() {
+                let attempts = read.iter().flat_map(|read| &read.view.attempts);
+                for open in attempts.filter(|a| a.outcome == Outcome::Open) {
+                    let id = AttemptId::from_bytes(open.attempt_id);
+                    if self.journal_entry_on(&id, obligation).await?.is_none() {
+                        let reason = crate::NotNowReason::ReadAgain(ANOTHER_APP_IS_PAYING);
+                        return Err(Refusal::NotNow(reason).into());
+                    }
+                }
+            }
         }
         // The user's `done` on a payment this app may have handed off
         // ([`JournalEntry::may_have_handed_off`]) says it was made: the user's word stands
@@ -1300,6 +1330,15 @@ impl Paykit {
             Some((conditions, None)) => batch = conditions.into_iter().fold(batch, OpBatch::when),
             None => {}
         }
+        // With no claim entry, the record's update goes only while the claim is as just read:
+        // an attempt another app opens on it meanwhile refuses the `done`, as one open then.
+        let paid_off_claim = !on_claim && resolution == Resolution::Done;
+        if paid_off_claim {
+            batch = batch.when(Condition::ClaimStep {
+                claim_key: *obligation,
+                step: step.unwrap_or(0),
+            });
+        }
         // An Allowance ledger's outcome goes only beside the claim entry it records: a
         // ledger successor with no claim entry in its batch can't be verified again (Paykit
         // spec 8.3), as at a payment's outcome. With no claim, the reservation stays counted.
@@ -1330,13 +1369,6 @@ impl Paykit {
                     .await?,
             );
         }
-        // With no claim entry, the journal keeps the user's `done` on the entry itself: no
-        // payment of its obligation goes again while it is journaled (Paykit spec 8.4).
-        if !on_claim && resolution == Resolution::Done {
-            if let Some(entry) = entry.as_mut() {
-                entry.user_paid = true;
-            }
-        }
         // With no claim entry, record or ledger write to make, only the journal changes:
         // the entry finishes locally.
         // The entry keeps how the user resolved it, in the journal copy the batch carries:
@@ -1357,7 +1389,7 @@ impl Paykit {
                 entry.user_resolved = Some(resolved);
                 entry.ask_method = ask;
                 entry.end_unfunded();
-                entry.enter_stage(Stage::Finished);
+                entry.finish(paid_off_claim);
                 if ask {
                     self.learn(entry, |facts| {
                         if facts.proof.is_none() && !facts.method_failed {
@@ -1401,7 +1433,7 @@ impl Paykit {
             entry.user_resolved = Some(resolved);
             entry.ask_method = ask;
             entry.end_unfunded();
-            entry.enter_stage(Stage::Finished);
+            entry.finish(paid_off_claim);
             batch = batch.locals(self.journal_write(entry)?);
         }
         let applied = self.submit(batch).await?;

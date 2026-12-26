@@ -193,7 +193,11 @@ pub(super) fn period_key(app: &Paykit, request: &RequestRef, period: PeriodRef) 
 }
 
 /// The record `app` holds at the payer's `natural` key, read as alice's.
-async fn payer_record(w: &World, app: &Paykit, natural: &[u8]) -> Option<ActivityRecord> {
+pub(crate) async fn payer_record(
+    w: &World,
+    app: &Paykit,
+    natural: &[u8],
+) -> Option<ActivityRecord> {
     let key = app.app().record_key(&natural_target(natural)).unwrap();
     let held = app.app().shared_record(&key).await.unwrap()?;
     ActivityRecord::read(held.content.value()?, &w.alice_id(), ActivitySide::Payer).ok()

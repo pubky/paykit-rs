@@ -2116,8 +2116,8 @@ impl StoredEntry {
         )
     }
 
-    /// Whether the user resolved this handoff as paid with no claim to show it
-    /// ([`JournalEntry::user_paid`]): a mark the method's word never changes.
+    /// Whether this handoff was paid with no claim to show it, on the user's word or the
+    /// payee's receipt ([`JournalEntry::user_paid`]): a mark the method's word never changes.
     pub(crate) fn user_paid(&self) -> bool {
         self.0.user_paid
     }
@@ -2306,8 +2306,8 @@ impl ListedEntry {
     }
 
     /// From when the entry may be pruned ([`prune_bound`]), `None` for one that is kept. One
-    /// the user resolved as paid with no claim to settle and without a deadline is: nothing
-    /// else stops a second payment.
+    /// paid with no claim to settle ([`JournalEntry::user_paid`]) and without a deadline is:
+    /// nothing else stops a second payment.
     pub(crate) fn prune_from(&self) -> Option<u64> {
         let entry = &self.entry;
         if entry.user_paid && entry.deadline.is_none() {
