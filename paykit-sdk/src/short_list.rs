@@ -17,18 +17,27 @@ pub(crate) enum ShortList {
     /// The receipts kept (`rc/`), by hash, whose proof this app's payment method has named no
     /// settlement for (`deletions/lookup.rs`).
     UnnamedReceipts,
+    /// The receipts kept (`rc/`), by hash, that a settlement finds which the copy kept doesn't
+    /// name: another copy of the payee's record, or another record with the receipt, names it
+    /// (`deletions/lookup.rs`).
+    SharedReceipts,
     /// The `payee_activity` records held whose value opens but doesn't read (Paykit wire
     /// 5.3): whether one is credited can't be told (`waiting.rs`).
     UnreadRecords,
 }
 
 impl ShortList {
-    pub(crate) const ALL: [Self; 2] = [Self::UnnamedReceipts, Self::UnreadRecords];
+    pub(crate) const ALL: [Self; 3] = [
+        Self::UnnamedReceipts,
+        Self::SharedReceipts,
+        Self::UnreadRecords,
+    ];
 
     /// Where its number is kept, and, after a `/`, each member.
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::UnnamedReceipts => "rcu",
+            Self::SharedReceipts => "rco",
             Self::UnreadRecords => "ur",
         }
     }

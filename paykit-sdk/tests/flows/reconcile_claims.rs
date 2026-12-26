@@ -100,6 +100,10 @@ struct SlowClaims {
 }
 
 impl Transport for SlowClaims {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         if request.path_and_query.contains("/claims") && !self.read.swap(true, Ordering::SeqCst) {
             self.clock.advance_ms(FIRST_READ_MS);

@@ -9,8 +9,8 @@ use paykit_lib::derive::natural_key;
 use paykit_sdk::rail::{Behaviour, FAKE_LONGEST_COMPLETION_MS, FAKE_PAYMENT_TIME_TOLERANCE_MS};
 use paykit_sdk::{
     AppScopes, AttemptId, CommitOutcome, NotNowReason, PayOptions, PayOutcome, Paykit,
-    PaykitBackup, PaykitConfig, PaykitError, Rail, RailDeclaration, Refusal, RequestRef,
-    RequestStatus, Resolution, Stage,
+    PaykitBackup, PaykitConfig, PaykitError, Rail, RailDeclaration, ReceiptsOf, Refusal,
+    RequestRef, RequestStatus, Resolution, Stage,
 };
 use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_client::clock::Clock;
@@ -33,8 +33,8 @@ use crate::held_request::meanwhile;
 use crate::journal_rows::row;
 use crate::offline_public::uncertain_with_no_claim;
 use crate::period_payments::{
-    by_policy, by_user, early, february, january, monthly, payer_record, period_natural,
-    subscribed_to, write_payer_record,
+    by_policy, by_user, early, february, january, monthly, natural_target, payer_record,
+    period_natural, subscribed_to, write_payer_record,
 };
 use crate::restore::restored_over;
 
@@ -922,6 +922,55 @@ async fn test_unclaimed_attempt_finished_by_a_receipt_alone_is_not_paid_at_its_p
     let periods = wallet.request(&request).await.unwrap().periods;
     let shown = periods.iter().find(|p| p.billing_period == february());
     assert!(shown.is_some_and(|p| p.paid && p.credited), "{periods:?}");
+}
+
+/// As [`test_unclaimed_attempt_restored_is_finished_by_its_receipt`], for a Billing Period of a
+/// subscription whose request record isn't at the new service. The wallet shows the payment's
+/// receipt by the copy of that record which its backup had. No payment is ended by a copy: this one
+/// stays in the doubt the user sees.
+#[tokio::test]
+async fn test_unclaimed_attempt_restored_isnt_finished_by_a_copy_of_its_request() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let (request, _) = Box::pin(subscribed_to(&w, &mut shop, &mut wallet, monthly())).await;
+    w.rail.next(Behaviour::Hang);
+    let paid = by_user(&mut wallet, &request, january(), PayOptions::default()).await;
+    let Ok(PayOutcome::Pending { attempt_id, .. }) = paid else {
+        panic!("not left pending: {paid:?}");
+    };
+    let backup = wallet.backup().await.unwrap();
+    w.rail.settle(&attempt_id, true);
+    wallet.resume_payments().await.unwrap();
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    shop.receive(None).await.unwrap();
+    let period = shop.payee_activity().await.unwrap()[0].periods[0].record;
+    credits(&w, &mut shop, &mut wallet, &period).await;
+    let natural = natural_key::request_record(&request.payee, &request.request_hash);
+    let subscription = wallet.app().record_key(&natural_target(&natural)).unwrap();
+    drop(wallet);
+
+    // The laptop reads no claim, and the period's record without the subscription's. It uploads
+    // what it holds to the new service.
+    w.alice.dispatch().drop_record(&subscription).unwrap();
+    let mut laptop = w.wallet("laptop").await;
+    laptop.receive(None).await.unwrap();
+    method_cannot_tell(&w);
+    w.clock.advance_ms(60_000);
+    declare_loss(&w);
+    follow_loss(&mut laptop).await;
+    let mut wallet = Box::pin(restored(&w, &backup)).await;
+    follow_loss(&mut wallet).await;
+    wallet.receive(None).await.unwrap();
+    assert!(no_claim(&mut wallet, &obligation).await);
+    let held = wallet.app().shared_record(&subscription).await.unwrap();
+    assert!(held.is_none());
+    let shown = wallet
+        .receipts(ReceiptsOf::Period(request, january()))
+        .await;
+    assert_eq!(shown.unwrap().len(), 1);
+    assert!(told_uncertain(&mut wallet, attempt_id).await);
+    assert_eq!(stage_of(&wallet, &attempt_id).await, Stage::Paying);
 }
 
 /// The user pays again beside a restored handoff nothing tells of. The payee's receipt of

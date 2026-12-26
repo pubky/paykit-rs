@@ -1,12 +1,12 @@
 //! Verified outcomes shown to the executor of an Allowance (Paykit spec 8.3).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use paykit_lib::allowances::{record_outcomes, AttemptEvidence, ClaimState, EntryOutcome, Ledger};
 use paykit_lib::records::{ActivityRecord, RecordBinding};
 use paykit_lib::{AttemptId, Body, Decimal};
-use pubky_dispatch_client::app::{OpBatch, RecordRead, RecordTarget};
+use pubky_dispatch_client::app::{KeptOp, OpBatch, RecordRead, RecordTarget};
 use pubky_dispatch_core::claims::Outcome;
 use pubky_dispatch_core::ops::Condition;
 
@@ -108,6 +108,19 @@ impl PayerHistory {
 }
 
 impl Paykit {
+    /// The entries this app keeps of the claims of `obligations`, for
+    /// [`super::evidence::ClaimResults`].
+    pub(super) async fn claim_ops(
+        &self,
+        obligations: impl IntoIterator<Item = [u8; 32]>,
+    ) -> Result<Vec<KeptOp>> {
+        let mut ops = Vec::new();
+        for obligation in obligations.into_iter().collect::<BTreeSet<_>>() {
+            ops.extend(self.app.kept_claim_ops(&obligation).await?);
+        }
+        Ok(ops)
+    }
+
     async fn submit_outcomes(
         &mut self,
         record: &[u8; 32],
@@ -424,8 +437,8 @@ impl Paykit {
             };
             undated.push(id);
             if let Some(proof) = &current.proof {
-                let held = self.app.shared_evidence().await?;
-                let dated = held.ops.iter().any(|op| {
+                let held = self.app.kept_record_op(&expected).await?;
+                let dated = held.as_ref().is_some_and(|op| {
                     AppliedRecord::retained(&self.app, &record, op).is_some_and(|write| {
                         write.dates_payment_proof(&self.app, proof)
                             // The sequence continues across an orderly generation change.
@@ -436,10 +449,9 @@ impl Paykit {
                             })
                     })
                 });
-                let current_write = held
-                    .ops
-                    .iter()
-                    .any(|op| AppliedRecord::current(&self.app, &record, fresh, op).is_some());
+                let current_write = held.as_ref().is_some_and(|op| {
+                    AppliedRecord::current(&self.app, &record, fresh, op).is_some()
+                });
                 // A proof the method's history shows paid must be that payment's. A history
                 // showing the attempt failed, pending or not at all doesn't refute the payer's
                 // own signed proof, which counts the attempt spent (Paykit spec 8.3, `failed`
@@ -519,14 +531,11 @@ impl Paykit {
             .into_iter()
             .collect()
         };
-        let evidence = self.app.shared_evidence().await?;
-        let results = super::evidence::ClaimResults::new(
-            &self.app,
-            &evidence.ops,
-            signers,
-            accepted,
-            current,
-        );
+        let evidence = self
+            .claim_ops(copied.iter().map(|(attempt, _)| attempt.obligation))
+            .await?;
+        let results =
+            super::evidence::ClaimResults::new(&self.app, &evidence, signers, accepted, current);
         let copied: Vec<_> = copied.into_iter().map(|(attempt, _)| attempt).collect();
         successor_from_reads(
             &SuccessorReads {
@@ -539,7 +548,7 @@ impl Paykit {
                 counted,
             },
             |attempt, read| {
-                evidence.ops.iter().find_map(|op| {
+                evidence.iter().find_map(|op| {
                     let original = signers.original(attempt.id, op)?;
                     let (_, seq) = accepted.application.opening(
                         &self.app,

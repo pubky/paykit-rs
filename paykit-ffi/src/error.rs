@@ -334,10 +334,10 @@ pub(crate) const SWAP_QUOTE_UNANSWERED: (Category, &str) =
 /// The provider's answer to a quote request fails a check: ask another provider.
 pub(crate) const SWAP_QUOTE_INVALID: (Category, &str) = (Category::Permanent, "swap_quote_invalid");
 
-/// The provider signed two versions of one `identity.json`, so nothing of it is acted on (Dispatch
-/// spec 4.3): ask another provider.
+/// The provider signed two bodies of one version of its `identity.json`, so nothing of it is acted
+/// on until it publishes a newer version (Dispatch spec 4.3, 11): ask another provider.
 pub(crate) const SWAP_PROVIDER_EQUIVOCATED: (Category, &str) =
-    (Category::Permanent, "swap_provider_equivocated");
+    (Category::RetryLater, "swap_provider_equivocated");
 
 /// The answers one call gives of its own ([`own_failure`], [`not_now_as`]), for the host guide's table.
 #[cfg(test)]
@@ -776,9 +776,9 @@ fn transport_category(
         T::Refused(_) => (NotSent, "transport_refused"),
         // The transport couldn't build the request.
         T::InvalidRequest(_) => (NotSent, "transport_invalid_request"),
-        // The call took longer than its timeout, or failed otherwise, once the request may
-        // have gone out.
-        T::Timeout | T::Other(_) => NO_ANSWER,
+        // The call took longer than its timeout, made room for another, or failed otherwise,
+        // once the request may have gone out.
+        T::Timeout | T::GaveWay | T::Other(_) => NO_ANSWER,
         // The request went out and its answer was larger than the transport takes.
         T::TooLarge(_) => (OutcomeUnknown, "transport_answer_too_large"),
         T::UnreadableSignedHeader { .. } => SENT_UNVERIFIED,

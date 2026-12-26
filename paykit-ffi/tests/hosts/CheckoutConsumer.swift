@@ -253,7 +253,7 @@ private func restoreCheckout(
         try await payer.flush()
         let signed = try await fixture.confirmPayment(request: original)
         try await payer.finishReceive()
-        let receipts = try await payer.requestReceipts(id: original)
+        let receipts = try await payer.requestReceipts(id: original).entries
         precondition(receipts.count == 1 && receipts[0].messageId == signed && receipts[0].attemptId == attempt && method.calls == 1)
         try await payer.shutdown()
     }
@@ -595,8 +595,8 @@ private func driveCheckout(_ recovery: CheckoutReview, restore: String? = nil) a
         let drained = try await reopened.divergentRecords()
         precondition(!drained.contains { $0.writesWaiting })
     }
-    let receipts = try await reopened.requestReceipts(id: request)
-    let every = try await reopened.receipts()
+    let receipts = try await reopened.requestReceipts(id: request).entries
+    let every = try await reopened.receipts().entries
     precondition(every.map(\.messageId) == [signed])
     let final = try await reopened.payments()
     precondition(receipts.count == 1 && receipts[0].messageId == signed && receipts[0].attemptId == entries[0].attemptId)

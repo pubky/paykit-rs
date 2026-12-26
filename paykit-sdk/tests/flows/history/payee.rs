@@ -114,7 +114,7 @@ impl Sale {
 }
 
 /// `proof` comes to bob's `app` now, the first time or again, and the app reads it.
-async fn comes_to(w: &World, app: &mut Paykit, proof: &MessagePlaintext) {
+pub(super) async fn comes_to(w: &World, app: &mut Paykit, proof: &MessagePlaintext) {
     w.deliver(&w.alice, "wallet", &w.bob, &[app.app_id()], proof);
     read(app).await;
     idle(w, app).await;
@@ -630,7 +630,8 @@ async fn test_history_restore_late_proof_brings_its_unpaid_request_back() {
 }
 
 /// A shop restored from a backup of before the credit has the request unpaid, whose record moved
-/// since. The proof it reads again credits nothing, and the user sees nothing to credit.
+/// since. The proof it reads again credits nothing, and the user sees the payment credited, as the
+/// file has it.
 #[tokio::test]
 async fn test_history_restore_from_before_the_credit_credits_nothing_again() {
     let (w, mut shop, _wallet) = day_0().await;
@@ -649,12 +650,13 @@ async fn test_history_restore_from_before_the_credit_credits_nothing_again() {
     shop.finish_restore().await.unwrap();
     comes_to(&w, &mut shop, &proof).await;
     credits_no_more(&mut shop, &record.0, &receipt).await;
-    assert!(!shown(&shop).await.contains_key(&record.0));
+    assert_eq!(shown(&shop).await[&record.0], PayeeStatus::Receipted);
 }
 
 /// The same without its Homeserver: the settlement's mark says that this proof is credited. The
-/// tablet, whose copy has the proof, shows the payment credited. A restored shop has no copy and
-/// shows nothing to credit. Nobody is told that the proof was given up.
+/// tablet, whose copy has the proof, shows the payment credited, and so does a shop restored from a
+/// backup made with the proof. One from before has nothing of it and shows nothing to credit.
+/// Nobody is told that the proof was given up.
 #[tokio::test]
 async fn test_history_proof_credited_by_its_mark_is_never_shown_as_open() {
     let (w, mut shop, _wallet) = day_0().await;
@@ -678,7 +680,8 @@ async fn test_history_proof_credited_by_its_mark_is_never_shown_as_open() {
     w.homeserver.set_down(true);
     read(&mut tablet).await;
     assert_eq!(shown(&tablet).await[&record.0], PayeeStatus::Receipted);
-    for backup in [&asked, &proven] {
+    let credited = Some(PayeeStatus::Receipted);
+    for (backup, shows) in [(&asked, None), (&proven, credited)] {
         w.homeserver.set_down(false);
         let mut shop = restored(&w, &w.bob, backup).await;
         read(&mut shop).await;
@@ -688,7 +691,7 @@ async fn test_history_proof_credited_by_its_mark_is_never_shown_as_open() {
         w.homeserver.set_down(true);
         idle(&w, &mut shop).await;
         assert!(kept(&shop, "pr/").await.is_empty());
-        assert!(!shown(&shop).await.contains_key(&record.0));
+        assert_eq!(shown(&shop).await.remove(&record.0), shows);
         credits_no_more(&mut shop, &record.0, &receipt).await;
         // Nor by hand, over the doubt.
         let seen = ReceiptDetails::new().with_maybe_credited_confirmed(UserConfirmed::new());
@@ -696,7 +699,7 @@ async fn test_history_proof_credited_by_its_mark_is_never_shown_as_open() {
         assert!(!matches!(again, Ok(Some(_))), "{again:?}");
         w.clock.advance_ms(MONTH_MS);
         read(&mut shop).await;
-        assert!(!shown(&shop).await.contains_key(&record.0));
+        assert_eq!(shown(&shop).await.remove(&record.0), shows);
         let told = shop.notices().await.unwrap();
         assert!(told.is_empty(), "{told:?}");
     }
@@ -766,6 +769,8 @@ async fn test_history_kept_proof_is_looked_up_before_a_credit_by_hand() {
     let again = tablet.confirm_payment_with(&record.0, seen).await;
     assert!(!matches!(again, Ok(Some(_))), "{again:?}");
     assert_eq!(told(&w, &tablet).await, [record.0]);
+    // Its list shows what it read, before any idle time.
+    assert_eq!(shown(&tablet).await[&record.0], PayeeStatus::Receipted);
     assert!(!mover.holds(&record.0));
 }
 
@@ -943,6 +948,33 @@ async fn test_history_record_in_two_files_counts_with_all_they_hold() {
         assert!(!mover.holds(&record));
         credits_no_more(app, &record, &receipt).await;
     }
+}
+
+/// A till that joined after an expired request moved knows it from its file alone, and shows it so. A
+/// late proof brings the record back, and the till shows the payment with it, once.
+#[tokio::test]
+async fn test_history_late_proof_of_a_request_known_from_its_file_is_shown_once() {
+    let Late {
+        w,
+        shop: _shop,
+        mover,
+        record,
+        proof,
+    } = late_unpaid(0).await;
+    let mut till = w.join(&w.bob, "till", selling()).await;
+    idle(&w, &mut till).await;
+    assert_eq!(shown(&till).await[&record], PayeeStatus::Requested);
+    assert_eq!(till.app().shared_record(&record).await.unwrap(), None);
+    comes_to(&w, &mut till, &proof).await;
+    assert!(mover.has_proof(&record));
+    let sales = till.payee_activity().await.unwrap();
+    assert_eq!((sales.len(), sales.left_out, sales.not_loaded), (1, 0, 0));
+    assert_eq!(sales[0].record, record);
+    assert_eq!(sales[0].status, PayeeStatus::ProofReceived);
+    assert!(till.waiting_proofs().await.unwrap().is_empty());
+    let receipt = credits(&mut till, &record).await;
+    credits_no_more(&mut till, &record, &receipt).await;
+    assert_eq!(till.payee_activity().await.unwrap().len(), 1);
 }
 
 /// What moved under a label says nothing of a payment that names none: a shop that can't read

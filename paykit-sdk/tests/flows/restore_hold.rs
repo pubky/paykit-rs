@@ -748,8 +748,8 @@ async fn test_restore_hold_missed_item_absence_decides_nothing_until_the_listing
 #[tokio::test]
 async fn test_restore_hold_missed_item_mark_stays_until_paykit_lists() {
     // Paykit's listing at the end of the receive fails: the mark stays past the client's own
-    // listing at the next read's start, and calls that only read are refused until a listing
-    // of Paykit's own ends it.
+    // listing at the next read's start, and no list is complete until a listing of Paykit's own
+    // ends it.
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
@@ -761,13 +761,10 @@ async fn test_restore_hold_missed_item_mark_stays_until_paykit_lists() {
     assert!(got.applied.is_empty(), "{got:?}");
     assert!(got.records_unlisted.is_some(), "{got:?}");
     assert!(missed_unlisted(&wallet).await);
-    let refused = wallet.requests().await.unwrap_err();
-    assert!(
-        matches!(refused.refusal(), Some(Refusal::NotNow(_))),
-        "{refused:?}"
-    );
+    assert!(!wallet.requests().await.unwrap().complete);
     wallet.receive(None).await.unwrap();
     assert!(!missed_unlisted(&wallet).await);
+    assert!(wallet.requests().await.unwrap().complete);
     wallet.receive(None).await.unwrap();
     assert_eq!(wallet.requests().await.unwrap().len(), 1);
 }
@@ -1076,7 +1073,7 @@ async fn test_restore_hold_missed_item_mark_naming_another_time_refused_as_corru
     request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
     let key = format!("mi/{:020}", 5);
-    let value = serde_json::to_vec(&serde_json::json!({ "v": 10, "d": 0 })).unwrap();
+    let value = serde_json::to_vec(&serde_json::json!({ "v": 11, "d": 0 })).unwrap();
     wallet
         .app_mut()
         .protocol_commit(
@@ -1488,7 +1485,7 @@ async fn test_restore_hold_missed_end_not_known_holds_every_open_request_until_b
     wallet.receive(None).await.unwrap();
     assert_eq!(status_of(&w, &wallet, &request).await, RequestStatus::Open);
     let kept = |value: serde_json::Value| {
-        serde_json::to_vec(&serde_json::json!({ "v": 10, "d": value })).unwrap()
+        serde_json::to_vec(&serde_json::json!({ "v": 11, "d": value })).unwrap()
     };
     wallet
         .app_mut()

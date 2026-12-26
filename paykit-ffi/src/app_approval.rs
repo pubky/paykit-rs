@@ -497,7 +497,7 @@ impl WalletHost {
     ) -> Result<bool, SignerError> {
         let copy = self
             .home
-            .get(identity, IDENTITY_PATH.to_owned())
+            .get(identity, IDENTITY_PATH.to_owned(), None)
             .await
             .map_err(SignerError::Homeserver)?;
         Ok(copy

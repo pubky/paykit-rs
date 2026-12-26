@@ -209,7 +209,7 @@ async fn seller_and_buyer(w: &World, storage: &Arc<dyn StateStore>) -> (Paykit, 
 }
 
 /// [`pauses_at_its_read`] for an `app` that lists its records first, over several reads.
-async fn pauses_once_listed(app: &mut Paykit) {
+pub(crate) async fn pauses_once_listed(app: &mut Paykit) {
     for _ in 0..8 {
         let read = app.receive(None).await.unwrap();
         if app.paused().is_some() {
@@ -223,12 +223,12 @@ async fn pauses_once_listed(app: &mut Paykit) {
 
 /// Every call of `app` that only reads its shared records is refused as paused.
 async fn reads_refused_paused(app: &Paykit, request: &RequestRef) {
-    refused_paused(app.requests().await);
     refused_paused(app.request(request).await);
-    refused_paused(app.receipts(ReceiptsOf::All).await);
-    refused_paused(Box::pin(app.allowances()).await);
     refused_paused(Box::pin(app.allowance(&[7; 32])).await);
-    refused_paused(app.payee_activity().await);
+    assert!(!app.requests().await.unwrap().complete);
+    assert!(!app.receipts(ReceiptsOf::All).await.unwrap().complete);
+    assert!(!Box::pin(app.allowances()).await.unwrap().complete);
+    assert!(!app.payee_activity().await.unwrap().complete);
 }
 
 /// `app` pays `request` neither by hand nor to show where it would, and sends nothing.
@@ -249,7 +249,8 @@ async fn test_restore_elsewhere_old_copy_still_shows_what_it_held() {
     // The read that pauses the old copy also finds the feed read past its own position, and
     // marks its records as unlisted, which only a listing ends. A paused copy lists nothing,
     // so its payer's and payee's records stay readable as it held them, before and after a
-    // load, while it pays and sends nothing (Dispatch spec 3.6, 8.3).
+    // load, while it pays and sends nothing (Dispatch spec 3.6, 8.3). It never read the request
+    // sent last, so its lists don't say that they are complete.
     let w = World::new();
     let storage = store();
     let (mut old, mut shop) = seller_and_buyer(&w, &storage).await;
@@ -301,6 +302,10 @@ async fn test_restore_elsewhere_old_copy_still_shows_what_it_held() {
         }
         assert!(old.paused().is_some());
         let requests = w.router.log().len();
+        assert!(!old.requests().await.unwrap().complete);
+        assert!(!old.receipts(ReceiptsOf::All).await.unwrap().complete);
+        assert!(!Box::pin(old.allowances()).await.unwrap().complete);
+        assert!(!old.payee_activity().await.unwrap().complete);
         let mut held: Vec<_> = old.requests().await.unwrap().entries;
         held.sort_by_key(|view| view.request != bought);
         assert_eq!(held.len(), 2);
@@ -324,8 +329,9 @@ async fn test_restore_elsewhere_old_copy_still_shows_what_it_held() {
 #[tokio::test]
 async fn test_restore_elsewhere_copy_paused_before_its_listing_reads_as_paused() {
     // A restored copy whose listing failed is restored again elsewhere and pauses. It may
-    // lack records and never lists them, so a read of them is refused as paused, never as
-    // one to call again, before and after a load (Dispatch spec 3.6, 12.4).
+    // lack records and never lists them, so its lists aren't complete and a read of one is
+    // refused as paused, never as one to call again, before and after a load (Dispatch spec
+    // 3.6, 12.4).
     let w = World::new();
     let (mut first, mut shop) = seller_and_buyer(&w, &store()).await;
     let open = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
@@ -339,7 +345,8 @@ async fn test_restore_elsewhere_copy_paused_before_its_listing_reads_as_paused()
         after: 0,
     });
     old.receive(None).await.unwrap_err();
-    let unlisted = old.requests().await.unwrap_err();
+    assert!(!old.requests().await.unwrap().complete);
+    let unlisted = old.request(&open).await.unwrap_err();
     assert_eq!(
         unlisted.refusal(),
         Some(&Refusal::NotNow(NotNowReason::RecordsNotListed))
@@ -389,7 +396,8 @@ async fn test_restore_elsewhere_copy_paused_under_a_new_certificate_reads_as_pau
         } else {
             NotNowReason::ScopeKeysAwaited
         };
-        let waits = old.requests().await.unwrap_err();
+        assert!(!old.requests().await.unwrap().complete);
+        let waits = old.request(&open).await.unwrap_err();
         assert_eq!(waits.refusal(), Some(&Refusal::NotNow(reason)));
         assert!(old.app_mut().rotate().await.unwrap());
         request_from(&mut shop, w.alice_id(), draft("2", w.clock.now_ms())).await;
@@ -1433,7 +1441,7 @@ fn with_given_up_notice(
     );
     state.push((
         key.into_bytes(),
-        serde_json::json!({ "v": 10, "d": notice }),
+        serde_json::json!({ "v": 11, "d": notice }),
     ));
     with_layer(good, state)
 }
@@ -1577,7 +1585,7 @@ async fn test_restore_acknowledged_notice_without_its_payment_refused() {
     });
     state.push((
         format!("nt/{attempt}/paid_after_failed").into_bytes(),
-        serde_json::json!({ "v": 10, "d": notice }),
+        serde_json::json!({ "v": 11, "d": notice }),
     ));
     let target = store();
     let error = refused_restore(&w, with_layer(&good, state), Arc::clone(&target)).await;
@@ -3239,7 +3247,7 @@ async fn test_restore_kept_request_that_doesnt_verify_writes_nothing() {
 
 /// `value` as Paykit's local state keeps it.
 pub(crate) fn kept(value: serde_json::Value) -> serde_json::Value {
-    serde_json::json!({ "v": 10, "d": value })
+    serde_json::json!({ "v": 11, "d": value })
 }
 
 /// The `msg_id` of the message a [`kept`] value holds.
@@ -3759,16 +3767,13 @@ async fn test_restore_records_listed_before_any_call_reads_them() {
     )
     .await
     .unwrap();
-    // The client's copy is empty until the records are listed: a view of them is not now,
-    // rather than empty.
-    let refused = app.requests().await.unwrap_err();
-    assert!(
-        matches!(refused.refusal(), Some(Refusal::NotNow(_))),
-        "{refused:?}"
-    );
+    // The client's copy is empty until the records are listed, and a list says so.
+    let unlisted = app.requests().await.unwrap();
+    assert!(unlisted.is_empty() && !unlisted.complete);
     // A resume lists them first.
     app.resume_payments().await.unwrap();
-    assert_eq!(app.requests().await.unwrap().len(), 1);
+    let listed = app.requests().await.unwrap();
+    assert!(listed.len() == 1 && listed.complete);
 }
 
 /// Alice's wallet restored bare from `backup`: nothing read or listed yet.
@@ -3925,11 +3930,7 @@ async fn test_restore_records_mark_kept_by_a_stopped_read() {
         .unwrap()
         .is_some());
     assert!(app.resume_payments().await.is_err());
-    let refused = app.requests().await.unwrap_err();
-    assert!(
-        matches!(refused.refusal(), Some(Refusal::NotNow(_))),
-        "{refused:?}"
-    );
+    assert!(!app.requests().await.unwrap().complete);
 }
 
 #[tokio::test]
@@ -5603,7 +5604,7 @@ async fn test_restore_own_unblock_mark_without_its_batch_refused() {
     let mut layer = layer_of(&good);
     layer.push((
         format!("bk/{}", pubky_dispatch_core::enc::b64(&w.bob_id())).into_bytes(),
-        serde_json::json!({ "v": 10, "d": { "blocked": false, "batch": null } }),
+        serde_json::json!({ "v": 11, "d": { "blocked": false, "batch": null } }),
     ));
     layer.sort_by(|a, b| a.0.cmp(&b.0));
     refused_writing_nothing(
@@ -7373,7 +7374,6 @@ async fn test_backup_layer_holds_none_of_the_apps_keys() {
         .join("\n");
     // Something every payment holds, so an unread layer doesn't pass.
     assert!(layer.contains("j/"), "no journal entry in the layer");
-    let mut checked = 0;
     for member in [
         "keys",
         "receive_keys",
@@ -7381,13 +7381,12 @@ async fn test_backup_layer_holds_none_of_the_apps_keys() {
         "naming",
         "naming_part",
     ] {
-        assert!(!backup[member].is_null(), "the client renamed `{member}`");
-        for secret in long_strings(&backup[member]) {
-            checked += 1;
+        let secrets = long_strings(&backup[member]);
+        assert!(!secrets.is_empty(), "the client renamed `{member}`");
+        for secret in secrets {
             assert!(!layer.contains(&secret), "a value of `{member}`");
         }
     }
-    assert!(checked >= 5, "{checked} values checked");
 }
 
 /// Every string in `value` long enough for a key.

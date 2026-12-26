@@ -2942,6 +2942,10 @@ struct RefusingOps {
 }
 
 impl pubky_dispatch_client::transport::Transport for RefusingOps {
+    fn sleep(&self, ms: u64) -> pubky_dispatch_client::transport::BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(
         &self,
         request: pubky_dispatch_client::transport::Request,
@@ -6424,12 +6428,13 @@ impl HomeserverReader for SilentHomeserver {
         &self,
         identity: [u8; 32],
         path: String,
+        limit_ms: Option<u64>,
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
         if *self.silent.lock().unwrap() == Some(identity) {
             self.asked.fetch_add(1, Ordering::SeqCst);
             return Box::pin(std::future::pending());
         }
-        self.inner.get(identity, path)
+        self.inner.get(identity, path, limit_ms)
     }
 }
 

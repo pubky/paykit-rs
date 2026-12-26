@@ -98,6 +98,10 @@ impl Dispatches {
 }
 
 impl Transport for Dispatches {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         Box::pin(async move {
             self.answer(&request).await?;
@@ -122,13 +126,14 @@ impl HomeserverReader for Dispatches {
         &self,
         identity: [u8; 32],
         path: String,
+        limit_ms: Option<u64>,
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
         let of_contact = self.contacts.lock().unwrap().contains(&pubky_id(&identity));
         Box::pin(async move {
             if of_contact {
                 self.reach(GONE[0]).await?;
             }
-            self.homes.get(identity, path).await
+            self.homes.get(identity, path, limit_ms).await
         })
     }
 }
@@ -346,8 +351,8 @@ fn test_lookups_silent_dispatch_ends_with_the_wallet() {
 }
 
 /// A flush to 47 contacts whose servers are gone, as an earlier one found, makes two requests to
-/// each, to its Homeserver and then to its Dispatch, those to 32 contacts at once: it ends once
-/// four time limits went by, one after the other. The sends of a flush that is cancelled go on
+/// each, to its Homeserver and then to its Dispatch, those to all of them at once: it ends once
+/// two time limits went by, one after the other. The sends of a flush that is cancelled go on
 /// the same way. Before the first of these limits is over, another contact has the request the
 /// user sends it and the list of a second flush. A shutdown ends the requests under way at once.
 /// Once the contacts are back, each gets its list, once.
@@ -373,9 +378,9 @@ async fn gone_contacts_end_a_flush(world: &World) -> TestResult {
 
     for (earlier, cancelled) in [(47, false), (2 * 47, true)] {
         let flushing = flush(&wallet);
-        for (route, asked) in [(0, 32), (1, 32), (0, 47), (1, 47)] {
-            servers.asked(GONE[route], earlier + asked).await;
-            if (cancelled, route, asked) == (false, 0, 32) {
+        for (route, gone) in GONE.into_iter().enumerate() {
+            servers.asked(gone, earlier + 47).await;
+            if (cancelled, route) == (false, 0) {
                 let began = world.now_ms();
                 let sent = soon(ask(&wallet, peer, "meanwhile")).await??;
                 soon(delivered(&wallet, sent.msg_id)).await?;
@@ -383,15 +388,14 @@ async fn gone_contacts_end_a_flush(world: &World) -> TestResult {
                 let _going_on = flush(&wallet);
                 received(&mut payer, "paykit.private_payment_list", 1).await?;
                 assert_eq!(world.now_ms(), began);
-                servers.asked(GONE[route], earlier + asked).await;
+                servers.asked(gone, earlier + 47).await;
             }
             if cancelled {
                 flushing.abort();
             } else {
                 assert!(!flushing.is_finished());
             }
-            let asked_now = if asked == 32 { 32 } else { 15 };
-            servers.time_limits.add_permits(asked_now);
+            servers.time_limits.add_permits(47);
         }
         match soon(flushing).await {
             Ok(ended) => ended?,
@@ -401,7 +405,7 @@ async fn gone_contacts_end_a_flush(world: &World) -> TestResult {
     }
 
     let flushing = flush(&wallet);
-    servers.asked(GONE[0], 3 * 47 + 32).await;
+    servers.asked(GONE[0], 4 * 47).await;
     soon(wallet.shutdown()).await?;
     let ended = soon(flushing).await?;
     assert!(matches!(ended, Err(WalletError::Closed)), "{ended:?}");

@@ -984,10 +984,10 @@ fn test_swap_quote_refuses_a_zero_amount() {
     });
 }
 
-/// A provider seen signing two versions of one `identity.json` stays refused, also while its
-/// Homeserver is away.
+/// A provider seen signing two bodies of one version of its `identity.json` is refused, also while
+/// its Homeserver is away, until it has published a newer version.
 #[test]
-fn test_swap_quote_refuses_an_equivocating_provider_for_good() {
+fn test_swap_quote_refuses_an_equivocating_provider_until_its_newer_version() {
     run(Backend::Scripted, async |world: &World| {
         let (wallet, owner) = wallet(world, "asker", true).await?;
         let provider = Provider::start(world, owner).await?;
@@ -998,19 +998,31 @@ fn test_swap_quote_refuses_an_equivocating_provider_for_good() {
             .ok_or("no identity.json")?;
         let mut body = doc.body().clone();
         body.record_max_age = Some(body.record_max_age.unwrap_or(30 * 24 * 60 * 60) - 1);
-        let other = IdentityDoc::sign(provider.identity.key(), body)?;
+        let other = IdentityDoc::sign(provider.identity.key(), body.clone())?;
         world.files().put(
             provider.public(),
             IDENTITY_PATH,
             serde_json::to_vec(other.signed())?,
         );
-        world.advance_ms(11 * 60 * 1_000);
+        world.advance_ms(DOC_CACHE_MS + 60_000);
         for down in [false, true] {
             world.files().set_down(down);
-            let code = failure(&wallet, &provider, reverse()).await?;
-            assert_eq!(code, "swap_provider_equivocated");
+            let refused = wallet.clone().swap_quote(provider.id(), reverse()).await;
+            let Err(error @ WalletError::RetryLater { .. }) = refused else {
+                return Err(format!("{refused:?}").into());
+            };
+            assert_eq!(code(&error), Some("swap_provider_equivocated"));
         }
         assert_eq!(provider.times_asked(), 0);
+
+        world.files().set_down(false);
+        body.version += 1;
+        let newer = IdentityDoc::sign(provider.identity.key(), body)?;
+        world.files().publish(&newer)?;
+        world.advance_ms(DOC_CACHE_MS + 60_000);
+        let answer = wallet.clone().swap_quote(provider.id(), reverse()).await?;
+        assert!(matches!(answer, SwapQuoteAnswer::Quoted { .. }));
+        assert_eq!(provider.times_asked(), 1);
         Ok(())
     });
 }

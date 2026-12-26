@@ -17,7 +17,7 @@ totals
   virtual time: 1120 ms
   rounds: 14
   wire bytes: up 74109, down 55125
-  store calls: get 651, scan 207, commit 41, commit_if 0, acquire 0
+  store calls: get 668, scan 218, commit 41, commit_if 0, acquire 0
   store bytes: not compared: they vary from run to run
   timers armed: none
   rail calls: select_endpoints, transfer, transfer, transfer, pay, settlement_id, verify, settlement_id, verify
@@ -34,6 +34,8 @@ store bytes scanned by key family
   clcert/: not compared: they vary from run to run
   clread/: not compared: they vary from run to run
   duty/: not compared: they vary from run to run
+  histp/: not compared: they vary from run to run
+  histr/: not compared: they vary from run to run
   ocert/: not compared: they vary from run to run
   opq/: not compared: they vary from run to run
   opqm/: not compared: they vary from run to run
@@ -50,6 +52,7 @@ store bytes scanned by key family
   p/paykit/bl/: not compared: they vary from run to run
   p/paykit/bw/: not compared: they vary from run to run
   p/paykit/cg/: not compared: they vary from run to run
+  p/paykit/cp/: not compared: they vary from run to run
   p/paykit/cr/: not compared: they vary from run to run
   p/paykit/dt/: not compared: they vary from run to run
   p/paykit/dv/: not compared: they vary from run to run
@@ -77,6 +80,7 @@ store bytes scanned by key family
   p/paykit/pr/: not compared: they vary from run to run
   p/paykit/qs/: not compared: they vary from run to run
   p/paykit/ra/: not compared: they vary from run to run
+  p/paykit/rcr/: not compared: they vary from run to run
   p/paykit/ri/: not compared: they vary from run to run
   p/paykit/sb/: not compared: they vary from run to run
   p/paykit/se/: not compared: they vary from run to run

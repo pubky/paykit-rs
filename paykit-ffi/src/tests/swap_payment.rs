@@ -1005,7 +1005,7 @@ fn test_swap_payment_held_before_its_handoff_is_not_called_funded() {
 async fn hold(world: &World, wallet: &NativeWallet, epoch: u8) -> TestResult {
     let kept = |key: &str, data: Value| LocalWrite::Put {
         key: key.into(),
-        value: json!({ "v": 10, "d": data }).to_string().into_bytes(),
+        value: json!({ "v": 11, "d": data }).to_string().into_bytes(),
     };
     let writes = [
         kept("he", json!(b64(&[epoch; 16]))),
@@ -3731,9 +3731,7 @@ fn test_swap_records_are_not_complete_until_uploaded_after_a_provider_loss() {
         for _ in 0..8 {
             let _ = Box::pin(wallet.receive_and_look_up()).await;
         }
-        // The first answer after the upload makes the next read list the records anew.
-        assert!(!wallet.swap_records().await?.complete);
-        receive(&wallet, 0).await?;
+        // Once the upload is through, a read lists the records anew by itself.
         assert!(wallet.swap_records().await?.complete);
         Ok(())
     });

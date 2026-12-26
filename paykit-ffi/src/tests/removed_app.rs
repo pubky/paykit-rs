@@ -45,9 +45,10 @@ impl HomeserverReader for Reads {
         &self,
         identity: [u8; 32],
         path: String,
+        limit_ms: Option<u64>,
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
         if self.answers.load(Ordering::SeqCst) {
-            return self.files.get(identity, path);
+            return self.files.get(identity, path, limit_ms);
         }
         Box::pin(async { Err(TransportError::Refused("the session is revoked".into())) })
     }
@@ -257,6 +258,10 @@ struct Line {
 }
 
 impl Transport for Line {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         self.sent.fetch_add(1, Ordering::SeqCst);
         if self.cut.load(Ordering::SeqCst) {

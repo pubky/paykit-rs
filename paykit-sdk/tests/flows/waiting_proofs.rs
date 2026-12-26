@@ -1478,6 +1478,10 @@ struct ErasedBob {
 }
 
 impl pubky_dispatch_client::transport::Transport for ErasedBob {
+    fn sleep(&self, ms: u64) -> pubky_dispatch_client::transport::BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(
         &self,
         request: pubky_dispatch_client::transport::Request,
@@ -1709,7 +1713,7 @@ async fn proof_over_a_copy_behind(w: &World) -> Paykit {
             "paykit",
             &[pubky_dispatch_client::app::LocalWrite::Put {
                 key: b"lf".to_vec(),
-                value: serde_json::to_vec(&serde_json::json!({ "v": 10, "d": true })).unwrap(),
+                value: serde_json::to_vec(&serde_json::json!({ "v": 11, "d": true })).unwrap(),
             }],
         )
         .await
@@ -2009,7 +2013,7 @@ async fn test_waiting_proofs_lists_told_holds_an_opening() {
             "paykit",
             &[pubky_dispatch_client::app::LocalWrite::Put {
                 key: b"lt".to_vec(),
-                value: serde_json::to_vec(&serde_json::json!({ "v": 10, "d": 1u64 })).unwrap(),
+                value: serde_json::to_vec(&serde_json::json!({ "v": 11, "d": 1u64 })).unwrap(),
             }],
         )
         .await
@@ -2473,10 +2477,17 @@ async fn test_waiting_proofs_retained_credit_refuses_a_copy_on_another_endpoint(
     for _ in 0..2 {
         shop.receive(None).await.unwrap();
     }
-    let sales = shop.payee_activity().await.unwrap();
-    assert_eq!(sales.len(), 1, "{sales:?}");
-    assert_eq!(sales[0].payer, w.carol_id());
-    let carol = sales[0].record;
+    let activity = shop.payee_activity().await.unwrap();
+    let by = |payer| {
+        let mut entries = activity.iter().filter(move |one| one.payer == payer);
+        let entry = entries.next().unwrap();
+        assert!(entries.next().is_none());
+        (entry.record, entry.status.clone())
+    };
+    assert_eq!(activity.len(), 2, "{activity:?}");
+    assert_eq!(by(w.alice_id()).1, paykit_sdk::PayeeStatus::Receipted);
+    let (carol, status) = by(w.carol_id());
+    assert_eq!(status, paykit_sdk::PayeeStatus::ProofReceived);
     let credited = shop.confirm_payment(&carol).await;
     assert!(matches!(credited, Ok(None)), "{credited:?}");
     assert!(credited_elsewhere_told(shop, &carol).await);
@@ -4761,7 +4772,9 @@ async fn test_waiting_proofs_proof_kept_over_a_divergent_record_waits_as_any_onc
         } else {
             assert_eq!(kept_copies(&shop, later).await, ["pr/"]);
             assert_eq!(kept_rows(&shop, "pr/").await[0].1["d"], message);
-            assert!(sales.is_empty(), "{sales:?}");
+            // The list still shows the payment, from the copy the shop keeps for it.
+            let shown: Vec<_> = sales.iter().map(|s| (s.record, s.status.clone())).collect();
+            assert_eq!(shown, [(record, PayeeStatus::ProofReceived)]);
             let waiting: Vec<_> = waiting.iter().map(|p| (&p.msg_id[..], p.record)).collect();
             assert_eq!(waiting, [(later, record)]);
         }

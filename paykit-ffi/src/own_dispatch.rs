@@ -28,6 +28,16 @@ impl OwnDispatch {
         })
     }
 
+    /// Note that a request to that account ended without an answer, keeping the reason of one
+    /// noted already.
+    pub(crate) fn no_answer(&self) {
+        self.unanswered.send_if_modified(|noted| {
+            let answered = noted.is_none();
+            noted.get_or_insert(Error::Timeout);
+            answered
+        });
+    }
+
     /// Note what became of a request with this path (Dispatch wire 7.4).
     fn note(&self, path: &str, answer: Result<Response, Error>) -> Result<Response, Error> {
         let own = self.own.get().map(|own| format!("/v1/{}/", pubky_id(own)));
@@ -56,8 +66,16 @@ impl Transport for OwnDispatch {
         Box::pin(async move { self.note(&path, self.inner.send_before(request, first).await) })
     }
 
+    fn send_to_another(&self, request: Request) -> BoxFuture<'_, Result<Response, Error>> {
+        self.inner.send_to_another(request)
+    }
+
     fn limit_ms(&self, class: TimeoutClass) -> Option<u64> {
         self.inner.limit_ms(class)
+    }
+
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
     }
 }
 
@@ -70,6 +88,10 @@ mod tests {
     impl Transport for Unused {
         fn send(&self, _: Request) -> BoxFuture<'_, Result<Response, Error>> {
             unreachable!("no request is made")
+        }
+
+        fn sleep(&self, _: u64) -> BoxFuture<'static, ()> {
+            unreachable!("nothing waits")
         }
     }
 
@@ -116,5 +138,39 @@ mod tests {
         ] {
             assert_eq!(noted(Err(error.clone())), Some(error));
         }
+    }
+
+    /// Keeps the requests to other people's Dispatches apart, none of which answers.
+    struct Apart;
+
+    impl Transport for Apart {
+        fn send(&self, _: Request) -> BoxFuture<'_, Result<Response, Error>> {
+            unreachable!("the request is for another person's Dispatch")
+        }
+
+        fn send_to_another(&self, _: Request) -> BoxFuture<'_, Result<Response, Error>> {
+            Box::pin(async { Err(Error::Timeout) })
+        }
+
+        fn sleep(&self, _: u64) -> BoxFuture<'static, ()> {
+            unreachable!("nothing waits")
+        }
+    }
+
+    #[tokio::test]
+    async fn test_own_dispatch_hands_on_what_goes_to_another() {
+        let dispatch = OwnDispatch::over(Arc::new(Apart));
+        dispatch.own.set([7; 32]).unwrap();
+        let request = Request {
+            method: "POST".into(),
+            origin: "https://dispatch.example".into(),
+            path_and_query: format!("/v1/{}/inbox", pubky_id(&[8; 32])),
+            headers: Vec::new(),
+            body: Vec::new(),
+            timeout: TimeoutClass::Ordinary,
+        };
+        let answer = dispatch.send_to_another(request).await;
+        assert!(matches!(answer, Err(Error::Timeout)));
+        assert_eq!(*dispatch.unanswered.borrow(), None);
     }
 }

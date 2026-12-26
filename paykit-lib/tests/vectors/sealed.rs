@@ -20,13 +20,13 @@ use paykit_lib::records::{
 use paykit_lib::scopes::{holds, Label, PaykitScope, ScopeName, SETTLEMENTS};
 use pubky_dispatch_core::enc::b64;
 use pubky_dispatch_core::ident::{key_of_scope, NamingKey, Policy};
-use pubky_dispatch_core::records::AppCert;
+use pubky_dispatch_core::records::{AppCert, AppCertBody};
 use pubky_dispatch_core::sealed::{aad, pad, RecordValue, SealedValue};
 use serde_json::Value;
 
 use crate::common::{
-    arr, b64n, generated, hex, message_json, paykit, pubky, quoted, recertified, st, unhex32,
-    writing, Keys, Place, ALICE, ALLOWANCE_ID, BOB, UNREQUESTED_SETTLEMENT,
+    arr, b64n, generated, hex, message_json, paykit, pubky, quoted, recertified, st, time, unhex32,
+    writing, Keys, Place, ALICE, ALLOWANCE_ID, BOB, CERT_ISSUED_AT, UNREQUESTED_SETTLEMENT,
 };
 
 #[test]
@@ -6132,4 +6132,72 @@ fn strings(v: &Value) -> Vec<&str> {
         .iter()
         .map(|s| s.as_str().unwrap())
         .collect()
+}
+
+#[test]
+fn test_seen_labelled_request_says_whether_another_app_sent_it() {
+    // What an app keeps of a payee's record says which app sent its request, under which label
+    // (Paykit spec 3.1 "Labelled selling scopes"): the request of the app itself, or under a
+    // label its certificate names, is its own. Plain `paykit_request` reads every label's
+    // records and names none of them.
+    let keys = Keys::from_seeds();
+    let labelled = &paykit("sealed.json")["labelled"];
+    let bob = pubky(BOB);
+    let plaintext = st(labelled, "plaintext").as_bytes();
+    let record = ActivityRecord::read(plaintext, &bob, ActivitySide::Payee).unwrap();
+    let seen = seen_of(&record);
+    let request = request_hash(&message_json("payment_request_labelled"));
+    assert_eq!(seen.payee_request(), Some(request));
+    // It names the occurrence as a settlement's mark does (Paykit wire 5.7), a Billing Period's
+    // record too.
+    let natural = record.natural_key(&bob).unwrap();
+    let one_time = Some((OccurrenceKind::OneTimeRequest, natural));
+    assert_eq!(seen.payee_occurrence(&bob), one_time);
+    let payers = bases(&keys).period;
+    assert_eq!(seen_of(&payers).payee_occurrence(&bob), None);
+    let period = ActivityRecord {
+        side: ActivitySide::Payee,
+        counterparty: pubky(ALICE),
+        ..payers
+    };
+    let natural = period.natural_key(&bob).unwrap();
+    let of_period = Some((OccurrenceKind::BillingPeriod, natural));
+    assert_eq!(seen_of(&period).payee_occurrence(&bob), of_period);
+    let naming = |app: &str, scope: &str| {
+        let app = keys.app(app);
+        let scopes = vec![scope.to_owned()];
+        let body = AppCertBody::new(
+            app.identity,
+            app.keys.signing_public(),
+            app.keys.bundle_public(),
+            scopes.clone(),
+            &paykit_lib::scopes::permissions_for(&scopes),
+            time(CERT_ISSUED_AT),
+            app.expires_at,
+        );
+        AppCert::issue(keys.identity(&app.identity), body).unwrap()
+    };
+    for (app, scope, another) in [
+        ("shop", "paykit_request", true),
+        ("shop", "paykit_request:shop2", true),
+        ("shop", "paykit_request:shop1", false),
+        ("hosted", "paykit_request:shop1", false),
+        ("hosted", "paykit_request:shop2", false),
+        ("hosted", "paykit_request", false),
+    ] {
+        let own = naming(app, scope);
+        assert_eq!(seen.sent_by_another_app(&own), another, "{app}, {scope}");
+    }
+
+    // A request without a label is nobody's in particular, and a payer's record is of no
+    // request the app sent.
+    let own = naming("shop", "paykit_request");
+    let mut plain = ActivityRecord::new(ActivitySide::Payee, record.counterparty);
+    plain.request = Some(stored_message(&keys, "payment_request"));
+    assert!(!seen_of(&plain).sent_by_another_app(&own));
+    let mut paid = ActivityRecord::new(ActivitySide::Payer, bob);
+    paid.request.clone_from(&record.request);
+    let paid = seen_of(&paid);
+    assert!(!paid.sent_by_another_app(&own));
+    assert_eq!(paid.payee_request(), None);
 }

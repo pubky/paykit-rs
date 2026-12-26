@@ -23,6 +23,10 @@ pub(crate) struct ErasedDispatch {
 }
 
 impl Transport for ErasedDispatch {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(
         &self,
         request: Request,

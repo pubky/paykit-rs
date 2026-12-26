@@ -19,7 +19,8 @@ async fn test_payee_receipt_without_a_mark_prevents_a_second_credit_after_restor
 }
 
 /// Another own app writes the record back to its value before the receipt; the shop is
-/// then restored from a backup older than the receipt, in place and on a fresh device.
+/// then restored from a backup older than the receipt, in place and on a fresh device. In place it
+/// still has the receipt, and shows the payment as credited by it. The fresh one shows the proof.
 async fn receipt_on_older_restore(marked: bool) {
     use crate::receipts::{bucket_key, refuse_next_batch};
     use paykit_sdk::{ReceiptDetails, Refusal};
@@ -97,6 +98,10 @@ async fn receipt_on_older_restore(marked: bool) {
     assert!(fresh.retained_payee_receipts().await.unwrap().is_empty());
     fresh.receive(None).await.unwrap();
     assert!(fresh.retained_payee_receipts().await.unwrap().is_empty());
+    assert_eq!(
+        fresh.payee_activity().await.unwrap()[0].status,
+        paykit_sdk::PayeeStatus::ProofReceived
+    );
     let mut restored = paykit_sdk::Paykit::restore(
         w.env(&w.bob, device),
         Default::default(),
@@ -116,7 +121,7 @@ async fn receipt_on_older_restore(marked: bool) {
     restored.receive(None).await.unwrap();
     assert_eq!(
         restored.payee_activity().await.unwrap()[0].status,
-        paykit_sdk::PayeeStatus::ProofReceived
+        paykit_sdk::PayeeStatus::Receipted
     );
     let confirmed = ReceiptDetails::new().with_maybe_credited_confirmed(UserConfirmed::new());
     let result = restored.confirm_payment_with(&key, confirmed).await;

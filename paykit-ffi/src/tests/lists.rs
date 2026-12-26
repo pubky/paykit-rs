@@ -139,7 +139,7 @@ async fn retain(
             let record = app.app().record_key(target)?;
             let write = LocalWrite::Put {
                 key: format!("{family}/{}", b64(&record)).into_bytes(),
-                value: serde_json::to_vec(&json!({ "v": 10, "d": data }))?,
+                value: serde_json::to_vec(&json!({ "v": 11, "d": data }))?,
             };
             app.app_mut().protocol_commit("paykit", &[write]).await?;
             Ok(())

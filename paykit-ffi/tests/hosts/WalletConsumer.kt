@@ -112,7 +112,7 @@ internal val testEndpoints = listOf(EndpointSupport("btc-lightning-bolt11", 8u, 
 
 internal open class ReceiptReader : WalletHomeserver, PaymentMethod {
     var transfers = 0
-    override suspend fun get(identity: ByteArray, path: String): ByteArray? = null
+    override suspend fun get(identity: ByteArray, path: String, limitMs: ULong): ByteArray? = null
     override suspend fun put(identity: ByteArray, path: String, bytes: ByteArray) = error("unexpected public write")
     override suspend fun delete(identity: ByteArray, path: String) = error("unexpected public delete")
     override suspend fun list(identity: ByteArray, folder: String): List<String> = emptyList()
@@ -149,9 +149,10 @@ private suspend fun resumeRefusal(issuer: String, left: Boolean, request: Reques
     WalletHost(store, method, method, testDeclaration, testEndpoints).use { host ->
         host.load(Base64.getDecoder().decode(values[0])).use { wallet ->
             if (!left) {
+                check(!wallet.requestReceipts(request).complete)
                 try {
-                    wallet.requestReceipts(request)
-                    error("read receipts before the restored records were listed")
+                    wallet.request(request)
+                    error("read the request before the restored records were listed")
                 } catch (error: WalletException.RetryLater) {
                     check(error.failure.code() == "records_not_listed")
                     checkNotNull(error.failure.refusal()).use { check(it.kind() is RefusalKind.NotNow) }
@@ -193,7 +194,7 @@ private suspend fun recoverReceipt(issuer: String): RequestId {
                 wallet.backup()
                 error("backed up without the Dispatch")
             } catch (error: WalletException.RetryLater) { check(error.failure.code() == "transport") }
-            val receipt = wallet.requestReceipts(request).single()
+            val receipt = wallet.requestReceipts(request).entries.single()
             val entry = wallet.payments().single()
             val periodUsage = AllowancePeriodUsage(entry.amount.value, 1uL)
             val selection = method.selectEndpoints(listOf(
@@ -271,7 +272,7 @@ private suspend fun recoverReceipt(issuer: String): RequestId {
             }
             failed.await()
             device.load(app).use { reopened ->
-                check(reopened.requestReceipts(request).single().messageId == values[5])
+                check(reopened.requestReceipts(request).entries.single().messageId == values[5])
                 reopened.shutdown()
             }
         }

@@ -39,6 +39,7 @@ use serde_json::{Map, Value};
 use crate::conversion::{PricedPayment, RateSource};
 use crate::destination::{Carrier, ReadLimits};
 use crate::error::{PaykitError, Result};
+use crate::rail::ShownProof;
 use crate::records::KeptMessage;
 use crate::requests::RequestRef;
 
@@ -2068,6 +2069,9 @@ pub struct PaymentView {
     /// After a resume returned a wallet-wide stop, it is how the host learns of a payment made
     /// in that call, as the call's error carries no outcome (Paykit spec 7.2).
     pub paid_by_method: bool,
+    /// The proof the payment method gave of this payment, for one it reported made: an entry a
+    /// restore brought back has it too. Only the method can read it.
+    pub proof: Option<ShownProof>,
     /// The payment ended with no payment started: its wait on a staged commit ended before
     /// the handoff, or the method refused the call. A host that funds a swap records the swap
     /// unfunded on it (Paykit spec 7.2, "Waiting before the handoff").
@@ -2109,6 +2113,7 @@ impl JournalEntry {
             commit_pending: self.commit_pending,
             restored: self.restored,
             paid_by_method: self.rail_proof.is_some(),
+            proof: self.rail_proof.clone().map(ShownProof::new),
             never_started: self.ended_unfunded || self.failed_before_call,
             record_held: self.record_held,
             receipt: None,

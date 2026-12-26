@@ -60,6 +60,10 @@ impl PollDeadline {
 }
 
 impl Transport for PollDeadline {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.cut.sleep(ms)
+    }
+
     fn send(&self, mut request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         if matches!(request.timeout, TimeoutClass::LongPoll { .. }) {
             request.timeout = TimeoutClass::Ordinary;

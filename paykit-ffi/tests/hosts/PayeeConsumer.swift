@@ -63,12 +63,8 @@ func checkPayee(fixture: CheckoutFixture, wallet: NativeWallet) async throws {
     try await owner.acceptApproval(reference: reference, identity: checkout.identity(), claim: approval)
     let host = checkout.host()
     let seller = try await host.completeEnrollment(reference: reference)
-    do {
-        _ = try await seller.payeeActivity()
-        preconditionFailure("read activity before the first listing")
-    } catch let WalletError.RetryLater(failure) {
-        precondition(failure.code() == "records_not_listed")
-    }
+    let unlisted = try await seller.payeeActivity()
+    precondition(!unlisted.complete)
     try await seller.finishReceive()
     try await checkSentRequest(fixture: checkout, wallet: seller, draft: draft)
     try await checkPayContact(fixture: checkout, wallet: seller, method: method)

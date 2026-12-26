@@ -366,6 +366,10 @@ impl FailingTransport {
 }
 
 impl Transport for FailingTransport {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         if self.should_fail(&request) {
             return Box::pin(async { Err(TransportError::Connect("injected offline".into())) });

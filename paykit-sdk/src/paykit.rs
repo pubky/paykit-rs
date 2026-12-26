@@ -817,6 +817,9 @@ pub struct Paykit {
     /// What the history record, read again, says of the records that the call under way asked
     /// about ([`Paykit::read_history_again`]). In memory only.
     pub(crate) told: crate::history::Told,
+    /// What was found of the records that may move since the app was opened, so that it doesn't
+    /// read them and ask for their claims each time it is idle. In memory only.
+    pub(crate) judged: crate::history::Judged,
     /// The host's timer, which bounds the wait for a payee's Dispatch (Dispatch spec 4.3).
     pub(crate) timer: Arc<dyn Timer>,
     /// The payees' look-ups (`crate::payees`).
@@ -912,6 +915,8 @@ pub struct Paykit {
     /// Whether the lists were read since this handle's last receive or flush began: a raise
     /// owed asks for no second read before the next one ([`Paykit::raise_owed`]).
     pub(crate) lists_read_this_pass: bool,
+    /// See [`Paykit::requests_give_way_to`].
+    pub(crate) requests_give_way_to: Option<WaitingCalls>,
     /// When this handle's newest read of the lists was asked, app clock: its list shows every
     /// own block (`bk/`) the client had applied before, unless another own app lifted it since
     /// ([`Paykit::judged_deny`]).
@@ -1006,6 +1011,7 @@ impl Paykit {
             clock: app.clock(),
             filed: BTreeMap::new(),
             told: Default::default(),
+            judged: crate::history::Judged::default(),
             app,
             protocol,
             rail,
@@ -1036,6 +1042,7 @@ impl Paykit {
             floor_rewrite_due: false,
             floor_seen_unsettled: false,
             lists_read_this_pass: false,
+            requests_give_way_to: None,
             lists_asked_at: 0,
             read_stopped: false,
             removal_seen: false,
@@ -1827,7 +1834,7 @@ impl Paykit {
         let read = self
             .app
             .homeserver_reader()
-            .get(identity, IDENTITY_PATH.into())
+            .get(identity, IDENTITY_PATH.into(), None)
             .await;
         let published = read
             .ok()
@@ -1977,6 +1984,18 @@ impl Paykit {
         let _delivery = self.delivery_operation();
         let read = on_heap(|| self.receive_inner(None, Some(calls))).await;
         self.received(read).await
+    }
+
+    /// Have the first try of each new request ([`Paykit::send_request`]) give way to a call that
+    /// waits in `calls`, so a stall of the own Dispatch doesn't hold that call up for the
+    /// request's time limit. The request is saved already: its call then returns
+    /// [`crate::MessageDelivery::Kept`], and it goes again by itself, once. Count in `calls` only
+    /// calls that save their own write at once: another would wait for the Dispatch all the
+    /// same, and the answer given up helps nobody ([`OpBatch::gives_way_to`]).
+    ///
+    /// [`OpBatch::gives_way_to`]: pubky_dispatch_client::app::OpBatch::gives_way_to
+    pub fn requests_give_way_to(&mut self, calls: &WaitingCalls) {
+        self.requests_give_way_to = Some(calls.clone());
     }
 
     /// Whether the last read left more to do now (`report.more` of its summary): the host reads
@@ -2283,7 +2302,7 @@ impl Paykit {
         Box::pin(self.mark_lists_behind_if_untold(&report, listing_owed)).await?;
         // A deny change or gap the read told takes effect before the sends that follow it.
         on_heap(|| self.take_learned_lists()).await?;
-        self.feed_reads.page_read |= report.held_cursor.is_some();
+        self.feed_reads.listed |= report.held_cursor.is_some() && !listing_owed;
         // A successful call can stop while keys or a listing wait, before any page.
         // Only a page's verdict under the confirmed current identity opens outgoing work.
         if report.held_cursor.is_some() && self.app.identity_confirmed_at().is_some() {
@@ -2672,7 +2691,9 @@ impl Paykit {
     /// Payment Lists a receive queued. It asks no contact's server: the messages go with the
     /// steps the host makes next ([`Paykit::work_due`]). One that can't be delivered then, as
     /// its recipient can't be reached, stays queued for a later flush, and
-    /// [`Paykit::message_delivery`] says so.
+    /// [`Paykit::message_delivery`] says so. While a recipient's Dispatch asked for a wait
+    /// (`429 rate_limited`), the messages to them stay queued without a try: the first flush or
+    /// [`Paykit::receive`] after it has them sent.
     ///
     /// Call it before the app stops reading, as when it goes to the background: once nothing
     /// is left to send, the cursor move the reads deferred goes too (Dispatch spec 8.2).

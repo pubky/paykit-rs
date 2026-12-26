@@ -6,7 +6,7 @@
 use pubky_dispatch_core::enc::b64;
 use std::collections::{BTreeMap, BTreeSet};
 
-use pubky_dispatch_client::app::{Delivery, LocalWrite};
+use pubky_dispatch_client::app::{Delivery, Initiator, LocalWrite};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{PaykitError, Result};
@@ -411,7 +411,7 @@ impl Paykit {
         self.app
             .queue_signed_with(crate::protocol::BACKUP_NAME, signed, &tx.into_writes())
             .await?;
-        if let Err(error) = self.send_message(&id).await {
+        if let Err(error) = self.send_message(&id, Initiator::Automatic).await {
             crate::pay::unless_stop(error)?;
         }
         self.settle_reply_asks(&mark.sender, held).await?;

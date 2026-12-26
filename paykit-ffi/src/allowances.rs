@@ -322,6 +322,13 @@ pub struct AllowanceList {
     /// own app could write it. Each of the others may still show with a later read, or once the
     /// user confirms its divergent record. This wallet pays nothing under any of them.
     pub never_open: u64,
+    /// Whether the wallet has listed the identity's records. While `false`, others may be
+    /// missing, as in the empty list right after a restore. Then nothing here says that an
+    /// Allowance doesn't exist or has ended, and an entry is for display alone: accept, end or
+    /// judge none by it. The `receive` that finishes the listing ends it, and no event says so:
+    /// read the list again after each. A paused wallet lists nothing more, so there it stays as
+    /// it is.
+    pub complete: bool,
 }
 
 /// The Allowance as this wallet's records show it (Paykit spec 6, 8.3).
@@ -521,13 +528,15 @@ impl NativeWallet {
     /// notify any other own executor and return its message ID (Paykit spec 8.3, Paykit wire 4.16).
     pub async fn end_allowance(&self, record: Vec<u8>) -> Result<String, WalletError> {
         let record = fixed(record, "record")?;
-        self.with_wallet(move |app| Box::pin(async move { Ok(app.end_allowance(&record).await?) }))
-            .await
+        self.save_with_wallet(move |app| {
+            Box::pin(async move { Ok(app.end_allowance(&record).await?) })
+        })
+        .await
     }
 
     /// List pending and permanent Allowances that bind, including kept conflicts over
-    /// deleted records. An incomplete listing returns an error (Paykit spec 6, 8.3). A record
-    /// or pending proposal that can't be read or verified isn't in the entries; `left_out`
+    /// deleted records. A failed read returns an error for the whole list (Paykit spec 6, 8.3). A
+    /// record or pending proposal that can't be read or verified isn't in the entries; `left_out`
     /// counts those, from the same read.
     pub async fn allowances(&self) -> Result<AllowanceList, WalletError> {
         self.read_wallet(|app| {
@@ -536,6 +545,7 @@ impl NativeWallet {
                 Ok(AllowanceList {
                     left_out: crate::payee::count(allowances.left_out),
                     never_open: crate::payee::count(allowances.never_open),
+                    complete: allowances.complete,
                     entries: allowances.into_iter().map(Into::into).collect(),
                 })
             })

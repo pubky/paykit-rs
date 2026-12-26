@@ -85,8 +85,14 @@ impl PaidPeriods {
     /// Whether the Billing Period starting at `start`, in Unix seconds, is noted. It was paid
     /// then: no app pays it, and no payee app credits it again (Paykit spec 6.1).
     pub fn notes(&self, start: u64) -> bool {
+        self.range_of(start).is_some()
+    }
+
+    /// The range that notes the period starting at `start`.
+    fn range_of(&self, start: u64) -> Option<PaidRange> {
         let at = self.0.partition_point(|range| range.last < start);
-        self.0.get(at).is_some_and(|range| range.first <= start)
+        let range = self.0.get(at).copied();
+        range.filter(|range| range.first <= start)
     }
 
     /// The noted Billing Periods of `recurrence`, latest first, at most `most` of them. An end of
@@ -129,19 +135,16 @@ impl PaidPeriods {
     /// if that lies in a range.
     #[must_use = "the record of a period that isn't noted stays at the Dispatch"]
     pub fn add(&mut self, recurrence: &Recurrence, start: u64) -> bool {
-        let next = |start: u64| {
-            let period = recurrence.by_start_secs(start).ok().flatten()?;
-            Some(period.ends_at / 1000)
-        };
-        let Some(after) = next(start) else {
+        let Some(period) = recurrence.by_start_secs(start).ok().flatten() else {
             return false;
         };
         if self.notes(start) {
             return true;
         }
-        let find = |is: &dyn Fn(&PaidRange) -> bool| self.0.iter().find(|r| is(r)).copied();
-        let before = find(&|range| next(range.last) == Some(start));
-        let behind = find(&|range| range.first == after);
+        let earlier = period.index.checked_sub(1);
+        let earlier = earlier.and_then(|index| recurrence.rule().period(index).ok());
+        let before = earlier.and_then(|period| self.range_of(period.start_secs()));
+        let behind = self.range_of(period.ends_at / 1000);
         let grows = before.or(behind);
         if grows.is_none() && self.0.len() >= MAX_PAID_RANGES {
             return false;
@@ -158,6 +161,24 @@ impl PaidPeriods {
         let at = self.0.partition_point(|other| other.last < range.first);
         self.0.insert(at, range);
         true
+    }
+
+    /// Note the periods that `other`, another copy of the same record's notes, has too. For what an
+    /// app shows, not for a record it writes: it may take more than [`MAX_PAID_RANGES`].
+    pub fn take(&mut self, other: &Self) {
+        let mut ranges = std::mem::take(&mut self.0);
+        // A member its writer doesn't know belongs to the value it was read from.
+        ranges.extend(other.0.iter().map(|range| PaidRange {
+            origin: Origin::default(),
+            ..*range
+        }));
+        ranges.sort_by_key(|range| range.first);
+        for range in ranges {
+            match self.0.last_mut() {
+                Some(last) if range.first <= last.last => last.last = last.last.max(range.last),
+                _ => self.0.push(range),
+            }
+        }
     }
 
     /// The first and the last start of each run of noted periods, ascending.
@@ -214,6 +235,32 @@ mod tests {
 
     fn read_member(record: &Map<String, Value>) -> Result<PaidPeriods> {
         PaidPeriods::read(&Obj::new(record, ACTIVITY))
+    }
+
+    #[test]
+    fn test_paid_periods_take_notes_what_either_copy_notes() {
+        let noted = |ranges: &[(u64, u64)]| {
+            let ranges = ranges.iter().map(|(a, b)| json!({ "first": a, "last": b }));
+            read(Value::Array(ranges.collect())).unwrap()
+        };
+        for (one, other, both) in [
+            (vec![], vec![(2, 4)], vec![(2, 4)]),
+            (vec![(2, 4)], vec![(2, 4)], vec![(2, 4)]),
+            (vec![(5, 6)], vec![(1, 2)], vec![(1, 2), (5, 6)]),
+            (vec![(1, 3)], vec![(3, 5)], vec![(1, 5)]),
+            (vec![(1, 9)], vec![(2, 3), (5, 5)], vec![(1, 9)]),
+            (
+                vec![(1, 2), (6, 7)],
+                vec![(2, 6), (9, 9)],
+                vec![(1, 7), (9, 9)],
+            ),
+        ] {
+            for (first, second) in [(&one, &other), (&other, &one)] {
+                let mut now = noted(first);
+                now.take(&noted(second));
+                assert_eq!(ranges(&now), both);
+            }
+        }
     }
 
     #[test]
@@ -320,6 +367,25 @@ mod tests {
             assert_eq!(ranges(&noted), now);
             // As this version reads it again.
             assert_eq!(read(serde_json::to_value(&noted).unwrap()).unwrap(), noted);
+        }
+    }
+
+    #[test]
+    fn test_paid_periods_add_joins_ranges_that_end_between_two_periods() {
+        // An end that is no period's start changes nothing (Paykit wire 5.3).
+        let (recurrence, at) = monthly();
+        let own = |k: usize| json!({ "first": at[2 * k], "last": at[2 * k] });
+        let others: Vec<_> = (2..MAX_PAID_RANGES).map(own).collect();
+        for others in [&[][..], &others] {
+            let mut held = vec![
+                json!({ "first": at[0], "last": at[1] - 1 }),
+                json!({ "first": at[1] + 1, "last": at[2] }),
+            ];
+            held.extend_from_slice(others);
+            let mut noted = read(json!(held)).unwrap();
+            assert!(noted.add(&recurrence, at[1]));
+            assert_eq!(ranges(&noted)[0], (at[0], at[2]));
+            assert_eq!(noted.ranges().len(), 1 + others.len());
         }
     }
 

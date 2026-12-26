@@ -41,11 +41,9 @@ impl Paykit {
             _ => return Err(held().into()),
         };
         self.app
-            .shared_evidence()
+            .kept_record_op(&record.key)
             .await?
-            .ops
-            .into_iter()
-            .find_map(|op| Some((AppliedRecord::current(&self.app, target, &record, &op)?, op)))
+            .and_then(|op| Some((AppliedRecord::current(&self.app, target, &record, &op)?, op)))
             .ok_or_else(|| held().into())
     }
 
@@ -63,11 +61,8 @@ impl Paykit {
         if self.record_gone(&key).await? {
             return Ok(None);
         }
-        let evidence = self.app.shared_evidence().await?;
-        Ok(evidence
-            .ops
-            .iter()
-            .find_map(|op| AppliedRecord::current(&self.app, target, &held, op)))
+        let kept = self.app.kept_record_op(&key).await?;
+        Ok(kept.and_then(|op| AppliedRecord::current(&self.app, target, &held, &op)))
     }
 
     /// [`Self::current_executor_record`], with the position of the signed head the read was
@@ -85,7 +80,8 @@ impl Paykit {
             pubky_dispatch_client::app::FeedPosition,
         )>,
     > {
-        let held_before = self.app.shared_evidence().await?;
+        let key = self.app.record_key(target)?;
+        let held_before = self.app.kept_record_op(&key).await?;
         let (read, head) = self.app.read_record_fresh_with_head(target).await?;
         let record = match read {
             RecordRead::Fresh(record) => record,
@@ -99,14 +95,13 @@ impl Paykit {
             _ => return Err(held().into()),
         };
         let head = head.ok_or_else(held)?;
-        let matched = |ops: Vec<KeptOp>| {
-            ops.into_iter()
-                .find_map(|op| Some((AppliedRecord::current(&self.app, target, &record, &op)?, op)))
+        let matched = |op: Option<KeptOp>| {
+            op.and_then(|op| Some((AppliedRecord::current(&self.app, target, &record, &op)?, op)))
         };
-        if let Some((applied, op)) = matched(held_before.ops) {
+        if let Some((applied, op)) = matched(held_before) {
             return Ok(Some((applied, op, head)));
         }
-        let (applied, op) = matched(self.app.shared_evidence().await?.ops).ok_or_else(held)?;
+        let (applied, op) = matched(self.app.kept_record_op(&key).await?).ok_or_else(held)?;
         Ok(Some((applied, op, head)))
     }
 
@@ -574,21 +569,18 @@ impl Paykit {
                 return Ok(None);
             }
             let id = paykit_lib::AllowanceId::parse(&copy.allowance_id)?;
-            let writes = self.app.shared_evidence().await?.ops;
-            let held = |target: &RecordTarget, wanted: &dyn Fn(&AppliedRecord) -> bool| {
-                writes.iter().find_map(|write| {
-                    let applied = AppliedRecord::established(&self.app, target, write)?;
-                    wanted(&applied).then(|| (applied, write.clone()))
-                })
-            };
             let allowance = allowance_target(&copy.counterparty, &id);
-            let Some((grant, write)) = held(&allowance, &|write| hash(&write.value) == *value_hash)
+            let held = self.established_write(&allowance).await?;
+            let Some((grant, write)) =
+                held.filter(|(applied, _)| hash(&applied.value) == *value_hash)
             else {
                 return Ok(None);
             };
             if copy.resumed.is_some() {
                 let ledger = ledger_target(&copy.counterparty, &id);
-                let Some((_, ledger)) = held(&ledger, &|write| write.in_batch_of(&grant)) else {
+                let held = self.established_write(&ledger).await?;
+                let Some((_, ledger)) = held.filter(|(applied, _)| applied.in_batch_of(&grant))
+                else {
                     return Ok(None);
                 };
                 copy.later = Some(ledger);
@@ -596,6 +588,19 @@ impl Paykit {
             copy.grant = GrantEvidence::Verified { write };
         }
         Ok(copy.lost(&self.app).then_some(copy))
+    }
+
+    /// The write this app holds at `target`, where it is evidence of an established grant
+    /// ([`AppliedRecord::established`]).
+    async fn established_write(
+        &self,
+        target: &RecordTarget,
+    ) -> Result<Option<(AppliedRecord, KeptOp)>> {
+        let kept = self
+            .app
+            .kept_record_op(&self.app.record_key(target)?)
+            .await?;
+        Ok(kept.and_then(|op| Some((AppliedRecord::established(&self.app, target, &op)?, op))))
     }
 
     /// `checkpoint` with its grant read back, and verified again with its ledger.

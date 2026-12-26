@@ -55,7 +55,7 @@ use paykit_lib::collections::Collection;
 use paykit_lib::records::ActivityRecord;
 use pubky_dispatch_client::app::Protocol as _;
 use pubky_dispatch_client::app::{
-    AppError, Collection as DispatchCollection, HeldCursor, PolicyFamily, RecordContent,
+    AppError, Collection as DispatchCollection, HeldCursor, Initiator, PolicyFamily, RecordContent,
     Refusal as ClientRefusal, ReplyGrantOnRelease, Unopened,
 };
 use pubky_dispatch_core::enc::serde_b64;
@@ -1329,11 +1329,11 @@ impl Paykit {
         self.local_commit(tx).await
     }
 
-    /// The hash of the certificate the client's first listing is made under, `None` when it
-    /// owes none, or once a read of this load got a feed page: it lists before that page, so
-    /// later reads don't ask the store.
+    /// The hash of the certificate the client's first listing is made under, at the load or
+    /// after a provider loss, `None` when it owes none. Once a read got a feed page and left none
+    /// owed, later reads don't ask the store.
     pub(crate) async fn first_listing_owed(&self) -> Result<Option<[u8; 32]>> {
-        let owed = !self.feed_reads().page_read && self.app.listing_owed().await?;
+        let owed = !self.feed_reads().listed && self.app.listing_owed().await?;
         Ok(owed.then(|| self.app.cert().hash()))
     }
 
@@ -1399,9 +1399,10 @@ impl Paykit {
         Ok((failed, self.listing().await?))
     }
 
-    /// For a call that only reads: refused as not now while the records aren't listed since
-    /// a restore, or under the certificate held now, rather than showing a copy that may
-    /// lack them as the records.
+    /// For a call that decides something, or answers for one record: refused as not now while
+    /// the records aren't listed since a restore, or under the certificate held now, rather than
+    /// taking a copy that may lack them as the records. The lists answer from what the app has
+    /// and say so ([`Paykit::all_listed`]).
     ///
     /// A paused app lists nothing more. It shows what it held when a `missed` item alone
     /// leaves its records unlisted, as the read that pauses it can leave behind: it held them
@@ -1419,6 +1420,16 @@ impl Paykit {
             Some(_) => Err(self.wait_unless_paused(unlisted())),
             None => Ok(()),
         }
+    }
+
+    /// Whether the lists have every record ([`crate::ActivityList::complete`]): not while
+    /// [`Paykit::refuse_while_unlisted`] refuses, and not in an app that paused after a `missed`
+    /// item either. That one still answers for each record it holds, and may lack the item's. Nor
+    /// while the client owes a listing of its own, as after a provider loss: until then the app
+    /// lacks what the user's other apps brought to the new service. While a certificate's scope
+    /// keys are awaited, its records aren't listed.
+    pub(crate) async fn all_listed(&self) -> Result<bool> {
+        Ok(self.unlisted().await?.is_none() && !self.app.listing_owed().await?)
     }
 
     /// Whether a reconcile still owes the payer pass since a restore: the restore sets the
@@ -1639,9 +1650,12 @@ impl Paykit {
                         )
                         .await?;
                     }
-                    match self.app.queue_stored(stored.plaintext()).await {
+                    let (plaintext, grant) = (stored.plaintext(), ReplyGrantOnRelease::IfOwed);
+                    match self.app.queue_stored(plaintext, grant).await {
                         Ok(msg_id) => {
-                            if let Err(error) = self.send_message(&msg_id).await {
+                            if let Err(error) =
+                                self.send_message(&msg_id, Initiator::Automatic).await
+                            {
                                 crate::pay::unless_stop(error)?;
                             }
                         }
@@ -1862,14 +1876,10 @@ impl Paykit {
         stored: &paykit_lib::records::StoredMessage,
         reply_grant: ReplyGrantOnRelease,
     ) -> Result<()> {
-        match self.app.queue_stored(stored.plaintext()).await {
+        let queued = (self.app).queue_stored(stored.plaintext(), reply_grant);
+        match queued.await {
             Ok(msg_id) => {
-                if reply_grant == ReplyGrantOnRelease::Withheld {
-                    self.app
-                        .release_message(crate::protocol::BACKUP_NAME, &msg_id, reply_grant)
-                        .await?;
-                }
-                if let Err(error) = self.send_message(&msg_id).await {
+                if let Err(error) = self.send_message(&msg_id, Initiator::Automatic).await {
                     crate::pay::unless_stop(error)?;
                 }
                 Ok(())
@@ -1992,7 +2002,7 @@ impl Paykit {
             return Ok(());
         }
         let mut counterparties = std::collections::BTreeSet::new();
-        for view in self.requests().await? {
+        for view in self.held_requests().await? {
             let open = !matches!(
                 view.status,
                 RequestStatus::Paid

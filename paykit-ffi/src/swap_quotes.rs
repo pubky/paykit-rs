@@ -302,8 +302,8 @@ fn unread(identity: &PeerIdentity) -> bool {
 }
 
 /// Why the client gives no copy of a provider's `identity.json`. It names both reasons `NotNow`
-/// and tells them apart in its text alone: one seen equivocating stays refused (Dispatch spec
-/// 4.3), and one that couldn't be read may be read later.
+/// and tells them apart in its text alone: one seen equivocating is refused until it publishes a
+/// newer version (Dispatch spec 11), and one that couldn't be read may be read later.
 fn identity_refused(error: AppError) -> WalletError {
     match &error {
         AppError::Refused(AppRefusal::NotNow(reason)) if reason.contains("equivocated") => {
@@ -517,14 +517,14 @@ impl NativeWallet {
         let mut read = HashMap::new();
         for listed in &identity.doc.body().apps {
             let path = app_record_path(&listed.app_id);
-            read.insert(listed.app_id, homeserver.get(provider, path).await);
+            read.insert(listed.app_id, homeserver.get(provider, path, None).await);
         }
         let identity = self.end_lookup(identity, dispatch).await?;
         // The Dispatch's copy may be newer, and list another app.
         for listed in &identity.doc.body().apps {
             if let Entry::Vacant(entry) = read.entry(listed.app_id) {
                 let path = app_record_path(&listed.app_id);
-                entry.insert(homeserver.get(provider, path).await);
+                entry.insert(homeserver.get(provider, path, None).await);
             }
         }
         let now = clock.now_ms();
@@ -718,9 +718,10 @@ impl NativeWallet {
     /// its Dispatch are read, as for any public app record (Dispatch spec 4.3).
     ///
     /// `RetryLater` (`swap_quote_unanswered`) when it found no offer and a record, or a current
-    /// `identity.json`, couldn't be read. `Permanent` (`swap_provider_equivocated`) for a provider
-    /// seen signing two versions of one `identity.json`. `Closed` once the wallet is shut down,
-    /// also while it waits for the provider's servers.
+    /// `identity.json`, couldn't be read, and `RetryLater` (`swap_provider_equivocated`) for a
+    /// provider seen signing two bodies of one version of its `identity.json`, until it publishes
+    /// a newer one. `Closed` once the wallet is shut down, also while it waits for the provider's
+    /// servers.
     pub async fn swap_offers(self: Arc<Self>, provider: String) -> Result<SwapOffers, WalletError> {
         crate::runtime::run_while_waited(move || async move {
             let offers = async {
@@ -759,8 +760,8 @@ impl NativeWallet {
     /// [`NativeWallet::shutdown`], with [`WalletError::Closed`].
     ///
     /// Refused as invalid input for a request that isn't a swap edge or has no amount; with
-    /// `swap_provider_equivocated` for a provider seen signing two versions of one
-    /// `identity.json`; with `swap_not_offered`
+    /// `RetryLater` (`swap_provider_equivocated`) for a provider seen signing two bodies of one
+    /// version of its `identity.json`, until it publishes a newer one; with `swap_not_offered`
     /// when no app of the provider offers it over HTTPS; with `RetryLater`
     /// (`swap_quote_unanswered`) when the provider couldn't be reached or gave no answer; with
     /// `NeedsUser` (`identity_unconfirmed`), before anything is sent, when its Dispatch didn't

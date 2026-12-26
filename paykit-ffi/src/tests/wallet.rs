@@ -29,8 +29,13 @@ mod notice;
 pub(super) struct Home(pub(super) Arc<pubky_dispatch_client::testing::TestHomeserver>);
 #[async_trait::async_trait]
 impl WalletHomeserver for Home {
-    async fn get(&self, id: Vec<u8>, p: String) -> Result<Option<Vec<u8>>, HomeserverError> {
-        HomeserverReader::get(self.0.as_ref(), id.try_into().unwrap(), p)
+    async fn get(
+        &self,
+        id: Vec<u8>,
+        p: String,
+        limit_ms: u64,
+    ) -> Result<Option<Vec<u8>>, HomeserverError> {
+        HomeserverReader::get(self.0.as_ref(), id.try_into().unwrap(), p, Some(limit_ms))
             .await
             .map_err(|_| HomeserverError::Unavailable)
     }
@@ -625,7 +630,7 @@ async fn payment(
         .as_ref()
         .is_some_and(|r| r.message_id == receipt));
     let receipts = restored.request_receipts(request.into()).await?;
-    assert!(receipts.iter().any(|r| r.message_id == receipt
+    assert!(receipts.entries.iter().any(|r| r.message_id == receipt
         && &r.attempt_id == attempt
         && r.payment_reference.as_deref() == Some("checkout-7")));
     assert!(restored.reconcile_allowance(vec![0; 32]).await?.is_none());

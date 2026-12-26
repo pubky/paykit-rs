@@ -189,7 +189,7 @@ class ReceiptReader: WalletHomeserver, PaymentMethod, @unchecked Sendable {
     private let lock = NSLock()
     private var transfers = 0
     var transferCount: Int { lock.withLock { transfers } }
-    func get(identity: Data, path: String) async throws -> Data? { nil }
+    func get(identity: Data, path: String, limitMs: UInt64) async throws -> Data? { nil }
     func put(identity: Data, path: String, bytes: Data) async throws { preconditionFailure("unexpected public write") }
     func delete(identity: Data, path: String) async throws { preconditionFailure("unexpected public delete") }
     func list(identity: Data, folder: String) async throws -> [String] { [] }
@@ -242,11 +242,13 @@ private func resumeRefusal(_ issuer: String, left: Bool, request: RequestId) asy
     let host = try WalletHost(store: store, homeserver: method, method: method, declaration: testDeclaration, endpoints: testEndpoints)
     let wallet = try await host.load(appId: Data(base64Encoded: values[0])!)
     if !left {
+        let unlisted = try await wallet.requestReceipts(id: request)
+        precondition(!unlisted.complete)
         do {
-            _ = try await wallet.requestReceipts(id: request)
-            preconditionFailure("read receipts before the restored records were listed")
+            _ = try await wallet.request(id: request)
+            preconditionFailure("read the request before the restored records were listed")
         } catch let WalletError.RetryLater(failure) {
-            guard failure.code() == "records_not_listed", case .notNow? = failure.refusal()?.kind() else { preconditionFailure("unexpected receipt refusal") }
+            guard failure.code() == "records_not_listed", case .notNow? = failure.refusal()?.kind() else { preconditionFailure("unexpected request refusal") }
         }
     }
     do {
@@ -282,7 +284,7 @@ private func recoverReceipt(_ issuer: String) async throws -> RequestId {
         _ = try await reopened.backup()
         preconditionFailure("backed up without the Dispatch")
     } catch let WalletError.RetryLater(failure) { precondition(failure.code() == "transport") }
-    let receipts = try await reopened.requestReceipts(id: id)
+    let receipts = try await reopened.requestReceipts(id: id).entries
     let journal = try await reopened.payments()
     precondition(journal.count == 1 && journal[0].receipt?.messageId == receipts.first?.messageId)
     let entry = journal[0]

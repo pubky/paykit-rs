@@ -216,8 +216,9 @@ impl NativeWallet {
     ///
     /// If the wallet paused before it first listed its shared records, or before it listed
     /// them again after a restore or a change of certificate, it may lack some records.
-    /// It then also refuses `requests`, `request`, `recurring_requests`, `recurring_request`,
-    /// `allowances`, `allowance`, `request_receipts` and `payee_activity` with `paused`.
+    /// The lists `requests`, `recurring_requests`, `payee_activity`, `receipts`,
+    /// `request_receipts` and `allowances` then stay incomplete (`complete`), and `request`,
+    /// `recurring_request` and `allowance` are refused with `paused` too.
     ///
     /// Only the user ends it, by going on with this phone: the host then calls
     /// `WalletHost::restore` with this app's ID and its newest backup, on the same store. The

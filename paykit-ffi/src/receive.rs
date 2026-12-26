@@ -220,7 +220,9 @@ impl NativeWallet {
     ///
     /// Once the wallet's Dispatch gave a call or a [`NativeWallet::feed_wait`] no answer, it
     /// first asks whether the Dispatch answers again, which holds up no other call. While it
-    /// doesn't, this fails as a receive without an answer does.
+    /// doesn't, this fails as a receive without an answer does. If the account was started again
+    /// at another Dispatch, one of the next receives goes on there: call it again after a failed
+    /// one, at the pauses of [`NativeWallet::failed_read_pause_ms`].
     pub async fn receive(&self) -> Result<WalletReceiveReport, WalletError> {
         if self.transport.unanswered.borrow().is_some() {
             self.dispatch_answers().await?;
@@ -349,7 +351,7 @@ impl NativeWallet {
                 let (Woken::ReadNow, Some(error)) = (woken, unanswered) else {
                     return Ok(());
                 };
-                let published = files.get(identity, IDENTITY_PATH.into()).await;
+                let published = files.get(identity, IDENTITY_PATH.into(), None).await;
                 let newest = published.ok().flatten().and_then(|file| {
                     let signed = parse_json(&file).ok()?;
                     IdentityDoc::verify(&signed, &identity).ok()

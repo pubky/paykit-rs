@@ -18,6 +18,19 @@ pub struct OneTimeRequestList {
     /// count doesn't tell what such a record holds, so `requests` and `recurring_requests`
     /// give the same one.
     pub left_out: u64,
+    /// How many payments whose records moved to the user's Homeserver this device hasn't loaded
+    /// from there yet, as after a restore (Paykit spec 6.1). `update_history` loads them, and the
+    /// entries show them from then on. It is for display only: nothing waits for it, and it may
+    /// never be zero again, as with a file that can't be read. `requests` and
+    /// `recurring_requests` give the same count.
+    pub not_loaded: u64,
+    /// Whether the wallet has listed the identity's records. While `false`, as right after a
+    /// restore or a provider loss, once its approval reads more than before, or after a feed item
+    /// that it missed, the entries are what the device has: others may be missing, and one may be
+    /// behind. Then nothing here says that something wasn't paid or doesn't exist. The `receive`
+    /// that finishes the listing ends it, and no event says so: read the list again after each. A
+    /// paused wallet lists nothing more, so there it stays as it is.
+    pub complete: bool,
 }
 
 /// A request the payer holds.
@@ -84,6 +97,12 @@ pub struct OneTimeRequest {
     /// the proof its record holds names it (Paykit wire 4.10), so it is known after a restore
     /// too. Absent while the record holds no proof, and for a payment by hand.
     pub allowance: Option<Vec<u8>>,
+    /// The proof the payment method gave of the payment, encoded as a JSON object, as the proof
+    /// its record holds has it (Paykit wire 4.10): the same in every own wallet, after a restore
+    /// and once the record moved to the user's Homeserver. Only the method can read it, and it
+    /// stays out of logs. Absent while the record holds no proof, also where the user said that
+    /// the payment was made, and where `receipt` is for another payment than the proof held.
+    pub proof_json: Option<Vec<u8>>,
 }
 /// What the payer sees for a request (Paykit spec 8.5).
 #[derive(uniffi::Enum)]
@@ -477,6 +496,7 @@ impl OneTimeRequest {
             divergent: request.divergent,
             receipt: request.receipt.map(TryInto::try_into).transpose()?,
             allowance: request.allowance.map(Vec::from),
+            proof_json: request.proof.map(crate::opaque::proof),
         })
     }
 }
@@ -499,12 +519,19 @@ impl NativeWallet {
             Box::pin(async move {
                 let requests = app.requests().await?;
                 let left_out = crate::payee::count(requests.left_out);
+                let not_loaded = crate::payee::count(requests.not_loaded);
+                let complete = requests.complete;
                 let entries = requests
                     .into_iter()
                     .filter(|r| !r.recurring)
                     .map(OneTimeRequest::from_view)
                     .collect::<Result<_, WalletError>>()?;
-                Ok(OneTimeRequestList { entries, left_out })
+                Ok(OneTimeRequestList {
+                    entries,
+                    left_out,
+                    not_loaded,
+                    complete,
+                })
             })
         })
         .await

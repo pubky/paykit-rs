@@ -52,7 +52,7 @@ use paykit_lib::records::{
 };
 use paykit_lib::{AllowanceId, Body, PaymentAmount};
 use pubky_dispatch_client::app::{
-    Delivery, LocalWrite, OpBatch, ReceiveContext, RecordContent, RecordTarget,
+    Delivery, Initiator, LocalWrite, OpBatch, ReceiveContext, RecordContent, RecordTarget,
     ReplyGrantOnRelease, SignedMessage,
 };
 use pubky_dispatch_core::enc::serde_b64;
@@ -60,7 +60,6 @@ use pubky_dispatch_core::http::ErrorCode;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{PaykitError, Refusal, Result};
-use crate::executor::HeldWrites;
 use crate::heap::on_heap;
 use crate::hold::{Listing, RecordSide};
 use crate::paykit::Paykit;
@@ -146,6 +145,11 @@ pub struct AllowanceList {
     /// later read, or once the user confirms its divergent record. This app pays nothing under
     /// any of them.
     pub never_open: usize,
+    /// Whether this app has listed the identity's records ([`crate::ActivityList::complete`]).
+    /// While `false`, others may be missing: right after a restore the list is empty, as no backup
+    /// holds an Allowance's record. Then nothing here says that an Allowance doesn't exist or has
+    /// ended.
+    pub complete: bool,
 }
 
 impl std::ops::Deref for AllowanceList {
@@ -2509,7 +2513,7 @@ impl Paykit {
                     };
                     Box::pin(self.keep_original_create(&record_key, proof)).await?;
                 }
-                Box::pin(self.delivered(&msg_id)).await
+                Box::pin(self.delivered(&msg_id, Initiator::User)).await
             }
             Err(error) => match error.kept_batch() {
                 Some(batch_id) => MessageDelivery::Kept { batch_id },
@@ -2591,7 +2595,7 @@ impl Paykit {
                 && !queued.resend
                 && withdrawn.get(&queued.msg_id) == Some(&queued.hash)
             {
-                Box::pin(self.delivered(&queued.msg_id)).await;
+                Box::pin(self.delivered(&queued.msg_id, Initiator::Automatic)).await;
             }
         }
         Ok(())
@@ -2789,8 +2793,10 @@ impl Paykit {
             if kind != Kind::AllowanceAcceptance {
                 on_heap(|| self.take_back_execution_approval(record)).await?;
             }
-            let resumed =
-                on_heap(|| self.resume_pending_answer(record, kind, execution.as_ref())).await?;
+            let resumed = on_heap(|| {
+                self.resume_pending_answer(record, kind, execution.as_ref(), Initiator::User)
+            })
+            .await?;
             if let Some(msg_id) = resumed {
                 return Ok(msg_id);
             }
@@ -2806,10 +2812,10 @@ impl Paykit {
                 }
             }
             let ended = on_heap(|| self.record_users_end(record)).await?;
-            on_heap(|| self.delivered(&ended.msg_id)).await;
+            on_heap(|| self.delivered(&ended.msg_id, Initiator::User)).await;
             // A notice not delivered now goes with the next flush.
             for notice in ended.notices {
-                let _ = on_heap(|| self.send_message(&notice)).await;
+                let _ = on_heap(|| self.send_message(&notice, Initiator::Automatic)).await;
             }
             return Ok(ended.msg_id);
         }
@@ -3156,26 +3162,27 @@ impl Paykit {
     /// verified as current; [`AllowanceList::left_out`] counts both. A record held as deleted
     /// over which this app keeps a conflicting proposal shows as conflicted, from that
     /// proposal, with no record behind the view, so the host can show it (Paykit spec 8.3,
-    /// "Ending").
+    /// "Ending"). While [`AllowanceList::complete`] is `false`, others may be missing: right after
+    /// a restore the list is empty, as no backup holds an Allowance's record. An entry is then for
+    /// display alone, and may have ended or changed since: accept, end or judge none by it.
+    /// [`Paykit::allowance`], and every call that accepts one or pays under one, refuses until
+    /// the records are listed.
     ///
     /// # Errors
     ///
-    /// [`Refusal::NotNow`] while the records aren't listed since a restore, a `missed` item
-    /// or another certificate, or while one of them waits for its scope key; as
-    /// [`Paykit::requests`] in a paused app; a store failure, also one reading a single
-    /// record.
+    /// [`Refusal::NotNow`] while one of the records listed waits for its scope key, or the
+    /// client's `Paused` in a paused app; a store failure, also one reading a single record.
     pub async fn allowances(&self) -> Result<AllowanceList> {
         let mut views = Box::pin(self.allowances_inner()).await?;
-        let mut writes = None;
         for view in &mut views.entries {
             view.resume_needed = Box::pin(self.resume_needed(view)).await?;
-            view.totals = Box::pin(self.allowance_totals(view, &mut writes)).await?;
+            view.totals = Box::pin(self.allowance_totals(view)).await?;
         }
         Ok(views)
     }
 
     async fn allowances_inner(&self) -> Result<AllowanceList> {
-        Box::pin(self.refuse_while_unlisted()).await?;
+        let complete = Box::pin(self.all_listed()).await?;
         let stops = AllowanceStops {
             ends: Box::pin(self.local_by_record(key::ALLOWANCE_ENDS)).await?,
             users_ends: Box::pin(self.local_by_record(key::USERS_ENDS)).await?,
@@ -3185,9 +3192,9 @@ impl Paykit {
         let mut out = Vec::new();
         let (mut left_out, mut never_open) = (0, 0);
         for held in Box::pin(self.app.records_of(Collection::Allowances.name())).await? {
-            // A record waiting for its scope key would be left out: the list would be
-            // partial, so it is refused for now instead.
-            if waits_for_key(&held) {
+            // A record waiting for its scope key would be left out: a list that says it is
+            // complete is refused for now instead.
+            if complete && waits_for_key(&held) {
                 return Err(self.wait_unless_paused(crate::hold::value_awaits_key()));
             }
             if let Some(record) = Box::pin(self.held_allowance(&held.key)).await? {
@@ -3204,7 +3211,7 @@ impl Paykit {
             }
         }
         let pending = Box::pin(self.pending_views(None, stops)).await?;
-        if pending.awaits_key {
+        if complete && pending.awaits_key {
             return Err(self.wait_unless_paused(crate::hold::value_awaits_key()));
         }
         out.extend(pending.views);
@@ -3212,6 +3219,7 @@ impl Paykit {
             entries: out,
             left_out: left_out + pending.left_out,
             never_open: never_open + pending.never_open,
+            complete,
         })
     }
 
@@ -3227,28 +3235,19 @@ impl Paykit {
     pub async fn allowance(&self, record: &[u8; 32]) -> Result<AllowanceView> {
         let mut view = Box::pin(self.allowance_inner(record)).await?;
         view.resume_needed = Box::pin(self.resume_needed(&view)).await?;
-        view.totals = Box::pin(self.allowance_totals(&view, &mut None)).await?;
+        view.totals = Box::pin(self.allowance_totals(&view)).await?;
         Ok(view)
     }
 
     /// The amounts of the ledger of `view`'s Allowance ([`AllowanceView::totals`]), where this
-    /// app's copy of it may be believed ([`Paykit::believed_copy`]). `writes` keeps the writes
-    /// this app holds from one view of a list to the next.
-    async fn allowance_totals(
-        &self,
-        view: &AllowanceView,
-        writes: &mut Option<HeldWrites>,
-    ) -> Result<Option<AllowanceTotals>> {
+    /// app's copy of it may be believed ([`Paykit::believed_copy`]).
+    async fn allowance_totals(&self, view: &AllowanceView) -> Result<Option<AllowanceTotals>> {
         let (Some(AllowanceRole::Allower), Some(terms), Some(_)) =
             (view.role, &view.terms, view.acceptance_created_at_ms)
         else {
             return Ok(None);
         };
-        let writes = match writes {
-            Some(writes) => writes,
-            None => writes.insert(HeldWrites::of(self.app.shared_evidence().await?.ops)),
-        };
-        let ledger = self.believed_copy(&view.counterparty, &view.allowance_id, writes);
+        let ledger = self.believed_copy(&view.counterparty, &view.allowance_id);
         let amount = |value| PaymentAmount {
             value,
             asset: terms.asset.clone(),
@@ -4109,7 +4108,7 @@ impl Paykit {
         // The write went through with the messages queued in its batch: one not delivered
         // now goes with the next flush, and the write's outcome doesn't wait for it.
         for msg_id in sent {
-            let _ = Box::pin(self.send_message(&msg_id)).await;
+            let _ = Box::pin(self.send_message(&msg_id, Initiator::Automatic)).await;
         }
         Ok(())
     }
@@ -5351,7 +5350,7 @@ mod consent_state_tests {
         };
         state::restored(
             key.as_bytes(),
-            &serde_json::to_vec(&json!({"v": 10, "d": data})).unwrap(),
+            &serde_json::to_vec(&json!({"v": 11, "d": data})).unwrap(),
             &state::Binder::with_keys(party.id(), &party.cert, &keys),
         )
     }
