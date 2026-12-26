@@ -515,6 +515,57 @@ async fn test_paid_periods_stored_message_of_a_noted_one_reads_the_note_first() 
     }
 }
 
+/// Another own app noted January and moved its record while the wallet was off, for so long that
+/// the Dispatch has forgotten the delete. The wallet comes to January's details before the note,
+/// at their first read or as a message it stored: it opens no record on the request it holds from
+/// before, and January is neither due nor paid.
+#[tokio::test]
+async fn test_paid_periods_details_open_no_record_of_one_noted_since() {
+    for stored in [false, true] {
+        let mut s = ahead(Side::Payer).await;
+        let (w, request, to) = (Arc::clone(&s.w), s.request, [s.app.app_id()]);
+        // One of a request nobody knows, from which the wallet knows the shop.
+        inject_details(&w, &to, [7; 32], january());
+        s.app.receive(None).await.unwrap();
+        inject_details(&w, &to, request.request_hash, january());
+        if stored {
+            // Its first write, and the one tried again at the end of the same read.
+            refuse_writes(&w.alice, 2);
+            s.app.receive(None).await.unwrap();
+            assert_eq!(kept(&s.app, "se/").await.len(), 1);
+            // For the next read to end at.
+            inject_details(&w, &to, [7; 32], january());
+        }
+        moves(&w, &mut s.mover, Side::Payer, &request, january(), true).await;
+        let target = Side::Payer.target(&period_natural(&request, january()));
+        let record = s.app.app().record_key(&target).unwrap();
+        let writes = w.record_writes(&w.alice, &record);
+        w.alice.dispatch().drop_record(&record).unwrap();
+        let calls = WaitingCalls::default();
+        let call = calls.add();
+        Box::pin(s.app.receive_until_called(&calls)).await.unwrap();
+        assert_eq!(w.record_writes(&w.alice, &record), writes, "{stored}");
+        // Until it reads the note, it shows nothing of January and pays nothing.
+        let shown = as_listed(&s.app, &request).await;
+        assert!(shown.periods.is_empty(), "{stored}: {shown:?}");
+        let paid = by_user(&mut s.app, &request, january(), PayOptions::default()).await;
+        assert!(paid.is_err(), "{stored}: {paid:?}");
+        drop(call);
+        for _ in 0..2 {
+            s.app.receive(None).await.unwrap();
+        }
+        assert_eq!(w.record_writes(&w.alice, &record), writes, "{stored}");
+        assert!(kept(&s.app, "se/").await.is_empty(), "{stored}");
+        let shown = as_listed(&s.app, &request).await;
+        assert!(is_noted(&shown.periods, january()), "{stored}: {shown:?}");
+        let paid = by_user(&mut s.app, &request, january(), PayOptions::default()).await;
+        assert!(already_paid(&paid), "{stored}: {paid:?}");
+        let paid = by_policy(&mut s.app, &request, january()).await;
+        assert!(already_paid(&paid), "{stored}: {paid:?}");
+        assert_eq!(executions(&w), 0);
+    }
+}
+
 /// Without a note, a proof of a period whose delete the app read waits for its user, however
 /// often the app reads the request's record again.
 #[tokio::test]

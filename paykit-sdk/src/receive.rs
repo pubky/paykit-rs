@@ -1866,6 +1866,12 @@ fn period_details_effect(
     // request that arrives").
     let manual_only = period.is_none()
         && step_opens_by_hand(cx, held.as_ref(), stored, seq, record.request.as_ref())?;
+    // Opened only over the request's record judged here: one written since may note the period
+    // (Paykit spec 6.1, "Not here").
+    let mut conditions = Vec::new();
+    if period.is_none() {
+        conditions.push(cx.record_condition(&record_key)?);
+    }
     // The period record is of the request record's side, whose hold was judged above, and
     // `place_with` holds the entry while its value waits for its key.
     place_with(
@@ -1877,7 +1883,7 @@ fn period_details_effect(
         position,
         recovery_from,
         manual_only,
-        Vec::new(),
+        conditions,
     )
 }
 

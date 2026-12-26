@@ -2887,10 +2887,12 @@ impl Paykit {
             Role::PeriodDetails => self.opens_by_hand(target, &stored).await?,
             _ => false,
         };
-        // A proof opens a Billing Period's record only over the request's record it was judged by:
-        // one written since may note the period (Paykit spec 6.1, "Not here").
+        // A proof or period details open a Billing Period's record only over the request's record
+        // they were judged by: one written since may note the period (Paykit spec 6.1, "Not here").
         let conditions = match (role, stored.message().refs.first()) {
-            (Role::Proof, Some(request)) if self.held_activity(target).await?.is_none() => {
+            (Role::Proof | Role::PeriodDetails, Some(request))
+                if self.held_activity(target).await?.is_none() =>
+            {
                 let parent =
                     crate::receive::kept_request_target(&self.identity(), &stored, request);
                 match parent == *target {
