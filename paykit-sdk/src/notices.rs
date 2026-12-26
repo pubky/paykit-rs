@@ -130,8 +130,10 @@ pub enum NoticeKind {
     /// payer. The record keeps the proof it holds, the only one it can be credited by, and the
     /// second one isn't stored. It says only that the payer sent both: the app doesn't check
     /// the second proof, so the payee's payment method shows whether that money arrived. While
-    /// the record isn't credited, the second payment may be the one that was right. Raised once
-    /// per record; an acknowledged one stays acknowledged.
+    /// the record isn't credited, the second payment may be the one that was right. A Billing
+    /// Period the request's record notes as paid may have no record left here: `record` is then
+    /// its key, as the list of its request's periods shows it (Paykit spec 6.1, "A late message
+    /// or payment"). Raised once per record; an acknowledged one stays acknowledged.
     DuplicatePaymentProof,
     /// A bounded recovery family discarded a window before a request covering it was
     /// delivered. Recovery of those messages is no longer tracked (Paykit spec 9).

@@ -3254,11 +3254,17 @@ pub(crate) mod key {
         id: &str,
         imported: bool,
     ) -> String {
-        let prefix = if imported { "ir/" } else { RECEIPT_BATCHES };
+        let prefix = if imported {
+            IMPORTED_RECEIPT_BATCHES
+        } else {
+            RECEIPT_BATCHES
+        };
         format!("{prefix}{}/{}/{id}", b64(record), b64(hash))
     }
     /// The prefix of the markers of receipt batches this app sent itself.
     pub(crate) const RECEIPT_BATCHES: &str = "ri/";
+    /// The prefix of those a restore brought.
+    pub(crate) const IMPORTED_RECEIPT_BATCHES: &str = "ir/";
     pub(crate) fn retained_receipt(hash: &[u8; 32]) -> String {
         format!("{RETAINED_RECEIPTS}{}", b64(hash))
     }
@@ -4541,7 +4547,7 @@ impl StateKey {
                             record: b64_32(record)?,
                             hash: b64_32(hash)?,
                             msg_id: msg_id(id)?,
-                            imported: text.starts_with("ir/"),
+                            imported: text.starts_with(key::IMPORTED_RECEIPT_BATCHES),
                         }
                     }
                     "j" | "jf" | "off" | "po" => {

@@ -12,6 +12,7 @@ mod contacts;
 mod executor;
 mod extensions;
 mod first_setup;
+mod history;
 mod host_calls;
 mod late_answer;
 mod leave;

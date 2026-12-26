@@ -810,6 +810,12 @@ pub struct Paykit {
     pub(crate) protocol: Arc<PaykitProtocol>,
     pub(crate) rail: Arc<dyn Rail>,
     pub(crate) clock: Arc<dyn Clock>,
+    /// What the history files hold of the records looked up since the app was opened, by record
+    /// key ([`crate::HistoryWork`]). In memory only.
+    pub(crate) filed: BTreeMap<[u8; 32], crate::history::Filed>,
+    /// What the history record, read again, says of the records that the call under way asked
+    /// about ([`Paykit::read_history_again`]). In memory only.
+    pub(crate) told: crate::history::Told,
     /// The host's timer, which bounds the wait for a payee's Dispatch (Dispatch spec 4.3).
     pub(crate) timer: Arc<dyn Timer>,
     /// The payees' look-ups (`crate::payees`).
@@ -851,6 +857,8 @@ pub struct Paykit {
     /// the start of that receive's read (`Paykit::read_before_effects`), so it marks only the
     /// edit's own reads, however they end.
     pub(crate) read_for_record_edit: bool,
+    /// See [`Paykit::kept_to_send`].
+    pub(crate) kept_to_send: bool,
     /// Whether every read kept in `first_read_summary` was made by
     /// `Paykit::read_before_record_edit`: those receives decided the held messages already,
     /// so a flush makes no extra receive for them ([`Paykit::flush`]).
@@ -995,6 +1003,8 @@ impl Paykit {
         let method_answers = protocol.answers.clone();
         let paykit = Self {
             clock: app.clock(),
+            filed: BTreeMap::new(),
+            told: Default::default(),
             app,
             protocol,
             rail,
@@ -1010,6 +1020,7 @@ impl Paykit {
             own_record_read_owed: false,
             complete_history_answer: None,
             read_for_record_edit: false,
+            kept_to_send: false,
             kept_reads_for_record_edit_only: false,
             own_record_unknown: false,
             held_change_untold: true,

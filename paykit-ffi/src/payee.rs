@@ -426,8 +426,15 @@ pub struct PeriodView {
     pub details: Vec<PeriodDetailsView>,
     /// Whether the record holds a proof of the period's payment, credited or not (Paykit wire
     /// 4.10). The payer's also where the wallet keeps that the period was paid, as a one-time
-    /// request's `Paid` (Paykit spec 7.1).
+    /// request's `Paid` (Paykit spec 7.1). On both sides also where the request's record notes
+    /// that it was paid (Paykit spec 6.1, "Paid periods").
     pub paid: bool,
+    /// The period is shown paid, on the payee's side credited, by the note in its request's
+    /// record alone: its own record moved to the user's Homeserver, and what that held can't be
+    /// read now (Paykit spec 6.1, "Paid periods"). What `details`, `receipt` and `allowance` lack
+    /// then says nothing: show the period as paid and its details as not readable now, never a
+    /// receipt as still to come. There is nothing to do for it.
+    pub record_unread: bool,
     /// The payer's: the period isn't shown paid, but a payment of it may have been made or may
     /// still be: one is being made, by this wallet or another own one, or its outcome isn't
     /// known (Paykit spec 7.2, 7.3). Show it as a status, also on a cancelled subscription,
@@ -439,7 +446,8 @@ pub struct PeriodView {
     /// 7.2). Show it as a payment in progress. `may_be_paid` is set then too. Never set on the
     /// payee's side.
     pub being_paid_here: bool,
-    /// Whether the payee issued a receipt for this period (Paykit wire 4.11).
+    /// Whether the payee issued a receipt for this period (Paykit wire 4.11). The payee's also
+    /// where the request's record notes the period.
     pub credited: bool,
     /// The receipt shown for the credit, when present (Paykit wire 4.11). Its Payment Reference
     /// is unset here: the request's is on the request itself.
@@ -459,6 +467,7 @@ impl TryFrom<sdk::PeriodView> for PeriodView {
             billing_period: period.billing_period.into(),
             details: period.details.into_iter().map(Into::into).collect(),
             paid: period.paid,
+            record_unread: period.record_unread,
             may_be_paid: period.may_be_paid,
             being_paid_here: period.being_paid_here,
             credited: period.credited,
@@ -794,17 +803,19 @@ impl std::fmt::Debug for SignedReceipt {
 impl NativeWallet {
     /// Sign a one-time or recurring request under the wallet's selling label, record and queue
     /// it together, and return: the delivery to the admitting payer goes on without the call.
-    /// Held sends create nothing. A kept batch retries automatically (Paykit spec 8.1, 8.2,
-    /// Paykit wire 4.5).
+    /// A request to a blocked payer creates nothing. While the wallet's copy of the deny list
+    /// is old or not known, the request is recorded and its message waits for a read of the
+    /// list. A kept batch retries automatically (Paykit spec 8.1, 8.2, Paykit wire 4.5).
     ///
     /// A call that fails left no request, and none goes out later, whatever its error,
     /// `Storage` included. The one exception is the code `maybe_sent` (`OutcomeUnknown`), for a
     /// store that failed and couldn't be read then either: the request may be recorded and may
     /// still go out. After it, and after a stop during the call, `receive` to the end of the
     /// feed with no `KeptBatchesWaiting` reported, then look for the order's own Payment
-    /// Reference in `payee_activity`: send again only if no record has it and its `left_out` is
-    /// zero. A replacement for a cancelled request needs a fresh reference, saved before this
-    /// call; keep the first request's hash for a late proof.
+    /// Reference in `payee_activity`. Only if no record has it and its `left_out` is zero, show
+    /// the request as not sent. The host never sends it again by itself: that is the choice of
+    /// the user or the shop operator. A replacement, also for a cancelled request, needs a fresh
+    /// reference, saved before this call; keep the first request's hash for a late proof.
     pub async fn send_request(
         &self,
         to: Vec<u8>,

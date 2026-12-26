@@ -9,10 +9,12 @@ use pubky_dispatch_client::app::Initiator;
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
 use pubky_dispatch_client::transport::Transport;
+use pubky_dispatch_core::message::MessagePlaintext;
 
 use crate::common::{
-    asked, draft, request_from, store, FinishRestore, ListsStore, ReadHook, World,
+    asked, draft, refuse_writes, request_from, store, FinishRestore, ListsStore, ReadHook, World,
 };
+use crate::stored::kept;
 
 const MINUTE_MS: u64 = 60_000;
 
@@ -1837,18 +1839,12 @@ async fn test_blocked_return_older_request_judged_by_a_newer_window() {
     assert!(views.iter().all(|view| view.manual_only), "{views:?}");
 }
 
-#[tokio::test]
-async fn test_blocked_return_recurring_request_dated_in_a_window_opens_with_no_mark() {
-    // The control: a recurring request of bob's dated inside his block's window opens with
-    // no mark, where a one-time one would be paid only by hand. This base pays no recurring
-    // request automatically; the executor takes the mark for it (Paykit spec 8.2).
-    let w = World::new();
-    let mut wallet = contacts_wallet(&w, store()).await;
-    let mut shop = w.shop().await;
+/// A recurring request that bob signs now, which can be accepted at any time.
+fn recurring_request(w: &World) -> MessagePlaintext {
     let body = serde_json::json!({
         "amount": { "asset": "btc", "value": "1" },
         "payment_reference": "plan-1",
-        "proposal_expires_at": pubky_dispatch_core::time::rfc3339(w.clock.now_ms() + 24 * 60 * MINUTE_MS),
+        "proposal_expires_at": null,
         "payment_endpoints": { "btc-lightning-bolt11": "lnbc1invoice" },
         "recurrence": {
             "anchor": "2026-01-31T00:00:00.000Z",
@@ -1858,14 +1854,44 @@ async fn test_blocked_return_recurring_request_dated_in_a_window_opens_with_no_m
             "unit": "month"
         }
     });
-    let recurring = w.sign_as(
-        &w.bob,
-        "shop",
-        &w.alice,
-        "paykit.payment_request",
-        Vec::new(),
-        body.as_object().cloned().unwrap(),
-    );
+    let body = body.as_object().cloned().unwrap();
+    let kind = "paykit.payment_request";
+    w.sign_as(&w.bob, "shop", &w.alice, kind, Vec::new(), body)
+}
+
+#[tokio::test]
+async fn test_blocked_return_recurring_request_kept_until_it_is_old_opens_by_hand() {
+    // Bob's recurring request comes back in time after the unblock, and the service refuses
+    // its record. The wallet writes it once it can, 30 days after the request's date. The
+    // block gives it no mark, but its date does (Paykit spec 6.1, "A request that arrives").
+    let w = World::new();
+    let mut wallet = contacts_wallet(&w, store()).await;
+    let mut shop = w.shop().await;
+    let recurring = recurring_request(&w);
+    asked_not_answered(&w, &mut wallet, &mut shop).await;
+    w.deliver(&w.bob, "shop", &w.alice, &[wallet.app_id()], &recurring);
+    refuse_writes(&w.alice, 2);
+    wallet.receive(None).await.unwrap();
+    assert_eq!(kept(&wallet, "se/").await.len(), 1);
+    w.clock.advance_ms(30 * 24 * 60 * MINUTE_MS);
+    wallet.receive(None).await.unwrap();
+    assert!(kept(&wallet, "se/").await.is_empty());
+    let views = wallet.requests().await.unwrap();
+    assert_eq!(views.len(), 1, "{views:?}");
+    assert!(views[0].recurring);
+    assert!(views[0].manual_only);
+    assert!(held_for_the_user(&wallet).await);
+}
+
+#[tokio::test]
+async fn test_blocked_return_recurring_request_dated_in_a_window_opens_with_no_mark() {
+    // The control: a recurring request of bob's dated inside his block's window opens with
+    // no mark, where a one-time one would be paid only by hand. This base pays no recurring
+    // request automatically; the executor takes the mark for it (Paykit spec 8.2).
+    let w = World::new();
+    let mut wallet = contacts_wallet(&w, store()).await;
+    let mut shop = w.shop().await;
+    let recurring = recurring_request(&w);
     asked_not_answered(&w, &mut wallet, &mut shop).await;
     w.deliver(&w.bob, "shop", &w.alice, &[wallet.app_id()], &recurring);
     wallet.receive(None).await.unwrap();
