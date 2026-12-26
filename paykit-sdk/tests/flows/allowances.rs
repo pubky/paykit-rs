@@ -16627,7 +16627,14 @@ fn refusal_of(error: &PaykitError) -> Refusal {
 
 /// A pending record that `wallet` reads and that shows no proposal, written as a faulty own app
 /// could: one that opens and holds none, or one that never opens.
-async fn unread_proposal(w: &World, wallet: &mut Paykit, opens: bool) {
+async fn unread_proposal(
+    w: &World,
+    wallet: &mut Paykit,
+    opens: bool,
+) -> (
+    paykit_lib::AllowanceId,
+    pubky_dispatch_client::app::RecordTarget,
+) {
     let id = paykit_lib::AllowanceId::generate().unwrap();
     let target = pending_target(&w.carol_id(), &id);
     if opens {
@@ -16636,6 +16643,7 @@ async fn unread_proposal(w: &World, wallet: &mut Paykit, opens: bool) {
         inject_value_sealed_at(&w.alice, "wallet", wallet, &target, b"{}", &[0; 32]).await;
     }
     wallet.app_mut().read_record_fresh(&target).await.unwrap();
+    (id, target)
 }
 
 /// The refusal while proposals that can't be read may fill the limit.
@@ -16817,8 +16825,9 @@ async fn test_allowances_eight_unread_proposals_hold_every_new_one() {
     let mut wallet = Box::pin(paying_wallet(&w)).await;
     wallet.app_mut().invite(&w.carol_id()).await.unwrap();
     wallet.receive(None).await.unwrap();
+    let mut unread = Vec::new();
     for n in 0..8 {
-        Box::pin(unread_proposal(&w, &mut wallet, n % 2 == 0)).await;
+        unread.push(Box::pin(unread_proposal(&w, &mut wallet, n % 2 == 0)).await);
     }
     for peer in [w.bob_id(), w.carol_id()] {
         let held = Box::pin(another_proposal(&mut wallet, peer))
@@ -16836,6 +16845,20 @@ async fn test_allowances_eight_unread_proposals_hold_every_new_one() {
         (0, 8, 8)
     );
     assert_eq!(Box::pin(kept_under(&wallet, b"pr/")).await, 1);
+
+    // One is written again as the wallet's own proposal to carol: the shop's goes in.
+    let (id, target) = &unread[0];
+    let mine = signed_pending_proposal(&wallet, w.carol_id(), id, "allower");
+    let mine = paykit_lib::records::PendingAllowanceRecord::new(&w.alice_id(), mine).unwrap();
+    let written = mine.to_json().unwrap();
+    Box::pin(write_record(&mut wallet, target, Some(&written))).await;
+    wallet.receive(None).await.unwrap();
+    let listed = wallet.allowances().await.unwrap();
+    assert_eq!(
+        (listed.len(), listed.left_out, listed.never_open),
+        (2, 7, 7)
+    );
+    assert_eq!(Box::pin(kept_under(&wallet, b"pr/")).await, 0);
 }
 
 #[tokio::test]

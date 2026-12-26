@@ -1687,6 +1687,13 @@ pub(super) fn never_opens(held: &SharedRecord) -> bool {
     held.flagged || (sealed_wrong && !held.not_taken)
 }
 
+/// Whether an Allowance record that binds to no Allowance can't be used until it is written
+/// again ([`never_opens`]): so is one whose current value opens. A newer write the app didn't
+/// take yet may still bind.
+pub(super) fn never_binds(held: &SharedRecord) -> bool {
+    never_opens(held) || (held.content.value().is_some() && !held.not_taken)
+}
+
 /// Whether the record's current value needs nothing but its scope key to be read: the app
 /// took the write, with nothing in doubt about it, and its value is sealed under a key the
 /// app doesn't hold yet. A newer write the client follows without taking it, or one it
@@ -1757,6 +1764,37 @@ mod tests {
                 ..record
             });
             assert_eq!((noted.left_out, noted.awaits_key), (0, false));
+        }
+    }
+
+    #[test]
+    fn test_record_a_later_read_may_show_is_not_out_until_written_again() {
+        use Unopened::{DoesNotOpen, KeyNotHeld, Refused};
+        let value = || RecordContent::Value(b"{}".to_vec());
+        let sealed = RecordContent::Unreadable(KeyNotHeld { data_epoch: 2 });
+        let wrong = || RecordContent::Unreadable(DoesNotOpen);
+        let refused = RecordContent::Unreadable(Refused);
+        // Its content, `flagged` and `not_taken`, then whether it never opens and never binds.
+        for (content, flagged, not_taken, expected) in [
+            (sealed, false, false, (false, false)),
+            (value(), false, false, (false, true)),
+            (value(), false, true, (false, false)),
+            (value(), true, false, (true, true)),
+            (wrong(), true, false, (true, true)),
+            (wrong(), false, true, (false, false)),
+            (refused, true, true, (true, true)),
+        ] {
+            let held = SharedRecord {
+                content,
+                flagged,
+                not_taken,
+                ..sealed_record()
+            };
+            assert_eq!(
+                (never_opens(&held), never_binds(&held)),
+                expected,
+                "{held:?}"
+            );
         }
     }
 

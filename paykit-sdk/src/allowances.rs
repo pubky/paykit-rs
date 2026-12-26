@@ -3196,9 +3196,7 @@ impl Paykit {
                 && held.policy == Collection::Allowances.fixed_policy()
             {
                 left_out += 1;
-                // A value that opens is one that doesn't bind.
-                let never = pending::never_opens(&held) || held.content.value().is_some();
-                never_open += usize::from(never);
+                never_open += usize::from(pending::never_binds(&held));
             }
         }
         let pending = Box::pin(self.pending_views(None, stops)).await?;
