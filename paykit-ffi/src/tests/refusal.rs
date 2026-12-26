@@ -583,6 +583,7 @@ fn every_refusal_kind() -> Vec<RefusalKind> {
         RefusalKind::AttemptFailed,
         RefusalKind::NoDestination,
         RefusalKind::UnsupportedEndpoint,
+        RefusalKind::NoPrivateLists,
         RefusalKind::EndpointReused {
             identifier: String::new(),
         },
@@ -705,6 +706,7 @@ fn every_refusal_kind() -> Vec<RefusalKind> {
             | K::AttemptFailed
             | K::NoDestination
             | K::UnsupportedEndpoint
+            | K::NoPrivateLists
             | K::EndpointReused { .. }
             | K::WaitingForList { .. }
             | K::IdentityUnavailable
@@ -1520,6 +1522,7 @@ fn test_wallet_errors_sdk_refusals_take_the_table_code_through_the_conversion() 
         ),
         (Refusal::NotFound, "permanent", "not_found"),
         (Refusal::Rejected, "permanent", "rejected"),
+        (Refusal::NoPrivateLists, "permanent", "no_private_lists"),
         (
             Refusal::RecordHeld("unreadable".into()),
             "needs_user",

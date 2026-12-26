@@ -463,9 +463,12 @@ impl Paykit {
     /// read, so that a later payment is never shown older data: the public records it saw
     /// (Paykit spec 4) and a divergence it found (Paykit spec 6). When no list is usable and a
     /// list request is due under the rule for asking again, it sends one as any list request
-    /// is sent, reading the deny list first, and is refused with [`Refusal::WaitingForList`];
-    /// with a request already outstanding it sends nothing and reads nothing more. A payee the
-    /// deny list names as blocked is asked for no list, and the preview is refused with
+    /// is sent, reading the deny list first, and is refused with [`Refusal::WaitingForList`],
+    /// or sends none and is refused with [`Refusal::NoPrivateLists`] when no app of the payee's
+    /// sends lists. With a request already outstanding it sends nothing, and reads nothing
+    /// more unless, by the certificates held, no app of the payee's sends lists: their servers
+    /// are then asked to confirm it. A payee the deny list names as blocked is asked for no
+    /// list, and the preview is refused with
     /// [`crate::HeldForUserReason::CounterpartyBlocked`] as the payment is.
     ///
     /// What holds the payment itself, wherever it goes, refuses the preview as it refuses the
@@ -596,7 +599,8 @@ impl Paykit {
     /// up. With a destination to show, it sends nothing. When no list is usable and a list
     /// request is due, at most one a day for each app and version held, it sends that request
     /// and is refused with [`Refusal::WaitingForList`]; with one outstanding it answers so
-    /// from what it keeps.
+    /// from what it keeps. A payee none of whose apps sends lists is asked for none, and the
+    /// preview is refused with [`Refusal::NoPrivateLists`].
     ///
     /// # Errors
     ///

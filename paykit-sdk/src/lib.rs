@@ -73,6 +73,7 @@ mod heap;
 mod history;
 mod hold;
 mod journal;
+mod list_senders;
 mod loss;
 mod marks;
 mod notices;
@@ -100,6 +101,7 @@ mod receipts;
 mod receive;
 mod reconcile;
 mod records;
+mod removed_proofs;
 mod reply_asks;
 mod requests;
 mod resend;
@@ -118,7 +120,7 @@ mod waiting;
 
 pub use activity::Role;
 pub use allowances::{
-    AllowanceRole, AllowanceStatus, AllowanceTotals, AllowanceView, SentAllowance,
+    AllowanceList, AllowanceRole, AllowanceStatus, AllowanceTotals, AllowanceView, SentAllowance,
 };
 pub use approval::{AppScopes, RequestedScopes};
 pub use conversion::{PricedPayment, RateSource};

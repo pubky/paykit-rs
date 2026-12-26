@@ -1751,6 +1751,14 @@ pub(crate) fn restore_paykit_layer(
                 writes.push(LocalWrite::Put { key, value });
                 continue;
             }
+            // Kept with the outbox the backup carries: a proof queued already isn't signed
+            // again, and one still to send is (Paykit spec 7.3).
+            StateKey::RemovedAppsProofs => {
+                state::restored::<crate::removed_proofs::RemovedAppsProofs>(&key, &value, &binder)
+                    .map_err(|_| unread())?;
+                writes.push(LocalWrite::Put { key, value });
+                continue;
+            }
             StateKey::SendExemption(_) => {
                 state::restored::<crate::send_holds::SendExemption>(&key, &value, &binder)
                     .map_err(|_| unread())?;

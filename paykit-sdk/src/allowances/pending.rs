@@ -117,6 +117,8 @@ pub(super) struct PendingViews {
     pub(super) views: Vec<AllowanceView>,
     /// How many pending records can't be read or verified as current.
     pub(super) left_out: usize,
+    /// How many of them can't be used until the record is written again ([`never_opens`]).
+    pub(super) never_open: usize,
     /// Whether a pending record waits for its scope key ([`crate::hold::awaits_key`]): the
     /// views are partial until it comes.
     pub(super) awaits_key: bool,
@@ -133,6 +135,7 @@ impl PendingViews {
             self.awaits_key = true;
         } else {
             self.left_out += 1;
+            self.never_open += usize::from(never_opens(held));
         }
     }
 }
@@ -172,6 +175,10 @@ pub(super) fn is_create(op: &OpKind) -> bool {
 pub(super) const LIMIT: usize = 8;
 
 impl Paykit {
+    /// How many proposals pending with `peer` in one direction the identity holds at most, for
+    /// the admission of a new one: a current record this app can't read counts as one with
+    /// every counterparty in each direction (Paykit spec 8.3.1). A refusal while the records
+    /// aren't listed, or while those unread alone bring the count to [`LIMIT`].
     pub(crate) async fn pending_count(
         &mut self,
         report: Option<&pubky_dispatch_client::app::ReceiveReport>,
@@ -189,9 +196,7 @@ impl Paykit {
         };
         // A member that is only divergent counts as its current write says, which the app
         // takes as any other (Paykit spec 6): a conflicting upload is of the same key, so of
-        // the same counterparty and Allowance ID, and changes no count. The view stays
-        // divergent until someone writes the record again, so waiting would hold every
-        // proposal with every counterparty over this one.
+        // the same counterparty and Allowance ID, and changes no count.
         let mut live = current.live;
         let mut unsettled = Vec::new();
         for key in &current.uncertain_keys {
@@ -206,32 +211,16 @@ impl Paykit {
                 held => unsettled.push(held),
             }
         }
-        // Members not verified yet, which a decision on every value waits for. Where the
-        // current value of each of them needs nothing but a scope key the app doesn't hold
-        // yet, the key is what is awaited (Dispatch spec 3.5); any other is read again.
-        if !unsettled.is_empty() {
-            let await_keys = unsettled
-                .iter()
-                .all(|held| held.as_ref().is_some_and(solely_awaits_key));
-            return Ok(Err(Refusal::NotNow(if await_keys {
-                crate::NotNowReason::ValueAwaitsKey
-            } else {
-                crate::NotNowReason::ReadAgain("the current pending proposals have not been read")
-            })));
-        }
-        let mut count = 0;
+        // How many proposals are the counterparty's, and how many can't be read: any of those
+        // may be another one of its (Paykit spec 8.3.1, "Admission of a new pending proposal").
+        let (mut count, mut unread) = (0, unsettled.len());
         for held in live {
             let proposal = match self.pending_where(&held, super::replies::qualified_confirmed) {
                 Ok((proposal, _)) => proposal,
                 Err(error @ PaykitError::Client(_)) => return Err(error),
-                // A proposal that doesn't read keeps the count unknown until it is answered,
-                // withdrawn or discarded: shown, not waited on.
                 Err(_) => {
-                    return Ok(Err(Refusal::HeldForUser(
-                        crate::HeldForUserReason::RecordUnreadable(
-                            "a pending proposal to this counterparty doesn't read",
-                        ),
-                    )))
+                    unread += 1;
+                    continue;
                 }
             };
             if proposal.counterparty() == peer
@@ -240,7 +229,53 @@ impl Paykit {
                 count += 1;
             }
         }
-        Ok(Ok(count))
+        if count >= LIMIT || count + unread < LIMIT {
+            return Ok(Ok(count + unread));
+        }
+        // Only those not read fill it. Where enough of them can't be used until they are written
+        // again, that is the user's to see. Otherwise the others are waited for: where each
+        // needs nothing but a scope key the app doesn't hold yet, for the key (Dispatch spec
+        // 3.5), and else for another read.
+        let later: Vec<_> = unsettled
+            .iter()
+            .filter(|held| !held.as_ref().is_some_and(never_opens))
+            .collect();
+        Ok(Err(if count + unread - later.len() >= LIMIT {
+            Refusal::HeldForUser(crate::HeldForUserReason::RecordUnreadable(
+                "too many pending proposals don't read",
+            ))
+        } else if later
+            .iter()
+            .all(|held| held.as_ref().is_some_and(solely_awaits_key))
+        {
+            Refusal::NotNow(crate::NotNowReason::ValueAwaitsKey)
+        } else {
+            Refusal::NotNow(crate::NotNowReason::ReadAgain(
+                "the current pending proposals have not been read",
+            ))
+        }))
+    }
+
+    /// Place the withdrawals received from `peer` over the pending proposals the app holds. One
+    /// that can't be placed now stays kept, and an end that names no proposal held costs no read
+    /// (Paykit spec 8.3.1).
+    async fn place_withdrawals(&mut self, peer: &[u8; 32]) -> Result<()> {
+        for (rest, kept) in self.local_scan::<KeptMessage>(key::ALLOWANCE_ENDS).await? {
+            let end = kept.stored(&self.identity())?;
+            let id = super::named_allowance(end.body()).ok_or_else(PaykitError::corrupt)?;
+            let target = allowance_record_target(Collection::AllowanceProposals, &end.sender(), id);
+            let key = self.app.record_key(&target)?;
+            if self.app.shared_record(&key).await?.is_some_and(|held| {
+                self.selected_pending(&held).is_ok_and(|(pending, _)| {
+                    let p = pending.proposal();
+                    p.sender() == *peer && end.message().refs[..] == [p.hash()]
+                })
+            }) {
+                let stop = format!("{}{rest}", key::ALLOWANCE_ENDS);
+                Box::pin(self.remove_withdrawn_proposal(&end, &kept, &stop)).await?;
+            }
+        }
+        Ok(())
     }
 
     pub(super) async fn absent_record(&mut self, target: &RecordTarget) -> Result<()> {
@@ -1418,7 +1453,12 @@ impl Paykit {
         if held.pending_source.is_some() {
             return Ok(Some(Placed::Waits));
         }
-        let Ok(count) = self.pending_count(report, &peer, false).await? else {
+        let mut counted = self.pending_count(report, &peer, false).await?;
+        if counted.as_ref().is_ok_and(|count| *count >= LIMIT) {
+            self.place_withdrawals(&peer).await?;
+            counted = self.pending_count(report, &peer, false).await?;
+        }
+        let Ok(count) = counted else {
             return Ok(Some(Placed::Waits));
         };
         if count >= LIMIT {
@@ -1664,6 +1704,23 @@ impl Paykit {
     }
 }
 
+/// Whether the record can't be used until it is written again: the app read its current write
+/// and refused it, as one whose value doesn't open with its key or isn't of this record. An
+/// older value held under it shows nothing of that write. A write the app didn't take on the
+/// service's word only is read again, but its own one that it refused is marked so too.
+pub(super) fn never_opens(held: &SharedRecord) -> bool {
+    use pubky_dispatch_client::app::Unopened;
+    let sealed_wrong = held.content == RecordContent::Unreadable(Unopened::DoesNotOpen);
+    held.flagged || (sealed_wrong && !held.not_taken)
+}
+
+/// Whether an Allowance record that binds to no Allowance can't be used until it is written
+/// again ([`never_opens`]): so is one whose current value opens. A newer write the app didn't
+/// take yet may still bind.
+pub(super) fn never_binds(held: &SharedRecord) -> bool {
+    never_opens(held) || (held.content.value().is_some() && !held.not_taken)
+}
+
 /// Whether the record's current value needs nothing but its scope key to be read: the app
 /// took the write, with nothing in doubt about it, and its value is sealed under a key the
 /// app doesn't hold yet. A newer write the client follows without taking it, or one it
@@ -1734,6 +1791,37 @@ mod tests {
                 ..record
             });
             assert_eq!((noted.left_out, noted.awaits_key), (0, false));
+        }
+    }
+
+    #[test]
+    fn test_record_a_later_read_may_show_is_not_out_until_written_again() {
+        use Unopened::{DoesNotOpen, KeyNotHeld, Refused};
+        let value = || RecordContent::Value(b"{}".to_vec());
+        let sealed = RecordContent::Unreadable(KeyNotHeld { data_epoch: 2 });
+        let wrong = || RecordContent::Unreadable(DoesNotOpen);
+        let refused = RecordContent::Unreadable(Refused);
+        // Its content, `flagged` and `not_taken`, then whether it never opens and never binds.
+        for (content, flagged, not_taken, expected) in [
+            (sealed, false, false, (false, false)),
+            (value(), false, false, (false, true)),
+            (value(), false, true, (false, false)),
+            (value(), true, false, (true, true)),
+            (wrong(), true, false, (true, true)),
+            (wrong(), false, true, (false, false)),
+            (refused, true, true, (true, true)),
+        ] {
+            let held = SharedRecord {
+                content,
+                flagged,
+                not_taken,
+                ..sealed_record()
+            };
+            assert_eq!(
+                (never_opens(&held), never_binds(&held)),
+                expected,
+                "{held:?}"
+            );
         }
     }
 

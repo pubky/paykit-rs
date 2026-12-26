@@ -751,7 +751,8 @@ impl Paykit {
     }
 
     /// The payer's record of a carried proof's payment, read afresh (Paykit spec 7.2): a
-    /// receipt for its attempt first, which leaves nothing owed, then the exact proof.
+    /// receipt for its attempt first, which leaves nothing owed, then the exact proof, or the
+    /// removed app's proof this app signed it in place of, which says the same (Paykit spec 7.3).
     async fn proof_evidence(&mut self, q: &QueuedMessage, msg: &Message) -> Result<StopEvidence> {
         use StopEvidence::*;
         let Body::PaymentProof(proof) = Body::parse(msg)? else {
@@ -787,11 +788,10 @@ impl Paykit {
             return Ok(Absent);
         }
         Ok(
-            if record
-                .proof
-                .as_ref()
-                .is_some_and(|held| exact_stop(held, q, self))
-            {
+            if record.proof.as_ref().is_some_and(|held| {
+                exact_stop(held, q, self)
+                    || (held.message().refs == msg.refs && held.message().body == msg.body)
+            }) {
                 Recorded
             } else {
                 Absent
@@ -935,10 +935,7 @@ impl Paykit {
         // 7.2): releasing the original proof or stop pays nothing again.
         if let Some(held) = self.app.shared_record(&key).await? {
             if !held.authenticated
-                || held.flagged
-                || held.not_taken
-                || held.doubtful
-                || crate::records::content_disputed(&held)
+                || crate::records::undecidable(&held)
                 || held.policy != target.record_target().collection.policy
             {
                 return Ok(Fresh::Unreadable);

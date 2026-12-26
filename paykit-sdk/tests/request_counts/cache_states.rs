@@ -12,6 +12,11 @@
 //!   Receive key rotation): sending, and paying, whose acceptance and proof go to the payee.
 //!   Receiving costs the recipient nothing more: the sender seals again.
 //!
+//! It also counts a payment the wallet holds no Private Payment List for, which asks for one: with
+//! the copies of the payee's `identity.json` and of the deny list both older than 10 minutes, and
+//! of the first request of a new seller. Run in turns as the bindings run it, it makes the
+//! requests of one call: nothing is asked of the payee before the list request itself.
+//!
 //! Two states change none of the three, so they have no files: no service time taken in the
 //! last 60 seconds (61 seconds before each action), and a handle just loaded with
 //! `Paykit::load` over the same store, the action its first step. Counted after the same
@@ -21,7 +26,8 @@
 //!
 //! Each action's `what:` line states its clock schedule.
 
-use paykit_sdk::Paykit;
+use paykit_lib::bodies::RequestDestination;
+use paykit_sdk::{PayOptions, PayeeLookUp, PayeeTurn, Paykit, Refusal, RequestRef};
 
 use crate::lab::{on_both_backends, Checkout, Lab};
 use crate::report::Action;
@@ -78,6 +84,18 @@ const PAY_REQUEST_AFTER_KEY_ROTATION: Action = Action {
     window: false,
     store_bytes_vary: false,
 };
+const PAY_REQUEST_WITHOUT_LIST_STALE_PAYEE: Action = Action {
+    name: "pay_request_without_list_stale_payee",
+    what: "the user pays a request that names no destination while the wallet holds no Private Payment List of the seller's: the payment, run in turns (Paykit::payee_turn), asks the seller for one and answers that it waits; the wallet's copies of the seller's identity.json and of its own deny list are older than 10 minutes; clock: 11 minutes after the wallet received the request",
+    window: false,
+    store_bytes_vary: false,
+};
+const PAY_REQUEST_WITHOUT_LIST_FIRST_PAYEE: Action = Action {
+    name: "pay_request_without_list_first_payee",
+    what: "the user pays the first request of a new seller, which names no destination, while the wallet holds no Private Payment List of the seller's: the payment, run in turns (Paykit::payee_turn), asks the seller for one and answers that it waits; clock: right after the wallet received the request",
+    window: false,
+    store_bytes_vary: false,
+};
 
 /// Older than the 10 minutes a copy of an `identity.json` or of the lists counts as fresh
 /// (Paykit spec 7.2, 8.1).
@@ -96,6 +114,12 @@ async fn test_request_counts_stale_lists_match_observed() -> TestResult {
 #[tokio::test]
 async fn test_request_counts_key_rotation_matches_observed() -> TestResult {
     on_both_backends(key_rotation).await
+}
+
+#[tokio::test]
+async fn test_request_counts_payment_without_a_list_matches_observed() -> TestResult {
+    on_both_backends(payment_without_a_list).await?;
+    on_both_backends(payment_without_a_list_of_a_new_seller).await
 }
 
 /// A checkout past its first contact and its first payment: the shop sent the wallet a
@@ -213,4 +237,55 @@ async fn key_rotation(lab: &Lab) -> TestResult {
         &request,
     ))
     .await
+}
+
+async fn payment_without_a_list(lab: &Lab) -> TestResult {
+    let warm = Box::pin(warm_checkout(lab)).await?;
+    let action = &PAY_REQUEST_WITHOUT_LIST_STALE_PAYEE;
+    Box::pin(paid_without_a_list(lab, warm, action, STALE_MS)).await
+}
+
+async fn payment_without_a_list_of_a_new_seller(lab: &Lab) -> TestResult {
+    let new = Box::pin(lab.checkout(true)).await?;
+    let action = &PAY_REQUEST_WITHOUT_LIST_FIRST_PAYEE;
+    Box::pin(paid_without_a_list(lab, new, action, 0)).await
+}
+
+/// The wallet receives a request that names no destination, and `after_ms` later the user pays it
+/// with no list of the seller's held.
+async fn paid_without_a_list(
+    lab: &Lab,
+    mut checkout: Checkout,
+    action: &Action,
+    after_ms: u64,
+) -> TestResult {
+    let (wallet, shop) = (&mut checkout.wallet, &mut checkout.shop);
+    let mut draft = invoice("0.0003", "order-2", "lnbc-2")?;
+    draft.destination = RequestDestination::Any;
+    let sent = Box::pin(shop.send_request(wallet.identity(), draft)).await?;
+    let read = Box::pin(wallet.receive(None)).await?;
+    assert!(read.applied.contains(&sent.msg_id), "{read:?}");
+    let request = sent.request.ok_or("the request was not recorded")?;
+
+    lab.world.advance_ms(after_ms);
+    Box::pin(lab.measure(action, waits_for_a_list(wallet, request))).await
+}
+
+/// The wallet pays `request` in turns, as a host does, and is told that it waits for a list.
+async fn waits_for_a_list(wallet: &mut Paykit, request: RequestRef) -> TestResult {
+    let mut look_up = PayeeLookUp::default();
+    loop {
+        let turn = Box::pin(wallet.payee_turn(look_up, move |app| {
+            Box::pin(async move { app.pay_request(&request, PayOptions::default()).await })
+        }));
+        look_up = match turn.await {
+            PayeeTurn::Ask(ask) => Box::pin(ask.ask()).await,
+            PayeeTurn::Done(paid) => {
+                let refused = paid.outcome.expect_err("no list is held");
+                let waits = matches!(refused.refusal(), Some(Refusal::WaitingForList { .. }));
+                assert!(waits, "{refused:?}");
+                return Ok(());
+            }
+        };
+    }
 }

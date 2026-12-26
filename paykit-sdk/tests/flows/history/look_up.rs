@@ -15,6 +15,7 @@ use super::{
     Sent, MONTH_MS,
 };
 use crate::common::World;
+use crate::divergent::confirm;
 use crate::provider_loss::{declare_loss, follow_loss};
 
 /// The payer's record of `sent` as the Dispatch holds it, changed by `change`.
@@ -71,47 +72,74 @@ async fn test_history_loss_mark_in_a_file_joins_the_record_here() {
     assert_eq!(payments(&w), 0);
 }
 
-/// The same where the user's phone brought another copy of the record, perhaps with a
-/// cancellation, which conflicts with the tablet's at one version. Only a read shows that. The
-/// mark isn't written over it, and nothing is paid until the user confirmed the record (Paykit
-/// spec 6, "Divergent records").
+/// The same for the mark, a cancellation and a rejection, where the user's phone brought another
+/// copy of the record, which conflicts with the tablet's at one version. Only a read shows that.
+/// Nothing from the file is written over it until the user confirmed the record (Paykit spec 6,
+/// "Divergent records"). A stop in the file refuses the payment all the same.
 #[tokio::test]
 async fn test_history_loss_file_joins_no_record_with_a_conflicting_upload() {
-    let (w, _shop, mut wallet) = day_0().await;
-    let mut tablet = w.wallet("tablet").await;
-    let sent = Sent::new(&w, "marked", None);
-    sent.comes_to(&w, &mut wallet).await;
-    read(&mut tablet).await;
-    let mut mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
-    let record = sent.payer_record(&mover);
-    changed(&w, &mover, &sent, |record| record.manual_only = true);
-    w.clock.advance_ms(MONTH_MS);
-    mover.run(&[record]);
-    let phone = wallet.app_id();
-    drop(wallet);
-    let next = declare_loss(&w);
-    mover.goes_on_at(Arc::clone(&next), w.clock.now_ms());
-    follow_loss(&mut tablet).await;
-    next.make_divergent(phone, record.0, [7; 32]).unwrap();
-    let version = next.record(&record.0).unwrap().state.version;
-    // The user pays over the doubt of the loss, which isn't the one of the record.
-    let seen = by_hand(&w, &mut tablet, &sent.request).await;
-    let refused = match seen {
-        Err(Refusal::MayBePaid { .. }) => {
-            let options = PayOptions::default().with_may_be_paid_confirmed(doubt(seen));
-            by_hand_over(&*w.homeserver, &mut tablet, &sent.request, options).await
+    for stop in [None, Some(Refusal::Cancelled), Some(Refusal::Rejected)] {
+        let (w, _shop, mut wallet) = day_0().await;
+        let mut tablet = w.wallet("tablet").await;
+        let sent = Sent::new(&w, "changed", None);
+        sent.comes_to(&w, &mut wallet).await;
+        read(&mut tablet).await;
+        let mut mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
+        let record = sent.payer_record(&mover);
+        match &stop {
+            None => changed(&w, &mover, &sent, |record| record.manual_only = true),
+            Some(stop) => {
+                let by_payee = *stop == Refusal::Cancelled;
+                sent.stop(&w, &mut wallet, by_payee).await;
+            }
         }
-        other => other,
-    };
-    assert!(
-        matches!(refused, Err(Refusal::Divergent { .. })),
-        "{refused:?}"
-    );
-    idle(&w, &mut tablet).await;
-    assert_eq!(next.record(&record.0).unwrap().state.version, version);
-    let held = tablet.app().shared_record(&record.0).await.unwrap();
-    assert!(held.unwrap().divergent);
-    assert_eq!(payments(&w), 0);
+        w.clock.advance_ms(MONTH_MS);
+        mover.run(&[record]);
+        let phone = wallet.app_id();
+        drop(wallet);
+        let next = declare_loss(&w);
+        mover.goes_on_at(Arc::clone(&next), w.clock.now_ms());
+        follow_loss(&mut tablet).await;
+        // The tablet finds the file's index, and then the phone brings its copy.
+        idle(&w, &mut tablet).await;
+        next.make_divergent(phone, record.0, [7; 32]).unwrap();
+        let version = || next.record(&record.0).unwrap().state.version;
+        let before = version();
+
+        // The user pays over the doubt of the loss, which isn't the one of the record.
+        let seen = by_hand(&w, &mut tablet, &sent.request).await;
+        let refused = match seen {
+            Err(Refusal::MayBePaid { .. }) => {
+                let options = PayOptions::default().with_may_be_paid_confirmed(doubt(seen));
+                by_hand_over(&*w.homeserver, &mut tablet, &sent.request, options).await
+            }
+            other => other,
+        };
+        match &stop {
+            None => assert!(
+                matches!(refused, Err(Refusal::Divergent { .. })),
+                "{refused:?}"
+            ),
+            Some(stop) => assert_eq!(refused.as_ref(), Err(stop)),
+        }
+        idle(&w, &mut tablet).await;
+        assert_eq!(version(), before, "{stop:?}");
+        let held = tablet.app().shared_record(&record.0).await.unwrap();
+        assert!(held.unwrap().divergent, "{stop:?}");
+
+        confirm(&mut tablet, &record.0).await.unwrap();
+        idle(&w, &mut tablet).await;
+        assert!(version() > before, "{stop:?}");
+        let held = mover.value(&record.0).unwrap();
+        let held = ActivityRecord::read(&held, &w.alice_id(), ActivitySide::Payer).unwrap();
+        let joined = match &stop {
+            None => held.manual_only,
+            Some(Refusal::Cancelled) => held.cancellation.is_some(),
+            Some(_) => held.response.is_some(),
+        };
+        assert!(joined, "{stop:?}");
+        assert_eq!(payments(&w), 0);
+    }
 }
 
 /// What a history file holds at a record's key that is no record of it.

@@ -60,7 +60,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::activity::{self, ActivityTarget, Role};
-use crate::history::{step_opens_by_hand, step_period_may_be_moved, step_receipt_may_be_moved};
+use crate::heap::on_heap;
+use crate::history::{
+    late_target, step_opens_by_hand, step_period_may_be_moved, step_receipt_may_be_moved,
+};
 use crate::hold::RecordSide;
 use crate::journal::JournalEntry;
 use crate::loss::ListHistory;
@@ -1866,6 +1869,12 @@ fn period_details_effect(
     // request that arrives").
     let manual_only = period.is_none()
         && step_opens_by_hand(cx, held.as_ref(), stored, seq, record.request.as_ref())?;
+    // Opened only over the request's record judged here: one written since may note the period
+    // (Paykit spec 6.1, "Not here").
+    let mut conditions = Vec::new();
+    if period.is_none() {
+        conditions.push(cx.record_condition(&record_key)?);
+    }
     // The period record is of the request record's side, whose hold was judged above, and
     // `place_with` holds the entry while its value waits for its key.
     place_with(
@@ -1877,7 +1886,7 @@ fn period_details_effect(
         position,
         recovery_from,
         manual_only,
-        Vec::new(),
+        conditions,
     )
 }
 
@@ -2013,11 +2022,15 @@ fn payer_reply(
                 }
             }
             // A copy over a delete takes nothing, since the record's file may hold more than the
-            // copy (Paykit spec 6.1, "Joining"): of the request here, of its period below.
+            // copy (Paykit spec 6.1, "Joining"): of the request here, of its period below. That
+            // the user was paid twice, the copy of the request shows all the same.
             let of_the_request = target == request_target;
-            if disputed
-                || of_the_request && held.as_ref().is_some_and(crate::history::is_over_a_delete)
-            {
+            let over_a_delete =
+                of_the_request && held.as_ref().is_some_and(crate::history::is_over_a_delete);
+            if disputed || over_a_delete {
+                if over_a_delete && activity::shows_duplicate_payment(&target, &bound, stored) {
+                    tell_duplicate_payment(cx, &target.record_target(), sender)?;
+                }
                 keep_reply(cx, &request_target, stored, position)?;
                 return Ok(true);
             }
@@ -2302,15 +2315,17 @@ fn receipt_effect(
         if holds_record(content.as_ref()) && !over_a_delete {
             return receipt_over_unread_record(cx, &target, stored, position);
         }
-        // Never written, the record says the receipt has nowhere to go.
-        let held = held.as_ref();
-        if !step_receipt_may_be_moved(cx, &target.record_target(), held, recovery_from)? {
+        // Never written, the record says the receipt has nowhere to go, unless the app itself made
+        // the payment: its entry then settles it (Paykit spec 8.4).
+        let (held, at) = (held.as_ref(), target.record_target());
+        let own = is_of_own_payment(cx, stored, &attempt_id)?;
+        if !own && !step_receipt_may_be_moved(cx, &at, held, recovery_from)? {
             return Ok(());
         }
-        return receipt_not_here(cx, &target, stored, position, attempt_id, false);
+        return receipt_not_here(cx, &target, stored, position, own);
     };
     if over_a_delete {
-        return receipt_not_here(cx, &target, stored, position, attempt_id, true);
+        return receipt_not_here(cx, &target, stored, position, true);
     }
     if found.waits_for_proof || waits_for_requested_record(stored, held.as_ref()) {
         return keep_reply(cx, &target, stored, position);
@@ -2490,27 +2505,37 @@ fn receipt_effect(
 
 /// A receipt whose payer's record isn't here: the app read its delete, or it may have been
 /// moved. It is kept as a reply before that record, which alone shows whether it names its proof
-/// (Paykit spec 6.1, "A late message or payment"), and settles nothing meanwhile.
+/// (Paykit spec 6.1, "A late message or payment"). One that confirms the proof of a payment this
+/// app made settles that payment meanwhile, with the kept replies ([`Paykit::settle_own_payment`];
+/// Paykit spec 7.3).
 ///
-/// One that the app's own journal knows ([`is_receipt_of`]) is kept whatever the spam rule says of
-/// its sender, and so is one a copy of the record names the sender of (`named`). Any other is new
-/// state, which that rule gates (Paykit wire 4.1).
+/// One whose sender the app's own journal or its copy of the record names (`named`) is kept
+/// whatever the spam rule says of them. Any other is new state, which that rule gates (Paykit wire
+/// 4.1).
 fn receipt_not_here(
     cx: &mut ReceiveContext<'_>,
     target: &ActivityTarget,
     stored: &StoredMessage,
     position: FeedPosition,
-    attempt_id: AttemptId,
     named: bool,
 ) -> Result<(), Fail> {
-    let obligation = receipt_obligation(cx, stored, &attempt_id);
-    let own =
-        journaled(cx, &attempt_id)?.is_some_and(|entry| is_receipt_of(stored, &entry, &obligation));
     let scopes = cx.cert().scopes().to_vec();
-    if !named && !own && !admits_new_state(cx, &stored.sender(), &scopes, stored)? {
+    if !named && !admits_new_state(cx, &stored.sender(), &scopes, stored)? {
         return Ok(());
     }
     keep_reply(cx, target, stored, position)
+}
+
+/// Whether the receipt `stored` of the attempt `attempt_id` names a payment that the app's own
+/// journal shows ([`is_receipt_of`]).
+fn is_of_own_payment(
+    cx: &ReceiveContext<'_>,
+    stored: &StoredMessage,
+    attempt_id: &AttemptId,
+) -> Result<bool, Fail> {
+    let obligation = receipt_obligation(cx, stored, attempt_id);
+    let entry = journaled(cx, attempt_id)?;
+    Ok(entry.is_some_and(|entry| is_receipt_of(stored, &entry, &obligation)))
 }
 
 /// [`receipt_claim`] of the attempt `attempt_id` that `stored` names, in the receive step.
@@ -2866,7 +2891,11 @@ pub(crate) fn period_receipt(
         return PeriodReceipt::Missing;
     };
     if receipt.message().refs.first() != Some(&proof.hash()) {
-        return PeriodReceipt::AnotherProof;
+        return if names_another_proof_of_attempt(period, receipt) {
+            PeriodReceipt::Different
+        } else {
+            PeriodReceipt::AnotherProof
+        };
     }
     let (Body::PaymentProof(paid), Body::PaymentReceipt(confirmed)) =
         (proof.body(), receipt.body())
@@ -2883,6 +2912,17 @@ pub(crate) fn period_receipt(
         return PeriodReceipt::Different;
     }
     PeriodReceipt::Matched
+}
+
+/// Whether `receipt` names the attempt of the proof the payer's `record` holds, but the hash of
+/// another proof: one an own app sent in place of a removed app's. The record shows that payment
+/// already, so nothing is written for the receipt (Paykit spec 7.3, "A removed app's proof").
+fn names_another_proof_of_attempt(record: &ActivityRecord, receipt: &StoredMessage) -> bool {
+    let (Some(proof), Body::PaymentReceipt(confirmed)) = (&record.proof, receipt.body()) else {
+        return false;
+    };
+    receipt.message().refs.first() != Some(&proof.hash())
+        && matches!(proof.body(), Body::PaymentProof(paid) if paid.attempt_id == confirmed.attempt_id)
 }
 
 /// What a receipt finds in the payer's record it names ([`receipt_on_record`]).
@@ -2923,6 +2963,9 @@ pub(crate) fn receipt_on_record(
         {
             return None;
         }
+    }
+    if names_another_proof_of_attempt(record, stored) {
+        return None;
     }
     let named = record
         .proof
@@ -4458,6 +4501,15 @@ impl Paykit {
                 (_, Some(request)) => kept_request_target(&own, &reply, &request),
                 _ => return Err(crate::error::PaykitError::corrupt()),
             };
+            // The files say what one about a record that moved does (Paykit spec 6.1, "A late
+            // message or payment").
+            if let Some(into) = late_target(&own, &reply) {
+                if on_heap(|| self.take_late(&reply, &into)).await? {
+                    self.end_kept_copy(&kept_key, &reply, crate::stored::KeptEnd::Retired)
+                        .await?;
+                    continue;
+                }
+            }
             let record_key = self.activity_key(&target)?;
             let held = self.app.shared_record(&record_key).await?;
             let present = holds_activity(held.as_ref());
