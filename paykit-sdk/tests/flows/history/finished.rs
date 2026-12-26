@@ -6,7 +6,10 @@ mod payer;
 mod periods;
 
 use std::collections::BTreeSet;
+use std::future::{poll_fn, Future};
+use std::pin::pin;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 
 use paykit_lib::bodies::RequestDestination;
 use paykit_lib::collections::Collection;
@@ -26,8 +29,7 @@ use pubky_dispatch_client::app::{FileFill, OpBatch, RecordTarget, UserConfirmed}
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::error::StoreError;
 use pubky_dispatch_client::store::{
-    AcquireOutcome, CommitOutcome, Fault as StoreFault, FaultStore, KeyValue, MemoryStore,
-    StateStore, StoreOwner, WriteBatch,
+    AcquireOutcome, CommitOutcome, KeyValue, MemoryStore, StateStore, StoreOwner, WriteBatch,
 };
 use pubky_dispatch_client::testing::{Fault, ScriptedDispatch};
 use pubky_dispatch_core::enc::b64;
@@ -36,9 +38,7 @@ use pubky_dispatch_core::records::DAY_MS;
 use serde_json::Value;
 
 use super::format::Side;
-use super::losses::{
-    comes_after_the_loss, follows_unlisted, follows_with_its_upload_refused, joins, paying,
-};
+use super::losses::{comes_after_the_loss, follows_unlisted, joins, paying};
 use super::mover::{json, Mover, MOVES_AFTER_MS};
 use super::payee::{credits, credits_no_more};
 use super::payer::restored;
@@ -714,9 +714,10 @@ async fn lost_with_the_buckets(
 }
 
 /// Alice's Dispatch was lost, and her till brought her payments to the new one, but not the buckets
-/// with their marks. The shop still holds a copy of each bucket, and yet its payments stay. They
-/// move once another own app brought the buckets back, and an app that joins then finds the marks
-/// there: it credits neither a payment that moved nor another one paid in the same settlement.
+/// with their marks. The shop still holds a copy of each bucket, and yet its payments stay, before
+/// it knows that the buckets are missing and after. They move once another own app brought the
+/// buckets back, and an app that joins then finds the marks there: it credits neither a payment that
+/// moved nor another one paid in the same settlement.
 #[tokio::test]
 async fn test_history_loss_payment_waits_until_its_mark_is_back() {
     const SETTLEMENT: [u8; 32] = [0x51; 32];
@@ -734,6 +735,13 @@ async fn test_history_loss_payment_waits_until_its_mark_is_back() {
     let next = lost_with_the_buckets(&w, &mut till, &buckets).await;
     w.clock.advance_ms(MOVES_AFTER_MS + DAY_MS);
     follows_unlisted(&next, &mut shop).await;
+    // It has read the payments there, but doesn't know yet that the buckets are missing.
+    for one in &records {
+        let payment = activity_at(&shop, &one.record).await;
+        let natural = payment.natural_key(&shop.identity()).unwrap();
+        let target = Side::Payee(None).record(&natural);
+        shop.app_mut().read_record(&target).await.unwrap();
+    }
     works(&*w.homeserver, &mut shop, HistoryWork::idle()).await;
     assert!(records.iter().all(|one| live(&next, &one.record)));
     follow_loss(&mut shop).await;
@@ -767,21 +775,22 @@ async fn test_history_loss_payment_waits_until_its_mark_is_back() {
 
 /// The shop had found a full file of credited payments when alice's Dispatch was lost, and her till
 /// brought them to the new one without the buckets with their marks. The shop goes on with the same
-/// idle work, and moves none of them: they are judged again. The same where a step ended, as one
-/// does that the host drops, while it handed what was found to the client.
+/// idle work before it has listed what the new one has: it judges each payment again, and moves
+/// none. The same where the host dropped a step while it handed what was found to the client.
 #[tokio::test]
 async fn test_history_loss_payments_are_judged_again() {
-    for handed_on in [false, true] {
-        payments_judged_before_a_loss_stay(handed_on).await;
-    }
+    let judging = payments_judged_before_a_loss_stay(None).await;
+    payments_judged_before_a_loss_stay(Some(judging)).await;
 }
 
-async fn payments_judged_before_a_loss_stay(handed_on: bool) {
+/// The loss comes after as many steps, or where the client was handed what they found. Returns how
+/// many steps came before that.
+async fn payments_judged_before_a_loss_stay(steps: Option<usize>) -> usize {
     let w = World::new();
-    let kept = Arc::new(FaultStore::new(store(), StoreFault::None));
+    let opened = Arc::new(Opened::default());
     let config = PaykitConfig::default();
     let mut shop = w
-        .join_with(&w.alice, "shop", selling(), config, kept.clone())
+        .join_with(&w.alice, "shop", selling(), config, opened.clone())
         .await;
     let mut till = w.join(&w.alice, "till", selling()).await;
     let mut wallet = w.join(&w.bob, "wallet", paying()).await;
@@ -792,23 +801,55 @@ async fn payments_judged_before_a_loss_stay(handed_on: bool) {
     w.clock.advance_ms(MOVES_AFTER_MS + DAY_MS);
     read(&mut shop).await;
     let mut work = HistoryWork::idle();
-    for _ in &records {
-        assert!(step(&w, &mut shop, &mut work).await);
-    }
-    if handed_on {
+    let mut before = 0;
+    if let Some(steps) = steps {
+        while before < steps {
+            assert!(step(&w, &mut shop, &mut work).await);
+            before += 1;
+        }
+    } else {
         // The client reads this first of a run, before it notes which histories that is for.
         let payees = shop.app().collection_id(Collection::PayeeActivity.name());
-        kept.fail_get(format!("rcare/{}", b64(&payees)).as_bytes(), 0);
-        while let Ok(step) = shop.next_history_step(&mut work).await {
-            assert!(step.is_some());
+        let first = format!("rcare/{}", b64(&payees));
+        opened.take(&[]);
+        while !dropped_after(&opened, first.as_bytes(), &mut shop, &mut work).await {
+            before += 1;
         }
-        assert!(!kept.withdraw_failing_get());
     }
 
     let next = lost_with_the_buckets(&w, &mut till, &buckets).await;
-    follows_with_its_upload_refused(&next, &mut shop).await;
-    works(&*w.homeserver, &mut shop, work).await;
+    // Nothing moves until as long after a loss as after a write.
+    w.clock.advance_ms(MOVES_AFTER_MS + DAY_MS);
+    follows_unlisted(&next, &mut shop).await;
+    let mut judged = 0;
+    while step(&w, &mut shop, &mut work).await {
+        judged += 1;
+    }
     assert!(records.iter().all(|one| live(&next, &one.record)));
+    // Each takes a step.
+    assert!(judged >= records.len(), "{judged}");
+    before
+}
+
+/// Take the next step of `work`, and drop it once the app read `key` in `opened`, as a host may at
+/// any time. `false` where the step ended before that.
+async fn dropped_after(
+    opened: &Opened,
+    key: &[u8],
+    app: &mut Paykit,
+    work: &mut HistoryWork,
+) -> bool {
+    let mut step = pin!(app.next_history_step(work));
+    poll_fn(|cx| {
+        if opened.keys.lock().unwrap().iter().any(|read| read == key) {
+            return Poll::Ready(true);
+        }
+        step.as_mut().poll(cx).map(|step| {
+            assert!(step.unwrap().is_some(), "nothing read it");
+            false
+        })
+    })
+    .await
 }
 
 /// The shop's answer to the batch with a receipt is lost, and it is restored from a backup of then.

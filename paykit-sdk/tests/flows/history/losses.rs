@@ -11,7 +11,7 @@ use paykit_sdk::{
     AppScopes, HistoryWork, PayOptions, PayeeStatus, Paykit, PaykitConfig, Rail, ReceiptDetails,
     Refusal, RequestRef, RequestedScopes,
 };
-use pubky_dispatch_client::app::UserConfirmed;
+use pubky_dispatch_client::app::{RecoveryStep, UserConfirmed};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::testing::{Fault, ScriptedDispatch};
 use pubky_dispatch_core::http::ErrorCode;
@@ -63,21 +63,19 @@ fn refuse_the_next_upload(next: &ScriptedDispatch) {
     });
 }
 
-/// `app` begins to follow the loss to `next`, which refuses what the app still holds: it hasn't
-/// listed what `next` has.
+/// `app` begins to follow the loss to `next`, which refuses what the app still holds. The app is cut
+/// off once it is registered there, so it knows nothing yet of what `next` has.
 pub(super) async fn follows_unlisted(next: &ScriptedDispatch, app: &mut Paykit) {
     refuse_the_next_upload(next);
+    next.fail_next(Fault::Unreachable {
+        path: "/feed".into(),
+        // The first two are of the registration.
+        after: 2,
+    });
     app.app_mut().refresh_identity().await.unwrap();
-    app.receive(None).await.unwrap();
+    app.receive(None).await.unwrap_err();
     let followed = app.app().recovery_info().await.unwrap().unwrap();
-    let owed = app.app().listing_owed().await.unwrap();
-    assert!(!followed.steps_done || owed, "{followed:?}");
-}
-
-/// `app` follows the loss to `next`, which refuses what the app still holds.
-pub(super) async fn follows_with_its_upload_refused(next: &ScriptedDispatch, app: &mut Paykit) {
-    refuse_the_next_upload(next);
-    follow_loss(app).await;
+    assert_eq!(followed.step, RecoveryStep::Lists);
 }
 
 /// Alice's app `name` joins at `next`.
