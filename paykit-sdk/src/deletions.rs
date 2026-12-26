@@ -465,6 +465,31 @@ impl Paykit {
                 });
             }
         }
+        // An app that joined after a record moved has its receipt from the history file alone.
+        let known: std::collections::HashSet<[u8; 32]> =
+            result.iter().map(|kept| kept.receipt.hash()).collect();
+        let moved = self.filed_records(ActivitySide::Payee).await?.rest();
+        for crate::history::ShownRecord {
+            key, label, record, ..
+        } in moved
+        {
+            let read_scope = Collection::PayeeActivity.policy(label.as_ref()).read_scope;
+            if !self.app.cert().holds_scope(&read_scope)
+                || self.receipt_status(&record, label.as_ref()).await? != ReceiptBinding::Verified
+            {
+                continue;
+            }
+            if let Some(receipt) = record
+                .receipt
+                .filter(|receipt| !known.contains(&receipt.hash()))
+            {
+                result.push(RetainedPayeeReceipt {
+                    record: key,
+                    receipt,
+                });
+            }
+        }
+        result.sort_by_cached_key(|kept| pubky_dispatch_core::enc::b64(&kept.receipt.hash()));
         Ok(result)
     }
 }

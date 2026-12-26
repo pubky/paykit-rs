@@ -1555,6 +1555,8 @@ A record of a finished payment may be moved from the Dispatch to the user's Home
 
 **Call `updateHistory` when the app is idle** (`NativeWallet::update_history` in the wallet bindings): in a loop while it returns true, once after the wallet was opened, and after a `receive` with nothing left to read. It keeps what the wallet knows of the moved records current. Each call reads a few files, and the wallet's other calls go on meanwhile. The host can stop at any moment, and later calls go on from there. It asks the user nothing and needs no screen: a Homeserver that doesn't answer or refuses is no error, it returns false. While nothing was ever moved, it makes no request, but for listing Paykit's folders after a provider loss.
 
+A move changes nothing that the wallet's lists and details show: the device keeps every moved payment, also while the Homeserver doesn't answer. A wallet restored from a backup, or added later, loads them with the same `updateHistory` calls, the latest first. Until then the lists don't show them, and the `not_loaded` (`notLoaded` in the bindings) of `requests`, `recurring_requests` and `payee_activity` counts them. The count is for display only: a wallet may say that older payments are still loading. Let nothing wait for it, since it never gets to zero while a file can't be read. No request that is still open is among them, so `left_out` doesn't count them.
+
 A Rust host does the same with `HistoryWork::idle`: `Paykit::next_history_step` gives the next step, `HistoryStep::run` does it at the Homeserver without the wallet, and `Paykit::finish_history_step` takes what came of it.
 
 **Before the user pays**, the wallet looks up the record of the request or the Billing Period, if it may have been moved. The wallet bindings do it in `requestDestinationPreview`, `payRequest`, `periodDestinationPreview`, `payPeriod` and `swapOpenPayment`, within 10 seconds in all, and the wallet's other calls go on meanwhile. A Rust host runs the steps of `HistoryWork::before` in the same way before each of these calls, for the request or for its Billing Period, and stops them at a limit of its own.
@@ -2190,6 +2192,8 @@ wallet lists the receipts it received with `Paykit::receipts(ReceiptsOf::All)`
 (`receipts` in the bindings), those of payments without a request included. They are
 read from the identity's records, so another of its wallets lists them too, and they
 stay once `payments` no longer shows the payment.
+Both list the receipts of records that moved to the user's Homeserver too
+([Records of finished payments](#records-of-finished-payments)).
 For a one-time request, continue calling `receive(None)` after a restart or
 backup restore, so the next scheduled poll can report the new cursor to the
 service.

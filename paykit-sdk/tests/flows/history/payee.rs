@@ -114,7 +114,7 @@ impl Sale {
 }
 
 /// `proof` comes to bob's `app` now, the first time or again, and the app reads it.
-async fn comes_to(w: &World, app: &mut Paykit, proof: &MessagePlaintext) {
+pub(super) async fn comes_to(w: &World, app: &mut Paykit, proof: &MessagePlaintext) {
     w.deliver(&w.alice, "wallet", &w.bob, &[app.app_id()], proof);
     read(app).await;
     idle(w, app).await;
@@ -630,7 +630,8 @@ async fn test_history_restore_late_proof_brings_its_unpaid_request_back() {
 }
 
 /// A shop restored from a backup of before the credit has the request unpaid, whose record moved
-/// since. The proof it reads again credits nothing, and the user sees nothing to credit.
+/// since. The proof it reads again credits nothing, and the user sees the payment credited, as the
+/// file has it.
 #[tokio::test]
 async fn test_history_restore_from_before_the_credit_credits_nothing_again() {
     let (w, mut shop, _wallet) = day_0().await;
@@ -649,7 +650,7 @@ async fn test_history_restore_from_before_the_credit_credits_nothing_again() {
     shop.finish_restore().await.unwrap();
     comes_to(&w, &mut shop, &proof).await;
     credits_no_more(&mut shop, &record.0, &receipt).await;
-    assert!(!shown(&shop).await.contains_key(&record.0));
+    assert_eq!(shown(&shop).await[&record.0], PayeeStatus::Receipted);
 }
 
 /// The same without its Homeserver: the settlement's mark says that this proof is credited. The
@@ -766,6 +767,8 @@ async fn test_history_kept_proof_is_looked_up_before_a_credit_by_hand() {
     let again = tablet.confirm_payment_with(&record.0, seen).await;
     assert!(!matches!(again, Ok(Some(_))), "{again:?}");
     assert_eq!(told(&w, &tablet).await, [record.0]);
+    // Its list shows what it read, before any idle time.
+    assert_eq!(shown(&tablet).await[&record.0], PayeeStatus::Receipted);
     assert!(!mover.holds(&record.0));
 }
 

@@ -4539,20 +4539,48 @@ impl Paykit {
     /// A store failure.
     pub async fn payments(&self) -> Result<Vec<PaymentView>> {
         let mut out = Vec::new();
-        let mut facts = self.facts_by_attempt().await?;
-        for (attempt, entry) in self.local_scan::<state::ShownEntry>(key::JOURNAL).await? {
+        for payment in self.shown_journal().await? {
             let state::ShownPayment {
                 mut view,
                 allowance,
                 natural_key,
-            } = entry.with_facts(facts.remove(&attempt).as_ref())?;
+            } = payment;
             if let Some(under) = allowance {
                 view.allowance = Some(self.allowance_key(&view.payee, &under)?);
             }
-            view.receipt = self.receipt_on(natural_key, &view.attempt_id).await?;
+            let target = ActivityTarget::payer(natural_key);
+            let key = self.activity_key(&target)?;
+            let held = self.app.shared_record(&key).await?;
+            let its_own = |receipt: &crate::ReceivedReceipt| receipt.attempt_id == view.attempt_id;
+            let here = held
+                .as_ref()
+                .and_then(|held| self.bind_shown(held, target.side.side(), None));
+            let mut receipt = match here {
+                Some(record) => self.received_receipt_of(key, &record).await?,
+                None => None,
+            }
+            .filter(its_own);
+            // The history files are read only for one that the record here doesn't have.
+            if receipt.is_none() {
+                if let Some(record) = self.shown_activity(&target, held.as_ref()).await? {
+                    let shown = self.received_receipt_of(key, &record).await?;
+                    receipt = shown.filter(its_own);
+                }
+            }
+            view.receipt = receipt;
             out.push(view);
         }
         Ok(out)
+    }
+
+    /// The payments in the journal, by their entries and what the payment method said of them.
+    pub(crate) async fn shown_journal(&self) -> Result<Vec<state::ShownPayment>> {
+        let mut facts = self.facts_by_attempt().await?;
+        self.local_scan::<state::ShownEntry>(key::JOURNAL)
+            .await?
+            .into_iter()
+            .map(|(attempt, entry)| entry.with_facts(facts.remove(&attempt).as_ref()))
+            .collect()
     }
 
     /// Write the payer's activity record of a payment whose outcome waits on it again, and

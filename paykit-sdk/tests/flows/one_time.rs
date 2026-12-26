@@ -803,9 +803,11 @@ async fn test_one_time_payee_activity_store_failure_is_an_error() {
         .await;
     request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    assert_eq!(shop.payee_activity().await.unwrap().len(), 1);
+    let sold = shop.payee_activity().await.unwrap();
+    assert_eq!(sold.len(), 1);
     // The list reads each record once: a second read of the one record would fail.
-    failing.fail_nth(2);
+    let record = pubky_dispatch_core::enc::b64(&sold[0].record);
+    failing.fail_get_after(format!("rec/{record}").as_bytes(), 1);
     assert_eq!(shop.payee_activity().await.unwrap().len(), 1);
     failing.heal();
     // A record or a listing that can't be read is the answer, never a list that silently

@@ -815,6 +815,8 @@ pub struct FailingRecordReads {
     failing_get: std::sync::Mutex<Option<(Vec<u8>, u32)>>,
     /// How many scans of the payment journal, or of one obligation's part of it, were started.
     journal_scans: std::sync::atomic::AtomicUsize,
+    /// While set, every read of what the client keeps of a history file's records fails.
+    filed_fail: std::sync::atomic::AtomicBool,
 }
 
 impl FailingRecordReads {
@@ -870,6 +872,16 @@ impl FailingRecordReads {
             .store(corrupt, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Fail every read of what the client keeps of a history file's records, or stop.
+    pub fn fail_filed(&self, fail: bool) {
+        self.filed_fail
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn filed_fails(&self, key: &[u8]) -> bool {
+        key.starts_with(b"histr/") && self.filed_fail.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Fail every commit that removes a stored entry of the client, or stop.
     pub fn fail_forgets(&self, fail: bool) {
         self.forgets_fail
@@ -909,6 +921,9 @@ impl StateStore for FailingRecordReads {
         ns: &str,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, pubky_dispatch_client::error::StoreError> {
+        if self.filed_fails(key) {
+            return Err(pubky_dispatch_client::error::StoreError::Unavailable);
+        }
         {
             let mut failing = self.failing_get.lock().unwrap();
             if let Some((armed, skip)) = failing.as_mut() {
@@ -974,6 +989,9 @@ impl StateStore for FailingRecordReads {
         limit: u32,
     ) -> Result<Vec<pubky_dispatch_client::store::KeyValue>, pubky_dispatch_client::error::StoreError>
     {
+        if self.filed_fails(prefix) {
+            return Err(pubky_dispatch_client::error::StoreError::Unavailable);
+        }
         if prefix == b"duty/" && after.is_none() {
             self.duty_scans
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

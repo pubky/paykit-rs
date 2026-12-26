@@ -25,10 +25,12 @@
 //! notes is paid, on the payee's side credited, and for one it doesn't note a history record is
 //! no sign of a move ([`note_decides`]). Neither asks the Homeserver for anything.
 
+mod filed;
 mod join;
 mod look_up;
 mod put_back;
 
+pub(crate) use filed::{FiledRecords, ShownRecord};
 pub(crate) use look_up::Filed;
 pub use look_up::{HistoryStep, HistoryStepAnswer, HistoryWork};
 pub(crate) use put_back::late_target;
@@ -212,9 +214,12 @@ pub(crate) fn is_over_a_delete(held: &SharedRecord) -> bool {
 
 /// Whether the app may write what a history file holds into the record it holds `held` of (Paykit
 /// spec 6.1, "Joining"): only into a record at the Dispatch, never over a write there that it
-/// didn't take or doesn't know, which may hold what the app then never sees.
+/// refused, didn't take or doesn't know, which may hold what the app then never sees.
 fn takes_from_files(held: &SharedRecord) -> bool {
-    !is_over_a_delete(held) && !held.not_taken && !held.different_write_at_held_version
+    !is_over_a_delete(held)
+        && !held.flagged
+        && !held.not_taken
+        && !held.different_write_at_held_version
 }
 
 /// Whether the app read a delete of the record it holds `held` of: with a copy it keeps
@@ -1303,7 +1308,11 @@ mod tests {
             different_write_at_held_version: true,
             ..held_value()
         };
-        for held in [unknown, under_a_write_not_taken()] {
+        let refused = SharedRecord {
+            flagged: true,
+            ..held_value()
+        };
+        for held in [unknown, refused, under_a_write_not_taken()] {
             assert!(!takes_from_files(&held));
         }
         assert!(!read_deletes().iter().skip(1).any(takes_from_files));

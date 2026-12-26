@@ -23,6 +23,12 @@ pub struct RecurringRequestList {
     /// count doesn't tell what such a record holds, so `requests` and `recurring_requests`
     /// give the same one.
     pub left_out: u64,
+    /// How many payments whose records moved to the user's Homeserver this device hasn't loaded
+    /// from there yet, as after a restore (Paykit spec 6.1). `update_history` loads them, and the
+    /// entries show them from then on. It is for display only: nothing waits for it, and it may
+    /// never be zero again, as with a file that can't be read. `requests` and
+    /// `recurring_requests` give the same count.
+    pub not_loaded: u64,
 }
 
 /// A recurring request as of the payer's last read (Paykit spec 8.2, 8.5).
@@ -422,6 +428,7 @@ impl NativeWallet {
                 let requests = app.requests().await?;
                 Ok(RecurringRequestList {
                     left_out: crate::payee::count(requests.left_out),
+                    not_loaded: crate::payee::count(requests.not_loaded),
                     entries: requests
                         .into_iter()
                         .filter_map(|request| {
