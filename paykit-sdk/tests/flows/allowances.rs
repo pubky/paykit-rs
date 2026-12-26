@@ -17083,6 +17083,91 @@ async fn test_allowances_withdrawal_of_no_counted_proposal_holds_no_new_one() {
     }
 }
 
+/// Ends of the shop's that withdraw none of its proposals.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum NoWithdrawal {
+    /// For each of the eight, one that names an acceptance too.
+    TwoReferences,
+    /// For each of the eight, one under another hash.
+    AnotherHash,
+    /// One for the wallet's own proposal.
+    OwnProposal,
+}
+
+/// The record reads of the receive that brings the wallet `ends` and then `new` proposals, with
+/// eight of the shop's pending.
+async fn record_reads_at_the_limit(ends: Option<NoWithdrawal>, new: usize) -> usize {
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    let mut wallet = Box::pin(paying_wallet(&w)).await;
+    let mut named = Vec::new();
+    for _ in 0..8 {
+        let sent = shop
+            .propose_allowance(w.alice_id(), AllowanceRole::Allowee, terms())
+            .await
+            .unwrap();
+        named.push(Box::pin(pending_at(&shop, &sent.record)).await);
+    }
+    wallet.receive(None).await.unwrap();
+    let own = Box::pin(another_proposal(&mut wallet, w.bob_id()))
+        .await
+        .unwrap();
+    if ends == Some(NoWithdrawal::OwnProposal) {
+        named = vec![Box::pin(pending_at(&wallet, &own.record)).await];
+    }
+    for pending in named.iter().filter(|_| ends.is_some()) {
+        let hash = pending.proposal().hash();
+        w.inject(
+            &w.bob,
+            "shop",
+            &w.alice,
+            &[wallet.app_id()],
+            "paykit.allowance_end",
+            match ends {
+                Some(NoWithdrawal::TwoReferences) => vec![hash, [7; 32]],
+                Some(NoWithdrawal::AnotherHash) => vec![[7; 32]],
+                _ => vec![hash],
+            },
+            json!({ "allowance_id": pending.allowance_id().as_str() })
+                .as_object()
+                .cloned()
+                .unwrap(),
+        );
+    }
+    for _ in 0..new {
+        let id = paykit_lib::AllowanceId::generate().unwrap();
+        competing_proposal(&w, &shop, &wallet, &id);
+    }
+    let from = w.router.log().len();
+    wallet.receive(None).await.unwrap();
+    let reads = w.router.log()[from..]
+        .iter()
+        .filter(|line| line.starts_with("GET") && line.contains("/records/"))
+        .count();
+    assert_eq!(wallet.notices().await.unwrap().len(), new);
+    assert_eq!(wallet.allowances().await.unwrap().len(), 9);
+    if ends == Some(NoWithdrawal::TwoReferences) {
+        assert_eq!(Box::pin(kept_under(&wallet, b"ae/")).await, 8);
+    }
+    reads
+}
+
+#[tokio::test]
+async fn test_allowances_ends_that_withdraw_no_proposal_cost_a_new_one_no_read() {
+    // A new proposal at the limit costs what it does without them.
+    let alone = Box::pin(record_reads_at_the_limit(None, 8)).await
+        - Box::pin(record_reads_at_the_limit(None, 0)).await;
+    for ends in [
+        NoWithdrawal::TwoReferences,
+        NoWithdrawal::AnotherHash,
+        NoWithdrawal::OwnProposal,
+    ] {
+        let beside = Box::pin(record_reads_at_the_limit(Some(ends), 8)).await
+            - Box::pin(record_reads_at_the_limit(Some(ends), 0)).await;
+        assert_eq!(beside, alone, "{ends:?}");
+    }
+}
+
 #[tokio::test]
 async fn test_pending_capacity_resumes_from_a_listing_after_a_withdrawal_leaves_the_feed() {
     use pubky_dispatch_client::testing::{Fault, Retention};

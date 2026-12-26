@@ -257,15 +257,20 @@ impl Paykit {
     }
 
     /// Place the withdrawals received from `peer` over the pending proposals the app holds. One
-    /// that can't be placed now stays kept (Paykit spec 8.3.1).
+    /// that can't be placed now stays kept, and an end that names no proposal held costs no read
+    /// (Paykit spec 8.3.1).
     async fn place_withdrawals(&mut self, peer: &[u8; 32]) -> Result<()> {
         for (rest, kept) in self.local_scan::<KeptMessage>(key::ALLOWANCE_ENDS).await? {
             let end = kept.stored(&self.identity())?;
             let id = super::named_allowance(end.body()).ok_or_else(PaykitError::corrupt)?;
-            let target = allowance_record_target(Collection::AllowanceProposals, peer, id);
+            let target = allowance_record_target(Collection::AllowanceProposals, &end.sender(), id);
             let key = self.app.record_key(&target)?;
-            let held = self.app.shared_record(&key).await?;
-            if end.sender() == *peer && held.is_some_and(|held| held.content.value().is_some()) {
+            if self.app.shared_record(&key).await?.is_some_and(|held| {
+                self.selected_pending(&held).is_ok_and(|(pending, _)| {
+                    let p = pending.proposal();
+                    p.sender() == *peer && end.message().refs[..] == [p.hash()]
+                })
+            }) {
                 let stop = format!("{}{rest}", key::ALLOWANCE_ENDS);
                 Box::pin(self.remove_withdrawn_proposal(&end, &kept, &stop)).await?;
             }
