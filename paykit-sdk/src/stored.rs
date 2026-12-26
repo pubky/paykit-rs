@@ -35,8 +35,12 @@
 //!   processed, so its effect isn't applied twice (`PaykitProtocol`'s receive step).
 //! - **A released entry that ran as a duplicate** (`ReleasedDuplicate`): its note goes.
 //! - **An input awaiting protocol admission:** its informational parked notice creates no
-//!   later-write note. Its unsupported admission-drop duty stays owed; custody alone does
-//!   not authorize a later record write (Dispatch spec 8.2).
+//!   later-write note: custody alone does not authorize a later record write (Dispatch spec
+//!   8.2). One the client drops there (`StoredEntryDropped` with its
+//!   `WaitingReason::Admission`) counts in its sender's mark of dropped replies
+//!   (`pd/<sender>`, `marks.rs`), which asks that sender to send it again, and changes
+//!   nothing else: no processed pair, copy or effect of the message goes with it (Paykit spec
+//!   8.1, "Waiting for admission"). The commit that counts it acknowledges its event.
 //! - **An entry dropped unverified** (`StoredEntryDropped`): it counts in its sender's mark
 //!   of entries dropped unverified (`ud/<sender>`, `marks.rs`), and the sender is asked at
 //!   once to send again what its inbox accepted from the mark's earliest time to its latest,
@@ -56,7 +60,11 @@
 //! so a crash before that commit leaves the event to be taken again, and a later sight does
 //! nothing twice, whoever acknowledges it and whenever. A mark goes once its event is
 //! acknowledged. An event whose message the SDK can't keep, such as one whose entry is
-//! gone, is not taken, and stays for the host. So once [`Paykit::receive`] has returned,
+//! gone, is not taken, and stays for the host. A message dropped while it waited for
+//! admission can't be counted while [`crate::marks::MAX_LOST_OWED`] windows of lost messages
+//! wait for the host to acknowledge them, unless its sender has a mark or a mark already
+//! asked for can go: its event stays for a later receive, unless the host's own
+//! acknowledgement takes it first. So once [`Paykit::receive`] has returned,
 //! the host may acknowledge for Paykit up to the last event its report showed
 //! (`App::ack_events_for`), and app-wide (`App::ack_events`) only once every other protocol
 //! each event is for has handled it. The SDK also acknowledges for Paykit each event it has
@@ -72,7 +80,7 @@ use paykit_lib::derive::natural_key;
 use paykit_lib::records::{ActivityRecord, StoredMessage};
 use paykit_lib::{Body, Kind};
 use pubky_dispatch_client::app::{
-    AppError, AppEvent, OpBatch, ParkReason, RecordContent, Refusal as ClientRefusal,
+    AppError, AppEvent, LocalWrite, OpBatch, ParkReason, RecordContent, Refusal as ClientRefusal,
 };
 use pubky_dispatch_core::enc::serde_b64;
 use pubky_dispatch_core::scopes::Permission;
@@ -735,6 +743,7 @@ impl Paykit {
     pub(crate) async fn take_stored_events(&mut self, events: &[AppEvent]) -> Result<()> {
         let mut listed = std::collections::BTreeSet::new();
         let mut acknowledged = Vec::new();
+        let mut asks_read = false;
         for event in events {
             if !self.app.event_is_for(event, crate::protocol::BACKUP_NAME) {
                 continue;
@@ -742,6 +751,26 @@ impl Paykit {
             let Some(id) = event.id() else {
                 continue;
             };
+            // A message dropped while it waited for admission counts with the replies dropped
+            // for the bounds, whose sender is asked to send them again, in the commit that
+            // acknowledges its event (Paykit spec 8.1, "Waiting for admission"; 9). While the
+            // loss that the bound on marks makes of it can't be kept, the event stays for a
+            // later receive.
+            if let AppEvent::StoredEntryDropped {
+                sender,
+                accepted_at_ms,
+                waiting: pubky_dispatch_client::app::WaitingReason::Admission,
+                ..
+            } = event
+            {
+                if let Some(writes) = self
+                    .count_dropped_reply(*sender, *accepted_at_ms, &mut asks_read)
+                    .await?
+                {
+                    self.ack_taken(id, &writes).await?;
+                }
+                continue;
+            }
             let mark = key::taken(&id);
             let taken = match self.local_get::<bool>(&mark).await? {
                 Some(_) => true,
@@ -753,7 +782,7 @@ impl Paykit {
             }
         }
         for id in acknowledged {
-            self.ack_taken(id).await?;
+            self.ack_taken(id, &[]).await?;
         }
         let mut gone = Tx::default();
         for (rest, _) in self.local_scan::<bool>(key::TAKEN).await? {
@@ -765,17 +794,19 @@ impl Paykit {
         self.local_commit(gone).await
     }
 
-    /// Acknowledge for Paykit the duty event `id`, which it took, by itself (Dispatch spec 8.2).
+    /// Acknowledge for Paykit the duty event `id`, which it took, by itself, with the `writes`
+    /// that keep what it says, if it kept none before, in the same commit (Dispatch spec 8.2).
     /// One acknowledged already, as by a commit whose outcome was unknown, is no longer owed
     /// to Paykit, and nothing is left to do; one still owed that the client refuses to
     /// acknowledge is the call's error.
     pub(crate) async fn ack_taken(
         &mut self,
         id: pubky_dispatch_client::app::EventId,
+        writes: &[LocalWrite],
     ) -> Result<()> {
         match self
             .app
-            .ack_event_with(crate::protocol::BACKUP_NAME, id, &[])
+            .ack_event_with(crate::protocol::BACKUP_NAME, id, writes)
             .await
         {
             Ok(()) => Ok(()),
@@ -2032,6 +2063,7 @@ impl Paykit {
     pub(crate) async fn keep_replies_in_bounds(&mut self) -> Result<()> {
         // Senders whose next drop the client refused now: left for the next admission.
         let mut refused = std::collections::BTreeSet::<[u8; 32]>::new();
+        let mut asks_read = false;
         loop {
             let own = self.identity();
             let pool = self.local_scan::<KeptMessage>(key::KEPT_REPLIES).await?;
@@ -2087,6 +2119,7 @@ impl Paykit {
                     &gone.msg_id,
                     gone.at.0,
                     crate::receive::evicted_reply_write(gone),
+                    &mut asks_read,
                 )
                 .await?
             {
@@ -2101,34 +2134,20 @@ impl Paykit {
 
     /// Drop a kept message of `sender`, accepted at `at`, for a bound on kept messages, outside
     /// a receive step: as one never processed, its copy gone by `evict` and its pair forgotten,
-    /// and counted in its sender's mark of dropped replies by admission's one count
-    /// ([`crate::receive::drop_marks`]), a window the bound on marks retires told to the host,
-    /// all in one commit (Paykit spec 8.1, "Replies before their record"; 9).
+    /// and counted in its sender's mark of dropped replies ([`Paykit::count_dropped_reply`],
+    /// `asks_read` as there), all in one commit (Paykit spec 8.1, "Replies before their
+    /// record"; 9).
     pub(crate) async fn drop_reply(
         &mut self,
         sender: [u8; 32],
         msg_id: &str,
         at: u64,
-        evict: pubky_dispatch_client::app::LocalWrite,
+        evict: LocalWrite,
+        asks_read: &mut bool,
     ) -> Result<ReplyDrop> {
-        let marks = self
-            .local_scan::<crate::marks::DropMark>(crate::marks::MarkFamily::Replies.prefix())
-            .await?
-            .into_iter()
-            .map(|(_, mark)| mark)
-            .collect();
-        let (mut writes, retired) = crate::receive::drop_marks(marks, [(sender, (at, at))])
-            .map_err(|_| PaykitError::corrupt())?;
-        let Some(retiring) = crate::reply_asks::retire_outside_receive(
-            self.local_scan(key::REPLY_ASKS).await?,
-            self.local_scan(key::NOTICES).await?,
-            &retired,
-            self.service_time().unwrap_or(0),
-        )?
-        else {
+        let Some(mut writes) = self.count_dropped_reply(sender, at, asks_read).await? else {
             return Ok(ReplyDrop::NoRoom);
         };
-        writes.extend(retiring);
         writes.push(evict);
         match self
             .app
@@ -2139,6 +2158,64 @@ impl Paykit {
             Err(AppError::Refused(ClientRefusal::NotNow(_))) => Ok(ReplyDrop::Owed),
             Err(error) => Err(error.into()),
         }
+    }
+
+    /// The writes that count a message of `sender`, accepted at `at` and dropped outside a
+    /// receive step, in its mark of dropped replies, as a receive step counts one
+    /// ([`crate::receive::drop_marks`]), with what tells the host of a window the bound on
+    /// marks retires for it. `None` while that window's loss wouldn't fit beside those kept:
+    /// the drop waits (Paykit spec 8.1, "Replies before their record"; 9).
+    ///
+    /// `asks_read` says whether this pass over the drops has read what became of the asks; no
+    /// ask is sent between two of them.
+    async fn count_dropped_reply(
+        &mut self,
+        sender: [u8; 32],
+        at: u64,
+        asks_read: &mut bool,
+    ) -> Result<Option<Vec<LocalWrite>>> {
+        let mut marks = self.reply_marks().await?;
+        let dropped = [(sender, (at, at))];
+        let mut asks = std::collections::BTreeMap::new();
+        if !crate::receive::marks_fit(&marks, &dropped) {
+            // A mark already asked for goes first, so an ask that a flush delivered counts
+            // before one is chosen.
+            if !std::mem::replace(asks_read, true) {
+                self.reconcile_reply_asks().await?;
+                marks = self.reply_marks().await?;
+            }
+            for (rest, held) in self
+                .local_scan::<crate::reply_asks::ReplyAsks>(key::REPLY_ASKS)
+                .await?
+            {
+                asks.insert(format!("{}{rest}", key::REPLY_ASKS), held);
+            }
+        }
+        let (mut writes, retired) = crate::receive::drop_marks(marks, &asks, dropped)
+            .map_err(|_| PaykitError::corrupt())?;
+        if retired.is_empty() {
+            return Ok(Some(writes));
+        }
+        let retiring = crate::reply_asks::retire_outside_receive(
+            asks,
+            self.local_scan(key::NOTICES).await?,
+            &retired,
+            self.service_time().unwrap_or(0),
+        )?;
+        Ok(retiring.map(|retiring| {
+            writes.extend(retiring);
+            writes
+        }))
+    }
+
+    /// The marks of dropped replies.
+    async fn reply_marks(&self) -> Result<Vec<crate::marks::DropMark>> {
+        Ok(self
+            .local_scan::<crate::marks::DropMark>(crate::marks::MarkFamily::Replies.prefix())
+            .await?
+            .into_iter()
+            .map(|(_, mark)| mark)
+            .collect())
     }
 
     /// Whether `reply`, kept for `record`, is the proof that opens it now, outside the bounds

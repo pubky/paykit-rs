@@ -372,6 +372,105 @@ async fn test_blocked_own_block_mark_goes_once_the_list_shows_it() {
         .is_empty());
 }
 
+/// How many of its own blocks and unblocks `app` still counts beside the list (`bk/`).
+async fn own_marks(app: &Paykit) -> usize {
+    app.app()
+        .protocol_scan("paykit", b"bk/")
+        .await
+        .unwrap()
+        .len()
+}
+
+/// Whether the deny list at the Dispatch, as `app`'s client reads it, holds `pubky`.
+async fn denied_at_dispatch(app: &mut Paykit, pubky: &[u8; 32]) -> bool {
+    app.app_mut()
+        .allow_list()
+        .await
+        .unwrap()
+        .deny
+        .contains(pubky)
+}
+
+/// Alice's phone, which blocks and unblocks as her wallet does.
+async fn blocking_phone(w: &World) -> Paykit {
+    let scopes = AppScopes::new().pay().manage_contacts().build().unwrap();
+    w.join(&w.alice, "phone", scopes).await
+}
+
+#[tokio::test]
+async fn test_blocked_own_block_another_own_app_lifted_is_not_written_again() {
+    // The Dispatch applies the wallet's block and its answer is lost. Alice unblocks bob on
+    // her phone before the wallet learns that. Once the client reports the block applied, a
+    // list without bob shows the later unblock, and the wallet takes it (Paykit spec 8.1).
+    let w = World::new();
+    let bob = w.bob_id();
+    let (mut wallet, _, _) = received(&w, PaykitConfig::default()).await;
+    let mut phone = blocking_phone(&w).await;
+    w.alice.dispatch().fail_next(Fault::LoseAnswer {
+        path: "/ops".into(),
+    });
+    wallet.block(&bob).await.unwrap();
+    assert!(denied_at_dispatch(&mut phone, &bob).await);
+    phone.unblock(&bob).await.unwrap();
+    assert!(!denied_at_dispatch(&mut phone, &bob).await);
+    // While the wallet can't tell whether its block was applied, it counts.
+    assert!(wallet.allow_list().await.unwrap().deny.contains(&bob));
+    assert_eq!(own_marks(&wallet).await, 1);
+    for _ in 0..2 {
+        wallet.receive(None).await.unwrap();
+        w.clock.advance_ms(paykit_sdk::LISTS_REFRESH_MS);
+    }
+    assert_eq!(own_marks(&wallet).await, 0);
+    assert!(!wallet.allow_list().await.unwrap().deny.contains(&bob));
+    // Nor does it come back past the client's own record of the batch.
+    w.clock
+        .advance_ms(31 * pubky_dispatch_core::records::DAY_MS);
+    wallet.receive(None).await.unwrap();
+    assert!(!denied_at_dispatch(&mut phone, &bob).await);
+}
+
+#[tokio::test]
+async fn test_blocked_own_block_not_applied_yet_counts_and_is_sent_again() {
+    // The wallet's block never reached the Dispatch: a list without bob says nothing about
+    // it. It counts, goes again, and its mark goes once the list shows it.
+    let w = World::new();
+    let bob = w.bob_id();
+    let (mut wallet, _, _) = received(&w, PaykitConfig::default()).await;
+    let mut phone = blocking_phone(&w).await;
+    keep_ops(&w, 1);
+    wallet.block(&bob).await.unwrap();
+    assert!(!denied_at_dispatch(&mut phone, &bob).await);
+    assert!(wallet.allow_list().await.unwrap().deny.contains(&bob));
+    w.clock.advance_ms(paykit_sdk::LISTS_REFRESH_MS);
+    wallet.receive(None).await.unwrap();
+    assert!(denied_at_dispatch(&mut phone, &bob).await);
+    assert!(wallet.allow_list().await.unwrap().deny.contains(&bob));
+    assert_eq!(own_marks(&wallet).await, 0);
+}
+
+#[tokio::test]
+async fn test_blocked_own_block_applied_after_the_list_was_read_still_counts() {
+    // Alice unblocked carol on her phone, so the wallet's read of the lists raises the block
+    // floor, and that write first sends the wallet's kept block of bob again. The list read
+    // before it doesn't show bob, though his block stands.
+    let w = World::new();
+    let (bob, carol) = (w.bob_id(), w.carol_id());
+    let (mut wallet, _, _) = received(&w, PaykitConfig::default()).await;
+    let mut phone = blocking_phone(&w).await;
+    wallet.block(&carol).await.unwrap();
+    phone.unblock(&carol).await.unwrap();
+    // Later than the floor the phone's unblock wrote, so the wallet's read raises it.
+    w.clock.advance_ms(1_000);
+    keep_ops(&w, 1);
+    wallet.block(&bob).await.unwrap();
+    assert!(!denied_at_dispatch(&mut phone, &bob).await);
+    let deny = wallet.allow_list().await.unwrap().deny;
+    assert!(denied_at_dispatch(&mut phone, &bob).await);
+    assert!(deny.contains(&bob) && !deny.contains(&carol), "{deny:?}");
+    wallet.receive(None).await.unwrap();
+    assert!(wallet.allow_list().await.unwrap().deny.contains(&bob));
+}
+
 #[tokio::test]
 async fn test_blocked_restore_reads_the_deny_list_again_before_a_payment() {
     // The backup holds the deny list read a moment before it, without bob; bob is blocked
