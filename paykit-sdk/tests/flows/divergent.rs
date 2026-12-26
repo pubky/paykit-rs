@@ -122,6 +122,7 @@ pub(crate) fn edit_held(
     let held = &row["d"];
     says["d"]["live"] = (held["content"] != "Deleted").into();
     says["d"]["version"] = held["version"].clone();
+    says["d"]["written_at_ms"] = held["written_at_ms"].clone();
     says["d"]["value_len"] = value_len(&held["content"]).into();
     let mut batch = WriteBatch::new();
     batch

@@ -230,7 +230,7 @@ impl Paykit {
     /// check is refused, as for a Billing Period whose request record is held flagged, not
     /// taken or disputed, it says nothing: its marker waits, and the others go on
     /// ([`says_nothing`]).
-    async fn receipt_verified(
+    pub(crate) async fn receipt_verified(
         &self,
         target: &ActivityTarget,
         activity: &ActivityRecord,

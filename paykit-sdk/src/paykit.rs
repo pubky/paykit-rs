@@ -816,6 +816,9 @@ pub struct Paykit {
     /// What the history record, read again, says of the records that the call under way asked
     /// about ([`Paykit::read_history_again`]). In memory only.
     pub(crate) told: crate::history::Told,
+    /// What was found of the records that may move since the app was opened, so that it doesn't
+    /// read them and ask for their claims each time it is idle. In memory only.
+    pub(crate) judged: crate::history::Judged,
     /// The host's timer, which bounds the wait for a payee's Dispatch (Dispatch spec 4.3).
     pub(crate) timer: Arc<dyn Timer>,
     /// The payees' look-ups (`crate::payees`).
@@ -1007,6 +1010,7 @@ impl Paykit {
             clock: app.clock(),
             filed: BTreeMap::new(),
             told: Default::default(),
+            judged: crate::history::Judged::default(),
             app,
             protocol,
             rail,

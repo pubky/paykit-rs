@@ -17,7 +17,7 @@
 //! host told nothing ([`Paykit::end_untold`]; Paykit spec 8.1, "Cancelled before
 //! delivery").
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use paykit_lib::derive::natural_key;
 use paykit_lib::kinds::Kind;
@@ -1275,6 +1275,19 @@ impl Paykit {
             }
         }
         Ok(())
+    }
+
+    /// The keys of the activity records whose message this app still has to send, or to tell the
+    /// host that it never went. One told waits for its record itself
+    /// ([`Paykit::give_up_expired_stops`]), so it isn't counted.
+    pub(crate) async fn records_with_unsent_messages(&self) -> Result<BTreeSet<[u8; 32]>> {
+        let mut records = BTreeSet::new();
+        for (_, stop) in self.local_scan::<QueuedStop>(key::QUEUED_STOPS).await? {
+            if let Some(record) = stop.record.as_ref().filter(|_| !stop.told) {
+                records.insert(self.activity_key(&record.target()?)?);
+            }
+        }
+        Ok(records)
     }
 
     /// Whether the message of `stop` is given up with its request, which is cancelled
