@@ -376,8 +376,8 @@ pub(crate) fn restore(
 }
 
 impl Paykit {
-    /// Keep the signed request, its mark and its row in the same local outbox commit. None is
-    /// made while the outbox owes one to that sender (Paykit spec 9).
+    /// Keep the signed request, its mark and its row in the same local outbox commit. The caller
+    /// made sure that the outbox owes none to that sender ([`Paykit::owes_an_ask`]).
     pub(crate) async fn queue_reply_ask(
         &mut self,
         mut mark: DropMark,
@@ -385,9 +385,6 @@ impl Paykit {
     ) -> Result<u64> {
         let k = key::reply_asks(&mark.sender);
         let mut held = self.local_get::<ReplyAsks>(&k).await?.unwrap_or_default();
-        if held.owes_one() {
-            return Ok(0);
-        }
         let signed = self.resend_request_message(mark.sender, selection)?;
         let id = signed.msg_id().to_owned();
         let request = QueuedRequest {
@@ -486,6 +483,7 @@ impl Paykit {
             return Err(PaykitError::corrupt());
         }
         let previous_mark = mark.clone();
+        let now = self.now();
         let mut changed = !held.retired.is_empty();
         let mut tx = Tx::default();
         for mut ask in std::mem::take(&mut held.asks) {
@@ -498,7 +496,7 @@ impl Paykit {
                     Some(Delivery::Accepted { accepted_at_ms }) => {
                         self.delivered_request(sender, &ask.request).await?;
                         ask.accepted = Some(Accepted {
-                            observed_at_ms: self.now(),
+                            observed_at_ms: now,
                             accepted_at_ms,
                         });
                     }
@@ -508,8 +506,13 @@ impl Paykit {
                 changed = true;
             }
             if let Some(mark) = mark.as_mut().filter(|mark| ask.is_for(mark)) {
-                let ended = ask.accepted.map_or(self.now(), |at| at.observed_at_ms);
-                mark.asked_at_ms = Some(mark.asked_at_ms.map_or(ended, |at| at.max(ended)));
+                // The latest end counts, but none ahead of the clock, as one seen before the
+                // clock was set back: it would hide each later one, and hold nothing back.
+                let ended = ask.accepted.map_or(now, |at| at.observed_at_ms);
+                let later = mark.asked_at_ms.is_none_or(|at| at < ended || at > now);
+                if ended <= now && later {
+                    mark.asked_at_ms = Some(ended);
+                }
                 mark.queued = None;
             }
             if ask.accepted.is_some() {

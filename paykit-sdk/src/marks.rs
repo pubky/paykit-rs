@@ -56,11 +56,11 @@
 //!
 //! **Cadence.** Once asked, a sender is asked again at most once in any 24 hours while its
 //! mark lives, on the device clock. Asking doesn't change the mark's times. A request the
-//! outbox still owes is tried again at the next receive, and no other is made meanwhile. The
-//! 24 hours count from the end of the last one, delivered or given up: one given up may have
-//! been delivered. A repeat does no harm, since the sender limits what it re-sends and a copy
-//! of a message already processed is dropped. Only a delivered request counts as an ask when a
-//! mark goes (below).
+//! outbox still owes is tried again at the next receive, and none is made for any mark of that
+//! sender meanwhile ([`Paykit::owes_an_ask`]). The 24 hours count from the end of the last one,
+//! delivered or given up: one given up may have been delivered. A repeat does no harm, since
+//! the sender limits what it re-sends and a copy of a message already processed is dropped.
+//! Only a delivered request counts as an ask when a mark goes (below).
 //!
 //! **Expiry and bounds.** A mark goes [`crate::KEPT_MESSAGE_MS`] after its latest time, on the
 //! highest service time verified, once its sender keeps none of the messages it covers.
@@ -1062,6 +1062,9 @@ impl Paykit {
             .asked_at_ms
             .is_some_and(|at| at <= now && now - at < DAY_MS)
         {
+            return Ok(0);
+        }
+        if self.owes_an_ask(&sender).await? {
             return Ok(0);
         }
         // A block's window asks only for what its sender still keeps: at the window's first

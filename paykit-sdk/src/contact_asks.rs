@@ -6,7 +6,9 @@
 //! Nothing waits for it: it isn't among the messages a host waits for
 //! ([`Paykit::messages_to_send`]), and it goes only while no other message is queued for the
 //! contact. It is tried once and withdrawn if that try isn't accepted, with nothing told or
-//! kept. A try whose answer was dropped was one too.
+//! kept. A try whose answer was dropped was one too. None is made beside another request to
+//! send again that the outbox still owes the contact: a receive or a flush after that one ended
+//! makes it.
 //!
 //! Known limits: 16 contacts added at once whose servers don't answer take half of the places
 //! for messages to contacts that answered, until their requests reach their limit. An ask that
@@ -45,6 +47,9 @@ pub(crate) struct ContactAsks {
     asks: BTreeMap<[u8; 32], Ask>,
     /// The additions the client keeps unanswered, by their batch.
     unanswered: BTreeMap<[u8; 32], [u8; 16]>,
+    /// The contacts added while the outbox owed them another request to send again
+    /// ([`Paykit::owes_an_ask`]), by the service time of the addition.
+    behind: BTreeMap<[u8; 32], u64>,
 }
 
 #[derive(Debug)]
@@ -122,11 +127,15 @@ impl Paykit {
     }
 
     /// Ask the contacts whose addition the client kept unanswered and has seen applied since,
-    /// and have the asks that wait for a place go. No failure is the caller's: what couldn't be
-    /// done is done at a later call, or never.
+    /// and those whose other request to send again has ended since, and have the asks that wait
+    /// for a place go. No failure is the caller's: what couldn't be done is done at a later
+    /// call, or never.
     pub(crate) async fn tend_contact_asks(&mut self) {
         let contact_asks = &self.sends.contact_asks;
-        if contact_asks.asks.is_empty() && contact_asks.unanswered.is_empty() {
+        if contact_asks.asks.is_empty()
+            && contact_asks.unanswered.is_empty()
+            && contact_asks.behind.is_empty()
+        {
             return;
         }
         for (contact, batch) in self.sends.contact_asks.unanswered.clone() {
@@ -142,6 +151,15 @@ impl Paykit {
             if self.admits(&contact).await.unwrap_or(false) {
                 self.observe_service_time();
                 let _ = Box::pin(self.queue_contact_ask(contact, Some(applied_at_ms))).await;
+            }
+        }
+        for (contact, at_ms) in self.sends.contact_asks.behind.clone() {
+            if self.owes_an_ask(&contact).await.unwrap_or(true) {
+                continue;
+            }
+            self.sends.contact_asks.behind.remove(&contact);
+            if self.admits(&contact).await.unwrap_or(false) {
+                let _ = Box::pin(self.queue_contact_ask(contact, Some(at_ms))).await;
             }
         }
         self.settle_contact_asks().await;
@@ -164,6 +182,10 @@ impl Paykit {
         };
         let at_ms = applied_at_ms.map_or(known_ms, |applied| applied.min(known_ms));
         if self.sends.contact_asks.asks.contains_key(&contact) || self.asks_held(&contact).await? {
+            return Ok(());
+        }
+        if self.owes_an_ask(&contact).await? {
+            self.sends.contact_asks.behind.insert(contact, at_ms);
             return Ok(());
         }
         let selection = ResendSelection::default()

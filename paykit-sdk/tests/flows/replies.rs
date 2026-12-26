@@ -11,6 +11,7 @@ use pubky_dispatch_client::app::{
     Collection as DispatchCollection, OpBatch, OutgoingMessage, RecordTarget, SignedMessage,
 };
 use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_client::store::StateStore;
 use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::records::DAY_MS;
@@ -926,36 +927,8 @@ async fn test_block_mark_of_a_contact_refusing_every_ask_asks_once_a_day() {
 async fn refused_asks_once_a_day(family: &str) {
     let w = World::new();
     let _wallet = w.wallet("wallet").await;
-    let mut shop = w
-        .join_with(
-            &w.bob,
-            "shop",
-            paykit_sdk::AppScopes::new()
-                .request()
-                .manage_contacts()
-                .build()
-                .unwrap(),
-            PaykitConfig::default(),
-            store(),
-        )
-        .await;
-    shop.app_mut().invite(&w.alice_id()).await.unwrap();
-    shop.receive(None).await.unwrap();
+    let mut shop = marked_shop(&w, store(), &[family]).await;
     let latest = w.clock.now_ms();
-    let mut mark = json!({
-        "sender": pubky_dispatch_core::enc::b64(&w.alice_id()),
-        "earliest_ms": latest, "latest_ms": latest, "due": family != "kw/",
-        "asked_at_ms": null, "queued": null,
-    });
-    if family == "kw/" {
-        mark["epochs"] = json!([shop.app().data_epoch()]);
-    }
-    let key = format!("{family}{}", pubky_dispatch_core::enc::b64(&w.alice_id()));
-    keep_loss_fixture(
-        &mut shop,
-        vec![(key.into_bytes(), json!({ "v": 10, "d": mark }))],
-    )
-    .await;
     refuse_next_delivery(&w, ErrorCode::PermissionMissing);
     let mut asks = Vec::new();
     let step = 5 * 3_600_000;
@@ -974,6 +947,148 @@ async fn refused_asks_once_a_day(family: &str) {
     assert_eq!(asks, expected);
     assert!(asked(&shop, &w.alice_id()).await.is_empty());
     assert!(mark_senders(&shop, family).await.is_empty());
+}
+
+/// Bob's shop, kept in `storage`, with a mark of alice's in each of `families`, of one message
+/// accepted now, and nothing asked yet.
+async fn marked_shop(w: &World, storage: Arc<dyn StateStore>, families: &[&str]) -> Paykit {
+    let scopes = paykit_sdk::AppScopes::new().request().manage_contacts();
+    let scopes = scopes.build().unwrap();
+    let config = PaykitConfig::default();
+    let mut shop = w.join_with(&w.bob, "shop", scopes, config, storage).await;
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    shop.receive(None).await.unwrap();
+    let latest = w.clock.now_ms();
+    let alice = pubky_dispatch_core::enc::b64(&w.alice_id());
+    let marks = families.iter().map(|family| {
+        let mut mark = json!({
+            "sender": alice,
+            "earliest_ms": latest, "latest_ms": latest, "due": *family != "kw/",
+            "asked_at_ms": null, "queued": null,
+        });
+        if *family == "kw/" {
+            mark["epochs"] = json!([shop.app().data_epoch()]);
+        }
+        let key = format!("{family}{alice}").into_bytes();
+        (key, json!({ "v": 10, "d": mark }))
+    });
+    let marks = marks.collect();
+    keep_loss_fixture(&mut shop, marks).await;
+    shop
+}
+
+/// While alice's Dispatch can't be reached, bob's shop has more than one duty to ask her: a mark
+/// in each family, and an ask kept for her. One ask at a time is in the outbox, whatever it is
+/// for, and each duty has its ask once the one before ended (Paykit spec 9, "Messages dropped
+/// for a bound").
+#[tokio::test]
+async fn test_dropped_marks_and_kept_asks_of_one_sender_have_one_ask_in_the_outbox() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = marked_shop(&w, store(), &["pd/", "ud/", "kw/", "bd/"]).await;
+    let alice = pubky_dispatch_core::enc::b64(&w.alice_id());
+    let from = w.clock.now_ms() - 1;
+    let ask = json!({ "sender": alice, "from_ms": from, "until_ms": null, "queued": null });
+    let kept = (
+        format!("ask/{alice}/{from:020}").into_bytes(),
+        json!({ "v": 10, "d": ask }),
+    );
+    keep_loss_fixture(&mut shop, vec![kept]).await;
+    for _ in 0..8 {
+        refuse_next_delivery(&w, ErrorCode::Unavailable);
+    }
+    let mut waited = Vec::new();
+    for _ in 0..20 {
+        shop.receive(None).await.unwrap();
+        let queued = queued_asks(&shop).await;
+        assert!(queued.len() <= 1, "{queued:?}");
+        waited.extend(queued);
+        w.clock.advance_ms(3_600_000);
+    }
+    assert!(!waited.is_empty());
+    assert_eq!(asks_read(&mut wallet).await.len(), 5);
+    let asked = asked(&shop, &w.alice_id()).await;
+    assert!(asked.contains(&(Some(from), None)), "{asked:?}");
+}
+
+/// The store restored in place still owes an ask that the restored mark doesn't name, since the
+/// backup was taken before it. That ask alone goes, and the mark, which can't tell what it was
+/// for, asks by its own times once it ended (Paykit spec 9, "Messages dropped for a bound").
+#[tokio::test]
+async fn test_dropped_marks_ask_nothing_beside_the_ask_a_store_restored_in_place_owes() {
+    for family in ["ud/", "kw/", "bd/"] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let storage = store();
+        let mut shop = marked_shop(&w, Arc::clone(&storage), &[family]).await;
+        let backup = shop.backup().await.unwrap();
+        refuse_next_delivery(&w, ErrorCode::Unavailable);
+        assert_eq!(shop.receive(None).await.unwrap().resends, 1, "{family}");
+        let owed = queued_asks(&shop).await;
+        assert_eq!(owed.len(), 1, "{family}");
+        drop(shop);
+        let mut shop = Paykit::restore(
+            w.env(&w.bob, storage),
+            PaykitConfig::default(),
+            &backup,
+            Arc::clone(&w.rail) as Arc<dyn Rail>,
+            w.timer(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(shop.receive(None).await.unwrap().resends, 0, "{family}");
+        shop.flush().await.unwrap();
+        assert_eq!(asks_read(&mut wallet).await, owed, "{family}");
+        assert_eq!(shop.receive(None).await.unwrap().resends, 1, "{family}");
+        assert_eq!(asks_read(&mut wallet).await.len(), 1, "{family}");
+        w.clock.advance_ms(DAY_MS - 1);
+        assert_eq!(shop.receive(None).await.unwrap().resends, 0, "{family}");
+    }
+}
+
+/// The device clock is set back a minute after an ask ended, delivered or given up. The time kept
+/// is ahead of the clock then and holds nothing back, so one more ask goes. The 24 hours count
+/// from the end of that one, not from the time still ahead (Paykit spec 9, "Messages dropped for
+/// a bound").
+#[tokio::test]
+async fn test_replies_dropped_ask_ended_after_the_clock_was_set_back_holds_the_next_for_a_day() {
+    for first_delivered in [false, true] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let storage = store();
+        let scopes = paykit_sdk::AppScopes::new().request().build().unwrap();
+        let config = PaykitConfig::default();
+        let joined = w.join_with(&w.bob, "shop", scopes, config, Arc::clone(&storage));
+        let mut shop = joined.await;
+        let n = paykit_sdk::MAX_KEPT_REPLIES_PER_SENDER;
+        unmatched_after_payment(&w, &mut wallet, &mut shop, n).await;
+        let id = shop.app_id();
+        drop(shop);
+        let ended = w.clock.now_ms();
+        let device = w.device_clock(ended);
+        let mut shop = w
+            .load_on_clock(&w.bob, storage, id, Arc::clone(&device))
+            .await;
+        if !first_delivered {
+            refuse_next_delivery(&w, ErrorCode::PermissionMissing);
+        }
+        assert_eq!(shop.receive(None).await.unwrap().resends, 1);
+        device.set_ms(ended - 60_000);
+        refuse_next_delivery(&w, ErrorCode::PermissionMissing);
+        assert_eq!(shop.receive(None).await.unwrap().resends, 1);
+        assert!(queued_asks(&shop).await.is_empty());
+        for _ in 0..5 {
+            device.advance_ms(20_000);
+            assert_eq!(shop.receive(None).await.unwrap().resends, 0);
+        }
+        w.clock.advance_ms(DAY_MS);
+        device.set_ms(ended - 60_000 + DAY_MS - 1);
+        assert_eq!(shop.receive(None).await.unwrap().resends, 0);
+        device.set_ms(ended + DAY_MS);
+        assert_eq!(shop.receive(None).await.unwrap().resends, 1);
+        let delivered = asked(&shop, &w.alice_id()).await;
+        assert_eq!(delivered.len(), 1 + usize::from(first_delivered));
+    }
 }
 
 /// The `msg_id`s of the `resend_request`s `app`'s outbox holds.

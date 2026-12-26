@@ -11,7 +11,7 @@ use crate::sends::{asked, due, finish, nobody, queue, received};
 use paykit_lib::Kind;
 use paykit_sdk::{
     AppScopes, MessageDelivery, PayOptions, Paykit, PaykitBackup, PaykitConfig, PaykitError,
-    StepAnswer, LISTS_REFRESH_MS,
+    ResendSelection, StepAnswer, LISTS_REFRESH_MS,
 };
 use pubky_dispatch_client::app::{AppError, AppEvent, PeerWork, DOC_CACHE_MS};
 use pubky_dispatch_client::clock::Clock;
@@ -612,6 +612,59 @@ async fn test_new_contacts_added_at_once_hold_up_no_other() {
     assert_eq!(queued(&shop).await, [""; 0]);
     for contact in &away {
         assert_eq!(w.homeserver.identity_reads(contact), 1);
+    }
+}
+
+/// None is made beside another request to send again that the outbox still owes the contact, as
+/// one the host made. It isn't forgotten: a receive after that one ended, delivered or given up,
+/// makes it, with the time of the addition, unless the user removed the contact meanwhile.
+#[tokio::test]
+async fn test_new_contact_ask_is_made_once_another_in_the_outbox_ended() {
+    for way in ["delivered", "given up", "removed"] {
+        let w = World::new();
+        let (mut shop, _seller) = both(&w).await;
+        w.alice.dispatch().fail_next(Fault::Error {
+            path: "/inbox".into(),
+            code: ErrorCode::Unavailable,
+            current: serde_json::Value::Null,
+        });
+        let all = ResendSelection::default().with_accepted_from_ms(0);
+        let other = shop.request_resend(w.alice_id(), all).await.unwrap();
+        shop.send_apart(true);
+        shop.keep_peer(&w.alice_id()).await.unwrap();
+        let at = shop.app().highest_service_time();
+        assert_eq!(queued(&shop).await, ["paykit.resend_request"], "{way}");
+        assert!(windows(&shop, &w.alice_id()).await.is_empty(), "{way}");
+        let mut expected = Vec::new();
+        if way == "delivered" {
+            shop.flush().await.unwrap();
+            shop.send_now().await.unwrap();
+            expected.push((Some(0), None));
+            assert_eq!(windows(&shop, &w.alice_id()).await, expected);
+        } else {
+            w.clock.advance_ms(paykit_sdk::KEPT_MESSAGE_MS + 1);
+        }
+        if way == "removed" {
+            let removed = shop.app_mut().remove_kept_peer(&w.alice_id()).await;
+            removed.unwrap();
+        } else {
+            expected.push((at, at));
+        }
+        // The host's own request is told accepted, as any message; nothing else is.
+        let mut events = shop.receive(None).await.unwrap().report.events;
+        let told = events.len();
+        events.retain(|event| match event {
+            AppEvent::MessageAccepted { msg_id, .. } => *msg_id != other,
+            _ => true,
+        });
+        let accepted = usize::from(way == "delivered");
+        assert_eq!(told - events.len(), accepted, "{way}");
+        assert!(!tell_an_end(&events), "{way}: {events:?}");
+        shop.send_now().await.unwrap();
+        let mut asked = windows(&shop, &w.alice_id()).await;
+        asked.sort_unstable();
+        assert_eq!(asked, expected, "{way}");
+        assert_gone(&w, &mut shop).await;
     }
 }
 

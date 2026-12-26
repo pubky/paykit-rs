@@ -27,6 +27,7 @@ use crate::error::{PaykitError, Refusal, Result};
 use crate::marks::QueuedRequest;
 use crate::paykit::Paykit;
 use crate::protocol::{body_label, MissedItemMark, QueuedAsk};
+use crate::send_holds::{HeldKind, QueuedStop};
 use crate::state::{key, Tx};
 
 /// What became of the request signed for an ask ([`Paykit::queued_ask`]).
@@ -129,7 +130,7 @@ impl Paykit {
         let signed = self.resend_request_message(counterparty, selection)?;
         let msg_id = signed.msg_id().to_owned();
         let mut tx = Tx::default();
-        crate::send_holds::QueuedStop::put_resend_request(&mut tx, &signed)?;
+        QueuedStop::put_resend_request(&mut tx, &signed)?;
         self.app
             .queue_signed_with(crate::protocol::BACKUP_NAME, signed, &tx.into_writes())
             .await?;
@@ -164,6 +165,24 @@ impl Paykit {
         Ok(self.sends_held(sender).await? || self.raise_holds_asks_to(sender).await?)
     }
 
+    /// Whether the outbox still owes `sender` a `resend_request`, whatever it was made for. The
+    /// app makes none of its own beside it, so a duty to ask waits until that one ended (Paykit
+    /// spec 9, "Messages dropped for a bound"). Each has its entry from the commit that queued it
+    /// (`qs/`), which a restore in place keeps, whether or not a restored mark names the
+    /// request; the entry can stay a while after the message ended, so the outbox answers.
+    pub(crate) async fn owes_an_ask(&self, sender: &[u8; 32]) -> Result<bool> {
+        let entries = self.local_scan::<QueuedStop>(key::QUEUED_STOPS).await?;
+        for (_, stop) in entries {
+            if stop.held == HeldKind::ResendRequest && stop.to == *sender {
+                let delivery = self.app.delivery(&stop.msg_id).await?;
+                if let Some(Delivery::Queued { .. } | Delivery::Kept { .. }) = delivery {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// A `resend_request` to `counterparty` for `selection`, signed and not yet queued.
     pub(crate) fn resend_request_message(
         &self,
@@ -185,7 +204,8 @@ impl Paykit {
     /// ([`Paykit::sends_held`]): while the counterparty is blocked, or the copy of the deny
     /// list isn't known, the ask stays, and goes once it is unblocked (Paykit spec 8.1,
     /// "Blocked counterparties"), until 30 days after the latest time it asks for, when the
-    /// counterparty keeps none of it any longer. Returns how many requests went out.
+    /// counterparty keeps none of it any longer. It also waits while the outbox owes another
+    /// request to its counterparty ([`Paykit::owes_an_ask`]). Returns how many requests went out.
     pub(crate) async fn send_asks(&mut self, refused: &mut Option<Refusal>) -> Result<u64> {
         self.queue_missed_asks().await?;
         // Each read bound to its key, as a restore reads it (`state::Stored`).
@@ -244,6 +264,9 @@ impl Paykit {
                 }
                 continue;
             }
+            if self.owes_an_ask(&ask.sender).await? {
+                continue;
+            }
             self.refresh_own()?;
             let signed = self.resend_request_message(ask.sender, selection)?;
             let msg_id = signed.msg_id().to_owned();
@@ -254,7 +277,7 @@ impl Paykit {
             });
             let mut tx = Tx::default();
             tx.put(&ask_key, &ask)?;
-            crate::send_holds::QueuedStop::put_resend_request(&mut tx, &signed)?;
+            QueuedStop::put_resend_request(&mut tx, &signed)?;
             self.app
                 .queue_signed_with(crate::protocol::BACKUP_NAME, signed, &tx.into_writes())
                 .await?;
