@@ -2,6 +2,7 @@
 //! go by themselves once it answers (Dispatch spec 8.2, 11).
 
 use super::*;
+use pubky_dispatch_client::transport::{FirstSend, Request, Response, Transport};
 
 const REQUEST: &str = "paykit.payment_request";
 
@@ -158,6 +159,66 @@ fn test_lookups_request_that_gave_way_to_a_refused_call_goes_by_itself() {
     run(Backend::Service, goes_after_a_refused_call);
 }
 
+/// The way to the Dispatch. While `held`, the answers to the wallet's batches don't come back,
+/// though the Dispatch applied them.
+struct LateAnswers {
+    inner: Arc<dyn Transport>,
+    held: watch::Sender<bool>,
+    applied: AtomicUsize,
+}
+
+impl LateAnswers {
+    /// Whether the answer to `request` is one of a batch.
+    fn of_batch(request: &Request) -> bool {
+        request.method == "POST" && request.path_and_query.ends_with("/ops")
+    }
+
+    async fn come(&self) {
+        if *self.held.borrow() {
+            self.applied.fetch_add(1, Ordering::SeqCst);
+            let _ = self.held.subscribe().wait_for(|held| !held).await;
+        }
+    }
+
+    /// Ends once an answer is held.
+    async fn held_back(&self) {
+        soon(async {
+            while self.applied.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+    }
+}
+
+impl Transport for LateAnswers {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        Box::pin(async move {
+            let batch = Self::of_batch(&request);
+            let answer = self.inner.send(request).await;
+            if batch {
+                self.come().await;
+            }
+            answer
+        })
+    }
+
+    fn send_before<'a>(
+        &'a self,
+        request: Request,
+        first: &'a FirstSend,
+    ) -> BoxFuture<'a, Result<Response, TransportError>> {
+        Box::pin(async move {
+            let batch = Self::of_batch(&request);
+            let answer = self.inner.send_before(request, first).await;
+            if batch {
+                self.come().await;
+            }
+            answer
+        })
+    }
+}
+
 /// A host that no longer waits for the first try of a request gets its answer, saved, and the
 /// payer gets the request once, though the Dispatch had applied it already. That is for this
 /// request alone, also when the host asks twice, or while no request is under way: one before
@@ -167,6 +228,16 @@ async fn host_stops_waiting(world: &World) -> TestResult {
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
     let (wallet, _, host, _) = Box::pin(opened(world, root.path(), account)).await?;
     let (peer, mut payer) = Box::pin(contact(world, &host, &wallet)).await?;
+    let app_id = wallet.app_id().await?;
+    wallet.shutdown().await?;
+    let mut host = crate::WalletHost::clone(&host);
+    let answers = Arc::new(LateAnswers {
+        inner: host.transport,
+        held: watch::Sender::new(false),
+        applied: AtomicUsize::new(0),
+    });
+    host.transport = answers.clone();
+    let wallet = host.load(app_id).await?;
     let kept = |sent: &SentRequest| matches!(sent.delivery, MessageDelivery::Kept { .. });
     wallet.stop_waiting_for_first_try();
     let before = soon(ask(&wallet, peer, "before")).await??;
@@ -175,16 +246,16 @@ async fn host_stops_waiting(world: &World) -> TestResult {
     // Its delivery has ended too, so the next answer held back is that of the next request.
     soon(wallet.flush()).await?;
 
-    world.hold_back("POST", "/ops");
+    answers.held.send_replace(true);
     let sent = ask(&wallet, peer, "in the stall");
-    held_back(world).await;
+    answers.held_back().await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!sent.is_finished());
     wallet.stop_waiting_for_first_try();
     wallet.stop_waiting_for_first_try();
     let sent = soon(sent).await??;
     assert!(kept(&sent), "{:?}", sent.delivery);
-    world.let_go();
+    answers.held.send_replace(false);
     received(&mut payer, REQUEST, 1).await?;
 
     // Asked again once the call has answered.
