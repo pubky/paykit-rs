@@ -239,6 +239,8 @@ impl Paykit {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
         let sent: Result<KeptBatchesLeft> = Box::pin(async {
+            // A removed app's saved writes stay where they are.
+            self.refresh_own()?;
             let left = self.send_kept_batches().await?;
             // A flush tries a batch that couldn't be sent again, so none is made after one.
             if left != KeptBatchesLeft::Unsent {
@@ -247,7 +249,8 @@ impl Paykit {
             Ok(left)
         })
         .await;
-        // Set last, so a call dropped before its messages were tried is made again.
+        // Set last, so a call dropped before its messages were tried is made again. One that
+        // failed isn't.
         self.kept_to_send = matches!(sent, Ok(KeptBatchesLeft::More));
         sent.map(drop)
     }
