@@ -395,7 +395,10 @@ impl crate::Paykit {
             // The method's answer goes through the one verdict on a handoff, as every reader's
             // does ([`Paykit::own_verdict`]): a resume's lookup of the attempt is taken from
             // its cache there, at most one per attempt per resume (Paykit spec 7.2).
-            let Ok((verdict, shown)) = self.own_verdict(attempt_id, &obligation).await? else {
+            // No restore lost one of these: only an executor that was never restored asks here, or
+            // one that resumed since, of its later attempts (Paykit spec 8.3).
+            let Ok((verdict, shown)) = self.own_verdict(attempt_id, &obligation, false).await?
+            else {
                 answered = false;
                 continue;
             };
