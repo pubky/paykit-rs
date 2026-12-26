@@ -26,6 +26,7 @@ use super::filed::{joined, FiledRecords, ShownRecord};
 use super::join::join;
 use crate::activity::ActivityTarget;
 use crate::error::{PaykitError, Result};
+use crate::heap::on_heap;
 use crate::paykit::Paykit;
 use crate::protocol::{step_failure, view_failure};
 use crate::receive::Fail;
@@ -123,6 +124,17 @@ pub(crate) fn signed_copy(
 /// Whether `record` is the request record of a subscription.
 fn recurs(record: &ActivityRecord) -> bool {
     request_of(record).is_some_and(|(_, request)| request.is_recurring())
+}
+
+/// Whether `shown`, a record the app holds, shows all without the app's copy: the receipt, where
+/// the copy is one kept with its `receipt`, and else a payment. Only after a provider loss does the
+/// app hold a record without the receipt it keeps, or one of a subscription without a paid Billing
+/// Period that its copy notes.
+pub(super) fn shows_all(shown: &ActivityRecord, receipt: bool) -> bool {
+    match receipt {
+        true => shown.receipt.is_some(),
+        false => shown.shows_paid(),
+    }
 }
 
 /// Whether the app keeps a copy of `record`.
@@ -262,10 +274,10 @@ impl Paykit {
     }
 
     /// The record at `key` of `side` as the app shows it, where it keeps a copy: `shown`, what the
-    /// record it holds and its history files have, together with the copy. Where the app holds it
-    /// (`is_held`) and it shows a payment, the copy doesn't count: the record is the one to go by. It
-    /// is for a subscription too, but the paid Billing Periods that only the copy notes are shown
-    /// with it: another own app may have brought an older record after a provider loss.
+    /// record it holds and its history files have, together with the copy. Where the app holds the
+    /// record of a subscription (`is_held`), that is the one to go by, but the paid Billing Periods
+    /// that only the copy notes are shown with it: another own app may have brought an older record
+    /// after a provider loss.
     pub(super) async fn beside_copy(
         &self,
         side: ActivitySide,
@@ -273,9 +285,6 @@ impl Paykit {
         is_held: bool,
         shown: Option<ActivityRecord>,
     ) -> Result<Option<ActivityRecord>> {
-        if is_held && shown.as_ref().is_some_and(ActivityRecord::shows_paid) {
-            return Ok(shown);
-        }
         Ok(match (self.copy_of(side, key).await?, shown) {
             (Some((_, copy)), Some(mut shown)) if is_held && recurs(&shown) => {
                 shown.paid_periods.take(&copy.paid_periods);
@@ -287,7 +296,8 @@ impl Paykit {
     }
 
     /// The record at the key of `held`, the one the app holds, as a list shows it: `record`, what
-    /// the app reads of it, with what `filed` has of it, and its copy.
+    /// the app reads of it, with what `filed` has of it, and its copy,
+    /// unless they show all without it ([`shows_all`]).
     ///
     /// # Errors
     ///
@@ -300,8 +310,10 @@ impl Paykit {
     ) -> Result<Option<ActivityRecord>> {
         let (key, is_held) = (&held.key, record.is_some());
         let shown = filed.shown(key, Some(held), record);
-        match filed.side.filter(|_| filed.copied.remove(key).is_some()) {
-            Some(side) => self.beside_copy(side, key, is_held, shown).await,
+        let all = |receipt| is_held && shown.as_ref().is_some_and(|one| shows_all(one, receipt));
+        let copied = filed.copied.remove(key).filter(|receipt| !all(*receipt));
+        match filed.side.filter(|_| copied.is_some()) {
+            Some(side) => on_heap(|| self.beside_copy(side, key, is_held, shown)).await,
             None => Ok(shown),
         }
     }
@@ -320,7 +332,9 @@ impl Paykit {
         for one in &mut rest {
             if filed.copied.remove(&one.key).is_some() {
                 let shown = Some(one.record.clone());
-                if let Some(shown) = self.beside_copy(side, &one.key, false, shown).await? {
+                if let Some(shown) =
+                    on_heap(|| self.beside_copy(side, &one.key, false, shown)).await?
+                {
                     one.record = shown;
                 }
             }

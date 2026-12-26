@@ -2,6 +2,7 @@
 //! device keeps it from its history file (Paykit spec 6, "Verified receipts", 6.1).
 
 pub(crate) mod lookup;
+pub(crate) mod others_requests;
 mod restore;
 
 pub(crate) use lookup::{let_receipt_go, ReceiptsOf};

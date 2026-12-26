@@ -23,6 +23,7 @@
 //! record marks keep an own app from silently dropping a message another app recorded
 //! (Dispatch spec 8.2). Destinations never come from shared state alone (Paykit spec 6).
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use paykit_lib::bodies::check_body;
@@ -59,6 +60,7 @@ use crate::activity::{self, KeptSide, SideTag};
 use crate::allowances::ConsentEntry;
 use crate::allowances::UsersEnd;
 use crate::backup_layer::{self, made_anew};
+use crate::deletions::others_requests;
 use crate::marks::{DropMark, KeyWaitMark, QueuedRequest};
 use crate::notices::KeptNotice;
 use crate::pay::ListAsk;
@@ -2965,8 +2967,20 @@ impl Protocol for PaykitProtocol {
         check_own_certificate(cert).map_err(|error| error.to_string())
     }
 
-    /// Paykit's layer is its local state without what a restore makes anew, as the client's
-    /// default writes it, compressed (`crate::backup_layer`).
+    /// The requests that other apps of the identity sent under a label stay out
+    /// (`crate::deletions::others_requests`), by the certificate the backup carries.
+    fn leave_out_of_backup(
+        &self,
+        cert: &AppCert,
+        state: &mut Vec<KeyValue>,
+        marks: &[([u8; 32], &[u8])],
+        blind: &dyn Fn(&[u8]) -> [u8; 32],
+    ) -> BTreeSet<[u8; 32]> {
+        others_requests::leave_out(state, marks, cert, blind).unwrap_or_default()
+    }
+
+    /// Paykit's layer is the rest of its local state, without what a restore makes anew, as the
+    /// client's default writes it, compressed (`crate::backup_layer`).
     fn backup_layer(&self, mut state: Vec<KeyValue>) -> Result<Vec<u8>, String> {
         backup_layer::leave_out(&mut state);
         Ok(backup_layer::pack(&encode_local_state(&state)))

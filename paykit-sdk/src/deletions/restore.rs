@@ -134,7 +134,7 @@ impl RestoredReceipts {
 
     pub(crate) fn writes(mut self) -> Result<Vec<LocalWrite>> {
         let mut tx = Tx::default();
-        // Only a receipt that is restored too can stay.
+        // The backup leaves out the receipts of other apps' requests (`others_requests`).
         let kept = |hash: &[u8; 32]| self.receipts.contains_key(&key::retained_receipt(hash));
         self.shared.retain(kept);
         for row in &self.finds_shared {

@@ -99,7 +99,7 @@ pub(crate) async fn paid_request(
 
 /// Bob's `shop` sends alice's `wallet` a monthly subscription, whose first Billing Period it
 /// pays in `settlement`, and the shop takes the proof. Returns the shop's record of the period.
-async fn paid_period(
+pub(crate) async fn paid_period(
     w: &World,
     shop: &mut Paykit,
     wallet: &mut Paykit,
@@ -1065,8 +1065,9 @@ async fn test_credit_once_retained_receipt_counts_while_the_method_cant_name_its
     // The till retained the receipt of a payment without a request. Another own app then wrote
     // the record back to its value before the receipt, the till was restored from a backup
     // older than it, and the settlement's bucket is gone: the retained receipt alone says that
-    // the settlement is credited. It is listed, and refuses a request paid in the same
-    // settlement, while the method can't name its proof (Paykit spec 6, "Verified receipts").
+    // the settlement is credited. It is listed, shows the payment as credited, and refuses a
+    // request paid in the same settlement, while the method can't name its proof (Paykit spec 6,
+    // "Verified receipts").
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
@@ -1122,7 +1123,7 @@ async fn test_credit_once_retained_receipt_counts_while_the_method_cant_name_its
     assert_eq!(retained[0].record, first);
     assert_eq!(retained[0].receipt.message().msg_id, receipt);
     refused_as_credited_elsewhere(&mut till, &second).await;
-    assert!(credited(&till).await.is_empty());
+    assert_eq!(credited(&till).await, [first]);
 }
 
 /// `shop` takes `count` payments of `wallet`'s, each in a settlement of its own, and credits
