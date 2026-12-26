@@ -2456,7 +2456,7 @@ async fn test_certificate_join_lists_again_under_a_certificate_the_read_took() {
 async fn test_certificate_join_lists_again_at_a_service_the_read_followed() {
     // The client finishes its first listing, and the first page of the same read shows that
     // the service was lost: the read goes on at the new one, and nothing listed before it is
-    // taken as Paykit's first listing.
+    // taken as Paykit's first listing. The one the client owes for the loss is.
     use crate::provider_loss::declare_loss;
     use pubky_dispatch_client::testing::DISPATCH_ORIGIN;
     let w = Arc::new(World::new());
@@ -2473,7 +2473,7 @@ async fn test_certificate_join_lists_again_at_a_service_the_read_followed() {
     let before = w.router.log().len();
     wallet.receive(None).await.unwrap();
     assert!(wallet.app().cursor().generation > generation);
-    assert!(!wallet.app().listing_owed().await.unwrap());
+    assert!(wallet.app().listing_owed().await.unwrap());
     assert!(!listed_kept(&wallet).await);
     wallet.receive(None).await.unwrap();
     assert!(listed_kept(&wallet).await);

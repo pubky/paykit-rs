@@ -1329,11 +1329,11 @@ impl Paykit {
         self.local_commit(tx).await
     }
 
-    /// The hash of the certificate the client's first listing is made under, `None` when it
-    /// owes none, or once a read of this load got a feed page: it lists before that page, so
-    /// later reads don't ask the store.
+    /// The hash of the certificate the client's first listing is made under, at the load or
+    /// after a provider loss, `None` when it owes none. Once a read got a feed page and left none
+    /// owed, later reads don't ask the store.
     pub(crate) async fn first_listing_owed(&self) -> Result<Option<[u8; 32]>> {
-        let owed = !self.feed_reads().page_read && self.app.listing_owed().await?;
+        let owed = !self.feed_reads().listed && self.app.listing_owed().await?;
         Ok(owed.then(|| self.app.cert().hash()))
     }
 

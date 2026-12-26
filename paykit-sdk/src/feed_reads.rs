@@ -8,9 +8,9 @@
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct FeedReads {
     generation: u64,
-    /// A read got a feed page: the client made the listing it owed at the load, or none was
-    /// owed (`Paykit::first_listing_owed`).
-    pub(crate) page_read: bool,
+    /// A read got a feed page and left no listing owed: the client made the one it owed at the
+    /// load or since a provider loss, or none was owed (`Paykit::first_listing_owed`).
+    pub(crate) listed: bool,
     /// A read got a feed page under the confirmed own identity (`Paykit::first_read_pending`).
     pub(crate) first_read_done: bool,
     /// The last read got to the end of the feed, with no listing owed
@@ -53,7 +53,7 @@ mod tests {
         // spec 12.6): neither the reads that got to an end nor those that fell short of one
         // say anything of it.
         let read = FeedReads {
-            page_read: true,
+            listed: true,
             first_read_done: true,
             all_read: true,
             at_end: true,

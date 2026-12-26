@@ -219,6 +219,25 @@ pub(crate) async fn proposed(
     (sent.record, views[0].record)
 }
 
+/// A new proposal goes by every pending one (Paykit spec 8.3.1). After a provider loss the
+/// kept list is of the lost generation, and the one call that sends a proposal has the
+/// current one listed itself.
+#[tokio::test]
+async fn test_allowance_proposal_after_a_provider_loss_needs_one_call() {
+    let w = World::new();
+    let mut wallet = paying_wallet(&w).await;
+    let _shop = shop(&w).await;
+    wallet.receive(None).await.unwrap();
+    crate::provider_loss::declare_loss(&w);
+    wallet.app_mut().refresh_identity().await.unwrap();
+    wallet.receive(None).await.unwrap();
+    wallet.finish_restore().await.unwrap();
+    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+    propose_in_role(&mut wallet, w.bob_id(), AllowanceRole::Allower)
+        .await
+        .unwrap();
+}
+
 /// Sign an acceptance of the proposal at `record` and put it in the record for tests
 /// that need an existing response. This helper returns the acceptance without queuing it.
 /// This fixture models an original response observed at another app (Paykit spec 8.3.1).
