@@ -583,7 +583,8 @@ pub struct HeldMessages {
     /// Held messages and carried lists withdrawn in this receive, each told to the host as
     /// `DeliveryUnknown`, or as `MessageUndelivered` for one never tried or for a re-send of
     /// a message the counterparty already accepted, except one a cancellation of its
-    /// request gave up and a re-send request, which are told of nowhere (Paykit spec 8.1, 9).
+    /// request gave up, a re-send request and a proof in place of a removed app's, which are
+    /// told of nowhere (Paykit spec 7.3, 8.1, 9).
     pub withdrawn: u32,
     /// Messages still held after this receive, to decide at a later one; `None` when the
     /// client couldn't list them now. Then the host does nothing: the next receive reports.
