@@ -1145,6 +1145,96 @@ async fn test_dropped_marks_ask_nothing_beside_the_ask_a_store_restored_in_place
     }
 }
 
+/// The store restored in place owes a mark's ask and one kept after a `missed` item, whose row
+/// still names it, as a crash between the two commits leaves it. Those two go, with none beside
+/// them, and then the marks ask in turn, each once the ask before ended: no mark and no kept ask is
+/// left out, whether the backup was taken before the asks or after (Paykit spec 7.2, "What a
+/// restore loses", and 9, "Messages dropped for a bound").
+#[tokio::test]
+async fn test_dropped_marks_ask_in_turn_after_the_kept_ask_a_store_restored_in_place_owes() {
+    for carried in [true, false] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let storage = store();
+        let mut shop = marked_shop(&w, Arc::clone(&storage), &FAMILIES).await;
+        let earlier = shop.backup().await.unwrap();
+        refuse_next_delivery(&w, ErrorCode::Unavailable);
+        assert_eq!(shop.receive(None).await.unwrap().resends, 1);
+        let marks_ask = queued_asks(&shop).await;
+        let from = w.clock.now_ms() - 1;
+        keep_ask(&w, &mut shop, from).await;
+        // The mark's ask is tried again, then the kept one.
+        for _ in 0..2 {
+            refuse_next_delivery(&w, ErrorCode::Unavailable);
+        }
+        shop.receive(None).await.unwrap();
+        let mut owed = queued_asks(&shop).await;
+        assert_eq!(owed.len(), 2);
+        let kept = owed.iter().find(|ask| !marks_ask.contains(ask)).unwrap();
+        name_the_kept_ask(&w, &mut shop, from, kept).await;
+        let backup = if carried {
+            shop.backup().await.unwrap()
+        } else {
+            earlier
+        };
+        drop(shop);
+        let mut shop = Paykit::restore(
+            w.env(&w.bob, storage),
+            PaykitConfig::default(),
+            &backup,
+            Arc::clone(&w.rail) as Arc<dyn Rail>,
+            w.timer(),
+        )
+        .await
+        .unwrap();
+        shop.send_apart(true);
+        shop.receive(None).await.unwrap();
+        let mut queued = queued_asks(&shop).await;
+        queued.sort();
+        owed.sort();
+        assert_eq!(queued, owed, "{carried}");
+        let rows = shop.app().protocol_scan("paykit", b"ask/").await.unwrap();
+        assert!(rows.is_empty(), "{carried}");
+        // What the restore held is released in the receive and goes with the flush.
+        shop.flush().await.unwrap();
+        shop.send_now().await.unwrap();
+        let mut read = asks_read(&mut wallet).await;
+        read.sort();
+        assert_eq!(read, owed, "{carried}");
+        // The mark the first one was made for counts it, also one from before that ask.
+        let turns = FAMILIES.len() - 1;
+        for turn in 0..turns {
+            assert_eq!(shop.receive(None).await.unwrap().resends, 1, "{turn}");
+            assert_eq!(queued_asks(&shop).await.len(), 1, "{turn}");
+            shop.send_now().await.unwrap();
+        }
+        assert_eq!(shop.receive(None).await.unwrap().resends, 0, "{carried}");
+        assert_eq!(asks_read(&mut wallet).await.len(), turns, "{carried}");
+        for family in FAMILIES {
+            let mark = kept_mark(&shop, family).await;
+            assert!(!mark["d"]["asked_at_ms"].is_null(), "{family}");
+        }
+        let asked = asked(&shop, &w.alice_id()).await;
+        let kept = asked.iter().filter(|ask| **ask == (Some(from), None));
+        assert_eq!(kept.count(), 1, "{asked:?}");
+    }
+}
+
+/// Keep the ask of [`keep_ask`] from `from` again, naming the request `msg_id` signed for it,
+/// which `shop`'s outbox holds.
+async fn name_the_kept_ask(w: &World, shop: &mut Paykit, from: u64, msg_id: &str) {
+    let queued = format!("qs/{msg_id}");
+    let queued = shop.app().protocol_get("paykit", queued.as_bytes()).await;
+    let mut row: serde_json::Value = serde_json::from_slice(&queued.unwrap().unwrap()).unwrap();
+    let alice = pubky_dispatch_core::enc::b64(&w.alice_id());
+    row["d"] = json!({
+        "sender": alice, "from_ms": from, "until_ms": null,
+        "queued": { "msg_id": msg_id, "hash": row["d"]["hash"] },
+    });
+    let key = format!("ask/{alice}/{from:020}").into_bytes();
+    keep_loss_fixture(shop, vec![(key, row)]).await;
+}
+
 /// The device clock is set back a minute after an ask ended, delivered or given up. The time kept
 /// is ahead of the clock then and holds nothing back, so one more ask goes. The 24 hours count
 /// from the end of that one, not from the time still ahead (Paykit spec 9, "Messages dropped for
