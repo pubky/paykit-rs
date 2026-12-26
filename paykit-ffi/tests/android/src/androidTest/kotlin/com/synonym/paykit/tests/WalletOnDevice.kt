@@ -94,7 +94,7 @@ private suspend fun checkoutFromMain(directory: File) {
                 wallet.flush()
                 val receipt = fixture.confirmPayment(sent)
                 wallet.finishReceive()
-                check(wallet.requestReceipts(sent).single().let { it.messageId == receipt && it.attemptId == paid.attemptId })
+                check(wallet.requestReceipts(sent).entries.single().let { it.messageId == receipt && it.attemptId == paid.attemptId })
                 check(method.calls.get() == 1)
                 // Every store and synchronous method callback ran on Paykit's threads.
                 check(callbackThreads.isNotEmpty() && callbackThreads.none { it == Looper.getMainLooper().thread })

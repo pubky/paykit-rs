@@ -583,7 +583,8 @@ pub struct HeldMessages {
     /// Held messages and carried lists withdrawn in this receive, each told to the host as
     /// `DeliveryUnknown`, or as `MessageUndelivered` for one never tried or for a re-send of
     /// a message the counterparty already accepted, except one a cancellation of its
-    /// request gave up and a re-send request, which are told of nowhere (Paykit spec 8.1, 9).
+    /// request gave up, a re-send request and a proof in place of a removed app's, which are
+    /// told of nowhere (Paykit spec 7.3, 8.1, 9).
     pub withdrawn: u32,
     /// Messages still held after this receive, to decide at a later one; `None` when the
     /// client couldn't list them now. Then the host does nothing: the next receive reports.
@@ -816,6 +817,9 @@ pub struct Paykit {
     /// What the history record, read again, says of the records that the call under way asked
     /// about ([`Paykit::read_history_again`]). In memory only.
     pub(crate) told: crate::history::Told,
+    /// What was found of the records that may move since the app was opened, so that it doesn't
+    /// read them and ask for their claims each time it is idle. In memory only.
+    pub(crate) judged: crate::history::Judged,
     /// The host's timer, which bounds the wait for a payee's Dispatch (Dispatch spec 4.3).
     pub(crate) timer: Arc<dyn Timer>,
     /// The payees' look-ups (`crate::payees`).
@@ -1007,6 +1011,7 @@ impl Paykit {
             clock: app.clock(),
             filed: BTreeMap::new(),
             told: Default::default(),
+            judged: crate::history::Judged::default(),
             app,
             protocol,
             rail,
@@ -1829,7 +1834,7 @@ impl Paykit {
         let read = self
             .app
             .homeserver_reader()
-            .get(identity, IDENTITY_PATH.into())
+            .get(identity, IDENTITY_PATH.into(), None)
             .await;
         let published = read
             .ok()
@@ -2297,7 +2302,7 @@ impl Paykit {
         Box::pin(self.mark_lists_behind_if_untold(&report, listing_owed)).await?;
         // A deny change or gap the read told takes effect before the sends that follow it.
         on_heap(|| self.take_learned_lists()).await?;
-        self.feed_reads.page_read |= report.held_cursor.is_some();
+        self.feed_reads.listed |= report.held_cursor.is_some() && !listing_owed;
         // A successful call can stop while keys or a listing wait, before any page.
         // Only a page's verdict under the confirmed current identity opens outgoing work.
         if report.held_cursor.is_some() && self.app.identity_confirmed_at().is_some() {
@@ -2686,7 +2691,9 @@ impl Paykit {
     /// Payment Lists a receive queued. It asks no contact's server: the messages go with the
     /// steps the host makes next ([`Paykit::work_due`]). One that can't be delivered then, as
     /// its recipient can't be reached, stays queued for a later flush, and
-    /// [`Paykit::message_delivery`] says so.
+    /// [`Paykit::message_delivery`] says so. While a recipient's Dispatch asked for a wait
+    /// (`429 rate_limited`), the messages to them stay queued without a try: the first flush or
+    /// [`Paykit::receive`] after it has them sent.
     ///
     /// Call it before the app stops reading, as when it goes to the background: once nothing
     /// is left to send, the cursor move the reads deferred goes too (Dispatch spec 8.2).

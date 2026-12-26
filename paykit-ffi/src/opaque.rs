@@ -9,6 +9,7 @@
 //! only decoded.
 
 use paykit_lib::kinds::OPAQUE_MEMBERS;
+use paykit_sdk::ShownProof;
 use pubky_dispatch_core::json::{check_json_as, Doc};
 use serde_json::{Map, Value};
 
@@ -56,6 +57,11 @@ pub(crate) fn object(bytes: &[u8], place: Place<'_>) -> Option<Map<String, Value
 /// The JSON text of an object read from a message, for the host.
 pub(crate) fn text(object: Map<String, Value>) -> Vec<u8> {
     Value::Object(object).to_string().into_bytes()
+}
+
+/// The JSON text of a payment's proof.
+pub(crate) fn proof(proof: ShownProof) -> Vec<u8> {
+    text(proof.into_members())
 }
 
 /// Whether every number in the JSON text `bytes` re-encodes to its own text once decoded.

@@ -114,7 +114,7 @@ async fn labelled_sale(world: &World) -> TestResult {
         .ok_or("missing original receipt")?;
     buyer.receive(None).await?;
     let received = buyer.receipts(ReceiptsOf::Period(request, period)).await?;
-    let [received] = received.as_slice() else {
+    let [received] = &received[..] else {
         return Err("expected one receipt".into());
     };
     assert_eq!(received.msg_id, receipt);

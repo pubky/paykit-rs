@@ -518,9 +518,11 @@ async fn test_removed_app_looks_nobody_up_and_sends_nothing() {
         assert_eq!(report.senders_awaited, 1);
         let request = draft("2", w.clock.now_ms());
         let sent = wallet.send_request(w.bob_id(), request).await.unwrap();
-        let due = wallet.work_due();
+        let mut due = wallet.work_due();
         assert_eq!(due.iter().filter(|work| work.looks_up()).count(), 1);
         assert_eq!(due.len(), 2);
+        // The look-up first: it asks nothing while the send already reads the document.
+        due.sort_by_key(|work| !work.looks_up());
         let mut steps = Vec::new();
         for work in due {
             let answer = if asked {
@@ -762,6 +764,10 @@ struct RemovedMidway {
 }
 
 impl Transport for RemovedMidway {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.w.router.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         let mut first = self.first.lock().unwrap();
         if *first == Some(0) {

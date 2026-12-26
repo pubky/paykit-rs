@@ -86,6 +86,10 @@ impl RecordingTransport {
 }
 
 impl Transport for RecordingTransport {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         self.recorded.lock().unwrap().push((
             request.method.clone(),
@@ -106,6 +110,10 @@ struct StripProofTransport {
 }
 
 impl Transport for StripProofTransport {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         let strip = self.armed.load(std::sync::atomic::Ordering::SeqCst)
             && request.method == "GET"
@@ -938,6 +946,10 @@ async fn test_protected_records_alarm_on_proved_delete_without_the_write_scope()
     }
 
     impl Transport for UnauthorizedDeleteTransport {
+        fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+            self.inner.sleep(ms)
+        }
+
         fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
             let rewrite = self.armed.load(std::sync::atomic::Ordering::SeqCst)
                 && request.method == "GET"

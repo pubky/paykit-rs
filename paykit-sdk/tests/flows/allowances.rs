@@ -10,7 +10,7 @@ use paykit_sdk::{
 };
 use pubky_dispatch_client::app::{
     AppError, AppEvent, LocalWrite, OpBatch, OutgoingMessage, RecordApplication,
-    Refusal as ClientRefusal,
+    Refusal as ClientRefusal, ReplyGrantOnRelease,
 };
 use pubky_dispatch_client::clock::Clock;
 use serde_json::{json, Value};
@@ -217,6 +217,25 @@ pub(crate) async fn proposed(
     let views = wallet.allowances().await.unwrap();
     assert_eq!(views.len(), 1);
     (sent.record, views[0].record)
+}
+
+/// A new proposal goes by every pending one (Paykit spec 8.3.1). After a provider loss the
+/// kept list is of the lost generation, and the one call that sends a proposal has the
+/// current one listed itself.
+#[tokio::test]
+async fn test_allowance_proposal_after_a_provider_loss_needs_one_call() {
+    let w = World::new();
+    let mut wallet = paying_wallet(&w).await;
+    let _shop = shop(&w).await;
+    wallet.receive(None).await.unwrap();
+    crate::provider_loss::declare_loss(&w);
+    wallet.app_mut().refresh_identity().await.unwrap();
+    wallet.receive(None).await.unwrap();
+    wallet.finish_restore().await.unwrap();
+    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+    propose_in_role(&mut wallet, w.bob_id(), AllowanceRole::Allower)
+        .await
+        .unwrap();
 }
 
 /// Sign an acceptance of the proposal at `record` and put it in the record for tests
@@ -1355,7 +1374,7 @@ async fn test_allowances_acceptance_in_the_outbox_never_delivered() {
     let acceptance = Box::pin(own_acceptance_recorded(&mut wallet, &mine)).await;
     let msg_id = wallet
         .app_mut()
-        .queue_stored(acceptance.plaintext())
+        .queue_stored(acceptance.plaintext(), ReplyGrantOnRelease::IfOwed)
         .await
         .unwrap();
     wallet.flush().await.unwrap();
@@ -1884,7 +1903,8 @@ async fn test_allowances_end_for_a_record_not_listed_yet_is_held_until_listed() 
         .await
         .unwrap()
         .is_empty());
-    let unlisted = wallet.allowances().await.unwrap_err();
+    assert!(!wallet.allowances().await.unwrap().complete);
+    let unlisted = wallet.allowance(&mine).await.unwrap_err();
     assert!(is_not_now(&unlisted), "{unlisted:?}");
     store_bundle(&w, me, &wider);
     let mut ends = 0;
@@ -2035,7 +2055,7 @@ async fn consent(app: &mut Paykit, record: &[u8; 32]) {
     let value = AllowanceRecord::read(held.content.value().unwrap(), &app.identity()).unwrap();
     let key = format!("ac/{}", pubky_dispatch_core::enc::b64(record));
     let entry = json!({
-        "v": 10,
+        "v": 11,
         "d": {
             "counterparty": pubky_dispatch_core::enc::b64(&value.counterparty),
             "allowance_id": value.allowance_id.as_str(),
@@ -2565,8 +2585,9 @@ async fn two_wallets_with(w: &World, scopes: RequestedScopes) -> (Paykit, Paykit
 #[tokio::test]
 async fn test_allowances_view_awaiting_a_key_in_a_paused_copy_refused_as_paused() {
     // The wallet waits for the scope key of an Allowance's record when a copy of it restored
-    // elsewhere takes over. The paused wallet never gets the key, so its views are refused as
-    // paused, not as calls to make again (Dispatch spec 3.5, 3.6).
+    // elsewhere takes over. The paused wallet never gets the key, so its view is refused as
+    // paused, not as a call to make again (Dispatch spec 3.5, 3.6). It missed a feed item too, so
+    // its list leaves the Allowance out and says that it isn't complete.
     let w = World::new();
     let (mut shop, mut wallet, mut phone) = Box::pin(two_wallets(&w)).await;
     let (_, mine, _) = Box::pin(sealed_allowance(&w, &mut shop, &mut wallet, &mut phone)).await;
@@ -2594,7 +2615,9 @@ async fn test_allowances_view_awaiting_a_key_in_a_paused_copy_refused_as_paused(
             "{error:?}"
         );
     };
-    paused(Box::pin(wallet.allowances()).await.unwrap_err());
+    let listed = Box::pin(wallet.allowances()).await.unwrap();
+    assert_eq!((listed.len(), listed.left_out), (0, 1));
+    assert!(!listed.complete);
     paused(Box::pin(wallet.allowance(&mine)).await.unwrap_err());
     paused(Box::pin(wallet.end_allowance(&mine)).await.unwrap_err());
 }
@@ -2897,7 +2920,7 @@ async fn test_allowances_missed_item_keeps_removals_and_consents_nothing_before_
             "paykit",
             &[LocalWrite::Put {
                 key: b"mc".to_vec(),
-                value: br#"{"v":10,"d":true}"#.to_vec(),
+                value: br#"{"v":11,"d":true}"#.to_vec(),
             }],
         )
         .await
@@ -4890,7 +4913,7 @@ async fn test_allowances_missed_mark_other_than_true_is_corrupt() {
             "paykit",
             &[LocalWrite::Put {
                 key: b"mc".to_vec(),
-                value: br#"{"v":10,"d":false}"#.to_vec(),
+                value: br#"{"v":11,"d":false}"#.to_vec(),
             }],
         )
         .await
@@ -4908,7 +4931,7 @@ async fn test_allowances_consent_under_a_key_not_its_spelling_is_corrupt() {
             "paykit",
             &[LocalWrite::Put {
                 key: b"ac/not-a-record-key".to_vec(),
-                value: br#"{"v":10,"d":{"held":{"confirm_again":false}}}"#.to_vec(),
+                value: br#"{"v":11,"d":{"held":{"confirm_again":false}}}"#.to_vec(),
             }],
         )
         .await
@@ -12227,7 +12250,7 @@ async fn place_competing_proposal(change: PendingChange) {
     Box::pin(records_proposal(&mut shop, &other, &id)).await;
     let msg_id = shop
         .app_mut()
-        .queue_stored(other.plaintext())
+        .queue_stored(other.plaintext(), ReplyGrantOnRelease::IfOwed)
         .await
         .unwrap();
     assert_eq!(msg_id, other.message().msg_id);
@@ -12383,10 +12406,17 @@ async fn test_pending_proposal_conflict_restore_preserves_the_first_proposal_and
     Box::pin(read_listed_records(&mut wallet)).await;
     // Each original is recorded on its own account before either app reads the other's.
     Box::pin(records_proposal(&mut shop, &p2, &id)).await;
-    let original_id = wallet.app_mut().queue_stored(p.plaintext()).await.unwrap();
+    let original_id = wallet
+        .app_mut()
+        .queue_stored(p.plaintext(), ReplyGrantOnRelease::IfOwed)
+        .await
+        .unwrap();
     wallet.flush().await.unwrap();
     let before = wallet.backup().await.unwrap();
-    shop.app_mut().queue_stored(p2.plaintext()).await.unwrap();
+    shop.app_mut()
+        .queue_stored(p2.plaintext(), ReplyGrantOnRelease::IfOwed)
+        .await
+        .unwrap();
     shop.flush().await.unwrap();
     let received = shop.receive(None).await.unwrap();
     assert!(received
@@ -13246,11 +13276,7 @@ async fn queued_allowance_after_renewal(
     assert_eq!(payer.app().cert().hash(), narrower.hash());
     payer
         .app_mut()
-        .release_message(
-            "paykit",
-            &msg_id,
-            pubky_dispatch_client::app::ReplyGrantOnRelease::IfOwed,
-        )
+        .release_message("paykit", &msg_id, ReplyGrantOnRelease::IfOwed)
         .await
         .unwrap();
     let retried = payer.app_mut().flush_message(&msg_id).await.unwrap();
@@ -14314,7 +14340,11 @@ async fn held_pending_replies(by: PendingReplyCase) {
     let selected = wallet.app().shared_record(&key).await.unwrap().unwrap();
     assert_eq!(selected.content.value(), Some(original.as_slice()));
     // The shop receives the original envelope before either counterparty app responds.
-    let original_id = wallet.app_mut().queue_stored(p.plaintext()).await.unwrap();
+    let original_id = wallet
+        .app_mut()
+        .queue_stored(p.plaintext(), ReplyGrantOnRelease::IfOwed)
+        .await
+        .unwrap();
     assert_eq!(original_id, p.message().msg_id);
     wallet.flush().await.unwrap();
     for recipient in [&mut shop, &mut seller_wallet] {
@@ -14649,7 +14679,7 @@ async fn held_pending_replies(by: PendingReplyCase) {
         Box::pin(records_proposal(&mut shop, &second, &id)).await;
         let msg_id = shop
             .app_mut()
-            .queue_stored(second.plaintext())
+            .queue_stored(second.plaintext(), ReplyGrantOnRelease::IfOwed)
             .await
             .unwrap();
         assert_eq!(msg_id, second.message().msg_id);
@@ -16683,6 +16713,31 @@ async fn test_allowances_unread_proposal_holds_no_new_one() {
         assert!(listed
             .iter()
             .any(|view| view.allowance_id == received.allowance_id));
+    }
+}
+
+#[tokio::test]
+async fn test_allowances_value_that_is_no_proposal_of_its_key_is_out_until_written_again() {
+    // A faulty own app writes at a pending record's key a value that opens and is no proposal of
+    // that key: one of an unknown format, and the shop's proposal, which belongs at another key.
+    // The wallet refuses either write when it reads it, so the record is left out until it is
+    // written again.
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    let mut wallet = Box::pin(paying_wallet(&w)).await;
+    let (_, theirs) = Box::pin(proposed(&w, &mut shop, &mut wallet)).await;
+    let id = wallet.allowance(&theirs).await.unwrap().allowance_id;
+    let theirs = pending_key(&wallet, &w.bob_id(), &id);
+    let theirs = wallet.app().shared_record(&theirs).await.unwrap().unwrap();
+    let theirs = theirs.content.value().unwrap().to_vec();
+    for (out, value) in [(1, br#"{"v":99}"#.to_vec()), (2, theirs)] {
+        let id = paykit_lib::AllowanceId::generate().unwrap();
+        let target = pending_target(&w.bob_id(), &id);
+        inject_raw_value(&w.alice, "wallet", &mut wallet, &target, &value).await;
+        wallet.receive(None).await.unwrap();
+        let listed = wallet.allowances().await.unwrap();
+        let counted = (listed.len(), listed.left_out, listed.never_open);
+        assert_eq!(counted, (1, out, out));
     }
 }
 

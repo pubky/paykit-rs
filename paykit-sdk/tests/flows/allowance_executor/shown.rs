@@ -1,16 +1,18 @@
-//! What the views say of automatic payments: the Allowance each was made under, from the
-//! journal or the stored proof (Paykit wire 4.10), and the amounts its ledger states (Paykit
-//! wire 5.5).
+//! What the views say of automatic payments: the Allowance each was made under and the method's
+//! proof of it, from the journal or the stored proof (Paykit wire 4.10), and the amounts its
+//! ledger states (Paykit wire 5.5).
 
 use paykit_lib::periods::{AnchoredRule, PeriodRef, Recurrence, Unit};
 use paykit_lib::Collection;
 use paykit_sdk::rail::Behaviour;
-use paykit_sdk::{AllowanceRole, AppScopes, PayOptions, PayOutcome, Paykit, RequestStatus};
+use paykit_sdk::{
+    AllowanceRole, AppScopes, PayOptions, PayOutcome, Paykit, RequestStatus, ShownProof,
+};
 use pubky_dispatch_client::app::{OpBatch, RecordTarget};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::WriteBatch;
 use pubky_dispatch_core::ops::Condition;
-use serde_json::json;
+use serde_json::{json, Map, Value};
 
 use super::{
     first_grant, first_grant_in, only_ledger, pays_under, restored_on_a_new_device, terms,
@@ -34,12 +36,24 @@ async fn totals(wallet: &Paykit, key: &[u8; 32]) -> Option<(String, String)> {
     })
 }
 
+/// A proof of the payment method's that names `tx`.
+fn proof(tx: &str) -> Map<String, Value> {
+    let proof = json!({ "rail": "fake", "tx": tx, "of": [tx] });
+    proof.as_object().unwrap().clone()
+}
+
+/// The members of the proof that a view shows.
+fn members(shown: &Option<ShownProof>) -> Option<Map<String, Value>> {
+    shown.as_ref().map(|proof| proof.members().clone())
+}
+
 #[tokio::test]
 async fn test_payments_name_the_allowance_each_was_made_under() {
     let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
     world.rail.set_history_payer(payer.identity());
     assert_eq!(totals(&payer, &key).await, Some(("0".into(), "0".into())));
 
+    world.rail.set_next_proof(proof("automatic"));
     let paid = Box::pin(pays_under(&world, &mut shop, &mut payer, &key, "2")).await;
     let paid = paid.outcome.unwrap();
     assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
@@ -50,6 +64,7 @@ async fn test_payments_name_the_allowance_each_was_made_under() {
     ))
     .await;
     Box::pin(payer.receive(None)).await.unwrap();
+    world.rail.set_next_proof(proof("by hand"));
     let by_hand = Box::pin(payer.pay_request(&request, PayOptions::default())).await;
     let by_hand = by_hand.outcome.unwrap();
     assert!(matches!(by_hand, PayOutcome::Paid { .. }), "{by_hand:?}");
@@ -64,24 +79,25 @@ async fn test_payments_name_the_allowance_each_was_made_under() {
 
     let entries = payer.payments().await.unwrap();
     assert_eq!(entries.len(), 4);
-    for (outcome, allowance) in [
-        (&paid, Some(key)),
-        (&by_hand, None),
-        (&failed, Some(key)),
-        (&pending, Some(key)),
+    for (outcome, allowance, proven) in [
+        (&paid, Some(key), Some(proof("automatic"))),
+        (&by_hand, None, Some(proof("by hand"))),
+        (&failed, Some(key), None),
+        (&pending, Some(key), None),
     ] {
         let entry = entries
             .iter()
             .find(|entry| entry.attempt_id == outcome.attempt_id())
             .unwrap();
         assert_eq!(entry.allowance, allowance, "{outcome:?}");
+        assert_eq!(members(&entry.proof), proven, "{outcome:?}");
     }
     // The payment by hand and the failed one count in neither amount.
     assert_eq!(totals(&payer, &key).await, Some(("2".into(), "5".into())));
 }
 
 /// Payments settled since the backup a restore came from: the journal doesn't bring them
-/// back, and each request and Billing Period shows the Allowance its stored proof names.
+/// back, and each request and Billing Period shows its stored proof and the Allowance that names.
 #[tokio::test]
 async fn test_payments_settled_since_the_backup_show_their_allowance_on_the_request() {
     let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
@@ -121,12 +137,13 @@ async fn test_payments_settled_since_the_backup_show_their_allowance_on_the_requ
     let [automatic, by_hand] = requests.as_slice() else {
         panic!("two requests");
     };
-    let results = [
-        Box::pin(payer.pay_period_under_allowance(&subscription, &period)).await,
-        Box::pin(payer.pay_under_allowance(automatic, &key)).await,
-        Box::pin(payer.pay_request(by_hand, PayOptions::default())).await,
-    ];
-    for result in results {
+    world.rail.set_next_proof(proof("period"));
+    let of_period = Box::pin(payer.pay_period_under_allowance(&subscription, &period)).await;
+    world.rail.set_next_proof(proof("automatic"));
+    let of_request = Box::pin(payer.pay_under_allowance(automatic, &key)).await;
+    world.rail.set_next_proof(proof("by hand"));
+    let of_hand = Box::pin(payer.pay_request(by_hand, PayOptions::default())).await;
+    for result in [of_period, of_request, of_hand] {
         assert!(
             matches!(result.outcome, Ok(PayOutcome::Paid { .. })),
             "{result:?}"
@@ -136,18 +153,23 @@ async fn test_payments_settled_since_the_backup_show_their_allowance_on_the_requ
 
     let restored = Box::pin(restored_on_a_new_device(&world, &backup)).await;
     assert!(restored.payments().await.unwrap().is_empty());
-    for (request, allowance) in [(automatic, Some(key)), (by_hand, None)] {
+    for (request, allowance, proven) in [
+        (automatic, Some(key), "automatic"),
+        (by_hand, None, "by hand"),
+    ] {
         let view = restored.request(request).await.unwrap();
         assert_eq!(view.status, RequestStatus::Paid);
         assert_eq!(view.allowance, allowance);
+        assert_eq!(members(&view.proof), Some(proof(proven)));
     }
     let view = restored.request(&subscription).await.unwrap();
-    assert_eq!(view.allowance, None);
+    assert_eq!((view.allowance, &view.proof), (None, &None));
     let [occurrence] = view.periods.as_slice() else {
         panic!("{view:?}");
     };
     assert!(occurrence.paid);
     assert_eq!(occurrence.allowance, Some(key));
+    assert_eq!(members(&occurrence.proof), Some(proof("period")));
     // The ledger is a shared record, so the amounts are complete too.
     assert_eq!(
         totals(&restored, &key).await,

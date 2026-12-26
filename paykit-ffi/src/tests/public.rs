@@ -227,6 +227,10 @@ pub(super) fn sign_again(service_secret: [u8; 32], request: &Request, response: 
 }
 
 impl Transport for UnverifiableEntry {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         let own_directory = (request.method == "GET"
             && request.origin == self.origin

@@ -2,6 +2,8 @@
 //! one may have moved, or a copy whose record is deleted, on the payer's side and the payee's,
 //! with the move at every step, and after restores and provider losses.
 
+mod after_restore;
+mod finished;
 mod format;
 mod guards;
 mod look_up;
@@ -12,6 +14,8 @@ mod payee;
 mod payer;
 mod periods;
 mod random;
+mod receipts;
+pub(crate) mod shown;
 
 use std::sync::{Arc, Mutex};
 
@@ -125,7 +129,8 @@ async fn read(app: &mut Paykit) {
     panic!("the feed doesn't end");
 }
 
-/// The host is idle: `app` does what it has to do at the user's Homeserver.
+/// The host is idle: `app` does what it has to do at the user's Homeserver, and moves what is
+/// finished.
 pub(crate) async fn idle(w: &World, app: &mut Paykit) {
     idle_at(&*w.homeserver, app).await;
 }
@@ -230,8 +235,9 @@ impl HomeserverReader for NoFolder {
         &self,
         identity: [u8; 32],
         path: String,
+        limit_ms: Option<u64>,
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
-        self.answer(&path.clone(), |there| there.get(identity, path))
+        self.answer(&path.clone(), |there| there.get(identity, path, limit_ms))
     }
 }
 

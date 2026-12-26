@@ -31,8 +31,8 @@
 
 use paykit_lib::kinds::ExtensionKind;
 use pubky_dispatch_client::app::{
-    AppError, Effect, FeedPosition, LocalWrite, Outcome, OutgoingMessage, ReceiveContext,
-    ReceivedMessage, Refusal as ClientRefusal,
+    AppError, Effect, FeedPosition, Initiator, LocalWrite, Outcome, OutgoingMessage,
+    ReceiveContext, ReceivedMessage, Refusal as ClientRefusal,
 };
 use pubky_dispatch_core::enc::serde_b64;
 use pubky_dispatch_core::message::Message;
@@ -405,7 +405,7 @@ impl Paykit {
         let signed = self.sign_message(message)?;
         let msg_id = self.app.queue_signed(signed).await?;
         // Once queued, the host can track this ID and retry a failed flush.
-        let _ = self.send_message(&msg_id).await;
+        let _ = self.send_message(&msg_id, Initiator::Automatic).await;
         Ok(msg_id)
     }
 }

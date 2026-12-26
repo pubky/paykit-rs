@@ -1,10 +1,14 @@
 //! Settlement marks retained by this payee after taking a shared bucket (Paykit wire 5.7).
 
 use paykit_lib::collections::Collection;
-use paykit_lib::derive::{natural_key, SETTLEMENT_BUCKETS};
-use paykit_lib::records::{
-    SeenMarks, SeenMerge, SettlementBucket, SettlementMark, SETTLEMENT_MARK_LEN,
+use paykit_lib::derive::{
+    mark_settlement_tag, natural_key, occurrence_tag_blinded, settlement_bucket,
+    settlement_tag_blinded, settlement_tag_material, SETTLEMENT_BUCKETS,
 };
+use paykit_lib::records::{
+    ActivityRecord, SeenMarks, SeenMerge, SettlementBucket, SettlementMark, SETTLEMENT_MARK_LEN,
+};
+use paykit_lib::SettlementId;
 use pubky_dispatch_client::app::{
     KeptReason, LocalWrite, ReceiveContext, RecordObservation, RecordRead, RecordTarget,
     SharedRecord, StoreFailure,
@@ -19,6 +23,7 @@ use crate::error::Result;
 use crate::notices::{KeptNotice, SettlementSubject};
 use crate::paykit::Paykit;
 use crate::protocol::{step_failure, store_failure, view_failure};
+use crate::receive::Fail;
 use crate::state::{self, key};
 
 /// The wire merge can report conflicting occurrences even when it produces no new value.
@@ -242,6 +247,27 @@ pub(crate) fn observe(
         return Ok(writes);
     }
     Ok(Vec::new())
+}
+
+/// Whether the app has seen the mark that credits `settlement` to the occurrence of `activity`, a
+/// payee's record.
+pub(crate) fn credited_in_step(
+    cx: &ReceiveContext<'_>,
+    settlement: &SettlementId,
+    activity: &ActivityRecord,
+) -> std::result::Result<bool, Fail> {
+    let tag = settlement_tag_blinded(&cx.blind(&settlement_tag_material(settlement.as_bytes())));
+    let bucket = cx.record_key(&target(settlement_bucket(&tag)))?;
+    let binding = activity.binding().map_err(|_| Fail::corrupt())?;
+    let natural_key = activity.natural_key(&cx.identity());
+    let natural_key = natural_key.map_err(|_| Fail::corrupt())?;
+    let occurrence = occurrence_tag_blinded(&cx.blind(&natural_key));
+    let kind = crate::settlements::occurrence_kind(&binding);
+    let seen = state::cx_scan::<ObservedMark>(cx, &prefix(&bucket))?;
+    Ok(seen.iter().any(|(_, seen)| {
+        let mark = SettlementMark::from_bytes(&seen.mark);
+        mark.settlement == mark_settlement_tag(&tag) && mark.names(kind, &occurrence)
+    }))
 }
 
 fn seen(number: u16, saved: Vec<(String, ObservedMark)>) -> Result<SeenMarks> {

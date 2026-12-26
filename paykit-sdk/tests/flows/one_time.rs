@@ -803,9 +803,11 @@ async fn test_one_time_payee_activity_store_failure_is_an_error() {
         .await;
     request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    assert_eq!(shop.payee_activity().await.unwrap().len(), 1);
+    let sold = shop.payee_activity().await.unwrap();
+    assert_eq!(sold.len(), 1);
     // The list reads each record once: a second read of the one record would fail.
-    failing.fail_nth(2);
+    let record = pubky_dispatch_core::enc::b64(&sold[0].record);
+    failing.fail_get_after(format!("rec/{record}").as_bytes(), 1);
     assert_eq!(shop.payee_activity().await.unwrap().len(), 1);
     failing.heal();
     // A record or a listing that can't be read is the answer, never a list that silently
@@ -3721,6 +3723,10 @@ async fn test_one_time_kept_settled_claim_evidence_refuses_payment_when_service_
     }
 
     impl Transport for ReplayClaimTransport {
+        fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+            self.inner.sleep(ms)
+        }
+
         fn send(
             &self,
             request: Request,
@@ -4006,6 +4012,10 @@ async fn test_one_time_proofless_settled_tombstone_view_refuses_payment_when_rec
     }
 
     impl Transport for ReplayClaimTransport {
+        fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+            self.inner.sleep(ms)
+        }
+
         fn send(
             &self,
             request: Request,
@@ -4591,21 +4601,17 @@ async fn test_payee_activity_left_out_counts_a_record_awaiting_its_key_until_it_
 }
 
 #[tokio::test]
-async fn test_payee_activity_left_out_refused_while_records_are_unlisted() {
+async fn test_payee_activity_incomplete_while_records_are_unlisted() {
     let w = World::new();
     let mut shop = w.shop().await;
     request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     let backup = shop.backup().await.unwrap();
     drop(shop);
     let mut shop = crate::periods::bob_restored(&w, &backup).await;
-    let refused = shop.payee_activity().await.unwrap_err();
-    assert!(
-        matches!(
-            refused.refusal(),
-            Some(Refusal::NotNow(paykit_sdk::NotNowReason::RecordsNotListed))
-        ),
-        "{refused:?}"
-    );
+    let unlisted = shop.payee_activity().await.unwrap();
+    assert!(unlisted.is_empty() && !unlisted.complete);
     shop.receive(None).await.unwrap();
-    assert_eq!(shop.payee_activity().await.unwrap().left_out, 0);
+    let listed = shop.payee_activity().await.unwrap();
+    assert_eq!((listed.len(), listed.left_out), (1, 0));
+    assert!(listed.complete);
 }

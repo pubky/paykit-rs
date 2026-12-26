@@ -46,7 +46,9 @@ jobs:
     name: Tests
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    services:
+    # The flow tests run in the test_flows job below, which shares this database setup
+    # through the YAML anchors.
+    services: &database_services
       postgres:
         image: postgres:17
         env:
@@ -60,7 +62,7 @@ jobs:
           --health-interval 2s
           --health-timeout 5s
           --health-retries 30
-    env:
+    env: &database_env
       PUBKY_DISPATCH_TEST_DATABASE_URL: postgres://dispatch:dispatch@127.0.0.1:5432/postgres
       PUBKY_DISPATCH_REQUIRE_DB: "1"
     steps:
@@ -70,7 +72,8 @@ jobs:
       # tests hold databases at once, with up to twelve more connections while databases
       # are made: up to about 180 at once. A service container takes no server arguments,
       # so the limit is set and the server restarted here, before any test runs.
-      - name: Raise the test server's connection limit
+      - &raise_connection_limit
+        name: Raise the test server's connection limit
         shell: bash
         env:
           POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
@@ -199,8 +202,64 @@ jobs:
       # in the step above). This step runs when the counts failed too, so one run shows
       # every failing test, but not when a setup step failed (the counts step was then
       # skipped) or the run was cancelled.
+      #
+      # The `flows` test target runs in the test_flows job. So that no test target has to be
+      # listed here, this step still builds every target and only does not execute that one:
+      # Cargo starts each test binary through the runner script, which skips `flows-<hash>`.
       - if: ${{ !cancelled() && (success() || steps.request_counts.conclusion == 'failure') }}
-        run: cargo test --locked --workspace --all-features -- --test-threads=6 --skip test_request_counts_
+        shell: bash
+        run: |
+          runner="$RUNNER_TEMP/skip_flows"
+          cat > "$runner" <<'EOF'
+          #!/bin/sh
+          case "${1##*/}" in
+            flows-????????????????) echo "Not run here: the flow tests have their own jobs." ;;
+            *) exec "$@" ;;
+          esac
+          EOF
+          chmod +x "$runner"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$runner" \
+            cargo test --locked --workspace --all-features -- --test-threads=6 --skip test_request_counts_
+
+  # The `flows` test target of paykit-sdk, too long for one job with the rest. Each part
+  # lists the tests and runs every second name, so a new test needs no change here.
+  test_flows:
+    name: Flow tests (${{ matrix.part }} of 2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
+    services: *database_services
+    env: *database_env
+    steps:
+      - *raise_connection_limit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # v1
+        with:
+          toolchain: stable
+      # Reads the cache of the Tests job, which builds the same dependencies.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test
+          save-if: false
+      - run: cargo test --locked --workspace --all-features --test flows --no-run
+      - name: Run this part of the flow tests
+        shell: bash
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          list=$(cargo test --locked --workspace --all-features --test flows -- --list --format terse)
+          mapfile -t names < <(printf '%s\n' "$list" | sed -n 's/: test$//p' | LC_ALL=C sort)
+          mapfile -t part < <(printf '%s\n' "${names[@]}" | awk -v part="$PART" 'NF && NR % 2 == part % 2')
+          if [ "${#part[@]}" -eq 0 ]; then
+            # Without a name, --exact would run every test, and an empty list none.
+            echo "::error title=Flow tests::No tests listed for part $PART."
+            exit 1
+          fi
+          echo "Part $PART runs ${#part[@]} of ${#names[@]} tests."
+          cargo test --locked --workspace --all-features --test flows -- --test-threads=6 --exact "${part[@]}"
 
   doc:
     name: Docs

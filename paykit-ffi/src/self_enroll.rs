@@ -113,7 +113,7 @@ struct SignerHomeserver {
 impl Homeserver for SignerHomeserver {
     fn get(&self, path: &str) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
         let path = path.to_owned();
-        Box::pin(async move { self.reader.get(self.identity, path).await })
+        Box::pin(async move { self.reader.get(self.identity, path, None).await })
     }
 
     fn put(&self, path: &str, bytes: Vec<u8>) -> BoxFuture<'_, Result<(), TransportError>> {
@@ -191,6 +191,9 @@ pub(crate) fn map_signer_error(error: SignerError) -> WalletError {
         }
         SignerError::Refused(SignerRefusal::ClockOff { .. }) => {
             crate::error::own_failure(crate::error::DEVICE_CLOCK_OFF)
+        }
+        SignerError::Refused(SignerRefusal::Recovering) => {
+            crate::error::own_failure(crate::error::ACCOUNT_START_UNFINISHED)
         }
         SignerError::Refused(
             SignerRefusal::FirstAccountPresent

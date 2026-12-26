@@ -193,6 +193,9 @@ async fn test_aged_claims_payment_marked_paid_without_a_proof_may_be_paid() {
             (false, true),
             "{payment:?}"
         );
+        let shown = later.request(&request).await.unwrap();
+        let mut of_periods = shown.periods.iter().map(|period| &period.proof);
+        assert!(shown.proof.is_none() && of_periods.all(Option::is_none));
         let automatic = pay_automatically(&mut later, &request, period).await;
         let automatic = automatic.unwrap_err();
         if payment == Payment::PeriodByHand {

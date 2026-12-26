@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use paykit_lib::bodies::{ListEndpoint, PrivatePaymentList};
 use paykit_lib::derive::natural_key;
+use paykit_lib::periods::PeriodRef;
 use paykit_lib::records::{ActivityRecord, ActivitySide};
 use paykit_lib::{AttemptId, PaymentEndpointPayload};
 use paykit_sdk::rail::Behaviour;
@@ -22,7 +23,8 @@ use pubky_dispatch_core::message::MessagePlaintext;
 use pubky_dispatch_core::records::DAY_MS;
 
 use super::format::{Kind, Side};
-use super::mover::{json, Mover};
+use super::mover::{json, Mover, MOVES_AFTER_MS};
+use super::periods::by_user;
 use super::{
     a_month_on, by_hand, by_hand_over, day_0, doubt, idle, idle_at, payments, pays_by_itself, read,
     wallet_at, works, Folder, NoFolder, Sent, MONTH_MS, OLD_MS,
@@ -32,7 +34,8 @@ use crate::common::{
     request_from, store, FinishRestore, ListsStore, ReadHook, World,
 };
 use crate::open_requests::{requests, told};
-use crate::over_a_delete::{keys_from, receipt_naming};
+use crate::over_a_delete::{keys_from, receipt_naming, receipt_of_period};
+use crate::period_payments::{january, monthly, subscribed_to};
 use crate::stored::kept;
 
 const HOUR_MS: u64 = 3_600_000;
@@ -576,6 +579,140 @@ async fn test_history_receipt_of_another_payment_brings_nothing_back() {
         receipt_naming(&w, payee, &wallet, attempt, refs);
         idle(&w, &mut wallet).await;
         assert!(!mover.holds(&record));
+    }
+}
+
+/// Bob's receipt names the attempt of alice's payment, which moved, but the hash of another proof
+/// than the record holds, as after an own app sent one in a removed app's place. Her wallet has
+/// nothing left to do with it once it has read the file, as over a record that is here: it brings
+/// nothing back, keeps nothing and tells nothing, for every kind of payment (Paykit spec 7.3, "A
+/// removed app's proof").
+#[tokio::test]
+async fn test_history_receipt_naming_a_new_proof_of_a_moved_payment_is_done_with() {
+    for what in EVERY_KIND {
+        let moved = moved_payment(what).await;
+        let (w, mut later) = (&moved.w, moved.w.wallet("later").await);
+        moved.receipt(&w.bob, &later, moved.attempt);
+        read(&mut later).await;
+        assert_eq!(kept(&later, "pr/").await.len(), 1, "{what:?}");
+        assert!(kept(&later, "se/").await.is_empty(), "{what:?}");
+        idle(w, &mut later).await;
+        assert!(kept(&later, "pr/").await.is_empty(), "{what:?}");
+        assert!(!moved.mover.holds(&moved.record), "{what:?}");
+        assert!(later.notices().await.unwrap().is_empty(), "{what:?}");
+        assert_eq!(payments(w), 1, "{what:?}");
+    }
+}
+
+/// A receipt that names another attempt than the moved record's proof, or that somebody else than
+/// the record's payee signed, isn't done with by that record: it waits for its 30 days.
+#[tokio::test]
+async fn test_history_receipt_of_another_attempt_or_sender_waits_over_a_moved_payment() {
+    for (what, by_carol) in [
+        (For::Request, false),
+        (For::BillingPeriod, false),
+        (For::NoRequest, true),
+    ] {
+        let moved = moved_payment(what).await;
+        let (w, mut later) = (&moved.w, moved.w.wallet("later").await);
+        let _hers = w
+            .join(&w.carol, "shop", crate::credit_once::selling())
+            .await;
+        let (payee, attempt) = if by_carol {
+            (&w.carol, moved.attempt)
+        } else {
+            (&w.bob, AttemptId::from_bytes([9; 16]))
+        };
+        moved.receipt(payee, &later, attempt);
+        idle(w, &mut later).await;
+        idle(w, &mut later).await;
+        assert_eq!(kept(&later, "pr/").await.len(), 1, "{what:?}");
+        assert!(!moved.mover.holds(&moved.record), "{what:?}");
+    }
+}
+
+/// What alice paid bob for.
+#[derive(Clone, Copy, Debug)]
+enum For {
+    Request,
+    BillingPeriod,
+    NoRequest,
+}
+
+const EVERY_KIND: [For; 3] = [For::Request, For::BillingPeriod, For::NoRequest];
+
+/// A payment of alice's that moved without its receipt.
+struct MovedPayment {
+    w: World,
+    _shop: Paykit,
+    mover: Mover,
+    record: [u8; 32],
+    attempt: AttemptId,
+    request: Option<RequestRef>,
+    period: Option<PeriodRef>,
+}
+
+impl MovedPayment {
+    /// `payee` sends `wallet` a receipt for `attempt` that names a proof no record holds.
+    fn receipt(&self, payee: &TestSigner, wallet: &Paykit, attempt: AttemptId) {
+        let mut refs = vec![[8; 32]];
+        refs.extend(self.request.map(|request| request.request_hash));
+        receipt_of_period(&self.w, payee, wallet, (attempt, self.period), refs);
+    }
+}
+
+async fn moved_payment(what: For) -> MovedPayment {
+    let (w, mut shop, mut wallet) = day_0().await;
+    let mut request = None;
+    let mut period = None;
+    match what {
+        For::Request => {
+            let asked = draft("1", w.clock.now_ms());
+            let asked = request_from(&mut shop, w.alice_id(), asked).await;
+            read(&mut wallet).await;
+            by_hand(&w, &mut wallet, &asked).await.unwrap();
+            request = Some(asked);
+        }
+        For::BillingPeriod => {
+            let (asked, _) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
+            w.clock.set_ms(january().starts_at + DAY_MS);
+            let options = PayOptions::default();
+            let paid = by_user(&*w.homeserver, &mut wallet, &asked, january(), options).await;
+            assert!(matches!(paid, Ok(PayOutcome::Paid { .. })), "{paid:?}");
+            (request, period) = (Some(asked), Some(january()));
+        }
+        For::NoRequest => {
+            let targets = [wallet.app_id()];
+            w.list_to_alice(&mut shop, &targets, list_version(1, 1))
+                .await;
+            read(&mut wallet).await;
+            assert!(pays_from_a_list(&w, &mut wallet).await);
+        }
+    }
+    let attempt = wallet.payments().await.unwrap()[0].attempt_id;
+    let mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
+    let record = if let (Some(request), Some(period)) = (&request, period) {
+        let dated = super::periods::record(&mover, request, period);
+        w.clock.set_ms(dated.1 + MOVES_AFTER_MS);
+        super::periods::moves(&mover, request, period);
+        dated.0
+    } else {
+        let natural = match &request {
+            Some(request) => natural_key::request_record(&request.payee, &request.request_hash),
+            None => natural_key::payer_payment_record(&w.alice_id(), &attempt),
+        };
+        w.clock.advance_ms(MONTH_MS);
+        mover.run(&[(mover.key(&natural), 0)]);
+        mover.key(&natural)
+    };
+    MovedPayment {
+        w,
+        _shop: shop,
+        mover,
+        record,
+        attempt,
+        request,
+        period,
     }
 }
 

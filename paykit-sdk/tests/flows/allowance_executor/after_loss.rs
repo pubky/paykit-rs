@@ -2002,7 +2002,7 @@ async fn test_allowance_after_loss_a_known_wait_comes_before_the_approval() {
             "paykit",
             &[LocalWrite::Put {
                 key: b"mc".to_vec(),
-                value: br#"{"v":10,"d":true}"#.to_vec(),
+                value: br#"{"v":11,"d":true}"#.to_vec(),
             }],
         )
         .await

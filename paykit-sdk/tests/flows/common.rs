@@ -348,7 +348,7 @@ pub async fn keep_sighting(
     let key = format!("jf/{}", attempt.to_text());
     let mut facts = match wallet.app().protocol_get("paykit", key.as_bytes()).await {
         Ok(Some(bytes)) => serde_json::from_slice(&bytes).unwrap(),
-        _ => serde_json::json!({ "v": 10, "d": {
+        _ => serde_json::json!({ "v": 11, "d": {
             "attempt_id": attempt.to_text(), "proof": null, "paid_at_ms": null,
             "proof_msg_id": null, "method_failed": false, "failed_on_claim": false, "ask_again": false,
             "paid_seen": null, "ledger_dropped": false,
@@ -826,6 +826,8 @@ pub struct FailingRecordReads {
     failing_get: std::sync::Mutex<Option<(Vec<u8>, u32)>>,
     /// How many scans of the payment journal, or of one obligation's part of it, were started.
     journal_scans: std::sync::atomic::AtomicUsize,
+    /// While set, every read of what the client keeps of a history file's records fails.
+    filed_fail: std::sync::atomic::AtomicBool,
 }
 
 impl FailingRecordReads {
@@ -881,6 +883,16 @@ impl FailingRecordReads {
             .store(corrupt, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Fail every read of what the client keeps of a history file's records, or stop.
+    pub fn fail_filed(&self, fail: bool) {
+        self.filed_fail
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn filed_fails(&self, key: &[u8]) -> bool {
+        key.starts_with(b"histr/") && self.filed_fail.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Fail every commit that removes a stored entry of the client, or stop.
     pub fn fail_forgets(&self, fail: bool) {
         self.forgets_fail
@@ -920,6 +932,9 @@ impl StateStore for FailingRecordReads {
         ns: &str,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, pubky_dispatch_client::error::StoreError> {
+        if self.filed_fails(key) {
+            return Err(pubky_dispatch_client::error::StoreError::Unavailable);
+        }
         {
             let mut failing = self.failing_get.lock().unwrap();
             if let Some((armed, skip)) = failing.as_mut() {
@@ -985,6 +1000,9 @@ impl StateStore for FailingRecordReads {
         limit: u32,
     ) -> Result<Vec<pubky_dispatch_client::store::KeyValue>, pubky_dispatch_client::error::StoreError>
     {
+        if self.filed_fails(prefix) {
+            return Err(pubky_dispatch_client::error::StoreError::Unavailable);
+        }
         if prefix == b"duty/" && after.is_none() {
             self.duty_scans
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1482,7 +1500,7 @@ impl World {
                 (id.as_str().to_owned(), offered)
             })
             .collect();
-        let offer = serde_json::json!({ "v": 10, "d": {
+        let offer = serde_json::json!({ "v": 11, "d": {
             "recipient": self.alice_id(), "version": version, "expires": expires_at,
             "endpoints": endpoints,
         }});
@@ -1604,6 +1622,7 @@ impl pubky_dispatch_client::app::HomeserverReader for ScriptedIdentityReads {
         &self,
         identity: [u8; 32],
         path: String,
+        limit_ms: Option<u64>,
     ) -> pubky_dispatch_client::transport::BoxFuture<
         '_,
         Result<Option<Vec<u8>>, pubky_dispatch_client::error::TransportError>,
@@ -1628,7 +1647,7 @@ impl pubky_dispatch_client::app::HomeserverReader for ScriptedIdentityReads {
                 });
             }
         }
-        self.inner.get(identity, path)
+        self.inner.get(identity, path, limit_ms)
     }
 }
 
@@ -1688,6 +1707,10 @@ impl ReadHook {
 }
 
 impl Transport for ReadHook {
+    fn sleep(&self, ms: u64) -> pubky_dispatch_client::transport::BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(
         &self,
         request: pubky_dispatch_client::transport::Request,
@@ -1763,6 +1786,10 @@ impl SlowDispatch {
 }
 
 impl Transport for SlowDispatch {
+    fn sleep(&self, ms: u64) -> pubky_dispatch_client::transport::BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(
         &self,
         request: pubky_dispatch_client::transport::Request,
@@ -1818,6 +1845,10 @@ impl SlowOps {
 }
 
 impl Transport for SlowOps {
+    fn sleep(&self, ms: u64) -> pubky_dispatch_client::transport::BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(
         &self,
         request: pubky_dispatch_client::transport::Request,
@@ -1914,7 +1945,7 @@ pub async fn seed_marks_of(app: &mut Paykit, prefix: &str, marks: &[([u8; 32], u
     let mut writes = Vec::new();
     for (sender, at) in marks {
         let value = serde_json::json!({
-            "v": 10,
+            "v": 11,
             "d": {
                 "sender": pubky_dispatch_core::enc::b64(sender),
                 "earliest_ms": at,

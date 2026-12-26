@@ -71,6 +71,10 @@ impl<T: ?Sized> Noted<T> {
 }
 
 impl Transport for Noted<dyn Transport> {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         self.note_request(&request);
         self.inner.send(request)
@@ -91,8 +95,9 @@ impl HomeserverReader for Noted<dyn HomeserverReader> {
         &self,
         identity: [u8; 32],
         path: String,
+        limit_ms: Option<u64>,
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
         self.note(pubky_id(&identity), format!("Homeserver {path}"));
-        self.inner.get(identity, path)
+        self.inner.get(identity, path, limit_ms)
     }
 }

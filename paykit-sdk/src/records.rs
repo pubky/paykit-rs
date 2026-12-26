@@ -393,7 +393,7 @@ pub(crate) fn undecidable(record: &SharedRecord) -> bool {
 /// Whether the app holds the write at `version` in `held` and its next write builds on that
 /// very write: not on one it refused or didn't take, nor on another upload at the same version
 /// (Dispatch spec 8.2, 12.6).
-fn builds_on_write_at(held: &SharedRecord, version: RecordVersion) -> bool {
+pub(crate) fn builds_on_write_at(held: &SharedRecord, version: RecordVersion) -> bool {
     !version.is_none()
         && held.version == version
         && !held.flagged
@@ -481,6 +481,24 @@ impl Paykit {
             version: RecordVersion::NONE,
         };
         Ok(self.app.record_condition(key).await? == gone)
+    }
+
+    /// Whether the Dispatch the app uses now has a record at `key`, not deleted, by what the app
+    /// last read of it. A copy from before a provider loss doesn't say so until the new service
+    /// showed the record: it may never have got it.
+    pub(crate) async fn is_at_the_dispatch(&self, key: &[u8; 32]) -> Result<bool> {
+        Ok(match self.app.record_condition(key).await? {
+            Condition::RecordVersion { version, .. } => version != RecordVersion::NONE,
+            // Over a write last seen at a service lost since, the condition names its place there;
+            // over an upload, its place at the service that took it.
+            Condition::RecordCurrent {
+                revision, deleted, ..
+            } => {
+                let lost = self.app.own_identity().body().recovery_from;
+                !deleted && lost.is_none_or(|lost| revision.generation > lost)
+            }
+            _ => false,
+        })
     }
 
     /// The activity record the app holds at `target`, bound to its key (Paykit wire 5.3);
@@ -1231,6 +1249,7 @@ mod list_condition_tests {
             flagged: false,
             not_taken: false,
             may_be_deleted: false,
+            deleted_as_held: false,
             different_write_at_held_version: false,
             divergent: false,
         };
@@ -1615,7 +1634,7 @@ mod own_message_tests {
         );
         let (_, capture) = recovery.split_once("self.capture_loss_deletion(").unwrap();
         let (_, release) = capture.split_once("&[protected]").unwrap();
-        assert!(release.contains("self.app.queue_stored(msg.plaintext())"));
+        assert!(release.contains("queue_stored(msg.plaintext(), ReplyGrantOnRelease::IfOwed)"));
         let withdrawal = body(
             text("allowances/original/withdrawal.rs"),
             "withdraw_rejected_proposal<'a>",

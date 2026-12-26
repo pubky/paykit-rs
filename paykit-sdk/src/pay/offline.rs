@@ -72,11 +72,16 @@ impl Paykit {
             allowance_record_key: None,
         };
         let told = match self.rail.pay(payment).await {
-            Ok(outcome) => self.take_outcome(&mut entry, outcome, None).await,
+            Ok(outcome) => {
+                self.take_outcome(&mut entry, Initiator::User, outcome, None)
+                    .await
+            }
             // As a first online call refused: nothing was and nothing will be submitted, so
             // no payment started, never the method's failure, whose history the recheck
             // would ask again for nothing (Paykit spec 7.2).
-            Err(RailError::Refused(why)) => self.report_refused(&mut entry, &why).await,
+            Err(RailError::Refused(why)) => {
+                self.report_refused(&mut entry, Initiator::User, &why).await
+            }
             Err(_) => Ok(PayOutcome::Uncertain { attempt_id }),
         };
         self.told_after_the_call(&entry, told).await
@@ -188,6 +193,7 @@ impl Paykit {
         Ok(())
     }
 
+    /// What the method says at a resume of an offline payment.
     pub(super) async fn offline_method_outcome(
         &mut self,
         entry: &mut JournalEntry,
@@ -208,10 +214,13 @@ impl Paykit {
             Verdict::Paid(paid) => RailOutcome::Paid(paid),
             Verdict::Running => RailOutcome::Pending,
             Verdict::NotMade => RailOutcome::Failed,
-            Verdict::Refused(why) => return self.report_refused(entry, &why).await,
+            Verdict::Refused(why) => {
+                return self.report_refused(entry, Initiator::Automatic, &why).await
+            }
             Verdict::Doubt | Verdict::NoWord => return Ok(PayOutcome::Uncertain { attempt_id }),
         };
-        self.take_outcome(entry, outcome, None).await
+        self.take_outcome(entry, Initiator::Automatic, outcome, None)
+            .await
     }
 
     pub(super) async fn record_offline_attempt(

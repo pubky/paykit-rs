@@ -1,6 +1,7 @@
-//! Reading the history files at the user's Homeserver (Paykit spec 6.1; Dispatch spec 10.4):
-//! before the user makes or credits a payment whose record may have been moved, and while the app
-//! is idle, their index and what a late message is about. No automatic payment waits for them.
+//! The work at the user's Homeserver on finished payments (Paykit spec 6.1; Dispatch spec 10.4):
+//! reading the history files before the user makes or credits a payment whose record may have been
+//! moved, and, while the app is idle, reading them for the lists and for late messages, and moving
+//! finished records there. No automatic payment waits for it.
 //!
 //! The wallet itself never asks the Homeserver about a moved record: a call judges by the index
 //! on the device ([`Paykit::absent`]) and by the files read before it, and a listed file that
@@ -14,13 +15,14 @@ use paykit_lib::periods::PeriodRef;
 use paykit_lib::records::{ActivityRecord, StoredMessage};
 use pubky_dispatch_client::app::{
     Found, HistoryAnswer, HistoryHomeserver, HistoryRun, HistoryTask, Initiator, LookUp,
-    LookUpRead, Moved, OpBatch, RecordTarget, Wanted,
+    LookUpRead, Moved, OpBatch, RecordContent, RecordTarget, ToJudge, Wanted,
 };
 
+use super::finished::Finishing;
 use super::join::join;
 use super::{occurrence_date, occurrence_target, request_decides, takes_from_files};
 use crate::activity::ActivityTarget;
-use crate::error::{Refusal, Result};
+use crate::error::{PaykitError, Refusal, Result};
 use crate::heap::on_heap;
 use crate::pay::unless_stop;
 use crate::paykit::Paykit;
@@ -44,7 +46,13 @@ use crate::stored::submitted;
 /// Work dropped at any point loses nothing: later work goes on from what the app holds.
 pub struct HistoryWork {
     about: About,
+    /// The generation of the Dispatch that the app followed when it began.
+    generation: Option<u64>,
     stage: Stage,
+    /// The keys of the records the run under way may move.
+    moving: Vec<[u8; 32]>,
+    /// Those it leaves, which later work needn't judge again once this went through.
+    left: Vec<ToJudge>,
 }
 
 /// What the files are read for.
@@ -60,6 +68,9 @@ enum About {
 
 enum Stage {
     Begin,
+    /// Which records are finished: one payment of the payer's, or the note of one request's paid
+    /// Billing Periods, in each step.
+    Finished(Box<Finishing>),
     /// The index first: which files there are to read.
     Index(Box<HistoryRun>),
     /// The files with the records of these targets, each with those that the index lists it in.
@@ -96,6 +107,9 @@ impl Filed {
 pub struct HistoryStep(Step);
 
 enum Step {
+    /// The app asked its own Dispatch for a claim, or wrote a record there: other calls to the
+    /// wallet may go first.
+    Nothing,
     Index(Box<HistoryTask>),
     Files(LookUp),
 }
@@ -104,14 +118,18 @@ enum Step {
 pub struct HistoryStepAnswer(Answer);
 
 enum Answer {
+    Nothing,
     Index(Box<HistoryAnswer>),
     Files(LookUpRead),
 }
 
 impl HistoryWork {
     /// The work for a time the app is idle, such as after a [`Paykit::receive`] with nothing
-    /// left to read: it keeps the index on the device current and reads the files the app needs.
-    /// With no history record at the Dispatch, and no provider lost, it has no step.
+    /// left to read: it keeps the index on the device current, reads the files the device has
+    /// nothing of, the latest first, so that the lists show the payments in them, and those that a
+    /// late message or a credit needs, and moves the records of finished payments, a full file at a
+    /// time. With nothing to move, no history record at the Dispatch and no provider lost, it asks
+    /// the Homeserver nothing.
     pub fn idle() -> Self {
         Self::about(About::Idle)
     }
@@ -135,7 +153,10 @@ impl HistoryWork {
     fn about(about: About) -> Self {
         Self {
             about,
+            generation: None,
             stage: Stage::Begin,
+            moving: Vec::new(),
+            left: Vec::new(),
         }
     }
 }
@@ -144,6 +165,7 @@ impl HistoryStep {
     /// Do it at `homeserver`, without the wallet.
     pub async fn run(self, homeserver: &dyn HistoryHomeserver) -> HistoryStepAnswer {
         HistoryStepAnswer(match self.0 {
+            Step::Nothing => Answer::Nothing,
             Step::Index(task) => Answer::Index(Box::new(task.run(homeserver).await)),
             Step::Files(files) => Answer::Files(files.read(homeserver).await),
         })
@@ -166,9 +188,39 @@ impl Paykit {
     }
 
     async fn next_step(&mut self, work: &mut HistoryWork) -> Result<Option<HistoryStep>> {
+        // The Dispatch that the app follows since a provider loss may lack what the work goes by,
+        // such as the mark of a payment found finished. So all of it begins again.
+        let followed = Some(self.app.own_identity().generation());
+        if work.generation != followed {
+            work.generation = followed;
+            work.stage = Stage::Begin;
+            work.moving.clear();
+            work.left.clear();
+        }
+        let mut step = self.step_of_a_round(work).await?;
+        // Only one file of each history is filled at a time, so another may be full now.
+        while step.is_none() && self.any_is_gone(&std::mem::take(&mut work.moving)).await? {
+            work.stage = Stage::Begin;
+            step = self.step_of_a_round(work).await?;
+        }
+        Ok(step)
+    }
+
+    /// Whether the Dispatch holds one of the records at `keys` no more.
+    async fn any_is_gone(&self, keys: &[[u8; 32]]) -> Result<bool> {
+        for key in keys {
+            let held = self.app.shared_record(key).await?;
+            if held.is_none_or(|held| held.deleted || held.content == RecordContent::Deleted) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn step_of_a_round(&mut self, work: &mut HistoryWork) -> Result<Option<HistoryStep>> {
         if matches!(work.stage, Stage::Begin) {
             work.stage = match &work.about {
-                About::Idle => Stage::Index(Box::new(HistoryRun::reading())),
+                About::Idle => Stage::Finished(Box::new(self.begin_finishing().await?)),
                 about => {
                     let records = self.look_ups(about).await?;
                     match records.is_empty() {
@@ -181,12 +233,27 @@ impl Paykit {
                 }
             };
         }
+        if let Stage::Finished(finishing) = &mut work.stage {
+            if self.finish_next(finishing).await? {
+                return Ok(Some(HistoryStep(Step::Nothing)));
+            }
+        }
+        work.stage = match std::mem::replace(&mut work.stage, Stage::Done) {
+            Stage::Finished(finishing) => {
+                let (finished, left) = finishing.finished();
+                work.left = left;
+                work.moving = finished.iter().map(|record| record.key).collect();
+                Stage::Index(Box::new(HistoryRun::moving(finished)))
+            }
+            stage => stage,
+        };
         if let Stage::Index(run) = &mut work.stage {
             if let Some(task) = self.app.next_history_task(run).await? {
                 return Ok(Some(HistoryStep(Step::Index(Box::new(task)))));
             }
             work.stage = Stage::Done;
             if matches!(work.about, About::Idle) {
+                self.judged.leave(std::mem::take(&mut work.left));
                 self.forget_unread().await?;
             }
             let records = self.look_ups(&work.about).await?;
@@ -297,7 +364,7 @@ impl Paykit {
                     self.take_filed(target, files, found)?;
                 }
             }
-            // An answer of other work says nothing here.
+            // Nothing was asked, or it is an answer of other work.
             _ => {}
         }
         Ok(())
@@ -352,15 +419,40 @@ impl Paykit {
         Ok(())
     }
 
+    /// After a provider loss, read the record at `target` again before this work writes it by
+    /// itself: another app's upload may conflict with it, which only a read shows, and a write
+    /// would end that unseen, also one at the version held (Paykit spec 6, "Divergent records").
+    /// Returns `false` where the Dispatch refuses that read: the write waits, and nothing else.
+    ///
+    /// # Errors
+    ///
+    /// A store failure, a Dispatch that doesn't answer, or a refusal that stops the whole wallet.
+    pub(super) async fn reads_again_after_a_loss(
+        &mut self,
+        target: &ActivityTarget,
+    ) -> Result<bool> {
+        if !self.lost_a_provider() {
+            return Ok(true);
+        }
+        match on_heap(|| self.read_before_write(target)).await {
+            Ok(()) => Ok(true),
+            Err(PaykitError::Client(error)) if error.code().is_some() => {
+                unless_stop(error)?;
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Write into the record at `target`, where it is at the Dispatch, what the files read of it
-    /// hold and it lacks (Paykit spec 6.1, "Joining"). After a provider loss it is read again
-    /// first: another app's upload may conflict with it, which only a read shows, and a write
-    /// would end that unseen (Paykit spec 6, "Divergent records").
+    /// hold and it lacks (Paykit spec 6.1, "Joining").
     async fn join_filed(&mut self, target: &ActivityTarget) -> Result<()> {
         let mut joined = self.joined(target).await?;
         if joined.is_some() && self.lost_a_provider() {
-            on_heap(|| self.read_before_write(target)).await?;
-            joined = self.joined(target).await?;
+            joined = match self.reads_again_after_a_loss(target).await? {
+                true => self.joined(target).await?,
+                false => None,
+            };
         }
         let Some(value) = joined else {
             return Ok(());

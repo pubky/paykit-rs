@@ -750,7 +750,7 @@ pub(crate) fn bucket_key(shop: &paykit_sdk::Paykit, number: u16) -> [u8; 32] {
 async fn received_receipt(wallet: &mut paykit_sdk::Paykit, request: RequestRef) -> String {
     wallet.receive(None).await.unwrap();
     let received = wallet.receipts(ReceiptsOf::Request(request)).await.unwrap();
-    let [received] = received.as_slice() else {
+    let [received] = &received[..] else {
         panic!("expected one receipt: {received:?}");
     };
     received.msg_id.clone()

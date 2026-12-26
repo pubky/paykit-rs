@@ -82,14 +82,19 @@ fn asking(
 }
 
 /// The request of the identity's shop `name`, which receives payments under a label of that name.
-fn shop(world: &World, id: &TestIdentity, name: &str, sign_in: u8) -> TestResult<Asking> {
+pub(super) fn shop(
+    world: &World,
+    id: &TestIdentity,
+    name: &str,
+    sign_in: u8,
+) -> TestResult<Asking> {
     let label = format!("paykit_request:{name}");
     let scopes = [&label, "paykit_settlements", "paykit_contacts"];
     asking(world, id, name, &scopes, sign_in)
 }
 
 /// The link of a request, naming no identity and proposing no origin.
-fn asking_link(asking: &Asking) -> TestResult<String> {
+pub(super) fn asking_link(asking: &Asking) -> TestResult<String> {
     let signed = serde_json::to_vec(asking.request.signed())?;
     link(&asking.auth, &signed, None, None)
 }

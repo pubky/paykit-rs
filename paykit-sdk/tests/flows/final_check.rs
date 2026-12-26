@@ -621,6 +621,7 @@ impl HomeserverReader for HookedReads {
         &self,
         identity: [u8; 32],
         path: String,
+        limit_ms: Option<u64>,
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
         let step = {
             let mut steps = self.steps.lock().unwrap();
@@ -638,7 +639,7 @@ impl HomeserverReader for HookedReads {
                 hook();
             }
         }
-        self.inner.get(identity, path)
+        self.inner.get(identity, path, limit_ms)
     }
 }
 
@@ -4281,7 +4282,7 @@ async fn resolved_then_stopped(
         attempt_id
     };
     let facts = serde_json::json!({
-        "v": 10,
+        "v": 11,
         "d": {
             "attempt_id": attempt_id.to_text(),
             "proof": null,
@@ -4656,7 +4657,7 @@ async fn copy_aging_mid_pay(
     if unreadable {
         // The failing read was taken by the payment: a read of bob's identity.json now finds no
         // failing step left in the script, and goes through.
-        let after = reads.get(w.bob_id(), IDENTITY_PATH.to_string()).await;
+        let after = reads.get(w.bob_id(), IDENTITY_PATH.to_string(), None).await;
         assert!(matches!(after, Ok(Some(_))), "{after:?}");
     }
     (outcome, wallet)
@@ -4929,7 +4930,7 @@ async fn test_final_check_payee_copy_aged_with_the_destination_expired_is_not_re
         .await
         .outcome;
     left_pending(&w, &mut wallet, outcome, false).await;
-    let unread = reads.get(bob, IDENTITY_PATH.to_string()).await;
+    let unread = reads.get(bob, IDENTITY_PATH.to_string(), None).await;
     assert!(unread.is_err(), "{unread:?}");
 }
 
@@ -6275,6 +6276,7 @@ impl HomeserverReader for GatedOwnRead {
         &self,
         identity: [u8; 32],
         path: String,
+        limit_ms: Option<u64>,
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
         use std::sync::atomic::Ordering::SeqCst;
         if identity == self.bob && path == self.record {
@@ -6294,7 +6296,7 @@ impl HomeserverReader for GatedOwnRead {
             self.clock.advance_ms(61_000);
             return Box::pin(async { Err(TransportError::Connect("unreachable".into())) });
         }
-        self.inner.get(identity, path)
+        self.inner.get(identity, path, limit_ms)
     }
 }
 

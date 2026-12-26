@@ -25,10 +25,17 @@
 //! notes is paid, on the payee's side credited, and for one it doesn't note a history record is
 //! no sign of a move ([`note_decides`]). Neither asks the Homeserver for anything.
 
+mod copies;
+mod filed;
+mod finished;
 mod join;
 mod look_up;
 mod put_back;
 
+pub(crate) use copies::{let_go, observe, CopiedRecord, RecordCopy, RestoredCopies};
+pub(crate) use copies::{shown_part, signed_copy, with_older};
+pub(crate) use filed::{FiledRecords, ShownRecord};
+pub(crate) use finished::Judged;
 pub(crate) use look_up::Filed;
 pub use look_up::{HistoryStep, HistoryStepAnswer, HistoryWork};
 pub(crate) use put_back::late_target;
@@ -212,9 +219,12 @@ pub(crate) fn is_over_a_delete(held: &SharedRecord) -> bool {
 
 /// Whether the app may write what a history file holds into the record it holds `held` of (Paykit
 /// spec 6.1, "Joining"): only into a record at the Dispatch, never over a write there that it
-/// didn't take or doesn't know, which may hold what the app then never sees.
+/// refused, didn't take or doesn't know, which may hold what the app then never sees.
 fn takes_from_files(held: &SharedRecord) -> bool {
-    !is_over_a_delete(held) && !held.not_taken && !held.different_write_at_held_version
+    !is_over_a_delete(held)
+        && !held.flagged
+        && !held.not_taken
+        && !held.different_write_at_held_version
 }
 
 /// Whether the app read a delete of the record it holds `held` of: with a copy it keeps
@@ -600,6 +610,11 @@ impl Paykit {
     /// ([`Paykit::record_moved_for_payment`]), as it always is for a record this app has just
     /// opened. A delete it read still counts, and so does a provider loss, which the history record
     /// may have gone with.
+    ///
+    /// `unpaid`: the history files show that nobody paid the request, all of them, with no loss
+    /// since its date ([`crate::history::filed::FiledRecords::unpaid`]). That answers what the
+    /// history record says, and none of the other doubts: a delete may have replaced a write that no
+    /// file has, and records not listed yet may have more.
     pub(crate) async fn record_shown_as_moved(
         &self,
         request: &StoredMessage,
@@ -607,16 +622,20 @@ impl Paykit {
         held: Option<&SharedRecord>,
         manual_only: Option<bool>,
         by_note: Option<u64>,
+        unpaid: bool,
     ) -> Result<bool> {
         let by = Initiator::User;
         let moved = self.record_may_be_moved(request, period, held, manual_only, by, by_note);
         if !moved.await? {
             return Ok(false);
         }
-        if held.is_some_and(read_deleted)
-            || self.lost_a_provider()
-            || self.side_unlisted(RecordSide::Payer).await?
-        {
+        if held.is_some_and(read_deleted) || self.side_unlisted(RecordSide::Payer).await? {
+            return Ok(true);
+        }
+        if unpaid {
+            return Ok(false);
+        }
+        if self.lost_a_provider() {
             return Ok(true);
         }
         let history = history_target(&self.identity(), Collection::PayerHistory, None);
@@ -1160,6 +1179,7 @@ mod tests {
             flagged: false,
             not_taken: false,
             may_be_deleted: false,
+            deleted_as_held: false,
             different_write_at_held_version: false,
             divergent: false,
         }
@@ -1302,7 +1322,11 @@ mod tests {
             different_write_at_held_version: true,
             ..held_value()
         };
-        for held in [unknown, under_a_write_not_taken()] {
+        let refused = SharedRecord {
+            flagged: true,
+            ..held_value()
+        };
+        for held in [unknown, refused, under_a_write_not_taken()] {
             assert!(!takes_from_files(&held));
         }
         assert!(!read_deletes().iter().skip(1).any(takes_from_files));

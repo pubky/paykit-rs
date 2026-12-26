@@ -526,7 +526,7 @@ async fn owed(w: &World, kept: Arc<dyn StateStore>) -> (Paykit, Paykit) {
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
     pays(w, &mut wallet, &mut shop, For::Request, false).await;
-    let mut phone = w.wallet_on("phone", kept).await;
+    let mut phone = blocking_app(w, "phone", kept).await;
     reads(&mut phone).await;
     removes(w, &wallet, &[&phone]);
     (phone, shop)
@@ -535,13 +535,15 @@ async fn owed(w: &World, kept: Arc<dyn StateStore>) -> (Paykit, Paykit) {
 #[tokio::test]
 async fn test_removed_proofs_go_once_across_a_stop_at_any_write() {
     // The app stops before or after any of its writes and starts again: the payee takes one
-    // proof, neither none nor two.
+    // proof, neither none nor two, and no reply grant, which the user removed.
     for stop in [Fault::StopAfter as fn(u64) -> Fault, Fault::StopBefore] {
         for n in 1.. {
             assert!(n < 64, "the read never finished");
             let w = World::new();
             let kept = store();
-            let (phone, mut shop) = owed(&w, Arc::clone(&kept)).await;
+            let (mut phone, mut shop) = owed(&w, Arc::clone(&kept)).await;
+            phone.app_mut().remove_reply(&w.bob_id()).await.unwrap();
+            let grants = reply_grants(&w.alice, w.bob_id());
             let id = phone.app_id();
             drop(phone);
             let load = |on: Arc<dyn StateStore>| {
@@ -557,8 +559,12 @@ async fn test_removed_proofs_go_once_across_a_stop_at_any_write() {
             let stopped = faulty.stopped();
             drop(stopping);
             let mut phone = load(Arc::clone(&kept)).await;
+            // The host may send what is queued before it reads.
+            let _ = phone.flush().await;
             reads(&mut phone).await;
             assert_eq!(proofs(&mut shop).await, 1, "{:?}", stop(n));
+            let after = reply_grants(&w.alice, w.bob_id());
+            assert_eq!(after, grants, "{:?}", stop(n));
             the_payment(&w, &shop).await;
             if !stopped {
                 break;

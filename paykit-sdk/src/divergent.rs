@@ -99,9 +99,9 @@
 //! mark unconfirmed, a confirmation given before it included: the restored app pauses each
 //! record it had seen divergent until its user confirms again. A restore in place keeps the
 //! marks and the kept writes of the installation it replaces the same way, beside the
-//! backup's (`protocol::keep_installation_stops`). A `missed` item changes no
-//! mark: it loses inbox entries, not the records' views, which the listing after it reads
-//! again.
+//! backup's (`protocol::keep_installation_stops`): of two marks of one record, the one that
+//! saw the later write. A `missed` item changes no mark: it loses inbox entries, not the
+//! records' views, which the listing after it reads again.
 //!
 //! **Two own apps** keep their own marks: one app's confirmation releases nothing in another,
 //! which pauses until it has seen the record itself and its own user has confirmed.
@@ -308,6 +308,15 @@ impl DivergentMark {
         // The restored client raises its reports again under IDs of its own store.
         self.event = None;
         self
+    }
+
+    /// Of this mark and `other` of the same record, the one that saw the later write divergent.
+    pub(crate) fn later(self, other: Self) -> Self {
+        if other.seen > self.seen {
+            other
+        } else {
+            self
+        }
     }
 }
 

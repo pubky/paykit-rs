@@ -515,31 +515,27 @@ type KeyOf<'a> =
 // ---------------------------------------------------------------------------------------
 // The index
 
-/// The index changes a write in `payer_activity` or `allowances` makes: a request record is
-/// indexed while it counts, and an Allowance under which the user is the Allower with its
-/// state. A delete removes what the value it replaced indexed. A value that doesn't read, or
-/// isn't bound to its key, indexes nothing.
-pub(crate) fn observe(
-    observation: &RecordObservation<'_>,
+/// The index changes a write in `payer_activity` makes, `now` and `previous` being the value
+/// taken and the one it replaces, where they read: a request record is indexed while it counts. A
+/// delete removes what the value it replaced indexed. A value that isn't bound to its key indexes
+/// nothing.
+pub(crate) fn observe_payer(
+    record: &SharedRecord,
+    now: Option<&ActivityRecord>,
+    previous: Option<&ActivityRecord>,
     cx: &ReceiveContext<'_>,
 ) -> Result<Vec<LocalWrite>, StoreFailure> {
-    let record = observation.record;
-    let previous = observation
-        .previous
-        .and_then(|previous| previous.content.value());
-    if record.collection == Collection::PayerActivity.name()
-        && record.policy == Collection::PayerActivity.fixed_policy()
-    {
+    if record.policy == Collection::PayerActivity.fixed_policy() {
         let mut writes = Vec::new();
-        let own = cx.identity();
         let key_of = |target: &RecordTarget| cx.record_key(target);
-        let now = match record.content.value() {
-            Some(value) => request_entry(&own, &key_of, value, &record.key)?,
+        let taken = now;
+        let now = match taken {
+            Some(value) => request_entry(&key_of, value, &record.key)?,
             None => None,
         };
         // A replaced value indexed in another window leaves the old entry.
         if let Some(Some(old)) = previous
-            .map(|v| request_entry(&own, &key_of, v, &record.key))
+            .map(|v| request_entry(&key_of, v, &record.key))
             .transpose()?
         {
             if now.as_ref().is_none_or(|now| now.key != old.key) {
@@ -574,12 +570,12 @@ pub(crate) fn observe(
         // A payer Billing Period record is indexed under its request's record key, so the
         // limit reads the periods it shows attempted after the request record stops listing
         // them (Paykit spec 8.2), or holds no request record at all.
-        let period = match record.content.value() {
-            Some(value) => period_entry(&own, &key_of, value, &record.key)?,
+        let period = match taken {
+            Some(value) => period_entry(&key_of, value, &record.key)?,
             None => None,
         };
         if let Some(old) = previous
-            .map(|v| period_entry(&own, &key_of, v, &record.key))
+            .map(|v| period_entry(&key_of, v, &record.key))
             .transpose()?
             .flatten()
         {
@@ -594,6 +590,16 @@ pub(crate) fn observe(
         }
         return Ok(writes);
     }
+    Ok(Vec::new())
+}
+
+/// The index changes a write in `allowances` makes: an Allowance under which the user is the
+/// Allower is indexed with its state.
+pub(crate) fn observe(
+    observation: &RecordObservation<'_>,
+    cx: &ReceiveContext<'_>,
+) -> Result<Vec<LocalWrite>, StoreFailure> {
+    let record = observation.record;
     if record.collection == Collection::Allowances.name()
         && record.policy == Collection::Allowances.fixed_policy()
     {
@@ -615,18 +621,14 @@ pub(crate) fn observe(
     Ok(Vec::new())
 }
 
-/// The index entry of the request record `record`, holding `value`, and whether it counts:
+/// The index entry of the request record `record`, holding `activity`, and whether it counts:
 /// `None` for a value that isn't a request record bound to that key, or whose request has no
 /// acceptance time, which never counts.
 fn request_entry(
-    own: &[u8; 32],
     key_of: &KeyOf<'_>,
-    value: &[u8],
+    activity: &ActivityRecord,
     record: &[u8; 32],
 ) -> Result<Option<Indexed>, StoreFailure> {
-    let Ok(activity) = ActivityRecord::read(value, own, ActivitySide::Payer) else {
-        return Ok(None);
-    };
     let Some(request) = activity.request.as_ref() else {
         return Ok(None);
     };
@@ -646,22 +648,18 @@ fn request_entry(
             sender: activity.counterparty,
             accepted_at_ms: at,
         },
-        counts: counted(&activity).is_some(),
+        counts: counted(activity).is_some(),
     }))
 }
 
-/// The index key of the payer Billing Period record at `record`, holding `value`: under the
+/// The index key of the payer Billing Period record at `record`, holding `activity`: under the
 /// record key of its request's record, with its period's start. `None` for a value that isn't
 /// a period record bound to that key.
 fn period_entry(
-    own: &[u8; 32],
     key_of: &KeyOf<'_>,
-    value: &[u8],
+    activity: &ActivityRecord,
     record: &[u8; 32],
 ) -> Result<Option<String>, StoreFailure> {
-    let Ok(activity) = ActivityRecord::read(value, own, ActivitySide::Payer) else {
-        return Ok(None);
-    };
     let Ok(RecordBinding::Period {
         request_hash,
         billing_period,
@@ -756,10 +754,14 @@ fn held_counted(
     }) else {
         return Ok(None);
     };
-    let Some(value) = held.content.value() else {
+    let activity = held
+        .content
+        .value()
+        .and_then(|value| ActivityRecord::read(value, own, ActivitySide::Payer).ok());
+    let Some(activity) = activity else {
         return Ok(None);
     };
-    Ok(request_entry(own, key_of, value, record)?
+    Ok(request_entry(key_of, &activity, record)?
         .filter(|entry| entry.counts)
         .map(|entry| entry.request))
 }
@@ -1737,24 +1739,22 @@ mod tests {
             starts_at: start_of(20) * 1000,
             ends_at: start_of(21) * 1000,
         });
-        let value = period.to_json().unwrap();
         let period_key = key_of(
             &ActivityTarget::payer(natural_key::period_record(&bob.id(), &hash, start_of(20)))
                 .record_target(),
         )
         .unwrap();
-        let entry = period_entry(&alice.id(), &key_of, &value, &period_key)
+        let entry = period_entry(&key_of, &period, &period_key)
             .unwrap()
             .unwrap();
         assert_eq!(entry, key::period_recorded(&request_key, start_of(20)));
         // Bound to its own key only; a request record is no period record.
-        assert!(period_entry(&alice.id(), &key_of, &value, &request_key)
+        assert!(period_entry(&key_of, &period, &request_key)
             .unwrap()
             .is_none());
         let mut request = ActivityRecord::new(ActivitySide::Payer, bob.id());
         request.request = Some(daily.clone());
-        let value = request.to_json().unwrap();
-        assert!(period_entry(&alice.id(), &key_of, &value, &request_key)
+        assert!(period_entry(&key_of, &request, &request_key)
             .unwrap()
             .is_none());
         let seen = request.seen().unwrap().to_json().unwrap();

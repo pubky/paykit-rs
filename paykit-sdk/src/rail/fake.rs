@@ -101,6 +101,8 @@ struct Inner {
     call_contexts: Vec<(bool, Option<[u8; 32]>)>,
     call_identities: Vec<([u8; 32], [u8; 32])>,
     declaration: Option<RailDeclaration>,
+    /// See [`FakeRail::declare_once`].
+    declared_once: Option<RailDeclaration>,
     endpoints: Option<Vec<PaymentEndpointIdentifier>>,
     choice: Option<Choice>,
     selections: Vec<(Vec<PaymentEndpointCandidate>, Option<PaymentAmount>)>,
@@ -586,6 +588,11 @@ impl FakeRail {
         inner.declaration = Some(declaration);
     }
 
+    /// Declare `declaration` only the next time the SDK reads what the method declares.
+    pub fn declare_once(&self, declaration: RailDeclaration) {
+        self.lock().declared_once = Some(declaration);
+    }
+
     /// Pay `amount` to `payload` under `key` outside any attempt of this SDK, as an app of
     /// another version would, with the next behaviour: the proof a payer would send with it.
     /// The call names no identities: both are zero.
@@ -888,8 +895,8 @@ impl Rail for FakeRail {
     }
 
     fn declaration(&self) -> RailDeclaration {
-        let inner = self.lock();
-        if let Some(declared) = inner.declaration {
+        let mut inner = self.lock();
+        if let Some(declared) = inner.declared_once.take().or(inner.declaration) {
             return declared;
         }
         RailDeclaration::new(FAKE_LONGEST_COMPLETION_MS, FAKE_PAYMENT_TIME_TOLERANCE_MS)

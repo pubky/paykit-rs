@@ -51,6 +51,10 @@ struct ShortMargin {
 }
 
 impl Transport for ShortMargin {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.short.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         if matches!(request.timeout, TimeoutClass::LongPoll { .. }) {
             return self.short.send(request);

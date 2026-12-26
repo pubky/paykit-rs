@@ -87,6 +87,7 @@ impl HomeserverReader for FailingRecords {
         &self,
         identity: [u8; 32],
         path: String,
+        limit_ms: Option<u64>,
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
         if self.failing.lock().unwrap().contains(&path) {
             return Box::pin(async { Err(TransportError::Connect("unreachable".into())) });
@@ -94,7 +95,7 @@ impl HomeserverReader for FailingRecords {
         if let Some(change) = self.on_read.lock().unwrap().remove(&path) {
             change();
         }
-        self.inner.get(identity, path)
+        self.inner.get(identity, path, limit_ms)
     }
 }
 

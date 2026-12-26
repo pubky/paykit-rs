@@ -26,8 +26,8 @@ use crate::common::{draft, endpoint, request_from, store, World};
 use crate::restore::{layer_of, with_layer};
 
 /// The version this build writes, and the one the earlier release candidate wrote.
-const CURRENT: u64 = 10;
-const EARLIER: u64 = 9;
+const CURRENT: u64 = 11;
+const EARLIER: u64 = 10;
 
 /// Every pair of app `app_id`'s namespace on `store`, the client's and Paykit's.
 fn snapshot(store: &Arc<dyn StateStore>, app_id: [u8; 16]) -> Vec<KeyValue> {

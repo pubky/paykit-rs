@@ -44,8 +44,8 @@ use paykit_lib::periods::{BillingPeriod, PeriodRef};
 use paykit_lib::records::{ActivityRecord, ActivitySide, DestinationSource, RecordBinding};
 use paykit_lib::{AttemptId, Body};
 use pubky_dispatch_client::app::{
-    claim_conflict, AppError, ClaimLookup, ClaimOp, ClaimRead, ObligationDeadline, OpBatch,
-    Refusal as ClientRefusal, UserConfirmed,
+    claim_conflict, AppError, ClaimLookup, ClaimOp, ClaimRead, Initiator, ObligationDeadline,
+    OpBatch, Refusal as ClientRefusal, UserConfirmed,
 };
 use pubky_dispatch_core::claims::{Basis, ClaimStatus, Outcome};
 use pubky_dispatch_core::http::ErrorCode;
@@ -321,7 +321,7 @@ impl Paykit {
                 &obligation.claim_key,
                 Some(stored),
                 obligation.period.map(PeriodRef::from),
-                pubky_dispatch_client::app::Initiator::User,
+                Initiator::User,
             )
             .await?
             .real_boundary())
@@ -578,7 +578,7 @@ impl Paykit {
                                 // Kept first: a report whose write fails leaves it for a
                                 // resume, as [`PayOutcome::PaidOutcomeUnwritten`] says.
                                 self.learn_paid(&mut entry, proof, paid_at_ms).await?;
-                                let outcome = self.report(&mut entry).await?;
+                                let outcome = self.report(&mut entry, Initiator::Automatic).await?;
                                 self.record_payment_outcome(&outcome).await?;
                                 resolved_here = true;
                                 continue;
@@ -601,7 +601,7 @@ impl Paykit {
                                 } else {
                                     self.learn_failed(&mut entry, true).await?;
                                 }
-                                match self.report(&mut entry).await {
+                                match self.report(&mut entry, Initiator::Automatic).await {
                                     Ok(outcome) => {
                                         self.record_payment_outcome(&outcome).await?;
                                         resolved_here = true;

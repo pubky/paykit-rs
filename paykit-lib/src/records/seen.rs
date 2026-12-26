@@ -3,13 +3,16 @@
 
 use std::collections::BTreeMap;
 
-use pubky_dispatch_core::enc::serde_b64;
+use pubky_dispatch_core::enc::{app_id, serde_b64};
+use pubky_dispatch_core::records::AppCert;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    ensure, paid_periods, ActivityRecord, ActivitySide, Body, Error, RecordBinding,
+    ensure, paid_periods, ActivityRecord, ActivitySide, Body, Error, OccurrenceKind, RecordBinding,
     RecordedSettlement, Result, StoredMessage, EARLIER_DETAILS,
 };
+use crate::derive::natural_key;
+use crate::scopes::REQUEST;
 
 const SEEN: &str = "Paykit wire 5.3: what was seen of an activity record";
 
@@ -26,10 +29,11 @@ enum SeenSettlement {
     NoneNamed,
 }
 
-/// Everything a later write of an activity record is checked against, and no more: which
-/// record it is, the hash of each message it held, and the unsigned members a later write
-/// keeps. [`ActivityRecord::seen`] makes it, and every check of a later write goes through
-/// it, so a reader that kept only this judges a write as one that holds the record whole.
+/// Everything a later write of an activity record is checked against: which record it is, the
+/// hash of each message it held, and the unsigned members a later write keeps. Beside it, for a
+/// payee's record of a request under a label, which app sent it. [`ActivityRecord::seen`] makes it,
+/// and every check of a later write goes through it, so a reader that kept only this judges a
+/// write as one that holds the record whole.
 ///
 /// It is the reader's own and no wire format: only the app that wrote it reads it.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +73,10 @@ pub struct SeenActivity {
     /// Each run of the Billing Periods noted as paid, its first and last start.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     paid_periods: Vec<(u64, u64)>,
+    /// The label of a payee's labelled request and the App ID that sent it. No later write is
+    /// checked against them: the request's hash fixes both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sent_under: Option<(String, String)>,
 }
 
 impl std::fmt::Debug for SeenActivity {
@@ -92,6 +100,10 @@ impl SeenActivity {
             ),
             RecordBinding::Unrequested => (None, None),
         };
+        let sent = record.request.as_ref().and_then(|request| {
+            let label = request.body().label()?.as_str().to_owned();
+            Some((label, request.message().from.app_id_text()))
+        });
         Ok(Self {
             payer: record.side == ActivitySide::Payer,
             counterparty: record.counterparty,
@@ -125,6 +137,7 @@ impl SeenActivity {
             manual_only: record.manual_only,
             attempted_periods: record.attempted_periods.clone(),
             paid_periods: record.paid_periods.runs(),
+            sent_under: sent.filter(|_| record.side == ActivitySide::Payee),
         })
     }
 
@@ -149,6 +162,39 @@ impl SeenActivity {
     /// Whether the record is the payer's own of a payment to, or a request from, `payee`.
     pub fn is_payer_record_with(&self, payee: &[u8; 32]) -> bool {
         self.payer && self.counterparty == *payee
+    }
+
+    /// The hash of the request a payee's record is of, or of the one its Billing Period belongs
+    /// to; none for a payer's record or a payment without a request.
+    pub fn payee_request(&self) -> Option<[u8; 32]> {
+        self.request_hash.filter(|_| !self.payer).map(|hash| hash.0)
+    }
+
+    /// The occurrence a payee's record of a request is of, as the mark of the settlement
+    /// credited to it names it (Paykit wire 5.7): its kind, and the natural key of the record,
+    /// which `payee` holds; none as for [`SeenActivity::payee_request`].
+    pub fn payee_occurrence(&self, payee: &[u8; 32]) -> Option<(OccurrenceKind, Vec<u8>)> {
+        let request = self.payee_request()?;
+        Some(match self.billing_period {
+            None => (
+                OccurrenceKind::OneTimeRequest,
+                natural_key::request_record(payee, &request),
+            ),
+            Some((starts_at, _)) => (
+                OccurrenceKind::BillingPeriod,
+                natural_key::period_record(payee, &request, starts_at / 1000),
+            ),
+        })
+    }
+
+    /// Whether the record is the payee's of a request that another app than that of `own` sent,
+    /// under a label `own` doesn't name (Paykit spec 3.1 "Labelled selling scopes"). A Billing
+    /// Period's record doesn't say: [`SeenActivity::payee_request`] names the request that does.
+    pub fn sent_by_another_app(&self, own: &AppCert) -> bool {
+        self.sent_under.as_ref().is_some_and(|(label, app)| {
+            *app != app_id(&own.signing_key())
+                && !own.scopes().contains(&format!("{REQUEST}:{label}"))
+        })
     }
 
     /// Whether the record held the user's own acceptance: one that names no Allowance. An

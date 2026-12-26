@@ -197,7 +197,7 @@ private suspend fun restoreCheckout(
                 wallet.flush()
                 val receipt = fixture.confirmPayment(original)
                 wallet.finishReceive()
-                val paidReceipt = wallet.requestReceipts(original).single()
+                val paidReceipt = wallet.requestReceipts(original).entries.single()
                 check(paidReceipt.messageId == receipt && paidReceipt.attemptId == paid.attemptId)
                 check(method.calls.get() == 1)
                 wallet.shutdown()
@@ -425,11 +425,11 @@ private fun driveCheckout(recovery: CheckoutReview, restore: String? = null) = r
                             payer.finishReceive()
                             check(payer.divergentRecords().none { it.writesWaiting })
                         }
-                        check(payer.requestReceipts(request).single().let {
+                        check(payer.requestReceipts(request).entries.single().let {
                             it.messageId == receipt && it.attemptId == original.attemptId && it.paymentReference == "checkout-7" &&
                                 it.payee.contentEquals(request.payee) && it.requestHash.contentEquals(request.requestHash)
                         })
-                        check(payer.receipts().single().messageId == receipt)
+                        check(payer.receipts().entries.single().messageId == receipt)
                         check(payer.payments().single().receipt?.messageId == receipt && method.calls.get() == 1)
                         payer.shutdown()
                     }
@@ -479,7 +479,7 @@ private class DyingCallbacks : ReceiptReader(), WalletStore, GrantApprover {
     override fun acquire(namespace: String, owner: ByteArray): Boolean = die("store.acquire")
     override fun release(namespace: String, owner: ByteArray) = die("store.release")
     override fun commitIf(namespace: String, owner: ByteArray, writes: List<StoreWrite>): Boolean = die("store.commit_if")
-    override suspend fun get(identity: ByteArray, path: String): ByteArray? = die("home.get")
+    override suspend fun get(identity: ByteArray, path: String, limitMs: ULong): ByteArray? = die("home.get")
     override suspend fun put(identity: ByteArray, path: String, bytes: ByteArray) = die("home.put")
     override suspend fun delete(identity: ByteArray, path: String) = die("home.delete")
     override suspend fun list(identity: ByteArray, folder: String): List<String> = die("home.list")

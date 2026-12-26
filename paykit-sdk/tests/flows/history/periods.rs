@@ -725,8 +725,9 @@ async fn test_history_second_payment_of_a_moved_period_is_told() {
 }
 
 /// The proof of a second payment for January waits while the payment method can't name its
-/// settlement. The record of its request notes January, whose own moved, so the till reads no file
-/// for it (Paykit spec 6.1, "A late message or payment"), and tells bob once the method answers.
+/// settlement. The record of its request notes January, whose own moved, so the till looks no file
+/// up for it (Paykit spec 6.1, "A late message or payment"), and tells bob once the method answers.
+/// It asks for the file, which it doesn't get, only the once that its list does.
 #[tokio::test]
 async fn test_history_proof_of_a_noted_period_is_never_looked_up() {
     let (w, mut shop, mut wallet) = day_0().await;
@@ -746,9 +747,12 @@ async fn test_history_proof_of_a_noted_period_is_never_looked_up() {
     w.deliver(&w.alice, "wallet", &w.bob, &[till.app_id()], &second);
     let homeserver = NoFolder::of(&w);
     homeserver.says(Folder::There);
+    let side = Side::Payee(None);
+    let file = mover.files_of(&mover.root().unwrap(), &paid.0)[0];
+    homeserver.holds_back(side.path(Kind::Records, &file));
     idle_at(&*homeserver, &mut till).await;
     assert_eq!(kept(&till, "pr/").await.len(), 1);
-    assert_eq!(homeserver.files_asked(&Side::Payee(None)), 0);
+    assert_eq!(homeserver.files_asked(&side), 1);
     assert!(told(&w, &till).await.is_empty());
     w.rail.settlement_not_now(false);
     read(&mut till).await;

@@ -459,12 +459,15 @@ async fn refusals(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
     let (_, wallet, _, _) = Box::pin(enrolled_payer(world, root.path(), account)).await?;
+    let unlisted = wallet.allowances().await?;
+    assert!(unlisted.entries.is_empty() && !unlisted.complete);
     refused(
-        wallet.allowances().await,
+        wallet.allowance(vec![5; 32]).await,
         "retry_later",
         "records_not_listed",
     )?;
     Box::pin(receive(&wallet)).await?;
+    assert!(wallet.allowances().await?.complete);
     let to = world.identity("shop")?.public().to_vec();
     let record = vec![5; 32];
     refused(

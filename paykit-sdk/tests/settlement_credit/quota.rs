@@ -314,7 +314,7 @@ async fn confirm_after_quota(world: &World, notice: NoticeStore) -> TestResult {
         wallets.labelled.flush().await?;
         other.receive(None).await?;
         let receipts = other.receipts(ReceiptsOf::Request(loser)).await?;
-        let [received] = receipts.as_slice() else {
+        let [received] = &receipts[..] else {
             return Err("expected one merchant receipt".into());
         };
         assert_eq!(received.msg_id, credited);
@@ -381,7 +381,7 @@ async fn confirm_after_quota(world: &World, notice: NoticeStore) -> TestResult {
     buyer.receive(None).await?;
     other.receive(None).await?;
     let received = buyer.receipts(ReceiptsOf::Request(winner)).await?;
-    let [received] = received.as_slice() else {
+    let [received] = &received[..] else {
         return Err("the winning buyer should hold one receipt".into());
     };
     assert_eq!(received.msg_id, receipt);

@@ -41,10 +41,7 @@ internal suspend fun checkPeriods(fixture: CheckoutFixture, wallet: NativeWallet
     fixture.hostForStore(EnrollmentStore()).use { host ->
         host.restore(wallet.appId(), wallet.backup()).use { restored ->
             try {
-                restored.recurringRequests()
-                error("listed recurring requests before the restored records were read")
-            } catch (error: WalletException.RetryLater) {
-                error.failure.use { check(it.code() == "records_not_listed") }
+                check(!restored.recurringRequests().complete)
             } finally {
                 restored.shutdown()
             }

@@ -944,6 +944,9 @@ impl NativeWallet {
     /// Produce the SDK backup for explicit protected storage by the host. The first one after a
     /// load reads the Dispatch once, in a removed app too, to see whether another copy of the
     /// app took over (Dispatch spec 3.6): it answers `RetryLater` until the Dispatch answers.
+    ///
+    /// The bytes are UTF-8 text, which the host may store as a string. Give `restore` the same
+    /// bytes back; what the text says is the SDK's own.
     pub async fn backup(&self) -> Result<Vec<u8>, WalletError> {
         self.read_wallet(|app| Box::pin(async move { Ok(app.backup().await?.to_bytes()?) }))
             .await

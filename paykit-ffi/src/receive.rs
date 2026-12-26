@@ -67,7 +67,8 @@ pub struct WalletHeldMessages {
     pub released: u32,
     /// Held messages and carried lists withdrawn in this receive, each told as an unknown
     /// delivery, or as undelivered for one never tried or for a re-send of a message already
-    /// accepted, except one a cancellation of its request gave up, which is told of nowhere.
+    /// accepted, except one a cancellation of its request gave up, a re-send request and a proof
+    /// in place of a removed app's, which are told of nowhere.
     pub withdrawn: u32,
     /// Messages still held after this receive; null when the wallet couldn't list them.
     pub still_held: Option<u32>,
@@ -219,7 +220,9 @@ impl NativeWallet {
     ///
     /// Once the wallet's Dispatch gave a call or a [`NativeWallet::feed_wait`] no answer, it
     /// first asks whether the Dispatch answers again, which holds up no other call. While it
-    /// doesn't, this fails as a receive without an answer does.
+    /// doesn't, this fails as a receive without an answer does. If the account was started again
+    /// at another Dispatch, one of the next receives goes on there: call it again after a failed
+    /// one, at the pauses of [`NativeWallet::failed_read_pause_ms`].
     pub async fn receive(&self) -> Result<WalletReceiveReport, WalletError> {
         if self.transport.unanswered.borrow().is_some() {
             self.dispatch_answers().await?;
@@ -348,7 +351,7 @@ impl NativeWallet {
                 let (Woken::ReadNow, Some(error)) = (woken, unanswered) else {
                     return Ok(());
                 };
-                let published = files.get(identity, IDENTITY_PATH.into()).await;
+                let published = files.get(identity, IDENTITY_PATH.into(), None).await;
                 let newest = published.ok().flatten().and_then(|file| {
                     let signed = parse_json(&file).ok()?;
                     IdentityDoc::verify(&signed, &identity).ok()

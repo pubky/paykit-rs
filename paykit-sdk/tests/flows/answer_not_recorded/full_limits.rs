@@ -7,6 +7,7 @@ use paykit_sdk::{PayeeStatus, RequestedScopes};
 
 use super::*;
 use crate::certificate::{list_for, renew_for};
+use crate::periods::writes_value;
 
 impl Setup {
     /// The Dispatch refuses the batch after the next ones scripted with `code`.
@@ -515,5 +516,97 @@ async fn test_rejection_of_a_subscription_refused_for_a_full_limit() {
         let view = s.wallet.request(&s.request).await.unwrap();
         let rejected = view.status == RequestStatus::Rejected;
         assert_eq!(rejected, !accepts, "{view:?}");
+    }
+}
+
+#[tokio::test]
+async fn test_answer_waits_out_a_request_record_that_does_not_read() {
+    // The wallet is restored, and another own app left a value no reader reads in the
+    // request's record. It may hold anything, so nothing is written over it, and that ends the
+    // tries of the answer no more than a full limit does: once the record reads again, the
+    // answer is recorded.
+    for stop in Stop::BOTH {
+        let case = format!("{stop:?}");
+        let mut s = Setup::new().await;
+        s.refused_full(stop).await;
+        let backup = s.wallet.backup().await.unwrap();
+        let good = request_record(&s.w, &s.phone, &s.request).await;
+        let natural = natural_key::request_record(&s.request.payee, &s.request.request_hash);
+        let target = natural_target(&natural);
+        writes_value(&mut s.phone, &target, br#"{"v":99}"#).await;
+        s = s.restore(false, &backup).await;
+        for _ in 0..2 {
+            s.receive().await;
+            Box::pin(s.wallet.resume_payments()).await.unwrap();
+            let error = stop.send(&mut s).await.unwrap_err();
+            assert!(
+                matches!(
+                    error.refusal(),
+                    Some(Refusal::HeldForUser(HeldForUserReason::RecordUnreadable(_)))
+                ),
+                "{case}: {error:?}"
+            );
+            assert_eq!(s.kept_answers().await, 1, "{case}");
+            assert!(s.pay_automatically().await.is_err(), "{case}");
+        }
+        write_payer_record(&mut s.phone, &natural, &good).await;
+        s.receive().await;
+        s.is_recorded(stop, &case).await;
+    }
+}
+
+#[tokio::test]
+async fn test_answer_takes_the_place_of_an_earlier_one_with_its_batch_id() {
+    // The earlier answer's batch is kept and then refused, and the user answers again. The
+    // later answer applies, at once or from a batch kept as well, or is kept and refused too:
+    // the ID of the earlier one's batch is gone each time.
+    for stop in Stop::BOTH {
+        for (kept, applies) in [(false, true), (true, true), (true, false)] {
+            let case = format!("{stop:?}, kept: {kept}, applies: {applies}");
+            let mut s = Setup::new().await;
+            stop.kept(&mut s).await;
+            s.phone_writes().await;
+            s.wallet.flush().await.unwrap();
+            assert_eq!(s.markers().await, 1, "{case}");
+            if kept {
+                stop.kept(&mut s).await;
+                assert_eq!(s.markers().await, 1, "{case}");
+                if !applies {
+                    s.phone_writes().await;
+                }
+                s.receive().await;
+            } else {
+                stop.send(&mut s).await.unwrap();
+            }
+            assert_eq!(s.markers().await, 0, "{case}");
+            if applies {
+                // The message of an answer that waited goes with the next flush.
+                s.wallet.flush().await.unwrap();
+                s.is_recorded(stop, &case).await;
+            } else {
+                s.only_by_hand(&case).await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_answer_that_comes_to_nothing_leaves_the_earlier_one_with_its_batch_id() {
+    // A full limit refused the earlier answer's batch once it went again, which the app hasn't
+    // noted yet, and the later answer is refused for good. The next receive finds what became
+    // of the earlier one by its batch's ID, and records it.
+    for stop in Stop::BOTH {
+        let case = format!("{stop:?}");
+        let mut s = Setup::new().await;
+        stop.kept(&mut s).await;
+        s.refuses(ErrorCode::QuotaExceeded);
+        s.wallet.flush().await.unwrap();
+        s.refuses(ErrorCode::PermissionMissing);
+        let error = stop.send(&mut s).await.unwrap_err();
+        assert_eq!(error.code(), Some(ErrorCode::PermissionMissing), "{case}");
+        assert_eq!(s.kept_answers().await, 1, "{case}");
+        assert_eq!(s.markers().await, 1, "{case}");
+        s.receive().await;
+        s.is_recorded(stop, &case).await;
     }
 }

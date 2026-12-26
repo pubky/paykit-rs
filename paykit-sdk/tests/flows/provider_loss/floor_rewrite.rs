@@ -453,6 +453,10 @@ struct Conflicts {
 }
 
 impl pubky_dispatch_client::transport::Transport for Conflicts {
+    fn sleep(&self, ms: u64) -> pubky_dispatch_client::transport::BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(
         &self,
         request: pubky_dispatch_client::transport::Request,
@@ -1245,7 +1249,7 @@ async fn test_floor_rewrite_carries_the_highest_of_the_floor_seen_and_the_raise_
         .put_record(&floor_record(&w), br#"{"v":1}"#, Vec::new())
         .await
         .unwrap();
-    let pending = serde_json::json!({ "v": 10, "d": {
+    let pending = serde_json::json!({ "v": 11, "d": {
         "to_ms": owed,
         "senders": [w.bob_id()]
     } });
@@ -1600,7 +1604,7 @@ async fn test_floor_rewrite_recorded_loss_alone_holds_automatic_payments() {
             "paykit",
             &[pubky_dispatch_client::app::LocalWrite::Put {
                 key: b"rl".to_vec(),
-                value: br#"{"v":10,"d":2}"#.to_vec(),
+                value: br#"{"v":11,"d":2}"#.to_vec(),
             }],
         )
         .await

@@ -2,7 +2,7 @@
 use super::*;
 use crate::allowances::{delivery, replies, AllowanceReply, AppliedReply, EndCause, EndOrigin};
 use paykit_lib::kinds::Kind;
-use pubky_dispatch_client::app::{AppendDecision, RecordApplication};
+use pubky_dispatch_client::app::{AppendDecision, Initiator, RecordApplication};
 use pubky_dispatch_core::records::IdentityDoc;
 
 /// Evidence observed at the service that applied the proposer's original write.
@@ -687,7 +687,7 @@ impl Paykit {
                 .app
                 .queue_signed_with(crate::protocol::BACKUP_NAME, signed, &local)
                 .await?;
-            self.delivered(&msg_id).await;
+            self.delivered(&msg_id, Initiator::Automatic).await;
             Ok(())
         })
     }

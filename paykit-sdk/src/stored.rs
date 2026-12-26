@@ -747,6 +747,7 @@ impl Paykit {
                 divergent: false,
                 receipt: None,
                 allowance: None,
+                proof: None,
                 manual_only: self.came_back_from_block(&stored).await?
                     || self.opens_by_hand(&target, &stored).await?,
                 periods: Vec::new(),
@@ -2695,7 +2696,8 @@ impl Paykit {
             };
             match crate::receive::period_receipt(&stored, record, &parent) {
                 crate::receive::PeriodReceipt::Missing => return Ok(Placed::Not),
-                crate::receive::PeriodReceipt::Different => {
+                crate::receive::PeriodReceipt::Different
+                | crate::receive::PeriodReceipt::AnotherProofOfAttempt => {
                     self.local_commit(locals).await?;
                     return Ok(Placed::Done);
                 }

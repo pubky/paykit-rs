@@ -66,14 +66,11 @@ pub(crate) fn set_divergent_for(
 pub(crate) fn needs_care(store: &Arc<dyn StateStore>, app_id: &[u8; 16], record: &[u8; 32]) {
     let ns = pubky_dispatch_client::store::client_namespace(app_id);
     let name = pubky_dispatch_core::enc::b64(record);
-    let index = store.scan(&ns, b"recc/", None, u32::MAX).unwrap();
-    let Some(listed_at) = index.iter().find_map(|(key, _)| {
-        let key = std::str::from_utf8(key).unwrap();
-        let collection = key.strip_suffix(name.as_str())?;
-        collection.strip_prefix("recc/")
-    }) else {
+    let Some((indexed, _)) = index_row(store, &ns, &name) else {
         return;
     };
+    let listed_at = indexed.strip_prefix("recc/").unwrap();
+    let listed_at = listed_at.strip_suffix(name.as_str()).unwrap();
     let list = format!("rcare/{}", listed_at.trim_end_matches('/'));
     let row = format!("{list}/{name}").into_bytes();
     if store.get(&ns, &row).unwrap().is_some() {
@@ -92,8 +89,23 @@ pub(crate) fn needs_care(store: &Arc<dyn StateStore>, app_id: &[u8; 16], record:
     store.commit(batch).unwrap();
 }
 
+/// The client's index row (`recc/<collection>/<key>`) of the record `name` in `ns` on `store`,
+/// with its key, `None` for one the app doesn't hold.
+fn index_row(
+    store: &Arc<dyn StateStore>,
+    ns: &str,
+    name: &str,
+) -> Option<(String, serde_json::Value)> {
+    let index = store.scan(ns, b"recc/", None, u32::MAX).unwrap();
+    index.into_iter().find_map(|(key, row)| {
+        let key = String::from_utf8(key).unwrap();
+        key.ends_with(name)
+            .then(|| (key, serde_json::from_slice(&row).unwrap()))
+    })
+}
+
 /// Change the row the client of the app `app_id` keeps of `record` on `store` to one that
-/// needs care.
+/// needs care, and with it what the client's index says of the record.
 pub(crate) fn edit_held(
     store: &Arc<dyn StateStore>,
     app_id: &[u8; 16],
@@ -105,12 +117,38 @@ pub(crate) fn edit_held(
     let held = store.get(&ns, &key).unwrap().expect("the record is held");
     let mut row: serde_json::Value = serde_json::from_slice(&held).unwrap();
     edit(&mut row["d"]);
+    let name = pubky_dispatch_core::enc::b64(record);
+    let (indexed, mut says) = index_row(store, &ns, &name).expect("a record held is indexed");
+    let held = &row["d"];
+    says["d"]["live"] = (held["content"] != "Deleted").into();
+    says["d"]["version"] = held["version"].clone();
+    says["d"]["written_at_ms"] = held["written_at_ms"].clone();
+    says["d"]["value_len"] = value_len(&held["content"]).into();
     let mut batch = WriteBatch::new();
     batch
         .put(&ns, key, serde_json::to_vec(&row).unwrap())
         .unwrap();
+    batch
+        .put(
+            &ns,
+            indexed.into_bytes(),
+            serde_json::to_vec(&says).unwrap(),
+        )
+        .unwrap();
     store.commit(batch).unwrap();
     needs_care(store, app_id, record);
+}
+
+/// The length of the value in a held record's `content`, 0 for one without: kept as text after
+/// a colon, or as base64.
+fn value_len(content: &serde_json::Value) -> usize {
+    let Some(value) = content["Value"].as_str() else {
+        return 0;
+    };
+    match value.strip_prefix(':') {
+        Some(text) => text.len(),
+        None => pubky_dispatch_core::enc::unb64(value).unwrap().len(),
+    }
 }
 
 /// Confirm `record` as the app shows it now ([`Paykit::divergent_records`]), as a host does
@@ -157,10 +195,15 @@ pub(crate) fn shown_for_a_credit(refused: &paykit_sdk::PaykitError) -> bool {
 /// Push every pause mark of `app` past the record it names: each then names a later write
 /// than the one held, so it doesn't point to its record.
 async fn mark_past_its_record(app: &mut Paykit) {
+    marks_seen_at(app, u64::MAX).await;
+}
+
+/// Have every pause mark of `app` name a write of `generation`.
+async fn marks_seen_at(app: &mut Paykit, generation: u64) {
     let mut writes = Vec::new();
     for (key, value) in app.app().protocol_scan("paykit", b"dv/").await.unwrap() {
         let mut mark: serde_json::Value = serde_json::from_slice(&value).unwrap();
-        mark["d"]["seen"]["generation"] = serde_json::json!(u64::MAX);
+        mark["d"]["seen"]["generation"] = serde_json::json!(generation);
         writes.push(pubky_dispatch_client::app::LocalWrite::Put {
             key,
             value: serde_json::to_vec(&mark).unwrap(),
@@ -1588,6 +1631,46 @@ async fn test_divergent_restore_in_place_keeps_the_pause_and_the_messages_kept_o
             sale(&restored, &request).await.status,
             PayeeStatus::ProofReceived
         );
+    }
+}
+
+#[tokio::test]
+async fn test_divergent_restore_in_place_keeps_the_mark_of_the_later_write() {
+    // The backup and the installation it replaces each saw another write of the record
+    // divergent. The restored app keeps the mark of the later one, whichever had it, and the
+    // record is paused.
+    for (in_backup, installed) in [(1, 2), (2, 1)] {
+        let case = format!("in the backup: {in_backup}, installed: {installed}");
+        let w = World::new();
+        let base = store();
+        let mut wallet = w.wallet_on("wallet", Arc::clone(&base)).await;
+        let mut shop = w.shop().await;
+        let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+        wallet.receive(None).await.unwrap();
+        let record = wallet.request(&request).await.unwrap().record;
+        set_divergent(&base, &wallet, &record, true);
+        let refused = wallet.pay_request(&request, PayOptions::default()).await;
+        assert!(refused.outcome.is_err(), "{case}");
+        marks_seen_at(&mut wallet, in_backup).await;
+        let backup = wallet.backup().await.unwrap();
+        marks_seen_at(&mut wallet, installed).await;
+        drop(wallet);
+        let restored = Paykit::restore(
+            w.env(&w.alice, base),
+            PaykitConfig::default(),
+            &backup,
+            Arc::clone(&w.rail) as Arc<dyn Rail>,
+            w.timer(),
+        )
+        .await
+        .unwrap();
+        let marks = restored.app().protocol_scan("paykit", b"dv/").await;
+        let marks = marks.unwrap();
+        assert_eq!(marks.len(), 1, "{case}");
+        let mark: serde_json::Value = serde_json::from_slice(&marks[0].1).unwrap();
+        assert_eq!(mark["d"]["seen"]["generation"], 2, "{case}");
+        assert!(mark["d"]["confirmed"].is_null(), "{case}");
+        assert!(shown_paused(&restored, &record).await, "{case}");
     }
 }
 

@@ -46,6 +46,10 @@ impl Recorded {
 }
 
 impl Transport for Recorded {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         self.bodies.lock().unwrap().push(request.body.clone());
         self.inner.send(request)
@@ -1050,7 +1054,7 @@ fn digest(endpoints: &[(&str, &str)]) -> [u8; 32] {
 /// digests, withdrawing `withdrawn`, as one a crash left behind.
 async fn keep_ask(shop: &mut Paykit, endpoints: [u8; 32], base: [u8; 32], withdrawn: &[&str]) {
     // The SDK's local record: its version, then the value.
-    let value = serde_json::json!({ "v": 10, "d": {
+    let value = serde_json::json!({ "v": 11, "d": {
         "endpoints": pubky_dispatch_core::enc::b64(&endpoints),
         "base": pubky_dispatch_core::enc::b64(&base),
         "classes": { "withdrawn": withdrawn, "offered": [], "changed": [] },

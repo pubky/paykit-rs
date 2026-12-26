@@ -83,8 +83,8 @@
 
 use std::collections::BTreeSet;
 
-use pubky_dispatch_client::app::Delivery;
 use pubky_dispatch_client::app::Protocol as _;
+use pubky_dispatch_client::app::{Delivery, Initiator};
 use pubky_dispatch_core::enc::serde_b64;
 use pubky_dispatch_core::records::DAY_MS;
 use serde::{Deserialize, Serialize};
@@ -1126,7 +1126,7 @@ impl Paykit {
                 {
                     return Err(PaykitError::corrupt());
                 }
-                if let Err(error) = self.send_message(msg_id).await {
+                if let Err(error) = self.send_message(msg_id, Initiator::Automatic).await {
                     crate::pay::unless_stop(error)?;
                 }
             }
@@ -1202,7 +1202,7 @@ impl Paykit {
         self.app
             .queue_signed_with(crate::protocol::BACKUP_NAME, signed, &tx.into_writes())
             .await?;
-        if let Err(error) = self.send_message(&msg_id).await {
+        if let Err(error) = self.send_message(&msg_id, Initiator::Automatic).await {
             crate::pay::unless_stop(error)?;
         }
         self.settle_ask(family, key, held).await?;

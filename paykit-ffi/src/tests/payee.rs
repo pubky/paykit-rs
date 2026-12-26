@@ -393,11 +393,7 @@ async fn requests_and_receipts(world: &World) -> TestResult {
         }),
     ))
     .await?;
-    refused(
-        wallet.payee_activity().await,
-        "retry_later",
-        "records_not_listed",
-    )?;
+    assert!(!wallet.payee_activity().await?.complete);
     while wallet.receive_and_look_up().await?.more {}
     let mut issuer = Box::pin(signer::serving(world, "shop")).await?;
     let mut payer = Box::pin(join(
@@ -503,7 +499,7 @@ async fn requests_and_receipts(world: &World) -> TestResult {
     finish_sends(&wallet).await?;
     Box::pin(receive(&mut payer)).await?;
     let received = payer.receipts(sdk::ReceiptsOf::Request(request)).await?;
-    let [receipt] = received.as_slice() else {
+    let [receipt] = &received[..] else {
         return Err("expected a single receipt".into());
     };
     assert_eq!(receipt.msg_id, receipt_id);
@@ -876,7 +872,7 @@ async fn stated_payers(world: &World) -> TestResult {
     finish_sends(&wallet).await?;
     Box::pin(receive(&mut payer)).await?;
     let received = payer.receipts(sdk::ReceiptsOf::All).await?;
-    let [credit] = received.as_slice() else {
+    let [credit] = &received[..] else {
         return Err("expected the receipt at the payer".into());
     };
     assert_eq!(credit.msg_id, receipt);
@@ -1064,11 +1060,7 @@ async fn left_out(world: &World) -> TestResult {
         None,
     ))
     .await?;
-    refused(
-        wallet.payee_activity().await,
-        "retry_later",
-        "records_not_listed",
-    )?;
+    assert!(!wallet.payee_activity().await?.complete);
     while wallet.receive_and_look_up().await?.more {}
     let peer = world.identity("shop")?.public();
     let kept: RequestRef = wallet

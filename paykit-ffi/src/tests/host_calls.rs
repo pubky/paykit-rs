@@ -86,7 +86,7 @@ impl PaymentMethod for Stalled {
 
 #[async_trait::async_trait]
 impl WalletHomeserver for Stalled {
-    async fn get(&self, _: Vec<u8>, _: String) -> Result<Option<Vec<u8>>, HomeserverError> {
+    async fn get(&self, _: Vec<u8>, _: String, _: u64) -> Result<Option<Vec<u8>>, HomeserverError> {
         std::future::pending().await
     }
     async fn put(&self, _: Vec<u8>, _: String, _: Vec<u8>) -> Result<(), HomeserverError> {
@@ -149,7 +149,7 @@ async fn test_host_calls_homeserver_past_its_limit_times_out() {
     let root = tempfile::tempdir().unwrap();
     let host = stalled_host(root.path(), true);
     assert!(matches!(
-        within(host.home.get([5; 32], "/pub/example".into())).await,
+        within(host.home.get([5; 32], "/pub/example".into(), None)).await,
         Err(TransportError::Timeout)
     ));
     // A write past its limit has an unknown outcome, as for any transport timeout.
@@ -161,6 +161,59 @@ async fn test_host_calls_homeserver_past_its_limit_times_out() {
         within(host.writer.delete([5; 32], "/pub/example".into())).await,
         Err(TransportError::Timeout)
     ));
+}
+
+/// Notes how long each read may take, and answers none.
+#[derive(Default)]
+struct NotedLimits(std::sync::Mutex<Vec<u64>>);
+
+#[async_trait::async_trait]
+impl WalletHomeserver for NotedLimits {
+    async fn get(
+        &self,
+        _: Vec<u8>,
+        _: String,
+        limit_ms: u64,
+    ) -> Result<Option<Vec<u8>>, HomeserverError> {
+        self.0.lock().unwrap().push(limit_ms);
+        std::future::pending().await
+    }
+    async fn put(&self, _: Vec<u8>, _: String, _: Vec<u8>) -> Result<(), HomeserverError> {
+        std::future::pending().await
+    }
+    async fn delete(&self, _: Vec<u8>, _: String) -> Result<(), HomeserverError> {
+        std::future::pending().await
+    }
+    async fn list(&self, _: Vec<u8>, _: String) -> Result<Vec<String>, HomeserverError> {
+        std::future::pending().await
+    }
+    async fn session_is_current(&self, _: Vec<u8>) -> Result<bool, HomeserverError> {
+        std::future::pending().await
+    }
+}
+
+/// The app hears how long its read may take. One that doesn't end it is waited for as long as
+/// for any other call, so what counts the reads still running counts this one.
+#[tokio::test(start_paused = true)]
+async fn test_host_calls_homeserver_read_has_its_limit() {
+    let root = tempfile::tempdir().unwrap();
+    let home = Arc::new(NotedLimits::default());
+    let host = WalletHost::new(
+        Arc::new(DeviceStore::open(root.path())),
+        home.clone(),
+        Arc::new(Stalled),
+        declared(true),
+        Vec::new(),
+        None,
+    )
+    .unwrap();
+    for limit_ms in [Some(2_000), None, Some(60_000)] {
+        let began = Instant::now();
+        let read = host.home.get([5; 32], "/pub/example".into(), limit_ms);
+        assert!(matches!(within(read).await, Err(TransportError::Timeout)));
+        assert!(began.elapsed() >= runtime::HOST_CALL_LIMIT);
+    }
+    assert_eq!(*home.0.lock().unwrap(), [2_000, 10_000, 10_000]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -263,11 +316,24 @@ fn answered<T>(answer: Result<T, TransportError>) -> Result<T, HomeserverError> 
 
 #[async_trait::async_trait]
 impl WalletHomeserver for Slow {
-    async fn get(&self, id: Vec<u8>, path: String) -> Result<Option<Vec<u8>>, HomeserverError> {
+    async fn get(
+        &self,
+        id: Vec<u8>,
+        path: String,
+        limit_ms: u64,
+    ) -> Result<Option<Vec<u8>>, HomeserverError> {
         if self.hold_reads {
             self.gate.pass().await;
         }
-        answered(HomeserverReader::get(self.files.as_ref(), id.try_into().unwrap(), path).await)
+        answered(
+            HomeserverReader::get(
+                self.files.as_ref(),
+                id.try_into().unwrap(),
+                path,
+                Some(limit_ms),
+            )
+            .await,
+        )
     }
     async fn put(&self, id: Vec<u8>, path: String, bytes: Vec<u8>) -> Result<(), HomeserverError> {
         self.gate.pass().await;
@@ -321,7 +387,7 @@ async fn test_host_calls_homeserver_call_past_its_limit_runs_to_its_end() {
     let asked = Instant::now();
     let (read, put, deleted) = within(async {
         tokio::join!(
-            host.home.get(id, "/pub/read".into()),
+            host.home.get(id, "/pub/read".into(), None),
             host.writer.put(id, "/pub/put".into(), vec![2]),
             host.writer.delete(id, "/pub/deleted".into()),
         )

@@ -517,14 +517,14 @@ impl NativeWallet {
         let mut read = HashMap::new();
         for listed in &identity.doc.body().apps {
             let path = app_record_path(&listed.app_id);
-            read.insert(listed.app_id, homeserver.get(provider, path).await);
+            read.insert(listed.app_id, homeserver.get(provider, path, None).await);
         }
         let identity = self.end_lookup(identity, dispatch).await?;
         // The Dispatch's copy may be newer, and list another app.
         for listed in &identity.doc.body().apps {
             if let Entry::Vacant(entry) = read.entry(listed.app_id) {
                 let path = app_record_path(&listed.app_id);
-                entry.insert(homeserver.get(provider, path).await);
+                entry.insert(homeserver.get(provider, path, None).await);
             }
         }
         let now = clock.now_ms();

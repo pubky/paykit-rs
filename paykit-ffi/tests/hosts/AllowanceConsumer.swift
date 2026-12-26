@@ -19,10 +19,10 @@ private func allowanceNotFound(_ call: () async throws -> Void) async throws {
     }
 }
 
-private func allowancesNotListed(_ call: () async throws -> Void) async throws {
+private func allowanceNotListed(_ call: () async throws -> Void) async throws {
     do {
         try await call()
-        preconditionFailure("expected the Allowances to be unlisted")
+        preconditionFailure("expected the Allowance to be unlisted")
     } catch WalletError.RetryLater(let failure) {
         precondition(failure.code() == "records_not_listed")
     }
@@ -52,7 +52,9 @@ func checkAllowances(fixture: CheckoutFixture, wallet: NativeWallet) async throw
     let host = fixture.hostForStore(store: EnrollmentStore())
     let restored = try await host.restore(appId: wallet.appId(), bytes: wallet.backup())
     do {
-        try await allowancesNotListed { _ = try await restored.allowances() }
+        let unlisted = try await restored.allowances()
+        precondition(unlisted.entries.isEmpty && !unlisted.complete)
+        try await allowanceNotListed { _ = try await restored.allowance(record: Data(count: 32)) }
     } catch {
         try await restored.shutdown()
         throw error

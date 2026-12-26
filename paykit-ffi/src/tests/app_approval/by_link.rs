@@ -607,9 +607,10 @@ impl HomeserverReader for CountedReads {
         &self,
         identity: [u8; 32],
         path: String,
+        limit_ms: Option<u64>,
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
         self.reads.fetch_add(1, Ordering::SeqCst);
-        self.files.get(identity, path)
+        self.files.get(identity, path, limit_ms)
     }
 }
 

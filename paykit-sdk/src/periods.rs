@@ -21,7 +21,6 @@ use std::collections::HashMap;
 use std::future::Future;
 
 use paykit_lib::bodies::{period_details_order, PaymentRequest, PeriodDetails, RequestDestination};
-use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
 use paykit_lib::history::billing_period_date;
 use paykit_lib::kinds::Kind;
@@ -52,6 +51,7 @@ use crate::pay::{
     Reads, StagedAttempt, StagedCommit,
 };
 use crate::paykit::Paykit;
+use crate::rail::ShownProof;
 use crate::receipts::{period_request_target, received_receipt, ReceivedReceipt};
 use crate::records::{conflict, KeptMessage, WrittenWith};
 use crate::requests::{
@@ -147,6 +147,10 @@ pub struct PeriodView {
     /// [`crate::RequestView::allowance`] is for a one-time request. Never set on the payee's
     /// side.
     pub allowance: Option<[u8; 32]>,
+    /// The payer's: the proof the payment method gave of the payment, as
+    /// [`crate::RequestView::proof`] is for a one-time request. Never set on the payee's side,
+    /// where [`crate::Rail`] checks it.
+    pub proof: Option<ShownProof>,
 }
 
 impl PeriodView {
@@ -163,6 +167,7 @@ impl PeriodView {
             credited: false,
             receipt: None,
             allowance: None,
+            proof: None,
         }
     }
 
@@ -398,6 +403,7 @@ fn period_view(
         credited: receipt.is_some(),
         receipt,
         allowance: None,
+        proof: None,
     })
 }
 
@@ -789,38 +795,27 @@ impl Paykit {
         Ok(record)
     }
 
-    /// The period records of `collection` this app holds that bind, with their keys, by the
-    /// request they belong to; [`period_views`] shows them.
-    pub(crate) async fn periods_of(&self, collection: Collection) -> Result<PeriodsByRequest> {
-        let side = match collection {
-            Collection::PayeeActivity => ActivitySide::Payee,
-            _ => ActivitySide::Payer,
-        };
-        let mut bound = Vec::new();
-        for held in self.app.records_of(collection.name()).await? {
-            let Some(label) = collection.policy_label(&held.policy) else {
-                continue;
-            };
-            if let Some(record) = self.bind_held(&held, side, label.as_ref()) {
-                bound.push((held.key, label, record));
-            }
-        }
-        self.group_periods(bound)
+    /// The payer's period records as the app shows them, with their keys, by the request they
+    /// belong to; [`period_views`] shows them.
+    pub(crate) async fn payer_periods(&self) -> Result<PeriodsByRequest> {
+        let filed = self.filed_records(ActivitySide::Payer).await?;
+        let bound = self.read_payer_records(filed).await?.bound;
+        self.group_periods(bound.iter().map(|one| (one.key, None, &one.record)))
     }
 
     /// The period records among `bound`, records each bound at its key under the label its
-    /// policy gives it, by the request record they belong to ([`Paykit::periods_of`]).
-    pub(crate) fn group_periods(
+    /// policy gives it, by the request record they belong to ([`Paykit::payer_periods`]).
+    pub(crate) fn group_periods<'a>(
         &self,
-        bound: impl IntoIterator<Item = ([u8; 32], Option<paykit_lib::Label>, ActivityRecord)>,
+        bound: impl Iterator<Item = ([u8; 32], Option<&'a paykit_lib::Label>, &'a ActivityRecord)>,
     ) -> Result<PeriodsByRequest> {
         let own = self.identity();
         let mut out = PeriodsByRequest::new();
         for (key, label, record) in bound {
-            if let Some(parent) = period_request_target(&record, &own, label.as_ref()) {
+            if let Some(parent) = period_request_target(record, &own, label) {
                 out.entry(self.activity_key(&parent)?)
                     .or_default()
-                    .push((key, record));
+                    .push((key, record.clone()));
             }
         }
         Ok(out)
@@ -1180,7 +1175,7 @@ impl Paykit {
             }
         };
         Ok(SentMessage {
-            delivery: self.delivered(&msg_id).await,
+            delivery: self.delivered(&msg_id, Initiator::Automatic).await,
             msg_id,
         })
     }

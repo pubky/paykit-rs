@@ -2362,7 +2362,7 @@ fn receipt_effect(
             PeriodReceipt::Missing | PeriodReceipt::AnotherProof => {
                 return keep_reply(cx, &target, stored, position)
             }
-            PeriodReceipt::Different => return Ok(()),
+            PeriodReceipt::Different | PeriodReceipt::AnotherProofOfAttempt => return Ok(()),
             PeriodReceipt::Matched => {}
         }
         let mut updated = record.clone();
@@ -2869,6 +2869,8 @@ pub(crate) enum PeriodReceipt {
     /// The period record holds another proof than the one the receipt names
     /// ([`ReceiptOnRecord::beside_another_proof`]).
     AnotherProof,
+    /// As [`ReceiptFinds::AnotherProofOfAttempt`].
+    AnotherProofOfAttempt,
     Missing,
     Different,
 }
@@ -2892,7 +2894,7 @@ pub(crate) fn period_receipt(
     };
     if receipt.message().refs.first() != Some(&proof.hash()) {
         return if names_another_proof_of_attempt(period, receipt) {
-            PeriodReceipt::Different
+            PeriodReceipt::AnotherProofOfAttempt
         } else {
             PeriodReceipt::AnotherProof
         };
@@ -2941,18 +2943,41 @@ pub(crate) struct ReceiptOnRecord {
     pub(crate) first_receipt: bool,
 }
 
-/// Match the signed receipt to its counterparty, request and proof before placing it
-/// beside that proof or using it to resolve the requested attempt (Paykit
-/// spec 3.4, 7.3, Paykit wire 4.11). A period's signed parent is read separately.
+/// What a receipt finds in a payer's record, at the Dispatch or in the file it moved to
+/// ([`receipt_finds`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReceiptFinds {
+    /// Nothing that it is for.
+    Nothing,
+    /// The payment of its attempt, by another proof than the one it names: an own app sent that
+    /// one in place of a removed app's. The record shows the payment already, so nothing is left
+    /// to do for the receipt (Paykit spec 7.3, "A removed app's proof").
+    AnotherProofOfAttempt,
+    /// What [`ReceiptOnRecord`] says.
+    Record(ReceiptOnRecord),
+}
+
+/// What of the payer's `record` the receipt `stored` is to be placed by, or `None` where nothing is
+/// to do for it ([`receipt_finds`]).
 pub(crate) fn receipt_on_record(
     record: &ActivityRecord,
     stored: &StoredMessage,
 ) -> Option<ReceiptOnRecord> {
+    match receipt_finds(record, stored) {
+        ReceiptFinds::Record(found) => Some(found),
+        ReceiptFinds::Nothing | ReceiptFinds::AnotherProofOfAttempt => None,
+    }
+}
+
+/// Match the signed receipt to its counterparty, request and proof before placing it
+/// beside that proof or using it to resolve the requested attempt (Paykit
+/// spec 3.4, 7.3, Paykit wire 4.11). A period's signed parent is read separately.
+pub(crate) fn receipt_finds(record: &ActivityRecord, stored: &StoredMessage) -> ReceiptFinds {
     let Body::PaymentReceipt(receipt) = stored.body() else {
-        return None;
+        return ReceiptFinds::Nothing;
     };
     if record.counterparty != stored.sender() {
-        return None;
+        return ReceiptFinds::Nothing;
     }
     let requested = stored.message().refs.get(1);
     let terms = crate::requests::request_of(record);
@@ -2961,11 +2986,11 @@ pub(crate) fn receipt_on_record(
             || requested != Some(&signed.hash())
             || stored.check_payee_sender(request).is_err()
         {
-            return None;
+            return ReceiptFinds::Nothing;
         }
     }
     if names_another_proof_of_attempt(record, stored) {
-        return None;
+        return ReceiptFinds::AnotherProofOfAttempt;
     }
     let named = record
         .proof
@@ -2973,20 +2998,20 @@ pub(crate) fn receipt_on_record(
         .filter(|proof| stored.message().refs.first() == Some(&proof.hash()));
     if let Some(proof) = named {
         let Body::PaymentProof(paid) = proof.body() else {
-            return None;
+            return ReceiptFinds::Nothing;
         };
         if paid.attempt_id != receipt.attempt_id
             || paid.billing_period != receipt.billing_period
             || proof.message().refs.first() != requested
         {
-            return None;
+            return ReceiptFinds::Nothing;
         }
     }
     let names_held_proof = named.is_some()
         && (requested.is_none() || receipt.billing_period.is_some() || terms.is_some());
     let waits_for_proof =
         requested.is_some() && receipt.billing_period.is_none() && !names_held_proof;
-    Some(ReceiptOnRecord {
+    ReceiptFinds::Record(ReceiptOnRecord {
         waits_for_proof,
         names_held_proof,
         beside_another_proof: requested.is_some()

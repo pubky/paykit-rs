@@ -1,12 +1,15 @@
 //! Reconcile positive receipt evidence at a restore.
 use std::collections::btree_map::{BTreeMap, Entry};
+use std::collections::BTreeSet;
 
-use super::lookup::{index_restored, ReceiptsOf};
+use super::lookup::{index_restored, index_shared, recorded, ReceiptsOf};
 use super::{KeptRequest, ReceiptEvidence, RequestEvidence, RetainedEntry};
 use crate::error::{PaykitError, Result};
+use crate::history::{CopiedRecord, RestoredCopies};
 use crate::short_list::ShortList;
 use crate::state::{self, key, Tx};
 use paykit_lib::collections::Collection;
+use paykit_lib::identifiers::SettlementId;
 use paykit_lib::records::{ActivityRecord, ActivitySide};
 use pubky_dispatch_client::app::LocalWrite;
 
@@ -14,11 +17,19 @@ use pubky_dispatch_client::app::LocalWrite;
 /// Imported notice assertions never strengthen the previous installation's facts.
 #[derive(Default)]
 pub(crate) struct RestoredReceipts {
-    receipts: BTreeMap<String, ReceiptEvidence>,
+    /// Each with the settlement that the copy of its record it has names.
+    receipts: BTreeMap<String, (ReceiptEvidence, Option<SettlementId>)>,
     /// The signed requests kept for the receipts of their Billing Periods, by their key.
     requests: BTreeMap<String, RequestEvidence>,
     /// What finds them ([`index_restored`]), built again rather than taken from either copy.
     found_by: BTreeMap<String, ReceiptsOf>,
+    /// The receipts that another settlement finds ([`ShortList::SharedReceipts`]).
+    shared: BTreeSet<[u8; 32]>,
+    /// The rows of the settlements that find those ([`index_shared`]), of the previous installation
+    /// and of the backup.
+    finds_shared: Vec<ReceiptsOf>,
+    /// The copies that the lists show payments by, of both sides.
+    copies: RestoredCopies,
 }
 
 impl RestoredReceipts {
@@ -38,6 +49,18 @@ impl RestoredReceipts {
                 let kept = state::restored::<KeptRequest>(key, value, binder)?;
                 self.request(record, kept.evidence);
             }
+            state::StateKey::ShortListed(ShortList::SharedReceipts, receipt) => {
+                state::restored::<bool>(key, value, binder)?;
+                self.shared.insert(*receipt);
+            }
+            state::StateKey::RecordCopy { record, .. } => {
+                let copy = state::restored::<CopiedRecord>(key, value, binder)?;
+                self.copies.take(*record, copy);
+            }
+            state::StateKey::ReceiptsOfSettlement(_) => {
+                let row = state::restored(key, value, binder)?;
+                self.finds_shared.push(row);
+            }
             _ => return Err(PaykitError::corrupt()),
         }
         Ok(())
@@ -49,13 +72,17 @@ impl RestoredReceipts {
     /// kept is what its rows name, as when a receipt is observed: its own record, and beside
     /// its settlements the one `activity` names.
     fn receipt(&mut self, r: ReceiptEvidence, activity: &ActivityRecord) {
+        let named = recorded(activity).cloned();
         let kept = match self.receipts.entry(r.key()) {
             Entry::Occupied(kept) => {
-                let kept = kept.into_mut();
+                let (kept, copy_names) = kept.into_mut();
+                if named.is_some() && named != *copy_names {
+                    self.shared.insert(kept.hash);
+                }
                 kept.named = kept.named.take().or(r.named);
                 kept
             }
-            Entry::Vacant(free) => free.insert(r),
+            Entry::Vacant(free) => &free.insert((r, named)).0,
         };
         index_restored(&mut self.found_by, kept, activity);
     }
@@ -105,12 +132,21 @@ impl RestoredReceipts {
         Ok(())
     }
 
-    pub(crate) fn writes(self) -> Result<Vec<LocalWrite>> {
+    pub(crate) fn writes(mut self) -> Result<Vec<LocalWrite>> {
         let mut tx = Tx::default();
-        let unnamed = self.receipts.values().filter(|kept| kept.named.is_none());
+        // The backup leaves out the receipts of other apps' requests (`others_requests`).
+        let kept = |hash: &[u8; 32]| self.receipts.contains_key(&key::retained_receipt(hash));
+        self.shared.retain(kept);
+        for row in &self.finds_shared {
+            index_shared(&mut self.found_by, row, &self.shared);
+        }
+        let receipts = self.receipts.values().map(|(kept, _)| kept);
+        let unnamed = receipts.filter(|kept| kept.named.is_none());
         let unnamed: Vec<_> = unnamed.map(|kept| kept.hash).collect();
         ShortList::UnnamedReceipts.install(&unnamed, &mut tx)?;
-        for (key, receipt) in &self.receipts {
+        let shared: Vec<_> = self.shared.into_iter().collect();
+        ShortList::SharedReceipts.install(&shared, &mut tx)?;
+        for (key, (receipt, _)) in &self.receipts {
             tx.put(key, receipt)?;
         }
         for (key, request) in &self.requests {
@@ -119,6 +155,8 @@ impl RestoredReceipts {
         for (key, row) in &self.found_by {
             tx.put(key, row)?;
         }
+        let receipted = self.receipts.values().map(|(kept, _)| kept.record);
+        self.copies.write(&receipted.collect(), &mut tx)?;
         Ok(tx.into_writes())
     }
 }

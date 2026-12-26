@@ -20,10 +20,10 @@ use std::sync::Arc;
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
     Doubtful, HeldForUserReason, LossBoundary, PayOptions, PayOutcome, Paykit, PaykitBackup,
-    PaykitConfig, PaykitError, PaymentDoubt, Rail, RailDeclaration, Refusal, RequestRef,
-    RequestStatus,
+    PaykitConfig, PaykitError, PaymentDoubt, Rail, RailDeclaration, ReceiptsOf, Refusal,
+    RequestRef, RequestStatus,
 };
-use pubky_dispatch_client::app::UserConfirmed;
+use pubky_dispatch_client::app::{UserConfirmed, DOC_CACHE_MS};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::testing::{ScriptedDispatch, DISPATCH_ORIGIN};
 use pubky_dispatch_core::claims::ClaimStatus;
@@ -105,6 +105,59 @@ fn declare_loss_with(
     w.router.remove(lost_origin);
     w.router.add_dispatch(DISPATCH_ORIGIN, &next);
     next
+}
+
+/// Nobody tells this app that the account started again at another Dispatch, as one on a server,
+/// whose host only goes on receiving. Its own Dispatch doesn't answer, so a receive looks for a
+/// newer `identity.json` on the Homeserver, at most every 10 minutes, and goes on at the new one
+/// (Dispatch spec 12.6).
+#[tokio::test]
+async fn test_provider_loss_is_found_by_receiving_on() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    wallet.receive(None).await.unwrap();
+    let lost = wallet.app().cursor().generation;
+    declare_loss(&w);
+    wallet.receive(None).await.unwrap_err();
+    assert_eq!(wallet.app().cursor().generation, lost);
+    w.clock.advance_ms(DOC_CACHE_MS);
+    let found = wallet.receive(None).await.unwrap().report;
+    assert_eq!(wallet.app().cursor().generation, lost + 1);
+    // The listing the loss owes comes with the next one, which the host makes at once.
+    assert!(found.more && wallet.app().listing_owed().await.unwrap());
+    wallet.receive(None).await.unwrap();
+    assert!(!wallet.app().listing_owed().await.unwrap());
+}
+
+/// After a provider loss the app owes a listing of what the user's other apps brought to the new
+/// service. Until it has made it, its lists say that they aren't complete. A call for one record
+/// that the app holds answers as before.
+#[tokio::test]
+async fn test_provider_loss_lists_incomplete_until_the_new_service_is_listed() {
+    async fn complete(app: &Paykit) -> [bool; 4] {
+        [
+            app.requests().await.unwrap().complete,
+            app.payee_activity().await.unwrap().complete,
+            app.receipts(ReceiptsOf::All).await.unwrap().complete,
+            app.allowances().await.unwrap().complete,
+        ]
+    }
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let order = draft("1", w.clock.now_ms());
+    let request = request_from(&mut shop, w.alice_id(), order).await;
+    wallet.receive(None).await.unwrap();
+    assert_eq!(complete(&wallet).await, [true; 4]);
+    declare_loss(&w);
+    w.clock.advance_ms(DOC_CACHE_MS);
+    wallet.receive(None).await.unwrap();
+    assert!(wallet.app().listing_owed().await.unwrap());
+    assert_eq!(complete(&wallet).await, [false; 4]);
+    assert!(wallet.request(&request).await.is_ok());
+    wallet.receive(None).await.unwrap();
+    assert!(!wallet.app().listing_owed().await.unwrap());
+    assert_eq!(complete(&wallet).await, [true; 4]);
 }
 
 /// Follow the new identity and finish the native recovery reads.
@@ -4823,7 +4876,7 @@ async fn test_provider_loss_statement_never_carried_to_a_loss_only_recorded() {
             "paykit",
             &[pubky_dispatch_client::app::LocalWrite::Put {
                 key: b"rl".to_vec(),
-                value: br#"{"v":10,"d":3}"#.to_vec(),
+                value: br#"{"v":11,"d":3}"#.to_vec(),
             }],
         )
         .await

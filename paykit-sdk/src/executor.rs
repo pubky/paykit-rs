@@ -80,7 +80,7 @@ async fn wallet_history(rail: &dyn Rail, payer: [u8; 32]) -> Option<Option<Vec<A
 impl crate::Paykit {
     /// The wallet's complete history ([`wallet_history`]), keeping in memory whether it gave
     /// one, for the view (`complete_history_answer`).
-    async fn read_wallet_history(&mut self) -> Option<Option<Vec<AllowanceHandoff>>> {
+    pub(crate) async fn read_wallet_history(&mut self) -> Option<Option<Vec<AllowanceHandoff>>> {
         let read = wallet_history(&*self.rail, self.identity()).await;
         if let Some(answer) = &read {
             self.complete_history_answer = Some(answer.is_some());
@@ -395,7 +395,10 @@ impl crate::Paykit {
             // The method's answer goes through the one verdict on a handoff, as every reader's
             // does ([`Paykit::own_verdict`]): a resume's lookup of the attempt is taken from
             // its cache there, at most one per attempt per resume (Paykit spec 7.2).
-            let Ok((verdict, shown)) = self.own_verdict(attempt_id, &obligation).await? else {
+            // No restore lost one of these: only an executor that was never restored asks here, or
+            // one that resumed since, of its later attempts (Paykit spec 8.3).
+            let Ok((verdict, shown)) = self.own_verdict(attempt_id, &obligation, false).await?
+            else {
                 answered = false;
                 continue;
             };

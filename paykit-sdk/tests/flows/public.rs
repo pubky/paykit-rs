@@ -1553,6 +1553,7 @@ impl pubky_dispatch_client::app::HomeserverReader for OnShopRead {
         &self,
         identity: [u8; 32],
         path: String,
+        limit_ms: Option<u64>,
     ) -> pubky_dispatch_client::transport::BoxFuture<
         '_,
         Result<Option<Vec<u8>>, pubky_dispatch_client::error::TransportError>,
@@ -1562,7 +1563,7 @@ impl pubky_dispatch_client::app::HomeserverReader for OnShopRead {
                 change();
             }
         }
-        self.inner.get(identity, path)
+        self.inner.get(identity, path, limit_ms)
     }
 }
 

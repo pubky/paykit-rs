@@ -436,6 +436,38 @@ impl RailPaid {
     }
 }
 
+/// The proof of a payment, as its payment method gave it (Paykit wire 4.10 `proof`), for a list
+/// to show. It is opaque payment data: `Debug` shows only how many members it has.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ShownProof(Map<String, Value>);
+
+impl ShownProof {
+    pub(crate) fn new(proof: Map<String, Value>) -> Self {
+        Self(proof)
+    }
+
+    pub(crate) fn of(proof: &paykit_lib::bodies::PaymentProof) -> Self {
+        Self(proof.proof.clone())
+    }
+
+    /// The members of the proof.
+    pub fn members(&self) -> &Map<String, Value> {
+        &self.0
+    }
+
+    /// The members of the proof, taken out of it.
+    pub fn into_members(self) -> Map<String, Value> {
+        self.0
+    }
+}
+
+impl std::fmt::Debug for ShownProof {
+    // The proof stays out of logs.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "<{} members>", self.0.len())
+    }
+}
+
 /// What a payment is for: one to make ([`PaymentEndpointCandidate`]), or the one a proof
 /// reports, as the proof message says (Paykit wire 4.10). These are all the kinds there are,
 /// so a method can match each of them.
@@ -867,6 +899,13 @@ pub trait Rail: Send + Sync {
     ///   (Paykit spec 11, App IDs across installations).
     ///
     /// An `Err` never falls back to those lookups.
+    ///
+    /// **Records that move:** the executor tells whose payment an entry is from the payer's
+    /// records at the Dispatch, for every payment here, those made by hand included. So an app
+    /// that executes Allowances leaves its paid records there while this answers `Some`
+    /// ([`crate::HistoryWork::idle`]). Another own app whose method answers `None` can still move
+    /// one to the Homeserver: the executor then can't account for that payment, and pays nothing
+    /// automatically. Nothing is paid twice.
     ///
     /// It is asked only of a method whose declaration has both [`RailDeclaration::history`]
     /// and [`RailDeclaration::history_survives_restore`]; any other method supplies no complete

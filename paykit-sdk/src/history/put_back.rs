@@ -8,12 +8,14 @@
 //! A proof of a Billing Period goes by the note in its request's record first (Paykit spec 6.1,
 //! "Paid periods"): one noted is credited ([`Paykit::take_proof_of_noted`]), whatever a file has.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use paykit_lib::bodies::Body;
 use paykit_lib::records::{ActivityRecord, ActivitySide, OccurrenceKind, StoredMessage};
+use paykit_lib::SettlementId;
 use pubky_dispatch_client::app::{Moved, OpBatch, SharedRecord};
 
+use super::filed::ShownRecord;
 use super::join::join;
 use super::{
     history_of, is_over_a_delete, occurrence_date, read_deleted, request_decides, shows_none,
@@ -26,14 +28,24 @@ use crate::paykit::Paykit;
 use crate::periods::period_key;
 use crate::rail::Settled;
 use crate::receive::{
-    holds_activity, kept_request_target, period_or_request, period_receipt, receipt_on_record,
-    receipt_parent, receipt_target, PeriodReceipt,
+    holds_activity, kept_request_target, period_or_request, period_receipt, receipt_finds,
+    receipt_parent, receipt_target, PeriodReceipt, ReceiptFinds,
 };
 use crate::records::KeptMessage;
 use crate::requests::request_of;
 use crate::state::key;
 use crate::stored::{past_window, submitted, BoundNote, Placed};
 use crate::SettlementSubject;
+
+/// What a late receipt finds in the record it names ([`Paykit::finds`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Found {
+    /// The very proof it names, so it goes beside that.
+    ItsProof,
+    /// As [`ReceiptFinds::AnotherProofOfAttempt`].
+    AnotherProofOfAttempt,
+    Nothing,
+}
 
 /// The record that the late `message`, a proof or a receipt, is about: a Billing Period's own.
 /// `None` for any other message, which changes nothing about a payment that was made, and for the
@@ -63,7 +75,9 @@ impl Paykit {
     /// - A proof is, once the record's payment is credited, by its settlement's mark, a file or the
     ///   app's copy. That of another payment tells the user first (Paykit spec 6, "One message per
     ///   role"). Nothing is written.
-    /// - A receipt is, where the record has one.
+    /// - A receipt is, where the record has one, and where the record shows the payment of its
+    ///   attempt by another proof, as over a record that is here (Paykit spec 7.3, "A removed app's
+    ///   proof").
     /// - A proof of a Billing Period that the request's record notes brings nothing back: the note
     ///   decides ([`Paykit::take_proof_of_noted`]).
     /// - Any other brings the record back, once every file that lists it was read, and is then
@@ -97,6 +111,11 @@ impl Paykit {
         if done.is_none() && self.all_in_files(into).await? {
             if is_proof && !self.unnoted_after_delete(message).await? {
                 return Ok(false);
+            }
+            for record in known.iter().filter(|_| !is_proof) {
+                if self.finds(message, record).await? == Found::AnotherProofOfAttempt {
+                    return Ok(true);
+                }
             }
             on_heap(|| self.write_back(message, into, &known)).await?;
             if !self.not_here(into).await? {
@@ -202,21 +221,57 @@ impl Paykit {
         proof: &StoredMessage,
         into: &ActivityTarget,
     ) -> Result<bool> {
-        let Body::PaymentProof(paid) = proof.body() else {
+        let Some((settlement, kind)) = self.settled_by(proof) else {
             return Ok(false);
+        };
+        self.credited_then_moved(settlement.as_bytes(), kind, into)
+            .await
+    }
+
+    /// The settlement that `proof` is of, as the method names it, and what it pays.
+    fn settled_by(&self, proof: &StoredMessage) -> Option<(SettlementId, OccurrenceKind)> {
+        let Body::PaymentProof(paid) = proof.body() else {
+            return None;
         };
         let endpoint = &paid.payment_endpoint_identifier;
         let settled = self.settlement_answer_of(proof, endpoint, &paid.proof);
         let Settled::Named(settlement) = settled else {
-            return Ok(false);
+            return None;
         };
         let kind = match (paid.billing_period, proof.message().refs.first()) {
             (Some(_), _) => OccurrenceKind::BillingPeriod,
             (None, Some(_)) => OccurrenceKind::OneTimeRequest,
             (None, None) => OccurrenceKind::PaymentWithoutRequest,
         };
-        self.credited_then_moved(settlement.as_bytes(), kind, into)
-            .await
+        Some((settlement, kind))
+    }
+
+    /// The keys of those of `shown`, payments of the payee that no record here holds, whose
+    /// settlement's mark says that they are credited: the app may have kept the copy that shows
+    /// one ([`super::copies`]) before that. For display alone.
+    pub(crate) async fn marked_without_a_record(
+        &self,
+        shown: &[ShownRecord],
+    ) -> Result<Vec<[u8; 32]>> {
+        let holds = |held: &SharedRecord| held.content.value().is_some();
+        let mut marked = Vec::new();
+        for one in shown {
+            if one.held.as_ref().is_some_and(holds) || one.record.receipt.is_some() {
+                continue;
+            }
+            let Some((settlement, kind)) =
+                one.record.proof.as_ref().and_then(|p| self.settled_by(p))
+            else {
+                continue;
+            };
+            let natural_key = one.record.natural_key(&self.identity())?;
+            let target = ActivityTarget::payee(natural_key, one.label.as_ref());
+            let id = settlement.as_bytes();
+            if self.marked_as_credited(id, kind, &target).await? {
+                marked.push(one.key);
+            }
+        }
+        Ok(marked)
     }
 
     /// Whether a file read holds the receipt of the payment that `record`, what the app holds of
@@ -245,6 +300,25 @@ impl Paykit {
             Some(proof) if record.receipt.is_none() => self.credited_by_mark(proof, target).await,
             _ => Ok(false),
         }
+    }
+
+    /// The keys of the copies over a delete among `held`, the payee's records, that are credited
+    /// all the same ([`Paykit::credited_after`]).
+    pub(crate) async fn credited_copies(
+        &self,
+        held: &[SharedRecord],
+    ) -> Result<BTreeSet<[u8; 32]>> {
+        let mut credited = BTreeSet::new();
+        for copy in held.iter().filter(|held| is_over_a_delete(held)) {
+            // One that doesn't bind shows nothing, and isn't acted on (Paykit wire 5.3).
+            let Ok((target, record)) = self.bound_payee_record(copy) else {
+                continue;
+            };
+            if self.credited_after(&target, &record).await? {
+                credited.insert(copy.key);
+            }
+        }
+        Ok(credited)
     }
 
     /// Tell the user where the late `message` is the proof of another payment than the one that
@@ -290,7 +364,7 @@ impl Paykit {
             Body::PaymentProof(_) => {
                 !request_of(&record).is_some_and(|(_, request)| request.is_recurring())
             }
-            _ => self.confirms_payment(message, &record).await?,
+            _ => self.finds(message, &record).await? == Found::ItsProof,
         };
         if !goes_into {
             return Ok(());
@@ -336,24 +410,23 @@ impl Paykit {
         Ok(())
     }
 
-    /// Whether `receipt` confirms the proof in the payer's `record`, whose key it names: a Billing
-    /// Period's by the terms of its request, which stays at the Dispatch.
-    async fn confirms_payment(
-        &self,
-        receipt: &StoredMessage,
-        record: &ActivityRecord,
-    ) -> Result<bool> {
+    /// What `receipt` finds in the payer's `record`, whose key it names, by the checks of one that
+    /// is here: in a Billing Period's by the terms of its request, which stays at the Dispatch.
+    async fn finds(&self, receipt: &StoredMessage, record: &ActivityRecord) -> Result<Found> {
         let Some(request) = receipt_parent(receipt) else {
-            let found = receipt_on_record(record, receipt);
-            return Ok(found.is_some_and(|found| found.names_held_proof));
+            return Ok(match receipt_finds(record, receipt) {
+                ReceiptFinds::Record(found) if found.names_held_proof => Found::ItsProof,
+                ReceiptFinds::AnotherProofOfAttempt => Found::AnotherProofOfAttempt,
+                ReceiptFinds::Record(_) | ReceiptFinds::Nothing => Found::Nothing,
+            });
         };
         let request = self.held_activity(&request).await?;
-        Ok(request.is_some_and(|request| {
-            matches!(
-                period_receipt(receipt, record, &request),
-                PeriodReceipt::Matched
-            )
-        }))
+        let found = request.map(|request| period_receipt(receipt, record, &request));
+        Ok(match found {
+            Some(PeriodReceipt::Matched) => Found::ItsProof,
+            Some(PeriodReceipt::AnotherProofOfAttempt) => Found::AnotherProofOfAttempt,
+            _ => Found::Nothing,
+        })
     }
 
     /// The records that late messages wait for, and whose files weren't read since the app was

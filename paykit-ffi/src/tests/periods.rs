@@ -125,13 +125,10 @@ impl Wallets {
             None,
         ))
         .await?;
-        // A newly joined app needs its first listing before it can show requests (Paykit spec 8.1).
-        refusal(
-            payer.recurring_requests().await,
-            "retry_later",
-            "records_not_listed",
-        )?;
+        // A newly joined app needs its first listing before it has every request (Paykit spec 8.1).
+        assert!(!payer.recurring_requests().await?.complete);
         receive(&payer).await?;
+        assert!(payer.recurring_requests().await?.complete);
         let shop = world.identity("shop")?;
         let mut issuer = Box::pin(signer::serving(world, "shop")).await?;
         let mut scopes = AppScopes::new().request().manage_contacts();
@@ -510,6 +507,7 @@ async fn manual_period(world: &World) -> TestResult {
         return Err("expected one period being paid".into());
     };
     assert!(view.being_paid_here && view.may_be_paid && !view.paid);
+    assert_eq!(view.proof_json, None);
     slow(false);
     let resumed = payer.resume_payments().await?;
     let [PaymentOutcome::Paid {
@@ -542,6 +540,8 @@ async fn manual_period(world: &World) -> TestResult {
     };
     assert!(view.paid && view.credited);
     assert!(!view.may_be_paid && !view.being_paid_here);
+    let proof = format!(r#"{{"payment":"{attempt_id}"}}"#).into_bytes();
+    assert_eq!(view.proof_json, Some(proof));
     let held = view.receipt.as_ref().ok_or("missing payer receipt")?;
     assert_eq!(held.message_id, receipt);
     assert_eq!(held.attempt_id, attempt_id);

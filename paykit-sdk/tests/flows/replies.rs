@@ -209,7 +209,7 @@ async fn test_replies_kept_proof_of_a_payer_the_lists_do_not_show_uses_up_no_lis
                 "paykit",
                 &[pubky_dispatch_client::app::LocalWrite::Put {
                     key: b"lf".to_vec(),
-                    value: serde_json::to_vec(&json!({ "v": 10, "d": true })).unwrap(),
+                    value: serde_json::to_vec(&json!({ "v": 11, "d": true })).unwrap(),
                 }],
             )
             .await
@@ -1007,7 +1007,7 @@ async fn keep_marks(w: &World, shop: &mut Paykit, families: &[&str]) {
             mark["epochs"] = json!([shop.app().data_epoch()]);
         }
         let key = format!("{family}{alice}").into_bytes();
-        (key, json!({ "v": 10, "d": mark }))
+        (key, json!({ "v": 11, "d": mark }))
     });
     let marks = marks.collect();
     keep_loss_fixture(shop, marks).await;
@@ -1019,7 +1019,7 @@ async fn keep_ask(w: &World, shop: &mut Paykit, from: u64) {
     let alice = pubky_dispatch_core::enc::b64(&w.alice_id());
     let ask = json!({ "sender": alice, "from_ms": from, "until_ms": null, "queued": null });
     let key = format!("ask/{alice}/{from:020}").into_bytes();
-    keep_loss_fixture(shop, vec![(key, json!({ "v": 10, "d": ask }))]).await;
+    keep_loss_fixture(shop, vec![(key, json!({ "v": 11, "d": ask }))]).await;
 }
 
 /// The families of dropped messages.
@@ -3408,7 +3408,7 @@ pub(super) fn loss_notice(
     let sender = pubky_dispatch_core::enc::b64(sender);
     (
         format!("nt/{sender}/dropped-pd-{from:020}").into_bytes(),
-        json!({"v":10,"d":{
+        json!({"v":11,"d":{
             "kind":"dropped_messages_lost","counterparty":sender,"lost":[from,until],
             "raised_at_ms":until,"acknowledged":false
         }}),
@@ -3424,7 +3424,7 @@ pub(super) fn retired_windows(
         .collect();
     (
         format!("ra/{}", pubky_dispatch_core::enc::b64(sender)).into_bytes(),
-        json!({"v":10,"d":{"asks":[],"retired":retired}}),
+        json!({"v":11,"d":{"asks":[],"retired":retired}}),
     )
 }
 
