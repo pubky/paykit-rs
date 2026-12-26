@@ -1223,9 +1223,10 @@ impl Paykit {
     /// ones after it owed for the next pass.
     ///
     /// After a restore the outbox holds the records the backup carried, under the same
-    /// `msg_id`s, and none of the sent messages: a request still queued at the backup is
-    /// queued again, and settles as it is delivered or not; one delivered before the backup
-    /// whose record had left the outbox isn't known, and tells the window lost.
+    /// `msg_id`s, and none of the sent messages. A request the replaced store still owes goes
+    /// on, and settles as it is delivered or not. One only the backup carries is taken out
+    /// ([`Paykit::end_restored_asks`]), and one delivered before the backup whose record had
+    /// left the outbox isn't known: each tells the window lost.
     ///
     /// Each notice is told at most once: the notice and the deletion of what owed it are one
     /// commit, and a crash before that commit leaves the owed notice as it was, settled anew
