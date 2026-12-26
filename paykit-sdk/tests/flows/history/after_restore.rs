@@ -4,13 +4,14 @@
 
 use std::sync::Arc;
 
+use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
 use paykit_lib::records::{ActivityRecord, ActivitySide};
 use paykit_sdk::{
     NotNowReason, PayOptions, PayOutcome, PayeeStatus, Paykit, PaykitBackup, PaykitConfig, Rail,
     ReceiptsOf, Refusal, RequestRef, RequestStatus, UnrequestedPayment,
 };
-use pubky_dispatch_client::app::LocalWrite;
+use pubky_dispatch_client::app::{Collection as DispatchCollection, LocalWrite, RecordTarget};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::StateStore;
 use pubky_dispatch_client::testing::TestSigner;
@@ -28,6 +29,7 @@ use crate::common::{
 };
 use crate::credit_once::{paid_request, refused_as_credited_elsewhere, selling};
 use crate::period_payments::{by_policy, january, monthly, period_natural, subscribed_to};
+use crate::provider_loss::{declare_loss, follow_loss};
 
 const ON: &str = "btc-lightning-bolt11";
 const REUSABLE: &str = "btc-lightning-bolt12";
@@ -540,4 +542,98 @@ async fn test_after_restore_copy_shows_a_payment_whose_file_is_lost() {
         assert_eq!(listed.entries[..], before[..shown]);
         assert_eq!(copies(&app).await, shown);
     }
+}
+
+/// A faulty own app writes a payment's record at a key where it doesn't belong, over another
+/// payment's record, and under a policy that isn't Paykit's. The wallet takes none of them, and so
+/// keeps no copy: its lists, and those of an app restored from its backup, show both payments.
+#[tokio::test]
+async fn test_after_restore_record_that_belongs_elsewhere_gets_no_copy() {
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let (first, _) = Box::pin(paid_request(&w, &mut shop, &mut wallet, ON, [0x61; 32])).await;
+    let (second, _) = Box::pin(paid_request(&w, &mut shop, &mut wallet, ON, [0x62; 32])).await;
+    read(&mut wallet).await;
+    let before = wallet.requests().await.unwrap().entries;
+    assert_eq!((before.len(), copies(&wallet).await), (2, 2));
+
+    let faulty = Mover::join(&w, &w.alice, "faulty", Side::Payer, &wallet);
+    let natural =
+        |request: &RequestRef| natural_key::request_record(&request.payee, &request.request_hash);
+    let value = faulty.value(&faulty.key(&natural(&first))).unwrap();
+    let mut policy = Collection::PayerActivity.fixed_policy();
+    policy.write_scopes.push("paykit_request".into());
+    let of_another_policy = DispatchCollection::new(Collection::PayerActivity.name(), policy);
+    // What the wallet holds of each: nothing, no value, and the one it trusts.
+    for (target, holds) in [
+        (RecordTarget::new(of_another_policy, &natural(&first)), None),
+        (Side::Payer.record(b"elsewhere"), Some(false)),
+        (Side::Payer.record(&natural(&second)), Some(true)),
+    ] {
+        faulty.overwrite(&target, &value);
+        read(&mut wallet).await;
+        let key = wallet.app().record_key(&target).unwrap();
+        let held = wallet.app().shared_record(&key).await.unwrap();
+        assert!(held.as_ref().is_none_or(|held| held.flagged));
+        assert_eq!(held.map(|held| held.content.value().is_some()), holds);
+        assert_eq!(copies(&wallet).await, 2);
+        assert_eq!(wallet.requests().await.unwrap().entries.len(), 2);
+    }
+    let backup = wallet.backup().await.unwrap();
+    let restored = put_back(&w, &w.alice, &store(), &backup).await;
+    let shown = restored.requests().await.unwrap().entries;
+    let paid = |list: &[paykit_sdk::RequestView]| {
+        list.iter()
+            .map(|one| (one.request.request_hash, one.status.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(paid(&shown), paid(&before));
+}
+
+/// After a provider loss only an app that was off since before a Billing Period moved brings the
+/// request's record, without the note of the period. A wallet restored then has the note from its
+/// backup, and shows the period as paid also while the Homeserver doesn't give its file.
+#[tokio::test]
+async fn test_after_restore_older_record_after_a_loss_hides_no_paid_period() {
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let subscribed = subscribed_to(&w, &mut shop, &mut wallet, monthly());
+    let (monthly, _) = Box::pin(subscribed).await;
+    let mut tablet = w.wallet("tablet").await;
+    read(&mut tablet).await;
+    let mut phone = w.wallet("phone").await;
+    let period = by_policy(&mut phone, &monthly, january()).await;
+    assert!(matches!(period, Ok(PayOutcome::Paid { .. })), "{period:?}");
+
+    w.clock.set_ms(january().ends_at + MOVES_AFTER_MS);
+    let mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
+    let request = natural_key::request_record(&monthly.payee, &monthly.request_hash);
+    mover.note(&request, &[january()]);
+    let of_january = mover.key(&period_natural(&monthly, january()));
+    mover.run(&[(of_january, january().ends_at)]);
+    read(&mut wallet).await;
+    let backup = wallet.backup().await.unwrap();
+    drop((wallet, phone));
+
+    declare_loss(&w);
+    follow_loss(&mut tablet).await;
+    let mut restored = put_back(&w, &w.alice, &store(), &backup).await;
+    follow_loss(&mut restored).await;
+    let key = mover.key(&request);
+    let held = restored.app().shared_record(&key).await.unwrap().unwrap();
+    let held = ActivityRecord::read(
+        held.content.value().unwrap(),
+        &mover.own(),
+        ActivitySide::Payer,
+    );
+    assert!(held.unwrap().paid_periods.is_empty());
+    let shown = restored.requests().await.unwrap();
+    let [subscription] = &shown.entries[..] else {
+        panic!("{:?}", shown.entries);
+    };
+    let noted = |period: &&paykit_sdk::PeriodView| period.billing_period == january();
+    let shown = subscription.periods.iter().find(noted);
+    assert!(shown.is_some_and(|period| period.paid), "{shown:?}");
 }

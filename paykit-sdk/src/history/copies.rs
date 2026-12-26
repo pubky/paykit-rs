@@ -261,8 +261,9 @@ impl Paykit {
 
     /// The record at `key` of `side` as the app shows it, where it keeps a copy: `shown`, what the
     /// record it holds and its history files have, together with the copy. Where the app holds it
-    /// (`is_held`), the copy counts only if that shows no payment and no subscription: the record
-    /// is the one to go by.
+    /// (`is_held`) and it shows a payment, the copy doesn't count: the record is the one to go by. It
+    /// is for a subscription too, but the paid Billing Periods that only the copy notes are shown
+    /// with it: another own app may have brought an older record after a provider loss.
     pub(super) async fn beside_copy(
         &self,
         side: ActivitySide,
@@ -270,11 +271,14 @@ impl Paykit {
         is_held: bool,
         shown: Option<ActivityRecord>,
     ) -> Result<Option<ActivityRecord>> {
-        let shows = |shown: &ActivityRecord| shown.shows_paid() || recurs(shown);
-        if is_held && shown.as_ref().is_some_and(shows) {
+        if is_held && shown.as_ref().is_some_and(ActivityRecord::shows_paid) {
             return Ok(shown);
         }
         Ok(match (self.copy_of(side, key).await?, shown) {
+            (Some((_, copy)), Some(mut shown)) if is_held && recurs(&shown) => {
+                shown.paid_periods.take(&copy.paid_periods);
+                Some(shown)
+            }
             (Some((_, copy)), Some(shown)) => Some(joined(copy, shown)),
             (copy, shown) => copy.map(|(_, copy)| copy).or(shown),
         })

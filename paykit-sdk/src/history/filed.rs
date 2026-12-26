@@ -109,7 +109,8 @@ fn both(held: Option<ActivityRecord>, filed: Option<ActivityRecord>) -> Option<A
 
 /// `held` and `filed`, the same record as the app holds it and as a history file has it, as one
 /// ("Joining"). A payment that moved is shown as its file has it, also where a request that was
-/// sent again opened a new record in its place. A receipt is shown with the proof it is for.
+/// sent again opened a new record in its place. A receipt is shown with the proof it is for, and a
+/// subscription with each Billing Period that either notes as paid.
 pub(super) fn joined(held: ActivityRecord, filed: ActivityRecord) -> ActivityRecord {
     let newer = held.receipt.is_some() && filed.receipt.is_none();
     let (mut shown, other) = if newer || !filed.shows_paid() {
@@ -119,6 +120,7 @@ pub(super) fn joined(held: ActivityRecord, filed: ActivityRecord) -> ActivityRec
     };
     let manual_only = shown.manual_only;
     join(&mut shown, &other);
+    shown.paid_periods.take(&other.paid_periods);
     // A paid record waits for nobody, whatever the other one says.
     if shown.shows_paid() {
         shown.manual_only = manual_only;
