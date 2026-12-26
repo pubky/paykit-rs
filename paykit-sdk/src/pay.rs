@@ -1687,6 +1687,7 @@ fn refusal_waits(refusal: &Refusal) -> bool {
         | Refusal::AttemptFailed(_)
         | Refusal::NoDestination(_)
         | Refusal::UnsupportedEndpoint(_)
+        | Refusal::NoPrivateLists
         | Refusal::EndpointReused { .. }
         | Refusal::WaitingForList { .. }
         | Refusal::ListDeliveryUnknown(_)
@@ -3105,7 +3106,8 @@ impl Paykit {
     ///
     /// A [`Refusal`] for a request that isn't payable: rejected, cancelled, paid, being paid
     /// by another own app, may already be paid, expired, recurring, without a usable
-    /// destination, or a check before money moves that refused it: before the attempt was
+    /// destination ([`Refusal::NoPrivateLists`] when no app of the payee's sends lists), or a
+    /// check before money moves that refused it: before the attempt was
     /// written, nothing was written but, for [`Refusal::WaitingForList`], the payee's list
     /// request (Paykit spec 8.4); after it, [`Refusal::AttemptFailed`] says `failed` was
     /// written; [`PaykitError::Conflict`] when the request record changed
@@ -4257,13 +4259,13 @@ impl Paykit {
     /// before any write with [`crate::HeldForUserReason::DestinationChanged`], or
     /// [`crate::HeldForUserReason::PublicEndpointChanged`] for a public payload replaced. When
     /// the payee offers nothing to pay any more, it is refused as a payment naming nothing is,
-    /// such as with [`Refusal::WaitingForList`] once the payee was asked for a list, or
-    /// [`Refusal::NoDestination`]. A change found after the attempt is recorded refuses the
-    /// handoff with [`Refusal::AttemptFailed`], nothing paid (Paykit spec 7.2, 8.4). The payment
-    /// never changes between private and public on its own: the caller passes the mode it
-    /// previewed with, which a [`ShownDestination`] doesn't carry. One that names nothing is
-    /// made to the first destination that needs no confirmation, in the payment method's order
-    /// (Paykit spec 8.1).
+    /// such as with [`Refusal::WaitingForList`] once the payee was asked for a list,
+    /// [`Refusal::NoPrivateLists`] or [`Refusal::NoDestination`]. A change found after the
+    /// attempt is recorded refuses the handoff with [`Refusal::AttemptFailed`], nothing paid
+    /// (Paykit spec 7.2, 8.4). The payment never changes between private and public on its own:
+    /// the caller passes the mode it previewed with, which a [`ShownDestination`] doesn't
+    /// carry. One that names nothing is made to the first destination that needs no
+    /// confirmation, in the payment method's order (Paykit spec 8.1).
     ///
     /// # Errors
     ///
@@ -6271,7 +6273,8 @@ impl Paykit {
     /// its current apps' records ([`crate::app_records`]), with the same restrictions. With
     /// no usable list, missing, expired, used up or from before a provider loss with no
     /// endpoint left to pay ([`crate::loss::ListsBeforeLoss`]), the payee is asked for its
-    /// current one ([`Paykit::ask_for_lists`]) and the refusal is [`Refusal::WaitingForList`];
+    /// current one ([`Paykit::ask_for_lists`]) and the refusal is [`Refusal::WaitingForList`],
+    /// or [`Refusal::NoPrivateLists`] without asking when none of their apps sends any;
     /// a list in use that offers no endpoint the payment may use is
     /// [`Refusal::NoDestination`]; lists in use whose endpoints the method pays none of, and
     /// no list expired, used up or from before a loss, are [`Refusal::UnsupportedEndpoint`],
@@ -6978,6 +6981,7 @@ impl Paykit {
         // list.
         if !paused_lists.is_empty() {
             if !options.quote_only && !held.is_empty() && !unsupported_only && !unusable {
+                // Also where no list can come, the refusal is the pause, which the user can lift.
                 self.ask_for_lists(
                     payee,
                     app,
@@ -7028,20 +7032,24 @@ impl Paykit {
         if asks_nothing {
             on_heap(|| self.refuse_while_paused(&paused_held_records)).await?;
         }
-        self.ask_for_lists(
-            payee,
-            app,
-            &held,
-            &installed,
-            &others,
-            &paused_apps,
-            options.previewing,
-        )
-        .await?;
-        Err(Refusal::WaitingForList {
+        let none_comes = self
+            .ask_for_lists(
+                payee,
+                app,
+                &held,
+                &installed,
+                &others,
+                &paused_apps,
+                options.previewing,
+            )
+            .await?;
+        // A list expired only by the service's time tells the user of the device clock, also
+        // where no newer one comes (Paykit spec 7.2).
+        let none_comes = none_comes.filter(|_| !device_clock_behind);
+        let waiting = Refusal::WaitingForList {
             device_clock_behind,
-        }
-        .into())
+        };
+        Err(none_comes.unwrap_or(waiting).into())
     }
 
     /// The payment method's choice among `gathered` ([`crate::Rail::select_endpoints`]): each one
@@ -7431,6 +7439,9 @@ impl Paykit {
     /// ([`Paykit::list_ask_outstanding`]). A request is queued with its mark in one commit.
     /// After a provider loss it stays queued until a list can count as from after the loss
     /// ([`crate::loss::list_request_waits`]).
+    ///
+    /// Where no list can come, none is made, and the payment's refusal is returned
+    /// ([`Paykit::refusal_without_list_sender`]). A request queued before stays queued.
     // Each list held, installed, other and paused is a separate input the asks are judged
     // on; bundling them would hide which one a caller leaves out.
     #[allow(clippy::too_many_arguments)]
@@ -7443,7 +7454,7 @@ impl Paykit {
         others: &[[u8; 16]],
         paused: &[[u8; 16]],
         previewing: bool,
-    ) -> Result<()> {
+    ) -> Result<Option<Refusal>> {
         let held_of = |app: [u8; 16]| installed.iter().find(|(a, _)| *a == app).map(|(_, v)| *v);
         let asks: Vec<(Option<[u8; 16]>, Option<ListVersion>)> = match app {
             // An app whose record is paused is never asked (Paykit spec 8.4).
@@ -7485,9 +7496,13 @@ impl Paykit {
                     .into(),
                 );
             }
-            return Ok(());
+        } else {
+            self.refuse_while_sends_held(payee).await?;
         }
-        self.refuse_while_sends_held(payee).await?;
+        let refusal = on_heap(|| self.refusal_without_list_sender(payee, app)).await?;
+        if refusal.is_some() {
+            return Ok(refusal);
+        }
         for (mark, app_id, held_version) in due {
             let body = PrivatePaymentListRequest {
                 held_version,
@@ -7526,7 +7541,7 @@ impl Paykit {
                 unless_stop(error)?;
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Whether the request `asked` tells of is outstanding, so its app isn't asked again, now

@@ -31,8 +31,11 @@ use crate::not_here::moved_some;
 use crate::outcome_record::NoSeenMarks;
 use crate::over_a_delete::moved_away;
 use crate::paid_periods::{notes, Side};
-use crate::period_payments::{by_policy, february, january, march, monthly, periods, requested};
+use crate::period_payments::{
+    by_policy, february, january, march, monthly, period_natural, periods, requested,
+};
 use crate::periods::{payee_period_at, payee_request_at, period_proof};
+use crate::protected_records::inject_proved_delete;
 use crate::stored::kept;
 use crate::unrequested::store_bundle_at;
 
@@ -1080,6 +1083,49 @@ async fn test_cancelled_request_goes_again_once_for_a_proof_of_a_noted_period() 
         let shown = &shop.payee_activity().await.unwrap()[0].periods;
         assert!(shown[0].credited && shown[0].record_unread, "{shown:?}");
     }
+}
+
+#[tokio::test]
+async fn test_cancelled_request_goes_again_once_for_a_stored_proof_of_a_moved_period() {
+    // The shop couldn't write alice's proof of January, and another own app then credited that
+    // payment and moved its record. The proof ends by that credit. She paid without having read
+    // the cancellation all the same, so it goes again, once.
+    let w = World::new();
+    let mut wallet = blocking_wallet(&w).await;
+    let mut shop = seller(&w, "shop", store()).await;
+    let mut till = seller(&w, "till", store()).await;
+    let (request, _) = lost_cancellation(&w, &mut shop, &mut wallet).await;
+    till.receive(None).await.unwrap();
+    shop.receive(None).await.unwrap();
+    let body = period_proof(&w, shop.app_id(), january()).await;
+    let (kind, refs) = ("paykit.payment_proof", vec![request.request_hash]);
+    let proof = w.sign_as(&w.alice, "wallet", &w.bob, kind, refs, body);
+    w.deliver(&w.alice, "wallet", &w.bob, &[shop.app_id()], &proof);
+    refuse_writes(&w.bob, 2);
+    shop.receive(None).await.unwrap();
+    assert_eq!(kept(&shop, "se/").await.len(), 1);
+
+    w.deliver(&w.alice, "wallet", &w.bob, &[till.app_id()], &proof);
+    till.receive(None).await.unwrap();
+    let record = till.payee_activity().await.unwrap()[0].periods[0].record;
+    assert!(till.confirm_payment(&record).await.unwrap().is_some());
+    notes(&mut till, Side::Payee, &request, &[january()]).await;
+    let natural = period_natural(&request, january());
+    let target = payee_period_at(&request, january());
+    inject_proved_delete(&w.bob, &till, &target, &natural, "mover").await;
+    let from = w.router.log().len();
+    // Her service refuses it for good, so one more would go for one more count.
+    refuse_messages(&w, 5);
+    for _ in 0..3 {
+        shop.receive(None).await.unwrap();
+    }
+    for family in ["pr/", "se/"] {
+        assert!(kept(&shop, family).await.is_empty(), "{family}");
+    }
+    let state = (sent_since(&w, from), to_go_again(&shop).await);
+    assert_eq!(state, (1, 0));
+    let shown = &shop.payee_activity().await.unwrap()[0].periods;
+    assert!(shown[0].credited, "{shown:?}");
 }
 
 /// What the shop did with an entry of unknown fate before its host releases it.

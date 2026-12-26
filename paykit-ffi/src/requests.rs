@@ -634,7 +634,8 @@ impl NativeWallet {
     /// payment state; it answers from what the wallet keeps (paid, or a payment in progress)
     /// and keeps only the public records it saw and a divergence it found. With no usable
     /// list it sends a list request only when one is due, as any list request is sent, and
-    /// answers `waiting_for_list`. What holds the payment wherever it goes answers with the same
+    /// answers `waiting_for_list`, or `no_private_lists` when no app of the payee's sends any.
+    /// What holds the payment wherever it goes answers with the same
     /// refusal, and passes with the same confirmation. When the deny list held names the payee
     /// as blocked, every destination carries `blocked` with its own amount in `confirmations`,
     /// which the host must show before the user pays, and with nothing to pay the preview

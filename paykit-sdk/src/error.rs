@@ -238,6 +238,17 @@ pub enum Refusal {
     /// user can pay by hand (Paykit spec 7.2 step 1).
     #[error("no endpoint the payment method pays: {0}")]
     UnsupportedEndpoint(String),
+    /// The payee sends no Private Payment List that would serve: none of their current apps,
+    /// or not the one the payment names, holds plain `paykit_request` (Paykit spec 3.3, 8.4,
+    /// "No usable list"), as with only a shop's labelled selling app. This payment asked for no
+    /// list, wrote nothing, and waiting brings none. Told only on a copy of the payee's
+    /// `identity.json` that their Dispatch confirmed and the certificates of their apps; without
+    /// them the payment is refused as [`Refusal::WaitingForList`]. The app holds no certificates
+    /// of a payee it never sent anything to: the first payment is refused so too, and the send
+    /// of its request for a list brings them. The user may choose to pay to the payee's public
+    /// endpoints instead ([`crate::PaymentMode::Public`]), or pay a request of theirs.
+    #[error("Paykit spec 8.4: the payee sends no Private Payment Lists for this payment")]
+    NoPrivateLists,
     /// No usable Private Payment List from the payee: none held, or each one expired, of a
     /// version used up by a single-use endpoint of it reserved (but for this app's own definite
     /// failures, Paykit spec 8.4, "After a definite failure"), or of a generation above the
@@ -245,7 +256,8 @@ pub enum Refusal {
     /// 4.13); also when lists in use offer only endpoints the payment method, the conversion
     /// terms, the caller's endpoint or a request's accepted identifiers leave unusable,
     /// beside one used up, or, for the first two, beside one expired, whose newer list may
-    /// serve ([`crate::Rail::select_endpoints`]). The app asked the payee for its current list with a
+    /// serve ([`crate::Rail::select_endpoints`]). Not when no app of the payee's sends any
+    /// ([`Refusal::NoPrivateLists`]). The app asked the payee for its current list with a
     /// `paykit.private_payment_list_request`; the payee can't be forced to answer, so the
     /// user is told the app is waiting for the payee's list. For a while after a provider loss
     /// that request stays queued ([`crate::Paykit::flush`]). The user may choose to pay to

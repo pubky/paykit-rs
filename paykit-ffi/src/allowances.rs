@@ -317,6 +317,11 @@ pub struct AllowanceList {
     /// or verify as current (Paykit wire 5.4). Only while this is zero does an Allowance's
     /// absence from `entries` show that the wallet holds no record of it.
     pub left_out: u64,
+    /// How many of `left_out` can't be used until the record is written again: the wallet read
+    /// its current write, and refused it or found no Allowance of its key in it, as a faulty
+    /// own app could write it. Each of the others may still show with a later read, or once the
+    /// user confirms its divergent record. This wallet pays nothing under any of them.
+    pub never_open: u64,
 }
 
 /// The Allowance as this wallet's records show it (Paykit spec 6, 8.3).
@@ -532,6 +537,7 @@ impl NativeWallet {
                 let allowances = app.allowances().await?;
                 Ok(AllowanceList {
                     left_out: crate::payee::count(allowances.left_out),
+                    never_open: crate::payee::count(allowances.never_open),
                     entries: allowances.into_iter().map(Into::into).collect(),
                 })
             })

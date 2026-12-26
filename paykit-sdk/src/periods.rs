@@ -135,11 +135,12 @@ pub struct PeriodView {
     /// the payee's side.
     pub being_paid_here: bool,
     /// The payee issued a receipt for this period. The payee shows the credit
-    /// once it holds the signed proof the receipt confirms. The payer can see
-    /// the payee's receipt before it holds the proof (Paykit wire 4.11). The payee's also where
-    /// the request's record notes the period.
+    /// once it holds the signed proof the receipt confirms, or once a history file or
+    /// the settlement's mark shows the credit of a record that moved (Paykit spec 6.1).
+    /// The payer can see the payee's receipt before it holds the proof (Paykit wire 4.11).
+    /// The payee's also where the request's record notes the period.
     pub credited: bool,
-    /// The receipt shown for the credit.
+    /// The receipt shown for the credit. `None` where only a file or a mark shows that.
     pub receipt: Option<ReceivedReceipt>,
     /// The payer's: the record key of the Allowance the period was paid under
     /// ([`crate::AllowanceView::record`]), as the proof the record holds names it, as

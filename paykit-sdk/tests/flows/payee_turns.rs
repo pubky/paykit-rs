@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use futures_util::FutureExt;
 use paykit_lib::bodies::{PrivatePaymentList, RequestDestination};
@@ -1099,8 +1100,13 @@ async fn paid_without_request(
     let began = p.w.clock.now_ms();
     let payment = public_to_bob(&p.w).with_options(options);
     let paid = calling(&mut p.wallet, in_turns, |app| {
-        let payment = payment.clone();
-        Box::pin(async move { app.pay_without_request(payment).await })
+        let (payment, servers) = (payment.clone(), Arc::clone(&p.servers));
+        Box::pin(async move {
+            servers.in_turn.store(in_turns, Ordering::SeqCst);
+            let paid = app.pay_without_request(payment).await;
+            servers.in_turn.store(false, Ordering::SeqCst);
+            paid
+        })
     });
     (paid.await.outcome, p.w.clock.now_ms() - began)
 }
@@ -1418,6 +1424,143 @@ async fn test_payee_turns_held_list_is_looked_up_ahead() {
     }
     assert_eq!(own(&sent[1]), own(&sent[0]));
     assert!(sent[1].iter().any(|sent| sent == "bob read identity.json"));
+}
+
+fn waits_for_a_list(paid: paykit_sdk::Result<PayOutcome>) {
+    let refused = paid.unwrap_err();
+    let waits = matches!(refused.refusal(), Some(Refusal::WaitingForList { .. }));
+    assert!(waits, "{refused:?}");
+}
+
+/// Alice's wallet and bob, whose one app left sells under a label. The wallet asked him for a
+/// list once, asking his servers nothing before it answered, and the send of that request brought
+/// the certificates of his apps.
+async fn with_a_labelled_seller_only() -> Payer {
+    let mut p = Payer::new().await;
+    p.w.bob.next_doc(shop_removed(&p.w)).unwrap();
+    drop(p.w.labelled_shop("seller", "shop1").await);
+    let (paid, _) = paid_without_request(&mut p, PayOptions::default(), true).await;
+    waits_for_a_list(paid);
+    assert!(p.servers.asked().is_empty());
+    p.wallet.send_now().await.unwrap();
+    p.servers.asked();
+    p
+}
+
+/// None of bob's apps sends Private Payment Lists: his servers confirm it between the turns, and
+/// he is asked for no other list.
+#[tokio::test]
+async fn test_payee_turns_no_private_lists_is_confirmed_between_them() {
+    let mut p = with_a_labelled_seller_only().await;
+    let queued = p.wallet.app().queued_messages("paykit").await.unwrap();
+    // The confirmation counts for 10 minutes.
+    for asked in [&[IDENTITY_PATH, "dispatch"][..], &[]] {
+        let (refused, _) = paid_without_request(&mut p, PayOptions::default(), true).await;
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.refusal(), Some(&Refusal::NoPrivateLists));
+        assert_eq!(p.servers.asked(), asked);
+    }
+    p.unpaid().await;
+    let now = p.wallet.app().queued_messages("paykit").await.unwrap();
+    assert_eq!(now, queued);
+}
+
+/// Bob's Dispatch is silent: each payment waits for it one grace between the turns, then goes on
+/// as if a list may come.
+#[tokio::test]
+async fn test_payee_turns_silent_dispatch_is_waited_for_once_without_a_list() {
+    let mut p = with_a_labelled_seller_only().await;
+    let permits = p.servers.dispatch_gate.available_permits();
+    p.servers.dispatch_gate.forget_permits(permits);
+    // The grace passes on the test's clock: real time is only spent when nothing ends the wait.
+    for _ in 0..2 {
+        let paying = paid_without_request(&mut p, PayOptions::default(), true);
+        let paying = tokio::time::timeout(Duration::from_secs(30), paying);
+        let (paid, waited_ms) = paying.await.expect("the wait ends");
+        waits_for_a_list(paid);
+        assert_eq!(waited_ms, IDENTITY_GRACE_MS);
+        assert_eq!(p.servers.asked(), [IDENTITY_PATH, "dispatch"]);
+    }
+}
+
+/// A payee the user blocked is asked nothing, though the certificates held show that none of his
+/// apps sends lists. Blocked on another own app, that is known once the payment has read the deny
+/// list again.
+#[tokio::test]
+async fn test_payee_turns_blocked_payee_is_not_asked_whether_it_sends_lists() {
+    for (elsewhere, shown) in [(false, false), (false, true), (true, false)] {
+        let w = World::new();
+        let scopes = || AppScopes::new().pay().manage_contacts();
+        let mut wallet = proposer(&w, scopes(), store()).await;
+        wallet.send_apart(true);
+        let mut seller = w.labelled_shop("seller", "shop1").await;
+        seller.app_mut().invite(&w.alice_id()).await.unwrap();
+        let payment = public_to_bob(&w).with_options(PayOptions::default());
+        waits_for_a_list(wallet.pay_without_request(payment.clone()).await.outcome);
+        wallet.send_now().await.unwrap();
+        if elsewhere {
+            let mut other = w.join(&w.alice, "other", scopes().build().unwrap()).await;
+            other.receive(None).await.unwrap();
+            other.block(&w.bob_id()).await.unwrap();
+            w.clock.advance_ms(paykit_sdk::LISTS_REFRESH_MS);
+        } else {
+            wallet.receive(None).await.unwrap();
+            wallet.block(&w.bob_id()).await.unwrap();
+        }
+        let turn = wallet.payee_turn(PayeeLookUp::default(), move |app| {
+            Box::pin(async move {
+                if shown {
+                    let shown = app.contact_destination_preview(&payment).await;
+                    return shown.map(drop);
+                }
+                app.pay_without_request(payment).await.outcome.map(drop)
+            })
+        });
+        let PayeeTurn::Done(refused) = turn.await else {
+            panic!("bob is asked: elsewhere {elsewhere}, shown {shown}");
+        };
+        let refused = refused.unwrap_err();
+        let blocked = matches!(
+            refused.refusal(),
+            Some(Refusal::HeldForUser(
+                HeldForUserReason::CounterpartyBlocked(_)
+            ))
+        );
+        assert!(blocked, "elsewhere {elsewhere}, shown {shown}: {refused:?}");
+    }
+}
+
+/// An automatic payment is told too that none of bob's apps sends lists, and pays nothing.
+#[tokio::test]
+async fn test_payee_turns_no_private_lists_refuses_an_automatic_payment() {
+    let mut p = Payer::of_request(async |w, shop, wallet| {
+        let mut draft = monthly();
+        draft.destination = RequestDestination::Any;
+        subscribed_to(w, shop, wallet, draft).await.0
+    })
+    .await;
+    p.wallet.send_apart(true);
+    p.w.clock.set_ms(february().starts_at);
+    p.w.bob.next_doc(shop_removed(&p.w)).unwrap();
+    drop(p.w.labelled_shop("seller", "shop1").await);
+    p.wallet.receive(None).await.unwrap();
+    let request = p.request;
+    let mut refusals = Vec::new();
+    for _ in 0..2 {
+        let paid = calling(&mut p.wallet, true, |app| {
+            Box::pin(async move {
+                let (period, price) = (february(), PeriodPrice::RequestedAmount);
+                app.pay_period_automatically(&request, &period, price).await
+            })
+        });
+        refusals.push(paid.await.outcome.unwrap_err().refusal().cloned());
+        p.wallet.send_now().await.unwrap();
+    }
+    // The certificates held before the first one still showed the app that sent lists.
+    let waited = matches!(refusals[0], Some(Refusal::WaitingForList { .. }));
+    assert!(waited, "{refusals:?}");
+    assert_eq!(refusals[1], Some(Refusal::NoPrivateLists));
+    assert!(p.w.rail.all_executions().is_empty());
 }
 
 /// The user pays bob's public endpoint over a copy his silent Dispatch doesn't confirm. The
