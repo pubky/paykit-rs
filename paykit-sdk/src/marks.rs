@@ -1238,14 +1238,11 @@ impl Paykit {
         sender: &[u8; 32],
         queued: &QueuedRequest,
     ) -> Result<()> {
-        let sent = self.app.sent_to(sender, 0, u64::MAX).await?;
-        if sent
-            .iter()
-            .find(|message| message.msg_id == queued.msg_id)
-            .is_some_and(|message| {
-                queued.matches_signed_request(&message.kind, message.plaintext.hash())
-            })
-        {
+        let sent = self.app.sent_message(&queued.msg_id).await?;
+        if sent.is_some_and(|message| {
+            message.to == *sender
+                && queued.matches_signed_request(&message.kind, message.plaintext.hash())
+        }) {
             Ok(())
         } else {
             Err(PaykitError::corrupt())
