@@ -192,6 +192,9 @@ pub(crate) fn map_signer_error(error: SignerError) -> WalletError {
         SignerError::Refused(SignerRefusal::ClockOff { .. }) => {
             crate::error::own_failure(crate::error::DEVICE_CLOCK_OFF)
         }
+        SignerError::Refused(SignerRefusal::Recovering) => {
+            crate::error::own_failure(crate::error::ACCOUNT_START_UNFINISHED)
+        }
         SignerError::Refused(
             SignerRefusal::FirstAccountPresent
             | SignerRefusal::FirstEnrollmentHeld

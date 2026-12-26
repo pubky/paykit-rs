@@ -297,6 +297,10 @@ pub(crate) const UNBUILT: [(Category, &str); 5] = [
 pub(crate) const PUSH_NOT_REGISTERED: (Category, &str) = (Category::NotSent, "push_not_registered");
 /// The device's clock is off the Dispatch's, and an approval signs times: the user sets it.
 pub(crate) const DEVICE_CLOCK_OFF: (Category, &str) = (Category::NeedsUser, "device_clock_off");
+/// A start of the identity's account that this device's signer began and hasn't finished:
+/// `WalletHost::start_account_again` finishes it (Dispatch spec 12.6).
+pub(crate) const ACCOUNT_START_UNFINISHED: (Category, &str) =
+    (Category::Recovery, "account_start_unfinished");
 /// Another current app of the identity holds the selling label an app asks for (Paykit spec 3.1).
 pub(crate) const LABEL_TAKEN: (Category, &str) = (Category::Permanent, "label_taken");
 /// A backup older than what the installed wallet keeps of a provider loss.
@@ -330,9 +334,10 @@ pub(crate) const SWAP_PROVIDER_EQUIVOCATED: (Category, &str) =
 
 /// The answers one call gives of its own ([`own_failure`], [`not_now_as`]), for the host guide's table.
 #[cfg(test)]
-pub(crate) const OF_ONE_CALL: [(Category, &str); 13] = [
+pub(crate) const OF_ONE_CALL: [(Category, &str); 14] = [
     PUSH_NOT_REGISTERED,
     DEVICE_CLOCK_OFF,
+    ACCOUNT_START_UNFINISHED,
     LABEL_TAKEN,
     BACKUP_OUTDATED,
     BACKUP_UNUSABLE,

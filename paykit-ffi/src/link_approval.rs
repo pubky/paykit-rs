@@ -198,7 +198,7 @@ impl ReviewedApp {
     /// `ApprovalRefused` has several causes, which these bindings don't tell apart: what the user
     /// was shown changed since the review, the app is listed from an earlier approval and never
     /// joined, the identity has no room for another app, the secret is another identity's, or
-    /// the signer is in a recovery or an erasure. The host guide's "Approve an app" says what to
+    /// the signer is in an erasure. The host guide's "Approve an app" says what to
     /// do. An app revoked since the review is answered `Dropped`. `NotSigner` answers a device
     /// that isn't the identity's signer, where nothing is sent or changed. `Permanent` with the
     /// code `label_taken` answers a selling label that another app was given since the review,

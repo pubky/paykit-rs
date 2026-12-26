@@ -698,6 +698,41 @@ fn test_start_account_again_finishes_a_start_that_stopped() {
     run(Backend::Service, stopped_part_way);
 }
 
+/// While a start stands unfinished, the calls for the identity's other apps name it, and the
+/// same start with no loss given finishes it: after that they go on.
+async fn named_while_unfinished(world: &World) -> TestResult {
+    let [id] = identities(world, ["unfinished"]).await?;
+    let (own, wallet, saved) = joined(world, &id).await?;
+    wallet.shutdown().await?;
+    lose(world, &id, false).await?;
+    world.unreachable("PUT", "/identity");
+    let stopped = own.start_again(&saved, FIRST).await;
+    assert!(
+        matches!(stopped, Err(WalletError::RetryLater { .. })),
+        "{stopped:?}"
+    );
+    let apps = || own.host.apps(id.key().secret_bytes().into());
+    for _ in 0..2 {
+        let refused = apps().await.map(drop);
+        assert!(
+            matches!(&refused, Err(WalletError::Recovery { failure })
+                if failure.code() == "account_start_unfinished"),
+            "{refused:?}"
+        );
+    }
+    let first = own.start(Some(&saved), ORIGIN, None).await?;
+    assert_eq!(first.signer_id, saved);
+    started(world, &id, 2, &saved).await?;
+    apps().await?;
+    Ok(())
+}
+
+#[test]
+fn test_start_account_again_is_named_by_the_calls_it_holds_up() {
+    run(Backend::Scripted, named_while_unfinished);
+    run(Backend::Service, named_while_unfinished);
+}
+
 /// A start that can't be finished never locks the user out: the call makes another one. An
 /// answer of the Dispatch that no longer verifies can mean that it changed its key, once a
 /// second one comes and the Dispatch says that it doesn't serve the start. A server error with
