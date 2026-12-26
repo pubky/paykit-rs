@@ -53,14 +53,19 @@ pub(super) async fn comes_after_the_loss(
     read(app).await;
 }
 
-/// `app` follows the loss to `next`, which refuses for good what the app still holds. The app goes
-/// on with what another own app brought there (Dispatch spec 12.6).
-pub(super) async fn follows_with_its_upload_refused(next: &ScriptedDispatch, app: &mut Paykit) {
+/// `next` refuses for good what the next app to follow the loss still holds. That app goes on with
+/// what another own app brought there (Dispatch spec 12.6).
+pub(super) fn refuse_the_next_upload(next: &ScriptedDispatch) {
     next.fail_next(Fault::Error {
         path: "/recovery/upload".into(),
         code: ErrorCode::Conflict,
         current: serde_json::Value::Null,
     });
+}
+
+/// `app` follows the loss to `next`, which refuses what the app still holds.
+pub(super) async fn follows_with_its_upload_refused(next: &ScriptedDispatch, app: &mut Paykit) {
+    refuse_the_next_upload(next);
     follow_loss(app).await;
 }
 

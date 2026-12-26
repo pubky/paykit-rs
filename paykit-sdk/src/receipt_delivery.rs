@@ -180,10 +180,10 @@ impl Paykit {
         Ok(())
     }
 
-    /// The keys of the payee's records with a receipt that a restore brought back and that this app
-    /// still has to tell the host of ([`Paykit::note_imported_receipt_batches`]), which takes the
-    /// record.
-    pub(crate) async fn records_with_imported_receipts(&self) -> Result<BTreeSet<[u8; 32]>> {
+    /// The hashes of the receipts that a restore brought back and that this app still has to tell
+    /// the host of ([`Paykit::note_imported_receipt_batches`]). That takes the record with the
+    /// receipt.
+    pub(crate) async fn imported_receipts(&self) -> Result<BTreeSet<[u8; 32]>> {
         let prefix = key::IMPORTED_RECEIPT_BATCHES;
         let markers = self
             .local_scan_or_damaged::<ReceiptBatch>(prefix)
@@ -192,7 +192,7 @@ impl Paykit {
             .map(|(suffix, _)| StateKey::parse(format!("{prefix}{suffix}").as_bytes()));
         Ok(markers
             .filter_map(|marker| match marker {
-                Some(StateKey::ReceiptBatch { record, .. }) => Some(record),
+                Some(StateKey::ReceiptBatch { hash, .. }) => Some(hash),
                 _ => None,
             })
             .collect())

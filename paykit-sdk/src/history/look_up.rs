@@ -206,6 +206,9 @@ impl Paykit {
     }
 
     async fn step_of_a_round(&mut self, work: &mut HistoryWork) -> Result<Option<HistoryStep>> {
+        if matches!(&work.stage, Stage::Finished(finishing) if self.is_outdated(finishing)) {
+            work.stage = Stage::Begin;
+        }
         if matches!(work.stage, Stage::Begin) {
             work.stage = match &work.about {
                 About::Idle => Stage::Finished(Box::new(self.begin_finishing().await?)),
