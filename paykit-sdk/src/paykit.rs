@@ -2089,6 +2089,10 @@ impl Paykit {
     /// A restore's first read that takes a renewal reads on once: the client ends such a read
     /// before the feed, since the listing starts again under the new certificate (Dispatch
     /// spec 8.2, 12.4). The report of the read it ended is kept for the host.
+    ///
+    /// Not while a call waits in `calls`, when the renewal was in the app's record at the
+    /// Dispatch already, as another copy of the app put it there: the client takes that one
+    /// before it lists, so the read got a page further under it.
     pub(crate) async fn read_before_effects(
         &mut self,
         wait: Option<u32>,
@@ -2096,10 +2100,14 @@ impl Paykit {
     ) -> Result<ReadResult> {
         let held = self.app.cert().hash();
         let read = self.read_once(wait, calls).await?;
+        // One the listing itself met is taken from the feed.
+        let from_feed = |event: &AppEvent| matches!(event, AppEvent::RenewalSeen);
+        let listed_under_it = !read.report.events.iter().any(from_feed);
         if !self.first_read_pending()
             || self.app.cert().hash() == held
             || !read.report.more
             || read.report.stopped
+            || (listed_under_it && calls.is_some_and(WaitingCalls::any))
         {
             return Ok(read);
         }
