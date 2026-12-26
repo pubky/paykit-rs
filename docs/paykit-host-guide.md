@@ -1028,10 +1028,13 @@ current store.
 `allowances` returns the Allowances the app can show in `entries`. A record or
 pending proposal it can't read or verify doesn't fail the list: `left_out` counts
 those, so only while it is zero does an Allowance's absence show that there is
-none. While a record or pending proposal waits for its scope key, the whole call
-is refused with `NotNow` (`ValueAwaitsKey`) instead, and `allowance` is refused
-with `HeldForUser` (`Unresolved`) while a proposal the app can't read or verify
-might be the one asked for.
+none. `never_open` says how many of them can't be used until the record is written
+again, as a faulty own app could write one: say that they can't be read, not that
+they are loading. The wallet pays nothing under them, and there is nothing for
+the user to do. While a record or pending proposal waits for its scope key, the
+whole call is refused with `NotNow` (`ValueAwaitsKey`) instead, and `allowance`
+is refused with `HeldForUser` (`Unresolved`) while a proposal the app can't read
+or verify might be the one asked for.
 
 The `record` returned by `propose_allowance`, `allowance` and `allowances`
 is the account’s permanent Allowance key. The pending proposal lives at its
@@ -1045,7 +1048,12 @@ and automatic payments by this wallet.
 Before creating a proposal, the wallet checks the current proposals for that
 counterparty. Sent and received proposals have separate counts. A wallet that
 sees eight already sent waits for one to close before it creates another.
-An incomplete inventory also holds creation. Concurrent wallets may both
+A proposal the wallet can't read counts as one with every counterparty, in
+both directions. Where only such proposals bring the count to eight, a new one
+is refused with `NotNow` while some of them may still be read, and otherwise
+with `HeldForUser` (`RecordUnreadable`). Ending or answering a proposal the
+wallet can read makes room for one. A received one waits until there is room.
+Records not listed yet also hold creation. Concurrent wallets may both
 create while they each see fewer than eight.
 
 Before you start an Allowance for a counterparty, call `receive`, then
@@ -2418,7 +2426,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `activity_base_changed` | `HeldForUserReason::ActivityBaseChanged` | `NeedsUser` | After a provider loss another write sits at this record's version: show it for that request; it goes on once the loss steps run or a write the app takes replaces it. |
 | `cancellation_order_unknown` | `HeldForUserReason::CancellationOrderUnknown` | `NeedsUser` | After a provider loss the order of this request's cancellations is unknown: show it for that request; the loss steps decide it. |
 | `publication_conflict` | `HeldForUserReason::PublicationConflict` | `NeedsUser` | Writes conflict at one publication counter for this recipient: publication to it is held while the other app's write stands, until a write of the bound publisher replaces it. Show it for that recipient. |
-| `record_unreadable` | `HeldForUserReason::RecordUnreadable` | `NeedsUser` | One held record doesn't read, or holds no receipt of a payment another of your wallets credited: show it for that request; it goes on once the record is rewritten or recovered. |
+| `record_unreadable` | `HeldForUserReason::RecordUnreadable` | `NeedsUser` | One held record doesn't read, or holds no receipt of a payment another of your wallets credited: show it for that request; it goes on once the record is rewritten or recovered. For a new Allowance: pending proposals that don't read may fill the limit of eight with this counterparty; it goes on once one of those that read is answered or withdrawn, or one of the others is written again. |
 | `allowance_not_resumed_after_restore` | `HeldForUserReason::AllowanceNotResumedAfterRestore` | `NeedsUser` | After a restore this installation can't account for the Allowance's attempts since the backup, or a provider loss came since the Allowance's grant. Read `allowance_resume(record)` (`allowanceResume` in the wallet bindings): where a resume is offered, show its figures and confirm it on the user's confirmation (Resuming an Allowance after a restore or a provider loss). Where it isn't, show the reason: the user ends the Allowance and sets up a new one, or pays by hand. Don't ask the user to confirm the Allowance itself. |
 | `allowance_execution_held` | `HeldForUserReason::AllowanceExecutionHeld` | `NeedsUser` | This app's execution of the Allowance is held, as the message names: take it up with `resumeAllowanceExecutor` where this app should execute it, show the Allowance record for the user to confirm, or offer payment by hand. |
 | `recovery_needed` | a `RecoveryReason` the bindings don't know | `Recovery` | Show `reason()` and follow the recovery steps. |

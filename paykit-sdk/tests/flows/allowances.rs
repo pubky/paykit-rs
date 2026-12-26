@@ -3153,22 +3153,17 @@ fn stored_locally(summary: &paykit_sdk::ReceiveSummary) -> bool {
 }
 
 #[tokio::test]
-async fn test_allowances_proposal_waits_while_a_pending_record_awaits_its_key() {
+async fn test_allowances_pending_record_that_awaits_its_key_holds_no_new_proposal() {
     // A pending proposal sealed under a key the phone doesn't hold yet, after an ordinary
-    // rotation: the client lists it as not verified, never as absent, so the count waits
-    // for the key, which comes without the user, and says so.
+    // rotation, counts as one, so the next one goes (Paykit spec 8.3.1).
     let w = World::new();
     let (mut phone, record, _, _) = Box::pin(sealed_pending_rejection(&w, false)).await;
     assert_sealed_pending(&phone, &record).await;
-    let refused = phone
-        .propose_executable_allowance(w.bob_id(), terms(), UserConfirmed::new())
+    let sent = Box::pin(another_proposal(&mut phone, w.bob_id()))
         .await
-        .unwrap_err();
-    assert_eq!(
-        refusal(&refused),
-        Some(&Refusal::NotNow(paykit_sdk::NotNowReason::ValueAwaitsKey)),
-        "{refused:?}"
-    );
+        .unwrap();
+    assert_ne!(pending_key(&phone, &w.bob_id(), &sent.allowance_id), record);
+    assert_sealed_pending(&phone, &record).await;
 }
 
 #[tokio::test]
@@ -4471,7 +4466,7 @@ async fn test_allowances_list_counts_a_record_that_does_not_read_beside_the_othe
         crate::common::inject_raw_value(&w.alice, "wallet", &mut wallet, target, b"{}").await;
         wallet.app_mut().read_record_fresh(target).await.unwrap();
         let listed = wallet.allowances().await.unwrap();
-        assert_eq!(listed.left_out, n);
+        assert_eq!((listed.left_out, listed.never_open), (n, n));
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].record, mine);
         assert_eq!(wallet.allowance(&mine).await.unwrap(), listed[0]);
@@ -10547,7 +10542,10 @@ async fn test_allowances_own_divergent_proposal_holds_no_other_and_is_withdrawn_
             .unwrap();
     }
     let listed = wallet.allowances().await.unwrap();
-    assert_eq!((listed.len(), listed.left_out), (2, 1));
+    assert_eq!(
+        (listed.len(), listed.left_out, listed.never_open),
+        (2, 1, 0)
+    );
     let held = wallet.end_allowance(&mine.record).await.unwrap_err();
     assert!(
         matches!(
@@ -16551,7 +16549,9 @@ async fn test_allowances_list_waits_for_the_key_of_a_pending_proposal() {
 }
 
 #[tokio::test]
-async fn test_pending_capacity_waits_for_the_key_of_an_earlier_proposal() {
+async fn test_pending_capacity_waits_for_the_key_of_the_proposal_that_may_fill_it() {
+    // One the wallet can't open yet counts as one. Beside seven of its own it may be the
+    // eighth, so the next one waits for its key (Paykit spec 8.3.1).
     let w = World::new();
     let (mut shop, mut wallet, mut phone) = Box::pin(two_wallets_with(
         &w,
@@ -16560,6 +16560,18 @@ async fn test_pending_capacity_waits_for_the_key_of_an_earlier_proposal() {
     .await;
     let (first, cert) = Box::pin(sealed_proposal(&w, &mut shop, &mut wallet, &mut phone)).await;
     assert_eq!(shop.allowances().await.unwrap().len(), 1);
+    let mut mine = Vec::new();
+    for _ in 0..7 {
+        mine.push(
+            Box::pin(another_proposal(&mut wallet, w.bob_id()))
+                .await
+                .unwrap(),
+        );
+    }
+    assert_eq!(
+        Box::pin(taken(&mut shop, "paykit.allowance_proposal")).await,
+        7
+    );
     let refusal = wallet
         .propose_executable_allowance(w.bob_id(), terms(), UserConfirmed::new())
         .await
@@ -16583,15 +16595,576 @@ async fn test_pending_capacity_waits_for_the_key_of_an_earlier_proposal() {
     for _ in 0..3 {
         wallet.receive(None).await.unwrap();
     }
-    let next = wallet
-        .propose_executable_allowance(w.bob_id(), terms(), UserConfirmed::new())
+    let full = Box::pin(another_proposal(&mut wallet, w.bob_id()))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refusal_of(&full),
+        Refusal::HeldForUser(paykit_sdk::HeldForUserReason::PendingProposalsFull)
+    );
+    wallet.end_allowance(&mine[0].record).await.unwrap();
+    shop.receive(None).await.unwrap();
+    let next = Box::pin(another_proposal(&mut wallet, w.bob_id()))
         .await
         .unwrap();
     shop.receive(None).await.unwrap();
     let proposals = shop.allowances().await.unwrap();
-    assert_eq!(proposals.len(), 2);
+    assert_eq!(proposals.len(), 8);
     for id in [first.allowance_id, next.allowance_id] {
         assert!(proposals.iter().any(|view| view.allowance_id == id));
+    }
+}
+
+/// `wallet`, which pays, proposes one more Allowance to `peer`.
+async fn another_proposal(
+    wallet: &mut Paykit,
+    peer: [u8; 32],
+) -> Result<paykit_sdk::SentAllowance, PaykitError> {
+    Box::pin(wallet.propose_executable_allowance(peer, terms(), UserConfirmed::new())).await
+}
+
+fn refusal_of(error: &PaykitError) -> Refusal {
+    refusal(error)
+        .unwrap_or_else(|| panic!("{error:?}"))
+        .clone()
+}
+
+/// A pending record that `wallet` reads and that shows no proposal, written as a faulty own app
+/// could: one that opens and holds none, or one that never opens.
+async fn unread_proposal(
+    w: &World,
+    wallet: &mut Paykit,
+    opens: bool,
+) -> (
+    paykit_lib::AllowanceId,
+    pubky_dispatch_client::app::RecordTarget,
+) {
+    let id = paykit_lib::AllowanceId::generate().unwrap();
+    let target = pending_target(&w.carol_id(), &id);
+    if opens {
+        inject_raw_value(&w.alice, "wallet", wallet, &target, b"{}").await;
+    } else {
+        inject_value_sealed_at(&w.alice, "wallet", wallet, &target, b"{}", &[0; 32]).await;
+    }
+    wallet.app_mut().read_record_fresh(&target).await.unwrap();
+    (id, target)
+}
+
+/// The refusal while proposals that can't be read may fill the limit.
+fn proposals_unread() -> Refusal {
+    Refusal::HeldForUser(paykit_sdk::HeldForUserReason::RecordUnreadable(
+        "too many pending proposals don't read",
+    ))
+}
+
+#[tokio::test]
+async fn test_allowances_unread_proposal_holds_no_new_one() {
+    // It counts as one with every counterparty in each direction, no more (Paykit spec 8.3.1).
+    for opens in [false, true] {
+        let w = World::new();
+        let mut shop = Box::pin(shop(&w)).await;
+        let mut wallet = Box::pin(paying_wallet(&w)).await;
+        wallet.app_mut().invite(&w.carol_id()).await.unwrap();
+        wallet.receive(None).await.unwrap();
+        Box::pin(unread_proposal(&w, &mut wallet, opens)).await;
+        for peer in [w.bob_id(), w.carol_id()] {
+            Box::pin(another_proposal(&mut wallet, peer)).await.unwrap();
+        }
+        let received = shop
+            .propose_allowance(w.alice_id(), AllowanceRole::Allowee, terms())
+            .await
+            .unwrap();
+        wallet.receive(None).await.unwrap();
+        let listed = wallet.allowances().await.unwrap();
+        assert_eq!(
+            (listed.len(), listed.left_out, listed.never_open),
+            (3, 1, 1)
+        );
+        assert!(listed
+            .iter()
+            .any(|view| view.allowance_id == received.allowance_id));
+    }
+}
+
+#[tokio::test]
+async fn test_allowances_proposal_overwritten_after_it_was_read_holds_no_new_one() {
+    // The wallet read the shop's proposal, which a faulty write then replaced. The wallet shows
+    // neither, and goes on proposing and receiving.
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    let mut wallet = Box::pin(paying_wallet(&w)).await;
+    let (_, mine) = Box::pin(proposed(&w, &mut shop, &mut wallet)).await;
+    let id = wallet.allowance(&mine).await.unwrap().allowance_id;
+    let target = pending_target(&w.bob_id(), &id);
+    for _ in 0..2 {
+        let elsewhere = &[0; 32];
+        inject_value_sealed_at(&w.alice, "wallet", &mut wallet, &target, b"{}", elsewhere).await;
+        wallet.receive(None).await.unwrap();
+    }
+    let listed = wallet.allowances().await.unwrap();
+    assert_eq!(
+        (listed.len(), listed.left_out, listed.never_open),
+        (0, 1, 1)
+    );
+    wallet
+        .accept_executable_allowance(&mine, UserConfirmed::new())
+        .await
+        .unwrap_err();
+
+    Box::pin(another_proposal(&mut wallet, w.bob_id()))
+        .await
+        .unwrap();
+    shop.propose_allowance(w.alice_id(), AllowanceRole::Allowee, terms())
+        .await
+        .unwrap();
+    wallet.receive(None).await.unwrap();
+    assert_eq!(wallet.allowances().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn test_allowances_unread_proposals_beside_seven_hold_the_next() {
+    // Seven of the counterparty's proposals, and one or two that can't be read: the count is
+    // eight or nine, so the next one waits, in that direction and with that counterparty alone.
+    for unread in [1, 2] {
+        let w = World::new();
+        let mut shop = Box::pin(shop(&w)).await;
+        let mut wallet = Box::pin(paying_wallet(&w)).await;
+        wallet.app_mut().invite(&w.carol_id()).await.unwrap();
+        wallet.receive(None).await.unwrap();
+        let mut mine = Vec::new();
+        for _ in 0..7 {
+            mine.push(
+                Box::pin(another_proposal(&mut wallet, w.bob_id()))
+                    .await
+                    .unwrap(),
+            );
+            shop.propose_allowance(w.alice_id(), AllowanceRole::Allowee, terms())
+                .await
+                .unwrap();
+        }
+        wallet.receive(None).await.unwrap();
+        for _ in 0..unread {
+            Box::pin(unread_proposal(&w, &mut wallet, false)).await;
+        }
+        assert_eq!(wallet.allowances().await.unwrap().len(), 14);
+
+        let held = Box::pin(another_proposal(&mut wallet, w.bob_id()))
+            .await
+            .unwrap_err();
+        assert_eq!(refusal_of(&held), proposals_unread());
+        Box::pin(another_proposal(&mut wallet, w.carol_id()))
+            .await
+            .unwrap();
+        shop.propose_allowance(w.alice_id(), AllowanceRole::Allowee, terms())
+            .await
+            .unwrap();
+        wallet.receive(None).await.unwrap();
+        assert_eq!(wallet.allowances().await.unwrap().len(), 15);
+        assert_eq!(Box::pin(kept_under(&wallet, b"pr/")).await, 1);
+        assert!(wallet.notices().await.unwrap().is_empty());
+
+        // With room for one in each direction, the one that waited is recorded.
+        for sent in &mine[..unread] {
+            wallet.end_allowance(&sent.record).await.unwrap();
+        }
+        Box::pin(another_proposal(&mut wallet, w.bob_id()))
+            .await
+            .unwrap();
+        let listed = wallet.allowances().await.unwrap();
+        for view in listed.iter().filter(|v| !v.proposed_here).take(unread) {
+            wallet.reject_allowance(&view.record).await.unwrap();
+        }
+        wallet.receive(None).await.unwrap();
+        let listed = wallet.allowances().await.unwrap().len();
+        assert_eq!(listed, 15 - 2 * unread + 2);
+        assert_eq!(Box::pin(kept_under(&wallet, b"pr/")).await, 0);
+    }
+}
+
+#[tokio::test]
+async fn test_allowances_unread_proposal_beside_eight_changes_nothing() {
+    // Eight that read fill the limit whatever is beside them: the user's next one is refused,
+    // and one received is told of and dropped.
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    let mut wallet = Box::pin(paying_wallet(&w)).await;
+    for _ in 0..8 {
+        Box::pin(another_proposal(&mut wallet, w.bob_id()))
+            .await
+            .unwrap();
+        shop.propose_allowance(w.alice_id(), AllowanceRole::Allowee, terms())
+            .await
+            .unwrap();
+    }
+    wallet.receive(None).await.unwrap();
+    Box::pin(unread_proposal(&w, &mut wallet, false)).await;
+    let full = Box::pin(another_proposal(&mut wallet, w.bob_id()))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refusal_of(&full),
+        Refusal::HeldForUser(paykit_sdk::HeldForUserReason::PendingProposalsFull)
+    );
+    // Another app of the shop's sends a ninth, which this one wouldn't.
+    let id = paykit_lib::AllowanceId::generate().unwrap();
+    let ninth = competing_proposal(&w, &shop, &wallet, &id);
+    wallet.receive(None).await.unwrap();
+    let listed = wallet.allowances().await.unwrap();
+    assert_eq!(
+        (listed.len(), listed.left_out, listed.never_open),
+        (16, 1, 1)
+    );
+    assert_eq!(Box::pin(kept_under(&wallet, b"pr/")).await, 0);
+    let notices = wallet.notices().await.unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].kind, paykit_sdk::NoticeKind::MessageGivenUp);
+    let given_up = notices[0].msg_id.as_deref();
+    assert_eq!(given_up, Some(ninth.message().msg_id.as_str()));
+}
+
+#[tokio::test]
+async fn test_allowances_eight_unread_proposals_hold_every_new_one() {
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    let mut wallet = Box::pin(paying_wallet(&w)).await;
+    wallet.app_mut().invite(&w.carol_id()).await.unwrap();
+    wallet.receive(None).await.unwrap();
+    let mut unread = Vec::new();
+    for n in 0..8 {
+        unread.push(Box::pin(unread_proposal(&w, &mut wallet, n % 2 == 0)).await);
+    }
+    for peer in [w.bob_id(), w.carol_id()] {
+        let held = Box::pin(another_proposal(&mut wallet, peer))
+            .await
+            .unwrap_err();
+        assert_eq!(refusal_of(&held), proposals_unread());
+    }
+    shop.propose_allowance(w.alice_id(), AllowanceRole::Allowee, terms())
+        .await
+        .unwrap();
+    wallet.receive(None).await.unwrap();
+    let listed = wallet.allowances().await.unwrap();
+    assert_eq!(
+        (listed.len(), listed.left_out, listed.never_open),
+        (0, 8, 8)
+    );
+    assert_eq!(Box::pin(kept_under(&wallet, b"pr/")).await, 1);
+
+    // One is written again as the wallet's own proposal to carol: the shop's goes in.
+    let (id, target) = &unread[0];
+    let mine = signed_pending_proposal(&wallet, w.carol_id(), id, "allower");
+    let mine = paykit_lib::records::PendingAllowanceRecord::new(&w.alice_id(), mine).unwrap();
+    let written = mine.to_json().unwrap();
+    Box::pin(write_record(&mut wallet, target, Some(&written))).await;
+    wallet.receive(None).await.unwrap();
+    let listed = wallet.allowances().await.unwrap();
+    assert_eq!(
+        (listed.len(), listed.left_out, listed.never_open),
+        (2, 7, 7)
+    );
+    assert_eq!(Box::pin(kept_under(&wallet, b"pr/")).await, 0);
+}
+
+#[tokio::test]
+async fn test_allowances_unread_records_hold_no_new_allowance_and_pay_nothing() {
+    // An Allowance record and a pending proposal, of the same ID, that a faulty own app wrote.
+    for opens in [false, true] {
+        let w = World::new();
+        let mut shop = Box::pin(shop(&w)).await;
+        let mut wallet = Box::pin(paying_wallet(&w)).await;
+        wallet.receive(None).await.unwrap();
+        let id = paykit_lib::AllowanceId::generate().unwrap();
+        let targets = [
+            pending_target(&w.bob_id(), &id),
+            allowances_target(&w.bob_id(), &id),
+        ];
+        for target in &targets {
+            if opens {
+                inject_raw_value(&w.alice, "wallet", &mut wallet, target, b"{}").await;
+            } else {
+                let elsewhere = &[0; 32];
+                inject_value_sealed_at(&w.alice, "wallet", &mut wallet, target, b"{}", elsewhere)
+                    .await;
+            }
+        }
+        wallet.receive(None).await.unwrap();
+        let listed = wallet.allowances().await.unwrap();
+        assert_eq!(
+            (listed.len(), listed.left_out, listed.never_open),
+            (0, 2, 2)
+        );
+        Box::pin(another_proposal(&mut wallet, w.bob_id()))
+            .await
+            .unwrap();
+
+        let draft = crate::common::draft("0.001", w.clock.now_ms());
+        let request = crate::common::request_from(&mut shop, w.alice_id(), draft).await;
+        wallet.receive(None).await.unwrap();
+        for target in &targets {
+            let key = wallet.app().record_key(target).unwrap();
+            let paid = Box::pin(wallet.pay_under_allowance(&request, &key)).await;
+            assert!(paid.outcome.is_err(), "{:?}", paid.outcome);
+        }
+        assert!(w.rail.all_executions().is_empty());
+    }
+}
+
+/// The shop's eight proposals fill the wallet's limit. The shop withdraws one and sends another,
+/// in this order or, with `proposal_first`, the other way round, and the wallet reads both at
+/// once. The new one is recorded, in the room the withdrawal makes (Paykit spec 8.3.1).
+async fn proposal_beside_a_withdrawal(proposal_first: bool) {
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    let mut wallet = Box::pin(paying_wallet(&w)).await;
+    let mut sent = Vec::new();
+    for _ in 0..8 {
+        sent.push(
+            shop.propose_allowance(w.alice_id(), AllowanceRole::Allowee, terms())
+                .await
+                .unwrap(),
+        );
+    }
+    wallet.receive(None).await.unwrap();
+    assert_eq!(wallet.allowances().await.unwrap().len(), 8);
+
+    let id = paykit_lib::AllowanceId::generate().unwrap();
+    if proposal_first {
+        // Another app of the shop's sends it: this one has eight open.
+        competing_proposal(&w, &shop, &wallet, &id);
+    }
+    shop.end_allowance(&sent[0].record).await.unwrap();
+    if !proposal_first {
+        competing_proposal(&w, &shop, &wallet, &id);
+    }
+    wallet.receive(None).await.unwrap();
+    let listed = wallet.allowances().await.unwrap();
+    let new = listed.iter().any(|view| view.allowance_id == id);
+    let notices = wallet.notices().await.unwrap().len();
+    let kept = Box::pin(kept_under(&wallet, b"pr/")).await;
+    assert_eq!((listed.len(), new, notices, kept), (8, true, 0, 0));
+}
+
+#[tokio::test]
+async fn test_allowances_proposal_after_a_withdrawal_in_the_same_read_is_recorded() {
+    Box::pin(proposal_beside_a_withdrawal(false)).await;
+}
+
+#[tokio::test]
+async fn test_allowances_proposal_before_a_withdrawal_in_the_same_read_is_recorded() {
+    Box::pin(proposal_beside_a_withdrawal(true)).await;
+}
+
+#[tokio::test]
+async fn test_allowances_withdrawal_that_cant_be_placed_holds_no_new_proposal() {
+    // The shop's withdrawal of its eighth proposal arrives between the wallet's read and the
+    // write that records the proposal. The wallet can't tell which of the two it answers, and
+    // keeps it. The eight stand, and a ninth proposal is reported and dropped.
+    use std::sync::Arc;
+    let w = Arc::new(World::new());
+    let mut shop = Box::pin(shop(&w)).await;
+    let reads = Arc::new(crate::common::ReadHook::new(Arc::clone(&w.router)));
+    let mut wallet = Box::pin(w.join_through(
+        &w.alice,
+        "wallet",
+        AppScopes::new().allowance_execute().build().unwrap(),
+        paykit_sdk::PaykitConfig::default(),
+        crate::common::store(),
+        Arc::clone(&reads) as Arc<dyn pubky_dispatch_client::transport::Transport>,
+    ))
+    .await;
+    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+    let mut sent = Vec::new();
+    for read_after in [7, 1] {
+        wallet.receive(None).await.unwrap();
+        for _ in 0..read_after {
+            sent.push(
+                shop.propose_allowance(w.alice_id(), AllowanceRole::Allowee, terms())
+                    .await
+                    .unwrap(),
+            );
+        }
+    }
+    let eighth = Box::pin(pending_at(&shop, &sent[7].record)).await;
+    let (world, wallet_id) = (Arc::clone(&w), wallet.app_id());
+    reads.after_read("/records/", move || {
+        world.inject(
+            &world.bob,
+            "shop",
+            &world.alice,
+            &[wallet_id],
+            "paykit.allowance_end",
+            vec![eighth.proposal().hash()],
+            json!({ "allowance_id": eighth.allowance_id().as_str() })
+                .as_object()
+                .cloned()
+                .unwrap(),
+        );
+    });
+    for _ in 0..2 {
+        wallet.receive(None).await.unwrap();
+        assert_eq!(wallet.allowances().await.unwrap().len(), 8);
+    }
+    assert!(reads.fired());
+    assert_eq!(Box::pin(kept_under(&wallet, b"ae/")).await, 1);
+
+    let ninth = paykit_lib::AllowanceId::generate().unwrap();
+    competing_proposal(&w, &shop, &wallet, &ninth);
+    wallet.receive(None).await.unwrap();
+    let kept = Box::pin(kept_under(&wallet, b"pr/")).await;
+    assert_eq!((wallet.notices().await.unwrap().len(), kept), (1, 0));
+    assert_eq!(wallet.allowances().await.unwrap().len(), 8);
+}
+
+#[tokio::test]
+async fn test_allowances_withdrawal_of_no_counted_proposal_holds_no_new_one() {
+    // An end that names none of the shop's eight proposals makes no room for a ninth from the
+    // same read: carol's withdrawal of her own, and ends of the shop's for an Allowance the
+    // wallet doesn't know, for the wallet's own proposal, and for one of the eight under
+    // another hash.
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    let scopes = AppScopes::new().request().allowance().build().unwrap();
+    let mut carol = w.join(&w.carol, "shop", scopes).await;
+    carol.app_mut().invite(&w.alice_id()).await.unwrap();
+    let mut wallet = Box::pin(paying_wallet(&w)).await;
+    wallet.app_mut().invite(&w.carol_id()).await.unwrap();
+    let carols = carol
+        .propose_allowance(w.alice_id(), AllowanceRole::Allowee, terms())
+        .await
+        .unwrap();
+    let mut sent = Vec::new();
+    for _ in 0..8 {
+        sent.push(
+            shop.propose_allowance(w.alice_id(), AllowanceRole::Allowee, terms())
+                .await
+                .unwrap(),
+        );
+    }
+    wallet.receive(None).await.unwrap();
+    let own = Box::pin(another_proposal(&mut wallet, w.bob_id()))
+        .await
+        .unwrap();
+    let own_hash = Box::pin(pending_at(&wallet, &own.record))
+        .await
+        .proposal()
+        .hash();
+    assert_eq!(wallet.allowances().await.unwrap().len(), 10);
+
+    let unknown = paykit_lib::AllowanceId::generate().unwrap();
+    for end in [
+        None,
+        Some((&unknown, [7; 32])),
+        Some((&own.allowance_id, own_hash)),
+        Some((&sent[0].allowance_id, [7; 32])),
+    ] {
+        if let Some((id, hash)) = end {
+            w.inject(
+                &w.bob,
+                "shop",
+                &w.alice,
+                &[wallet.app_id()],
+                "paykit.allowance_end",
+                vec![hash],
+                json!({ "allowance_id": id.as_str() })
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+            );
+        } else {
+            carol.end_allowance(&carols.record).await.unwrap();
+        }
+        let ninth = paykit_lib::AllowanceId::generate().unwrap();
+        competing_proposal(&w, &shop, &wallet, &ninth);
+        let notices = wallet.notices().await.unwrap().len();
+        wallet.receive(None).await.unwrap();
+        assert_eq!(wallet.notices().await.unwrap().len(), notices + 1);
+        assert_eq!(Box::pin(kept_under(&wallet, b"pr/")).await, 0);
+        assert_eq!(wallet.allowances().await.unwrap().len(), 9);
+    }
+}
+
+/// Ends of the shop's that withdraw none of its proposals.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum NoWithdrawal {
+    /// For each of the eight, one that names an acceptance too.
+    TwoReferences,
+    /// For each of the eight, one under another hash.
+    AnotherHash,
+    /// One for the wallet's own proposal.
+    OwnProposal,
+}
+
+/// The record reads of the receive that brings the wallet `ends` and then `new` proposals, with
+/// eight of the shop's pending.
+async fn record_reads_at_the_limit(ends: Option<NoWithdrawal>, new: usize) -> usize {
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    let mut wallet = Box::pin(paying_wallet(&w)).await;
+    let mut named = Vec::new();
+    for _ in 0..8 {
+        let sent = shop
+            .propose_allowance(w.alice_id(), AllowanceRole::Allowee, terms())
+            .await
+            .unwrap();
+        named.push(Box::pin(pending_at(&shop, &sent.record)).await);
+    }
+    wallet.receive(None).await.unwrap();
+    let own = Box::pin(another_proposal(&mut wallet, w.bob_id()))
+        .await
+        .unwrap();
+    if ends == Some(NoWithdrawal::OwnProposal) {
+        named = vec![Box::pin(pending_at(&wallet, &own.record)).await];
+    }
+    for pending in named.iter().filter(|_| ends.is_some()) {
+        let hash = pending.proposal().hash();
+        w.inject(
+            &w.bob,
+            "shop",
+            &w.alice,
+            &[wallet.app_id()],
+            "paykit.allowance_end",
+            match ends {
+                Some(NoWithdrawal::TwoReferences) => vec![hash, [7; 32]],
+                Some(NoWithdrawal::AnotherHash) => vec![[7; 32]],
+                _ => vec![hash],
+            },
+            json!({ "allowance_id": pending.allowance_id().as_str() })
+                .as_object()
+                .cloned()
+                .unwrap(),
+        );
+    }
+    for _ in 0..new {
+        let id = paykit_lib::AllowanceId::generate().unwrap();
+        competing_proposal(&w, &shop, &wallet, &id);
+    }
+    let from = w.router.log().len();
+    wallet.receive(None).await.unwrap();
+    let reads = w.router.log()[from..]
+        .iter()
+        .filter(|line| line.starts_with("GET") && line.contains("/records/"))
+        .count();
+    assert_eq!(wallet.notices().await.unwrap().len(), new);
+    assert_eq!(wallet.allowances().await.unwrap().len(), 9);
+    if ends == Some(NoWithdrawal::TwoReferences) {
+        assert_eq!(Box::pin(kept_under(&wallet, b"ae/")).await, 8);
+    }
+    reads
+}
+
+#[tokio::test]
+async fn test_allowances_ends_that_withdraw_no_proposal_cost_a_new_one_no_read() {
+    // A new proposal at the limit costs what it does without them.
+    let alone = Box::pin(record_reads_at_the_limit(None, 8)).await
+        - Box::pin(record_reads_at_the_limit(None, 0)).await;
+    for ends in [
+        NoWithdrawal::TwoReferences,
+        NoWithdrawal::AnotherHash,
+        NoWithdrawal::OwnProposal,
+    ] {
+        let beside = Box::pin(record_reads_at_the_limit(Some(ends), 8)).await
+            - Box::pin(record_reads_at_the_limit(Some(ends), 0)).await;
+        assert_eq!(beside, alone, "{ends:?}");
     }
 }
 

@@ -1765,6 +1765,26 @@ async fn assert_pay_refused(
     assert_eq!(world.rail.all_executions(), before);
 }
 
+#[tokio::test]
+async fn test_allowance_whose_record_no_longer_opens_pays_nothing() {
+    // The wallet pays under the Allowance until a faulty own app writes over its record with a
+    // value that never opens (Paykit spec 8.3).
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    let view = payer.allowance(&key).await.unwrap();
+    let target = super::allowances::allowances_target(&view.counterparty, &view.allowance_id);
+    let elsewhere = &[0; 32];
+    crate::common::inject_value_sealed_at(
+        &world.alice,
+        "wallet",
+        &mut payer,
+        &target,
+        b"{}",
+        elsewhere,
+    )
+    .await;
+    Box::pin(assert_pay_refused(&world, &mut payer, &mut shop, &key)).await;
+}
+
 /// Give the method's history a retention, so neither the payer's complete history nor the
 /// own lookups of an executor never restored answer for an Allowance (Paykit spec 8.3, No
 /// answer). Returns the declaration to put back.
