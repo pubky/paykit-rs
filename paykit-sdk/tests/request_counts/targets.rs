@@ -509,6 +509,22 @@ const PAY_REQUEST_STALE_LISTS: Row = Row {
     },
 };
 
+/// No money can move: the payment asks the payee for a list and waits for it (Paykit spec 8.4,
+/// "No usable list").
+const PAY_REQUEST_WITHOUT_LIST_STALE_PAYEE: Row = Row {
+    action: "pay_request_without_list_stale_payee",
+    cite: "Paykit spec 8.4, No usable list",
+    target: Target::None {
+        why: "the spec sets no target for a payment that finds no list to pay from, which asks \
+              the payee for one",
+    },
+};
+
+const PAY_REQUEST_WITHOUT_LIST_FIRST_PAYEE: Row = Row {
+    action: "pay_request_without_list_first_payee",
+    ..PAY_REQUEST_WITHOUT_LIST_STALE_PAYEE
+};
+
 /// The warm payment's target ("Pay a request", Paykit spec 14). The rotation costs the
 /// acceptance and the proof an extra round (Paykit spec 14, Receive key rotation), and
 /// both go after money moves: "The acceptance, `done`, the record update and the proof
@@ -885,6 +901,8 @@ pub const TARGETS: &[Row] = &[
     RECEIVE_STALE_LISTS,
     PAY_REQUEST_STALE_PEER_IDENTITY,
     PAY_REQUEST_STALE_LISTS,
+    PAY_REQUEST_WITHOUT_LIST_STALE_PAYEE,
+    PAY_REQUEST_WITHOUT_LIST_FIRST_PAYEE,
     PAY_REQUEST_AFTER_KEY_ROTATION,
     SET_PUBLIC_ENDPOINTS,
     PAY_PUBLIC_ENDPOINT,

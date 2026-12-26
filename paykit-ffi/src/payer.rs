@@ -63,7 +63,8 @@ impl NativeWallet {
     /// List, or to its public endpoints when the user chose them
     /// (`PaymentOptions.public_endpoints_confirmed`). The wallet never switches between the
     /// two on its own. A payee with no usable list is refused with `waiting_for_list`, and the
-    /// app asks the payee for its list; one with nothing payable left with `no_destination`.
+    /// app asks the payee for its list; one whose apps send no lists with `no_private_lists`,
+    /// asked for none; one with nothing payable left with `no_destination`.
     /// A missing or unusable list can also be refused with `waiting_for_list_clock_behind`
     /// (`NeedsUser`) or `unsupported_endpoint` (`NotSent`). To pay one public endpoint the user
     /// chose, set `list_app`, `endpoint` and `expected_payload_hash` from its
@@ -91,10 +92,10 @@ impl NativeWallet {
     /// refused as `NeedsUser` with `destination_changed` before any write, and for a public one
     /// replaced or withdrawn as above. When the payee offers nothing to pay any more, it is
     /// refused as a payment naming nothing is, such as with `waiting_for_list` once the payee
-    /// was asked for a list, `no_destination` or `divergent`. A change found after the attempt is recorded
-    /// comes as `NotSent` with `attempt_failed`, nothing paid. A payment naming none is made to
-    /// the first destination that needs no confirmation. The result carries the outcome or
-    /// refusal as `pay_request`'s does.
+    /// was asked for a list, `no_private_lists`, `no_destination` or `divergent`. A change found
+    /// after the attempt is recorded comes as `NotSent` with `attempt_failed`, nothing paid. A
+    /// payment naming none is made to the first destination that needs no confirmation. The result
+    /// carries the outcome or refusal as `pay_request`'s does.
     ///
     /// Every call is a new payment with a fresh attempt ID: an earlier one to the same payee that
     /// is still open doesn't stop it. A call whose Kotlin wait is cancelled, or whose Rust future
@@ -152,8 +153,9 @@ impl NativeWallet {
     /// or to look a payment up, and writes no payment state. With a
     /// destination to show, it sends nothing. With no usable list it sends a list request only
     /// when one is due, at most one a day for each app and version held, and answers
-    /// `waiting_for_list`; preview again after a `receive`. Blocked payees, a payment method
-    /// without a history lookup and invalid input are as for `request_destination_preview`.
+    /// `waiting_for_list`; preview again after a `receive`. A payee whose apps send no lists is
+    /// asked for none, and the preview answers `no_private_lists`. Blocked payees, a payment
+    /// method without a history lookup and invalid input are as for `request_destination_preview`.
     pub async fn contact_destination_preview(
         &self,
         payee: Vec<u8>,

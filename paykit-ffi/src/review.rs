@@ -260,6 +260,9 @@ pub enum RefusalKind {
     NoDestination,
     /// The method cannot pay the selected endpoint.
     UnsupportedEndpoint,
+    /// No current app of the payee, or not the one the payment names, sends Private Payment
+    /// Lists: this payment asked for none, and waiting brings none (Paykit spec 8.4).
+    NoPrivateLists,
     /// A changed Private Payment List offers a payload again, or twice, that is single-use.
     /// Nothing was stored or sent: every changed list with a single-use endpoint needs a new
     /// payload for each of them (Paykit spec 8.4, "Reusable and single-use endpoints").
@@ -426,6 +429,7 @@ impl PaymentRefusal {
             Refusal::AttemptFailed(_) => D::AttemptFailed,
             Refusal::NoDestination(_) => D::NoDestination,
             Refusal::UnsupportedEndpoint(_) => D::UnsupportedEndpoint,
+            Refusal::NoPrivateLists => D::NoPrivateLists,
             Refusal::EndpointReused { identifier } => D::EndpointReused {
                 identifier: identifier.as_str().into(),
             },

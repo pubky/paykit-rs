@@ -53,6 +53,7 @@ mod method_facts;
 mod mixed_protocols;
 mod mixed_versions;
 mod new_contact;
+mod no_private_lists;
 mod not_here;
 mod notices;
 mod offline_public;

@@ -266,7 +266,8 @@ destination whose amount the method can't say is left out, as there is no
 amount to show. The list is never empty: with nothing to list, the preview is
 refused as the payment is. With no usable list, the preview sends a list request
 only when one is due, as any list request is sent (reading the deny list
-first), and answers `WaitingForList`. It doesn't read the deny list otherwise:
+first), and answers `WaitingForList`, or `NoPrivateLists` when no app of the
+payee's sends lists. It doesn't read the deny list otherwise:
 when the copy held names the payee as blocked, every destination carries
 `Refusal::Blocked` with its own amount. A blocked payee is never asked for a
 list: the preview answers `CounterpartyBlocked` when it would have to be, also
@@ -359,8 +360,8 @@ refused with
 paid: preview again and show a new review. Never retry a private payment in
 public mode without one. When the contact offers nothing to pay any more, the refusal is the
 one of a payment naming nothing, such as `WaitingForList` once the contact was
-asked for a list. A change found after the attempt was recorded refuses it with
-`AttemptFailed`: nothing was paid either.
+asked for a list, or `NoPrivateLists` when none of the contact's apps sends any. A change
+found after the attempt was recorded refuses it with `AttemptFailed`: nothing was paid either.
 
 Every call of `pay_without_request` (`payWithoutRequest`) starts a new payment.
 An earlier one to the same contact that is still open doesn't stop it. After
@@ -373,6 +374,13 @@ private one asks the contact for a list, at most once a day for each app and
 version held, and answers `WaitingForList`: preview again after a `receive`. A
 blocked contact is asked for none: the preview answers `CounterpartyBlocked`,
 as the payment does, until the user unblocks it.
+
+Some contacts send no Private Payment Lists, such as a shop whose only app sells under a
+label. The preview and the payment are then refused with `NoPrivateLists`, and ask for no
+list: say so, and don't show the payment as waiting. The wallet says this only once the
+contact's own servers showed all of their apps. For somebody the wallet never sent anything to
+that comes with the first request for a list, so the first preview or payment still answers
+`WaitingForList`, and the next one tells it apart.
 
 ```rust
 use paykit_sdk::{
@@ -2220,6 +2228,7 @@ The method declares `payment_time_tolerance_ms` with its declaration. The payee 
 | `Refusal::NoDestination` | Show why no endpoint could be used, including failed public app reads if available. When its text says the device clock is behind, a destination expired by the service's time: tell the user the device clock is behind. |
 | `Refusal::UnsupportedEndpoint` | Ask the user to choose a compatible endpoint or payment method. Under an Allowance, also a request whose endpoints a rate prices, each of them: an Allowance never pays at a rate, and the user can pay by hand. A request that also takes the Allowance's own asset at no rate is paid there automatically. |
 | `Refusal::EndpointReused` | No dialog. The changed set offers a single-use payload again, or twice: take a new payload for each single-use endpoint and call `publish_list_to` again ("Single-use endpoints"). |
+| `Refusal::NoPrivateLists` | Tell the user that this contact, or the app of theirs chosen, sends no Private Payment Lists, and waiting brings none. Offer the contact's public endpoints only as a separate choice; a request of theirs can still be paid. |
 | `Refusal::WaitingForList` | Show that a newer Private Payment List was requested. A public destination is a separate user choice. After a provider loss, a list from before it pays nothing automatically and none of its single-use endpoints, so the wallet asks for a newer one; the user can still pay a reusable endpoint of it by hand (Paykit spec 6, A list from before a provider loss). For about 45 minutes after the loss was declared, or after an app added since joined, no list request goes, since the list that answered it would count as from before the loss too. It is queued meanwhile, and goes by itself with a `flush` once the wallet has read a service time past that (Paykit spec 8.4, No usable list). When `device_clock_behind` is set, a list expired by the service's time while the device clock is behind it: tell the user the device clock is behind. A list in `held_lists()` waits because its record was deleted, doesn't read, or is absent: the SDK never creates a held list's record over an absent key, since an absence can be a delete the service forgot. After a delete, or over an absent key, it can wait indefinitely; the payee's public endpoints or a request's own destination remain the way to pay. |
 | `Refusal::ListDeliveryUnknown` | If `UnknownListDelivery::withdrawal()` is false, show nothing. The contact's wallet asks when needed. If true, ask nothing. The withdrawal stands. Keep the earlier endpoints able to receive and watch them until `payable_until_ms()`. |
 | `Refusal::Transfer` | Show the actual transfer quote and return that exact quote only on confirmation; a quote that changed since is refused again with a new one, unless the transfer now passes the check on its own. |
@@ -2282,6 +2291,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `scope_missing` | `Refusal::ScopeMissing` | `NeedsUser` | Ask the user to approve the missing scope in their signer. |
 | `not_subscribed` | `Refusal::NotSubscribed` | `NeedsUser` | The recurring request isn't accepted: the payer accepts it, and the payee waits for that. From `period_destination_preview`: what the period is paid to, or its rate, comes only after the user accepts. |
 | `allowance_confirmation_needed` | `Refusal::AllowanceConfirmationNeeded` | `NeedsUser` | Show the view from `allowance(record)`. Once the user confirms, pass its `hold` to `confirm_allowance_executor(hold, true)`. |
+| `no_private_lists` | `Refusal::NoPrivateLists` | `Permanent` | The contact, or the app of theirs chosen, sends no Private Payment Lists: say so and stop waiting for one. Paying a public destination is a separate choice. |
 | `waiting_for_list` | `Refusal::WaitingForList` | `RetryLater` | No Private Payment List of the contact can be paid now, and a newer one was asked for: pay once it arrives ("When a contact's new list arrives"). Paying a public destination is a separate choice. |
 | `waiting_for_list_clock_behind` | `Refusal::WaitingForList` with `device_clock_behind` | `NeedsUser` | The payee's list expired by the service's time while the device clock is behind it: tell the user to correct the clock; a newer list from the payee also clears it. Paying a public destination is a separate choice. |
 | `payment_in_progress` | `Refusal::PaymentInProgress` | `RetryLater` | Wait for the open attempt, or `resumePayments`, then call again. |

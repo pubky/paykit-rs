@@ -1,0 +1,49 @@
+# The Dispatch service's own file of this action: the service's text differs from the file
+# of the same name one folder up, which the scripted backend matches. Diff the two files to
+# see where.
+# Request counts of one action, as Paykit spec 14 measures its targets: written by
+# `cargo test -p paykit-sdk --test request_counts` (see request_counts.rs). Update it
+# only for an intended change, with PAYKIT_WRITE_REQUEST_COUNTS=1, and explain the
+# change in the pull request.
+
+action: pay_request_without_list_first_payee
+what: the user pays the first request of a new seller, which names no destination, while the wallet holds no Private Payment List of the seller's: the payment, run in turns (Paykit::payee_turn), asks the seller for one and answers that it waits; clock: right after the wallet received the request
+latency: 80 ms per request
+
+totals
+  requests: 6
+  requests by callee: own-dispatch 2, peer-dispatch 3, own-homeserver 1, peer-homeserver 0
+  requests still open at the end: 0
+  virtual time: 400 ms
+  rounds: 5
+  wire bytes: up 1829, down 4388
+  store calls: get 166, scan 19, commit 11, commit_if 0, acquire 0
+  store bytes: read 48579, scanned 0, written 9927
+  timers armed: none
+  rail calls: none
+
+marks
+  start: 0 ms, rounds 0, requests 0
+  user_sees_result: 400 ms, rounds 5, requests 6
+  background_done: 400 ms, rounds 5, requests 6
+
+store bytes scanned by key family
+  opq/: 0
+  p/paykit/bk/: 0
+  p/paykit/bw/: 0
+  p/paykit/dw/: 0
+  p/paykit/jo/: 0
+  p/paykit/kc/: 0
+  p/paykit/lh/: 0
+  recc/: 0
+
+calls in order
+  0 ms | mark start
+  round 1, 0 ms | wallet -> own-dispatch GET /v1/{payer}/claims/{id1} [get_claim] -> 404, up 0, down 53
+  round 1, 0 ms | wallet -> own-homeserver GET /{payer}/pub/pubky-dispatch/v1/identity.json -> found, up 0, down 805
+  round 2, 80 ms | wallet -> own-dispatch GET /v1/{payer}/allow [get_allow] -> 200, up 0, down 253
+  round 3, 160 ms | wallet -> peer-dispatch PUT /v1/{seller}/peers [put_peers] -> 200, up 805, down 31
+  round 4, 240 ms | wallet -> peer-dispatch GET /v1/{seller}/directory [directory] -> 200, up 0, down 3128
+  round 5, 320 ms | wallet -> peer-dispatch POST /v1/{seller}/inbox?apps_version [append] -> 200, up 1024, down 118
+  400 ms | mark user_sees_result
+  400 ms | mark background_done
