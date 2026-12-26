@@ -403,22 +403,25 @@ impl Paykit {
         Ok(unread.then_some((target, date)))
     }
 
-    /// The payee's record at `record`, to look up before its user credits the payment there, that of
-    /// a kept proof included ([`Paykit::credits_by_hand`]), if a file may show it credited (Paykit
-    /// spec 6.1, "Here counts").
+    /// The payee's record at `record`, to look up before its user credits the payment there, if a
+    /// file may show it credited (Paykit spec 6.1, "Here counts"). As for the credit itself, that of
+    /// a kept proof counts only where the record isn't here ([`Paykit::credits_by_hand`]).
     pub(super) async fn before_a_credit(
         &self,
         record: &[u8; 32],
     ) -> Result<Vec<(ActivityTarget, u64)>> {
-        let one = match on_heap(|| self.credit_by_hand(record)).await? {
-            Some(by_hand) => {
+        let held = self.app.shared_record(record).await?;
+        let by_hand = match held.as_ref().is_none_or(read_deleted) {
+            true => on_heap(|| self.credit_by_hand(record)).await?,
+            false => None,
+        };
+        let one = match (by_hand, held) {
+            (Some(by_hand), _) => {
                 let unread = !self.was_read(&by_hand.target, UNDATED).await?;
                 unread.then_some((by_hand.target, UNDATED))
             }
-            None => match self.app.shared_record(record).await? {
-                Some(held) => self.to_credit(&held).await?,
-                None => None,
-            },
+            (None, Some(held)) => self.to_credit(&held).await?,
+            (None, None) => None,
         };
         Ok(one.into_iter().collect())
     }
