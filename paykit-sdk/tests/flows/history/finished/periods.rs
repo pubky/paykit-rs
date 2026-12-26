@@ -17,7 +17,7 @@ use crate::common::{draft, inject_raw_value, inject_value_sealed_at, store, Fini
 use crate::credit_once::selling;
 use crate::divergent::{confirm, set_divergent};
 use crate::history::format::Side;
-use crate::history::losses::follows_with_its_upload_refused;
+use crate::history::losses::follows_unlisted;
 use crate::history::mover::{json, Mover, MOVES_AFTER_MS};
 use crate::history::payee::credits;
 use crate::history::payer::restored;
@@ -379,8 +379,11 @@ async fn test_history_loss_period_waits_until_its_request_is_back() {
     let next = declare_loss(&w);
     follow_loss(&mut phone).await;
     next.drop_record(&noting).unwrap();
-    follows_with_its_upload_refused(&next, &mut wallet).await;
     w.clock.advance_ms(3 * MOVES_AFTER_MS);
+    follows_unlisted(&next, &mut wallet).await;
+    works(&*w.homeserver, &mut wallet, HistoryWork::idle()).await;
+    assert!(live(&next, &period));
+    follow_loss(&mut wallet).await;
     moves_all_it_can(&w, &mut wallet).await;
     let copy = wallet.app().shared_record(&noting).await.unwrap().unwrap();
     assert!(!json(copy.content.value().unwrap())["paid_periods"].is_null());
