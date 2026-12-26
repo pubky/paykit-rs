@@ -769,6 +769,46 @@ async fn test_history_kept_proof_is_looked_up_before_a_credit_by_hand() {
     assert!(!mover.holds(&record.0));
 }
 
+/// The tablet keeps the proofs of three requests that moved, over its copies of them, when bob
+/// credits a payment whose record is here. What it reads before that doesn't grow with them.
+#[tokio::test]
+async fn test_history_credit_of_a_record_here_reads_no_kept_proof() {
+    let (w, mut shop, _wallet) = day_0().await;
+    let mut tablet = w.join(&w.bob, "tablet", selling()).await;
+    let mover = Mover::join(&w, &w.bob, "mover", Side::Payee(None), &shop);
+    let (mut moved, mut late) = (Vec::new(), Vec::new());
+    for attempt in [1, 3, 5] {
+        let sale = Sale::new(&w, &mut shop).await;
+        read(&mut tablet).await;
+        let first = sale.paid(&w, &shop, attempt).await;
+        late.push(sale.paid(&w, &shop, attempt + 1).await);
+        comes_to(&w, &mut shop, &first).await;
+        let record = sale.record(&mover);
+        credits(&mut shop, &record.0).await;
+        moved.push(record);
+    }
+    let here = Sale::new(&w, &mut shop).await;
+    let proof = here.paid(&w, &shop, 7).await;
+    comes_to(&w, &mut shop, &proof).await;
+    w.clock.advance_ms(MONTH_MS);
+    mover.run(&moved);
+    let here = here.record(&mover).0;
+    let mut reads = Vec::new();
+    for proofs in [&late[..0], &late[..]] {
+        for proof in proofs {
+            w.deliver(&w.alice, "wallet", &w.bob, &[tablet.app_id()], proof);
+        }
+        read(&mut tablet).await;
+        assert_eq!(kept(&tablet, "pr/").await.len(), proofs.len());
+        let before = tablet.activity_reads();
+        let work = HistoryWork::before_credit(&here);
+        works(&*w.homeserver, &mut tablet, work).await;
+        reads.push(tablet.activity_reads() - before);
+    }
+    assert_eq!(reads[1], reads[0]);
+    credits(&mut tablet, &here).await;
+}
+
 /// A record that opens but doesn't read is counted among those in doubt while the till has it.
 /// Once it moved and a file accounts for the copy, nothing of it is left to count.
 #[tokio::test]
