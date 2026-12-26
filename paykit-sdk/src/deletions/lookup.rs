@@ -221,8 +221,9 @@ pub(crate) fn let_receipt_go(
         .iter()
         .filter_map(|copy| ActivityRecord::read(&copy.value, &own, ActivitySide::Payee).ok())
         .collect();
+    let credit = ReceiptEvidence::signed_roles(&entry.activity).map_err(|_| Fail::corrupt())?;
     let is_kept = |filed: &ActivityRecord| {
-        ReceiptEvidence::signed_roles(filed).is_ok_and(|signed| signed == entry.evidence.value)
+        ReceiptEvidence::signed_roles(filed).is_ok_and(|signed| signed == credit)
     };
     let mut receipts = filed.iter().filter_map(|filed| filed.receipt.as_ref());
     if !filed.iter().any(is_kept) || receipts.any(|receipt| receipt.hash() != *hash) {
@@ -269,7 +270,7 @@ impl Paykit {
     /// # Errors
     ///
     /// As [`Paykit::receipts_of_settlement`].
-    pub(super) async fn receipts_of_record(&self, record: &[u8; 32]) -> Result<Vec<RetainedEntry>> {
+    pub(crate) async fn receipts_of_record(&self, record: &[u8; 32]) -> Result<Vec<RetainedEntry>> {
         let found = self.receipts_at(&key::receipts_of_record(record)).await?;
         if found.iter().any(|entry| entry.record() != *record) {
             return Err(PaykitError::corrupt());

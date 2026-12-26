@@ -45,13 +45,13 @@ const REUSABLE: &str = "btc-lightning-bolt12";
 
 /// What the lists of an app show, and its details of some requests.
 pub(crate) struct Shown {
-    requests: ActivityList<RequestView>,
+    pub(super) requests: ActivityList<RequestView>,
     pub(super) payee_activity: ActivityList<PayeeActivity>,
-    receipts: Vec<ReceivedReceipt>,
-    payments: Vec<PaymentView>,
+    pub(super) receipts: ActivityList<ReceivedReceipt>,
+    pub(super) payments: Vec<PaymentView>,
     /// The payee's own receipts, each by its record and its hash.
     pub(super) own_receipts: Vec<([u8; 32], [u8; 32])>,
-    details: Vec<Option<RequestView>>,
+    pub(super) details: Vec<Option<RequestView>>,
 }
 
 pub(crate) async fn all(app: &Paykit, requests: &[RequestRef]) -> Shown {

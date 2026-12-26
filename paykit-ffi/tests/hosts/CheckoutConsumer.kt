@@ -197,7 +197,7 @@ private suspend fun restoreCheckout(
                 wallet.flush()
                 val receipt = fixture.confirmPayment(original)
                 wallet.finishReceive()
-                val paidReceipt = wallet.requestReceipts(original).single()
+                val paidReceipt = wallet.requestReceipts(original).entries.single()
                 check(paidReceipt.messageId == receipt && paidReceipt.attemptId == paid.attemptId)
                 check(method.calls.get() == 1)
                 wallet.shutdown()
@@ -425,11 +425,11 @@ private fun driveCheckout(recovery: CheckoutReview, restore: String? = null) = r
                             payer.finishReceive()
                             check(payer.divergentRecords().none { it.writesWaiting })
                         }
-                        check(payer.requestReceipts(request).single().let {
+                        check(payer.requestReceipts(request).entries.single().let {
                             it.messageId == receipt && it.attemptId == original.attemptId && it.paymentReference == "checkout-7" &&
                                 it.payee.contentEquals(request.payee) && it.requestHash.contentEquals(request.requestHash)
                         })
-                        check(payer.receipts().single().messageId == receipt)
+                        check(payer.receipts().entries.single().messageId == receipt)
                         check(payer.payments().single().receipt?.messageId == receipt && method.calls.get() == 1)
                         payer.shutdown()
                     }

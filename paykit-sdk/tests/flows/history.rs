@@ -2,6 +2,7 @@
 //! one may have moved, or a copy whose record is deleted, on the payer's side and the payee's,
 //! with the move at every step, and after restores and provider losses.
 
+mod after_restore;
 mod finished;
 mod format;
 mod guards;

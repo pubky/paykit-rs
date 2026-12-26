@@ -1903,7 +1903,8 @@ async fn test_allowances_end_for_a_record_not_listed_yet_is_held_until_listed() 
         .await
         .unwrap()
         .is_empty());
-    let unlisted = wallet.allowances().await.unwrap_err();
+    assert!(!wallet.allowances().await.unwrap().complete);
+    let unlisted = wallet.allowance(&mine).await.unwrap_err();
     assert!(is_not_now(&unlisted), "{unlisted:?}");
     store_bundle(&w, me, &wider);
     let mut ends = 0;
@@ -2584,8 +2585,9 @@ async fn two_wallets_with(w: &World, scopes: RequestedScopes) -> (Paykit, Paykit
 #[tokio::test]
 async fn test_allowances_view_awaiting_a_key_in_a_paused_copy_refused_as_paused() {
     // The wallet waits for the scope key of an Allowance's record when a copy of it restored
-    // elsewhere takes over. The paused wallet never gets the key, so its views are refused as
-    // paused, not as calls to make again (Dispatch spec 3.5, 3.6).
+    // elsewhere takes over. The paused wallet never gets the key, so its view is refused as
+    // paused, not as a call to make again (Dispatch spec 3.5, 3.6). It missed a feed item too, so
+    // its list leaves the Allowance out and says that it isn't complete.
     let w = World::new();
     let (mut shop, mut wallet, mut phone) = Box::pin(two_wallets(&w)).await;
     let (_, mine, _) = Box::pin(sealed_allowance(&w, &mut shop, &mut wallet, &mut phone)).await;
@@ -2613,7 +2615,9 @@ async fn test_allowances_view_awaiting_a_key_in_a_paused_copy_refused_as_paused(
             "{error:?}"
         );
     };
-    paused(Box::pin(wallet.allowances()).await.unwrap_err());
+    let listed = Box::pin(wallet.allowances()).await.unwrap();
+    assert_eq!((listed.len(), listed.left_out), (0, 1));
+    assert!(!listed.complete);
     paused(Box::pin(wallet.allowance(&mine)).await.unwrap_err());
     paused(Box::pin(wallet.end_allowance(&mine)).await.unwrap_err());
 }
@@ -16709,6 +16713,31 @@ async fn test_allowances_unread_proposal_holds_no_new_one() {
         assert!(listed
             .iter()
             .any(|view| view.allowance_id == received.allowance_id));
+    }
+}
+
+#[tokio::test]
+async fn test_allowances_value_that_is_no_proposal_of_its_key_is_out_until_written_again() {
+    // A faulty own app writes at a pending record's key a value that opens and is no proposal of
+    // that key: one of an unknown format, and the shop's proposal, which belongs at another key.
+    // The wallet refuses either write when it reads it, so the record is left out until it is
+    // written again.
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    let mut wallet = Box::pin(paying_wallet(&w)).await;
+    let (_, theirs) = Box::pin(proposed(&w, &mut shop, &mut wallet)).await;
+    let id = wallet.allowance(&theirs).await.unwrap().allowance_id;
+    let theirs = pending_key(&wallet, &w.bob_id(), &id);
+    let theirs = wallet.app().shared_record(&theirs).await.unwrap().unwrap();
+    let theirs = theirs.content.value().unwrap().to_vec();
+    for (out, value) in [(1, br#"{"v":99}"#.to_vec()), (2, theirs)] {
+        let id = paykit_lib::AllowanceId::generate().unwrap();
+        let target = pending_target(&w.bob_id(), &id);
+        inject_raw_value(&w.alice, "wallet", &mut wallet, &target, &value).await;
+        wallet.receive(None).await.unwrap();
+        let listed = wallet.allowances().await.unwrap();
+        let counted = (listed.len(), listed.left_out, listed.never_open);
+        assert_eq!(counted, (1, out, out));
     }
 }
 

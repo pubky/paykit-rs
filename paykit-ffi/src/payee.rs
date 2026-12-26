@@ -392,6 +392,15 @@ pub struct PayeeActivityList {
     /// never be zero again, as with a file that can't be read. No request that is still open is
     /// among them.
     pub not_loaded: u64,
+    /// Whether the wallet has listed the identity's records. While `false`, as right after a
+    /// restore, once its approval reads more than before, or after a feed item that it missed,
+    /// the entries are what the device has: others may be missing, and one may be behind. Then
+    /// nothing here says that something wasn't paid or doesn't exist: show no request or Billing
+    /// Period as unpaid, and decide nothing by the list, such as whether an order was paid or a
+    /// request ever went out. The `receive` that finishes the listing ends it, and no event says
+    /// so: read the list again after each. A paused wallet lists nothing more, so there it stays
+    /// as it is.
+    pub complete: bool,
 }
 
 /// A count of records as the bindings carry it.
@@ -818,8 +827,8 @@ impl NativeWallet {
     /// store that failed and couldn't be read then either: the request may be recorded and may
     /// still go out. After it, and after a stop during the call, `receive` to the end of the
     /// feed with no `KeptBatchesWaiting` reported, then look for the order's own Payment
-    /// Reference in `payee_activity`. Only if no record has it and its `left_out` is zero, show
-    /// the request as not sent. The host never sends it again by itself: that is the choice of
+    /// Reference in `payee_activity`. Only if no record has it, its `left_out` is zero and its
+    /// `complete` is `true`, show the request as not sent. The host never sends it again by itself: that is the choice of
     /// the user or the shop operator. A replacement, also for a cancelled request, needs a fresh
     /// reference, saved before this call; keep the first request's hash for a late proof.
     pub async fn send_request(
@@ -843,10 +852,10 @@ impl NativeWallet {
     }
 
     /// List all bound requests sent and payments received without a request. A failed read
-    /// returns an error for the whole list (Paykit spec 6, Paykit wire 5.3). A wallet that has
-    /// just joined calls `receive` first, which lists the records; until then this fails with
-    /// `records_not_listed` (`RetryLater`). A record the wallet can't open or bind isn't in
-    /// the entries; `left_out` counts those, from the same read.
+    /// returns an error for the whole list (Paykit spec 6, Paykit wire 5.3). Until the wallet has
+    /// listed the records, as after a join or a restore, `complete` is `false`: a payment server
+    /// waits for it before it decides anything by this list. A record the wallet can't open or
+    /// bind isn't in the entries; `left_out` counts those, from the same read.
     pub async fn payee_activity(&self) -> Result<PayeeActivityList, WalletError> {
         self.read_wallet(|app| {
             Box::pin(async move {
@@ -854,6 +863,7 @@ impl NativeWallet {
                 Ok(PayeeActivityList {
                     left_out: count(activity.left_out),
                     not_loaded: count(activity.not_loaded),
+                    complete: activity.complete,
                     entries: activity
                         .into_iter()
                         .map(TryInto::try_into)

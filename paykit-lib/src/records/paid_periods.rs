@@ -163,6 +163,24 @@ impl PaidPeriods {
         true
     }
 
+    /// Note the periods that `other`, another copy of the same record's notes, has too. For what an
+    /// app shows, not for a record it writes: it may take more than [`MAX_PAID_RANGES`].
+    pub fn take(&mut self, other: &Self) {
+        let mut ranges = std::mem::take(&mut self.0);
+        // A member its writer doesn't know belongs to the value it was read from.
+        ranges.extend(other.0.iter().map(|range| PaidRange {
+            origin: Origin::default(),
+            ..*range
+        }));
+        ranges.sort_by_key(|range| range.first);
+        for range in ranges {
+            match self.0.last_mut() {
+                Some(last) if range.first <= last.last => last.last = last.last.max(range.last),
+                _ => self.0.push(range),
+            }
+        }
+    }
+
     /// The first and the last start of each run of noted periods, ascending.
     pub(super) fn runs(&self) -> Vec<(u64, u64)> {
         self.0
@@ -217,6 +235,32 @@ mod tests {
 
     fn read_member(record: &Map<String, Value>) -> Result<PaidPeriods> {
         PaidPeriods::read(&Obj::new(record, ACTIVITY))
+    }
+
+    #[test]
+    fn test_paid_periods_take_notes_what_either_copy_notes() {
+        let noted = |ranges: &[(u64, u64)]| {
+            let ranges = ranges.iter().map(|(a, b)| json!({ "first": a, "last": b }));
+            read(Value::Array(ranges.collect())).unwrap()
+        };
+        for (one, other, both) in [
+            (vec![], vec![(2, 4)], vec![(2, 4)]),
+            (vec![(2, 4)], vec![(2, 4)], vec![(2, 4)]),
+            (vec![(5, 6)], vec![(1, 2)], vec![(1, 2), (5, 6)]),
+            (vec![(1, 3)], vec![(3, 5)], vec![(1, 5)]),
+            (vec![(1, 9)], vec![(2, 3), (5, 5)], vec![(1, 9)]),
+            (
+                vec![(1, 2), (6, 7)],
+                vec![(2, 6), (9, 9)],
+                vec![(1, 7), (9, 9)],
+            ),
+        ] {
+            for (first, second) in [(&one, &other), (&other, &one)] {
+                let mut now = noted(first);
+                now.take(&noted(second));
+                assert_eq!(ranges(&now), both);
+            }
+        }
     }
 
     #[test]

@@ -25,12 +25,15 @@
 //! notes is paid, on the payee's side credited, and for one it doesn't note a history record is
 //! no sign of a move ([`note_decides`]). Neither asks the Homeserver for anything.
 
+mod copies;
 mod filed;
 mod finished;
 mod join;
 mod look_up;
 mod put_back;
 
+pub(crate) use copies::{let_go, observe, CopiedRecord, RecordCopy, RestoredCopies};
+pub(crate) use copies::{shown_part, signed_copy, with_older};
 pub(crate) use filed::{FiledRecords, ShownRecord};
 pub(crate) use finished::Judged;
 pub(crate) use look_up::Filed;

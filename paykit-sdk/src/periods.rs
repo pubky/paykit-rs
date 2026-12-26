@@ -21,7 +21,6 @@ use std::collections::HashMap;
 use std::future::Future;
 
 use paykit_lib::bodies::{period_details_order, PaymentRequest, PeriodDetails, RequestDestination};
-use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
 use paykit_lib::history::billing_period_date;
 use paykit_lib::kinds::Kind;
@@ -789,34 +788,16 @@ impl Paykit {
         Ok(record)
     }
 
-    /// The period records of `collection` this app holds that bind, with their keys, by the
-    /// request they belong to; [`period_views`] shows them.
-    pub(crate) async fn periods_of(&self, collection: Collection) -> Result<PeriodsByRequest> {
-        let side = match collection {
-            Collection::PayeeActivity => ActivitySide::Payee,
-            _ => ActivitySide::Payer,
-        };
-        let mut filed = self.filed_records(side).await?;
-        let mut bound = Vec::new();
-        for held in self.app.records_of(collection.name()).await? {
-            let Some(label) = collection.policy_label(&held.policy) else {
-                continue;
-            };
-            let record = self.bind_shown(&held, side, label.as_ref());
-            if let Some(record) = filed.shown(&held.key, record) {
-                bound.push((held.key, label, record));
-            }
-        }
-        bound.extend(filed.rest().map(|one| (one.key, one.label, one.record)));
-        self.group_periods(
-            bound
-                .iter()
-                .map(|(key, label, record)| (*key, label.as_ref(), record)),
-        )
+    /// The payer's period records as the app shows them, with their keys, by the request they
+    /// belong to; [`period_views`] shows them.
+    pub(crate) async fn payer_periods(&self) -> Result<PeriodsByRequest> {
+        let filed = self.filed_records(ActivitySide::Payer).await?;
+        let bound = self.read_payer_records(filed).await?.bound;
+        self.group_periods(bound.iter().map(|one| (one.key, None, &one.record)))
     }
 
     /// The period records among `bound`, records each bound at its key under the label its
-    /// policy gives it, by the request record they belong to ([`Paykit::periods_of`]).
+    /// policy gives it, by the request record they belong to ([`Paykit::payer_periods`]).
     pub(crate) fn group_periods<'a>(
         &self,
         bound: impl Iterator<Item = ([u8; 32], Option<&'a paykit_lib::Label>, &'a ActivityRecord)>,

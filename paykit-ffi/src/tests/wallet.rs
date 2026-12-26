@@ -630,7 +630,7 @@ async fn payment(
         .as_ref()
         .is_some_and(|r| r.message_id == receipt));
     let receipts = restored.request_receipts(request.into()).await?;
-    assert!(receipts.iter().any(|r| r.message_id == receipt
+    assert!(receipts.entries.iter().any(|r| r.message_id == receipt
         && &r.attempt_id == attempt
         && r.payment_reference.as_deref() == Some("checkout-7")));
     assert!(restored.reconcile_allowance(vec![0; 32]).await?.is_none());

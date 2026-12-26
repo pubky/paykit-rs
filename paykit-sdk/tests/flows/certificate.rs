@@ -1859,7 +1859,7 @@ async fn read_payee_pages(wallet: &mut Paykit) {
     for _ in 0..8 {
         let summary = wallet.receive(None).await.unwrap();
         if summary.records_unlisted.is_some() {
-            assert!(is_not_now(&wallet.payee_activity().await.unwrap_err()));
+            assert!(!wallet.payee_activity().await.unwrap().complete);
         } else if !summary.report.more && !wallet.app().listing_owed().await.unwrap() {
             return;
         }
@@ -1869,8 +1869,8 @@ async fn read_payee_pages(wallet: &mut Paykit) {
 
 #[tokio::test]
 async fn test_certificate_renewal_reading_more_lists_its_records_first() {
-    // The reader's copy lacks the seller wallet's record until the collection is listed: a call that
-    // only reads is refused meanwhile, rather than show no requests sent. The read that
+    // The reader's copy lacks the seller wallet's record until the collection is listed: a list
+    // says meanwhile that it isn't complete, rather than show no requests sent. The read that
     // takes the certificate holds no scope key of it yet, so it doesn't list; the next one
     // fetches the keys, and the client lists before it reads the feed. A read whose
     // listing can't connect fails and leaves the records unlisted for the one after.
@@ -1878,8 +1878,7 @@ async fn test_certificate_renewal_reading_more_lists_its_records_first() {
     let (mut wallet, wider) = renewed_to_read_more(&w).await;
     wallet.receive(None).await.unwrap();
     assert_eq!(wallet.app().cert().hash(), wider.hash());
-    let refused = wallet.payee_activity().await.unwrap_err();
-    assert!(is_not_now(&refused), "{refused:?}");
+    assert!(!wallet.payee_activity().await.unwrap().complete);
     w.alice
         .dispatch()
         .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
@@ -1887,8 +1886,7 @@ async fn test_certificate_renewal_reading_more_lists_its_records_first() {
             after: 0,
         });
     assert!(wallet.receive(None).await.is_err());
-    let refused = wallet.payee_activity().await.unwrap_err();
-    assert!(is_not_now(&refused), "{refused:?}");
+    assert!(!wallet.payee_activity().await.unwrap().complete);
     // The client's pages succeed. Paykit's next listing request after that read
     // cannot connect, so the report must carry the outage and keep the records held.
     w.alice
@@ -1906,7 +1904,7 @@ async fn test_certificate_renewal_reading_more_lists_its_records_first() {
         {
             break;
         }
-        assert!(is_not_now(&wallet.payee_activity().await.unwrap_err()));
+        assert!(!wallet.payee_activity().await.unwrap().complete);
         summary = wallet.receive(None).await.unwrap();
     }
     assert!(
@@ -1916,18 +1914,17 @@ async fn test_certificate_renewal_reading_more_lists_its_records_first() {
             .is_some_and(|why| why.contains("connection failed: scripted")),
         "{summary:?}"
     );
-    let refused = wallet.payee_activity().await.unwrap_err();
-    assert!(is_not_now(&refused), "{refused:?}");
+    assert!(!wallet.payee_activity().await.unwrap().complete);
     // The next reads finish the remaining pages before the seller wallet's request can be shown.
     read_payee_pages(&mut wallet).await;
     assert_eq!(wallet.payee_activity().await.unwrap().len(), 1);
 }
 
 #[tokio::test]
-async fn test_certificate_renewal_reading_more_taken_by_a_failed_read_holds_reads() {
+async fn test_certificate_renewal_reading_more_taken_by_a_failed_read_lists_incomplete() {
     // The read takes the certificate, then fails delivering the record that carries it:
-    // the SDK hasn't followed the certificate yet, and a call that only reads is refused
-    // all the same.
+    // the SDK hasn't followed the certificate yet, and a list says all the same that it isn't
+    // complete.
     let w = World::new();
     let (mut wallet, wider) = renewed_to_read_more(&w).await;
     w.alice
@@ -1938,24 +1935,19 @@ async fn test_certificate_renewal_reading_more_taken_by_a_failed_read_holds_read
         });
     assert!(wallet.receive(None).await.is_err());
     assert_eq!(wallet.app().cert().hash(), wider.hash());
-    let refused = wallet.payee_activity().await.unwrap_err();
-    assert!(
-        matches!(refused.refusal(), Some(Refusal::NotNow(_))),
-        "{refused:?}"
-    );
+    assert!(!wallet.payee_activity().await.unwrap().complete);
     crate::common::finish_listing(&mut wallet).await;
     assert_eq!(wallet.payee_activity().await.unwrap().len(), 1);
 }
 
 #[tokio::test]
-async fn test_certificate_renewal_reading_more_holds_reads_across_a_reload() {
+async fn test_certificate_renewal_reading_more_lists_incomplete_across_a_reload() {
     // The read that took the wider certificate failed, and the app restarted before any
-    // listing: the records are still unlisted, so a call that only reads is refused.
+    // listing: the records are still unlisted, so a list isn't complete.
     let w = World::new();
     let base = store();
     let wallet = reloaded_after_a_failed_read(&w, &base).await;
-    let refused = wallet.payee_activity().await.unwrap_err();
-    assert!(is_not_now(&refused), "{refused:?}");
+    assert!(!wallet.payee_activity().await.unwrap().complete);
 }
 
 #[tokio::test]
@@ -2000,8 +1992,7 @@ async fn test_certificate_renewal_reading_more_listing_lost_before_its_note_list
     let mut wallet = w
         .load_on_clock(&w.alice, Arc::clone(&base), me, Arc::clone(&w.clock))
         .await;
-    let refused = wallet.payee_activity().await.unwrap_err();
-    assert!(is_not_now(&refused), "{refused:?}");
+    assert!(!wallet.payee_activity().await.unwrap().complete);
     read_payee_pages(&mut wallet).await;
     assert_eq!(wallet.payee_activity().await.unwrap().len(), 1);
 }
@@ -2035,8 +2026,7 @@ async fn test_certificate_store_without_a_listed_certificate_lists_once_then_kee
         .await
         .unwrap()
         .is_none());
-    let refused = wallet.payee_activity().await.unwrap_err();
-    assert!(is_not_now(&refused), "{refused:?}");
+    assert!(!wallet.payee_activity().await.unwrap().complete);
     wallet.receive(None).await.unwrap();
     assert!(wallet.payee_activity().await.unwrap().is_empty());
     assert!(wallet
@@ -2097,8 +2087,7 @@ async fn test_certificate_renewed_with_none_listed_under_unlisted_across_a_resta
         .await
         .unwrap()
         .is_none());
-    let refused = wallet.payee_activity().await.unwrap_err();
-    assert!(is_not_now(&refused), "{refused:?}");
+    assert!(!wallet.payee_activity().await.unwrap().complete);
     wallet.receive(None).await.unwrap();
     assert!(wallet
         .app()
@@ -2109,7 +2098,7 @@ async fn test_certificate_renewed_with_none_listed_under_unlisted_across_a_resta
 }
 
 #[tokio::test]
-async fn test_certificate_renewal_reading_more_listing_refused_holds_reads_until_listed() {
+async fn test_certificate_renewal_reading_more_listing_refused_lists_incomplete_until_listed() {
     // The client's listing the wider certificate owes is refused for good: the read is
     // refused, and the records stay unlisted until a later read lists them.
     let w = World::new();
@@ -2130,8 +2119,7 @@ async fn test_certificate_renewal_reading_more_listing_refused_holds_reads_until
         "{error:?}"
     );
     assert_eq!(wallet.app().cert().hash(), wider.hash());
-    let refused = wallet.payee_activity().await.unwrap_err();
-    assert!(is_not_now(&refused), "{refused:?}");
+    assert!(!wallet.payee_activity().await.unwrap().complete);
     // While Dispatch still owes this certificate its own listing, receive must go first.
     assert!(wallet.app().listing_owed().await.unwrap());
     let waiting = wallet.reconcile().await.unwrap_err();
@@ -2152,7 +2140,7 @@ async fn test_certificate_renewal_reading_more_listing_refused_holds_reads_until
             .is_some_and(|why| why.contains("continue the listing")),
         "{summary:?}"
     );
-    assert!(is_not_now(&wallet.payee_activity().await.unwrap_err()));
+    assert!(!wallet.payee_activity().await.unwrap().complete);
     crate::common::finish_listing(&mut wallet).await;
     assert_eq!(wallet.payee_activity().await.unwrap().len(), 1);
 }
@@ -2160,8 +2148,8 @@ async fn test_certificate_renewal_reading_more_listing_refused_holds_reads_until
 #[tokio::test]
 async fn test_certificate_restore_keeps_none_listed_under_until_a_listing() {
     // A restore keeps no certificate as listed under: its copy is empty until a listing
-    // runs, so a call that only reads is refused until then. The first read lists, and that
-    // listing keeps the certificate.
+    // runs, so no list is complete until then. The first read lists, and that listing keeps
+    // the certificate.
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let backup = wallet.backup().await.unwrap();
@@ -2181,8 +2169,7 @@ async fn test_certificate_restore_keeps_none_listed_under_until_a_listing() {
         .await
         .unwrap()
         .is_none());
-    let refused = restored.requests().await.unwrap_err();
-    assert!(is_not_now(&refused), "{refused:?}");
+    assert!(!restored.requests().await.unwrap().complete);
     restored.receive(None).await.unwrap();
     assert!(restored
         .app()
@@ -2221,11 +2208,10 @@ async fn joined_after_a_record_was_written(
     (wallet, request)
 }
 
-/// Before any listing: a call that only reads is refused rather than show the empty copy,
-/// and one that acts lists first, so it acts on the record another own app wrote.
+/// Before any listing: a list says that it isn't complete, a read of one request is refused, and
+/// a call that acts lists first, so it acts on the record another own app wrote.
 async fn reads_and_acts_on_what_was_written(wallet: &mut Paykit, request: &paykit_sdk::RequestRef) {
-    let refused = wallet.requests().await.unwrap_err();
-    assert!(is_not_now(&refused), "{refused:?}");
+    assert!(!wallet.requests().await.unwrap().complete);
     let refused = wallet.request(request).await.unwrap_err();
     assert!(is_not_now(&refused), "{refused:?}");
     wallet.reject_request(request, None).await.unwrap();
@@ -2238,7 +2224,7 @@ async fn reads_and_acts_on_what_was_written(wallet: &mut Paykit, request: &payki
 #[tokio::test]
 async fn test_certificate_join_reads_nothing_from_its_copy_before_a_listing() {
     // Another own app wrote the request record before the join. Until a listing, the new
-    // app's copy lacks it: a read is refused, and an action lists first and finds it.
+    // app's copy lacks it: its lists aren't complete, and an action lists first and finds it.
     let w = World::new();
     let (mut wallet, request) = joined_after_a_record_was_written(&w, store()).await;
     assert!(wallet
@@ -2673,8 +2659,7 @@ async fn test_certificate_wider_without_keys_finishes_a_dispatched_payment_once_
         in_flight_under_a_wider_certificate_without_keys(&w).await;
     let me = wallet.app_id();
     let wider = wallet.app().cert().clone();
-    let unlisted = wallet.payee_activity().await.unwrap_err();
-    assert!(is_not_now(&unlisted), "{unlisted:?}");
+    assert!(!wallet.payee_activity().await.unwrap().complete);
     w.rail.settle(&attempt_id, true);
     let before = w.router.log().len();
     let resumed = wallet.resume_payments().await.unwrap();
@@ -3845,8 +3830,7 @@ async fn test_certificate_restore_taking_allowance_without_its_key_lists_once_it
         .await
         .unwrap()
         .is_some());
-    let unlisted = restored.allowances().await.unwrap_err();
-    assert!(is_not_now(&unlisted), "{unlisted:?}");
+    assert!(!restored.allowances().await.unwrap().complete);
     store_bundle(&w, me, &wider);
     for _ in 0..3 {
         restored.receive(None).await.unwrap();

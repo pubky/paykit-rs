@@ -3,8 +3,9 @@
 //!
 //! The device keeps what the history files hold of those records ([`FiledCopy`]). The lists and
 //! views read it beside the records the app holds, so that they show a moved payment as before,
-//! also while the Homeserver doesn't answer. Nothing is paid, credited or written by it: that goes
-//! by the records and by a look-up ([`super::HistoryWork::before`]).
+//! also while the Homeserver doesn't answer. Where neither shows a payment, the copy the app keeps
+//! of it does ([`super::copies`]). Nothing is paid, credited or written by it: that goes by the
+//! records and by a look-up ([`super::HistoryWork::before`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -39,14 +40,17 @@ pub(crate) struct FiledRecords {
     pub(crate) side: Option<ActivitySide>,
     /// By their keys. `None` for one that can't be shown.
     records: BTreeMap<[u8; 32], Option<(Option<Label>, ActivityRecord)>>,
+    /// The keys of those the app keeps a copy of, and whether that is a receipt kept
+    /// ([`Paykit::copied`]).
+    pub(super) copied: BTreeMap<[u8; 32], bool>,
     /// The keys of those that nobody paid, by every file that lists them ([`Paykit::read_filed`]).
     pub(crate) unpaid: BTreeSet<[u8; 32]>,
 }
 
 impl FiledRecords {
-    /// The record at `key` as the app shows it: `held`, the one it holds, if that reads, together
-    /// with what the history files have of it.
-    pub(crate) fn shown(
+    /// The record at `key` by its history files: `held`, the one the app holds, if that reads,
+    /// together with what they have of it.
+    pub(super) fn shown(
         &mut self,
         key: &[u8; 32],
         held: Option<ActivityRecord>,
@@ -55,14 +59,17 @@ impl FiledRecords {
         both(held, filed.map(|(_, record)| record))
     }
 
-    /// Whether the history files show that the payment at `key` was made or stopped.
+    /// Whether the history files show that the payment at `key` was made or stopped, or a receipt
+    /// kept that it was credited.
     pub(crate) fn decides(&self, key: &[u8; 32]) -> bool {
-        self.records.get(key).is_some_and(Option::is_some) && !self.unpaid.contains(key)
+        self.copied.get(key) == Some(&true)
+            || self.records.get(key).is_some_and(Option::is_some) && !self.unpaid.contains(key)
     }
 
     /// Show nothing of the record at `key`, which the app shows by a proof it keeps.
     pub(crate) fn leave(&mut self, key: &[u8; 32]) {
         self.records.remove(key);
+        self.copied.remove(key);
     }
 
     /// Show none of `held` as unpaid by its files where the app read a delete of it, but for those
@@ -77,9 +84,9 @@ impl FiledRecords {
     }
 
     /// The records left, of which the app holds nothing itself.
-    pub(crate) fn rest(&mut self) -> impl Iterator<Item = ShownRecord> {
+    pub(super) fn rest(&mut self) -> Vec<ShownRecord> {
         let left = std::mem::take(&mut self.records);
-        left.into_iter().filter_map(|(key, filed)| {
+        let read = left.into_iter().filter_map(|(key, filed)| {
             let (label, record) = filed?;
             Some(ShownRecord {
                 key,
@@ -87,24 +94,28 @@ impl FiledRecords {
                 held: None,
                 record,
             })
-        })
+        });
+        read.collect()
+    }
+}
+
+/// [`joined`], where there are both.
+fn both(held: Option<ActivityRecord>, filed: Option<ActivityRecord>) -> Option<ActivityRecord> {
+    match (held, filed) {
+        (Some(held), Some(filed)) => Some(joined(held, filed)),
+        (held, filed) => held.or(filed),
     }
 }
 
 /// `held` and `filed`, the same record as the app holds it and as a history file has it, as one
 /// ("Joining"). A payment that moved is shown as its file has it, also where a request that was
 /// sent again opened a new record in its place. A receipt is shown with the proof it is for.
-fn both(held: Option<ActivityRecord>, filed: Option<ActivityRecord>) -> Option<ActivityRecord> {
-    let (mut shown, other) = match (held, filed) {
-        (Some(held), Some(filed)) => {
-            let newer = held.receipt.is_some() && filed.receipt.is_none();
-            if newer || !filed.shows_paid() {
-                (held, filed)
-            } else {
-                (filed, held)
-            }
-        }
-        (held, filed) => return held.or(filed),
+pub(super) fn joined(held: ActivityRecord, filed: ActivityRecord) -> ActivityRecord {
+    let newer = held.receipt.is_some() && filed.receipt.is_none();
+    let (mut shown, other) = if newer || !filed.shows_paid() {
+        (held, filed)
+    } else {
+        (filed, held)
     };
     let manual_only = shown.manual_only;
     join(&mut shown, &other);
@@ -112,18 +123,21 @@ fn both(held: Option<ActivityRecord>, filed: Option<ActivityRecord>) -> Option<A
     if shown.shows_paid() {
         shown.manual_only = manual_only;
     }
-    Some(shown)
+    shown
 }
 
 impl Paykit {
-    /// What the device keeps of the moved records of `side`.
+    /// What the device keeps of the moved records of `side`, and which records the app keeps a copy
+    /// of.
     ///
     /// # Errors
     ///
     /// A store failure.
     pub(crate) async fn filed_records(&self, side: ActivitySide) -> Result<FiledRecords> {
         let copies = self.app.filed_records(side.collection().name()).await?;
-        self.read_filed(copies, side).await
+        let mut filed = self.read_filed(copies, side).await?;
+        filed.copied = self.copied(side).await?;
+        Ok(filed)
     }
 
     /// The moved records of `side` as each history file on the device has them: a record comes once
@@ -194,6 +208,7 @@ impl Paykit {
         Ok(FiledRecords {
             side: Some(side),
             records,
+            copied: BTreeMap::new(),
             unpaid,
         })
     }
@@ -225,6 +240,7 @@ impl Paykit {
             .iter()
             .filter(|held| held.content != RecordContent::Deleted);
         let mut here: BTreeSet<_> = held.map(|held| held.key).collect();
+        here.extend(filed.copied.keys());
         let mut unshown = 0_usize;
         for (key, filed) in &filed.records {
             if filed.is_none() && !here.contains(key) {
@@ -320,7 +336,7 @@ impl Paykit {
     }
 
     /// The record at `target` as the app shows it, `held` what it holds there, and whether it is of
-    /// a request that nobody paid, by its history files.
+    /// a request that nobody paid, by its history files. For display alone, as a copy can show it.
     ///
     /// # Errors
     ///
@@ -335,7 +351,9 @@ impl Paykit {
         let copies = self.app.filed_record(side.collection().name(), &key);
         let mut filed = self.read_filed(copies.await?, side).await?;
         let held = held.and_then(|held| self.bind_shown(held, side, target.label().as_ref()));
+        let is_held = held.is_some();
         let shown = filed.shown(&key, held);
+        let shown = self.beside_copy(side, &key, is_held, shown).await?;
         Ok(shown.map(|record| (record, filed.unpaid.contains(&key))))
     }
 }
@@ -385,6 +403,15 @@ mod tests {
             };
             Some(attempt.to_bytes()[0])
         })
+    }
+
+    #[test]
+    fn test_history_filed_kept_receipt_decides_and_a_copy_doesnt() {
+        // A proof that came again isn't shown in the place of a payment credited already.
+        let mut filed = FiledRecords::default();
+        filed.copied.extend([([1; 32], true), ([2; 32], false)]);
+        assert!(filed.decides(&[1; 32]));
+        assert!(!filed.decides(&[2; 32]) && !filed.decides(&[3; 32]));
     }
 
     #[test]

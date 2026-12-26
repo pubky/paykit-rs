@@ -51,6 +51,25 @@ pub struct Receipt {
     /// Optional seller metadata encoded as a JSON object.
     pub metadata_json: Option<Vec<u8>>,
 }
+/// The payees' receipts the payer's records hold, and how many of those records the wallet leaves
+/// out, from one read (Paykit spec 6).
+#[derive(uniffi::Record)]
+pub struct ReceiptList {
+    /// The receipts asked for, one for each payment that has one.
+    pub entries: Vec<Receipt>,
+    /// How many payer records the wallet holds and can't open or bind (Paykit wire 5.3), whatever
+    /// was asked for: `requests` gives the same count.
+    pub left_out: u64,
+    /// How many payments whose records moved to the user's Homeserver this device hasn't loaded
+    /// from there yet, whatever was asked for: `requests` gives the same count.
+    pub not_loaded: u64,
+    /// Whether the wallet has listed the identity's records. While `false`, as right after a
+    /// restore, once its approval reads more than before, or after a feed item that it missed,
+    /// the entries are what the device has and others may be missing. The `receive` that finishes
+    /// the listing ends it, and no event says so: read the list again after each. A paused wallet
+    /// lists nothing more, so there it stays as it is.
+    pub complete: bool,
+}
 /// A named Billing Period, `{ "starts_at", "ends_at" }`, as a message carries it, before it
 /// is checked against a recurrence (Paykit wire 4.4).
 #[derive(Clone, uniffi::Record)]
@@ -418,13 +437,12 @@ impl NativeWallet {
     /// Read every signed receipt the identity's payment records hold, for a payment made
     /// without a request too, whose receipt has no `request_hash`. The identity's own apps
     /// share the records: a receipt stays readable after `payments` has forgotten its payment,
-    /// and in another of the identity's wallets that may read them (Paykit spec 6). Refused as
-    /// `RetryLater` with `records_not_listed` until the records are listed after a restore.
-    pub async fn receipts(&self) -> Result<Vec<Receipt>, WalletError> {
+    /// and in another of the identity's wallets that may read them (Paykit spec 6).
+    pub async fn receipts(&self) -> Result<ReceiptList, WalletError> {
         self.receipts_of(paykit_sdk::ReceiptsOf::All).await
     }
     /// Read the seller's signed receipts for the original one-time request.
-    pub async fn request_receipts(&self, id: RequestId) -> Result<Vec<Receipt>, WalletError> {
+    pub async fn request_receipts(&self, id: RequestId) -> Result<ReceiptList, WalletError> {
         let request = id.try_into()?;
         self.receipts_of(paykit_sdk::ReceiptsOf::Request(request))
             .await
@@ -432,14 +450,19 @@ impl NativeWallet {
 }
 
 impl NativeWallet {
-    async fn receipts_of(&self, of: paykit_sdk::ReceiptsOf) -> Result<Vec<Receipt>, WalletError> {
+    async fn receipts_of(&self, of: paykit_sdk::ReceiptsOf) -> Result<ReceiptList, WalletError> {
         self.read_wallet(move |app| {
             Box::pin(async move {
-                app.receipts(of)
-                    .await?
-                    .into_iter()
-                    .map(TryInto::try_into)
-                    .collect()
+                let receipts = app.receipts(of).await?;
+                Ok(ReceiptList {
+                    left_out: crate::payee::count(receipts.left_out),
+                    not_loaded: crate::payee::count(receipts.not_loaded),
+                    complete: receipts.complete,
+                    entries: receipts
+                        .into_iter()
+                        .map(TryInto::try_into)
+                        .collect::<Result<_, WalletError>>()?,
+                })
             })
         })
         .await

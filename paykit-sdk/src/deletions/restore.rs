@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use super::lookup::{index_restored, index_shared, recorded, ReceiptsOf};
 use super::{KeptRequest, ReceiptEvidence, RequestEvidence, RetainedEntry};
 use crate::error::{PaykitError, Result};
+use crate::history::{CopiedRecord, RestoredCopies};
 use crate::short_list::ShortList;
 use crate::state::{self, key, Tx};
 use paykit_lib::collections::Collection;
@@ -27,6 +28,8 @@ pub(crate) struct RestoredReceipts {
     /// The rows of the settlements that find those ([`index_shared`]), of the previous installation
     /// and of the backup.
     finds_shared: Vec<ReceiptsOf>,
+    /// The copies that the lists show payments by, of both sides.
+    copies: RestoredCopies,
 }
 
 impl RestoredReceipts {
@@ -49,6 +52,10 @@ impl RestoredReceipts {
             state::StateKey::ShortListed(ShortList::SharedReceipts, receipt) => {
                 state::restored::<bool>(key, value, binder)?;
                 self.shared.insert(*receipt);
+            }
+            state::StateKey::RecordCopy { record, .. } => {
+                let copy = state::restored::<CopiedRecord>(key, value, binder)?;
+                self.copies.take(*record, copy);
             }
             state::StateKey::ReceiptsOfSettlement(_) => {
                 let row = state::restored(key, value, binder)?;
@@ -148,6 +155,8 @@ impl RestoredReceipts {
         for (key, row) in &self.found_by {
             tx.put(key, row)?;
         }
+        let receipted = self.receipts.values().map(|(kept, _)| kept.record);
+        self.copies.write(&receipted.collect(), &mut tx)?;
         Ok(tx.into_writes())
     }
 }

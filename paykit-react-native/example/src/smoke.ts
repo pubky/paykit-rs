@@ -175,11 +175,12 @@ async function stepCheckout(): Promise<string> {
   await wallet.flush();
   const receipt = await fixture.confirmPayment(sent);
   await finishReceive(wallet);
-  const receipts = await wallet.requestReceipts(sent);
+  const { entries, complete } = await wallet.requestReceipts(sent);
   check(
-    receipts.length === 1 &&
-      receipts[0]!.messageId === receipt &&
-      receipts[0]!.attemptId === attemptId,
+    complete &&
+      entries.length === 1 &&
+      entries[0]!.messageId === receipt &&
+      entries[0]!.attemptId === attemptId,
     'the receipt does not match the payment'
   );
   check(method.calls === 1, `the method was paid ${method.calls} times`);

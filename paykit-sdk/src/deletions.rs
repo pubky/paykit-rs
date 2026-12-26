@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::activity::ActivityTarget;
 use crate::error::{PaykitError, Refusal, Result};
+use crate::history::{shown_part, signed_copy, with_older};
 use crate::paykit::Paykit;
 use crate::receipts::{receipt_binding, ReceiptBinding};
 use crate::receive::Fail;
@@ -25,7 +26,8 @@ use crate::waiting::says_nothing;
 
 /// A signed receipt and what it was credited for, at the key its record had: the signed
 /// messages and the settlement the record names give it, whatever the payment method can
-/// answer (Paykit wire 5.3, Settlement credited), and the settlement the method named. The
+/// answer (Paykit wire 5.3, Settlement credited), and the settlement the method named. `value`
+/// also keeps what else the lists show of the record, as a copy does ([`crate::history`]). The
 /// request a Billing Period's receipt is checked against is kept once for all of them
 /// ([`RequestEvidence`]).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,25 +56,34 @@ impl ReceiptEvidence {
         activity: &ActivityRecord,
         label: Option<&Label>,
     ) -> Result<Option<Self>> {
-        let (Some(_), Some(receipt)) = (&activity.proof, &activity.receipt) else {
+        let Some(receipt) = activity
+            .receipt
+            .as_ref()
+            .filter(|_| keeps_receipt(activity))
+        else {
             return Ok(None);
         };
-        if receipt_binding(activity, None) == ReceiptBinding::Invalid {
-            return Ok(None);
-        }
         Ok(Some(Self {
             record,
             hash: receipt.hash(),
-            value: Self::signed_roles(activity)?,
+            value: shown_part(activity)?,
             label: label.map(|l| l.as_str().to_owned()),
             named: None,
         }))
     }
 
+    /// This receipt, kept with `copy` of its record, with what the lists show beside the credit in
+    /// `activity`, the record as it is now, such as an acceptance that came later.
+    fn beside(mut self, copy: &ActivityRecord, activity: &ActivityRecord) -> Result<Self> {
+        if Self::signed_roles(copy)? == Self::signed_roles(activity)? {
+            self.value = shown_part(&with_older(activity.clone(), copy.clone()))?;
+        }
+        Ok(self)
+    }
+
+    /// The signed messages that identify the credit in `activity`, and the settlement the record
+    /// names. The rest of what is kept is for the lists alone.
     fn signed_roles(activity: &ActivityRecord) -> Result<Vec<u8>> {
-        // Retain only the signed messages that identify this credit, and the settlement the
-        // record names. Other activity, including a later stop or permission, belongs to the
-        // selected shared record.
         let mut signed = ActivityRecord::new(ActivitySide::Payee, activity.counterparty);
         signed.request.clone_from(&activity.request);
         signed.proof.clone_from(&activity.proof);
@@ -96,16 +107,17 @@ impl ReceiptEvidence {
         Ok(self.label.as_deref().map(Label::parse).transpose()?)
     }
 
-    /// Check in full the evidence kept at `key`, and give its signed roles as the check read
-    /// them.
+    /// Check in full the evidence kept at `key`, and give the record it keeps as the check read
+    /// it.
     pub(crate) fn checked(&self, key: &str, binder: &state::Binder<'_>) -> Result<ActivityRecord> {
         if key != self.key() {
             return Err(PaykitError::corrupt());
         }
-        let activity = signed_copy(&self.value, self.label.as_deref(), &self.record, binder)?;
+        let (side, label) = (ActivitySide::Payee, self.label()?);
+        let activity = signed_copy(&self.value, side, label.as_ref(), &self.record, binder)?;
         if activity.proof.is_none()
             || activity.receipt.as_ref().map(|r| r.hash()) != Some(self.hash)
-            || self.value != Self::signed_roles(&activity)?
+            || self.value != shown_part(&activity)?
         {
             return Err(PaykitError::corrupt());
         }
@@ -153,7 +165,9 @@ impl RequestEvidence {
         record: &[u8; 32],
         binder: &state::Binder<'_>,
     ) -> Result<ActivityRecord> {
-        let activity = signed_copy(&self.value, self.label.as_deref(), record, binder)?;
+        let label = self.label.as_deref().map(Label::parse).transpose()?;
+        let side = ActivitySide::Payee;
+        let activity = signed_copy(&self.value, side, label.as_ref(), record, binder)?;
         if self.value != Self::signed_request(&activity)? {
             return Err(PaykitError::corrupt());
         }
@@ -161,23 +175,12 @@ impl RequestEvidence {
     }
 }
 
-/// The payee's record whose signed messages `value` keeps, read and checked in full, at the
-/// key `record` it had.
-fn signed_copy(
-    value: &[u8],
-    label: Option<&str>,
-    record: &[u8; 32],
-    binder: &state::Binder<'_>,
-) -> Result<ActivityRecord> {
-    let label = label.map(Label::parse).transpose()?;
-    let activity = binder.payee_activity(value)?;
-    activity.check_label(label.as_ref())?;
-    let natural_key = activity.natural_key(binder.identity())?;
-    let target = ActivityTarget::payee(natural_key, label.as_ref());
-    if binder.record_key(&target.record_target())? != *record {
-        return Err(PaykitError::corrupt());
-    }
-    Ok(activity)
+/// Whether `activity` is a payee's record whose receipt the app keeps, as it may be a credit.
+pub(crate) fn keeps_receipt(activity: &ActivityRecord) -> bool {
+    activity.side == ActivitySide::Payee
+        && activity.proof.is_some()
+        && activity.receipt.is_some()
+        && receipt_binding(activity, None) != ReceiptBinding::Invalid
 }
 
 /// What the verified receipts a payee app retained say of an occurrence's credit
@@ -239,7 +242,7 @@ impl RetainedScan {
 /// ([`Paykit::retained_status`]).
 pub(crate) struct RetainedEntry {
     pub(crate) evidence: ReceiptEvidence,
-    /// Its signed roles, as its check read them.
+    /// The record it keeps, as its check read it.
     pub(crate) activity: ActivityRecord,
 }
 
@@ -247,6 +250,11 @@ impl RetainedEntry {
     /// The record the receipt was credited in.
     pub(crate) fn record(&self) -> [u8; 32] {
         self.evidence.record
+    }
+
+    /// The label its record is under.
+    pub(crate) fn label(&self) -> Result<Option<Label>> {
+        self.evidence.label()
     }
 }
 
@@ -320,7 +328,11 @@ pub(crate) fn observe_receipt(
     let storage_key = evidence.key();
     let kept = state::cx_get::<RetainedEntry>(cx, &storage_key).map_err(corrupt)?;
     let (mut evidence, copy) = match &kept {
-        Some(kept) => (kept.evidence.clone(), &kept.activity),
+        Some(kept) => {
+            let evidence = kept.evidence.clone().beside(&kept.activity, activity);
+            let evidence = evidence.map_err(crate::protocol::view_failure)?;
+            (evidence, &kept.activity)
+        }
         None => (evidence, activity),
     };
     let found = lookup::index_in_step(cx, &mut evidence, copy, activity, answer);
