@@ -1569,15 +1569,18 @@ impl Paykit {
                         } else {
                             creates
                         };
-                        self.place_note(
-                            &target,
-                            role,
-                            creates,
-                            stored.clone(),
-                            order,
-                            Tx::default(),
-                        )
-                        .await?
+                        let mut tx = Tx::default();
+                        if self.count_later_reply(&stored, &mut tx).await? {
+                            // The note is done with in the same commit, so a write that is
+                            // answered late, or a crash after it, doesn't count it again.
+                            let placed = StoredNote {
+                                placed: true,
+                                ..note.clone()
+                            };
+                            tx.put(&note_key, &placed)?;
+                        }
+                        self.place_note(&target, role, creates, stored.clone(), order, tx)
+                            .await?
                     }
                     Some(Place::AwaitsRequest(side)) => {
                         if self.side_unlisted(side).await? {
@@ -2608,7 +2611,8 @@ impl Paykit {
                     self.local_commit(locals).await?;
                     return Ok(Placed::Done);
                 }
-                crate::receive::PeriodReceipt::Matched => {}
+                crate::receive::PeriodReceipt::Matched
+                | crate::receive::PeriodReceipt::AnotherProof => {}
             }
             terms = Some(parent);
             record
@@ -2641,7 +2645,8 @@ impl Paykit {
             |request, start| self.obligation(&sender, request, start),
             |attempt| self.payment_obligation(attempt),
         );
-        // The record holds the proof of another attempt, as where the request was paid twice:
+        // The record holds the proof of another attempt, as where the request, or one of its
+        // Billing Periods, was paid twice:
         // this app checks the receipt against the proof it sent of its own attempt. The record
         // keeps the one proof, and only reflects the receipt (Paykit spec 6, "One message per
         // role"; 7.3).
@@ -2649,9 +2654,11 @@ impl Paykit {
             && self
                 .confirms_sent_proof(&attempt_id, &obligation, &stored)
                 .await?;
-        if found.waits_for_proof && !of_sent_proof {
-            // The own app whose attempt it names checked it, and the record reflects it.
-            if record.reflects(&stored.message().msg_id) {
+        if (found.waits_for_proof || found.beside_another_proof) && !of_sent_proof {
+            // The own app whose attempt it names checked it, and the record reflects it. Only
+            // beside a proof: with none, no own app has, and the payee, who picks the
+            // receipt's `msg_id`, may have taken that of another message there.
+            if found.beside_another_proof && record.reflects(&stored.message().msg_id) {
                 self.local_commit(tx).await?;
                 return Ok(Placed::Done);
             }
@@ -2751,8 +2758,10 @@ impl Paykit {
     }
 
     /// Whether `receipt` confirms the proof this app sent of its own `attempt` at
-    /// `obligation`, which the client keeps to send again (Paykit spec 7.3, 9). An attempt of
-    /// this app at another obligation is another payment's, which the receipt doesn't confirm.
+    /// `obligation`, which the client keeps to send again (Paykit spec 7.3, 9). One still
+    /// queued counts too: the payee's inbox may have taken it, with its answer lost. An attempt
+    /// of this app at another obligation is another payment's, which the receipt doesn't
+    /// confirm.
     async fn confirms_sent_proof(
         &self,
         attempt: &paykit_lib::AttemptId,
@@ -2767,10 +2776,19 @@ impl Paykit {
         else {
             return Ok(false);
         };
-        let sent = self.app.sent_to(&receipt.sender(), 0, u64::MAX).await?;
-        Ok(sent
+        let payee = receipt.sender();
+        let sent = self.app.sent_to(&payee, 0, u64::MAX).await?;
+        if sent
             .iter()
-            .any(|sent| sent.msg_id == *proof && sent.plaintext.hash() == *named))
+            .any(|sent| sent.msg_id == *proof && sent.plaintext.hash() == *named)
+        {
+            return Ok(true);
+        }
+        let queued = self.app.queued_messages(crate::protocol::BACKUP_NAME);
+        Ok(queued
+            .await?
+            .iter()
+            .any(|queued| queued.to == payee && queued.msg_id == *proof && queued.hash == *named))
     }
 
     /// Write `stored` into its record at `target`, in its role or, when `reflect_only`, by
