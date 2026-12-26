@@ -221,6 +221,8 @@ async fn test_history_receipts_a_backup_left_out_come_back_from_the_files() {
             let now = all(&phone, &[]).await;
             let shown: Vec<_> = now.payee_activity.iter().map(|one| one.record).collect();
             assert_eq!(shown, [own.0]);
+            let counts = (now.payee_activity.left_out, now.payee_activity.not_loaded);
+            assert_eq!(counts, (0, 0), "nothing here names the label yet");
             follow_loss(&mut server).await;
             read(&mut phone).await;
             idle(&w, &mut phone).await;
