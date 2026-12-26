@@ -2291,8 +2291,9 @@ impl Paykit {
     /// [`Refusal::SettlementBucketFull`], unless the user confirmed an unmarked credit, when
     /// the Dispatch refuses the write of the settlement's bucket without keeping the batch, as
     /// for its size (`too_large`, Paykit wire 5.7);
-    /// [`PaykitError::SettlementNoticeUnavailable`] when a new bucket gets no record slot, the
-    /// batch stays kept, and its warning can't be saved; [`PaykitError::Conflict`] when the record keeps changing under the write;
+    /// [`PaykitError::SettlementNoticeUnavailable`] when a new bucket gets no record slot, so
+    /// nothing is credited, and its warning can't be saved; [`PaykitError::Conflict`] when the
+    /// record keeps changing under the write;
     /// [`Refusal::NotNow`] with [`crate::NotNowReason::CallAgain`] when the receipt's
     /// message ID was already used in the record.
     pub async fn confirm_payment(&mut self, record: &[u8; 32]) -> Result<Option<String>> {
