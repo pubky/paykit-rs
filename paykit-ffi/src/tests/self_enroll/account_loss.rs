@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::{
-    fixed, tests::reconcile, AccountLoss, AccountLossReason, PaymentDecision, PaymentOptions,
-    PaymentOutcome, PaymentRefusal, ReconciliationFinish, RefusalKind, RequestId,
+    fixed, tests::reconcile, AccountLoss, AccountLossReason, AccountStart, PaymentDecision,
+    PaymentOptions, PaymentOutcome, PaymentRefusal, ReconciliationFinish, RefusalKind, RequestId,
 };
 use paykit_lib::{
     Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
@@ -208,6 +208,31 @@ impl Installation<'_> {
     /// device where nothing tells the loss.
     async fn sign_again(&self) -> Result<LocalSigner, WalletError> {
         self.start(None, ORIGIN, None).await
+    }
+
+    /// What the user confirms before setting the account up again.
+    async fn survey(&self, saved: Option<&[u8]>) -> Result<AccountStart, WalletError> {
+        let secret = self.id.key().secret_bytes().into();
+        let saved = saved.map(<[u8]>::to_vec);
+        self.host
+            .survey_account_start(secret, saved, ORIGIN.into())
+            .await
+    }
+
+    /// The signer stops here and the call without a loss changes nothing. The user is shown what
+    /// a new start does, no app of which has to connect again, and confirms it.
+    async fn set_up_again(&self, saved: Option<&[u8]>) -> TestResult<LocalSigner> {
+        let (world, id) = (self.world, self.id);
+        let held = at_dispatch(world, id).await?;
+        let files = published(world, id).await?;
+        let stopped = self.start(saved, ORIGIN, None).await;
+        assert_eq!(code(&stopped).as_deref(), Some("stopped"), "{stopped:?}");
+        let shown = self.survey(saved).await?;
+        assert_eq!(shown.cut_off, Vec::<Vec<u8>>::new());
+        assert_eq!(shown.loss.generation, held.generation());
+        assert_eq!(at_dispatch(world, id).await?.hash(), held.hash());
+        assert!(published(world, id).await? == files);
+        Ok(self.start(saved, ORIGIN, Some(shown.loss)).await?)
     }
 
     async fn start(
@@ -642,9 +667,8 @@ async fn stopped_part_way(world: &World) -> TestResult {
                 "enrolled" => world.lose_answer("POST", "/enroll"),
                 "deliver" => world.unreachable("PUT", "/identity"),
                 "delivered" => world.lose_answer("PUT", "/identity"),
-                // The signer's backup, which this device writes before the delivery; a new
-                // phone writes both files after it, the backup first.
-                _ => world.files().fail_writes(1 + u32::from(new_phone), false),
+                // The signer's backup and `identity.json`, both written after the delivery.
+                _ => world.files().fail_writes(2, false),
             }
             let stopped = here.start_again(&saved, lost).await;
             assert!(
@@ -695,8 +719,9 @@ async fn past_a_start_that_cannot_end(world: &World) -> TestResult {
         }
         let (refusals, lost, given) = match case {
             "blip" => (1, FIRST, 2),
-            "changed" | "new phone" => (2, FIRST, 3),
-            "outage" => (0, FIRST, 2),
+            "changed" => (2, FIRST, 3),
+            // Nothing shows a start that wasn't delivered to a new phone, which makes its own.
+            "outage" | "new phone" => (0, FIRST, 2),
             _ => (0, 2, 3),
         };
         for _ in 0..refusals {
@@ -762,13 +787,13 @@ fn test_start_account_again_past_a_changed_service_key() {
 }
 
 /// The Dispatch changed its key, and the account it can't serve still answers under the earlier
-/// one. A start that stopped at its delivery had written the signer's backup before, which names
-/// the new key. Called again with no loss, it finds the notice under the key that only
-/// `identity.json` still names, and goes on with the delivery.
-async fn past_a_backup_naming_a_changed_key(world: &World) -> TestResult {
-    let [id] = identities(world, ["backed up"]).await?;
+/// one. A start stopped at its delivery, so the Homeserver's files name the earlier key still.
+/// Called again with no loss, it finds the notice under that key, and goes on with the delivery.
+async fn finds_a_notice_under_the_earlier_key(world: &World) -> TestResult {
+    let [id] = identities(world, ["stopped"]).await?;
     let (mut own, wallet, saved) = joined(world, &id).await?;
     wallet.shutdown().await?;
+    let files = published(world, &id).await?;
     Box::pin(world.restore_behind_mark(ORIGIN, &id)).await?;
     Box::pin(world.retire(ORIGIN, &id, FIRST)).await?;
     let deliveries = Arc::new(AtomicU32::new(0));
@@ -785,13 +810,7 @@ async fn past_a_backup_naming_a_changed_key(world: &World) -> TestResult {
     let stopped = own.start(Some(&saved), ORIGIN, None).await;
     assert!(stopped.is_err() && world.faults_left() == 0, "{stopped:?}");
     assert_eq!(deliveries.load(Ordering::SeqCst), 1);
-    let [shown, backup] = published(world, &id).await?;
-    let shown: SignedDoc = serde_json::from_slice(&shown.ok_or("no identity.json")?)?;
-    let shown = IdentityDoc::verify(&shown, &id.public())?;
-    assert_eq!(shown.inbox().service_key, its_key().public());
-    let backup: SignerBackup = serde_json::from_slice(&backup.ok_or("no signer backup")?)?;
-    let named = backup.open(id.key())?.identity_doc().inbox().service_key;
-    assert_eq!(named, new_key().public());
+    assert!(published(world, &id).await? == files);
 
     // The Dispatch behind has the earlier key only, so it takes no version naming another.
     let again = own.start(Some(&saved), ORIGIN, None).await;
@@ -801,9 +820,9 @@ async fn past_a_backup_naming_a_changed_key(world: &World) -> TestResult {
 }
 
 #[test]
-fn test_start_account_again_past_a_backup_naming_a_changed_key() {
-    run(Backend::Scripted, past_a_backup_naming_a_changed_key);
-    run(Backend::Service, past_a_backup_naming_a_changed_key);
+fn test_start_account_again_finds_a_notice_under_the_earlier_key() {
+    run(Backend::Scripted, finds_a_notice_under_the_earlier_key);
+    run(Backend::Service, finds_a_notice_under_the_earlier_key);
 }
 
 /// A notice for the generation before the one the Dispatch took last comes from before that
@@ -940,21 +959,31 @@ fn test_start_account_again_leaves_a_first_set_up_to_finish() {
     run(Backend::Service, leaves_a_first_set_up_to_finish);
 }
 
-/// A new phone with no loss given finds in the signer's backup the start another phone began,
-/// for which the operator may still bring the data back. It goes on with that start, and makes
-/// no other one, whether an answer to it doesn't count, the Dispatch refuses it for good or
-/// lost the account again. None of these keeps a later call, with that start in this device's
-/// records, from going on: it makes another one where the first can't be finished.
+/// The Dispatch lost an account that its operator may still bring back. With no loss given, a new
+/// phone starts nothing and names no loss either, though another phone began a start: nothing on
+/// the Homeserver shows one that wasn't delivered. The phone that began it goes on, and makes
+/// another one where an answer to it doesn't count, or where the Dispatch refuses it for good or
+/// lost the account again.
 async fn no_other_start_without_a_loss(world: &World) -> TestResult {
     let names = ["unsigned", "refused", "lost again"];
     for (case, id) in names.into_iter().zip(identities(world, names).await?) {
-        let (own, wallet, saved) = joined(world, &id).await?;
+        let (mut own, wallet, saved) = joined(world, &id).await?;
         wallet.shutdown().await?;
         lose(world, &id, false).await?;
         world.unreachable("PUT", "/identity");
         assert!(own.start_again(&saved, FIRST).await.is_err(), "{case}");
         assert_eq!(world.faults_left(), 0, "{case}");
-        let mut phone = Installation::new(world, &id)?;
+        let enrollments = world.enrollments_sent();
+        let phone = Installation::new(world, &id)?;
+        let waits = [
+            phone.sign_again().await.err(),
+            phone.survey(None).await.err(),
+        ];
+        for waits in waits {
+            let again = matches!(waits, Some(WalletError::RetryLater { .. }));
+            assert!(again, "{case}: {waits:?}");
+        }
+        assert_eq!(world.enrollments_sent(), enrollments, "{case}");
         match case {
             "unsigned" => {
                 world.refuse("PUT", "/identity", 404, "refused");
@@ -962,7 +991,7 @@ async fn no_other_start_without_a_loss(world: &World) -> TestResult {
             }
             "refused" => {
                 let refused = AtomicBool::new(false);
-                phone.through(|inner| Answers {
+                own.through(|inner| Answers {
                     inner,
                     key: its_key(),
                     says: move |request: &Request| {
@@ -974,18 +1003,10 @@ async fn no_other_start_without_a_loss(world: &World) -> TestResult {
             }
             _ => lose(world, &id, false).await?,
         }
-        let enrollments = world.enrollments_sent();
-        let stopped = phone.sign_again().await;
-        let told = ["dispatch_unavailable", "dispatch_recovery_required"];
-        let told = told[usize::from(case == "lost again")];
-        assert_eq!(code(&stopped).as_deref(), Some(told), "{case}");
-        assert_eq!(world.faults_left(), 0, "{case}");
-        assert_eq!(world.enrollments_sent(), enrollments, "{case}");
-        let first = phone.sign_again().await;
+        let first = own.start(Some(&saved), ORIGIN, None).await;
         let first = first.map_err(|error| format!("{case}: {error:?}"))?;
-        let given = at_dispatch(world, &id).await?.generation();
-        assert_eq!(given > 2, case != "unsigned", "{case}");
-        started(world, &id, given, &first.signer_id).await?;
+        assert_eq!(world.faults_left(), 0, "{case}");
+        started(world, &id, 3, &first.signer_id).await?;
     }
     Ok(())
 }
@@ -1067,8 +1088,8 @@ fn test_start_account_again_keeps_a_start_that_may_come_back() {
 
 /// The Dispatch refused the start this device's records hold, for good, and took a later one,
 /// from another phone or from this device before older records were put back. No other start is
-/// made over that one, with a loss from before it or with none: the call signs here for the
-/// account it gave, and while the Dispatch is out it says to try again.
+/// made over that one, with a loss from before it or with none: the call says that it stopped,
+/// and while the Dispatch is out that it is to be made again. The account set up again signs here.
 async fn never_over_a_later_start(world: &World) -> TestResult {
     let names = ["asked", "told", "records put back", "out", "out, told"];
     for (case, id) in names.into_iter().zip(identities(world, names).await?) {
@@ -1112,15 +1133,18 @@ async fn never_over_a_later_start(world: &World) -> TestResult {
                 assert!(again, "{case}: {waits:?}");
             }
             Box::pin(world.set_account_missing(ORIGIN, &id, false)).await?;
-            assert_eq!(at_dispatch(world, &id).await?.hash(), held.hash(), "{case}");
-            assert!(published(world, &id).await? == files, "{case}");
         }
-        let first = older.start(kept.as_deref(), ORIGIN, told()).await;
+        assert_eq!(at_dispatch(world, &id).await?.hash(), held.hash(), "{case}");
+        assert!(published(world, &id).await? == files, "{case}");
+        let stopped = older.start(kept.as_deref(), ORIGIN, told()).await;
+        assert_eq!(
+            code(&stopped).as_deref(),
+            Some("stopped"),
+            "{case}: {stopped:?}"
+        );
+        let first = older.set_up_again(kept.as_deref()).await;
         let first = first.map_err(|error| format!("{case}: {error:?}"))?;
-        assert_eq!(first.cut_off, Vec::<Vec<u8>>::new(), "{case}");
-        let signed = at_dispatch(world, &id).await?;
-        assert_eq!(signed.generation(), held.generation(), "{case}");
-        started(world, &id, held.generation(), &first.signer_id).await?;
+        started(world, &id, held.generation() + 1, &first.signer_id).await?;
     }
     Ok(())
 }
@@ -1231,13 +1255,6 @@ async fn an_account_that_came_back(world: &World) -> TestResult {
         let host = std::mem::replace(&mut own.host, Arc::new(there));
         let stopped = own.start_again(&saved, FIRST).await;
         assert!(stopped.is_err(), "{case}: {stopped:?}");
-        let backup = world
-            .files()
-            .file(id.public(), SIGNER_BACKUP_PATH)
-            .ok_or("no backup")?;
-        let backup: SignerBackup = serde_json::from_slice(&backup)?;
-        let begun = backup.open(id.key())?.identity_doc().generation();
-        assert_eq!(begun, 2, "{case}");
         own.host = host;
         if case != "new phone" {
             world.refuse("PUT", "/identity", 404, "refused");
@@ -1335,8 +1352,8 @@ fn test_start_account_again_past_an_alarm_the_signer_holds() {
 }
 
 /// The Dispatch serves the account, no loss is given, and the signer holds an alarm about what
-/// the Homeserver shows. No call the wallet makes by itself ends it. The user's tap does, with the
-/// ID the wallet saved or with none: the same account goes on, and so do the calls it held back.
+/// the Homeserver shows. No call the wallet makes by itself ends it. The account set up again
+/// does, with the ID the wallet saved or with none, and the calls it held back go on.
 async fn ends_an_alarm_where_nothing_is_lost(world: &World) -> TestResult {
     let names = ["saved", "none saved"];
     for (case, id) in names.into_iter().zip(identities(world, names).await?) {
@@ -1355,10 +1372,10 @@ async fn ends_an_alarm_where_nothing_is_lost(world: &World) -> TestResult {
             assert_eq!(at_dispatch(world, &id).await?.hash(), held.hash());
         }
         let saved = (case == "saved").then_some(saved);
-        let first = own.start(saved.as_deref(), ORIGIN, None).await;
+        let first = own.set_up_again(saved.as_deref()).await;
         let first = first.map_err(|error| format!("{case}: {error:?}"))?;
         assert_eq!(first.cut_off, Vec::<Vec<u8>>::new(), "{case}");
-        started(world, &id, FIRST, &first.signer_id).await?;
+        started(world, &id, 2, &first.signer_id).await?;
         own.approve(&app).await?;
     }
     Ok(())
@@ -1371,9 +1388,9 @@ fn test_start_account_again_ends_an_alarm_where_nothing_is_lost() {
 }
 
 /// The signer holds an alarm on records that are no longer the newest: another phone took over and
-/// is gone, or this is a copy that was put back of the device that signed on. The user's tap
-/// goes past the alarm, and the same call signs here. With the ID the wallet saved it leaves the
-/// role with the phone or copy that signs now.
+/// is gone, or this is a copy that was put back of the device that signed on. The account set up
+/// again here ends the alarm. With the ID the wallet saved, a phone that signs now keeps the
+/// role. A copy put back is the installation of that ID itself, and signs here under a new one.
 async fn past_an_alarm_on_records_left_behind<const N: usize>(
     world: &World,
     names: [&str; N],
@@ -1391,7 +1408,7 @@ async fn past_an_alarm_on_records_left_behind<const N: usize>(
         if case.starts_with("taken over") {
             Installation::new(world, &id)?.take_over().await?;
         } else {
-            own.start(Some(&saved), ORIGIN, None).await?;
+            own.set_up_again(Some(&saved)).await?;
             own.with_signer(async |signer| Ok(signer.set_record_max_age(Some(86_400)).await?))
                 .await?;
         }
@@ -1400,15 +1417,18 @@ async fn past_an_alarm_on_records_left_behind<const N: usize>(
         assert_eq!(code(&stopped).as_deref(), Some("stopped"), "{case}");
 
         let saved = case.ends_with("saved").then_some(saved);
-        let first = here.start(saved.as_deref(), ORIGIN, None).await;
-        if saved.is_some() {
+        if case == "taken over, saved" {
+            let first = here.start(saved.as_deref(), ORIGIN, None).await;
             assert!(matches!(first, Err(WalletError::NotSigner)), "{first:?}");
+            let shown = here.survey(saved.as_deref()).await;
+            assert!(matches!(shown, Err(WalletError::NotSigner)), "{shown:?}");
             assert_eq!(at_dispatch(world, &id).await?.hash(), held.hash());
             continue;
         }
+        let first = here.set_up_again(saved.as_deref()).await;
         let first = first.map_err(|error| format!("{case}: {error:?}"))?;
         assert_ne!(first.signer_id, held.body().signer, "{case}");
-        started(world, &id, FIRST, &first.signer_id).await?;
+        started(world, &id, held.generation() + 1, &first.signer_id).await?;
         here.approve(&here.ask(2).await?).await?;
     }
     Ok(())
@@ -1471,9 +1491,9 @@ fn test_start_account_again_past_an_alarm_with_no_loss_given() {
 }
 
 /// The Dispatch shows an earlier version of the generation the first start gave, or lost that
-/// one, while the signer holds an alarm about it. The user tapped with the loss before: the
-/// signer refuses to go on from less than that Dispatch had taken, so the call makes another
-/// start instead. For the lost one it waits until the operator says that it stays lost.
+/// one, while the signer holds an alarm about it. The loss the user confirmed before doesn't
+/// cover that one, so the call stops until they confirm the next. For the lost one it waits
+/// until the operator says that it stays lost.
 async fn past_an_alarm_about_the_new_generation(world: &World) -> TestResult {
     let names = ["held", "met in the call", "lost again"];
     for (case, id) in names.into_iter().zip(identities(world, names).await?) {
@@ -1509,7 +1529,17 @@ async fn past_an_alarm_about_the_new_generation(world: &World) -> TestResult {
             assert_eq!(world.enrollments_sent(), enrollments);
             Box::pin(world.retire(ORIGIN, &id, 2)).await?;
         }
-        let first = own.start_again(&saved, FIRST).await;
+        let mut first = own.start_again(&saved, FIRST).await;
+        if case != "lost again" {
+            assert_eq!(
+                code(&first).as_deref(),
+                Some("stopped"),
+                "{case}: {first:?}"
+            );
+            let shown = own.survey(Some(&saved)).await?;
+            assert_eq!(shown.loss.generation, 2, "{case}");
+            first = own.start(Some(&saved), ORIGIN, Some(shown.loss)).await;
+        }
         let first = first.map_err(|error| format!("{case}: {error:?}"))?;
         started(world, &id, 3, &first.signer_id).await?;
         goes_on(world, &wallet, 3).await?;
@@ -1525,8 +1555,8 @@ fn test_start_account_again_past_an_alarm_about_the_new_generation() {
 }
 
 /// The Dispatch serves the new generation, and only the Homeserver shows another body of it.
-/// The tap goes past that alarm, met before or in this call, and publishes over that body. An
-/// outage meanwhile is no reason for another start.
+/// The loss the user confirmed before starts nothing over it. They confirm the next one, and an
+/// outage meanwhile is no reason for one more: the same call finishes that start.
 async fn past_an_alarm_over_a_healthy_account(world: &World) -> TestResult {
     let names = [
         "met in the call",
@@ -1545,14 +1575,20 @@ async fn past_an_alarm_over_a_healthy_account(world: &World) -> TestResult {
             let stopped = own.restore(&saved).await;
             assert_eq!(code(&stopped).as_deref(), Some("stopped"), "{case}");
         }
-        let fails = !["met in the call", "held"].contains(&case);
-        for _ in 0..if fails { 2 } else { 0 } {
+        let held = at_dispatch(world, &id).await?;
+        let stopped = own.start_again(&saved, FIRST).await;
+        assert_eq!(code(&stopped).as_deref(), Some("stopped"), "{case}");
+        assert_eq!(at_dispatch(world, &id).await?.hash(), held.hash(), "{case}");
+        let shown = own.survey(Some(&saved)).await?;
+        assert_eq!(shown.loss.generation, 2, "{case}");
+        if !["met in the call", "held"].contains(&case) {
             match case {
                 "unreachable" => world.unreachable("PUT", "/identity"),
                 "unsigned" => world.refuse("PUT", "/identity", 503, "refused"),
                 _ => world.lose_answer("PUT", "/identity"),
             }
-            let stopped = own.start_again(&saved, FIRST).await;
+            let loss = Some(shown.loss.clone());
+            let stopped = own.start(Some(&saved), ORIGIN, loss).await;
             assert!(
                 matches!(
                     stopped,
@@ -1562,8 +1598,9 @@ async fn past_an_alarm_over_a_healthy_account(world: &World) -> TestResult {
             );
             assert_eq!(world.faults_left(), 0, "{case}");
         }
-        let first = own.start_again(&saved, FIRST).await?;
-        started(world, &id, 2, &first.signer_id).await?;
+        let first = own.start(Some(&saved), ORIGIN, Some(shown.loss)).await;
+        let first = first.map_err(|error| format!("{case}: {error:?}"))?;
+        started(world, &id, 3, &first.signer_id).await?;
     }
     Ok(())
 }
@@ -1628,35 +1665,28 @@ impl Installation<'_> {
 }
 
 /// The signer holds two alarms from before, the second about a Dispatch that is well again. The
-/// user's tap goes past both, and neither is a loss.
+/// account set up again ends both.
 async fn past_two_alarms(world: &World) -> TestResult {
-    let names = ["well", "unreachable", "taken over", "taken over, saved"];
+    let names = ["well", "taken over", "taken over, saved"];
     for (case, id) in names.into_iter().zip(identities(world, names).await?) {
         let (mut own, wallet, saved) = joined(world, &id).await?;
         wallet.shutdown().await?;
         own.alarmed_by_the_dispatch(&saved, true).await?;
         let mut signer = saved.clone();
-        match case {
-            "unreachable" => world.unreachable("PUT", "/identity"),
-            "well" => {}
-            _ => signer = Installation::new(world, &id)?.take_over().await?,
+        if case != "well" {
+            signer = Installation::new(world, &id)?.take_over().await?;
         }
         let saved = (case != "taken over").then_some(saved);
-        let mut first = own.start(saved.as_deref(), ORIGIN, None).await;
-        assert_eq!(world.faults_left(), 0, "{case}");
-        if case == "unreachable" {
-            let again = matches!(first, Err(WalletError::RetryLater { .. }));
-            assert!(again, "{case}: {first:?}");
-            first = own.start(saved.as_deref(), ORIGIN, None).await;
-        }
         if case == "taken over, saved" {
+            let first = own.start(saved.as_deref(), ORIGIN, None).await;
             assert!(matches!(first, Err(WalletError::NotSigner)), "{first:?}");
             started(world, &id, FIRST, &signer).await?;
             continue;
         }
+        let first = own.set_up_again(saved.as_deref()).await;
         let first = first.map_err(|error| format!("{case}: {error:?}"))?;
         assert!(case != "taken over" || first.signer_id != signer, "{case}");
-        started(world, &id, FIRST, &first.signer_id).await?;
+        started(world, &id, 2, &first.signer_id).await?;
     }
     Ok(())
 }
@@ -1668,32 +1698,34 @@ fn test_start_account_again_past_two_alarms() {
 }
 
 /// The alarm from before about a Dispatch that is well again can't be cleared: the device's store
-/// fails, which is the answer, and no loss, or a step beside the alarm doesn't read, so that no
-/// signer opens there. The user's tap goes past that one.
+/// fails, which is the answer, and the same call goes on once it works. Or a step beside the alarm
+/// doesn't read, so that no signer opens there, and the account set up again replaces it.
 async fn with_an_alarm_that_stays(world: &World) -> TestResult {
     let names = ["store", "damaged"];
     for (case, id) in names.into_iter().zip(identities(world, names).await?) {
         let (mut own, wallet, saved) = joined(world, &id).await?;
         wallet.shutdown().await?;
         own.alarmed_by_the_dispatch(&saved, false).await?;
-        let held = at_dispatch(world, &id).await?;
+        let loss = AccountLoss {
+            generation: at_dispatch(world, &id).await?.generation(),
+            ..loss(FIRST)
+        };
         if case == "store" {
             DeviceStore::keep_signer_alert(own.root.path(), "Rollback", true);
-            for saved in [Some(&saved), None] {
-                let stopped = own.start(saved.map(Vec::as_slice), ORIGIN, None).await;
-                let failed = matches!(stopped, Err(WalletError::Storage { .. }));
-                assert!(failed, "{stopped:?}");
-                assert_eq!(at_dispatch(world, &id).await?.hash(), held.hash());
-            }
+            let stopped = own.start(Some(&saved), ORIGIN, Some(loss.clone())).await;
+            assert!(
+                matches!(stopped, Err(WalletError::Storage { .. })),
+                "{stopped:?}"
+            );
             DeviceStore::keep_signer_alert(own.root.path(), "Rollback", false);
         } else {
             own.damage_flow()?;
             let stopped = own.restore(&saved).await;
             assert_eq!(code(&stopped).as_deref(), Some("stopped"), "{stopped:?}");
         }
-        let first = own.start(Some(&saved), ORIGIN, None).await?;
+        let first = own.start(Some(&saved), ORIGIN, Some(loss)).await?;
         assert_eq!(first.records_replaced, case == "damaged", "{case}");
-        started(world, &id, FIRST, &first.signer_id).await?;
+        started(world, &id, 2, &first.signer_id).await?;
     }
     Ok(())
 }
@@ -2352,8 +2384,9 @@ async fn signed_by_another(world: &World, id: &TestIdentity) -> TestResult<Signe
 
 /// The Dispatch went back to an earlier version of the account and gives no notice, while the
 /// Homeserver shows the version it had taken since. With no wallet to tell that loss, as on a
-/// new phone, the Dispatch's own answer tells it: whoever holds the identity key goes on. With
-/// neither file left, only the records of the device that signs tell it.
+/// new phone, the Dispatch's own answer tells it: whoever holds the identity key goes on, also
+/// where that earlier version names the installation it took over from. With neither file left,
+/// only the records of the device that signs tell it.
 async fn where_the_dispatch_went_back(world: &World) -> TestResult {
     let names = [
         "new phone",
@@ -2361,11 +2394,18 @@ async fn where_the_dispatch_went_back(world: &World) -> TestResult {
         "the device that signs",
         "the device that signs, another body",
         "only the device that signs",
+        "the device that took over",
     ];
     for (case, id) in names.into_iter().zip(identities(world, names).await?) {
-        let (mut own, wallet, saved) = joined(world, &id).await?;
+        let (mut own, wallet, mut saved) = joined(world, &id).await?;
         wallet.shutdown().await?;
+        if case == "the device that took over" {
+            Installation::new(world, &id)?.take_over().await?;
+        }
         let before = at_dispatch(world, &id).await?.signed().clone();
+        if case == "the device that took over" {
+            saved = own.take_over().await?;
+        }
         own.with_signer(async |signer| Ok(signer.set_record_max_age(Some(86_400)).await?))
             .await?;
         started(world, &id, FIRST, &saved).await?;
@@ -2395,7 +2435,17 @@ async fn where_the_dispatch_went_back(world: &World) -> TestResult {
                 assert_eq!(code(&stopped).as_deref(), Some("stopped"), "{stopped:?}");
             }
         }
-        let first = here.start(saved.as_deref(), ORIGIN, None).await;
+        // With nothing on the Homeserver above it, the Dispatch's answer alone tells no loss.
+        let first = match case {
+            "the device that signs, another body" | "only the device that signs" => {
+                let shown = here.survey(saved.as_deref()).await?;
+                assert_eq!(shown.loss.generation, FIRST, "{case}");
+                let stopped = here.start(saved.as_deref(), ORIGIN, None).await;
+                assert_eq!(code(&stopped).as_deref(), Some("stopped"), "{case}");
+                here.start(saved.as_deref(), ORIGIN, Some(shown.loss)).await
+            }
+            _ => here.start(saved.as_deref(), ORIGIN, None).await,
+        };
         let first = first.map_err(|error| format!("{case}: {error:?}"))?;
         // Another copy of this device's records may have signed the other body: its ID is theirs.
         let kept = case != "the device that signs, another body";
@@ -2424,9 +2474,9 @@ fn refuses_each_version(inner: Arc<dyn Transport>) -> impl Transport {
 
 /// The Homeserver shows what the Dispatch never took: the backup of a device whose versions it
 /// refused, beside the `identity.json` of the phone that signs now, or another body of the version
-/// it serves. That is no loss: the user's tap signs here for the same account, on that device and
-/// on a new phone, over whatever those files show. With the ID the wallet saved, the phone that
-/// signs keeps the role, and nothing changes.
+/// it serves. That is no loss, and nothing starts by itself. The account set up again signs here,
+/// on that device and on a new phone, over whatever those files show. With the ID the wallet
+/// saved, the phone that signs keeps the role, and nothing changes.
 async fn over_files_the_dispatch_never_took(world: &World) -> TestResult {
     let names = [
         "refused",
@@ -2464,15 +2514,18 @@ async fn over_files_the_dispatch_never_took(world: &World) -> TestResult {
         };
         let saved = (case == "refused, saved").then_some(saved);
         let (held, files) = (at_dispatch(world, &id).await?, published(world, &id).await?);
-        let first = here.start(saved.as_deref(), ORIGIN, None).await;
         if case == "refused, saved" {
+            let first = here.start(saved.as_deref(), ORIGIN, None).await;
             assert!(matches!(first, Err(WalletError::NotSigner)), "{first:?}");
+            let shown = here.survey(saved.as_deref()).await;
+            assert!(matches!(shown, Err(WalletError::NotSigner)), "{shown:?}");
             assert_eq!(at_dispatch(world, &id).await?.hash(), held.hash());
             assert!(published(world, &id).await? == files);
             continue;
         }
+        let first = here.set_up_again(None).await;
         let first = first.map_err(|error| format!("{case}: {error:?}"))?;
-        started(world, &id, FIRST, &first.signer_id).await?;
+        started(world, &id, 2, &first.signer_id).await?;
         here.approve(&here.ask(4).await?).await?;
         assert!(matches!(
             signs.start(Some(&held.body().signer), ORIGIN, None).await,

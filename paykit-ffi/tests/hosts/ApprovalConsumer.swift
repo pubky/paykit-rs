@@ -57,9 +57,13 @@ func checkAppApproval(fixture: CheckoutFixture) async throws {
     // This device signs already, so the restore changes nothing.
     let restored = try await host.restoreOwnSigner(identitySecret: identity, signerId: own.signerId)
     precondition(restored.signerId == own.signerId && restored.cutOff.isEmpty && !restored.recordsReplaced)
-    // The Dispatch serves the account, so there is nothing to start again.
+    // The Dispatch serves the account, so there is nothing to start again. The survey of a start
+    // reads only, and no app would have to connect again.
     let loss = try await wallet.accountLoss()
     precondition(loss == nil)
+    let start = try await host.surveyAccountStart(
+        identitySecret: identity, signerId: own.signerId, dispatchOrigin: owned.dispatchOrigin())
+    precondition(start.loss.generation == 1 && start.cutOff.isEmpty)
     let elsewhere = "http://not-https.example"
     let lost = AccountLoss(dispatchOrigin: elsewhere, generation: 1, reason: .dataLost)
     let calls: [(Data?, AccountLoss?)] = [(own.signerId, lost), (nil, nil)]
