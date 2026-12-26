@@ -2,6 +2,7 @@
 
 use super::{
     contacts::host_with_fault,
+    lookups::soon,
     method::Account,
     reconcile::{receive, shop},
     storage::DeviceStore,
@@ -13,10 +14,10 @@ use crate::swap::{deadline_between, funding_deadline_ms, quote_of};
 use crate::swap_payment::settled;
 use crate::swap_requests::may_lack;
 use crate::{
-    swap_payment_outcome, Amount, NativeWallet, PaymentDecision, PaymentEntry, PaymentOptions,
-    PaymentOutcome, PaymentRefusal, PaymentStage, SwapFacts, SwapFunding, SwapHeldKind, SwapLockup,
-    SwapOpening, SwapPayment, SwapPaymentOutcome, SwapRecordRead, SwapSent, SwapSpend, SwapWrite,
-    WalletError, WalletHost, WalletScopes,
+    swap_payment_outcome, Amount, BillingPeriod, NativeWallet, PaymentDecision, PaymentEntry,
+    PaymentOptions, PaymentOutcome, PaymentRefusal, PaymentStage, SwapFacts, SwapFunding,
+    SwapHeldKind, SwapLockup, SwapOpening, SwapPayment, SwapPaymentOutcome, SwapRecordRead,
+    SwapSent, SwapSpend, SwapWrite, WalletError, WalletHost, WalletScopes,
 };
 use paykit_lib::bodies::ListEndpoint;
 use paykit_lib::{
@@ -502,6 +503,101 @@ fn test_swap_payment_funds_a_reverse_swap_once() {
     run(Backend::Scripted, async |world: &World| {
         funds(world, Dir::Reverse).await
     });
+}
+
+/// Fund the swap while the method takes long, answers `told`, and read the wallet's payments
+/// meanwhile. A refusal ends the swap unfunded, as one that comes at once does.
+async fn funds_beside_another_call(world: &World, told: &'static str) -> TestResult {
+    let buyer = buyer(world, Dir::Reverse).await?;
+    let attempt = buyer.contracted(world).await?;
+    let account = &buyer.account;
+    account.park.store(true, Ordering::SeqCst);
+    account.fail_pay.store(told == "failed", Ordering::SeqCst);
+    account
+        .refuse_pay
+        .store(told == "refused", Ordering::SeqCst);
+    let meanwhile = async {
+        account.entered.notified().await;
+        let payment = buyer.payment(&attempt).await?;
+        assert!(matches!(payment.stage, PaymentStage::Paying));
+        account.finish.notify_one();
+        TestResult::Ok(())
+    };
+    let (funded, meanwhile) =
+        soon(async { tokio::join!(Box::pin(buyer.fund(world, &attempt)), meanwhile) }).await;
+    meanwhile?;
+    let refused = told == "refused";
+    let expected = if refused {
+        ("unfunded", "failed")
+    } else {
+        ("funded", told)
+    };
+    assert_eq!(ended(funded)?, expected);
+    assert_eq!(buyer.read().await?.unfunded, refused);
+    assert_eq!(account.calls.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[test]
+fn test_swap_payment_holds_up_no_other_call_and_answers_its_outcome() {
+    for told in ["paid", "failed", "refused"] {
+        run(Backend::Scripted, async move |world: &World| {
+            funds_beside_another_call(world, told).await
+        });
+    }
+}
+
+/// The method refuses to fund the swap once the call that funds it is gone: the wallet ends the
+/// attempt and records the swap unfunded by itself, and the next call of either kind (`funds`)
+/// says so.
+async fn refused_once_the_call_is_gone(world: &World, funds: bool) -> TestResult {
+    let buyer = buyer(world, Dir::Reverse).await?;
+    let attempt = buyer.contracted(world).await?;
+    let account = &buyer.account;
+    account.park.store(true, Ordering::SeqCst);
+    account.refuse_pay.store(true, Ordering::SeqCst);
+    {
+        let mut funding = Box::pin(buyer.fund(world, &attempt));
+        let entered = soon(async {
+            tokio::select! {
+                _ = &mut funding => false,
+                () = account.entered.notified() => true,
+            }
+        });
+        assert!(entered.await);
+    }
+    // The wallet goes on, and records the refusal by itself.
+    assert!(matches!(
+        buyer.payment(&attempt).await?.stage,
+        PaymentStage::Paying
+    ));
+    account.finish.notify_one();
+    let over = async {
+        while !matches!(buyer.payment(&attempt).await?.stage, PaymentStage::Finished) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        TestResult::Ok(())
+    };
+    soon(over).await?;
+    assert!(buyer.read().await?.unfunded);
+    let next = if funds {
+        buyer.fund(world, &attempt).await
+    } else {
+        buyer.fail(&attempt).await
+    };
+    assert_eq!(ended(next)?, ("unfunded", "resolved"));
+    assert!(buyer.read().await?.unfunded);
+    assert_eq!(account.calls.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[test]
+fn test_swap_payment_refused_once_its_call_is_gone_ends_by_itself() {
+    for funds in [true, false] {
+        run(Backend::Scripted, async move |world: &World| {
+            refused_once_the_call_is_gone(world, funds).await
+        });
+    }
 }
 
 #[test]
@@ -2048,6 +2144,44 @@ async fn opens_moving(world: &World, quoted: &str, moves: &str) -> Res<bool> {
     .await?;
     assert_eq!(buyer.account.calls.load(Ordering::SeqCst), 0);
     Ok(opened.attempt.is_some())
+}
+
+/// A Billing Period named for a one-time request is the caller's mistake, and answered as one,
+/// not as a store that doesn't read.
+#[test]
+fn test_swap_payment_of_a_period_of_a_one_time_request_is_a_usage_error() {
+    run(Backend::Scripted, async |world: &World| {
+        let mut buyer = buyer(world, Dir::Reverse).await?;
+        // The payee's servers name where to pay, so they are looked up before the payment.
+        let draft = RequestDraft::new(
+            PaymentAmount {
+                asset: Asset::new("btc")?,
+                value: Decimal::new("0.0002")?,
+            },
+            PaymentReference::new("one-time")?,
+            RequestDestination::Any,
+        );
+        let owner = world.identity("buyer")?.public();
+        let sent = Box::pin(buyer.shop.send_request(owner, draft)).await?;
+        receive(&buyer.wallet, 0).await?;
+        let payment = SwapPayment::Period {
+            id: sent.request.ok_or("missing request")?.into(),
+            period: BillingPeriod {
+                starts_at: 0,
+                ends_at: world.now_ms(),
+            },
+            options: PaymentOptions::default(),
+        };
+        let opening = buyer.wallet.swap_open_payment(buyer.frame()?, payment);
+        let opened = Box::pin(opening).await?;
+        assert!(opened.attempt.is_none());
+        let PaymentDecision::Error { error } = opened.result.decision else {
+            return Err("the period was taken".into());
+        };
+        let failure = error.failure().ok_or("no failure")?;
+        assert_eq!(failure.code(), "usage");
+        Ok(())
+    });
 }
 
 #[test]

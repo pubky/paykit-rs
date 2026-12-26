@@ -8,10 +8,10 @@
 
 use crate::{
     runtime, swap_requests,
-    wallet::{job, Job},
+    wallet::{job, Calls, Job},
     WalletError,
 };
-use paykit_sdk::{PayeeAsk, PayeeLookUp, Paykit, WaitingCall, WaitingCalls};
+use paykit_sdk::{PayeeAsk, PayeeLookUp, Paykit, WaitingCall};
 use pubky_dispatch_client::{app::PeerWork, transport::BoxFuture};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -34,7 +34,7 @@ pub(crate) struct Senders {
     /// The tasks' turns. The worker takes one when no call waits.
     turns: mpsc::UnboundedSender<Turn>,
     /// Where each turn counts while it waits, so that a read ends for it.
-    calls: WaitingCalls,
+    calls: Calls,
     /// Set, or left by its sender, once the wallet closes: every task and every wait ends then.
     closing: watch::Receiver<bool>,
     open: Arc<Mutex<Open>>,
@@ -98,7 +98,7 @@ impl Senders {
     /// The senders of a wallet, and the turns its worker takes for them.
     pub(crate) fn new(
         closing: watch::Receiver<bool>,
-        calls: WaitingCalls,
+        calls: Calls,
     ) -> (Self, mpsc::UnboundedReceiver<Turn>) {
         let (turns, queue) = mpsc::unbounded_channel();
         let senders = Self {
@@ -364,7 +364,7 @@ mod tests {
     #[tokio::test]
     async fn test_senders_wait_for_a_try_fails_once_the_wallet_closes() {
         let closing = watch::Sender::new(false);
-        let (senders, _turns) = Senders::new(closing.subscribe(), WaitingCalls::default());
+        let (senders, _turns) = Senders::new(closing.subscribe(), Calls::default());
         let (told, tried) = oneshot::channel();
         told.send(()).unwrap();
         assert!(senders.wait_for(tried).await.is_ok());

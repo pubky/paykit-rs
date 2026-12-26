@@ -1022,7 +1022,7 @@ async fn test_restore_first_read_finalization_error_precedes_block_error() {
 /// Alice's wallet, which has invited bob, restored from a backup under `backed_up`, and the
 /// script of its reads of `identity.json`. Its signer has renewed it for `renewed` since, if
 /// given: the first read takes the renewal.
-async fn restored_wallet(
+pub(crate) async fn restored_wallet(
     w: &World,
     backed_up: paykit_sdk::AppScopes,
     renewed: Option<paykit_sdk::AppScopes>,
@@ -1052,16 +1052,11 @@ async fn restored_from(
     renewed: Option<paykit_sdk::AppScopes>,
     keys: bool,
 ) -> (Paykit, Arc<ScriptedIdentityReads>) {
-    use crate::{blocked::with_every_permission, certificate};
     let (app_id, held) = (wallet.app_id(), wallet.app().cert().clone());
     let backup = wallet.backup().await.unwrap();
     drop(wallet);
     if let Some(scopes) = renewed {
-        let renewed = certificate::renew(w, app_id, &with_every_permission(scopes), 1_000);
-        certificate::list(w, app_id, &held, &renewed);
-        if keys {
-            certificate::store_bundle_for(&w.alice, app_id, &renewed);
-        }
+        renewed_for(w, app_id, &held, scopes, keys);
     }
     let reads = Arc::new(ScriptedIdentityReads::new(
         Arc::clone(&w.homeserver),
@@ -1079,6 +1074,24 @@ async fn restored_from(
     .await
     .unwrap();
     (restored, reads)
+}
+
+/// Alice's signer renews her wallet `app_id`, under `held` until then, for `scopes`: a later
+/// read of the wallet takes the renewal. The signer has stored the keys of `scopes` or not yet
+/// (`keys`).
+pub(crate) fn renewed_for(
+    w: &World,
+    app_id: [u8; 16],
+    held: &pubky_dispatch_core::records::AppCert,
+    scopes: paykit_sdk::AppScopes,
+    keys: bool,
+) {
+    use crate::{blocked::with_every_permission, certificate};
+    let renewed = certificate::renew(w, app_id, &with_every_permission(scopes), 1_000);
+    certificate::list(w, app_id, held, &renewed);
+    if keys {
+        certificate::store_bundle_for(&w.alice, app_id, &renewed);
+    }
 }
 
 /// Whether `error` is the refusal of an app without `paykit_manage_contacts`.
