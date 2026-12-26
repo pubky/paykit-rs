@@ -1949,7 +1949,8 @@ pub(crate) fn restore_paykit_layer(
             }
             StateKey::EndBatch(_) => {
                 // A backup omits the unresolved Dispatch batch. Its signed end's origin
-                // can survive independently of the outcome of its counterparty delivery.
+                // can survive independently of the outcome of its counterparty delivery, and
+                // the user's end or answer goes on without it.
                 state::restored::<[u8; 16]>(&key, &value, &binder).map_err(|_| unread())?;
                 continue;
             }
@@ -5659,9 +5660,10 @@ mod receive_tests {
     fn test_protocol_restore_binds_an_answer_not_recorded_to_its_record() {
         let alice = Party::new("alice", "wallet", &["paykit_pay", "paykit_contacts"]);
         let bob = Party::new("bob", "shop", &["paykit_request", "paykit_settlements"]);
-        let stop = AnswerNotRecorded {
+        let mut stop = AnswerNotRecorded {
             payee: bob.id(),
             request_hash: [4; 32],
+            written: None,
         };
         let value = state::encode(&stop).unwrap();
         let target = ActivityTarget::payer(natural_key::request_record(&bob.id(), &[4; 32]));
@@ -5675,6 +5677,19 @@ mod receive_tests {
         let mut partial: serde_json::Value = serde_json::from_slice(&value).unwrap();
         partial["d"].as_object_mut().unwrap().remove("request_hash");
         assert!(!restores(&at, &serde_json::to_vec(&partial).unwrap()));
+        // What it takes to write it again names a message.
+        for (msg_id, taken) in [("0b8a2f5e-3c1d-4e6f-8a7b-9c0d1e2f3a4b", true), ("x", false)] {
+            stop.written = Some(crate::requests::WrittenAnswer {
+                cancels: false,
+                reason: Some("not now".into()),
+                claim_step: Some(2),
+                recovery_from: None,
+                msg_id: msg_id.into(),
+                refused_full: true,
+            });
+            let value = state::encode(&stop).unwrap();
+            assert_eq!(restores(&at, &value), taken, "{msg_id}");
+        }
     }
 
     #[test]

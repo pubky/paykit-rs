@@ -207,7 +207,9 @@ impl Paykit {
         Box::pin(self.carried_lists_owed()).await?;
         Box::pin(self.give_up_expired_held()).await?;
         Box::pin(self.note_service_time()).await?;
-        Ok(Box::pin(self.app.send_kept_batches()).await?)
+        // What is left goes at a later read or write.
+        Box::pin(self.app.send_kept_batches()).await?;
+        Ok(())
     }
 
     pub(crate) async fn submit(
