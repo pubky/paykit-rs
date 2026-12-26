@@ -13,6 +13,7 @@ mod payee;
 mod payer;
 mod periods;
 mod random;
+mod receipts;
 mod shown;
 
 use std::sync::{Arc, Mutex};

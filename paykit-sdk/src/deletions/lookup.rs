@@ -11,9 +11,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use paykit_lib::identifiers::SettlementId;
-use paykit_lib::records::ActivityRecord;
+use paykit_lib::records::{ActivityRecord, ActivitySide};
 use paykit_lib::Body;
-use pubky_dispatch_client::app::ReceiveContext;
+use pubky_dispatch_client::app::{FiledCopy, ReceiveContext};
 use pubky_dispatch_core::enc::serde_b64_vec;
 use serde::{Deserialize, Serialize};
 
@@ -52,6 +52,13 @@ impl ReceiptsOf {
         }
         row.receipts.extend_from_slice(hash);
         Some(row)
+    }
+
+    /// This row without the receipt `hash`; `None` when it holds no other.
+    fn without(mut self, hash: &[u8; HASH]) -> Option<Self> {
+        let others = self.hashes().iter().filter(|held| *held != hash);
+        self.receipts = others.flatten().copied().collect();
+        (!self.receipts.is_empty()).then_some(self)
     }
 
     fn hashes(&self) -> &[[u8; HASH]] {
@@ -136,6 +143,60 @@ pub(super) fn index_restored(
             rows.insert(key, row);
         }
     }
+}
+
+/// The writes that let the receipt kept of the payee's `record` go in the commit that lets the
+/// app's copy of it go, once the device keeps the record as its history file has it, in `filed`
+/// (Paykit spec 6, "Verified receipts", 6.1). From then on the app is as one that joined after the
+/// move: the settlement's mark forbids another credit of it, the lists show the receipt from the
+/// file, and a backup leaves it out, so that a restored app takes it from there.
+///
+/// A mark the app only remembers from before a provider loss is enough: the app keeps it, and it
+/// refuses the credit whatever the bucket shows.
+///
+/// The receipt stays where no file has it with the same request, proof and settlement, where this
+/// app hasn't seen the settlement marked as credited to `record`, and where its own payment method
+/// hasn't named that settlement: then the receipt alone tells of the credit, or of the other
+/// settlement it is for.
+pub(crate) fn let_receipt_go(
+    record: &[u8; 32],
+    filed: &[FiledCopy],
+    cx: &ReceiveContext<'_>,
+) -> std::result::Result<Vec<pubky_dispatch_client::app::LocalWrite>, Fail> {
+    let of_record = key::receipts_of_record(record);
+    let row: Option<ReceiptsOf> = state::cx_get(cx, &of_record)?;
+    // A record credited with two receipts is one its user has to look at.
+    let Some([hash]) = row.as_ref().map(ReceiptsOf::hashes) else {
+        return Ok(Vec::new());
+    };
+    let entry: RetainedEntry =
+        state::cx_get(cx, &key::retained_receipt(hash))?.ok_or_else(Fail::corrupt)?;
+    let Some(named) = &entry.evidence.named else {
+        return Ok(Vec::new());
+    };
+    let is_filed = |copy: &FiledCopy| {
+        let filed = ActivityRecord::read(&copy.value, &cx.identity(), ActivitySide::Payee);
+        let signed = filed
+            .ok()
+            .map(|filed| ReceiptEvidence::signed_roles(&filed));
+        matches!(signed, Some(Ok(signed)) if signed == entry.evidence.value)
+    };
+    if recorded(&entry.activity) != Some(named)
+        || !crate::settlement_marks::credited_in_step(cx, named, &entry.activity)?
+        || !filed.iter().any(is_filed)
+    {
+        return Ok(Vec::new());
+    }
+    let mut tx = Tx::default();
+    tx.delete(&of_record);
+    tx.delete(&entry.evidence.key());
+    let of_settlement = key::receipts_of_settlement(named.as_bytes());
+    let row: Option<ReceiptsOf> = state::cx_get(cx, &of_settlement)?;
+    match row.and_then(|row| row.without(hash)) {
+        Some(row) => tx.put(&of_settlement, &row).map_err(|_| Fail::corrupt())?,
+        None => tx.delete(&of_settlement),
+    };
+    Ok(tx.into_writes())
 }
 
 impl Paykit {

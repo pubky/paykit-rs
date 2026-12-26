@@ -38,8 +38,8 @@ use paykit_lib::records::{
 use paykit_lib::scopes::{acts_as_payee, check_own_certificate, PaykitScope, ScopeName};
 use paykit_lib::{Label, PaykitKindRules};
 use pubky_dispatch_client::app::{
-    decode_local_state, encode_local_state, Collection as DispatchCollection, Effect, History,
-    LocalView, LocalWrite, LossActions, MissedEntries, OpaqueRule, Outcome, Protocol,
+    decode_local_state, encode_local_state, Collection as DispatchCollection, Effect, FiledCopy,
+    History, LocalView, LocalWrite, LossActions, MissedEntries, OpaqueRule, Outcome, Protocol,
     ProtocolLayer, ProviderLoss, PutBack, ReceiveContext, ReceivedMessage, RecordDeletion,
     RecordExpiry, RecordMarkContext, ResendNeeded, RestoreContext, StoreFailure, WriteBase,
 };
@@ -3576,6 +3576,18 @@ impl Protocol for PaykitProtocol {
         context: &ReceiveContext<'_>,
     ) -> Result<Vec<LocalWrite>, StoreFailure> {
         crate::allowances::lifetime_ended(record, version, context)
+    }
+
+    fn record_let_go(
+        &self,
+        record: &RecordMarkContext<'_>,
+        filed: &[FiledCopy],
+        context: &ReceiveContext<'_>,
+    ) -> Result<Vec<LocalWrite>, StoreFailure> {
+        if record.collection.name != Collection::PayeeActivity.name() {
+            return Ok(Vec::new());
+        }
+        crate::deletions::let_receipt_go(&record.key, filed, context).map_err(step_failure)
     }
 
     fn qualify_record_mark(

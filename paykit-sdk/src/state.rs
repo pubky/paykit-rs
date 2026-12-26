@@ -861,7 +861,7 @@ pub(crate) fn bound<T: BoundRead>(key: &[u8], bytes: &[u8], binder: &Binder<'_>)
 /// The value at `key`, read through the receive context and bound to it as
 /// [`Paykit::local_get`] binds it. A value that doesn't bind is a corrupt store, which parks
 /// the entry (Dispatch spec 8.2).
-pub(crate) fn cx_get<T: Stored>(
+pub(crate) fn cx_get<T: BoundRead>(
     cx: &ReceiveContext<'_>,
     key: &str,
 ) -> std::result::Result<Option<T>, Fail> {
