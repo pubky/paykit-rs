@@ -1391,8 +1391,9 @@ impl Paykit {
     /// is open. A shop's server may call it repeatedly for such a request until the buyer's
     /// inbox accepts it or the window ends; an app calls it when the user says the recipient
     /// has added them. While the recipient doesn't admit the sender, each call is one request
-    /// to that contact's Dispatch. Don't call it for every queued message: the flushes try
-    /// those.
+    /// to that contact's Dispatch. So is each call while that Dispatch asked for a wait
+    /// (`429 rate_limited`), after which the message goes without one. Don't call it for every
+    /// queued message: the flushes try those.
     ///
     /// It is for a message's first delivery. A re-send goes only while the copy of the deny
     /// list is fresh, and nothing reads that list for this call: with an old copy the re-send

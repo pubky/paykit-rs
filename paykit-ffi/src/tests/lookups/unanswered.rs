@@ -821,7 +821,7 @@ fn test_receive_after_a_restore_reads_once_answered() {
 }
 
 /// The Homeserver shows the account at a later generation: what the Dispatch it left doesn't
-/// answer keeps no read back.
+/// answer keeps no read back, which then goes on at the Dispatch that document names.
 async fn account_that_left_reads_on(world: &World) -> TestResult {
     let Open {
         wallet,
@@ -844,7 +844,7 @@ async fn account_that_left_reads_on(world: &World) -> TestResult {
     world.files().put(identity.public(), IDENTITY_PATH, file);
     way.taken();
     assert!(soon(wallet.receive()).await.is_err());
-    assert_eq!(way.taken(), [WAIT, FEED]);
+    assert_eq!(way.taken(), [WAIT, FEED, "GET directory"]);
     Ok(())
 }
 

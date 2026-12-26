@@ -158,6 +158,41 @@ async fn test_sends_what_the_user_sends_waits_for_no_place() {
     );
 }
 
+/// A contact's Dispatch asks for a wait of a minute. Until it is over no flush and no receive has
+/// their message sent, and one the user sends goes all the same. The first receive after it leaves
+/// the waiting one to send, without a flush (Dispatch spec 11).
+#[tokio::test]
+async fn test_sends_that_waited_for_a_rate_limit_go_on_after_a_receive() {
+    let w = World::new();
+    let (mut shop, mut wallet) = apart(&w).await;
+    let to = wallet.identity();
+    w.alice.dispatch().fail_next(Fault::Error {
+        path: "/inbox".into(),
+        code: ErrorCode::RateLimited,
+        current: serde_json::Value::Null,
+    });
+    let waits = queue(&w, &mut shop, to, "1").await;
+    let work = due(&shop);
+    finish(&mut shop, &work, None).await;
+    let left = shop.app().delivery(&waits).await.unwrap();
+    assert!(matches!(left, Some(Delivery::Queued { tries: 1, .. })));
+    shop.flush().await.unwrap();
+    shop.receive(None).await.unwrap();
+    assert!(shop.work_due().is_empty());
+
+    let goes = queue(&w, &mut shop, to, "2").await;
+    let work = due(&shop);
+    finish(&mut shop, &work, None).await;
+    assert_eq!(received(&mut wallet).await, [goes]);
+    assert!(shop.work_due().is_empty());
+
+    w.clock.advance_ms(MINUTE_MS);
+    shop.receive(None).await.unwrap();
+    let work = due(&shop);
+    finish(&mut shop, &work, None).await;
+    assert_eq!(received(&mut wallet).await, [waits]);
+}
+
 #[tokio::test]
 async fn test_sends_two_messages_to_a_contact_go_in_order_past_a_flush() {
     let w = World::new();

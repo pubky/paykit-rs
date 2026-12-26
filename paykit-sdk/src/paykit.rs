@@ -2686,7 +2686,9 @@ impl Paykit {
     /// Payment Lists a receive queued. It asks no contact's server: the messages go with the
     /// steps the host makes next ([`Paykit::work_due`]). One that can't be delivered then, as
     /// its recipient can't be reached, stays queued for a later flush, and
-    /// [`Paykit::message_delivery`] says so.
+    /// [`Paykit::message_delivery`] says so. While a recipient's Dispatch asked for a wait
+    /// (`429 rate_limited`), the messages to them stay queued without a try: the first flush or
+    /// [`Paykit::receive`] after it has them sent.
     ///
     /// Call it before the app stops reading, as when it goes to the background: once nothing
     /// is left to send, the cursor move the reads deferred goes too (Dispatch spec 8.2).
