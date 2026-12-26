@@ -19,21 +19,26 @@ use pubky_dispatch_client::store::{Fault, FaultStore, StateStore};
 use pubky_dispatch_core::records::DAY_MS;
 use serde_json::{json, Value};
 
-use super::format::{Kind, Side};
+use super::format::{self, Kind, Side};
+use super::losses::paying;
 use super::mover::{Mover, MOVES_AFTER_MS};
 use super::payee::{comes_to, credits, shown, Sale};
 use super::payer::{renew_shop, restored};
 use super::periods::{moves, proof_of, record};
-use super::{by_hand, by_hand_over, day_0, idle, idle_at, read, Folder, NoFolder, Sent, MONTH_MS};
+use super::{
+    by_hand, by_hand_over, day_0, idle, idle_at, payments, read, Folder, NoFolder, Sent, MONTH_MS,
+};
 use crate::allowance_executor::first_grant;
 use crate::common::{
-    asked, btc, draft, endpoint, finish_listing, list_version, request_from,
-    restore_with_unknown_cursor, store, FailingRecordReads, World,
+    asked, btc, draft, endpoint, finish_listing, inject_value_sealed_at, list_version,
+    request_from, restore_with_unknown_cursor, store, FailingRecordReads, World,
 };
 use crate::credit_once::selling;
 use crate::hold_confirmation::reload;
 use crate::period_payments::{by_policy, january, monthly, period_natural, subscribed_to};
 use crate::periods::period_proof_for_attempt;
+use crate::provider_loss::{declare_loss, follow_loss};
+use crate::restore::pauses_once_listed;
 
 const ON: &str = "btc-lightning-bolt11";
 const REUSABLE: &str = "btc-lightning-bolt12";
@@ -145,6 +150,16 @@ fn difference(before: &Shown, now: &Shown) -> Option<String> {
         .or(counted)
 }
 
+/// A request with `reference` and `metadata`, payable until tomorrow.
+fn until_tomorrow(w: &World, reference: &str, metadata: Value) -> RequestDraft {
+    let payload = PaymentEndpointPayload::new("lnbc1invoice").unwrap();
+    let destination = RequestDestination::Endpoints([(endpoint(ON), payload)].into());
+    let reference = PaymentReference::new(reference).unwrap();
+    RequestDraft::new(btc("1"), reference, destination)
+        .with_metadata(metadata.as_object().unwrap().clone())
+        .with_proposal_expires_at_ms(w.clock.now_ms() + DAY_MS)
+}
+
 /// `shop` asks alice for a payment with `reference` and `metadata` until tomorrow, `wallet` pays
 /// it, and the shop takes the proof.
 async fn ordered(
@@ -153,12 +168,7 @@ async fn ordered(
     wallet: &mut Paykit,
     (reference, metadata, settlement): (&str, Value, [u8; 32]),
 ) -> RequestRef {
-    let payload = PaymentEndpointPayload::new("lnbc1invoice").unwrap();
-    let destination = RequestDestination::Endpoints([(endpoint(ON), payload)].into());
-    let reference = PaymentReference::new(reference).unwrap();
-    let draft = RequestDraft::new(btc("1"), reference, destination)
-        .with_metadata(metadata.as_object().unwrap().clone())
-        .with_proposal_expires_at_ms(w.clock.now_ms() + DAY_MS);
+    let draft = until_tomorrow(w, reference, metadata);
     let request = request_from(shop, w.alice_id(), draft).await;
     read(wallet).await;
     w.rail.next(Behaviour::InSettlement(settlement));
@@ -619,29 +629,579 @@ async fn test_history_shown_labelled_payment_reaches_an_app_that_never_held_it()
     }
 }
 
-/// A file has a request that nobody paid, as an app of a later version may move one. Nobody can say
-/// from it that the request is unpaid, so it is counted, and not shown.
+/// Nobody paid three requests in time, and an app of a later version moves them, on both sides. An
+/// app that held them shows them as before, once it read the delete and once it read the file: the
+/// payer's as expired, and as one that nobody has to pay by hand. So do the app opened again, a new
+/// one and a restored one, which read the files alone.
 #[tokio::test]
-async fn test_history_shown_lists_count_an_unpaid_request_of_a_file() {
-    let (w, _shop, mut wallet) = day_0().await;
-    let sent = Sent::new(&w, "unpaid", None);
-    sent.comes_to(&w, &mut wallet).await;
+async fn test_history_shown_expired_requests_stay_as_they_were() {
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut till = w.join(&w.bob, "till", selling()).await;
+    let kept = store();
+    let mut wallet = w.wallet_on("wallet", Arc::clone(&kept)).await;
+    let mut phone = w.wallet("phone").await;
+    let over_ms = w.clock.now_ms() + DAY_MS;
+    let mut requests = Vec::new();
+    for (reference, table) in [("order-1", "4"), ("order-2", "7"), ("order-3", "9")] {
+        let mut draft = until_tomorrow(&w, reference, json!({ "table": table }));
+        if reference == "order-2" {
+            draft = draft.with_payment_deadline_ms(over_ms);
+            draft.proposal_expires_at_ms = None;
+        }
+        requests.push(request_from(&mut shop, w.alice_id(), draft).await);
+    }
+    for app in [&mut wallet, &mut phone, &mut shop, &mut till] {
+        read(app).await;
+    }
+    w.clock.set_ms(over_ms + MOVES_AFTER_MS);
+    let mut before = Vec::new();
+    for app in [&mut wallet, &mut phone, &mut shop, &mut till] {
+        read(app).await;
+        before.push(all(app, &requests).await);
+    }
+    let expired = |one: &RequestView| one.status == RequestStatus::Expired && !one.manual_only;
+    assert!(before[0].requests.iter().all(expired));
+    let requested = |one: &PayeeActivity| matches!(one.status, PayeeStatus::Requested);
+    assert!(before[2].payee_activity.iter().all(requested));
+
+    let payer = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
+    let payee = Mover::join(&w, &w.bob, "mover", Side::Payee(None), &shop);
+    for (moved, request) in requests.iter().enumerate() {
+        let natural = natural_key::request_record(&request.payee, &request.request_hash);
+        for mover in [&payer, &payee] {
+            mover.run(&[(mover.key(&natural), over_ms)]);
+        }
+        for (n, app) in [&mut wallet, &mut phone, &mut shop, &mut till]
+            .into_iter()
+            .enumerate()
+        {
+            // Before it was idle it has its copy of this one. Until it has read the new index, it
+            // only counts those before it, which it shows by their files.
+            read(app).await;
+            let record = if n < 2 { &payer } else { &payee }.key(&natural);
+            let held = app.app().shared_record(&record).await.unwrap();
+            assert!(held.is_some_and(|held| held.deleted), "app {n}");
+            let mut now = all(app, &requests).await;
+            let left = now.requests.len() + now.payee_activity.len();
+            assert_eq!(left, requests.len() - moved, "app {n}");
+            assert!(now.requests.iter().all(expired) && now.payee_activity.iter().all(requested));
+            let not_loaded = now.requests.not_loaded + now.payee_activity.not_loaded;
+            if moved == 0 {
+                // It doesn't know yet which records moved, so it may count one too many.
+                assert!(not_loaded <= 1);
+                now.requests.not_loaded = 0;
+                now.payee_activity.not_loaded = 0;
+                let changed = difference(&before[n], &now);
+                assert!(changed.is_none(), "app {n}: {}", changed.unwrap());
+            } else {
+                assert_eq!(not_loaded, moved, "app {n}");
+            }
+            if n < 2 {
+                let paid = app.pay_request(request, PayOptions::default()).await;
+                let refused = paid.outcome.unwrap_err();
+                assert!(refused.refusal().is_some(), "app {n}: {refused:?}");
+                assert_eq!(payments(&w), 0, "app {n}");
+            }
+            idle(&w, app).await;
+            let held = app.app().shared_record(&record).await.unwrap();
+            assert!(held.is_none(), "app {n}");
+            let changed = difference(&before[n], &all(app, &requests).await);
+            assert!(changed.is_none(), "app {n}: {}", changed.unwrap());
+        }
+    }
+    let mut wallet = reload(&w, wallet, kept).await;
+    let changed = difference(&before[0], &all(&wallet, &requests).await);
+    assert!(changed.is_none(), "opened again: {}", changed.unwrap());
+
+    let backups = [wallet.backup().await.unwrap(), shop.backup().await.unwrap()];
+    let [of_wallet, of_shop] = &backups;
+    for (n, which, mut app) in [
+        (0, "a new wallet", w.wallet("later").await),
+        (2, "a new till", w.join(&w.bob, "later", selling()).await),
+        (
+            0,
+            "a restored wallet",
+            restored(&w, &w.alice, of_wallet).await,
+        ),
+        (2, "a restored shop", restored(&w, &w.bob, of_shop).await),
+    ] {
+        read(&mut app).await;
+        let now = all(&app, &requests).await;
+        assert!(now.requests.is_empty() && now.payee_activity.is_empty());
+        assert!(now.requests.not_loaded + now.payee_activity.not_loaded > 0);
+        idle(&w, &mut app).await;
+        let changed = difference(&before[n], &all(&app, &requests).await);
+        assert!(changed.is_none(), "{which}: {}", changed.unwrap());
+    }
+}
+
+/// A file has a request that nobody paid and that may still be paid: one without a deadline, one
+/// before its deadline, or a recurring one. No app of any version moves one, and it can't be told
+/// to be over, so it is counted, and not shown.
+#[tokio::test]
+async fn test_history_shown_lists_count_an_unpaid_request_that_isnt_over() {
+    let (w, mut shop, mut wallet) = day_0().await;
+    let until_ms = w.clock.now_ms() + 2 * MONTH_MS;
+    let [undated, dated] = [("undated", None), ("dated", Some(until_ms))]
+        .map(|(reference, until_ms)| Sent::new(&w, reference, until_ms));
+    for sent in [&undated, &dated] {
+        sent.comes_to(&w, &mut wallet).await;
+    }
+    let [undated, dated] = [undated, dated].map(|sent| sent.request);
+    let recurring = request_from(&mut shop, w.alice_id(), monthly()).await;
+    read(&mut wallet).await;
     let mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
     w.clock.advance_ms(MONTH_MS);
-    let record = sent.payer_record(&mover);
-    mover.run(&[record]);
+    let records = [undated, dated, recurring].map(|request| {
+        let natural = natural_key::request_record(&request.payee, &request.request_hash);
+        (mover.key(&natural), 0)
+    });
+    mover.run(&records);
+    // Its copies of the two one-time requests may be paid, for all it knows.
+    read(&mut wallet).await;
+    let requests = wallet.requests().await.unwrap();
+    let in_doubt = requests.iter();
+    let in_doubt = in_doubt.filter(|one| one.status == RequestStatus::MayBePaid);
+    assert_eq!((requests.len(), in_doubt.count()), (3, 2));
     idle(&w, &mut wallet).await;
-    assert!(wallet
-        .app()
-        .shared_record(&record.0)
-        .await
-        .unwrap()
-        .is_none());
+    for (record, _) in &records {
+        let held = wallet.app().shared_record(record).await.unwrap();
+        assert!(held.is_none());
+    }
     let requests = wallet.requests().await.unwrap();
     assert!(requests.is_empty());
-    assert_eq!((requests.left_out, requests.not_loaded), (0, 1));
-    let one = wallet.request(&sent.request).await;
+    assert_eq!((requests.left_out, requests.not_loaded), (0, 3));
+    let one = wallet.request(&dated).await;
     assert_eq!(one.unwrap_err().refusal(), Some(&Refusal::NotFound));
+
+    // One can still be paid in the last millisecond before its deadline passes.
+    w.clock.set_ms(until_ms);
+    read(&mut wallet).await;
+    let requests = wallet.requests().await.unwrap();
+    assert_eq!((requests.len(), requests.not_loaded), (0, 3));
+    w.clock.advance_ms(1);
+    read(&mut wallet).await;
+    let requests = wallet.requests().await.unwrap();
+    assert_eq!((requests.len(), requests.not_loaded), (1, 2));
+    assert_eq!(requests[0].request, dated);
+    assert_eq!(requests[0].status, RequestStatus::Expired);
+    let one = wallet.request(&dated).await.unwrap();
+    assert_eq!(one.status, RequestStatus::Expired);
+}
+
+/// Two files list an expired request, and the first has it unpaid. While the second can't be read,
+/// or has nothing there that reads, nobody can say that the request wasn't paid. Once it is read,
+/// the request is shown as it says.
+#[tokio::test]
+async fn test_history_shown_expired_request_waits_for_each_of_its_files() {
+    for reads in [true, false] {
+        let (w, _shop, mut wallet) = day_0().await;
+        let sent = Sent::new(&w, "twice", Some(w.clock.now_ms() + DAY_MS));
+        sent.comes_to(&w, &mut wallet).await;
+        let mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
+        let record = sent.payer_record(&mover);
+        let unpaid = mover.begin(&[record]);
+        let first = mover.write(&unpaid);
+        let [without] = mover.files_of(&first, &record.0)[..] else {
+            panic!("one file lists it");
+        };
+        by_hand(&w, &mut wallet, &sent.request).await.unwrap();
+        w.clock.advance_ms(MONTH_MS);
+        if reads {
+            mover.run_joining(&[record], Some(first));
+        } else {
+            let doesnt_read = format::records(&Side::Payer, &[(record.0, json!({ "v": 1 }))]);
+            let mut begun = mover.begin(&[record]);
+            begun.roots.push(first);
+            let file = mover.put(Kind::Records, &doesnt_read);
+            let root = mover.write_index(&begun, &file);
+            let history = mover.point(&begun, &root).unwrap();
+            mover.delete(&begun, 0, history).unwrap();
+        }
+        let files = mover.files_of(&mover.root().unwrap(), &record.0);
+        assert_eq!(files.len(), 2);
+        let with = files.into_iter().find(|file| *file != without).unwrap();
+        let bytes = mover.stored(Kind::Records, &with);
+        if reads {
+            mover.lose(Kind::Records, &with);
+        }
+        let mut later = w.wallet("later").await;
+        idle(&w, &mut later).await;
+        let requests = later.requests().await.unwrap();
+        assert!(requests.is_empty(), "reads: {reads}");
+        assert_eq!((requests.left_out, requests.not_loaded), (0, 1));
+        let one = later.request(&sent.request).await;
+        assert_eq!(one.unwrap_err().refusal(), Some(&Refusal::NotFound));
+        if reads {
+            mover.keep(Kind::Records, &with, bytes);
+            // An app that found the file missing asks for it again once it is opened again.
+            let mut later = w.wallet("last").await;
+            idle(&w, &mut later).await;
+            let requests = later.requests().await.unwrap();
+            assert_eq!((requests.len(), requests.not_loaded), (1, 0));
+            assert_eq!(requests[0].status, RequestStatus::Paid);
+        }
+    }
+}
+
+/// The file of an expired request says that nobody paid it, but the delete the wallet reads
+/// replaced a later write, which no file has and which may show a payment. That doubt counts: the
+/// request may be paid, for all the wallet can say. Without such a write it has expired as before.
+#[tokio::test]
+async fn test_history_shown_expired_request_is_in_doubt_over_a_later_write() {
+    for written in [false, true] {
+        let (w, _shop, mut wallet) = day_0().await;
+        let sent = Sent::new(&w, "expired", Some(w.clock.now_ms() + DAY_MS));
+        sent.comes_to(&w, &mut wallet).await;
+        let mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
+        w.clock.advance_ms(MONTH_MS);
+        let (record, _) = sent.payer_record(&mover);
+        let begun = mover.begin(&[(record, 0)]);
+        let root = mover.write(&begun);
+        mover.point(&begun, &root).unwrap();
+        idle(&w, &mut wallet).await;
+        if written {
+            mover.write_again(&record);
+        }
+        let version = mover.version(&record);
+        mover.delete_if(&record, version, Vec::new()).unwrap();
+        read(&mut wallet).await;
+        let held = wallet.app().shared_record(&record).await.unwrap().unwrap();
+        assert!(held.deleted && held.deleted_as_held != written);
+        let status = if written {
+            RequestStatus::MayBePaid
+        } else {
+            RequestStatus::Expired
+        };
+        let requests = wallet.requests().await.unwrap();
+        assert_eq!((requests.len(), requests.not_loaded), (1, 0));
+        assert_eq!(requests[0].status, status, "written: {written}");
+        let one = wallet.request(&sent.request).await.unwrap();
+        assert_eq!(one.status, status, "written: {written}");
+    }
+}
+
+/// The same at the payee: with such a write its list counts the request as one it can't show, and
+/// not as one that waits for its payment.
+#[tokio::test]
+async fn test_history_shown_expired_request_of_a_payee_is_in_doubt_over_a_later_write() {
+    for written in [false, true] {
+        let (w, mut shop, _wallet) = day_0().await;
+        let mover = Mover::join(&w, &w.bob, "mover", Side::Payee(None), &shop);
+        let sale = Sale::new(&w, &mut shop).await;
+        w.clock.advance_ms(MONTH_MS);
+        let (record, date_ms) = sale.record(&mover);
+        let begun = mover.begin(&[(record, date_ms)]);
+        let root = mover.write(&begun);
+        mover.point(&begun, &root).unwrap();
+        idle(&w, &mut shop).await;
+        assert_eq!(shown(&shop).await[&record], PayeeStatus::Requested);
+        if written {
+            mover.write_again(&record);
+        }
+        let version = mover.version(&record);
+        mover.delete_if(&record, version, Vec::new()).unwrap();
+        read(&mut shop).await;
+        let held = shop.app().shared_record(&record).await.unwrap().unwrap();
+        assert!(held.deleted && held.deleted_as_held != written);
+        let requested = shop.payee_activity().await.unwrap();
+        let counted = (requested.len(), requested.left_out, requested.not_loaded);
+        assert_eq!(counted, if written { (0, 1, 0) } else { (1, 0, 0) });
+    }
+}
+
+/// How many requests of `side` the list of `app` shows, and how many it leaves out.
+async fn counted(app: &Paykit, side: &Side) -> (usize, usize) {
+    match side {
+        Side::Payer => {
+            let requests = app.requests().await.unwrap();
+            (requests.len(), requests.left_out)
+        }
+        Side::Payee(_) => {
+            let requested = app.payee_activity().await.unwrap();
+            (requested.len(), requested.left_out)
+        }
+    }
+}
+
+/// The file of an expired request says that nobody paid it, but the Dispatch has a newer write of
+/// its record, which the app can't read and which may show a payment. Both sides leave the request
+/// out then, as without the file.
+#[tokio::test]
+async fn test_history_shown_expired_request_is_left_out_beside_a_write_that_doesnt_read() {
+    let (w, mut shop, mut wallet) = day_0().await;
+    let mut tablet = w.wallet("tablet").await;
+    let mut till = w.join(&w.bob, "till", selling()).await;
+    let sale = Sale::new(&w, &mut shop).await;
+    read(&mut wallet).await;
+    let payer = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
+    let payee = Mover::join(&w, &w.bob, "mover", Side::Payee(None), &shop);
+    let natural = natural_key::request_record(&sale.request.payee, &sale.request.request_hash);
+    w.clock.advance_ms(MONTH_MS);
+    for (side, mover, app) in [
+        (Side::Payer, &payer, &mut wallet),
+        (Side::Payee(None), &payee, &mut shop),
+    ] {
+        let (record, over_ms) = (mover.key(&natural), sale.at_ms + DAY_MS + 1);
+        let value = mover.value(&record).unwrap();
+        mover.run(&[(record, over_ms)]);
+        idle(&w, app).await;
+        assert_eq!(counted(app, &side).await, (1, 0));
+        let at = side.record(&natural);
+        let (signer, name, writer) = match side {
+            Side::Payer => (&w.alice, "tablet", &mut tablet),
+            Side::Payee(_) => (&w.bob, "till", &mut till),
+        };
+        inject_value_sealed_at(signer, name, writer, &at, &value, &[7; 32]).await;
+        read(app).await;
+        let held = app.app().shared_record(&record).await.unwrap().unwrap();
+        assert!(!held.deleted && held.content.value().is_none());
+        assert_eq!(counted(app, &side).await, (0, 1));
+    }
+    let one = wallet.request(&sale.request).await.unwrap_err();
+    assert_eq!(one.refusal(), Some(&Refusal::NotFound));
+}
+
+/// The wallet's attempt on a request is open when the request expires, and an app of a later
+/// version moves the record, which holds no payment. The wallet goes on showing the request as one
+/// it pays, and another own app as one that may be paid, by a copy and by the file.
+#[tokio::test]
+async fn test_history_shown_expired_request_with_an_open_attempt_stays_as_it_was() {
+    let (w, _shop, mut wallet) = day_0().await;
+    let mut phone = w.wallet("phone").await;
+    let sent = Sent::new(&w, "expired", Some(w.clock.now_ms() + DAY_MS));
+    sent.comes_to(&w, &mut wallet).await;
+    w.rail.next(Behaviour::Hang);
+    let options = PayOptions::default();
+    let attempt = wallet.pay_request(&sent.request, options).await.outcome;
+    assert!(
+        matches!(attempt, Ok(PayOutcome::Pending { .. })),
+        "{attempt:?}"
+    );
+    read(&mut phone).await;
+    let mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
+    w.clock.advance_ms(MONTH_MS);
+    read(&mut wallet).await;
+    read(&mut phone).await;
+    let paying = [RequestStatus::BeingPaidHere, RequestStatus::MayBePaid];
+    let record = sent.payer_record(&mover);
+    for step in 0..3 {
+        if step == 1 {
+            mover.run(&[record]);
+        }
+        for (app, status) in [&mut wallet, &mut phone].into_iter().zip(&paying) {
+            match step {
+                2 => idle(&w, app).await,
+                _ => read(app).await,
+            }
+            let held = app.app().shared_record(&record.0).await.unwrap();
+            assert_eq!(held.is_none(), step == 2);
+            let requests = app.requests().await.unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].status, *status, "{step}");
+            let one = app.request(&sent.request).await.unwrap();
+            assert_eq!(one.status, *status, "{step}");
+        }
+    }
+}
+
+/// The wallet shows an expired request by its file alone, or by its copy over the delete made of it.
+/// Then it is restored elsewhere, and pauses after a `missed` item: it goes on showing what it
+/// held, but its records may lack some for good, and with them what happened to the request since.
+/// So the request may be paid by its copy, and is only counted by its file.
+#[tokio::test]
+async fn test_history_shown_expired_request_is_in_doubt_while_records_are_unlisted() {
+    for by_its_file in [true, false] {
+        let (w, _shop, mut wallet) = day_0().await;
+        let sent = Sent::new(&w, "expired", Some(w.clock.now_ms() + DAY_MS));
+        sent.comes_to(&w, &mut wallet).await;
+        let mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
+        w.clock.advance_ms(MONTH_MS);
+        let record = sent.payer_record(&mover);
+        mover.run(&[record]);
+        renew_shop(&w);
+        reads_the_move(&w, &mut wallet, &record.0, by_its_file).await;
+        let one = wallet.request(&sent.request).await.unwrap();
+        assert_eq!(one.status, RequestStatus::Expired);
+
+        let mut elsewhere = goes_on_elsewhere(&w, &mut wallet).await;
+        let later = Sent::new(&w, "later", None);
+        later.comes_to(&w, &mut elsewhere).await;
+        pauses_unlisted(&mut wallet).await;
+        is_in_doubt(&wallet, &sent.request, by_its_file).await;
+    }
+}
+
+/// The request that `wallet` showed as expired may be paid by its copy, and is only counted by its
+/// file.
+async fn is_in_doubt(wallet: &Paykit, request: &RequestRef, by_its_file: bool) {
+    let requests = wallet.requests().await.unwrap();
+    let shown = requests.iter().find(|one| one.request == *request);
+    let one = wallet.request(request).await;
+    if by_its_file {
+        assert!(shown.is_none() && requests.not_loaded > 0);
+        assert_eq!(one.unwrap_err().refusal(), Some(&Refusal::NotFound));
+    } else {
+        assert_eq!(shown.unwrap().status, RequestStatus::MayBePaid);
+        assert_eq!(one.unwrap().status, RequestStatus::MayBePaid);
+    }
+}
+
+/// The same once an alarm stopped the wallet: the Dispatch may lack what happened to the request.
+#[tokio::test]
+async fn test_history_shown_expired_request_is_in_doubt_under_an_alarm() {
+    for by_its_file in [true, false] {
+        let (w, _shop, mut wallet) = day_0().await;
+        let sent = Sent::new(&w, "expired", Some(w.clock.now_ms() + DAY_MS));
+        sent.comes_to(&w, &mut wallet).await;
+        let mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
+        w.clock.advance_ms(MONTH_MS);
+        let record = sent.payer_record(&mover);
+        mover.run(&[record]);
+        reads_the_move(&w, &mut wallet, &record.0, by_its_file).await;
+        let one = wallet.request(&sent.request).await.unwrap();
+        assert_eq!(one.status, RequestStatus::Expired);
+
+        let app = wallet.app_mut();
+        app.raise_rollback("paykit", "test rollback").await.unwrap();
+        is_in_doubt(&wallet, &sent.request, by_its_file).await;
+    }
+}
+
+/// The same at the payee: its list counts the request then, and doesn't show it as one that waits
+/// for its payment.
+#[tokio::test]
+async fn test_history_shown_expired_request_of_a_payee_is_in_doubt_while_records_are_unlisted() {
+    for by_its_file in [true, false] {
+        let w = World::new();
+        let mut shop = w.join(&w.alice, "shop", selling()).await;
+        let _wallet = w.join(&w.bob, "wallet", paying()).await;
+        let mover = Mover::join(&w, &w.alice, "mover", Side::Payee(None), &shop);
+        let sale = Sale::new(&w, &mut shop).await;
+        w.clock.advance_ms(MONTH_MS);
+        let record = sale.record(&mover);
+        mover.run(&[record]);
+        reads_the_move(&w, &mut shop, &record.0, by_its_file).await;
+        assert_eq!(shown(&shop).await[&record.0], PayeeStatus::Requested);
+
+        let mut elsewhere = goes_on_elsewhere(&w, &mut shop).await;
+        Sale::new(&w, &mut elsewhere).await;
+        read(&mut elsewhere).await;
+        pauses_unlisted(&mut shop).await;
+        let requested = shop.payee_activity().await.unwrap();
+        assert!(requested.iter().all(|one| one.record != record.0));
+        assert!(requested.left_out + requested.not_loaded > 0);
+    }
+}
+
+/// `app` reads that the record at `key` moved: it has the record from the file then, or its own
+/// copy over the delete.
+async fn reads_the_move(w: &World, app: &mut Paykit, key: &[u8; 32], from_the_file: bool) {
+    match from_the_file {
+        true => idle(w, app).await,
+        false => read(app).await,
+    }
+    let held = app.app().shared_record(key).await.unwrap();
+    let is_copy = held.is_some_and(|held| held.deleted_as_held && held.content.value().is_some());
+    assert_eq!(is_copy, !from_the_file);
+}
+
+/// Alice's `app` is restored on another device.
+async fn goes_on_elsewhere(w: &World, app: &mut Paykit) -> Paykit {
+    let backup = app.backup().await.unwrap();
+    assert!(app.app_mut().rotate().await.unwrap());
+    crate::restore::restored(w, &backup).await
+}
+
+/// The old copy `app` pauses after a `missed` item, and lists nothing any more.
+async fn pauses_unlisted(app: &mut Paykit) {
+    pauses_once_listed(app).await;
+    let missed = app.app().protocol_get("paykit", b"ml").await.unwrap();
+    assert!(missed.is_some());
+}
+
+/// The provider is lost after an expired request moved, and with it what an app may have written
+/// about the request since. An app that read the file counts the request then, and one that has its
+/// copy yet says that it may be paid: neither shows it as one that nobody paid.
+#[tokio::test]
+async fn test_history_shown_expired_request_is_in_doubt_after_a_loss() {
+    let (w, _shop, mut wallet) = day_0().await;
+    let mut phone = w.wallet("phone").await;
+    let sent = Sent::new(&w, "expired", Some(w.clock.now_ms() + DAY_MS));
+    sent.comes_to(&w, &mut wallet).await;
+    read(&mut phone).await;
+    let mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
+    w.clock.advance_ms(MONTH_MS);
+    mover.run(&[sent.payer_record(&mover)]);
+    idle(&w, &mut wallet).await;
+    let requests = wallet.requests().await.unwrap();
+    assert_eq!((requests.len(), requests.not_loaded), (1, 0));
+    assert_eq!(requests[0].status, RequestStatus::Expired);
+    read(&mut phone).await;
+    let requests = phone.requests().await.unwrap();
+    assert_eq!(requests[0].status, RequestStatus::Expired);
+    declare_loss(&w);
+    follow_loss(&mut wallet).await;
+    // Until the indexes are joined it says that one is missing besides.
+    for not_loaded in [2, 1] {
+        let requests = wallet.requests().await.unwrap();
+        assert!(requests.is_empty());
+        assert_eq!((requests.left_out, requests.not_loaded), (0, not_loaded));
+        idle(&w, &mut wallet).await;
+    }
+    follow_loss(&mut phone).await;
+    let requests = phone.requests().await.unwrap();
+    assert_eq!(requests[0].status, RequestStatus::MayBePaid);
+}
+
+/// The same on the payee's side: the copy a till has over the delete isn't shown as unpaid once the
+/// provider was lost.
+#[tokio::test]
+async fn test_history_shown_expired_request_of_a_payee_is_in_doubt_after_a_loss() {
+    let w = World::new();
+    let mut shop = w.join(&w.alice, "shop", selling()).await;
+    let mut till = w.join(&w.alice, "till", selling()).await;
+    let _wallet = w.join(&w.bob, "wallet", paying()).await;
+    let mover = Mover::join(&w, &w.alice, "mover", Side::Payee(None), &shop);
+    let sale = Sale::new(&w, &mut shop).await;
+    read(&mut till).await;
+    w.clock.advance_ms(MONTH_MS);
+    let record = sale.record(&mover);
+    mover.run(&[record]);
+    read(&mut till).await;
+    assert_eq!(shown(&till).await[&record.0], PayeeStatus::Requested);
+    declare_loss(&w);
+    follow_loss(&mut till).await;
+    let held = till.app().shared_record(&record.0).await.unwrap().unwrap();
+    assert!(held.deleted && held.content.value().is_some());
+    assert!(shown(&till).await.is_empty());
+}
+
+/// A shop has read the file of an expired request, and then its delete. A late proof makes that a
+/// payment to credit by hand, which is shown once: the file has the request without the proof.
+#[tokio::test]
+async fn test_history_shown_late_proof_counts_over_a_file_without_it() {
+    let (w, mut shop, _wallet) = day_0().await;
+    let mover = Mover::join(&w, &w.bob, "mover", Side::Payee(None), &shop);
+    let sale = Sale::new(&w, &mut shop).await;
+    let proof = sale.paid(&w, &shop, 1).await;
+    w.clock.advance_ms(MONTH_MS);
+    let record = sale.record(&mover);
+    let begun = mover.begin(&[record]);
+    let root = mover.write(&begun);
+    let history = mover.point(&begun, &root).unwrap();
+    read(&mut shop).await;
+    idle(&w, &mut shop).await;
+    mover.delete(&begun, 0, history).unwrap();
+    read(&mut shop).await;
+    assert_eq!(shown(&shop).await[&record.0], PayeeStatus::Requested);
+    w.deliver(&w.alice, "wallet", &w.bob, &[shop.app_id()], &proof);
+    read(&mut shop).await;
+    let sales = shop.payee_activity().await.unwrap();
+    assert_eq!((sales.len(), sales.left_out, sales.not_loaded), (1, 0, 0));
+    assert_eq!(sales[0].record, record.0);
+    assert_eq!(sales[0].status, PayeeStatus::ProofReceived);
 }
 
 /// After a `missed` item, and after a restore, the wallet asks for the messages of its open

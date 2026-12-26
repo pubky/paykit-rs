@@ -948,6 +948,33 @@ async fn test_history_record_in_two_files_counts_with_all_they_hold() {
     }
 }
 
+/// A till that joined after an expired request moved knows it from its file alone, and shows it so. A
+/// late proof brings the record back, and the till shows the payment with it, once.
+#[tokio::test]
+async fn test_history_late_proof_of_a_request_known_from_its_file_is_shown_once() {
+    let Late {
+        w,
+        shop: _shop,
+        mover,
+        record,
+        proof,
+    } = late_unpaid(0).await;
+    let mut till = w.join(&w.bob, "till", selling()).await;
+    idle(&w, &mut till).await;
+    assert_eq!(shown(&till).await[&record], PayeeStatus::Requested);
+    assert_eq!(till.app().shared_record(&record).await.unwrap(), None);
+    comes_to(&w, &mut till, &proof).await;
+    assert!(mover.has_proof(&record));
+    let sales = till.payee_activity().await.unwrap();
+    assert_eq!((sales.len(), sales.left_out, sales.not_loaded), (1, 0, 0));
+    assert_eq!(sales[0].record, record);
+    assert_eq!(sales[0].status, PayeeStatus::ProofReceived);
+    assert!(till.waiting_proofs().await.unwrap().is_empty());
+    let receipt = credits(&mut till, &record).await;
+    credits_no_more(&mut till, &record, &receipt).await;
+    assert_eq!(till.payee_activity().await.unwrap().len(), 1);
+}
+
 /// What moved under a label says nothing of a payment that names none: a shop that can't read
 /// the folder credits it as ever.
 #[tokio::test]

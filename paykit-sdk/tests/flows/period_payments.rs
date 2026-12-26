@@ -128,8 +128,10 @@ pub(crate) async fn subscribed_to(
     let request = requested(w, shop, wallet, draft).await;
     wallet.accept_subscription(&request).await.unwrap();
     shop.receive(None).await.unwrap();
-    let sale = shop.payee_activity().await.unwrap()[0].record;
-    (request, sale)
+    let shown = shop.payee_activity().await.unwrap();
+    let mut shown = shown.iter();
+    let shown = shown.find(|one| one.request_hash == Some(request.request_hash));
+    (request, shown.unwrap().record)
 }
 
 pub(crate) async fn subscribed(

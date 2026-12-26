@@ -3,6 +3,7 @@
 //! at a time (Paykit spec 6.1).
 
 mod payer;
+mod periods;
 
 use std::collections::BTreeSet;
 use std::future::{poll_fn, Future};

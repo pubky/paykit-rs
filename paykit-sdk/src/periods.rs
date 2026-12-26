@@ -803,7 +803,7 @@ impl Paykit {
                 continue;
             };
             let record = self.bind_shown(&held, side, label.as_ref());
-            if let Some(record) = filed.shown(&held.key, record) {
+            if let Some(record) = filed.shown(&held.key, Some(&held), record) {
                 bound.push((held.key, label, record));
             }
         }

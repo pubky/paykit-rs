@@ -209,7 +209,7 @@ async fn seller_and_buyer(w: &World, storage: &Arc<dyn StateStore>) -> (Paykit, 
 }
 
 /// [`pauses_at_its_read`] for an `app` that lists its records first, over several reads.
-async fn pauses_once_listed(app: &mut Paykit) {
+pub(crate) async fn pauses_once_listed(app: &mut Paykit) {
     for _ in 0..8 {
         let read = app.receive(None).await.unwrap();
         if app.paused().is_some() {

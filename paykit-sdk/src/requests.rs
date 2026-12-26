@@ -1010,6 +1010,8 @@ pub(crate) struct ListReads {
     payments: Option<OwnPayments>,
     /// Given by a list of every request; one request alone is looked up by itself.
     stops: Option<KeptStops>,
+    /// The record keys of the moved requests that nobody paid ([`FiledRecords::unpaid`]).
+    unpaid: std::collections::BTreeSet<[u8; 32]>,
 }
 
 /// The cancellations this app keeps that no record shows yet, for [`ListReads`].
@@ -1562,15 +1564,23 @@ impl Paykit {
             .map(|one| (one.record, one))
             .collect();
         // A payment that moved is shown by its file, not by a proof that came for it since.
-        by_hand.retain(|record, _| !filed.has(record));
+        by_hand.retain(|record, _| !filed.decides(record));
         let mut bound = Vec::new();
         let mut left_out = 0;
-        let held = self
+        let mut held = self
             .app
             .records_of(Collection::PayeeActivity.name())
             .await?;
+        // Before a copy over a delete may count as a record still here, for display.
         let credited = self.credited_copies(&held).await?;
+        if let Some(side) = filed.side {
+            self.show_expired(&mut held, side).await?;
+        }
+        filed.leave_deleted(&held);
         let not_loaded = self.not_loaded(&filed, &held).await?;
+        for record in by_hand.keys() {
+            filed.leave(record);
+        }
         for held in held {
             if let Some(one) = by_hand.remove(&held.key) {
                 bound.push(ShownRecord::by_hand(one, Some(held)));
@@ -1582,8 +1592,8 @@ impl Paykit {
             let record = label
                 .as_ref()
                 .and_then(|label| self.bind_shown(&held, ActivitySide::Payee, label.as_ref()))
-                // A copy over a delete may lack a proof written since: it is never shown as
-                // unpaid (Paykit spec 6.1, "A copy over a delete"). A recurring request's own
+                // A copy over a delete may lack a proof written since: it isn't shown as unpaid,
+                // but for an expired request ([`Paykit::show_expired`]). A recurring request's own
                 // record never says whether something was paid.
                 .filter(|record| {
                     !crate::history::is_over_a_delete(&held)
@@ -1593,7 +1603,7 @@ impl Paykit {
                         || cancelled(record)
                         || request_of(record).is_some_and(|(_, body)| body.is_recurring())
                 });
-            match filed.shown(&held.key, record) {
+            match filed.shown(&held.key, Some(&held), record) {
                 Some(record) => bound.push(ShownRecord {
                     key: held.key,
                     label: label.flatten(),
@@ -3818,11 +3828,14 @@ impl Paykit {
         let collection = Collection::PayerActivity;
         let mut bound = Vec::new();
         let mut left_out = 0;
-        let held = self.app.records_of(collection.name()).await?;
+        let mut held = self.app.records_of(collection.name()).await?;
+        if let Some(side) = filed.side {
+            self.show_expired(&mut held, side).await?;
+        }
         let not_loaded = self.not_loaded(&filed, &held).await?;
         for held in held {
             let record = self.bind_shown(&held, ActivitySide::Payer, None);
-            match filed.shown(&held.key, record) {
+            match filed.shown(&held.key, Some(&held), record) {
                 Some(record) => bound.push(ShownRecord {
                     key: held.key,
                     label: None,
@@ -3847,6 +3860,7 @@ impl Paykit {
         let mut reads = ListReads {
             stops: Some(self.kept_stops().await?),
             answers_not_recorded: Some(self.answers_not_recorded().await?),
+            unpaid: filed.unpaid,
             ..ListReads::default()
         };
         let mut out = Vec::new();
@@ -3896,8 +3910,10 @@ impl Paykit {
             &request.request_hash,
         ));
         let key = self.activity_key(&target)?;
-        let held = self.app.shared_record(&key).await?;
-        let Some(record) = self.shown_activity(&target, held.as_ref()).await? else {
+        let mut held = self.app.shared_record(&key).await?;
+        self.show_expired(held.as_mut_slice(), ActivitySide::Payer)
+            .await?;
+        let Some((record, unpaid)) = self.shown_activity(&target, held.as_ref()).await? else {
             return on_heap(|| self.unrecorded_requests())
                 .await?
                 .into_iter()
@@ -3915,15 +3931,13 @@ impl Paykit {
         } else {
             Vec::new()
         };
-        self.request_view(
-            key,
-            &record,
-            periods,
-            held.as_ref(),
-            &mut ListReads::default(),
-        )
-        .await?
-        .ok_or_else(|| Refusal::NotFound.into())
+        let mut reads = ListReads {
+            unpaid: unpaid.then_some(key).into_iter().collect(),
+            ..ListReads::default()
+        };
+        self.request_view(key, &record, periods, held.as_ref(), &mut reads)
+            .await?
+            .ok_or_else(|| Refusal::NotFound.into())
     }
 
     /// The view of the request in `record`, held at `record_key` as `held`, with the values
@@ -3979,10 +3993,10 @@ impl Paykit {
         // doubt ([`Paykit::record_shown_as_moved`]); an old one-time request opened again over the
         // place of one is itself in doubt, which is asked below, only for one that isn't paid
         // (Paykit spec 6.1, "Not here").
-        let marked = Some(record.manual_only);
+        let (marked, unpaid) = (Some(record.manual_only), reads.unpaid.contains(&record_key));
         let may_be_moved = request.is_recurring()
             && self
-                .record_shown_as_moved(stored, None, held, marked, None)
+                .record_shown_as_moved(stored, None, held, marked, None, unpaid)
                 .await?;
         for period in periods.iter_mut().filter(|period| !period.paid) {
             let named = period.billing_period;
@@ -4012,7 +4026,7 @@ impl Paykit {
                     let marked = Some(own.manual_only);
                     may_be_moved
                         || self
-                            .record_shown_as_moved(stored, Some(named), at, marked, by_note)
+                            .record_shown_as_moved(stored, Some(named), at, marked, by_note, false)
                             .await?
                 } else {
                     let of_request = (held, record.manual_only);
@@ -4063,7 +4077,7 @@ impl Paykit {
         if !request.is_recurring()
             && matches!(status, RequestStatus::Open | RequestStatus::Expired)
             && self
-                .record_shown_as_moved(stored, None, held, marked, None)
+                .record_shown_as_moved(stored, None, held, marked, None, unpaid)
                 .await?
         {
             status = RequestStatus::MayBePaid;

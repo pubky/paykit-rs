@@ -2,7 +2,7 @@
 //! "Which records move").
 //!
 //! Only the record of a payment that was made is, on the payee's side of one credited: every other
-//! record stays at the Dispatch, a subscription's and its Billing Periods' included.
+//! record stays at the Dispatch, a subscription's own with the note of its paid Billing Periods.
 //! Paykit says which is finished from what the app holds and, for the payer's, from its claim,
 //! with nothing asked of the user; in doubt a record stays. The client does the moving
 //! ([`HistoryRun::moving`]). It checks that nothing is open about the copy held, and moves a
@@ -11,25 +11,30 @@
 //!
 //! [`HistoryRun::moving`]: pubky_dispatch_client::app::HistoryRun::moving
 
+mod paid_periods;
 mod payer;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
+use paykit_lib::history::billing_period_date;
 use paykit_lib::records::{ActivityRecord, ActivitySide, RecordBinding, StoredMessage};
 use pubky_dispatch_client::app::{App, FileFill, Finished, Movable, SharedRecord, ToJudge};
 use pubky_dispatch_core::ops::RecordVersion;
 use serde::de::IgnoredAny;
 use serde::Deserialize;
 
+use super::read_deleted;
 use crate::activity::ActivityTarget;
 use crate::error::Result;
 use crate::hold::{HeldAnswer, RecordSide};
 use crate::paykit::Paykit;
+use crate::periods::request_for_payment;
+use crate::receipts::period_request_target;
 use crate::records::KeptMessage;
 use crate::requests::request_of;
-use crate::settlements::occurrence_kind;
+use crate::settlements::{occurrence_kind, taken};
 use crate::state::key;
 use crate::stored::BoundNote;
 use payer::Payers;
@@ -40,12 +45,28 @@ struct Past {
     held: SharedRecord,
     target: ActivityTarget,
     record: ActivityRecord,
+    /// For a Billing Period's record, that of its request.
+    request: Option<RequestHeld>,
     /// The later of its date and its deadline, 0 for a payment without a request, which has
     /// neither (Paykit wire 5.11).
     since_ms: u64,
 }
 
+/// The record of the request of a Billing Period, and what the app holds it in.
+struct RequestHeld {
+    target: ActivityTarget,
+    record: ActivityRecord,
+    held: SharedRecord,
+    /// The start of the Billing Period, in Unix seconds.
+    period: u64,
+}
+
 impl Past {
+    /// The record that holds its request, if it is of one.
+    fn request_record(&self) -> &ActivityRecord {
+        self.request.as_ref().map_or(&self.record, |of| &of.record)
+    }
+
     fn finished(&self) -> Finished {
         Finished {
             key: self.held.key,
@@ -142,8 +163,9 @@ impl Judged {
     }
 }
 
-/// The records to move, while they are judged one after the other. Judging one can take a request
-/// for a claim, and the wallet's other calls go on in between ([`crate::HistoryWork`]).
+/// The records to move, while they are judged one after the other and the paid Billing Periods
+/// among them are noted. Judging one can take a request for a claim, and the wallet's other calls
+/// go on in between ([`crate::HistoryWork`]).
 #[derive(Default)]
 pub(super) struct Finishing {
     /// The records of each history not judged yet, the oldest first.
@@ -152,6 +174,8 @@ pub(super) struct Finishing {
     file: NextFile,
     payers: Payers,
     unplaced: Unplaced,
+    /// The Billing Periods to note, once all are judged.
+    to_note: Vec<Past>,
     finished: Vec<Finished>,
     /// Those that needn't be judged again for now ([`Judged::leave`]).
     left: Vec<ToJudge>,
@@ -161,16 +185,6 @@ impl Finishing {
     /// The records that may go now, and those left for [`Judged::leave`].
     pub(super) fn finished(self) -> (Vec<Finished>, Vec<ToJudge>) {
         (self.finished, self.left)
-    }
-
-    /// Take the records of a history found finished. Until a file is full none of them goes.
-    fn take_judged(&mut self) {
-        let file = std::mem::take(&mut self.file);
-        if !file.full && !file.again {
-            self.left.extend(file.left);
-        }
-        self.finished
-            .extend(file.payments.iter().map(Past::finished));
     }
 }
 
@@ -213,6 +227,18 @@ impl Paykit {
         Ok(finishing)
     }
 
+    /// Judge the next record, which can take a request for its claim, or note paid Billing Periods
+    /// in the record of their request, which takes a write of it. Returns `false` when nothing is
+    /// left to do.
+    ///
+    /// # Errors
+    ///
+    /// A store failure, a claim the Dispatch refuses to show, or a Dispatch that doesn't answer
+    /// the write.
+    pub(super) async fn finish_next(&mut self, finishing: &mut Finishing) -> Result<bool> {
+        Ok(self.judge_next(finishing).await? || self.note_next(finishing).await?)
+    }
+
     /// The collections whose records may move: none that the app hasn't listed in full, since what
     /// isn't here then decides nothing, such as a message or a mark.
     async fn collections_to_move(&self) -> Result<Vec<&'static str>> {
@@ -231,14 +257,10 @@ impl Paykit {
         Ok(collections)
     }
 
-    /// Judge the next record, which can take a request for its claim, and take it as finished if it
-    /// is. Once the file of its history is full or none of its records is left, take what was found
-    /// of them. Returns `false` when no history is left.
-    ///
-    /// # Errors
-    ///
-    /// A store failure, or a claim the Dispatch refuses to show.
-    pub(super) async fn finish_next(&mut self, finishing: &mut Finishing) -> Result<bool> {
+    /// Judge the next record, and take it as finished if it is. Once the file of its history is
+    /// full or none of its records is left, take what was found of them. Returns `false` when no
+    /// history is left.
+    async fn judge_next(&mut self, finishing: &mut Finishing) -> Result<bool> {
         let Some(history) = finishing.histories.last_mut() else {
             return Ok(false);
         };
@@ -303,8 +325,8 @@ impl Paykit {
             self.judged.stays_from(&held, u64::MAX);
             return Ok(None);
         };
-        let Some(since_ms) = date_of(&record) else {
-            self.judged.stays_from(&held, u64::MAX);
+        let request = self.period_request(&target, &record).await?;
+        let Some(since_ms) = date_of(&record, request.as_ref().map(|of| &of.record)) else {
             return Ok(None);
         };
         if !self.app.may_move_since(since_ms) {
@@ -315,7 +337,40 @@ impl Paykit {
             held,
             target,
             record,
+            request,
             since_ms,
+        }))
+    }
+
+    /// The record of the request of `period`, a Billing Period's record at `target`. `None` for a
+    /// record of another kind, for a request that isn't here or doesn't read, and for one whose
+    /// current write the app can't go by ([`takes_note`]) or that the Dispatch may lack since a
+    /// provider loss: that write has to note the period before the period's own record goes (Paykit
+    /// spec 6.1, "Paid periods").
+    async fn period_request(
+        &self,
+        target: &ActivityTarget,
+        period: &ActivityRecord,
+    ) -> Result<Option<RequestHeld>> {
+        // Its messages name the period, also where its own member isn't written.
+        let RecordBinding::Period { billing_period, .. } = period.binding()? else {
+            return Ok(None);
+        };
+        let label = target.label();
+        let Some(target) = period_request_target(period, &self.identity(), label.as_ref()) else {
+            return Ok(None);
+        };
+        let key = self.activity_key(&target)?;
+        if !self.is_at_the_dispatch(&key).await? {
+            return Ok(None);
+        }
+        let held = self.app.shared_record(&key).await?.filter(takes_note);
+        let record = self.read_activity(&target, held.as_ref());
+        Ok(record.zip(held).map(|(record, held)| RequestHeld {
+            target,
+            record,
+            held,
+            period: billing_period.start_secs(),
         }))
     }
 
@@ -381,20 +436,23 @@ impl Paykit {
         {
             return Ok(true);
         }
-        let pause = self.pause_seen_held(held).await?;
-        let waits = match record.side {
-            ActivitySide::Payee => pause.blocks_credit(),
-            // A payer's record holds no credit that its user could confirm.
-            ActivitySide::Payer => pause.blocks_by_hand(),
-        };
-        if waits {
-            return Ok(true);
+        // What waits for a Billing Period can also be kept at its request's record.
+        let request = about.request.as_ref().map(|of| &of.held);
+        let records = [Some(held), request].into_iter().flatten();
+        for held in records.clone() {
+            let pause = self.pause_seen_held(held).await?;
+            let waits = match record.side {
+                ActivitySide::Payee => pause.blocks_credit(),
+                // A payer's record holds no credit that its user could confirm.
+                ActivitySide::Payer => pause.blocks_by_hand(),
+            };
+            if waits {
+                return Ok(true);
+            }
         }
         let from = &record.counterparty;
-        for prefix in [
-            key::kept_reply(from, &held.key, ""),
-            key::kept_cancellations(&held.key),
-        ] {
+        let replies = records.map(|held| key::kept_reply(from, &held.key, ""));
+        for prefix in replies.chain([key::kept_cancellations(&held.key)]) {
             // One that doesn't read any more waits too.
             let kept = self.local_scan_or_damaged::<KeptMessage>(&prefix).await?;
             if !kept.is_empty() {
@@ -416,6 +474,16 @@ impl Paykit {
     }
 }
 
+/// Whether `held`, a request's record, may take the note of a Billing Period paid: it is the
+/// Dispatch's current write, which the app takes, and something dates it. A note writes the whole
+/// record again under this app's name, with a date. So over a write that nothing dates, or that a
+/// removed app made, it would end the doubt that keeps every period to be paid by hand (Paykit
+/// spec 8.2).
+fn takes_note(held: &SharedRecord) -> bool {
+    let is_dated = held.authenticated && held.written_at_ms.is_some();
+    taken(held) && !read_deleted(held) && is_dated
+}
+
 /// Whether the record in `held` has the payer's proof, for one of the payer's, or a receipt, for
 /// one of the payee's, with nothing checked of it.
 fn names_payment(side: ActivitySide, held: &SharedRecord) -> bool {
@@ -432,28 +500,35 @@ fn names_payment(side: ActivitySide, held: &SharedRecord) -> bool {
     })
 }
 
-/// The later of the date and the deadline of the payment in `record`: 0 for a payment without a
-/// request, which has neither (Paykit spec 6.1, "When it moves"; Paykit wire 5.11). `None` for a
-/// Billing Period's, which doesn't move, and where the app can't tell.
-fn date_of(record: &ActivityRecord) -> Option<u64> {
-    match record.binding().ok()? {
-        RecordBinding::Unrequested => Some(0),
+/// The later of the date and the deadline of the payment in `record`, a Billing Period's by the
+/// record of its `request`: 0 for a payment without a request, which has neither (Paykit spec
+/// 6.1, "When it moves"; Paykit wire 5.11). `None` where the app can't tell.
+fn date_of(record: &ActivityRecord, request: Option<&ActivityRecord>) -> Option<u64> {
+    let binding = record.binding().ok()?;
+    let (date, deadline) = match &binding {
+        RecordBinding::Unrequested => return Some(0),
         RecordBinding::Request { .. } => {
             let (stored, body) = request_of(record)?;
-            let date = stored.message().created_at_ms;
             let deadline = body.attempt_deadline(None).ok()?;
-            Some(deadline.map_or(date, |deadline| deadline.max(date)))
+            (stored.message().created_at_ms, deadline)
         }
-        RecordBinding::Period { .. } => None,
-    }
+        RecordBinding::Period { billing_period, .. } => {
+            let (_, body) = request_for_payment(request?, record, &binding)?;
+            let named = body.named_period(billing_period).ok()?;
+            let deadline = body.attempt_deadline(Some(&named)).ok()?;
+            (billing_period_date(body, billing_period).ok()?, deadline)
+        }
+    };
+    Some(deadline.map_or(date, |deadline| deadline.max(date)))
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
     use paykit_lib::bodies::RequestDestination;
+    use paykit_lib::periods::{AnchoredRule, Recurrence, Unit};
     use paykit_lib::{
         Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
         PaymentReference,
@@ -472,8 +547,15 @@ mod tests {
     pub(super) const MSG_ID: &str = "223e4567-e89b-42d3-a456-426614174000";
 
     /// Bob's shop, alice's wallet and a request the wallet has read, open for a day.
-    pub(super) async fn asked() -> (Dispatches, Paykit, Paykit, RequestRef) {
+    pub(in crate::history) async fn asked() -> (Dispatches, Paykit, Paykit, RequestRef) {
         asked_for(|_, draft| draft).await
+    }
+
+    /// The draft of a request every month from now on.
+    pub(super) fn monthly(w: &Dispatches, draft: RequestDraft) -> RequestDraft {
+        let now = w.clock.now_ms();
+        let rule = AnchoredRule::new(now, 1, Unit::Month).unwrap();
+        draft.with_recurrence(Recurrence::new(rule, now, None).unwrap())
     }
 
     /// [`asked`], for a request like `edit` makes it.
@@ -506,7 +588,7 @@ mod tests {
         (w, shop, wallet, request)
     }
 
-    pub(super) async fn a_month_passes(w: &Dispatches, apps: [&mut Paykit; 2]) {
+    pub(in crate::history) async fn a_month_passes(w: &Dispatches, apps: [&mut Paykit; 2]) {
         w.clock.advance_ms(32 * DAY_MS);
         for app in apps {
             app.receive(None).await.unwrap();
@@ -582,7 +664,7 @@ mod tests {
         let payer = wallet.identity();
         let request = request.request_hash;
         let mut past = past_records(&mut shop, ActivitySide::Payee).await;
-        let payment = past.pop().unwrap();
+        let mut payment = past.pop().unwrap();
         let none = Unplaced::default();
         assert!(!shop.something_waits(&payment, &none).await.unwrap());
         assert_eq!(finished(&mut shop).await.len(), 1);
@@ -613,6 +695,16 @@ mod tests {
             let kept = noted(rejection(named), from);
             assert_eq!(shop.something_waits(&payment, &kept).await.unwrap(), waits);
         }
+        // A reply about a Billing Period is kept at its request's record.
+        let mut held = payment.held.clone();
+        held.key = [9; 32];
+        payment.request = Some(RequestHeld {
+            target: payment.target.clone(),
+            record: payment.record.clone(),
+            held,
+            period: 0,
+        });
+        assert!(shop.something_waits(&payment, &none).await.unwrap());
     }
 
     /// A payment without a request waits for a stored receipt that names its proof, and for a
@@ -677,6 +769,28 @@ mod tests {
             let at = key::queued_stop(&unsent.msg_id);
             shop.local_put(&at, &unsent).await.unwrap();
             assert_eq!(finished(&mut shop).await.len(), ready);
+        }
+    }
+
+    /// A request's record takes the note of a period paid only where the app goes by its write and
+    /// something dates it.
+    #[tokio::test]
+    async fn test_history_note_takes_a_dated_write_alone() {
+        let (_w, _shop, wallet, _request) = asked().await;
+        let held = wallet.app.records_of(Collection::PayerActivity.name());
+        let held = held.await.unwrap().pop().unwrap();
+        assert!(takes_note(&held));
+        let doubts: [fn(&mut SharedRecord); 5] = [
+            |held| held.authenticated = false,
+            |held| held.written_at_ms = None,
+            |held| held.doubtful = true,
+            |held| held.not_taken = true,
+            |held| held.deleted = true,
+        ];
+        for doubt in doubts {
+            let mut held = held.clone();
+            doubt(&mut held);
+            assert!(!takes_note(&held), "{held:?}");
         }
     }
 

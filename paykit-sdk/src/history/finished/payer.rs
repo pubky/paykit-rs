@@ -182,9 +182,11 @@ impl Paykit {
                 && kept.ledger.counterparty == record.counterparty
                 && kept.ledger.allowance_id == *id
         };
-        let moved_to = record.reassociations.iter();
+        // A Billing Period's Allowances are those of its request (Paykit spec 8.3).
+        let request = payment.request_record();
+        let moved_to = request.reassociations.iter();
         let moved_to = moved_to.map(|moved| &moved.allowance_id);
-        let mut named = moved_to.chain(&record.allowance_id).chain(paid_under);
+        let mut named = moved_to.chain(&request.allowance_id).chain(paid_under);
         if !named.all(|id| attempts.ledgers.iter().any(|kept| of(kept, id))) {
             return Ok(false);
         }
@@ -213,7 +215,7 @@ impl Paykit {
             .written_at_ms
             .zip(payment.held.written_at_ms)
             .is_some_and(|(ledger, record)| ledger >= record);
-        let request = payment.record.request.as_ref();
+        let request = payment.request_record().request.as_ref();
         let may_be_older = match self.loss_state().await? {
             LossState::None => false,
             LossState::Unverified { .. } => true,
@@ -368,6 +370,7 @@ mod tests {
     use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
 
     use super::super::tests::{a_month_after, a_month_passes, asked, past_records, MSG_ID};
+    use super::super::RequestHeld;
     use super::*;
     use crate::hold::HeldAnswer;
     use crate::loss::LossBoundary;
@@ -488,6 +491,22 @@ mod tests {
         assert!(!wallet.counted_without(&payment, &none).await.unwrap());
         let one = held(payee, Not, 0, None);
         assert!(wallet.counted_without(&payment, &one).await.unwrap());
+        // A Billing Period's is named by its request's record.
+        let mut request = payment.record.clone();
+        payment.record.allowance_id = None;
+        for (named, counted) in [(None, true), (Some(allowance()), false)] {
+            request.allowance_id = named;
+            payment.request = Some(RequestHeld {
+                target: payment.target.clone(),
+                record: request.clone(),
+                held: payment.held.clone(),
+                period: 0,
+            });
+            assert_eq!(
+                wallet.counted_without(&payment, &none).await.unwrap(),
+                counted
+            );
+        }
         // One that the app may not believe counts nothing.
         let mut doubted = held(payee, Entry(Some(Done)), 0, Some(written));
         doubted.ledgers[0].believed = false;
@@ -498,6 +517,7 @@ mod tests {
         // Another counterparty's Allowance of that ID is another one.
         let other = held([9; 32], Not, 0, None);
         assert!(!wallet.counted_without(&payment, &other).await.unwrap());
+        payment.request = None;
         // After a provider loss the ledger may be a copy from before the attempt.
         payment.record.proof = Some(proof([1; 32], Some(&allowance())));
         let compacted = held(payee, Not, 1, Some(written));
@@ -631,6 +651,7 @@ mod tests {
             held,
             target,
             record,
+            request: None,
             since_ms: 0,
         };
         let none = Attempts::default();

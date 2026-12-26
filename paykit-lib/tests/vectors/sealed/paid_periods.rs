@@ -166,9 +166,12 @@ fn test_paid_periods_ranges_keep_unknown_members() {
         record.status = Some("accepted".into());
         assert_eq!(written(&record)["paid_periods"], ranges, "{add:?}");
     }
-    // A new range has none, wherever it stands.
-    let first = noting(&noting(&base, &[APRIL]), &[JANUARY]);
-    let member = [("/paid_periods/1", "later", json!("April"))];
-    let read = read_with_unknown(&first, &member);
-    assert!(written(&read)["paid_periods"][0].get("later").is_none());
+    // A new range has none, and one that it moves keeps its own.
+    let member = [("/paid_periods/0", "later", json!("April"))];
+    let read = read_with_unknown(&noting(&base, &[APRIL]), &member);
+    let new = json!({ "first": JANUARY, "last": JANUARY });
+    assert_eq!(
+        written(&noting(&read, &[JANUARY]))["paid_periods"],
+        json!([new, april(APRIL)])
+    );
 }

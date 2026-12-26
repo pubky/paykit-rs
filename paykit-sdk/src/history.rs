@@ -607,6 +607,11 @@ impl Paykit {
     /// ([`Paykit::record_moved_for_payment`]), as it always is for a record this app has just
     /// opened. A delete it read still counts, and so does a provider loss, which the history record
     /// may have gone with.
+    ///
+    /// `unpaid`: the history files show that nobody paid the request, all of them, with no loss
+    /// since its date ([`crate::history::filed::FiledRecords::unpaid`]). That answers what the
+    /// history record says, and none of the other doubts: a delete may have replaced a write that no
+    /// file has, and records not listed yet may have more.
     pub(crate) async fn record_shown_as_moved(
         &self,
         request: &StoredMessage,
@@ -614,16 +619,20 @@ impl Paykit {
         held: Option<&SharedRecord>,
         manual_only: Option<bool>,
         by_note: Option<u64>,
+        unpaid: bool,
     ) -> Result<bool> {
         let by = Initiator::User;
         let moved = self.record_may_be_moved(request, period, held, manual_only, by, by_note);
         if !moved.await? {
             return Ok(false);
         }
-        if held.is_some_and(read_deleted)
-            || self.lost_a_provider()
-            || self.side_unlisted(RecordSide::Payer).await?
-        {
+        if held.is_some_and(read_deleted) || self.side_unlisted(RecordSide::Payer).await? {
+            return Ok(true);
+        }
+        if unpaid {
+            return Ok(false);
+        }
+        if self.lost_a_provider() {
             return Ok(true);
         }
         let history = history_target(&self.identity(), Collection::PayerHistory, None);
