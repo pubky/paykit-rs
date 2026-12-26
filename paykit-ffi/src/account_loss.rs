@@ -2,6 +2,7 @@
 //! (Dispatch spec 12.6, 12.8; Paykit spec 7.3).
 
 use crate::{
+    error::NO_ANSWER,
     fixed,
     self_enroll::{
         clear_records_replaced, keyring_of, map_restore_error, map_signer_error, own_secret,
@@ -93,8 +94,11 @@ impl WalletHost {
         self.starting(identity_secret, signer_id, dispatch_origin, None, |start| {
             Box::pin(async move {
                 start.shown().await.map_err(|error| match error {
-                    // It only reads, so a request whose answer never came changed nothing.
-                    WalletError::OutcomeUnknown { .. } => retry_later(NO_USABLE_ANSWER),
+                    // It only reads, so a request whose answer never came changed nothing. An
+                    // answer that came keeps its code and its delay.
+                    WalletError::OutcomeUnknown { failure } if failure.code == NO_ANSWER.1 => {
+                        retry_later(NO_USABLE_ANSWER)
+                    }
                     error => error,
                 })
             })

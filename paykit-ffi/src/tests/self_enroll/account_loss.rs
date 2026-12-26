@@ -99,26 +99,32 @@ where
             } else {
                 return Ok(answer);
             }
-            let asked = SentRequest::of(&request);
-            let parts = ResponseParts {
-                status: answer.status,
-                request: asked.received(true),
-                server_time: answer.header(header::SERVER_TIME).unwrap(),
-                head: None,
-                body: &answer.body,
-            };
-            let signed = b64(&sign_response(&self.key, &parts));
-            let replaced = [header::SERVICE_SIGNATURE, header::HEAD];
-            answer.headers.retain(|h| {
-                !replaced
-                    .iter()
-                    .any(|name| h.name.eq_ignore_ascii_case(name))
-            });
-            let signed = Header::new(header::SERVICE_SIGNATURE, &signed);
-            answer.headers.push(signed);
+            sign(&self.key, &request, true, &mut answer);
             Ok(answer)
         })
     }
+}
+
+/// Sign `answer` to `request` with `key` and no head, as given once the Dispatch had `read` the
+/// request's body, or before that (Dispatch wire 7.1).
+fn sign(key: &IdentityKey, request: &Request, read: bool, answer: &mut Response) {
+    let asked = SentRequest::of(request);
+    let parts = ResponseParts {
+        status: answer.status,
+        request: asked.received(read),
+        server_time: answer.header(header::SERVER_TIME).unwrap(),
+        head: None,
+        body: &answer.body,
+    };
+    let signed = b64(&sign_response(key, &parts));
+    let replaced = [header::SERVICE_SIGNATURE, header::HEAD];
+    answer.headers.retain(|h| {
+        !replaced
+            .iter()
+            .any(|name| h.name.eq_ignore_ascii_case(name))
+    });
+    let signed = Header::new(header::SERVICE_SIGNATURE, &signed);
+    answer.headers.push(signed);
 }
 
 /// What a Dispatch that went back to `before`, an earlier version of the account, says until an
@@ -2116,21 +2122,20 @@ fn test_start_account_again_changes_nothing_in_an_outage() {
     run(Backend::Service, in_an_outage);
 }
 
-/// The way to the Dispatch, on which the answer to each request that is `lost` never comes.
-struct Unanswered<F> {
+/// The way to the Dispatch, on which `arrives` makes what the wallet gets of each answer.
+struct Arrives<F> {
     inner: Arc<dyn Transport>,
-    lost: F,
+    arrives: F,
 }
 
-impl<F: Fn(&Request) -> bool + Send + Sync> Transport for Unanswered<F> {
+impl<F> Transport for Arrives<F>
+where
+    F: Fn(&Request, Response) -> Result<Response, TransportError> + Send + Sync,
+{
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         Box::pin(async move {
-            let lost = (self.lost)(&request);
-            let answer = self.inner.send(request).await;
-            if lost {
-                return Err(TransportError::Timeout);
-            }
-            answer
+            let answer = self.inner.send(request.clone()).await?;
+            (self.arrives)(&request, answer)
         })
     }
 }
@@ -2146,14 +2151,14 @@ async fn surveyed_without_an_answer(world: &World) -> TestResult {
     for nth in 0..10 {
         let mut phone = Installation::new(world, &id)?;
         let (asked, paths) = (AtomicU32::new(0), lost.clone());
-        phone.through(|inner| Unanswered {
+        phone.through(|inner| Arrives {
             inner,
-            lost: move |request: &Request| {
-                let lost = asked.fetch_add(1, Ordering::SeqCst) == nth;
-                if lost {
-                    paths.lock().unwrap().push(request.path_and_query.clone());
+            arrives: move |request: &Request, answer| {
+                if asked.fetch_add(1, Ordering::SeqCst) != nth {
+                    return Ok(answer);
                 }
-                lost
+                paths.lock().unwrap().push(request.path_and_query.clone());
+                Err(TransportError::Timeout)
             },
         });
         let shown = phone.survey(Some(&saved)).await;
@@ -2179,6 +2184,61 @@ async fn surveyed_without_an_answer(world: &World) -> TestResult {
 fn test_survey_account_start_without_an_answer_is_one_to_make_again() {
     run(Backend::Scripted, surveyed_without_an_answer);
     run(Backend::Service, surveyed_without_an_answer);
+}
+
+/// A refusal the Dispatch signed did come, so the survey answers what it says: a code this
+/// version doesn't know, or the delay of one given before the request's body was read.
+async fn surveyed_over_a_refusal(world: &World) -> TestResult {
+    let [id] = identities(world, ["refused"]).await?;
+    let (_own, wallet, saved) = joined(world, &id).await?;
+    wallet.shutdown().await?;
+    let unknown = Some("of_a_later_version");
+    let cases = [
+        (
+            409,
+            "of_a_later_version",
+            true,
+            "dispatch_unknown_refusal",
+            unknown,
+            None,
+        ),
+        (429, "rate_limited", false, "body_unread", None, Some(7_000)),
+    ];
+    for (status, refused, read, told, service_code, delay) in cases {
+        let mut phone = Installation::new(world, &id)?;
+        let asked = AtomicU32::new(0);
+        phone.through(|inner| Arrives {
+            inner,
+            arrives: move |request: &Request, mut answer: Response| {
+                // The signer reads the apps first, and the wallet asks after it.
+                if request.path_and_query.ends_with("/apps")
+                    && asked.fetch_add(1, Ordering::SeqCst) == 1
+                {
+                    let mut body = refusal(refused, json!(null));
+                    if let Some(delay) = delay {
+                        body["retry_after"] = json!(delay / 1_000);
+                    }
+                    (answer.status, answer.body) = (status, serde_json::to_vec(&body).unwrap());
+                    sign(&its_key(), request, read, &mut answer);
+                }
+                Ok(answer)
+            },
+        });
+        let shown = phone.survey(Some(&saved)).await;
+        let Err(WalletError::OutcomeUnknown { failure }) = &shown else {
+            return Err(format!("{refused}: {shown:?}").into());
+        };
+        assert_eq!(failure.code(), told);
+        assert_eq!(failure.service_code().as_deref(), service_code, "{refused}");
+        assert_eq!(failure.retry_after_ms(), delay, "{refused}");
+    }
+    Ok(())
+}
+
+#[test]
+fn test_survey_account_start_answers_a_refusal_as_it_came() {
+    run(Backend::Scripted, surveyed_over_a_refusal);
+    run(Backend::Service, surveyed_over_a_refusal);
 }
 
 /// The wallet stopped over what the Dispatch showed, which still serves the account: only the
