@@ -2445,7 +2445,7 @@ pub(crate) enum Handoff {
 
 /// What ended the one-time request `record` holds, if anything did: its payment, a rejection
 /// or a cancellation (Paykit spec 8.1).
-fn request_ended(record: &ActivityRecord) -> Option<Refusal> {
+pub(crate) fn request_ended(record: &ActivityRecord) -> Option<Refusal> {
     if record.shows_paid() {
         Some(Refusal::AlreadyPaid)
     } else if rejected(record) {
@@ -2453,6 +2453,13 @@ fn request_ended(record: &ActivityRecord) -> Option<Refusal> {
     } else {
         cancelled(record).then_some(Refusal::Cancelled)
     }
+}
+
+/// Whether `record`, its request's or its own, notes the Billing Period `entry` pays as paid
+/// (Paykit spec 6.1, "Paid periods"). Only a recurring request's record notes any.
+fn notes_period_of(entry: &JournalEntry, record: &ActivityRecord) -> Result<bool> {
+    let period = entry.period()?;
+    Ok(period.is_some_and(|period| record.paid_periods.notes(period.start_secs())))
 }
 
 /// Whether a handoff of `entry` is the first of a Billing Period paid by hand that ends no
@@ -3510,6 +3517,7 @@ impl Paykit {
         if cancelled(&record) || self.kept_stop(&target).await? {
             return Err(Refusal::Cancelled.into());
         }
+        self.refuse_by_files(&stored, None)?;
         // A payment of the obligation seen made: paid, whatever the claim shows now or whether
         // it is still there, and read before any warning a user could confirm (Paykit spec
         // 7.1, No new attempt once paid).
@@ -3585,7 +3593,14 @@ impl Paykit {
         // What the client holds as `judged` names it, for the pause and for a moved record.
         let held = self.app.shared_record(&record_key).await?;
         let may_be_moved = self
-            .record_may_be_moved(&stored, None, held.as_ref(), Some(record.manual_only), by)
+            .record_moved_for_payment(
+                &stored,
+                None,
+                held.as_ref(),
+                Some(record.manual_only),
+                by,
+                None,
+            )
             .await?;
         let pause = match &held {
             Some(held) => on_heap(|| self.pause_of(held)).await?,
@@ -5293,7 +5308,7 @@ impl Paykit {
 
     /// Journal `entry`, checked first as [`Paykit::journal_write`] does: only a state a
     /// resume and a restore read back is persisted.
-    async fn save(&mut self, entry: &JournalEntry) -> Result<()> {
+    pub(crate) async fn save(&mut self, entry: &JournalEntry) -> Result<()> {
         let mut tx = state::Tx::default();
         tx.extend(self.journal_write(entry)?);
         self.local_commit(tx).await
@@ -5836,7 +5851,9 @@ impl Paykit {
     /// a payment shown running before, is held as pending. This app's own finished attempts
     /// of the obligation that still ask the method, or whose payment it showed running
     /// ([`AttemptFacts::running_seen`]), are judged as its `failed` ones, also where the claim
-    /// no longer lists them or is gone.
+    /// no longer lists them or is gone. One a restore left open that the claim doesn't list is
+    /// judged as an `unknown` one: only a Paid answer counts here, and any other leaves the
+    /// doubt that names it already ([`PaymentDoubt::restored`]).
     ///
     /// An obligation one of whose failed attempts is known paid is paid: no new attempt is
     /// made for it, automatically or by hand, whatever the user confirms
@@ -5853,9 +5870,10 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// [`Refusal::AlreadyPaid`] for a failed or `unknown` attempt known paid. A
+    /// [`Refusal::AlreadyPaid`] for a failed, `unknown` or restored attempt known paid. A
     /// [`RailError`] when the method's history can't be read now for any of them, whoever
-    /// made it: no attempt is made while it may still report one pending or paid.
+    /// made it: no attempt is made while it may still report one pending or paid, whatever the
+    /// user confirms.
     async fn pending_at_method(
         &mut self,
         obligation: &[u8; 32],
@@ -5958,14 +5976,20 @@ impl Paykit {
         // since that read it has kept the method's answers only beside attempts the claim
         // lists, passed over here. Whether a payment was seen made or running
         // ([`Paykit::paid_seen`], [`Paykit::seen_running`]) is read afresh for each.
+        //
+        // Nor may the claim list an attempt a restore left open: the method is asked whether it
+        // was paid, unless it is known that no payment started for it.
         for earlier in earlier {
             let id = earlier.attempt()?;
-            if earlier.stage != Stage::Finished
+            let left_open = earlier.restored && earlier.open();
+            if !(left_open || earlier.stage == Stage::Finished)
                 || view.is_some_and(|view| view.attempt(&id.to_bytes()).is_some())
             {
                 continue;
             }
-            let asks = earlier.ask_method || earlier.failed_by_method;
+            let asks = earlier.ask_method
+                || earlier.failed_by_method
+                || left_open && !earlier.never_started();
             if !asks
                 && (earlier.rail_proof.is_some() || !self.seen_running(&id, obligation).await?)
             {
@@ -5978,7 +6002,7 @@ impl Paykit {
                 return Err(Refusal::AlreadyPaid.into());
             }
             if history == MethodHistory::AsKept {
-                if self.pending_as_kept(&id, obligation, confirmed).await? {
+                if !left_open && self.pending_as_kept(&id, obligation, confirmed).await? {
                     pending.push(id);
                 }
                 continue;
@@ -6000,6 +6024,8 @@ impl Paykit {
                         .await?;
                     return Err(Refusal::AlreadyPaid.into());
                 }
+                // Its doubt stands already, whatever else the method says.
+                _ if left_open => {}
                 Verdict::Running | Verdict::Doubt => pending.push(id),
                 Verdict::NotMade | Verdict::Refused(_) | Verdict::NoWord => {}
             }
@@ -10150,6 +10176,21 @@ impl Paykit {
     /// pruning), as they are. A call that returns an error carries no outcome:
     /// [`Paykit::payments`] lists every payment with [`crate::PaymentView::paid_by_method`].
     pub async fn resume_payments(&mut self) -> Result<Vec<PayOutcome>> {
+        match self.resume_each_entry().await? {
+            Some(failure) => Err(failure),
+            None => self.payment_outcomes().await,
+        }
+    }
+
+    /// The work of [`Paykit::resume_payments`], for a call that goes on past the failure of one
+    /// entry's step: every entry is visited and every outcome kept. Answers the first such
+    /// failure that a later resume would meet again, which `resume_payments` returns and which
+    /// holds that entry alone (Paykit spec 7.2, 7.3).
+    ///
+    /// # Errors
+    ///
+    /// A wallet-wide stop, and a failure of the work before and after the entries.
+    pub(crate) async fn resume_each_entry(&mut self) -> Result<Option<PaykitError>> {
         let _delivery = self.delivery_operation();
         // Each attempt's method lookup is made once per resume (Paykit spec 7.2): the answers
         // are kept for this call only, whatever it returns.
@@ -10158,7 +10199,7 @@ impl Paykit {
         on_heap(|| self.resume_payments_inner()).await
     }
 
-    async fn resume_payments_inner(&mut self) -> Result<Vec<PayOutcome>> {
+    async fn resume_payments_inner(&mut self) -> Result<Option<PaykitError>> {
         // The journal as the call finds it, before any read or kept batch can move an entry:
         // what the call returns is computed against it ([`resume_outcomes`]).
         let before = EntryFacts::all(&self.listed_journal().await?);
@@ -10332,7 +10373,7 @@ impl Paykit {
                 .attempt
                 .and_then(|(attempt_id, _)| after.iter().find(|now| now.attempt_id == attempt_id));
             if !entry.is_some_and(|entry| failure_past(failure.work, entry)) {
-                return Err(failure.error);
+                return Ok(Some(failure.error));
             }
         }
         // Test builds check the result against the journals it was computed from, in every
@@ -10349,7 +10390,7 @@ impl Paykit {
         // Nothing since `after` was read wrote the journal: the outcomes are records of their
         // own, and a proof to send later is only noted.
         self.prune_journal(&journal, &bounds).await?;
-        self.payment_outcomes().await
+        Ok(None)
     }
 
     /// What the entry `listed` stands at as the journal holds it now, through the method's word
@@ -11772,7 +11813,7 @@ impl Paykit {
             return Ok(true);
         }
         Ok(match self.request_as_read(&target).await? {
-            Fresh::Held(record) => payment_ended(&record, None),
+            Fresh::Held(record) => payment_ended(&record, None) || notes_period_of(entry, &record)?,
             Fresh::Missing | Fresh::Unreadable => false,
         })
     }
@@ -12247,7 +12288,10 @@ impl Paykit {
             let own = ActivityTarget::payer(entry.natural_key.clone());
             for (record, crossing) in [(&parent, crossing_payee(entry, kind)), (&own, None)] {
                 match self.held_period_activity(record).await {
-                    Ok(Some(record)) if !payment_ended(&record, crossing) => {}
+                    // The request's record may note the period as paid (Paykit spec 6.1).
+                    Ok(Some(record))
+                        if !payment_ended(&record, crossing)
+                            && !notes_period_of(entry, &record)? => {}
                     Ok(_) | Err(PaykitError::Refused(_)) => return Ok(Some(withheld(kind))),
                     Err(error) => return Err(error),
                 }
@@ -12720,7 +12764,7 @@ impl Paykit {
                 )));
             return Ok(None);
         };
-        if record.shows_paid() {
+        if record.shows_paid() || notes_period_of(entry, &record)? {
             return ended(Refusal::AlreadyPaid);
         } else if rejected(&record) {
             return ended(Refusal::Rejected);

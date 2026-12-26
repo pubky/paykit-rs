@@ -18,8 +18,8 @@ use crate::{
 };
 use paykit_lib::{periods::PeriodRef, AttemptId, PaymentAmount};
 use paykit_sdk::{
-    orphan_floor_s, CommitOutcome, NotNowReason, PayOptions, PayOutcome, Paykit, PaykitError,
-    PaymentView, Rail, RailDeclaration, Refusal, RequestRef, Stage, StagedAttempt,
+    orphan_floor_s, CommitOutcome, HistoryWork, NotNowReason, PayOptions, PayOutcome, Paykit,
+    PaykitError, PaymentView, Rail, RailDeclaration, Refusal, RequestRef, Stage, StagedAttempt,
     UnrequestedPayment, PRE_HANDOFF_BUDGET_MS,
 };
 use pubky_dispatch_client::app::{
@@ -210,7 +210,7 @@ impl NativeWallet {
         let (quote, created_at) = quote;
         let payment = Opening::new(payment, &quote.body.to)?;
         let rail = self.rail();
-        self.with_payee(move |app| {
+        self.once_looked_up(payment.to_look_up(), move |app| {
             Box::pin(async move {
                 if !rail.has_lookup() {
                     return Err(WalletError::PaymentMethodWithoutLookup);
@@ -647,6 +647,15 @@ enum Opening {
 }
 
 impl Opening {
+    /// What to read before the payment is judged: nothing for one without a request.
+    fn to_look_up(&self) -> Option<HistoryWork> {
+        match self {
+            Self::Request(request, _) => Some(HistoryWork::before(*request, None)),
+            Self::Period(request, period, _) => Some(HistoryWork::before(*request, Some(*period))),
+            Self::WithoutRequest(_) => None,
+        }
+    }
+
     /// Whom it pays, for which request and period, with which options.
     fn pays(
         &self,

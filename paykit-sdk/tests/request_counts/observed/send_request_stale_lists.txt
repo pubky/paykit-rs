@@ -14,8 +14,8 @@ totals
   virtual time: 240 ms
   rounds: 3
   wire bytes: up 5600, down 1586
-  store calls: get 92, scan 12, commit 9, commit_if 0, acquire 0
-  store bytes: read 17963, scanned 848, written 35964
+  store calls: get 88, scan 14, commit 9, commit_if 0, acquire 0
+  store bytes: read 17923, scanned 848, written 35964
   timers armed: none
   rail calls: none
 
@@ -33,8 +33,8 @@ store bytes scanned by key family
 
 calls in order
   0 ms | mark start
-  round 1, 0 ms | shop -> own-dispatch GET /v1/{seller}/allow [get_allow] -> 200, up 0, down 253
-  round 2, 80 ms | shop -> own-dispatch POST /v1/{seller}/ops [ops] -> 200, up 4576, down 1215
+  round 1, 0 ms | shop -> own-dispatch POST /v1/{seller}/ops [ops] -> 200, up 4576, down 1215
+  round 2, 80 ms | shop -> own-dispatch GET /v1/{seller}/allow [get_allow] -> 200, up 0, down 253
   round 3, 160 ms | shop -> peer-dispatch POST /v1/{payer}/inbox?apps_version [append] -> 200, up 1024, down 118
   240 ms | mark user_sees_result
   240 ms | mark background_done

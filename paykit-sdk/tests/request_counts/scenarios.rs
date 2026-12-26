@@ -5,13 +5,14 @@
 use std::time::Duration;
 
 use paykit_lib::bodies::RequestDestination;
+use paykit_lib::history::MOVED_AFTER_MS;
 use paykit_lib::identifiers::{
     PaymentEndpointIdentifier, PaymentEndpointPayload, PaymentReference,
 };
 use paykit_lib::{Asset, Decimal, PaymentAmount};
 use paykit_sdk::{
-    AppScopes, MessageDelivery, PayOptions, PayOutcome, Paykit, PaykitConfig, RequestDraft,
-    RequestRef, SentRequest,
+    AppScopes, HistoryWork, MessageDelivery, PayOptions, PayOutcome, Paykit, PaykitConfig,
+    RequestDraft, RequestRef, SentRequest,
 };
 use pubky_dispatch_client::app::{WaitPace, Woken, MAX_WAIT_SECONDS};
 
@@ -83,6 +84,14 @@ const PAY_REQUEST_WARM: Action = Action {
 const PAY_REQUEST_STALE_PAYEE: Action = Action {
     name: "pay_request_stale_payee",
     what: "the wallet pays a seller it paid before, 11 minutes later: its copies of the seller's identity.json and of its own deny list are older than 10 minutes (Paykit spec 7.2, 14)",
+    window: false,
+    store_bytes_vary: false,
+};
+/// The history work of a wallet none of whose records was ever moved, checked in the scenario
+/// rather than filed.
+const HISTORY_NOTHING_MOVED: Action = Action {
+    name: "history_nothing_moved",
+    what: "the wallet looks for moved records, idle and before it pays an old request, while none was ever moved",
     window: false,
     store_bytes_vary: false,
 };
@@ -258,7 +267,22 @@ async fn paying_requests(lab: &Lab) -> TestResult {
 
     let third = Box::pin(request_received(wallet, shop, "order-3")).await?;
     lab.world.advance_ms(11 * 60_000);
-    Box::pin(pay_measured(lab, &PAY_REQUEST_STALE_PAYEE, wallet, &third)).await
+    Box::pin(pay_measured(lab, &PAY_REQUEST_STALE_PAYEE, wallet, &third)).await?;
+
+    // While no record was ever moved, the history work has nothing to ask, idle and before the
+    // payment of an old request alike (Paykit spec 6.1).
+    let old = Box::pin(request_received(wallet, shop, "order-4")).await?;
+    lab.world.advance_ms(MOVED_AFTER_MS + 1);
+    let (_, _, calls) = Box::pin(lab.measure_unfiled(&HISTORY_NOTHING_MOVED, async {
+        for mut work in [HistoryWork::idle(), HistoryWork::before(old, None)] {
+            let step = Box::pin(wallet.next_history_step(&mut work)).await?;
+            assert!(step.is_none(), "nothing to do at the Homeserver");
+        }
+        Ok(())
+    }))
+    .await?;
+    assert_eq!(net_requests(&calls), []);
+    Ok(())
 }
 
 /// The wallet, holding a received request, is opened again from its store, and then idles

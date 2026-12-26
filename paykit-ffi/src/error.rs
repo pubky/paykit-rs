@@ -271,8 +271,8 @@ impl WalletError {
 
 /// The Dispatch client's chain proof failing: handled as a rollback alarm.
 const CHAIN: (Category, &str) = (Category::Recovery, "chain");
-/// A write kept unsent behind earlier kept batches: the client returns it only with the
-/// call's own batch kept, so it may still apply.
+/// A write kept unsent behind earlier kept batches: the call's own batch is kept, so it may
+/// still apply. Inside `AppError::Ahead` nothing of the call is, and it comes as `NotSent`.
 const KEPT_BATCHES_AHEAD: (Category, &str) = (Category::OutcomeUnknown, "kept_batches_ahead");
 /// A Dispatch client failure these bindings don't know.
 const CLIENT_UNCLASSIFIED: (Category, &str) = (Category::OutcomeUnknown, "client_unclassified");

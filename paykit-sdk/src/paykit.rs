@@ -583,7 +583,7 @@ pub struct HeldMessages {
     /// Held messages and carried lists withdrawn in this receive, each told to the host as
     /// `DeliveryUnknown`, or as `MessageUndelivered` for one never tried or for a re-send of
     /// a message the counterparty already accepted, except one a cancellation of its
-    /// request gave up, which is told of nowhere (Paykit spec 8.1).
+    /// request gave up and a re-send request, which are told of nowhere (Paykit spec 8.1, 9).
     pub withdrawn: u32,
     /// Messages still held after this receive, to decide at a later one; `None` when the
     /// client couldn't list them now. Then the host does nothing: the next receive reports.
@@ -810,6 +810,12 @@ pub struct Paykit {
     pub(crate) protocol: Arc<PaykitProtocol>,
     pub(crate) rail: Arc<dyn Rail>,
     pub(crate) clock: Arc<dyn Clock>,
+    /// What the history files hold of the records looked up since the app was opened, by record
+    /// key ([`crate::HistoryWork`]). In memory only.
+    pub(crate) filed: BTreeMap<[u8; 32], crate::history::Filed>,
+    /// What the history record, read again, says of the records that the call under way asked
+    /// about ([`Paykit::read_history_again`]). In memory only.
+    pub(crate) told: crate::history::Told,
     /// The host's timer, which bounds the wait for a payee's Dispatch (Dispatch spec 4.3).
     pub(crate) timer: Arc<dyn Timer>,
     /// The payees' look-ups (`crate::payees`).
@@ -851,6 +857,8 @@ pub struct Paykit {
     /// the start of that receive's read (`Paykit::read_before_effects`), so it marks only the
     /// edit's own reads, however they end.
     pub(crate) read_for_record_edit: bool,
+    /// See [`Paykit::kept_to_send`].
+    pub(crate) kept_to_send: bool,
     /// Whether every read kept in `first_read_summary` was made by
     /// `Paykit::read_before_record_edit`: those receives decided the held messages already,
     /// so a flush makes no extra receive for them ([`Paykit::flush`]).
@@ -995,6 +1003,8 @@ impl Paykit {
         let method_answers = protocol.answers.clone();
         let paykit = Self {
             clock: app.clock(),
+            filed: BTreeMap::new(),
+            told: Default::default(),
             app,
             protocol,
             rail,
@@ -1010,6 +1020,7 @@ impl Paykit {
             own_record_read_owed: false,
             complete_history_answer: None,
             read_for_record_edit: false,
+            kept_to_send: false,
             kept_reads_for_record_edit_only: false,
             own_record_unknown: false,
             held_change_untold: true,
@@ -1990,7 +2001,8 @@ impl Paykit {
     /// The duty events kept and not acknowledged yet, as [`App::unacknowledged_events`] lists
     /// and hands them over, without those a receive leaves out of its report: the ends of
     /// deliveries the cancellation of their request gave up (Paykit spec 8.1, "Cancelled
-    /// before delivery"), and of asks to newly added contacts (Paykit spec 9).
+    /// before delivery"), and those of re-send requests (Paykit spec 9, "Deliveries of unknown
+    /// outcome").
     ///
     /// # Errors
     ///
@@ -2161,10 +2173,6 @@ impl Paykit {
                 Err(error) => return Err(error.into()),
             }
         }
-        // This app's unblocks whose batch the client no longer keeps count no more: they go
-        // first, so the lists are read again below, before the copy this app judges by is
-        // used. The steps never count an unblock: the client's copy decides there.
-        on_heap(|| self.drop_unblocks_not_kept()).await?;
         // The record accepts the kinds this app handles now, extension kinds included
         // (`crate::extensions`), before the feed is read; in a read the first edit of the
         // record makes while its read is owed, or before a restore's first read completes,
@@ -2176,7 +2184,8 @@ impl Paykit {
             on_heap(|| self.align_accepts()).await?;
         }
         // An app holding `paykit_contacts` reads the flagged senders again first, at most every 10
-        // minutes, for the spam rule (Paykit wire 4.1).
+        // minutes, for the spam rule (Paykit wire 4.1), and at once after an own unblock that
+        // counts no more. The steps never count an unblock: the client's copy decides there.
         on_heap(|| self.refresh_lists_when_due()).await?;
         // This app's blocks that may not reach the Dispatch otherwise are written again: one
         // whose batch the client neither keeps nor applied, a restored one among them.
