@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use paykit_sdk::{MessageDelivery, Paykit, PaykitConfig, Rail, Refusal};
+use paykit_sdk::{MessageDelivery, Paykit, PaykitConfig, Rail, Refusal, WaitingCalls};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::testing::{Fault, Router, ScriptedDispatch};
 use pubky_dispatch_core::http::ErrorCode;
@@ -1038,12 +1038,21 @@ async fn restored_wallet_with(
     renewed: Option<paykit_sdk::AppScopes>,
     keys: bool,
 ) -> (Paykit, Arc<ScriptedIdentityReads>) {
-    use crate::{blocked::with_every_permission, certificate};
-    let mut wallet = w
-        .join(&w.alice, "wallet", with_every_permission(backed_up))
-        .await;
+    let backed_up = crate::blocked::with_every_permission(backed_up);
+    let mut wallet = w.join(&w.alice, "wallet", backed_up).await;
     wallet.app_mut().invite(&w.bob_id()).await.unwrap();
     wallet.receive(None).await.unwrap();
+    restored_from(w, wallet, renewed, keys).await
+}
+
+/// `wallet`, one of alice's, restored from its backup as [`restored_wallet_with`] does.
+async fn restored_from(
+    w: &World,
+    mut wallet: Paykit,
+    renewed: Option<paykit_sdk::AppScopes>,
+    keys: bool,
+) -> (Paykit, Arc<ScriptedIdentityReads>) {
+    use crate::{blocked::with_every_permission, certificate};
     let (app_id, held) = (wallet.app_id(), wallet.app().cert().clone());
     let backup = wallet.backup().await.unwrap();
     drop(wallet);
@@ -1158,6 +1167,60 @@ async fn test_restore_first_read_goes_on_past_a_renewal_in_one_receive() {
     let report = wallet.receive(None).await.unwrap().report;
     assert_ne!(wallet.app().cert().hash(), earlier);
     assert!(!report.more && report.held_cursor.is_some(), "{report:?}");
+}
+
+#[tokio::test]
+async fn test_restore_first_read_goes_on_past_a_renewal_while_a_call_waits() {
+    // While a call waits, a read lists one page (Dispatch spec 8.2), so the first read takes
+    // several receives. Each gets a page further and says that there is more, and the answer
+    // the backup holds stays held until the restore is settled (Dispatch spec 12.4). The
+    // receive that takes a renewal reads on past it, so a renewal takes no receive more.
+    let pay = || paykit_sdk::AppScopes::new().pay();
+    let mut receives = Vec::new();
+    for renewed in [None, Some(pay())] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+        wallet.receive(None).await.unwrap();
+        w.bob.dispatch().fail_next(Fault::Error {
+            path: "/inbox".into(),
+            code: ErrorCode::Unavailable,
+            current: serde_json::Value::Null,
+        });
+        let answer = wallet.reject_request(&request, None).await.unwrap();
+        let (mut wallet, _) = restored_from(&w, wallet, renewed, true).await;
+        let calls = WaitingCalls::default();
+        let call = calls.add();
+        let (mut listed, mut owed) = (Vec::new(), 0);
+        let settled = loop {
+            let before = w.router.log().len();
+            let read = wallet.receive_until_called(&calls).await.unwrap();
+            if read.report.held_cursor.is_some() {
+                break read;
+            }
+            owed += 1;
+            let mut asked = w.router.log().split_off(before);
+            asked.retain(|request| request.contains("records?collection"));
+            let further = asked.last().is_some_and(|page| !listed.contains(page));
+            assert!(further, "{asked:?} after {listed:?}");
+            listed.append(&mut asked);
+            assert!(read.report.more && wallet.reads_on(), "{read:?}");
+            let held = read.held_messages;
+            assert_eq!((held.released, held.still_held), (0, Some(1)));
+            assert!(shop.receive(None).await.unwrap().applied.is_empty());
+        };
+        receives.push(owed);
+        drop(call);
+        let read = wallet.receive(None).await.unwrap();
+        let released = settled.held_messages.released + read.held_messages.released;
+        assert_eq!(released, 1, "{settled:?} {read:?}");
+        wallet.flush().await.unwrap();
+        let applied = shop.receive(None).await.unwrap().applied;
+        assert!(applied.contains(&answer));
+    }
+    assert!(receives[0] > 1, "{receives:?}");
+    assert_eq!(receives[0], receives[1]);
 }
 
 #[tokio::test]
