@@ -103,7 +103,7 @@ impl OriginalAllowance {
         reply: &StoredMessage,
         received_generation: u64,
     ) -> Result<bool> {
-        if self.opening.is_some()
+        if self.opened()
             || self.rejected.is_some()
             || self.reported_after_loss.is_some()
             || !self.confirmed_for_execution
@@ -113,7 +113,7 @@ impl OriginalAllowance {
         {
             return Ok(false);
         }
-        Ok(replies::answers(&self.decision.stored(&self.peer)?, reply))
+        Ok(replies::answers(&self.proposal()?, reply))
     }
 
     pub(in crate::allowances) fn awaiting_original_create(&self, current_generation: u64) -> bool {
@@ -121,7 +121,7 @@ impl OriginalAllowance {
             && self.confirmed_for_execution
             && self.create.is_some()
             && self.create_receipt.is_none()
-            && self.opening.is_none()
+            && !self.opened()
             && self.rejected.is_none()
     }
 
@@ -153,14 +153,14 @@ impl OriginalAllowance {
                     .iter()
                     .chain(&r.undated_create)
                     .all(|member| member.proof.is_some())
-                && self.opening.as_ref().is_none_or(|o| r.selected < o.version)
+                && self.openings.iter().all(|o| r.selected < o.version)
         })
     }
 
     pub(super) fn merge_rejection(&mut self, installed: Option<RejectedProposal>) -> Result<()> {
         if let Some(mut installed) = installed {
             if let Some(other) = &self.rejected {
-                let own = self.decision.stored(&self.peer)?.sender();
+                let own = self.proposal()?.sender();
                 if other.selected != installed.selected
                     || other.application != installed.application
                     || other.signer != installed.signer
@@ -200,7 +200,7 @@ impl OriginalAllowance {
     }
 
     pub(super) fn needs_rejection_proof(&self) -> bool {
-        self.opening.is_none()
+        !self.opened()
             && self.rejected.as_ref().is_some_and(|r| {
                 r.deletion.is_none()
                     && matches!(r.withdrawal, Withdrawal::Unrequested | Withdrawal::Owed)
@@ -228,7 +228,7 @@ impl OriginalAllowance {
     }
 
     pub(in crate::allowances) fn withdrawal_owed(&self) -> bool {
-        self.opening.is_none()
+        !self.opened()
             && self
                 .rejected
                 .as_ref()
@@ -253,7 +253,7 @@ impl Paykit {
                 authority: doc.signed().clone(),
                 proof: proof.signed().clone(),
             };
-            let decision = original.decision.stored(&original.peer)?;
+            let decision = original.proposal()?;
             let id = named_allowance(decision.body()).ok_or_else(PaykitError::corrupt)?;
             let target =
                 allowance_record_target(Collection::AllowanceProposals, &original.peer, id);
@@ -276,7 +276,7 @@ impl Paykit {
         original: &mut OriginalAllowance,
         confirmed: &application::AppliedApplications,
     ) -> Result<()> {
-        let decision = original.decision.stored(&original.peer)?;
+        let decision = original.proposal()?;
         let id = named_allowance(decision.body()).ok_or_else(PaykitError::corrupt)?;
         let key = self.app.record_key(&allowance_record_target(
             Collection::AllowanceProposals,
@@ -322,7 +322,7 @@ impl Paykit {
         let mut tx = Tx::default();
         if let Some(mut original) = self.local_get::<OriginalAllowance>(&at).await? {
             if !original.awaits_loss_report(reply, self.app.own_identity().generation())?
-                || !self.fenced_own_proposal(&original.decision.stored(&original.peer)?)
+                || !self.fenced_own_proposal(&original.proposal()?)
             {
                 return Ok(());
             }
@@ -419,14 +419,14 @@ impl Paykit {
             return Ok(None);
         };
         if approval.settled_loss_deletion()
-            || approval.opening.is_some()
+            || approval.opened()
             || approval.rejected.is_some()
             || approval
                 .reported_after_loss
                 .is_some_and(|known| known != reply.hash())
             || approval.peer != peer
             || approval.generation != p.allower_generation
-            || approval.decision.stored(&peer)?.hash() != proposal.hash()
+            || approval.proposal()?.hash() != proposal.hash()
             || self.unresolved_allowance(&selected.key).await?
             || self.unresolved_allowance(&permanent).await?
         {
@@ -509,14 +509,14 @@ impl Paykit {
         let Some(create) = approval.create else {
             return Ok(Vec::new());
         };
-        if approval.opening.is_some()
+        if approval.opened()
             || approval.rejected.is_some()
             || selected.version.generation != approval.generation
             || !delivery::deletion_continues(
                 approval.generation,
                 self.app.own_identity().body().recovery_from,
             )
-            || approval.decision.stored(&approval.peer)?.hash() != proposal.hash()
+            || approval.proposal()?.hash() != proposal.hash()
         {
             return Ok(Vec::new());
         }
@@ -562,7 +562,7 @@ impl Paykit {
             .rejected
             .as_ref()
             .is_some_and(|r| r.withdrawal == Withdrawal::Unrequested)
-            || !replies::answers(&approval.decision.stored(&approval.peer)?, reply)
+            || !replies::answers(&approval.proposal()?, reply)
         {
             return Ok(());
         }
@@ -576,6 +576,10 @@ impl Paykit {
         mut approval: OriginalAllowance,
     ) -> pubky_dispatch_client::transport::BoxFuture<'a, Result<()>> {
         Box::pin(async move {
+            if approval.rejected.is_none() {
+                return Ok(());
+            }
+            let proposal = approval.proposal()?;
             let Some(rejected) = &mut approval.rejected else {
                 return Ok(());
             };
@@ -584,7 +588,6 @@ impl Paykit {
             {
                 return Ok(());
             }
-            let proposal = approval.decision.stored(&approval.peer)?;
             let id = named_allowance(proposal.body()).ok_or_else(PaykitError::corrupt)?;
             let pending =
                 allowance_record_target(Collection::AllowanceProposals, &approval.peer, id);
