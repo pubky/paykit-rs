@@ -471,6 +471,10 @@ pub struct PeriodView {
     /// (`AllowanceView::record`), as the proof the record holds names it (Paykit wire 4.10).
     /// Absent for a payment by hand, and always on the payee's side.
     pub allowance: Option<Vec<u8>>,
+    /// The payer's: the proof the payment method gave of the payment, encoded as a JSON object,
+    /// as `OneTimeRequest.proof_json` is for a one-time request. Always absent on the payee's
+    /// side.
+    pub proof_json: Option<Vec<u8>>,
 }
 
 impl TryFrom<sdk::PeriodView> for PeriodView {
@@ -488,6 +492,7 @@ impl TryFrom<sdk::PeriodView> for PeriodView {
             credited: period.credited,
             receipt: period.receipt.map(TryInto::try_into).transpose()?,
             allowance: period.allowance.map(Vec::from),
+            proof_json: period.proof.map(crate::opaque::proof),
         })
     }
 }

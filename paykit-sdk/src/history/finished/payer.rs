@@ -3,9 +3,8 @@
 use std::collections::BTreeMap;
 
 use paykit_lib::allowances::{EntryOutcome, Ledger};
-use paykit_lib::bodies::{Body, PaymentProof};
 use paykit_lib::collections::Collection;
-use paykit_lib::records::{ActivityRecord, ActivitySide, RecordBinding, StoredMessage};
+use paykit_lib::records::{ActivityRecord, ActivitySide, RecordBinding};
 use paykit_lib::{AllowanceId, AttemptId};
 use pubky_dispatch_client::app::{AppError, ClaimEvidence, SharedRecord};
 use pubky_dispatch_core::claims::{ClaimStatus, ClaimView, Outcome};
@@ -16,6 +15,7 @@ use crate::journal::{JournalEntry, Stage};
 use crate::loss::LossState;
 use crate::pay::{history_vouches, Verdict};
 use crate::paykit::Paykit;
+use crate::requests::proof_of;
 use crate::state::key;
 
 /// What judging the payer's records takes, read once for all of them.
@@ -351,20 +351,12 @@ fn has_open_attempt(claim: &ClaimView) -> bool {
     attempts.any(|attempt| matches!(attempt.outcome, Outcome::Open | Outcome::Unknown))
 }
 
-/// The payer's proof in `record`.
-fn proof_of(record: &ActivityRecord) -> Option<&PaymentProof> {
-    match record.proof.as_ref().map(StoredMessage::body) {
-        Some(Body::PaymentProof(paid)) => Some(paid),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
     use paykit_lib::allowances::{CompactedFailed, LedgerEntry};
-    use paykit_lib::records::UnknownMembers;
+    use paykit_lib::records::{StoredMessage, UnknownMembers};
     use paykit_lib::{Asset, Decimal};
     use pubky_dispatch_client::clock::Clock;
     use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;

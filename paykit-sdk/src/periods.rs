@@ -51,6 +51,7 @@ use crate::pay::{
     Reads, StagedAttempt, StagedCommit,
 };
 use crate::paykit::Paykit;
+use crate::rail::ShownProof;
 use crate::receipts::{period_request_target, received_receipt, ReceivedReceipt};
 use crate::records::{conflict, KeptMessage, WrittenWith};
 use crate::requests::{
@@ -146,6 +147,10 @@ pub struct PeriodView {
     /// [`crate::RequestView::allowance`] is for a one-time request. Never set on the payee's
     /// side.
     pub allowance: Option<[u8; 32]>,
+    /// The payer's: the proof the payment method gave of the payment, as
+    /// [`crate::RequestView::proof`] is for a one-time request. Never set on the payee's side,
+    /// where [`crate::Rail`] checks it.
+    pub proof: Option<ShownProof>,
 }
 
 impl PeriodView {
@@ -162,6 +167,7 @@ impl PeriodView {
             credited: false,
             receipt: None,
             allowance: None,
+            proof: None,
         }
     }
 
@@ -397,6 +403,7 @@ fn period_view(
         credited: receipt.is_some(),
         receipt,
         allowance: None,
+        proof: None,
     })
 }
 

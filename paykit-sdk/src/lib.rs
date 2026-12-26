@@ -165,8 +165,8 @@ pub use publish::waiting::{ListWaitReason, ListWaitingForEndpoints};
 pub use publish::{ListCall, UnknownListDelivery};
 pub use rail::{
     CandidateId, EndpointSelection, EndpointSource, PaidFor, PaymentEndpointCandidate, Rail,
-    RailDeclaration, RailError, RailOutcome, RailPaid, RailPayment, SettlementAnswer, Transfer,
-    UndecidedCandidate,
+    RailDeclaration, RailError, RailOutcome, RailPaid, RailPayment, SettlementAnswer, ShownProof,
+    Transfer, UndecidedCandidate,
 };
 pub use receipts::{ReceiptDetails, ReceiptsOf, ReceivedReceipt};
 pub use receive::{
@@ -251,6 +251,7 @@ mod tests {
         let shown = [
             format!("{paid:?}"),
             format!("{:?}", RailOutcome::Paid(paid.clone())),
+            format!("{:?}", ShownProof::new(proof())),
             format!(
                 "{:?}",
                 RailPayment {
@@ -339,6 +340,7 @@ mod tests {
                         payment_reference: Some(SECRET.into()),
                     }),
                     allowance: None,
+                    proof: Some(ShownProof::new(proof())),
                     manual_only: false,
                     periods: Vec::new(),
                 }

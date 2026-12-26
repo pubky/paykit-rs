@@ -507,6 +507,7 @@ async fn manual_period(world: &World) -> TestResult {
         return Err("expected one period being paid".into());
     };
     assert!(view.being_paid_here && view.may_be_paid && !view.paid);
+    assert_eq!(view.proof_json, None);
     slow(false);
     let resumed = payer.resume_payments().await?;
     let [PaymentOutcome::Paid {
@@ -539,6 +540,8 @@ async fn manual_period(world: &World) -> TestResult {
     };
     assert!(view.paid && view.credited);
     assert!(!view.may_be_paid && !view.being_paid_here);
+    let proof = format!(r#"{{"payment":"{attempt_id}"}}"#).into_bytes();
+    assert_eq!(view.proof_json, Some(proof));
     let held = view.receipt.as_ref().ok_or("missing payer receipt")?;
     assert_eq!(held.message_id, receipt);
     assert_eq!(held.attempt_id, attempt_id);

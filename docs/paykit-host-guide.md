@@ -1284,6 +1284,14 @@ call takes it, and it is absent for a payment by hand:
   restore too. A payment settled since the backup isn't in `payments()` then:
   show it from its request.
 
+The same three carry the proof that the payment method gave: `PaymentView::proof`,
+`RequestView::proof` and the payer's `PeriodView::proof` (bindings `proofJson`, a
+JSON object). With it a host finds the payment in its own wallet, such as by a hash
+in the proof, also after a restore and once the record moved to the user's
+Homeserver. It is absent until there is a proof, and stays absent where the user
+said that a payment was made. Its content is the method's alone: keep it out of
+logs, and never show it to the user.
+
 `AllowanceView::totals` holds what the Allowance has paid, in the asset of its
 terms and without fees: `paid`, and apart from it `reserved`, the payments whose
 outcome the ledger doesn't hold yet. It is absent where the amount isn't known,

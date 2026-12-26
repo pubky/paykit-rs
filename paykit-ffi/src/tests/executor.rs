@@ -306,13 +306,14 @@ async fn payments(world: &World) -> TestResult {
     assert!(paid.attempt_id == attempt_id);
     // The payment and its request name the Allowance, whose total holds the amount.
     assert_eq!(paid.allowance.as_ref(), Some(&record));
-    let requests = p.payer.requests().await?;
-    let shown = requests
-        .entries
-        .iter()
-        .filter_map(|request| request.allowance.as_ref())
-        .collect::<Vec<_>>();
-    assert_eq!(shown, [&record]);
+    let requests = p.payer.requests().await?.entries;
+    let shown = requests.iter().filter_map(|r| r.allowance.as_ref());
+    assert_eq!(shown.collect::<Vec<_>>(), [&record]);
+    // Both show the method's proof, and a request that isn't paid none.
+    let proof = format!(r#"{{"payment":"{attempt_id}"}}"#).into_bytes();
+    assert_eq!(paid.proof_json.as_ref(), Some(&proof));
+    let shown = requests.iter().filter_map(|r| r.proof_json.as_ref());
+    assert_eq!(shown.collect::<Vec<_>>(), [&proof]);
     let totals = p.payer.allowance(record.clone()).await?.totals;
     let totals = totals.ok_or("expected the ledger's totals")?;
     assert_eq!(
