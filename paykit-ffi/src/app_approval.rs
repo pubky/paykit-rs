@@ -574,7 +574,9 @@ impl WalletHost {
     /// doesn't finish. This reads the device's own
     /// records, so a take-over by another signer it hasn't seen yet passes here, and the signer
     /// refuses it at the approval, before it signs. `Recovery` with the code `stopped` answers a
-    /// signer that holds an alarm, which approves nothing meanwhile.
+    /// signer that holds an alarm, which approves nothing meanwhile, and the code
+    /// `account_start_unfinished` one with an unfinished start of the account: call
+    /// `WalletHost::start_account_again` with no `loss`, asking nothing, then this again.
     ///
     /// The link holds the sign-in secret: keep it out of logs. The wallet can stay open. The
     /// identity secret is handled as in `WalletHost::approve_own_enrollment`.
@@ -661,7 +663,9 @@ impl WalletHost {
     /// After any other error, look the app up in `WalletHost::apps` and revoke the grants
     /// naming its `app_record_path` at once unless it is still `Listed`. This call goes on
     /// with the revocation once the cause is fixed. `Recovery` means that an alarm holds the
-    /// publication back until it is dealt with. On `RetryLater` with the code `homeserver`,
+    /// publication back until it is dealt with, or, with the code `account_start_unfinished`,
+    /// that nothing was revoked and `WalletHost::start_account_again` with no `loss` comes
+    /// first. On `RetryLater` with the code `homeserver`,
     /// call this again. The write may have timed out while republishing a lost removal. If it
     /// keeps failing, check that the session may write `identity.json`.
     /// Calling it for an app whose removal is published changes nothing and answers the same,
@@ -750,15 +754,21 @@ mod signer_state_tests {
                 Some(WalletError::RetryLater { failure }) if failure.code == "dispatch_unavailable"
             ));
         }
+        assert!(matches!(
+            answer(SignerStatus::ErasedUnconfirmed { since_ms: 1 }),
+            Some(WalletError::ApprovalRefused)
+        ));
         let origin = "https://dispatch.example".to_owned();
         for status in [
-            SignerStatus::ErasedUnconfirmed { since_ms: 1 },
             SignerStatus::Recovering {
                 origin: origin.clone(),
             },
             SignerStatus::RecoveryRefused { origin },
         ] {
-            assert!(matches!(answer(status), Some(WalletError::ApprovalRefused)));
+            assert!(matches!(
+                answer(status),
+                Some(WalletError::Recovery { failure }) if failure.code == "account_start_unfinished"
+            ));
         }
         for status in [
             SignerStatus::HandingOver { to_app: install },

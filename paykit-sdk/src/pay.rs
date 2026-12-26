@@ -672,9 +672,10 @@ impl PaymentDoubt {
 /// The Dispatch deletes a claim without a deadline no sooner than [`MAX_CLAIM_AGE_MS`] after
 /// its last entry, so there is none to miss until that long after the first attempt could have
 /// been made: at the request's time, or for a period at its start if that is later, as only a
-/// payment by hand goes before the start, and marks the period's record. The record of a
-/// one-time request shows by its marks whether an attempt was ever made. A claim whose every
-/// attempt was opened at that time or later may be a new one.
+/// payment by hand goes before the start, and marks the period's record. A record without the
+/// request's `accepted_at` may be of any age, since the payee alone chose its `created_at`. The
+/// record of a one-time request shows by its marks whether an attempt was ever made. A claim
+/// whose every attempt was opened at that time or later may be a new one.
 pub(crate) fn claim_deleted_by_age(
     record: Option<&ActivityRecord>,
     request: &StoredMessage,
@@ -690,7 +691,7 @@ pub(crate) fn claim_deleted_by_age(
         return false;
     }
     let created = request.message().created_at_ms;
-    let requested = request.accepted_at().map_or(created, |at| at.min(created));
+    let requested = request.accepted_at().map_or(0, |at| at.min(created));
     let first_attempt = match period {
         Some(period) if !record.manual_only => period.starts_at.max(requested),
         None if !record.manual_only && record.allowance_id.is_none() => return false,
@@ -13698,7 +13699,8 @@ mod tests {
 
     #[test]
     fn test_claim_deleted_by_age_counts_from_the_first_attempt_there_could_be() {
-        // On a request the earlier of its date and its acceptance, whichever clock was ahead.
+        // On a request the earlier of its date and its acceptance, whichever clock was ahead, and
+        // any time where its acceptance isn't known, since the payee alone chose its date.
         // On a Billing Period whose record isn't marked for payments by hand its start, if
         // later (Paykit spec 7.2, A claim deleted by age).
         use crate::testkit::{Party, NOW};
@@ -13716,7 +13718,11 @@ mod tests {
         for (created, accepted, period, by_hand, first) in [
             (now, Some(now + 5), None, true, now),
             (now + YEAR_MS, Some(now), None, true, now),
-            (now, None, None, true, now),
+            (now, None, None, true, 0),
+            (now + YEAR_MS, None, None, true, 0),
+            (now, None, later, false, now + YEAR_MS),
+            (now, None, later, true, 0),
+            (now, None, earlier, false, now - YEAR_MS),
             (now, Some(now), later, false, now + YEAR_MS),
             (now, Some(now), later, true, now),
             (now, Some(now), earlier, false, now),

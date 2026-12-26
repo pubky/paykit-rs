@@ -31,8 +31,8 @@ use paykit_lib::{
 };
 use pubky_dispatch_client::app::{
     claim_conflict, AppError, Delivery, FeedPosition, Initiator, KeptBatchDrop, KeptBatchStatus,
-    KeptReason, OpBatch, OutgoingMessage, RecordContent, RecordRead, RecordTarget, SignedMessage,
-    UndeliverableReason,
+    KeptReason, LocalWrite, OpBatch, OutgoingMessage, RecordContent, RecordRead, RecordTarget,
+    SignedMessage, UndeliverableReason,
 };
 use pubky_dispatch_client::error::{ClientError, StoreError};
 use pubky_dispatch_core::claims::{ClaimStatus, Outcome};
@@ -224,6 +224,14 @@ impl AnswerNotRecorded {
             request_hash: self.request_hash,
         }
     }
+}
+
+/// An [`AnswerNotRecorded`] whose place a later answer of the user's takes, for the case that
+/// the later one comes to nothing.
+struct EarlierAnswer {
+    answer: AnswerNotRecorded,
+    /// What puts the marker of its batch back ([`key::end_batch`]), which goes with it.
+    batch: Option<LocalWrite>,
 }
 
 /// A request to send (Paykit wire 4.5): one-time, or recurring with a
@@ -2772,7 +2780,7 @@ impl Paykit {
                             key::opening_batch(&one.stored.sender(), &one.stored.message().msg_id);
                         self.local_put(&at, &crate::waiting::OpeningBatch { at: marker.clone() })
                             .await?;
-                        batch = batch.local(pubky_dispatch_client::app::LocalWrite::Delete {
+                        batch = batch.local(LocalWrite::Delete {
                             key: at.clone().into_bytes(),
                         });
                         opening_marker = Some(at);
@@ -2780,11 +2788,11 @@ impl Paykit {
                 }
             }
             if let Some(marker) = &delivery_marker {
-                batch = batch.keep_id_at(marker.as_bytes().to_vec()).local(
-                    pubky_dispatch_client::app::LocalWrite::Delete {
+                batch = batch
+                    .keep_id_at(marker.as_bytes().to_vec())
+                    .local(LocalWrite::Delete {
                         key: marker.as_bytes().to_vec(),
-                    },
-                );
+                    });
                 batch = batch.queue(signed);
             }
             let submitted = match settlement {
@@ -3517,6 +3525,23 @@ impl Paykit {
         Ok(true)
     }
 
+    /// The answer kept at `at`, with the marker of its batch.
+    async fn earlier_answer(&self, at: &str) -> Result<Option<EarlierAnswer>> {
+        let Some(answer) = self.local_get::<AnswerNotRecorded>(at).await? else {
+            return Ok(None);
+        };
+        let mut batch = None;
+        if let Some(written) = &answer.written {
+            let marker = key::end_batch(&written.msg_id);
+            let id = self.local_get::<[u8; 16]>(&marker).await?;
+            batch = id.map(|id| LocalWrite::Put {
+                key: marker.into_bytes(),
+                value: id.to_vec(),
+            });
+        }
+        Ok(Some(EarlierAnswer { answer, batch }))
+    }
+
     /// The generation the identity last recovered from after losing a provider.
     fn last_loss(&self) -> Option<u64> {
         self.app.own_identity().body().recovery_from
@@ -3528,7 +3553,8 @@ impl Paykit {
     ///
     /// - the client keeps it, or the store can't tell: `own`;
     /// - refused for a full limit: `own`, to be written again;
-    /// - refused otherwise, or never sent behind a batch kept earlier: `earlier`;
+    /// - refused otherwise, or never sent behind a batch kept earlier: `earlier`, with the
+    ///   marker of its batch;
     /// - with none earlier, one never sent stays, and one refused goes, unless an automatic
     ///   write of this app's own went first or the app can't tell
     ///   ([`Paykit::automatic_write_went_first`]).
@@ -3537,7 +3563,7 @@ impl Paykit {
         error: &PaykitError,
         at: &str,
         mut own: AnswerNotRecorded,
-        earlier: Option<AnswerNotRecorded>,
+        earlier: Option<EarlierAnswer>,
         recurring: bool,
     ) -> Result<()> {
         let request = own.request();
@@ -3556,7 +3582,8 @@ impl Paykit {
             }
         }
         if let Some(earlier) = earlier {
-            tx.put(at, &earlier)?;
+            tx.put(at, &earlier.answer)?;
+            tx.extend(earlier.batch.into_iter().collect());
         } else if !ahead {
             // An acceptance of this app's own whose batch applied unanswered shows only in the
             // record as it is now: one that can't be read tells nothing.
@@ -5434,8 +5461,13 @@ impl Paykit {
                 request_hash: request.request_hash,
                 written: Some(written),
             };
-            let earlier = self.local_get::<AnswerNotRecorded>(&at).await?;
-            self.local_put(&at, &own).await?;
+            let earlier = self.earlier_answer(&at).await?;
+            let mut taken = Tx::default();
+            taken.put(&at, &own)?;
+            if let Some(written) = earlier.as_ref().and_then(|e| e.answer.written.as_ref()) {
+                taken.delete(&key::end_batch(&written.msg_id));
+            }
+            self.local_commit(taken).await?;
             kept = again.is_none().then_some((at, own, earlier));
         }
         let written = if let Some((funding, original)) = funding {
@@ -5576,11 +5608,17 @@ fn goes_again(so_far: bool, status: Option<&KeptBatchStatus>) -> bool {
 /// next run either (Paykit spec 8.1, "An answer not recorded yet"): the request or its claim
 /// refused it, such as for an attempt made since the user answered, or the Dispatch refused it
 /// whatever is read again. A record that changed meanwhile was read again, and a full limit, a
-/// batch kept, one never sent and a failure to reach the service end nothing.
+/// batch kept, one never sent and a failure to reach the service end nothing. Neither does a
+/// request record that doesn't read: nothing was written, and another own app may write it
+/// again.
 fn answer_refused_otherwise(error: &PaykitError) -> bool {
     match error {
         error if never_sent(error) => false,
-        PaykitError::Refused(refusal) => !matches!(refusal, Refusal::NotNow(_)),
+        PaykitError::Refused(
+            Refusal::NotNow(_)
+            | Refusal::HeldForUser(crate::HeldForUserReason::RecordUnreadable(_)),
+        ) => false,
+        PaykitError::Refused(_) => true,
         PaykitError::Client(client) => {
             claim_conflict(client.unkept()).is_some()
                 || !may_still_apply(error)
