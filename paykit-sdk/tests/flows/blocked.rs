@@ -6912,7 +6912,7 @@ async fn test_blocked_held_answer_send_failing_locally_fails_the_receive() {
 }
 
 /// `backup` restored in place over the installation on `storage`.
-async fn restored_in_place(
+pub(crate) async fn restored_in_place(
     w: &World,
     storage: std::sync::Arc<dyn pubky_dispatch_client::store::StateStore>,
     backup: &paykit_sdk::PaykitBackup,

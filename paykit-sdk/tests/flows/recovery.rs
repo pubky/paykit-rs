@@ -193,7 +193,7 @@ async fn test_recovery_clock_gone_back_own_identity_read_again() {
 
 /// An idempotent rail without a history, remembering keys for good: only the claim can tell
 /// a resume that an attempt was resolved.
-fn idempotent_without_history() -> RailDeclaration {
+pub(crate) fn idempotent_without_history() -> RailDeclaration {
     RailDeclaration::new(
         paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
         paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
