@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use paykit_lib::allowances::{EntryOutcome, Ledger};
+use paykit_lib::derive::natural_key;
 use paykit_lib::periods::{AnchoredRule, PeriodRef, Recurrence, Unit};
 use paykit_lib::records::AllowanceRecord;
 use paykit_sdk::{
@@ -30,7 +31,7 @@ use super::resume::{lifetime, not_offered, offered, open_attempt, paid_and_open,
 use super::shown::{allowance_target, held_value, ledger_target, writes_under};
 use super::{assert_pays_under, first_grant_in, limited_terms, pays_under, terms};
 use crate::common::{draft, request_from, store, ReadHook, World, HOUR_MS};
-use crate::period_payments::StageStore;
+use crate::period_payments::{request_record, write_payer_record, StageStore};
 
 type Service = Arc<pubky_dispatch_client::testing::ScriptedDispatch>;
 
@@ -341,8 +342,13 @@ async fn test_allowance_after_loss_old_subscription_sent_again_stays_by_hand() {
     assert!(crate::common::as_listed(&payer, &request).await.manual_only);
     let accepted = Box::pin(payer.accept_subscription_under_allowance(&request, &key)).await;
     assert_eq!(refusal_of(accepted), Refusal::ManualOnly);
-    // Nor once its user accepted it.
+    // Nor once its user accepted it, also where its record names the Allowance.
     Box::pin(payer.accept_subscription(&request)).await.unwrap();
+    let mut record = request_record(&w, &payer, &request).await;
+    assert!(record.manual_only && record.allowance_id.is_none());
+    record.allowance_id = Some(payer.allowance(&key).await.unwrap().allowance_id);
+    let natural = natural_key::request_record(&request.payee, &request.request_hash);
+    write_payer_record(&mut payer, &natural, &record).await;
     let now = w.clock.now_ms();
     let periods = schedule.periods(1_000).unwrap().into_iter();
     let mut current = periods.filter(|period| (period.starts_at..period.ends_at).contains(&now));
