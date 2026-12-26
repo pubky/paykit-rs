@@ -33,10 +33,8 @@ impl OwnDispatch {
         let own = self.own.get().map(|own| format!("/v1/{}/", pubky_id(own)));
         if own.is_some_and(|own| path.starts_with(&own)) {
             self.unanswered.send_replace(match &answer {
-                Err(error @ (Error::Connect(_) | Error::Timeout | Error::Other(_))) => {
-                    Some(error.clone())
-                }
-                _ => None,
+                Ok(_) | Err(Error::TooLarge(_) | Error::UnreadableSignedHeader { .. }) => None,
+                Err(error) => Some(error.clone()),
             });
         }
         answer
@@ -60,5 +58,63 @@ impl Transport for OwnDispatch {
 
     fn limit_ms(&self, class: TimeoutClass) -> Option<u64> {
         self.inner.limit_ms(class)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Unused;
+
+    impl Transport for Unused {
+        fn send(&self, _: Request) -> BoxFuture<'_, Result<Response, Error>> {
+            unreachable!("no request is made")
+        }
+    }
+
+    /// What is noted once a request without an answer was followed by one that ended in `answer`.
+    fn noted(answer: Result<u16, Error>) -> Option<Error> {
+        let own = [7; 32];
+        let dispatch = OwnDispatch::over(Arc::new(Unused));
+        dispatch.own.set(own).unwrap();
+        dispatch.unanswered.send_replace(Some(Error::Timeout));
+        let answer = answer.map(|status| Response {
+            status,
+            headers: Vec::new(),
+            body: Vec::new(),
+        });
+        let _ = dispatch.note(&format!("/v1/{}/feed", pubky_id(&own)), answer);
+        let noted = dispatch.unanswered.borrow().clone();
+        noted
+    }
+
+    #[test]
+    fn test_own_dispatch_takes_what_came_back_for_an_answer() {
+        for answer in [
+            Ok(200),
+            Ok(429),
+            Ok(503),
+            Err(Error::TooLarge(1)),
+            Err(Error::UnreadableSignedHeader { status: 200 }),
+        ] {
+            assert_eq!(noted(answer.clone()), None, "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn test_own_dispatch_notes_a_request_that_nothing_answered() {
+        for error in [
+            Error::Connect("offline".into()),
+            Error::Timeout,
+            Error::Other("closed".into()),
+            // Nothing was sent.
+            Error::FirstSendUnavailable,
+            Error::FirstSendExpired,
+            Error::Refused("address".into()),
+            Error::InvalidRequest("header".into()),
+        ] {
+            assert_eq!(noted(Err(error.clone())), Some(error));
+        }
     }
 }

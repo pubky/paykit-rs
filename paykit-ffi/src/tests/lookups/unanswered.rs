@@ -28,6 +28,8 @@ enum Line {
     OthersTimeOut,
     /// None can connect.
     Offline,
+    /// The transport may not connect to the address.
+    Refused,
     /// Each one is answered with this HTTP status.
     Refuses(u16),
 }
@@ -59,6 +61,7 @@ impl Way {
             Line::TimesOut => {}
             Line::OthersTimeOut if !own => {}
             Line::Offline => return Err(TransportError::Connect("offline".into())),
+            Line::Refused => return Err(TransportError::Refused("address".into())),
             Line::Refuses(status) => {
                 return Ok(Some(Response {
                     status,
@@ -446,6 +449,40 @@ async fn offline_receives_fail_at_once(world: &World) -> TestResult {
 #[test]
 fn test_receive_offline_fails_at_once_and_reads_once_online() {
     run(Backend::Scripted, offline_receives_fail_at_once);
+}
+
+/// The error of a receive that asked is that of its question, which a read would have ended in,
+/// whatever an earlier request ended in.
+async fn questions_tell_their_own_error(world: &World) -> TestResult {
+    let Open {
+        wallet,
+        way,
+        root: _root,
+        ..
+    } = Box::pin(open(world, LIMIT)).await?;
+    for (line, case, code) in [
+        (Line::Offline, "retry_later", "transport"),
+        (Line::TimesOut, "outcome_unknown", "transport_no_answer"),
+        (Line::Refused, "not_sent", "transport_refused"),
+    ] {
+        way.line.send_replace(line);
+        for (earlier, asked) in [
+            (None, FEED),
+            (Some(TransportError::FirstSendExpired), WAIT),
+            (Some(TransportError::Other("earlier".into())), WAIT),
+        ] {
+            wallet.transport.unanswered.send_replace(earlier);
+            way.taken();
+            told(soon(wallet.receive()).await, case, code);
+            assert_eq!(way.taken(), [asked]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_receive_tells_the_error_of_its_own_question() {
+    run(Backend::Scripted, questions_tell_their_own_error);
 }
 
 /// A contact whose Dispatch gives no answer makes no receive of the wallet ask first.
