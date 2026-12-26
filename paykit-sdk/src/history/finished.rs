@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
 use paykit_lib::history::billing_period_date;
-use paykit_lib::records::{ActivityRecord, ActivitySide, RecordBinding};
+use paykit_lib::records::{ActivityRecord, ActivitySide, RecordBinding, StoredMessage};
 use pubky_dispatch_client::app::{App, FileFill, Finished, Movable, SharedRecord, ToJudge};
 use pubky_dispatch_core::ops::RecordVersion;
 use serde::de::IgnoredAny;
@@ -196,6 +196,9 @@ struct Unplaced {
     /// The keys of the records with a message that still waits to be sent, as to a blocked
     /// counterparty. Once it can't be sent any more, the record says what the host is told.
     unsent: BTreeSet<[u8; 32]>,
+    /// The hashes of the receipts from before a restore that the host isn't told of yet: a record
+    /// with one says that it may have been delivered.
+    untold: BTreeSet<[u8; 32]>,
 }
 
 impl Paykit {
@@ -243,8 +246,12 @@ impl Paykit {
         if !self.side_unlisted(RecordSide::Payee).await? {
             collections.push(Collection::PayeeActivity.name());
         }
-        // Until its check has run after a restore, the journal may lack an attempt of this app.
-        if !self.side_unlisted(RecordSide::Payer).await? && !self.payer_pass_owed().await? {
+        // Until its check has run after a restore, also over a record that opened since, the
+        // journal may lack an attempt of this app.
+        if !self.side_unlisted(RecordSide::Payer).await?
+            && !self.payer_pass_owed().await?
+            && !self.payer_pass_due_again().await?
+        {
             collections.push(Collection::PayerActivity.name());
         }
         Ok(collections)
@@ -337,8 +344,9 @@ impl Paykit {
 
     /// The record of the request of `period`, a Billing Period's record at `target`. `None` for a
     /// record of another kind, for a request that isn't here or doesn't read, and for one whose
-    /// current write the app doesn't take: that write has to note the period before the period's
-    /// own record goes (Paykit spec 6.1, "Paid periods").
+    /// current write the app can't go by ([`takes_note`]) or that the Dispatch may lack since a
+    /// provider loss: that write has to note the period before the period's own record goes (Paykit
+    /// spec 6.1, "Paid periods").
     async fn period_request(
         &self,
         target: &ActivityTarget,
@@ -352,8 +360,11 @@ impl Paykit {
         let Some(target) = period_request_target(period, &self.identity(), label.as_ref()) else {
             return Ok(None);
         };
-        let held = self.app.shared_record(&self.activity_key(&target)?).await?;
-        let held = held.filter(|held| taken(held) && !read_deleted(held));
+        let key = self.activity_key(&target)?;
+        if !self.is_at_the_dispatch(&key).await? {
+            return Ok(None);
+        }
+        let held = self.app.shared_record(&key).await?.filter(takes_note);
         let record = self.read_activity(&target, held.as_ref());
         Ok(record.zip(held).map(|(record, held)| RequestHeld {
             target,
@@ -411,6 +422,7 @@ impl Paykit {
         Ok(Unplaced {
             notes: notes.filter(|kept| !kept.note.placed).collect(),
             unsent,
+            untold: self.imported_receipts().await?,
         })
     }
 
@@ -418,7 +430,10 @@ impl Paykit {
     /// stop, or a message kept for it (Paykit spec 6.1, "Which records move").
     async fn something_waits(&self, about: &Past, unplaced: &Unplaced) -> Result<bool> {
         let Past { held, record, .. } = about;
-        if unplaced.unsent.contains(&held.key) {
+        let receipt = record.receipt.as_ref().map(StoredMessage::hash);
+        if unplaced.unsent.contains(&held.key)
+            || receipt.is_some_and(|receipt| unplaced.untold.contains(&receipt))
+        {
             return Ok(true);
         }
         // What waits for a Billing Period can also be kept at its request's record.
@@ -457,6 +472,16 @@ impl Paykit {
             kept.note.sender == *from && about_it
         }))
     }
+}
+
+/// Whether `held`, a request's record, may take the note of a Billing Period paid: it is the
+/// Dispatch's current write, which the app takes, and something dates it. A note writes the whole
+/// record again under this app's name, with a date. So over a write that nothing dates, or that a
+/// removed app made, it would end the doubt that keeps every period to be paid by hand (Paykit
+/// spec 8.2).
+fn takes_note(held: &SharedRecord) -> bool {
+    let is_dated = held.authenticated && held.written_at_ms.is_some();
+    taken(held) && !read_deleted(held) && is_dated
 }
 
 /// Whether the record in `held` has the payer's proof, for one of the payer's, or a receipt, for
@@ -498,13 +523,12 @@ fn date_of(record: &ActivityRecord, request: Option<&ActivityRecord>) -> Option<
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
     use paykit_lib::bodies::RequestDestination;
     use paykit_lib::periods::{AnchoredRule, Recurrence, Unit};
-    use paykit_lib::records::StoredMessage;
     use paykit_lib::{
         Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
         PaymentReference,
@@ -523,7 +547,7 @@ mod tests {
     pub(super) const MSG_ID: &str = "223e4567-e89b-42d3-a456-426614174000";
 
     /// Bob's shop, alice's wallet and a request the wallet has read, open for a day.
-    pub(super) async fn asked() -> (Dispatches, Paykit, Paykit, RequestRef) {
+    pub(in crate::history) async fn asked() -> (Dispatches, Paykit, Paykit, RequestRef) {
         asked_for(|_, draft| draft).await
     }
 
@@ -564,7 +588,7 @@ mod tests {
         (w, shop, wallet, request)
     }
 
-    pub(super) async fn a_month_passes(w: &Dispatches, apps: [&mut Paykit; 2]) {
+    pub(in crate::history) async fn a_month_passes(w: &Dispatches, apps: [&mut Paykit; 2]) {
         w.clock.advance_ms(32 * DAY_MS);
         for app in apps {
             app.receive(None).await.unwrap();
@@ -748,8 +772,31 @@ mod tests {
         }
     }
 
+    /// A request's record takes the note of a period paid only where the app goes by its write and
+    /// something dates it.
+    #[tokio::test]
+    async fn test_history_note_takes_a_dated_write_alone() {
+        let (_w, _shop, wallet, _request) = asked().await;
+        let held = wallet.app.records_of(Collection::PayerActivity.name());
+        let held = held.await.unwrap().pop().unwrap();
+        assert!(takes_note(&held));
+        let doubts: [fn(&mut SharedRecord); 5] = [
+            |held| held.authenticated = false,
+            |held| held.written_at_ms = None,
+            |held| held.doubtful = true,
+            |held| held.not_taken = true,
+            |held| held.deleted = true,
+        ];
+        for doubt in doubts {
+            let mut held = held.clone();
+            doubt(&mut held);
+            assert!(!takes_note(&held), "{held:?}");
+        }
+    }
+
     /// Nothing moves while the app hasn't listed all of its records, and nothing of the payer's
-    /// while the check of its own attempts is owed since a restore.
+    /// while the check of its own attempts is owed since a restore, or again since it couldn't
+    /// open a record that is open or gone now.
     #[tokio::test]
     async fn test_history_nothing_moves_before_the_records_are_listed() {
         let (_w, _shop, mut wallet, _request) = asked().await;
@@ -757,13 +804,14 @@ mod tests {
         assert_eq!(wallet.collections_to_move().await.unwrap(), both);
         for (pass, collections) in [
             (PayerPass::Owed, &both[..1]),
-            // It ran, and couldn't open another record.
-            (PayerPass::Sealed(vec![[9; 32]]), &both),
+            (PayerPass::Sealed(vec![[9; 32]]), &both[..1]),
         ] {
             wallet.local_put(key::PAYER_PASS_OWED, &pass).await.unwrap();
             let found = wallet.collections_to_move().await.unwrap();
             assert_eq!(found, collections, "{pass:?}");
         }
+        wallet.local_delete(key::PAYER_PASS_OWED).await.unwrap();
+        assert_eq!(wallet.collections_to_move().await.unwrap(), both);
         let unlisted = wallet.local_put(key::RECORDS_UNLISTED, &true);
         unlisted.await.unwrap();
         assert!(wallet.collections_to_move().await.unwrap().is_empty());

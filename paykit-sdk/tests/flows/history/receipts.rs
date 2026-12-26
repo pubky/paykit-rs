@@ -6,14 +6,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use paykit_lib::derive::natural_key;
-use paykit_lib::records::{ActivityRecord, ActivitySide, RecordedSettlement};
+use paykit_lib::records::{ActivityRecord, ActivitySide, RecordedSettlement, StoredMessage};
 use paykit_lib::SettlementId;
 use paykit_sdk::Paykit;
 use pubky_dispatch_client::app::LocalWrite;
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_core::enc::b64;
 use pubky_dispatch_core::records::DAY_MS;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use super::format::Side;
 use super::losses::paying;
@@ -247,21 +247,35 @@ async fn test_history_receipts_a_backup_left_out_come_back_from_the_files() {
 }
 
 /// A till never held a payment's record, but a backup left it the receipt. The record's only file
-/// has the payment without the receipt, which stays then, as the only one there is.
+/// has the payment without the receipt, or a rejection that names another label than the record's,
+/// so that no app goes by it. The receipt stays then, as the only one there is.
 #[tokio::test]
 async fn test_history_receipt_that_no_file_has_stays() {
-    for is_filed in [true, false] {
+    for (is_filed, reads) in [(true, true), (false, true), (true, false)] {
         let (w, mut shop, mut wallet) = day_0().await;
         let mover = Mover::join(&w, &w.bob, "mover", Side::Payee(None), &shop);
         let over_ms = w.clock.now_ms() + DAY_MS;
         let (request, record) = paid_request(&w, &mut shop, &mut wallet, ON, SETTLEMENT).await;
         credits(&mut shop, &record).await;
         let kept = kept(&shop).await;
-        if !is_filed {
+        if !is_filed || !reads {
             let held = mover.value(&record).unwrap();
             let mut value = ActivityRecord::read(&held, &w.bob_id(), ActivitySide::Payee).unwrap();
-            value.receipt = None;
-            value.settlement = None;
+            if !is_filed {
+                value.receipt = None;
+                value.settlement = None;
+            }
+            if !reads {
+                let (kind, refs) = (
+                    "paykit.payment_request_rejection",
+                    vec![request.request_hash],
+                );
+                let body = json!({ "label": "shop1" }).as_object().unwrap().clone();
+                let rejection = w.sign_as(&w.alice, "wallet", &w.bob, kind, refs, body);
+                let (cert, at_ms) = (wallet.app().cert().signed(), Some(w.clock.now_ms()));
+                let stored = StoredMessage::new(w.alice_id(), cert, rejection, at_ms, &w.bob_id());
+                value.response = Some(stored.unwrap());
+            }
             let natural = natural_key::request_record(&request.payee, &request.request_hash);
             let target = Side::Payee(None).record(&natural);
             mover.overwrite(&target, &value.to_json().unwrap());
@@ -275,8 +289,9 @@ async fn test_history_receipt_that_no_file_has_stays() {
         idle(&w, &mut till).await;
         let filed = till.app().filed_record("paykit.payee_activity", &record);
         assert_eq!(filed.await.unwrap().len(), 1);
-        let expected = if is_filed { [0; 4] } else { [1, 1, 1, 0] };
-        assert_eq!(rows(&till).await, expected, "{is_filed}");
+        let goes = is_filed && reads;
+        let expected = if goes { [0; 4] } else { [1, 1, 1, 0] };
+        assert_eq!(rows(&till).await, expected, "{is_filed} {reads}");
         assert_eq!(till.retained_payee_receipts().await.unwrap().len(), 1);
     }
 }
