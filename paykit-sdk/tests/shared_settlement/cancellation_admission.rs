@@ -345,6 +345,24 @@ async fn dual_role_wallet(world: &World, outcome: WaitingReply) -> TestResult {
     for _ in 0..3 {
         wallet.receive(None).await?;
     }
+    // A copy dropped while it waited counts in its sender's mark of dropped replies, and
+    // its report is acknowledged (Paykit spec 8.1, "Waiting for admission").
+    if outcome != WaitingReply::Admitted {
+        let at = original.accepted_at_ms;
+        let sender = Value::from(pubky_dispatch_core::enc::b64(&other));
+        assert!(read_duties(&wallet, b"pd/").await?.iter().any(|mark| {
+            mark["sender"] == sender
+                && mark["earliest_ms"].as_u64().is_some_and(|from| from <= at)
+                && mark["latest_ms"].as_u64().is_some_and(|until| until >= at)
+        }));
+        let owed = wallet.app_mut().unacknowledged_events_for("paykit").await?;
+        assert!(
+            !owed
+                .iter()
+                .any(|event| matches!(event, AppEvent::StoredEntryDropped { .. })),
+            "{owed:?}"
+        );
+    }
     let row = wallet
         .app()
         .shared_record(&wallet.app().record_key(&payer_target)?)

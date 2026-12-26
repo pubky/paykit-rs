@@ -74,53 +74,51 @@ pub(super) fn seals(operations: &[RecordWrite]) -> Result<Vec<SealedValue>> {
         .collect()
 }
 
-/// Rebuild the checked write with its original random sealing. Every visible input and
-/// the opened value must still match, including the selected pending application.
+/// Rebuild the checked write with its original random sealing, and say whether it could be.
+/// Every visible input and the opened value must still match, including the selected pending
+/// application. Under a changed epoch, value or condition the saved seals never match again,
+/// and `operations` stay as they are.
 pub(super) fn restore_seals(
     app: &App,
     operations: &mut [RecordWrite],
     saved: &[SealedValue],
     commitment: [u8; 32],
-) -> Result<()> {
-    let held = || {
-        // A changed epoch, plaintext or commitment never matches the saved seals again.
-        crate::error::Refusal::HeldForUser(crate::HeldForUserReason::Unresolved(
-            "the original Allowance write is not current",
-        ))
-    };
+) -> Result<bool> {
     if operations.len() != saved.len() {
-        return Err(held().into());
+        return Ok(false);
     }
-    for ((_, op), seal) in operations.iter_mut().zip(saved) {
+    let mut restored = operations.to_vec();
+    for ((_, op), seal) in restored.iter_mut().zip(saved) {
         let OpKind::RecordPut(put) = op else {
             return Err(PaykitError::corrupt());
         };
         if seal.data_epoch != put.value_sealed.data_epoch || seal.scope != put.policy.read_scope {
-            return Err(held().into());
+            return Ok(false);
         }
-        let scope = app
-            .scope_key(seal.data_epoch, &seal.scope)
-            .ok_or_else(held)?;
+        let Some(scope) = app.scope_key(seal.data_epoch, &seal.scope) else {
+            return Ok(false);
+        };
         let open = |value: &SealedValue| {
             value
                 .open(&scope, &app.identity(), &put.key)
                 .map_err(|_| PaykitError::corrupt())
         };
         if open(seal)? != open(&put.value_sealed)? {
-            return Err(held().into());
+            return Ok(false);
         }
         put.value_sealed = seal.clone();
     }
-    if prepared_application(
+    let application = prepared_application(
         app.identity(),
         app.app_id(),
         app.own_identity().generation(),
-        operations,
-    )? != commitment
-    {
-        return Err(held().into());
+        &restored,
+    )?;
+    if application != commitment {
+        return Ok(false);
     }
-    Ok(())
+    operations.clone_from_slice(&restored);
+    Ok(true)
 }
 
 /// Keep the original operations, certificates and signed service proofs of complete,

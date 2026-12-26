@@ -22,6 +22,7 @@ use pubky_dispatch_client::app::{
     JoinRequest, ProtocolSet, ReceiveReport, WaitingCalls,
 };
 use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_client::transport::BoxFuture;
 use pubky_dispatch_core::records::{AppRecordBody, Approval, IdentityDoc, IDENTITY_PATH};
 use pubky_dispatch_core::scopes::owns_root;
 
@@ -582,8 +583,9 @@ pub struct HeldMessages {
 pub struct ReceiveSummary {
     /// The client's report of the feed read. Once the receive has returned, the host may
     /// acknowledge its duty events for Paykit up to the last one the report shows, and
-    /// app-wide only once every other protocol each is for has handled it
-    /// ([`Paykit::receive`]).
+    /// app-wide only once every other protocol each is for has handled it. With as many
+    /// notices of lost messages unacknowledged as the SDK keeps, it first acknowledges those
+    /// and receives again ([`Paykit::receive`], "Acknowledging duty events").
     /// A received message's entry receipt identifies any invitation redeemed for that
     /// delivery. This service observation does not authorize a payment or replace the
     /// signed request and its seller-scope checks.
@@ -888,6 +890,10 @@ pub struct Paykit {
     /// Whether the lists were read since this handle's last receive or flush began: a raise
     /// owed asks for no second read before the next one ([`Paykit::raise_owed`]).
     pub(crate) lists_read_this_pass: bool,
+    /// When this handle's newest read of the lists was asked, app clock: its list shows every
+    /// own block (`bk/`) the client had applied before, unless another own app lifted it since
+    /// ([`Paykit::judged_deny`]).
+    pub(crate) lists_asked_at: u64,
     /// Whether this handle's last receive read the feed and stopped early: what waits on a
     /// read of the lists waits for the next receive ([`Paykit::read_lists_if_behind`]).
     pub(crate) read_stopped: bool,
@@ -1005,6 +1011,7 @@ impl Paykit {
             floor_rewrite_due: false,
             floor_seen_unsettled: false,
             lists_read_this_pass: false,
+            lists_asked_at: 0,
             read_stopped: false,
             removal_seen: false,
             removal_kept: false,
@@ -1871,14 +1878,19 @@ impl Paykit {
     /// for Paykit the duty events up to the last one its summary's report shows, with
     /// [`App::ack_events_for`] under `"paykit"`, the name [`PaykitProtocol`] registers,
     /// whether the call returned early, as with an account gone, or not: the SDK has kept what
-    /// it needs of the events about stored entries before it returns. The app-wide [`App::ack_events`] acknowledges each event for every
-    /// protocol it is for, so in an app with other protocols the host calls it only once
-    /// each of those has handled the event too. The SDK itself acknowledges for Paykit each
-    /// event it took, one by one ([`App::ack_event_with`]); the rest wait for the host, such
-    /// as `AppEvent::ListsUnverified`, which the host shows the user, and none of them holds
-    /// back an event the SDK took. An entry dropped unverified
-    /// (`AppEvent::StoredEntryDropped`) counts in its sender's mark, which asks that sender
-    /// to send it again (`marks.rs`).
+    /// it needs of the events about stored entries before it returns. One case waits for the
+    /// host: with as many notices of lost messages unacknowledged as the SDK keeps, a message
+    /// dropped while it waited for admission may not be counted yet. The host then
+    /// acknowledges such notices ([`Paykit::acknowledge_notice`]) and calls this again before
+    /// it acknowledges the events: with its event gone, the message is never counted. The
+    /// app-wide [`App::ack_events`] acknowledges each event for every protocol it is for, so
+    /// in an app with other protocols the host calls it only once each of those has handled
+    /// the event too. The SDK itself acknowledges for Paykit each event it took, one by one
+    /// ([`App::ack_event_with`]); the rest wait for the host, such as
+    /// `AppEvent::ListsUnverified`, which the host shows the user, and none of them holds back
+    /// an event the SDK took. An entry the client dropped while it waited
+    /// (`AppEvent::StoredEntryDropped`), unverified, for a key or for admission, counts in its
+    /// sender's mark, which asks that sender to send it again (`marks.rs`).
     ///
     /// An outgoing method may make the restore's first read before preparing its effects,
     /// and the first edit of the app's own record after a load reads the feed to its end
@@ -2049,7 +2061,40 @@ impl Paykit {
 
     /// Complete the client's read before a caller's already-recorded block is sent.
     /// That block must precede the outgoing recovery work in `after_read`.
+    ///
+    /// A restore's first read that takes a renewal reads on once: the client ends such a read
+    /// before the feed, since the listing starts again under the new certificate (Dispatch
+    /// spec 8.2, 12.4). The report of the read it ended is kept for the host.
     pub(crate) async fn read_before_effects(
+        &mut self,
+        wait: Option<u32>,
+        calls: Option<&WaitingCalls>,
+    ) -> Result<ReadResult> {
+        let held = self.app.cert().hash();
+        let read = self.read_once(wait, calls).await?;
+        if !self.first_read_pending()
+            || self.app.cert().hash() == held
+            || !read.report.more
+            || read.report.stopped
+        {
+            return Ok(read);
+        }
+        // Nothing goes out for it: the first read is still owed.
+        Box::pin(self.finish_first_read(read)).await?;
+        self.read_once(wait, calls).await
+    }
+
+    /// One read of [`Paykit::read_before_effects`], boxed as a trait object: a read nests deep,
+    /// and the compiler would otherwise follow it whole through every caller.
+    fn read_once<'a>(
+        &'a mut self,
+        wait: Option<u32>,
+        calls: Option<&'a WaitingCalls>,
+    ) -> BoxFuture<'a, Result<ReadResult>> {
+        Box::pin(self.read_once_steps(wait, calls))
+    }
+
+    async fn read_once_steps(
         &mut self,
         wait: Option<u32>,
         calls: Option<&WaitingCalls>,

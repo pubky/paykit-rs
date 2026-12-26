@@ -2179,12 +2179,14 @@ impl Paykit {
     /// in its sender's mark in the commit that drops it, as in the receive step
     /// ([`step_keep`]); one the client won't forget yet stays, over the bound, and so does
     /// this one when the bound would drop it, until a later message of its role drops it so.
+    /// `asks_read` is of the caller's whole pass ([`Paykit::drop_reply`]).
     pub(crate) async fn keep_over_paused(
         &mut self,
         held: &SharedRecord,
         stored: &StoredMessage,
         order: Order,
         kept_key: &str,
+        asks_read: &mut bool,
     ) -> Result<()> {
         let (Some(role), Some(view)) = (WriteRole::of(stored), View::of(held)) else {
             return Ok(());
@@ -2238,7 +2240,8 @@ impl Paykit {
             let delete = pubky_dispatch_client::app::LocalWrite::Delete {
                 key: key::divergent_write(&record, role, sender, dropped_id).into_bytes(),
             };
-            self.drop_reply(*sender, dropped_id, at.0, delete).await?;
+            self.drop_reply(*sender, dropped_id, at.0, delete, asks_read)
+                .await?;
         }
         let mut tx = Tx::default();
         tx.delete(kept_key);

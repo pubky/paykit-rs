@@ -1822,12 +1822,13 @@ pub(crate) fn restore_paykit_layer(
             StateKey::PendingReply {
                 record,
                 reply: hash,
+                application,
             } => {
                 let reply = state::restored::<crate::allowances::PreparedPendingReply>(
                     &key, &value, &binder,
                 )
                 .map_err(|_| unread())?;
-                prepared_replies.insert((record, hash), reply);
+                prepared_replies.insert((record, hash, application), reply);
                 continue;
             }
             StateKey::OriginalAllowance(record) => {
@@ -2442,20 +2443,26 @@ pub(crate) fn restore_paykit_layer(
     for (key, value) in installation_stop_notices {
         writes.push(LocalWrite::Put { key, value });
     }
+    // An acknowledged notice or outcome goes with its journal entry (Paykit spec 7.2).
+    // Without that entry, `Paykit::prune_journal` would never reach it.
+    let without_entry = |key: &[u8]| {
+        matches!(
+            StateKey::parse(key),
+            Some(StateKey::Notice { attempt, .. } | StateKey::PaymentOutcome(attempt))
+                if !journaled.contains(&attempt)
+        )
+    };
     for (key, notice) in notices {
-        // An acknowledged one of a payment the restored journal doesn't hold has nothing left
-        // to keep it (`Paykit::acknowledge_notice`).
-        if let (true, Some(StateKey::Notice { attempt, .. })) =
-            (notice.acknowledged, StateKey::parse(&key))
-        {
-            if !journaled.contains(&attempt) {
-                continue;
-            }
+        if notice.acknowledged && without_entry(&key) {
+            continue;
         }
         let value = state::encode(&notice).map_err(|_| "a notice cannot be written")?;
         writes.push(LocalWrite::Put { key, value });
     }
     for (key, outcome) in payment_outcomes {
+        if outcome.acknowledged && without_entry(&key) {
+            continue;
+        }
         let value = state::encode(&outcome).map_err(|_| "a payment outcome cannot be written")?;
         writes.push(LocalWrite::Put { key, value });
     }
@@ -3428,9 +3435,7 @@ impl Protocol for PaykitProtocol {
         if observation.record.collection == Collection::PayerActivity.name()
             || observation.record.collection == Collection::Allowances.name()
         {
-            let mut writes = crate::open_requests::observe(observation, context)?;
-            writes.extend(crate::allowances::opened_despite(observation, context)?);
-            return Ok(writes);
+            return crate::open_requests::observe(observation, context);
         }
         if observation.record.collection == Collection::PayeeActivity.name() {
             let read = crate::records::observed_payee(observation.record, &context.identity());

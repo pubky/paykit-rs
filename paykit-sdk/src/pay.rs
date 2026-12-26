@@ -4671,8 +4671,9 @@ impl Paykit {
 
     /// Refuse a store where a payment or a resume would miss an entry of `journal`, the whole
     /// of it as a reconcile reads it: one without a row, or whose row says it is over while it
-    /// isn't settled ([`state::JournalRow`]). An entry's row is written in its own commit, so
-    /// only a damaged store holds one.
+    /// isn't settled ([`state::JournalRow`]). Refuse one with a row whose entry is gone too: the
+    /// payment it stood for would be missed. An entry's row is written and deleted in its own
+    /// commit, so only a damaged store holds either.
     pub(crate) async fn check_journal_rows(&self, journal: &[JournalEntry]) -> Result<()> {
         let rows: HashMap<_, _> = self
             .journal_rows()
@@ -4686,6 +4687,10 @@ impl Paykit {
                 Some(state::JournalRow::Over { .. }) if entry.settled() => {}
                 Some(state::JournalRow::Over { .. }) | None => return Err(PaykitError::corrupt()),
             }
+        }
+        // Every entry has its own row by now, so one row more has no entry.
+        if rows.len() != journal.len() {
+            return Err(PaykitError::corrupt());
         }
         Ok(())
     }
@@ -6453,7 +6458,8 @@ impl Paykit {
         // pause counts.
         let mut paused_held: Vec<([u8; 16], ListVersion, [u8; 32])> = Vec::new();
         // A held list that doesn't read may replace the list of the record it is held over:
-        // that list isn't paid to below, and no other payee's payment stops. One kept under
+        // that list isn't paid to below, and no other payee's payment stops. A key that names
+        // no record could be any list's, so nothing is paid by list over it. One kept under
         // another record's key gives no hint: placing it reports it (Paykit wire 5.4).
         let mut held_unread: Vec<String> = Vec::new();
         for (rest, kept) in self

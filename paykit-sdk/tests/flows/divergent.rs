@@ -2152,6 +2152,7 @@ const OTHER_UPLOADER: [u8; 16] = [0x5b; 16];
 /// Alice's wallet with bob's request paid and the payment left in flight, holding her payer
 /// record of it as a value that doesn't read, which her phone wrote.
 struct OverUnread {
+    seen: Arc<crate::outcome_record::NoSeenMarks>,
     store: Arc<dyn StateStore>,
     wallet: Paykit,
     phone: Paykit,
@@ -2213,6 +2214,7 @@ async fn over_unread(w: &World, failed: bool) -> OverUnread {
     let held = wallet.app().shared_record(&record).await.unwrap().unwrap();
     assert_eq!(held.content.value(), Some(crate::outcome_record::INVALID));
     OverUnread {
+        seen,
         store,
         wallet,
         phone,
@@ -2235,6 +2237,41 @@ impl OverUnread {
             &[self.wallet.app_id()],
             receipt.plaintext(),
         );
+    }
+
+    /// A receipt of the request for each of `attempts`, delivered a millisecond apart: its
+    /// `msg_id` and when it was accepted.
+    fn deliver_receipts(
+        &self,
+        w: &World,
+        attempts: impl IntoIterator<Item = paykit_lib::AttemptId>,
+    ) -> Vec<(String, u64)> {
+        let mut sent = Vec::new();
+        for attempt in attempts {
+            w.clock.advance_ms(1);
+            let proof = crate::receipts::requested_proof(
+                w,
+                &self.wallet,
+                &self.shop,
+                &self.request,
+                attempt,
+            );
+            let receipt = crate::receipts::signed_receipt(w, &self.shop, &self.request, &proof);
+            let wallet = [self.wallet.app_id()];
+            w.deliver(&w.bob, "shop", &w.alice, &wallet, receipt.plaintext());
+            sent.push((receipt.message().msg_id.clone(), w.clock.now_ms()));
+        }
+        sent
+    }
+
+    /// The phone writes the payer record again with the value that reads, and another app's
+    /// upload conflicts with it.
+    async fn phone_writes_back_divergent(&mut self, w: &World) {
+        self.phone_writes_back().await;
+        w.alice
+            .dispatch()
+            .make_divergent(OTHER_UPLOADER, self.record, [1; 32])
+            .unwrap();
     }
 
     /// The phone writes the payer record again with the value that reads.
@@ -2442,28 +2479,16 @@ async fn receipts_past_the_bound(moved: bool) {
     if !moved {
         set_divergent(&s.store, &s.wallet, &s.record, true);
     }
-    let mut sent = Vec::new();
-    for n in 0..19 {
-        w.clock.advance_ms(1);
-        let attempt = match n {
-            1 => s.attempt_id,
-            2 => elsewhere,
-            _ => paykit_lib::AttemptId::from_bytes([100 + n; 16]),
-        };
-        let proof = crate::receipts::requested_proof(&w, &s.wallet, &s.shop, &s.request, attempt);
-        let receipt = crate::receipts::signed_receipt(&w, &s.shop, &s.request, &proof);
-        let wallet = [s.wallet.app_id()];
-        w.deliver(&w.bob, "shop", &w.alice, &wallet, receipt.plaintext());
-        sent.push((receipt.message().msg_id.clone(), w.clock.now_ms()));
-    }
+    let attempts = (0..19).map(|n| match n {
+        1 => s.attempt_id,
+        2 => elsewhere,
+        _ => paykit_lib::AttemptId::from_bytes([100 + n; 16]),
+    });
+    let sent = s.deliver_receipts(&w, attempts);
     s.wallet.receive(None).await.unwrap();
     if moved {
         assert_eq!(s.kept("pr/").await, 19);
-        s.phone_writes_back().await;
-        w.alice
-            .dispatch()
-            .make_divergent(OTHER_UPLOADER, s.record, [1; 32])
-            .unwrap();
+        s.phone_writes_back_divergent(&w).await;
         s.wallet.receive(None).await.unwrap();
         assert_eq!(s.kept("pr/").await, 0);
     }
@@ -2491,6 +2516,37 @@ async fn test_divergent_receipts_past_the_bound_keep_an_attempts_first_and_ask_f
     for moved in [false, true] {
         receipts_past_the_bound(moved).await;
     }
+}
+
+#[tokio::test]
+async fn test_divergent_receipts_moved_past_the_bound_read_what_became_of_the_asks_once() {
+    let w = World::new();
+    let mut s = over_unread(&w, true).await;
+    let attempts = (0..19).map(|n| paykit_lib::AttemptId::from_bytes([100 + n; 16]));
+    let sent = s.deliver_receipts(&w, attempts);
+    // Every mark is held, each from after the receipts and with an ask that can't be
+    // delivered, so a drop's own mark goes at once and each drop needs room anew.
+    let marks = paykit_sdk::MAX_DROPPED_MARKS;
+    let first = w.clock.now_ms() + 1;
+    crate::common::seed_marks(&mut s.wallet, "pd/", marks, first).await;
+    w.clock.advance_ms(1000);
+    s.wallet.receive(None).await.unwrap();
+    assert_eq!((s.kept("pr/").await, s.kept("ra/").await), (19, marks));
+
+    // Two receipts past the bound move over the record in one receive.
+    s.phone_writes_back_divergent(&w).await;
+    s.wallet.receive(None).await.unwrap();
+    let over = crate::stored::kept(&s.wallet, "dw/").await;
+    assert_eq!((over.len(), s.kept("pr/").await), (17, 0));
+    let senders = crate::common::mark_senders(&s.wallet, "pd/").await;
+    assert!(senders.len() == marks && !senders.contains(&w.bob_id()));
+    // The second drop reads none of the deliveries again.
+    let moved = [&sent[17].0, &sent[18].0].map(|msg_id| {
+        let key = over.iter().find(|key| key.ends_with(msg_id.as_bytes()));
+        String::from_utf8(key.unwrap().clone()).unwrap()
+    });
+    let read = s.seen.inner.read_between([&moved[0], &moved[1]]);
+    assert!(!read.iter().any(|key| key.starts_with(b"out/")));
 }
 
 /// A receipt of a payment without a request names a record whose counterparty can't be read

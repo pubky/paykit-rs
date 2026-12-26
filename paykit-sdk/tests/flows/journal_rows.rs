@@ -285,6 +285,25 @@ async fn test_journal_rows_reconcile_refuses_an_entry_its_row_doesnt_show() {
     wallet.reconcile().await.unwrap();
 }
 
+#[tokio::test]
+async fn test_journal_rows_reconcile_refuses_a_row_whose_entry_is_gone() {
+    // A resume reads no entry of a payment taken off its list, so it doesn't miss this one:
+    // the reconcile, which reads the whole journal, does.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let (_, over) = paid(&w, &mut wallet, &mut shop, Behaviour::Succeed).await;
+    paid(&w, &mut wallet, &mut shop, Behaviour::Succeed).await;
+    wallet.reconcile().await.unwrap();
+    assert_ne!(row(&wallet, &over).await.1, "open");
+    let entry = held_json(&wallet, &journal(&over)).await;
+    delete(&mut wallet, &journal(&over)).await;
+    wallet.resume_payments().await.unwrap();
+    assert_corrupt(wallet.reconcile().await, "a row whose entry is gone");
+    put(&mut wallet, &journal(&over), &entry).await;
+    wallet.reconcile().await.unwrap();
+}
+
 /// The bound a row holds, set to `bound`.
 async fn set_bound(wallet: &mut Paykit, key: &str, bound: u64) {
     let set = versioned(wallet, json!({ "over": { "prune_from_ms": bound } })).await;

@@ -7,14 +7,15 @@
 //! bound while a hold on either side has none, and the app owes what either side owes: each
 //! widening not applied yet and each `resend_request` not sent yet. The user's answers in the
 //! backup stand only where the installation holds nothing: none says that the user saw what
-//! the installation held back.
+//! the installation held back. An approval of automatic payments its user took back, on either
+//! side, stays taken back over both (Paykit spec 8.3.1).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use pubky_dispatch_client::app::LocalWrite;
 
 use super::{HoldEpoch, MissedHold, RestoreHold, RestoreVerdict};
-use crate::error::Result;
+use crate::error::{PaykitError, Result};
 use crate::marks::MissedWidening;
 use crate::protocol::{MissedItemMark, QueuedAsk, Restoring};
 use crate::state::{self, key, Binder, StateKey, Tx};
@@ -93,6 +94,30 @@ impl Side {
         Ok(side)
     }
 
+    /// The approvals of automatic payments the user of the replaced installation took back.
+    fn taken_back(
+        restoring: &Restoring<'_, '_>,
+        binder: &Binder<'_>,
+    ) -> Result<BTreeSet<[u8; 32]>> {
+        let mut epoch = None;
+        for (key, value) in restoring.previous_local_scan(key::HOLD_EPOCH.as_bytes())? {
+            if key == key::HOLD_EPOCH.as_bytes() {
+                epoch = Some(*state::restored::<HoldEpoch>(&key, &value, binder)?.as_bytes());
+            }
+        }
+        let mut taken_back = BTreeSet::new();
+        for (key, value) in restoring.previous_local_scan(key::EXECUTION_APPROVALS.as_bytes())? {
+            let approved = state::restored::<bool>(&key, &value, binder)?;
+            let Some(StateKey::ExecutionApproval { record, hold }) = StateKey::parse(&key) else {
+                return Err(PaykitError::corrupt());
+            };
+            if !approved && hold == epoch {
+                taken_back.insert(record);
+            }
+        }
+        Ok(taken_back)
+    }
+
     /// Whether a hold of this side is in force.
     fn holds(&self) -> bool {
         self.end_unknown
@@ -158,6 +183,9 @@ pub(crate) struct RestoredHolds {
     confirmed: BTreeSet<[u8; 32]>,
     /// The Allowances the backup's user approved for execution under the backup's hold.
     approved: BTreeSet<[u8; 32]>,
+    /// The Allowances whose approval the user of either side took back since, by rejecting or
+    /// withdrawing the proposal.
+    taken_back: BTreeSet<[u8; 32]>,
 }
 
 impl RestoredHolds {
@@ -170,6 +198,8 @@ impl RestoredHolds {
     ) -> std::result::Result<Self, String> {
         let installed = Side::installed(restoring, binder)
             .map_err(|_| "the installation's holds cannot be read")?;
+        let mut taken_back = Side::taken_back(restoring, binder)
+            .map_err(|_| "the installation's approvals cannot be read")?;
         let mut backup = Side::default();
         let mut epoch = None;
         for (key, value) in state {
@@ -195,16 +225,16 @@ impl RestoredHolds {
         let mut approved = BTreeSet::new();
         for (key, value) in state {
             let family = StateKey::parse(key);
-            if let Some(
-                StateKey::HoldConfirmed { .. }
-                | StateKey::HoldConfirmedBefore { .. }
-                | StateKey::RestoreConsent(_)
-                | StateKey::RestoreApproval(_)
-                | StateKey::ExecutionApproval { .. },
-            ) = &family
-            {
-                state::restored::<bool>(key, value, binder).map_err(|_| UNREAD)?;
-            }
+            let given = match &family {
+                Some(
+                    StateKey::HoldConfirmed { .. }
+                    | StateKey::HoldConfirmedBefore { .. }
+                    | StateKey::RestoreConsent(_)
+                    | StateKey::RestoreApproval(_)
+                    | StateKey::ExecutionApproval { .. },
+                ) => state::restored::<bool>(key, value, binder).map_err(|_| UNREAD)?,
+                _ => continue,
+            };
             match family {
                 Some(StateKey::HoldConfirmed { record, epoch: of }) if Some(of) == epoch => {
                     confirmed.insert(record);
@@ -215,16 +245,22 @@ impl RestoredHolds {
                     confirmed.insert(record);
                 }
                 Some(StateKey::ExecutionApproval { record, hold }) if hold == epoch => {
-                    approved.insert(record);
+                    if given {
+                        approved.insert(record);
+                    } else {
+                        taken_back.insert(record);
+                    }
                 }
                 _ => {}
             }
         }
+        approved.retain(|record| !taken_back.contains(record));
         Ok(Self {
             backup,
             installed,
             confirmed,
             approved,
+            taken_back,
         })
     }
 
@@ -261,6 +297,10 @@ impl RestoredHolds {
             for record in &self.approved {
                 tx.put(&key::restore_approval(record), &true)?;
             }
+        }
+        // Under this restore's hold, whatever its verdict.
+        for record in &self.taken_back {
+            tx.put(&key::execution_approval(record, Some(epoch)), &false)?;
         }
         tx.put(key::HOLD_EPOCH, epoch)?;
         let before = [&self.backup.restore, &self.installed.restore];

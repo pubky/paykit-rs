@@ -76,8 +76,7 @@ pub(crate) use original::{restore_originals, OriginalAllowance, OriginalAllowanc
 pub(crate) use pending::PreparedPendingReply;
 pub(crate) use replies::holds_delivery as pending_conflict_holds_delivery;
 pub(crate) use replies::{
-    lifetime_ended, observe_reopened, opened_despite, restore_conflicts, PendingConflict,
-    PendingRetirement,
+    lifetime_ended, observe_reopened, restore_conflicts, PendingConflict, PendingRetirement,
 };
 mod application;
 mod delivery;
@@ -121,9 +120,11 @@ pub enum AllowanceStatus {
     /// answered under it, for good (Paykit spec 8.3, "Conflicted"); the record holds the
     /// second message in `conflicted`, or this app keeps it as the stop, not yet there.
     Conflicted,
-    /// Ordinary placement expired while the record could still establish a conflict. Nothing
-    /// is paid automatically meanwhile, and the check may never settle; an accepted Allowance
-    /// can still be ended (Paykit spec 8.3, "Conflicted").
+    /// A message this app kept may contradict the Allowance: its ordinary placement expired
+    /// while the record could still establish a conflict, or the proposal ended before the app
+    /// could read the Allowance's record. Nothing is paid automatically meanwhile, and the
+    /// check may never settle; an accepted Allowance can still be ended (Paykit spec 8.3,
+    /// "Conflicted"; 8.3.1, "Two replies").
     AwaitingConflictCheck,
 }
 
@@ -175,7 +176,8 @@ pub struct AllowanceView {
     /// [`Paykit::confirm_allowance_executor`] (Paykit spec 8.3).
     pub consented: bool,
     /// The user must confirm this Allowance again before this app pays under it, after a
-    /// `missed` item, or a restore until it is judged clean or the user confirms: true
+    /// `missed` item, a restore until it is judged clean or the user confirms, or where the
+    /// user rejected or withdrew the proposal and its acceptance applied all the same: true
     /// exactly when the Allowance's own state refuses a payment under it with
     /// [`crate::Refusal::AllowanceConfirmationNeeded`], which
     /// [`Paykit::confirm_allowance_executor`] lifts. So the host can ask the user from the
@@ -2353,9 +2355,20 @@ impl Paykit {
     ) -> Result<SentAllowance> {
         self.refresh_own()?;
         // The payer's generation is theirs to say: looked up here first, so that a turn that
-        // stops for it has asked the user's Dispatch for nothing.
-        if role == AllowanceRole::Allowee {
-            Box::pin(self.look_ahead_anew(&to)).await?;
+        // stops for it has asked the user's Dispatch for nothing but a first read still owed.
+        // As for a payment, an app that can't make that read looks nobody up, and none looks
+        // up a payer the user blocked. An app whose certificate doesn't let it send the
+        // proposal looks nobody up either, and isn't refused yet: the read below can take a
+        // renewal that does (Dispatch spec 3.2).
+        if role == AllowanceRole::Allowee && self.payee_turn_open().is_some() {
+            on_heap(|| self.first_read_before_writing()).await?;
+            self.refresh_own()?;
+            if self.require_allowance_send(Kind::AllowanceProposal).is_ok() {
+                if self.deny_decides(&to).await? == Some(true) {
+                    self.require_sends_allowed(&to).await?;
+                }
+                Box::pin(self.look_ahead_anew(&to)).await?;
+            }
         }
         let count = Box::pin(self.own_pending_count(&to)).await?;
         self.require_first_read()?;
@@ -2429,7 +2442,7 @@ impl Paykit {
         // Each proposer keeps its own create in the service generation that applies it.
         tx.put(
             &key::original_allowance(&record_key),
-            &OriginalAllowance::new(
+            &OriginalAllowance::proposed(
                 to,
                 record.proposal(),
                 self.app.own_identity().generation(),
@@ -2562,18 +2575,10 @@ impl Paykit {
             {
                 continue;
             }
-            if self
-                .local_get::<PreparedPendingReply>(&key::pending_reply(
-                    &origin.record,
-                    &origin.message_hash,
-                ))
-                .await?
-                .is_some_and(|prepared| {
-                    prepared
-                        .message
-                        .stored(&origin.counterparty)
-                        .is_ok_and(|signed| signed.hash() == origin.message_hash)
-                })
+            let prepared = self.prepared_answers(&origin.record).await?;
+            if prepared
+                .iter()
+                .any(|answer| answer.signed.hash() == origin.message_hash)
             {
                 continue;
             }
@@ -2730,7 +2735,14 @@ impl Paykit {
         let from_record =
             kind == Kind::AllowanceEnd && on_heap(|| self.held_allowance(record)).await?.is_some();
         if !from_record {
-            if let Some(msg_id) = on_heap(|| self.resume_pending_answer(record, kind)).await? {
+            // The user's no to automatic payments counts from here on, also where this answer
+            // is refused because an earlier acceptance is on its way or applied already.
+            if kind != Kind::AllowanceAcceptance {
+                on_heap(|| self.take_back_execution_approval(record)).await?;
+            }
+            let resumed =
+                on_heap(|| self.resume_pending_answer(record, kind, execution.as_ref())).await?;
+            if let Some(msg_id) = resumed {
                 return Ok(msg_id);
             }
             if let Some((selected, _)) = on_heap(|| self.pending_by_allowance_key(record)).await? {
