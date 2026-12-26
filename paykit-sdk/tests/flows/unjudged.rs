@@ -4,10 +4,11 @@
 use std::sync::Arc;
 
 use paykit_lib::records::AllowanceRecord;
+use paykit_lib::AttemptId;
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
     AllowanceStatus, AppScopes, HeldForUserReason, NotNowReason, PayOptions, PayOutcome, Paykit,
-    PaykitError, Refusal, RequestRef, RequestStatus,
+    PaykitError, Refusal, RequestRef, RequestStatus, WaitingCalls,
 };
 use pubky_dispatch_client::app::{AppError, AppEvent, ParkReason, UserConfirmed};
 use pubky_dispatch_client::clock::Clock;
@@ -167,16 +168,50 @@ impl Setup {
         self.reload_storing(Some((key, entry))).await
     }
 
+    /// [`Setup::reload_changed`], the entry stored only once the wallet has read its feed to the
+    /// end since the load, so that nothing but the entry holds its automatic payments.
+    async fn reload_read_changed(self, change: impl FnOnce(&mut Value)) -> Self {
+        let (key, mut entry) = self.stored_entry();
+        change(&mut entry["d"]);
+        let mut batch = WriteBatch::new();
+        let ns = client_namespace(&self.wallet.app_id());
+        batch.delete(&ns, key.clone()).unwrap();
+        self.store.commit(batch).unwrap();
+        let mut s = self.reload().await;
+        s.receive().await;
+        s.load_storing(key, &entry).await;
+        s
+    }
+
+    /// Store `value` at `key`, and have the open wallet's client load its state from the store
+    /// again, as it does after a read of its own that failed. The wallet's own reads stand.
+    async fn load_storing(&mut self, key: Vec<u8>, value: &Value) {
+        self.store_entry(key, value);
+        self.w.alice.dispatch().fail_next(Fault::Unreachable {
+            path: "/feed".into(),
+            after: 0,
+        });
+        Box::pin(self.wallet.app_mut().receive(None))
+            .await
+            .unwrap_err();
+    }
+
+    /// Store `value` at `key` for the wallet's client.
+    fn store_entry(&self, key: Vec<u8>, value: &Value) {
+        let mut batch = WriteBatch::new();
+        let ns = client_namespace(&self.wallet.app_id());
+        let value = serde_json::to_vec(value).unwrap();
+        batch.put(&ns, key, value).unwrap();
+        self.store.commit(batch).unwrap();
+    }
+
     /// Load the wallet again from its store, `entry` stored in it.
     async fn reload_storing(self, entry: Option<(Vec<u8>, Value)>) -> Self {
+        if let Some((key, value)) = entry {
+            self.store_entry(key, &value);
+        }
         let app_id = self.wallet.app_id();
         drop(self.wallet);
-        if let Some((key, value)) = entry {
-            let mut batch = WriteBatch::new();
-            let value = serde_json::to_vec(&value).unwrap();
-            batch.put(&client_namespace(&app_id), key, value).unwrap();
-            self.store.commit(batch).unwrap();
-        }
         let clock = Arc::clone(&self.w.clock);
         let store = self.store.clone();
         let signer = &self.w.alice;
@@ -254,6 +289,33 @@ impl Setup {
         Box::pin(self.shop.end_allowance(&accepted.record))
             .await
             .unwrap();
+    }
+
+    /// Bob sends another request, which the wallet hasn't read.
+    async fn sends_another(&mut self) -> RequestRef {
+        let other = draft("9", self.w.clock.now_ms());
+        Box::pin(request_from(&mut self.shop, self.w.alice_id(), other)).await
+    }
+
+    /// The wallet reads one message while a call waits, and leaves what came after it.
+    async fn receive_one(&mut self) {
+        let calls = WaitingCalls::default();
+        let _call = calls.add();
+        let read = Box::pin(self.wallet.receive_until_called(&calls)).await;
+        let read = read.unwrap();
+        assert_eq!(read.applied.len(), 1);
+        assert!(read.report.more && !read.report.stopped);
+        assert!(self.wallet.reads_on());
+    }
+
+    /// The wallet reads on once no call waits any more.
+    async fn read_on(&mut self) {
+        let calls = WaitingCalls::default();
+        drop(calls.add());
+        let read = Box::pin(self.wallet.receive_until_called(&calls)).await;
+        let report = read.unwrap().report;
+        assert!(!report.more && !report.stopped);
+        assert!(!self.wallet.reads_on());
     }
 
     /// Another Allowance bob's shop accepted, granted to the wallet as the first is: the
@@ -341,6 +403,29 @@ impl Setup {
     }
 
     /// Whether nothing was ever asked of the payment method and no payment was opened.
+    /// A payment of `request` left in flight at an idempotent method without history, which a
+    /// resume repeats.
+    async fn in_flight(&mut self, pays: Pays, request: &RequestRef) -> AttemptId {
+        self.w.rail.next(Behaviour::Hang);
+        let first = pays.pay(self, request).await.unwrap();
+        assert!(matches!(first, PayOutcome::Pending { .. }), "{first:?}");
+        let attempt = first.attempt_id();
+        self.w.rail.forget_history(&attempt);
+        repeat_without_method_history(&self.w);
+        attempt
+    }
+
+    /// A resume reports `attempt` as it stands and doesn't repeat it.
+    async fn repeat_withheld(&mut self, attempt: &AttemptId) {
+        let resumed = Box::pin(self.wallet.resume_payments()).await.unwrap();
+        assert!(
+            matches!(resumed.as_slice(), [PayOutcome::Uncertain { attempt_id, .. }]
+                if attempt_id == attempt),
+            "{resumed:?}"
+        );
+        assert_eq!(self.w.rail.pay_calls(attempt), 1);
+    }
+
     async fn nothing_paid(&self) -> bool {
         self.w.rail.all_pay_calls().is_empty() && self.wallet.payments().await.unwrap().is_empty()
     }
@@ -352,6 +437,15 @@ fn refused_unjudged(error: &PaykitError) -> bool {
         error.refusal(),
         Some(Refusal::NotNow(NotNowReason::ReadAgain(reason)))
             if reason.contains("waits to be judged")
+    )
+}
+
+/// Whether `error` is the temporary refusal until a read got to the end of the feed.
+fn refused_unread(error: &PaykitError) -> bool {
+    matches!(
+        error.refusal(),
+        Some(Refusal::NotNow(NotNowReason::ReadAgain(reason)))
+            if reason.contains("isn't read to its end")
     )
 }
 
@@ -541,6 +635,10 @@ async fn test_unjudged_message_leaves_payments_by_hand_and_ends_when_harmless() 
     assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
     // The payment by hand looked bob up, and judged what waited first.
     assert!(!s.waits().await);
+    // What came after it on the feed isn't read yet.
+    let error = s.under_allowance(&automatic).await.unwrap_err();
+    assert!(refused_unread(&error), "{error:?}");
+    s.receive().await;
     let paid = s.under_allowance(&automatic).await.unwrap();
     assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
     assert_eq!(s.w.rail.all_executions().len(), 2);
@@ -784,12 +882,7 @@ async fn test_unjudged_message_withholds_every_repeat_until_it_is_judged() {
             let case = format!("{pays:?} {waiting:?}");
             let mut s = Setup::new().await;
             let (request, sale) = pays.request(&mut s).await;
-            s.w.rail.next(Behaviour::Hang);
-            let first = pays.pay(&mut s, &request).await.unwrap();
-            assert!(matches!(first, PayOutcome::Pending { .. }), "{first:?}");
-            let attempt = first.attempt_id();
-            s.w.rail.forget_history(&attempt);
-            repeat_without_method_history(&s.w);
+            let attempt = s.in_flight(pays, &request).await;
             match waiting {
                 Waiting::Cancellation => s.cancel(&sale).await,
                 Waiting::Harmless => {
@@ -908,7 +1001,7 @@ async fn test_unjudged_stop_kept_while_stored_holds_only_what_it_stops() {
             let (under_allowance, _) = s.one_time("2").await;
             let (stopped, cancelled) = stop.send(&mut s).await;
             s.store_failing(&stopped).await;
-            let entry = s.stored_entry();
+            let (key, mut entry) = s.stored_entry();
             if !recorded {
                 refuse_writes(&s.w.alice, 1);
             }
@@ -920,12 +1013,17 @@ async fn test_unjudged_stop_kept_while_stored_holds_only_what_it_stops() {
             };
             let kept = s.wallet.app().protocol_scan("paykit", prefix).await;
             assert_eq!(kept.unwrap().len(), usize::from(!recorded), "{case}");
-            let mut s = s.reload_storing(Some(entry)).await;
-            assert_eq!(s.stored().await, [ParkReason::StoreRejected], "{case}");
+            // Stored for a reason no read tries it again for, so it is there after the read
+            // every automatic payment waits for.
+            entry["d"]["reason"] = json!("Refused");
+            let mut s = s.reload_storing(Some((key, entry))).await;
+            s.receive().await;
+            assert_eq!(s.stored().await, [ParkReason::Refused], "{case}");
 
             let named = cancelled.unwrap_or(under_allowance);
             let error = s.under_allowance(&named).await.unwrap_err();
             assert!(!refused_unjudged(&error), "{case}: {error:?}");
+            assert!(!refused_unread(&error), "{case}: {error:?}");
             assert!(s.nothing_paid().await, "{case}");
             let paid = pays.pay(&mut s, &request).await.unwrap();
             assert!(matches!(paid, PayOutcome::Paid { .. }), "{case}: {paid:?}");
@@ -937,6 +1035,8 @@ async fn test_unjudged_stop_kept_while_stored_holds_only_what_it_stops() {
 async fn test_unjudged_stored_message_holds_by_its_kind_not_by_what_it_is_stored_for() {
     // With its sender checked, bob's stored cancellation holds back his payments whatever it
     // is stored for, and his stored request, such as one that waits for room, holds nothing.
+    // The host's question before a new Allowance also counts the request while the client
+    // tries its entry again: once recorded, it would be paid under the Allowance.
     let reasons = [
         json!("AwaitingAdmission"),
         json!("Quota"),
@@ -967,12 +1067,24 @@ async fn test_unjudged_stored_message_holds_by_its_kind_not_by_what_it_is_stored
             s = s
                 .reload_changed(|entry| entry["reason"] = reason.clone())
                 .await;
-            let outcome = s.under_allowance(request).await;
-            if cancels {
-                let error = outcome.unwrap_err();
-                assert!(refused_unjudged(&error), "{reason}: {error:?}");
-            } else {
-                let paid = outcome.unwrap();
+            // Kept by neither the client nor a note of the wallet's, a request stored for good
+            // is never recorded.
+            let for_good = reason == "Refused" || reason == "Uncertain";
+            for (contact, waits) in [
+                (s.w.bob_id(), cancels || !for_good),
+                (s.w.carol_id(), false),
+            ] {
+                let counted = s.wallet.has_unjudged_message_from(&contact).await.unwrap();
+                assert_eq!(counted, waits, "{reason}");
+            }
+            // The refusal names a waiting message before a feed not read since the load, so
+            // the second one shows that the message holds nothing. A read would judge it.
+            let error = s.under_allowance(request).await.unwrap_err();
+            assert_eq!(refused_unjudged(&error), cancels, "{reason}: {error:?}");
+            assert_eq!(refused_unread(&error), !cancels, "{reason}: {error:?}");
+            if !cancels {
+                s.wallet.take_feed_as_read();
+                let paid = s.under_allowance(request).await.unwrap();
                 assert!(
                     matches!(paid, PayOutcome::Paid { .. }),
                     "{reason}: {paid:?}"
@@ -1020,7 +1132,7 @@ async fn test_unjudged_stored_message_that_doesnt_read_holds_only_its_sender() {
             }
             s.store_unjudged().await;
             let mut s = s
-                .reload_changed(|entry| {
+                .reload_read_changed(|entry| {
                     entry["reason"] = json!("Refused");
                     entry["plaintext"] = json!(pubky_dispatch_core::enc::b64(b"no message"));
                 })
@@ -1060,7 +1172,7 @@ async fn test_stored_allowance_answer_holds_only_the_allowance_it_names() {
     // One that fails its own checks doesn't tell which Allowance it names: it holds both.
     let past_expiry = s.w.clock.now_ms() + 100 * 365 * 86_400_000;
     let mut s = s
-        .reload_changed(|entry| entry["accepted_at_ms"] = json!(past_expiry))
+        .reload_read_changed(|entry| entry["accepted_at_ms"] = json!(past_expiry))
         .await;
     for allowance in [named, other] {
         let error = s.under(&allowance, &second).await.unwrap_err();
@@ -1081,7 +1193,8 @@ async fn test_stored_allowance_end_holds_only_the_allowance_it_names() {
     assert!(refused_unjudged(&error), "{error:?}");
     let entry = s.stored_entry();
     s.receive().await;
-    let mut s = s.reload_storing(Some(entry)).await;
+    assert!(s.stored().await.is_empty());
+    s.load_storing(entry.0, &entry.1).await;
     assert_eq!(s.stored().await, [ParkReason::StoreRejected]);
 
     let error = s.under(&ended, &request).await.unwrap_err();
@@ -1159,6 +1272,8 @@ async fn test_unjudged_stored_stop_that_fails_its_checks_holds_nothing() {
     let mut s = s
         .reload_changed(|entry| entry["accepted_at_ms"] = json!(past_expiry))
         .await;
+    s.receive().await;
+    assert_eq!(s.stored().await, [ParkReason::Refused]);
     let paid = s.under_allowance(&request).await.unwrap();
     assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
 }
@@ -1185,6 +1300,8 @@ async fn test_unjudged_stored_cancellation_of_the_wallets_own_sale_holds_nothing
     let mut s = s
         .reload_changed(|entry| entry["reason"] = json!("Refused"))
         .await;
+    s.receive().await;
+    assert_eq!(s.stored().await, [ParkReason::Refused]);
     let paid = Pays::PeriodByPolicy.pay(&mut s, &request).await.unwrap();
     assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
 }
@@ -1228,8 +1345,211 @@ async fn test_unjudged_stored_cancellation_that_can_stop_nothing_holds_nothing()
         let mut s = s
             .reload_changed(|entry| entry["reason"] = json!("Refused"))
             .await;
+        s.receive().await;
+        assert_eq!(s.stored().await, [ParkReason::Refused], "{case}");
         let paid = s.under_allowance(&request).await.unwrap();
         assert!(matches!(paid, PayOutcome::Paid { .. }), "{case}: {paid:?}");
+    }
+}
+
+#[tokio::test]
+async fn test_unread_cancellation_holds_an_automatic_payment_until_the_feed_is_read() {
+    // The read ended for a call that waited, before it came to bob's cancellation.
+    for pays in Pays::AUTOMATIC {
+        let mut s = Setup::new().await;
+        let (request, sale) = pays.request(&mut s).await;
+        s.receive().await;
+        s.sends_another().await;
+        s.cancel(&sale).await;
+        s.receive_one().await;
+        assert!(!s.waits().await);
+        let error = pays.pay(&mut s, &request).await.unwrap_err();
+        assert!(refused_unread(&error), "{pays:?}: {error:?}");
+        assert!(s.nothing_paid().await);
+
+        s.read_on().await;
+        let error = pays.pay(&mut s, &request).await.unwrap_err();
+        assert_eq!(error.refusal(), Some(&Refusal::Cancelled), "{pays:?}");
+        assert!(s.nothing_paid().await);
+    }
+}
+
+#[tokio::test]
+async fn test_unread_feed_holds_no_payment_by_hand_and_ends_with_the_read() {
+    for (pays, by_hand) in [
+        (Pays::RequestUnderAllowance, Pays::RequestByHand),
+        (Pays::PeriodByPolicy, Pays::PeriodByHand),
+    ] {
+        let mut s = Setup::new().await;
+        let (request, _) = pays.request(&mut s).await;
+        let (shown, _) = by_hand.request(&mut s).await;
+        s.receive().await;
+        s.sends_another().await;
+        s.sends_another().await;
+        s.receive_one().await;
+        let error = pays.pay(&mut s, &request).await.unwrap_err();
+        assert!(refused_unread(&error), "{pays:?}: {error:?}");
+        let paid = by_hand.pay(&mut s, &shown).await.unwrap();
+        assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+
+        s.read_on().await;
+        let paid = pays.pay(&mut s, &request).await.unwrap();
+        assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+        assert_eq!(s.w.rail.all_executions().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn test_unread_feed_holds_an_acceptance_under_the_allowance_and_none_by_hand() {
+    let mut s = Setup::new().await;
+    let (request, _) = s.requested(monthly()).await;
+    let (by_hand, _) = s.requested(monthly()).await;
+    s.receive().await;
+    s.sends_another().await;
+    s.sends_another().await;
+    s.receive_one().await;
+    let error = s.accept_under_allowance(&request).await.unwrap_err();
+    assert!(refused_unread(&error), "{error:?}");
+    let record = request_record(&s.w, &s.wallet, &request).await;
+    assert!(record.response.is_none());
+    Box::pin(s.wallet.accept_subscription(&by_hand))
+        .await
+        .unwrap();
+
+    s.read_on().await;
+    s.accept_under_allowance(&request).await.unwrap();
+}
+
+#[tokio::test]
+async fn test_unread_feed_holds_after_a_load_and_after_a_read_that_failed() {
+    let mut s = Setup::new().await;
+    let (request, _) = s.one_time("5").await;
+    let mut s = s.reload().await;
+    let error = s.under_allowance(&request).await.unwrap_err();
+    assert!(refused_unread(&error), "{error:?}");
+    s.receive().await;
+
+    s.w.alice.dispatch().fail_next(Fault::Unreachable {
+        path: "/feed".into(),
+        after: 0,
+    });
+    Box::pin(s.wallet.receive(None)).await.unwrap_err();
+    let error = s.under_allowance(&request).await.unwrap_err();
+    assert!(refused_unread(&error), "{error:?}");
+    assert!(s.nothing_paid().await);
+
+    s.receive().await;
+    let paid = s.under_allowance(&request).await.unwrap();
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+}
+
+/// After a read that fails, no wait for the feed ends at once for what the read before it left:
+/// the host pauses first.
+#[tokio::test]
+async fn test_reads_on_only_after_a_read_that_ended_well() {
+    let mut s = Setup::new().await;
+    s.receive().await;
+    for _ in 0..3 {
+        s.sends_another().await;
+    }
+    s.receive_one().await;
+    s.w.alice.dispatch().fail_next(Fault::Unreachable {
+        path: "/feed".into(),
+        after: 0,
+    });
+    Box::pin(s.wallet.receive(None)).await.unwrap_err();
+    assert!(!s.wallet.reads_on());
+
+    // One that reads a message for a call that waits, leaves the last one, and then fails at
+    // the wallet's own store.
+    s.store.fail_next_scan(b"p/paykit/ob/");
+    let calls = WaitingCalls::default();
+    let call = calls.add();
+    let read = Box::pin(s.wallet.receive_until_called(&calls)).await;
+    let error = read.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            PaykitError::Client(AppError::Store(StoreError::Unavailable))
+        ),
+        "{error}"
+    );
+    assert!(!s.wallet.reads_on());
+    drop(call);
+    let read = Box::pin(s.wallet.receive(None)).await.unwrap();
+    assert!(!read.applied.is_empty(), "the last message was left");
+}
+
+#[tokio::test]
+async fn test_unread_feed_withholds_every_repeat_until_it_is_read() {
+    // A handoff left in flight at an idempotent method without history, as an app that ended
+    // leaves it. A repeat is automatic whoever started the payment, so none goes before the
+    // first read of the load gets to the end of the feed.
+    for pays in [
+        Pays::RequestUnderAllowance,
+        Pays::RequestByHand,
+        Pays::PeriodByPolicy,
+        Pays::PeriodUnderAllowance,
+        Pays::PeriodByHand,
+    ] {
+        let mut s = Setup::new().await;
+        let (request, _) = pays.request(&mut s).await;
+        let attempt = s.in_flight(pays, &request).await;
+        let mut s = s.reload().await;
+        s.repeat_withheld(&attempt).await;
+        s.receive().await;
+        Box::pin(s.wallet.resume_payments()).await.unwrap();
+        assert_eq!(s.w.rail.pay_calls(&attempt), 2, "{pays:?}");
+        assert_eq!(s.w.rail.executions(&attempt), 1, "{pays:?}");
+    }
+}
+
+#[tokio::test]
+async fn test_unread_cancellation_withholds_the_repeat_of_a_payment_by_hand() {
+    // The read ended for a call that waited, before it came to bob's cancellation. Once read,
+    // the cancellation itself withholds the repeat (Paykit spec 8.1).
+    for pays in [Pays::RequestByHand, Pays::PeriodByHand] {
+        let mut s = Setup::new().await;
+        let (request, sale) = pays.request(&mut s).await;
+        let attempt = s.in_flight(pays, &request).await;
+        s.receive().await;
+        s.sends_another().await;
+        s.cancel(&sale).await;
+        s.receive_one().await;
+        assert!(!s.waits().await);
+        s.repeat_withheld(&attempt).await;
+        let record = request_record(&s.w, &s.wallet, &request).await;
+        assert!(record.cancellation.is_none(), "{pays:?}");
+
+        s.read_on().await;
+        let record = request_record(&s.w, &s.wallet, &request).await;
+        assert!(record.cancellation.is_some(), "{pays:?}");
+        s.repeat_withheld(&attempt).await;
+    }
+}
+
+#[tokio::test]
+async fn test_receive_until_called_handles_each_message_once_in_order() {
+    let mut s = Setup::new().await;
+    s.receive().await;
+    let mut sent = Vec::new();
+    for _ in 0..3 {
+        sent.push(s.sends_another().await.request_hash);
+    }
+    // A call waits at every read, and each still brings one message.
+    let mut read = Vec::new();
+    for _ in 0..2 {
+        s.receive_one().await;
+        let shown = s.wallet.requests().await.unwrap();
+        read.push(shown.entries.len());
+    }
+    s.read_on().await;
+    let shown = s.wallet.requests().await.unwrap();
+    read.push(shown.entries.len());
+    assert_eq!(read, [1, 2, 3]);
+    for request_hash in sent {
+        let of = |view: &&paykit_sdk::RequestView| view.request.request_hash == request_hash;
+        assert_eq!(shown.entries.iter().filter(of).count(), 1);
     }
 }
 
@@ -1422,8 +1742,98 @@ async fn test_unjudged_allowance_end_that_stops_nothing_holds_no_payment() {
         };
         s.send_of_none_held("paykit.allowance_end", 2, json!({ "allowance_id": id }));
         s.store_unjudged().await;
-        let mut s = s.stored_for_good("Refused").await;
+        let mut s = s
+            .reload_read_changed(|entry| entry["reason"] = json!("Refused"))
+            .await;
+        assert_eq!(s.stored().await, [ParkReason::Refused], "{case}");
         let paid = Pays::PeriodByPolicy.pay(&mut s, &request).await.unwrap();
         assert!(matches!(paid, PayOutcome::Paid { .. }), "{case}: {paid:?}");
+    }
+}
+
+#[tokio::test]
+async fn test_unjudged_request_stored_for_good_waits_until_the_wallet_has_taken_its_event() {
+    // The client stores bob's request for good, and the app stops before Paykit takes the
+    // event of it. The next receive still records the request, so it counts until then,
+    // although the client never tries its entry again.
+    for reason in FOR_GOOD {
+        let mut s = Box::pin(Setup::both_ways()).await;
+        let bob = s.w.bob_id();
+        let mut asked = draft("1", s.w.clock.now_ms());
+        asked.proposal_expires_at_ms = None;
+        let request = Box::pin(request_from(&mut s.shop, s.w.alice_id(), asked)).await;
+        s.store_unjudged().await;
+        let mut s = s.stored_for_good(reason).await;
+        // The client's read alone tells the event.
+        s.wallet.app_mut().receive(None).await.unwrap();
+        let waits = s.wallet.has_unjudged_message_from(&bob).await.unwrap();
+        assert!(waits, "{reason}");
+        s.receive().await;
+        let recorded = s.wallet.requests().await.unwrap();
+        let recorded = recorded.iter().any(|view| view.request == request);
+        assert!(recorded, "{reason}");
+        let waits = s.wallet.has_unjudged_message_from(&bob).await.unwrap();
+        assert!(!waits, "{reason}");
+    }
+}
+
+#[tokio::test]
+async fn test_unjudged_request_stored_before_the_app_may_pay_waits_only_if_it_is_recorded() {
+    // The wallet only sells when bob's request is stored for good, so it keeps nothing of it.
+    // Renewed to pay as well, it records the request if the client's word of it is still to be
+    // taken. Once the host has acknowledged that word, nothing records it, and the host's
+    // question before a new Allowance must not hold bob's for good.
+    for acknowledged in [false, true] {
+        let store = Arc::new(FailingRecordReads::default());
+        let w = World::new();
+        let selling = AppScopes::new().request().build().unwrap();
+        let join = w.join_with(&w.alice, "wallet", selling, day_window(), store.clone());
+        let mut wallet = Box::pin(join).await;
+        wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+        let _phone = Box::pin(w.wallet("phone")).await;
+        let both = || AppScopes::new().pay().request().build().unwrap();
+        let mut shop = Box::pin(w.join(&w.bob, "shop", both())).await;
+        shop.app_mut().invite(&w.alice_id()).await.unwrap();
+        let mut asked = draft("1", w.clock.now_ms());
+        asked.proposal_expires_at_ms = None;
+        let request = Box::pin(request_from(&mut shop, w.alice_id(), asked)).await;
+        let sent = shop.app().sent_to(&w.alice_id(), 0, u64::MAX).await;
+        let sent = sent.unwrap().pop().unwrap();
+        assert_eq!(sent.kind, "paykit.payment_request");
+        w.deliver(
+            &w.bob,
+            "shop",
+            &w.alice,
+            &[wallet.app_id()],
+            &sent.plaintext,
+        );
+        let bob = w.bob_id();
+        let mut s = Setup {
+            w,
+            store,
+            wallet,
+            shop,
+            allowance: [0; 32],
+        };
+        s.store_unjudged().await;
+        let mut s = s.stored_for_good("Refused").await;
+        let read = Box::pin(s.wallet.receive(None)).await.unwrap();
+        assert!(!s.wallet.has_unjudged_message_from(&bob).await.unwrap());
+        if acknowledged {
+            let told = |event: &AppEvent| matches!(event, AppEvent::Parked { .. });
+            let told = read.report.events.iter().find(|event| told(event)).unwrap();
+            let id = told.id().unwrap();
+            let acked = s.wallet.app_mut().ack_events_for("paykit", id).await;
+            acked.unwrap();
+        }
+
+        let alice = &s.w.alice;
+        renew_with_keys(&s.w, alice, "wallet", &mut s.wallet, both(), 1_000).await;
+        s.receive().await;
+        let recorded = s.wallet.requests().await.unwrap();
+        let recorded = recorded.iter().any(|view| view.request == request);
+        assert_eq!(recorded, !acknowledged);
+        assert_eq!(s.stored().await.len(), usize::from(acknowledged));
+        assert!(!s.wallet.has_unjudged_message_from(&bob).await.unwrap());
     }
 }

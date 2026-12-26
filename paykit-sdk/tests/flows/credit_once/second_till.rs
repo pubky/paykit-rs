@@ -158,6 +158,36 @@ async fn test_credit_once_second_till_tells_no_receipt_of_a_divergent_record() {
 }
 
 #[tokio::test]
+async fn test_credit_once_second_till_answers_once_a_divergent_record_is_confirmed() {
+    // The till's user has seen the divergent record in the list of them and confirmed it, not
+    // for a credit, which its own method can't make. The till answers with the receipt that
+    // stands, and credits nothing by it. A payment without a request waits until the record
+    // isn't divergent any more (Paykit spec 6, "Divergent records").
+    for sale in SALES {
+        let w = World::new();
+        let base = store();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        let kept = Arc::clone(&base);
+        let mut till = w
+            .join_with(&w.bob, "till", selling(), PaykitConfig::default(), kept)
+            .await;
+        let record = sold(&w, &mut shop, &mut wallet, sale).await;
+        let receipt = shop.confirm_payment(&record).await.unwrap().unwrap();
+        till.receive(None).await.unwrap();
+        cant_tell(&w, CantTell::SettlementNow);
+        set_divergent(&base, &till, &record, true);
+        answers(&w, &mut till, &record, None).await;
+        crate::divergent::confirm(&mut till, &record).await.unwrap();
+        let requested = !matches!(sale, Sale::WithoutRequest);
+        let standing = requested.then_some(receipt.as_str());
+        answers(&w, &mut till, &record, standing).await;
+        set_divergent(&base, &till, &record, false);
+        answers(&w, &mut till, &record, Some(&receipt)).await;
+    }
+}
+
+#[tokio::test]
 async fn test_credit_once_second_till_tells_no_receipt_of_a_false_settlement() {
     // Another own app recorded the receipt under a settlement the proof isn't of. The till's
     // method names the proof's own and doesn't confirm the payment: the till doesn't tell the

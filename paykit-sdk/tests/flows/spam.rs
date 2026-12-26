@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use paykit_sdk::{
-    AppScopes, PayOptions, PayOutcome, Paykit, PaykitConfig, RequestStatus, ResendSelection,
-    UnrequestedPayment, LISTS_REFRESH_MS,
+    AppScopes, PayOptions, PayOutcome, PayeeStatus, Paykit, PaykitConfig, RequestStatus,
+    ResendSelection, UnrequestedPayment, LISTS_REFRESH_MS,
 };
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::StateStore;
@@ -223,6 +223,87 @@ async fn test_spam_blocked_sender_list_cancellation_and_resend_only_counted() {
         .outcome;
     assert!(refused.is_err(), "{refused:?}");
     assert!(w.rail.all_executions().is_empty());
+}
+
+/// Alice sells to bob from her phone, and her wallet, which pays and sells too, holds the
+/// sale sealed under a scope key it doesn't hold yet. Bob, whose app sells too, is `standing`
+/// at the wallet when his cancellation of that sale reaches it: it updates a record the wallet
+/// holds, so it waits for the key uncounted, and cancels the sale once the key comes. His
+/// cancellation of a request the wallet holds no record of is only counted.
+async fn cancellation_waits_for_the_sales_key(standing: Standing) {
+    let w = World::new();
+    let both = || AppScopes::new().pay().request();
+    let lists = Arc::new(ListsStore::default());
+    let mut wallet = w
+        .join_with(
+            &w.alice,
+            "wallet",
+            both().manage_contacts().build().unwrap(),
+            PaykitConfig::default(),
+            Arc::clone(&lists) as Arc<dyn StateStore>,
+        )
+        .await;
+    let mut phone = w.join(&w.alice, "phone", both().build().unwrap()).await;
+    let mut buyer = w.join(&w.bob, "buyer", both().build().unwrap()).await;
+    buyer.app_mut().invite(&w.alice_id()).await.unwrap();
+    // The phone writes the sale at a data epoch whose key only it holds; the wallet then gets
+    // the key of the next epoch alone.
+    w.alice.next_doc(|body| body.data_epoch += 1).unwrap();
+    let sealed_at = w.alice.dispatch().identity_doc().unwrap().data_epoch();
+    crate::unrequested::store_bundle(&w, phone.app_id(), &phone.app().cert().clone());
+    phone.receive(None).await.unwrap();
+    phone.receive(None).await.unwrap();
+    let request = request_from(&mut phone, w.bob_id(), draft("1", w.clock.now_ms())).await;
+    w.alice.next_doc(|body| body.data_epoch += 1).unwrap();
+    let cert = wallet.app().cert().clone();
+    crate::unrequested::store_bundle_from(&w, wallet.app_id(), &cert, sealed_at + 1);
+    wallet.receive(None).await.unwrap();
+    mark(&w, &mut wallet, &lists, standing).await;
+
+    let cancel = |request: [u8; 32]| {
+        let body = paykit_lib::bodies::RequestReply {
+            reason: None,
+            label: None,
+        };
+        w.inject(
+            &w.bob,
+            "buyer",
+            &w.alice,
+            &[wallet.app_id()],
+            "paykit.payment_request_cancellation",
+            vec![request],
+            body.to_body().unwrap(),
+        )
+    };
+    cancel(request.request_hash);
+    cancel([9; 32]);
+    wallet.receive(None).await.unwrap();
+    assert_eq!(
+        crate::stored::awaiting(&mut wallet).await,
+        vec![sealed_at],
+        "{standing:?}"
+    );
+    assert_eq!(wallet.spam_count(&w.bob_id()).await.unwrap(), 1);
+
+    crate::unrequested::store_bundle(&w, wallet.app_id(), &cert);
+    wallet.receive(None).await.unwrap();
+    wallet.receive(None).await.unwrap();
+    assert!(crate::stored::awaiting(&mut wallet).await.is_empty());
+    let sales = wallet.payee_activity().await.unwrap();
+    assert_eq!(sales.len(), 1, "{standing:?}");
+    assert_eq!(sales[0].request_hash, Some(request.request_hash));
+    assert_eq!(sales[0].status, PayeeStatus::Cancelled, "{standing:?}");
+    assert_eq!(wallet.spam_count(&w.bob_id()).await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn test_spam_blocked_payers_cancellation_waits_for_the_sales_key() {
+    cancellation_waits_for_the_sales_key(Standing::Blocked).await;
+}
+
+#[tokio::test]
+async fn test_spam_flagged_payers_cancellation_waits_for_the_sales_key() {
+    cancellation_waits_for_the_sales_key(Standing::Flagged).await;
 }
 
 /// The next `n` calls to alice's Dispatch's `/ops` don't connect: a batch is kept unanswered.

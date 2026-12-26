@@ -69,7 +69,7 @@ async fn mark_manual_only(app: &mut Paykit, request: &RequestRef) {
 }
 
 /// Run `flow` to its end on a thread of its own, as another process does, inside a store hook.
-fn meanwhile(flow: impl std::future::Future<Output = ()> + Send + 'static) {
+pub(crate) fn meanwhile(flow: impl std::future::Future<Output = ()> + Send + 'static) {
     std::thread::spawn(move || {
         tokio::runtime::Builder::new_current_thread()
             .build()

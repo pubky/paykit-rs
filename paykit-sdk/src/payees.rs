@@ -88,6 +88,8 @@ struct Running {
     began_ms: u64,
     /// Whether the host is to get it ([`Paykit::take_look_ups`]).
     due: bool,
+    /// The delivery operation of the call that last went by it.
+    used_in: Option<u64>,
     /// The mark of its [`DispatchLookUp`]s: dead once nobody makes the request any more.
     open: Weak<()>,
 }
@@ -108,7 +110,7 @@ impl DispatchLookUp {
     }
 }
 
-struct Turn {
+pub(crate) struct Turn {
     /// Dead once the turn's future is dropped.
     mark: Weak<()>,
     look_up: PayeeLookUp,
@@ -215,14 +217,16 @@ pub(crate) struct Asked {
 enum Homeserver {
     #[default]
     NotAsked,
-    Came(PeerAnswer),
+    /// The answer to this came. It stays until the client took it, so each further step of the
+    /// look-up meets it again, and none goes by the copy held instead.
+    Came(PeerAsk),
     Taken,
 }
 
 impl Asked {
     fn came(&mut self, came: Came) {
         match came {
-            Came::Homeserver(answer) => self.homeserver = Homeserver::Came(answer),
+            Came::Homeserver(ask) => self.homeserver = Homeserver::Came(ask),
             Came::Rest { waited, records } => {
                 self.waits += usize::from(waited);
                 self.asked_records
@@ -280,7 +284,8 @@ struct RecordAsks {
 /// What [`Asks`] brought. A Dispatch's answer isn't in it: it is taken from
 /// [`Payees::running`], also when it comes after the wait.
 enum Came {
-    Homeserver(PeerAnswer),
+    /// This one was answered.
+    Homeserver(PeerAsk),
     Rest {
         waited: bool,
         records: Option<RecordReads>,
@@ -290,7 +295,10 @@ enum Came {
 impl Asks {
     async fn make(self, timer: &dyn Timer) -> Came {
         match self {
-            Self::Homeserver(ask) => Came::Homeserver(ask.ask().await),
+            Self::Homeserver(ask) => {
+                ask.clone().ask().await;
+                Came::Homeserver(ask)
+            }
             Self::Rest {
                 dispatch,
                 grace_ms,
@@ -382,8 +390,10 @@ impl Paykit {
                 ..PayeeLookUp::default()
             };
         }
-        // The answers may name more to ask. An error is the call's to meet.
-        if let Some(wanted) = look_up.wanted.take() {
+        // The answers may name more to ask. An error is the call's to meet, and so is the app's
+        // removal: a removed app takes no answer and asks nobody (Dispatch spec 12.2).
+        let wanted = look_up.wanted.take();
+        if let Some(wanted) = wanted.filter(|_| !self.app_removed()) {
             let mut asked = look_up.asked.remove(&wanted.payee).unwrap_or_default();
             let next = Box::pin(self.next_ask(&wanted, &mut asked)).await;
             look_up.asked.insert(wanted.payee, asked);
@@ -418,7 +428,7 @@ impl Paykit {
     }
 
     /// The turn under way, while its call may still stop to ask.
-    fn payee_turn_open(&mut self) -> Option<&mut Turn> {
+    pub(crate) fn payee_turn_open(&mut self) -> Option<&mut Turn> {
         let turn = self.payees.turn.as_mut()?;
         (turn.mark.strong_count() > 0).then_some(turn)
     }
@@ -513,7 +523,7 @@ impl Paykit {
     /// look-up of them.
     async fn may_judge(&mut self, payee: &[u8; 32]) -> Result<bool> {
         Ok(self.judged(payee) != Judged::AfterLookUp
-            && self.has_unjudged_message_from(payee).await?)
+            && self.has_message_holding_payments(payee).await?)
     }
 
     /// Make the payment's `look_up` of `payee`, if it makes one, for the judging to go by.
@@ -605,12 +615,14 @@ impl Paykit {
     /// Look up what the payment of `request`, of its Billing Period `period`, or without a
     /// request may need of `payee`, for a call that makes requests of its own to the user's
     /// Dispatch before it pays, so that they are made once ([`Paykit::payee_turn`]). It
-    /// refuses nothing: the payment judges everything itself, and asks for what it lacks.
+    /// refuses only a removed app: the payment judges everything else itself, a period of a
+    /// one-time request included, and asks for what it lacks.
     ///
     /// # Errors
     ///
-    /// A failure of the store or of a read. In a turn that has to ask first also an error that
-    /// means only that: the call returns it at once, and nobody sees it.
+    /// [`Refusal::AppRemoved`]; a failure of the store or of a read. In a turn that has to ask
+    /// first also an error that means only that: the call returns it at once, and nobody sees
+    /// it.
     pub async fn look_payee_up(
         &mut self,
         payee: &[u8; 32],
@@ -618,6 +630,7 @@ impl Paykit {
         period: Option<&PeriodRef>,
         options: &PayOptions,
     ) -> Result<()> {
+        self.refuse_removed()?;
         let mut own_endpoints = false;
         let mut destination = None;
         if let Some(request) = request {
@@ -626,6 +639,9 @@ impl Paykit {
             let Some((_, body)) = record.as_ref().and_then(request_of) else {
                 return Ok(());
             };
+            if period.is_some() && !body.is_recurring() {
+                return Ok(());
+            }
             own_endpoints = matches!(body.destination, RequestDestination::Endpoints(_))
                 || match period {
                     Some(period) => needs_period_destination(body, *period)?,
@@ -760,19 +776,21 @@ impl Paykit {
         if let Err(refusal) = self.take_kept_lookup(payee).await? {
             return Ok(Err(refusal));
         }
-        if matches!(asked.homeserver, Homeserver::NotAsked) {
+        let call = self.protocol.delivery.current();
+        // One this call waited for in an earlier turn is still its own.
+        if matches!(asked.homeserver, Homeserver::NotAsked) && asked.waits == 0 {
             let now = self.now();
-            self.payees.let_go(now);
+            self.payees.let_go(payee, now, call);
         }
-        let lookup = match std::mem::take(&mut asked.homeserver) {
-            Homeserver::Came(answer) => {
-                asked.homeserver = Homeserver::Taken;
-                self.app.continue_identity_lookup(answer).await
-            }
-            Homeserver::NotAsked => self.app.begin_identity_lookup(payee, asked.repeated).await,
-            Homeserver::Taken => {
-                asked.homeserver = Homeserver::Taken;
-                self.app.begin_identity_lookup(payee, false).await
+        let came = match &asked.homeserver {
+            Homeserver::Came(ask) => ask.answered(),
+            Homeserver::NotAsked | Homeserver::Taken => None,
+        };
+        let lookup = match came {
+            Some(answer) => self.app.continue_identity_lookup(answer).await,
+            None => {
+                let anew = asked.repeated && matches!(asked.homeserver, Homeserver::NotAsked);
+                self.app.begin_identity_lookup(payee, anew).await
             }
         };
         let lookup = match lookup {
@@ -786,6 +804,7 @@ impl Paykit {
             }
         };
         asked.homeserver = match std::mem::take(&mut asked.homeserver) {
+            Homeserver::Came(_) => Homeserver::Taken,
             // A look-up anew that has no Homeserver to ask, one just found silent, began.
             Homeserver::NotAsked if asked.repeated && lookup.identity.is_some() => {
                 Homeserver::Taken
@@ -803,7 +822,8 @@ impl Paykit {
         let mut grace_ms = None;
         if let Some(ask) = lookup.ask {
             let began_ms = identity.dispatch_lookup_ms;
-            let look_up = self.payees.keep(payee, ask, began_ms, self.sends_apart());
+            let apart = self.sends_apart();
+            let look_up = self.payees.keep(payee, ask, began_ms, apart, call);
             // The grace is the look-up's, whichever call began it: a user's call waits only
             // for what is left of it (Dispatch spec 4.3, "No added latency").
             if wanted.by == Initiator::User {
@@ -881,8 +901,12 @@ impl Paykit {
     /// ([`DispatchLookUp::ask`]), then has the answer taken ([`Paykit::look_up_answered`]). So
     /// an answer that comes after the call that asked counts for the next one, and may stop its
     /// payment, though nobody asks again (Paykit spec 4). For a host that doesn't take them, a
-    /// look-up goes on only while a call waits for it.
+    /// look-up goes on only while a call waits for it. A removed app asks nobody, so there are
+    /// none for its host (Dispatch spec 12.2).
     pub fn take_look_ups(&mut self) -> Vec<DispatchLookUp> {
+        if self.app_removed() {
+            return Vec::new();
+        }
         let running = self.payees.running.iter_mut();
         running
             .filter_map(|kept| std::mem::take(&mut kept.due).then(|| kept.look_up()))
@@ -896,6 +920,7 @@ impl Paykit {
     ///
     /// A refusal of the wallet as a whole, a store failure or an alarm.
     pub async fn look_up_answered(&mut self, look_up: DispatchLookUp) -> Result<()> {
+        self.refuse_removed()?;
         let Some(answer) = look_up.ask.answered() else {
             return Ok(());
         };
@@ -978,16 +1003,19 @@ impl Paykit {
 
 impl Payees {
     /// Keep the look-up `ask` of `payee`, begun at `began_ms`, until its answer is taken. A
-    /// host that sends `apart` gets it, unless somebody makes its request.
+    /// host that sends `apart` gets it, unless somebody makes its request. The delivery
+    /// operation `call` goes by it.
     fn keep(
         &mut self,
         payee: &[u8; 32],
         ask: PeerAsk,
         began_ms: u64,
         apart: bool,
+        call: Option<u64>,
     ) -> DispatchLookUp {
         if let Some(kept) = self.running.iter_mut().find(|kept| kept.ask == ask) {
             kept.due |= apart && !kept.is_open();
+            kept.used_in = call;
             return kept.look_up();
         }
         let mut kept = Running {
@@ -995,6 +1023,7 @@ impl Payees {
             ask,
             began_ms,
             due: apart,
+            used_in: call,
             open: Weak::new(),
         };
         let look_up = kept.look_up();
@@ -1003,13 +1032,17 @@ impl Payees {
     }
 
     /// Let go of the look-ups past their grace that have no answer and nobody to make their
-    /// request: they stand still, and one asked anew may be answered.
-    fn let_go(&mut self, now: u64) {
+    /// request, before the delivery operation `call` looks `payee` up: they stand still, and
+    /// one asked anew may be answered. One the host didn't get yet goes only once an earlier
+    /// call left it: `call` waits a grace out once, and one of another payee is still for the
+    /// host.
+    fn let_go(&mut self, payee: &[u8; 32], now: u64, call: Option<u64>) {
         self.running.retain(|kept| {
-            kept.due
-                || kept.is_open()
+            let left = kept.payee == *payee && (call.is_none() || kept.used_in != call);
+            kept.is_open()
                 || kept.ask.answered().is_some()
                 || now < kept.began_ms.saturating_add(IDENTITY_GRACE_MS)
+                || (kept.due && !left)
         });
     }
 }

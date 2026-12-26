@@ -173,6 +173,26 @@ const SEND_REQUEST_FIRST_CONTACT_UNADMITTED: Row = Row {
     },
 };
 
+/// The own Dispatch's answer to the addition is all the call waits for. The look-up of the
+/// contact and the append of the `resend_request` follow it (Paykit spec 9).
+const ADD_CONTACT: Row = Row {
+    action: "add_contact",
+    cite: "Paykit spec 9, A newly added contact",
+    target: Target::None {
+        why: "the spec sets no target for adding a contact, which waits for the own Dispatch \
+              only",
+    },
+};
+
+/// Nothing of a contact the own Dispatch admits already was refused, so nobody is asked.
+const ADD_CONTACT_ADMITTED: Row = Row {
+    action: "add_contact_admitted",
+    cite: "Paykit spec 9, A newly added contact",
+    target: Target::None {
+        why: "the spec sets no target for adding a contact: one request to the own Dispatch",
+    },
+};
+
 /// "Receive a message | Delivered on the open long-poll; the shared record batch makes it
 /// durable in 1 round trip" (Paykit spec 14): the message comes on the long-poll, which
 /// Section 14 reports apart ("delivery on the open long-poll [is] reported separately"),
@@ -857,6 +877,8 @@ pub const TARGETS: &[Row] = &[
     SEND_REQUEST_WARM,
     SEND_REQUEST_FIRST_CONTACT,
     SEND_REQUEST_FIRST_CONTACT_UNADMITTED,
+    ADD_CONTACT,
+    ADD_CONTACT_ADMITTED,
     RECEIVE_WARM,
     RECEIVE_FIRST_FROM_NEW_SENDER,
     RECEIVE_NOTHING_WAITING,

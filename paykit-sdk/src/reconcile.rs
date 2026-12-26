@@ -72,6 +72,11 @@ const READS_SHORT_OF_FEED: u32 = 5;
 /// move meanwhile ([`Paykit::resolve_attempt`]).
 const DONE_TRIES: usize = 3;
 
+/// The reason of a [`Refusal::NotNow`] for the user's `done` of an attempt no claim shows,
+/// while the claim shows one open that this installation doesn't hold.
+const ANOTHER_APP_IS_PAYING: &str =
+    "Paykit spec 7.2: another app's attempt to pay the same is open, and may still pay";
+
 /// How the user resolves a doubtful attempt (Paykit spec 7.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -472,7 +477,7 @@ impl Paykit {
                 let paid_after_failure = attempt.outcome == Outcome::Failed
                     && attempt.owner == me
                     && !entry_restored.contains_key(&attempt.attempt_id)
-                    && matches!(self.own_answer(id, me).1, Some(RailOutcome::Paid(_)));
+                    && matches!(self.own_answer(id, me).1, Some(Ok(RailOutcome::Paid(_))));
                 if !open && !paid_after_failure {
                     continue;
                 }
@@ -550,7 +555,7 @@ impl Paykit {
                                 continue;
                             }
                         }
-                        Verdict::NotMade if open => {
+                        verdict @ (Verdict::NotMade | Verdict::Refused(_)) if open => {
                             // Reported failed by the method, so asked again while its history
                             // keeps the handoff, and a payment that completed after all sends
                             // its proof (Paykit spec 7.2): only with an entry that can do it.
@@ -562,7 +567,11 @@ impl Paykit {
                             {
                                 // Kept first: a report whose write fails leaves it for a
                                 // resume, as [`PayOutcome::PaidOutcomeUnwritten`] says.
-                                self.learn_failed(&mut entry, true).await?;
+                                if let Verdict::Refused(_) = verdict {
+                                    self.learn_refused(&mut entry).await?;
+                                } else {
+                                    self.learn_failed(&mut entry, true).await?;
+                                }
                                 let outcome = self.report(&mut entry).await?;
                                 self.record_payment_outcome(&outcome).await?;
                                 resolved_here = true;
@@ -571,7 +580,11 @@ impl Paykit {
                         }
                         // A payment running or in doubt stays doubtful; the verdict kept
                         // the doubt beside the attempt for every later pass.
-                        Verdict::NotMade | Verdict::Running | Verdict::Doubt | Verdict::NoWord => {}
+                        Verdict::NotMade
+                        | Verdict::Refused(_)
+                        | Verdict::Running
+                        | Verdict::Doubt
+                        | Verdict::NoWord => {}
                     }
                 }
                 if open {
@@ -905,22 +918,19 @@ impl Paykit {
         {
             return Ok(RebuiltEntry::Unrebuildable);
         }
-        let allowance = if let Some(id) = &obligation.record.allowance_id {
-            let Some(under) = on_heap(|| {
-                self.restored_payment_allowance(
-                    &obligation.payee,
-                    id,
-                    &obligation.claim_key,
-                    attempt,
-                )
-            })
-            .await?
-            else {
-                return Ok(RebuiltEntry::Unrebuildable);
-            };
-            Some(under)
-        } else {
-            None
+        // The record says which Allowance the request goes under, never that this attempt
+        // did: the user can pay any of its Billing Periods by hand (Paykit spec 8.3).
+        let (payee, claim) = (&obligation.payee, &obligation.claim_key);
+        let allowance = match &obligation.record.allowance_id {
+            Some(id) if !on_heap(|| self.restored_by_hand(claim, attempt)).await? => {
+                let under =
+                    on_heap(|| self.restored_payment_allowance(payee, id, claim, attempt)).await?;
+                let Some(under) = under else {
+                    return Ok(RebuiltEntry::Unrebuildable);
+                };
+                Some(under)
+            }
+            _ => None,
         };
         let mut entry = JournalEntry {
             // The claim alone cannot establish that the user started this payment.
@@ -1024,6 +1034,13 @@ impl Paykit {
     /// with the record's update, and writes no claim entry (Paykit spec 7.2, 8.4), while
     /// `unknown` is refused. An offline payment not recorded yet gets no record from `done`
     /// either: a proof the method shows later is still recorded and sent;
+    /// [`Refusal::NotNow`] for one whose claim was lost with its provider, until the loss's
+    /// window is over ([`crate::LossBoundary::uncertain_until_ms`]), since another own app may
+    /// still bring that claim: receive, then call again after it; [`Refusal::NotNow`] too for its
+    /// `done`, which writes the record with no claim entry, while another app's attempt on the
+    /// claim is open: call again once that one ended. An open attempt of this
+    /// installation's own doesn't refuse it, since the `done` is what keeps that one from being
+    /// handed off, or handed off again, while it stops nothing in another app;
     /// [`Refusal::Usage`] for `done` on an own attempt this app knows no payment started for,
     /// such as one that still waits before its handoff, also once it was resolved `unknown`:
     /// it goes on or ends `failed` (Paykit spec 7.2); [`Refusal::AlreadyPaid`] for
@@ -1031,7 +1048,8 @@ impl Paykit {
     /// any attempt this installation saw paid; [`Refusal::RecordHeld`] for a
     /// `done` whose record can't be updated, with nothing written; [`PaykitError::Conflict`]
     /// when the claim changed between two tries of a `done`, with nothing written; the
-    /// Dispatch's refusal, such as `409 conflict`, for a resolution its rows don't allow now.
+    /// Dispatch's refusal, such as `409 conflict`, for a resolution its rows don't allow now, or
+    /// for a `done` with no claim entry when the claim changed since it was read.
     pub async fn resolve_attempt(
         &mut self,
         obligation: &[u8; 32],
@@ -1071,7 +1089,8 @@ impl Paykit {
 
     /// Read again the two records the user's `done` of `attempt` on a Billing Period's
     /// `obligation` is conditioned on: its period record and its request record
-    /// ([`Paykit::done_record`]). Returns whether the obligation is a Billing Period's.
+    /// ([`Paykit::done_record`]). Returns false for any other obligation without a
+    /// Dispatch read, so the caller can return the original conflict.
     async fn period_records_read_again(
         &mut self,
         obligation: &[u8; 32],
@@ -1080,12 +1099,19 @@ impl Paykit {
         let entry = self.journal_entry_on(attempt, obligation).await?;
         // A `done` that goes without its record is conditioned on none.
         let Some(target) = self
-            .done_target(obligation, attempt, entry.as_ref())
+            .held_done_target(obligation, attempt, entry.as_ref())
             .await?
         else {
             return Ok(false);
         };
-        let Some(record) = self.held_activity(&target).await? else {
+        let held = self.app.shared_record(&self.activity_key(&target)?).await?;
+        if self
+            .payment_record_moved(entry.as_ref(), &target, held.as_ref())
+            .await?
+        {
+            return Ok(false);
+        }
+        let Some(record) = self.read_activity(&target, held.as_ref()) else {
             return Ok(false);
         };
         let RecordBinding::Period { request_hash, .. } = record.binding()? else {
@@ -1171,6 +1197,10 @@ impl Paykit {
                     e.may_have_handed_off() || e.restored && e.stage == Stage::RailPaid
                 }) =>
             {
+                // The backup of a restored one may be older than its claim's end.
+                if let Some(own) = entry.as_ref().filter(|e| !e.restored) {
+                    self.refuse_while_claim_may_come(own).await?;
+                }
                 (Basis::Owner, None)
             }
             // A restored handoff the method reported paid is never marked `unknown`: it
@@ -1233,6 +1263,19 @@ impl Paykit {
                     Written::Unsettled => Err(Refusal::AlreadyPaid.into()),
                 };
             }
+            // With no claim entry, the record would say paid while another app's open attempt can
+            // still pay, as nothing of this `done` stops it: it waits for that one's end. One this
+            // installation holds is kept from being handed off by the `done` (`paid_beside`).
+            if op.is_none() {
+                let attempts = read.iter().flat_map(|read| &read.view.attempts);
+                for open in attempts.filter(|a| a.outcome == Outcome::Open) {
+                    let id = AttemptId::from_bytes(open.attempt_id);
+                    if self.journal_entry_on(&id, obligation).await?.is_none() {
+                        let reason = crate::NotNowReason::ReadAgain(ANOTHER_APP_IS_PAYING);
+                        return Err(Refusal::NotNow(reason).into());
+                    }
+                }
+            }
         }
         // The user's `done` on a payment this app may have handed off
         // ([`JournalEntry::may_have_handed_off`]) says it was made: the user's word stands
@@ -1289,6 +1332,15 @@ impl Paykit {
             Some((conditions, None)) => batch = conditions.into_iter().fold(batch, OpBatch::when),
             None => {}
         }
+        // With no claim entry, the record's update goes only while the claim is as just read:
+        // an attempt another app opens on it meanwhile refuses the `done`, as one open then.
+        let paid_off_claim = !on_claim && resolution == Resolution::Done;
+        if paid_off_claim {
+            batch = batch.when(Condition::ClaimStep {
+                claim_key: *obligation,
+                step: step.unwrap_or(0),
+            });
+        }
         // An Allowance ledger's outcome goes only beside the claim entry it records: a
         // ledger successor with no claim entry in its batch can't be verified again (Paykit
         // spec 8.3), as at a payment's outcome. With no claim, the reservation stays counted.
@@ -1319,13 +1371,6 @@ impl Paykit {
                     .await?,
             );
         }
-        // With no claim entry, the journal keeps the user's `done` on the entry itself: no
-        // payment of its obligation goes again while it is journaled (Paykit spec 8.4).
-        if !on_claim && resolution == Resolution::Done {
-            if let Some(entry) = entry.as_mut() {
-                entry.user_paid = true;
-            }
-        }
         // With no claim entry, record or ledger write to make, only the journal changes:
         // the entry finishes locally.
         // The entry keeps how the user resolved it, in the journal copy the batch carries:
@@ -1346,7 +1391,7 @@ impl Paykit {
                 entry.user_resolved = Some(resolved);
                 entry.ask_method = ask;
                 entry.end_unfunded();
-                entry.enter_stage(Stage::Finished);
+                entry.finish(paid_off_claim);
                 if ask {
                     self.learn(entry, |facts| {
                         if facts.proof.is_none() && !facts.method_failed {
@@ -1390,7 +1435,7 @@ impl Paykit {
             entry.user_resolved = Some(resolved);
             entry.ask_method = ask;
             entry.end_unfunded();
-            entry.enter_stage(Stage::Finished);
+            entry.finish(paid_off_claim);
             batch = batch.locals(self.journal_write(entry)?);
         }
         let applied = self.submit(batch).await?;
@@ -1415,20 +1460,16 @@ impl Paykit {
         Ok(())
     }
 
-    /// The payer's activity record a user's `done` without a proof updates
-    /// ([`Paykit::done_record`]): the record of `obligation`, from the journal entry, the
-    /// attempt of a payment without a request, or the request records this app holds. `None`
-    /// for one that was moved, or may have been ([`Paykit::payment_record_moved`]): the `done`
-    /// then goes without it, as a payment's outcome does (Paykit spec 6.1, "A late message or
-    /// payment").
+    /// The payer's activity record a user's `done` without a proof updates, found in what this
+    /// app holds: from the journal entry, the attempt of a payment without a request, or the
+    /// request records. Nothing is read at the Dispatch. `None` when none names the obligation
+    /// and records of the payer's side were moved, or may have been.
     ///
     /// # Errors
     ///
-    /// [`Refusal::RecordHeld`] when no record can be found; [`Refusal::NotNow`] naming the
-    /// scope keys while the record's value is sealed under a key the app doesn't hold yet:
-    /// it opens once the key comes, and is never written over meanwhile.
-    async fn done_target(
-        &mut self,
+    /// [`Refusal::RecordHeld`] when no record can be found.
+    async fn held_done_target(
+        &self,
         obligation: &[u8; 32],
         attempt: &AttemptId,
         entry: Option<&JournalEntry>,
@@ -1453,7 +1494,29 @@ impl Paykit {
             }
             return Err(Refusal::RecordHeld("no payer record names the obligation".into()).into());
         };
-        let target = ActivityTarget::payer(natural);
+        Ok(Some(ActivityTarget::payer(natural)))
+    }
+
+    /// The record of [`Paykit::held_done_target`], ready for the write of a user's `done`
+    /// without a proof ([`Paykit::done_record`]): after a provider loss it is read again first.
+    /// `None` for one that was moved, or may have been ([`Paykit::payment_record_moved`]): the
+    /// `done` then goes without it, as a payment's outcome does (Paykit spec 6.1, "A late
+    /// message or payment").
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::RecordHeld`] when no record can be found; [`Refusal::NotNow`] naming the
+    /// scope keys while the record's value is sealed under a key the app doesn't hold yet:
+    /// it opens once the key comes, and is never written over meanwhile.
+    async fn done_target(
+        &mut self,
+        obligation: &[u8; 32],
+        attempt: &AttemptId,
+        entry: Option<&JournalEntry>,
+    ) -> Result<Option<ActivityTarget>> {
+        let Some(target) = self.held_done_target(obligation, attempt, entry).await? else {
+            return Ok(None);
+        };
         let key = self.activity_key(&target)?;
         // A write of `paid` would end a divergence only this read shows (Paykit spec 6).
         if self.lost_a_provider() {

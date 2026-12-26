@@ -261,6 +261,44 @@ impl Paykit {
         seen(bucket, self.local_scan::<ObservedMark>(&prefix(key)).await?)
     }
 
+    /// Before a credit replaces the divergent write of bucket `number`, at `key`: of each
+    /// settlement of `twice`, which that write and the marks kept here name with two
+    /// occurrences, keep every mark `seen` holds and tell the user, in one commit. The new
+    /// write keeps only the lower mark, and [`observe`] may never have been shown the other: a
+    /// recovery upload nothing vouches for isn't observed while it is divergent (Paykit wire
+    /// 5.7, Seen marks).
+    pub(crate) async fn note_credited_twice(
+        &mut self,
+        number: u16,
+        key: &[u8; 32],
+        twice: &[[u8; paykit_lib::derive::SETTLEMENT_TAG_LEN]],
+        seen: &SeenMarks,
+    ) -> Result<()> {
+        let mut writes = Vec::new();
+        for &settlement in twice {
+            for mark in seen.marks().iter().filter(|m| m.settlement == settlement) {
+                let mark = mark.to_bytes();
+                let at = format!("{}{}", prefix(key), b64(&mark));
+                let bucket = number;
+                writes.push(state::local_put(&at, &ObservedMark { bucket, mark })?);
+            }
+            let subject = SettlementSubject::Conflicting {
+                bucket: number,
+                settlement,
+            };
+            let (name, put) = notice_write(subject, self.service_time().unwrap_or(0))?;
+            if self.local_get::<KeptNotice>(&name).await?.is_none() {
+                writes.push(put);
+            }
+        }
+        if !writes.is_empty() {
+            self.app
+                .protocol_commit(crate::protocol::BACKUP_NAME, &writes)
+                .await?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn latest_settlement_application(&self, number: u16) -> Result<Option<u64>> {
         let key = self.app.record_key(&target(number))?;
         Ok(self

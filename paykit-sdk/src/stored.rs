@@ -35,8 +35,12 @@
 //!   processed, so its effect isn't applied twice (`PaykitProtocol`'s receive step).
 //! - **A released entry that ran as a duplicate** (`ReleasedDuplicate`): its note goes.
 //! - **An input awaiting protocol admission:** its informational parked notice creates no
-//!   later-write note. Its unsupported admission-drop duty stays owed; custody alone does
-//!   not authorize a later record write (Dispatch spec 8.2).
+//!   later-write note: custody alone does not authorize a later record write (Dispatch spec
+//!   8.2). One the client drops there (`StoredEntryDropped` with its
+//!   `WaitingReason::Admission`) counts in its sender's mark of dropped replies
+//!   (`pd/<sender>`, `marks.rs`), which asks that sender to send it again, and changes
+//!   nothing else: no processed pair, copy or effect of the message goes with it (Paykit spec
+//!   8.1, "Waiting for admission"). The commit that counts it acknowledges its event.
 //! - **An entry dropped unverified** (`StoredEntryDropped`): it counts in its sender's mark
 //!   of entries dropped unverified (`ud/<sender>`, `marks.rs`), and the sender is asked at
 //!   once to send again what its inbox accepted from the mark's earliest time to its latest,
@@ -56,7 +60,11 @@
 //! so a crash before that commit leaves the event to be taken again, and a later sight does
 //! nothing twice, whoever acknowledges it and whenever. A mark goes once its event is
 //! acknowledged. An event whose message the SDK can't keep, such as one whose entry is
-//! gone, is not taken, and stays for the host. So once [`Paykit::receive`] has returned,
+//! gone, is not taken, and stays for the host. A message dropped while it waited for
+//! admission can't be counted while [`crate::marks::MAX_LOST_OWED`] windows of lost messages
+//! wait for the host to acknowledge them, unless its sender has a mark or a mark already
+//! asked for can go: its event stays for a later receive, unless the host's own
+//! acknowledgement takes it first. So once [`Paykit::receive`] has returned,
 //! the host may acknowledge for Paykit up to the last event its report showed
 //! (`App::ack_events_for`), and app-wide (`App::ack_events`) only once every other protocol
 //! each event is for has handled it. The SDK also acknowledges for Paykit each event it has
@@ -72,14 +80,14 @@ use paykit_lib::derive::natural_key;
 use paykit_lib::records::{ActivityRecord, StoredMessage};
 use paykit_lib::{Body, Kind};
 use pubky_dispatch_client::app::{
-    AppError, AppEvent, OpBatch, ParkReason, RecordContent, Refusal as ClientRefusal,
+    AppError, AppEvent, LocalWrite, OpBatch, ParkReason, RecordContent, Refusal as ClientRefusal,
 };
 use pubky_dispatch_core::enc::serde_b64;
 use pubky_dispatch_core::scopes::Permission;
 use serde::{Deserialize, Serialize};
 
 use crate::activity::{ActivityTarget, Role};
-use crate::error::{PaykitError, Result};
+use crate::error::{PaykitError, Refusal, Result};
 use crate::heap::on_heap;
 use crate::notices::{KeptNotice, NoticeKind, StoredHandle};
 use crate::paykit::Paykit;
@@ -167,6 +175,23 @@ pub(crate) fn submitted<T>(result: std::result::Result<T, AppError>) -> Result<P
         return Ok(Placed::Not);
     }
     Err(error)
+}
+
+/// What one message's later write came to where building it was refused: `waiting`. A refusal
+/// of Paykit's rules, or the client's bare `NotNow`, concerns that message alone, so it stays
+/// kept within its window and the steps after a read go on for every other message and
+/// contact (Paykit spec 8.1, Stored entries). An app removed from its identity and an own
+/// Dispatch that doesn't answer concern the whole wallet and are returned, as is every
+/// failure that isn't a refusal ([`submitted`]).
+pub(crate) fn refused_alone<T>(result: Result<T>, waiting: T) -> Result<T> {
+    match result {
+        Err(PaykitError::Refused(Refusal::AppRemoved | Refusal::DispatchUnavailable(_))) => result,
+        Err(
+            PaykitError::Refused(_)
+            | PaykitError::Client(AppError::Refused(ClientRefusal::NotNow(_))),
+        ) => Ok(waiting),
+        result => result,
+    }
 }
 
 /// What a stored receipt's later read of its claim gives its write: the claim to decide on,
@@ -525,6 +550,79 @@ impl Paykit {
         Ok(false)
     }
 
+    /// Whether a Payment Request of `counterparty` that no record holds is still to be written
+    /// into one: once written, an Allowance can pay it. That is a request this app keeps to
+    /// write later, whether or not the client still stores its entry
+    /// ([`Paykit::place_stored`]); and one the client stores whose receive step is still to
+    /// come, since it tries the entry again ([`ParkReason::tried_again`]), or whose duty event
+    /// this app hasn't taken yet ([`Paykit::take_stored_events`]). Nothing writes any other
+    /// stored entry, so it doesn't count: nothing would end the wait for it. Nor does one given
+    /// up, whose entry stays stored until its notice is acknowledged ([`Paykit::note_stored`]),
+    /// nor one placed already or left out by the limit.
+    pub(crate) async fn stores_request_to_record(
+        &mut self,
+        counterparty: &[u8; 32],
+    ) -> Result<bool> {
+        let notes = self
+            .local_scan::<BoundNote>(&key::stored_notes_of(counterparty))
+            .await?;
+        if notes.iter().any(|(_, bound)| {
+            !bound.note.placed && matches!(bound.message.body(), Body::PaymentRequest(_))
+        }) {
+            return Ok(true);
+        }
+        let own = self.identity();
+        let duties = self.app.pending_duty_events().await?;
+        for summary in self.app.parked_entries().await? {
+            let owed = || {
+                duties.iter().any(|duty| {
+                    let ours = |owner: &String| owner == crate::protocol::BACKUP_NAME;
+                    duty.owners.iter().any(ours)
+                        && matches!(
+                            &duty.event,
+                            AppEvent::Parked { stored_id, .. }
+                            | AppEvent::EffectRefused { stored_id, .. }
+                            | AppEvent::EffectUncertain { stored_id, .. }
+                                if *stored_id == summary.stored_id
+                        )
+                })
+            };
+            if !summary.readable || !(summary.reason.tried_again() || owed()) {
+                continue;
+            }
+            let Some(entry) = self.app.parked_entry(summary.stored_id).await? else {
+                continue;
+            };
+            let other_kind = |message: &pubky_dispatch_core::message::Message| {
+                message.kind != Kind::PaymentRequest.as_str()
+            };
+            if entry.sender != *counterparty || entry.message.as_ref().is_some_and(other_kind) {
+                continue;
+            }
+            // One that fails the message's own checks is dropped by them, never applied.
+            let Some(stored) = parked_message(&entry, &own) else {
+                continue;
+            };
+            if self.place_of(&stored).await?.is_none() {
+                continue;
+            }
+            let msg_id = &stored.message().msg_id;
+            let placed = notes.iter().any(|(_, bound)| bound.note.msg_id == *msg_id);
+            let given_up = self
+                .kept_notice(&key::message_notice(counterparty, msg_id))
+                .await?
+                .is_some_and(|notice| notice.keeps_processed());
+            let left_out = self
+                .local_get::<bool>(&key::left_out(counterparty, msg_id))
+                .await?
+                .is_some();
+            if !placed && !given_up && !left_out {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether what `stop`, a payee's cancellation or a counterparty's `allowance_end`, names is
     /// stopped already as every payment reads it: by the record this app holds, or by a stop it
     /// keeps for the record (Paykit spec 8.1, 8.3). True as well for a cancellation that stops
@@ -652,6 +750,7 @@ impl Paykit {
     pub(crate) async fn take_stored_events(&mut self, events: &[AppEvent]) -> Result<()> {
         let mut listed = std::collections::BTreeSet::new();
         let mut acknowledged = Vec::new();
+        let mut asks_read = false;
         for event in events {
             if !self.app.event_is_for(event, crate::protocol::BACKUP_NAME) {
                 continue;
@@ -659,6 +758,26 @@ impl Paykit {
             let Some(id) = event.id() else {
                 continue;
             };
+            // A message dropped while it waited for admission counts with the replies dropped
+            // for the bounds, whose sender is asked to send them again, in the commit that
+            // acknowledges its event (Paykit spec 8.1, "Waiting for admission"; 9). While the
+            // loss that the bound on marks makes of it can't be kept, the event stays for a
+            // later receive.
+            if let AppEvent::StoredEntryDropped {
+                sender,
+                accepted_at_ms,
+                waiting: pubky_dispatch_client::app::WaitingReason::Admission,
+                ..
+            } = event
+            {
+                if let Some(writes) = self
+                    .count_dropped_reply(*sender, *accepted_at_ms, &mut asks_read)
+                    .await?
+                {
+                    self.ack_taken(id, &writes).await?;
+                }
+                continue;
+            }
             let mark = key::taken(&id);
             let taken = match self.local_get::<bool>(&mark).await? {
                 Some(_) => true,
@@ -670,7 +789,7 @@ impl Paykit {
             }
         }
         for id in acknowledged {
-            self.ack_taken(id).await?;
+            self.ack_taken(id, &[]).await?;
         }
         let mut gone = Tx::default();
         for (rest, _) in self.local_scan::<bool>(key::TAKEN).await? {
@@ -682,17 +801,19 @@ impl Paykit {
         self.local_commit(gone).await
     }
 
-    /// Acknowledge for Paykit the duty event `id`, which it took, by itself (Dispatch spec 8.2).
+    /// Acknowledge for Paykit the duty event `id`, which it took, by itself, with the `writes`
+    /// that keep what it says, if it kept none before, in the same commit (Dispatch spec 8.2).
     /// One acknowledged already, as by a commit whose outcome was unknown, is no longer owed
     /// to Paykit, and nothing is left to do; one still owed that the client refuses to
     /// acknowledge is the call's error.
     pub(crate) async fn ack_taken(
         &mut self,
         id: pubky_dispatch_client::app::EventId,
+        writes: &[LocalWrite],
     ) -> Result<()> {
         match self
             .app
-            .ack_event_with(crate::protocol::BACKUP_NAME, id, &[])
+            .ack_event_with(crate::protocol::BACKUP_NAME, id, writes)
             .await
         {
             Ok(()) => Ok(()),
@@ -827,7 +948,7 @@ impl Paykit {
             {
                 true
             }
-            _ if self.ended_by_cancellation(event).await? => {
+            _ if self.ends_untold(event).await? => {
                 shown = false;
                 true
             }
@@ -1489,15 +1610,18 @@ impl Paykit {
                         } else {
                             creates
                         };
-                        self.place_note(
-                            &target,
-                            role,
-                            creates,
-                            stored.clone(),
-                            order,
-                            Tx::default(),
-                        )
-                        .await?
+                        let mut tx = Tx::default();
+                        if self.count_later_reply(&stored, &mut tx).await? {
+                            // The note is done with in the same commit, so a write that is
+                            // answered late, or a crash after it, doesn't count it again.
+                            let placed = StoredNote {
+                                placed: true,
+                                ..note.clone()
+                            };
+                            tx.put(&note_key, &placed)?;
+                        }
+                        self.place_note(&target, role, creates, stored.clone(), order, tx)
+                            .await?
                     }
                     Some(Place::AwaitsRequest(side)) => {
                         if self.side_unlisted(side).await? {
@@ -1977,6 +2101,7 @@ impl Paykit {
     pub(crate) async fn keep_replies_in_bounds(&mut self) -> Result<()> {
         // Senders whose next drop the client refused now: left for the next admission.
         let mut refused = std::collections::BTreeSet::<[u8; 32]>::new();
+        let mut asks_read = false;
         loop {
             let own = self.identity();
             let pool = self.local_scan::<KeptMessage>(key::KEPT_REPLIES).await?;
@@ -2032,6 +2157,7 @@ impl Paykit {
                     &gone.msg_id,
                     gone.at.0,
                     crate::receive::evicted_reply_write(gone),
+                    &mut asks_read,
                 )
                 .await?
             {
@@ -2046,34 +2172,20 @@ impl Paykit {
 
     /// Drop a kept message of `sender`, accepted at `at`, for a bound on kept messages, outside
     /// a receive step: as one never processed, its copy gone by `evict` and its pair forgotten,
-    /// and counted in its sender's mark of dropped replies by admission's one count
-    /// ([`crate::receive::drop_marks`]), a window the bound on marks retires told to the host,
-    /// all in one commit (Paykit spec 8.1, "Replies before their record"; 9).
+    /// and counted in its sender's mark of dropped replies ([`Paykit::count_dropped_reply`],
+    /// `asks_read` as there), all in one commit (Paykit spec 8.1, "Replies before their
+    /// record"; 9).
     pub(crate) async fn drop_reply(
         &mut self,
         sender: [u8; 32],
         msg_id: &str,
         at: u64,
-        evict: pubky_dispatch_client::app::LocalWrite,
+        evict: LocalWrite,
+        asks_read: &mut bool,
     ) -> Result<ReplyDrop> {
-        let marks = self
-            .local_scan::<crate::marks::DropMark>(crate::marks::MarkFamily::Replies.prefix())
-            .await?
-            .into_iter()
-            .map(|(_, mark)| mark)
-            .collect();
-        let (mut writes, retired) = crate::receive::drop_marks(marks, [(sender, (at, at))])
-            .map_err(|_| PaykitError::corrupt())?;
-        let Some(retiring) = crate::reply_asks::retire_outside_receive(
-            self.local_scan(key::REPLY_ASKS).await?,
-            self.local_scan(key::NOTICES).await?,
-            &retired,
-            self.service_time().unwrap_or(0),
-        )?
-        else {
+        let Some(mut writes) = self.count_dropped_reply(sender, at, asks_read).await? else {
             return Ok(ReplyDrop::NoRoom);
         };
-        writes.extend(retiring);
         writes.push(evict);
         match self
             .app
@@ -2084,6 +2196,64 @@ impl Paykit {
             Err(AppError::Refused(ClientRefusal::NotNow(_))) => Ok(ReplyDrop::Owed),
             Err(error) => Err(error.into()),
         }
+    }
+
+    /// The writes that count a message of `sender`, accepted at `at` and dropped outside a
+    /// receive step, in its mark of dropped replies, as a receive step counts one
+    /// ([`crate::receive::drop_marks`]), with what tells the host of a window the bound on
+    /// marks retires for it. `None` while that window's loss wouldn't fit beside those kept:
+    /// the drop waits (Paykit spec 8.1, "Replies before their record"; 9).
+    ///
+    /// `asks_read` says whether this pass over the drops has read what became of the asks; no
+    /// ask is sent between two of them.
+    async fn count_dropped_reply(
+        &mut self,
+        sender: [u8; 32],
+        at: u64,
+        asks_read: &mut bool,
+    ) -> Result<Option<Vec<LocalWrite>>> {
+        let mut marks = self.reply_marks().await?;
+        let dropped = [(sender, (at, at))];
+        let mut asks = std::collections::BTreeMap::new();
+        if !crate::receive::marks_fit(&marks, &dropped) {
+            // A mark already asked for goes first, so an ask that a flush delivered counts
+            // before one is chosen.
+            if !std::mem::replace(asks_read, true) {
+                self.reconcile_reply_asks().await?;
+                marks = self.reply_marks().await?;
+            }
+            for (rest, held) in self
+                .local_scan::<crate::reply_asks::ReplyAsks>(key::REPLY_ASKS)
+                .await?
+            {
+                asks.insert(format!("{}{rest}", key::REPLY_ASKS), held);
+            }
+        }
+        let (mut writes, retired) = crate::receive::drop_marks(marks, &asks, dropped)
+            .map_err(|_| PaykitError::corrupt())?;
+        if retired.is_empty() {
+            return Ok(Some(writes));
+        }
+        let retiring = crate::reply_asks::retire_outside_receive(
+            asks,
+            self.local_scan(key::NOTICES).await?,
+            &retired,
+            self.service_time().unwrap_or(0),
+        )?;
+        Ok(retiring.map(|retiring| {
+            writes.extend(retiring);
+            writes
+        }))
+    }
+
+    /// The marks of dropped replies.
+    async fn reply_marks(&self) -> Result<Vec<crate::marks::DropMark>> {
+        Ok(self
+            .local_scan::<crate::marks::DropMark>(crate::marks::MarkFamily::Replies.prefix())
+            .await?
+            .into_iter()
+            .map(|(_, mark)| mark)
+            .collect())
     }
 
     /// Whether `reply`, kept for `record`, is the proof that opens it now, outside the bounds
@@ -2485,7 +2655,8 @@ impl Paykit {
                     self.local_commit(locals).await?;
                     return Ok(Placed::Done);
                 }
-                crate::receive::PeriodReceipt::Matched => {}
+                crate::receive::PeriodReceipt::Matched
+                | crate::receive::PeriodReceipt::AnotherProof => {}
             }
             terms = Some(parent);
             record
@@ -2518,7 +2689,8 @@ impl Paykit {
             |request, start| self.obligation(&sender, request, start),
             |attempt| self.payment_obligation(attempt),
         );
-        // The record holds the proof of another attempt, as where the request was paid twice:
+        // The record holds the proof of another attempt, as where the request, or one of its
+        // Billing Periods, was paid twice:
         // this app checks the receipt against the proof it sent of its own attempt. The record
         // keeps the one proof, and only reflects the receipt (Paykit spec 6, "One message per
         // role"; 7.3).
@@ -2526,9 +2698,11 @@ impl Paykit {
             && self
                 .confirms_sent_proof(&attempt_id, &obligation, &stored)
                 .await?;
-        if found.waits_for_proof && !of_sent_proof {
-            // The own app whose attempt it names checked it, and the record reflects it.
-            if record.reflects(&stored.message().msg_id) {
+        if (found.waits_for_proof || found.beside_another_proof) && !of_sent_proof {
+            // The own app whose attempt it names checked it, and the record reflects it. Only
+            // beside a proof: with none, no own app has, and the payee, who picks the
+            // receipt's `msg_id`, may have taken that of another message there.
+            if found.beside_another_proof && record.reflects(&stored.message().msg_id) {
                 self.local_commit(tx).await?;
                 return Ok(Placed::Done);
             }
@@ -2628,8 +2802,10 @@ impl Paykit {
     }
 
     /// Whether `receipt` confirms the proof this app sent of its own `attempt` at
-    /// `obligation`, which the client keeps to send again (Paykit spec 7.3, 9). An attempt of
-    /// this app at another obligation is another payment's, which the receipt doesn't confirm.
+    /// `obligation`, which the client keeps to send again (Paykit spec 7.3, 9). One still
+    /// queued counts too: the payee's inbox may have taken it, with its answer lost. An attempt
+    /// of this app at another obligation is another payment's, which the receipt doesn't
+    /// confirm.
     async fn confirms_sent_proof(
         &self,
         attempt: &paykit_lib::AttemptId,
@@ -2644,10 +2820,19 @@ impl Paykit {
         else {
             return Ok(false);
         };
-        let sent = self.app.sent_to(&receipt.sender(), 0, u64::MAX).await?;
-        Ok(sent
+        let payee = receipt.sender();
+        let sent = self.app.sent_to(&payee, 0, u64::MAX).await?;
+        if sent
             .iter()
-            .any(|sent| sent.msg_id == *proof && sent.plaintext.hash() == *named))
+            .any(|sent| sent.msg_id == *proof && sent.plaintext.hash() == *named)
+        {
+            return Ok(true);
+        }
+        let queued = self.app.queued_messages(crate::protocol::BACKUP_NAME);
+        Ok(queued
+            .await?
+            .iter()
+            .any(|queued| queued.to == payee && queued.msg_id == *proof && queued.hash == *named))
     }
 
     /// Write `stored` into its record at `target`, in its role or, when `reflect_only`, by
