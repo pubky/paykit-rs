@@ -559,6 +559,8 @@ async fn test_removed_proofs_go_once_across_a_stop_at_any_write() {
             let stopped = faulty.stopped();
             drop(stopping);
             let mut phone = load(Arc::clone(&kept)).await;
+            // The host may send what is queued before it reads.
+            let _ = phone.flush().await;
             reads(&mut phone).await;
             assert_eq!(proofs(&mut shop).await, 1, "{:?}", stop(n));
             let after = reply_grants(&w.alice, w.bob_id());
