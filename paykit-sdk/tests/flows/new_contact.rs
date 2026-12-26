@@ -10,8 +10,8 @@ use crate::publishing::contacts_shop;
 use crate::sends::{asked, due, finish, nobody, queue, received};
 use paykit_lib::Kind;
 use paykit_sdk::{
-    AppScopes, MessageDelivery, PayOptions, Paykit, PaykitBackup, PaykitConfig, PaykitError,
-    StepAnswer, LISTS_REFRESH_MS,
+    AppScopes, HeldForUserReason, MessageDelivery, PayOptions, Paykit, PaykitBackup, PaykitConfig,
+    PaykitError, Refusal, ResendSelection, StepAnswer, LISTS_REFRESH_MS,
 };
 use pubky_dispatch_client::app::{AppError, AppEvent, PeerWork, DOC_CACHE_MS};
 use pubky_dispatch_client::clock::Clock;
@@ -615,16 +615,16 @@ async fn test_new_contacts_added_at_once_hold_up_no_other() {
     }
 }
 
-/// A contact with an earlier recovery request of unknown outcome is added as any other. Whether
-/// the ask may go then is the delivery's to say, as for every recovery request; once the sends
-/// are done, it was tried once at most, and nothing of it waits or is told.
+/// A contact with an earlier recovery request of unknown outcome is added as any other. The ask
+/// overlaps that request, so the delivery holds it back, as every such request (Paykit spec 9),
+/// and nothing of it waits or is told.
 #[tokio::test]
-async fn test_new_contact_with_an_unresolved_recovery_request_leaves_no_ask_waiting() {
+async fn test_new_contact_with_an_unresolved_recovery_request_is_not_asked() {
     use pubky_dispatch_client::app::LocalWrite;
     let w = World::new();
     let (mut shop, _seller) = both(&w).await;
     let window = serde_json::json!({
-        "v": 8,
+        "v": 10,
         "d": { "unidentified_from": w.clock.now_ms() - 1_000, "originals": [], "retired": [] },
     });
     let write = LocalWrite::Put {
@@ -634,6 +634,15 @@ async fn test_new_contact_with_an_unresolved_recovery_request_leaves_no_ask_wait
     let writes = [write];
     let commit = shop.app_mut().protocol_commit("paykit", &writes);
     commit.await.unwrap();
+    // The app reads that state: the user's own overlapping request waits for its outcome.
+    let overlapping = ResendSelection::default().with_accepted_from_ms(w.clock.now_ms());
+    let refused = shop.request_resend(w.alice_id(), overlapping).await;
+    let error = refused.unwrap_err();
+    let unresolved = matches!(
+        error.refusal(),
+        Some(Refusal::HeldForUser(HeldForUserReason::Unresolved(_)))
+    );
+    assert!(unresolved, "{error:?}");
     shop.send_apart(true);
     let from = w.router.log().len();
     shop.keep_peer(&w.alice_id()).await.unwrap();
@@ -641,9 +650,9 @@ async fn test_new_contact_with_an_unresolved_recovery_request_leaves_no_ask_wait
     assert_eq!(queued(&shop).await, ["paykit.resend_request"]);
     for _ in 0..2 {
         shop.send_now().await.unwrap();
+        assert_eq!(asked(&w, from, "/inbox"), 0);
         assert_eq!(queued(&shop).await, [""; 0]);
         assert!(shop.work_due().is_empty());
-        assert!(asked(&w, from, "/inbox") <= 1);
     }
     assert!(!tell_an_end(&shop.unacknowledged_events().await.unwrap()));
 }
