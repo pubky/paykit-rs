@@ -802,9 +802,10 @@ impl NativeWallet {
     /// store that failed and couldn't be read then either: the request may be recorded and may
     /// still go out. After it, and after a stop during the call, `receive` to the end of the
     /// feed with no `KeptBatchesWaiting` reported, then look for the order's own Payment
-    /// Reference in `payee_activity`: send again only if no record has it and its `left_out` is
-    /// zero. A replacement for a cancelled request needs a fresh reference, saved before this
-    /// call; keep the first request's hash for a late proof.
+    /// Reference in `payee_activity`. Only if no record has it and its `left_out` is zero, show
+    /// the request as not sent. The host never sends it again by itself: that is the choice of
+    /// the user or the shop operator. A replacement, also for a cancelled request, needs a fresh
+    /// reference, saved before this call; keep the first request's hash for a late proof.
     pub async fn send_request(
         &self,
         to: Vec<u8>,
