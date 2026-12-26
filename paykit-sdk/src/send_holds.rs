@@ -884,6 +884,8 @@ impl Paykit {
     /// 8.1). Whether it did, so that such a message may go now. A read that fails observes
     /// nothing, and such messages wait for the next operation; the operation tries no other.
     pub(crate) async fn observe_for_delivery(&mut self) -> Result<bool> {
+        // An own unblock that settled with the batches just sent holds its messages back too.
+        self.lists_due_after_unblocks().await?;
         // A time observed spares the read only while the copy of the lists is fresh: a due
         // copy is read before a governed send all the same (Paykit spec 8.1).
         let fresh = self

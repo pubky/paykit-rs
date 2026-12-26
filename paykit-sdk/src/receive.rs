@@ -4589,7 +4589,8 @@ impl Paykit {
     /// Read the lists again (`GET /allow`, [`pubky_dispatch_client::app::App::allow_list`]) when the
     /// last read is [`LISTS_REFRESH_MS`] old or more on the host's clock, or none is kept, at an
     /// app holding `paykit_contacts`, so the flagged senders the spam rule reads stay fresh (Paykit
-    /// wire 4.1). A clock that went back reads as due.
+    /// wire 4.1). A clock that went back reads as due, and so does an own unblock that settled
+    /// since ([`Paykit::lists_due_after_unblocks`]), however new the last read is.
     ///
     /// It fails closed: a refused or failed read drops the time of the last one
     /// ([`key::LISTS_READ`]), so the copy of the lists isn't known to be complete, and the
@@ -4602,6 +4603,7 @@ impl Paykit {
         if !reads_lists(self.app.cert().scopes()) {
             return Ok(());
         }
+        self.lists_due_after_unblocks().await?;
         let now = self.now();
         // Before a provider loss's list step no copy is fresh, and a read only adds to it
         // ([`Paykit::loss_lists`]).
@@ -5047,22 +5049,19 @@ impl Paykit {
         Ok(mark.counts(kept))
     }
 
-    /// Drop each of this app's unblocks that counts no more ([`Paykit::own_change`]): the
-    /// copy of the deny list dropped its counterparty at the unblock, so the lists' read
-    /// time goes with it, and the lists are read again before anything is judged by the
-    /// copy: until then new activity waits and sends are held (Paykit wire 4.1, spec 8.1).
-    pub(crate) async fn drop_unblocks_not_kept(&mut self) -> crate::error::Result<()> {
-        let mut tx = Tx::default();
-        for (rest, mark) in self.local_scan::<OwnBlockMark>(key::OWN_BLOCKS).await? {
-            if mark.blocked() || self.own_change(&mark).await?.is_some() {
-                continue;
+    /// Drop the lists' read time while an own unblock counts no more ([`Paykit::own_change`]):
+    /// the copy of the deny list dropped its counterparty at the unblock, so the lists are read
+    /// again before anything is judged by the copy: until then new activity waits and sends are
+    /// held (Paykit wire 4.1, spec 8.1). The unblock's mark goes only with that read
+    /// ([`Paykit::judged_deny`]): until then its counterparty counts as blocked, however many
+    /// reads fail.
+    pub(crate) async fn lists_due_after_unblocks(&mut self) -> crate::error::Result<()> {
+        for (_, mark) in self.local_scan::<OwnBlockMark>(key::OWN_BLOCKS).await? {
+            if self.own_change(&mark).await?.is_none() {
+                return self.local_delete(key::LISTS_READ).await;
             }
-            let pubky = pubky_dispatch_core::enc::unb64_array::<32>(&rest)
-                .map_err(|_| crate::error::PaykitError::corrupt())?;
-            tx.delete(&key::own_block(&pubky));
-            tx.delete(key::LISTS_READ);
         }
-        self.local_commit(tx).await
+        Ok(())
     }
 
     /// Whether the identity's deny list holds `pubky`, for a payment the user starts (Paykit
@@ -5160,8 +5159,8 @@ impl Paykit {
     /// shows it dropped (`bk/`), but only while the client keeps its batch: once the client
     /// drops the batch unapplied, or after a restore, which keeps none, the unblock counts no
     /// more and the list decides, so a block another own app made since stands. One whose
-    /// batch lands outside a receive leaves the views and held sends showing `pubky`
-    /// blocked until the next receive reads the lists. The spam rule never counts an
+    /// batch lands leaves the views and held sends showing `pubky` blocked until the lists are
+    /// read again, by the next call that reads them when due. The spam rule never counts an
     /// unblock, kept or not: a message from `pubky` creates new activity only once the
     /// client's copy of the lists drops it, as it does when the Dispatch applies the unblock
     /// (Paykit wire 4.1). An unblock made through the client directly is seen at the next
@@ -5567,23 +5566,16 @@ impl Paykit {
 
     /// Refuse a new request the user makes to `pubky` while the copy of the deny list shows it
     /// blocked (Paykit spec 8.1, "Blocked counterparties"). An old copy that shows it is read
-    /// again first ([`Paykit::refuse_while_sends_held`]). A copy that doesn't lets the request
-    /// be recorded and queued with no read, however old it is, and also while it isn't known:
+    /// again first ([`Paykit::refuse_while_sends_held`]), and so is one that lacks it for an own
+    /// unblock that settled since, which may not have applied. A copy that doesn't show it lets
+    /// the request be recorded and queued with no read, however old it is or while it isn't known:
     /// each delivery judges the message ([`crate::send_holds::may_deliver`]), so it reaches
     /// no one before a fresh copy shows them not blocked.
     pub(crate) async fn refuse_request_while_blocked(
         &mut self,
         pubky: &[u8; 32],
     ) -> crate::error::Result<()> {
-        let own = self
-            .local_get::<OwnBlockMark>(&key::own_block(pubky))
-            .await?;
-        let shown = match own {
-            // An own unblock that counts no more shows nothing: the copy can't tell.
-            Some(mark) => self.own_change(&mark).await? == Some(true),
-            None => self.denied_as_last_read(pubky).await?,
-        };
-        if shown {
+        if self.denied_as_last_read(pubky).await? {
             self.refuse_while_sends_held(pubky).await?;
         }
         Ok(())
@@ -5724,8 +5716,6 @@ impl Paykit {
             return Ok(Some(false));
         }
         self.refuse_removed()?;
-        // An unblock that counts no more needs a read of the lists too.
-        self.drop_unblocks_not_kept().await?;
         self.refresh_lists_when_due().await?;
         self.counterparty_blocked_as_read(pubky).await
     }
@@ -5791,7 +5781,7 @@ impl Paykit {
         let mut answered = 0u64;
         // An own unblock that counts no more, such as one the read just applied, makes the
         // copy unknown: the answers wait for the next read of the lists, never dropped.
-        self.drop_unblocks_not_kept().await?;
+        self.lists_due_after_unblocks().await?;
         if !self.deny_copy_known().await? {
             return Ok(answered);
         }
