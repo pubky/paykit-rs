@@ -590,7 +590,9 @@ async fn test_allowance_resume_billing_periods_paid_or_open_before_the_loss_stay
 /// A restored executor whose resume is offered, with the installation the backup came from
 /// still running and the shop: it paid `paid` under the Allowance at the returned key
 /// before the backup, if anything.
-async fn restored_with_offer(paid: Option<&str>) -> (World, Paykit, Paykit, Paykit, [u8; 32]) {
+pub(super) async fn restored_with_offer(
+    paid: Option<&str>,
+) -> (World, Paykit, Paykit, Paykit, [u8; 32]) {
     let (world, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), terms())).await;
     world.rail.set_history_payer(payer.identity());
     if let Some(amount) = paid {

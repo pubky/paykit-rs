@@ -1824,6 +1824,29 @@ fn transport_waits(error: &pubky_dispatch_client::error::TransportError) -> bool
     }
 }
 
+/// The error of a read that failed: [`Refusal::DispatchUnavailable`] where no answer of the
+/// Dispatch came and the next try may get one, that is a failure of the network
+/// ([`transport_waits`]) or an answer with a `5xx` status that isn't signed by the service, as
+/// from a proxy in front of it (Dispatch wire 7.1). As the client's own errors both read as a
+/// call that may have taken effect, and a read has no effect to be unsure of. Any other
+/// failure stays as it is: an answer of the Dispatch keeps its code and the time it asks for,
+/// and one that comes again until someone acts, such as a refused origin, says so.
+pub(crate) fn failed_read(error: AppError) -> PaykitError {
+    use pubky_dispatch_client::error::ClientError as C;
+    let unanswered = match &error {
+        AppError::Transport(transport) | AppError::Dispatch(C::Transport(transport)) => {
+            transport_waits(transport)
+        }
+        AppError::Dispatch(C::BadServiceSignature { status }) => *status >= 500,
+        _ => false,
+    };
+    if unanswered {
+        Refusal::DispatchUnavailable(error.to_string()).into()
+    } else {
+        error.into()
+    }
+}
+
 /// The reason of a failed outcome written after the payment method reported a failure.
 const METHOD_FAILED: &str = "the payment method reported a failure";
 /// The reason of a failed outcome written for an attempt no payment started for.

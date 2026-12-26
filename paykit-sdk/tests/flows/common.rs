@@ -123,6 +123,21 @@ pub async fn inject_value_sealed_at(
     value: &[u8],
     sealed_at: &[u8; 32],
 ) {
+    let op = put_sealed_at(signer, writer, target, value, sealed_at);
+    signer
+        .dispatch()
+        .app_op(&signer.identity().app_keys(writer_name), op)
+        .unwrap();
+}
+
+/// The write [`inject_value_sealed_at`] makes, for a test that applies it later.
+pub fn put_sealed_at(
+    signer: &TestSigner,
+    writer: &Paykit,
+    target: &RecordTarget,
+    value: &[u8],
+    sealed_at: &[u8; 32],
+) -> OpKind {
     let key = writer.app().record_key(target).unwrap();
     let expected_version = signer
         .dispatch()
@@ -144,18 +159,14 @@ pub async fn inject_value_sealed_at(
         .app()
         .naming_key()
         .record_blind(&collection, &target.natural_key);
-    let op = OpKind::RecordPut(RecordPut {
+    OpKind::RecordPut(RecordPut {
         key,
         collection,
         policy: target.collection.policy.clone(),
         expected_version,
         value_sealed,
         id_inputs: IdInputs { blinded_key },
-    });
-    signer
-        .dispatch()
-        .app_op(&signer.identity().app_keys(writer_name), op)
-        .unwrap();
+    })
 }
 
 /// Deliver two payment requests to `source` and return their references after it receives them.
