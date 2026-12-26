@@ -193,7 +193,11 @@ pub(super) fn period_key(app: &Paykit, request: &RequestRef, period: PeriodRef) 
 }
 
 /// The record `app` holds at the payer's `natural` key, read as alice's.
-async fn payer_record(w: &World, app: &Paykit, natural: &[u8]) -> Option<ActivityRecord> {
+pub(crate) async fn payer_record(
+    w: &World,
+    app: &Paykit,
+    natural: &[u8],
+) -> Option<ActivityRecord> {
     let key = app.app().record_key(&natural_target(natural)).unwrap();
     let held = app.app().shared_record(&key).await.unwrap()?;
     ActivityRecord::read(held.content.value()?, &w.alice_id(), ActivitySide::Payer).ok()
@@ -2125,6 +2129,8 @@ async fn test_period_payments_standing_rate_policy_checks_each_occurrence_and_ke
     let mut wallet = w
         .load_on_clock(&w.alice, base, wallet_id, Arc::clone(&w.clock))
         .await;
+    // What is automatic waits for a read of this load (Paykit spec 8.1).
+    wallet.receive(None).await.unwrap();
     wallet.resume_payments().await.unwrap();
     assert_eq!(w.rail.paid_amount(&attempt_id), Some(second.amount));
     assert_eq!(w.rail.executions(&attempt_id), 1);

@@ -566,6 +566,8 @@ async fn earlier_attempt_paid_between_the_reads() {
     ))
     .await
     .unwrap();
+    // An automatic payment waits for a read of this load (Paykit spec 8.1).
+    s.receive().await;
     hook.after_read("/claims/", move || {
         now(async move { settles(&mut phone, obligation, failed).await });
     });

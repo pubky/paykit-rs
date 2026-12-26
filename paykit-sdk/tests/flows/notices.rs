@@ -1476,6 +1476,43 @@ async fn test_notices_acknowledged_of_a_payment_the_backup_lacks_kept_with_entry
 }
 
 #[tokio::test]
+async fn test_restore_in_place_keeps_only_unacknowledged_outcomes_without_journal_entries() {
+    use crate::local_state::{held, held_json, put};
+
+    let w = World::new();
+    let storage = store();
+    let mut wallet = w.wallet_on("wallet", Arc::clone(&storage)).await;
+    let backup = wallet.backup().await.unwrap();
+    let mut shop = w.shop().await;
+    for amount in ["1", "2"] {
+        let request = request_from(&mut shop, w.alice_id(), draft(amount, w.clock.now_ms())).await;
+        wallet.receive(None).await.unwrap();
+        let paid = wallet.pay_request(&request, PayOptions::default()).await;
+        assert!(matches!(paid.outcome.unwrap(), PayOutcome::Paid { .. }));
+    }
+    let outcomes = wallet.payment_outcomes().await.unwrap();
+    let [seen, unseen]: [PayOutcome; 2] = outcomes.try_into().unwrap();
+    wallet.acknowledge_payment_outcome(&seen).await.unwrap();
+    let key = format!("po/{}", seen.attempt_id().to_text());
+    let acknowledged = held_json(&wallet, &key).await;
+
+    // Pruning leaves the unseen outcome for the host (Paykit spec 7.2). Put the
+    // acknowledged one back beside it to give the restore both without entries.
+    wallet.resume_payments().await.unwrap();
+    w.clock.advance_ms(PAST_THE_CLAIM_MS);
+    wallet.receive(None).await.unwrap();
+    wallet.resume_payments().await.unwrap();
+    assert!(wallet.payments().await.unwrap().is_empty());
+    assert!(held(&wallet, &key).await.is_none());
+    put(&mut wallet, &key, &acknowledged).await;
+    drop(wallet);
+
+    let wallet = restored_in_place(&w, storage, &backup).await;
+    assert!(held(&wallet, &key).await.is_none());
+    assert_eq!(wallet.payment_outcomes().await.unwrap(), [unseen]);
+}
+
+#[tokio::test]
 async fn test_notices_receipt_settles_its_attempt_by_evidence_leaving_the_others() {
     // The claim holds a second attempt, still open, so it keeps its entries: the receipt
     // writes `done` by evidence for the attempt it names, citing its hash, and the other

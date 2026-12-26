@@ -559,7 +559,8 @@ pub enum NotNowKind {
     FloorRaiseWaiting,
     /// No service time is verified yet; a read of the Dispatch clears this.
     NoServiceTime,
-    /// What the call relies on isn't verified or changed; a later read clears this.
+    /// What the call relies on isn't verified or changed, or an automatic payment waits for the
+    /// rest of the feed; a later read clears this.
     ReadAgain,
     /// An earlier write is unresolved; its answer clears this.
     EarlierWriteUnresolved,

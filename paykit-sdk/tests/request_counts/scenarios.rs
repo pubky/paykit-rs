@@ -33,6 +33,18 @@ const SEND_REQUEST_FIRST_CONTACT_UNADMITTED: Action = Action {
     window: false,
     store_bytes_vary: false,
 };
+const ADD_CONTACT: Action = Action {
+    name: "add_contact",
+    what: "the wallet adds a contact whose Dispatch admits it, and asks the contact to send what was refused before",
+    window: false,
+    store_bytes_vary: false,
+};
+const ADD_CONTACT_ADMITTED: Action = Action {
+    name: "add_contact_admitted",
+    what: "the wallet adds a contact it keeps already, and asks nobody",
+    window: false,
+    store_bytes_vary: false,
+};
 const SEND_REQUEST_WARM: Action = Action {
     name: "send_request_warm",
     what: "the shop sends a request to a payer it has sent to before",
@@ -131,6 +143,11 @@ async fn test_request_counts_first_contact_unadmitted_matches_observed() -> Test
 }
 
 #[tokio::test]
+async fn test_request_counts_adding_a_contact_matches_observed() -> TestResult {
+    on_both_backends(adding_a_contact).await
+}
+
+#[tokio::test]
 async fn test_request_counts_paying_requests_matches_observed() -> TestResult {
     on_both_backends(paying_requests).await
 }
@@ -214,6 +231,20 @@ async fn first_contact_unadmitted(lab: &Lab) -> TestResult {
         matches!(sent.delivery, MessageDelivery::WaitingForAdmission { .. }),
         "{sent:?}"
     );
+    Ok(())
+}
+
+/// The wallet adds the shop as a contact, which admits the wallet already; then once more.
+async fn adding_a_contact(lab: &Lab) -> TestResult {
+    let mut checkout = Box::pin(lab.checkout(false)).await?;
+    let (payer, seller) = (checkout.wallet.identity(), checkout.shop.identity());
+    Box::pin(checkout.shop.app_mut().keep_peer(&payer)).await?;
+    for action in [&ADD_CONTACT, &ADD_CONTACT_ADMITTED] {
+        Box::pin(lab.measure(action, async {
+            Ok(Box::pin(checkout.wallet.keep_peer(&seller)).await?)
+        }))
+        .await?;
+    }
     Ok(())
 }
 

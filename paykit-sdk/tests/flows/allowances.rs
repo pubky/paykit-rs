@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use crate::certificate::{is_not_now, list, renew, store_bundle};
 use crate::common::{list_version, FinishRestore, World, HOUR_MS};
 
-fn terms() -> AllowanceTerms {
+pub(crate) fn terms() -> AllowanceTerms {
     AllowanceTerms::from_json(&json!({
         "asset": "btc",
         "per_payment_amount": { "minimum": "0.0001", "maximum": "0.01" },
@@ -2233,18 +2233,32 @@ async fn sealed_allowance(
 ) -> ([u8; 32], [u8; 32], pubky_dispatch_core::records::AppCert) {
     let (theirs, mine) = Box::pin(proposed(w, shop, wallet)).await;
     phone.receive(None).await.unwrap();
+    let cert = Box::pin(sealed_acceptance(w, shop, wallet, phone, (&theirs, &mine))).await;
+    (theirs, mine, cert)
+}
+
+/// The phone accepts the proposal the wallet holds as `mine` and the shop as `theirs`, under
+/// a data key the wallet doesn't hold: the wallet can't open the Allowance's record until it
+/// has the bundle of the certificate returned.
+async fn sealed_acceptance(
+    w: &World,
+    shop: &mut Paykit,
+    wallet: &mut Paykit,
+    phone: &mut Paykit,
+    (theirs, mine): (&[u8; 32], &[u8; 32]),
+) -> pubky_dispatch_core::records::AppCert {
     w.alice.next_doc(|body| body.data_epoch += 1).unwrap();
     crate::unrequested::store_bundle(w, phone.app_id(), &phone.app().cert().clone());
     phone.receive(None).await.unwrap();
     phone.receive(None).await.unwrap();
-    Box::pin(accepted(w, phone, &mine, shop, &theirs)).await;
+    Box::pin(accepted(w, phone, mine, shop, theirs)).await;
     w.alice.next_doc(|body| body.data_epoch += 1).unwrap();
     let newest = w.alice.dispatch().identity_doc().unwrap().data_epoch();
     let cert = wallet.app().cert().clone();
     crate::unrequested::store_bundle_from(w, wallet.app_id(), &cert, newest);
     wallet.receive(None).await.unwrap();
     wallet.receive(None).await.unwrap();
-    let held = wallet.app().shared_record(&mine).await.unwrap().unwrap();
+    let held = wallet.app().shared_record(mine).await.unwrap().unwrap();
     assert!(
         matches!(
             held.content,
@@ -2256,7 +2270,7 @@ async fn sealed_allowance(
         held.content
     );
     shop.receive(None).await.unwrap();
-    (theirs, mine, cert)
+    cert
 }
 
 /// A wallet and a phone of alice's, both holding `paykit_pay` and `paykit_allowance`, and bob's
@@ -3074,6 +3088,146 @@ async fn test_allowances_restore_withdraws_an_undelivered_proposal() {
 }
 
 #[tokio::test]
+async fn test_allowances_acceptance_of_a_proposal_newer_than_the_backup_stops_no_read() {
+    // The wallet has one accepted Allowance, is backed up, and then offers a second one. Bob
+    // accepts that one and ends the first. Restored, the wallet no longer holds the approval
+    // the second was offered under, so it opens no Allowance on the acceptance. That is about
+    // the acceptance alone: every read passes, bob's end goes into its record, and the user
+    // withdraws the offer (Paykit spec 8.1, "Stored entries"; 8.3.1).
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    let mut wallet = Box::pin(paying_wallet(&w)).await;
+    let first = Box::pin(offered_and_accepted(&w, &mut wallet, &mut shop)).await;
+    wallet.receive(None).await.unwrap();
+    assert_eq!(
+        wallet.allowance(&first.record).await.unwrap().status,
+        AllowanceStatus::Accepted
+    );
+    let backup = wallet.backup().await.unwrap();
+    let second = Box::pin(offered_and_accepted(&w, &mut wallet, &mut shop)).await;
+    let ended = shop
+        .allowances()
+        .await
+        .unwrap()
+        .iter()
+        .find(|view| view.allowance_id == first.allowance_id)
+        .unwrap()
+        .record;
+    shop.end_allowance(&ended).await.unwrap();
+    drop(wallet);
+    let mut restored = Box::pin(restored_unreceived(&w, &backup)).await;
+    Box::pin(read_restored_records(&mut restored)).await;
+    for _ in 0..2 {
+        restored.receive(None).await.unwrap();
+        w.clock.advance_ms(HOUR_MS);
+    }
+    assert!(Box::pin(value(&restored, &first.record)).await["end"].is_object());
+    assert_eq!(
+        restored.allowance(&second.record).await.unwrap().status,
+        AllowanceStatus::Proposed
+    );
+    restored.end_allowance(&second.record).await.unwrap();
+    restored.receive(None).await.unwrap();
+    let pending = pending_key(&restored, &w.bob_id(), &second.allowance_id);
+    assert!(Box::pin(held_deleted(&restored, &pending)).await);
+}
+
+#[tokio::test]
+async fn test_allowances_end_not_recorded_is_written_beside_an_acceptance_that_waits() {
+    // The user ends the first Allowance, the write gets no answer, and the wallet is backed up.
+    // Then it offers a second one, which bob accepts, and is gone before any write of the end
+    // applied. Restored, the wallet keeps the acceptance, whose approval it no longer holds.
+    // That holds back neither the end of the first, which the next receive records, nor the
+    // user's withdrawal of the second (Paykit spec 8.1, "Stored entries"; 8.3, "Ending";
+    // 8.3.1).
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    let mut wallet = Box::pin(paying_wallet(&w)).await;
+    let first = Box::pin(offered_and_accepted(&w, &mut wallet, &mut shop)).await;
+    wallet.receive(None).await.unwrap();
+    let writes = w.record_writes(&w.alice, &first.record);
+    w.alice
+        .dispatch()
+        .fail_next(pubky_dispatch_client::testing::Fault::Unanswered {
+            path: "/ops".into(),
+            after: 0,
+        });
+    wallet.end_allowance(&first.record).await.unwrap();
+    let backup = wallet.backup().await.unwrap();
+    // The first refusal meets the batch sent again, the others the three tries of the read the
+    // second offer starts with.
+    for _ in 0..4 {
+        w.alice
+            .dispatch()
+            .fail_next(pubky_dispatch_client::testing::Fault::Error {
+                path: "/ops".into(),
+                code: pubky_dispatch_core::http::ErrorCode::Conflict,
+                current: json!({}),
+            });
+    }
+    wallet.flush().await.unwrap();
+    let second = Box::pin(offered_and_accepted(&w, &mut wallet, &mut shop)).await;
+    assert!(Box::pin(value(&wallet, &first.record)).await["end"].is_null());
+    assert_eq!(
+        w.record_writes(&w.alice, &first.record),
+        writes,
+        "the end was recorded before the restore"
+    );
+    drop(wallet);
+
+    let mut restored = Box::pin(restored_unreceived(&w, &backup)).await;
+    Box::pin(read_restored_records(&mut restored)).await;
+    for _ in 0..2 {
+        restored.receive(None).await.unwrap();
+        w.clock.advance_ms(HOUR_MS);
+    }
+    let ended = restored.allowance(&first.record).await.unwrap();
+    assert_eq!(ended.status, AllowanceStatus::Ended);
+    assert!(!ended.end_not_recorded);
+    assert!(Box::pin(value(&restored, &first.record)).await["end"].is_object());
+    assert_eq!(
+        restored.allowance(&second.record).await.unwrap().status,
+        AllowanceStatus::Proposed
+    );
+    restored.end_allowance(&second.record).await.unwrap();
+    // The withdrawal is the answer to the proposal, never an end kept for an Allowance.
+    assert_eq!(Box::pin(kept_under(&restored, b"ue/")).await, 0);
+    restored.receive(None).await.unwrap();
+    let pending = pending_key(&restored, &w.bob_id(), &second.allowance_id);
+    assert!(Box::pin(held_deleted(&restored, &pending)).await);
+    assert_eq!(
+        w.record_writes(&w.alice, &second.record),
+        0,
+        "the acceptance opened the Allowance"
+    );
+}
+
+/// An Allowance the paying `wallet` offers bob's `shop`, which accepts it. The wallet hasn't
+/// read the acceptance.
+async fn offered_and_accepted(
+    w: &World,
+    wallet: &mut Paykit,
+    shop: &mut Paykit,
+) -> paykit_sdk::SentAllowance {
+    let sent = wallet
+        .propose_executable_allowance(w.bob_id(), terms(), UserConfirmed::new())
+        .await
+        .unwrap();
+    shop.receive(None).await.unwrap();
+    let theirs = shop
+        .allowances()
+        .await
+        .unwrap()
+        .iter()
+        .find(|view| view.allowance_id == sent.allowance_id)
+        .unwrap()
+        .record;
+    shop.accept_allowance(&theirs).await.unwrap();
+    shop.flush().await.unwrap();
+    sent
+}
+
+#[tokio::test]
 async fn test_allowances_missed_item_hold_ends_once_the_record_shows_a_stop() {
     // After a `missed` item the phone's consent waits to be confirmed again; once the
     // record shows the Allowance ended, the entry is removed for good (Paykit spec 8.3). The
@@ -3263,6 +3417,668 @@ async fn test_allowances_second_response_conflicts_and_nothing_is_sent() {
         Box::pin(taken(&mut wallet, "paykit.allowance_end")).await,
         0
     );
+}
+
+/// What becomes of the write that opens the Allowance, kept until then.
+#[derive(Clone, Copy, Debug)]
+enum KeptOpening {
+    /// The wallet sends it again and learns that it applied.
+    AppliesHere,
+    /// It applies, no app writes the conflict to the record, and a wallet restored from the
+    /// backup made before takes this one's place. The feed still shows it that the proposal
+    /// ended, or no longer does, once the app's cursor passed that at the Dispatch (Pubky
+    /// Dispatch spec, Section 10.3).
+    AppliesBeforeARestore { end_in_feed: bool },
+}
+
+#[tokio::test]
+async fn test_allowances_rejection_kept_before_the_acceptance_applies_conflicts() {
+    Box::pin(rejection_kept_before_the_acceptance_applies(
+        KeptOpening::AppliesHere,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_allowances_rejection_kept_in_a_backup_conflicts_with_the_listed_acceptance() {
+    for end_in_feed in [true, false] {
+        Box::pin(rejection_kept_before_the_acceptance_applies(
+            KeptOpening::AppliesBeforeARestore { end_in_feed },
+        ))
+        .await;
+    }
+}
+
+/// The shop accepts the wallet's proposal, and the write that opens the Allowance doesn't
+/// reach the Dispatch and stays kept. Meanwhile a rejection of the same proposal arrives. The
+/// kept write then applies: the Allowance is conflicted, not accepted, and nothing is sent
+/// under it (Paykit spec 8.3, "Conflicted"). A wallet restored from a backup made before that
+/// finds it so by itself: the Allowance it lists shows the acceptance alone, and it may never
+/// see that the proposal ended.
+async fn rejection_kept_before_the_acceptance_applies(opening: KeptOpening) {
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    let mut wallet = Box::pin(paying_wallet(&w)).await;
+    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+    let offer = wallet
+        .propose_executable_allowance(w.bob_id(), terms(), UserConfirmed::new())
+        .await
+        .unwrap();
+    shop.receive(None).await.unwrap();
+    let theirs = shop.allowances().await.unwrap().entries[0].record;
+    let proposal = Box::pin(pending_at(&shop, &theirs)).await.proposal().hash();
+    shop.accept_allowance(&theirs).await.unwrap();
+    let unreachable = || {
+        w.alice
+            .dispatch()
+            .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
+                path: "/ops".into(),
+                after: 0,
+            });
+    };
+    unreachable();
+    let _ = wallet.receive(None).await;
+    let rejection = w.inject(
+        &w.bob,
+        "shop",
+        &w.alice,
+        &[wallet.app_id()],
+        "paykit.allowance_rejection",
+        vec![proposal],
+        json!({ "allowance_id": offer.allowance_id.as_str() })
+            .as_object()
+            .cloned()
+            .unwrap(),
+    );
+    unreachable();
+    let _ = wallet.receive(None).await;
+    assert_eq!(w.record_writes(&w.alice, &offer.record), 0);
+    assert_eq!(Box::pin(kept_under(&wallet, b"pc/")).await, 1);
+
+    if let KeptOpening::AppliesBeforeARestore { end_in_feed } = opening {
+        let backup = wallet.backup().await.unwrap();
+        w.alice
+            .dispatch()
+            .fail_next(pubky_dispatch_client::testing::Fault::LoseAnswer {
+                path: "/ops".into(),
+            });
+        let _ = wallet.app_mut().send_kept_batches().await;
+        if !end_in_feed {
+            let dispatch = w.alice.dispatch();
+            dispatch.set_held_cursor(&wallet.app_id(), dispatch.seq());
+        }
+        drop(wallet);
+        // The write that opens the Allowance, and none that says it is conflicted.
+        assert_eq!(w.record_writes(&w.alice, &offer.record), 1);
+        wallet = Box::pin(restored_unreceived(&w, &backup)).await;
+        Box::pin(read_restored_records(&mut wallet)).await;
+    }
+    wallet.receive(None).await.unwrap();
+    assert_eq!(
+        wallet.allowance(&offer.record).await.unwrap().status,
+        AllowanceStatus::Conflicted,
+        "{opening:?}"
+    );
+    let error = wallet.end_allowance(&offer.record).await.unwrap_err();
+    assert!(
+        matches!(refusal(&error), Some(Refusal::AllowanceConflicted)),
+        "{error:?}"
+    );
+    // The end is refused, so none is kept to be written later.
+    assert_eq!(Box::pin(kept_under(&wallet, b"ue/")).await, 0);
+    wallet.receive(None).await.unwrap();
+    let record =
+        AllowanceRecord::read(&raw(&wallet, &offer.record).await, &wallet.identity()).unwrap();
+    assert_eq!(
+        record.conflicted.map(|kept| kept.message().msg_id.clone()),
+        Some(rejection)
+    );
+}
+
+/// What the wallet learns of a proposal that another own app answered, before it can check
+/// the Allowance's record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Between {
+    /// Nothing: one read shows the proposal's end and the Allowance.
+    Nothing,
+    /// The Allowance's record, from a read of it alone, and not that the proposal ended.
+    TheAllowance,
+    /// That the proposal ended, from a read of that record alone.
+    TheEnd,
+    /// The same, and the wallet then starts again.
+    TheEndAndARestart,
+    /// The same, and the wallet is then restored from a backup.
+    TheEndAndARestore,
+    /// The Allowance's record, sealed under a data key the wallet doesn't hold yet.
+    ASealedAllowance,
+}
+
+#[tokio::test]
+async fn test_allowances_kept_rejection_conflicts_with_an_allowance_written_again() {
+    Box::pin(rejection_kept_while_another_app_opens(Between::Nothing)).await;
+}
+
+#[tokio::test]
+async fn test_allowances_kept_rejection_holds_an_allowance_read_alone() {
+    Box::pin(rejection_kept_while_another_app_opens(
+        Between::TheAllowance,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_allowances_kept_rejection_conflicts_after_only_the_proposals_end_was_read() {
+    Box::pin(rejection_kept_while_another_app_opens(Between::TheEnd)).await;
+}
+
+#[tokio::test]
+async fn test_allowances_kept_rejection_conflicts_after_the_proposals_end_and_a_restart() {
+    Box::pin(rejection_kept_while_another_app_opens(
+        Between::TheEndAndARestart,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_allowances_kept_rejection_conflicts_after_the_proposals_end_and_a_restore() {
+    Box::pin(rejection_kept_while_another_app_opens(
+        Between::TheEndAndARestore,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_allowances_kept_rejection_conflicts_once_the_accepted_record_opens() {
+    Box::pin(rejection_kept_while_another_app_opens(
+        Between::ASealedAllowance,
+    ))
+    .await;
+}
+
+/// An Allowance the wallet proposed, and that another own app opened with the shop's
+/// acceptance ([`rejection_kept_beside_the_proposal`]).
+struct OpenedElsewhere {
+    wallet: Paykit,
+    /// The Allowance's record, and the record of its proposal.
+    record: [u8; 32],
+    targets: [pubky_dispatch_client::app::RecordTarget; 2],
+    /// The `msg_id` of the rejection the wallet kept.
+    rejection: String,
+    /// The wallet's backups: from before the shop answered, and with the rejection kept.
+    backups: [paykit_sdk::PaykitBackup; 2],
+}
+
+/// A wallet that keeps two answers to its proposal, neither of them placed, and another own
+/// app, which got the first one alone: the shop's `acceptance`.
+struct TwoAnswers {
+    wallet: Paykit,
+    exec: Paykit,
+    offer: paykit_sdk::SentAllowance,
+    acceptance: StoredMessage,
+    /// The `msg_id` of the second answer.
+    second: String,
+    /// The wallet's backup from before the shop answered.
+    before: paykit_sdk::PaykitBackup,
+}
+
+/// The shop accepts the proposal of the wallet, on `store`, and then answers it with a message
+/// of `kind` too. The wallet can write neither.
+async fn two_answers_kept(
+    w: &World,
+    store: std::sync::Arc<dyn pubky_dispatch_client::store::StateStore>,
+    kind: &str,
+) -> TwoAnswers {
+    let mut shop = Box::pin(shop(w)).await;
+    let scopes = || AppScopes::new().allowance_execute().build().unwrap();
+    let mut wallet = Box::pin(alice_on(w, "wallet", scopes(), store)).await;
+    let mut exec = Box::pin(alice_app(w, "exec", scopes())).await;
+    let offer = wallet
+        .propose_executable_allowance(w.bob_id(), terms(), UserConfirmed::new())
+        .await
+        .unwrap();
+    let before = wallet.backup().await.unwrap();
+    exec.receive(None).await.unwrap();
+    shop.receive(None).await.unwrap();
+    let theirs = shop.allowances().await.unwrap().entries[0].record;
+    let proposal = Box::pin(pending_at(&shop, &theirs)).await.proposal().hash();
+    shop.accept_allowance(&theirs).await.unwrap();
+    let unreachable = || {
+        w.alice
+            .dispatch()
+            .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
+                path: "/ops".into(),
+                after: 0,
+            });
+    };
+    unreachable();
+    let _ = wallet.receive(None).await;
+    let second = w.inject(
+        &w.bob,
+        "shop",
+        &w.alice,
+        &[wallet.app_id()],
+        kind,
+        vec![proposal],
+        json!({ "allowance_id": offer.allowance_id.as_str() })
+            .as_object()
+            .cloned()
+            .unwrap(),
+    );
+    unreachable();
+    let _ = wallet.receive(None).await;
+    assert_eq!(w.record_writes(&w.alice, &offer.record), 0);
+    let theirs = AllowanceRecord::read(&raw(&shop, &theirs).await, &w.bob_id()).unwrap();
+    TwoAnswers {
+        wallet,
+        exec,
+        offer,
+        acceptance: theirs.response.unwrap(),
+        second,
+        before,
+    }
+}
+
+/// The wallet keeps the shop's rejection beside the proposal it contradicts, whose acceptance
+/// it couldn't place. Another own app, which got the acceptance alone, opens the Allowance and
+/// then writes its record again for its grant, so the feed shows the first write no more: the
+/// wallet, on `store`, learns that the proposal ended before it can read the Allowance. With
+/// `sealed`, the other app writes it under a data key the wallet doesn't hold.
+async fn rejection_kept_beside_the_proposal(
+    w: &World,
+    store: std::sync::Arc<dyn pubky_dispatch_client::store::StateStore>,
+    sealed: bool,
+) -> OpenedElsewhere {
+    let TwoAnswers {
+        mut wallet,
+        mut exec,
+        offer,
+        acceptance,
+        second,
+        before,
+    } = Box::pin(two_answers_kept(w, store, "paykit.allowance_rejection")).await;
+    assert_eq!(Box::pin(kept_under(&wallet, b"pc/")).await, 1);
+    let kept = wallet.backup().await.unwrap();
+    if sealed {
+        w.alice.next_doc(|body| body.data_epoch += 1).unwrap();
+        crate::unrequested::store_bundle(w, exec.app_id(), &exec.app().cert().clone());
+        exec.receive(None).await.unwrap();
+        exec.receive(None).await.unwrap();
+    }
+    Box::pin(place_elsewhere(w, &mut exec, &offer.record, &acceptance)).await;
+    Box::pin(grant(w, &mut exec, &offer.record)).await;
+    // The write that opens the Allowance, and the one with the grant.
+    assert_eq!(w.record_writes(&w.alice, &offer.record), 2);
+    let (peer, id) = (w.bob_id(), &offer.allowance_id);
+    OpenedElsewhere {
+        wallet,
+        record: offer.record,
+        targets: [allowances_target(&peer, id), pending_target(&peer, id)],
+        rejection: second,
+        backups: [before, kept],
+    }
+}
+
+/// `wallet` finds the Allowance at `record` conflicted by the answer `second`, in its next
+/// read, and writes that to the record.
+async fn finds_the_second_answer(wallet: &mut Paykit, record: &[u8; 32], second: &str) {
+    wallet.receive(None).await.unwrap();
+    let view = wallet.allowance(record).await.unwrap();
+    assert_eq!(view.status, AllowanceStatus::Conflicted);
+    wallet.receive(None).await.unwrap();
+    let view = wallet.allowance(record).await.unwrap();
+    assert_eq!(view.executor_app_id, None);
+    let held = AllowanceRecord::read(&raw(wallet, record).await, &wallet.identity()).unwrap();
+    assert_eq!(held.conflicted.unwrap().message().msg_id, second);
+    assert_eq!(Box::pin(kept_under(wallet, b"ax/")).await, 0);
+}
+
+/// The wallet keeps the rejection over the proposal's end, and the Allowance is conflicted
+/// once its record is read (Paykit spec 8.3.1, "Two replies").
+async fn rejection_kept_while_another_app_opens(between: Between) {
+    let w = World::new();
+    let base = crate::common::store();
+    let sealed = between == Between::ASealedAllowance;
+    let opened = rejection_kept_beside_the_proposal(&w, std::sync::Arc::clone(&base), sealed);
+    let OpenedElsewhere {
+        mut wallet,
+        record,
+        targets: [allowance, proposal],
+        rejection,
+        ..
+    } = Box::pin(opened).await;
+    let alone = match between {
+        Between::Nothing | Between::ASealedAllowance => None,
+        Between::TheAllowance => Some(allowance),
+        _ => Some(proposal),
+    };
+    if let Some(target) = alone {
+        wallet.app_mut().read_record_fresh(&target).await.unwrap();
+    }
+    match between {
+        Between::Nothing | Between::TheEnd => (),
+        Between::TheAllowance => {
+            // Not checked yet, and nothing is paid under it meanwhile.
+            let view = wallet.allowance(&record).await.unwrap();
+            assert_eq!(view.status, AllowanceStatus::AwaitingConflictCheck);
+        }
+        Between::TheEndAndARestart => {
+            let held = wallet.app().shared_record(&record).await.unwrap();
+            assert!(held.is_none(), "{held:?}");
+            let app_id = wallet.app_id();
+            drop(wallet);
+            wallet = Box::pin(w.load_on_clock(
+                &w.alice,
+                std::sync::Arc::clone(&base),
+                app_id,
+                std::sync::Arc::clone(&w.clock),
+            ))
+            .await;
+        }
+        Between::TheEndAndARestore => {
+            let backup = wallet.backup().await.unwrap();
+            drop(wallet);
+            wallet = Box::pin(restored_unreceived(&w, &backup)).await;
+            Box::pin(read_restored_records(&mut wallet)).await;
+        }
+        Between::ASealedAllowance => {
+            // The wallet gets only a later epoch's key, and then the one that opens the record.
+            w.alice.next_doc(|body| body.data_epoch += 1).unwrap();
+            let newest = w.alice.dispatch().identity_doc().unwrap().data_epoch();
+            let cert = wallet.app().cert().clone();
+            crate::unrequested::store_bundle_from(&w, wallet.app_id(), &cert, newest);
+            wallet.receive(None).await.unwrap();
+            wallet.receive(None).await.unwrap();
+            let held = wallet.app().shared_record(&record).await.unwrap().unwrap();
+            assert!(held.content.value().is_none(), "{:?}", held.content);
+            assert_eq!(Box::pin(kept_under(&wallet, b"cf/")).await, 0);
+            crate::unrequested::store_bundle(&w, wallet.app_id(), &cert);
+            wallet.receive(None).await.unwrap();
+        }
+    }
+    Box::pin(finds_the_second_answer(&mut wallet, &record, &rejection)).await;
+}
+
+#[tokio::test]
+async fn test_allowances_kept_rejection_in_a_backup_outlasts_the_end_seen_before_the_restore() {
+    // A wallet restored from before the shop's answer sees that the proposal ended, and knows
+    // of no rejection. Restored again, in place, from the backup that holds the rejection, it
+    // keeps it over that end and finds the Allowance conflicted (Paykit spec 8.3.1).
+    let w = World::new();
+    let OpenedElsewhere {
+        wallet,
+        record,
+        targets: [_, proposal],
+        rejection,
+        backups: [before, kept],
+    } = Box::pin(rejection_kept_beside_the_proposal(
+        &w,
+        crate::common::store(),
+        false,
+    ))
+    .await;
+    // The Dispatch shows neither answer again.
+    let dispatch = w.alice.dispatch();
+    dispatch.set_held_cursor(&wallet.app_id(), dispatch.seq());
+    drop(wallet);
+    let store = crate::common::store();
+    let mut wallet = Box::pin(restore_pending_wallet(
+        &w,
+        std::sync::Arc::clone(&store),
+        &before,
+    ))
+    .await;
+    wallet.app_mut().read_record_fresh(&proposal).await.unwrap();
+    assert_eq!(Box::pin(kept_under(&wallet, b"pce/")).await, 1);
+    assert_eq!(Box::pin(kept_under(&wallet, b"pc/")).await, 0);
+    drop(wallet);
+    let mut wallet = Box::pin(restore_pending_wallet(&w, store, &kept)).await;
+    Box::pin(read_restored_records(&mut wallet)).await;
+    Box::pin(finds_the_second_answer(&mut wallet, &record, &rejection)).await;
+}
+
+#[tokio::test]
+async fn test_allowances_second_acceptance_conflicts_when_a_read_ends_before_the_record() {
+    // The wallet keeps two different acceptances of its proposal. Another own app, which got
+    // the first alone, opens the Allowance and writes its record again for its grant. The
+    // wallet's next read ends between the two: it shows that the proposal is over, and not
+    // the Allowance. The second acceptance is still checked against the record (Paykit spec
+    // 8.3, "Conflicted"; 8.3.1).
+    use pubky_dispatch_client::app::{AppConfig, FEED_PAGES_PER_READ};
+    let w = World::new();
+    let base = crate::common::store();
+    let kept = two_answers_kept(
+        &w,
+        std::sync::Arc::clone(&base),
+        "paykit.allowance_acceptance",
+    );
+    let TwoAnswers {
+        wallet,
+        mut exec,
+        offer,
+        acceptance,
+        second,
+        ..
+    } = Box::pin(kept).await;
+    assert_ne!(acceptance.message().msg_id, second);
+    assert_eq!(Box::pin(kept_under(&wallet, b"pr/")).await, 2);
+    Box::pin(place_elsewhere(&w, &mut exec, &offer.record, &acceptance)).await;
+    // Each entry fills one page.
+    for _ in 0..FEED_PAGES_PER_READ {
+        w.inject(
+            &w.bob,
+            "shop",
+            &w.alice,
+            &[wallet.app_id()],
+            "chat.item",
+            Vec::new(),
+            Default::default(),
+        );
+    }
+    Box::pin(grant(&w, &mut exec, &offer.record)).await;
+
+    let app_id = wallet.app_id();
+    drop(wallet);
+    let config = paykit_sdk::PaykitConfig::default().with_app(AppConfig {
+        page_size: 1,
+        ..AppConfig::default()
+    });
+    let clock = std::sync::Arc::clone(&w.clock);
+    let mut wallet = Box::pin(w.load_with(&w.alice, base, app_id, clock, config)).await;
+    assert!(wallet.receive(None).await.unwrap().report.more);
+    assert_eq!(Box::pin(kept_under(&wallet, b"pce/")).await, 1);
+    assert_eq!(Box::pin(kept_under(&wallet, b"pr/")).await, 0);
+    while wallet.receive(None).await.unwrap().report.more {}
+    Box::pin(finds_the_second_answer(&mut wallet, &offer.record, &second)).await;
+}
+
+/// The wallet keeps the shop's second proposal beside the first, which it can't write as
+/// conflicted: of alice's two apps it alone got the second.
+async fn second_proposal_kept(
+    w: &World,
+    shop: &mut Paykit,
+    wallet: &mut Paykit,
+    phone: &mut Paykit,
+) -> ([u8; 32], [u8; 32]) {
+    let (theirs, mine) = Box::pin(proposed(w, shop, wallet)).await;
+    phone.receive(None).await.unwrap();
+    let id = wallet.allowance(&mine).await.unwrap().allowance_id;
+    propose_as(w, &[wallet.app_id()], id.as_str(), "0.20");
+    fail_writes_with(w, 1, pubky_dispatch_core::http::ErrorCode::TooLarge);
+    wallet.receive(None).await.unwrap();
+    assert_eq!(Box::pin(kept_under(wallet, b"pc/")).await, 1);
+    (theirs, mine)
+}
+
+#[tokio::test]
+async fn test_allowances_second_proposal_conflicts_once_the_accepted_record_opens() {
+    // The wallet sees that the proposal ended, and holds the Allowance another own app opened
+    // sealed. The second proposal it kept waits for the key, and then makes it conflicted.
+    let w = World::new();
+    let (mut shop, mut wallet, mut phone) = Box::pin(two_wallets(&w)).await;
+    let (theirs, mine) =
+        Box::pin(second_proposal_kept(&w, &mut shop, &mut wallet, &mut phone)).await;
+    let cert = Box::pin(sealed_acceptance(
+        &w,
+        &mut shop,
+        &mut wallet,
+        &mut phone,
+        (&theirs, &mine),
+    ))
+    .await;
+    assert_eq!(Box::pin(kept_under(&wallet, b"cf/")).await, 0);
+    crate::unrequested::store_bundle(&w, wallet.app_id(), &cert);
+    for _ in 0..3 {
+        wallet.receive(None).await.unwrap();
+    }
+    assert_eq!(
+        wallet.allowance(&mine).await.unwrap().status,
+        AllowanceStatus::Conflicted
+    );
+}
+
+#[tokio::test]
+async fn test_allowances_second_proposal_never_conflicts_a_later_lifetime() {
+    // Another own app discards the proposal the wallet keeps a second one beside, and the
+    // wallet sees that. The same proposal comes again and is accepted: the second belongs to
+    // the lifetime that is over, whether the wallet reads each step in full, or the end alone
+    // and all that followed at once (Paykit spec 8.3.1).
+    for each_step in [true, false] {
+        let w = World::new();
+        let (mut shop, mut wallet, mut phone) = Box::pin(two_wallets(&w)).await;
+        let (_, mine) =
+            Box::pin(second_proposal_kept(&w, &mut shop, &mut wallet, &mut phone)).await;
+        let pending = Box::pin(pending_at(&phone, &mine)).await;
+        let target = pending_target(&w.bob_id(), pending.allowance_id());
+        Box::pin(write_record(&mut phone, &target, None)).await;
+        if each_step {
+            wallet.receive(None).await.unwrap();
+            for kept in [b"pc/", b"ax/", b"cf/"] {
+                assert_eq!(Box::pin(kept_under(&wallet, kept)).await, 0);
+            }
+        } else {
+            wallet.app_mut().read_record_fresh(&target).await.unwrap();
+            assert_eq!(Box::pin(kept_under(&wallet, b"ax/")).await, 1);
+        }
+        let again = pending.to_json().unwrap();
+        Box::pin(write_record(&mut phone, &target, Some(&again))).await;
+        if each_step {
+            wallet.receive(None).await.unwrap();
+            assert_eq!(
+                wallet.allowance(&mine).await.unwrap().status,
+                AllowanceStatus::Proposed
+            );
+        }
+        Box::pin(accept_elsewhere(&w, &mut phone, &mine)).await;
+        for _ in 0..2 {
+            wallet.receive(None).await.unwrap();
+            assert_eq!(
+                wallet.allowance(&mine).await.unwrap().status,
+                AllowanceStatus::Accepted,
+                "read at each step: {each_step}"
+            );
+        }
+        for kept in [b"pc/", b"ax/", b"cf/"] {
+            assert_eq!(Box::pin(kept_under(&wallet, kept)).await, 0);
+        }
+    }
+}
+
+/// The proposal that `wallet` keeps a second one beside, discarded by `phone`. The wallet saw
+/// that in a read of the proposal's record alone, and hasn't checked the Allowance's since.
+struct Discarded {
+    wallet: Paykit,
+    phone: Paykit,
+    /// The Allowance's record.
+    record: [u8; 32],
+    /// The proposal's record, and what it held.
+    target: pubky_dispatch_client::app::RecordTarget,
+    value: Vec<u8>,
+}
+
+async fn discarded_before_the_check(w: &World) -> Discarded {
+    let (mut shop, mut wallet, mut phone) = Box::pin(two_wallets(w)).await;
+    let (_, record) = Box::pin(second_proposal_kept(w, &mut shop, &mut wallet, &mut phone)).await;
+    let pending = Box::pin(pending_at(&phone, &record)).await;
+    let target = pending_target(&w.bob_id(), pending.allowance_id());
+    Box::pin(write_record(&mut phone, &target, None)).await;
+    wallet.app_mut().read_record_fresh(&target).await.unwrap();
+    assert_eq!(Box::pin(kept_under(&wallet, b"ax/")).await, 1);
+    Discarded {
+        wallet,
+        phone,
+        record,
+        target,
+        value: pending.to_json().unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn test_allowances_second_proposal_goes_with_a_discard_from_before_an_orderly_change() {
+    // The account's generation changes in an orderly way before the wallet checks the
+    // Allowance's record. That the service holds none still shows the discard: the second
+    // proposal goes, and the same proposal, sent again, can be answered (Paykit spec 8.3.1;
+    // Pubky Dispatch spec, Section 12.5).
+    let w = World::new();
+    let Discarded {
+        mut wallet,
+        mut phone,
+        record,
+        target,
+        value,
+    } = Box::pin(discarded_before_the_check(&w)).await;
+    Box::pin(advance_allowance_generation(&w, &mut wallet)).await;
+    phone.app_mut().refresh_identity().await.unwrap();
+    phone.receive(None).await.unwrap();
+    Box::pin(write_record(&mut phone, &target, Some(&value))).await;
+    wallet.receive(None).await.unwrap();
+    assert_eq!(
+        wallet.allowance(&record).await.unwrap().status,
+        AllowanceStatus::Proposed
+    );
+    wallet.reject_allowance(&record).await.unwrap();
+    assert_eq!(Box::pin(kept_under(&wallet, b"ax/")).await, 0);
+}
+
+#[tokio::test]
+async fn test_allowances_second_proposal_never_conflicts_a_lifetime_after_an_orderly_change() {
+    // The same proposal comes again after an orderly change of the generation, and is
+    // accepted there before the wallet reads anything more. The second proposal belongs to the
+    // lifetime that ended in the earlier generation (Paykit spec 8.3.1; Pubky Dispatch spec,
+    // Section 12.5).
+    let w = World::new();
+    let Discarded {
+        mut wallet,
+        mut phone,
+        record,
+        target,
+        value,
+    } = Box::pin(discarded_before_the_check(&w)).await;
+    Box::pin(advance_allowance_generation(&w, &mut phone)).await;
+    Box::pin(write_record(&mut phone, &target, Some(&value))).await;
+    Box::pin(accept_elsewhere(&w, &mut phone, &record)).await;
+    wallet.app_mut().refresh_identity().await.unwrap();
+    for _ in 0..2 {
+        wallet.receive(None).await.unwrap();
+        assert_eq!(
+            wallet.allowance(&record).await.unwrap().status,
+            AllowanceStatus::Accepted
+        );
+    }
+    for kept in [b"pc/", b"ax/", b"cf/"] {
+        assert_eq!(Box::pin(kept_under(&wallet, kept)).await, 0);
+    }
+}
+
+#[tokio::test]
+async fn test_allowances_second_proposal_stays_where_a_loss_hides_the_discard() {
+    // The service is lost before the wallet checks the Allowance's record. That the next one
+    // holds none doesn't tell a discard from an Allowance lost with it, so the second proposal
+    // stays (Paykit spec 8.3.1; Pubky Dispatch spec, Section 12.6).
+    let w = World::new();
+    let Discarded { mut wallet, .. } = Box::pin(discarded_before_the_check(&w)).await;
+    crate::provider_loss::declare_loss(&w);
+    Box::pin(crate::provider_loss::follow_generation(&mut wallet)).await;
+    assert_eq!(Box::pin(kept_under(&wallet, b"ax/")).await, 1);
 }
 
 #[tokio::test]
@@ -6369,7 +7185,7 @@ async fn test_seller_withdrawal_after_a_late_acceptance_uses_its_own_create() {
         seller.app().own_identity().generation()
     );
     assert_eq!(saved["confirmed_for_execution"], false);
-    assert!(saved["opening"].is_null());
+    assert!(saved["openings"][0].is_null());
     assert_eq!(saved["rejected"]["withdrawal"], "Unrequested");
 
     // The payer opens a later copy. The original seller still has its own confirmed deletion.
@@ -9411,6 +10227,145 @@ async fn test_allowances_user_rejection_waits_for_a_current_pending_record() {
     );
 }
 
+/// The pending proposal under `id` with `peer` is shown divergent by alice's Dispatch and read
+/// so by `wallet`, whose receive names it to the host. Returns its record key.
+async fn pending_divergent(
+    w: &World,
+    wallet: &mut Paykit,
+    peer: &[u8; 32],
+    id: &paykit_lib::AllowanceId,
+) -> [u8; 32] {
+    let physical = pending_key(wallet, peer, id);
+    w.alice
+        .dispatch()
+        .make_divergent([0x5a; 16], physical, [1; 32])
+        .unwrap();
+    wallet.receive(None).await.unwrap();
+    let shown = wallet.divergent_records().await.unwrap();
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].record, physical);
+    assert!(shown[0].paused && shown[0].divergent);
+    physical
+}
+
+#[tokio::test]
+async fn test_allowances_own_divergent_proposal_holds_no_other_and_is_withdrawn_once_confirmed() {
+    // The wallet's proposal to bob is shown divergent. It counts as its current write says, so
+    // the wallet still proposes, to bob and to carol. Once the user has confirmed the record,
+    // the proposal shows again and is withdrawn, which ends the divergence (Paykit spec 6,
+    // 8.3.1).
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    let mut wallet = Box::pin(paying_wallet(&w)).await;
+    wallet.app_mut().invite(&w.carol_id()).await.unwrap();
+    let mine =
+        Box::pin(wallet.propose_executable_allowance(w.bob_id(), terms(), UserConfirmed::new()))
+            .await
+            .unwrap();
+    let physical = Box::pin(pending_divergent(
+        &w,
+        &mut wallet,
+        &w.bob_id(),
+        &mine.allowance_id,
+    ))
+    .await;
+    for peer in [w.bob_id(), w.carol_id()] {
+        Box::pin(wallet.propose_executable_allowance(peer, terms(), UserConfirmed::new()))
+            .await
+            .unwrap();
+    }
+    let listed = wallet.allowances().await.unwrap();
+    assert_eq!((listed.len(), listed.left_out), (2, 1));
+    let held = wallet.end_allowance(&mine.record).await.unwrap_err();
+    assert!(
+        matches!(
+            held.refusal(),
+            Some(Refusal::HeldForUser(
+                paykit_sdk::HeldForUserReason::Unresolved(_)
+            ))
+        ),
+        "{held:?}"
+    );
+
+    crate::divergent::confirm(&mut wallet, &physical)
+        .await
+        .unwrap();
+    assert_eq!(
+        wallet.allowance(&mine.record).await.unwrap().status,
+        AllowanceStatus::Proposed
+    );
+    wallet.end_allowance(&mine.record).await.unwrap();
+    wallet.receive(None).await.unwrap();
+    assert!(Box::pin(held_deleted(&wallet, &physical)).await);
+    assert!(wallet.divergent_records().await.unwrap().is_empty());
+    assert_eq!(Box::pin(taken(&mut shop, "paykit.allowance_end")).await, 1);
+}
+
+#[tokio::test]
+async fn test_allowances_received_divergent_proposal_holds_no_other_and_is_rejected_once_confirmed()
+{
+    // Bob's proposal is shown divergent at the wallet. His next one is still recorded, and the
+    // user rejects the divergent one after confirming it, never accepts it (Paykit spec 6,
+    // 8.3.1).
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    let mut wallet = Box::pin(paying_wallet(&w)).await;
+    let (_, mine) = Box::pin(proposed(&w, &mut shop, &mut wallet)).await;
+    let id = wallet.allowance(&mine).await.unwrap().allowance_id;
+    let physical = Box::pin(pending_divergent(&w, &mut wallet, &w.bob_id(), &id)).await;
+    shop.propose_allowance(w.alice_id(), AllowanceRole::Allowee, terms())
+        .await
+        .unwrap();
+    wallet.receive(None).await.unwrap();
+    let listed = wallet.allowances().await.unwrap();
+    assert_eq!((listed.len(), listed.left_out), (1, 1));
+
+    crate::divergent::confirm(&mut wallet, &physical)
+        .await
+        .unwrap();
+    let writes = w.record_writes(&w.alice, &physical);
+    Box::pin(wallet.accept_executable_allowance(&mine, UserConfirmed::new()))
+        .await
+        .unwrap_err();
+    assert_eq!(w.record_writes(&w.alice, &physical), writes);
+    wallet.reject_allowance(&mine).await.unwrap();
+    wallet.receive(None).await.unwrap();
+    assert!(Box::pin(held_deleted(&wallet, &physical)).await);
+    assert!(wallet.divergent_records().await.unwrap().is_empty());
+    assert_eq!(
+        Box::pin(taken(&mut shop, "paykit.allowance_rejection")).await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn test_allowances_blocked_senders_divergent_proposal_is_discarded_once_confirmed() {
+    // Discarding a blocked sender's proposal deletes its exact current write and sends
+    // nothing, over a record the user has confirmed too (Paykit spec 6, 8.3.1).
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    let mut wallet = Box::pin(alice_app(
+        &w,
+        "wallet",
+        AppScopes::new()
+            .allowance_execute()
+            .manage_contacts()
+            .build()
+            .unwrap(),
+    ))
+    .await;
+    let (_, mine) = Box::pin(proposed(&w, &mut shop, &mut wallet)).await;
+    let id = wallet.allowance(&mine).await.unwrap().allowance_id;
+    wallet.block(&w.bob_id()).await.unwrap();
+    let physical = Box::pin(pending_divergent(&w, &mut wallet, &w.bob_id(), &id)).await;
+    wallet.discard_pending_allowance(&mine).await.unwrap_err();
+    crate::divergent::confirm(&mut wallet, &physical)
+        .await
+        .unwrap();
+    wallet.discard_pending_allowance(&mine).await.unwrap();
+    assert!(Box::pin(held_deleted(&wallet, &physical)).await);
+}
+
 #[tokio::test]
 async fn test_allowances_end_goes_over_a_divergent_record() {
     // An end is a stop: over a record seen divergent and unconfirmed, bob's end of the
@@ -9671,7 +10626,11 @@ async fn rejection_behind_a_waiting_acceptance(rejection_after_record: bool) {
     crate::divergent::confirm(&mut wallet, &physical)
         .await
         .unwrap();
-    assert!(wallet.allowance(&mine).await.is_err());
+    // The user sees the proposal again. Nothing opens it before a read takes its record.
+    assert_eq!(
+        wallet.allowance(&mine).await.unwrap().status,
+        AllowanceStatus::Proposed
+    );
     Box::pin(read_current_proposal(&mut wallet, &w.bob_id(), &id)).await;
     for _ in 0..2 {
         wallet.receive(None).await.unwrap();
@@ -9780,7 +10739,11 @@ async fn test_allowances_received_rejection_never_takes_the_response_of_a_waitin
     crate::divergent::confirm(&mut wallet, &physical)
         .await
         .unwrap();
-    assert!(wallet.allowance(&sent.record).await.is_err());
+    // The user sees the proposal again. Nothing opens it before a read takes its record.
+    assert_eq!(
+        wallet.allowance(&sent.record).await.unwrap().status,
+        AllowanceStatus::Proposed
+    );
     Box::pin(read_current_proposal(
         &mut wallet,
         &w.bob_id(),
@@ -15497,10 +16460,10 @@ async fn test_original_payer_reopens_the_selected_proposal_and_sends_the_same_pr
     let first = Box::pin(original_approval(&payer, &record)).await;
     assert_eq!(first["confirmed_for_execution"], true);
     assert_eq!(
-        serde_json::from_value::<KeptOp>(first["opening"]["selected"].clone()).unwrap(),
+        serde_json::from_value::<KeptOp>(first["openings"][0]["selected"].clone()).unwrap(),
         selected
     );
-    assert!(first["opening"]["applied"].is_null());
+    assert!(first["openings"][0]["applied"].is_null());
     assert!(payer.app().shared_record(&record).await.unwrap().is_none());
     assert_eq!(
         Box::pin(taken(&mut shop, "paykit.allowance_acceptance")).await,
@@ -15520,11 +16483,15 @@ async fn test_original_payer_reopens_the_selected_proposal_and_sends_the_same_pr
     let id = Box::pin(payer.accept_allowance(&record)).await.unwrap();
     let after = Box::pin(original_approval(&payer, &record)).await;
     assert_eq!(
-        after["opening"]["application"],
-        first["opening"]["application"]
+        after["openings"][0]["application"],
+        first["openings"][0]["application"]
     );
-    assert_eq!(after["decision"], first["decision"]);
-    let writes: [KeptOp; 3] = serde_json::from_value(after["opening"]["applied"].clone()).unwrap();
+    assert_eq!(
+        after["openings"][0]["accepted"],
+        first["openings"][0]["accepted"]
+    );
+    let writes: [KeptOp; 3] =
+        serde_json::from_value(after["openings"][0]["applied"].clone()).unwrap();
     for (family, kept) in [
         paykit_lib::Collection::Allowances,
         paykit_lib::Collection::AllowanceLedgers,
@@ -15784,7 +16751,7 @@ async fn counterparty_ends_its_acceptance(timing: EndTiming) {
             1
         );
         assert!(!Box::pin(keeps(&payer, b"pr/", &answer)).await);
-        assert!(Box::pin(original_approval(&payer, &sent.record)).await["opening"].is_null());
+        assert!(Box::pin(original_approval(&payer, &sent.record)).await["openings"][0].is_null());
         assert!(payer
             .app()
             .shared_record(&sent.record)
@@ -15918,7 +16885,7 @@ async fn recover_incoming_acceptance(resume: ResumeOriginal) {
         .unwrap()
         .unwrap();
     let approval = Box::pin(original_approval(&payer, &offer.record)).await;
-    assert!(approval["opening"].is_object() && approval["opening"]["applied"].is_null());
+    assert!(approval["openings"][0].is_object() && approval["openings"][0]["applied"].is_null());
     assert!(payer
         .app()
         .shared_record(&offer.record)
@@ -16011,9 +16978,9 @@ async fn recover_incoming_acceptance(resume: ResumeOriginal) {
         }
     }
     let captured = Box::pin(original_approval(&payer, &offer.record)).await;
-    assert_eq!(captured["decision"], approval["decision"]);
+    assert_eq!(captured["proposal"], approval["proposal"]);
     assert_eq!(
-        serde_json::from_value::<[KeptOp; 3]>(captured["opening"]["applied"].clone()).unwrap(),
+        serde_json::from_value::<[KeptOp; 3]>(captured["openings"][0]["applied"].clone()).unwrap(),
         members
     );
     payer.receive(None).await.unwrap();
@@ -16356,14 +17323,14 @@ async fn test_pending_unanswered_acceptance_after_restore_observes_the_original_
     let held = Box::pin(original_approval(&restored, &pending)).await;
     assert_eq!(
         serde_json::from_value::<pubky_dispatch_client::app::KeptOp>(
-            held["opening"]["selected"].clone()
+            held["openings"][0]["selected"].clone()
         )
         .unwrap(),
         selected
     );
     assert_eq!(held["confirmed_for_execution"], true);
     let local: [pubky_dispatch_client::app::KeptOp; 3] =
-        serde_json::from_value(held["opening"]["applied"].clone()).unwrap();
+        serde_json::from_value(held["openings"][0]["applied"].clone()).unwrap();
     let own = restored.identity();
     let app_id = restored.app_id();
     let keys: Vec<_> = collections

@@ -98,6 +98,10 @@ pub(crate) struct KeptMessage {
     /// a newer list on a continuous history, or merged onto a readable record (Paykit spec 6).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) missing_history: bool,
+    /// This payer's reply kept to be placed later (`pr/`) already made a lost cancellation owed
+    /// again, which each does once ([`crate::Paykit::count_later_reply`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) cancellation_counted: bool,
 }
 
 /// The order the inbox accepted a kept message in (Paykit spec 8.1): by acceptance time,
@@ -166,6 +170,7 @@ impl KeptMessage {
             ended_acceptance: None,
             loss_reported: false,
             missing_history: false,
+            cancellation_counted: false,
         }
     }
 
@@ -183,6 +188,7 @@ impl KeptMessage {
             ended_acceptance: None,
             loss_reported: false,
             missing_history: false,
+            cancellation_counted: false,
         }
     }
 
@@ -229,6 +235,7 @@ impl KeptMessage {
             ended_acceptance: None,
             loss_reported: false,
             missing_history: false,
+            cancellation_counted: false,
         }
     }
 
@@ -1548,7 +1555,9 @@ mod own_message_tests {
         assert!(propose.contains(".queue(signed)"));
         let pending = body(text("allowances/pending.rs"), "answer_pending");
         assert!(pending.contains("self.own_copy(&reply)"));
-        assert!(pending.contains("message: KeptMessage::of(&q)"));
+        assert!(pending.contains("self.prepared_reply(selected, &q, &operations,"));
+        assert!(body(text("allowances/pending.rs"), "prepared_reply")
+            .contains("message: KeptMessage::of(reply)"));
         assert!(pending.contains("self.answer_writes(&pending, &q, delete)"));
         assert!(pending.contains("batch = batch.entry(operation)"));
         let (_, submission) = pending

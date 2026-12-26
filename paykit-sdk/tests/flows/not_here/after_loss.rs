@@ -6,10 +6,9 @@ use std::sync::Arc;
 
 use paykit_lib::collections::Collection;
 use paykit_lib::history::MOVED_AFTER_MS;
+use paykit_lib::records::{ActivityRecord, ActivitySide};
 use paykit_sdk::rail::Rail;
-use paykit_sdk::{
-    AppScopes, PayOptions, Paykit, PaykitConfig, PaykitError, Refusal, RequestStatus, Stage,
-};
+use paykit_sdk::{AppScopes, PayOptions, Paykit, PaykitConfig, Refusal, RequestStatus, Stage};
 use pubky_dispatch_client::app::DOC_CACHE_MS;
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::testing::ScriptedDispatch;
@@ -105,8 +104,8 @@ async fn test_not_here_after_loss_ended_subscription_sent_again_stays_by_hand() 
 
 #[tokio::test]
 async fn test_not_here_after_loss_later_requests_are_paid_as_ever() {
-    // Dated after the loss's window, and sent again once old. The host was idle meanwhile, and
-    // the wallet found no history at the Homeserver.
+    // Dated after the loss's window, and read in time. The host was idle before, and the wallet
+    // found no history at the Homeserver. The days pass afterwards.
     let w = World::new();
     drop(w.wallet("phone").await);
     let mut shop = w.shop().await;
@@ -117,9 +116,9 @@ async fn test_not_here_after_loss_later_requests_are_paid_as_ever() {
     idle(&w, &mut wallet).await;
     let (once, request) = signed(&w, one_time(&w));
     let (monthly, subscription) = signed(&w, monthly());
-    w.clock.advance_ms(MOVED_AFTER_MS);
     comes(&w, &next, &mut wallet, &once).await;
     comes(&w, &next, &mut wallet, &monthly).await;
+    w.clock.advance_ms(MOVED_AFTER_MS);
     let shown = as_listed(&wallet, &request).await;
     assert_eq!(shown.status, RequestStatus::Open);
     assert!(!shown.manual_only);
@@ -160,10 +159,15 @@ async fn test_not_here_after_loss_payee_keeps_the_proof_of_an_old_period() {
             shop.receive(None).await.unwrap();
             assert_eq!(kept(&shop, "pr/").await.len(), usize::from(by_hand));
         }
+        let record = shop.payee_activity().await.unwrap()[0].periods[0].record;
         if by_hand {
-            let record = shop.payee_activity().await.unwrap()[0].periods[0].record;
             credited_by_hand(&mut shop, &record).await;
             assert!(kept(&shop, "pr/").await.is_empty());
+        } else {
+            let held = shop.app().shared_record(&record).await.unwrap().unwrap();
+            let value = held.content.value().unwrap();
+            let period = ActivityRecord::read(value, &w.alice_id(), ActivitySide::Payee).unwrap();
+            assert!(period.proof.is_some());
         }
     }
 }
@@ -192,10 +196,12 @@ async fn test_not_here_after_loss_own_old_payment_found_paid_writes_no_record() 
         assert_eq!(next.record(&record).is_none(), moved);
         assert_eq!(executions(&w), 1);
         let again = pay(&mut wallet, &request, PayOptions::default()).await;
-        let refused = again.as_ref().err().and_then(PaykitError::refusal);
-        if !moved {
-            assert_eq!(refused, Some(&Refusal::AlreadyPaid));
-        }
-        assert!(!is_paid(&again), "{again:?}");
+        // Without a record the wallet has no request to pay.
+        let expected = if moved {
+            Refusal::NotFound
+        } else {
+            Refusal::AlreadyPaid
+        };
+        assert_eq!(again.unwrap_err().refusal(), Some(&expected));
     }
 }
