@@ -195,31 +195,79 @@ async fn test_answer_whose_later_write_is_refused_otherwise_is_a_stop_alone() {
 }
 
 #[tokio::test]
-async fn test_answer_behind_an_unrelated_batch_refused_for_good_is_still_recorded() {
-    // The batch of an answer to another request is kept ahead, and its request refused as this
-    // one goes again: that says nothing of this one, which wasn't sent.
+async fn test_answer_behind_an_unrelated_batch_refused_is_still_recorded() {
+    // The batch of an answer to another request is kept ahead, and gets no answer again: this
+    // one is saved behind it, not sent. A refusal of the one ahead says nothing of this one,
+    // whether it ends that batch or, being about the caller, leaves it to go again.
     for stop in Stop::BOTH {
         for by_hand_before in [false, true] {
-            let case = format!("{stop:?}, by hand before: {by_hand_before}");
-            let mut s = Setup::new().await;
-            if by_hand_before {
-                s.left_to_the_user_before().await;
+            for (code, ends) in [
+                (ErrorCode::BadSignature, false),
+                (ErrorCode::PermissionMissing, true),
+            ] {
+                let case = format!("{stop:?}, by hand before: {by_hand_before}, {code}");
+                let mut s = Setup::new().await;
+                if by_hand_before {
+                    s.left_to_the_user_before().await;
+                }
+                let asked = draft("5", s.w.clock.now_ms());
+                let other = Box::pin(request_from(&mut s.shop, s.w.alice_id(), asked)).await;
+                s.receive().await;
+                s.refused_full(stop).await;
+                let first = std::mem::replace(&mut s.request, other);
+                stop.kept(&mut s).await;
+                let other = std::mem::replace(&mut s.request, first);
+
+                s.unanswered(0);
+                let sent = s.batches();
+                s.receive().await;
+                assert_eq!(s.batches(), sent + 1, "{case}: only the one ahead goes");
+                assert_eq!(s.kept_answers().await, 2, "{case}");
+                assert_eq!(s.markers().await, 2, "{case}: each has its own batch");
+                assert!(s.pay_automatically().await.is_err(), "{case}");
+
+                s.refuses(code);
+                let sent = s.batches();
+                s.receive().await;
+                if ends {
+                    assert_eq!(s.batches(), sent + 2, "{case}: this one goes after it");
+                } else {
+                    assert_eq!(s.batches(), sent + 1, "{case}: both wait");
+                    assert_eq!(s.kept_answers().await, 2, "{case}");
+                    assert!(s.pay_automatically().await.is_err(), "{case}");
+                    s.receive().await;
+                    assert_eq!(s.batches(), sent + 3, "{case}: each goes once");
+                }
+
+                // The answer ahead that was refused for good stops automatic payment alone.
+                let ahead = if ends {
+                    RequestStatus::Open
+                } else {
+                    stop.status()
+                };
+                let left = usize::from(ends);
+                for (request, status) in [(&s.request, stop.status()), (&other, ahead)] {
+                    let view = s.wallet.request(request).await.unwrap();
+                    assert_eq!(view.status, status, "{case}");
+                    let paid = s.wallet.pay_under_allowance(request, &s.allowance);
+                    assert!(Box::pin(paid).await.outcome.is_err(), "{case}");
+                }
+                assert_eq!(s.kept_answers().await, left, "{case}");
+
+                // Its message waits for the next flush, and one is enough.
+                s.wallet.flush().await.unwrap();
+                Box::pin(s.shop.receive(None)).await.unwrap();
+                let sold = s.shop.payee_activity().await.unwrap();
+                let hash = Some(s.request.request_hash);
+                let sold = sold.iter().find(|sold| sold.request_hash == hash).unwrap();
+                assert_eq!(sold.status, stop.payee_status(), "{case}");
+
+                let sent = s.batches();
+                s.receive().await;
+                assert_eq!(s.batches(), sent, "{case}: one is written again");
+                assert_eq!(s.kept_answers().await, left, "{case}");
+                assert!(s.w.rail.all_pay_calls().is_empty(), "{case}");
             }
-            let asked = draft("5", s.w.clock.now_ms());
-            let other = Box::pin(request_from(&mut s.shop, s.w.alice_id(), asked)).await;
-            s.receive().await;
-            s.refused_full(stop).await;
-            let first = std::mem::replace(&mut s.request, other);
-            stop.kept(&mut s).await;
-            s.request = first;
-            s.unanswered(0);
-            s.refuses(ErrorCode::BadSignature);
-            let sent = s.batches();
-            s.receive().await;
-            assert_eq!(s.batches(), sent + 2, "{case}");
-            assert_eq!(s.kept_answers().await, 2, "{case}");
-            s.receive().await;
-            s.is_recorded(stop, &case).await;
         }
     }
 }
