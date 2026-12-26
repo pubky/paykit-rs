@@ -2,6 +2,7 @@
 
 use super::{
     delivered, finish_sends,
+    lookups::as_time_passes,
     method::Account,
     refusal::categorized,
     signer,
@@ -154,7 +155,7 @@ impl Wallets {
         let seller = NativeWallet::opened(
             shop_app,
             payer.rail(),
-            world.transport(),
+            crate::own_dispatch::OwnDispatch::over(world.transport()),
             payer.home.clone(),
             crate::relay::Relays::Loopback,
             None,
@@ -1367,7 +1368,8 @@ async fn listed_unrecorded_cancellation(world: &World) -> TestResult {
     let view = w.request(&id).await?;
     assert!(matches!(view.status, RecurringRequestStatus::Cancelled));
     assert_eq!(view.stopped_by, None);
-    receive(&w.payer).await?;
+    // It first asks whether the Dispatch answers again, with a wait for the feed.
+    as_time_passes(world, receive(&w.payer)).await?;
     let view = w.request(&id).await?;
     assert!(matches!(view.status, RecurringRequestStatus::Cancelled));
     assert_eq!(view.stopped_by, Some(StoppedBy::Payer));

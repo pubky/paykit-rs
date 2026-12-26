@@ -1023,7 +1023,7 @@ async fn reads_the_receipt_of_an_unrequested_payment(world: &World) -> TestResul
     let laptop = NativeWallet::opened(
         laptop,
         payer.rail(),
-        world.transport(),
+        crate::own_dispatch::OwnDispatch::over(world.transport()),
         payer.home.clone(),
         crate::relay::Relays::Loopback,
         None,

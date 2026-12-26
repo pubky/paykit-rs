@@ -58,6 +58,7 @@ mod activity;
 mod allowances;
 pub mod app_records;
 mod approval;
+mod backup_layer;
 mod contact_asks;
 mod conversion;
 mod deletions;
@@ -150,6 +151,8 @@ pub use paykit_lib::{
     PaymentEndpointPayload, PaymentReference,
 };
 pub use periods::{PeriodDetailsView, PeriodPrice, PeriodView};
+#[cfg(feature = "test-support")]
+pub use protocol::{read_backup_layer, write_backup_layer};
 pub use protocol::{PaykitProtocol, HANDLED_KINDS};
 pub use pubky_dispatch_client::app::{
     App, AppConfig, AppEnv, JoinRequest, Pause, PeerWork, ProtocolSet, StepAnswer, StepAsk,

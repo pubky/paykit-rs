@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use paykit_lib::bodies::ProposerRole;
 use paykit_lib::derive::natural_key;
 use paykit_lib::records::{
-    ActivityRecord, ActivitySide, AllowanceRecord, RecordBinding, StoredMessage,
+    ActivityRecord, ActivitySide, AllowanceRecord, RecordBinding, SeenActivity, StoredMessage,
 };
 use paykit_lib::{Body, Collection};
 use pubky_dispatch_client::app::{
@@ -405,12 +405,19 @@ fn obligations(
     starts.into_iter().map(obligation).collect()
 }
 
+/// The mark `seen` of what the app has seen in a record, when it is that of the payer's
+/// record of a request from `sender`.
+fn seen_request(seen: Option<&[u8]>, sender: &[u8; 32]) -> Option<SeenActivity> {
+    SeenActivity::read(seen?)
+        .ok()
+        .filter(|record| record.is_payer_record_with(sender))
+}
+
 /// The period starts the request record this app last saw, `seen`, lists as attempted
 /// (`attempted_periods`, seconds), when it is the payer's record of a request from `sender`.
-fn seen_attempted(seen: Option<&[u8]>, own: &[u8; 32], sender: &[u8; 32]) -> Vec<u64> {
-    seen.and_then(|seen| ActivityRecord::read(seen, own, ActivitySide::Payer).ok())
-        .filter(|record| record.counterparty == *sender)
-        .map(|record| record.attempted_periods)
+fn seen_attempted(seen: Option<&[u8]>, sender: &[u8; 32]) -> Vec<u64> {
+    seen_request(seen, sender)
+        .map(|record| record.attempted_periods().to_vec())
         .unwrap_or_default()
 }
 
@@ -497,15 +504,8 @@ fn journal_shows(journal: &[state::ListedEntry], payee: &[u8; 32], hash: &[u8; 3
 /// read it, holds the user's acceptance of the request from `sender`: an acceptance with no
 /// `allowance_id`. An executor's acceptance under an Allowance doesn't show the user
 /// accepted it.
-fn seen_accepted(seen: Option<&[u8]>, own: &[u8; 32], sender: &[u8; 32]) -> bool {
-    seen.and_then(|seen| ActivityRecord::read(seen, own, ActivitySide::Payer).ok())
-        .is_some_and(|record| {
-            record.counterparty == *sender
-                && record.allowance_id.is_none()
-                && record.response.as_ref().is_some_and(|response| {
-                    matches!(response.body(), Body::PaymentRequestAcceptance(_))
-                })
-        })
+fn seen_accepted(seen: Option<&[u8]>, sender: &[u8; 32]) -> bool {
+    seen_request(seen, sender).is_some_and(|record| record.accepted_by_user())
 }
 
 /// How a record key is derived for a target, by the context at hand.
@@ -690,11 +690,10 @@ fn period_entry(
 /// 8.1 "What is never left out", 8.2).
 fn attempted_starts(
     seen: Option<&[u8]>,
-    own: &[u8; 32],
     sender: &[u8; 32],
     recorded: impl IntoIterator<Item = String>,
 ) -> Vec<u64> {
-    let mut starts = seen_attempted(seen, own, sender);
+    let mut starts = seen_attempted(seen, sender);
     starts.extend(
         recorded
             .into_iter()
@@ -924,12 +923,11 @@ pub(crate) fn step_admits(
     // cheapest first.
     let hash = stored.hash();
     let seen = cx.record_seen(record)?;
-    if seen_accepted(seen.as_deref(), &own, &sender) {
+    if seen_accepted(seen.as_deref(), &sender) {
         return Ok(true);
     }
     let attempted = attempted_starts(
         seen.as_deref(),
-        &own,
         &sender,
         state::cx_scan::<bool>(cx, &key::periods_recorded(record))?
             .into_iter()
@@ -1172,14 +1170,13 @@ impl Paykit {
         let seen = self.app.record_seen(record).await?;
         let attempted = attempted_starts(
             seen.as_deref(),
-            &own,
             &sender,
             self.local_scan::<bool>(&key::periods_recorded(record))
                 .await?
                 .into_iter()
                 .map(|(key, _)| key),
         );
-        let exempt = seen_accepted(seen.as_deref(), &own, &sender)
+        let exempt = seen_accepted(seen.as_deref(), &sender)
             || confirmed_while_blocked(
                 &self
                     .local_scan(key::SEND_EXEMPTIONS)
@@ -1624,21 +1621,21 @@ mod tests {
         let asked = request(&bob, &alice, Some(AT));
         let hash = asked.hash();
         record.request = Some(asked);
-        let seen = |record: &ActivityRecord| record.to_json().unwrap();
-        assert!(!seen_accepted(Some(&seen(&record)), &alice.id(), &bob.id()));
-        assert!(!seen_accepted(None, &alice.id(), &bob.id()));
+        let seen = |record: &ActivityRecord| record.seen().unwrap().to_json().unwrap();
+        assert!(!seen_accepted(Some(&seen(&record)), &bob.id()));
+        assert!(!seen_accepted(None, &bob.id()));
         record.response = Some(alice.message(
             &bob,
             "paykit.payment_request_acceptance",
             vec![hash],
             object(serde_json::json!({ "label": null })),
         ));
-        assert!(seen_accepted(Some(&seen(&record)), &alice.id(), &bob.id()));
-        assert!(!seen_accepted(Some(&seen(&record)), &alice.id(), &[9; 32]));
+        assert!(seen_accepted(Some(&seen(&record)), &bob.id()));
+        assert!(!seen_accepted(Some(&seen(&record)), &[9; 32]));
         // An executor's acceptance under an Allowance isn't the user's.
         record.allowance_id =
             Some(paykit_lib::AllowanceId::parse("0b6e4d1c-3f2a-4b5e-9c7d-1a2b3c4d5e6f").unwrap());
-        assert!(!seen_accepted(Some(&seen(&record)), &alice.id(), &bob.id()));
+        assert!(!seen_accepted(Some(&seen(&record)), &bob.id()));
     }
 
     #[test]
@@ -1687,13 +1684,10 @@ mod tests {
         let mut record = ActivityRecord::new(ActivitySide::Payer, bob.id());
         record.request = Some(daily);
         record.attempted_periods = vec![start_of(20)];
-        let seen = record.to_json().unwrap();
-        assert_eq!(
-            seen_attempted(Some(&seen), &alice.id(), &bob.id()),
-            vec![start_of(20)]
-        );
-        assert!(seen_attempted(Some(&seen), &alice.id(), &[9; 32]).is_empty());
-        assert!(seen_attempted(None, &alice.id(), &bob.id()).is_empty());
+        let seen = record.seen().unwrap().to_json().unwrap();
+        assert_eq!(seen_attempted(Some(&seen), &bob.id()), vec![start_of(20)]);
+        assert!(seen_attempted(Some(&seen), &[9; 32]).is_empty());
+        assert!(seen_attempted(None, &bob.id()).is_empty());
     }
 
     #[test]
@@ -1759,10 +1753,11 @@ mod tests {
             .is_none());
         let mut request = ActivityRecord::new(ActivitySide::Payer, bob.id());
         request.request = Some(daily.clone());
-        let seen = request.to_json().unwrap();
-        assert!(period_entry(&alice.id(), &key_of, &seen, &request_key)
+        let value = request.to_json().unwrap();
+        assert!(period_entry(&alice.id(), &key_of, &value, &request_key)
             .unwrap()
             .is_none());
+        let seen = request.seen().unwrap().to_json().unwrap();
         // Both admission paths read the period's claim: with the request record not listing
         // it, and with the request record gone.
         let as_key = |start: u64| {
@@ -1772,7 +1767,7 @@ mod tests {
         };
         let until = (START + 40 * 86_400) * 1000;
         for seen in [Some(seen.as_slice()), None] {
-            let starts = attempted_starts(seen, &alice.id(), &bob.id(), [entry.clone()]);
+            let starts = attempted_starts(seen, &bob.id(), [entry.clone()]);
             assert_eq!(starts, vec![start_of(20)]);
             assert!(obligations(&daily, until, &starts, as_key).contains(&as_key(start_of(20))));
         }
