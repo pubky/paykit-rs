@@ -44,17 +44,17 @@ const ON: &str = "btc-lightning-bolt11";
 const REUSABLE: &str = "btc-lightning-bolt12";
 
 /// What the lists of an app show, and its details of some requests.
-struct Shown {
+pub(crate) struct Shown {
     requests: ActivityList<RequestView>,
-    payee_activity: ActivityList<PayeeActivity>,
+    pub(super) payee_activity: ActivityList<PayeeActivity>,
     receipts: Vec<ReceivedReceipt>,
     payments: Vec<PaymentView>,
     /// The payee's own receipts, each by its record and its hash.
-    own_receipts: Vec<([u8; 32], [u8; 32])>,
+    pub(super) own_receipts: Vec<([u8; 32], [u8; 32])>,
     details: Vec<Option<RequestView>>,
 }
 
-async fn all(app: &Paykit, requests: &[RequestRef]) -> Shown {
+pub(crate) async fn all(app: &Paykit, requests: &[RequestRef]) -> Shown {
     let own = app.retained_payee_receipts().await.unwrap();
     let mut details = Vec::new();
     for request in requests {
@@ -67,6 +67,16 @@ async fn all(app: &Paykit, requests: &[RequestRef]) -> Shown {
         payments: app.payments().await.unwrap(),
         own_receipts: own.iter().map(|r| (r.record, r.receipt.hash())).collect(),
         details,
+    }
+}
+
+impl Shown {
+    /// Take the payments of a restored app as it showed them in `before`, but for the mark that
+    /// a restore brought them back.
+    pub(crate) fn payments_as_before(&mut self, before: &Self) {
+        for (now, before) in self.payments.iter_mut().zip(&before.payments) {
+            now.restored = before.restored;
+        }
     }
 }
 
@@ -105,7 +115,7 @@ fn of_a_request(a: &RequestView, b: &RequestView) -> String {
 }
 
 /// Where `now` shows anything else than `before`, if it does.
-fn difference(before: &Shown, now: &Shown) -> Option<String> {
+pub(crate) fn difference(before: &Shown, now: &Shown) -> Option<String> {
     let counts = |of: &Shown| {
         let (requests, activity) = (&of.requests, &of.payee_activity);
         let left_out = (requests.left_out, activity.left_out);
@@ -182,8 +192,8 @@ async fn ordered(
 /// side and on the payee's. The app that has read the deletes, the same one once it let its copies
 /// go and opened again, and each of them while the Homeserver doesn't answer show what they showed
 /// before. An app on a new device, and one restored from the newest backup, say how much is missing,
-/// show none of it as unpaid, and show it all once they were idle. The restored till has its
-/// receipts at once.
+/// show none of it as unpaid, and show it all once they were idle, the till's receipts included:
+/// its backup has none of them.
 #[tokio::test]
 async fn test_history_shown_payments_stay_as_they_were() {
     let w = World::new();
@@ -327,16 +337,12 @@ async fn test_history_shown_payments_stay_as_they_were() {
         );
         assert!(sold.iter().all(|one| one.record == subscription), "{which}");
         let is_restored = which == "a restored app";
-        if is_restored {
-            assert!(now.own_receipts == before[n].own_receipts, "{n}");
-        }
+        assert!(now.own_receipts.is_empty(), "{which}");
         idle(&w, &mut app).await;
         let mut now = all(&app, &requests).await;
         // The payments made are those of the app that made them, and of its backup.
         if is_restored {
-            for (now, before) in now.payments.iter_mut().zip(&before[n].payments) {
-                now.restored = before.restored;
-            }
+            now.payments_as_before(&before[n]);
         } else {
             assert!(now.payments.is_empty(), "{which}");
             now.payments.clone_from(&before[n].payments);

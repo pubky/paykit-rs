@@ -38,8 +38,8 @@ use paykit_lib::records::{
 use paykit_lib::scopes::{acts_as_payee, check_own_certificate, PaykitScope, ScopeName};
 use paykit_lib::{Label, PaykitKindRules};
 use pubky_dispatch_client::app::{
-    decode_local_state, encode_local_state, Collection as DispatchCollection, Effect, History,
-    LocalView, LocalWrite, LossActions, MissedEntries, OpaqueRule, Outcome, Protocol,
+    decode_local_state, encode_local_state, Collection as DispatchCollection, Effect, FiledCopy,
+    History, LocalView, LocalWrite, LossActions, MissedEntries, OpaqueRule, Outcome, Protocol,
     ProtocolLayer, ProviderLoss, PutBack, ReceiveContext, ReceivedMessage, RecordDeletion,
     RecordExpiry, RecordMarkContext, ResendNeeded, RestoreContext, StoreFailure, WriteBase,
 };
@@ -58,7 +58,7 @@ use serde_json::{Map, Value};
 use crate::activity::{self, KeptSide, SideTag};
 use crate::allowances::ConsentEntry;
 use crate::allowances::UsersEnd;
-use crate::backup_layer;
+use crate::backup_layer::{self, made_anew};
 use crate::marks::{DropMark, KeyWaitMark, QueuedRequest};
 use crate::notices::KeptNotice;
 use crate::pay::ListAsk;
@@ -1024,16 +1024,25 @@ pub(crate) fn restore_paykit_layer(
         delivery_notices.insert(key, notice);
     }
     let mut history = crate::deletions::RestoredReceipts::default();
-    for prefix in [key::RETAINED_RECEIPTS, key::KEPT_REQUESTS] {
-        let previous = restoring
-            .previous_local_scan(prefix.as_bytes())
-            .map_err(|_| "the installation's payee history cannot be read")?;
-        for (key, value) in previous {
-            let family = StateKey::parse(&key).ok_or("invalid retained payee history key")?;
-            history
-                .local(&key, &value, &family, &binder)
-                .map_err(|_| "invalid retained payee history")?;
-        }
+    // Its members alone, not their number.
+    let shared = format!("{}/", ShortList::SharedReceipts.name());
+    let mut previous = Vec::new();
+    for prefix in [
+        key::RETAINED_RECEIPTS,
+        key::KEPT_REQUESTS,
+        &shared,
+        key::RECEIPTS_OF_SETTLEMENTS,
+    ] {
+        let rows = restoring.previous_local_scan(prefix.as_bytes());
+        previous.extend(rows.map_err(|_| "the installation's payee history cannot be read")?);
+    }
+    // Of what finds the receipts, only what they don't say themselves, as in a backup.
+    backup_layer::leave_out(&mut previous);
+    for (key, value) in previous {
+        let family = StateKey::parse(&key).ok_or("invalid retained payee history key")?;
+        history
+            .local(&key, &value, &family, &binder)
+            .map_err(|_| "invalid retained payee history")?;
     }
     history
         .previous_activity(restoring, &binder)
@@ -1465,48 +1474,8 @@ pub(crate) fn restore_paykit_layer(
             | StateKey::RestoreConsent(_)
             | StateKey::RestoreApproval(_)
             | StateKey::ExecutionApproval { .. } => continue,
-            // The marks of records not yet listed and of the payer pass owed aren't the
-            // backup's to give: this restore sets its own.
-            // The certificate last listed under is the backup's own: this restore sets it to
-            // the restored one, which its listing covers.
-            // A stored entry's note is the client's entry's: the client tells of the entries it
-            // restores again, and the note is kept anew then (`stored.rs`). A taken event's
-            // mark isn't restored: the client tells the protocol again of the events a restore
-            // carries, under the same IDs in place or new ones elsewhere, and taking an event
-            // again changes nothing: a dropped entry's time is already in its sender's mark,
-            // which asks on its own cadence (`marks.rs`).
-            StateKey::RecordsUnlisted
-            | StateKey::MissedUnlisted
-            | StateKey::PayerPassOwed
-            | StateKey::AppRemoved
-            | StateKey::OwnResendOwed
-            | StateKey::ListedCert
-            | StateKey::Flagged
-            | StateKey::StoredNote { .. }
-            | StateKey::Taken(_) => continue,
-            // The client omits its kept batches on restore: no batch of the later write, or of
-            // the user's cancellation, is kept by the restored app.
-            StateKey::HeldWrite { .. } | StateKey::CancellationBatch(_) => continue,
-            // Only the original installation holds this duty. A restore reconciles its
-            // shared end through the outgoing delivery notices.
-            StateKey::OwedEnd(_) => continue,
-            // The time of the last read of the lists isn't restored: the copy of the deny
-            // list the backup holds may be stale by any time, so the list is read again before
-            // any payment (Paykit spec 8.1).
-            // A deny change told goes with them: a restore reads the lists again anyway.
-            StateKey::ListsRead
-            | StateKey::ListsReadUnder
-            | StateKey::ListsTold
-            | StateKey::FlaggedBehind => continue,
-            // The client omits its kept batches on restore, the opening ones too.
-            StateKey::OpeningBatch { .. } => continue,
-            // How a raise was last tried belongs to the installation that tried it.
-            StateKey::RaiseRetry => continue,
-            // The restored marks are looked at anew.
-            StateKey::SettledSinceLoss => continue,
-            // Nor the service time the delivery hook judges by: the restore's first read
-            // writes it again, and until then the device clock alone judges.
-            StateKey::ServiceTime => continue,
+            // No backup has these: the restore makes them anew (`crate::backup_layer`).
+            made_anew!() => continue,
             // The records waiting for their check against the block floor, and those an own
             // write of the floor settled as dated before it, are kept: a clean restore lifts
             // its hold with no raise of the floor, so the note is what still holds them
@@ -1516,23 +1485,6 @@ pub(crate) fn restore_paykit_layer(
                 writes.push(LocalWrite::Put { key, value });
                 continue;
             }
-            // The rows of the journal are written again with every entry restored, each as
-            // open, so the first resume after a restore reads them all (`state::JournalRow`).
-            StateKey::JournalRow { .. } => continue,
-            // What finds the kept receipts is built again from them (`deletions/lookup.rs`),
-            // and the restore's listing takes every record again, so notes again one that
-            // doesn't read.
-            StateKey::ReceiptsOfSettlement(_)
-            | StateKey::ReceiptsOfRecord(_)
-            | StateKey::ShortList(_)
-            | StateKey::ShortListed(..) => continue,
-            // The index of the limit on requests not yet accepted is the records': the
-            // restore's listing, which comes before any request is judged, observes every
-            // record again (`open_requests.rs`).
-            StateKey::OpenRequest { .. }
-            | StateKey::PaidSender(_)
-            | StateKey::AllowerOf(_)
-            | StateKey::PeriodRecorded { .. } => continue,
             // A stored request left out stays left out across a backup taken before its
             // entry was forgotten: the restored client tells of the entry again, and its note
             // is kept placed, so the entry is forgotten rather than judged again (Paykit spec
@@ -1962,7 +1914,6 @@ pub(crate) fn restore_paykit_layer(
                 writes.push(LocalWrite::Put { key, value });
                 continue;
             }
-            StateKey::ListDiscovery => continue,
             StateKey::ListRecipient(_) => {
                 let recipient =
                     state::restored::<crate::publish::ListRecipient>(&key, &value, &binder)
@@ -2050,7 +2001,10 @@ pub(crate) fn restore_paykit_layer(
                 settlement_marks.insert(key, value);
                 continue;
             }
-            family @ (StateKey::RetainedReceipt(..) | StateKey::KeptRequest(_)) => {
+            family @ (StateKey::RetainedReceipt(..)
+            | StateKey::KeptRequest(_)
+            | StateKey::ReceiptsOfSettlement(_)
+            | StateKey::ShortListed(ShortList::SharedReceipts, _)) => {
                 history
                     .local(&key, &value, &family, &binder)
                     .map_err(|err| {
@@ -3007,9 +2961,10 @@ impl Protocol for PaykitProtocol {
         check_own_certificate(cert).map_err(|error| error.to_string())
     }
 
-    /// Paykit's layer is its whole local state, as the client's default writes it,
-    /// compressed (`crate::backup_layer`).
-    fn backup_layer(&self, state: Vec<KeyValue>) -> Result<Vec<u8>, String> {
+    /// Paykit's layer is its local state without what a restore makes anew, as the client's
+    /// default writes it, compressed (`crate::backup_layer`).
+    fn backup_layer(&self, mut state: Vec<KeyValue>) -> Result<Vec<u8>, String> {
+        backup_layer::leave_out(&mut state);
         Ok(backup_layer::pack(&encode_local_state(&state)))
     }
 
@@ -3576,6 +3531,18 @@ impl Protocol for PaykitProtocol {
         context: &ReceiveContext<'_>,
     ) -> Result<Vec<LocalWrite>, StoreFailure> {
         crate::allowances::lifetime_ended(record, version, context)
+    }
+
+    fn record_let_go(
+        &self,
+        record: &RecordMarkContext<'_>,
+        filed: &[FiledCopy],
+        context: &ReceiveContext<'_>,
+    ) -> Result<Vec<LocalWrite>, StoreFailure> {
+        if record.collection.name != Collection::PayeeActivity.name() {
+            return Ok(Vec::new());
+        }
+        crate::deletions::let_receipt_go(&record.key, filed, context).map_err(step_failure)
     }
 
     fn qualify_record_mark(

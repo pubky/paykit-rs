@@ -3,7 +3,7 @@
 //! names the settlement its receipt is for (Paykit wire 5.3, Settlement credited), so a
 //! method that can't say now which settlement an earlier proof names hides no credit.
 
-mod lookup;
+pub(crate) mod lookup;
 mod second_till;
 
 use std::collections::BTreeMap;
@@ -46,7 +46,7 @@ const SECOND_ON: &str = "btc-lightning-bolt11";
 /// The settlement both occurrences are paid in.
 const SETTLEMENT: [u8; 32] = [0x51; 32];
 /// Another settlement.
-const OTHER: [u8; 32] = [0x52; 32];
+pub(crate) const OTHER: [u8; 32] = [0x52; 32];
 
 fn cant_name_first(w: &World, cant: bool) {
     w.rail.settlement_not_now_on(FIRST_ON, cant);
@@ -142,7 +142,7 @@ async fn carols_wallet(w: &World) -> Paykit {
 
 /// `shop`, an app of `payee`, credits `record` with no mark: its settlement's bucket takes
 /// none, and the user confirms the credit (Paykit spec 8.1 step 4). Returns the receipt.
-async fn credited_without_a_mark(
+pub(crate) async fn credited_without_a_mark(
     payee: &TestSigner,
     shop: &mut Paykit,
     record: &[u8; 32],
@@ -179,7 +179,7 @@ async fn credited(shop: &Paykit) -> Vec<[u8; 32]> {
 /// `shop` credits `record` nothing, also when the user confirms that it may be credited
 /// already: its settlement is credited to another occurrence. The host is told so, and
 /// nothing is asked of the user.
-async fn refused_as_credited_elsewhere(shop: &mut Paykit, record: &[u8; 32]) {
+pub(crate) async fn refused_as_credited_elsewhere(shop: &mut Paykit, record: &[u8; 32]) {
     for details in [
         ReceiptDetails::new(),
         ReceiptDetails::new()
@@ -194,7 +194,7 @@ async fn refused_as_credited_elsewhere(shop: &mut Paykit, record: &[u8; 32]) {
 }
 
 /// The ID the method names `settlement` by.
-fn named(w: &World, settlement: [u8; 32]) -> Vec<u8> {
+pub(crate) fn named(w: &World, settlement: [u8; 32]) -> Vec<u8> {
     let tx: String = settlement.iter().map(|b| format!("{b:02x}")).collect();
     let proof = serde_json::json!({ "rail": "fake", "tx": tx });
     w.rail
@@ -216,7 +216,7 @@ pub(crate) fn payee_target(collection: Collection, natural: &[u8]) -> RecordTarg
 }
 
 /// The bucket `settlement`'s mark goes in, of `shop`'s identity.
-fn bucket_target(w: &World, shop: &Paykit, settlement: [u8; 32]) -> RecordTarget {
+pub(crate) fn bucket_target(w: &World, shop: &Paykit, settlement: [u8; 32]) -> RecordTarget {
     let tag = settlement_tag(shop.app().naming_key(), &named(w, settlement));
     payee_target(
         Collection::Settlements,

@@ -1433,7 +1433,7 @@ fn with_given_up_notice(
     );
     state.push((
         key.into_bytes(),
-        serde_json::json!({ "v": 10, "d": notice }),
+        serde_json::json!({ "v": 11, "d": notice }),
     ));
     with_layer(good, state)
 }
@@ -1577,7 +1577,7 @@ async fn test_restore_acknowledged_notice_without_its_payment_refused() {
     });
     state.push((
         format!("nt/{attempt}/paid_after_failed").into_bytes(),
-        serde_json::json!({ "v": 10, "d": notice }),
+        serde_json::json!({ "v": 11, "d": notice }),
     ));
     let target = store();
     let error = refused_restore(&w, with_layer(&good, state), Arc::clone(&target)).await;
@@ -3239,7 +3239,7 @@ async fn test_restore_kept_request_that_doesnt_verify_writes_nothing() {
 
 /// `value` as Paykit's local state keeps it.
 pub(crate) fn kept(value: serde_json::Value) -> serde_json::Value {
-    serde_json::json!({ "v": 10, "d": value })
+    serde_json::json!({ "v": 11, "d": value })
 }
 
 /// The `msg_id` of the message a [`kept`] value holds.
@@ -5603,7 +5603,7 @@ async fn test_restore_own_unblock_mark_without_its_batch_refused() {
     let mut layer = layer_of(&good);
     layer.push((
         format!("bk/{}", pubky_dispatch_core::enc::b64(&w.bob_id())).into_bytes(),
-        serde_json::json!({ "v": 10, "d": { "blocked": false, "batch": null } }),
+        serde_json::json!({ "v": 11, "d": { "blocked": false, "batch": null } }),
     ));
     layer.sort_by(|a, b| a.0.cmp(&b.0));
     refused_writing_nothing(
@@ -7373,7 +7373,6 @@ async fn test_backup_layer_holds_none_of_the_apps_keys() {
         .join("\n");
     // Something every payment holds, so an unread layer doesn't pass.
     assert!(layer.contains("j/"), "no journal entry in the layer");
-    let mut checked = 0;
     for member in [
         "keys",
         "receive_keys",
@@ -7381,13 +7380,12 @@ async fn test_backup_layer_holds_none_of_the_apps_keys() {
         "naming",
         "naming_part",
     ] {
-        assert!(!backup[member].is_null(), "the client renamed `{member}`");
-        for secret in long_strings(&backup[member]) {
-            checked += 1;
+        let secrets = long_strings(&backup[member]);
+        assert!(!secrets.is_empty(), "the client renamed `{member}`");
+        for secret in secrets {
             assert!(!layer.contains(&secret), "a value of `{member}`");
         }
     }
-    assert!(checked >= 5, "{checked} values checked");
 }
 
 /// Every string in `value` long enough for a key.

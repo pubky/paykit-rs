@@ -150,13 +150,15 @@ fn damage(bytes: &[u8], how: Damage) -> Vec<u8> {
     serde_json::to_vec(&value).unwrap()
 }
 
+/// `backup` with the rows of `changes` in Paykit's layer, over those it has under their keys.
 fn replace(backup: &PaykitBackup, changes: &[(Vec<u8>, Vec<u8>)]) -> PaykitBackup {
     let mut value: Value = serde_json::from_slice(&backup.to_bytes().unwrap()).unwrap();
     let data =
         pubky_dispatch_core::enc::unb64(value["layers"][0]["data"].as_str().unwrap()).unwrap();
     let mut layer = paykit_sdk::read_backup_layer(&data).unwrap();
     for (key, bytes) in changes {
-        layer.iter_mut().find(|(k, _)| k == key).unwrap().1 = bytes.clone();
+        layer.retain(|(k, _)| k != key);
+        layer.push((key.clone(), bytes.clone()));
     }
     value["layers"][0]["data"] = Value::String(pubky_dispatch_core::enc::b64(
         &paykit_sdk::write_backup_layer(&layer),
@@ -831,7 +833,7 @@ async fn checkpoint_own_request(w: &World) -> (Paykit, Arc<dyn StateStore>, Stor
 async fn test_recovery_checkpoint_empty_waiting_after_reload_refused() {
     let w = World::new();
     let (mut shop, storage, original) = Box::pin(checkpoint_own_request(&w)).await;
-    let value = json!({"v": 10, "d": {"waiting": [], "restored_at_ms": w.clock.now_ms()}});
+    let value = json!({"v": 11, "d": {"waiting": [], "restored_at_ms": w.clock.now_ms()}});
     let bad = checkpoint_put(&mut shop, b"ro", &value).await;
     let mut shop = checkpoint_reload(&w, shop, storage).await;
     let error = shop
@@ -1111,13 +1113,13 @@ async fn test_recovery_checkpoint_malformed_live_transients_remain_backable() {
     let (mut wallet, _, _, _) = Box::pin(produced(&w, Family::RestoreHold)).await;
     let mut owed = checkpoint_value(&wallet, b"ro").await;
     owed["d"]["waiting"] = json!([]);
-    let ro = checkpoint_put(&mut wallet, b"ro", &owed).await;
+    checkpoint_put(&mut wallet, b"ro", &owed).await;
     let backup = wallet.backup().await.unwrap();
     let value: Value = serde_json::from_slice(&backup.to_bytes().unwrap()).unwrap();
     let data =
         pubky_dispatch_core::enc::unb64(value["layers"][0]["data"].as_str().unwrap()).unwrap();
     let layer = paykit_sdk::read_backup_layer(&data).unwrap();
-    assert_eq!(layer.iter().find(|(key, _)| key == b"ro").unwrap().1, ro);
+    assert!(!layer.iter().any(|(key, _)| key == b"ro"));
     Box::pin(checkpoint_regenerated(&w, &backup)).await;
 }
 

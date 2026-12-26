@@ -1,9 +1,10 @@
-//! Retain a payee's verified receipts (Paykit spec 6, "Verified receipts").
+//! Retain a payee's verified receipts, each until the record it was credited in has moved and the
+//! device keeps it from its history file (Paykit spec 6, "Verified receipts", 6.1).
 
-mod lookup;
+pub(crate) mod lookup;
 mod restore;
 
-pub(crate) use lookup::ReceiptsOf;
+pub(crate) use lookup::{let_receipt_go, ReceiptsOf};
 pub(crate) use restore::RestoredReceipts;
 
 use paykit_lib::collections::Collection;
@@ -317,10 +318,14 @@ pub(crate) fn observe_receipt(
         return Ok(writes);
     };
     let storage_key = evidence.key();
-    let kept = state::cx_get::<ReceiptEvidence>(cx, &storage_key).map_err(corrupt)?;
-    let mut evidence = kept.clone().unwrap_or(evidence);
-    writes.extend(lookup::index_in_step(cx, &mut evidence, activity, answer).map_err(corrupt)?);
-    if kept.as_ref() != Some(&evidence) {
+    let kept = state::cx_get::<RetainedEntry>(cx, &storage_key).map_err(corrupt)?;
+    let (mut evidence, copy) = match &kept {
+        Some(kept) => (kept.evidence.clone(), &kept.activity),
+        None => (evidence, activity),
+    };
+    let found = lookup::index_in_step(cx, &mut evidence, copy, activity, answer);
+    writes.extend(found.map_err(corrupt)?);
+    if kept.as_ref().map(|kept| &kept.evidence) != Some(&evidence) {
         writes.push(
             state::local_put(&storage_key, &evidence).map_err(crate::protocol::view_failure)?,
         );
@@ -466,12 +471,12 @@ impl Paykit {
             }
         }
         // An app that joined after a record moved has its receipt from the history file alone.
-        let known: std::collections::HashSet<[u8; 32]> =
+        // Each file counts: two can have the record with different receipts.
+        let mut known: std::collections::HashSet<[u8; 32]> =
             result.iter().map(|kept| kept.receipt.hash()).collect();
-        let moved = self.filed_records(ActivitySide::Payee).await?.rest();
         for crate::history::ShownRecord {
             key, label, record, ..
-        } in moved
+        } in self.each_filed(ActivitySide::Payee).await?
         {
             let read_scope = Collection::PayeeActivity.policy(label.as_ref()).read_scope;
             if !self.app.cert().holds_scope(&read_scope)
@@ -481,7 +486,7 @@ impl Paykit {
             }
             if let Some(receipt) = record
                 .receipt
-                .filter(|receipt| !known.contains(&receipt.hash()))
+                .filter(|receipt| known.insert(receipt.hash()))
             {
                 result.push(RetainedPayeeReceipt {
                     record: key,
