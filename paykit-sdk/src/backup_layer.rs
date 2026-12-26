@@ -2,10 +2,11 @@
 //! compressed, as signed messages repeat names, certificates and identifiers a lot.
 //!
 //! **Only Paykit's layer is compressed.** How far text compresses depends on everything
-//! beside it, and a contact chooses some of the text here, so whoever stores a backup would
-//! learn from its size about anything secret compressed together with it. Paykit's local
-//! state holds none of the app's keys (they are the client's, outside this layer), and what
-//! is added to it must not either.
+//! beside it, and a contact chooses some of the text here. So whoever stores the backups and
+//! works with such a contact could learn from their sizes something about what else this
+//! layer holds, such as what the wallet keeps for other contacts. The app's keys are never
+//! among it: they are the client's, outside this layer, and nothing added to Paykit's local
+//! state may hold any.
 //!
 //! A restore reads the layer from bytes the host kept, so they are untrusted here: a layer
 //! unpacks to at most what a restore can commit, and unpacking stops there.
