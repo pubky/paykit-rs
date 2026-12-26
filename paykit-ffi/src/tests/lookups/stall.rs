@@ -6,9 +6,9 @@ use super::*;
 const REQUEST: &str = "paykit.payment_request";
 
 /// Three requests in one stall, to different contacts of whom one is silent too. The first is
-/// saved after its try, the others at once, though the wallet tries the saved ones meanwhile.
-/// Once the Dispatch answers, the two who can be reached get theirs, once each, with no call of
-/// the host, and the silent one is still asked.
+/// tried before it answers, the others only saved, though the wallet tries the saved ones
+/// meanwhile. Once the Dispatch answers, the two who can be reached get theirs, once each, with
+/// no call of the host, and the silent one is still asked.
 async fn requests_in_a_stall_go_by_themselves(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
@@ -99,7 +99,8 @@ async fn failed_resend_waits_for_a_receive(world: &World) -> TestResult {
             "{told:?}"
         );
     }
-    soon(wallet.receive()).await?;
+    // It first asks whether the Dispatch answers again, with a wait for the feed.
+    as_time_passes(world, wallet.receive()).await?;
     soon(wallet.flush()).await?;
     received(&mut payer, REQUEST, 2).await?;
     wallet.shutdown().await?;

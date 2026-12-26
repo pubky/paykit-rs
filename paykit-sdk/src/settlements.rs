@@ -2,7 +2,7 @@
 //! (Paykit spec 6 and 8.1 step 4, Paykit wire 5.7).
 
 use paykit_lib::collections::Collection;
-use paykit_lib::derive::{occurrence_tag, settlement_bucket, settlement_tag};
+use paykit_lib::derive::{mark_settlement_tag, occurrence_tag, settlement_bucket, settlement_tag};
 use paykit_lib::records::{
     CreditDecision, CurrentBucket, OccurrenceKind, RecordBinding, SeenMarks, SettlementBucket,
 };
@@ -92,6 +92,27 @@ impl Paykit {
             }
         }
         Ok(seen)
+    }
+
+    /// Whether a mark this app has seen credits the settlement `id` to the payment without a
+    /// request at `activity`, read from its own copy (Paykit wire 5.7, Reading).
+    pub(crate) async fn marked_as_credited(
+        &self,
+        id: &[u8],
+        activity: &ActivityTarget,
+    ) -> Result<bool> {
+        let naming = self.app.naming_key();
+        let tag = settlement_tag(naming, id);
+        let number = settlement_bucket(&tag);
+        let key = self
+            .app
+            .record_key(&crate::settlement_marks::target(number))?;
+        let occurrence = occurrence_tag(naming, &activity.natural_key);
+        let seen = self.known_marks(number, &key).await?;
+        Ok(seen.marks().iter().any(|mark| {
+            mark.settlement == mark_settlement_tag(&tag)
+                && mark.names(OccurrenceKind::PaymentWithoutRequest, &occurrence)
+        }))
     }
 
     /// Decide the credit of the settlement `id`, paid at the verified time `paid_at`, to the
@@ -184,6 +205,9 @@ impl Paykit {
                         json,
                         key: &record.key,
                     })?;
+                    if let CreditDecision::Credit { twice, .. } = &decision {
+                        self.note_credited_twice(number, &key, twice, &seen).await?;
+                    }
                 }
             }
         }
@@ -510,7 +534,6 @@ mod tests {
         let key = SettlementBucket::record_key(number, &own, &naming).unwrap();
         let seen = SeenMarks::new(number);
         let held = |version| SharedRecord {
-            may_be_deleted: false,
             deleted: false,
             key,
             collection: Collection::Settlements.name().to_owned(),
@@ -523,6 +546,7 @@ mod tests {
             doubtful: false,
             flagged: false,
             not_taken: false,
+            may_be_deleted: false,
             different_write_at_held_version: false,
             divergent: false,
         };

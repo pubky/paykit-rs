@@ -76,6 +76,7 @@ async fn test_list_delivery_receive_waits_for_no_contact_that_cannot_be_reached(
     let contacts = unreachable(&w, &mut shop, 12).await;
     let before = reads(&w, &contacts);
     assert!(before.iter().all(|reads| *reads > 0), "a host's call tries");
+    let shared = shop.app().queued_messages("paykit").await.unwrap();
     // The lists are queued, then their renewals are due as well.
     for elapsed in [0, HOUR_MS, HALF_LIFETIME_MS] {
         w.clock.advance_ms(elapsed);
@@ -84,11 +85,14 @@ async fn test_list_delivery_receive_waits_for_no_contact_that_cannot_be_reached(
         assert_eq!(w.clock.now_ms(), began, "the receive waited for a contact");
         assert_eq!(reads(&w, &contacts), before);
     }
-    // Each renewal was recorded and queued beside the list it replaces.
+    // Each renewal was recorded and queued in the place of the list before it.
     let queued = shop.app().queued_messages("paykit").await.unwrap();
     for to in &contacts {
-        assert_eq!(queued.iter().filter(|queued| queued.to == *to).count(), 2);
+        assert_eq!(queued.iter().filter(|queued| queued.to == *to).count(), 1);
     }
+    assert!(shared
+        .iter()
+        .all(|list| queued.iter().all(|queued| queued.msg_id != list.msg_id)));
     // A replaced list is never tried: twelve tries, one for each contact.
     shop.flush().await.unwrap();
     let once: Vec<_> = (0..contacts.len()).map(|n| (n, 1)).collect();
@@ -271,7 +275,7 @@ async fn looking_up(w: &World) -> (Paykit, Paykit, (PeerWork, StepAsk)) {
     (shop, wallet, ask)
 }
 
-fn share(recipient: [u8; 32], payload: &str) -> ListCall {
+pub(crate) fn share(recipient: [u8; 32], payload: &str) -> ListCall {
     ListCall::Publish {
         recipient,
         endpoints: offered(payload),

@@ -193,7 +193,11 @@ fn keep_batches(w: &World, n: usize) {
 
 /// Alice pays while the method can't say now who paid, so her proof waits, and the method
 /// then states that she paid: the shop's record and alice's waiting proof, which may open it.
-async fn alice_may_open(w: &World, wallet: &mut Paykit, shop: &mut Paykit) -> WaitingProofOf {
+pub(crate) async fn alice_may_open(
+    w: &World,
+    wallet: &mut Paykit,
+    shop: &mut Paykit,
+) -> WaitingProofOf {
     w.rail.set_paid_by_unanswered(w.alice_id(), true);
     let attempt = paid(w, wallet, shop).await;
     shop.receive(None).await.unwrap();
@@ -207,7 +211,7 @@ async fn alice_may_open(w: &World, wallet: &mut Paykit, shop: &mut Paykit) -> Wa
     (attempt, alice)
 }
 
-type WaitingProofOf = (paykit_lib::AttemptId, paykit_sdk::WaitingProof);
+pub(crate) type WaitingProofOf = (paykit_lib::AttemptId, paykit_sdk::WaitingProof);
 
 #[tokio::test]
 async fn test_waiting_proofs_kept_receipt_batch_marks_the_proof_it_opens_with() {
@@ -595,6 +599,18 @@ async fn fill_bucket(w: &World, shop: &mut Paykit, attempt: paykit_lib::AttemptI
     .await;
 }
 
+/// Mark `attempt`'s payment without a request as credited in the shop's settlement bucket, as
+/// the own app that credited it does.
+pub(crate) async fn mark_credited(w: &World, shop: &mut Paykit, attempt: paykit_lib::AttemptId) {
+    let natural = paykit_lib::derive::natural_key::payee_payment_record(
+        &endpoint("btc-lightning-bolt12"),
+        &settlement_of(w, attempt).await,
+    );
+    let occurrence = paykit_lib::derive::occurrence_tag(shop.app().naming_key(), &natural);
+    let kind = paykit_lib::records::OccurrenceKind::PaymentWithoutRequest;
+    write_bucket(w, shop, attempt, Some((kind, occurrence)), 0).await;
+}
+
 /// Write the shop's settlement bucket of `attempt`'s payment, a bucket of its own
 /// identity, as another own app would: `others` marks of other settlements, and, with
 /// `marked`, a mark of the payment's settlement for that occurrence kind and tag. Returns
@@ -610,19 +626,7 @@ async fn write_bucket(
     use paykit_lib::derive::{mark_settlement_tag, natural_key, settlement_bucket, settlement_tag};
     use paykit_lib::records::{OccurrenceKind, SettlementMark};
     use pubky_dispatch_client::app::{Collection as DispatchCollection, OpBatch, RecordTarget};
-    let Some(paykit_sdk::rail::RailOutcome::Paid(paid)) =
-        paykit_sdk::rail::Rail::payment(&*w.rail, attempt)
-            .await
-            .unwrap()
-    else {
-        panic!("not paid")
-    };
-    let id = paykit_sdk::rail::Rail::settlement_id(
-        &*w.rail,
-        &endpoint("btc-lightning-bolt12"),
-        &paid.proof,
-    )
-    .unwrap();
+    let id = settlement_of(w, attempt).await;
     let tag = settlement_tag(shop.app().naming_key(), &id);
     let number = settlement_bucket(&tag);
     let mut marks = Vec::new();
@@ -4373,7 +4377,7 @@ async fn unreadable_at_its_settlement(
 }
 
 /// The settlement the method names for the payment of `attempt`.
-async fn settlement_of(w: &World, attempt: paykit_lib::AttemptId) -> Vec<u8> {
+pub(crate) async fn settlement_of(w: &World, attempt: paykit_lib::AttemptId) -> Vec<u8> {
     let Some(paykit_sdk::rail::RailOutcome::Paid(paid)) =
         paykit_sdk::rail::Rail::payment(&*w.rail, attempt)
             .await

@@ -208,6 +208,7 @@ impl Paykit {
             Verdict::Paid(paid) => RailOutcome::Paid(paid),
             Verdict::Running => RailOutcome::Pending,
             Verdict::NotMade => RailOutcome::Failed,
+            Verdict::Refused(why) => return self.report_refused(entry, &why).await,
             Verdict::Doubt | Verdict::NoWord => return Ok(PayOutcome::Uncertain { attempt_id }),
         };
         self.take_outcome(entry, outcome, None).await

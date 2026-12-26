@@ -170,10 +170,14 @@ impl Rail for LedgerRail {
         })
     }
 
-    fn handoff_answer(&self, idempotency_key: AttemptId, maker: [u8; 16]) -> Option<RailOutcome> {
+    fn handoff_answer(
+        &self,
+        idempotency_key: AttemptId,
+        maker: [u8; 16],
+    ) -> Option<Result<RailOutcome, RailError>> {
         self.fake
             .handoff_answer(idempotency_key, maker)
-            .map(|o| self.outcome(idempotency_key, o))
+            .map(|answer| answer.map(|o| self.outcome(idempotency_key, o)))
     }
 
     fn handoff_running(&self, idempotency_key: AttemptId) -> bool {

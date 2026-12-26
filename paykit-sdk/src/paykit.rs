@@ -19,16 +19,19 @@ use paykit_lib::scopes::{acts_as_payee, MANAGE_CONTACTS};
 use paykit_lib::Label;
 use pubky_dispatch_client::app::{
     App, AppBackup, AppConfig, AppEnv, AppError, AppEvent, HeldCursor, IdentityRefresh,
-    JoinRequest, ProtocolSet, ReceiveReport,
+    JoinRequest, ProtocolSet, ReceiveReport, WaitingCalls,
 };
 use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_client::transport::BoxFuture;
 use pubky_dispatch_core::records::{AppRecordBody, Approval, IdentityDoc, IDENTITY_PATH};
 use pubky_dispatch_core::scopes::owns_root;
 
 use crate::error::{Refusal, Result};
 use crate::heap::on_heap;
 use crate::hold::OwnResendOwed;
-use crate::own_record::{capabilities_for, check_join_capabilities, holds_capabilities};
+use crate::own_record::{
+    capabilities_for, check_join_capabilities, holds_capabilities, read_to_feed_end,
+};
 use crate::protocol::PaykitProtocol;
 use crate::rail::{Rail, RailDeclaration};
 use crate::state::{key, Tx};
@@ -108,6 +111,19 @@ pub struct PaykitConfig {
     /// accepts each one whose prefix the certificate holds, and the receive step keeps them
     /// for the host ([`Paykit::extension_messages`]).
     pub extension_kinds: Vec<paykit_lib::kinds::ExtensionKind>,
+}
+
+/// What the client's restore or backup `answered`. Both check Paykit's layer, whose refusal
+/// the client gives only as text: a store failure behind it, one of reading the installation
+/// or a layer over the store's sizes, is answered as the store failure it is.
+fn layer_checked<T>(
+    answered: std::result::Result<T, AppError>,
+    protocol: &PaykitProtocol,
+) -> std::result::Result<T, AppError> {
+    match (answered, protocol.take_restore_store_failure()) {
+        (Err(AppError::InvalidData(_)), Some(failure)) => Err(AppError::Store(failure)),
+        (answered, _) => answered,
+    }
 }
 
 impl PaykitConfig {
@@ -580,18 +596,20 @@ pub struct HeldMessages {
 pub struct ReceiveSummary {
     /// The client's report of the feed read. Once the receive has returned, the host may
     /// acknowledge its duty events for Paykit up to the last one the report shows, and
-    /// app-wide only once every other protocol each is for has handled it
-    /// ([`Paykit::receive`]).
+    /// app-wide only once every other protocol each is for has handled it. With as many
+    /// notices of lost messages unacknowledged as the SDK keeps, it first acknowledges those
+    /// and receives again ([`Paykit::receive`], "Acknowledging duty events").
     /// A received message's entry receipt identifies any invitation redeemed for that
     /// delivery. This service observation does not authorize a payment or replace the
     /// signed request and its seller-scope checks.
     ///
     /// The read is bounded. `report.more` says it stopped on one of its per-call budgets,
-    /// such as its feed pages or the kept batches it sends again, with more to do now;
-    /// nothing it left is lost or reordered. The host handles the summary's events, then,
-    /// while `report.more` is set and `report.stopped` is not, calls [`Paykit::receive`]
-    /// again without waiting. With `report.stopped` set it inspects the reported event
-    /// instead: reading again does nothing until that is dealt with.
+    /// such as its feed pages or the kept batches it sends again, or for a call that waited
+    /// ([`Paykit::receive_until_called`]), with more to do now; nothing it left is lost or
+    /// reordered. The host handles the summary's events, then, while `report.more` is set and
+    /// `report.stopped` is not, calls [`Paykit::receive`] again without waiting. With
+    /// `report.stopped` set it inspects the reported event instead: reading again does nothing
+    /// until that is dealt with.
     pub report: ReceiveReport,
     /// The `msg_id`s of the messages received, each with its effect committed with the
     /// cursor move (Dispatch spec 8.2).
@@ -822,7 +840,7 @@ pub struct Paykit {
     /// [`Paykit::attach`] included: after [`App::join`], the first edit waits until a read
     /// reaches the end of the feed, which after a fresh join includes the listing of the
     /// collections finishing, over as many reads as it takes. Cleared by a read that reaches
-    /// the end of the feed (`Paykit::read_to_feed_end`). A join or a restore through Paykit
+    /// the end of the feed (`read_to_feed_end`). A join or a restore through Paykit
     /// owes none.
     pub(crate) own_record_read_owed: bool,
     /// Whether the wallet's last answer for the payer's complete history gave one, held in
@@ -863,6 +881,12 @@ pub struct Paykit {
     /// order they failed: a receive tries the others first (`Paykit::renew_lists`). Held in
     /// memory only, so a load starts again with the lists that expire first.
     pub(crate) failed_renewals: BTreeMap<[u8; 32], u64>,
+    /// The counterparty whose list a receive looked at last: the next one begins after it, so
+    /// where a call that waits ends each pass early, none keeps the others from their turn
+    /// (`Paykit::tend_private_lists`). Held in memory only: what is due is in the store.
+    pub(crate) last_list_visited: Option<[u8; 32]>,
+    /// Whether the last read ended well and left more to do now ([`Paykit::reads_on`]).
+    pub(crate) reads_on: bool,
     /// When, in service time, this handle last dropped the list offers it no longer keeps:
     /// once a day is enough, so a receive doesn't read them all (`publish/offers.rs`).
     pub(crate) offers_pruned_at: Option<u64>,
@@ -881,6 +905,10 @@ pub struct Paykit {
     /// Whether the lists were read since this handle's last receive or flush began: a raise
     /// owed asks for no second read before the next one ([`Paykit::raise_owed`]).
     pub(crate) lists_read_this_pass: bool,
+    /// When this handle's newest read of the lists was asked, app clock: its list shows every
+    /// own block (`bk/`) the client had applied before, unless another own app lifted it since
+    /// ([`Paykit::judged_deny`]).
+    pub(crate) lists_asked_at: u64,
     /// Whether this handle's last receive read the feed and stopped early: what waits on a
     /// read of the lists waits for the next receive ([`Paykit::read_lists_if_behind`]).
     pub(crate) read_stopped: bool,
@@ -993,10 +1021,13 @@ impl Paykit {
             sends: crate::sends::Sends::new(),
             raise_unwritten: false,
             failed_renewals: BTreeMap::new(),
+            last_list_visited: None,
+            reads_on: false,
             offers_pruned_at: None,
             floor_rewrite_due: false,
             floor_seen_unsettled: false,
             lists_read_this_pass: false,
+            lists_asked_at: 0,
             read_stopped: false,
             removal_seen: false,
             removal_kept: false,
@@ -1041,6 +1072,14 @@ impl Paykit {
     #[cfg(feature = "test-support")]
     pub fn read_claims_singly(&mut self) {
         self.claims_read_singly = true;
+    }
+
+    /// Take the feed as read to its end, as after a receive that brought nothing. For tests of
+    /// what else holds a repeat, which a receive before it would change.
+    #[cfg(feature = "test-support")]
+    pub fn take_feed_as_read(&mut self) {
+        self.feed_reads = self.feed_reads();
+        self.feed_reads.all_read = true;
     }
 
     /// Move this handle's last unwritten floor raise try `ms` back on its monotonic clock, as
@@ -1528,15 +1567,7 @@ impl Paykit {
         rail: Arc<dyn Rail>,
         timer: Arc<dyn Timer>,
     ) -> Result<Self> {
-        // A store failure while Paykit's layer read the installation is the caller's to
-        // retry, whatever text the client's restore gives for the refused layer.
-        let restore_store_failure = protocol.take_restore_store_failure();
-        let app = match (restored, restore_store_failure) {
-            (Err(AppError::InvalidData(_)), Some(failure)) => {
-                return Err(AppError::Store(failure).into())
-            }
-            (restored, _) => restored?,
-        };
+        let app = layer_checked(restored, &protocol)?;
         if app.already_restored() {
             // The store holds this very backup restored and what the app did since: nothing
             // was restored now, so the wallet opens as a load opens it, with no new hold and
@@ -1561,8 +1592,9 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// The client's errors, such as a backup over the store's sizes
-    /// (`AppEvent::BackupRefused`) or a journal Paykit's layer refuses; a store failure.
+    /// The client's errors, such as a backup over the store's sizes (`StoreError::TooLarge`,
+    /// with `AppEvent::BackupRefused` unless Paykit's state alone is over them) or a journal
+    /// Paykit's layer refuses; a store failure.
     pub async fn backup(&mut self) -> Result<PaykitBackup> {
         // A divergence of the block floor the client holds or reported goes into the backup
         // as the hold (`crate::floor`), whatever the receive that met it got to: it is this
@@ -1573,7 +1605,7 @@ impl Paykit {
             .set_restore_unblock_bound(taken_service_ms.map_or(u64::MAX, |time| {
                 time.saturating_add(pubky_dispatch_core::records::CLOCK_TOLERANCE_MS)
             }));
-        let app = self.app.backup_layered().await?;
+        let app = layer_checked(self.app.backup_layered().await, &self.protocol)?;
         Ok(PaykitBackup {
             app,
             taken_service_ms,
@@ -1855,14 +1887,19 @@ impl Paykit {
     /// for Paykit the duty events up to the last one its summary's report shows, with
     /// [`App::ack_events_for`] under `"paykit"`, the name [`PaykitProtocol`] registers,
     /// whether the call returned early, as with an account gone, or not: the SDK has kept what
-    /// it needs of the events about stored entries before it returns. The app-wide [`App::ack_events`] acknowledges each event for every
-    /// protocol it is for, so in an app with other protocols the host calls it only once
-    /// each of those has handled the event too. The SDK itself acknowledges for Paykit each
-    /// event it took, one by one ([`App::ack_event_with`]); the rest wait for the host, such
-    /// as `AppEvent::ListsUnverified`, which the host shows the user, and none of them holds
-    /// back an event the SDK took. An entry dropped unverified
-    /// (`AppEvent::StoredEntryDropped`) counts in its sender's mark, which asks that sender
-    /// to send it again (`marks.rs`).
+    /// it needs of the events about stored entries before it returns. One case waits for the
+    /// host: with as many notices of lost messages unacknowledged as the SDK keeps, a message
+    /// dropped while it waited for admission may not be counted yet. The host then
+    /// acknowledges such notices ([`Paykit::acknowledge_notice`]) and calls this again before
+    /// it acknowledges the events: with its event gone, the message is never counted. The
+    /// app-wide [`App::ack_events`] acknowledges each event for every protocol it is for, so
+    /// in an app with other protocols the host calls it only once each of those has handled
+    /// the event too. The SDK itself acknowledges for Paykit each event it took, one by one
+    /// ([`App::ack_event_with`]); the rest wait for the host, such as
+    /// `AppEvent::ListsUnverified`, which the host shows the user, and none of them holds back
+    /// an event the SDK took. An entry the client dropped while it waited
+    /// (`AppEvent::StoredEntryDropped`), unverified, for a key or for admission, counts in its
+    /// sender's mark, which asks that sender to send it again (`marks.rs`).
     ///
     /// An outgoing method may make the restore's first read before preparing its effects,
     /// and the first edit of the app's own record after a load reads the feed to its end
@@ -1906,7 +1943,44 @@ impl Paykit {
         let _delivery = self.delivery_operation();
         // The read's future goes on the heap: the client's read nests deep, and a host
         // polling it on a small stack, such as a test thread's 2 MiB, keeps room for it.
-        let summary = match on_heap(|| self.receive_inner(wait)).await {
+        let read = on_heap(|| self.receive_inner(wait, None)).await;
+        self.received(read).await
+    }
+
+    /// [`Paykit::receive`] with no wait, which ends early while a call waits in `calls`: that
+    /// call waits for one message and what a receive does at its end, not for everything that
+    /// came while the app was away. Each read handles one more message at least, however many
+    /// calls keep coming, and nothing is lost, reordered or handled twice
+    /// ([`App::receive_until_called`]).
+    ///
+    /// The call also goes between two counterparties whose Private Payment Lists the receive
+    /// publishes, answers or renews at its end. The others stay due, and the next read goes on
+    /// after the last one it looked at, so none keeps another from its turn (Paykit spec 8.4).
+    ///
+    /// The report of a receive that ended so says `more`, and the host reads on at once, after
+    /// the calls that waited. Until a read got to the end of the feed, no automatic payment goes
+    /// out ([`crate::NotNowReason::ReadAgain`]): a cancellation may be among the messages left.
+    ///
+    /// # Errors
+    ///
+    /// As [`Paykit::receive`].
+    pub async fn receive_until_called(&mut self, calls: &WaitingCalls) -> Result<ReceiveSummary> {
+        let _delivery = self.delivery_operation();
+        let read = on_heap(|| self.receive_inner(None, Some(calls))).await;
+        self.received(read).await
+    }
+
+    /// Whether the last read left more to do now (`report.more` of its summary): the host reads
+    /// on at once instead of waiting for the feed. Not after a read that failed or stopped: the
+    /// host pauses before the next one.
+    #[must_use]
+    pub fn reads_on(&self) -> bool {
+        self.reads_on
+    }
+
+    /// What a receive answers for `read`, with the summaries of the reads other calls made.
+    async fn received(&mut self, read: Result<ReceiveSummary>) -> Result<ReceiveSummary> {
+        let summary = match read {
             Ok(summary) => summary,
             Err(error) => return Err(self.told_if_removed(error).await),
         };
@@ -1919,7 +1993,7 @@ impl Paykit {
     /// The duty events kept and not acknowledged yet, as [`App::unacknowledged_events`] lists
     /// and hands them over, without those a receive leaves out of its report: the ends of
     /// deliveries the cancellation of their request gave up (Paykit spec 8.1, "Cancelled
-    /// before delivery").
+    /// before delivery"), and of asks to newly added contacts (Paykit spec 9).
     ///
     /// # Errors
     ///
@@ -1929,15 +2003,19 @@ impl Paykit {
         self.shown_events(events).await
     }
 
-    async fn receive_inner(&mut self, wait: Option<u32>) -> Result<ReceiveSummary> {
+    async fn receive_inner(
+        &mut self,
+        wait: Option<u32>,
+        calls: Option<&WaitingCalls>,
+    ) -> Result<ReceiveSummary> {
         // The method is asked once per proof in this receive, by every pass and judgement in
         // it. Its answers are forgotten when the receive ends, by the guard, even one dropped
         // midway.
         let _answers = self.begin_method_answers(true);
         self.begin_read()?;
-        let read = on_heap(|| self.read_before_effects(wait)).await?;
+        let read = on_heap(|| self.read_before_effects(wait, calls)).await?;
         self.refuse_removal_read(&read).await?;
-        on_heap(|| self.after_read(read)).await
+        on_heap(|| self.after_read(read, calls, None)).await
     }
 
     /// The receive a payment the user starts makes before it is planned
@@ -1947,20 +2025,26 @@ impl Paykit {
     pub(crate) async fn receive_for_payment(&mut self) -> Result<()> {
         let _answers = self.begin_method_answers(true);
         self.begin_read()?;
-        let read = on_heap(|| self.read_before_effects(None)).await?;
+        let read = on_heap(|| self.read_before_effects(None, None)).await?;
         self.refuse_removal_read(&read).await?;
         let (mut report, paused_before) = (read.report.clone(), read.paused_before.clone());
-        let error = match on_heap(|| self.after_read(read)).await {
+        let mut shown = None;
+        let error = match on_heap(|| self.after_read(read, None, Some(&mut shown))).await {
             Ok(summary) => {
                 self.remember_read(summary);
                 return Ok(());
             }
             Err(error) => error,
         };
-        if let (Ok(events), Ok(divergent)) = (
-            on_heap(|| self.shown_events(report.events)).await,
-            on_heap(|| self.newly_paused(&paused_before)).await,
-        ) {
+        // The events as shown when the step failed: it may have come after what they are judged
+        // by was gone. Before they were judged, all of that still stands.
+        let events = match shown {
+            Some(events) => Ok(events),
+            None => on_heap(|| self.shown_events(std::mem::take(&mut report.events))).await,
+        };
+        if let (Ok(events), Ok(divergent)) =
+            (events, on_heap(|| self.newly_paused(&paused_before)).await)
+        {
             report.events = events;
             self.remember_read(ReceiveSummary {
                 applied: applied(&report),
@@ -1992,10 +2076,51 @@ impl Paykit {
 
     /// Complete the client's read before a caller's already-recorded block is sent.
     /// That block must precede the outgoing recovery work in `after_read`.
-    pub(crate) async fn read_before_effects(&mut self, wait: Option<u32>) -> Result<ReadResult> {
+    ///
+    /// A restore's first read that takes a renewal reads on once: the client ends such a read
+    /// before the feed, since the listing starts again under the new certificate (Dispatch
+    /// spec 8.2, 12.4). The report of the read it ended is kept for the host.
+    pub(crate) async fn read_before_effects(
+        &mut self,
+        wait: Option<u32>,
+        calls: Option<&WaitingCalls>,
+    ) -> Result<ReadResult> {
+        let held = self.app.cert().hash();
+        let read = self.read_once(wait, calls).await?;
+        if !self.first_read_pending()
+            || self.app.cert().hash() == held
+            || !read.report.more
+            || read.report.stopped
+        {
+            return Ok(read);
+        }
+        // Nothing goes out for it: the first read is still owed.
+        Box::pin(self.finish_first_read(read)).await?;
+        self.read_once(wait, calls).await
+    }
+
+    /// One read of [`Paykit::read_before_effects`], boxed as a trait object: a read nests deep,
+    /// and the compiler would otherwise follow it whole through every caller.
+    fn read_once<'a>(
+        &'a mut self,
+        wait: Option<u32>,
+        calls: Option<&'a WaitingCalls>,
+    ) -> BoxFuture<'a, Result<ReadResult>> {
+        Box::pin(self.read_once_steps(wait, calls))
+    }
+
+    async fn read_once_steps(
+        &mut self,
+        wait: Option<u32>,
+        calls: Option<&WaitingCalls>,
+    ) -> Result<ReadResult> {
         // Each read counts its own try of a raise or a rewrite left unwritten, whichever call
         // makes it and whether or not it reads the lists ([`crate::floor::RaiseRetry`]).
         self.raise_tried_in_read = false;
+        // Until this read shows the end of the feed, one that fails or is dropped included.
+        self.feed_reads.at_end = false;
+        self.feed_reads.all_read = false;
+        self.reads_on = false;
         // Taken first, in the poll that set it, so no other read carries it.
         let for_record_edit = std::mem::take(&mut self.read_for_record_edit);
         // A held message's deadline waits for nothing Paykit reads: one too old is given up
@@ -2074,9 +2199,7 @@ impl Paykit {
         }
         self.floor_seen_unsettled = true;
         self.sync_continuity();
-        // Until this read shows the end of the feed, one that fails or is dropped included.
-        self.feed_reads.at_end = false;
-        let received = Box::pin(self.read_feed(wait)).await;
+        let received = Box::pin(self.read_feed(wait, calls)).await;
         self.keep_removal_known();
         // A read that ends well committed every write `observe_record` told the continuity
         // copy of; one that fails may have told one its commit never applied, so the copy
@@ -2117,8 +2240,7 @@ impl Paykit {
         }
         on_heap(|| self.keep_settled_marks_since_loss()).await?;
         // Taken at the generation the read ended at, which may be of a provider loss it
-        // followed (Dispatch spec 12.6). Its end is looked for only where something waits for
-        // it, since telling it reads the store.
+        // followed (Dispatch spec 12.6).
         self.feed_reads = self.feed_reads.at(report.cursor.generation);
         let mut last_read = report.clone();
         last_read.events.clear();
@@ -2132,9 +2254,9 @@ impl Paykit {
         } else {
             0
         };
-        if (self.own_record_read_owed || self.app.reconcile_mode())
-            && self.read_to_feed_end(&report).await?
-        {
+        let listing_owed = self.app.listing_owed().await?;
+        self.feed_reads.all_read = read_to_feed_end(&report, listing_owed);
+        if self.feed_reads.all_read && (self.own_record_read_owed || self.app.reconcile_mode()) {
             self.feed_reads.at_end = self.senders_all_asked();
             // Such a read took any newer record of the app's (Dispatch spec 4.2), whoever's
             // messages wait.
@@ -2143,7 +2265,7 @@ impl Paykit {
         // Taken from the read itself, before any later step of this receive can finish the
         // client's listing (`Paykit::list_records`) and with it the only mark of what the read
         // skipped (`Paykit::mark_lists_behind_if_untold`). Neither step above lists.
-        Box::pin(self.mark_lists_behind_if_untold(&report)).await?;
+        Box::pin(self.mark_lists_behind_if_untold(&report, listing_owed)).await?;
         // A deny change or gap the read told takes effect before the sends that follow it.
         on_heap(|| self.take_learned_lists()).await?;
         self.feed_reads.page_read |= report.held_cursor.is_some();
@@ -2165,7 +2287,7 @@ impl Paykit {
 
     /// Finish a first read made for an explicit block, keeping its report for the host.
     pub(crate) async fn finish_first_read(&mut self, read: ReadResult) -> Result<()> {
-        let summary = on_heap(|| self.after_read(read)).await?;
+        let summary = on_heap(|| self.after_read(read, None, None)).await?;
         self.remember_read(summary);
         Ok(())
     }
@@ -2179,8 +2301,8 @@ impl Paykit {
         // The read and the passes after it share one answer of the method per proof, as in
         // a receive.
         let _answers = self.begin_read_answers();
-        let read = Box::pin(self.read_before_effects(None)).await?;
-        let summary = Box::pin(self.after_read(read)).await?;
+        let read = Box::pin(self.read_before_effects(None, None)).await?;
+        let summary = Box::pin(self.after_read(read, None, None)).await?;
         let report = summary
             .records_unlisted
             .is_none()
@@ -2198,13 +2320,21 @@ impl Paykit {
         }));
     }
 
-    /// Run the SDK's recovery work after the client's read and any explicit block.
-    async fn after_read(&mut self, read: ReadResult) -> Result<ReceiveSummary> {
+    /// Run the SDK's recovery work after the client's read and any explicit block. `shown` is
+    /// given the events the host is shown ([`Paykit::shown_events`]), also when a later step
+    /// fails.
+    async fn after_read(
+        &mut self,
+        read: ReadResult,
+        calls: Option<&WaitingCalls>,
+        shown: Option<&mut Option<Vec<AppEvent>>>,
+    ) -> Result<ReceiveSummary> {
         // Every pass after a read asks the method once per proof and files the proofs kept
         // with no record yet, whichever call made the read: a receive, which keeps its
         // answers already, a block's first read or an Allowance proposal's count.
         let _answers = self.begin_read_answers();
-        let summary = on_heap(|| self.after_read_steps(read)).await?;
+        let summary = on_heap(|| self.after_read_steps(read, calls, shown)).await?;
+        self.reads_on = summary.report.more && !summary.report.stopped;
         Ok(summary.with_record_latch(self.own_record_unknown))
     }
 
@@ -2222,9 +2352,12 @@ impl Paykit {
     /// read: a listing this app finishes later in the receive settles the owed listing and
     /// leaves the gap untold until the next read. A read that returned an error gives no
     /// report, and no stored request is judged on it.
-    async fn mark_lists_behind_if_untold(&mut self, report: &ReceiveReport) -> Result<()> {
-        if crate::receive::reads_lists(self.app.cert().scopes())
-            && (report.stopped || self.app.listing_owed().await?)
+    async fn mark_lists_behind_if_untold(
+        &mut self,
+        report: &ReceiveReport,
+        listing_owed: bool,
+    ) -> Result<()> {
+        if crate::receive::reads_lists(self.app.cert().scopes()) && (report.stopped || listing_owed)
         {
             self.local_put(key::FLAGGED_BEHIND, &true).await?;
         }
@@ -2232,7 +2365,12 @@ impl Paykit {
     }
 
     /// The steps of [`Paykit::after_read`].
-    async fn after_read_steps(&mut self, read: ReadResult) -> Result<ReceiveSummary> {
+    async fn after_read_steps(
+        &mut self,
+        read: ReadResult,
+        calls: Option<&WaitingCalls>,
+        shown: Option<&mut Option<Vec<AppEvent>>>,
+    ) -> Result<ReceiveSummary> {
         let ReadResult {
             mut report,
             paused_before,
@@ -2258,6 +2396,9 @@ impl Paykit {
         // the Dispatch (`stored.rs`, `divergent.rs`).
         on_heap(|| self.take_stored_events(&duties)).await?;
         report.events = on_heap(|| self.shown_events(report.events)).await?;
+        if let Some(shown) = shown {
+            *shown = Some(report.events.clone());
+        }
         // Again after the read, at the service time it verified, before anything decides a
         // held message and before any return below, so every receive that read gives up
         // what is past its deadline (`Paykit::give_up_expired_held`), even when the read
@@ -2476,7 +2617,10 @@ impl Paykit {
         // read's events were taken.
         on_heap(|| self.end_confirmed_marks()).await?;
         let divergent = on_heap(|| self.newly_paused(&paused_before)).await?;
-        on_heap(|| self.tend_private_lists(Some(&report))).await?;
+        // Lists left for a call that waits: the host reads on at once for them, though the feed
+        // may be read to its end, which `Paykit::feed_reads` says on its own.
+        report.more |= on_heap(|| self.tend_private_lists(Some(&report), calls)).await?;
+        on_heap(|| self.tend_contact_asks()).await;
         Ok(ReceiveSummary {
             report,
             applied,
@@ -2539,6 +2683,7 @@ impl Paykit {
             self.remember_read(summary);
         }
         self.send_outbox().await?;
+        on_heap(|| self.tend_contact_asks()).await;
         // Flushing can settle a kept deletion. Its signed reply can leave only
         // once Paykit has verified the applied operation and its service result.
         on_heap(|| self.recover_pending_replies()).await?;
