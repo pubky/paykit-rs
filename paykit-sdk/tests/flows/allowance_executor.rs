@@ -6268,6 +6268,9 @@ async fn repeat_after(change: AllowanceChange) {
         Box::pin(world.load_on_clock(&world.alice, store, app_id, world.clock.clone())).await;
     assert!(!payer.allowance(&key).await.unwrap().consented);
     assert_eq!(world.rail.pay_call_contexts(), [(false, Some(key))]);
+    // The repeat waits for a read of this load (Paykit spec 8.1).
+    Box::pin(payer.receive(None)).await.unwrap();
+    assert_eq!(world.rail.pay_calls(&attempt_id), 1);
     repeat_without_method_history(&world);
     Box::pin(payer.resume_payments()).await.unwrap();
     assert_eq!(
@@ -8128,6 +8131,8 @@ async fn test_executor_started_payment_repeats_after_a_conflict_across_a_change(
     drop(payer);
     let mut payer =
         Box::pin(world.load_on_clock(&world.alice, store, app_id, world.clock.clone())).await;
+    // The repeat waits for a read of this load (Paykit spec 8.1).
+    Box::pin(payer.receive(None)).await.unwrap();
     repeat_without_method_history(&world);
     Box::pin(payer.resume_payments()).await.unwrap();
     assert_eq!(world.rail.pay_calls(&attempt_id), 2);

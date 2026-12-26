@@ -1334,6 +1334,15 @@ The next `receive` reports what was read. A payment to a public endpoint and an 
 on as if nothing waited. `resume_payments` likewise repeats no payment to them meanwhile, also none the user
 started, and reports it `Uncertain`. Payments to others go on.
 
+No automatic payment goes to anyone, with the same answer, until a `receive` since the wallet
+was loaded has read the feed to its end: one that failed, or whose report says `more` or
+`stopped`, may have left a cancellation unread. While it says `more`, read on, then make the
+payment again. While it says `stopped`, or reports `AppEvent::ListingWaitsForKey`, reading
+again changes nothing: automatic payments wait until what the report names is dealt with, so
+show that to the user, as for any stopped read. A payment the user starts doesn't wait for
+this. A repeat by `resume_payments` does, whoever started the payment: it is reported as
+`Uncertain`, so call `resume_payments` again once the feed is read.
+
 ### Cancelling a subscription
 
 `cancel_request` ends a subscription the user pays, also while one of its Billing Periods
@@ -1403,7 +1412,7 @@ Call it (Dispatch spec 11):
 - before the app goes to the background;
 - otherwise from time to time, with growing pauses.
 
-Call `resumePayments` after a `receive` at every app start. Call it too when the payment method reports the outcome of a payment, also of one it had reported failed, and after a payment call that ended without a definite outcome. Otherwise call it only while `payments()` lists a payment whose stage is neither `Finished` nor `Abandoned`: when the app returns to the foreground, when it gets its network back, and in between with growing pauses. Don't call it after every `receive`: it goes through every payment the wallet keeps. Make one call at a time, and `flush` after it: the resume sends only the messages of the payments it finishes.
+Call `resumePayments` at every app start, after a `receive` whose report says neither `more` nor `stopped`: it repeats no payment until a `receive` has read the feed to its end. Call it too when the payment method reports the outcome of a payment, also of one it had reported failed, and after a payment call that ended without a definite outcome. Otherwise call it only while `payments()` lists a payment whose stage is neither `Finished` nor `Abandoned`: when the app returns to the foreground, when it gets its network back, and in between with growing pauses. Don't call it after every `receive`: it goes through every payment the wallet keeps. Make one call at a time, and `flush` after it: the resume sends only the messages of the payments it finishes.
 
 Don't call `flush` after a feed wait or a `receive` that brought nothing: each flush looks up again every contact that can't be reached. What a `receive` queues by itself, such as the renewal of a list, moves the `sequence` that the next `receive` reports, and goes with the flush after that one.
 
@@ -1987,13 +1996,25 @@ feed wake, and after another call that can have read the feed, before the app en
 ([Receive events the host acts on](#receive-events-the-host-acts-on)). It returns
 one bounded report. Use `more` to decide when to read another
 page. `ReceiveSummary::report.more` says the read stopped on one of its per-call
-budgets, such as its feed pages or the kept batches it sends again, with more to do
-now. Nothing it left is lost or reordered: the next read goes on from there. Handle
+budgets, such as its feed pages or the kept batches it sends again, or for a call that waited,
+with more to do now. Nothing it left is lost or reordered: the next read goes on from there. Handle
 each summary's events first; then, while `report.more` is set and `report.stopped`
 is not, call `receive(None)` again without waiting. If `stopped` is set, inspect the
 reported event: reading again does nothing until it is dealt with. The loop ends at
 the first summary with `more` unset or `stopped` set; a host that caps its rounds
-reads the rest at its next wake. If
+reads the rest at its next wake.
+
+After days away a read handles many messages, and the wallet serves one call at a time. A Rust
+host whose user may act meanwhile keeps one `WaitingCalls` beside the wallet, takes `add()` for
+each call that has to wait, drops the `WaitingCall` it returns once that call has the wallet,
+and reads with `Paykit::receive_until_called`. While a call waits, that read ends after the
+message in hand and says `more`: run the calls that wait, then read on at once. The same goes
+between two contacts whose Private Payment Lists the read publishes, answers or renews at its
+end: the other lists stay owed, and the next read goes on with them, so a contact whose list
+fails keeps no other from its turn. Don't count the read itself. The Kotlin and Swift wallets
+do this by themselves in `receive`.
+
+If
 `records_unlisted` says the listing has more to read, call `receive(None)` again. The wallet can still be listing
 collections after the Dispatch has finished its feed read. An explicit `reconcile`
 can also run its own listing. Follow the action named in its
@@ -2264,7 +2285,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `record_renewal_refused` | `NotNowReason::RecordRenewalRefused` | `RetryLater` | The app refused the renewed certificate its signer issued last, so its own record can't change until the signer's next renewal. Only the record waits: payments, messages and `receive` go on, except after a restore whose first read waits too ("Publish a public endpoint"). Only `setPublicEndpoint`, `removePublicEndpoint`, `setPublicEndpoints` and `updateOwnRecord` answer it. The user has nothing to do: keep the edit, and make it again after a `receive` that takes a later renewal (`AccountEvent.CertificateTaken`). A `receive` alone doesn't end it. |
 | `floor_raise_waiting` | `NotNowReason::FloorRaiseWaiting` | `RetryLater` | A block floor raise left unwritten waits before it is tried again: call again later. |
 | `no_service_time` | `NotNowReason::NoServiceTime` | `RetryLater` | `receive`, which verifies a service time, then call again. |
-| `read_again` | `NotNowReason::ReadAgain` | `RetryLater` | What the call relies on isn't verified or changed, or a message from the payee waits to be judged before an automatic payment, or an acceptance under an Allowance: `receive`, then call again. |
+| `read_again` | `NotNowReason::ReadAgain` | `RetryLater` | What the call relies on isn't verified or changed, or, before an automatic payment or an acceptance under an Allowance, a message from the payee waits to be judged or the feed isn't read to its end: `receive` until its report says neither `more` nor `stopped`, then call again. |
 | `earlier_write_unresolved` | `NotNowReason::EarlierWriteUnresolved` | `RetryLater` | Call again once the earlier write is answered, after `receive`. |
 | `pending_proposals_full` | `HeldForUserReason::PendingProposalsFull` | `NeedsUser` | Eight of this wallet's Allowance proposals to the counterparty are pending: show them; one answered makes room, and a conflicted one counts until the user discards or withdraws it. |
 | `allowance_ledger_full` | `HeldForUserReason::AllowanceLedgerFull` | `NeedsUser` | The Allowance ledger has no room for this payment: show it; earlier payments' outcomes resolving may make room, or not. The user may pay by hand. |

@@ -248,11 +248,14 @@ async fn doubt_after_long_away(
                 let _ = wallet.receive(None).await;
                 wallet.receive(None).await.unwrap();
             }
-            let error = wallet
-                .pay_request_automatically(&request, PayOptions::default())
-                .await
-                .outcome
-                .unwrap_err();
+            // Before a read of this load only the user can pay (Paykit spec 8.1).
+            let options = PayOptions::default();
+            let paid = if received {
+                wallet.pay_request_automatically(&request, options).await
+            } else {
+                wallet.pay_request(&request, options).await
+            };
+            let error = paid.outcome.unwrap_err();
             let Some(Refusal::MayBePaid {
                 doubt: Some(doubt), ..
             }) = error.refusal()

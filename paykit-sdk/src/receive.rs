@@ -5258,7 +5258,7 @@ impl Paykit {
         // as in a receive.
         let _answers = self.begin_read_answers();
         let first_read = if self.first_read_pending() {
-            Some(Box::pin(self.read_before_effects(None)).await?)
+            Some(Box::pin(self.read_before_effects(None, None)).await?)
         } else {
             None
         };

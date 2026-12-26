@@ -219,6 +219,13 @@ impl AfterLoss {
         Self { wallet, ..self }
     }
 
+    /// The read of this load that an automatic payment waits for (Paykit spec 8.1), after which
+    /// the view of `record` shows no divergence.
+    async fn read_since_the_load(&mut self, record: &[u8; 32]) {
+        Box::pin(self.wallet.receive(None)).await.unwrap();
+        set_divergent(&self.disk, &self.wallet, record, false);
+    }
+
     /// The payments made by now, and the attempts the wallet knows of.
     async fn made(&self) -> (usize, usize) {
         let calls = self.w.rail.all_pay_calls().len();
@@ -246,6 +253,9 @@ async fn stops_before_the_attempt(period: bool, by: By) {
 
         set_divergent(&after.disk, &after.wallet, &record, false);
         let mut after = after.started_again().await;
+        if !matches!(by, By::User) {
+            after.read_since_the_load(&record).await;
+        }
         assert!(shown_paused(&after.wallet, &record).await, "record {nth}");
         let refused = after.pay(by).await.expect_err("still paused");
         assert_eq!(
@@ -401,6 +411,7 @@ async fn test_unseen_divergence_holds_a_request_paid_by_the_apps_policy() {
     assert!(matches!(held, Ok(PayOutcome::Pending { .. })), "{held:?}");
     set_divergent(&after.disk, &after.wallet, &record, false);
     let mut after = after.started_again().await;
+    after.read_since_the_load(&record).await;
     assert!(shown_paused(&after.wallet, &record).await);
     after.wallet.resume_payments().await.unwrap();
     let refused = after.pay(By::Policy).await.expect_err("still paused");
