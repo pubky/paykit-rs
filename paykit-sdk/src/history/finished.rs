@@ -146,8 +146,6 @@ impl Judged {
 /// for a claim, and the wallet's other calls go on in between ([`crate::HistoryWork`]).
 #[derive(Default)]
 pub(super) struct Finishing {
-    /// The Dispatch's generation that the records are judged at ([`Paykit::is_outdated`]).
-    generation: u64,
     /// The records of each history not judged yet, the oldest first.
     histories: Vec<VecDeque<ToJudge>>,
     /// The finished ones of the last of these.
@@ -198,15 +196,13 @@ impl Paykit {
     ///
     /// A store failure.
     pub(super) async fn begin_finishing(&mut self) -> Result<Finishing> {
-        let generation = self.app.own_identity().generation();
-        self.judged.at(generation);
+        self.judged.at(self.app.own_identity().generation());
         let collections = self.collections_to_move().await?;
         let staying = self.judged.staying(&self.app);
         let histories = self.app.movable(&collections, &staying).await?;
         let is_left = |of: &Vec<ToJudge>| of.iter().all(|one| self.judged.left.contains(one));
         let (left, histories): (Vec<_>, Vec<_>) = histories.into_iter().partition(is_left);
         let mut finishing = Finishing {
-            generation,
             histories: histories.into_iter().map(VecDeque::from).collect(),
             left: left.concat(),
             ..Finishing::default()
@@ -215,13 +211,6 @@ impl Paykit {
             finishing.unplaced = self.unplaced_messages().await?;
         }
         Ok(finishing)
-    }
-
-    /// Whether the records of `finishing` were judged at another Dispatch than the one the app
-    /// follows now, which may lack what they were judged by, such as a mark after a provider loss.
-    /// They are judged again then.
-    pub(super) fn is_outdated(&self, finishing: &Finishing) -> bool {
-        finishing.generation != self.app.own_identity().generation()
     }
 
     /// The collections whose records may move: none that the app hasn't listed in full, since what
