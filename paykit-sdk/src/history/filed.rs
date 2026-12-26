@@ -16,10 +16,12 @@ use pubky_dispatch_client::app::{
     AppError, FiledCopy, Moved, RecordContent, Refusal as ClientRefusal, SharedRecord, Wanted,
 };
 
+use super::copies::shows_all;
 use super::join::join;
 use super::{over_a_delete, read_deleted};
 use crate::activity::ActivityTarget;
 use crate::error::Result;
+use crate::heap::on_heap;
 use crate::paykit::Paykit;
 use crate::requests::{cancelled, expiry_deadline, rejected, request_of};
 
@@ -353,7 +355,11 @@ impl Paykit {
         let held = held.and_then(|held| self.bind_shown(held, side, target.label().as_ref()));
         let is_held = held.is_some();
         let shown = filed.shown(&key, held);
-        let shown = self.beside_copy(side, &key, is_held, shown).await?;
+        let all = |one| shows_all(one, side == ActivitySide::Payee);
+        let shown = match is_held && shown.as_ref().is_some_and(all) {
+            true => shown,
+            false => on_heap(|| self.beside_copy(side, &key, shown)).await?,
+        };
         Ok(shown.map(|record| (record, filed.unpaid.contains(&key))))
     }
 }

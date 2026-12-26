@@ -93,7 +93,7 @@ the exact Paykit protocol instance supplied to the registration closure.
 
 In Kotlin and Swift, pass the same `WalletScopes` to `beginEnrollment` and
 `prepareEnrollment`. Choose the roles this app needs. A request scope covers every
-sale, while `requestLabels` limits the app to the named labels. The SDK derives
+request, while `requestLabels` limits the app to the named labels. The SDK derives
 required scopes and Dispatch permissions. Keep the same scope set and authentication request when resuming
 a pending enrollment (Paykit spec 3.1, 3.2).
 A host that holds the identity key approves its own request with
@@ -769,6 +769,13 @@ registered protocol (`WalletEventData::Record { event: RecordEvent::SeenMarksInc
 in the bindings). It
 is a notice, with nothing to acknowledge: from then on a record without a mark
 is checked as new. A backup made before backups carried seen marks is refused.
+
+An app holding plain `paykit_request` also reads the requests that other apps of
+the identity sent under a label, such as the orders a shop's server manages. Its
+backup leaves them out, as each app backs up its own (Paykit spec 6, "Verified
+receipts"). It keeps what refuses a second credit of their settlements: the
+settlement's mark, or else the receipt itself. The restored app reads those
+requests again from their records, and reports nothing missing.
 
 Register the extension kinds your app handles with `PaykitConfig::with_extension_kinds`.
 After a receive, read `Paykit::extension_messages` and acknowledge each message by
@@ -1556,7 +1563,7 @@ A record of a finished payment may be moved from the Dispatch to the user's Home
 
 **Call `updateHistory` when the app is idle** (`NativeWallet::update_history` in the wallet bindings): in a loop while it returns true, once after the wallet was opened, and after a `receive` with nothing left to read. It moves the records that are finished, once they fill a file, and keeps what the wallet knows of the moved ones current. Each call reads or writes a few files, and the wallet's other calls go on meanwhile. The host can stop at any moment, and later calls go on from there. It asks the user nothing and needs no screen: a Homeserver that doesn't answer or refuses is no error, it returns false. Where nothing was moved and nothing is ready to move, it makes no request, but for listing Paykit's folders after a provider loss.
 
-A move changes nothing that the wallet's lists and details show: the device keeps every moved payment, also while the Homeserver doesn't answer. A wallet restored from a backup, or added later, loads them with the same `updateHistory` calls, the latest first; it learns from its first complete `receive` that there are any ([Lists that aren't complete yet](#lists-that-arent-complete-yet)). Until then the lists don't show them, and the `not_loaded` (`notLoaded` in the bindings) of `requests`, `recurring_requests` and `payee_activity` counts them. The count is for display only: a wallet may say that older payments are still loading. Let nothing wait for it, since it never gets to zero while a file can't be read. A payment that a restored wallet knew is shown from what its backup kept, and isn't counted. No request that is still open is among them, so `left_out` doesn't count them.
+A move changes nothing that the wallet's lists and details show: the device keeps every moved payment, also while the Homeserver doesn't answer. A wallet restored from a backup, or added later, loads them with the same `updateHistory` calls, the latest first; it learns from its first complete `receive` that there are any ([Lists that aren't complete yet](#lists-that-arent-complete-yet)). Until then the lists don't show them, and the `not_loaded` (`notLoaded` in the bindings) of `requests`, `recurring_requests` and `payee_activity` counts them. The count is for display only: a wallet may say that older payments are still loading. Let nothing wait for it, since it never gets to zero while a file can't be read. A payment that a restored wallet knew is shown from what its backup kept, and isn't counted. No request that is still open is among them, so `left_out` doesn't count them. After a provider loss, a restored wallet shows the moved requests of another app's label only once that app is at the new service, and `not_loaded` doesn't count them until then.
 
 A Rust host does the same with `HistoryWork::idle`: `Paykit::next_history_step` gives the next step, `HistoryStep::run` does it at the Homeserver without the wallet, and `Paykit::finish_history_step` takes what came of it.
 
@@ -1887,7 +1894,7 @@ A payment refused with `Refusal::HeldAfterRestore` is for a request the payee ma
 
 `requests`, `recurringRequests`, `payee_activity`, `receipts` and `allowances` answer at once from what the device has, also before the wallet has reached the Dispatch. Their `complete` says whether that is every record. It is false after a restore and in a newly added wallet until a `receive` has listed the shared records, and again for a while when a renewed certificate reads more, when its keys aren't there yet, or when a feed item was missed. In a paused app it stays as it was, since that one lists nothing more.
 
-A restored wallet shows from its backup each payment that it knew, made or received, with its receipt and details, and each subscription accepted, but no payment that had moved to the Homeserver by then, nor one for a Billing Period of a subscription whose acceptance hadn't reached it yet. It lacks what came after the backup, and every request that nobody has paid. While `complete` is false:
+A restored wallet shows from its backup each payment that it knew, made or received, with its receipt and details, and each subscription accepted, but no payment that had moved to the Homeserver by then, nor one for a Billing Period of a subscription whose acceptance hadn't reached it yet. It lacks what came after the backup, every request that nobody has paid, and those that another app sent under a label, such as the orders a shop's server manages. While `complete` is false:
 
 - Show the entries, and nothing as missing: no order as not sent, no payment as not received, no Billing Period as due or unpaid. Another wallet of the user may have paid it.
 - Show an entry's status as the last one known. A request shown open or expired may have been paid or cancelled since.

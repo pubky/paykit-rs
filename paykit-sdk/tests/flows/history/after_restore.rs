@@ -135,9 +135,9 @@ async fn test_after_restore_lists_show_every_payment_before_the_first_read() {
         .with_options(PayOptions::default().with_endpoint(endpoint(REUSABLE)));
     wallet.pay_without_request(gift).await.outcome.unwrap();
     read(&mut shop).await;
-    for sale in shop.payee_activity().await.unwrap().iter() {
-        let january = sale.periods.iter().map(|period| period.record);
-        let paid = (sale.status == PayeeStatus::ProofReceived).then_some(sale.record);
+    for one in shop.payee_activity().await.unwrap().iter() {
+        let january = one.periods.iter().map(|period| period.record);
+        let paid = (one.status == PayeeStatus::ProofReceived).then_some(one.record);
         for record in january.chain(paid).filter(|record| *record != phones.1) {
             shop.confirm_payment(&record).await.unwrap().unwrap();
         }
@@ -284,14 +284,14 @@ async fn test_after_restore_incomplete_lists_let_no_payment_or_credit_through() 
     assert_eq!(refused.refusal(), not_listed);
     assert!(wallet.accept_allowance(&grant).await.is_err());
     assert!(wallet.end_allowance(&grant).await.is_err());
-    let sales = shop.payee_activity().await.unwrap();
-    assert!(!sales.is_empty() && !sales.complete);
-    for sale in sales.iter() {
+    let activity = shop.payee_activity().await.unwrap();
+    assert!(!activity.is_empty() && !activity.complete);
+    for one in activity.iter() {
         assert!(!matches!(
-            shop.confirm_payment(&sale.record).await,
+            shop.confirm_payment(&one.record).await,
             Ok(Some(_))
         ));
-        assert!(shop.cancel_sent_request(&sale.record, None).await.is_err());
+        assert!(shop.cancel_sent_request(&one.record, None).await.is_err());
     }
     assert_eq!(w.rail.all_pay_calls(), calls);
 
@@ -325,11 +325,11 @@ async fn test_after_restore_copies_go_once_their_records_moved() {
     let period = by_policy(&mut wallet, &monthly, january()).await;
     assert!(matches!(period, Ok(PayOutcome::Paid { .. })), "{period:?}");
     let over_ms = w.clock.now_ms() + DAY_MS;
-    let (once, sale) = Box::pin(paid_request(&w, &mut shop, &mut wallet, ON, [0x61; 32])).await;
+    let (once, record) = Box::pin(paid_request(&w, &mut shop, &mut wallet, ON, [0x61; 32])).await;
     read(&mut till).await;
     // The period's record, the request's, and the subscription's.
     assert_eq!((copies(&wallet).await, copies(&till).await), (3, 3));
-    shop.confirm_payment(&sale).await.unwrap().unwrap();
+    shop.confirm_payment(&record).await.unwrap().unwrap();
     for app in [&mut wallet, &mut till] {
         read(app).await;
     }
@@ -382,8 +382,8 @@ async fn test_after_restore_copy_with_a_receipt_that_no_file_has_stays() {
     let mut shop = w.shop().await;
     let mut wallet = w.wallet("wallet").await;
     let over_ms = w.clock.now_ms() + DAY_MS;
-    let (once, sale) = Box::pin(paid_request(&w, &mut shop, &mut wallet, ON, [0x61; 32])).await;
-    shop.confirm_payment(&sale).await.unwrap().unwrap();
+    let (once, record) = Box::pin(paid_request(&w, &mut shop, &mut wallet, ON, [0x61; 32])).await;
+    shop.confirm_payment(&record).await.unwrap().unwrap();
     read(&mut wallet).await;
     let kept = wallet.app().protocol_scan("paykit", b"cp/").await.unwrap();
     let kept: Vec<_> = kept
@@ -422,13 +422,13 @@ async fn test_after_restore_over_an_older_installation_shows_the_newer_backup() 
     let mut shop = w.shop().await;
     let device = store();
     let mut wallet = w.wallet_on("wallet", Arc::clone(&device)).await;
-    let (_, sale) = Box::pin(paid_request(&w, &mut shop, &mut wallet, ON, [0x61; 32])).await;
+    let (_, record) = Box::pin(paid_request(&w, &mut shop, &mut wallet, ON, [0x61; 32])).await;
     let older = wallet.backup().await.unwrap();
     drop(wallet);
     let mut phone = put_back(&w, &w.alice, &store(), &older).await;
     read(&mut phone).await;
     phone.finish_restore().await.unwrap();
-    shop.confirm_payment(&sale).await.unwrap().unwrap();
+    shop.confirm_payment(&record).await.unwrap().unwrap();
     read(&mut phone).await;
     let before = phone.receipts(ReceiptsOf::All).await.unwrap().entries;
     assert_eq!(before.len(), 1);
@@ -491,13 +491,13 @@ async fn test_after_restore_over_an_older_installation_keeps_the_periods_noted_s
 async fn test_after_restore_shows_an_acceptance_that_came_after_the_credit() {
     let (w, mut shop, _wallet) = day_0().await;
     let mover = Mover::join(&w, &w.bob, "mover", Side::Payee(None), &shop);
-    let sale = Sale::new(&w, &mut shop).await;
-    let proof = sale.paid(&w, &shop, 1).await;
+    let sent = Sale::new(&w, &mut shop).await;
+    let proof = sent.paid(&w, &shop, 1).await;
     comes_to(&w, &mut shop, &proof).await;
-    credits(&mut shop, &sale.record(&mover).0).await;
+    credits(&mut shop, &sent.record(&mover).0).await;
     let before = shop.payee_activity().await.unwrap().entries;
     assert!(before[0].acceptance_created_at_ms.is_none());
-    let refs = vec![sale.request.request_hash];
+    let refs = vec![sent.request.request_hash];
     let kind = "paykit.payment_request_acceptance";
     let accepted = w.sign_as(&w.alice, "wallet", &w.bob, kind, refs, Map::new());
     comes_to(&w, &mut shop, &accepted).await;

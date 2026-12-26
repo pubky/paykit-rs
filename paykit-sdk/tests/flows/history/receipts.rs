@@ -8,10 +8,10 @@ use std::sync::Arc;
 use paykit_lib::derive::natural_key;
 use paykit_lib::records::{ActivityRecord, ActivitySide, RecordedSettlement};
 use paykit_lib::SettlementId;
-use paykit_sdk::{read_backup_layer, AppScopes, Paykit};
+use paykit_sdk::Paykit;
 use pubky_dispatch_client::app::LocalWrite;
 use pubky_dispatch_client::clock::Clock;
-use pubky_dispatch_core::enc::{b64, unb64, unb64_array};
+use pubky_dispatch_core::enc::b64;
 use pubky_dispatch_core::records::DAY_MS;
 use serde_json::Value;
 
@@ -22,6 +22,7 @@ use super::payee::{credits, credits_no_more};
 use super::payer::restored;
 use super::shown::{all, difference};
 use super::{day_0, idle, idle_at, read, Folder, NoFolder, MONTH_MS};
+use crate::backup_others_requests::{labelled, Carried, Records};
 use crate::common::{store, FinishRestore, World};
 use crate::credit_once::lookup::{self, receipt_in_two_records, TwoRecords};
 use crate::credit_once::{
@@ -52,20 +53,6 @@ async fn lets_go(w: &World, app: &mut Paykit, key: &[u8; 32]) {
     read(app).await;
     idle(w, app).await;
     assert!(app.app().shared_record(key).await.unwrap().is_none());
-}
-
-/// The records of the receipts that a backup of `app` made now has.
-async fn in_backup(app: &mut Paykit) -> BTreeSet<[u8; 32]> {
-    let bytes = app.backup().await.unwrap().to_bytes().unwrap();
-    let backup: Value = serde_json::from_slice(&bytes).unwrap();
-    let layer = unb64(backup["layers"][0]["data"].as_str().unwrap()).unwrap();
-    let rows = read_backup_layer(&layer).unwrap().into_iter();
-    rows.filter(|(key, _)| key.starts_with(b"rc/"))
-        .map(|(_, value)| {
-            let kept: Value = serde_json::from_slice(&value).unwrap();
-            unb64_array(kept["d"]["record"].as_str().unwrap()).unwrap()
-        })
-        .collect()
 }
 
 /// How many rows `app` keeps of receipts: the receipts, those of a settlement, those of a record
@@ -121,7 +108,7 @@ async fn test_history_receipt_goes_with_the_record_that_moved() {
         assert_eq!(rows(app).await, [1, 1, 1, 0]);
         let changed = difference(&before, &all(app, &[]).await);
         assert!(changed.is_none(), "{}", changed.unwrap());
-        assert_eq!(in_backup(app).await, [stays.0].into());
+        assert_eq!(Carried::by(app).await.receipts(), [stays.0].into());
         credits_no_more(app, &first.0, &receipt).await;
     }
     let second = paid(&w, &mut shop, &mut wallet, SETTLEMENT).await;
@@ -194,9 +181,7 @@ async fn test_history_receipts_a_backup_left_out_come_back_from_the_files() {
     for is_lost in [false, true] {
         let w = World::new();
         let mut phone = w.join(&w.alice, "phone", selling()).await;
-        let label = paykit_lib::Label::parse("shop1").unwrap();
-        let sells = AppScopes::new().request_label(&label).build().unwrap();
-        let mut server = w.join(&w.alice, "server", sells).await;
+        let mut server = w.join(&w.alice, "server", labelled("shop1")).await;
         let mut wallet = w.join(&w.bob, "wallet", paying()).await;
         for app in [&mut phone, &mut server] {
             app.app_mut().invite(&w.bob_id()).await.unwrap();
@@ -208,7 +193,7 @@ async fn test_history_receipts_a_backup_left_out_come_back_from_the_files() {
         credits(&mut server, &order.0).await;
         read(&mut phone).await;
         w.clock.advance_ms(MONTH_MS);
-        let label = Side::Payee(Some(label));
+        let label = Side::Payee(Some(paykit_lib::Label::parse("shop1").unwrap()));
         Mover::join(&w, &w.alice, "mover", Side::Payee(None), &phone).run(&[own]);
         Mover::join(&w, &w.alice, "second mover", label, &server).run(&[order]);
         let before = all(&phone, &[]).await;
@@ -217,7 +202,7 @@ async fn test_history_receipts_a_backup_left_out_come_back_from_the_files() {
             lets_go(&w, &mut phone, &record).await;
         }
         assert_eq!(rows(&phone).await, [0; 4]);
-        assert_eq!(in_backup(&mut phone).await, BTreeSet::new());
+        assert_eq!(Carried::by(&mut phone).await.receipts(), Records::new());
         let backup = phone.backup().await.unwrap();
         drop(phone);
         if is_lost {
@@ -470,7 +455,7 @@ async fn test_history_receipts_of_a_record_with_two_stay() {
         .collect();
     let hashes = found.values().flat_map(|row| {
         let hashes = row["d"]["receipts"].as_str().unwrap();
-        unb64(hashes).unwrap()
+        pubky_dispatch_core::enc::unb64(hashes).unwrap()
     });
     let both = b64(&hashes.collect::<Vec<_>>());
     let key = format!("rcr/{}", b64(&first.0)).into_bytes();

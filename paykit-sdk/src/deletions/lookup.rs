@@ -83,6 +83,36 @@ pub(super) fn recorded(activity: &ActivityRecord) -> Option<&SettlementId> {
     activity.settlement.as_ref().and_then(|named| named.id())
 }
 
+impl ReceiptEvidence {
+    /// The one settlement this receipt tells of, if it tells of no other: the payment method named
+    /// it, the kept copy of its record names it too (`recorded`), and the receipt isn't among those
+    /// `shared` with another settlement ([`ShortList::SharedReceipts`]). Only such a receipt can go
+    /// for the mark of its settlement: any other alone refuses a credit of the other one
+    /// (Paykit spec 6, "Verified receipts"; 8.1 step 4).
+    pub(super) fn sole_settlement(
+        &self,
+        recorded: Option<&SettlementId>,
+        shared: bool,
+    ) -> Option<&SettlementId> {
+        self.named
+            .as_ref()
+            .filter(|named| !shared && recorded == Some(*named))
+    }
+
+    /// The settlement the kept copy of its record names, without a check of that copy's signed
+    /// messages.
+    pub(super) fn recorded_unchecked(&self) -> Result<Option<SettlementId>> {
+        #[derive(Deserialize)]
+        struct Recorded {
+            #[serde(default, with = "named_settlement")]
+            settlement_id: Option<SettlementId>,
+        }
+        let read: Recorded =
+            serde_json::from_slice(&self.value).map_err(|_| PaykitError::corrupt())?;
+        Ok(read.settlement_id)
+    }
+}
+
 /// The keys `evidence` is found by, each with what it stands for: its record, the settlement
 /// `activity`, a copy of that record, names, and the one the method named.
 fn found_by<'a>(
@@ -207,13 +237,12 @@ pub(crate) fn let_receipt_go(
     };
     let entry: RetainedEntry =
         state::cx_get(cx, &key::retained_receipt(hash))?.ok_or_else(Fail::corrupt)?;
-    let Some(named) = &entry.evidence.named else {
+    let shared = ShortList::SharedReceipts.lists_in_step(cx, hash)?;
+    let recorded = recorded(&entry.activity);
+    let Some(named) = entry.evidence.sole_settlement(recorded, shared) else {
         return Ok(Vec::new());
     };
-    if recorded(&entry.activity) != Some(named)
-        || ShortList::SharedReceipts.lists_in_step(cx, hash)?
-        || !crate::settlement_marks::credited_in_step(cx, named, &entry.activity)?
-    {
+    if !crate::settlement_marks::credited_in_step(cx, named, &entry.activity)? {
         return Ok(Vec::new());
     }
     let own = cx.identity();

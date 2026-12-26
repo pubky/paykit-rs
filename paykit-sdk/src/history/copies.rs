@@ -24,6 +24,7 @@ use super::filed::{joined, FiledRecords, ShownRecord};
 use super::join::join;
 use crate::activity::ActivityTarget;
 use crate::error::{PaykitError, Result};
+use crate::heap::on_heap;
 use crate::paykit::Paykit;
 use crate::protocol::{step_failure, view_failure};
 use crate::receive::Fail;
@@ -121,6 +122,16 @@ pub(crate) fn signed_copy(
 /// Whether `record` is the request record of a subscription.
 fn recurs(record: &ActivityRecord) -> bool {
     request_of(record).is_some_and(|(_, request)| request.is_recurring())
+}
+
+/// Whether `shown`, a record the app holds, shows all without the app's copy: the receipt, where
+/// the copy is one kept with its `receipt`, and else a payment or a subscription. Only after
+/// a provider loss does the app hold a record without the receipt it keeps.
+pub(super) fn shows_all(shown: &ActivityRecord, receipt: bool) -> bool {
+    match receipt {
+        true => shown.receipt.is_some(),
+        false => shown.shows_paid() || recurs(shown),
+    }
 }
 
 /// Whether the app keeps a copy of `record`.
@@ -260,20 +271,13 @@ impl Paykit {
     }
 
     /// The record at `key` of `side` as the app shows it, where it keeps a copy: `shown`, what the
-    /// record it holds and its history files have, together with the copy. Where the app holds it
-    /// (`is_held`), the copy counts only if that shows no payment and no subscription: the record
-    /// is the one to go by.
+    /// record it holds and its history files have, together with the copy.
     pub(super) async fn beside_copy(
         &self,
         side: ActivitySide,
         key: &[u8; 32],
-        is_held: bool,
         shown: Option<ActivityRecord>,
     ) -> Result<Option<ActivityRecord>> {
-        let shows = |shown: &ActivityRecord| shown.shows_paid() || recurs(shown);
-        if is_held && shown.as_ref().is_some_and(shows) {
-            return Ok(shown);
-        }
         Ok(match (self.copy_of(side, key).await?, shown) {
             (Some((_, copy)), Some(shown)) => Some(joined(copy, shown)),
             (copy, shown) => copy.map(|(_, copy)| copy).or(shown),
@@ -281,7 +285,7 @@ impl Paykit {
     }
 
     /// The record at `key` as a list shows it: `held`, the one the app holds, if that reads, with
-    /// what `filed` has of it, and its copy.
+    /// what `filed` has of it, and its copy, unless they show all without it ([`shows_all`]).
     ///
     /// # Errors
     ///
@@ -294,8 +298,10 @@ impl Paykit {
     ) -> Result<Option<ActivityRecord>> {
         let is_held = held.is_some();
         let shown = filed.shown(key, held);
-        match filed.side.filter(|_| filed.copied.remove(key).is_some()) {
-            Some(side) => self.beside_copy(side, key, is_held, shown).await,
+        let all = |receipt| is_held && shown.as_ref().is_some_and(|one| shows_all(one, receipt));
+        let copied = filed.copied.remove(key).filter(|receipt| !all(*receipt));
+        match filed.side.filter(|_| copied.is_some()) {
+            Some(side) => on_heap(|| self.beside_copy(side, key, shown)).await,
             None => Ok(shown),
         }
     }
@@ -314,7 +320,7 @@ impl Paykit {
         for one in &mut rest {
             if filed.copied.remove(&one.key).is_some() {
                 let shown = Some(one.record.clone());
-                if let Some(shown) = self.beside_copy(side, &one.key, false, shown).await? {
+                if let Some(shown) = on_heap(|| self.beside_copy(side, &one.key, shown)).await? {
                     one.record = shown;
                 }
             }

@@ -33,7 +33,7 @@ use crate::common::{
     asked, btc, draft, endpoint, finish_listing, list_version, request_from,
     restore_with_unknown_cursor, store, FailingRecordReads, World,
 };
-use crate::credit_once::selling;
+use crate::credit_once::{paid_request, refused_as_credited_elsewhere, selling};
 use crate::hold_confirmation::reload;
 use crate::period_payments::{by_policy, january, monthly, period_natural, subscribed_to};
 use crate::periods::period_proof_for_attempt;
@@ -633,6 +633,52 @@ async fn test_history_shown_labelled_payment_reaches_an_app_that_never_held_it()
         assert_eq!(sale.payment_deadline, Some(PaymentDeadline::At(due_ms)));
         assert!(matches!(sale.status, PayeeStatus::Receipted));
     }
+}
+
+/// A shop's server sends a request under its label and credits its payment. The seller's phone reads
+/// along, and its recovery backup leaves the request out, as it does each one that another own app
+/// sent under a label. Then the request's record moves, and the phone is lost. On a new phone the
+/// request counts as one to load, and never as unpaid; once the app was idle, it is shown as
+/// before, with its receipt. Its settlement credits no other request.
+#[tokio::test]
+async fn test_history_shown_payment_a_backup_left_out_comes_back() {
+    const OWN: [u8; 32] = [0x71; 32];
+    const ORDER: [u8; 32] = [0x72; 32];
+    let (w, mut phone, mut wallet) = day_0().await;
+    let mut server = w.labelled_shop("server", "shop1").await;
+    let (_, own) = paid_request(&w, &mut phone, &mut wallet, ON, OWN).await;
+    credits(&mut phone, &own).await;
+    let sent_ms = w.clock.now_ms();
+    let (_, order) = paid_request(&w, &mut server, &mut wallet, ON, ORDER).await;
+    credits(&mut server, &order).await;
+    read(&mut phone).await;
+    let backup = phone.backup().await.unwrap();
+
+    w.clock.advance_ms(MONTH_MS);
+    let side = Side::Payee(Some(Label::parse("shop1").unwrap()));
+    let mover = Mover::join(&w, &w.bob, "mover", side, &server);
+    mover.run(&[(order, sent_ms + DAY_MS + 1)]);
+    idle(&w, &mut phone).await;
+    let before = all(&phone, &[]).await;
+    assert_eq!(before.payee_activity.len(), 2);
+    assert_eq!(before.own_receipts.len(), 2);
+    drop(phone);
+
+    let mut phone = restored(&w, &w.bob, &backup).await;
+    read(&mut phone).await;
+    let now = all(&phone, &[]).await;
+    let activity = &now.payee_activity;
+    let listed: Vec<_> = activity.iter().map(|one| one.record).collect();
+    assert_eq!(listed, [own]);
+    assert_eq!((activity.left_out, activity.not_loaded), (0, 1));
+    let receipts: Vec<_> = now.own_receipts.iter().map(|(of, _)| *of).collect();
+    assert_eq!(receipts, [own]);
+
+    idle(&w, &mut phone).await;
+    let changed = difference(&before, &all(&phone, &[]).await);
+    assert!(changed.is_none(), "{}", changed.unwrap());
+    let (_, again) = paid_request(&w, &mut phone, &mut wallet, ON, ORDER).await;
+    refused_as_credited_elsewhere(&mut phone, &again).await;
 }
 
 /// Nobody paid three requests in time, and an app of a later version moves them, on both sides. An

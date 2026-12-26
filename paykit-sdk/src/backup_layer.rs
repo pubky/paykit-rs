@@ -8,7 +8,8 @@
 //! never among it: they are the client's, outside this layer, and nothing added to Paykit's
 //! local state may hold any. Certificates, with their public keys, are.
 //!
-//! What a restore makes anew stays out of it ([`leave_out`]).
+//! Two kinds of rows stay out of it: the requests that other apps of the identity
+//! sent under a label ([`crate::deletions::others_requests`]), and what a restore makes anew ([`leave_out`]).
 //!
 //! A restore reads the layer from bytes the host kept, so they are untrusted here: a layer
 //! unpacks to at most what a restore can commit, and unpacking stops there.
