@@ -13,14 +13,15 @@ Tenth published build of Paykit v0.2, for integration work. It is not the launch
 
 ### Money rules
 
-- No old Payment Request is paid twice once its record has moved from the
-  Dispatch to the user's Homeserver. A request that reaches the app 30 days
-  after its date or later is paid by hand only (`manual_only`), as are the
-  Billing Periods of a subscription requested so. Before a payment by hand the
-  wallet looks the record up: what the files show paid or stopped is refused,
-  and what was never moved is paid without a warning. Where it can't tell, the
-  payment is `MayBePaid` with `PaymentDoubt::may_be_moved`
-  (`PriorPaymentDoubt.may_be_moved`). A Private Payment List older than 30 days
+- An old Payment Request whose record has moved from the Dispatch to the user's
+  Homeserver isn't paid a second time by itself. A request that reaches the
+  user's Dispatch 30 days after its date or later is paid by hand only
+  (`manual_only`), as are the Billing Periods of a subscription requested so.
+  Before a payment by hand the wallet looks the record up: what the files show
+  paid or stopped is refused, and what was never moved is paid without a
+  warning. Where it can't tell, the payment is `MayBePaid` with
+  `PaymentDoubt::may_be_moved` (`PriorPaymentDoubt.mayBeMoved`), and goes only
+  once the user confirms that doubt. A Private Payment List older than 30 days
   whose record another own app deleted isn't paid from until a newer one comes.
   No app of this build moves a record (Paykit spec 6.1).
 - A Billing Period that its subscription's record notes as paid is never paid
@@ -74,8 +75,8 @@ Tenth published build of Paykit v0.2, for integration work. It is not the launch
   under an expired certificate or one the signer closed, also while the user's
   Dispatch doesn't answer and whatever the device clock says. A renewed
   certificate that Paykit's rules refuse is never taken: the app goes on under
-  the one it holds. `Paykit::block`, `unblock` and the contact calls need the
-  `paykit_manage_contacts` scope. Breaking: `Refusal::CertificateRefused`,
+  the one it holds. `Paykit::block`, `unblock` and the calls that change contacts
+  need the `paykit_manage_contacts` scope. Breaking: `Refusal::CertificateRefused`,
   `Paykit::certificate_refused`, `ReceiveSummary::certificate_refused`,
   `RefusalKind.certificateRefused` and the receive report's
   `certificateRefused` are removed. New: `Paykit::manage_contacts` (Paykit spec
@@ -130,7 +131,7 @@ Tenth published build of Paykit v0.2, for integration work. It is not the launch
   `proposeExecutableAllowance`, `sendPeriodDetails`, `acceptSubscription` and
   `acceptSubscriptionUnderAllowance` return once the message is saved: their
   `delivery` is `Queued` or `Kept`. New: `messageDeliveryAfterTry` waits for the
-  first try.
+  first try, if one is due.
 - What the user sends while their own Dispatch doesn't answer is saved and goes
   by itself, once and in order: requests, acceptances, rejections,
   cancellations, Allowance proposals and ends. A new request needs no fresh deny
