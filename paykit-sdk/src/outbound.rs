@@ -242,9 +242,6 @@ impl Paykit {
             let left = self.send_kept_batches().await?;
             // A flush tries a batch that couldn't be sent again, so none is made after one.
             if left != KeptBatchesLeft::Unsent {
-                // The Dispatch may have been silent for longer than the copy of the deny list
-                // counts, and without a fresh one no message goes (Paykit spec 8.1).
-                self.refresh_lists_when_due().await?;
                 self.send_outbox().await?;
             }
             Ok(left)
