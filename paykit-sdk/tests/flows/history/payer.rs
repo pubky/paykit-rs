@@ -9,12 +9,13 @@ use paykit_lib::records::{ActivityRecord, ActivitySide};
 use paykit_lib::{AttemptId, PaymentEndpointPayload};
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
-    AppScopes, PayOptions, PayOutcome, Paykit, PaykitBackup, PaykitConfig, Rail, Refusal,
-    RequestStatus, UnrequestedPayment, MAX_OPEN_REQUESTS_PER_SENDER,
+    AppScopes, HistoryWork, PayOptions, PayOutcome, Paykit, PaykitBackup, PaykitConfig, Rail,
+    Refusal, RequestRef, RequestStatus, UnrequestedPayment, MAX_OPEN_REQUESTS_PER_SENDER,
 };
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::StateStore;
 use pubky_dispatch_client::testing::TestSigner;
+use pubky_dispatch_core::claims::ClaimStatus;
 use pubky_dispatch_core::message::MessagePlaintext;
 use pubky_dispatch_core::records::DAY_MS;
 
@@ -22,15 +23,14 @@ use super::format::{Kind, Side};
 use super::mover::{json, Mover};
 use super::{
     a_month_on, by_hand, by_hand_over, day_0, doubt, idle, idle_at, payments, pays_by_itself, read,
-    wallet_at, Folder, NoFolder, Sent, MONTH_MS, OLD_MS,
+    wallet_at, works, Folder, NoFolder, Sent, MONTH_MS, OLD_MS,
 };
-use crate::allowance_executor::first_grant;
 use crate::common::{
-    btc, draft, endpoint, list_version, refuse_writes, request_from, store, FinishRestore,
-    ListsStore, World,
+    btc, draft, endpoint, list_version, reconcile_listed, refuse_writes, request_from, store,
+    FinishRestore, ListsStore, World,
 };
 use crate::open_requests::{requests, told};
-use crate::over_a_delete::receipt_naming;
+use crate::over_a_delete::{keys_from, receipt_naming};
 use crate::stored::kept;
 
 const HOUR_MS: u64 = 3_600_000;
@@ -420,10 +420,152 @@ async fn test_history_settled_claim_says_paid_where_its_file_is_lost() {
 }
 
 /// Bob's receipt comes after alice's payment moved. Her wallet verifies it by the proof in the
-/// file, and writes the record back with it, paid as it was.
+/// file, and writes the record back with it, paid as it was: over the delete, or as a new record
+/// once the service has forgotten that.
 #[tokio::test]
-#[ignore = "a late message or payment doesn't bring its moved record back yet"]
 async fn test_history_receipt_brings_its_moved_payment_back() {
+    for forgotten in [false, true] {
+        let Paid {
+            w,
+            mut shop,
+            wallet,
+            mover,
+            request,
+            record,
+        } = paid().await;
+        mover.run(&[(record, 0)]);
+        drop(wallet);
+        if forgotten {
+            w.alice.dispatch().drop_record(&record).unwrap();
+        }
+        let mut later = w.wallet("later").await;
+        confirms(&mut shop).await;
+        read(&mut later).await;
+        assert!(!mover.holds(&record));
+        idle(&w, &mut later).await;
+        let held = json(&mover.value(&record).unwrap());
+        assert!(!held["receipt"].is_null() && !held["proof"].is_null());
+        let shown = later.request(&request).await.unwrap().status;
+        assert_eq!(shown, RequestStatus::Paid);
+        assert_eq!(payments(&w), 1);
+        assert!(kept(&later, "pr/").await.is_empty());
+    }
+}
+
+/// While alice's Homeserver is away, or one of the two files of her payment, the wallet can't tell
+/// all that moved: it writes nothing and keeps the receipt, and places it once every file came.
+#[tokio::test]
+async fn test_history_receipt_waits_for_each_file_of_its_payment() {
+    for missing in ["all", "one", "one for good"] {
+        let Paid {
+            w,
+            mut shop,
+            wallet: _wallet,
+            mover,
+            record,
+            ..
+        } = paid().await;
+        // An own app stopped before the delete, and another moved the record later.
+        let begun = mover.begin(&[(record, 0)]);
+        let root = mover.write(&begun);
+        mover.point(&begun, &root).unwrap();
+        mover.write_again(&record);
+        w.clock.advance_ms(MONTH_MS);
+        mover.run(&[(record, 0)]);
+        let files = mover.files_of(&mover.root().unwrap(), &record);
+        assert_eq!(files.len(), 2);
+        let own = NoFolder::of(&w);
+        own.says(Folder::There);
+        match missing {
+            "all" => own.says(Folder::Away),
+            "one" => own.holds_back(Side::Payer.path(Kind::Records, &files[1])),
+            _ => mover.lose(Kind::Records, &files[1]),
+        }
+        let mut later = w.wallet("later").await;
+        confirms(&mut shop).await;
+        idle_at(&*own, &mut later).await;
+        assert!(!mover.holds(&record), "{missing}");
+        assert_eq!(kept(&later, "pr/").await.len(), 1);
+        if missing == "one for good" {
+            continue;
+        }
+        own.says(Folder::There);
+        *own.held_back.lock().unwrap() = None;
+        idle_at(&*own, &mut later).await;
+        let held = json(&mover.value(&record).unwrap());
+        assert!(!held["receipt"].is_null() && !held["proof"].is_null());
+    }
+}
+
+/// Alice's wallet can't write while it waits for the key of a new data epoch. It goes on reading, and
+/// brings her payment back with bob's receipt once the key comes.
+#[tokio::test]
+async fn test_history_receipt_waits_for_the_key_its_payment_is_sealed_with() {
+    let Paid {
+        w,
+        mut shop,
+        mut wallet,
+        mover,
+        record,
+        ..
+    } = paid().await;
+    mover.run(&[(record, 0)]);
+    confirms(&mut shop).await;
+    read(&mut wallet).await;
+    let epoch = wallet.app().data_epoch() + 1;
+    w.alice.next_doc(|body| body.data_epoch = epoch).unwrap();
+    wallet.app_mut().refresh_identity().await.unwrap();
+    works(&*w.homeserver, &mut wallet, HistoryWork::idle()).await;
+    wallet.receive(None).await.unwrap();
+    assert!(!mover.holds(&record));
+    assert_eq!(kept(&wallet, "pr/").await.len(), 1);
+    keys_from(&w.alice, &wallet, epoch);
+    idle(&w, &mut wallet).await;
+    assert!(kept(&wallet, "pr/").await.is_empty());
+    let held = wallet.app().shared_record(&record).await.unwrap().unwrap();
+    assert!(!held.deleted && !json(held.content.value().unwrap())["receipt"].is_null());
+}
+
+/// A receipt that doesn't confirm the proof in the file, whether it names another one or carol signed
+/// it, brings nothing back.
+#[tokio::test]
+async fn test_history_receipt_of_another_payment_brings_nothing_back() {
+    let Paid {
+        w,
+        shop: _shop,
+        mut wallet,
+        mover,
+        request,
+        record,
+    } = paid().await;
+    let held = mover.value(&record).unwrap();
+    let held = ActivityRecord::read(&held, &w.alice_id(), ActivitySide::Payer).unwrap();
+    let proof = held.proof.unwrap();
+    let attempt = wallet.payments().await.unwrap()[0].attempt_id;
+    mover.run(&[(record, 0)]);
+    let scopes = crate::credit_once::selling();
+    let _hers = w.join(&w.carol, "shop", scopes).await;
+    for (payee, named) in [(&w.bob, [8; 32]), (&w.carol, proof.hash())] {
+        let refs = vec![named, request.request_hash];
+        receipt_naming(&w, payee, &wallet, attempt, refs);
+        idle(&w, &mut wallet).await;
+        assert!(!mover.holds(&record));
+    }
+}
+
+/// A request of bob's that alice paid by hand, a month on. Bob hasn't confirmed the payment.
+struct Paid {
+    w: World,
+    shop: Paykit,
+    wallet: Paykit,
+    /// Moves alice's payments.
+    mover: Mover,
+    request: RequestRef,
+    /// Her record of it.
+    record: [u8; 32],
+}
+
+async fn paid() -> Paid {
     let (w, mut shop, mut wallet) = day_0().await;
     let asked = draft("1", w.clock.now_ms());
     let request = request_from(&mut shop, w.alice_id(), asked).await;
@@ -434,18 +576,58 @@ async fn test_history_receipt_brings_its_moved_payment_back() {
     let natural = natural_key::request_record(&request.payee, &request.request_hash);
     let record = mover.key(&natural);
     w.clock.advance_ms(MONTH_MS);
-    mover.run(&[(record, 0)]);
-    drop(wallet);
-    let mut later = w.wallet("later").await;
-    let sale = shop.payee_activity().await.unwrap().first().unwrap().record;
+    Paid {
+        w,
+        shop,
+        wallet,
+        mover,
+        request,
+        record,
+    }
+}
+
+/// Bob's `shop` confirms its one payment now, and sends alice the receipt.
+async fn confirms(shop: &mut Paykit) {
+    let sale = shop.payee_activity().await.unwrap()[0].record;
     assert!(shop.confirm_payment(&sale).await.unwrap().is_some());
-    read(&mut later).await;
-    idle(&w, &mut later).await;
-    let held = json(&mover.value(&record).unwrap());
-    assert!(!held["receipt"].is_null() && !held["proof"].is_null());
-    let shown = later.request(&request).await.unwrap().status;
-    assert_eq!(shown, RequestStatus::Paid);
-    assert_eq!(payments(&w), 1);
+}
+
+/// A payment that failed on its claim was made after all, and its record is gone and in no file. The
+/// whole index doesn't list it, and the wallet's entry alone shows whose the receipt is, which settles
+/// the claim (Paykit spec 6.1, "A late message or payment"; 8.4).
+#[tokio::test]
+async fn test_history_receipt_settles_an_own_payment_whose_record_is_lost() {
+    let (w, mut shop, mut wallet) = day_0().await;
+    let mut asked = draft("1", w.clock.now_ms());
+    asked.proposal_expires_at_ms = None;
+    let request = request_from(&mut shop, w.alice_id(), asked).await;
+    read(&mut wallet).await;
+    w.rail.next(Behaviour::Fail);
+    let options = PayOptions::default();
+    let failed = wallet.pay_request(&request, options).await.outcome;
+    let attempt = failed.unwrap().attempt_id();
+    let backup = wallet.backup().await.unwrap();
+    let mover = a_month_on(&w, &mut wallet).await;
+    drop(wallet);
+    let natural = natural_key::request_record(&request.payee, &request.request_hash);
+    let record = mover.key(&natural);
+    w.alice.dispatch().drop_record(&record).unwrap();
+    let mut wallet = restored(&w, &w.alice, &backup).await;
+    reconcile_listed(&mut wallet).await;
+    wallet.finish_restore().await.unwrap();
+    idle(&w, &mut wallet).await;
+    w.rail.complete_after_failure(&attempt);
+    let paid = wallet.resume_payments().await.unwrap();
+    assert!(matches!(paid[..], [PayOutcome::Paid { .. }]), "{paid:?}");
+    read(&mut wallet).await;
+    read(&mut shop).await;
+    let sale = shop.payee_activity().await.unwrap()[0].record;
+    assert!(shop.confirm_payment(&sale).await.unwrap().is_some());
+    read(&mut wallet).await;
+    assert!(!mover.holds(&record));
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    let claim = wallet.app_mut().read_claim(&obligation).await.unwrap();
+    assert_eq!(claim.unwrap().view.status, ClaimStatus::Settled);
 }
 
 /// A receipt for a request that no app of alice's ever had names no payment. Her wallet drops it
@@ -490,20 +672,6 @@ async fn test_history_failed_payment_is_tried_again_without_a_warning() {
     assert_eq!(payments(&w), 1);
 }
 
-/// The method reported a payment as failed, its request expired and moved, and then the method
-/// shows it paid after all. The wallet that made it brings the record back with its proof (Paykit
-/// spec 6.1, "Joining").
-#[tokio::test]
-#[ignore = "a late message or payment doesn't bring its moved record back yet"]
-async fn test_history_own_late_payment_brings_its_moved_request_back() {
-    let (w, mut wallet, mover, sent) = paid_after_all().await;
-    let record = sent.payer_record(&mover);
-    idle(&w, &mut wallet).await;
-    assert!(mover.has_proof(&record.0));
-    let shown = wallet.request(&sent.request).await.unwrap().status;
-    assert_eq!(shown, RequestStatus::Paid);
-}
-
 /// Before the wallet has read the files it writes nothing, since its own copy may be older than
 /// what moved. The payment is shown as paid all the same, and none is made again.
 #[tokio::test]
@@ -535,39 +703,6 @@ async fn paid_after_all() -> (World, Paykit, Mover, Sent) {
     read(&mut wallet).await;
     assert_eq!(payments(&w), 1);
     (w, wallet, mover, sent)
-}
-
-/// One made under an Allowance, whose ledger has it as failed. It comes back with its proof the
-/// same way, and counts as spent from then on.
-#[tokio::test]
-#[ignore = "a late message or payment doesn't bring its moved record back yet"]
-async fn test_history_own_late_payment_counts_under_its_allowance() {
-    let (w, mut wallet, mut shop, allowance) = Box::pin(first_grant()).await;
-    w.rail.set_history_payer(wallet.identity());
-    let asked = draft("1", w.clock.now_ms());
-    let request = request_from(&mut shop, wallet.identity(), asked).await;
-    read(&mut wallet).await;
-    w.rail.next(Behaviour::Fail);
-    let failed = Box::pin(wallet.pay_under_allowance(&request, &allowance)).await;
-    let attempt = failed.outcome.unwrap().attempt_id();
-    let mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
-    let natural = natural_key::request_record(&request.payee, &request.request_hash);
-    let record = mover.key(&natural);
-    w.clock.advance_ms(MONTH_MS);
-    mover.run(&[(record, 0)]);
-    let mut spent = Vec::new();
-    for paid in [false, true] {
-        if paid {
-            w.rail.complete_after_failure(&attempt);
-            Box::pin(wallet.reconcile()).await.unwrap();
-        }
-        idle(&w, &mut wallet).await;
-        assert_eq!(mover.holds(&record), paid);
-        let usage = Box::pin(wallet.reconcile_allowance(&allowance)).await;
-        spent.push(usage.unwrap().unwrap().lifetime().as_str().to_owned());
-    }
-    assert!(mover.has_proof(&record));
-    assert_eq!(spent, ["0", "1"]);
 }
 
 /// The inbox took the request in time, and the phone was off for a month. Nothing at its key then

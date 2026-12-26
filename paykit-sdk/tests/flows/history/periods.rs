@@ -15,7 +15,7 @@ use pubky_dispatch_core::records::DAY_MS;
 use pubky_dispatch_core::time::rfc3339;
 
 use super::format::{Kind, Side};
-use super::mover::{Dated, Mover, MOVES_AFTER_MS};
+use super::mover::{json, Dated, Mover, MOVES_AFTER_MS};
 use super::payee::{credits, credits_no_more};
 use super::payer::renew_shop;
 use super::{
@@ -24,11 +24,13 @@ use super::{
 };
 use crate::common::{FinishRestore, World};
 use crate::credit_once::selling;
+use crate::paid_twice::told;
 use crate::period_payments::{
     by_policy, details, february, january, march, monthly, period_natural, subscribed_to,
 };
 use crate::periods::period_proof_for_attempt;
 use crate::provider_loss::{declare_loss, doubt_of, follow_loss};
+use crate::stored::kept;
 
 /// The user pays `period` of `request` by hand, with `homeserver` for the user's.
 pub(super) async fn by_user(
@@ -421,6 +423,49 @@ pub(super) async fn proof_of(
     )
 }
 
+/// A shop without January's record sends no details for it where its file says that it was paid,
+/// or can't be read: alice would be asked for the money again. Where no file lists it, there never
+/// was a record, and it sends them.
+#[tokio::test]
+async fn test_history_moved_period_is_not_asked_for_again() {
+    for (moved, readable, noted) in [
+        (true, true, true),
+        (true, false, true),
+        (true, true, false),
+        (true, false, false),
+        (false, true, true),
+    ] {
+        let (w, mut shop, mut wallet) = day_0().await;
+        let (request, sale) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
+        let mover = Mover::join(&w, &w.bob, "mover", Side::Payee(None), &shop);
+        let paid = match moved {
+            true => january(),
+            false => february(),
+        };
+        let proof = proof_of(&w, &mut shop, &request, &sale, paid).await;
+        w.deliver(&w.alice, "wallet", &w.bob, &[shop.app_id()], &proof);
+        read(&mut shop).await;
+        let dated = record(&mover, &request, paid);
+        credits(&mut shop, &dated.0).await;
+        w.clock.set_ms(february().ends_at + MOVES_AFTER_MS);
+        if noted {
+            mover.note(&natural_of(&request), &[paid]);
+        }
+        mover.run(&[dated]);
+        if !readable {
+            let file = mover.files_of(&mover.root().unwrap(), &dated.0)[0];
+            mover.lose(Kind::Records, &file);
+        }
+        renew_shop(&w);
+        let mut till = w.join(&w.bob, "till", selling()).await;
+        let sent = details(january(), "lnbc2invoice", w.clock.now_ms() + DAY_MS);
+        idle(&w, &mut till).await;
+        let sent = till.send_period_details(&sale, sent).await;
+        assert_eq!(sent.is_ok(), !moved, "{readable} {noted}: {sent:?}");
+        assert_eq!(mover.holds(&record(&mover, &request, january()).0), !moved);
+    }
+}
+
 /// Alice paid January, of which the shop never had a record: that of its request, which notes
 /// February, doesn't note it. The shop opens the period and credits the proof once.
 #[tokio::test]
@@ -429,11 +474,7 @@ async fn test_history_late_proof_opens_a_period_that_never_had_a_record() {
     let (request, sale) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
     let mover = Mover::join(&w, &w.bob, "mover", Side::Payee(None), &shop);
     let paid = proof_of(&w, &mut shop, &request, &sale, february()).await;
-    let attempt = AttemptId::from_bytes([9; 16]);
-    let body = period_proof_for_attempt(&w, shop.app_id(), january(), attempt).await;
-    let refs = vec![request.request_hash];
-    let kind = "paykit.payment_proof";
-    let late = w.sign_as(&w.alice, "wallet", &w.bob, kind, refs, body);
+    let late = second_proof(&w, &shop, &request).await;
     w.deliver(&w.alice, "wallet", &w.bob, &[shop.app_id()], &paid);
     read(&mut shop).await;
     credits(&mut shop, &record(&mover, &request, february()).0).await;
@@ -442,11 +483,151 @@ async fn test_history_late_proof_opens_a_period_that_never_had_a_record() {
     renew_shop(&w);
     let mut till = w.join(&w.bob, "till", selling()).await;
     w.deliver(&w.alice, "wallet", &w.bob, &[till.app_id()], &late);
-    read(&mut till).await;
     idle(&w, &mut till).await;
+    read(&mut till).await;
     let [january, february] = [january(), february()].map(|one| record(&mover, &request, one).0);
-    assert!(mover.holds(&january));
+    assert!(mover.has_proof(&january));
     assert!(!mover.holds(&february), "a credited period came back");
     let receipt = credits(&mut till, &january).await;
     credits_no_more(&mut till, &january, &receipt).await;
+}
+
+/// Alice's proof of a payment for January that isn't [`proof_of`]'s.
+async fn second_proof(w: &World, shop: &Paykit, request: &RequestRef) -> MessagePlaintext {
+    let attempt = AttemptId::from_bytes([9; 16]);
+    let body = period_proof_for_attempt(w, shop.app_id(), january(), attempt).await;
+    let (kind, refs) = ("paykit.payment_proof", vec![request.request_hash]);
+    w.sign_as(&w.alice, "wallet", &w.bob, kind, refs, body)
+}
+
+/// Whether `app` shows the period whose record is `record` paid, and credited.
+async fn shown(app: &Paykit, record: &[u8; 32]) -> Option<(bool, bool)> {
+    let sales = app.payee_activity().await.unwrap();
+    let mut periods = sales.iter().flat_map(|sale| &sale.periods);
+    let period = periods.find(|one| one.record == *record)?;
+    Some((period.paid, period.credited))
+}
+
+/// January was paid twice, and the second proof comes once its record has moved with the first
+/// payment credited, which its request's record notes. The tablet's copy has the first proof, and
+/// the till has no copy: both show January credited and tell bob at once, with his Homeserver away
+/// (Paykit spec 6, "One message per role").
+#[tokio::test]
+async fn test_history_second_payment_of_a_moved_period_is_told() {
+    let (w, mut shop, mut wallet) = day_0().await;
+    let (request, sale) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
+    let mover = Mover::join(&w, &w.bob, "mover", Side::Payee(None), &shop);
+    let mut tablet = w.join(&w.bob, "tablet", selling()).await;
+    let first = proof_of(&w, &mut shop, &request, &sale, january()).await;
+    let second = second_proof(&w, &shop, &request).await;
+    w.deliver(&w.alice, "wallet", &w.bob, &[shop.app_id()], &first);
+    read(&mut shop).await;
+    read(&mut tablet).await;
+    let paid = record(&mover, &request, january());
+    credits(&mut shop, &paid.0).await;
+    w.clock.set_ms(february().ends_at + MOVES_AFTER_MS);
+    moves(&mover, &request, january());
+    renew_shop(&w);
+    assert_eq!(shown(&tablet, &paid.0).await, Some((true, false)));
+    read(&mut tablet).await;
+    assert_eq!(shown(&tablet, &paid.0).await, Some((true, true)));
+    let mut till = w.join(&w.bob, "till", selling()).await;
+    for app in [&mut tablet, &mut till] {
+        w.deliver(&w.alice, "wallet", &w.bob, &[app.app_id()], &first);
+        read(app).await;
+        assert!(told(&w, app).await.is_empty());
+        w.deliver(&w.alice, "wallet", &w.bob, &[app.app_id()], &second);
+        // The note and the mark say it: no file is read.
+        read(app).await;
+        assert_eq!(told(&w, app).await, [paid.0]);
+        assert!(kept(app, "pr/").await.is_empty());
+        assert_eq!(shown(app, &paid.0).await, Some((true, true)));
+    }
+    assert!(!mover.holds(&paid.0));
+}
+
+/// The proof of a second payment for January waits while the payment method can't name its
+/// settlement. The record of its request notes January, whose own moved, so the till reads no file
+/// for it (Paykit spec 6.1, "A late message or payment"), and tells bob once the method answers.
+#[tokio::test]
+async fn test_history_proof_of_a_noted_period_is_never_looked_up() {
+    let (w, mut shop, mut wallet) = day_0().await;
+    let (request, sale) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
+    let mover = Mover::join(&w, &w.bob, "mover", Side::Payee(None), &shop);
+    let first = proof_of(&w, &mut shop, &request, &sale, january()).await;
+    let second = second_proof(&w, &shop, &request).await;
+    w.deliver(&w.alice, "wallet", &w.bob, &[shop.app_id()], &first);
+    read(&mut shop).await;
+    let paid = record(&mover, &request, january());
+    credits(&mut shop, &paid.0).await;
+    w.clock.set_ms(february().ends_at + MOVES_AFTER_MS);
+    moves(&mover, &request, january());
+    renew_shop(&w);
+    let mut till = w.join(&w.bob, "till", selling()).await;
+    w.rail.settlement_not_now(true);
+    w.deliver(&w.alice, "wallet", &w.bob, &[till.app_id()], &second);
+    let homeserver = NoFolder::of(&w);
+    homeserver.says(Folder::There);
+    idle_at(&*homeserver, &mut till).await;
+    assert_eq!(kept(&till, "pr/").await.len(), 1);
+    assert_eq!(homeserver.files_asked(&Side::Payee(None)), 0);
+    assert!(told(&w, &till).await.is_empty());
+    w.rail.settlement_not_now(false);
+    read(&mut till).await;
+    assert_eq!(told(&w, &till).await, [paid.0]);
+    assert!(kept(&till, "pr/").await.is_empty());
+}
+
+/// Alice's proof for January comes again to a shop that never had its record, and can't read the
+/// files. January was credited with that settlement, so there is nothing to credit. With another
+/// one the shop can't tell, and leaves it to its user.
+#[tokio::test]
+async fn test_history_period_credited_by_its_mark_is_never_shown_as_open() {
+    for again in [true, false] {
+        let (w, mut shop, mut wallet) = day_0().await;
+        let (request, sale) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
+        let mover = Mover::join(&w, &w.bob, "mover", Side::Payee(None), &shop);
+        let mut proof = proof_of(&w, &mut shop, &request, &sale, january()).await;
+        w.deliver(&w.alice, "wallet", &w.bob, &[shop.app_id()], &proof);
+        read(&mut shop).await;
+        let moved = record(&mover, &request, january());
+        credits(&mut shop, &moved.0).await;
+        if !again {
+            proof = second_proof(&w, &shop, &request).await;
+        }
+        w.clock.set_ms(moved.1 + MOVES_AFTER_MS);
+        mover.run(&[moved]);
+        renew_shop(&w);
+        let mut till = w.join(&w.bob, "till", selling()).await;
+        w.deliver(&w.alice, "wallet", &w.bob, &[till.app_id()], &proof);
+        read(&mut till).await;
+        let shown = shown(&till, &moved.0).await;
+        assert_eq!(shown, (!again).then_some((true, false)));
+    }
+}
+
+/// Bob confirms January after alice's record of it moved. Her wallet verifies the receipt by the
+/// proof in the file and by the subscription's own record, which stays, and writes January's back
+/// with it.
+#[tokio::test]
+async fn test_history_receipt_brings_its_moved_period_back() {
+    let (w, mut shop, mut wallet) = day_0().await;
+    let (request, sale) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
+    w.clock.set_ms(january().starts_at + DAY_MS);
+    let options = PayOptions::default();
+    let paid = by_user(&*w.homeserver, &mut wallet, &request, january(), options).await;
+    assert!(matches!(paid, Ok(PayOutcome::Paid { .. })), "{paid:?}");
+    let mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
+    let paid = record(&mover, &request, january());
+    w.clock.set_ms(paid.1 + MOVES_AFTER_MS);
+    moves(&mover, &request, january());
+    read(&mut shop).await;
+    let sales = shop.payee_activity().await.unwrap();
+    let sold = sales.iter().find(|one| one.record == sale).unwrap();
+    let mut later = w.wallet("later").await;
+    credits(&mut shop, &sold.periods[0].record).await;
+    idle(&w, &mut later).await;
+    let held = json(&mover.value(&paid.0).unwrap());
+    assert!(!held["receipt"].is_null() && !held["proof"].is_null());
+    assert_eq!(payments(&w), 1);
 }

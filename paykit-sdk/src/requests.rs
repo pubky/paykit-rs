@@ -92,6 +92,9 @@ struct PayeeRecord {
     /// What the client holds at its key.
     held: Option<pubky_dispatch_client::app::SharedRecord>,
     record: ActivityRecord,
+    /// It moved, and is credited though the app's copy lacks the receipt
+    /// ([`Paykit::credited_after`]).
+    credited: bool,
 }
 
 impl PayeeRecord {
@@ -102,6 +105,7 @@ impl PayeeRecord {
             label: one.target.label(),
             held,
             record: one.activity,
+            credited: false,
         }
     }
 }
@@ -767,7 +771,9 @@ pub enum PayeeStatus {
     /// settlement credits another occurrence already stays so (Paykit spec 8.4); the app
     /// that finds this raises [`crate::NoticeKind::SettlementCreditedElsewhere`] for it.
     ProofReceived,
-    /// Credited: the record holds the payee's receipt and the payer's proof it confirms.
+    /// Credited: the record holds the payee's receipt and the payer's proof it confirms. Or the
+    /// record moved to the user's Homeserver, and its file or the settlement's mark shows the
+    /// credit that this app's copy lacks (Paykit spec 6.1).
     Receipted,
 }
 
@@ -1455,6 +1461,11 @@ impl Paykit {
                 .filter_map(|one| Some((one.key, one.held.as_ref()?)))
                 .collect();
         let mut out = Vec::new();
+        let credited: std::collections::BTreeSet<[u8; 32]> = bound
+            .iter()
+            .filter(|one| one.credited)
+            .map(|one| one.key)
+            .collect();
         for PayeeRecord {
             key, label, record, ..
         } in &bound
@@ -1467,7 +1478,7 @@ impl Paykit {
             {
                 continue;
             }
-            let mut view = payee_view(*key, record, None);
+            let mut view = payee_view(*key, record, None, credited.contains(key));
             let children = periods.remove(key).unwrap_or_default();
             view.periods = crate::periods::period_views(&children, record);
             if let Some((request, _)) = request_of(record) {
@@ -1476,6 +1487,11 @@ impl Paykit {
                     let natural = natural_key::period_record(&own, &hash, period.start_secs());
                     self.activity_key(&ActivityTarget::payee(natural, label.as_ref()))
                 })?;
+            }
+            for period in &mut view.periods {
+                if credited.contains(&period.record) {
+                    (period.paid, period.credited) = (true, true);
+                }
             }
             // Shown divergent when its record, or one of its period records, is paused or
             // its latest view divergent (Paykit spec 6).
@@ -1518,24 +1534,30 @@ impl Paykit {
                 continue;
             }
             match self.bound_payee_record(&held) {
-                // A copy over a delete may lack a proof written since: it is never shown as
-                // unpaid (Paykit spec 6.1, "A copy over a delete"). A recurring request's own
-                // record never says whether something was paid.
-                Ok((_, record))
-                    if crate::history::is_over_a_delete(&held)
+                Ok((target, record)) => {
+                    let copy = crate::history::is_over_a_delete(&held);
+                    let credited = copy && self.credited_after(&target, &record).await?;
+                    // A copy over a delete may lack a proof written since: it is never shown as
+                    // unpaid (Paykit spec 6.1, "A copy over a delete"). A recurring request's own
+                    // record never says whether something was paid.
+                    if copy
+                        && !credited
                         && record.proof.is_none()
                         && !rejected(&record)
                         && !cancelled(&record)
-                        && !request_of(&record).is_some_and(|(_, body)| body.is_recurring()) =>
-                {
-                    left_out += 1;
+                        && !request_of(&record).is_some_and(|(_, body)| body.is_recurring())
+                    {
+                        left_out += 1;
+                        continue;
+                    }
+                    bound.push(PayeeRecord {
+                        key: held.key,
+                        label: target.label(),
+                        held: Some(held),
+                        record,
+                        credited,
+                    });
                 }
-                Ok((target, record)) => bound.push(PayeeRecord {
-                    key: held.key,
-                    label: target.label(),
-                    held: Some(held),
-                    record,
-                }),
                 // A record that doesn't open or bind isn't acted on (Paykit wire 5.3): it is
                 // left out. A failure to read it is not.
                 Err(PaykitError::Refused(Refusal::NotFound) | PaykitError::Lib(_)) => {
@@ -1988,6 +2010,11 @@ impl Paykit {
                 crate::rail::Settled::Named,
             );
             on_heap(|| self.tell_second_payment(&target, settlement, bound.counterparty)).await?;
+            return Ok(None);
+        }
+        // The record here may be an older copy than one that was moved: a payment credited there
+        // isn't credited again (Paykit spec 6.1, "Here counts").
+        if self.credited_in_files(&target, &bound)? {
             return Ok(None);
         }
         // A payment without a request is credited only as the settlement its record names,
@@ -5572,6 +5599,7 @@ fn payee_view(
     record_key: [u8; 32],
     record: &ActivityRecord,
     request: Option<&ActivityRecord>,
+    credited: bool,
 ) -> PayeeActivity {
     let request = request_of(record).or_else(|| request.and_then(request_of));
     let proof = match record.proof.as_ref().map(StoredMessage::body) {
@@ -5582,7 +5610,8 @@ fn payee_view(
         record.response.as_ref().map(StoredMessage::body),
         Some(Body::PaymentRequestRejection(_))
     );
-    let status = if displayed_receipt(record, request.map(|(_, body)| body)).is_some() {
+    let receipt = displayed_receipt(record, request.map(|(_, body)| body));
+    let status = if credited || receipt.is_some() {
         PayeeStatus::Receipted
     } else if record.proof.is_some() {
         PayeeStatus::ProofReceived
@@ -5676,7 +5705,7 @@ mod tests {
     fn test_payee_view_of_a_period_shows_its_request() {
         let (request_record, period_record) = payee_period_records();
         let hash = period_record.request_hash.unwrap();
-        let view = payee_view([9; 32], &period_record, Some(&request_record));
+        let view = payee_view([9; 32], &period_record, Some(&request_record), false);
         assert_eq!(view.request_hash, Some(hash));
         assert_eq!(
             view.amount,

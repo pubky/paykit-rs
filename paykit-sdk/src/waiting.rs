@@ -41,7 +41,7 @@
 //! record is credited with its mark.
 
 use paykit_lib::identifiers::SettlementId;
-use paykit_lib::records::StoredMessage;
+use paykit_lib::records::{OccurrenceKind, StoredMessage};
 use paykit_lib::{Body, PaymentAmount, PaymentEndpointIdentifier};
 use pubky_dispatch_client::app::{RecordContent, SharedRecord};
 use serde::{Deserialize, Serialize};
@@ -969,7 +969,11 @@ impl Paykit {
         // Credited already, under a record that was moved since: one more proof of the payment
         // changes nothing, and nothing is kept of it (Paykit spec 6.1, "Not here").
         let credited = self
-            .credited_then_moved(one.settlement.as_bytes(), &one.target)
+            .credited_then_moved(
+                one.settlement.as_bytes(),
+                OccurrenceKind::PaymentWithoutRequest,
+                &one.target,
+            )
             .await?;
         let says = if credited {
             None

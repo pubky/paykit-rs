@@ -87,11 +87,11 @@ const PAY_REQUEST_STALE_PAYEE: Action = Action {
     window: false,
     store_bytes_vary: false,
 };
-/// The history work of a wallet none of whose records was ever moved, checked in the scenario
-/// rather than filed.
+/// The history work of a wallet and a shop none of whose records was ever moved, checked in the
+/// scenario rather than filed.
 const HISTORY_NOTHING_MOVED: Action = Action {
     name: "history_nothing_moved",
-    what: "the wallet looks for moved records, idle and before it pays an old request, while none was ever moved",
+    what: "the wallet and the shop look for moved records, idle and before the wallet pays an old request and the shop credits a payment, while none was ever moved",
     window: false,
     store_bytes_vary: false,
 };
@@ -276,6 +276,15 @@ async fn paying_requests(lab: &Lab) -> TestResult {
     let (_, _, calls) = Box::pin(lab.measure_unfiled(&HISTORY_NOTHING_MOVED, async {
         for mut work in [HistoryWork::idle(), HistoryWork::before(old, None)] {
             let step = Box::pin(wallet.next_history_step(&mut work)).await?;
+            assert!(step.is_none(), "nothing to do at the Homeserver");
+        }
+        // Nor has the shop's, idle and before it credits a payment.
+        let sold = Box::pin(shop.payee_activity()).await?;
+        for mut work in [
+            HistoryWork::idle(),
+            HistoryWork::before_credit(&sold[0].record),
+        ] {
+            let step = Box::pin(shop.next_history_step(&mut work)).await?;
             assert!(step.is_none(), "nothing to do at the Homeserver");
         }
         Ok(())

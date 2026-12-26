@@ -1,20 +1,20 @@
 //! Reading the history files at the user's Homeserver (Paykit spec 6.1; Dispatch spec 10.4):
-//! before the user makes a payment whose record may have been moved, and their index while the
-//! app is idle. No automatic payment waits for them.
+//! before the user makes or credits a payment whose record may have been moved, and while the app
+//! is idle, their index and what a late message is about. No automatic payment waits for them.
 //!
 //! The wallet itself never asks the Homeserver about a moved record: a call judges by the index
 //! on the device ([`Paykit::absent`]) and by the files read before it, and a listed file that
 //! wasn't read is one the app can't tell of. The host reads them in steps, each without the
 //! wallet, so no other call waits for the Homeserver.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use paykit_lib::history::old;
 use paykit_lib::periods::PeriodRef;
 use paykit_lib::records::{ActivityRecord, StoredMessage};
 use pubky_dispatch_client::app::{
     Found, HistoryAnswer, HistoryHomeserver, HistoryRun, HistoryTask, Initiator, LookUp,
-    LookUpRead, OpBatch, RecordTarget, Wanted,
+    LookUpRead, Moved, OpBatch, RecordTarget, Wanted,
 };
 
 use super::join::join;
@@ -48,26 +48,47 @@ pub struct HistoryWork {
 
 /// What the files are read for.
 enum About {
-    /// Nothing the user does now.
+    /// Nothing the user does now: what late messages are about, and what may have been credited
+    /// before a provider loss.
     Idle,
     /// The user's payment of a request, or of one of its Billing Periods.
     Pay(RequestRef, Option<PeriodRef>),
+    /// The credit by a payee's user of the payment in the payee's record with this key.
+    Credit([u8; 32]),
 }
 
 enum Stage {
     Begin,
     /// The index first: which files there are to read.
     Index(Box<HistoryRun>),
-    /// The files with the record of this target. What was read is written back afterwards.
-    Files(ActivityTarget),
+    /// The files with the records of these targets, each with those that the index lists it in.
+    /// What was read is written back afterwards.
+    Files(Vec<(ActivityTarget, Vec<[u8; 32]>)>),
     Done,
 }
 
 /// What was read of one record in the history files, in memory only.
 pub(crate) struct Filed {
     target: ActivityTarget,
+    /// The files that the index listed it in when they were last read.
+    files: BTreeSet<[u8; 32]>,
+    /// Whether each of these files came, and what they have of the record can be read. Without
+    /// that, they show what happened to it, and never all that did.
+    whole: bool,
     /// The record as each file has it, by its value there. What a file once showed stays.
     records: BTreeMap<Vec<u8>, ActivityRecord>,
+}
+
+impl Filed {
+    /// Whether these are the files that were read.
+    fn is_of(&self, files: &[[u8; 32]]) -> bool {
+        self.files == files.iter().copied().collect()
+    }
+
+    /// Whether they hold all that `files`, where the index lists the record now, have of it.
+    pub(super) fn has_all_of(&self, files: &[[u8; 32]]) -> bool {
+        self.whole && self.is_of(files)
+    }
 }
 
 /// One step of a [`HistoryWork`], for [`HistoryStep::run`].
@@ -88,7 +109,7 @@ enum Answer {
 
 impl HistoryWork {
     /// The work for a time the app is idle, such as after a [`Paykit::receive`] with nothing
-    /// left to read: it keeps the index on the device current.
+    /// left to read: it keeps the index on the device current and reads the files the app needs.
     /// With no history record at the Dispatch, and no provider lost, it has no step.
     pub fn idle() -> Self {
         Self::about(About::Idle)
@@ -100,6 +121,14 @@ impl HistoryWork {
     /// judges as an app that can't tell.
     pub fn before(request: RequestRef, period: Option<PeriodRef>) -> Self {
         Self::about(About::Pay(request, period))
+    }
+
+    /// What to read before a payee's user credits the payment of the payee's record at `record`
+    /// ([`Paykit::confirm_payment`]; Paykit spec 6.1, "Here counts" and "Not here"). It has no step
+    /// where that can't have been moved. Without it, or where it is cut off, the call that follows
+    /// judges as an app that can't tell.
+    pub fn before_credit(record: &[u8; 32]) -> Self {
+        Self::about(About::Credit(*record))
     }
 
     fn about(about: About) -> Self {
@@ -139,10 +168,16 @@ impl Paykit {
         if matches!(work.stage, Stage::Begin) {
             work.stage = match &work.about {
                 About::Idle => Stage::Index(Box::new(HistoryRun::reading())),
-                About::Pay(request, period) => match self.before_paying(request, *period).await? {
-                    Some((_, wanted)) => Stage::Index(Box::new(HistoryRun::index_of(&[wanted]))),
-                    None => Stage::Done,
-                },
+                about => {
+                    let records = self.look_ups(about).await?;
+                    match records.is_empty() {
+                        true => Stage::Done,
+                        false => {
+                            let wanted = self.wanted(&records)?;
+                            Stage::Index(Box::new(HistoryRun::index_of(&wanted)))
+                        }
+                    }
+                }
             };
         }
         if let Stage::Index(run) = &mut work.stage {
@@ -150,31 +185,66 @@ impl Paykit {
                 return Ok(Some(HistoryStep(Step::Index(Box::new(task)))));
             }
             work.stage = Stage::Done;
-            match &work.about {
-                About::Idle => {
-                    self.forget_unread().await?;
-                    // What an earlier write didn't place is tried again.
-                    let read: Vec<_> = self.filed.values().map(|f| f.target.clone()).collect();
-                    for target in &read {
-                        self.join_filed(target).await?;
-                    }
-                }
-                About::Pay(request, period) => {
-                    if let Some((target, wanted)) = self.before_paying(request, *period).await? {
-                        // Also with nothing to read, which makes no request: what the app
-                        // has of the record already comes with the answer.
-                        let files = self.app.look_up(&[wanted]).await?;
-                        work.stage = Stage::Files(target);
-                        return Ok(Some(HistoryStep(Step::Files(files))));
-                    }
-                }
+            if matches!(work.about, About::Idle) {
+                self.forget_unread().await?;
+            }
+            let records = self.look_ups(&work.about).await?;
+            let wanted = self.wanted(&records)?;
+            let mut reading = Vec::with_capacity(records.len());
+            for (target, date) in records {
+                let files = match self.moved(&target.record_target(), date, None).await? {
+                    Moved::Listed(files) => files,
+                    _ => Vec::new(),
+                };
+                reading.push((target, files));
+            }
+            work.stage = Stage::Files(reading);
+            if !wanted.is_empty() {
+                // Also with nothing to read, which makes no request: what the app has of the
+                // record already comes with the answer.
+                let files = self.app.look_up(&wanted).await?;
+                return Ok(Some(HistoryStep(Step::Files(files))));
             }
         }
         // What was read is in memory by now, so a write that fails loses nothing of it.
-        if let Stage::Files(target) = std::mem::replace(&mut work.stage, Stage::Done) {
-            self.join_filed(&target).await?;
+        if let Stage::Files(read) = std::mem::replace(&mut work.stage, Stage::Done) {
+            let read: Vec<_> = match work.about {
+                // What an earlier write didn't place is tried again.
+                About::Idle => self.filed.values().map(|f| f.target.clone()).collect(),
+                _ => read.into_iter().map(|(target, _)| target).collect(),
+            };
+            for target in &read {
+                self.join_filed(target).await?;
+            }
+            // A payment by hand needs no late message.
+            if !read.is_empty() && !matches!(work.about, About::Pay(..)) {
+                self.place_late().await?;
+            }
         }
         Ok(None)
+    }
+
+    /// The records to look up for `about`, each with the date of its subject.
+    async fn look_ups(&self, about: &About) -> Result<Vec<(ActivityTarget, u64)>> {
+        match about {
+            About::Idle => {
+                let mut late = self.credits_before_a_loss().await?;
+                late.extend(self.late_records().await?);
+                Ok(late)
+            }
+            About::Pay(request, period) => {
+                let one = self.before_paying(request, *period).await?;
+                Ok(one.into_iter().collect())
+            }
+            About::Credit(record) => self.before_a_credit(record).await,
+        }
+    }
+
+    /// These records with the dates of their subjects, as the client looks them up.
+    fn wanted(&self, records: &[(ActivityTarget, u64)]) -> Result<Vec<Wanted>> {
+        let one =
+            |(target, date): &(ActivityTarget, u64)| self.to_look_up(target.record_target(), *date);
+        records.iter().map(one).collect()
     }
 
     /// Take the records the app holds no more off its list of those that open but don't read
@@ -216,11 +286,10 @@ impl Paykit {
             (Answer::Index(answer), Stage::Index(run)) => {
                 self.app.finish_history_task(run, *answer).await?;
             }
-            (Answer::Files(read), Stage::Files(target)) => {
-                for found in self.app.finish_look_up(read).await? {
-                    if let Found::Values(values) | Found::CantTell { values, .. } = found {
-                        self.take_filed(target, values)?;
-                    }
+            (Answer::Files(read), Stage::Files(reading)) => {
+                let found = self.app.finish_look_up(read).await?;
+                for ((target, files), found) in reading.iter().zip(found) {
+                    self.take_filed(target, files, found)?;
                 }
             }
             // An answer of other work says nothing here.
@@ -229,29 +298,52 @@ impl Paykit {
         Ok(())
     }
 
-    /// Keep what the files hold of the record at `target`, `values`, for the call the user makes
-    /// next. Each that is a record of that key counts, whatever another file has there or whether
-    /// it could be read (Paykit spec 6.1, "Joining").
+    /// Keep what was `found` of the record at `target` in the index's `files`, for the call the user
+    /// makes next. Each value that is a record of that key counts, whatever another file has there
+    /// or whether it could be read (Paykit spec 6.1, "Joining"). While one may be read later, all of
+    /// them are read again.
     ///
     /// They only ever show what happened to the record, never that nothing else did: what may be
     /// paid without a doubt is the index's to say ([`Paykit::moved`]).
-    fn take_filed(&mut self, target: &ActivityTarget, values: Vec<Vec<u8>>) -> Result<()> {
+    fn take_filed(
+        &mut self,
+        target: &ActivityTarget,
+        files: &[[u8; 32]],
+        found: Found,
+    ) -> Result<()> {
+        let mut whole = matches!(found, Found::Values(_));
+        let (values, later) = match found {
+            Found::Values(values) => (values, false),
+            // The files came, and none has it.
+            Found::NotListed => (Vec::new(), false),
+            Found::CantTell { values, later } => (values, later),
+            Found::NoHistory => return Ok(()),
+        };
         let key = self.activity_key(target)?;
         let (side, label) = (target.side.side(), target.label());
         let mut read = Vec::with_capacity(values.len());
         for value in values {
-            if let Some(record) = self.bind_value(&value, side, label.as_ref(), &key) {
-                read.push((value, record));
+            match self.bind_value(&value, side, label.as_ref(), &key) {
+                Some(record) => read.push((value, record)),
+                None => whole = false,
             }
         }
-        if read.is_empty() {
+        let came = !later && !files.is_empty();
+        if read.is_empty() && !came {
             return Ok(());
         }
         let filed = self.filed.entry(key).or_insert_with(|| Filed {
             target: target.clone(),
+            files: BTreeSet::new(),
+            whole: false,
             records: BTreeMap::new(),
         });
         filed.records.extend(read);
+        if came {
+            // A file never changes: what was read whole once stays so.
+            filed.whole = whole || filed.has_all_of(files);
+            filed.files = files.iter().copied().collect();
+        }
         Ok(())
     }
 
@@ -303,7 +395,7 @@ impl Paykit {
     }
 
     /// The record at `key` as each file read has it.
-    fn files_of(&self, key: &[u8; 32]) -> impl Iterator<Item = &ActivityRecord> {
+    pub(super) fn files_of(&self, key: &[u8; 32]) -> impl Iterator<Item = &ActivityRecord> {
         let filed = self.filed.get(key).into_iter();
         filed.flat_map(|filed| filed.records.values())
     }
@@ -318,7 +410,7 @@ impl Paykit {
         &self,
         request: &RequestRef,
         period: Option<PeriodRef>,
-    ) -> Result<Option<(ActivityTarget, Wanted)>> {
+    ) -> Result<Option<(ActivityTarget, u64)>> {
         let at = request.record();
         let parent_held = self.app.shared_record(&self.activity_key(&at)?).await?;
         let Some(parent) = self.read_activity(&at, parent_held.as_ref()) else {
@@ -351,8 +443,17 @@ impl Paykit {
         if !may_be_moved && (read.is_none() || !self.before_a_loss_and_old(date).await?) {
             return Ok(None);
         }
-        let wanted = self.to_look_up(target.record_target(), date)?;
-        Ok(Some((target, wanted)))
+        Ok(Some((target, date)))
+    }
+
+    /// Whether the files that the index lists the record at `target`, dated `dated_ms`, in were read
+    /// since the app was opened. A file never changes, so none is read again, whatever it gave.
+    pub(super) async fn was_read(&self, target: &ActivityTarget, dated_ms: u64) -> Result<bool> {
+        let Some(filed) = self.filed.get(&self.activity_key(target)?) else {
+            return Ok(false);
+        };
+        let moved = self.moved(&target.record_target(), dated_ms, None).await?;
+        Ok(matches!(moved, Moved::Listed(files) if filed.is_of(&files)))
     }
 
     /// The record at `target`, dated `dated_ms`, as the client looks it up.
@@ -365,7 +466,7 @@ impl Paykit {
         })
     }
 
-    async fn before_a_loss_and_old(&self, date_ms: u64) -> Result<bool> {
+    pub(super) async fn before_a_loss_and_old(&self, date_ms: u64) -> Result<bool> {
         Ok(old(date_ms, self.now(), self.service_time())
             && self.dated_before_a_loss(date_ms).await?)
     }
