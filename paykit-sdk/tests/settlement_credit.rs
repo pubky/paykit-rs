@@ -1913,7 +1913,7 @@ fn receipt_backup_with_historical_identity(
     backup: &paykit_sdk::PaykitBackup,
     historical: &pubky_dispatch_core::records::IdentityDoc,
 ) -> TestResult<paykit_sdk::PaykitBackup> {
-    use pubky_dispatch_client::app::{decode_local_state, encode_local_state};
+    use paykit_sdk::{read_backup_layer, write_backup_layer};
     use pubky_dispatch_core::enc::{b64, unb64};
     use pubky_dispatch_core::records::IdentityDoc;
 
@@ -1921,7 +1921,7 @@ fn receipt_backup_with_historical_identity(
     let layer = &mut selected["layers"][0];
     assert_eq!(layer["name"], "paykit");
     let raw = unb64(layer["data"].as_str().ok_or("missing owner layer")?)?;
-    let mut entries = decode_local_state(&raw).ok_or("unreadable owner layer")?;
+    let mut entries = read_backup_layer(&raw).ok_or("unreadable owner layer")?;
     let (_, value) = entries
         .iter_mut()
         .find(|(k, _)| k.starts_with(b"ri/"))
@@ -1935,7 +1935,7 @@ fn receipt_backup_with_historical_identity(
     assert_eq!(previous.generation(), historical.generation());
     application["d"]["identity"] = serde_json::to_value(historical.signed())?;
     *value = serde_json::to_vec(&application)?;
-    layer["data"] = b64(&encode_local_state(&entries)).into();
+    layer["data"] = b64(&write_backup_layer(&entries)).into();
     Ok(paykit_sdk::PaykitBackup::from_bytes(&serde_json::to_vec(
         &selected,
     )?)?)
