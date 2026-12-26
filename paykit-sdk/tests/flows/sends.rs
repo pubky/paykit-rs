@@ -15,8 +15,8 @@ use paykit_sdk::{
     StepAsk, LISTS_REFRESH_MS,
 };
 use pubky_dispatch_client::app::{
-    AppError, AppEvent, Delivery, Refusal as ClientRefusal, DOC_CACHE_MS, PEERS_ASKED_AT_ONCE,
-    UNDELIVERABLE_QUICK_MS,
+    AppError, AppEvent, Delivery, RecoveryStep, Refusal as ClientRefusal, DOC_CACHE_MS,
+    PEERS_ASKED_AT_ONCE, UNDELIVERABLE_QUICK_MS,
 };
 use pubky_dispatch_client::clock::{Clock, TestClock};
 use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore};
@@ -386,8 +386,8 @@ async fn test_sends_two_requests_go_in_order_past_an_old_deny_copy() {
 }
 
 /// While the own Dispatch owes the answer to a write of the block floor, a fresh deny list can't be
-/// kept, so a request waits (Paykit spec 8.1). It keeps no other from its turn: the step ends, and
-/// both go in their order once the write is settled.
+/// kept, so a request waits (Paykit spec 8.1). The step ends all the same, and both requests go in
+/// their order once the write is settled.
 #[tokio::test]
 async fn test_sends_request_still_held_after_a_read_isnt_tried_over_and_over() {
     let w = World::new();
@@ -413,13 +413,7 @@ async fn test_sends_request_still_held_after_a_read_isnt_tried_over_and_over() {
 
     let from = w.router.log().len();
     let work = due(&shop);
-    let mut next = shop.peer_step(&work, None).await.unwrap();
-    for _ in 0..20 {
-        let Some(ask) = next.take() else { break };
-        let answer = ask.ask().await;
-        next = shop.peer_step(&work, Some(answer)).await.unwrap();
-    }
-    assert!(next.is_none(), "tried over and over");
+    ends(&mut shop, &work).await;
     assert_eq!(asked(&w, from, "/inbox"), 0);
     assert_eq!(asked(&w, from, "/allow"), 1);
 
@@ -427,6 +421,70 @@ async fn test_sends_request_still_held_after_a_read_isnt_tried_over_and_over() {
     shop.flush().await.unwrap();
     shop.send_now().await.unwrap();
     assert_eq!(received(&mut wallet).await, [first, second]);
+}
+
+/// Before the list step of a provider loss no deny list read is one to go by, so a request of a
+/// restored shop waits (Paykit spec 8.1). The cancellation of another request, which needs none,
+/// takes its turn.
+#[tokio::test]
+async fn test_sends_request_held_before_the_list_step_keeps_no_other_from_its_turn() {
+    let w = World::new();
+    let scopes = AppScopes::new().request().pay().manage_contacts().build();
+    let mut shop = w.join(&w.alice, "shop", scopes.unwrap()).await;
+    let pays = AppScopes::new().pay().contacts().build().unwrap();
+    let mut wallet = w.join(&w.bob, "wallet", pays).await;
+    wallet.app_mut().allow_connect(&w.alice_id()).await.unwrap();
+    crate::common::finish_listing(&mut shop).await;
+    let to = w.bob_id();
+    request_from(&mut shop, to, draft("1", w.clock.now_ms())).await;
+    assert_eq!(received(&mut wallet).await.len(), 1);
+    let sold = shop.payee_activity().await.unwrap()[0].record;
+    let backup = shop.backup().await.unwrap();
+    drop(shop);
+    let mut shop = crate::provider_loss::restored(&w, &backup).await;
+    crate::common::finish_listing(&mut shop).await;
+    shop.send_apart(true);
+    let held = queue(&w, &mut shop, to, "2").await;
+    w.clock.advance_ms(1);
+    let cancels = shop.cancel_sent_request(&sold, None).await.unwrap();
+
+    let next = crate::provider_loss::declare_loss(&w);
+    for _ in 0..64 {
+        next.fail_next(Fault::Unreachable {
+            path: "/recovery/upload".into(),
+            after: 0,
+        });
+    }
+    shop.app_mut().refresh_identity().await.unwrap();
+    for _ in 0..2 {
+        let _ = shop.receive(None).await;
+    }
+    let step = shop.app().recovery_info().await.unwrap().unwrap().step;
+    assert_eq!(step, RecoveryStep::Upload);
+
+    let from = w.router.log().len();
+    let work = due(&shop);
+    ends(&mut shop, &work).await;
+    assert_eq!(asked(&w, from, "/allow"), 1);
+    // The request waits for the lists. The cancellation had its turn, and waits for the upload.
+    let mut tried = Vec::new();
+    for message in [&held, &cancels] {
+        match shop.message_delivery(message).await.unwrap() {
+            Some(MessageDelivery::Queued { tries, .. }) => tried.push(tries),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(tried, [0, 1]);
+}
+
+/// Take the steps of `work`, which come to an end.
+async fn ends(app: &mut Paykit, work: &PeerWork) {
+    let mut next = app.peer_step(work, None).await.unwrap();
+    for _ in 0..20 {
+        let Some(ask) = next.take() else { return };
+        next = app.peer_step(work, Some(ask.ask().await)).await.unwrap();
+    }
+    assert!(next.is_none(), "tried over and over");
 }
 
 /// An app opened again knows no service time yet, so its first flush holds the queued messages
@@ -1084,9 +1142,9 @@ async fn test_sends_flush_reads_the_outbox_once() {
     }
     // Each contact's two steps read 30 values by key, one in each of them to see that the reply
     // grant is still held (Dispatch spec 7). The rest is one read of the lists, for the service
-    // time that a message is judged by: 31 reads, 4 scans and 4 commits. One scan of the flush
+    // time that a message is judged by: 34 reads, 4 scans and 4 commits. One scan of the flush
     // and one of the sends look for an unblock of this app's that settled.
-    let sent = |contacts: u64| (31 + 30 * contacts, 4, 4);
+    let sent = |contacts: u64| (34 + 30 * contacts, 4, 4);
     assert_eq!(costs, [((8, 9, 0), sent(1)), ((8, 9, 0), sent(47))]);
 }
 
