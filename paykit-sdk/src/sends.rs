@@ -225,8 +225,8 @@ impl Paykit {
         let held_back = self.protocol.delivery.note_held_back(false);
         let mut ask = step?;
         if !held_back.is_empty() && self.observe_for_held_back().await? {
-            for msg_id in &held_back {
-                self.app.flush_message_apart(msg_id).await?;
+            for msg_id in held_back.iter().rev() {
+                self.app.flush_message_first(msg_id).await?;
             }
             if ask.is_none() {
                 ask = self.app.peer_step(work, None).await?;
