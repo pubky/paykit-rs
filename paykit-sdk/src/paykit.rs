@@ -2574,6 +2574,11 @@ impl Paykit {
         on_heap(|| self.update_listing(&mut listing)).await?;
         if self.held_decisions_open(&report, &listing) {
             decided = on_heap(|| self.decide_held_messages(&report)).await?;
+            // By then a proof a restore held is sent or withdrawn. One that can't be signed or
+            // queued now waits for the next receive.
+            if let Err(error) = on_heap(|| self.send_removed_apps_proofs()).await {
+                crate::pay::unless_stop(error)?;
+            }
         }
         // Open records resolve re-send requests and locally held answers. After a restore,
         // signed records also identify outgoing messages whose outcome the host must check.

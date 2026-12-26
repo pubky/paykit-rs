@@ -394,6 +394,13 @@ pub(crate) fn content_disputed(record: &SharedRecord) -> bool {
             ))
 }
 
+/// Whether nothing is decided on what `record` shows: its current write is one the app refused
+/// or couldn't take, a removed app's that nothing dates, or another than the one it reads
+/// ([`content_disputed`]).
+pub(crate) fn undecidable(record: &SharedRecord) -> bool {
+    record.flagged || record.not_taken || record.doubtful || content_disputed(record)
+}
+
 /// Whether the app holds the write at `version` in `held` and its next write builds on that
 /// very write: not on one it refused or didn't take, nor on another upload at the same version
 /// (Dispatch spec 8.2, 12.6).
@@ -1422,7 +1429,8 @@ mod own_message_tests {
     fn test_records_own_message_written_only_where_it_is_queued() {
         // Each stored copy of a message this app signed goes in the batch that queues or
         // owes it. A receipt's batch also checks the revisions its verification used,
-        // and an acceptance is placed only once released. A new place that
+        // and an acceptance is placed only once released. A proof in place of a removed app's is
+        // owed by `rp` until the client holds it. A new place that
         // stores an own message must queue or owe it in the same batch, so that an own
         // message in a record is always one to be sent (module docs).
         let sources = sources();
@@ -1459,6 +1467,7 @@ mod own_message_tests {
                 ("pay.rs", 1),
                 ("periods.rs", 1),
                 ("records.rs", 2),
+                ("removed_proofs.rs", 1),
                 ("requests.rs", 3),
             ]),
             "an own message's stored copy is made somewhere new: queue it in the same batch"

@@ -41,7 +41,7 @@
 //! | `ur/<record key>`, `ur` | the `payee_activity` records held whose value opens but doesn't read, whose credit can't be told, and their number (`short_list.rs`); noted as the client takes the record, never restored, a restore's listing taking every record again | |
 //! | `side/<msg_id>` | the side a cancellation is sent from, kept with the batch that queues it | |
 //! | `ex/<msg_id>` | why an acceptance this app sent may go while sends to its payee are held: a payment handed off, or the user's confirmation of that blocked subscription, bound to its payee and request; kept before or with the batch that queues it (`send_holds.rs`) | |
-//! | `qs/<msg_id>` | a held message this app queued (a rejection or payer's cancellation, a payment request, period details, a list request or a subscription acceptance): its kind, counterparty, request, signed hash, `created_at` and the activity record that holds it, written in the commit that queues it, so the receive step ends its outbox copy past 30 days, telling the host as its request record decides, with that decision; gone once neither the outbox nor a report of its end the host hasn't acknowledged names it (`send_holds.rs`); restored whole, since a restored outbox can hold the copy and a restored client an unacknowledged report of its end | |
+//! | `qs/<msg_id>` | a held message this app queued (a rejection or payer's cancellation, a payment request, period details, a list request, a subscription acceptance or a proof in place of a removed app's): its kind, counterparty, request, signed hash, `created_at` (the removed app's proof's for the last) and the activity record that holds it, written in the commit that queues it, so the receive step ends its outbox copy past 30 days, telling the host as its request record decides, with that decision; gone once neither the outbox nor a report of its end the host hasn't acknowledged names it (`send_holds.rs`); restored whole, since a restored outbox can hold the copy and a restored client an unacknowledged report of its end | |
 //! | `cg/<record key>` | a mark: a payer's proof or acceptance came for this request, which this app cancelled, so the cancellation goes again if the payer may not have it; written with the cursor move, gone at the end of that receive or the next (`requests.rs`, Paykit spec 8.1); restored | |
 //! | `cr/<request hash>` | a mark: this request of the identity's is cancelled, so no first delivery of it or of its period details goes, and the host is told of none; written in the commit that takes the cancelled record, whichever own app cancelled it and whatever waits then, and gone once no `qs/` entry names the request and no kept batch can still queue a message of it (`send_holds.rs`, Paykit spec 8.1); restored | |
 //! | `ar/<payee>/<app_id>` | a payee app's records that took part in its comparison, for its public endpoints | |
@@ -84,6 +84,7 @@
 //! | `hm` | carried lists or held messages still need attention after restore (Paykit spec 7.2, Dispatch spec 12.4) |  |
 //! | `pp` | set by a restore: a payer pass is owed, so no new attempt is made and nothing is handed off; cleared only after a reconcile under `paykit_pay` ran that pass (`hold.rs`); never restored | |
 //! | `rm` | the identity's signer removed this app, shown by an `identity.json` the client no longer reads; never restored (Dispatch spec 12.2) | |
+//! | `rp` | the user's removed apps whose payments were looked through for a proof the payee may lack, the payer's records whose proof may still have to go again, each until its new one is signed, and the new one signed last until the client holds it (`removed_proofs.rs`, Paykit spec 7.3) | |
 //! | `lq/<payee>[/<app_id>]` | the last `private_payment_list_request` asked of a payee's app, or of none: the version it named, its `msg_id` and when (Paykit spec 8.4) | |
 //! | `nt/outgoing/<recipient>/<msg_id>/<hash>` | the disposition of an exact original delivery is unknown: after restore, or a counterparty's current list given up with an unknown outcome. Acknowledgment is retained for repeated imports; a list's notice goes once a newer version supersedes it | |
 //! | `nt/<attempt_id>/<kind>`, `nt/<sender>/<msg_id>`, `nt/<tag>` | a notice for the host about a payment, a message given up, or the identity as a whole, until acknowledged (`notices.rs`); an identity-wide one is never restored and is told again at each load while what it tells stands | |
@@ -1260,6 +1261,18 @@ impl Stored for crate::restore_held::HeldPass {
         }
     }
 }
+
+impl sealed::Sealed for crate::removed_proofs::RemovedAppsProofs {}
+
+impl Stored for crate::removed_proofs::RemovedAppsProofs {
+    fn bind(&self, _: &str, family: &StateKey, _: &Binder<'_>) -> Result<()> {
+        match family {
+            StateKey::RemovedAppsProofs => Ok(()),
+            _ => corrupt(),
+        }
+    }
+}
+
 impl sealed::Sealed for bool {}
 
 /// A mark, which every writer sets `true`; a taken event's is `false` while the host isn't
@@ -3315,6 +3328,7 @@ pub(crate) mod key {
     pub(crate) const HELD_MESSAGES_OWED: &str = "hm";
     pub(crate) const PAYER_PASS_OWED: &str = "pp";
     pub(crate) const APP_REMOVED: &str = "rm";
+    pub(crate) const REMOVED_APPS_PROOFS: &str = "rp";
     pub(crate) const OWN_RESEND_OWED: &str = "ro";
     pub(crate) const HELD_ANSWERS: &str = "ha/";
     /// `qs/<msg_id>`: the held messages this app queued (`crate::send_holds::QueuedStop`).
@@ -4096,6 +4110,7 @@ pub(crate) enum StateKey {
     PayerPassOwed,
     /// `rm`: the identity's signer removed this app.
     AppRemoved,
+    RemovedAppsProofs,
     /// `ro` marks a pending scan for this app's outgoing messages after restore.
     OwnResendOwed,
     /// `lc`: the certificate the shared records were last listed under.
@@ -4451,6 +4466,7 @@ impl StateKey {
             "hm" => Self::HeldMessagesOwed,
             "pp" => Self::PayerPassOwed,
             "rm" => Self::AppRemoved,
+            "rp" => Self::RemovedAppsProofs,
             "ro" => Self::OwnResendOwed,
             "lc" => Self::ListedCert,
             "lr" => Self::ListsRead,
@@ -6062,6 +6078,7 @@ mod tests {
             (key::HELD_MESSAGES_OWED.into(), StateKey::HeldMessagesOwed),
             (key::PAYER_PASS_OWED.into(), StateKey::PayerPassOwed),
             (key::APP_REMOVED.into(), StateKey::AppRemoved),
+            (key::REMOVED_APPS_PROOFS.into(), StateKey::RemovedAppsProofs),
             (key::OWN_RESEND_OWED.into(), StateKey::OwnResendOwed),
             (key::LISTED_CERT.into(), StateKey::ListedCert),
             (

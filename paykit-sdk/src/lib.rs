@@ -98,6 +98,7 @@ mod receipts;
 mod receive;
 mod reconcile;
 mod records;
+mod removed_proofs;
 mod reply_asks;
 mod requests;
 mod resend;
