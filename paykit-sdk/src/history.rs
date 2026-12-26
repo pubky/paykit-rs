@@ -126,16 +126,13 @@ pub(crate) fn history_target(
     )
 }
 
-/// The history of the records of `collection` under `policy`, a history record's own included
-/// (Dispatch spec 10.4; Paykit wire 5.11): its record, and the folder of its files, which lies
-/// in the one of the role that reads it. `None` for records that never leave the Dispatch.
+/// The history of the records of `collection` under `policy` (Dispatch spec 10.4; Paykit wire
+/// 5.11): its record, and the folder of its files, which lies in the one of the role that reads
+/// it. `None` for records that never leave the Dispatch, a history record among them.
 pub(crate) fn history(own: &[u8; 32], collection: &str, policy: &Policy) -> Option<History> {
     let collection = Collection::from_name(collection)?;
     let label = collection.policy_label(policy)?;
-    let history = match collection {
-        Collection::PayerHistory | Collection::PayeeHistory => collection,
-        _ => collection.history()?,
-    };
+    let history = collection.history()?;
     let ScopeName::Paykit(role) = PaykitScope::classify(&policy.read_scope) else {
         return None;
     };
@@ -950,6 +947,9 @@ mod tests {
 
     #[test]
     fn test_history_none_for_a_record_that_never_moves() {
+        for record in [Collection::PayerHistory, Collection::PayeeHistory] {
+            assert!(history(&OWN, record.name(), &record.fixed_policy()).is_none());
+        }
         assert!(history_of(&OWN, &crate::floor::floor_target(&OWN)).is_none());
         assert!(history_of(&OWN, &crate::settlement_marks::target(3)).is_none());
     }

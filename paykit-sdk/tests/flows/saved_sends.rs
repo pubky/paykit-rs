@@ -17,6 +17,7 @@ use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport, 
 use crate::allowances::{accepted, alice_app, proposed, shop, terms};
 use crate::common::{draft, request_from, World, ALICE_ORIGIN, BOB_ORIGIN};
 use crate::periods::{january, monthly};
+use crate::removed_app::remove;
 
 /// A Dispatch that takes the requests whose path holds `part`, while it is set, applies nothing
 /// and never answers. It counts them. The others take a moment each: messages queued at one
@@ -472,4 +473,49 @@ async fn test_saved_sends_that_cannot_go_yet_stay_saved() {
         received(&mut wallet).await,
         ["paykit.payment_request", "paykit.payment_request"]
     );
+}
+
+/// The signer removes the app while sends of it are saved: the call that would send them says
+/// so, sends nothing and isn't asked for again. An app opened again does the same.
+#[tokio::test]
+async fn test_saved_sends_of_a_removed_app_are_not_sent() {
+    let w = World::new();
+    let store = crate::common::store();
+    let scopes = AppScopes::new().request().build().unwrap();
+    let joined = w.join_with(
+        &w.alice,
+        "seller",
+        scopes,
+        Default::default(),
+        Arc::clone(&store),
+    );
+    let mut seller = joined.await;
+    let stall = Stall::before(&w, &w.alice, ALICE_ORIGIN);
+    stall.set(ALL);
+    let mut batches = Vec::new();
+    for value in ["1", "2"] {
+        let draft = draft(value, w.clock.now_ms());
+        let sent = seller.send_request(w.bob_id(), draft).await.unwrap();
+        batches.push(saved(&w, &seller, &sent.msg_id, &sent.delivery).await);
+    }
+    stall.set(None);
+    let id = seller.app_id();
+    remove(&w, id);
+    assert!(seller.confirm_removed().await.unwrap());
+    assert!(seller.kept_to_send());
+    for opened_again in [false, true] {
+        if opened_again {
+            drop(seller);
+            let clock = Arc::clone(&w.clock);
+            seller = w
+                .load_on_clock(&w.alice, Arc::clone(&store), id, clock)
+                .await;
+        }
+        let sent = w.router.log().len();
+        let error = seller.send_kept().await.unwrap_err();
+        assert_eq!(error.refusal(), Some(&Refusal::AppRemoved), "{error:?}");
+        assert!(!seller.kept_to_send());
+        assert_eq!(w.router.log().len(), sent);
+        assert_batches(&seller, &batches, false).await;
+    }
 }
