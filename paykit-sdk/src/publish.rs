@@ -24,8 +24,8 @@ use paykit_lib::derive::natural_key;
 use paykit_lib::records::{ListPublicationRecord, UnknownMembers};
 use paykit_lib::{Kind, ListVersion, PaymentEndpointIdentifier, PaymentEndpointPayload};
 use pubky_dispatch_client::app::{
-    Collection, Delivery, DeliveryView, KeptBatchStatus, KeptReason, LocalWrite, OpBatch,
-    OutgoingMessage, ReceiveReport, RecordContent, RecordRead, RecordTarget, SharedRecord,
+    Collection, Delivery, DeliveryView, Initiator, KeptBatchStatus, KeptReason, LocalWrite,
+    OpBatch, OutgoingMessage, ReceiveReport, RecordContent, RecordRead, RecordTarget, SharedRecord,
     StoreFailure, UserConfirmed, WaitingCalls,
 };
 use pubky_dispatch_core::ident::Policy;
@@ -1631,7 +1631,7 @@ impl Paykit {
     /// failure of the call only while the client shows the message still queued, so that the
     /// next flush tries it: otherwise nothing would send it, and the call says so.
     async fn try_open_list(&mut self, msg_id: &str) -> Result<bool> {
-        let Err(error) = self.send_message(msg_id).await else {
+        let Err(error) = self.send_message(msg_id, Initiator::Automatic).await else {
             return Ok(true);
         };
         let queued = matches!(
@@ -1651,7 +1651,8 @@ impl Paykit {
         recipient: &mut ListRecipient,
         issue: &ListPublicationRecord,
     ) -> Result<()> {
-        self.send_message(&issue.msg_id).await?;
+        self.send_message(&issue.msg_id, Initiator::Automatic)
+            .await?;
         let at = key::list_reservation(&recipient.recipient);
         if let Some(applied) = self
             .local_get::<ListReservation>(&at)

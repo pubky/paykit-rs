@@ -12,14 +12,15 @@ use paykit_sdk::{
     RequestRef, ResendSelection, StepAnswer, StepAsk, LISTS_REFRESH_MS,
 };
 use pubky_dispatch_client::app::{
-    AppError, AppEvent, Delivery, Refusal as ClientRefusal, DOC_CACHE_MS, UNDELIVERABLE_QUICK_MS,
+    AppError, AppEvent, Delivery, Refusal as ClientRefusal, DOC_CACHE_MS, PEERS_ASKED_AT_ONCE,
+    UNDELIVERABLE_QUICK_MS,
 };
 use pubky_dispatch_client::clock::{Clock, TestClock};
 use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore};
 use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport, TransportError};
 use pubky_dispatch_core::http::ErrorCode;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 
 const MINUTE_MS: u64 = 60_000;
@@ -33,6 +34,14 @@ pub(crate) fn due(app: &Paykit) -> PeerWork {
 /// The first request to the one contact whose servers are to be asked for something.
 pub(crate) async fn asking(app: &mut Paykit) -> (PeerWork, StepAsk) {
     let work = due(app);
+    let ask = app.peer_step(&work, None).await.unwrap().unwrap();
+    (work, ask)
+}
+
+/// The first request to `to`, which is to be asked now.
+async fn asking_of(app: &mut Paykit, to: [u8; 32]) -> (PeerWork, StepAsk) {
+    let work = app.work_due().into_iter().find(|work| work.contact() == to);
+    let work = work.unwrap();
     let ask = app.peer_step(&work, None).await.unwrap().unwrap();
     (work, ask)
 }
@@ -115,6 +124,38 @@ async fn test_sends_contact_that_cannot_be_reached_holds_up_no_other() {
     shop.flush().await.unwrap();
     let next = due(&shop);
     assert!(next.contact() == away && next.unreached());
+}
+
+/// As many contacts are being asked as there are places. What the wallet sends by itself waits for
+/// one, and what the user sends doesn't.
+#[tokio::test]
+async fn test_sends_what_the_user_sends_waits_for_no_place() {
+    let w = World::new();
+    let (mut shop, _wallet) = apart(&w).await;
+    let by_itself = ResendSelection::default()
+        .with_msg_ids(vec![pubky_dispatch_core::message::new_msg_id().unwrap()]);
+    let mut asks = Vec::new();
+    for n in 0..PEERS_ASKED_AT_ONCE {
+        let to = nobody(&w, &format!("away-{n}"));
+        shop.request_resend(to, by_itself.clone()).await.unwrap();
+        asks.push(asking_of(&mut shop, to).await);
+    }
+    let (waits, goes) = (nobody(&w, "waits"), nobody(&w, "goes"));
+    shop.request_resend(waits, by_itself).await.unwrap();
+    queue(&w, &mut shop, goes, "1").await;
+    let due = |shop: &Paykit| -> Vec<[u8; 32]> {
+        let all = shop.work_due().into_iter().map(|work| work.contact());
+        all.filter(|to| [waits, goes].contains(to)).collect()
+    };
+    assert_eq!(due(&shop), [goes]);
+    // Two of the others end, as the one that went at once counts as well.
+    for (work, ask) in asks.drain(..2) {
+        finish(&mut shop, &work, Some(ask.ask().await)).await;
+    }
+    assert_eq!(
+        BTreeSet::from_iter(due(&shop)),
+        BTreeSet::from([waits, goes])
+    );
 }
 
 #[tokio::test]
@@ -452,6 +493,10 @@ struct SlowInbox {
 }
 
 impl Transport for SlowInbox {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         let slow = request.method == "POST" && request.path_and_query.contains("/inbox");
         Box::pin(async move {

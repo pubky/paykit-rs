@@ -52,7 +52,7 @@ use paykit_lib::records::{
 };
 use paykit_lib::{AllowanceId, Body, PaymentAmount};
 use pubky_dispatch_client::app::{
-    Delivery, LocalWrite, OpBatch, ReceiveContext, RecordContent, RecordTarget,
+    Delivery, Initiator, LocalWrite, OpBatch, ReceiveContext, RecordContent, RecordTarget,
     ReplyGrantOnRelease, SignedMessage,
 };
 use pubky_dispatch_core::enc::serde_b64;
@@ -2508,7 +2508,7 @@ impl Paykit {
                     };
                     Box::pin(self.keep_original_create(&record_key, proof)).await?;
                 }
-                Box::pin(self.delivered(&msg_id)).await
+                Box::pin(self.delivered(&msg_id, Initiator::User)).await
             }
             Err(error) => match error.kept_batch() {
                 Some(batch_id) => MessageDelivery::Kept { batch_id },
@@ -2590,7 +2590,7 @@ impl Paykit {
                 && !queued.resend
                 && withdrawn.get(&queued.msg_id) == Some(&queued.hash)
             {
-                Box::pin(self.delivered(&queued.msg_id)).await;
+                Box::pin(self.delivered(&queued.msg_id, Initiator::Automatic)).await;
             }
         }
         Ok(())
@@ -2788,8 +2788,10 @@ impl Paykit {
             if kind != Kind::AllowanceAcceptance {
                 on_heap(|| self.take_back_execution_approval(record)).await?;
             }
-            let resumed =
-                on_heap(|| self.resume_pending_answer(record, kind, execution.as_ref())).await?;
+            let resumed = on_heap(|| {
+                self.resume_pending_answer(record, kind, execution.as_ref(), Initiator::User)
+            })
+            .await?;
             if let Some(msg_id) = resumed {
                 return Ok(msg_id);
             }
@@ -2805,10 +2807,10 @@ impl Paykit {
                 }
             }
             let ended = on_heap(|| self.record_users_end(record)).await?;
-            on_heap(|| self.delivered(&ended.msg_id)).await;
+            on_heap(|| self.delivered(&ended.msg_id, Initiator::User)).await;
             // A notice not delivered now goes with the next flush.
             for notice in ended.notices {
-                let _ = on_heap(|| self.send_message(&notice)).await;
+                let _ = on_heap(|| self.send_message(&notice, Initiator::Automatic)).await;
             }
             return Ok(ended.msg_id);
         }
@@ -4098,7 +4100,7 @@ impl Paykit {
         // The write went through with the messages queued in its batch: one not delivered
         // now goes with the next flush, and the write's outcome doesn't wait for it.
         for msg_id in sent {
-            let _ = Box::pin(self.send_message(&msg_id)).await;
+            let _ = Box::pin(self.send_message(&msg_id, Initiator::Automatic)).await;
         }
         Ok(())
     }

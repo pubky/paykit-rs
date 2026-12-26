@@ -15,7 +15,7 @@ use paykit_lib::kinds::Kind;
 use paykit_lib::records::PendingAllowanceRecord;
 use paykit_lib::{allowances::Ledger, bodies::ProposerRole};
 use pubky_dispatch_client::app::{
-    AppError, KeptReason, LocalWrite, OpBatch, RecordContent, RecordRead, RecordTarget,
+    AppError, Initiator, KeptReason, LocalWrite, OpBatch, RecordContent, RecordRead, RecordTarget,
     SharedRecord,
 };
 use pubky_dispatch_core::enc::serde_b64;
@@ -738,7 +738,7 @@ impl Paykit {
                 .protocol_commit(crate::protocol::BACKUP_NAME, &writes)
                 .await?;
             if allow_delivery {
-                on_heap(|| self.delivered(&msg_id)).await;
+                on_heap(|| self.delivered(&msg_id, Initiator::Automatic)).await;
             }
         }
         Ok(())
@@ -757,6 +757,7 @@ impl Paykit {
         key: &[u8; 32],
         kind: Kind,
         execution: Option<&crate::UserConfirmed>,
+        by: Initiator,
     ) -> Result<Option<String>> {
         let mut same = Vec::new();
         let mut others = Vec::new();
@@ -807,7 +808,7 @@ impl Paykit {
         }
         let msg_id = &previous.message().msg_id;
         // A failed try leaves an answer already queued, or kept to be, on its way.
-        let delivery = match self.send_message(msg_id).await {
+        let delivery = match self.send_message(msg_id, by).await {
             Ok(delivery) => delivery,
             Err(error) => match self.app.delivery(msg_id).await {
                 Ok(Some(delivery)) => Some(delivery),
@@ -1190,7 +1191,13 @@ impl Paykit {
                 .await?,
             ),
             [one] if one.intent.fenced_reply(&self.identity())? == Some(acceptance.hash()) => {
-                Box::pin(self.resume_pending_answer(record, Kind::AllowanceEnd, None)).await?
+                Box::pin(self.resume_pending_answer(
+                    record,
+                    Kind::AllowanceEnd,
+                    None,
+                    Initiator::Automatic,
+                ))
+                .await?
             }
             _ => None,
         };
@@ -1332,7 +1339,7 @@ impl Paykit {
                     self.local_commit(writes).await?;
                 }
                 if !is_fenced {
-                    on_heap(|| self.delivered(&msg_id)).await;
+                    on_heap(|| self.delivered(&msg_id, Initiator::User)).await;
                 }
             }
             Err(error) if error.kept_batch().is_some() => (),

@@ -30,8 +30,8 @@ use paykit_lib::{
     AttemptId, Body, Label, PaymentAmount, PaymentEndpointIdentifier, PaymentReference,
 };
 use pubky_dispatch_client::app::{
-    claim_conflict, AppError, Delivery, FeedPosition, KeptBatchDrop, KeptBatchStatus, KeptReason,
-    OpBatch, OutgoingMessage, RecordContent, RecordRead, RecordTarget, SignedMessage,
+    claim_conflict, AppError, Delivery, FeedPosition, Initiator, KeptBatchDrop, KeptBatchStatus,
+    KeptReason, OpBatch, OutgoingMessage, RecordContent, RecordRead, RecordTarget, SignedMessage,
     UndeliverableReason,
 };
 use pubky_dispatch_client::error::{ClientError, StoreError};
@@ -1341,7 +1341,7 @@ impl Paykit {
         // back for that read, a request made right after this one would go before it.
         let _ = Box::pin(self.refresh_lists_when_due()).await;
         Ok(SentRequest {
-            delivery: self.delivered(&msg_id).await,
+            delivery: self.delivered(&msg_id, Initiator::User).await,
             msg_id,
             request,
             gave_way: false,
@@ -1352,8 +1352,8 @@ impl Paykit {
     /// now. One that can't be sent now stays queued for the next flush, and the call still
     /// reports it sent, so the caller doesn't send a second message. So does a store that can't
     /// say now how far it got: [`Paykit::message_delivery`] says it later.
-    pub(crate) async fn delivered(&mut self, msg_id: &str) -> MessageDelivery {
-        let delivery = match self.send_message(msg_id).await {
+    pub(crate) async fn delivered(&mut self, msg_id: &str, by: Initiator) -> MessageDelivery {
+        let delivery = match self.send_message(msg_id, by).await {
             Ok(Some(delivery)) => Some(delivery),
             _ => self.app.delivery(msg_id).await.ok().flatten(),
         };
@@ -1418,7 +1418,7 @@ impl Paykit {
         // before a flush (Paykit spec 7.2).
         on_heap(|| self.carried_lists_owed()).await?;
         on_heap(|| self.give_up_expired_held()).await?;
-        let delivery = on_heap(|| self.send_message(msg_id)).await?;
+        let delivery = on_heap(|| self.send_message(msg_id, Initiator::User)).await?;
         Ok(delivery.map(MessageDelivery::of))
     }
 
@@ -1714,7 +1714,7 @@ impl Paykit {
             request,
             request_ref,
             proof.billing_period,
-            pubky_dispatch_client::app::Initiator::User,
+            Initiator::User,
         );
         if let (Some(Conversion::PerPeriod), Some(stored)) = (request.conversion.as_ref(), named) {
             pricing = pricing.with_period_rates(vec![stored]);
@@ -2755,7 +2755,7 @@ impl Paykit {
         };
         if !details.store_only {
             // The receipt is recorded and queued: a failed try leaves it for the next flush.
-            self.delivered(&msg_id).await;
+            self.delivered(&msg_id, Initiator::Automatic).await;
         }
         Ok(Some(msg_id))
     }
@@ -2885,7 +2885,7 @@ impl Paykit {
             .is_ok()
             && matches!(self.app.delivery(&msg_id).await, Ok(Some(_)))
         {
-            self.delivered(&msg_id).await;
+            self.delivered(&msg_id, Initiator::User).await;
         }
         Ok(msg_id)
     }
@@ -2977,7 +2977,7 @@ impl Paykit {
                 .app
                 .queue_signed_with(crate::protocol::BACKUP_NAME, signed, &tx.into_writes())
                 .await?;
-            self.delivered(&msg_id).await;
+            self.delivered(&msg_id, Initiator::Automatic).await;
         }
         Ok(())
     }
@@ -5356,8 +5356,13 @@ impl Paykit {
         // delivery is judged on a fresh copy of the deny list, which the time spent recording
         // it may have aged (Paykit spec 8.1, "Messages already queued"); without one it waits.
         let fresh = answer == Answer::Accept || self.refresh_lists_when_due().await.is_ok();
+        let by = if allowance.is_some() {
+            Initiator::Automatic
+        } else {
+            Initiator::User
+        };
         let delivery = if fresh {
-            self.delivered(&msg_id).await
+            self.delivered(&msg_id, by).await
         } else {
             QUEUED
         };

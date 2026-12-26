@@ -4162,12 +4162,12 @@ impl Paykit {
             GatheredEligibility::Limit(err) | GatheredEligibility::Error(err) => Err(err),
             GatheredEligibility::Unusable(why) => {
                 let err = Refusal::UnsupportedEndpoint(why.into()).into();
-                self.finish_no_private_list(payee, app, options, lists, Some(err))
+                self.finish_no_private_list(payee, app, options, lists, Some(err), pricing.by)
                     .await
                     .map(|_| ())
             }
             GatheredEligibility::NonePayable => self
-                .finish_no_private_list(payee, app, options, lists, None)
+                .finish_no_private_list(payee, app, options, lists, None, pricing.by)
                 .await
                 .map(|_| ()),
         }
@@ -4619,7 +4619,7 @@ impl Paykit {
         if let Some(msg_id) = entry.proof_msg_id.clone() {
             // The outcome is written and the proof queued with it: the payment is reported
             // `Paid`, and a delivery failure, a stop included, is the outbox's to meet again.
-            let _ = self.send_message(&msg_id).await;
+            let _ = self.send_message(&msg_id, Initiator::User).await;
         }
         Ok(PayOutcome::Paid {
             attempt_id: *attempt_id,
@@ -6346,7 +6346,7 @@ impl Paykit {
             gathered: Vec::new(),
             ..lists
         };
-        self.finish_no_private_list(payee, app, options, lists, unusable_by_terms)
+        self.finish_no_private_list(payee, app, options, lists, unusable_by_terms, pricing.by)
             .await
     }
 
@@ -6946,6 +6946,7 @@ impl Paykit {
         options: &PayOptions,
         lists: GatheredLists,
         unusable_by_terms: Option<PaykitError>,
+        by: Initiator,
     ) -> Result<Found> {
         let GatheredLists {
             held,
@@ -6990,6 +6991,7 @@ impl Paykit {
                     &[],
                     &paused_apps,
                     options.previewing,
+                    by,
                 )
                 .await?;
             }
@@ -7041,6 +7043,7 @@ impl Paykit {
                 &others,
                 &paused_apps,
                 options.previewing,
+                by,
             )
             .await?;
         // A list expired only by the service's time tells the user of the device clock, also
@@ -7454,6 +7457,7 @@ impl Paykit {
         others: &[[u8; 16]],
         paused: &[[u8; 16]],
         previewing: bool,
+        by: Initiator,
     ) -> Result<Option<Refusal>> {
         let held_of = |app: [u8; 16]| installed.iter().find(|(a, _)| *a == app).map(|(_, v)| *v);
         let asks: Vec<(Option<[u8; 16]>, Option<ListVersion>)> = match app {
@@ -7537,7 +7541,7 @@ impl Paykit {
                 .await?;
             // Queued, the request goes at the next flush if this one fails: the refusal still
             // tells the user the app waits for the payee.
-            if let Err(error) = self.send_message(&msg_id).await {
+            if let Err(error) = self.send_message(&msg_id, by).await {
                 unless_stop(error)?;
             }
         }
@@ -8764,7 +8768,7 @@ impl Paykit {
         self.save(entry).await?;
         if let Some(msg_id) = entry.acceptance_msg_id.clone() {
             // Not awaited for paying: a delivery failure leaves it queued.
-            if let Err(error) = self.send_message(&msg_id).await {
+            if let Err(error) = self.send_message(&msg_id, Initiator::Automatic).await {
                 unless_stop(error)?;
             }
         }
@@ -9418,10 +9422,16 @@ impl Paykit {
             });
         }
         if let Some(msg_id) = entry.proof_msg_id.clone() {
+            // A resume may report many payments, whose proofs take their turns.
+            let by = if strict {
+                Initiator::Automatic
+            } else {
+                entry.started_by()
+            };
             // After the payment and its outcome's batch, which finished the entry: the payment
             // is reported `Paid`, as nothing later reports a finished entry, and a delivery
             // failure, a stop included, leaves the proof queued for the outbox to meet again.
-            let _ = self.send_message(&msg_id).await;
+            let _ = self.send_message(&msg_id, by).await;
         }
         Ok(PayOutcome::Paid {
             attempt_id,

@@ -16,7 +16,7 @@
 use paykit_lib::bodies::ResendRequest;
 use paykit_lib::kinds::{check_sender_scopes, holds_role, targets_app, Kind, Side, OPAQUE_MEMBERS};
 use paykit_lib::scopes::verify_certificate;
-use pubky_dispatch_client::app::{Delivery, SENT_RETENTION_MS};
+use pubky_dispatch_client::app::{Delivery, Initiator, SENT_RETENTION_MS};
 use pubky_dispatch_core::enc::unb64_array;
 use pubky_dispatch_core::message::Message;
 use pubky_dispatch_core::records::DAY_MS;
@@ -134,7 +134,7 @@ impl Paykit {
             .queue_signed_with(crate::protocol::BACKUP_NAME, signed, &tx.into_writes())
             .await?;
         // Queued: a try that fails now leaves it for the next flush.
-        self.delivered(&msg_id).await;
+        self.delivered(&msg_id, Initiator::Automatic).await;
         Ok(msg_id)
     }
 
@@ -224,7 +224,7 @@ impl Paykit {
                         // Held, the queued message waits at its delivery (`may_deliver_to_contact`,
                         // `floor::delivery_raise_holds`).
                         if !self.asks_held(&ask.sender).await? {
-                            self.send_message(&msg_id).await?;
+                            self.send_message(&msg_id, Initiator::Automatic).await?;
                             sent = sent.saturating_add(1);
                         }
                         continue;
@@ -259,7 +259,7 @@ impl Paykit {
                 .queue_signed_with(crate::protocol::BACKUP_NAME, signed, &tx.into_writes())
                 .await?;
             self.local_delete(&ask_key).await?;
-            self.send_message(&msg_id).await?;
+            self.send_message(&msg_id, Initiator::Automatic).await?;
             sent = sent.saturating_add(1);
         }
         Ok(sent)

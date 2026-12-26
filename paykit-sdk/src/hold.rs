@@ -55,7 +55,7 @@ use paykit_lib::collections::Collection;
 use paykit_lib::records::ActivityRecord;
 use pubky_dispatch_client::app::Protocol as _;
 use pubky_dispatch_client::app::{
-    AppError, Collection as DispatchCollection, HeldCursor, PolicyFamily, RecordContent,
+    AppError, Collection as DispatchCollection, HeldCursor, Initiator, PolicyFamily, RecordContent,
     Refusal as ClientRefusal, ReplyGrantOnRelease, Unopened,
 };
 use pubky_dispatch_core::enc::serde_b64;
@@ -1641,7 +1641,9 @@ impl Paykit {
                     }
                     match self.app.queue_stored(stored.plaintext()).await {
                         Ok(msg_id) => {
-                            if let Err(error) = self.send_message(&msg_id).await {
+                            if let Err(error) =
+                                self.send_message(&msg_id, Initiator::Automatic).await
+                            {
                                 crate::pay::unless_stop(error)?;
                             }
                         }
@@ -1869,7 +1871,7 @@ impl Paykit {
                         .release_message(crate::protocol::BACKUP_NAME, &msg_id, reply_grant)
                         .await?;
                 }
-                if let Err(error) = self.send_message(&msg_id).await {
+                if let Err(error) = self.send_message(&msg_id, Initiator::Automatic).await {
                     crate::pay::unless_stop(error)?;
                 }
                 Ok(())
