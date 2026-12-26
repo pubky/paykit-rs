@@ -2,7 +2,8 @@
 //! automatically or by hand, whatever the user confirms, and the payment's proof is sent
 //! (Paykit spec 7.2, "a payment reported failed may still complete", No second execution).
 
-use paykit_lib::AttemptId;
+use paykit_lib::bodies::PaymentReceipt;
+use paykit_lib::{AttemptId, Body};
 use paykit_sdk::rail::Behaviour;
 use std::sync::Arc;
 
@@ -12,6 +13,7 @@ use paykit_sdk::{
 };
 use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_client::testing::Fault;
 
 use pubky_dispatch_core::enc::b64;
 use pubky_dispatch_core::records::DAY_MS;
@@ -19,6 +21,9 @@ use pubky_dispatch_core::records::DAY_MS;
 use serde_json::{json, Value};
 
 use crate::common::{draft, request_from, World, BOB_ORIGIN};
+use crate::period_payments::{
+    by_user, february, january, paid_over_a_pending_payment, period_record, subscribed,
+};
 
 /// A request `wallet` pays by hand, its method leaving the payment pending.
 async fn handed_off(w: &World, wallet: &mut Paykit) -> (RequestRef, AttemptId) {
@@ -77,10 +82,10 @@ pub(crate) async fn claim_of(wallet: &mut Paykit) -> (u64, Vec<[u8; 16]>) {
     )
 }
 
-/// A request of `shop` that `wallet` paid twice: its user confirmed the first payment failed
-/// and paid again, and the first then went through. The second's proof is in the wallet's
-/// record, and the first's reaches the payee before it.
-async fn paid_twice(
+/// A request of `shop` that `wallet` paid again once its user had confirmed the first payment
+/// failed. The second's proof is in the wallet's record, and waits for the payee's service,
+/// which is out of reach.
+async fn paid_again(
     w: &World,
     wallet: &mut Paykit,
     shop: &mut Paykit,
@@ -94,12 +99,45 @@ async fn paid_twice(
     let again = PayOptions::default().with_may_be_paid_confirmed(doubt);
     let second = wallet.pay_request(&request, again).await.outcome.unwrap();
     assert!(matches!(second, PayOutcome::Paid { .. }), "{second:?}");
+    (request, first, second.attempt_id())
+}
+
+/// [`paid_again`], and the first payment then went through: its proof reaches the payee before
+/// the second's.
+async fn paid_twice(
+    w: &World,
+    wallet: &mut Paykit,
+    shop: &mut Paykit,
+) -> (RequestRef, AttemptId, AttemptId) {
+    let paid = paid_again(w, wallet, shop).await;
+    first_goes_through(w, wallet, paid.1).await;
+    paid
+}
+
+/// The payee's service can be reached again, and `wallet`'s payment `first`, marked failed,
+/// goes through: its proof is sent before the one still waiting.
+async fn first_goes_through(w: &World, wallet: &mut Paykit, first: AttemptId) {
     w.router.add_dispatch(BOB_ORIGIN, w.bob.dispatch());
     w.rail.settle(&first, true);
     wallet.resume_payments().await.unwrap();
     w.clock.advance_ms(11 * 60_000);
     wallet.app_mut().flush_outbox().await.unwrap();
-    (request, first, second.attempt_id())
+}
+
+/// [`paid_twice`], for January of a subscription.
+async fn january_paid_twice(
+    w: &World,
+    wallet: &mut Paykit,
+    shop: &mut Paykit,
+) -> (RequestRef, AttemptId) {
+    let (request, _) = subscribed(w, shop, wallet).await;
+    w.router.remove(BOB_ORIGIN);
+    let (first, second) = paid_over_a_pending_payment(w, wallet, None, &request).await;
+    first_goes_through(w, wallet, first).await;
+    let held = period_record(w, wallet, &request, january()).await.unwrap();
+    let held = held.proof.unwrap();
+    assert!(matches!(held.body(), Body::PaymentProof(proof) if proof.attempt_id == second));
+    (request, first)
 }
 
 /// The attempts `wallet` told its user were paid after they were marked failed, and how many
@@ -173,6 +211,144 @@ async fn test_paid_after_failure_receipt_of_a_proof_never_sent_waits() {
         let proof = crate::receipts::requested_proof(&w, &phone, &shop, &request, attempt);
         let receipt = crate::receipts::signed_receipt(&w, &shop, &request, &proof);
         w.deliver(&w.bob, "shop", &w.alice, &phones, receipt.plaintext());
+    }
+    for _ in 0..2 {
+        phone.receive(None).await.unwrap();
+        assert_eq!(crate::stored::kept(&phone, "pr/").await.len(), 2);
+        assert_eq!(told(&phone).await, (vec![], 0));
+    }
+}
+
+#[tokio::test]
+async fn test_paid_after_failure_receipt_of_a_proof_whose_answer_was_lost() {
+    // The payee's service takes the first payment's proof, and its answer is lost, so the
+    // proof still waits in the wallet to be sent. The payee credits it: the receipt confirms
+    // the payment all the same, before the proof went again (Paykit spec 7.3).
+    let w = World::new();
+    let mut phone = w.wallet("phone").await;
+    let mut shop = w.shop().await;
+    let (_, first, _) = paid_again(&w, &mut phone, &mut shop).await;
+    w.router.add_dispatch(BOB_ORIGIN, w.bob.dispatch());
+    // The answers to the acceptance still waiting and to the first payment's proof are lost.
+    for _ in 0..2 {
+        let path = "/inbox".into();
+        w.bob.dispatch().fail_next(Fault::LoseAnswer { path });
+    }
+    w.rail.settle(&first, true);
+    phone.resume_payments().await.unwrap();
+    shop.receive(None).await.unwrap();
+    let sale = shop.payee_activity().await.unwrap()[0].clone();
+    assert_eq!(sale.attempt_id, Some(first));
+    shop.confirm_payment(&sale.record).await.unwrap().unwrap();
+    w.router.remove(BOB_ORIGIN);
+    assert_eq!(told(&phone).await, (vec![], 0));
+    phone.receive(None).await.unwrap();
+    // Neither proof has an answer yet.
+    let proof = "paykit.payment_proof";
+    let queued = phone.app().queued_messages("paykit").await.unwrap();
+    assert_eq!(queued.iter().filter(|q| q.kind == proof).count(), 2);
+    let sent = phone.app().sent_to(&w.bob_id(), 0, u64::MAX).await.unwrap();
+    assert!(sent.iter().all(|sent| sent.kind != proof), "{sent:?}");
+    assert_eq!(told(&phone).await, (vec![first], 0));
+    assert!(crate::stored::kept(&phone, "pr/").await.is_empty());
+}
+
+#[tokio::test]
+async fn test_paid_after_failure_receipt_under_another_messages_id_waits() {
+    // The payee gives its receipt the `msg_id` of the payer's rejection, which the payer's
+    // record holds with no proof. No own app has checked the receipt, so it isn't taken as one
+    // the record reflects: it waits for the proof it names (Paykit spec 7.3).
+    let w = World::new();
+    let mut phone = w.wallet("phone").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("3", w.clock.now_ms())).await;
+    phone.receive(None).await.unwrap();
+    let rejection = phone.reject_request(&request, None).await.unwrap();
+    let attempt = AttemptId::from_bytes([9; 16]);
+    let proof = crate::receipts::requested_proof(&w, &phone, &shop, &request, attempt);
+    let receipt = crate::receipts::signed_receipt(&w, &shop, &request, &proof);
+    let mut message = receipt.message().clone();
+    message.msg_id = rejection;
+    let receipt = message.sign(&w.bob.identity().app_keys("shop")).unwrap();
+    w.deliver(&w.bob, "shop", &w.alice, &[phone.app_id()], &receipt);
+    for _ in 0..2 {
+        phone.receive(None).await.unwrap();
+        assert_eq!(crate::stored::kept(&phone, "pr/").await.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn test_paid_after_failure_receipt_of_a_periods_second_payment() {
+    // The same for a Billing Period: the payee credits January by the payment whose proof the
+    // payer's period record doesn't hold. The wallet that sent that proof takes the receipt,
+    // the period record reflects it, and no own wallet gives it up (Paykit spec 6, "One
+    // message per role"; 7.3).
+    let w = World::new();
+    let mut phone = w.wallet("phone").await;
+    let mut tablet = w.wallet("tablet").await;
+    let mut shop = w.shop().await;
+    let (request, first) = january_paid_twice(&w, &mut phone, &mut shop).await;
+    shop.receive(None).await.unwrap();
+    let sold = shop.payee_activity().await.unwrap()[0].periods[0].record;
+    assert_eq!(told(&phone).await, (vec![], 0));
+    let receipt = shop.confirm_payment(&sold).await.unwrap().unwrap();
+    // The tablet reads it first, and can't check it.
+    tablet.receive(None).await.unwrap();
+    assert_eq!(crate::stored::kept(&tablet, "pr/").await.len(), 1);
+    phone.receive(None).await.unwrap();
+    assert_eq!(told(&phone).await, (vec![first], 0));
+    let held = period_record(&w, &phone, &request, january()).await;
+    let held = held.unwrap();
+    assert!(held.receipt.is_none());
+    assert!(held.msg_ids.contains(&receipt), "{:?}", held.msg_ids);
+    for wallet in [&mut phone, &mut tablet] {
+        wallet.receive(None).await.unwrap();
+        assert!(crate::stored::kept(wallet, "pr/").await.is_empty());
+    }
+    w.clock.advance_ms(paykit_sdk::KEPT_MESSAGE_MS);
+    for wallet in [&mut phone, &mut tablet] {
+        wallet.receive(None).await.unwrap();
+        assert_eq!(told(wallet).await.1, 0);
+    }
+}
+
+#[tokio::test]
+async fn test_paid_after_failure_receipt_of_another_periods_proof_waits() {
+    // Both receipts name a proof their period's record doesn't hold. February's names the one
+    // this wallet sent of its second payment of January, and January's names one it never
+    // sent. Neither confirms anything here, and both wait (Paykit spec 7.3).
+    let w = World::new();
+    let mut phone = w.wallet("phone").await;
+    let mut shop = w.shop().await;
+    let (request, first) = january_paid_twice(&w, &mut phone, &mut shop).await;
+    w.clock.set_ms(february().starts_at);
+    let paid = by_user(&mut phone, &request, february(), PayOptions::default()).await;
+    assert!(matches!(paid, Ok(PayOutcome::Paid { .. })), "{paid:?}");
+    let sent = phone.app().sent_to(&w.bob_id(), 0, u64::MAX).await.unwrap();
+    let of_first = json!(first.to_text());
+    let mut proofs = sent.iter().filter(|sent| {
+        let message: Value = serde_json::from_slice(sent.plaintext.json()).unwrap();
+        message["body"]["attempt_id"] == of_first
+    });
+    let sent = proofs.next().unwrap().plaintext.hash();
+    for (period, proof) in [(february(), sent), (january(), [7; 32])] {
+        let body = PaymentReceipt {
+            attempt_id: first,
+            billing_period: Some(period),
+            metadata: None,
+            payment_reference: None,
+        };
+        let refs = vec![proof, request.request_hash];
+        let body = body.to_body(2).unwrap();
+        let receipt = w.sign_as(
+            &w.bob,
+            "shop",
+            &w.alice,
+            "paykit.payment_receipt",
+            refs,
+            body,
+        );
+        w.deliver(&w.bob, "shop", &w.alice, &[phone.app_id()], &receipt);
     }
     for _ in 0..2 {
         phone.receive(None).await.unwrap();
