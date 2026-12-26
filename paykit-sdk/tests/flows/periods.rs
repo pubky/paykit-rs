@@ -868,7 +868,7 @@ pub(crate) async fn period_proof(
     period_proof_for_attempt(w, payee_app, period, AttemptId::from_bytes([9; 16])).await
 }
 
-async fn period_proof_for_attempt(
+pub(crate) async fn period_proof_for_attempt(
     w: &World,
     payee_app: [u8; 16],
     period: PeriodRef,
@@ -4444,7 +4444,7 @@ async fn test_periods_proof_from_a_flagged_payer_over_a_payee_period_record_that
 }
 
 /// After a `missed` item, the next receive's listing fails at Paykit's own listing: the
-/// client's listing right after the item, of the wallet's three collections, goes through.
+/// client's listing right after the item, of the wallet's four collections, goes through.
 fn missed_with_paykits_listing_failing(w: &World) {
     let now = w.clock.now_ms();
     w.alice.dispatch().push_missed(1, now - 1_000, now);
@@ -4452,7 +4452,7 @@ fn missed_with_paykits_listing_failing(w: &World) {
         .dispatch()
         .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
             path: "records?collection".into(),
-            after: 3,
+            after: 4,
         });
 }
 

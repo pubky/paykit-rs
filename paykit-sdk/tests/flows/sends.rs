@@ -56,7 +56,7 @@ async fn apart(w: &World) -> (Paykit, Paykit) {
 }
 
 /// Queue a request from the shop to `to`. Returns its message ID.
-async fn queue(w: &World, shop: &mut Paykit, to: [u8; 32], value: &str) -> String {
+pub(crate) async fn queue(w: &World, shop: &mut Paykit, to: [u8; 32], value: &str) -> String {
     let sent = shop.send_request(to, draft(value, w.clock.now_ms())).await;
     let sent = sent.unwrap();
     let untried = matches!(sent.delivery, MessageDelivery::Queued { tries: 0, .. });
@@ -66,7 +66,7 @@ async fn queue(w: &World, shop: &mut Paykit, to: [u8; 32], value: &str) -> Strin
 }
 
 /// The requests that reached `wallet` since it last read, in their order.
-async fn received(wallet: &mut Paykit) -> Vec<String> {
+pub(crate) async fn received(wallet: &mut Paykit) -> Vec<String> {
     let read = wallet.receive(None).await.unwrap().report;
     let requests = read.events.into_iter().filter_map(|event| match event {
         AppEvent::MessageReceived { kind, msg_id, .. } => {
@@ -78,7 +78,7 @@ async fn received(wallet: &mut Paykit) -> Vec<String> {
 }
 
 /// How often `part` was asked for since the log had `from` entries.
-fn asked(w: &World, from: usize, part: &str) -> usize {
+pub(crate) fn asked(w: &World, from: usize, part: &str) -> usize {
     let log = w.router.log();
     log[from..]
         .iter()
@@ -87,7 +87,7 @@ fn asked(w: &World, from: usize, part: &str) -> usize {
 }
 
 /// A contact that published no `identity.json`.
-fn nobody(w: &World, name: &str) -> [u8; 32] {
+pub(crate) fn nobody(w: &World, name: &str) -> [u8; 32] {
     let signer = w.signer(name, &format!("https://{name}.example"));
     signer.identity().public()
 }
@@ -136,6 +136,28 @@ async fn test_sends_two_messages_to_a_contact_go_in_order_past_a_flush() {
     assert_eq!(asked(&w, from, "/inbox"), 2);
     assert_eq!(w.homeserver.identity_reads(&to), reads + 1);
     assert_eq!(received(&mut wallet).await, [first, second]);
+}
+
+/// An app opened again knows no service time yet, so its first flush holds the queued messages
+/// until it read one. They go in the order they were queued all the same.
+#[tokio::test]
+async fn test_sends_messages_that_waited_for_the_time_go_in_order() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let store = store();
+    let mut shop = contacts_shop(&w, Arc::clone(&store)).await;
+    shop.send_apart(true);
+    let mut sent = Vec::new();
+    for value in ["1", "2", "3", "4", "5"] {
+        sent.push(queue(&w, &mut shop, wallet.identity(), value).await);
+        w.clock.advance_ms(1);
+    }
+    let id = shop.app_id();
+    drop(shop);
+    let clock = Arc::clone(&w.clock);
+    let mut shop = w.load_on_clock(&w.bob, store, id, clock).await;
+    shop.flush().await.unwrap();
+    assert_eq!(received(&mut wallet).await, sent);
 }
 
 /// The user withdraws a list while it is being sent. Where the contact's Dispatch took it and
@@ -765,9 +787,10 @@ async fn test_sends_flush_reads_the_outbox_once() {
         shop.send_now().await.unwrap();
         costs.push((less(noted, before), less(counts(), noted)));
     }
-    // Each contact's two steps read 31 values by key. The rest is one read of the lists, for the
-    // service time that a message is judged by: 31 reads, 3 scans and 4 commits.
-    let sent = |contacts: u64| (31 + 31 * contacts, 3, 4);
+    // Each contact's two steps read 33 values by key, one in each of them to see that the reply
+    // grant is still held (Dispatch spec 7). The rest is one read of the lists, for the service
+    // time that a message is judged by: 31 reads, 3 scans and 4 commits.
+    let sent = |contacts: u64| (31 + 33 * contacts, 3, 4);
     assert_eq!(costs, [((8, 8, 0), sent(1)), ((8, 8, 0), sent(47))]);
 }
 

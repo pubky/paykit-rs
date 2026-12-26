@@ -10,7 +10,9 @@ mod gone_claims;
 mod held_list;
 mod list_requests;
 mod notice;
+mod restored_unclaimed;
 mod settled_mark;
+mod unclaimed_attempts;
 mod unseen_divergence;
 
 use std::sync::Arc;
@@ -40,7 +42,7 @@ const LATER_SECRET: [u8; 32] = [0x4f; 32];
 /// service recovering the account at the next generation, routed at [`DISPATCH_ORIGIN`], the
 /// next `identity.json` naming it with `recovery_from`, delivered there and published; then
 /// the old service is unreachable.
-pub(super) fn declare_loss(w: &World) -> Arc<ScriptedDispatch> {
+pub(crate) fn declare_loss(w: &World) -> Arc<ScriptedDispatch> {
     declare_loss_of(w, ALICE_ORIGIN, NEXT_SECRET)
 }
 
@@ -121,7 +123,7 @@ pub(super) async fn follow_generation(app: &mut Paykit) -> u64 {
 /// Recover at the new service and complete payment reconciliation. Returns the end of the
 /// loss's window the app keeps, never before the declaration plus the residual window
 /// (Paykit spec 7.3).
-pub(super) async fn follow_loss(app: &mut Paykit) -> u64 {
+pub(crate) async fn follow_loss(app: &mut Paykit) -> u64 {
     follow_generation(app).await;
     // Reconciliation requests a fresh listing, even when receive finished its own listing.
     let pages = crate::certificate::client_listing_requests(app.app().cert());
@@ -1869,7 +1871,7 @@ pub(crate) fn doubt_of(paid: &paykit_sdk::Result<PayOutcome>) -> PaymentDoubt {
 }
 
 /// The provider loss `app` keeps (`p/pl`).
-pub(super) async fn kept_loss(app: &Paykit) -> LossBoundary {
+pub(crate) async fn kept_loss(app: &Paykit) -> LossBoundary {
     let kept: serde_json::Value = serde_json::from_slice(
         &app.app()
             .protocol_get("paykit", b"pl")
@@ -1908,7 +1910,7 @@ async fn sale_status(shop: &Paykit, record: &[u8; 32]) -> paykit_sdk::PayeeStatu
 }
 
 /// Every payment the method carried out, repeats included.
-fn executions(w: &World) -> u64 {
+pub(crate) fn executions(w: &World) -> u64 {
     w.rail.all_executions().values().sum()
 }
 
@@ -2065,7 +2067,7 @@ async fn test_provider_loss_automatic_payment_of_an_obligation_from_before_is_re
 
 /// Alice's wallet restored from `backup` on a store of its own, the device the backup came
 /// from gone.
-async fn restored(w: &World, backup: &PaykitBackup) -> Paykit {
+pub(crate) async fn restored(w: &World, backup: &PaykitBackup) -> Paykit {
     Paykit::restore(
         w.env(&w.alice, store()),
         PaykitConfig::default(),
@@ -4133,6 +4135,16 @@ async fn loss_with_an_owed_deny_entry_after(
     w: &World,
     interrupted: bool,
 ) -> (Paykit, Paykit, RequestRef) {
+    let phone = paykit_sdk::AppScopes::new().pay().build().unwrap();
+    loss_with_an_owed_deny_entry_for(w, interrupted, phone).await
+}
+
+/// [`loss_with_an_owed_deny_entry_after`], the phone approved for `phone`.
+async fn loss_with_an_owed_deny_entry_for(
+    w: &World,
+    interrupted: bool,
+    phone: paykit_sdk::RequestedScopes,
+) -> (Paykit, Paykit, RequestRef) {
     let mut wallet = w
         .join(
             &w.alice,
@@ -4144,13 +4156,7 @@ async fn loss_with_an_owed_deny_entry_after(
                 .unwrap(),
         )
         .await;
-    let mut phone = w
-        .join(
-            &w.alice,
-            "phone",
-            paykit_sdk::AppScopes::new().pay().build().unwrap(),
-        )
-        .await;
+    let mut phone = w.join(&w.alice, "phone", phone).await;
     wallet.app_mut().invite(&w.bob_id()).await.unwrap();
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
@@ -4317,6 +4323,28 @@ async fn test_provider_loss_unblock_with_lists_read_alone_raises_the_floor_first
         "{owed:?}"
     );
     assert!(block_floor(&phone).await >= before && before.is_some());
+}
+
+#[tokio::test]
+async fn test_provider_loss_unblock_refused_under_another_protocols_lists_manage() {
+    // The phone holds `lists.manage`, as another protocol's scope brings it, and no
+    // `paykit_manage_contacts`: the client would remove bob's entry at the service instead of
+    // leaving it out of the upload, which Paykit may not ask for (Paykit spec 3.2).
+    use pubky_dispatch_core::scopes::Permission;
+    let w = World::new();
+    let mut scopes = paykit_sdk::AppScopes::new().pay().build().unwrap();
+    assert!(!scopes.permissions.contains(&Permission::ListsManage));
+    scopes.permissions = Permission::ALL.to_vec();
+    let (_wallet, mut phone, _request) = loss_with_an_owed_deny_entry_for(&w, false, scopes).await;
+    let refused = phone.unblock(&w.bob_id()).await.unwrap_err();
+    assert!(
+        matches!(refused.refusal(), Some(Refusal::ScopeMissing(scope))
+            if scope == "paykit_manage_contacts"),
+        "{refused:?}"
+    );
+    assert_lists_step_owes_bob(&w, &phone).await;
+    let (copy, _) = deny_copy(&phone).await;
+    assert!(copy.contains(&w.bob_id()), "{copy:?}");
 }
 
 #[tokio::test]

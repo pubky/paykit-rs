@@ -1,16 +1,18 @@
 //! Recurring requests, period pricing and Allowance funding (Paykit spec 8.2, 8.3).
 
 use super::{
-    finish_sends,
+    delivered, finish_sends,
+    lookups::as_time_passes,
     method::Account,
     refusal::categorized,
     signer,
     wallet::{enrolled_payer, enrolled_wallet, run},
+    QUEUED,
 };
 use crate::WalletHost;
 use crate::{
-    billing_period_at, AcceptOptions, BillingPeriod, ConversionRate, ListEndpoint, MessageDelivery,
-    NativeWallet, PaymentDecision, PaymentOptions, PaymentOutcome, PaymentResult, PeriodDetails,
+    billing_period_at, AcceptOptions, BillingPeriod, ConversionRate, ListEndpoint, NativeWallet,
+    PaymentDecision, PaymentOptions, PaymentOutcome, PaymentResult, PeriodDetails,
     PeriodPriceChoice, RecurrenceUnit, RecurringRequest, RecurringRequestStatus, RefusalKind,
     RequestConversion, RequestId, RuntimeTimer, StoppedBy, WalletError, WalletFailure,
     WalletScopes,
@@ -153,7 +155,8 @@ impl Wallets {
         let seller = NativeWallet::opened(
             shop_app,
             payer.rail(),
-            world.transport(),
+            crate::own_dispatch::OwnDispatch::over(world.transport()),
+            payer.home.clone(),
             crate::relay::Relays::Loopback,
             None,
         )?;
@@ -280,6 +283,12 @@ impl Wallets {
             .ok_or_else(|| "missing payee activity".into())
     }
 
+    /// The payer accepts the recurring request `id`, and the seller's inbox has the acceptance.
+    pub(super) async fn subscribe(&self, id: &RequestId) -> TestResult {
+        let accepted = self.payer.accept_subscription(id.clone(), None).await?;
+        delivered(&self.payer, accepted.msg_id).await
+    }
+
     pub(super) async fn request(&self, id: &RequestId) -> TestResult<RecurringRequest> {
         let mut requests = self.payer.recurring_requests().await?.entries;
         assert_eq!(requests.len(), 1);
@@ -404,10 +413,8 @@ async fn manual_period(world: &World) -> TestResult {
     assert!(matches!(result, Err(WalletError::InvalidInput { field }) if field == "quote"));
     let acceptance = payer.accept_subscription(id.clone(), None).await?;
     check_uuid_v4(&acceptance.msg_id)?;
-    assert!(matches!(
-        acceptance.delivery,
-        MessageDelivery::Accepted { .. }
-    ));
+    assert_eq!(acceptance.delivery, QUEUED);
+    delivered(payer, acceptance.msg_id).await?;
     refusal(
         payer
             .accept_subscription(id.clone(), Some(AcceptOptions::default()))
@@ -418,12 +425,15 @@ async fn manual_period(world: &World) -> TestResult {
     assert_eq!(w.account.count(), 0);
 
     w.read(&w.seller).await?;
+    // Opened by the test, the seller's app sends within its calls. It sends as a wallet from here.
+    w.seller.lend(async |app| app.send_apart(true)).await?;
     let message = w
         .seller
         .send_period_details(sale.into(), details(period.clone()))
         .await?;
     check_uuid_v4(&message.msg_id)?;
-    assert!(matches!(message.delivery, MessageDelivery::Accepted { .. }));
+    assert_eq!(message.delivery, QUEUED);
+    delivered(&w.seller, message.msg_id.clone()).await?;
     w.read(payer).await?;
     let accepted = w.request(&id).await?;
     assert!(matches!(
@@ -556,7 +566,7 @@ async fn early_period(world: &World) -> TestResult {
     let w = Box::pin(Wallets::open(world, false)).await?;
     let payer = &w.payer;
     let id = w.send_request("btc", true).await?;
-    payer.accept_subscription(id.clone(), None).await?;
+    w.subscribe(&id).await?;
     let first = w.first()?;
     let next = BillingPeriod {
         starts_at: first.ends_at,
@@ -622,7 +632,7 @@ fn test_recurring_requests_early_period_only_by_the_users_choice() {
 async fn period_after_loss(world: &World) -> TestResult {
     let mut w = Box::pin(Wallets::open(world, false)).await?;
     let id = w.send_request("btc", true).await?;
-    w.payer.accept_subscription(id.clone(), None).await?;
+    w.subscribe(&id).await?;
     let mut periods = w.schedule.periods(2)?.into_iter().map(PeriodRef::from);
     let first: BillingPeriod = periods.next().ok_or("no first period")?.into();
     let next: BillingPeriod = periods.next().ok_or("no second period")?.into();
@@ -771,10 +781,8 @@ async fn funded_period(world: &World) -> TestResult {
         .accept_subscription_under_allowance(id.clone(), key.into())
         .await?;
     check_uuid_v4(&accepted.msg_id)?;
-    assert!(matches!(
-        accepted.delivery,
-        MessageDelivery::Accepted { .. }
-    ));
+    assert_eq!(accepted.delivery, QUEUED);
+    delivered(&w.payer, accepted.msg_id).await?;
     assert_eq!(w.account.count(), 0);
     refusal(
         decision(
@@ -1288,7 +1296,7 @@ async fn listed_request_terms(world: &World) -> TestResult {
 async fn listed_acceptance_time(world: &World) -> TestResult {
     let w = Box::pin(Wallets::open(world, false)).await?;
     let id = w.send_request("btc", true).await?;
-    w.payer.accept_subscription(id.clone(), None).await?;
+    w.subscribe(&id).await?;
     // The binding carries the acceptance's signed `created_at` as the SDK view gives it.
     let signed = w.sale(&id).await?.acceptance_created_at_ms;
     assert!(signed.is_some());
@@ -1360,7 +1368,8 @@ async fn listed_unrecorded_cancellation(world: &World) -> TestResult {
     let view = w.request(&id).await?;
     assert!(matches!(view.status, RecurringRequestStatus::Cancelled));
     assert_eq!(view.stopped_by, None);
-    receive(&w.payer).await?;
+    // It first asks whether the Dispatch answers again, with a wait for the feed.
+    as_time_passes(world, receive(&w.payer)).await?;
     let view = w.request(&id).await?;
     assert!(matches!(view.status, RecurringRequestStatus::Cancelled));
     assert_eq!(view.stopped_by, Some(StoppedBy::Payer));
@@ -1477,7 +1486,7 @@ async fn one_request_read(world: &World) -> TestResult {
     let one_time = w.send_request("btc", false).await?;
     let stopped = w.send_request("btc", false).await?;
     let recurring = w.send_request("btc", true).await?;
-    w.payer.accept_subscription(recurring.clone(), None).await?;
+    w.subscribe(&recurring).await?;
     let sale = w.sale(&stopped).await?.record;
     w.seller
         .cancel_sent_request(sale.into(), Some("sold out".into()))

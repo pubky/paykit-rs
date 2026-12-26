@@ -42,7 +42,7 @@
 //! | `side/<msg_id>` | the side a cancellation is sent from, kept with the batch that queues it | |
 //! | `ex/<msg_id>` | why an acceptance this app sent may go while sends to its payee are held: a payment handed off, or the user's confirmation of that blocked subscription, bound to its payee and request; kept before or with the batch that queues it (`send_holds.rs`) | |
 //! | `qs/<msg_id>` | a held message this app queued (a rejection or payer's cancellation, a payment request, period details, a list request or a subscription acceptance): its kind, counterparty, request, signed hash, `created_at` and the activity record that holds it, written in the commit that queues it, so the receive step ends its outbox copy past 30 days, telling the host as its request record decides, with that decision; gone once neither the outbox nor a report of its end the host hasn't acknowledged names it (`send_holds.rs`); restored whole, since a restored outbox can hold the copy and a restored client an unacknowledged report of its end | |
-//! | `cg/<record key>` | a mark: a payer's proof or acceptance came for this request, which this app cancelled, so the cancellation goes again if the payer may not have it; written with the cursor move, gone at the end of that receive or the next (`requests.rs`, Paykit spec 8.1); restored | |
+//! | `cg/<record key>` | a request this app cancelled whose cancellation the payer may have lost (`CancellationAgain`): whether a proof or an acceptance of the payer's came since, written in the commit that places it or marks it counted while it waits, so that receive or the next looks whether it is to go again, and the last one sent again, kept while the payer may still get it (`requests.rs`, Paykit spec 8.1); restored | |
 //! | `cr/<request hash>` | a mark: this request of the identity's is cancelled, so no first delivery of it or of its period details goes, and the host is told of none; written in the commit that takes the cancelled record, whichever own app cancelled it and whatever waits then, and gone once no `qs/` entry names the request and no kept batch can still queue a message of it (`send_holds.rs`, Paykit spec 8.1); restored | |
 //! | `ar/<payee>/<app_id>` | a payee app's records that took part in its comparison, for its public endpoints | |
 //! | `ct` | the acceptance time of the last Paykit entry the receive step passed | |
@@ -69,7 +69,8 @@
 //! | `kc/<record key>/<certificate hash>/<feed generation>` | a payee's cancellation of a request, kept until it is placed in the payer's request record | |
 //! | `uc/<record key>` | the user's cancellation of a subscription, not recorded yet: the request and the reason, written before its batch is submitted, so neither a crash nor a lost answer loses it; gone in the commit that applies the batch, once the request record shows the request ended, or when the call that wrote it changed nothing (Paykit spec 8.2, "Ending") | yes |
 //! | `ub/<record key>` | the ID of the batch the client keeps of that cancellation (`uc/`), saved by the client in the commit that keeps it and removed when it applies: while the client still keeps that batch, no other is made; never restored, since the client leaves its kept batches out of a restore | |
-//! | `us/<record key>` | the user's rejection of a request, or cancellation of a one-time one, not recorded yet: the request, written before its batch is submitted; only the user pays or accepts the request while it is kept; gone in the commit that applies the batch, once the request record settles it or the request is gone, or when the call that wrote it recorded nothing (Paykit spec 8.1, "An answer not recorded yet") | |
+//! | `us/<record key>` | the user's rejection of a request, or cancellation of a one-time one, not recorded yet: the request, the answer with its reason, the step of the request's claim and the last provider loss when the user answered, the `msg_id` last signed for it, and whether a full limit refused it, written before its batch is submitted; only the user pays or accepts the request while it is kept; one a full limit refused is written again after each receive and at a resume; gone in the commit that applies the batch, once the request record settles it or the request is gone, or when the call that wrote it recorded nothing (Paykit spec 8.1, "An answer not recorded yet") | |
+//! | `ue/<record key>` | the user's end of an accepted Allowance, not recorded yet: the counterparty, the Allowance ID and the `msg_id` of the end last signed, kept before its batch is submitted; nothing is paid or accepted under the Allowance while it is kept, and it is written again after each receive and at a resume; gone in the commit that applies the batch, or once the Allowance record shows an end or a conflict, whatever becomes of the batch (Paykit spec 8.3, "Ending") | yes |
 //! | `peer/<pubky>` | a counterparty with Paykit activity, and when | |
 //! | `sv` | the highest service time the app verified, as the receive step and a flush last saw it, for the delivery hook's window of a held message, which judges by it, by the device clock only while none is kept; written also before every delivery Paykit starts. The client's own window for a message it queues again from signed plaintext, which ends a held answer released from its record, takes the later of the device clock and the service time instead, so under a fast device clock such an answer can be given up while a queued stop still goes (`send_holds.rs`, Paykit spec 8.1); never restored, a restore's first read writing it again | |
 //! | `lr` | when the app last read the lists, on the device clock; absent before the first read and after a due read failed, when new activity waits (Paykit wire 4.1); never restored, so a restored app reads the deny list again before any payment | |
@@ -97,8 +98,8 @@
 //! | `oc/<window>/<record key>` | a request record that counts toward the limit on requests not yet accepted, by the window of 30 days its request's acceptance falls in: its sender and that acceptance time (`open_requests.rs`, Paykit spec 8.1); kept from the records as the client takes them, never restored, a restore's listing observing every record again | |
 //! | `oa/<record key>` | an Allowance under which the user is the Allower: its Allowee, whether its record holds its acceptance with no end, rejection or conflict, and its terms' window, for the count of all senders (`open_requests.rs`); never restored | |
 //! | `on/<sender>` | the host was told that a request of `sender` was left out for the limit on requests not yet accepted, and the app has recorded none of its requests since (`open_requests.rs`) | |
-//! | `bk/<pubky>` | this app's block or unblock of `pubky` not yet shown by the list (`OwnBlockMark`): a block from before the Dispatch is asked, an unblock only with the batch the client keeps; a block counts until a read of the list shows it, and is written again at a receive while the client neither keeps nor applied its batch, a restored one too, since the kept batch stays with the device that kept it; an unblock counts for payments and held sends only while the client still keeps its batch, never for the spam rule, and isn't restored (Paykit spec 8.1) | |
-//! | `ra/<sender>` | signed recovery requests for dropped replies, their first-delivery outcomes and any unresolved original missing from a restore | |
+//! | `bk/<pubky>` | this app's block or unblock of `pubky` not yet shown by the list (`OwnBlockMark`): a block from before the Dispatch is asked, an unblock only with the batch the client keeps; a block counts until a read of the list shows it, or one asked once the client had applied its batch doesn't, as after another own app's unblock, and is written again at a receive while the client neither keeps nor applied its batch, a restored one too, since the kept batch stays with the device that kept it; an unblock counts for payments and held sends only while the client still keeps its batch, never for the spam rule, and isn't restored (Paykit spec 8.1) | |
+//! | `ra/<sender>` | the requests for a sender's dropped replies the outbox owes or delivered, and the windows retired meanwhile | |
 //! | `pd/<sender>` | a mark of a sender's replies dropped for the bounds on kept replies: the earliest and the latest acceptance among them, and when it was last asked to send them again (`marks.rs`); at most `MAX_DROPPED_MARKS` in each family of marks (`pd/`, `ud/`, `kw/`, `bd/`), and a restore refuses a backup holding more | |
 //! | `bd/<sender>` | a mark of a sender's messages dropped for the user's block, each as one never processed (its pair forgotten), as `pd/` holds; it asks that sender once it is neither blocked nor flagged (`marks.rs`, Paykit spec 8.1) | |
 //! | `bl/<sender>/<msg_id>` | a notice of lost messages owed on a block's mark the receive step dropped for the bound while it named a request as queued: the mark's window, when the notice was raised, and the request's `msg_id` and hash; settled in the pass after the read from the outbox's answer on that request, told or dropped (`marks.rs`, `Paykit::settle_lost_owed`); at most `MAX_LOST_OWED`, the receive step holding the next entry that would owe one more; restored, and a restore refuses a backup holding more | |
@@ -117,13 +118,13 @@
 //! | `lb/<record key>/<proposal hash>` | native batch IDs committed before a ledger write leaves the wallet, retained across restore until resolved | |
 //! | `lx/<ledger key>/<application hash>` | the original applied writes that account for compacted spending and the opening for a reservation batch | |
 //! | `ac/<record key>` | the consent list: an Allowance this app may pay under, or removed from it for good (`allowances.rs`, Paykit spec 8.3); a restore marks every entry to confirm again | |
-//! | `ax/<record key>` | one signed input whose conflict check outlived placement, its pending record version when applicable, and whether further candidates remain unresolved (Paykit spec 8.1, 8.3.1) | |
+//! | `ax/<record key>` | one signed input whose conflict check outlived placement, its pending record version when applicable, the end of the proposal it was kept beside until then, and whether further candidates remain unresolved (Paykit spec 8.1, 8.3.1) | |
 //! | `cf/<record key>` | a second, different proposal or response of an Allowance, with the feed `seq` its entry was read at, kept as the stop until the Allowance record holds `conflicted` (`allowances.rs`, Paykit spec 8.3) | |
 //! | `mc` | set by a `missed` item: every entry of the consent list is to be confirmed again, as after a restore; nothing is consented while it is set, and the next receive marks each entry so and clears it (`allowances.rs`) | |
 //! | `en/<msg_id>` | the executor app an `executor_notice` is wrapped to, kept with the batch that queues it | |
 //! | `eo/<record key>` | this app's own crossing end of an Allowance, recorded while sends to its counterparty were held, whose message is sent from the record once they aren't (`allowances.rs`, `Paykit::send_owed_ends`); never restored | |
 
-//! | `eb/<msg_id>` | native batch ID for a crossing end waiting for its record application before queueing; removed with the applied result or terminal retirement | |
+//! | `eb/<msg_id>` | native batch ID for a crossing end waiting for its record application before queueing, and for the user's end of an Allowance or answer to a request not recorded yet; removed with the applied result or terminal retirement | |
 //! | `end/<msg_id>` | origin of the exact signed Allowance end and its target and references, written before submission and retained through its delivery lifetime | |
 
 use std::collections::HashMap;
@@ -476,11 +477,12 @@ impl Paykit {
 
     /// [`Paykit::local_scan`], with `None` for a value that doesn't read or bind to its key:
     /// for a scan whose reader judges each entry's damage by itself, as
-    /// [`Paykit::local_get_or_damaged`] does for one key.
+    /// [`Paykit::local_get_or_damaged`] does for one key. A key that names nothing says no
+    /// more than that an entry is damaged, not whose, so it is no entry's own damage.
     ///
     /// # Errors
     ///
-    /// A store failure, including a corrupt store if a key doesn't decode.
+    /// A store failure, including a corrupt store if a key names nothing.
     pub(crate) async fn local_scan_or_damaged<T: BoundRead>(
         &self,
         prefix: &str,
@@ -492,8 +494,9 @@ impl Paykit {
         self.binding(|binder| {
             held.iter()
                 .map(|(key, value)| {
+                    let (text, family) = named(key)?;
                     let rest = rest_of(key, prefix.as_bytes()).ok_or_else(PaykitError::corrupt)?;
-                    Ok((rest, bound(key, value, binder).ok()))
+                    Ok((rest, T::read_at(text, &family, value, binder).ok()))
                 })
                 .collect()
         })
@@ -504,7 +507,7 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// A store failure, including a corrupt store if a key doesn't decode.
+    /// A store failure, including a corrupt store if a key names nothing.
     pub(crate) async fn local_by_record<T: BoundRead>(&self, prefix: &str) -> Result<ByRecord<T>> {
         let mut held = HashMap::<_, Vec<_>>::new();
         for (rest, value) in self.local_scan_or_damaged(prefix).await? {
@@ -515,9 +518,9 @@ impl Paykit {
     }
 
     /// The counterparties with an unresolved publication batch, each named as in the rest of
-    /// its other list keys (`lrec/`, `lres/`). A key that names no publication is a corrupt
-    /// store. Every value counts until [`Paykit::publication_batches`] judges it (Paykit
-    /// spec 8.4.1).
+    /// its other list keys (`lrec/`, `lres/`). A key that names no publication to another
+    /// identity is a corrupt store ([`publication_key`]). Every value counts until
+    /// [`Paykit::publication_batches`] judges it (Paykit spec 8.4.1).
     pub(crate) async fn publication_recipients(
         &self,
     ) -> Result<std::collections::BTreeSet<String>> {
@@ -525,12 +528,11 @@ impl Paykit {
             .app
             .protocol_scan(crate::protocol::BACKUP_NAME, key::PUBLICATIONS.as_bytes())
             .await?;
+        let own = self.identity();
         held.iter()
-            .map(|(key, _)| match StateKey::parse(key) {
-                Some(StateKey::Publication(original)) => {
-                    Ok(pubky_dispatch_core::enc::b64(&original.recipient))
-                }
-                _ => Err(PaykitError::corrupt()),
+            .map(|(key, _)| {
+                let original = publication_key(key, &own)?;
+                Ok(pubky_dispatch_core::enc::b64(&original.recipient))
             })
             .collect()
     }
@@ -841,10 +843,17 @@ impl<T: Stored> BoundRead for T {
     }
 }
 
-/// Read and bind a value using the physical key returned by the store.
-pub(crate) fn bound<T: BoundRead>(key: &[u8], bytes: &[u8], binder: &Binder<'_>) -> Result<T> {
+/// A physical key returned by the store, with what it names: a corrupt store for one that
+/// names nothing.
+fn named(key: &[u8]) -> Result<(&str, StateKey)> {
     let text = std::str::from_utf8(key).map_err(|_| PaykitError::corrupt())?;
     let family = StateKey::parse(key).ok_or_else(PaykitError::corrupt)?;
+    Ok((text, family))
+}
+
+/// Read and bind a value using the physical key returned by the store.
+pub(crate) fn bound<T: BoundRead>(key: &[u8], bytes: &[u8], binder: &Binder<'_>) -> Result<T> {
+    let (text, family) = named(key)?;
     T::read_at(text, &family, bytes, binder)
 }
 
@@ -1254,7 +1263,8 @@ impl Stored for crate::restore_held::HeldPass {
 impl sealed::Sealed for bool {}
 
 /// A mark, which every writer sets `true`; a taken event's is `false` while the host isn't
-/// shown the event (`Paykit::shown_events`).
+/// shown the event (`Paykit::shown_events`), and an approval of automatic payments is once
+/// its user took it back (`Paykit::take_back_execution_approval`).
 impl Stored for bool {
     fn bind(&self, _: &str, family: &StateKey, _: &Binder<'_>) -> Result<()> {
         match family {
@@ -1267,7 +1277,6 @@ impl Stored for bool {
             | StateKey::HoldConfirmed { .. }
             | StateKey::HoldConfirmedBefore { .. }
             | StateKey::RestoreConsent(_)
-            | StateKey::ExecutionApproval { .. }
             | StateKey::RestoreApproval(_)
             | StateKey::NotPaidBeforeLoss(_)
             | StateKey::SubscriptionConfirmed(_)
@@ -1277,13 +1286,12 @@ impl Stored for bool {
             | StateKey::FlaggedBehind
             | StateKey::PeriodRecorded { .. }
             | StateKey::CancelledRequest(_)
-            | StateKey::CancellationAgain(_)
             | StateKey::ShortListed(..)
                 if *self =>
             {
                 Ok(())
             }
-            StateKey::Taken(_) => Ok(()),
+            StateKey::Taken(_) | StateKey::ExecutionApproval { .. } => Ok(()),
             _ => corrupt(),
         }
     }
@@ -1669,6 +1677,18 @@ impl Stored for crate::send_holds::QueuedStop {
     }
 }
 
+impl sealed::Sealed for crate::requests::CancellationAgain {}
+
+/// A cancellation sent again or to go again: kept only while it is one of them.
+impl Stored for crate::requests::CancellationAgain {
+    fn bind(&self, _: &str, family: &StateKey, _: &Binder<'_>) -> Result<()> {
+        match family {
+            StateKey::CancellationAgain(_) if self.owed || self.sent.is_some() => Ok(()),
+            _ => corrupt(),
+        }
+    }
+}
+
 impl sealed::Sealed for crate::send_holds::SendExemption {}
 
 /// Why an acceptance may go while sends are held: of the message its key names.
@@ -1797,6 +1817,9 @@ impl KeptMessage {
             return corrupt();
         }
         if self.missing_history && !matches!(family, StateKey::HeldList(_)) {
+            return corrupt();
+        }
+        if self.cancellation_counted && !matches!(family, StateKey::KeptReply { .. }) {
             return corrupt();
         }
         Ok(())
@@ -2107,8 +2130,8 @@ impl StoredEntry {
         )
     }
 
-    /// Whether the user resolved this handoff as paid with no claim to show it
-    /// ([`JournalEntry::user_paid`]): a mark the method's word never changes.
+    /// Whether this handoff was paid with no claim to show it, on the user's word or the
+    /// payee's receipt ([`JournalEntry::user_paid`]): a mark the method's word never changes.
     pub(crate) fn user_paid(&self) -> bool {
         self.0.user_paid
     }
@@ -2297,8 +2320,8 @@ impl ListedEntry {
     }
 
     /// From when the entry may be pruned ([`prune_bound`]), `None` for one that is kept. One
-    /// the user resolved as paid with no claim to settle and without a deadline is: nothing
-    /// else stops a second payment.
+    /// paid with no claim to settle ([`JournalEntry::user_paid`]) and without a deadline is:
+    /// nothing else stops a second payment.
     pub(crate) fn prune_from(&self) -> Option<u64> {
         let entry = &self.entry;
         if entry.user_paid && entry.deadline.is_none() {
@@ -2309,6 +2332,7 @@ impl ListedEntry {
             entry.failed_by_method
                 || entry.ask_method
                 || entry.failed_on_claim
+                || entry.record_not_here
                 || entry.unpaid_under_allowance(),
             entry.deadline,
             entry.journaled_at_ms,
@@ -2628,9 +2652,9 @@ impl Stored for Vec<[u8; 32]> {
 impl sealed::Sealed for crate::reply_asks::ReplyAsks {}
 
 impl Stored for crate::reply_asks::ReplyAsks {
-    fn bind(&self, _: &str, family: &StateKey, binder: &Binder<'_>) -> Result<()> {
+    fn bind(&self, _: &str, family: &StateKey, _: &Binder<'_>) -> Result<()> {
         match family {
-            StateKey::ReplyAsks { sender } => self.check(sender, binder),
+            StateKey::ReplyAsks { .. } => self.check(),
             _ => corrupt(),
         }
     }
@@ -2949,15 +2973,42 @@ impl Stored for crate::requests::OwnCancellation {
     }
 }
 
+impl sealed::Sealed for crate::allowances::UsersEnd {}
+
+/// The user's end of an Allowance, of the Allowance record its key names, with a `msg_id` a
+/// message carries.
+impl Stored for crate::allowances::UsersEnd {
+    fn bind(&self, _: &str, family: &StateKey, binder: &Binder<'_>) -> Result<()> {
+        let record_key = binder.record_key(&self.target()?)?;
+        match family {
+            StateKey::UsersEnd(record)
+                if *record == record_key
+                    && pubky_dispatch_core::json::check_uuid_v4(&self.msg_id).is_ok() =>
+            {
+                Ok(())
+            }
+            _ => corrupt(),
+        }
+    }
+}
+
 impl sealed::Sealed for crate::requests::AnswerNotRecorded {}
 
-/// The user's rejection or cancellation, of the request whose record its key names.
+/// The user's rejection or cancellation, of the request whose record its key names, with a
+/// `msg_id` a message carries when it was written.
 impl Stored for crate::requests::AnswerNotRecorded {
     fn bind(&self, _: &str, family: &StateKey, binder: &Binder<'_>) -> Result<()> {
         let request = natural_key::request_record(&self.payee, &self.request_hash);
         let record_key = binder.record_key(&ActivityTarget::payer(request).record_target())?;
         match family {
-            StateKey::AnswerNotRecorded(record) if *record == record_key => Ok(()),
+            StateKey::AnswerNotRecorded(record)
+                if *record == record_key
+                    && self.written.as_ref().is_none_or(|written| {
+                        pubky_dispatch_core::json::check_uuid_v4(&written.msg_id).is_ok()
+                    }) =>
+            {
+                Ok(())
+            }
             _ => corrupt(),
         }
     }
@@ -2998,6 +3049,7 @@ impl Stored for crate::allowances::PreparedPendingReply {
         let StateKey::PendingReply {
             record,
             reply: hash,
+            application,
         } = family
         else {
             return corrupt();
@@ -3019,6 +3071,7 @@ impl Stored for crate::allowances::PreparedPendingReply {
         }
         if self.source.record_version().is_none()
             || reply.hash() != *hash
+            || self.application != *application
             || !self.seals.last().is_some_and(|s| s.looks_like_delete())
             || !self.seals.iter().enumerate().all(|(index, s)| {
                 let valid = s
@@ -3157,17 +3210,21 @@ impl PublicationKey {
     }
 }
 
+/// The publication the physical key `key` names: a corrupt store for one that names none, or
+/// one to the `own` identity, which publishes no list to itself.
+fn publication_key(key: &[u8], own: &[u8; 32]) -> Result<PublicationKey> {
+    match StateKey::parse(key) {
+        Some(StateKey::Publication(original)) if &original.recipient != own => Ok(original),
+        _ => Err(PaykitError::corrupt()),
+    }
+}
+
 pub(crate) fn publication_entry(
     key: &[u8],
     bytes: &[u8],
     own: &[u8; 32],
 ) -> Result<(PublicationKey, PublicationIds)> {
-    let Some(StateKey::Publication(original)) = StateKey::parse(key) else {
-        return Err(PaykitError::corrupt());
-    };
-    if &original.recipient == own {
-        return Err(PaykitError::corrupt());
-    }
+    let original = publication_key(key, own)?;
     Ok((original, batch_ids(bytes)?.iter().copied().collect()))
 }
 
@@ -3197,11 +3254,17 @@ pub(crate) mod key {
         id: &str,
         imported: bool,
     ) -> String {
-        let prefix = if imported { "ir/" } else { RECEIPT_BATCHES };
+        let prefix = if imported {
+            IMPORTED_RECEIPT_BATCHES
+        } else {
+            RECEIPT_BATCHES
+        };
         format!("{prefix}{}/{}/{id}", b64(record), b64(hash))
     }
     /// The prefix of the markers of receipt batches this app sent itself.
     pub(crate) const RECEIPT_BATCHES: &str = "ri/";
+    /// The prefix of those a restore brought.
+    pub(crate) const IMPORTED_RECEIPT_BATCHES: &str = "ir/";
     pub(crate) fn retained_receipt(hash: &[u8; 32]) -> String {
         format!("{RETAINED_RECEIPTS}{}", b64(hash))
     }
@@ -3286,7 +3349,8 @@ pub(crate) mod key {
     pub(crate) const QUEUED_STOPS: &str = "qs/";
     /// `cr/<request hash>`: the own requests a cancellation gives up.
     pub(crate) const CANCELLED_REQUESTS: &str = "cr/";
-    /// `cg/<record key>`: the own cancelled requests a payer still acts on.
+    /// `cg/<record key>`: the own cancellations sent again, or to go again
+    /// (`crate::requests::CancellationAgain`).
     pub(crate) const CANCELLATIONS_AGAIN: &str = "cg/";
     /// `ex/<msg_id>`: why an outgoing acceptance may go while sends are held.
     pub(crate) const SEND_EXEMPTIONS: &str = "ex/";
@@ -3410,8 +3474,17 @@ pub(crate) mod key {
         format!("{PENDING_REPLIES}{}/", b64(record))
     }
 
-    pub(crate) fn pending_reply(record: &[u8; 32], reply: &[u8; 32]) -> String {
-        format!("{}{}", pending_replies(record), b64(reply))
+    pub(crate) fn pending_reply(
+        record: &[u8; 32],
+        reply: &[u8; 32],
+        application: &[u8; 32],
+    ) -> String {
+        format!(
+            "{}{}/{}",
+            pending_replies(record),
+            b64(reply),
+            b64(application)
+        )
     }
 
     pub(crate) fn applied_reply(hash: &[u8; 32]) -> String {
@@ -3775,7 +3848,8 @@ pub(crate) mod key {
     }
 
     /// `xa/<record key>/<hold identifier>`: the user approved automatic execution of the
-    /// Allowance at `record_key` under that hold (`he`), or `none` before any hold.
+    /// Allowance at `record_key` under that hold (`he`), or `none` before any hold; `false`
+    /// once they rejected or withdrew its proposal after that.
     pub(crate) fn execution_approval(
         record_key: &[u8; 32],
         hold: Option<&crate::hold::HoldEpoch>,
@@ -3870,6 +3944,13 @@ pub(crate) mod key {
     /// The ID of the batch the client keeps of that cancellation.
     pub(crate) fn cancellation_batch(record_key: &[u8; 32]) -> String {
         format!("ub/{}", b64(record_key))
+    }
+
+    pub(crate) const USERS_ENDS: &str = "ue/";
+
+    /// The user's end of the Allowance whose record is `record_key`, until it is recorded.
+    pub(crate) fn users_end(record_key: &[u8; 32]) -> String {
+        format!("{USERS_ENDS}{}", b64(record_key))
     }
 
     pub(crate) const ANSWERS_NOT_RECORDED: &str = "us/";
@@ -4104,7 +4185,7 @@ pub(crate) enum StateKey {
     QueuedStop(String),
     /// `cr/<request hash>`: a request of this identity's whose record holds a cancellation.
     CancelledRequest([u8; 32]),
-    /// `cg/<record key>`: a request this app cancelled that its payer still acts on.
+    /// `cg/<record key>`: a request whose cancellation this app sent again, or is to.
     CancellationAgain([u8; 32]),
     /// `ar/<payee>/<app>`: a payee app's records a reader has seen.
     SeenRecords {
@@ -4316,10 +4397,12 @@ pub(crate) enum StateKey {
     PendingConflict([u8; 32]),
     /// A bounded unresolved conflict at a permanent or pending Allowance key.
     AllowanceEvidence([u8; 32]),
-    /// An original reply prepared for this canonical Allowance key.
+    /// An original reply prepared for this canonical Allowance key, under the commitment of
+    /// its prepared writes.
     PendingReply {
         record: [u8; 32],
         reply: [u8; 32],
+        application: [u8; 32],
     },
     /// A signed reply whose exact proposal deletion was applied.
     AppliedReply([u8; 32]),
@@ -4340,6 +4423,8 @@ pub(crate) enum StateKey {
     /// `us/<record key>`: the user's rejection of a request, or cancellation of a one-time
     /// one, not recorded yet.
     AnswerNotRecorded([u8; 32]),
+    /// `ue/<record key>`: the user's end of an accepted Allowance, not recorded yet.
+    UsersEnd([u8; 32]),
     /// The exact own signed end recorded by the producer.
     EndOrigin(String),
     /// The unresolved native batch that will record an automatic end before queueing.
@@ -4462,7 +4547,7 @@ impl StateKey {
                             record: b64_32(record)?,
                             hash: b64_32(hash)?,
                             msg_id: msg_id(id)?,
-                            imported: text.starts_with("ir/"),
+                            imported: text.starts_with(key::IMPORTED_RECEIPT_BATCHES),
                         }
                     }
                     "j" | "jf" | "off" | "po" => {
@@ -4622,10 +4707,12 @@ impl StateKey {
                     "ax" => Self::AllowanceEvidence(b64_32(rest)?),
                     "pc" => Self::PendingConflict(b64_32(rest)?),
                     "ap" => {
-                        let (record, reply) = rest.split_once('/')?;
+                        let (record, rest) = rest.split_once('/')?;
+                        let (reply, application) = rest.split_once('/')?;
                         Self::PendingReply {
                             record: b64_32(record)?,
                             reply: b64_32(reply)?,
+                            application: b64_32(application)?,
                         }
                     }
                     "ao" => Self::OriginalAllowance(b64_32(rest)?),
@@ -4640,6 +4727,7 @@ impl StateKey {
                     "uc" => Self::OwnCancellation(b64_32(rest)?),
                     "ub" => Self::CancellationBatch(b64_32(rest)?),
                     "us" => Self::AnswerNotRecorded(b64_32(rest)?),
+                    "ue" => Self::UsersEnd(b64_32(rest)?),
                     "rs" => {
                         let (requester, id) = rest.split_once('/')?;
                         Self::Resent {
@@ -5469,6 +5557,29 @@ mod tests {
     }
 
     #[test]
+    fn test_state_cancellation_again_is_owed_or_names_the_last_one_sent() {
+        use crate::requests::CancellationAgain;
+        let (key, id) = (
+            key::cancellation_again(&[3; 32]),
+            "123e4567-e89b-42d3-a456-426614174000",
+        );
+        for (owed, sent, reads_as) in [
+            (true, None, true),
+            (true, Some(id), true),
+            (false, Some(id), true),
+            (false, None, false),
+        ] {
+            let row = serde_json::json!({ "owed": owed, "sent": sent });
+            assert_eq!(reads::<CancellationAgain>(&key, row.clone()), reads_as);
+            assert!(!reads::<CancellationAgain>(&key::side(id), row));
+        }
+        assert!(!reads::<CancellationAgain>(
+            &key,
+            serde_json::json!({ "owed": true })
+        ));
+    }
+
+    #[test]
     fn test_state_values_bound_to_their_family_and_key() {
         let pubky = [3u8; 32];
         let id = "123e4567-e89b-42d3-a456-426614174000";
@@ -5966,6 +6077,7 @@ mod tests {
                 key::answer_not_recorded(&pubky),
                 StateKey::AnswerNotRecorded(pubky),
             ),
+            (key::users_end(&pubky), StateKey::UsersEnd(pubky)),
             (
                 key::kept_cancellation(&pubky, &[5; 32], 1),
                 StateKey::KeptCancellation {
@@ -6297,10 +6409,11 @@ mod tests {
                 StateKey::PendingRetirement(pubky),
             ),
             (
-                key::pending_reply(&pubky, &pubky),
+                key::pending_reply(&pubky, &pubky, &[4; 32]),
                 StateKey::PendingReply {
                     record: pubky,
                     reply: pubky,
+                    application: [4; 32],
                 },
             ),
             (key::applied_reply(&pubky), StateKey::AppliedReply(pubky)),

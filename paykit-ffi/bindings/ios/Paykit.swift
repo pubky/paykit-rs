@@ -2006,10 +2006,11 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
     /**
      * Check locally whether a message that names `counterparty` as its sender waits to be
      * judged, which holds back every automatic payment to them (Paykit spec 8.1, "Messages not
-     * judged yet"). Ask it before starting an Allowance for them: a request that waits, sent
-     * before the Allowance, would be paid under it once judged. It asks no service and knows
-     * only the messages already read: call `receive` first. A `true` asks the user nothing
-     * and ends with a later `receive`.
+     * judged yet"), or a Payment Request of theirs is stored that the wallet still means to
+     * record, which holds back none. Ask it before starting an Allowance for them: a request
+     * that waits, sent before the Allowance, would be paid under it once recorded. It asks no
+     * service and knows only the messages already read: call `receive` first. A `true` asks
+     * the user nothing and ends with a later `receive`.
      */
     func hasUnjudgedMessageFrom(counterparty: Data) async throws  -> Bool
     
@@ -2483,8 +2484,8 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
     
     /**
      * Ask the counterparty to re-send selected messages and return the request's message ID.
-     * A reply is best effort. Holds on sends, owed floor raises and unresolved overlapping
-     * requests can prevent queuing (Paykit spec 8.1, 9, Paykit wire 4.12).
+     * A reply is best effort. Holds on sends and owed floor raises can prevent queuing
+     * (Paykit spec 8.1, 9, Paykit wire 4.12).
      */
     func requestResend(counterparty: Data, selection: ResendSelection) async throws  -> String
     
@@ -4013,10 +4014,11 @@ open func flush()async throws   {
     /**
      * Check locally whether a message that names `counterparty` as its sender waits to be
      * judged, which holds back every automatic payment to them (Paykit spec 8.1, "Messages not
-     * judged yet"). Ask it before starting an Allowance for them: a request that waits, sent
-     * before the Allowance, would be paid under it once judged. It asks no service and knows
-     * only the messages already read: call `receive` first. A `true` asks the user nothing
-     * and ends with a later `receive`.
+     * judged yet"), or a Payment Request of theirs is stored that the wallet still means to
+     * record, which holds back none. Ask it before starting an Allowance for them: a request
+     * that waits, sent before the Allowance, would be paid under it once recorded. It asks no
+     * service and knows only the messages already read: call `receive` first. A `true` asks
+     * the user nothing and ends with a later `receive`.
      */
 open func hasUnjudgedMessageFrom(counterparty: Data)async throws  -> Bool  {
     return
@@ -5120,8 +5122,8 @@ open func requestReceipts(id: RequestId)async throws  -> [Receipt]  {
     
     /**
      * Ask the counterparty to re-send selected messages and return the request's message ID.
-     * A reply is best effort. Holds on sends, owed floor raises and unresolved overlapping
-     * requests can prevent queuing (Paykit spec 8.1, 9, Paykit wire 4.12).
+     * A reply is best effort. Holds on sends and owed floor raises can prevent queuing
+     * (Paykit spec 8.1, 9, Paykit wire 4.12).
      */
 open func requestResend(counterparty: Data, selection: ResendSelection)async throws  -> String  {
     return

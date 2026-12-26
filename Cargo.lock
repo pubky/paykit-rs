@@ -3,6 +3,12 @@
 version = 4
 
 [[package]]
+name = "adler2"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
+
+[[package]]
 name = "aead"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1959,6 +1965,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 
 [[package]]
+name = "miniz_oxide"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
+dependencies = [
+ "adler2",
+]
+
+[[package]]
 name = "mio"
 version = "1.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2208,6 +2223,7 @@ name = "paykit-sdk"
 version = "0.2.0-rc9"
 dependencies = [
  "futures-util",
+ "miniz_oxide",
  "paykit-lib",
  "paykit-sdk",
  "pubky-dispatch-client",
@@ -2362,7 +2378,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=d4f19aa73085156821d6f5e25e9fe7ecefb686c6#d4f19aa73085156821d6f5e25e9fe7ecefb686c6"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=d09172101faa14072723bb724345760666328c83#d09172101faa14072723bb724345760666328c83"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2394,7 +2410,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-client"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=d4f19aa73085156821d6f5e25e9fe7ecefb686c6#d4f19aa73085156821d6f5e25e9fe7ecefb686c6"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=d09172101faa14072723bb724345760666328c83#d09172101faa14072723bb724345760666328c83"
 dependencies = [
  "blake3",
  "bytes",
@@ -2422,7 +2438,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-core"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=d4f19aa73085156821d6f5e25e9fe7ecefb686c6#d4f19aa73085156821d6f5e25e9fe7ecefb686c6"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=d09172101faa14072723bb724345760666328c83#d09172101faa14072723bb724345760666328c83"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -2441,7 +2457,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-harness"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=d4f19aa73085156821d6f5e25e9fe7ecefb686c6#d4f19aa73085156821d6f5e25e9fe7ecefb686c6"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=d09172101faa14072723bb724345760666328c83#d09172101faa14072723bb724345760666328c83"
 dependencies = [
  "axum",
  "futures-util",
@@ -2460,7 +2476,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-signer"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=d4f19aa73085156821d6f5e25e9fe7ecefb686c6#d4f19aa73085156821d6f5e25e9fe7ecefb686c6"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=d09172101faa14072723bb724345760666328c83#d09172101faa14072723bb724345760666328c83"
 dependencies = [
  "pubky-dispatch-client",
  "pubky-dispatch-core",
@@ -3542,7 +3558,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "swap-protocol"
 version = "0.1.0"
-source = "git+https://github.com/coreyphillips/pubky-swap?rev=f7cd75bc0ba027367a4fcbcd6016bac41a72805d#f7cd75bc0ba027367a4fcbcd6016bac41a72805d"
+source = "git+https://github.com/coreyphillips/pubky-swap?rev=748c8d793164270efd20235a1c6822298e473649#748c8d793164270efd20235a1c6822298e473649"
 dependencies = [
  "pubky-dispatch-client",
  "pubky-dispatch-core",

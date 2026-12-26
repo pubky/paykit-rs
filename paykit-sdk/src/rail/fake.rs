@@ -73,7 +73,7 @@ struct Inner {
     running_handoffs: Vec<AttemptId>,
     held_history_outcomes: BTreeMap<AttemptId, RailOutcome>,
     held_lookup_outcomes: BTreeMap<AttemptId, RailOutcome>,
-    handoff_answers: BTreeMap<AttemptId, RailOutcome>,
+    handoff_answers: BTreeMap<AttemptId, Result<RailOutcome, RailError>>,
     /// Lookups of an attempt still answered as before, after which it reads pending.
     lookups_before_pending: BTreeMap<AttemptId, usize>,
     /// Attempts not handed off yet that the account inventory lists pending, for their
@@ -144,7 +144,7 @@ impl Inner {
     fn end_call_read(&mut self, key: &AttemptId) {
         if let Some((_, outcome)) = self.call_ending.take_if(|(ending, _)| ending == key) {
             self.running_handoffs.retain(|k| k != key);
-            self.handoff_answers.insert(*key, outcome);
+            self.handoff_answers.insert(*key, Ok(outcome));
         }
     }
 }
@@ -470,7 +470,13 @@ impl FakeRail {
     /// the late answer of a `pay` call: [`Rail::handoff_answer`] gives it, and a lookup of the
     /// history still reads the history.
     pub fn keep_handoff_answer(&self, key: &AttemptId, outcome: RailOutcome) {
-        self.lock().handoff_answers.insert(*key, outcome);
+        self.lock().handoff_answers.insert(*key, Ok(outcome));
+    }
+
+    /// As [`FakeRail::keep_handoff_answer`], for a late refusal of the first handoff of `key`.
+    pub fn keep_handoff_refusal(&self, key: &AttemptId) {
+        let refused = Err(RailError::Refused("refused late".into()));
+        self.lock().handoff_answers.insert(*key, refused);
     }
 
     /// Lose the method's own answer to the handoff of `key`, as a restart of a binding that
@@ -1073,7 +1079,11 @@ impl Rail for FakeRail {
         running
     }
 
-    fn handoff_answer(&self, idempotency_key: AttemptId, maker: [u8; 16]) -> Option<RailOutcome> {
+    fn handoff_answer(
+        &self,
+        idempotency_key: AttemptId,
+        maker: [u8; 16],
+    ) -> Option<Result<RailOutcome, RailError>> {
         let mut inner = self.lock();
         let own = inner.handoff_answers.get(&idempotency_key).cloned();
         inner.end_call_read(&idempotency_key);

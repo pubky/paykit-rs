@@ -270,16 +270,51 @@ struct Withdrawn {
 }
 
 // A second enrolled app uploads the original signed write without its service proof.
-// The payer keeps that proof, with enough other records that its own upload exceeds
-// the normal 16 MiB request limit (Dispatch wire 7.1, 7.4.14).
-async fn retain_large_inventory(payer: &mut Paykit) -> TestResult {
-    use pubky_dispatch_client::app::{Collection, RecordTarget};
-    let family = paykit_lib::Collection::PayerActivity;
-    let collection = Collection::new(family.name(), family.fixed_policy());
-    let value = serde_json::to_vec(&"a".repeat(200 << 10))?;
-    for number in 0u8..36 {
-        let target = RecordTarget::new(collection.clone(), &[number]);
-        payer.app_mut().put_record(&target, &value, vec![]).await?;
+// The payer keeps that proof, with so many other writes of the same record that this record's
+// evidence, which goes in one request, exceeds the 16 MiB one takes (Dispatch wire 7.1, 7.4.14).
+async fn retain_large_evidence(
+    world: &World,
+    payer: &mut Paykit,
+    target: &pubky_dispatch_client::app::RecordTarget,
+    proposal: &[u8],
+) -> TestResult {
+    use pubky_dispatch_client::app::Evidence;
+    use pubky_dispatch_client::client::{Credentials, DispatchClient};
+    let buyer = world.identity("buyer")?;
+    let client = DispatchClient::new(
+        "https://buyer.allowance.test",
+        buyer.public(),
+        Credentials::App {
+            identity: buyer.public(),
+            keys: world.app_keys(&buyer, "wallet")?,
+            cert: payer.app().cert().clone(),
+        },
+        Some(payer.app().own_identity().body().inbox.service_key),
+        world.transport(),
+        world.clock().clone(),
+    )?;
+    // A reader ignores the member it doesn't know (Dispatch wire 1.1).
+    let mut value: serde_json::Value = serde_json::from_slice(proposal)?;
+    value["pad"] = "a".repeat(200 << 10).into();
+    let value = serde_json::to_vec(&value)?;
+    let mut bytes = 0;
+    while bytes <= 16 << 20 {
+        // Signed, and never sent.
+        let write = payer
+            .app_mut()
+            .record_op(target, Some(&value), vec![])
+            .await?;
+        let batch =
+            client.sign_batch(payer.app().own_identity().generation(), vec![write], None)?;
+        for op in batch.ops() {
+            bytes += op.signed().body.len();
+            let write = Evidence::Op {
+                op: op.signed().clone(),
+                cert: payer.app().cert().signed().clone(),
+                proof: None,
+            };
+            payer.app_mut().keep_evidence(vec![write]).await?;
+        }
     }
     payer.app_mut().retain_loss_uploads().await?;
     Ok(())
@@ -557,7 +592,8 @@ async fn receive_fenced_acceptance(
     }
     let opening = payer.app().own_identity().signed().clone();
     if phone.is_some() {
-        Box::pin(retain_large_inventory(&mut payer)).await?;
+        let proposal = original.content.value().ok_or("missing proposal value")?;
+        Box::pin(retain_large_evidence(w, &mut payer, &target, proposal)).await?;
     }
     let next = "https://replacement.buyer.allowance.test";
     w.lose_dispatch("https://buyer.allowance.test");
@@ -900,7 +936,12 @@ async fn receive_fenced_acceptance(
         .find(|item| item.kind == "paykit.allowance_end")
         .expect("receiving the fenced original acceptance withdraws the exact live proposal");
     if let Some(key) = prepared_key {
-        assert!(key.ends_with(pubky_dispatch_core::enc::b64(&end.plaintext.hash()).as_bytes()));
+        // `ap/<record>/<message>/<writes>`.
+        let message = pubky_dispatch_core::enc::b64(&end.plaintext.hash());
+        assert_eq!(
+            String::from_utf8(key)?.split('/').nth(2),
+            Some(message.as_str())
+        );
     }
     let end = end.msg_id.clone();
     if applied.is_none() {

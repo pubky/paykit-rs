@@ -271,8 +271,8 @@ impl WalletError {
 
 /// The Dispatch client's chain proof failing: handled as a rollback alarm.
 const CHAIN: (Category, &str) = (Category::Recovery, "chain");
-/// A write kept unsent behind earlier kept batches: the client returns it only with the
-/// call's own batch kept, so it may still apply.
+/// A write kept unsent behind earlier kept batches: the call's own batch is kept, so it may
+/// still apply. Inside `AppError::Ahead` nothing of the call is, and it comes as `NotSent`.
 const KEPT_BATCHES_AHEAD: (Category, &str) = (Category::OutcomeUnknown, "kept_batches_ahead");
 /// A Dispatch client failure these bindings don't know.
 const CLIENT_UNCLASSIFIED: (Category, &str) = (Category::OutcomeUnknown, "client_unclassified");
@@ -543,7 +543,6 @@ pub(crate) fn refusal_category(kind: &crate::RefusalKind) -> (Category, &'static
         // It reads again or is written again, or, with its payment history lost to a delete,
         // holds that obligation for good; the refusal doesn't say which yet.
         K::RecordHeld => (NeedsUser, "record_held"),
-        K::CertificateRefused => (Recovery, "certificate_refused"),
     }
 }
 
@@ -998,9 +997,9 @@ impl From<PaykitError> for WalletError {
             PaykitError::Conflict(_) => failure(NotSent, "conflict"),
             PaykitError::Homeserver(_) => failure(RetryLater, "homeserver"),
             // The Dispatch refused a new settlement bucket for lack of a record slot, and its
-            // warning couldn't be saved or checked. The marked receipt and its delivery are
-            // still kept, and the kept batch may still apply: the user is shown the bucket's
-            // warning, which grants no consent to issue another receipt.
+            // warning couldn't be saved or checked. Nothing was credited and no batch is kept:
+            // the user is shown the bucket's warning, which grants no consent to issue a
+            // receipt without a mark.
             PaykitError::SettlementNoticeUnavailable {
                 bucket,
                 submission,

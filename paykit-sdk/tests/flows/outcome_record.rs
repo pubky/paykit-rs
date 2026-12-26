@@ -11,7 +11,7 @@ use paykit_sdk::{PayOptions, PayOutcome, Paykit, RequestRef};
 use pubky_dispatch_client::app::{Collection as DispatchCollection, OpBatch, RecordTarget};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::error::StoreError;
-use pubky_dispatch_client::store::{KeyValue, MemoryStore, StateStore};
+use pubky_dispatch_client::store::{KeyValue, StateStore};
 use pubky_dispatch_core::claims::Outcome;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -36,7 +36,7 @@ pub(crate) fn payer_record(request: &RequestRef) -> RecordTarget {
 /// 8.2, Paykit wire 5.3 "Seen roles"), and is held as the record's content.
 #[derive(Default)]
 pub(crate) struct NoSeenMarks {
-    inner: MemoryStore,
+    pub(crate) inner: crate::paid_after_failure::RecordingStore,
     pub(crate) armed: AtomicBool,
     /// Every commit that queues a message (the client's `out/` items) fails, applying
     /// nothing.

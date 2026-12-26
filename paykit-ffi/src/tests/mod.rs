@@ -12,6 +12,7 @@ mod contacts;
 mod executor;
 mod extensions;
 mod first_setup;
+mod history;
 mod host_calls;
 mod late_answer;
 mod leave;
@@ -29,6 +30,7 @@ mod refusal;
 mod reject;
 mod removed_app;
 mod self_enroll;
+mod slow_pay;
 use crate::fixture_signer as signer;
 mod statement;
 mod storage;
@@ -45,6 +47,20 @@ type TestResult = Result<(), Box<dyn Error>>;
 async fn finish_sends(wallet: &NativeWallet) -> Result<(), WalletError> {
     wallet.flush().await?;
     Ok(())
+}
+
+/// A message its sender's batch queued, before its first try.
+const QUEUED: MessageDelivery = MessageDelivery::Queued {
+    tries: 0,
+    last_error: None,
+};
+
+/// Wait until the message `msg_id` was tried, and see that its recipient took it.
+async fn delivered(wallet: &NativeWallet, msg_id: String) -> TestResult {
+    match wallet.message_delivery_after_try(msg_id).await? {
+        Some(MessageDelivery::Accepted { .. }) => Ok(()),
+        told => Err(format!("not delivered: {told:?}").into()),
+    }
 }
 
 /// Further paths a wallet asks for beside its own record: files and folders it edits, and one

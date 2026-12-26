@@ -173,6 +173,26 @@ const SEND_REQUEST_FIRST_CONTACT_UNADMITTED: Row = Row {
     },
 };
 
+/// The own Dispatch's answer to the addition is all the call waits for. The look-up of the
+/// contact and the append of the `resend_request` follow it (Paykit spec 9).
+const ADD_CONTACT: Row = Row {
+    action: "add_contact",
+    cite: "Paykit spec 9, A newly added contact",
+    target: Target::None {
+        why: "the spec sets no target for adding a contact, which waits for the own Dispatch \
+              only",
+    },
+};
+
+/// Nothing of a contact the own Dispatch admits already was refused, so nobody is asked.
+const ADD_CONTACT_ADMITTED: Row = Row {
+    action: "add_contact_admitted",
+    cite: "Paykit spec 9, A newly added contact",
+    target: Target::None {
+        why: "the spec sets no target for adding a contact: one request to the own Dispatch",
+    },
+};
+
 /// "Receive a message | Delivered on the open long-poll; the shared record batch makes it
 /// durable in 1 round trip" (Paykit spec 14): the message comes on the long-poll, which
 /// Section 14 reports apart ("delivery on the open long-poll [is] reported separately"),
@@ -364,9 +384,9 @@ const SEND_REQUEST_STALE_LISTS: Row = Row {
                 requests: 3,
                 rounds: 3,
             },
-            reason: "the shop reads its lists (`GET allow`) before its own record write, a \
-                     call the design rule doesn't list for a send, and the own write and the \
-                     append go one round after the other",
+            reason: "the shop reads its lists (`GET allow`) after its own record write, a \
+                     call the design rule doesn't list for a send, and the own write, that \
+                     read and the append go one round after the other",
             tracking: None,
         }),
     },
@@ -719,6 +739,15 @@ const PAY_LATER_PERIOD_BY_HAND: Row = Row {
     target: PAY_PERIOD_UNDER_ALLOWANCE.target,
 };
 
+/// As [`PAY_LATER_PERIOD_BY_HAND`], for a period old enough that its record could have been moved
+/// to the Homeserver. No read more: the request's record doesn't note the period, so it wasn't
+/// (Paykit spec 6.1, "Not here").
+const PAY_OLD_PERIOD_BY_HAND: Row = Row {
+    action: "pay_old_period_by_hand",
+    cite: "Paykit spec 14, Payment checks; 6.1",
+    target: PAY_PERIOD_UNDER_ALLOWANCE.target,
+};
+
 /// "Background processing, such as the payer's follow-ups after paying, the payee's
 /// handling of an acceptance and a proof, [...] [is] reported separately" (Paykit spec 14).
 /// The payment's own part until money can move is `pay_request_warm`'s.
@@ -848,6 +877,8 @@ pub const TARGETS: &[Row] = &[
     SEND_REQUEST_WARM,
     SEND_REQUEST_FIRST_CONTACT,
     SEND_REQUEST_FIRST_CONTACT_UNADMITTED,
+    ADD_CONTACT,
+    ADD_CONTACT_ADMITTED,
     RECEIVE_WARM,
     RECEIVE_FIRST_FROM_NEW_SENDER,
     RECEIVE_NOTHING_WAITING,
@@ -880,6 +911,7 @@ pub const TARGETS: &[Row] = &[
     PAY_LATER_PERIOD_UNDER_ALLOWANCE,
     PAY_FIRST_PERIOD_BY_HAND,
     PAY_LATER_PERIOD_BY_HAND,
+    PAY_OLD_PERIOD_BY_HAND,
     PAY_REQUEST_UNTIL_RECEIPT_VISIBLE,
     RESTORE_AND_RECONCILE,
     APPROVE_APP,

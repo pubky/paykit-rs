@@ -482,6 +482,8 @@ private class DyingCallbacks : ReceiptReader(), WalletStore, GrantApprover {
     override suspend fun get(identity: ByteArray, path: String): ByteArray? = die("home.get")
     override suspend fun put(identity: ByteArray, path: String, bytes: ByteArray) = die("home.put")
     override suspend fun delete(identity: ByteArray, path: String) = die("home.delete")
+    override suspend fun list(identity: ByteArray, folder: String): List<String> = die("home.list")
+    override suspend fun sessionIsCurrent(identity: ByteArray): Boolean = die("home.session_is_current")
     override fun selectEndpoints(candidates: List<EndpointCandidate>, requestedAmount: Amount?): SelectedEndpoints =
         die("method.select_endpoints")
     override fun transfer(endpoint: String, payload: String, amount: Amount): MethodTransfer = die("method.transfer")
@@ -567,6 +569,7 @@ private fun dyingCallbacks() = runBlocking {
         check(testCallbackAnswers(host, host, host, host) == listOf(
             "store.get=unknown", "store.scan=unknown", "store.acquire=unknown", "store.commit_if=unknown",
             "store.release=unknown", "home.get=unknown", "home.put=unknown", "home.delete=unknown",
+            "home.list=unknown", "home.session_is_current=unknown",
             "method.pay=possibly_sent", "method.payment=unknown", "method.allowance_history=unknown",
             "method.verify=unknown", "method.paid_by=unknown", "grants.approve_grant=unknown",
         ))
@@ -576,7 +579,7 @@ private fun dyingCallbacks() = runBlocking {
         val expected = listOf(
             "store.get", "store.scan", "store.acquire", "store.commit_if", "store.release",
             "method.select_endpoints", "method.transfer", "method.settlement_id",
-            "home.get", "home.put", "home.delete", "method.payment", "method.allowance_history",
+            "home.get", "home.put", "home.delete", "home.list", "home.session_is_current", "method.payment", "method.allowance_history",
             "method.verify", "method.paid_by", "grants.approve_grant",
         ).associateWith { 1 } + ("method.pay" to 2)
         withTimeout(10_000) {

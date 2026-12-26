@@ -3,10 +3,10 @@
 //! - **Answering** a `resend_request`, kept by the receive step with the cursor move and
 //!   answered by [`crate::Paykit::receive`]: the sender re-sends, from the messages it keeps (the
 //!   client keeps each for 30 days from its first acceptance, Dispatch spec 11), those the
-//!   request selects, of kinds the requesting app's certificate receives, and a payer's
-//!   replies only to an app that takes them under their label (Paykit spec 3.4). It re-sends
-//!   one message to one requester identity at most once an hour, and at most a daily number
-//!   of messages per requester identity.
+//!   request selects, of kinds its own certificate still sends and the requesting app's
+//!   receives, and a payer's replies only to an app that takes them under their label (Paykit
+//!   spec 3.3, 3.4). It re-sends one message to one requester identity at most once an hour,
+//!   and at most a daily number of messages per requester identity.
 //! - **Asking**: entries the app can't read, `missed` items and a provider loss queue
 //!   `resend_request`s, which [`crate::Paykit::receive`] sends; the client bounds their times
 //!   (Paykit spec 9, "What an app asks for"). The marks of messages dropped before they were
@@ -14,7 +14,7 @@
 //!   grant.
 
 use paykit_lib::bodies::ResendRequest;
-use paykit_lib::kinds::{holds_role, targets_app, Kind, Side, OPAQUE_MEMBERS};
+use paykit_lib::kinds::{check_sender_scopes, holds_role, targets_app, Kind, Side, OPAQUE_MEMBERS};
 use paykit_lib::scopes::verify_certificate;
 use pubky_dispatch_client::app::{Delivery, SENT_RETENTION_MS};
 use pubky_dispatch_core::enc::unb64_array;
@@ -109,10 +109,11 @@ impl Paykit {
     /// # Errors
     ///
     /// [`crate::Refusal::ScopeMissing`] without `paykit_contacts`. Sends wait while the
-    /// recipient is blocked, the deny list is unknown, a floor raise is owed, or a prior
-    /// overlapping request has an unresolved delivery. An empty selection fails validation. Client errors
-    /// from queuing are returned to the caller; once the request is queued, a failed try to
-    /// deliver it is no error, and [`Paykit::message_delivery`] says where it is.
+    /// recipient is blocked, the deny list is unknown or a floor raise is owed. An empty
+    /// selection fails validation. Client errors from queuing are returned to the caller; once
+    /// the request is queued, a failed try to deliver it is no error, and
+    /// [`Paykit::message_delivery`] says where it is. No event and no notice tells that one was
+    /// given up, whether or not it may have arrived: another may follow (Paykit spec 9).
     pub async fn request_resend(
         &mut self,
         counterparty: [u8; 32],
@@ -125,16 +126,6 @@ impl Paykit {
         self.refresh_own()?;
         self.refuse_while_sends_held(&counterparty).await?;
         self.refuse_while_raise_owed_to(&counterparty).await?;
-        if !self
-            .recovery_request_permitted(&counterparty, &selection.request(), None)
-            .await?
-        {
-            // An earlier request whose delivery may never be learned: shown, not waited on.
-            return Err(Refusal::HeldForUser(crate::HeldForUserReason::Unresolved(
-                "the outcome of an overlapping recovery request is unknown",
-            ))
-            .into());
-        }
         let signed = self.resend_request_message(counterparty, selection)?;
         let msg_id = signed.msg_id().to_owned();
         let mut tx = Tx::default();
@@ -210,9 +201,9 @@ impl Paykit {
             // A request signed for this ask before: one the outbox holds or delivered is the
             // ask's, which goes, the request tried now unless sends to its counterparty are
             // held; one still in a batch the client keeps waits for it; one never queued,
-            // refused for good, or one the outbox no longer knows (after a restore, or 30
-            // days after its delivery) leaves the ask to be asked anew: at most a second
-            // request, never an ask dropped.
+            // refused for good, or one the outbox no longer knows, as 30 days after its
+            // delivery, leaves the ask to be asked anew: at most a second request, never an
+            // ask dropped. A restored ask names only one the replaced store still owes.
             // Without contacts, keep the queued association until a receive can act on it
             // or the obligation expires under the usual retention rule.
             let selection = ResendSelection {
@@ -220,15 +211,6 @@ impl Paykit {
                 accepted_until_ms: ask.until_ms,
                 ..ResendSelection::default()
             };
-            if !self
-                .recovery_request_permitted(&ask.sender, &selection.request(), None)
-                .await?
-            {
-                if crate::stored::past_window(ask.until_ms.unwrap_or(ask.from_ms), service) {
-                    self.local_delete(&ask_key).await?;
-                }
-                continue;
-            }
             if let Some(queued) = ask
                 .queued
                 .as_ref()
@@ -514,7 +496,9 @@ impl Paykit {
             if !selected {
                 continue;
             }
-            if !self.requester_takes(&message, cert.scopes()).await? {
+            if !self.still_sends(&message).await?
+                || !self.requester_takes(&message, cert.scopes()).await?
+            {
                 continue;
             }
             if message.kind == Kind::AllowanceEnd.as_str()
@@ -546,6 +530,25 @@ impl Paykit {
             }
         }
         Ok(resent)
+    }
+
+    /// Whether this app's certificate still sends `message`, which it sent under an earlier
+    /// one: a renewal can take scopes away, `paykit_contacts` among them (Paykit spec 3.1,
+    /// 3.3). Every delivery is checked the same way (`PaykitProtocol::goes_now`), so a re-send
+    /// queued without this would wait in the outbox until its 30 days end, its message shown
+    /// as queued again although it was delivered.
+    async fn still_sends(&self, message: &Message) -> Result<bool> {
+        let scopes = self.app.cert().scopes();
+        if check_sender_scopes(message, scopes).is_err() {
+            return Ok(false);
+        }
+        if message.kind != Kind::PaymentRequestCancellation.as_str() {
+            return Ok(true);
+        }
+        let kept = self
+            .local_get::<KeptSide>(&key::side(&message.msg_id))
+            .await?;
+        Ok(crate::send_holds::sends_cancellation(kept.as_ref(), scopes))
     }
 
     /// Whether the requesting app takes `message` (Paykit wire 4.12): its kind is one its

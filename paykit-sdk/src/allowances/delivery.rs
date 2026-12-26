@@ -39,6 +39,26 @@ impl AppliedReply {
             retirement: version.into(),
         }
     }
+
+    /// Whether this answer was applied to the proposal instead of `other`, prepared for its
+    /// write at `source`: that write is deleted since, so `other` can't apply any more.
+    pub(super) fn overtook(&self, other: &StoredMessage, source: SeenVersion) -> bool {
+        other.message().refs.as_slice() == [self.proposal]
+            && other.hash() != self.reply
+            && source < self.retirement
+    }
+}
+
+/// The answers a restore in place finds applied in the installation, newer than the backup's.
+pub(super) fn applied_before_restore(
+    restoring: &crate::protocol::Restoring<'_, '_>,
+    binder: &state::Binder<'_>,
+) -> crate::error::Result<Vec<AppliedReply>> {
+    restoring
+        .previous_local_scan(key::APPLIED_REPLIES.as_bytes())?
+        .into_iter()
+        .map(|(at, value)| state::restored::<AppliedReply>(&at, &value, binder))
+        .collect()
 }
 
 /// The latest generation the followed, signed identity says was lost.
@@ -203,6 +223,10 @@ pub(crate) fn judge_append(
         || !state::bound_view_scan::<KeptMessage>(d.local(), &key::allowance_ends(&a_key), &binder)
             .map_err(view_failure)?
             .is_empty()
+        // The user's end not recorded yet: once it is, an acceptance still queued is withdrawn.
+        || state::delivery_get::<super::UsersEnd>(d, &key::users_end(&a_key))
+            .map_err(view_failure)?
+            .is_some()
         || (p.is_some() && a.is_some())
     {
         return Ok(Hold);
@@ -459,7 +483,6 @@ mod tests {
         content: RecordContent,
     ) -> pubky_dispatch_client::app::SharedRecord {
         pubky_dispatch_client::app::SharedRecord {
-            may_be_deleted: false,
             deleted: false,
             key,
             collection: target.collection.name.clone(),
@@ -471,6 +494,7 @@ mod tests {
             content,
             doubtful: false,
             not_taken: false,
+            may_be_deleted: false,
             flagged: false,
             divergent: false,
             different_write_at_held_version: false,

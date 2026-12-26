@@ -5,7 +5,10 @@
 //!
 //! A value is JSON (Dispatch wire 1.1), sealed by the Dispatch under the collection's read scope
 //! (Dispatch wire 6.2). Readers verify every stored message on use and work out status from
-//! the verified messages and the claim, never from an unsigned member alone.
+//! the verified messages and the claim, never from an unsigned member alone, but for two of an
+//! activity record: `manual_only`, which only withholds, and `paid_periods`, which shows a
+//! Billing Period as paid once its own record has moved and makes no payment and no credit
+//! (Paykit wire 5).
 //!
 //! Security: a record binds its key by its messages' own signed fields (Dispatch spec 8.2).
 //! The reader recomputes the key with its own naming key and acts on a record only if the
@@ -13,10 +16,14 @@
 //! app can file a counterparty's message under another obligation, label or Allowance.
 //! Writers may write every member, with `null` for absent; readers read `null` as absent.
 
+mod paid_periods;
 mod pending;
+mod seen;
+pub use paid_periods::{PaidPeriods, PaidRange, MAX_PAID_RANGES};
 pub use pending::PendingAllowanceRecord;
+pub use seen::SeenActivity;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use pubky_dispatch_core::enc::{b64, pubky_id, unb64, zbase32_encode};
 use pubky_dispatch_core::ident::NamingKey;
@@ -95,9 +102,10 @@ pub fn bounded_msg_ids(stored: &[String], others: &[String]) -> Vec<String> {
 ///
 /// - Objects of the kinds that may validly sit beside an equal one carry their own
 ///   [`Origin`], where they were read: the current grant and the grants of the history, the
-///   grant history entries and the `used` entries. Their members travel with the element in
-///   memory, so removing, reordering or inserting elements moves no members between them, a
-///   copy keeps its original's, and a new element has none.
+///   grant history entries and the `used` entries. So do the ranges of paid periods, whose ends
+///   move as periods are added. Their members travel with the element in memory, so removing,
+///   reordering or inserting elements moves no members between them, a copy keeps its
+///   original's, and a new element has none.
 /// - Any other object is found again by where it sits, below the nearest object that has an
 ///   identity of its own, which the record's rules make unique: a stored message by its
 ///   signature, a ledger entry or `totals.failed` item by its attempt, a reassociation by its
@@ -139,30 +147,31 @@ impl PartialEq for Origin {
 
 impl Eq for Origin {}
 
-/// The origins of the elements of one value as read, by JSON pointer.
+/// The origins of the elements of one value as read, by JSON pointer. A value may hold any number
+/// of elements, so each is found without a scan of the others.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Origins(Vec<(String, Place)>);
+pub(crate) struct Origins {
+    places: BTreeMap<String, Place>,
+    /// How many elements of each kind were read.
+    counts: BTreeMap<&'static str, u32>,
+}
 
 impl Origins {
     /// The origin of the element read at `pointer`.
     pub(crate) fn at(&self, pointer: &str) -> Origin {
-        Origin(
-            self.0
-                .iter()
-                .find(|(p, _)| p == pointer)
-                .map(|(_, place)| *place),
-        )
+        Origin(self.places.get(pointer).copied())
     }
 
     /// The place of the next element of `kind` read, after those already read.
     fn next(&mut self, read: [u8; 32], kind: &'static str, pointer: &str) -> Place {
-        let before = self.0.iter().filter(|(_, p)| p.kind == kind).count();
+        let count = self.counts.entry(kind).or_default();
         let place = Place {
             read,
             kind,
-            index: u32::try_from(before).unwrap_or(u32::MAX),
+            index: *count,
         };
-        self.0.push((pointer.to_owned(), place));
+        *count = count.saturating_add(1);
+        self.places.insert(pointer.to_owned(), place);
         place
     }
 }
@@ -180,7 +189,7 @@ struct HeldMembers {
 }
 
 /// How an object is found by itself.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Anchor {
     /// By its shape's name and its identity.
     Identity(&'static str, Value),
@@ -188,6 +197,19 @@ enum Anchor {
     Origin(&'static str, u32),
     /// An element without an origin, built in code: nothing of what was read goes into it.
     New,
+}
+
+/// Where an object sits: what it is found by, and the path from there.
+type Sits<'a> = (Option<&'a Anchor>, &'a [&'static str]);
+
+/// What a writer puts back into a value, each found without a scan of the others.
+struct PutBack<'a> {
+    /// The read the members come from.
+    read: Option<[u8; 32]>,
+    /// The members of each object.
+    members: HashMap<Sits<'a>, &'a Map<String, Value>>,
+    /// The origin of each carried element written, by its JSON pointer.
+    origins: BTreeMap<&'a str, Origin>,
 }
 
 /// The members a writer knows in one object of a shared record value (Paykit wire 5).
@@ -198,7 +220,7 @@ pub(crate) struct Shape {
     /// an object found by where it sits.
     pub(crate) id: &'static [&'static str],
     /// Whether its elements carry their [`Origin`] in memory: for objects an equal one may
-    /// validly sit beside.
+    /// validly sit beside, and for those whose identity changes.
     pub(crate) carried: bool,
     /// The members it knows, each with what it holds.
     pub(crate) members: &'static [(&'static str, Member)],
@@ -293,7 +315,7 @@ impl UnknownMembers {
             let map: Map<String, Value> = serde_json::from_slice(bytes)
                 .map_err(|_| Error::Invalid("Paykit wire 5: the record doesn't read".into()))?;
             let (members, origins) = Self::read(&map, shape);
-            if !origins.0.is_empty() {
+            if !origins.places.is_empty() {
                 return invalid("Paykit wire 5: carried origins cannot be merged by identity");
             }
             Ok(members)
@@ -340,12 +362,25 @@ impl UnknownMembers {
         let Value::Object(map) = &mut value else {
             return Err(cant());
         };
-        if !self.apply(map, shape, None, Vec::new(), "", origins) {
+        let mut members = HashMap::new();
+        for held in &self.held {
+            let at = (held.anchor.as_ref(), held.path.as_slice());
+            members.entry(at).or_insert(&held.members);
+        }
+        let put_back = PutBack {
+            read: self.read,
+            members,
+            origins: origins.iter().map(|(at, of)| (at.as_str(), *of)).collect(),
+        };
+        if !put_back.apply(map, shape, None, Vec::new(), "") {
             return Ok(json);
         }
         serde_json::to_vec(&value).map_err(|_| cant())
     }
+}
 
+impl PutBack<'_> {
+    /// Put the members of `obj` and of what it holds back. Returns whether there were any.
     fn apply(
         &self,
         obj: &mut Map<String, Value>,
@@ -353,15 +388,11 @@ impl UnknownMembers {
         anchor: Option<Anchor>,
         path: Vec<&'static str>,
         pointer: &str,
-        origins: &[(String, Origin)],
     ) -> bool {
         let (anchor, path) = if shape.carried {
             // Only an element of the read this record holds takes members back.
-            let place = origins
-                .iter()
-                .find(|(p, _)| p == pointer)
-                .and_then(|(_, o)| o.0)
-                .filter(|place| Some(place.read) == self.read);
+            let place = self.origins.get(pointer).and_then(|origin| origin.0);
+            let place = place.filter(|place| Some(place.read) == self.read);
             (
                 Some(place.map_or(Anchor::New, |p| Anchor::Origin(p.kind, p.index))),
                 Vec::new(),
@@ -373,12 +404,8 @@ impl UnknownMembers {
             }
         };
         let mut inserted = false;
-        if let Some(held) = self
-            .held
-            .iter()
-            .find(|h| h.anchor == anchor && h.path == path)
-        {
-            for (name, value) in &held.members {
+        if let Some(members) = self.members.get(&(anchor.as_ref(), path.as_slice())) {
+            for (name, value) in *members {
                 obj.entry(name.clone()).or_insert_with(|| {
                     inserted = true;
                     value.clone()
@@ -391,14 +418,13 @@ impl UnknownMembers {
             let at = format!("{pointer}/{name}");
             match (member, obj.get_mut(*name)) {
                 (Member::Object(s), Some(Value::Object(child))) => {
-                    inserted |= self.apply(child, s, anchor.clone(), below, &at, origins);
+                    inserted |= self.apply(child, s, anchor.clone(), below, &at);
                 }
                 (Member::Array(s), Some(Value::Array(items))) if s.found_alone() => {
                     for (i, item) in items.iter_mut().enumerate() {
                         if let Value::Object(child) = item {
                             let at = format!("{at}/{i}");
-                            inserted |=
-                                self.apply(child, s, anchor.clone(), below.clone(), &at, origins);
+                            inserted |= self.apply(child, s, anchor.clone(), below.clone(), &at);
                         }
                     }
                 }
@@ -541,6 +567,15 @@ static REASSOCIATION: Shape = Shape {
     ],
 };
 
+/// A range grows as periods are added to it, so it is found by the origin it carries, not by its
+/// ends.
+static PAID_RANGE: Shape = Shape {
+    name: "paid range",
+    id: &[],
+    carried: true,
+    members: &[("first", Member::Leaf), ("last", Member::Leaf)],
+};
+
 /// An activity record value (Paykit wire 5.3).
 static ACTIVITY_SHAPE: Shape = Shape {
     name: "activity record",
@@ -565,6 +600,7 @@ static ACTIVITY_SHAPE: Shape = Shape {
         ("status", Member::Leaf),
         ("allowance_id", Member::Leaf),
         ("attempted_periods", Member::Leaf),
+        ("paid_periods", Member::Array(&PAID_RANGE)),
         ("reassociations", Member::Array(&REASSOCIATION)),
         ("manual_only", Member::Leaf),
     ],
@@ -1089,6 +1125,9 @@ pub struct ActivityRecord {
     /// A payer's request record of a recurring request: the start, in Unix seconds, of every
     /// Billing Period that may have an open attempt; empty when absent.
     pub attempted_periods: Vec<u64>,
+    /// The request record of a recurring request, on either side: the Billing Periods that were
+    /// paid and whose own records may have moved; empty when absent.
+    pub paid_periods: PaidPeriods,
     /// A period record: every other period details held for the period, in the order of
     /// Paykit wire 4.9; empty when absent.
     pub earlier_details: Vec<StoredMessage>,
@@ -1170,6 +1209,8 @@ struct ActivityOut<'a> {
     allowance_id: Option<&'a str>,
     #[serde(skip_serializing_if = "<[u64]>::is_empty")]
     attempted_periods: &'a [u64],
+    #[serde(skip_serializing_if = "PaidPeriods::is_empty")]
+    paid_periods: &'a PaidPeriods,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     earlier_details: Vec<StoredOut>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1400,6 +1441,7 @@ impl ActivityRecord {
             status: None,
             allowance_id: None,
             attempted_periods: Vec::new(),
+            paid_periods: PaidPeriods::default(),
             earlier_details: Vec::new(),
             reassociations: Vec::new(),
             manual_only: false,
@@ -1553,6 +1595,10 @@ impl ActivityRecord {
                 .map(|text| SettlementId::parse(text).map(RecordedSettlement::Named))
                 .transpose()?,
         };
+        // Checked before anything is collected of its ranges.
+        let mut paid_periods = PaidPeriods::read(&obj)?;
+        let (unknown, origins) = UnknownMembers::read(&map, &ACTIVITY_SHAPE);
+        paid_periods.set_origins(&origins);
         let record = Self {
             side,
             counterparty,
@@ -1577,10 +1623,11 @@ impl ActivityRecord {
                 .map(AllowanceId::parse)
                 .transpose()?,
             attempted_periods: read_attempted_periods(&obj)?,
+            paid_periods,
             earlier_details,
             reassociations: read_reassociations(&obj)?,
             manual_only,
-            unknown: UnknownMembers::read(&map, &ACTIVITY_SHAPE).0,
+            unknown,
         };
         let mut record = record;
         record.msg_ids = read_msg_ids(&obj, &record.stored_msg_ids())?;
@@ -1595,7 +1642,8 @@ impl ActivityRecord {
     /// record names among them; the `refs` that tie the
     /// messages together; `attempt_id` and `unrequested.amount`, the stored proof's;
     /// `attempted_periods`, only in a payer's request record of a recurring request,
-    /// ascending, each once, at most 16; `reassociations`, there too, beside `allowance_id`,
+    /// ascending, each once, at most 16; `paid_periods`, only in the request record of a
+    /// recurring request, of either side; `reassociations`, only in a payer's, beside `allowance_id`,
     /// each from a Billing Period start of the request; `manual_only`, only in a payer's
     /// request record or a payer's period record; and the period
     /// details ([`ActivityRecord::details`]), `period_details` the latest unless a proof names
@@ -1737,6 +1785,10 @@ impl ActivityRecord {
                 "Paykit wire 5.3: attempted_periods only in a payer's request record of a recurring request",
             )?;
         }
+        ensure(
+            self.paid_periods.is_empty() || recurring_request,
+            "Paykit wire 5.3: paid_periods only in the request record of a recurring request",
+        )?;
         if !self.reassociations.is_empty() {
             ensure(
                 self.side == ActivitySide::Payer
@@ -1894,8 +1946,8 @@ impl ActivityRecord {
     /// `earlier_details`, whose details each name their period, so the binding refuses them
     /// anywhere else), `attempt_id` and `unrequested` only in that of a payment without a request,
     /// and `allowance_id` and `reassociations` only in a payer's request record.
-    /// `attempted_periods`, `reassociations` and `manual_only` are checked with the request
-    /// they concern.
+    /// `attempted_periods`, `paid_periods`, `reassociations` and `manual_only` are checked with
+    /// the request they concern.
     ///
     /// Security: these members are unsigned. A record that carries one where its messages
     /// don't put it is invalid, so a writer can't make a record that reads as two kinds at
@@ -2171,8 +2223,8 @@ impl ActivityRecord {
     /// saw, in `period_details` or `earlier_details`; that changes or drops the
     /// `allowance_id` or an entry of `reassociations` it saw, or adds an entry not after the
     /// last it saw; that changes or drops the settlement it saw the record name, or that none
-    /// was named; or that drops a `manual_only` it saw. These hold whatever version the
-    /// write builds on, so they apply to
+    /// was named; that doesn't note a paid Billing Period it saw noted; or that drops a
+    /// `manual_only` it saw. These hold whatever version the write builds on, so they apply to
     /// a reader that holds an older one too. A later write moves `period_details` only to
     /// later details, or, when it stores the proof, to the details the proof names: both
     /// records are valid, and the later keeps every details seen.
@@ -2184,58 +2236,7 @@ impl ActivityRecord {
     ///
     /// [`Error::Invalid`] naming the rule `later` breaks.
     pub fn check_later_write(&self, later: &ActivityRecord) -> Result<()> {
-        // Records built in code are held to the reader's rules first (Paykit wire 5.3).
-        self.check()?;
-        later.check()?;
-        self.check_same_record(later)?;
-        let later_roles = later.stored();
-        for (role, seen) in self.stored() {
-            if role == "period_details" || role == EARLIER_DETAILS.0 {
-                continue;
-            }
-            let now = later_roles
-                .iter()
-                .find(|(r, _)| *r == role)
-                .map(|(_, s)| *s);
-            ensure(
-                now.is_some_and(|n| n.hash() == seen.hash()),
-                "Paykit wire 5.3: a later write drops or replaces a message in a role seen",
-            )?;
-        }
-        // Paykit wire 4.9: each details stays valid until its own expiry, so none replaces
-        // another. Other details as late as those seen, an equivocation, can't come beside
-        // them: a valid record holds no two details as late as each other.
-        let (seen, now) = (self.details(), later.details());
-        ensure(
-            seen.iter()
-                .all(|s| now.iter().any(|n| n.hash() == s.hash())),
-            "Paykit wire 5.3: a later write drops period details seen",
-        )?;
-        // Where period_details may move follows: a valid record holds the latest details in
-        // it unless its proof names others, and a later write keeps every details seen, so
-        // only the write that stores a proof naming earlier details moves it back.
-        if let Some(seen) = &self.allowance_id {
-            ensure(
-                later.allowance_id.as_ref() == Some(seen),
-                "Paykit wire 5.3: a later write changes or drops the allowance_id seen",
-            )?;
-        }
-        if let Some(seen) = &self.settlement {
-            ensure(
-                later.settlement.as_ref() == Some(seen),
-                "Paykit wire 5.3: a later write changes or drops the settlement_id seen",
-            )?;
-        }
-        // Entries only follow those seen: the list is strictly ascending, so an entry added
-        // after them is after the last one seen.
-        ensure(
-            later.reassociations.starts_with(&self.reassociations),
-            "Paykit wire 5.3: a later write changes or drops a reassociation seen",
-        )?;
-        ensure(
-            !self.manual_only || later.manual_only,
-            "Paykit wire 5.3: a later write drops the manual_only seen",
-        )
+        self.seen()?.check_later_write(later)
     }
 
     /// [`ActivityRecord::check_later_write`] for a reader that holds the version `later`
@@ -2253,33 +2254,7 @@ impl ActivityRecord {
     ///
     /// [`Error::Invalid`] naming the rule `later` breaks.
     pub fn check_later_write_built_on(&self, later: &ActivityRecord) -> Result<()> {
-        self.check_later_write(later)?;
-        let added = later.reassociations.get(self.reassociations.len()..);
-        ensure(
-            added.into_iter().flatten().all(|entry| {
-                self.attempted_periods
-                    .iter()
-                    .all(|start| entry.from_period > *start)
-            }),
-            "Paykit wire 5.3: a later write adds a reassociation at or before an attempted period",
-        )
-    }
-
-    /// Two versions of one activity record (Paykit wire 5.3): the same collection and
-    /// counterparty, the same binding (request, Billing Period, or a payment without a
-    /// request), and, for a payment without a request, the `attempt_id` held.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Invalid`] for another record.
-    fn check_same_record(&self, later: &ActivityRecord) -> Result<()> {
-        ensure(
-            self.side == later.side
-                && self.counterparty == later.counterparty
-                && self.binding()? == later.binding()?
-                && self.attempt_id.is_none_or(|a| later.attempt_id == Some(a)),
-            "Paykit wire 5.3: a later write is another record's",
-        )
+        self.seen()?.check_later_write_built_on(later)
     }
 
     /// "Attempted periods" (Paykit wire 5.3): a reader that holds the version a write was
@@ -2300,10 +2275,7 @@ impl ActivityRecord {
         own: &[u8; 32],
         naming_key: &NamingKey,
     ) -> Result<Vec<u64>> {
-        // Records built in code are held to the reader's rules first (Paykit wire 5.3).
-        self.check()?;
-        later.check()?;
-        self.check_same_record(later)?;
+        self.seen()?.check_same_record(&later.seen()?)?;
         let RecordBinding::Request { request_hash } = self.binding()? else {
             return invalid("Paykit wire 5.3: attempted_periods belong to a request record");
         };
@@ -2334,8 +2306,8 @@ impl ActivityRecord {
     }
 
     /// Write the record value: every member, `null` for absent, but `allowance_id` and
-    /// `settlement_id` when absent, `manual_only` when false, and `attempted_periods`, `earlier_details`,
-    /// and `reassociations` when empty, which are left out; `msg_ids` as its
+    /// `settlement_id` when absent, `manual_only` when false, and `attempted_periods`,
+    /// `paid_periods`, `earlier_details` and `reassociations` when empty, which are left out; `msg_ids` as its
     /// canonical list, [`bounded_msg_ids`] of the stored messages and `msg_ids`; and the
     /// members it doesn't know as it read them, [`ActivityRecord::unknown`] (Paykit wire 5,
     /// 5.3). The record's rules are checked first, as a reader checks them, so the writer
@@ -2416,6 +2388,7 @@ impl ActivityRecord {
             billing_period: self.billing_period.map(|p| p.to_json()),
             allowance_id: self.allowance_id.as_ref().map(AllowanceId::as_str),
             attempted_periods: &self.attempted_periods,
+            paid_periods: &self.paid_periods,
             earlier_details: self
                 .earlier_details
                 .iter()
@@ -2437,7 +2410,8 @@ impl ActivityRecord {
     fn write(&self, out: &ActivityOut<'_>) -> Result<Vec<u8>> {
         let json = serde_json::to_vec(out)
             .map_err(|_| Error::Invalid(format!("{ACTIVITY}: can't be written")))?;
-        self.unknown.write_into(json, &ACTIVITY_SHAPE, &[])
+        self.unknown
+            .write_into(json, &ACTIVITY_SHAPE, &self.paid_periods.origins())
     }
 }
 

@@ -1,6 +1,6 @@
 //! Outgoing writes and messages wait for a restore's first read (Dispatch spec 12.4).
 
-use pubky_dispatch_client::app::{AppError, Delivery, OpBatch, Refusal};
+use pubky_dispatch_client::app::{App, AppError, Delivery, KeptBatchesLeft, OpBatch, Refusal};
 use pubky_dispatch_client::client::Submitted;
 
 use crate::error::{PaykitError, Result};
@@ -90,6 +90,22 @@ impl Paykit {
         Box::pin(self.first_read_before_writing()).await
     }
 
+    /// The Dispatch client, to change the identity's contacts with for Paykit, such as with
+    /// [`App::remove_kept_peer`]: after the first read a restore owes
+    /// ([`Paykit::read_first_after_restore`]), which may renew the certificate, and only under
+    /// `paykit_manage_contacts`, the scope that allows it (Paykit spec 3.1).
+    /// [`Paykit::keep_peer`], [`Paykit::block`] and [`Paykit::unblock`] ask for the scope
+    /// themselves.
+    ///
+    /// # Errors
+    ///
+    /// As [`Paykit::read_first_after_restore`]; [`crate::Refusal::ScopeMissing`].
+    pub async fn manage_contacts(&mut self) -> Result<&mut App> {
+        self.read_first_after_restore().await?;
+        self.require_manage_contacts()?;
+        Ok(&mut self.app)
+    }
+
     /// The records of `collection`, of whichever protocol the app runs, as of the last read of
     /// the feed this instance completed, with this app's later writes: `None` until such a read
     /// covered them all, those another own app uploaded after a provider loss included
@@ -116,7 +132,7 @@ impl Paykit {
         self.make_first_read().await?;
         self.require_first_read()?;
         // A host can read through the App, or reload between its commit and Paykit's.
-        if self.certificate_refused().is_none() && Box::pin(self.take_restore_verdict()).await? {
+        if Box::pin(self.take_restore_verdict()).await? {
             Box::pin(self.refresh_lists_when_due()).await?;
         }
         Ok(())
@@ -186,12 +202,57 @@ impl Paykit {
     /// the caller waits for no counterparty. The steps before a flush run as there
     /// ([`Paykit::send_outbox`]): what the carried lists owe is recorded, and what a restore
     /// holds past its deadline is given up. A batch that can't be sent now stays kept.
-    pub(crate) async fn send_kept_batches(&mut self) -> Result<()> {
+    /// Returns what is left.
+    pub(crate) async fn send_kept_batches(&mut self) -> Result<KeptBatchesLeft> {
         self.require_first_read()?;
         Box::pin(self.carried_lists_owed()).await?;
         Box::pin(self.give_up_expired_held()).await?;
         Box::pin(self.note_service_time()).await?;
-        Ok(Box::pin(self.app.send_kept_batches()).await?)
+        let known = self.service_time();
+        let left = Box::pin(self.app.send_kept_batches()).await?;
+        // An answer to one of them brings the time their messages go on, as the answer to a
+        // call's own write does ([`Paykit::submit`]).
+        if self.service_time() > known {
+            self.observe_service_time();
+        }
+        Ok(left)
+    }
+
+    /// Whether a call since the last [`Paykit::send_kept`] saved its write behind earlier ones
+    /// without a try of any, or that call left some: call [`Paykit::send_kept`] now, and again
+    /// while this is `true`, so that they go without waiting for the next receive.
+    pub fn kept_to_send(&self) -> bool {
+        self.kept_to_send
+    }
+
+    /// Send what earlier calls saved and couldn't send, such as requests made while the user's
+    /// Dispatch didn't answer, in the order they were saved, a few in one call. Then try the
+    /// messages that were waiting for it, without waiting for any contact. A write that can't
+    /// be sent now stays saved with those behind it: that is no error, and the next receive
+    /// tries them again. The call can be dropped at any point, and what it left goes with the
+    /// next one.
+    ///
+    /// # Errors
+    ///
+    /// A store failure, an alarm, a removed app, and the first read of a restore still owed.
+    pub async fn send_kept(&mut self) -> Result<()> {
+        // A delivery operation for the whole call (Paykit spec 8.1).
+        let _delivery = self.delivery_operation();
+        let sent: Result<KeptBatchesLeft> = Box::pin(async {
+            // A removed app's saved writes stay where they are.
+            self.refresh_own()?;
+            let left = self.send_kept_batches().await?;
+            // A flush tries a batch that couldn't be sent again, so none is made after one.
+            if left != KeptBatchesLeft::Unsent {
+                self.send_outbox().await?;
+            }
+            Ok(left)
+        })
+        .await;
+        // Set last, so a call dropped before its messages were tried is made again. One that
+        // failed isn't.
+        self.kept_to_send = matches!(sent, Ok(KeptBatchesLeft::More));
+        sent.map(drop)
     }
 
     pub(crate) async fn submit(
@@ -200,8 +261,13 @@ impl Paykit {
     ) -> std::result::Result<Submitted, AppError> {
         self.require_first_read()?;
         let submitted = Box::pin(self.app.submit_batch(batch)).await;
-        if submitted.is_ok() {
-            self.observe_service_time();
+        match &submitted {
+            Ok(_) => self.observe_service_time(),
+            Err(AppError::Kept { error, .. }) => {
+                self.kept_to_send |=
+                    matches!(**error, AppError::Refused(Refusal::KeptBatchesAhead(_)));
+            }
+            Err(_) => {}
         }
         submitted
     }
@@ -214,12 +280,14 @@ impl Paykit {
         Ok(())
     }
 
-    pub(crate) async fn deny_at_dispatch(
-        &mut self,
-        pubky: &[u8; 32],
-    ) -> std::result::Result<(), AppError> {
+    /// Write `pubky` to the identity's deny list. Every block of Paykit goes here, so the scope
+    /// is asked here, of the certificate the app runs under now: a restore's first read may
+    /// have renewed it since the user asked, and so may any read since a block that is written
+    /// again (Paykit spec 3.1).
+    pub(crate) async fn deny_at_dispatch(&mut self, pubky: &[u8; 32]) -> Result<()> {
+        self.require_manage_contacts()?;
         self.require_first_read()?;
-        Box::pin(self.app.deny(pubky)).await
+        Ok(Box::pin(self.app.deny(pubky)).await?)
     }
 
     pub(crate) async fn undeny_at_dispatch(

@@ -57,7 +57,7 @@ pub(crate) fn monthly() -> RequestDraft {
 }
 
 /// The request's first `n` Billing Periods, from the world's start.
-fn periods(n: usize) -> Vec<PeriodRef> {
+pub(crate) fn periods(n: usize) -> Vec<PeriodRef> {
     let rule = AnchoredRule::new(START_MS, 1, Unit::Month).unwrap();
     Recurrence::new(rule, START_MS, None)
         .unwrap()
@@ -193,7 +193,11 @@ pub(super) fn period_key(app: &Paykit, request: &RequestRef, period: PeriodRef) 
 }
 
 /// The record `app` holds at the payer's `natural` key, read as alice's.
-async fn payer_record(w: &World, app: &Paykit, natural: &[u8]) -> Option<ActivityRecord> {
+pub(crate) async fn payer_record(
+    w: &World,
+    app: &Paykit,
+    natural: &[u8],
+) -> Option<ActivityRecord> {
     let key = app.app().record_key(&natural_target(natural)).unwrap();
     let held = app.app().shared_record(&key).await.unwrap()?;
     ActivityRecord::read(held.content.value()?, &w.alice_id(), ActivitySide::Payer).ok()
@@ -2125,6 +2129,8 @@ async fn test_period_payments_standing_rate_policy_checks_each_occurrence_and_ke
     let mut wallet = w
         .load_on_clock(&w.alice, base, wallet_id, Arc::clone(&w.clock))
         .await;
+    // What is automatic waits for a read of this load (Paykit spec 8.1).
+    wallet.receive(None).await.unwrap();
     wallet.resume_payments().await.unwrap();
     assert_eq!(w.rail.paid_amount(&attempt_id), Some(second.amount));
     assert_eq!(w.rail.executions(&attempt_id), 1);
@@ -3782,7 +3788,7 @@ async fn restore_takes(
 ) -> bool {
     let data = backup["layers"][0]["data"].as_str().unwrap();
     let bytes = pubky_dispatch_core::enc::unb64(data).unwrap();
-    let mut state: Vec<(Vec<u8>, Vec<u8>)> = pubky_dispatch_client::app::decode_local_state(&bytes)
+    let mut state: Vec<(Vec<u8>, Vec<u8>)> = paykit_sdk::read_backup_layer(&bytes)
         .unwrap()
         .into_iter()
         .collect();
@@ -3798,7 +3804,7 @@ async fn restore_takes(
     assert!(found, "no journal entry");
     let mut out = backup.clone();
     out["layers"][0]["data"] = serde_json::Value::String(pubky_dispatch_core::enc::b64(
-        &pubky_dispatch_client::app::encode_local_state(&state),
+        &paykit_sdk::write_backup_layer(&state),
     ));
     let backup = PaykitBackup::from_bytes(&serde_json::to_vec(&out).unwrap()).unwrap();
     Paykit::restore(

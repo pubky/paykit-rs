@@ -4,7 +4,7 @@ use crate::*;
 use paykit_lib::AttemptId;
 use paykit_sdk::{Rail, RailError};
 use pubky_dispatch_client::{
-    app::{HomeserverReader, HomeserverWriter},
+    app::{HistoryHomeserver, HomeserverReader, HomeserverWriter},
     testing::TestHomeserver,
     transport::TransportError,
 };
@@ -95,6 +95,12 @@ impl WalletHomeserver for Stalled {
     async fn delete(&self, _: Vec<u8>, _: String) -> Result<(), HomeserverError> {
         std::future::pending().await
     }
+    async fn list(&self, _: Vec<u8>, _: String) -> Result<Vec<String>, HomeserverError> {
+        std::future::pending().await
+    }
+    async fn session_is_current(&self, _: Vec<u8>) -> Result<bool, HomeserverError> {
+        std::future::pending().await
+    }
 }
 
 fn stalled_host(root: &std::path::Path, history: bool) -> Arc<WalletHost> {
@@ -169,7 +175,7 @@ async fn test_host_calls_running_pay_stops_counting_as_in_flight() {
     let never = std::future::pending::<Result<MethodOutcome, MethodError>>();
     let waited = within(
         rail.flights()
-            .handoff(id.to_text(), None, PAYER, never, limit),
+            .handoff(id.to_text(), None, PAYER, never, limit, false),
     )
     .await;
     assert!(matches!(waited, Waited::StillRunning));
@@ -187,7 +193,7 @@ async fn test_host_calls_running_pay_stops_counting_as_in_flight() {
     ));
     assert!(matches!(
         rail.handoff_answer(id, [0; 16]),
-        Some(paykit_sdk::RailOutcome::Pending)
+        Some(Ok(paykit_sdk::RailOutcome::Pending))
     ));
     // At its bound the host's lookup decides, as the method contract makes it authoritative:
     // the host is asked, and this one doesn't answer within the lookup's own limit.
@@ -271,6 +277,12 @@ impl WalletHomeserver for Slow {
     async fn delete(&self, id: Vec<u8>, path: String) -> Result<(), HomeserverError> {
         self.gate.pass().await;
         answered(HomeserverWriter::delete(self.files.as_ref(), id.try_into().unwrap(), path).await)
+    }
+    async fn list(&self, id: Vec<u8>, folder: String) -> Result<Vec<String>, HomeserverError> {
+        answered(self.files.list(id.try_into().unwrap(), folder).await)
+    }
+    async fn session_is_current(&self, id: Vec<u8>) -> Result<bool, HomeserverError> {
+        answered(self.files.is_current(id.try_into().unwrap()).await)
     }
 }
 
@@ -535,17 +547,24 @@ fn test_host_calls_wallet_reopens_beside_a_write_still_running() {
 }
 
 /// What a `pay` answering after its limit leaves kept for the wallet to record.
-async fn kept_after_limit(app: Option<[u8; 16]>, answer: MethodOutcome) -> Option<MethodOutcome> {
+async fn kept_after_limit(
+    app: Option<[u8; 16]>,
+    answer: Result<MethodOutcome, MethodError>,
+    first: bool,
+) -> Option<Result<MethodOutcome, MethodError>> {
     use crate::flights::{Flights, Waited};
     let flights = Flights::default();
     let limit = std::time::Duration::from_secs(1);
-    let (answered, pay) = tokio::sync::oneshot::channel::<MethodOutcome>();
+    let (answered, pay) = tokio::sync::oneshot::channel();
     let pay = async move {
-        pay.await.map_err(|_| MethodError::Unknown {
-            reason: "gone".into(),
+        pay.await.unwrap_or_else(|_| {
+            Err(MethodError::Unknown {
+                reason: "gone".into(),
+            })
         })
     };
-    let waited = within(flights.handoff("late-attempt".into(), app, PAYER, pay, limit)).await;
+    let waited =
+        within(flights.handoff("late-attempt".into(), app, PAYER, pay, limit, first)).await;
     assert!(matches!(waited, Waited::StillRunning));
     let _ = answered.send(answer);
     for _ in 0..100 {
@@ -561,20 +580,29 @@ async fn test_host_calls_late_answer_kept_only_when_definitive_and_readable() {
         proof_json: br#"{"payment":"late-attempt"}"#.to_vec(),
         paid_at_ms: None,
     };
-    assert!(kept_after_limit(wallet, paid()).await.is_some());
-    assert!(kept_after_limit(wallet, MethodOutcome::Failed)
-        .await
-        .is_some());
-    // The host's lookup decides after anything else.
-    assert!(kept_after_limit(wallet, MethodOutcome::Pending)
-        .await
-        .is_none());
+    let refused = || {
+        Err(MethodError::NotSubmitted {
+            reason: "refused".into(),
+        })
+    };
+    let unknown = Err(MethodError::Unknown {
+        reason: "gone".into(),
+    });
+    let kept = async |answer, first| kept_after_limit(wallet, answer, first).await.is_some();
+    assert!(kept(Ok(paid()), true).await);
+    assert!(kept(Ok(MethodOutcome::Failed), true).await);
+    assert!(kept(refused(), true).await);
+    // A repeat's refusal says nothing of the handoff before it. The host's lookup decides
+    // after it, as after anything else.
+    assert!(!kept(refused(), false).await);
+    assert!(!kept(unknown, true).await);
+    assert!(!kept(Ok(MethodOutcome::Pending), true).await);
     let unreadable = MethodOutcome::Paid {
         proof_json: b"not json".to_vec(),
         paid_at_ms: None,
     };
-    assert!(kept_after_limit(wallet, unreadable).await.is_none());
-    assert!(kept_after_limit(None, paid()).await.is_none());
+    assert!(!kept(Ok(unreadable), true).await);
+    assert!(kept_after_limit(None, Ok(paid()), true).await.is_none());
 }
 
 #[tokio::test(start_paused = true)]
@@ -587,7 +615,7 @@ async fn test_host_calls_payments_in_flight_are_shared_by_every_host() {
     within(
         first
             .flights()
-            .handoff(attempt.clone(), None, PAYER, never, limit),
+            .handoff(attempt.clone(), None, PAYER, never, limit, false),
     )
     .await;
     // Another host in the same process sees the attempt in flight and never asks its method:
@@ -600,7 +628,7 @@ async fn test_host_calls_payments_in_flight_are_shared_by_every_host() {
     ));
     assert!(matches!(
         second.handoff_answer(id, [0; 16]),
-        Some(paykit_sdk::RailOutcome::Pending)
+        Some(Ok(paykit_sdk::RailOutcome::Pending))
     ));
 }
 
@@ -745,11 +773,12 @@ async fn rail_with_kept(attempt: AttemptId, answer: MethodOutcome) -> (Arc<Scrip
             reason: "gone".into(),
         })
     };
-    let waited = within(
-        rail.flights()
-            .handoff(attempt.to_text(), Some(WALLET), PAYER, pay, limit),
-    )
-    .await;
+    let waited =
+        within(
+            rail.flights()
+                .handoff(attempt.to_text(), Some(WALLET), PAYER, pay, limit, false),
+        )
+        .await;
     assert!(matches!(waited, Waited::StillRunning));
     let _ = answered.send(answer);
     for _ in 0..100 {
@@ -775,7 +804,8 @@ async fn rail_with_overdue(
     };
     let limit = std::time::Duration::from_secs(1);
     let flights = rail.flights();
-    let waited = within(flights.handoff(attempt.to_text(), Some(WALLET), PAYER, pay, limit)).await;
+    let waited =
+        within(flights.handoff(attempt.to_text(), Some(WALLET), PAYER, pay, limit, false)).await;
     assert!(matches!(waited, crate::flights::Waited::StillRunning));
     flights.set_in_flight(&attempt.to_text(), false);
     (host, rail, end)
@@ -807,7 +837,7 @@ async fn test_host_calls_empty_lookup_is_no_answer_until_the_pay_returns() {
 
     *host.lookup.lock().unwrap() = None;
     end.send(()).unwrap();
-    while rail.flights().running(&attempt.to_text()) {
+    while rail.flights().standing(&attempt.to_text()).running {
         tokio::task::yield_now().await;
     }
     assert_eq!(within(rail.payment(attempt)).await.unwrap(), None);
@@ -834,11 +864,11 @@ async fn test_host_calls_history_without_a_running_pay_is_no_answer() {
     let never = std::future::pending::<Result<MethodOutcome, MethodError>>();
     let limit = std::time::Duration::from_secs(1);
     let flights = rail.flights();
-    within(flights.handoff(other, Some(WALLET), [5; 32], never, limit)).await;
+    within(flights.handoff(other, Some(WALLET), [5; 32], never, limit, false)).await;
     assert_eq!(history().await.unwrap().unwrap().len(), 1);
 
     end.send(()).unwrap();
-    while rail.flights().running(&attempt.to_text()) {
+    while rail.flights().standing(&attempt.to_text()).running {
         tokio::task::yield_now().await;
     }
     *host.history.lock().unwrap() = failed();
@@ -920,14 +950,14 @@ async fn read_beside<T>(
     };
     let (id, limit) = (attempt.to_text(), std::time::Duration::from_secs(1));
     let flights = rail.flights();
-    within(flights.handoff(id.clone(), Some(WALLET), PAYER, pay, limit)).await;
+    within(flights.handoff(id.clone(), Some(WALLET), PAYER, pay, limit, false)).await;
     flights.set_in_flight(&id, false);
     let mut answer = Some(async {
         assert!(answered.send(paid_answer(&id)).is_ok());
-        while flights.running(&id) {
+        while flights.standing(&id).running {
             tokio::task::yield_now().await;
         }
-        assert!(flights.kept_paid(&id));
+        assert!(flights.standing(&id).paid);
     });
     if meanwhile == Meanwhile::IsRecorded {
         answer.take().unwrap().await;
@@ -970,6 +1000,48 @@ async fn test_host_calls_lookup_older_than_the_answer_is_no_answer() {
         }
         let pending = read(Some(MethodOutcome::Pending)).await;
         assert_eq!(pending.unwrap(), Some(paykit_sdk::RailOutcome::Pending));
+    }
+}
+
+/// The same for a first `pay` refused meanwhile: the refusal is the method's answer to the
+/// handoff, for the next step (Paykit spec 7.2).
+#[tokio::test(start_paused = true)]
+async fn test_host_calls_lookup_older_than_a_refusal_is_no_answer() {
+    let attempt = AttemptId::from_bytes([38; 16]);
+    for older in [None, Some(MethodOutcome::Failed)] {
+        let host = Arc::new(Scripted {
+            lookup: std::sync::Mutex::new(older),
+            gate: Some(Gate::closed()),
+            ..Default::default()
+        });
+        let gate = host.gate.as_ref().unwrap();
+        let rail = HostRail::new(host.clone(), declared(true), Vec::new()).with_own_flights();
+        let (refuse, refused) = tokio::sync::oneshot::channel::<()>();
+        let pay = async move {
+            let _ = refused.await;
+            Err(MethodError::NotSubmitted {
+                reason: "no route".into(),
+            })
+        };
+        let (id, limit) = (attempt.to_text(), std::time::Duration::from_secs(1));
+        let flights = rail.flights();
+        within(flights.handoff(id.clone(), Some(WALLET), PAYER, pay, limit, true)).await;
+        flights.set_in_flight(&id, false);
+        assert_eq!(rail.handoff_answer(attempt, WALLET), None);
+        let refuses = async {
+            while gate.started() == 0 {
+                tokio::task::yield_now().await;
+            }
+            refuse.send(()).unwrap();
+            while flights.standing(&id).running {
+                tokio::task::yield_now().await;
+            }
+            gate.go.add_permits(1);
+        };
+        let (read, ()) = tokio::join!(within(rail.payment(attempt)), refuses);
+        assert!(matches!(read, Err(RailError::Unavailable(_))), "{read:?}");
+        let own = rail.handoff_answer(attempt, WALLET);
+        assert!(matches!(own, Some(Err(RailError::Refused(_)))), "{own:?}");
     }
 }
 
@@ -1016,7 +1088,7 @@ async fn test_host_calls_empty_reads_are_no_answer_once_a_pay_began() {
         let never = std::future::pending::<Result<MethodOutcome, MethodError>>();
         let (id, limit) = (attempt.to_text(), std::time::Duration::from_secs(1));
         let flights = rail.flights();
-        within(flights.handoff(id, Some(WALLET), PAYER, never, limit)).await;
+        within(flights.handoff(id, Some(WALLET), PAYER, never, limit, false)).await;
         gate.go.add_permits(2);
     };
     let (lookup, history, ()) = tokio::join!(
@@ -1037,7 +1109,7 @@ async fn test_host_calls_kept_failed_answer_leaves_the_lookup_to_the_host() {
     let (host, rail) = rail_with_kept(attempt, MethodOutcome::Failed).await;
     *host.lookup.lock().unwrap() = Some(paid_answer(&attempt.to_text()));
     let own = rail.handoff_answer(attempt, WALLET);
-    assert_eq!(own, Some(paykit_sdk::RailOutcome::Failed));
+    assert_eq!(own, Some(Ok(paykit_sdk::RailOutcome::Failed)));
     assert!(matches!(
         within(rail.payment_by(attempt, WALLET)).await,
         Ok(Some(paykit_sdk::RailOutcome::Paid(_)))
@@ -1075,7 +1147,7 @@ async fn test_host_calls_kept_paid_answer_needs_no_host_lookup() {
     let attempt = AttemptId::from_bytes([12; 16]);
     let (host, rail) = rail_with_kept(attempt, paid_answer(&attempt.to_text())).await;
     let own = rail.handoff_answer(attempt, WALLET);
-    assert!(matches!(own, Some(paykit_sdk::RailOutcome::Paid(_))));
+    assert!(matches!(own, Some(Ok(paykit_sdk::RailOutcome::Paid(_)))));
     assert_eq!(host.lookups.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
@@ -1091,7 +1163,7 @@ async fn test_host_calls_kept_answer_answers_only_its_own_handoff() {
     let asked = |id: AttemptId, maker: [u8; 16]| rail.handoff_answer(id, maker);
     assert_eq!(
         asked(attempt, WALLET),
-        Some(paykit_sdk::RailOutcome::Failed)
+        Some(Ok(paykit_sdk::RailOutcome::Failed))
     );
     assert_eq!(asked(other, WALLET), None);
     assert_eq!(asked(attempt, [2; 16]), None);
@@ -1102,7 +1174,7 @@ async fn test_host_calls_kept_answer_answers_only_its_own_handoff() {
     let waited =
         within(
             rail.flights()
-                .handoff(attempt.to_text(), Some(WALLET), PAYER, again, limit),
+                .handoff(attempt.to_text(), Some(WALLET), PAYER, again, limit, false),
         )
         .await;
     assert!(matches!(
@@ -1129,7 +1201,7 @@ async fn handed_off_again(
     let limit = std::time::Duration::from_secs(1);
     let waited = within(
         rail.flights()
-            .handoff(attempt.to_text(), app, PAYER, again, limit),
+            .handoff(attempt.to_text(), app, PAYER, again, limit, false),
     )
     .await;
     for _ in 0..100 {
@@ -1175,9 +1247,9 @@ async fn test_host_calls_repeat_handoff_answers_with_a_kept_paid() {
     };
     assert!(!ran);
     assert_eq!(proof_and_time(&answer), proof_and_time(&first));
-    let kept = rail.flights().late(&attempt.to_text()).unwrap();
+    let kept = rail.flights().late(&attempt.to_text()).unwrap().unwrap();
     assert_eq!(proof_and_time(&kept), proof_and_time(&first));
-    let Some(paykit_sdk::RailOutcome::Paid(own)) = rail.handoff_answer(attempt, WALLET) else {
+    let Some(Ok(paykit_sdk::RailOutcome::Paid(own))) = rail.handoff_answer(attempt, WALLET) else {
         panic!("the kept answer is not the method's answer to the handoff");
     };
     let proof = serde_json::to_vec(&own.proof).unwrap();
@@ -1204,7 +1276,7 @@ async fn test_host_calls_attempt_never_holds_two_answers() {
     let limit = std::time::Duration::from_secs(1);
     let again = rail
         .flights()
-        .handoff(text.clone(), Some(WALLET), PAYER, pay, limit);
+        .handoff(text.clone(), Some(WALLET), PAYER, pay, limit, false);
     assert!(matches!(within(again).await, Waited::StillRunning));
     rail.flights().set_in_flight(&text, false);
     assert!(rail.flights().own_late(&text, &WALLET).is_none());
@@ -1220,7 +1292,7 @@ async fn test_host_calls_attempt_never_holds_two_answers() {
     for _ in 0..100 {
         tokio::task::yield_now().await;
     }
-    let kept = rail.flights().own_late(&text, &WALLET).unwrap();
+    let kept = rail.flights().own_late(&text, &WALLET).unwrap().unwrap();
     assert_eq!(proof_and_time(&kept), proof_and_time(&second));
 }
 
@@ -1280,7 +1352,7 @@ async fn test_host_calls_repeat_handoff_of_another_wallet_leaves_the_kept_answer
         assert!(ran);
         assert!(matches!(
             rail.handoff_answer(attempt, WALLET),
-            Some(paykit_sdk::RailOutcome::Paid(_))
+            Some(Ok(paykit_sdk::RailOutcome::Paid(_)))
         ));
     }
 }

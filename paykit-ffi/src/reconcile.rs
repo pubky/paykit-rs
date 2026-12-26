@@ -158,9 +158,12 @@ impl NativeWallet {
     /// already have paid. A paid decision also updates the payer's activity record, but for a
     /// payment made offline and not recorded yet, which is recorded with its proof, if one is
     /// found later. If no claim shows the attempt, as for a payment made offline, only this
-    /// wallet's own open handoff can be resolved, as paid or failed. An attempt of this
-    /// wallet's whose payment never started can't be resolved as paid: that is refused as
-    /// invalid input. Call it only with the user's answer (Paykit spec 7.2, 7.3, 8.4).
+    /// wallet's own open handoff can be resolved, as paid or failed. For one whose claim was
+    /// lost with its provider it is refused `not_now` until the loss's window is over: receive,
+    /// then call it again. Paid is refused `not_now` too while another app's attempt to pay the
+    /// same is open: call it again once that one ended. An attempt of this wallet's whose
+    /// payment never started can't be resolved as paid: that is refused as invalid input. Call
+    /// it only with the user's answer (Paykit spec 7.2, 7.3, 8.4).
     pub async fn resolve_confirmed_attempt(
         &self,
         attempt: Arc<DoubtfulAttempt>,
@@ -186,9 +189,12 @@ impl NativeWallet {
 
     /// Finish Paykit's reconciliation by itself (Paykit spec 7.3; Dispatch spec 12.4). It
     /// reconciles, as [`Self::reconcile`] does, and ends Paykit's part of reconcile mode with
-    /// no confirmation. Call it after each `receive`
-    /// while a restore is unfinished, and once after each load and restore: a payment record
-    /// sealed under a scope key this wallet didn't hold may open since, and is reconciled then.
+    /// no confirmation. Call it after each `receive`, always, also once it has answered `Done`:
+    /// the host keeps no state of its own about a restore. A payment record sealed under a
+    /// scope key this wallet didn't hold can open at any later `receive`, and a payment made
+    /// after the backup that only that record names is reported, and its proof sent, by the
+    /// call after it, not by the `receive` or a resume. With nothing due a call sends no
+    /// request and writes nothing: it reads a few local entries.
     ///
     /// - `Done`: Paykit's part is over; ask nothing. Payments resume once every protocol the
     ///   wallet runs has finished (a wallet that runs `swap` also calls

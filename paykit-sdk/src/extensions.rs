@@ -363,7 +363,7 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// [`Refusal::CertificateRefused`]; [`Refusal::ScopeMissing`] without `paykit_contacts` or `paykit_ext:<prefix>`;
+    /// [`Refusal::ScopeMissing`] without `paykit_contacts` or `paykit_ext:<prefix>`;
     /// [`Refusal::Usage`] for the app's own identity, or a body the Dispatch would refuse;
     /// [`Refusal::HeldForUser`] while the deny list holds `to`, and [`Refusal::NotNow`] while
     /// its copy isn't known, with nothing signed or queued; the client's errors.

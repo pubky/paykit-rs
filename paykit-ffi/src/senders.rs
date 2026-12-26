@@ -8,10 +8,10 @@
 
 use crate::{
     runtime, swap_requests,
-    wallet::{job, Job},
-    MessageDelivery, WalletError,
+    wallet::{job, Calls, Job},
+    WalletError,
 };
-use paykit_sdk::{PayeeAsk, PayeeLookUp, Paykit};
+use paykit_sdk::{PayeeAsk, PayeeLookUp, Paykit, WaitingCall};
 use pubky_dispatch_client::{app::PeerWork, transport::BoxFuture};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -25,17 +25,16 @@ use tokio::{
     time::Instant,
 };
 
-/// What a call that sent one message answers.
-pub(crate) trait Sent {
-    /// The message's ID and where it stands.
-    fn message(&mut self) -> (&str, &mut MessageDelivery);
-}
+/// A task's turn on the wallet's worker, and its count among the calls that wait.
+pub(crate) type Turn = (Job, WaitingCall);
 
 /// Starts the tasks of one wallet, and waits for them.
 #[derive(Clone)]
 pub(crate) struct Senders {
     /// The tasks' turns. The worker takes one when no call waits.
-    turns: mpsc::UnboundedSender<Job>,
+    turns: mpsc::UnboundedSender<Turn>,
+    /// Where each turn counts while it waits, so that a read ends for it.
+    calls: Calls,
     /// Set, or left by its sender, once the wallet closes: every task and every wait ends then.
     closing: watch::Receiver<bool>,
     open: Arc<Mutex<Open>>,
@@ -66,8 +65,16 @@ struct LastPass {
 struct Task {
     /// Loses its sender when the task ends, however it ends.
     ended: watch::Receiver<()>,
-    /// Whether a received message waits for its look-up.
-    looks_up: bool,
+    kind: TaskKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TaskKind {
+    Sends,
+    /// A received message waits for its look-up.
+    LooksUp,
+    /// It asks a newly added contact to send again, which nothing waits for (Paykit spec 9).
+    AsksNewContact,
 }
 
 impl Task {
@@ -97,10 +104,14 @@ impl SwapRequests {
 
 impl Senders {
     /// The senders of a wallet, and the turns its worker takes for them.
-    pub(crate) fn new(closing: watch::Receiver<bool>) -> (Self, mpsc::UnboundedReceiver<Job>) {
+    pub(crate) fn new(
+        closing: watch::Receiver<bool>,
+        calls: Calls,
+    ) -> (Self, mpsc::UnboundedReceiver<Turn>) {
         let (turns, queue) = mpsc::unbounded_channel();
         let senders = Self {
             turns,
+            calls,
             closing,
             open: Arc::default(),
         };
@@ -126,7 +137,14 @@ impl Senders {
             if self.open().starting.insert(work.clone()) {
                 let senders = self.clone();
                 // The worker runs on the runtime, so there is one.
-                let _ = self.spawn(work.looks_up(), async move { senders.ask(work).await });
+                let kind = if work.looks_up() {
+                    TaskKind::LooksUp
+                } else if app.asks_new_contact(&work) {
+                    TaskKind::AsksNewContact
+                } else {
+                    TaskKind::Sends
+                };
+                let _ = self.spawn(kind, async move { senders.ask(work, kind).await });
             }
         }
         let mut open = self.open();
@@ -139,7 +157,7 @@ impl Senders {
 
     /// Ask the servers of a contact for all that is due there. A step that fails leaves its
     /// messages queued for the next flush, and so does a panic of the host in a request.
-    async fn ask(&self, work: PeerWork) {
+    async fn ask(&self, work: PeerWork, kind: TaskKind) {
         let mut answer = None;
         loop {
             let (senders, now) = (self.clone(), work.clone());
@@ -150,7 +168,7 @@ impl Senders {
                 })
             });
             let Ok(Some(ask)) = step.await else { return };
-            let Ok(asking) = self.spawn(false, ask.ask()) else {
+            let Ok(asking) = self.spawn(kind, ask.ask()) else {
                 return;
             };
             match asking.await {
@@ -210,7 +228,7 @@ impl Senders {
             open.passes.insert(provider, last)
         };
         let senders = self.clone();
-        self.spawn(false, async move {
+        self.spawn(TaskKind::Sends, async move {
             if let Some(mut before) = before {
                 let _ = before.end.wait_for(Option::is_some).await;
             }
@@ -236,7 +254,7 @@ impl Senders {
             let Some(tried) = tried else {
                 return now.end();
             };
-            self.wait_for(tried).await;
+            self.wait_for(tried).await?;
             pass = Some(now);
         }
     }
@@ -258,27 +276,29 @@ impl Senders {
         tried
     }
 
-    /// Wait for `tried` ([`Self::tried`]), or until the wallet closes.
-    pub(crate) async fn wait_for(&self, tried: oneshot::Receiver<()>) {
+    /// Wait for `tried` ([`Self::tried`]), or fail with `Closed` once the wallet closes.
+    pub(crate) async fn wait_for(&self, tried: oneshot::Receiver<()>) -> Result<(), WalletError> {
         let mut closing = self.closing.clone();
         tokio::select! {
-            _ = tried => {}
-            _ = closing.wait_for(|closing| *closing) => {}
+            biased;
+            _ = closing.wait_for(|closing| *closing) => Err(WalletError::Closed),
+            _ = tried => Ok(()),
         }
     }
 
-    /// Wait until the tasks there are now have ended. Of those that start meanwhile, only the
-    /// look-ups that received messages wait for count: each that ends makes room for the next.
-    /// It waits for no further ones once `budget` is over.
+    /// Wait until the tasks there are now have ended, but for those that ask a newly added
+    /// contact. Of those that start meanwhile, only the look-ups that received messages wait for
+    /// count: each that ends makes room for the next. It waits for no further ones once `budget`
+    /// is over.
     pub(crate) async fn finish_all(&self, budget: Duration) {
         let began = Instant::now();
-        let mut tasks = self.running(|_| true);
+        let mut tasks = self.running(|kind| kind != TaskKind::AsksNewContact);
         while !tasks.is_empty() {
             for mut ended in tasks {
                 while ended.changed().await.is_ok() {}
             }
             let over = began.elapsed() >= budget;
-            tasks = self.running(|task| task.looks_up && !over);
+            tasks = self.running(|kind| kind == TaskKind::LooksUp && !over);
         }
     }
 
@@ -288,12 +308,12 @@ impl Senders {
         self.running(|_| true)
     }
 
-    fn running(&self, which: impl Fn(&Task) -> bool) -> Vec<watch::Receiver<()>> {
+    fn running(&self, which: impl Fn(TaskKind) -> bool) -> Vec<watch::Receiver<()>> {
         let open = self.open();
         let tasks = open
             .tasks
             .iter()
-            .filter(|task| task.is_running() && which(task));
+            .filter(|task| task.is_running() && which(task.kind));
         tasks.map(|task| task.ended.clone()).collect()
     }
 
@@ -308,14 +328,16 @@ impl Senders {
         F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
     {
         let (turn, answered) = job(self.clone(), call, false);
-        self.turns.send(turn).map_err(|_| WalletError::Closed)?;
+        self.turns
+            .send((turn, self.calls.add()))
+            .map_err(|_| WalletError::Closed)?;
         answered.await.map_err(|_| WalletError::Closed)?
     }
 
     /// Run `work` in a [`Task`] until the wallet closes.
     fn spawn<F>(
         &self,
-        looks_up: bool,
+        kind: TaskKind,
         work: F,
     ) -> Result<JoinHandle<Option<F::Output>>, WalletError>
     where
@@ -326,7 +348,7 @@ impl Senders {
         {
             let mut open = self.open();
             open.tasks.retain(Task::is_running);
-            open.tasks.push(Task { ended, looks_up });
+            open.tasks.push(Task { ended, kind });
         }
         self.run(async move {
             let _end = end;
@@ -348,5 +370,23 @@ impl Senders {
                 done = work => Some(done),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_senders_wait_for_a_try_fails_once_the_wallet_closes() {
+        let closing = watch::Sender::new(false);
+        let (senders, _turns) = Senders::new(closing.subscribe(), Calls::default());
+        let (told, tried) = oneshot::channel();
+        told.send(()).unwrap();
+        assert!(senders.wait_for(tried).await.is_ok());
+        let tried = senders.tried(["message".to_owned()].into());
+        closing.send_replace(true);
+        let ended = senders.wait_for(tried).await;
+        assert!(matches!(ended, Err(WalletError::Closed)), "{ended:?}");
     }
 }

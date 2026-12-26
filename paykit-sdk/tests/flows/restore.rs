@@ -1352,7 +1352,7 @@ async fn backup_with_a_payment(w: &World) -> (serde_json::Value, [u8; 16]) {
 pub(crate) fn layer_of(backup: &serde_json::Value) -> Vec<(Vec<u8>, serde_json::Value)> {
     let data = backup["layers"][0]["data"].as_str().unwrap();
     let bytes = pubky_dispatch_core::enc::unb64(data).unwrap();
-    pubky_dispatch_client::app::decode_local_state(&bytes)
+    paykit_sdk::read_backup_layer(&bytes)
         .unwrap()
         .into_iter()
         .map(|(k, v)| (k, serde_json::from_slice(&v).unwrap()))
@@ -1370,7 +1370,7 @@ pub(crate) fn with_layer(
         .collect();
     let mut out = backup.clone();
     out["layers"][0]["data"] = serde_json::Value::String(pubky_dispatch_core::enc::b64(
-        &pubky_dispatch_client::app::encode_local_state(&state),
+        &paykit_sdk::write_backup_layer(&state),
     ));
     out
 }
@@ -1712,6 +1712,29 @@ async fn clear_method_failure(wallet: &mut Paykit, attempt: &paykit_lib::Attempt
         .unwrap();
 }
 
+/// Put the journal entry of `attempt` in `wallet` back as `backup` holds it.
+async fn put_entry_back(
+    wallet: &mut Paykit,
+    backup: &PaykitBackup,
+    attempt: &paykit_lib::AttemptId,
+) {
+    let entry_key = format!("j/{}", attempt.to_text()).into_bytes();
+    let backup = serde_json::from_slice(&backup.to_bytes().unwrap()).unwrap();
+    let (key, entry) = layer_of(&backup)
+        .into_iter()
+        .find(|(key, _)| *key == entry_key)
+        .unwrap();
+    let value = serde_json::to_vec(&entry).unwrap();
+    wallet
+        .app_mut()
+        .protocol_commit(
+            "paykit",
+            &[pubky_dispatch_client::app::LocalWrite::Put { key, value }],
+        )
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn test_restore_in_place_allows_failed_entry_beside_installation_only_retry() {
     let w = World::new();
@@ -1758,6 +1781,7 @@ async fn test_restore_in_place_rejects_duplicate_unresolved_from_installation_on
     let (mut wallet, backup, first, retry) =
         stale_open_backup_with_installation_only_retry(&w, Arc::clone(&storage)).await;
     clear_method_failure(&mut wallet, &first).await;
+    put_entry_back(&mut wallet, &backup, &first).await;
     let before = wallet.app().protocol_scan("paykit", b"").await.unwrap();
     let app_id = wallet.app_id();
     drop(wallet);
@@ -2066,21 +2090,20 @@ async fn test_restore_in_place_merges_proof_into_installation_only_open_beside_s
     assert_eq!(w.rail.pay_calls(&retry), 1);
 }
 
-async fn refuse_terminal_entry_beside_retry(
-    w: &World,
-    storage: Arc<dyn pubky_dispatch_client::store::StateStore>,
-    terminal: paykit_sdk::Stage,
-) -> (paykit_lib::AttemptId, paykit_lib::AttemptId) {
-    use pubky_dispatch_client::store::{Fault, FaultStore, StateStore};
-
+/// A restore in place of a backup that shows attempt A open at `shown`, over an installation
+/// where A is `ended` with nothing that says how, and retry B runs. Both are kept, marked
+/// restored, and neither is handed off again. Returns A's stage as restored.
+async fn ended_entry_beside_retry(ended: &str, shown: &str) -> serde_json::Value {
+    let w = World::new();
+    let storage = store();
     let (mut wallet, backup, first, retry) =
-        stale_open_backup_with_installation_only_retry(w, Arc::clone(&storage)).await;
+        stale_open_backup_with_installation_only_retry(&w, Arc::clone(&storage)).await;
     clear_method_failure(&mut wallet, &first).await;
     let facts = entry_of_facts(&wallet, &first).await;
     assert!(facts["d"]["proof"].is_null(), "{facts}");
     let mut entry = entry_of(&wallet, &first).await.unwrap();
     assert!(entry["d"]["rail_proof"].is_null(), "{entry}");
-    entry["d"]["stage"] = serde_json::to_value(terminal).unwrap();
+    entry["d"]["stage"] = serde_json::json!(ended);
     entry["d"]["failed_by_method"] = serde_json::json!(false);
     wallet
         .app_mut()
@@ -2093,69 +2116,311 @@ async fn refuse_terminal_entry_beside_retry(
         )
         .await
         .unwrap();
-    let before = wallet.app().protocol_scan("paykit", b"").await.unwrap();
-    let app_id = wallet.app_id();
     drop(wallet);
 
     let backup = serde_json::from_slice(&backup.to_bytes().unwrap()).unwrap();
-    let backup = with_journal_member(&backup, "stage", serde_json::json!("attempted"));
+    let backup = with_journal_member(&backup, "stage", serde_json::json!(shown));
     let backup = PaykitBackup::from_bytes(&serde_json::to_vec(&backup).unwrap()).unwrap();
-    let observed = Arc::new(FaultStore::new(Arc::clone(&storage), Fault::None));
-    let error = match Paykit::restore(
-        w.env(&w.alice, Arc::clone(&observed) as Arc<dyn StateStore>),
-        PaykitConfig::default(),
-        &backup,
-        Arc::clone(&w.rail) as Arc<dyn Rail>,
-        w.timer(),
-    )
-    .await
-    {
-        Ok(_) => panic!("an ambiguous terminal entry displaced the backup's open attempt"),
-        Err(error) => error,
-    };
-    assert!(
-        matches!(
-            &error,
-            paykit_sdk::PaykitError::Client(pubky_dispatch_client::app::AppError::InvalidData(why))
-                if why.contains("two payments in progress")
-        ),
-        "{error:?}"
+    let mut app = restored_over(&w, &backup, storage).await.unwrap();
+    let restored = entry_of(&app, &first).await.unwrap();
+    let running = entry_of(&app, &retry).await.unwrap();
+    assert_eq!(restored["d"]["restored"], true);
+    assert_eq!(running["d"]["restored"], true);
+    assert_eq!(running["d"]["stage"], "paying");
+    crate::common::finish_listing(&mut app).await;
+    app.reconcile().await.unwrap();
+    app.finish_restore().await.unwrap();
+    app.resume_payments().await.unwrap();
+    assert_eq!(w.rail.pay_calls(&first), 1);
+    assert_eq!(w.rail.pay_calls(&retry), 1);
+    assert_eq!(w.rail.all_pay_calls().len(), 2);
+    restored["d"]["stage"].clone()
+}
+
+#[tokio::test]
+async fn test_restore_in_place_keeps_an_end_that_isnt_sure_in_doubt_beside_its_retry() {
+    // The installation's copy is finished, with neither the method's word, nor the user's, nor
+    // a mark that no payment was started. The backup's open copy stays, in doubt.
+    for shown in ["attempted", "paying"] {
+        assert_eq!(ended_entry_beside_retry("finished", shown).await, shown);
+    }
+}
+
+#[tokio::test]
+async fn test_restore_in_place_keeps_an_abandoned_entry_unless_the_backup_shows_its_handoff() {
+    // An abandoned attempt never reached the method. A backup from before its handoff agrees;
+    // one that shows it handed off doesn't, so the payment stays in doubt.
+    assert_eq!(
+        ended_entry_beside_retry("abandoned", "attempted").await,
+        "abandoned"
     );
-    assert_eq!(observed.commits(), 0);
-    let reopened = Paykit::load(
+    assert_eq!(
+        ended_entry_beside_retry("abandoned", "paying").await,
+        "paying"
+    );
+}
+
+/// How an attempt ends in the installation, after a backup that shows it open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EndedHere {
+    /// Its wait before the handoff was given up.
+    Unfunded,
+    /// The method refused the call.
+    CallRefused,
+    /// The Dispatch refused the batch that opened it.
+    BatchRefused,
+    /// The user said it failed.
+    UserFailed,
+    /// The user couldn't tell.
+    UserUnknown,
+    /// Another own app wrote it `failed` on the claim.
+    OnTheClaim,
+}
+
+impl EndedHere {
+    const ALL: [Self; 6] = [
+        Self::Unfunded,
+        Self::CallRefused,
+        Self::BatchRefused,
+        Self::UserFailed,
+        Self::UserUnknown,
+        Self::OnTheClaim,
+    ];
+
+    /// Whether the end says for sure what became of the attempt.
+    fn sure(self) -> bool {
+        self != Self::OnTheClaim
+    }
+}
+
+/// Alice's wallet on `storage` with bob's request, a backup that shows its first attempt
+/// open, and that attempt ended since as `end` says.
+async fn ended_after_the_backup(
+    w: &World,
+    storage: Arc<dyn StateStore>,
+    end: EndedHere,
+) -> (Paykit, RequestRef, PaykitBackup, paykit_lib::AttemptId) {
+    use paykit_sdk::Resolution;
+    let mut wallet = w.wallet_on("wallet", storage).await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let options = PayOptions::default();
+    match end {
+        EndedHere::Unfunded | EndedHere::CallRefused => {
+            let staged = |_staged| async { paykit_sdk::CommitOutcome::Pending };
+            let waiting = wallet.pay_request_staged(&request, options, staged).await;
+            assert!(matches!(waiting.outcome, Ok(PayOutcome::Pending { .. })));
+        }
+        EndedHere::BatchRefused => {
+            w.alice.dispatch().fail_next(Fault::Unreachable {
+                path: "/ops".into(),
+                after: 0,
+            });
+            let kept = wallet.pay_request(&request, options).await.outcome;
+            assert!(kept.unwrap_err().kept_batch().is_some());
+        }
+        EndedHere::UserFailed | EndedHere::UserUnknown | EndedHere::OnTheClaim => {
+            w.rail.next(Behaviour::Hang);
+            let open = wallet.pay_request(&request, options).await.outcome;
+            assert!(matches!(open, Ok(PayOutcome::Pending { .. })));
+        }
+    }
+    let payment = wallet.payments().await.unwrap().remove(0);
+    let (attempt, obligation) = (payment.attempt_id, payment.obligation);
+    let backup = wallet.backup().await.unwrap();
+    match end {
+        EndedHere::Unfunded => {
+            let reason = "funding failed".to_owned();
+            wallet.fail_staged_attempt(attempt, reason).await.unwrap();
+        }
+        EndedHere::CallRefused => {
+            w.rail.next(Behaviour::Refuse);
+            let refused = wallet.fund_staged_attempt(attempt).await;
+            assert!(
+                matches!(refused, Ok(PayOutcome::Failed { .. })),
+                "{refused:?}"
+            );
+        }
+        EndedHere::BatchRefused => {
+            w.alice.dispatch().fail_next(Fault::Error {
+                path: "/ops".into(),
+                code: pubky_dispatch_core::http::ErrorCode::PermissionMissing,
+                current: serde_json::Value::Null,
+            });
+            wallet.flush().await.unwrap();
+            wallet.resume_payments().await.unwrap();
+        }
+        EndedHere::UserFailed | EndedHere::UserUnknown => {
+            let word = if end == EndedHere::UserFailed {
+                Resolution::Failed
+            } else {
+                crate::finish_reconcile::orphan_attempts(w);
+                wallet.receive(None).await.unwrap();
+                Resolution::Unknown
+            };
+            wallet
+                .resolve_attempt(&obligation, attempt, word, UserConfirmed::new())
+                .await
+                .unwrap();
+        }
+        EndedHere::OnTheClaim => {
+            // The method has no history to ask, so the claim ends the attempt here.
+            w.rail.set_declaration(
+                paykit_sdk::RailDeclaration::new(
+                    paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+                    paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+                )
+                .with_idempotent(true),
+            );
+            let claim = wallet.app_mut().read_claim(&obligation).await;
+            let step = claim.unwrap().unwrap().view.step;
+            let failed =
+                pubky_dispatch_client::app::ClaimOp::failed(obligation, step, attempt.to_bytes());
+            wallet
+                .app_mut()
+                .write_claim(
+                    failed,
+                    Vec::new(),
+                    pubky_dispatch_client::app::ObligationDeadline::NotKnown,
+                )
+                .await
+                .unwrap();
+            wallet.resume_payments().await.unwrap();
+        }
+    }
+    let ended = wallet.payments().await.unwrap().remove(0).stage;
+    let expected = if end == EndedHere::BatchRefused {
+        paykit_sdk::Stage::Abandoned
+    } else {
+        paykit_sdk::Stage::Finished
+    };
+    assert_eq!(ended, expected, "{end:?}");
+    (wallet, request, backup, attempt)
+}
+
+/// A payment of `request` the method keeps running, over the doubt the user is shown, if any.
+async fn pay_and_hang(
+    w: &World,
+    wallet: &mut Paykit,
+    request: &RequestRef,
+) -> paykit_lib::AttemptId {
+    w.rail.next(Behaviour::Hang);
+    let mut paid = wallet
+        .pay_request(request, PayOptions::default())
+        .await
+        .outcome;
+    if paid.is_err() {
+        let options =
+            PayOptions::default().with_may_be_paid_confirmed(crate::provider_loss::doubt_of(&paid));
+        paid = wallet.pay_request(request, options).await.outcome;
+    }
+    crate::finish_reconcile::pending(paid)
+}
+
+/// Whether `attempt` is over in `payments`.
+fn is_over(payments: &[paykit_sdk::PaymentView], attempt: paykit_lib::AttemptId) -> bool {
+    let payment = payments.iter().find(|p| p.attempt_id == attempt).unwrap();
+    matches!(
+        payment.stage,
+        paykit_sdk::Stage::Finished | paykit_sdk::Stage::Abandoned
+    )
+}
+
+/// `backup` restored over the installation in `storage`.
+pub(crate) async fn restored_over(
+    w: &World,
+    backup: &PaykitBackup,
+    storage: Arc<dyn StateStore>,
+) -> paykit_sdk::Result<Paykit> {
+    Paykit::restore(
         w.env(&w.alice, storage),
         PaykitConfig::default(),
-        app_id,
+        backup,
         Arc::clone(&w.rail) as Arc<dyn Rail>,
         w.timer(),
     )
     .await
-    .unwrap();
-    assert_eq!(
-        reopened.app().protocol_scan("paykit", b"").await.unwrap(),
-        before
-    );
-    (first, retry)
 }
 
 #[tokio::test]
-async fn test_restore_in_place_refuses_finished_entry_beside_open_backup_and_retry() {
-    let w = World::new();
-    let (first, retry) =
-        refuse_terminal_entry_beside_retry(&w, store(), paykit_sdk::Stage::Finished).await;
-    assert_eq!(w.rail.pay_calls(&first), 1);
-    assert_eq!(w.rail.pay_calls(&retry), 1);
-    assert_eq!(w.rail.all_pay_calls().len(), 2);
+async fn test_restore_in_place_over_an_ended_attempt_beside_its_retry() {
+    // The backup shows an attempt open. It ended here since, and a second one of the same
+    // request is running. The attempt is over, so it is no second payment in progress: the
+    // backup is restored, the second attempt is kept, and neither is handed off again
+    // (Paykit spec 7.2).
+    for end in EndedHere::ALL {
+        let w = World::new();
+        let storage = store();
+        let (mut wallet, request, backup, first) =
+            ended_after_the_backup(&w, Arc::clone(&storage), end).await;
+        let retry = pay_and_hang(&w, &mut wallet, &request).await;
+        drop(wallet);
+        let calls = w.rail.all_pay_calls().len();
+        let mut app = restored_over(&w, &backup, storage)
+            .await
+            .unwrap_or_else(|error| panic!("{end:?}: {error:?}"));
+        // An end only the claim shows is in doubt until the claim is read again.
+        let restored = app.payments().await.unwrap();
+        assert_eq!(is_over(&restored, first), end.sure(), "{end:?}");
+        crate::common::finish_listing(&mut app).await;
+        app.reconcile().await.unwrap();
+        app.finish_restore().await.unwrap();
+        let payments = app.payments().await.unwrap();
+        assert!(is_over(&payments, first), "{end:?}: {payments:?}");
+        assert!(!is_over(&payments, retry), "{end:?}: {payments:?}");
+        assert_eq!(w.rail.all_pay_calls().len(), calls, "{end:?}");
+        if end == EndedHere::OnTheClaim {
+            continue; // Its method has no history to tell that the second one completed.
+        }
+        // The second one completes, and is the only payment.
+        w.rail.settle(&retry, true);
+        app.resume_payments().await.unwrap();
+        assert_eq!(
+            app.request(&request).await.unwrap().status,
+            RequestStatus::Paid,
+            "{end:?}"
+        );
+        assert_eq!(w.rail.all_pay_calls().len(), calls, "{end:?}");
+    }
 }
 
 #[tokio::test]
-async fn test_restore_in_place_refuses_abandoned_entry_beside_open_backup_and_retry() {
-    let w = World::new();
-    let (first, retry) =
-        refuse_terminal_entry_beside_retry(&w, store(), paykit_sdk::Stage::Abandoned).await;
-    assert_eq!(w.rail.pay_calls(&first), 1);
-    assert_eq!(w.rail.pay_calls(&retry), 1);
-    assert_eq!(w.rail.all_pay_calls().len(), 2);
+async fn test_restore_in_place_brings_no_settled_doubt_back() {
+    // As above with no second attempt: the end known here stands over the backup's open
+    // copy, so the user isn't asked again about an attempt already settled.
+    for end in EndedHere::ALL.into_iter().filter(|end| end.sure()) {
+        let w = World::new();
+        let storage = store();
+        let (wallet, request, backup, attempt) =
+            ended_after_the_backup(&w, Arc::clone(&storage), end).await;
+        let before = entry_of(&wallet, &attempt).await.unwrap();
+        drop(wallet);
+        let mut app = restored_over(&w, &backup, storage).await.unwrap();
+        let after = entry_of(&app, &attempt).await.unwrap();
+        for member in [
+            "stage",
+            "user_resolved",
+            "failed_before_call",
+            "ended_unfunded",
+        ] {
+            assert_eq!(
+                after["d"][member], before["d"][member],
+                "{end:?} {member}: {after}"
+            );
+        }
+        assert_eq!(after["d"]["restored"], true, "{end:?}");
+        crate::common::finish_listing(&mut app).await;
+        app.reconcile().await.unwrap();
+        app.finish_restore().await.unwrap();
+        w.rail.next(Behaviour::Hang);
+        let options = crate::common::over_hold(&app, &request).await;
+        let next = app.pay_request(&request, options).await.outcome;
+        if next.is_err() {
+            let doubt = crate::provider_loss::doubt_of(&next);
+            assert!(doubt.restored.is_empty(), "{end:?}: {doubt:?}");
+        }
+    }
 }
 
 async fn restore_newer_open_backup_over_terminal(
@@ -2360,14 +2625,7 @@ async fn test_restore_certificate_paykit_refuses_writes_nothing() {
     let target = store();
     let fault = Arc::new(FaultStore::new(Arc::clone(&target), Fault::None));
     let error = refused_restore(&w, refused, Arc::clone(&fault) as Arc<dyn StateStore>).await;
-    assert!(
-        matches!(
-            &error,
-            paykit_sdk::PaykitError::Client(pubky_dispatch_client::app::AppError::InvalidData(why))
-                if why.contains("the backup's certificate")
-        ),
-        "{error:?}"
-    );
+    assert!(crate::certificate::is_cert_refused(&error), "{error:?}");
     // Refused before the restore's commit: nothing is written.
     assert_eq!(fault.commits(), 0);
     nothing_restored(&w, target, app_id).await;
@@ -4938,6 +5196,76 @@ async fn test_restore_fresh_store_keeps_an_issued_receipt_without_assuming_deliv
 }
 
 #[tokio::test]
+async fn test_restore_in_place_tells_of_a_receipt_whose_answer_was_lost() {
+    // The shop credits a payment after its backup, and the answer to the batch with the
+    // receipt is lost. The backup restored in place knows of no receipt, and the kept batch
+    // goes with the installation: the host is told once that the receipt may have been
+    // delivered, as where the backup holds the batch, and nothing sends it by itself
+    // (Paykit spec 7.2).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let storage = store();
+    let mut shop = w
+        .join_with(
+            &w.bob,
+            "shop",
+            AppScopes::new().request().build().unwrap(),
+            PaykitConfig::default(),
+            Arc::clone(&storage),
+        )
+        .await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    shop.receive(None).await.unwrap();
+    let record = shop.payee_activity().await.unwrap()[0].record;
+    let backup = shop.backup().await.unwrap();
+    w.bob
+        .dispatch()
+        .fail_next(pubky_dispatch_client::testing::Fault::LoseAnswer {
+            path: "/ops".into(),
+        });
+    let kept = shop
+        .confirm_payment(&record)
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    let queued = shop.app().queued_messages("paykit").await.unwrap();
+    let receipt = queued.iter().find(|m| m.kept_batch == Some(kept)).unwrap();
+    drop(shop);
+    let mut shop = Paykit::restore(
+        w.env(&w.bob, storage),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        shop.receive(None).await.unwrap();
+        shop.flush().await.unwrap();
+    }
+    let notices = shop.notices().await.unwrap();
+    let told: Vec<_> = notices
+        .iter()
+        .filter(|notice| notice.msg_id.as_deref() == Some(receipt.msg_id.as_str()))
+        .collect();
+    let [notice] = told.as_slice() else {
+        panic!("expected one notice about the receipt: {notices:?}");
+    };
+    assert_eq!(notice.kind, paykit_sdk::NoticeKind::PossiblyDelivered);
+    assert_eq!(notice.message_hash, Some(receipt.hash));
+    wallet.receive(None).await.unwrap();
+    assert!(wallet.request(&request).await.unwrap().receipt.is_none());
+}
+
+#[tokio::test]
 async fn test_an_unanswered_receipt_keeps_its_batch_id_when_saving_the_application_fails() {
     use pubky_dispatch_client::store::{Fault, FaultStore};
 
@@ -6941,10 +7269,10 @@ async fn test_restore_in_place_takes_no_claim_failure_the_receipt_cleared() {
 
 #[tokio::test]
 async fn test_restore_in_place_gives_no_claim_failure_to_a_copy_without_the_proof() {
-    // The installation's entry holds the claim's failure, but what the method said holds no
-    // proof, and the backup's copy is still open. Restored in place, that copy takes no
-    // claim failure: it waits for no receipt of a payment it doesn't know made (Paykit spec
-    // 7.2).
+    // The installation's entry holds the claim's failure, which another own app's user wrote,
+    // but what the method said holds no proof, and the backup's copy is still open. Restored
+    // in place, that copy takes no claim failure: it waits for no receipt of a payment it
+    // doesn't know made (Paykit spec 7.2).
     let w = World::new();
     let storage = store();
     let (mut wallet, _shop, attempt_id, open, _with_proof) =
@@ -6964,15 +7292,16 @@ async fn test_restore_in_place_gives_no_claim_failure_to_a_copy_without_the_proo
     d["paid_at_ms"] = serde_json::Value::Null;
     d["proof_msg_id"] = serde_json::Value::Null;
     d["failed_on_claim"] = serde_json::json!(false);
+    let mut entry = entry_of(&wallet, &attempt_id).await.unwrap();
+    entry["d"]["user_resolved"] = serde_json::Value::Null;
+    let put = |key, value: &serde_json::Value| pubky_dispatch_client::app::LocalWrite::Put {
+        key,
+        value: serde_json::to_vec(value).unwrap(),
+    };
+    let entry_key = format!("j/{}", attempt_id.to_text()).into_bytes();
     wallet
         .app_mut()
-        .protocol_commit(
-            "paykit",
-            &[pubky_dispatch_client::app::LocalWrite::Put {
-                key: facts_key,
-                value: serde_json::to_vec(&facts).unwrap(),
-            }],
-        )
+        .protocol_commit("paykit", &[put(facts_key, &facts), put(entry_key, &entry)])
         .await
         .unwrap();
     let obligation = wallet.payments().await.unwrap()[0].obligation;
@@ -7004,4 +7333,69 @@ async fn entry_of_facts(wallet: &Paykit, attempt_id: &paykit_lib::AttemptId) -> 
             .expect("the facts the record names"),
     )
     .unwrap()
+}
+
+#[tokio::test]
+async fn test_restore_refuses_a_layer_over_the_stores_sizes_as_a_store_failure() {
+    // A small backup whose Paykit layer unpacks to more than one commit takes: refused as
+    // the store refuses a restore of that size, before anything is written.
+    let w = World::new();
+    let (mut backup, app_id) = backup_with_a_payment(&w).await;
+    let cap = pubky_dispatch_client::store::MAX_BATCH_BYTES;
+    let row = (b"zz/".to_vec(), vec![b'0'; usize::try_from(cap).unwrap()]);
+    let layer = paykit_sdk::write_backup_layer(&[row]);
+    assert!(layer.len() < 100_000, "{}", layer.len());
+    backup["layers"][0]["data"] = pubky_dispatch_core::enc::b64(&layer).into();
+    let target = store();
+    let error = refused_restore(&w, backup, Arc::clone(&target)).await;
+    assert!(
+        matches!(
+            &error,
+            paykit_sdk::PaykitError::Client(pubky_dispatch_client::app::AppError::Store(
+                pubky_dispatch_client::error::StoreError::TooLarge { .. }
+            ))
+        ),
+        "{error:?}"
+    );
+    nothing_restored(&w, target, app_id).await;
+}
+
+#[tokio::test]
+async fn test_backup_layer_holds_none_of_the_apps_keys() {
+    // Paykit's layer is compressed, and its size tells about everything in it
+    // (`src/backup_layer.rs`): none of the client's secret members may be in it.
+    let w = World::new();
+    let (backup, _) = backup_with_a_payment(&w).await;
+    let layer = layer_of(&backup)
+        .into_iter()
+        .map(|(key, value)| format!("{} {value}", String::from_utf8_lossy(&key)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    // Something every payment holds, so an unread layer doesn't pass.
+    assert!(layer.contains("j/"), "no journal entry in the layer");
+    let mut checked = 0;
+    for member in [
+        "keys",
+        "receive_keys",
+        "scope_keys",
+        "naming",
+        "naming_part",
+    ] {
+        assert!(!backup[member].is_null(), "the client renamed `{member}`");
+        for secret in long_strings(&backup[member]) {
+            checked += 1;
+            assert!(!layer.contains(&secret), "a value of `{member}`");
+        }
+    }
+    assert!(checked >= 5, "{checked} values checked");
+}
+
+/// Every string in `value` long enough for a key.
+fn long_strings(value: &serde_json::Value) -> Vec<String> {
+    match value {
+        serde_json::Value::String(text) if text.len() >= 40 => vec![text.clone()],
+        serde_json::Value::Array(items) => items.iter().flat_map(long_strings).collect(),
+        serde_json::Value::Object(members) => members.values().flat_map(long_strings).collect(),
+        _ => Vec::new(),
+    }
 }

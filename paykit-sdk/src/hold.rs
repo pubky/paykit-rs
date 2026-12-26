@@ -12,10 +12,11 @@
 //! the backup's position was passed; ahead or unknown leaves it as below
 //! ([`Paykit::take_restore_verdict`]). Every write carries the restored cursor move, which
 //! would leave the verdict unknown, so while it isn't known a call that writes or reconciles
-//! makes the first read itself first ([`Paykit::first_read_before_writing`]). The holds the
-//! backup held itself, of an earlier restore or a `missed` item, cover entries before its
-//! position and are carried whatever the verdict, with the user's confirmations of them
-//! (`hb/`), which never release this restore's own hold. A `missed` item (Dispatch spec 8.2)
+//! makes the first read itself first ([`Paykit::first_read_before_writing`]). The holds from
+//! before the restore, of an earlier restore or a `missed` item, are carried whatever the
+//! verdict: the backup's, with the user's confirmations of them (`hb/`), which never release
+//! this restore's own hold, and those of an installation a restore in place replaces
+//! (`hold/restored.rs`). A `missed` item (Dispatch spec 8.2)
 //! shows the service deleted entries before the app read them, a payee's cancellation
 //! possibly among them: the protocol's `missed` step sets the same hold (`mh`) and drops
 //! every confirmation of an earlier one, in the commit that passes the item.
@@ -45,6 +46,10 @@
 //! (`marks.rs`): none goes while it isn't known, and none for a clean restore. A host that
 //! ends reconcile mode before any verdict is known gets none from the client any more, so
 //! the restore counts as not clean then ([`Paykit::finish_reconcile`]).
+
+mod restored;
+
+pub(crate) use restored::RestoredHolds;
 
 use paykit_lib::collections::Collection;
 use paykit_lib::records::ActivityRecord;
@@ -169,18 +174,17 @@ pub(crate) struct RestoreHold {
     /// The counterparties asked already while a record of the copy was sealed, in
     /// increasing order ([`Paykit::queue_restore_asks`]).
     pub(crate) asked: Vec<[u8; 32]>,
-    /// Whether the backup held a restore's hold in force itself, of an earlier restore
-    /// that isn't clean, or one of a backup before it: that hold, which covers entries
-    /// before this backup's position, goes on up to its own bound, whatever this restore's
-    /// verdict, and a confirmation the backup holds (`hb/`) releases it.
+    /// Whether the backup, or the installation a restore in place replaces, held a restore's
+    /// hold in force itself, of an earlier restore that isn't clean, or one that restore
+    /// carried: that hold goes on up to its own bound, whatever this restore's verdict, and a
+    /// confirmation carried from the backup (`hb/`) releases it.
     pub(crate) earlier: bool,
-    /// The bound of that earlier hold ([`Reach`]), as the backup held it, or as set since:
-    /// `None` while it holds every open request.
+    /// The bound of that earlier hold ([`Reach`]), the later of two, as carried or as set
+    /// since: `None` while it holds every open request.
     #[serde(deserialize_with = "Option::deserialize")]
     pub(crate) earlier_bound_ms: Option<u64>,
-    /// Whether that earlier restore's re-sends were still to be asked for in the backup:
-    /// they are asked for, from the earlier of the two times, whatever this restore's
-    /// verdict.
+    /// Whether an earlier restore's re-sends were still to be asked for: they are asked for,
+    /// from the earliest of the restores' times, whatever this restore's verdict.
     pub(crate) earlier_asks: bool,
     /// The client's verdict on this restore, as Paykit took it
     /// ([`Paykit::take_restore_verdict`]).
@@ -196,7 +200,7 @@ pub(crate) struct RestoreHold {
     /// The first read of the lists after this restore, even if it preceded the verdict.
     #[serde(deserialize_with = "Option::deserialize")]
     pub(crate) widening_read: Option<WideningRead>,
-    /// A widening a previous restore owed when the backup was taken.
+    /// A widening a previous restore still owed.
     #[serde(deserialize_with = "Option::deserialize")]
     pub(crate) earlier_widening: Option<OwedWidening>,
     /// The earliest start among previous restores still waiting for their first list read.
@@ -231,6 +235,14 @@ impl OwedWidening {
             },
         }
     }
+
+    /// The one of the two owed, or one that covers both.
+    fn covering_both(one: Option<Self>, other: Option<Self>) -> Option<Self> {
+        match (one, other) {
+            (Some(one), Some(other)) => Some(one.covering(other)),
+            (one, other) => one.or(other),
+        }
+    }
 }
 
 /// The client's verdict on a restore, as Paykit took it (Dispatch spec 12.4, "The held
@@ -249,37 +261,60 @@ pub(crate) enum RestoreVerdict {
 
 impl RestoreHold {
     /// The hold of a restore whose backup's cursor had passed entries accepted up to
-    /// `cursor_time_ms`, over `before`, the hold the backup held, if any.
-    pub(crate) fn of(cursor_time_ms: u64, before: Option<&RestoreHold>) -> Self {
+    /// `cursor_time_ms`, over the holds of `before`: the backup's, and the one of the
+    /// installation a restore in place replaces.
+    pub(crate) fn of<'a>(
+        cursor_time_ms: u64,
+        before: impl IntoIterator<Item = &'a RestoreHold>,
+    ) -> Self {
         let own = resend_from(cursor_time_ms);
-        let earlier_asks = before.is_some_and(RestoreHold::asks_owed);
-        let earlier = before.and_then(RestoreHold::reach);
-        Self {
-            resend_from_ms: match before {
-                Some(before) if earlier_asks => own.min(before.resend_from_ms),
-                _ => own,
-            },
+        let mut hold = Self {
+            resend_from_ms: own,
             asks_queued: false,
             asked: Vec::new(),
-            earlier: earlier.is_some(),
-            earlier_bound_ms: earlier.and_then(Reach::bound_ms),
-            earlier_asks,
+            earlier: false,
+            earlier_bound_ms: None,
+            earlier_asks: false,
             verdict: RestoreVerdict::Open,
             bound_ms: None,
             widening_from_ms: Some(own),
             widening_read: None,
-            earlier_widening: before.and_then(RestoreHold::owed_before),
-            earlier_unread_from_ms: before.and_then(|hold| {
-                let own = hold
-                    .widening_from_ms
-                    .filter(|_| hold.in_force() && hold.widening_read.is_none());
-                own.into_iter().chain(hold.earlier_unread_from_ms).min()
-            }),
+            earlier_widening: None,
+            earlier_unread_from_ms: None,
+        };
+        for before in before {
+            hold.carry(before);
         }
+        hold
+    }
+
+    /// Carry `before`, a hold from before this restore, beside any carried already: up to the
+    /// later bound, owing what either still owes.
+    fn carry(&mut self, before: &RestoreHold) {
+        if before.asks_owed() {
+            self.earlier_asks = true;
+            self.resend_from_ms = self.resend_from_ms.min(before.resend_from_ms);
+        }
+        let earlier = Reach::covering_both(self.earlier_reach(), before.reach());
+        self.earlier = earlier.is_some();
+        self.earlier_bound_ms = earlier.and_then(Reach::bound_ms);
+        self.earlier_widening =
+            OwedWidening::covering_both(self.earlier_widening.take(), before.owed_before());
+        let unread = before
+            .widening_from_ms
+            .filter(|_| before.in_force() && before.widening_read.is_none());
+        self.earlier_unread_from_ms = [
+            self.earlier_unread_from_ms,
+            unread,
+            before.earlier_unread_from_ms,
+        ]
+        .into_iter()
+        .flatten()
+        .min();
     }
 
     /// Whether re-sends are still to be asked for: this restore's while its hold is in
-    /// force, or an earlier one's the backup owed. What a backup of this state carries over
+    /// force, or an earlier one's. What a restore carries over from this state
     /// ([`RestoreHold::earlier_asks`]).
     pub(crate) fn asks_owed(&self) -> bool {
         !self.asks_queued && (self.in_force() || self.earlier_asks)
@@ -306,13 +341,13 @@ impl RestoreHold {
         self.in_force().then(|| Reach::of(self.bound_ms))
     }
 
-    /// How far the earlier hold the backup held reaches, if it held one.
+    /// How far the earlier hold carried reaches, if there is one.
     fn earlier_reach(&self) -> Option<Reach> {
         self.earlier.then(|| Reach::of(self.earlier_bound_ms))
     }
 
-    /// How far the holds reach together, this restore's own and an earlier one the backup
-    /// held: what a backup of this state carries over ([`RestoreHold::earlier`]).
+    /// How far the holds reach together, this restore's own and an earlier one: what a
+    /// restore carries over from this state ([`RestoreHold::earlier`]).
     fn reach(&self) -> Option<Reach> {
         Reach::covering_both(self.own_reach(), self.earlier_reach())
     }
@@ -355,10 +390,7 @@ impl RestoreHold {
             .zip(self.widening_read.clone())
             .filter(|_| self.in_force())
             .map(|(from_ms, read)| OwedWidening { from_ms, read });
-        match (own, self.earlier_widening.clone()) {
-            (Some(own), Some(earlier)) => Some(own.covering(earlier)),
-            (own, earlier) => own.or(earlier),
-        }
+        OwedWidening::covering_both(own, self.earlier_widening.clone())
     }
 
     /// Earlier re-sends and an earlier bound belong to a carried hold, and a restore's own
@@ -525,9 +557,9 @@ pub(crate) enum KeysAwaited {
 /// A side of the shared records, by the collections it reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RecordSide {
-    /// `payer_activity`, `payment_lists` and `block_floor`.
+    /// `payer_activity`, `payment_lists`, `block_floor` and `payer_history`.
     Payer,
-    /// `payee_activity`, every label's.
+    /// `payee_activity` and `payee_history`, every label's, and `settlements`.
     Payee,
     /// Pending proposals, accepted Allowances and their spending ledgers (Paykit spec 8.1, "Records not listed yet";
     /// Paykit spec 8.3).
@@ -547,9 +579,11 @@ impl RecordSide {
         let proposals = crate::activity::family(Collection::AllowanceProposals);
         let allowances = crate::activity::family(Collection::Allowances);
         let ledgers = crate::activity::family(Collection::AllowanceLedgers);
+        let payer_history = crate::activity::family(Collection::PayerHistory);
+        let payee_history = crate::activity::family(Collection::PayeeHistory);
         match self {
-            Self::Payer => vec![payer, lists, floor],
-            Self::Payee => vec![payee, settlements],
+            Self::Payer => vec![payer, lists, floor, payer_history],
+            Self::Payee => vec![payee, settlements, payee_history],
             Self::Allowances => vec![proposals, allowances, ledgers],
             Self::All => vec![
                 payer,
@@ -560,6 +594,8 @@ impl RecordSide {
                 allowances,
                 ledgers,
                 settlements,
+                payer_history,
+                payee_history,
             ],
         }
     }
@@ -711,20 +747,19 @@ impl Paykit {
         Ok(self.listing().await?.unlisted(self.app.cert()))
     }
 
-    /// [`side_unlisted`] for `side`, from what the store holds. Under a certificate Paykit
-    /// refuses too: with none kept as listed under, as after a join, the copy may be empty,
-    /// and a call that only reads is refused rather than answer from it.
+    /// [`side_unlisted`] for `side`, from what the store holds. With no certificate kept as
+    /// listed under, as after a join, the copy may be empty, and a call that only reads is
+    /// refused rather than answer from it.
     pub(crate) async fn side_unlisted(&self, side: RecordSide) -> Result<bool> {
         Ok(self.listing().await?.side_unlisted(side, self.app.cert()))
     }
 
     /// The certificate the records were last listed under, when the one held now leaves
-    /// them unlisted ([`side_unlisted`]). With none kept, as after a join or a restore, a
-    /// certificate that passes now leaves every side unlisted: its records are listed once.
+    /// them unlisted ([`side_unlisted`]). With none kept, as after a join or a restore, every
+    /// side is unlisted: its records are listed once.
     async fn unlisted_since(&self) -> Result<Option<Option<AppCert>>> {
         match self.listed_cert().await? {
-            None if self.certificate_refused().is_none() => Ok(Some(None)),
-            None => Ok(None),
+            None => Ok(Some(None)),
             Some(listed) => {
                 Ok(
                     side_unlisted(RecordSide::All, false, Some(&listed), self.app.cert())
@@ -823,7 +858,7 @@ impl Paykit {
         Ok(self
             .local_get::<bool>(&key::execution_approval(record, hold.as_ref()))
             .await?
-            .is_some())
+            .unwrap_or_default())
     }
 
     /// Whether the request record at `record_key`, `record`, is held after a restore or a
@@ -1405,10 +1440,14 @@ impl Paykit {
         let Some(PayerPass::Sealed(before)) = self.payer_pass().await? else {
             return Ok(false);
         };
-        let sealed = self.sealed_payer_records().await?;
-        Ok(before
-            .iter()
-            .any(|record| sealed.binary_search(record).is_err()))
+        // Those records alone: a host asks after each receive, for as long as a key is missing.
+        for record in &before {
+            let held = self.app.shared_record(record).await?;
+            if !held.is_some_and(|held| awaits_key(&held.content)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The keys of the payer's activity records that wait for a scope key ([`awaits_key`]), in
@@ -2310,7 +2349,7 @@ pub(crate) fn value_awaits_key() -> crate::error::PaykitError {
 /// counts it ([`crate::pay::dispatch_unavailable`]), or a `429` asking for a later try, one
 /// with a code the client doesn't know included (Dispatch wire 7.6): a record's absence then
 /// decides nothing.
-fn unanswered(error: &PaykitError) -> bool {
+pub(crate) fn unanswered(error: &PaykitError) -> bool {
     let PaykitError::Client(client) = error else {
         return false;
     };
@@ -2614,6 +2653,53 @@ mod tests {
         assert_eq!(carried(NotClean, Some(7), true, None), (true, None));
         assert_eq!(carried(NotClean, None, true, Some(5)), (true, None));
         assert_eq!(carried(Open, None, true, Some(5)), (true, None));
+    }
+
+    #[test]
+    fn test_restore_hold_of_covers_the_holds_of_both_sides() {
+        use RestoreVerdict::{Clean, NotClean};
+        let held = |bound_ms, resend_from_ms, asks_queued| RestoreHold {
+            verdict: NotClean,
+            bound_ms,
+            resend_from_ms,
+            asks_queued,
+            ..hold_with_read(NotClean, Some(resend_from_ms), 9_000)
+        };
+        let both = |one: &RestoreHold, other: &RestoreHold| {
+            let hold = RestoreHold::of(1_000_000, [one, other]);
+            let turned = RestoreHold::of(1_000_000, [other, one]);
+            assert_eq!(
+                serde_json::to_value(&hold).unwrap(),
+                serde_json::to_value(turned).unwrap()
+            );
+            assert!(hold.in_order());
+            hold
+        };
+        // The later bound, and the re-sends of the side that still owes them.
+        let hold = both(&held(Some(7), 5_000, true), &held(Some(9), 6_000, false));
+        assert_eq!((hold.earlier, hold.earlier_bound_ms), (true, Some(9)));
+        assert_eq!((hold.earlier_asks, hold.resend_from_ms), (true, 6_000));
+        assert_eq!(hold.earlier_widening.unwrap().from_ms, 5_000);
+        // None while one side has none, and the earlier start of two still asked from.
+        let hold = both(&held(None, 5_000, false), &held(Some(9), 6_000, false));
+        assert_eq!((hold.earlier, hold.earlier_bound_ms), (true, None));
+        assert_eq!((hold.earlier_asks, hold.resend_from_ms), (true, 5_000));
+        // A side that holds nothing adds nothing.
+        let clean = RestoreHold {
+            verdict: Clean,
+            ..held(None, 5_000, false)
+        };
+        let hold = both(&clean, &held(Some(9), 6_000, true));
+        assert_eq!((hold.earlier, hold.earlier_bound_ms), (true, Some(9)));
+        assert!(!hold.earlier_asks);
+        // Two reads of the lists still owed: from the earlier start.
+        let unread = |from_ms| RestoreHold {
+            widening_from_ms: Some(from_ms),
+            widening_read: None,
+            ..held(Some(9), 6_000, true)
+        };
+        let hold = both(&unread(4_000), &unread(3_000));
+        assert_eq!(hold.earlier_unread_from_ms, Some(3_000));
     }
 
     fn extra<T: serde::de::DeserializeOwned + Serialize>(value: T) {

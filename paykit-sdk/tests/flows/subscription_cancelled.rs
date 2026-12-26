@@ -228,6 +228,15 @@ impl Subscribed {
         });
     }
 
+    /// The next batch to alice's Dispatch meets a full limit.
+    fn limit_is_full(&self) {
+        self.w.alice.dispatch().fail_next(Fault::Error {
+            path: "/ops".into(),
+            code: ErrorCode::QuotaExceeded,
+            current: serde_json::json!({ "limit": "storage" }),
+        });
+    }
+
     /// The phone writes the request record again, its value the same, so a batch kept before
     /// is refused and nothing the record holds refuses a payment.
     async fn phone_writes(&mut self) {
@@ -1510,6 +1519,38 @@ async fn test_subscription_cancellation_stops_trying_after_three_conflicts() {
 }
 
 #[tokio::test]
+async fn test_subscription_cancellation_refused_for_a_full_limit_goes_once_there_is_room() {
+    // Refused in its own call, or once a batch kept without an answer goes again: nothing is
+    // paid while the limit is full, and the cancellation is recorded by itself after.
+    for kept_first in [false, true] {
+        let mut s = subscribed().await;
+        if kept_first {
+            s.cancels_with_no_answer().await;
+            s.limit_is_full();
+            s.limit_is_full();
+        } else {
+            s.limit_is_full();
+            let reason = Some(REASON.to_owned());
+            let error = s.wallet.cancel_request(&s.request, reason).await;
+            let error = error.unwrap_err();
+            assert_eq!(error.code(), Some(ErrorCode::QuotaExceeded), "{error:?}");
+            assert_eq!(error.kept_batch(), None);
+        }
+        assert_eq!(unanswered(&s.wallet).await.len(), 1);
+        s.refuses_every_payment().await;
+        if kept_first {
+            s.wallet.receive(None).await.unwrap();
+            assert_eq!(unanswered(&s.wallet).await.len(), 1);
+            s.refuses_every_payment().await;
+        }
+        s.wallet.receive(None).await.unwrap();
+        s.is_cancelled(&s.wallet).await;
+        s.refuses_every_payment().await;
+        s.shop_is_told(false).await;
+    }
+}
+
+#[tokio::test]
 async fn test_subscription_cancellation_refused_for_good_leaves_nothing() {
     // The store refuses to keep the batch, or the Dispatch refuses it for good.
     for held in [false, true] {
@@ -1853,8 +1894,8 @@ async fn floor_batch(app: &Paykit) -> Option<[u8; 16]> {
 async fn test_subscription_cancelled_beside_a_block_floor_raise_without_an_answer() {
     // Another own app unblocked carol, and the call's read of the lists raises the block floor
     // (Paykit wire 5.6, Raising), whose batch gets no answer. The host isn't told of that
-    // batch: the cancellation is recorded, its message held while the deny list isn't known,
-    // or the call's own error comes back when nothing gets an answer.
+    // batch: the cancellation is saved behind it, and its own batch is the one named. Both go
+    // with the next read, or the one after when that gets no answer either.
     for answered in [true, false] {
         let mut s = subscribed().await;
         s.wallet.block(&s.w.carol_id()).await.unwrap();
@@ -1869,25 +1910,16 @@ async fn test_subscription_cancelled_beside_a_block_floor_raise_without_an_answe
             });
         }
         let reason = Some(REASON.to_owned());
-        let cancelled = s.wallet.cancel_request(&s.request, reason).await;
-        if answered {
-            cancelled.unwrap();
-        } else {
-            let error = cancelled.unwrap_err();
-            assert!(floor_batch(&s.wallet).await.is_some(), "{error:?}");
-            assert_eq!(error.kept_batch(), batch_of(&s.wallet).await, "{error:?}");
-            assert_eq!(error.kept_batch(), None, "{error:?}");
-            assert!(unanswered(&s.wallet).await.is_empty());
-            assert_eq!(
-                status(&s.wallet, &s.request).await,
-                RequestStatus::Subscribed
-            );
-            let reason = Some(REASON.to_owned());
-            s.wallet.cancel_request(&s.request, reason).await.unwrap();
-        }
+        let error = s.wallet.cancel_request(&s.request, reason).await;
+        let error = error.unwrap_err();
+        let (floor, own) = (floor_batch(&s.wallet).await, batch_of(&s.wallet).await);
+        assert!(floor.is_some() && floor != own, "{error:?}");
+        assert_eq!(error.kept_batch(), own, "{error:?}");
+        assert!(own.is_some(), "{error:?}");
+        s.refuses_every_payment().await;
+        s.wallet.receive(None).await.unwrap();
+        s.wallet.receive(None).await.unwrap();
         s.is_cancelled(&s.wallet).await;
-        s.wallet.receive(None).await.unwrap();
-        s.wallet.receive(None).await.unwrap();
         s.shop_is_told(false).await;
     }
 }
