@@ -22,6 +22,8 @@ use std::{collections::HashSet, error::Error, sync::Arc};
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 const ORIGIN: &str = "https://first.example";
+/// An address where no Dispatch answers, such as one that is gone.
+const GONE: &str = "https://gone.example";
 const REFERENCE: [u8; 16] = [1; 16];
 
 /// A wallet that approves its own enrollment, and the Dispatch it enrolls at.
@@ -76,10 +78,15 @@ impl Wallet {
     }
 
     async fn approve(&self) -> Result<SelfEnrollmentApproval, WalletError> {
+        self.approve_at(ORIGIN).await
+    }
+
+    /// The approval where the host names `origin` for a first set-up.
+    async fn approve_at(&self, origin: &str) -> Result<SelfEnrollmentApproval, WalletError> {
         self.host
             .approve_own_enrollment(
                 self.secret.into(),
-                ORIGIN.into(),
+                origin.into(),
                 self.request.clone(),
                 "wallet.example".into(),
                 [8; 32].into(),
@@ -91,7 +98,12 @@ impl Wallet {
 
     /// The approval joins the wallet: the first enrollment is whole.
     async fn joins(&self) -> TestResult {
-        let approved = self.approve().await?;
+        self.joins_at(ORIGIN).await
+    }
+
+    /// [`Wallet::joins`] where the host names `origin`.
+    async fn joins_at(&self, origin: &str) -> TestResult {
+        let approved = self.approve_at(origin).await?;
         self.enrollment
             .accept_approval(REFERENCE.into(), approved.identity, approved.claim)
             .await?;
@@ -254,8 +266,94 @@ fn test_first_setup_overtaken_goes_on_after_a_take_over() {
     run(Backend::Scripted, overtaken_taken_over);
 }
 
+/// A wallet of the identity that `world` holds at `ORIGIN`, whose first set-up stopped at `GONE`.
+async fn stopped_at_a_gone_dispatch(world: &World) -> TestResult<Wallet> {
+    let mut wallet = Wallet::new(world).await?;
+    wallet.host.transport = world.transport();
+    for _ in 0..2 {
+        assert_eq!(failure(wallet.approve_at(GONE).await)?, "transport");
+    }
+    Ok(wallet)
+}
+
+/// The address was wrong, or its Dispatch is gone: the call with another one goes on there. Once
+/// the identity is set up, its own Dispatch counts and not the address.
+async fn at_another_address(world: &World) -> TestResult {
+    world
+        .add_dispatch(ORIGIN, &[&world.identity("wallet")?])
+        .await?;
+    let wallet = stopped_at_a_gone_dispatch(world).await?;
+    wallet.joins().await?;
+    let again = wallet.approve_at(GONE).await?;
+    assert_eq!(again.claim, wallet.approve().await?.claim);
+    assert_eq!(world.enrollments_sent(), 1);
+    Ok(())
+}
+
+#[test]
+fn test_first_setup_goes_on_at_another_address() {
+    run(Backend::Scripted, at_another_address);
+    run(Backend::Service, at_another_address);
+}
+
+/// The address stays wrong, and another installation set the identity up at `ORIGIN` meanwhile.
+/// The next call says so, and the user signs here with the calls for any other device, whichever
+/// address the host names.
+async fn set_up_at_another_dispatch(world: &World, tap: Tap) -> TestResult {
+    let id = world.identity("wallet")?;
+    world.add_dispatch(ORIGIN, &[&id]).await?;
+    let late = stopped_at_a_gone_dispatch(world).await?;
+    let mut first = Wallet::new(world).await?;
+    first.host.transport = world.transport();
+    first.joins().await?;
+
+    for origin in [GONE, ORIGIN, GONE] {
+        assert!(matches!(
+            late.approve_at(origin).await,
+            Err(WalletError::SignerRestoreRequired)
+        ));
+        assert!(matches!(
+            late.host
+                .restore_own_signer(late.secret.into(), [7; 16].into())
+                .await,
+            Err(WalletError::NotSigner)
+        ));
+    }
+    let secret = late.secret.into();
+    match tap {
+        Tap::TakeOver => late.host.take_over_signing(secret).await?,
+        Tap::StartAgain => {
+            late.host
+                .start_account_again(secret, None, GONE.into(), None)
+                .await?
+        }
+    };
+    late.joins_at(GONE).await?;
+    assert_eq!(late.host.apps(late.secret.into()).await?.len(), 2);
+    Ok(())
+}
+
+/// The user's tap to sign here.
+#[derive(Clone, Copy)]
+enum Tap {
+    TakeOver,
+    StartAgain,
+}
+
+#[test]
+fn test_first_setup_goes_on_where_the_identity_was_set_up() {
+    for tap in [Tap::TakeOver, Tap::StartAgain] {
+        run(Backend::Scripted, async move |world: &World| {
+            set_up_at_another_dispatch(world, tap).await
+        });
+        run(Backend::Service, async move |world: &World| {
+            set_up_at_another_dispatch(world, tap).await
+        });
+    }
+}
+
 /// Neither refusal ends by calling again: a pending set-up the service's new store doesn't
-/// allow is answered as another origin is, and a Homeserver copy that doesn't read as a stop.
+/// allow is answered as a conflict, and a Homeserver copy that doesn't read as a stop.
 #[test]
 fn test_first_setup_names_a_refusal_that_lasts() {
     let answer = |refusal: Refusal| map_signer_error(refusal.into());

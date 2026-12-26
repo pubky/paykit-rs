@@ -742,6 +742,9 @@ fn dispatch_client_category(e: &pubky_dispatch_client::error::ClientError) -> (C
 /// "Response signature"). The request went out and may have taken effect.
 const SENT_UNVERIFIED: (Category, &str) = (Category::OutcomeUnknown, "bad_service_signature");
 
+/// No answer came to a request that may have gone out.
+pub(crate) const NO_ANSWER: (Category, &str) = (Category::OutcomeUnknown, "transport_no_answer");
+
 /// The action and stable code of a failure of the host's transport: one that sent nothing
 /// keeps its cause's code, and one once the request may have gone out is `OutcomeUnknown`.
 fn transport_category(
@@ -762,7 +765,7 @@ fn transport_category(
         T::InvalidRequest(_) => (NotSent, "transport_invalid_request"),
         // The call took longer than its timeout, or failed otherwise, once the request may
         // have gone out.
-        T::Timeout | T::Other(_) => (OutcomeUnknown, "transport_no_answer"),
+        T::Timeout | T::Other(_) => NO_ANSWER,
         // The request went out and its answer was larger than the transport takes.
         T::TooLarge(_) => (OutcomeUnknown, "transport_answer_too_large"),
         T::UnreadableSignedHeader { .. } => SENT_UNVERIFIED,
