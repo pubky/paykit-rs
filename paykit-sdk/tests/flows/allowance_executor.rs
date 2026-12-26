@@ -14,6 +14,7 @@ mod refusals;
 mod resume;
 mod shown;
 mod sightings;
+mod unanswered_reads;
 
 pub(crate) use receive_read::settles;
 
@@ -6693,6 +6694,16 @@ async fn accepted_not_granted_with(
     store: std::sync::Arc<dyn pubky_dispatch_client::store::StateStore>,
     scopes: paykit_sdk::RequestedScopes,
 ) -> (World, paykit_sdk::Paykit, paykit_sdk::Paykit, [u8; 32]) {
+    Box::pin(accepted_proposal_of(store, scopes, AllowanceRole::Allower)).await
+}
+
+/// As [`accepted_not_granted_with`], the Allowance proposed by its `proposer`: the payer, or
+/// the shop as its allowee, whose proposal the payer then accepts with automatic execution.
+async fn accepted_proposal_of(
+    store: std::sync::Arc<dyn pubky_dispatch_client::store::StateStore>,
+    scopes: paykit_sdk::RequestedScopes,
+    proposer: AllowanceRole,
+) -> (World, paykit_sdk::Paykit, paykit_sdk::Paykit, [u8; 32]) {
     let world = World::new();
     let mut payer =
         Box::pin(world.join_with(&world.alice, "wallet", scopes, Default::default(), store)).await;
@@ -6704,15 +6715,31 @@ async fn accepted_not_granted_with(
     .await;
     payer.app_mut().invite(&shop.identity()).await.unwrap();
     shop.app_mut().invite(&payer.identity()).await.unwrap();
-    Box::pin(payer.propose_executable_allowance(shop.identity(), terms(), UserConfirmed::new()))
+    if proposer == AllowanceRole::Allowee {
+        Box::pin(shop.propose_allowance(payer.identity(), proposer, terms()))
+            .await
+            .unwrap();
+        Box::pin(payer.receive(None)).await.unwrap();
+        let offer = payer.allowances().await.unwrap().entries.pop().unwrap();
+        Box::pin(payer.accept_executable_allowance(&offer.record, UserConfirmed::new()))
+            .await
+            .unwrap();
+        Box::pin(shop.receive(None)).await.unwrap();
+    } else {
+        Box::pin(payer.propose_executable_allowance(
+            shop.identity(),
+            terms(),
+            UserConfirmed::new(),
+        ))
         .await
         .unwrap();
-    Box::pin(shop.receive(None)).await.unwrap();
-    let offer = shop.allowances().await.unwrap().entries.pop().unwrap();
-    Box::pin(shop.accept_allowance(&offer.record))
-        .await
-        .unwrap();
-    Box::pin(payer.receive(None)).await.unwrap();
+        Box::pin(shop.receive(None)).await.unwrap();
+        let offer = shop.allowances().await.unwrap().entries.pop().unwrap();
+        Box::pin(shop.accept_allowance(&offer.record))
+            .await
+            .unwrap();
+        Box::pin(payer.receive(None)).await.unwrap();
+    }
     let key = payer
         .allowances()
         .await

@@ -2119,6 +2119,8 @@ impl Paykit {
 
     /// Condition a first grant on the exact original deletion, or a fresh observation
     /// that the service has forgotten it. The caller separately holds its complete proof.
+    /// `None` where the record shows anything else. A read that says nothing of it now is an
+    /// error, to be made again later ([`crate::requests::unread`]).
     pub(crate) async fn pending_condition_for_executor(
         &mut self,
         peer: &[u8; 32],
@@ -2138,14 +2140,17 @@ impl Paykit {
         {
             return Ok(None);
         }
-        let read = self.app.read_record_fresh(&target).await?;
         // Read with no copy held after an orderly change, the deletion is shown by this
         // app's own retained write (`OwnWrite`).
-        let own_deletion = matches!(&read, RecordRead::Fresh(r)
-            if replies::qualified_as(r, &target, &key, deletion_write)
-                && r.content == pubky_dispatch_client::app::RecordContent::Deleted);
-        if !own_deletion && !matches!(delivery::current(&target, &key, &read, true), Some(None)) {
-            return Ok(None);
+        let gone = |read: &RecordRead| {
+            matches!(read, RecordRead::Fresh(r)
+                if replies::qualified_as(r, &target, &key, deletion_write)
+                    && r.content == pubky_dispatch_client::app::RecordContent::Deleted)
+                || matches!(delivery::current(&target, &key, read, true), Some(None))
+        };
+        let read = self.app.read_record_fresh(&target).await?;
+        if !gone(&read) {
+            return crate::requests::unread_record(&read).map_or(Ok(None), Err);
         }
         match read {
             RecordRead::Kept {
@@ -2161,14 +2166,22 @@ impl Paykit {
                 ))
             }
             RecordRead::Fresh(_) => {
-                let applied = self.app.read_record_application(&target).await?;
-                Ok(applied
-                    .is_some_and(|current| {
-                        current.application == deletion
-                            && replies::qualified_as(&current.record, &target, &key, deletion_write)
-                            && current.record.content
-                                == pubky_dispatch_client::app::RecordContent::Deleted
-                    })
+                let applied = self.app.read_record_application(&target).await;
+                let Some(current) = applied.map_err(crate::pay::failed_read)? else {
+                    // The answer doesn't say why it no longer shows the deletion; this read
+                    // does. Where the record is still gone, that answer said nothing of it.
+                    let again = self.app.read_record_fresh(&target).await?;
+                    let unread = if gone(&again) {
+                        Some(crate::requests::says_nothing_now(&KeptReason::Inconclusive))
+                    } else {
+                        crate::requests::unread_record(&again)
+                    };
+                    return unread.map_or(Ok(None), Err);
+                };
+                Ok((current.application == deletion
+                    && replies::qualified_as(&current.record, &target, &key, deletion_write)
+                    && current.record.content
+                        == pubky_dispatch_client::app::RecordContent::Deleted)
                     .then_some(Condition::RecordCurrent {
                         key,
                         revision: deletion,

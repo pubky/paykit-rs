@@ -5569,6 +5569,16 @@ pub(crate) fn unread(reason: &KeptReason) -> Option<PaykitError> {
     }
 }
 
+/// [`unread`] for the whole of `read`: `None` also where it shows the record now.
+pub(crate) fn unread_record(read: &RecordRead) -> Option<PaykitError> {
+    match read {
+        RecordRead::Fresh(_) => None,
+        RecordRead::Kept { reason, .. } => unread(reason),
+        // A read a later client names.
+        _ => Some(says_nothing_now(&KeptReason::Inconclusive)),
+    }
+}
+
 /// The refusal of a request record that doesn't read as the request it should hold.
 pub(crate) fn unreadable_request() -> PaykitError {
     PaykitError::Conflict(
