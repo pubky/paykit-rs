@@ -411,9 +411,10 @@ impl Paykit {
         self.app
             .queue_signed_with(crate::protocol::BACKUP_NAME, signed, &tx.into_writes())
             .await?;
-        if self.send_message(&id).await.is_ok() {
-            self.settle_reply_asks(&mark.sender, held).await?;
+        if let Err(error) = self.send_message(&id).await {
+            crate::pay::unless_stop(error)?;
         }
+        self.settle_reply_asks(&mark.sender, held).await?;
         Ok(1)
     }
 

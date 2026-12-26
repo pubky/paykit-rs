@@ -7,6 +7,233 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+## [0.2.0-rc10] - 2026-12-26
+
+Tenth published build of Paykit v0.2, for integration work. It is not the launch build.
+
+### Money rules
+
+- An old Payment Request whose record has moved from the Dispatch to the user's
+  Homeserver isn't paid a second time by itself. A request that reaches the
+  user's Dispatch 30 days after its date or later is paid by hand only
+  (`manual_only`), as are the Billing Periods of a subscription requested so.
+  Before a payment by hand the wallet looks the record up: what the files show
+  paid or stopped is refused, and what was never moved is paid without a
+  warning. Where it can't tell, the payment is `MayBePaid` with
+  `PaymentDoubt::may_be_moved` (`PriorPaymentDoubt.mayBeMoved`), and goes only
+  once the user confirms that doubt. A Private Payment List older than 30 days
+  whose record another own app deleted isn't paid from until a newer one comes.
+  No app of this build moves a record (Paykit spec 6.1).
+- A Billing Period that its subscription's record notes as paid is never paid
+  again. Where the app holds nothing else of it, `PeriodView::record_unread`
+  (`recordUnread`) says that its receipt and details can't be read now.
+  `paykit-lib` reads and writes the note: `ActivityRecord::paid_periods`,
+  `PaidPeriods`, `PaidRange` and `MAX_PAID_RANGES`. No app of this build writes
+  it yet (Paykit spec 6.1).
+- The user can settle a payment whose outcome stayed unknown, also one made
+  offline or by a wallet that is gone: `resolve_attempt` takes `Done` or
+  `Failed` for any open payment of the wallet that no claim shows, a Billing
+  Period's `Done` needs no proof, and a claim that shows a payment resolved ends
+  it at the next resume. `Done` on a payment that never started is refused with
+  `Refusal::Usage` (Paykit spec 7.2, 7.3).
+- A Payment Request or Billing Period without a deadline, whose claim may have
+  been deleted by its age and that no proof shows paid, may already be paid:
+  `PaymentDoubt::claim_deleted_by_age` (`claimDeletedByAge`). It is never paid
+  automatically, and by hand only over that doubt (Paykit spec 7.2).
+- A payment that waits before its handoff ends failed, with nothing paid, once
+  the payee has withdrawn the Private Payment List it pays.
+  `contact_destination_preview` leaves out a destination the payment would
+  refuse for an asset name too long for its proof (Paykit spec 7.2, 8.4).
+- A payment without a request from a Private Payment List, and a payment that
+  waits before its handoff, first judge a waiting message of the payee. They go
+  by the newer list or the withdrawal, and a cancellation ends the attempt
+  before anything is paid (Paykit spec 8.1).
+- A payment reads only the earlier payments of its own request, and a resume
+  only those that aren't settled, so neither slows down as payments grow. A
+  local payment entry that doesn't read stops the payments of its own request,
+  a resume and the lists, no longer every payment (Paykit spec 7.1, 7.2).
+- In the Kotlin and Swift bindings a payment method that takes long no longer
+  holds up the wallet's other calls, `shutdown` and `leaveDispatch` included.
+  The paying call still waits up to 30 seconds and answers the recorded
+  outcome. Breaking for Rust: `Rail::handoff_answer` returns
+  `Option<Result<RailOutcome, RailError>>`. New: `Paykit::payment_outcome`
+  (Paykit spec 7.2).
+- The bindings can do what the host guide describes: `confirmPossiblyCancelled`
+  lets a payment already started go on after a `held_after_restore` hold,
+  `PaymentOptions.earlyPaymentConfirmed` pays a Billing Period before it starts,
+  and `receipts` reads every receipt the identity holds.
+- A payment is no longer made twice when the app's `payment` answers null, or
+  its `allowance_history` lacks a payment, while the `pay` of that payment
+  hasn't returned or hasn't been recorded yet.
+- A call of the wallet goes between two messages of a long read. `receive` then
+  ends early with `more`, and the next one goes on. No automatic payment,
+  acceptance under an Allowance or repeat goes out until a read since the wallet
+  was opened has reached the end of the feed: a cancellation may lie there
+  unread. The answer is `read_again`. Payments the user starts go on. Rust hosts
+  read with `Paykit::receive_until_called` (Paykit spec 7.2, 8.1).
+- An app judges its own certificate the same on every path. Nothing is paid
+  under an expired certificate or one the signer closed, also while the user's
+  Dispatch doesn't answer and whatever the device clock says. A renewed
+  certificate that Paykit's rules refuse is never taken: the app goes on under
+  the one it holds. `Paykit::block`, `unblock` and the calls that change contacts
+  need the `paykit_manage_contacts` scope. Breaking: `Refusal::CertificateRefused`,
+  `Paykit::certificate_refused`, `ReceiveSummary::certificate_refused`,
+  `RefusalKind.certificateRefused` and the receive report's
+  `certificateRefused` are removed. New: `Paykit::manage_contacts` (Paykit spec
+  3.2, 7.2).
+- A Payment Request with conversion rates is paid under an Allowance at an
+  endpoint of the Allowance's own asset that no rate prices. Where a rate prices
+  every endpoint, the refusal is `UnsupportedEndpoint`, no longer
+  `NotAutomatic` (Paykit spec 7.2, 8.3).
+- A user's end of an Allowance holds until it is recorded, also when its write
+  is refused later or gets no answer for 30 days. Nothing is paid under it
+  meanwhile, and the app records it by itself. `AllowanceView::end_not_recorded`
+  (`endNotRecorded`) says so (Paykit spec 8.3).
+- A rejection or cancellation refused because a limit of the Dispatch is full
+  stays in force: nothing is paid automatically, and the app records and sends
+  it once there is room. A credit refused so can be made again with
+  `confirm_payment` (Paykit spec 8.1, 8.2; wire 5.7).
+- An acceptance or rejection of an Allowance proposal that can't be sent any
+  more no longer blocks the proposal for 30 days: the user answers anew. A
+  proposal the user rejected or withdrew, whose acceptance still counts, pays
+  nothing by itself until the user confirms it. A contradicting second answer is
+  no longer lost, and the Allowance shows as conflicted (Paykit spec 8.3,
+  8.3.1).
+- One Allowance's trouble, after a restore, a provider change or a lost answer,
+  no longer stops every `receive`, every new proposal or that Allowance's
+  automatic payments (Paykit spec 8.3).
+- `has_unjudged_message_from` also answers `true` while a Payment Request of the
+  contact is stored that the app still means to record. A host holds back only
+  that contact's new Allowance.
+- Answering or withdrawing an Allowance proposal while the Dispatch gives no
+  answer fails with `dispatch_unavailable` (`RetryLater`), no longer
+  `held_unresolved`.
+- When a Payment Request or Billing Period is paid twice, both proofs reach the
+  payee, and its receipt for either is taken. The payee is told once, by
+  `NoticeKind::DuplicatePaymentProof`
+  (`WalletNoticeKind.duplicatePaymentProof`). Nothing more is credited (Paykit
+  spec 6, 7.2).
+- `confirm_payment` returns the receipt that already stands on the record, also
+  on a second till whose payment method can't tell of the payment. A credit
+  confirmed by hand also goes through over a settlement bucket the app can't
+  use (Paykit spec 8.1).
+- A payee's cancellation of a subscription that the payer never got is sent
+  again when the payer's next acceptance or proof arrives, such as after a
+  block. One Billing Period can still be paid before that (Paykit spec 8.1).
+- A swap payment opened again with the same quote keeps one attempt and answers
+  `payment_in_progress`. `swap_commit` refuses a quote that has ended, and the
+  attempt of a recorded swap can always be ended, whatever its quote (swap spec
+  Sections 5 and 7.1).
+
+### Sending and contacts
+
+- In the bindings `sendRequest`, `proposeAllowance`,
+  `proposeExecutableAllowance`, `sendPeriodDetails`, `acceptSubscription` and
+  `acceptSubscriptionUnderAllowance` return once the message is saved: their
+  `delivery` is `Queued` or `Kept`. New: `messageDeliveryAfterTry` waits for the
+  first try, if one is due.
+- What the user sends while their own Dispatch doesn't answer is saved and goes
+  by itself, once and in order: requests, acceptances, rejections,
+  cancellations, Allowance proposals and ends. A new request needs no fresh deny
+  list: only its message waits for one. Rust hosts send what was saved with
+  `Paykit::send_kept` while `Paykit::kept_to_send` is true (Paykit spec 8.1).
+- A request to a contact whose unblock was saved while the user's Dispatch
+  didn't answer goes at once after the unblock. If the Dispatch refused the
+  unblock, the request is refused. Until the deny list was read again, the
+  contact counts as blocked (Paykit spec 8.1).
+- While the user's own Dispatch doesn't answer, `receive` no longer holds up the
+  wallet's other calls for up to 40 seconds.
+- `keepPeer` (`Paykit::keep_peer`) sends a newly added contact one message in
+  the background, so that the contact's app tries again what was refused (Paykit
+  spec 9).
+- Messages dropped before the app could handle them are asked for again, also
+  after an earlier ask that may not have arrived: at most once in 24 hours for
+  each contact. The host is no longer told how a `resend_request` went. A later
+  unblock made on another device now holds (Paykit spec 8.1, 9).
+- A Private Payment List whose publication got no answer no longer blocks that
+  contact's later lists and withdrawals for good. A list that never left the app
+  no longer keeps a later withdrawal open (Paykit spec 8.4).
+- A queued Private Payment List that a newer version replaces is taken back if
+  it never left the app, so lists no longer pile up for a contact that can't be
+  reached (Paykit spec 8.4).
+- Messages to one contact keep their order when the first of them waits for a
+  service time. A store failure or a removed app during a contact's look-up is
+  handled as such (Paykit spec 4, 8.1).
+- A re-send request no longer queues messages that the app's renewed
+  certificate doesn't allow it to send (Paykit spec 3.3).
+
+### Restore and provider loss
+
+- A backup restored in place keeps what the installation still knew: its holds
+  on open requests, payment attempts that had ended, paused divergent records
+  with their messages, and receipts that may not have arrived (Paykit spec 6,
+  7.2).
+- After a restore, one payment the method can't answer for no longer holds up
+  every other. Payments made after the backup are asked about again and send
+  their proofs, and `ReconcileReport::doubtful` lists each payment left in
+  doubt. Hosts call `finishReconciliation` (`Paykit::finish_reconcile`) after
+  every `receive`, also once it answered `Done` (Paykit spec 7.2, 7.3).
+- After a provider loss, the payment method is asked about a payment a restore
+  left open before the same thing is paid again (Paykit spec 7.1, 7.2).
+- After a restore, the first outgoing call no longer answers `NotNow` because
+  the app's certificate was renewed since the backup, and a refused block is no
+  longer left counted. A restore over an installed store leaves out outcomes the
+  host had acknowledged (Paykit spec 7.2).
+- After a provider loss, the request for a contact's newer Private Payment List
+  waits until the answer can count, about 45 minutes after the loss was
+  declared, and then goes by itself (Paykit spec 6, 8.4).
+- After a provider loss, the user can close a payment whose claim was lost once
+  35 minutes have passed since the loss was declared. A payee's receipt ends a
+  restored payment that no claim shows (Paykit spec 7.2, 7.3).
+- After a provider loss, marking an attempt done by hand reads the records it
+  writes over first, and confirming one divergence never covers a later one.
+  Loading is faster with many diverged records (Paykit spec 6).
+- A recovery backup is much smaller: a finished payment adds about 3 KB on each
+  side, not 18 to 21 KB.
+- A damaged key in the local store is reported as a corrupt store, instead of
+  showing a stopped request or Allowance as open or missing a newer list. A
+  restored wallet raises the rollback alarm also for a claim it first read
+  before a provider loss (Paykit spec 7.2).
+- `WalletHost::approve_own_enrollment` goes on where a first use stopped at a
+  wrong address or at a Dispatch that is gone.
+- New `WalletHost::survey_account_start` and `AccountStart`: where this device's
+  signer answers `stopped`, the host offers to set the account up again, and
+  `start_account_again` does it on the user's confirmation.
+  `resume_app_approvals` renews the wallet's own certificate also after a long
+  absence.
+- A restore with the identity key alone, or a new start of the account, gives no
+  app back a scope or a time the user had taken from it. An app given a scope
+  again has its keys after its next reads (Dispatch spec 3.2, 12.8).
+
+### Bindings
+
+- Breaking: `WalletHomeserver` has two more calls, `list` and
+  `sessionIsCurrent`, and `HomeserverError.Refused` means HTTP 403 alone. New
+  `updateHistory` (`Paykit::next_history_step`, `HistoryStep::run`,
+  `Paykit::finish_history_step`): call it when the app is idle, while it returns
+  `true` (Paykit spec 6.1).
+
+### Spec and vectors
+
+- Dispatch is pinned to `4ff5bae82e63191e6b926e127fee4a321d9c086c`. The Dispatch service has to run that
+  revision before apps of this build do. A block and an unblock reach it in the
+  order the user made them.
+- With the new Dispatch revision, a first message lets its recipient answer at
+  once, a changed receive key is read again in the same send, and a message to
+  someone whose Dispatch no longer hosts them stays queued instead of failing. A
+  write refused for a full limit is over, and later writes go on. A call dropped
+  halfway no longer loses messages.
+- Stores and backups written by rc9 and earlier builds are refused: Paykit's
+  local version goes from 9 to 10 and the Dispatch client's from 5 to 6. The
+  signer's records written by rc9 no longer read either. Make new wallets and
+  approve sellers' apps again.
+- Vectors regenerated: `identifiers.json`, `periods.json` and `sealed.json`.
+- Specs, not in this build yet: finished payments move to the user's Homeserver
+  (Paykit spec 6.1), and a backup leaves out what another own app credited under
+  its label (Paykit spec 6).
+
+### Swaps
+
 - `swap_offers` and `swap_quote` take a provider's app by its `swap_provide` scope alone,
   whatever else its certificate lists or lacks (swap spec Section 2).
 - `swap_open_payment` and `swap_commit` refuse a quote out of the bounds `swap_quote` holds
