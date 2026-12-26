@@ -648,7 +648,8 @@ pub trait Rail: Send + Sync {
     /// expired or its version is used up, a single-use endpoint of it reserved, a newer list
     /// may serve: the payee is asked for it and the payment is refused as
     /// [`crate::Refusal::WaitingForList`] instead, unless a list of the payee is paused as
-    /// divergent, which refuses it as [`crate::Refusal::Divergent`] (Paykit spec 6, 8.4).
+    /// divergent, which refuses it as [`crate::Refusal::Divergent`] (Paykit spec 6, 8.4), or no
+    /// app of the payee's sends lists any more ([`crate::Refusal::NoPrivateLists`]).
     /// The endpoints of a used-up version are never handed in.
     ///
     /// An error for the whole call (`Err`) fails the payment with it, as

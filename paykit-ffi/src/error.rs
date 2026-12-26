@@ -523,6 +523,7 @@ pub(crate) fn refusal_category(kind: &crate::RefusalKind) -> (Category, &'static
         // The attempt was written and then failed before money moved: it is closed. A
         // failure with its cause comes as the cause's case.
         K::AttemptFailed => (Permanent, "attempt_failed"),
+        K::NoPrivateLists => (Permanent, "no_private_lists"),
         K::NotFound => (Permanent, "not_found"),
         K::Rejected => (Permanent, "rejected"),
         K::Cancelled => (Permanent, "cancelled"),
