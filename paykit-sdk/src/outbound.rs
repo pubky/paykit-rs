@@ -91,10 +91,11 @@ impl Paykit {
     }
 
     /// The Dispatch client, to change the identity's contacts with for Paykit, such as with
-    /// [`App::keep_peer`]: after the first read a restore owes
+    /// [`App::remove_kept_peer`]: after the first read a restore owes
     /// ([`Paykit::read_first_after_restore`]), which may renew the certificate, and only under
-    /// `paykit_manage_contacts`, the scope that allows it (Paykit spec 3.1). [`Paykit::block`]
-    /// and [`Paykit::unblock`] ask for the scope themselves.
+    /// `paykit_manage_contacts`, the scope that allows it (Paykit spec 3.1).
+    /// [`Paykit::keep_peer`], [`Paykit::block`] and [`Paykit::unblock`] ask for the scope
+    /// themselves.
     ///
     /// # Errors
     ///
@@ -234,8 +235,8 @@ impl Paykit {
     /// have renewed it since the user asked, and so may any read since a block that is written
     /// again (Paykit spec 3.1).
     pub(crate) async fn deny_at_dispatch(&mut self, pubky: &[u8; 32]) -> Result<()> {
-        self.require_first_read()?;
         self.require_manage_contacts()?;
+        self.require_first_read()?;
         Ok(Box::pin(self.app.deny(pubky)).await?)
     }
 

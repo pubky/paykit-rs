@@ -475,8 +475,8 @@ async fn incoming_acceptance(world: &World) -> TestResult<IncomingAcceptance> {
         .await?
         .unwrap();
     let original: serde_json::Value = serde_json::from_slice(&prepared)?;
-    assert!(original["d"]["opening"].is_object());
-    assert!(original["d"]["opening"]["applied"].is_null());
+    assert!(original["d"]["openings"][0].is_object());
+    assert!(original["d"]["openings"][0]["applied"].is_null());
     assert!(payer
         .app()
         .protocol_scan("paykit", b"ap/")
@@ -636,7 +636,7 @@ async fn grant_after_original_application(world: &World) -> TestResult {
     let captured: serde_json::Value =
         serde_json::from_slice(&Box::pin(original_bytes(&payer, &keys[0])).await?)?;
     assert_eq!(
-        serde_json::from_value::<Vec<KeptOp>>(captured["d"]["opening"]["applied"].clone(),)?,
+        serde_json::from_value::<Vec<KeptOp>>(captured["d"]["openings"][0]["applied"].clone(),)?,
         originals
     );
     let (_, a) = applied_put(payer.app(), keys[0], before[0]).await;
@@ -693,7 +693,9 @@ async fn grant_after_original_application(world: &World) -> TestResult {
             );
             let approval: serde_json::Value = serde_json::from_slice(&local)?;
             assert_eq!(
-                serde_json::from_value::<Vec<KeptOp>>(approval["d"]["opening"]["applied"].clone())?,
+                serde_json::from_value::<Vec<KeptOp>>(
+                    approval["d"]["openings"][0]["applied"].clone()
+                )?,
                 originals
             );
             resumed?;

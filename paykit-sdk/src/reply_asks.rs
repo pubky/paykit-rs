@@ -139,7 +139,7 @@ impl ReplyAsks {
 
     /// A completed ask covers only the dropped times it was prepared for, and only
     /// when the sender accepted it while that window could still be recovered.
-    fn delivered_in_time(&self, from: u64, until: u64) -> bool {
+    pub(crate) fn delivered_in_time(&self, from: u64, until: u64) -> bool {
         self.originals.iter().any(|o| {
             o.covers_window(from, until)
                 && matches!(o.outcome, Outcome::Accepted {accepted_at_ms, ..}
@@ -258,17 +258,18 @@ fn joined_loss(mut notice: KeptNotice, previous: Option<&KeptNotice>) -> KeptNot
 
 /// Retire the recovery obligation in the intake commit. If the native outbox could have
 /// accepted an identified request, the next SDK pass checks it before telling the host.
+///
+/// `asks` holds the asks kept for each sender, by their keys.
 pub(crate) fn retire_in_receive(
     cx: &mut pubky_dispatch_client::app::ReceiveContext<'_>,
+    asks: BTreeMap<String, ReplyAsks>,
     retired: &[([u8; 32], u64, u64)],
 ) -> std::result::Result<(), crate::receive::Fail> {
     if retired.is_empty() {
         return Ok(());
     }
     let writes = retired_writes(
-        state::cx_scan::<ReplyAsks>(cx, key::REPLY_ASKS)?
-            .into_iter()
-            .collect(),
+        asks,
         state::cx_scan::<KeptNotice>(cx, key::NOTICES)?
             .into_iter()
             .collect(),
@@ -285,19 +286,16 @@ pub(crate) fn retire_in_receive(
 /// writes that retire each window, `None` when the windows wouldn't fit, and the drop waits
 /// as an admission would.
 pub(crate) fn retire_outside_receive(
-    asks: Vec<(String, ReplyAsks)>,
+    asks: BTreeMap<String, ReplyAsks>,
     notices: Vec<(String, KeptNotice)>,
     retired: &[([u8; 32], u64, u64)],
     raised_ms: u64,
 ) -> crate::error::Result<Option<Vec<LocalWrite>>> {
-    let full = |prefix: &str, rest: String| format!("{prefix}{rest}");
     match retired_writes(
-        asks.into_iter()
-            .map(|(rest, ask)| (full(key::REPLY_ASKS, rest), ask))
-            .collect(),
+        asks,
         notices
             .into_iter()
-            .map(|(rest, notice)| (full(key::NOTICES, rest), notice))
+            .map(|(rest, notice)| (format!("{}{rest}", key::NOTICES), notice))
             .collect(),
         retired,
         raised_ms,
@@ -580,10 +578,9 @@ impl Paykit {
                         self.app.delivery(&original.id).await?
                     {
                         let expected = original.message.stored(&sender)?;
-                        let sent = self.app.sent_to(&sender, 0, u64::MAX).await?;
-                        if !sent.iter().any(|s| {
+                        let sent = self.app.sent_message(&original.id).await?;
+                        if !sent.is_some_and(|s| {
                             s.to == sender
-                                && s.msg_id == original.id
                                 && s.kind == expected.message().kind
                                 && &s.plaintext == expected.plaintext()
                                 && s.accepted_at_ms == accepted_at_ms

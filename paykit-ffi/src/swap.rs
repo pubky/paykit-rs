@@ -1454,13 +1454,15 @@ pub(crate) fn target(provider: &[u8; 32], quote_id: &str) -> Result<RecordTarget
     ))
 }
 
-/// The quote message a record's `quote` frame carries. Whether the wallet would still take it
-/// ([`takes_quote`]) doesn't count: the attempt of a recorded swap has to end whatever its quote.
+/// The quote message a record's `quote` frame carries, whatever its bounds. Whether the wallet
+/// would still take it ([`takes_quote`]) doesn't count: the attempt of a recorded swap has to end
+/// whatever its quote.
 pub(crate) fn quote_of(frame: &str) -> Option<Chained<Quote>> {
     signed_quote(frame).map(|(quote, _)| quote)
 }
 
-/// The quote message a `quote` frame carries, and when its provider signed it.
+/// The quote message a `quote` frame carries, and when its provider signed it. No bound is
+/// judged: [`takes_quote`] does that for one the wallet acts on.
 pub(crate) fn signed_quote(frame: &str) -> Option<(Chained<Quote>, u64)> {
     let bytes = unb64(frame).ok()?;
     // A frame is strict JSON of at most 12,288 bytes (Section 4.2 step 0 and 1).
@@ -1474,9 +1476,7 @@ pub(crate) fn signed_quote(frame: &str) -> Option<(Chained<Quote>, u64)> {
     }
     let message = unb64(&doc.message).ok()?;
     let created_at = Message::parse(&message, &[]).ok()?.created_at_ms;
-    let quote = Chained::<Quote>::parse(&message).ok()?;
-    quote.body.check_bounds().ok()?;
-    Some((quote, created_at))
+    Some((Chained::<Quote>::parse(&message).ok()?, created_at))
 }
 
 /// Whether the wallet takes `quote` at `now_ms`, wherever it comes from. It keeps the bounds of
