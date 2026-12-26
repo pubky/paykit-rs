@@ -254,14 +254,16 @@ impl Paykit {
             return Ok(false);
         }
         let is_restored = self.local_holds(key::RESTORE_HOLD).await?;
-        let vouches = history_vouches(&self.rail.declaration(), is_restored);
         for attempt in others.into_keys() {
             let entry = self.journal_entry_on(&attempt, &obligation).await?;
-            if !vouches && entry.is_none() {
+            let is_lost = is_restored && entry.is_none();
+            let vouches = |app: &Self| history_vouches(&app.rail.declaration(), is_lost);
+            if !vouches(self) {
                 return Ok(false);
             }
             let answer = Box::pin(self.own_verdict(attempt, &obligation)).await?;
-            if !matches!(answer, Ok((Verdict::NotMade, _))) {
+            // The method may declare something else by the time it answers.
+            if !matches!(answer, Ok((Verdict::NotMade, _))) || !vouches(self) {
                 return Ok(false);
             }
         }

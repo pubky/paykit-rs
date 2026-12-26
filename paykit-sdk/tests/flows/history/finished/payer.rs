@@ -26,7 +26,7 @@ use crate::common::{
 };
 use crate::divergent::set_divergent;
 use crate::history::format::{Kind, Side};
-use crate::history::losses::follows_with_its_upload_refused;
+use crate::history::losses::follows_unlisted;
 use crate::history::mover::{json, Mover, MOVES_AFTER_MS};
 use crate::history::payee::credits;
 use crate::history::payer::restored;
@@ -136,19 +136,21 @@ async fn test_history_payer_keeps_a_failed_attempt_its_method_isnt_done_with() {
 /// A restore can lose what the app knew of its own attempt, made since the backup, which the claim
 /// of a paid request still shows as `failed`. The record goes once a payment method whose history
 /// survives a restore says failed when asked. What another method says of it may be from before the
-/// restore, so the record stays.
+/// restore, so the record stays, also where the method declares so only by the time it answers.
 #[tokio::test]
 async fn test_history_payer_keeps_a_failed_attempt_lost_in_a_restore() {
-    for survives in [true, false] {
+    for survives in [[true, true], [true, false], [false, false]] {
         failed_attempt_lost_in_a_restore(survives).await;
     }
 }
 
-async fn failed_attempt_lost_in_a_restore(survives: bool) {
+/// Whether the method declares that its history `survives` a restore, before it is asked and by the
+/// time it answers.
+async fn failed_attempt_lost_in_a_restore(survives: [bool; 2]) {
     let (w, mut shop, mut wallet) = day_0().await;
     let declared = w.rail.declaration();
-    w.rail
-        .set_declaration(declared.with_history_survives_restore(survives));
+    let [before, after] = survives.map(|one| declared.with_history_survives_restore(one));
+    w.rail.set_declaration(before);
     let sent = draft("1", w.clock.now_ms());
     let (request, _) = requested(&w, &mut shop, &mut wallet, sent).await;
     let backup = wallet.backup().await.unwrap();
@@ -162,12 +164,16 @@ async fn failed_attempt_lost_in_a_restore(survives: bool) {
     reconcile_listed(&mut wallet).await;
     wallet.finish_restore().await.unwrap();
     w.clock.advance_ms(MOVES_AFTER_MS + DAY_MS);
-    let before = w.rail.lookups_asked(&failed.attempt_id());
+    let asked = w.rail.lookups_asked(&failed.attempt_id());
+    let rail = Arc::clone(&w.rail);
+    w.rail
+        .during_next_lookup(move || rail.set_declaration(after));
     idle(&w, &mut wallet).await;
-    let is_asked = w.rail.lookups_asked(&failed.attempt_id()) > before;
-    assert_eq!(is_asked, survives);
+    let is_asked = w.rail.lookups_asked(&failed.attempt_id()) > asked;
+    assert_eq!(is_asked, survives[0]);
     let keys = [request, other].map(|request| record_of(&wallet, &request));
-    assert_eq!(live_each(w.alice.dispatch(), &keys), [!survives, false]);
+    let stays = survives != [true, true];
+    assert_eq!(live_each(w.alice.dispatch(), &keys), [stays, false]);
 }
 
 /// An app moves no record whose claim shows another own app's `failed` attempt: only the app that
@@ -291,7 +297,8 @@ async fn test_history_loss_payment_waits_for_its_ledger() {
     let next = declare_loss(&w);
     Box::pin(follow_loss(&mut phone)).await;
     next.drop_record(&ledger).unwrap();
-    Box::pin(follows_with_its_upload_refused(&next, &mut wallet)).await;
+    Box::pin(follows_unlisted(&next, &mut wallet)).await;
+    Box::pin(follow_loss(&mut wallet)).await;
     w.clock.advance_ms(MOVES_AFTER_MS + DAY_MS);
     idle(&w, &mut wallet).await;
     let copy = wallet.app().shared_record(&ledger).await.unwrap().unwrap();
