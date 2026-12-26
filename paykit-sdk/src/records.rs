@@ -1537,7 +1537,9 @@ mod own_message_tests {
         assert!(propose.contains(".queue(signed)"));
         let pending = body(text("allowances/pending.rs"), "answer_pending");
         assert!(pending.contains("self.own_copy(&reply)"));
-        assert!(pending.contains("message: KeptMessage::of(&q)"));
+        assert!(pending.contains("self.prepared_reply(selected, &q, &operations,"));
+        assert!(body(text("allowances/pending.rs"), "prepared_reply")
+            .contains("message: KeptMessage::of(reply)"));
         assert!(pending.contains("self.answer_writes(&pending, &q, delete)"));
         assert!(pending.contains("batch = batch.entry(operation)"));
         let (_, submission) = pending

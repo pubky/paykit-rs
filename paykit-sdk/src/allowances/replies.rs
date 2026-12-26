@@ -335,6 +335,14 @@ impl PendingConflict {
         self.source.record_version()
     }
 
+    /// The message that contradicts the proposal, or its acceptance.
+    fn contradiction(&self) -> Result<&KeptMessage> {
+        self.second
+            .as_ref()
+            .or(self.replies.as_ref().map(|replies| &replies.rejection))
+            .ok_or_else(PaykitError::corrupt)
+    }
+
     fn merge(&mut self, other: Self) -> Result<()> {
         if self.source != other.source || self.pending != other.pending {
             return Err(PaykitError::corrupt());
@@ -876,78 +884,21 @@ pub(crate) fn lifetime_ended(
             )
             .map_err(view_failure)?,
         );
+        // The end alone doesn't tell a discard from an acceptance: the message that
+        // contradicts the proposal stays, until the Allowance's record can be checked
+        // ([`Paykit::resolve_allowance_evidence`]).
+        let at = key::allowance_evidence(&permanent);
+        let kept = state::cx_get::<super::ConflictEvidence>(cx, &at).map_err(step_failure)?;
+        let evidence = stop
+            .contradiction()
+            .and_then(|message| {
+                super::ConflictEvidence::past_proposal(message, Some(version.into()), kept, &own)
+            })
+            .map_err(view_failure)?;
+        writes.push(state::local_put(&at, &evidence).map_err(view_failure)?);
     }
 
     Ok(writes)
-}
-
-/// The stop of an Allowance that opened despite a pending conflict: the message kept beside
-/// its proposal (`pc/`) that contradicts the proposal or its acceptance becomes the
-/// Allowance's own stop (`cf/`), in the commit that takes its record in. So it shows as
-/// conflicted from the start, and nothing is paid under it (Paykit spec 8.3, "Conflicted").
-///
-/// Every record comes through here, whoever wrote it and however this app learns of it: from
-/// its own batch, the feed or a listing. A listing after a restore shows the Allowance alone,
-/// and never that its proposal ended.
-pub(crate) fn opened_despite(
-    observation: &pubky_dispatch_client::app::RecordObservation<'_>,
-    cx: &ReceiveContext<'_>,
-) -> std::result::Result<Vec<LocalWrite>, StoreFailure> {
-    let held = observation.record;
-    // Once the record is held, a message that contradicts it is judged against the record
-    // itself, and never kept beside the proposal.
-    let known = observation
-        .previous
-        .is_some_and(|previous| previous.content.value().is_some());
-    if known
-        || held.collection != Collection::Allowances.name()
-        || held.policy != Collection::Allowances.fixed_policy()
-    {
-        return Ok(Vec::new());
-    }
-    let own = cx.identity();
-    let Some(record) = held
-        .content
-        .value()
-        .and_then(|value| super::AllowanceRecord::read(value, &own).ok())
-        .filter(|record| record.conflicted.is_none())
-    else {
-        return Ok(Vec::new());
-    };
-    let (peer, id) = (&record.counterparty, &record.allowance_id);
-    let bound = cx
-        .record_key(&super::allowance_target(peer, id))
-        .map_err(store_failure)?;
-    if bound != held.key {
-        return Ok(Vec::new());
-    }
-    let pending = allowance_record_target(Collection::AllowanceProposals, peer, id);
-    let pending = cx.record_key(&pending).map_err(store_failure)?;
-    let Some(stop) = state::cx_get::<PendingConflict>(cx, &key::pending_conflict(&pending))
-        .map_err(step_failure)?
-    else {
-        return Ok(Vec::new());
-    };
-    let evidence = stop
-        .second
-        .as_ref()
-        .or(stop.replies.as_ref().map(|replies| &replies.rejection))
-        .ok_or_else(|| view_failure(PaykitError::corrupt()))?;
-    let message = evidence.stored(&own).map_err(view_failure)?;
-    if !super::conflicts(&record, &message) {
-        return Ok(Vec::new());
-    }
-    let kept = state::cx_get::<KeptMessage>(cx, &key::conflict(&held.key)).map_err(step_failure)?;
-    let consent = state::cx_get(cx, &key::consent(&held.key)).map_err(step_failure)?;
-    super::conflict_writes(
-        &held.key,
-        &message,
-        evidence,
-        kept.is_some(),
-        consent.as_ref(),
-        cx.cert().holds_scope("paykit_allowance_execute"),
-    )
-    .map_err(view_failure)
 }
 
 impl Paykit {
@@ -1060,13 +1011,39 @@ impl Paykit {
         use pubky_dispatch_client::app::{KeptReason, OpBatch, RecordRead};
         use pubky_dispatch_core::ops::Condition;
         let own = self.identity();
-        for (_, stop) in self
+        let mut opened = false;
+        for (suffix, stop) in self
             .local_scan::<PendingConflict>(key::PENDING_CONFLICTS)
             .await?
         {
             let original = stop.original(&own)?;
             let peer = *original.counterparty();
             let id = original.allowance_id().clone();
+            let accepted = super::allowance_target(&peer, &id);
+            let record = self.app.record_key(&accepted)?;
+            if self.app.shared_record(&record).await?.is_some() {
+                // The proposal was accepted, and this app hasn't seen it end: a listing after
+                // a restore shows the Allowance alone.
+                let at = key::allowance_evidence(&record);
+                let kept = self.local_get::<super::ConflictEvidence>(&at).await?;
+                let evidence = super::ConflictEvidence::past_proposal(
+                    stop.contradiction()?,
+                    None,
+                    kept,
+                    &own,
+                )?;
+                let moved = [
+                    state::local_put(&at, &evidence)?,
+                    LocalWrite::Delete {
+                        key: format!("{}{suffix}", key::PENDING_CONFLICTS).into_bytes(),
+                    },
+                ];
+                self.app
+                    .protocol_commit(crate::protocol::BACKUP_NAME, &moved)
+                    .await?;
+                opened = true;
+                continue;
+            }
             let target = allowance_record_target(Collection::AllowanceProposals, &peer, &id);
             let key = self.app.record_key(&target)?;
             let Some(cached) = self.app.shared_record(&key).await? else {
@@ -1095,7 +1072,6 @@ impl Paykit {
                 continue;
             }
             let selected = self.app.record_condition(&key).await?;
-            let accepted = super::allowance_target(&peer, &id);
             if !matches!(
                 self.app.read_record_fresh(&accepted).await?,
                 RecordRead::Kept {
@@ -1127,7 +1103,7 @@ impl Paykit {
             let conditions = vec![
                 selected,
                 Condition::RecordVersion {
-                    key: self.app.record_key(&accepted)?,
+                    key: record,
                     version: RecordVersion::NONE,
                 },
             ];
@@ -1139,6 +1115,9 @@ impl Paykit {
                 self.submit(OpBatch::for_protocol(crate::protocol::BACKUP_NAME).entry(write))
                     .await,
             )?;
+        }
+        if opened {
+            Box::pin(self.resolve_allowance_evidence()).await?;
         }
         Ok(())
     }
@@ -1462,7 +1441,7 @@ impl Paykit {
             proposal,
             reply,
             &mut writes,
-            None,
+            false,
             &mut retained,
         ))
         .await?;
@@ -1604,16 +1583,20 @@ impl Paykit {
     }
 }
 
+/// A backup's prepared answers, each at its Allowance's key, its message's hash and the
+/// commitment of its writes.
+type PreparedReplies = BTreeMap<([u8; 32], [u8; 32], [u8; 32]), super::PreparedPendingReply>;
+
 /// Install the later live stop from an in-place restore and retain the original Q if
 /// its placement was still owed. A fresh installation has no destination state to merge.
 pub(crate) fn restore_conflicts(
     restoring: &crate::protocol::Restoring<'_, '_>,
     binder: &Binder<'_>,
-    (mut imported, mut unresolved): (
+    (imported, mut unresolved): (
         BTreeMap<[u8; 32], PendingConflict>,
         BTreeMap<[u8; 32], super::ConflictEvidence>,
     ),
-    mut prepared: BTreeMap<([u8; 32], [u8; 32]), super::PreparedPendingReply>,
+    mut prepared: PreparedReplies,
     mut retirements: BTreeMap<[u8; 32], PendingRetirement>,
     mut replies: BTreeMap<String, KeptMessage>,
     writes: &mut Vec<LocalWrite>,
@@ -1647,9 +1630,6 @@ pub(crate) fn restore_conflicts(
         } else {
             unresolved.insert(key, held);
         }
-    }
-    for (record, held) in unresolved {
-        writes.push(state::local_put(&key::allowance_evidence(&record), &held)?);
     }
     // A backup can predate both messages. Preserve the installation's verified
     // pair, including while its permanent record is still unreadable. The
@@ -1689,13 +1669,17 @@ pub(crate) fn restore_conflicts(
     };
     for (at, value) in restoring.previous_local_scan(key::PENDING_REPLIES.as_bytes())? {
         let kept = state::restored::<super::PreparedPendingReply>(&at, &value, binder)?;
-        let Some(StateKey::PendingReply { record, reply }) = StateKey::parse(&at) else {
+        let Some(StateKey::PendingReply {
+            record,
+            reply,
+            application,
+        }) = StateKey::parse(&at)
+        else {
             return Err(PaykitError::corrupt());
         };
         let signed = kept.message.stored(&kept.peer)?;
-        if let Some(older) = prepared.get(&(record, reply)) {
-            if older.application != kept.application
-                || older.source != kept.source
+        if let Some(older) = prepared.get(&(record, reply, application)) {
+            if older.source != kept.source
                 || older.seals != kept.seals
                 || older.fenced_reply(binder.identity())? != kept.fenced_reply(binder.identity())?
             {
@@ -1718,21 +1702,20 @@ pub(crate) fn restore_conflicts(
                 value,
             });
         }
-        prepared.insert((record, reply), kept);
+        prepared.insert((record, reply, application), kept);
     }
-    let mut live = std::collections::BTreeSet::new();
-    for ((record, hash), answer) in prepared {
+    // Each prepared answer of both copies is kept. One the user gave or prepared after the
+    // other copy was made stands beside the earlier, which may still apply: the one whose
+    // writes applied is sent, and settles the others (Paykit spec 8.3.1). One the
+    // installation settled so stays settled.
+    let applied = super::delivery::applied_before_restore(restoring, binder)?;
+    for ((record, hash, application), answer) in prepared {
         let signed = answer.message.stored(&answer.peer)?;
-        let id = named_allowance(signed.body()).ok_or_else(PaykitError::corrupt)?;
-        let target = allowance_record_target(Collection::AllowanceProposals, &answer.peer, id);
-        let pending = binder.record_key(&target)?;
-        // A later lifetime can have its own answer while the earlier one still awaits
-        // its exact deletion proof. Two different choices for one live lifetime cannot.
-        if !retired(&pending, answer.source) && !live.insert(record) {
-            return Err(PaykitError::corrupt());
+        if applied.iter().any(|a| a.overtook(&signed, answer.source)) {
+            continue;
         }
         writes.push(state::local_put(
-            &key::pending_reply(&record, &hash),
+            &key::pending_reply(&record, &hash, &application),
             &answer,
         )?);
     }
@@ -1746,13 +1729,37 @@ pub(crate) fn restore_conflicts(
             );
         }
     }
-    imported.retain(|key, stop| !retired(key, stop.source));
+    // The stop of a proposal that the other copy saw end is kept over that end, for the check
+    // of the Allowance's record, as `lifetime_ended` keeps it (Paykit spec 8.3.1). That a
+    // later proposal followed is known here only while it stands.
+    let mut keep_past_end = |key: &[u8; 32], stop: &PendingConflict| -> Result<()> {
+        let Some(end) = retirements.get(key).filter(|end| end.reopened.is_none()) else {
+            return Ok(());
+        };
+        let own = binder.identity();
+        let proposal = stop.original(own)?;
+        let permanent = super::allowance_target(proposal.counterparty(), proposal.allowance_id());
+        let record = binder.record_key(&permanent)?;
+        let kept = unresolved.remove(&record);
+        let message = stop.contradiction()?;
+        let evidence =
+            super::ConflictEvidence::past_proposal(message, Some(end.version), kept, own)?;
+        unresolved.insert(record, evidence);
+        Ok(())
+    };
+    let (past, mut imported): (BTreeMap<_, _>, BTreeMap<_, _>) = imported
+        .into_iter()
+        .partition(|(key, stop)| retired(key, stop.source));
+    for (key, stop) in &past {
+        keep_past_end(key, stop)?;
+    }
     for (at, bytes) in restoring.previous_local_scan(key::PENDING_CONFLICTS.as_bytes())? {
         let old = state::restored::<PendingConflict>(&at, &bytes, binder)?;
         let Some(StateKey::PendingConflict(key)) = StateKey::parse(&at) else {
             return Err(PaykitError::corrupt());
         };
         if retired(&key, old.source) {
+            keep_past_end(&key, &old)?;
             continue;
         }
         old.restore_acceptances(restoring, binder, &mut replies)?;
@@ -1766,6 +1773,9 @@ pub(crate) fn restore_conflicts(
     }
     for (key, stop) in imported {
         writes.push(state::local_put(&key::pending_conflict(&key), &stop)?);
+    }
+    for (record, held) in unresolved {
+        writes.push(state::local_put(&key::allowance_evidence(&record), &held)?);
     }
     for (at, held) in replies {
         let message = held.stored(binder.identity())?;

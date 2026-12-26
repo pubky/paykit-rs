@@ -900,7 +900,12 @@ async fn receive_fenced_acceptance(
         .find(|item| item.kind == "paykit.allowance_end")
         .expect("receiving the fenced original acceptance withdraws the exact live proposal");
     if let Some(key) = prepared_key {
-        assert!(key.ends_with(pubky_dispatch_core::enc::b64(&end.plaintext.hash()).as_bytes()));
+        // `ap/<record>/<message>/<writes>`.
+        let message = pubky_dispatch_core::enc::b64(&end.plaintext.hash());
+        assert_eq!(
+            String::from_utf8(key)?.split('/').nth(2),
+            Some(message.as_str())
+        );
     }
     let end = end.msg_id.clone();
     if applied.is_none() {
