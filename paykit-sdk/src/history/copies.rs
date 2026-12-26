@@ -20,6 +20,7 @@ use pubky_dispatch_client::app::{
     FiledCopy, LocalWrite, ReceiveContext, SharedRecord, StoreFailure,
 };
 use pubky_dispatch_core::enc::serde_text;
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
 use super::filed::{joined, FiledRecords, ShownRecord};
@@ -68,6 +69,15 @@ impl RecordCopy {
             value: shown_part(record)?,
             label: label.map(|label| label.as_str().to_owned()),
         })
+    }
+
+    /// Whether the record copied has a receipt, with nothing checked of it.
+    pub(crate) fn has_receipt(&self) -> bool {
+        #[derive(Deserialize)]
+        struct Messages {
+            receipt: Option<IgnoredAny>,
+        }
+        serde_json::from_slice::<Messages>(&self.value).is_ok_and(|kept| kept.receipt.is_some())
     }
 
     /// Check in full the copy kept of the record at `key` of `side`, and give the record as the
@@ -127,11 +137,11 @@ fn recurs(record: &ActivityRecord) -> bool {
 }
 
 /// Whether `shown`, a record the app holds, shows all without the app's copy: the receipt, where
-/// the copy is one kept with its `receipt`, and else a payment. Only after a provider loss does the
-/// app hold a record without the receipt it keeps, or one of a subscription without a paid Billing
-/// Period that its copy notes.
-pub(super) fn shows_all(shown: &ActivityRecord, receipt: bool) -> bool {
-    match receipt {
+/// the copy `has_receipt`, and else a payment. Only after a provider loss does the app hold a
+/// record without the receipt it keeps, or one of a subscription without a paid Billing Period that
+/// its copy notes.
+pub(super) fn shows_all(shown: &ActivityRecord, has_receipt: bool) -> bool {
+    match has_receipt {
         true => shown.receipt.is_some(),
         false => shown.shows_paid(),
     }
@@ -241,19 +251,44 @@ impl RestoredCopies {
 }
 
 impl Paykit {
-    /// The keys of the records of `side` of which the app keeps a copy or a receipt, and whether it
-    /// is a receipt.
+    /// The keys of the records of `side` of which the app keeps a copy or a receipt, and whether
+    /// that has the receipt: a payer's copy may, and what a payee keeps is the receipt itself or a
+    /// copy without one that counts.
     pub(super) async fn copied(&self, side: ActivitySide) -> Result<BTreeMap<[u8; 32], bool>> {
+        let copies = key::record_copies(side);
         let mut keys = BTreeMap::new();
-        for key in self.local_record_keys(key::record_copies(side)).await? {
-            keys.insert(key, false);
-        }
-        if side == ActivitySide::Payee {
-            for key in self.local_record_keys(key::RECEIPTS_OF_RECORD).await? {
-                keys.insert(key, true);
+        match side {
+            ActivitySide::Payer => {
+                let copied = self.local_record_keys(copies, RecordCopy::tells_receipt);
+                keys.extend(copied.await?);
+            }
+            ActivitySide::Payee => {
+                keys.extend(self.local_record_keys(copies, |_| false).await?);
+                let receipts = self.local_record_keys(key::RECEIPTS_OF_RECORD, |_| true);
+                keys.extend(receipts.await?);
             }
         }
         Ok(keys)
+    }
+
+    /// Whether `shown`, the record at `key` of `side` that the app holds, shows all without the
+    /// app's copy ([`shows_all`]), for one record alone: a list has it from [`Paykit::copied`].
+    pub(super) async fn shows_all_alone(
+        &self,
+        side: ActivitySide,
+        key: &[u8; 32],
+        shown: &ActivityRecord,
+    ) -> Result<bool> {
+        let has_receipt = match side {
+            // Most payments without a receipt have none in the copy either: it is only looked into.
+            ActivitySide::Payer if shown.shows_paid() && shown.receipt.is_none() => {
+                self.copy_tells_receipt(&key::record_copy(side, key))
+                    .await?
+            }
+            ActivitySide::Payer => false,
+            ActivitySide::Payee => true,
+        };
+        Ok(shows_all(shown, has_receipt))
     }
 
     /// The copy kept of the record at `key` of `side`, with its label: the one with its receipt, if

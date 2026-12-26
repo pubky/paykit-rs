@@ -525,17 +525,34 @@ impl Paykit {
         Ok(ByRecord(held))
     }
 
-    /// The record keys that the keys under `prefix` end with, the values unread.
-    pub(crate) async fn local_record_keys(&self, prefix: &str) -> Result<Vec<[u8; 32]>> {
+    /// [`RecordCopy::tells_receipt`] of the copy at `key`; `false` where there is none.
+    ///
+    /// [`RecordCopy::tells_receipt`]: crate::history::RecordCopy::tells_receipt
+    pub(crate) async fn copy_tells_receipt(&self, key: &str) -> Result<bool> {
+        let kept = self
+            .app
+            .protocol_get(crate::protocol::BACKUP_NAME, key.as_bytes())
+            .await?;
+        Ok(kept.is_some_and(|value| crate::history::RecordCopy::tells_receipt(&value)))
+    }
+
+    /// The record keys that the keys under `prefix` end with, each with what `peek` tells of its
+    /// value. Nothing checks a value here: `peek` may only say whether to read it.
+    pub(crate) async fn local_record_keys(
+        &self,
+        prefix: &str,
+        peek: impl Fn(&[u8]) -> bool,
+    ) -> Result<Vec<([u8; 32], bool)>> {
         let held = self
             .app
             .protocol_scan(crate::protocol::BACKUP_NAME, prefix.as_bytes())
             .await?;
         held.iter()
-            .map(|(key, _)| {
-                rest_of(key, prefix.as_bytes())
+            .map(|(key, value)| {
+                let key = rest_of(key, prefix.as_bytes())
                     .and_then(|rest| pubky_dispatch_core::enc::unb64_array(&rest).ok())
-                    .ok_or_else(PaykitError::corrupt)
+                    .ok_or_else(PaykitError::corrupt)?;
+                Ok((key, peek(value)))
             })
             .collect()
     }
@@ -841,7 +858,10 @@ mod sealed {
 /// is read at. Every read goes through [`Paykit::local_get`], [`Paykit::local_scan`],
 /// [`cx_get`], [`view_get`], [`view_scan`] or, at a restore, [`restored`], each of which
 /// binds what it decodes; the type is sealed, and [`decode`] private, so no value of
-/// Paykit's state is read anywhere without its binding.
+/// Paykit's state is read anywhere without its binding. Only [`RecordCopy::tells_receipt`] looks
+/// into one before, to say whether to read it.
+///
+/// [`RecordCopy::tells_receipt`]: crate::history::RecordCopy::tells_receipt
 pub(crate) trait Stored: sealed::Sealed + DeserializeOwned {
     /// Decode the bytes written by the owner of this state family.
     fn read_bytes(bytes: &[u8], _: &Binder<'_>) -> Result<Self> {
@@ -2889,6 +2909,14 @@ impl BoundRead for crate::deletions::KeptRequest {
             .checked(record, binder)
             .map_err(|_| PaykitError::corrupt())?;
         Ok(Self { evidence, activity })
+    }
+}
+
+impl crate::history::RecordCopy {
+    /// Whether the copy in `bytes`, a stored value, has a receipt, with nothing checked of it.
+    /// `false` for one that doesn't read.
+    pub(crate) fn tells_receipt(bytes: &[u8]) -> bool {
+        decode::<Self>(bytes).is_ok_and(|copy| copy.has_receipt())
     }
 }
 

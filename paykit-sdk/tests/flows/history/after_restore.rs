@@ -9,7 +9,7 @@ use paykit_lib::derive::natural_key;
 use paykit_lib::records::{ActivityRecord, ActivitySide};
 use paykit_sdk::{
     NotNowReason, PayOptions, PayOutcome, PayeeStatus, Paykit, PaykitBackup, PaykitConfig, Rail,
-    ReceiptsOf, Refusal, RequestRef, RequestStatus, UnrequestedPayment,
+    ReceiptsOf, ReceivedReceipt, Refusal, RequestRef, RequestStatus, UnrequestedPayment,
 };
 use pubky_dispatch_client::app::{Collection as DispatchCollection, LocalWrite, RecordTarget};
 use pubky_dispatch_client::clock::Clock;
@@ -28,6 +28,7 @@ use crate::common::{
     btc, draft, endpoint, list_version, request_from, store, FinishRestore, World,
 };
 use crate::credit_once::{paid_request, refused_as_credited_elsewhere, selling};
+use crate::hold_confirmation::reload;
 use crate::period_payments::{by_policy, january, monthly, period_natural, subscribed_to};
 use crate::provider_loss::{declare_loss, follow_loss};
 
@@ -376,8 +377,55 @@ async fn test_after_restore_copies_go_once_their_records_moved() {
     assert_eq!(payments(&w), 2);
 }
 
+/// The payer's record of `request` that `app` holds, as `by` reads it.
+async fn held_record(app: &Paykit, by: &Mover, request: &RequestRef) -> ActivityRecord {
+    let natural = natural_key::request_record(&request.payee, &request.request_hash);
+    let held = app.app().shared_record(&by.key(&natural)).await.unwrap();
+    let value = held.unwrap().content.value().unwrap().to_vec();
+    ActivityRecord::read(&value, &by.own(), ActivitySide::Payer).unwrap()
+}
+
+/// `app` shows the payment of `request` once, with `receipt`, in each list and by itself, and
+/// counts `not_loaded` more as moved. It paid nothing for that.
+async fn shows_receipt(
+    w: &World,
+    app: &Paykit,
+    request: &RequestRef,
+    receipt: &ReceivedReceipt,
+    not_loaded: usize,
+    when: &str,
+) {
+    for of in [ReceiptsOf::All, ReceiptsOf::Request(*request)] {
+        let receipts = app.receipts(of).await.unwrap();
+        assert_eq!(receipts.entries, std::slice::from_ref(receipt), "{when}");
+        let counts = (receipts.left_out, receipts.not_loaded);
+        assert_eq!(
+            (counts, receipts.complete),
+            ((0, not_loaded), true),
+            "{when}"
+        );
+    }
+    let requests = app.requests().await.unwrap();
+    let counts = (requests.left_out, requests.not_loaded);
+    assert_eq!(
+        (counts, requests.complete),
+        ((0, not_loaded), true),
+        "{when}"
+    );
+    let [listed] = &requests.entries[..] else {
+        panic!("{when}: {:?}", requests.entries);
+    };
+    assert_eq!(listed.status, RequestStatus::Paid, "{when}");
+    assert_eq!(listed.receipt.as_ref(), Some(receipt), "{when}");
+    let alone = app.request(request).await.unwrap();
+    assert_eq!(alone.status, RequestStatus::Paid, "{when}");
+    assert_eq!(alone.receipt.as_ref(), Some(receipt), "{when}");
+    assert_eq!(payments(w), 1, "{when}");
+}
+
 /// The payer's receipt is in the copy that a backup brought, and neither in the record at the
-/// Dispatch nor in its only file: the copy keeps it and stays, as the only one that has it.
+/// Dispatch nor in its only file: the lists show it from the copy, which stays, as the only one
+/// that has it.
 #[tokio::test]
 async fn test_after_restore_copy_with_a_receipt_that_no_file_has_stays() {
     let w = World::new();
@@ -399,11 +447,17 @@ async fn test_after_restore_copy_with_a_receipt_that_no_file_has_stays() {
     let natural = natural_key::request_record(&once.payee, &once.request_hash);
     let record = payer.key(&natural);
     change(&payer, &Side::Payer, &natural, |value| value.receipt = None);
-    let mut later = w.wallet("later").await;
+    let device = store();
+    let mut later = w.wallet_on("later", Arc::clone(&device)).await;
     let app = later.app_mut();
     app.protocol_commit("paykit", &kept).await.unwrap();
     payer.write_again(&record);
     read(&mut later).await;
+    let held = held_record(&later, &payer, &once).await;
+    assert!(held.proof.is_some() && held.receipt.is_none());
+    shows_receipt(&w, &later, &once, &before[0], 0, "read").await;
+    let mut later = reload(&w, later, device).await;
+    shows_receipt(&w, &later, &once, &before[0], 0, "loaded again").await;
     w.clock.advance_ms(MONTH_MS);
     payer.run(&[(record, over_ms)]);
     read(&mut later).await;
@@ -411,9 +465,61 @@ async fn test_after_restore_copy_with_a_receipt_that_no_file_has_stays() {
     let app = later.app();
     let filed = app.filed_record("paykit.payer_activity", &record);
     assert_eq!(filed.await.unwrap().len(), 1);
-    assert_eq!(copies(&later).await, 1);
-    let now = later.receipts(ReceiptsOf::All).await.unwrap();
-    assert_eq!(now.entries, before);
+    let now = app.protocol_scan("paykit", b"cp/").await.unwrap();
+    let now = now
+        .into_iter()
+        .map(|(key, value)| LocalWrite::Put { key, value });
+    assert!(now.eq(kept), "the signed messages as they were");
+    shows_receipt(&w, &later, &once, &before[0], 0, "moved").await;
+}
+
+/// The wallet is lost after its provider was, and its user's other wallet brings the record that
+/// it holds to the new service: one from before the receipt. The wallet restored from its backup
+/// shows the receipt from its copy at once, and once the record moved.
+#[tokio::test]
+async fn test_after_restore_older_record_after_a_loss_hides_no_receipt() {
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let mut tablet = w.wallet("tablet").await;
+    let over_ms = w.clock.now_ms() + DAY_MS;
+    let (once, record) = Box::pin(paid_request(&w, &mut shop, &mut wallet, ON, [0x61; 32])).await;
+    read(&mut tablet).await;
+    shop.confirm_payment(&record).await.unwrap().unwrap();
+    read(&mut wallet).await;
+    let mut payer = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
+    let kept = wallet.app().protocol_scan("paykit", b"cp/").await.unwrap();
+    let before = wallet.receipts(ReceiptsOf::All).await.unwrap().entries;
+    let backup = wallet.backup().await.unwrap();
+    drop(wallet);
+
+    let next = declare_loss(&w);
+    follow_loss(&mut tablet).await;
+    let device = store();
+    let mut restored = put_back(&w, &w.alice, &device, &backup).await;
+    follow_loss(&mut restored).await;
+    let held = held_record(&restored, &payer, &once).await;
+    assert!(held.proof.is_some() && held.receipt.is_none());
+    // It has read no index at the new service yet, which may list a move.
+    shows_receipt(&w, &restored, &once, &before[0], 1, "read").await;
+    let mut restored = reload(&w, restored, device).await;
+    shows_receipt(&w, &restored, &once, &before[0], 1, "loaded again").await;
+    let journal = restored.payments().await.unwrap();
+    assert_eq!(journal.len(), 1);
+    assert_eq!(journal[0].receipt.as_ref(), Some(&before[0]));
+
+    payer.goes_on_at(next, w.clock.now_ms());
+    w.clock.advance_ms(2 * MOVES_AFTER_MS);
+    let natural = natural_key::request_record(&once.payee, &once.request_hash);
+    payer.run(&[(payer.key(&natural), over_ms)]);
+    read(&mut restored).await;
+    idle(&w, &mut restored).await;
+    shows_receipt(&w, &restored, &once, &before[0], 0, "moved").await;
+    let now = restored.app().protocol_scan("paykit", b"cp/");
+    assert!(
+        now.await.unwrap() == kept,
+        "the signed messages as they were"
+    );
 }
 
 /// A backup made on the user's new phone, which has the receipt, is restored over the older

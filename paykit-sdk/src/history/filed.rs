@@ -16,7 +16,6 @@ use pubky_dispatch_client::app::{
     AppError, FiledCopy, Moved, RecordContent, Refusal as ClientRefusal, SharedRecord, Wanted,
 };
 
-use super::copies::shows_all;
 use super::join::join;
 use super::{over_a_delete, read_deleted};
 use crate::activity::ActivityTarget;
@@ -45,7 +44,7 @@ pub(crate) struct FiledRecords {
     pub(crate) side: Option<ActivitySide>,
     /// By their keys. `None` for one that can't be shown.
     records: BTreeMap<[u8; 32], Option<(Option<Label>, ActivityRecord)>>,
-    /// The keys of those the app keeps a copy of, and whether that is a receipt kept
+    /// The keys of those the app keeps a copy of, and whether that has the receipt
     /// ([`Paykit::copied`]).
     pub(super) copied: BTreeMap<[u8; 32], bool>,
     /// The keys of those that nobody paid, by every file that lists them ([`Paykit::read_filed`]).
@@ -403,8 +402,11 @@ impl Paykit {
         let record = held.and_then(|held| self.bind_shown(held, side, target.label().as_ref()));
         let is_held = record.is_some();
         let shown = filed.shown(&key, held, record);
-        let all = |one| shows_all(one, side == ActivitySide::Payee);
-        let shown = match is_held && shown.as_ref().is_some_and(all) {
+        let all = match shown.as_ref().filter(|_| is_held) {
+            Some(shown) => self.shows_all_alone(side, &key, shown).await?,
+            None => false,
+        };
+        let shown = match all {
             true => shown,
             false => on_heap(|| self.beside_copy(side, &key, is_held, shown)).await?,
         };
