@@ -1402,14 +1402,20 @@ pub(crate) async fn list_requests_sent(
 
 /// Whether `shop` receives a `paykit.private_payment_list_request` at its next read.
 pub(crate) async fn asked_for_a_list(shop: &mut paykit_sdk::Paykit) -> bool {
+    list_requests_taken(shop).await > 0
+}
+
+/// How many list requests `shop` receives at its next read.
+pub(crate) async fn list_requests_taken(shop: &mut paykit_sdk::Paykit) -> usize {
     let got = shop.receive(None).await.unwrap();
-    got.report.events.iter().any(|e| {
+    let asks = got.report.events.iter().filter(|e| {
         matches!(
             e,
             pubky_dispatch_client::app::AppEvent::MessageReceived { kind, .. }
                 if kind == "paykit.private_payment_list_request"
         )
-    })
+    });
+    asks.count()
 }
 
 #[tokio::test]

@@ -105,14 +105,15 @@
 //! which pauses until it has seen the record itself and its own user has confirmed.
 
 use paykit_lib::collections::Collection;
-use paykit_lib::derive::natural_key;
+use paykit_lib::derive::{natural_key, payment_obligation_blinded};
 use paykit_lib::identifiers::SettlementId;
 use paykit_lib::records::StoredMessage;
-use paykit_lib::Body;
+use paykit_lib::{AttemptId, Body};
 use pubky_dispatch_client::app::{
     AppError, AppEvent, EventId, Initiator, ReceiveContext, RecordContent, RecordTarget,
     Refusal as ClientRefusal, SharedRecord, UserConfirmed,
 };
+use pubky_dispatch_core::claims::ClaimView;
 use pubky_dispatch_core::enc::serde_b64;
 use pubky_dispatch_core::ops::RecordVersion;
 use serde::{Deserialize, Serialize};
@@ -259,11 +260,11 @@ impl DivergentMark {
         self.confirmed.is_none()
     }
 
-    /// The mark's collection; a mark is read only bound, so it names one of Paykit's, never
-    /// `block_floor`, whose divergence is kept with no mark and rewritten (`crate::floor`).
+    /// The mark's collection; a mark is read only bound, so it names one of Paykit's whose
+    /// divergence pauses the record ([`pauses`]).
     fn collection(&self) -> Result<Collection> {
         Collection::from_name(&self.collection)
-            .filter(|collection| *collection != Collection::BlockFloor)
+            .filter(|collection| pauses(*collection))
             .ok_or_else(PaykitError::corrupt)
     }
 
@@ -416,11 +417,13 @@ pub(crate) struct View {
 }
 
 impl View {
-    /// The view of `held`; `None` for a record of a collection that isn't Paykit's.
+    /// The view of `held`; `None` for a record of a collection that isn't Paykit's, or whose
+    /// divergence pauses nothing ([`pauses`]).
     pub(crate) fn of(held: &SharedRecord) -> Option<Self> {
+        let collection = Collection::from_name(&held.collection).filter(|c| pauses(*c))?;
         Some(Self {
             record: held.key,
-            collection: Collection::from_name(&held.collection)?,
+            collection,
             divergent: held.divergent,
             version: SeenVersion {
                 generation: held.version.generation,
@@ -558,6 +561,14 @@ impl Pause {
         self.blocks_by_hand() || self.credit_waits
     }
 
+    /// Whether it holds a credit over the record: as [`Pause::blocks_credit`] says, and for a
+    /// payment without a request (`unrequested`), which no user credits by hand, also while
+    /// the view shows the record divergent, whatever the user confirmed (Paykit spec 6,
+    /// "Divergent records"; 8.1 step 4).
+    pub(crate) fn holds_credit(self, unrequested: bool) -> bool {
+        self.blocks_credit() || (unrequested && self.divergent)
+    }
+
     /// A write over it that adds no stop waits for the user's confirmation: while the view
     /// shows it divergent and the user hasn't confirmed it (Paykit spec 6).
     pub(crate) fn write_waits(self) -> bool {
@@ -590,15 +601,62 @@ impl Pause {
     }
 }
 
+/// Reports for one pass over local records (Paykit spec 6). A Dispatch read can
+/// bring another report, so a pass ends before any such read.
+#[derive(Default)]
+pub(crate) struct WaitingReports {
+    by_record: Option<std::collections::HashMap<[u8; 32], Vec<EventId>>>,
+}
+
+impl WaitingReports {
+    /// Read once at the first judgment. Keep each record's reports in order,
+    /// in their own commits, only when the pass reaches that record.
+    async fn take_for(&mut self, wallet: &mut Paykit, record: &[u8; 32]) -> Result<()> {
+        if self.by_record.is_none() {
+            let mut reports = std::collections::HashMap::<_, Vec<_>>::new();
+            for (key, event) in wallet.waiting_reports().await? {
+                reports.entry(key).or_default().push(event);
+            }
+            self.by_record = Some(reports);
+        }
+        if let Some(events) = self.by_record.as_mut().and_then(|all| all.remove(record)) {
+            for event in events {
+                wallet.take_divergent_event(record, &event).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Paykit::pause_at`] within this pass, using the current held view.
+    pub(crate) async fn pause_at(
+        &mut self,
+        wallet: &mut Paykit,
+        record: &[u8; 32],
+    ) -> Result<Pause> {
+        self.take_for(wallet, record).await?;
+        wallet.pause_by_held(record).await
+    }
+}
+
 /// The collections whose records the load's sweep and [`Paykit::divergent_records`] look at:
 /// every collection of Paykit's (`Collection::ALL`), `allowance_ledgers` included (Paykit
-/// spec 6), but `block_floor`, whose divergence is kept and rewritten rather than paused for
-/// the user (`crate::floor`, Paykit wire 5.6, Rewriting the floor).
+/// spec 6), whose divergence pauses the record ([`pauses`]).
 fn divergent_collections() -> impl Iterator<Item = &'static str> {
     Collection::ALL
         .into_iter()
-        .filter(|collection| *collection != Collection::BlockFloor)
+        .filter(|collection| pauses(*collection))
         .map(Collection::name)
+}
+
+/// Whether a divergent record of `collection` is paused for the user. `block_floor` isn't: its
+/// divergence is kept and the floor rewritten (`crate::floor`, Paykit wire 5.6, Rewriting the
+/// floor). Nor is a history record: the user has nothing to decide on it, and it counts the
+/// same whatever it holds (`crate::history`).
+fn pauses(collection: Collection) -> bool {
+    !matches!(
+        collection,
+        Collection::BlockFloor | Collection::PayerHistory | Collection::PayeeHistory
+    )
 }
 
 /// Whether `stored` adds a stop to the record it goes into, which goes over a divergent view
@@ -946,12 +1004,15 @@ fn kept_id(stored: &StoredMessage) -> KeptId {
 ///   message of the sender keeping the most goes, of the lower identity between senders
 ///   keeping as many, as past the bound in all on replies before their record.
 ///
+/// The receipts `first` names ([`first_receipts`]) are kept whatever the bound, outside it.
+///
 /// Each message comes with the order its inbox accepted it in ([`Order`]), `new` with its
-/// own, which may come before messages kept already. Returns whether `new` is kept, and the identities of the kept messages
-/// that go.
+/// own, which may come before messages kept already. Returns whether `new` is kept, and the
+/// identities of the kept messages that go.
 fn kept_after(
     kept: &[(StoredMessage, Order)],
     new: &(StoredMessage, Order),
+    first: &[KeptId],
     reads: bool,
 ) -> (bool, Vec<KeptId>) {
     let id = |(stored, _): &(StoredMessage, Order)| kept_id(stored);
@@ -968,10 +1029,17 @@ fn kept_after(
         }
         return (true, kept.iter().map(id).collect());
     }
-    let mut all: Vec<&(StoredMessage, Order)> = kept.iter().chain(std::iter::once(new)).collect();
+    let new_id = id(new);
+    if first.contains(&new_id) {
+        return (true, Vec::new());
+    }
+    let mut all: Vec<&(StoredMessage, Order)> = kept
+        .iter()
+        .filter(|entry| !first.contains(&id(entry)))
+        .chain(std::iter::once(new))
+        .collect();
     all.sort_by_key(|(_, order)| *order);
     let first = id(all[0]);
-    let new_id = id(new);
     let sender = new.0.sender();
     let from = |entry: &(StoredMessage, Order)| entry.0.sender();
     // The new message's sender's own, past its share, earliest first, the role's first aside.
@@ -1021,6 +1089,49 @@ fn kept_after(
     }
     let kept_new = !gone.contains(&new_id);
     (kept_new, gone)
+}
+
+/// Of the receipts `kept` over one payer record and the one arriving, `new`, the first its
+/// inbox accepted from each sender for each attempt: where the attempt is shown
+/// ([`attempt_shown`]), the evidence that settles an attempt whose fate the payer may not
+/// know, which no bound drops (Paykit spec 8.1, "Stored entries"). None while the bound drops
+/// nothing.
+fn first_receipts<'a>(
+    kept: &'a [(StoredMessage, Order)],
+    new: &'a (StoredMessage, Order),
+) -> Vec<(&'a StoredMessage, AttemptId)> {
+    if kept.len() <= KEPT_OTHERS {
+        return Vec::new();
+    }
+    let mut all: Vec<&(StoredMessage, Order)> = kept.iter().chain(std::iter::once(new)).collect();
+    all.sort_by_key(|(_, order)| *order);
+    let mut seen = std::collections::BTreeSet::new();
+    all.into_iter()
+        .filter_map(|(stored, _)| match stored.body() {
+            Body::PaymentReceipt(receipt) => Some((stored, receipt.attempt_id)),
+            _ => None,
+        })
+        .filter(|(stored, attempt)| seen.insert((stored.sender(), attempt.to_bytes())))
+        .collect()
+}
+
+/// Whether this app's journal, by its `entry` of `attempt`, or `claim`, the claim of the
+/// obligation `receipt` names, as `view` holds it, shows the attempt, with the receipt's sender
+/// its payee. An entry on another claim is of another payment, whose attempt the receipt names
+/// for this one: it shows nothing. The claim of a payment without a request names no payee:
+/// only the entry does, or the record where it `reads`.
+fn attempt_shown(
+    receipt: &StoredMessage,
+    attempt: &AttemptId,
+    claim: &[u8; 32],
+    entry: Option<&crate::journal::JournalEntry>,
+    view: Option<&ClaimView>,
+    reads: bool,
+) -> bool {
+    let names_payee = receipt.message().refs.get(1).is_some();
+    entry.is_some_and(|entry| entry.obligation == *claim && entry.payee == receipt.sender())
+        || ((names_payee || reads)
+            && view.is_some_and(|view| view.attempt(&attempt.to_bytes()).is_some()))
 }
 
 /// Whether a message of `kept`, the messages kept over the record held as `view`, read bound,
@@ -1196,22 +1307,47 @@ pub(crate) fn step_keep(
         }
     }
     let order = (stored.accepted_at().ok_or_else(Fail::corrupt)?, seq);
-    let (keep, gone) = kept_after(&held_messages, &(stored.clone(), order), reads);
+    let new = (stored.clone(), order);
+    let mut first = Vec::new();
+    for (receipt, attempt) in first_receipts(&held_messages, &new) {
+        let claim = crate::receive::receipt_claim(
+            receipt,
+            &attempt,
+            |request, start| crate::receive::obligation(cx, &receipt.sender(), request, start),
+            |attempt| payment_obligation_blinded(&cx.blind(&attempt.to_bytes())),
+        );
+        let entry = crate::receive::journaled(cx, &attempt)?;
+        let view = cx.claim_view(&claim)?;
+        if attempt_shown(
+            receipt,
+            &attempt,
+            &claim,
+            entry.as_ref(),
+            view.as_ref(),
+            reads,
+        ) {
+            first.push(kept_id(receipt));
+        }
+    }
+    let (keep, gone) = kept_after(&held_messages, &new, &first, reads);
     // This step's own message, when the bound would drop it (it was accepted before the 16
     // latest kept, or in their millisecond before them), can't be dropped as one never
     // processed: the step's outcome writes its pair. It is kept instead, one over the bound,
     // until a later message of the role drops it with its pair forgotten.
     let keep = keep || gone.contains(&kept_id(stored));
+    let mut dropped_at = Vec::new();
     for (sender, msg_id) in gone {
-        let Some((dropped, _)) = held_messages
+        let Some((dropped, at)) = held_messages
             .iter()
             .find(|(held, _)| kept_id(held) == (sender, msg_id.clone()))
         else {
             continue;
         };
         // A message kept already and dropped for the bound is dropped as one never processed:
-        // its pair is forgotten in this step's commit, so a later re-send of it is taken. One
-        // the client won't forget yet stays kept, the bound over by one for this step.
+        // its pair is forgotten in this step's commit, so a later re-send of it is taken, and
+        // it counts in its sender's mark of dropped replies, which asks for it again (Paykit
+        // spec 8.1, "Stored entries"; 9). A list only gives way to a newer one. One the client
+        // won't forget yet stays kept, the bound over by one for this step.
         match cx.forget_processed(dropped.sender(), &msg_id) {
             Ok(_) => {}
             Err(AppError::Refused(ClientRefusal::NotNow(_))) => continue,
@@ -1226,7 +1362,11 @@ pub(crate) fn step_keep(
                 key: key::divergent_write(&record, role, &sender, &msg_id).into_bytes(),
             },
         );
+        if role != WriteRole::List {
+            dropped_at.push((sender, (at.0, at.0)));
+        }
     }
+    crate::receive::mark_dropped(cx, dropped_at)?;
     if !keep {
         return Ok(());
     }
@@ -1411,10 +1551,34 @@ impl Paykit {
         Ok(pauses)
     }
 
+    /// [`Paykit::pauses_at`], with what the client holds of each record.
+    pub(crate) async fn pauses_held(
+        &mut self,
+        records: &[([u8; 32], Option<SharedRecord>)],
+    ) -> Result<Vec<Pause>> {
+        let keys: Vec<_> = records.iter().map(|(record, _)| *record).collect();
+        self.take_waiting_reports(&keys).await?;
+        let mut pauses = Vec::with_capacity(records.len());
+        for (record, held) in records {
+            pauses.push(self.pause_with_held(record, held.as_ref()).await?);
+        }
+        Ok(pauses)
+    }
+
     /// [`Paykit::pause_at`] of a record whose waiting reports the caller has taken.
     async fn pause_by_held(&mut self, record: &[u8; 32]) -> Result<Pause> {
-        match self.app.shared_record(record).await? {
-            Some(held) => self.pause_by_view(&held).await,
+        let held = self.app.shared_record(record).await?;
+        self.pause_with_held(record, held.as_ref()).await
+    }
+
+    /// [`Paykit::pause_by_held`], with what the client holds at `record` as `held`.
+    async fn pause_with_held(
+        &mut self,
+        record: &[u8; 32],
+        held: Option<&SharedRecord>,
+    ) -> Result<Pause> {
+        match held {
+            Some(held) => self.pause_by_view(held).await,
             None => {
                 let marked = self.marked(record, None).await?;
                 self.pause_with(record, &marked, None).await
@@ -1601,9 +1765,7 @@ impl Paykit {
         );
         if unrequested {
             let pauses = self.pauses_at(&records).await?;
-            return Ok(!pauses
-                .iter()
-                .any(|pause| pause.divergent || pause.blocks_credit()));
+            return Ok(!pauses.iter().any(|pause| pause.holds_credit(true)));
         }
         self.refuse_where(&records, Pause::blocks_credit, true)
             .await?;
@@ -1732,10 +1894,12 @@ impl Paykit {
     /// that is damaged is found when it is used.
     pub(crate) async fn sweep_divergent(&mut self) -> Result<()> {
         Box::pin(self.keep_held_floor()).await?;
+        let mut reports = WaitingReports::default();
         for collection in divergent_collections() {
             for held in self.app.records_needing_care(collection).await? {
                 if held.divergent {
-                    self.pause_of(&held).await?;
+                    reports.take_for(self, &held.key).await?;
+                    self.pause_by_view(&held).await?;
                 }
             }
         }
@@ -1822,13 +1986,17 @@ impl Paykit {
             .await?;
         let mut left = values.len();
         let mut proofs = Vec::new();
+        let mut reports = WaitingReports::default();
         for (rest, value) in values {
             if value.settlement.is_none() {
                 continue;
             }
             let held = self.app.shared_record(&value.record).await?;
             if crate::receive::holds_activity(held.as_ref())
-                || self.pause_at(&value.record).await?.kept_writes_wait()
+                || reports
+                    .pause_at(self, &value.record)
+                    .await?
+                    .kept_writes_wait()
                 || self.side_unlisted(crate::hold::RecordSide::Payee).await?
             {
                 continue;
@@ -2004,16 +2172,19 @@ impl Paykit {
     /// processed pair stays as it is, so it is applied once; the copy kept before goes in
     /// the commit that keeps it here. A message kept over the record already, from the same
     /// sender at the same `msg_id`, stays as it is. It keeps its order, `order`, its
-    /// acceptance time and the feed `seq` its entry was read at ([`Order`]). A kept message the bound drops is dropped as one never
-    /// processed, its pair forgotten in the commit that drops it, as in the receive step
+    /// acceptance time and the feed `seq` its entry was read at ([`Order`]). A kept message the
+    /// bound drops is dropped as one never processed, its pair forgotten and the drop counted
+    /// in its sender's mark in the commit that drops it, as in the receive step
     /// ([`step_keep`]); one the client won't forget yet stays, over the bound, and so does
     /// this one when the bound would drop it, until a later message of its role drops it so.
+    /// `asks_read` is of the caller's whole pass ([`Paykit::drop_reply`]).
     pub(crate) async fn keep_over_paused(
         &mut self,
         held: &SharedRecord,
         stored: &StoredMessage,
         order: Order,
         kept_key: &str,
+        asks_read: &mut bool,
     ) -> Result<()> {
         let (Some(role), Some(view)) = (WriteRole::of(stored), View::of(held)) else {
             return Ok(());
@@ -2033,9 +2204,32 @@ impl Paykit {
         }
         let id = kept_id(stored);
         let kept_already = held_messages.iter().any(|(held, _)| kept_id(held) == id);
-        let (keep, gone) = kept_after(&held_messages, &(stored.clone(), order), true);
+        let new = (stored.clone(), order);
+        let mut first = Vec::new();
+        for (receipt, attempt) in first_receipts(&held_messages, &new) {
+            let sender = receipt.sender();
+            let claim = crate::receive::receipt_claim(
+                receipt,
+                &attempt,
+                |request, start| self.obligation(&sender, request, start),
+                |attempt| self.payment_obligation(attempt),
+            );
+            let entry = self.journal_entry(&attempt).await?;
+            let view = self.app.claim_evidence(&claim).await?.map(|kept| kept.view);
+            if attempt_shown(
+                receipt,
+                &attempt,
+                &claim,
+                entry.as_ref(),
+                view.as_ref(),
+                true,
+            ) {
+                first.push(kept_id(receipt));
+            }
+        }
+        let (keep, gone) = kept_after(&held_messages, &new, &first, true);
         for (sender, dropped_id) in gone.iter().filter(|gone| **gone != id) {
-            let Some((dropped, _)) = held_messages
+            let Some((_, at)) = held_messages
                 .iter()
                 .find(|(held, _)| kept_id(held) == (*sender, dropped_id.clone()))
             else {
@@ -2044,19 +2238,8 @@ impl Paykit {
             let delete = pubky_dispatch_client::app::LocalWrite::Delete {
                 key: key::divergent_write(&record, role, sender, dropped_id).into_bytes(),
             };
-            match self
-                .app
-                .forget_processed(
-                    crate::protocol::BACKUP_NAME,
-                    dropped.sender(),
-                    dropped_id,
-                    &[delete],
-                )
-                .await
-            {
-                Ok(_) | Err(AppError::Refused(ClientRefusal::NotNow(_))) => {}
-                Err(error) => return Err(error.into()),
-            }
+            self.drop_reply(*sender, dropped_id, at.0, delete, asks_read)
+                .await?;
         }
         let mut tx = Tx::default();
         tx.delete(kept_key);
@@ -2191,11 +2374,9 @@ impl Paykit {
     ///
     /// [`PaykitError::Conflict`] when the record the app holds is another write than the one
     /// shown, is no longer held, or shows divergent now and was shown not to: the host shows
-    /// it again; [`Refusal::NotFound`] for a record the app neither has seen divergent nor
-    /// holds divergent now, or one shown not divergent whose pause has ended since, whatever a
-    /// later read reported of it: the record's next check pauses it again;
-    /// [`Refusal::CertificateRefused`] while the app's certificate fails Paykit's checks; a
-    /// store failure, or a mark that doesn't read.
+    /// it again. [`Refusal::NotFound`] when the record has no mark and its current view
+    /// doesn't show it divergent, even if it was shown divergent. A waiting report then
+    /// pauses the record at its next check. A store failure, or a mark that doesn't read.
     pub async fn confirm_divergent(
         &mut self,
         shown: &DivergentRecord,
@@ -2217,17 +2398,14 @@ impl Paykit {
             )
             .into());
         }
-        let (mut marked, mut view) = self.mark_and_view(record).await?;
-        if marked == Marked::Clear && shown.divergent {
-            // Shown by its view alone, as the list shows it, with no mark that took the
-            // client's report: taken now, or it would pause the record again. Any other report
-            // may be of a later divergence than the one shown, and asks again: one beside a
-            // mark, and one of a record shown not divergent, whose mark has ended since. The
-            // version tells neither, as an upload conflicts with a write and leaves it.
-            self.take_waiting_reports(&[*record]).await?;
-            (marked, view) = self.mark_and_view(record).await?;
-        }
+        let (mut marked, view) = self.mark_and_view(record).await?;
         let divergent = view.is_some_and(|view| view.divergent);
+        if marked == Marked::Clear && shown.divergent && divergent {
+            // The view alone showed the divergence. Once it clears, a waiting report may
+            // be of a later divergence at the same write (Paykit spec 6).
+            self.take_waiting_reports(&[*record]).await?;
+            marked = self.marked(record, view.as_ref()).await?;
+        }
         if marked == Marked::Clear && !divergent {
             return Err(Refusal::NotFound.into());
         }
@@ -2252,12 +2430,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_divergent_collections_cover_every_collection_but_the_floor() {
+    fn test_divergent_collections_cover_every_collection_the_user_decides_on() {
         let looked_at: Vec<&str> = divergent_collections().collect();
         for collection in Collection::ALL {
             assert_eq!(
                 looked_at.contains(&collection.name()),
-                collection != Collection::BlockFloor,
+                !matches!(
+                    collection,
+                    Collection::BlockFloor | Collection::PayerHistory | Collection::PayeeHistory
+                ),
                 "{collection:?}"
             );
         }
@@ -2755,20 +2936,20 @@ mod tests {
         let new = taken_in.pop().unwrap();
         let mut kept = Vec::new();
         for entry in taken_in {
-            let (keep, gone) = kept_after(&kept, &entry, true);
+            let (keep, gone) = kept_after(&kept, &entry, &[], true);
             assert!(keep && gone.is_empty());
             kept.push(entry);
         }
         // The same message again is no new one.
-        assert_eq!(kept_after(&kept, &kept[3], true), (false, Vec::new()));
+        assert_eq!(kept_after(&kept, &kept[3], &[], true), (false, Vec::new()));
         // Past the bound, the earliest taken of the others goes, the first taken staying,
         // although its `msg_id` is the highest.
-        let (keep, gone) = kept_after(&kept, &new, true);
+        let (keep, gone) = kept_after(&kept, &new, &[], true);
         assert!(keep);
         assert_eq!(gone, vec![kept_id(&kept[1].0)]);
         kept.remove(1);
         kept.push(new);
-        let (keep, gone) = kept_after(&kept, &late, true);
+        let (keep, gone) = kept_after(&kept, &late, &[], true);
         assert!(keep);
         assert_eq!(gone, vec![kept_id(&kept[1].0)]);
         // Every message of an earlier millisecond comes before them all, whatever its `seq`.
@@ -2861,7 +3042,7 @@ mod tests {
         let alices: Vec<KeptId> = kept.iter().map(|(stored, _)| kept_id(stored)).collect();
         for seq in 0..3 {
             let new = taken(reply(&carol), (KEPT_OTHERS + 1 + seq) as u64);
-            let (_, gone) = kept_after(&kept, &new, false);
+            let (_, gone) = kept_after(&kept, &new, &[], false);
             assert!(gone.iter().all(|id| !alices.contains(id)), "{gone:?}");
             kept.retain(|(stored, _)| !gone.contains(&kept_id(stored)));
             kept.push(new);
@@ -2908,7 +3089,7 @@ mod tests {
         let mut kept = in_order(from);
         let new = kept.pop().unwrap();
         assert_eq!(kept.len(), KEPT_CAP);
-        let (keep, gone) = kept_after(&kept, &new, true);
+        let (keep, gone) = kept_after(&kept, &new, &[], true);
         assert!(keep);
         assert_eq!(gone.len(), 1, "{gone:?}");
         assert_ne!(gone[0].0, alice.id());
@@ -2921,7 +3102,7 @@ mod tests {
         let mut kept = in_order(from);
         let new = kept.pop().unwrap();
         assert_eq!(kept.len(), KEPT_CAP);
-        let (keep, gone) = kept_after(&kept, &new, false);
+        let (keep, gone) = kept_after(&kept, &new, &[], false);
         assert!(keep);
         assert_eq!(gone, vec![kept_id(&kept[1].0)]);
         assert_eq!(gone[0].0, alice.id());

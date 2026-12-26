@@ -262,7 +262,6 @@ impl Paykit {
     /// measure, such as an upload over its record marks, so `more` covers that one.
     pub(crate) fn held_decisions_open(&self, report: &ReceiveReport, listing: &Listing) -> bool {
         !report.stopped
-            && self.certificate_refused().is_none()
             && self.app.recovery_required().is_none()
             && self.app.alarm().is_none()
             && !report.more

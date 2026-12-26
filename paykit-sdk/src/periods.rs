@@ -23,8 +23,9 @@ use std::future::Future;
 use paykit_lib::bodies::{period_details_order, PaymentRequest, PeriodDetails, RequestDestination};
 use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
+use paykit_lib::history::billing_period_date;
 use paykit_lib::kinds::Kind;
-use paykit_lib::periods::{BillingPeriod, PeriodRef};
+use paykit_lib::periods::{automatic_window_end, BillingPeriod, PeriodRef};
 use paykit_lib::records::{
     ActivityRecord, ActivitySide, RecordBinding, StoredMessage, MAX_ATTEMPTED_PERIODS,
 };
@@ -53,9 +54,8 @@ use crate::paykit::Paykit;
 use crate::receipts::{period_request_target, received_receipt, ReceivedReceipt};
 use crate::records::{conflict, KeptMessage, WrittenWith};
 use crate::requests::{
-    accepted, cancelled, expiry_deadline, payment_ended, payment_history_lost, read_failure,
-    refuse_blocked_acceptance, rejected, request_of, says_nothing_now, MessageDelivery, RequestRef,
-    SentMessage,
+    accepted, cancelled, expiry_deadline, payment_ended, read_failure, refuse_blocked_acceptance,
+    rejected, request_of, says_nothing_now, MessageDelivery, RequestRef, SentMessage,
 };
 
 /// How many times a payee's write of period details is built again after its record changed
@@ -114,10 +114,11 @@ pub struct PeriodView {
     pub paid: bool,
     /// The payer's: the period isn't shown paid, but a payment of it may have been made or
     /// may still be: an own app's attempt is open, or its outcome isn't known, as a one-time
-    /// request shows with [`crate::RequestStatus::MayBePaid`] (Paykit spec 7.2, 7.3). It
-    /// stays set after a cancellation until the attempt's outcome (Paykit spec 8.2,
-    /// "Ending"), and for a `failed` attempt of another own app, whose own payment method
-    /// alone answers for it (Paykit spec 7.1). Never set on the payee's side.
+    /// request shows with [`crate::RequestStatus::MayBePaid`] (Paykit spec 7.2, 7.3). Or its
+    /// record, or its request's, may have been moved to the Homeserver with that in it (Paykit
+    /// spec 6.1, "Not here"). It stays set after a cancellation until the attempt's outcome
+    /// (Paykit spec 8.2, "Ending"), and for a `failed` attempt of another own app, whose own
+    /// payment method alone answers for it (Paykit spec 7.1). Never set on the payee's side.
     pub may_be_paid: bool,
     /// The payer's: this app is paying the period now, as a one-time request shows with
     /// [`crate::RequestStatus::BeingPaidHere`]: its own attempt is open, and no restore left it
@@ -377,7 +378,7 @@ fn period_view(
 
 /// The period records that belong to the signed request in `parent`, in period order.
 pub(crate) fn period_views(
-    held: Vec<([u8; 32], ActivityRecord)>,
+    held: &[([u8; 32], ActivityRecord)],
     parent: &ActivityRecord,
 ) -> Vec<PeriodView> {
     let mut views: Vec<PeriodView> = held
@@ -546,6 +547,15 @@ pub(crate) fn period_key(payee: &[u8; 32], request_hash: &[u8; 32], period: &Per
     natural_key::period_record(payee, request_hash, period.start_secs())
 }
 
+/// The refusal of period details for an old Billing Period whose record isn't here and may
+/// have been moved: it may show the period paid (Paykit spec 6.1, "Not here").
+fn period_record_moved() -> PaykitError {
+    Refusal::HeldForUser(crate::HeldForUserReason::RecordUnreadable(
+        "Paykit spec 6.1: the period's record may have been moved",
+    ))
+    .into()
+}
+
 /// The refusal of a write over a period record held as a value the app can't read: never
 /// written over, it waits to be rewritten or recovered (Paykit spec 8.1; Paykit wire 5.3).
 fn period_record_unread() -> PaykitError {
@@ -577,7 +587,8 @@ impl Paykit {
         target: &ActivityTarget,
         reads: Reads,
     ) -> Result<Option<ActivityRecord>> {
-        if let Some(held) = self.app.shared_record(&self.activity_key(target)?).await? {
+        let held = self.app.shared_record(&self.activity_key(target)?).await?;
+        if let Some(held) = held.filter(|held| held.content != RecordContent::Deleted) {
             return self.checked_period_activity(target, &held).map(Some);
         }
         if reads == Reads::Only {
@@ -624,13 +635,14 @@ impl Paykit {
     }
 
     /// The record at `target` as the app holds it, judged as one read now is. `None` for one
-    /// the app holds no copy of, or found gone.
+    /// the app holds no copy of, found gone or read a delete of.
     pub(crate) async fn held_period_activity(
         &self,
         target: &ActivityTarget,
     ) -> Result<Option<ActivityRecord>> {
         let key = self.activity_key(target)?;
-        let Some(held) = self.app.shared_record(&key).await? else {
+        let held = self.app.shared_record(&key).await?;
+        let Some(held) = held.filter(|held| !crate::history::read_deleted(held)) else {
             return Ok(None);
         };
         if self.record_gone(&key).await? {
@@ -646,7 +658,8 @@ impl Paykit {
         target: &ActivityTarget,
         crossing_payee: Option<[u8; 32]>,
     ) -> Result<std::result::Result<Option<ActivityRecord>, KeptReason>> {
-        if let Some(held) = self.app.shared_record(&self.activity_key(target)?).await? {
+        let held = self.app.shared_record(&self.activity_key(target)?).await?;
+        if let Some(held) = held.filter(|held| held.content != RecordContent::Deleted) {
             let record = self.checked_period_activity(target, &held)?;
             self.pause_of(&held).await?;
             if payment_ended(&record, crossing_payee) {
@@ -660,22 +673,15 @@ impl Paykit {
             }
         }
         let held = match read {
+            // Not here: what that says of a payment is judged where one is planned
+            // ([`Paykit::absent`]).
+            read if crate::history::shows_none(&read) => return Ok(Ok(None)),
             RecordRead::Fresh(held) => held,
             RecordRead::Kept {
-                reason: KeptReason::NotFound,
-                record: None,
-            } => return Ok(Ok(None)),
-            RecordRead::Kept {
-                reason: reason @ (KeptReason::Unreachable(_) | KeptReason::Inconclusive),
-                ..
-            } => return Ok(Err(reason)),
-            RecordRead::Kept {
-                record: Some(held), ..
-            } if held.content == RecordContent::Deleted => {
-                return Err(payment_history_lost().into())
-            }
-            RecordRead::Kept {
-                reason: reason @ KeptReason::DispatchRefused { .. },
+                reason:
+                    reason @ (KeptReason::Unreachable(_)
+                    | KeptReason::Inconclusive
+                    | KeptReason::DispatchRefused { .. }),
                 ..
             } => return Ok(Err(reason)),
             _ => return Err(period_record_unread()),
@@ -684,19 +690,17 @@ impl Paykit {
             .map(|record| Ok(Some(record)))
     }
 
-    /// A delete can hide the only paid proof after the claim expires (Paykit spec 6).
+    /// The period or request record `held` at `target`, a write the app took and that reads.
     fn checked_period_activity(
         &self,
         target: &ActivityTarget,
         held: &SharedRecord,
     ) -> Result<ActivityRecord> {
-        if held.content == RecordContent::Deleted {
-            return Err(payment_history_lost().into());
-        }
         if crate::hold::awaits_key(&held.content) {
             return Err(crate::hold::value_awaits_key());
         }
-        if held.flagged || held.not_taken || held.different_write_at_held_version {
+        let not_taken = held.not_taken && !crate::history::is_over_a_delete(held);
+        if held.flagged || not_taken || held.different_write_at_held_version {
             return Err(period_record_unread());
         }
         let record = self
@@ -932,6 +936,7 @@ impl Paykit {
             // uploads can leave: the client builds the next write on that one, which this
             // app hasn't read, and may hold a receipt (Dispatch spec 12.6 step 3).
             match self.app.read_record_fresh(&into.record_target()).await? {
+                read if crate::history::shows_none(&read) => {}
                 RecordRead::Fresh(_)
                 | RecordRead::Kept {
                     reason: KeptReason::NotFound | KeptReason::Older(_),
@@ -940,6 +945,7 @@ impl Paykit {
                 RecordRead::Kept {
                     reason:
                         reason @ (KeptReason::Unreachable(_)
+                        | KeptReason::DispatchRefused { .. }
                         | KeptReason::Inconclusive
                         | KeptReason::Overtaken { .. }),
                     ..
@@ -950,9 +956,20 @@ impl Paykit {
             if crate::records::activity_base_changed(held.as_ref()) {
                 return Err(period_record_unread());
             }
+            // Another own app may have credited the period since the copy was written.
+            if held.as_ref().is_some_and(crate::history::is_over_a_delete) {
+                return Err(period_record_moved());
+            }
             let held = match held.map(|held| held.content) {
-                None => None,
-                Some(RecordContent::Deleted) => return Err(payment_history_lost().into()),
+                None => {
+                    let date = billing_period_date(request, &details.billing_period)?;
+                    let target = into.record_target();
+                    if self.absent(&target, None, date).await?.may_be_moved() {
+                        return Err(period_record_moved());
+                    }
+                    None
+                }
+                Some(RecordContent::Deleted) => return Err(period_record_moved()),
                 Some(content) if crate::hold::awaits_key(&content) => {
                     return Err(crate::hold::value_awaits_key());
                 }
@@ -1069,7 +1086,7 @@ impl Paykit {
 /// `attempted_periods` with `start` added (Paykit spec 8.2, "Attempted periods"): the listed
 /// periods in `finished`, whose claims have no open attempt, dropped, the list ascending,
 /// each start once. `None` when 16 would stay listed besides it: no attempt on another
-/// period then. A listed `start` needs no write; the caller doesn't ask.
+/// period then.
 pub(crate) fn attempted_with(listed: &[u64], start: u64, finished: &[u64]) -> Option<Vec<u64>> {
     let mut list: Vec<u64> = listed
         .iter()
@@ -1142,7 +1159,7 @@ pub(crate) fn automatic_window_ended(
     deadline: Option<u64>,
     time: Option<u64>,
 ) -> bool {
-    time.is_none_or(|now| now >= deadline.unwrap_or(period.ends_at).min(period.ends_at))
+    time.is_none_or(|now| now >= automatic_window_end(period, deadline))
 }
 
 impl Paykit {
@@ -1157,7 +1174,8 @@ impl Paykit {
         funding: Option<&paykit_lib::AllowanceId>,
         crossing_payee: Option<[u8; 32]>,
     ) -> Result<bool> {
-        let Some(held) = self.app.shared_record(&self.activity_key(target)?).await? else {
+        let held = self.app.shared_record(&self.activity_key(target)?).await?;
+        let Some(held) = held.filter(|held| !crate::history::read_deleted(held)) else {
             return Ok(true);
         };
         if held.doubtful || self.pause_seen_held(&held).await?.blocks_automatic() {
@@ -1619,15 +1637,31 @@ impl Paykit {
         // stops it instead, as a one-time request is: one past its deadline goes on to the
         // checks below, and one whose destination's app is no longer current, or that
         // requires an app the payee removed, is refused for that.
+        // What the client holds of both, for the pauses and for a moved record: that of the
+        // request decides for the period too.
+        let records = [
+            (record_key, self.app.shared_record(&record_key).await?),
+            (
+                period_record_key,
+                self.app.shared_record(&period_record_key).await?,
+            ),
+        ];
+        let [(_, parent), (_, own)] = &records;
+        let own_mark = held_period.as_ref().map(|held| held.manual_only);
+        let may_be_moved = self
+            .record_may_be_moved(&stored, None, parent.as_ref(), Some(record.manual_only), by)
+            .await?
+            || self
+                .record_may_be_moved(&stored, Some(period), own.as_ref(), own_mark, by)
+                .await?;
         if automatic {
-            let keys = [record_key, period_record_key];
-            let pauses = Box::pin(self.pauses_at(&keys)).await?;
+            let pauses = Box::pin(self.pauses_held(&records)).await?;
             if let Some(at) = pauses.into_iter().position(Pause::blocks_automatic) {
-                return Err(self.divergent_refusal(keys[at]).await?);
+                return Err(self.divergent_refusal(records[at].0).await?);
             }
         } else {
-            // Both are read also past a deadline: what is seen divergent now stays paused.
-            let pauses = Box::pin(self.pauses_at(&[record_key, period_record_key])).await?;
+            // Both are judged also past a deadline: what is seen divergent now stays paused.
+            let pauses = Box::pin(self.pauses_held(&records)).await?;
             let paused = pauses.into_iter().any(Pause::blocks_by_hand);
             if paused && !late && !self.deadline_passed(deadline) {
                 Box::pin(self.refuse_unpayable_request(
@@ -1681,8 +1715,10 @@ impl Paykit {
         let (claim, doubt_confirmed) = self
             .claim_reading(
                 &obligation,
+                held_period.as_ref(),
                 &stored,
                 Some(period),
+                may_be_moved,
                 deadline,
                 earlier,
                 &options,
@@ -1957,6 +1993,7 @@ impl Paykit {
             user_paid: false,
             request: Some(KeptMessage::of(&stored)),
             record_held: false,
+            record_not_here: false,
             transfer_bound: Some(bound),
             price,
             failed_on_claim: false,
@@ -2120,7 +2157,13 @@ impl Paykit {
         by: Initiator,
     ) -> Result<Option<(Vec<Condition>, OpKind)>> {
         let mut next = match held {
-            Some(record) if record.manual_only && by == Initiator::User => return Ok(None),
+            Some(record)
+                if record.manual_only
+                    && by == Initiator::User
+                    && !self.kept_over_a_delete(target).await? =>
+            {
+                return Ok(None)
+            }
             Some(record) => record.clone(),
             None => {
                 let content = self
@@ -2128,7 +2171,7 @@ impl Paykit {
                     .shared_record(&self.activity_key(target)?)
                     .await?
                     .map(|held| held.content);
-                if content.is_some() {
+                if content.is_some_and(|content| content != RecordContent::Deleted) {
                     return Err(period_record_unread());
                 }
                 bare_period_record(request, period)
@@ -2151,7 +2194,8 @@ impl Paykit {
     /// (Paykit spec 8.2): the period added at the record's next version, and every listed
     /// period whose claim, read now, has no open attempt dropped, each with a `claim_step`
     /// condition at the step read, so an attempt on it meanwhile fails the batch. `None` for
-    /// a period listed already, whose attempt writes no record.
+    /// a period listed already, whose attempt writes no record, unless the app keeps only its
+    /// copy over the record's delete: it writes that back (Paykit spec 6.1).
     ///
     /// # Errors
     ///
@@ -2164,7 +2208,7 @@ impl Paykit {
         request: &RequestRef,
         start: u64,
     ) -> Result<Option<(Vec<Condition>, OpKind)>> {
-        if record.attempted_periods.contains(&start) {
+        if record.attempted_periods.contains(&start) && !self.kept_over_a_delete(target).await? {
             return Ok(None);
         }
         let (finished, conditions) = self.finished_periods(record, request).await?;

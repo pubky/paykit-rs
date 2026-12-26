@@ -638,8 +638,9 @@ pub trait Rail: Send + Sync {
     ///   again; it is never refused as unsupported, nor is the payee asked for a newer list.
     /// - Otherwise, a payable candidate that failed the transfer check refuses the payment
     ///   as [`crate::Refusal::Transfer`], the first one's refusal.
-    /// - Otherwise, when the conversion terms left a payable candidate unusable, the payment
-    ///   is refused as [`crate::Refusal::UnsupportedEndpoint`], naming why.
+    /// - Otherwise, when the conversion terms left a payable candidate unusable, or a payment
+    ///   without a request would transfer an asset too long for its proof, the payment is
+    ///   refused as [`crate::Refusal::UnsupportedEndpoint`], naming why.
     /// - Otherwise the method pays none: the payment is refused as
     ///   [`crate::Refusal::UnsupportedEndpoint`].
     ///
@@ -773,17 +774,35 @@ pub trait Rail: Send + Sync {
     /// read from its history (Paykit spec 7.2).
     ///
     /// The SDK asks this before any lookup of the attempt. `None` sends the SDK to
-    /// [`Rail::payment_by`], whose answer it reads as history. `Some` is the method's own
+    /// [`Rail::payment_by`], whose answer it reads as history. `Some(Ok(_))` is the method's own
     /// answer: only a `Paid` ends the question; after a `Pending` or a `Failed`, a method that
     /// declares a history ([`RailDeclaration::history`]) is still asked there, for a payment
     /// completed or running since, and the stronger answer stands, `Paid` over `Pending` over
-    /// `Failed` (Paykit spec 7.1, 7.2). A method's own answer to a handoff is definitive even for an attempt
+    /// `Failed` (Paykit spec 7.1, 7.2). `Some(Err(_))` with [`RailError::Refused`] says that the
+    /// method refused the attempt's first handoff, so nothing was and nothing will be submitted:
+    /// it is recorded as [`Rail::pay`]'s own refusal is, with no payment started, and the
+    /// history isn't asked, unless the payment was seen made or running, over which a refusal
+    /// stands no more than a `Failed` does. A method never gives a repeat's refusal here: it
+    /// says nothing of the handoff before it. Any other error is no answer.
+    ///
+    /// Such an answer, a refusal included, is newer than a read of the history that began before
+    /// it came. A method whose [`Rail::pay`] call can outlive the SDK's wait answers such a read
+    /// with [`RailError::Unavailable`] where the history lacks the attempt or shows it failed,
+    /// and a later step finds the answer here. While the call still runs, a history that lacks
+    /// the attempt is `Unavailable` too: the call may still submit it, so the payment stays
+    /// open (Paykit spec 7.2).
+    ///
+    /// A method's own answer to a handoff is definitive even for an attempt
     /// a restore left in doubt, while its history is not when it doesn't survive a restore of
     /// the paying device ([`RailDeclaration::history_survives_restore`]; Dispatch spec 12.4).
     /// The default, `None`, reads every answer as history, so a method that keeps no answer of
     /// its own needs nothing here. A `Rail` that wraps another forwards this too, or the inner
     /// method's own answers read as history.
-    fn handoff_answer(&self, idempotency_key: AttemptId, maker: [u8; 16]) -> Option<RailOutcome> {
+    fn handoff_answer(
+        &self,
+        idempotency_key: AttemptId,
+        maker: [u8; 16],
+    ) -> Option<Result<RailOutcome, RailError>> {
         let _ = (idempotency_key, maker);
         None
     }
@@ -810,9 +829,24 @@ pub trait Rail: Send + Sync {
     /// through one consistent current wallet snapshot. The wallet establishes coverage
     /// using its own history. A Dispatch timestamp cannot date a wallet handoff.
     ///
-    /// Return `None` when any account, path, original attempt ID, transfer amount or part
-    /// of that history cannot be accounted for. Only a complete scan may return `Some`,
-    /// including `Some(vec![])` for an account that has never submitted a payment.
+    /// `Some`: the complete history, for a host that supplies one. An error: the host supplies
+    /// one but can't read it now; it holds automatic payment. `None`: the host supplies none,
+    /// whether or not the wallet keeps one.
+    ///
+    /// Which to choose: with a history supplied, an Allowance can go on after a restore even
+    /// where the method's own lookups expire, and without asking the user where the history
+    /// explains everything since the backup and no resume was confirmed before. But it then
+    /// counts for every automatic payment, except under an Allowance resumed after a provider
+    /// loss, where only the method's own lookups answer (Paykit spec 8.3, After provider loss).
+    /// In this version a failed or still pending payment the user made by hand in it holds
+    /// automatic payment. A host whose method's own lookups last, for every installation that
+    /// uses the App ID, can do without one: after each restore the user confirms a resume, and
+    /// again if another installation moves the ledger on by more than one write before this app
+    /// reads it.
+    ///
+    /// Only a complete scan may return `Some`, including `Some(vec![])` for an account that has
+    /// never submitted a payment. A wallet where an account, path, original attempt ID, transfer
+    /// amount or part of that history can never be accounted for supplies none.
     ///
     /// While it answers `None`, an executor can still pay automatically from its own method's
     /// lookups instead (Paykit spec 8.3, Own lookups outside a restore): it asks
@@ -831,9 +865,7 @@ pub trait Rail: Send + Sync {
     ///   its App ID across installations answers it for all of them, or supplies this history
     ///   (Paykit spec 11, App IDs across installations).
     ///
-    /// An `Err` is no answer: it holds automatic payment and never falls back to those lookups,
-    /// so return one when the history exists but can't be read now, and `None` only when the
-    /// wallet keeps no complete history.
+    /// An `Err` never falls back to those lookups.
     ///
     /// It is asked only of a method whose declaration has both [`RailDeclaration::history`]
     /// and [`RailDeclaration::history_survives_restore`]; any other method supplies no complete

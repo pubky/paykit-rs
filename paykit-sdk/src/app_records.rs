@@ -1101,7 +1101,7 @@ impl Paykit {
         }
         bind.entry.check_bound(|input| self.app.blind(input))?;
         let mut tx = Tx::default();
-        tx.put(&key::journal(&bind.entry.attempt()?), &*bind.entry)?;
+        tx.journal(bind.entry)?;
         self.local_commit(tx).await
     }
 
@@ -1144,7 +1144,7 @@ impl Paykit {
         if let (Some(bind), Some((used, doc, now))) = (bind, used) {
             if bind.tighten(used, doc, now) && bind.journaled {
                 bind.entry.check_bound(|input| self.app.blind(input))?;
-                tx.put(&key::journal(&bind.entry.attempt()?), &*bind.entry)?;
+                tx.journal(bind.entry)?;
             }
         }
         self.local_commit(tx).await
@@ -1163,8 +1163,7 @@ impl Paykit {
     /// # Errors
     ///
     /// [`Refusal::IdentityUnavailable`] or [`Refusal::IdentityUnconfirmed`] for the payee's
-    /// `identity.json`, including when repeated record reads outlast each fresh identity;
-    /// [`Refusal::CertificateRefused`] under a certificate Paykit refuses.
+    /// `identity.json`, including when repeated record reads outlast each fresh identity.
     pub async fn public_endpoints(
         &mut self,
         payee: &[u8; 32],

@@ -6,6 +6,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use paykit_lib::AttemptId;
 use paykit_sdk::{
     CommitOutcome, PayOptions, PayOutcome, Paykit, PaykitBackup, PaykitConfig, PaykitError, Rail,
     Refusal,
@@ -23,11 +24,15 @@ use pubky_dispatch_core::claims::{Basis, ClaimStatus, RECONCILIATION_MS};
 use pubky_dispatch_core::enc::b64;
 use serde_json::json;
 
-use super::alarm_end::{claim, claim_shown, keeps_a_proof, refused_as_paid, requested, Requested};
-use super::{
-    declare_loss, declare_second_loss, executions, follow_loss, LATER_SECRET, NEXT_SECRET,
+use super::alarm_end::{
+    claim, claim_shown, keeps_a_proof, refused_as_paid, requested, requested_by, Requested,
 };
-use crate::common::{sign_again, store, World, HOUR_MS};
+use super::{
+    declare_loss, declare_second_loss, executions, follow_generation, follow_loss, LATER_SECRET,
+    NEXT_SECRET,
+};
+use crate::common::{sign_again, store, FailingRecordReads, World, HOUR_MS};
+use crate::receipts::deliver_proved_receipt;
 
 const PAID: [u8; 16] = [31; 16];
 const FAILED: [u8; 16] = [32; 16];
@@ -265,6 +270,58 @@ async fn test_settled_mark_of_the_service_followed_raises_the_alarm_after_a_rest
 }
 
 #[tokio::test]
+async fn test_settled_mark_of_a_receipt_parked_before_a_loss_names_the_service_that_showed_it() {
+    // The phone stores bob's receipt while its journal doesn't read, and the service is lost.
+    // The wallet uploads its settled claim to the next one, where the phone first reads the
+    // claim, as it takes the receipt. The phone goes back to its backup from before the loss,
+    // over the same installation, and that service to before the upload: it shows the claim
+    // free where another app then failed an attempt, else none.
+    for free in [true, false] {
+        let case = format!("free: {free}");
+        let w = World::new();
+        let failing = Arc::new(FailingRecordReads::default());
+        let storage = Arc::clone(&failing) as Arc<dyn StateStore>;
+        let mut tablet = w.wallet("tablet").await;
+        let mut wallet = w.wallet("wallet").await;
+        let mut phone = w.wallet_on("phone", Arc::clone(&storage)).await;
+        let mut shop = w.shop().await;
+        let asked = requested_by(&w, &mut shop, [&mut wallet, &mut phone]).await;
+        tablet.receive(None).await.unwrap();
+        claim(&mut wallet, asked.attempt(0, PAID)).await;
+        claim(&mut wallet, asked.done(1, PAID)).await;
+        let before = phone.backup().await.unwrap();
+        failing.corrupt_journal(true);
+        let paid = AttemptId::from_bytes(PAID);
+        deliver_proved_receipt(&w, &mut phone, &shop, &asked.request, paid).await;
+        phone.receive(None).await.unwrap();
+        assert_eq!(phone.app_mut().parked_entries().await.unwrap().len(), 1);
+
+        w.clock.advance_ms(60_000);
+        declare_loss(&w);
+        follow_generation(&mut phone).await;
+        follow_loss(&mut wallet).await;
+        let claim_of = phone.app().claim_evidence(&asked.obligation).await.unwrap();
+        assert!(claim_of.is_none(), "{case}: {claim_of:?}");
+        failing.corrupt_journal(false);
+        phone.receive(None).await.unwrap();
+        assert!(phone.app_mut().parked_entries().await.unwrap().is_empty());
+        let kept = phone.app().claim_evidence(&asked.obligation).await.unwrap();
+        assert_eq!(kept.unwrap().view.status, ClaimStatus::Settled, "{case}");
+        drop(phone);
+
+        roll_back(&w, 1);
+        follow_loss(&mut tablet).await;
+        if free {
+            failed_attempt(&mut tablet, &asked).await;
+        }
+        let router = Arc::clone(&w.router);
+        let mut phone = restored(&w, &before, storage, router).await;
+        follow_loss(&mut phone).await;
+        alarmed(&w, &mut phone, &asked, &case).await;
+    }
+}
+
+#[tokio::test]
 async fn test_settled_mark_claim_missing_at_its_own_service_raises_the_alarm_until_deletable() {
     // No service was lost. The phone restored onto a fresh store keeps no evidence of the
     // claim but what its backup says, and the service shows none: a rollback, until its
@@ -492,7 +549,7 @@ impl StateStore for MarkReads {
 
 /// The app keeps marks of `count` more obligations settled at alice's first service.
 async fn more_marks(app: &mut Paykit, count: u8) {
-    let mark = json!({ "v": 9, "d": { "deletable_from_ms": { "1": u64::MAX } } });
+    let mark = json!({ "v": 10, "d": { "deletable_from_ms": { "1": u64::MAX } } });
     let mark = serde_json::to_vec(&mark).unwrap();
     let writes: Vec<_> = (0..count)
         .map(|n| LocalWrite::Put {

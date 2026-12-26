@@ -54,7 +54,7 @@ fn publish_removal(w: &World, app: [u8; 16]) {
 }
 
 /// Alice's signer removes `app`: revoked at the Dispatch, then published.
-fn remove(w: &World, app: [u8; 16]) {
+pub(crate) fn remove(w: &World, app: [u8; 16]) {
     w.alice.dispatch().revoke(app).unwrap();
     publish_removal(w, app);
 }
@@ -583,7 +583,8 @@ async fn test_removed_app_found_by_the_first_read_of_a_restore_does_nothing_more
     // starts: its first step scans this app's block marks, and that scan would fail here.
     for (blocks, epoch_rises) in [(false, false), (false, true), (true, false), (true, true)] {
         let w = World::new();
-        let mut wallet = wallet_on(&w, "wallet", store()).await;
+        let scopes = AppScopes::new().pay().manage_contacts().build().unwrap();
+        let mut wallet = w.join(&w.alice, "wallet", scopes).await;
         let backup = wallet.backup().await.unwrap();
         let app_id = wallet.app_id();
         drop(wallet);

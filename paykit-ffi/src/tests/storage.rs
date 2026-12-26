@@ -126,6 +126,30 @@ impl DeviceStore {
         db.execute_batch(&statement).unwrap();
     }
 
+    /// Refuse each write whose value holds `text`, or accept them all again.
+    pub(super) fn refuse_values_with(root: &Path, text: Option<&str>) {
+        let statement = match text {
+            Some(text) => format!(
+                "CREATE TRIGGER refuse_value BEFORE INSERT ON wallet
+                 WHEN instr(CAST(new.v AS TEXT), '{text}') > 0
+                 BEGIN SELECT RAISE(ABORT, 'write refused'); END;"
+            ),
+            None => "DROP TRIGGER refuse_value".into(),
+        };
+        connect(&root.join("wallet.sqlite"))
+            .execute_batch(&statement)
+            .unwrap();
+    }
+    /// Every stored value that holds `text`.
+    pub(super) fn values_with(root: &Path, text: &str) -> Vec<String> {
+        let db = connect(&root.join("wallet.sqlite"));
+        let mut query = db
+            .prepare("SELECT CAST(v AS TEXT) FROM wallet WHERE instr(CAST(v AS TEXT), ?1) > 0")
+            .unwrap();
+        let values = query.query_map([text], |row| row.get(0)).unwrap();
+        values.collect::<Result<_, _>>().unwrap()
+    }
+
     /// A call that panicked leaves no transaction open, so the connection goes on.
     fn db(&self) -> MutexGuard<'_, Connection> {
         self.db.lock().unwrap_or_else(PoisonError::into_inner)
@@ -220,6 +244,9 @@ impl WalletStore for DeviceStore {
     fn release(&self, namespace: String, owner: Vec<u8>) -> Result<(), StorageError> {
         if self.root.join("hold-release").exists() {
             return Err(StorageError::Unavailable);
+        }
+        while self.root.join("slow-release").exists() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let mut locks = self.leases.lock().unwrap();
         if let Some((id, file)) = locks.get(&namespace) {

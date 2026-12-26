@@ -1069,6 +1069,22 @@ async fn test_one_time_kept_stop_reads_its_record_again_only_with_a_kept_copy() 
 }
 
 #[tokio::test]
+async fn test_one_time_list_refuses_an_unreadable_cancellation_key() {
+    let w = World::new();
+    let (mut wallet, request) = cancelled_unplaced(&w, crate::common::store()).await;
+    record_uncancelled(&wallet, &request).await;
+    assert_eq!(
+        wallet.requests().await.unwrap()[0].status,
+        RequestStatus::Cancelled
+    );
+    crate::local_state::damage_stop_key(&mut wallet, b"kc/").await;
+    let error = wallet.request(&request).await.unwrap_err();
+    assert!(crate::local_state::corrupt(&error), "{error:?}");
+    let error = wallet.requests().await.unwrap_err();
+    assert!(crate::local_state::corrupt(&error), "{error:?}");
+}
+
+#[tokio::test]
 async fn test_one_time_kept_stop_in_a_list_is_its_own_requests_alone() {
     // A list shows each request as the request alone is shown, the kept stop on its own.
     let w = World::new();
@@ -2834,13 +2850,13 @@ async fn test_one_time_rejection_while_the_records_are_not_listed_refused_as_not
         code: pubky_dispatch_core::http::ErrorCode::Unavailable,
         current: serde_json::Value::Null,
     };
-    // The client lists right after the item, the wallet's three collections, before Paykit's
+    // The client lists right after the item, the wallet's four collections, before Paykit's
     // own listing at the end of the receive, which fails.
     w.alice
         .dispatch()
         .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
             path: "records?collection".into(),
-            after: 3,
+            after: 4,
         });
     assert!(wallet
         .receive(None)
@@ -3328,13 +3344,13 @@ async fn test_one_time_cancellation_of_a_request_missing_from_a_copy_not_listed_
     w.alice.dispatch().push_missed(1, now - 1_000, now);
     let hash = [7; 32];
     let cancellation = cancel_to(&w, &[wallet.app_id()], hash);
-    // The client lists right after the item, the wallet's three collections, before Paykit's
+    // The client lists right after the item, the wallet's four collections, before Paykit's
     // own listing at the end of the receive, which fails.
     w.alice
         .dispatch()
         .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
             path: "records?collection".into(),
-            after: 3,
+            after: 4,
         });
     let got = wallet.receive(None).await.unwrap();
     assert!(got.records_unlisted.is_some(), "{got:?}");

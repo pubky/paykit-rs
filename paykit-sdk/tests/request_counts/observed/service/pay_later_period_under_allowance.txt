@@ -17,7 +17,7 @@ totals
   virtual time: 1120 ms
   rounds: 14
   wire bytes: up 27767, down 74399
-  store calls: get 581, scan 116, commit 34, commit_if 0, acquire 0
+  store calls: get 584, scan 117, commit 33, commit_if 0, acquire 0
   store bytes: not compared: they vary from run to run
   timers armed: none
   rail calls: allowance_history, select_endpoints, transfer, transfer, transfer, pay
@@ -38,12 +38,13 @@ store bytes scanned by key family
   p/paykit/bk/: not compared: they vary from run to run
   p/paykit/bw/: not compared: they vary from run to run
   p/paykit/dw/: not compared: they vary from run to run
-  p/paykit/j/: not compared: they vary from run to run
+  p/paykit/jo/: not compared: they vary from run to run
   p/paykit/kc/: not compared: they vary from run to run
   p/paykit/lb/: not compared: they vary from run to run
   p/paykit/lw/: not compared: they vary from run to run
   p/paykit/pr/: not compared: they vary from run to run
   p/paykit/se/: not compared: they vary from run to run
+  rcdiv/: not compared: they vary from run to run
   rec/: not compared: they vary from run to run
   recc/: not compared: they vary from run to run
 

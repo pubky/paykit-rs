@@ -545,6 +545,13 @@ pub fn destination_expired(expires_at: u64, device_time: u64, service_time: Opti
     expires_at <= device_time.max(service_time.unwrap_or(0))
 }
 
+/// The end of the time in which `period` can be paid automatically, in Unix milliseconds: its
+/// end, or before it `deadline`, the one its attempts carry, if there is one
+/// ([`crate::bodies::PaymentRequest::attempt_deadline`]; Paykit spec 8.2).
+pub fn automatic_window_end(period: &PeriodRef, deadline: Option<u64>) -> u64 {
+    deadline.map_or(period.ends_at, |deadline| deadline.min(period.ends_at))
+}
+
 /// An evidence time in whole Unix seconds, such as a block timestamp, read as `.000`
 /// (Paykit wire 4.9); `None` past the last time the grammar writes.
 pub fn evidence_seconds(seconds: u64) -> Option<u64> {

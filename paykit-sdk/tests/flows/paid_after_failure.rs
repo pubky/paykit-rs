@@ -7,8 +7,8 @@ use paykit_sdk::rail::Behaviour;
 use std::sync::Arc;
 
 use paykit_sdk::{
-    AppScopes, PayOptions, PayOutcome, Paykit, PaykitConfig, PaymentDoubt, RailDeclaration,
-    Refusal, RequestRef, Resolution,
+    AppScopes, NoticeKind, PayOptions, PayOutcome, Paykit, PaykitConfig, PaymentDoubt,
+    RailDeclaration, Refusal, RequestRef, Resolution,
 };
 use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_client::clock::Clock;
@@ -18,7 +18,7 @@ use pubky_dispatch_core::records::DAY_MS;
 
 use serde_json::{json, Value};
 
-use crate::common::{draft, request_from, World};
+use crate::common::{draft, request_from, World, BOB_ORIGIN};
 
 /// A request `wallet` pays by hand, its method leaving the payment pending.
 async fn handed_off(w: &World, wallet: &mut Paykit) -> (RequestRef, AttemptId) {
@@ -75,6 +75,110 @@ pub(crate) async fn claim_of(wallet: &mut Paykit) -> (u64, Vec<[u8; 16]>) {
         view.step,
         view.attempts.iter().map(|a| a.attempt_id).collect(),
     )
+}
+
+/// A request of `shop` that `wallet` paid twice: its user confirmed the first payment failed
+/// and paid again, and the first then went through. The second's proof is in the wallet's
+/// record, and the first's reaches the payee before it.
+async fn paid_twice(
+    w: &World,
+    wallet: &mut Paykit,
+    shop: &mut Paykit,
+) -> (RequestRef, AttemptId, AttemptId) {
+    let sent = draft("3", w.clock.now_ms());
+    let (request, first) = handed_off_with(w, wallet, shop, sent).await;
+    user_resolved_failed(wallet, first).await;
+    let doubt = doubt_shown(wallet, &request).await;
+    // The payee's service is out of reach when the second payment's proof is sent.
+    w.router.remove(BOB_ORIGIN);
+    let again = PayOptions::default().with_may_be_paid_confirmed(doubt);
+    let second = wallet.pay_request(&request, again).await.outcome.unwrap();
+    assert!(matches!(second, PayOutcome::Paid { .. }), "{second:?}");
+    w.router.add_dispatch(BOB_ORIGIN, w.bob.dispatch());
+    w.rail.settle(&first, true);
+    wallet.resume_payments().await.unwrap();
+    w.clock.advance_ms(11 * 60_000);
+    wallet.app_mut().flush_outbox().await.unwrap();
+    (request, first, second.attempt_id())
+}
+
+/// The attempts `wallet` told its user were paid after they were marked failed, and how many
+/// messages it told as given up.
+async fn told(wallet: &Paykit) -> (Vec<AttemptId>, usize) {
+    let notices = wallet.notices().await.unwrap();
+    let of = |kind| notices.iter().filter(move |n| n.kind == kind);
+    (
+        of(NoticeKind::PaidAfterFailed)
+            .filter_map(|n| n.attempt_id)
+            .collect(),
+        of(NoticeKind::MessageGivenUp).count(),
+    )
+}
+
+#[tokio::test]
+async fn test_paid_after_failure_receipt_of_the_payment_its_record_doesnt_hold() {
+    // The payee credits the first of two payments of one request, and the payer's record holds
+    // the second's proof. The wallet that made both checks the receipt against the proof it
+    // sent, and tells its user that the payment marked failed was paid. The record reflects
+    // the receipt, so the user's other wallet is done with it too, and neither gives it up
+    // (Paykit spec 7.2, 7.3).
+    let w = World::new();
+    let mut phone = w.wallet("phone").await;
+    let mut tablet = w.wallet("tablet").await;
+    let mut shop = w.shop().await;
+    let (request, first, second) = paid_twice(&w, &mut phone, &mut shop).await;
+    shop.receive(None).await.unwrap();
+    let sale = shop.payee_activity().await.unwrap()[0].clone();
+    assert_eq!(sale.attempt_id, Some(first), "the second is {second:?}");
+    assert_eq!(told(&phone).await, (vec![], 0));
+    let receipt = shop.confirm_payment(&sale.record).await.unwrap().unwrap();
+    // The tablet reads it first, and can't check it.
+    tablet.receive(None).await.unwrap();
+    assert_eq!(crate::stored::kept(&tablet, "pr/").await.len(), 1);
+    phone.receive(None).await.unwrap();
+    assert_eq!(told(&phone).await, (vec![first], 0));
+    let key = phone.request(&request).await.unwrap().record;
+    let held = phone.app().shared_record(&key).await.unwrap().unwrap();
+    let value: Value = serde_json::from_slice(held.content.value().unwrap()).unwrap();
+    assert!(value["receipt"].is_null(), "{value}");
+    assert!(value["msg_ids"]
+        .as_array()
+        .unwrap()
+        .contains(&json!(receipt)));
+    for wallet in [&mut phone, &mut tablet] {
+        wallet.receive(None).await.unwrap();
+        assert!(crate::stored::kept(wallet, "pr/").await.is_empty());
+    }
+    w.clock.advance_ms(paykit_sdk::KEPT_MESSAGE_MS);
+    for wallet in [&mut phone, &mut tablet] {
+        wallet.receive(None).await.unwrap();
+        assert_eq!(told(wallet).await.1, 0);
+    }
+}
+
+#[tokio::test]
+async fn test_paid_after_failure_receipt_of_a_proof_never_sent_waits() {
+    // The receipts name a proof the wallet never sent: one for the first payment's attempt, and
+    // one for the attempt of another request's payment. They confirm nothing here, and wait,
+    // and the wallet receives as before (Paykit spec 7.3).
+    let w = World::new();
+    let mut phone = w.wallet("phone").await;
+    let mut shop = w.shop().await;
+    let (request, first, _) = paid_twice(&w, &mut phone, &mut shop).await;
+    let other = request_from(&mut shop, w.alice_id(), draft("2", w.clock.now_ms())).await;
+    phone.receive(None).await.unwrap();
+    let paid = phone.pay_request(&other, PayOptions::default()).await;
+    let phones = [phone.app_id()];
+    for attempt in [first, paid.outcome.unwrap().attempt_id()] {
+        let proof = crate::receipts::requested_proof(&w, &phone, &shop, &request, attempt);
+        let receipt = crate::receipts::signed_receipt(&w, &shop, &request, &proof);
+        w.deliver(&w.bob, "shop", &w.alice, &phones, receipt.plaintext());
+    }
+    for _ in 0..2 {
+        phone.receive(None).await.unwrap();
+        assert_eq!(crate::stored::kept(&phone, "pr/").await.len(), 2);
+        assert_eq!(told(&phone).await, (vec![], 0));
+    }
 }
 
 fn already_paid(outcome: paykit_sdk::Result<PayOutcome>) {
@@ -616,11 +720,13 @@ async fn test_paid_after_failure_own_entry_settled_goes_with_its_record() {
     assert_eq!(held, [false, false, false]);
 }
 
-/// A store that keeps, for each batch committed, the keys it puts and deletes.
+/// A store that keeps, for each batch committed, the keys it puts and deletes, and the keys
+/// read one by one.
 #[derive(Default)]
 pub(crate) struct RecordingStore {
     inner: pubky_dispatch_client::store::MemoryStore,
     puts: std::sync::Mutex<Vec<Recorded>>,
+    reads: std::sync::Mutex<Keys>,
 }
 
 /// Store keys, in the order a batch writes them.
@@ -631,12 +737,30 @@ type Keys = Vec<Vec<u8>>;
 struct Recorded {
     puts: Vec<(Vec<u8>, Vec<u8>)>,
     deletes: Keys,
+    /// How many keys were read before it.
+    reads: usize,
 }
 
 impl RecordingStore {
+    /// The keys read one by one between the first batches that put Paykit's keys `keys`.
+    pub(crate) fn read_between(&self, keys: [&str; 2]) -> Keys {
+        let batches = self.puts.lock().unwrap();
+        let mut at = keys.map(|key| {
+            let key = format!("p/paykit/{key}").into_bytes();
+            let mut puts = batches.iter();
+            let first = puts.find(|batch| batch.puts.iter().any(|(put, _)| *put == key));
+            first.unwrap().reads
+        });
+        at.sort_unstable();
+        self.reads.lock().unwrap()[at[0]..at[1]].to_vec()
+    }
+
     fn record(&self, batch: &pubky_dispatch_client::store::WriteBatch) {
         use pubky_dispatch_client::store::Write;
-        let mut recorded = Recorded::default();
+        let mut recorded = Recorded {
+            reads: self.reads.lock().unwrap().len(),
+            ..Recorded::default()
+        };
         for write in batch.writes() {
             match write {
                 Write::Put { key, value, .. } => recorded.puts.push((key.clone(), value.clone())),
@@ -701,6 +825,7 @@ impl pubky_dispatch_client::store::StateStore for RecordingStore {
         ns: &str,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, pubky_dispatch_client::error::StoreError> {
+        self.reads.lock().unwrap().push(key.to_vec());
         self.inner.get(ns, key)
     }
     fn scan(

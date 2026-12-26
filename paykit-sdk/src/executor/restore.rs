@@ -664,9 +664,11 @@ impl<'a> RequestedPayment<'a> {
         })
     }
 
+    /// The request's amount, where the proof's endpoint is paid just that: `None` where a
+    /// rate prices the endpoint, or its asset isn't the request's.
     fn requested_amount(&self) -> Option<&'a PaymentAmount> {
-        if !self.body.is_recurring() {
-            return self.body.conversion.is_none().then_some(&self.body.amount);
+        if !self.body.is_recurring() && self.body.conversion.is_none() {
+            return Some(&self.body.amount);
         }
         let endpoint = &self.paid.payment_endpoint_identifier;
         let rates = self
@@ -1178,6 +1180,9 @@ impl Paykit {
         let mut reads = ClaimReads::new(counted_attempts.clone());
         let mut unverified = HashMap::new();
         let mut recovered_copy = false;
+        // Whether the claim of an outcome this write recorded shows something else since: the
+        // full read below then counts it.
+        let mut claim_moved = false;
         if current.revision != accepted.application.revision {
             if restored_behind(checkpoint.restored, &current, &accepted.application, |op| {
                 op.app_id == Some(self.app_id()) && op.conditions.contains(&exact_grant)
@@ -1295,16 +1300,15 @@ impl Paykit {
                         ) => {}
                     Some(LedgerChange::Outcome(entry)) => {
                         let claim = reads.read(self, &entry.obligation, false).await?;
-                        let joined = if let Some(claim) = &claim {
-                            self.app.shared_evidence().await?.ops.iter().any(|op| {
-                                current
-                                    .applied_outcome(&self.app, op, entry, claim)
-                                    .is_some()
-                            })
-                        } else {
-                            false
-                        };
+                        let evidence = self.app.shared_evidence().await?;
+                        let joined = evidence
+                            .ops
+                            .iter()
+                            .any(|op| current.applied_outcome(&self.app, op, entry));
                         recovered_copy = !joined;
+                        claim_moved = !claim.is_some_and(|claim| {
+                            super::evidence::still_as_written(entry, &claim, self.app_id())
+                        });
                     }
                     None => recovered_copy = true,
                 }
@@ -1366,7 +1370,9 @@ impl Paykit {
             LedgerRead::Outcome { .. } => false,
             // Exactly the version the batch's answer gave this app's own write: a later one,
             // held or read, may be another installation's.
-            LedgerRead::Applied(revision) if revision == current.revision => recovered_copy,
+            LedgerRead::Applied(revision) if revision == current.revision => {
+                recovered_copy || claim_moved
+            }
             LedgerRead::Applied(_) => return Ok(None),
         };
         // The copies held never stand for a full read.
@@ -2541,6 +2547,55 @@ mod tests {
                     .and_then(|verified| verified.requested_amount())
                     .is_some(),
                 matches
+            );
+        }
+    }
+
+    #[test]
+    fn test_one_time_history_counts_an_endpoint_no_rate_prices() {
+        use crate::testkit::{object, Party};
+        use paykit_lib::records::ActivitySide;
+        use serde_json::json;
+
+        let payer = Party::new("alice", "wallet", &["paykit_pay", "paykit_contacts"]);
+        let shop = Party::new(
+            "bob",
+            "counter",
+            &["paykit_request", "paykit_settlements", "paykit_contacts"],
+        );
+        let record = ActivityRecord::new(ActivitySide::Payer, shop.id());
+        for (rate, endpoint, counted) in [
+            ("usd", "btc-lightning-bolt11", true),
+            ("usd", "usd-ach-account", false),
+            ("btc-lightning", "btc-lightning-bolt11", false),
+            ("btc-lightning", "btc-bitcoin-p2tr", true),
+        ] {
+            let request = shop.message(
+                &payer,
+                "paykit.payment_request",
+                vec![],
+                object(json!({
+                    "amount": {"asset": "btc", "value": "2"}, "proposal_expires_at": null,
+                    "payment_reference": "order-2",
+                    "conversion": {"type": "fixed", "rates": [{"asset": rate, "value": "3"}]}
+                })),
+            );
+            let proof = payer.message(
+                &shop,
+                "paykit.payment_proof",
+                vec![request.hash()],
+                object(json!({
+                    "attempt_id": AttemptId::from_bytes([2; 16]).to_text(),
+                    "payment_reference": "order-2", "payment_endpoint_identifier": endpoint,
+                    "payment_app_id": pubky_dispatch_core::enc::zbase32_encode(&shop.app_id()),
+                    "proof": {}
+                })),
+            );
+            let bound = RequestedPayment::bind(&record, &request, &proof, None).unwrap();
+            assert_eq!(
+                bound.requested_amount().is_some(),
+                counted,
+                "{rate} {endpoint}"
             );
         }
     }

@@ -208,7 +208,7 @@ async fn test_replies_kept_proof_of_a_payer_the_lists_do_not_show_uses_up_no_lis
                 "paykit",
                 &[pubky_dispatch_client::app::LocalWrite::Put {
                     key: b"lf".to_vec(),
-                    value: serde_json::to_vec(&json!({ "v": 9, "d": true })).unwrap(),
+                    value: serde_json::to_vec(&json!({ "v": 10, "d": true })).unwrap(),
                 }],
             )
             .await
@@ -603,6 +603,67 @@ async fn test_replies_dropped_mark_past_128_the_one_with_the_earliest_latest_tim
         .unwrap()
         .iter()
         .any(|n| n.id == lost[0].id));
+}
+
+#[tokio::test]
+async fn test_replies_dropped_mark_past_128_one_asked_for_all_it_covers_goes_first() {
+    for grown in [false, true] {
+        let w = World::new();
+        let _wallet = w.wallet("wallet").await;
+        let pay = paykit_sdk::AppScopes::new().pay().build().unwrap();
+        let _other = w.join(&w.carol, "wallet", pay).await;
+        let mut shop = w.shop().await;
+        for payer in [w.alice_id(), w.carol_id()] {
+            shop.app_mut().invite(&payer).await.unwrap();
+        }
+        // Alice's first reply is dropped, and she is asked for it.
+        let at = w.clock.now_ms();
+        unmatched_replies(&w, &shop, 1);
+        w.clock.advance_ms(1);
+        let n = paykit_sdk::MAX_KEPT_REPLIES_PER_SENDER;
+        unmatched_replies(&w, &shop, n);
+        shop.receive(None).await.unwrap();
+        assert_eq!(marks(&shop).await, vec![(at, at)]);
+        assert_eq!(asked(&shop, &w.alice_id()).await, vec![(Some(at), None)]);
+        if grown {
+            // Another of hers is dropped, accepted after all that ask was made for.
+            unmatched_replies(&w, &shop, 1);
+            shop.receive(None).await.unwrap();
+            assert_eq!(marks(&shop).await, vec![(at, at + 1)]);
+            assert_eq!(asked(&shop, &w.alice_id()).await.len(), 1);
+        }
+        // The other marks are older, and none of their senders was asked.
+        let others = paykit_sdk::MAX_DROPPED_MARKS - 1;
+        let held = seed_marks(&mut shop, "pd/", others, at - 1_000).await;
+        for i in 0..=n {
+            w.inject(
+                &w.carol,
+                "wallet",
+                &w.bob,
+                &[shop.app_id()],
+                "paykit.payment_request_acceptance",
+                vec![[u8::try_from(i).unwrap(); 32]],
+                serde_json::Map::new(),
+            );
+        }
+        shop.receive(None).await.unwrap();
+        let senders = mark_senders(&shop, "pd/").await;
+        assert_eq!(senders.len(), paykit_sdk::MAX_DROPPED_MARKS);
+        assert!(senders.contains(&w.carol_id()));
+        // Alice's goes, with nothing lost, unless it covers more than she was asked for
+        // (Paykit spec 8.1, "Replies before their record"; 9).
+        assert_eq!(senders.contains(&w.alice_id()), grown);
+        assert_eq!(senders.contains(&held[0]), !grown);
+        let lost: Vec<_> = shop
+            .notices()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|n| n.kind == paykit_sdk::NoticeKind::DroppedMessagesLost)
+            .map(|n| n.counterparty)
+            .collect();
+        assert_eq!(lost, if grown { vec![Some(held[0])] } else { vec![] });
+    }
 }
 
 #[tokio::test]
@@ -2928,14 +2989,14 @@ pub(super) fn loss_notice(
     let sender = pubky_dispatch_core::enc::b64(sender);
     (
         format!("nt/{sender}/dropped-pd-{from:020}").into_bytes(),
-        json!({"v":9,"d":{
+        json!({"v":10,"d":{
             "kind":"dropped_messages_lost","counterparty":sender,"lost":[from,until],
             "raised_at_ms":until,"acknowledged":false
         }}),
     )
 }
 
-fn retired_windows(
+pub(super) fn retired_windows(
     sender: &[u8; 32],
     times: std::ops::RangeInclusive<u64>,
 ) -> (Vec<u8>, serde_json::Value) {
@@ -2944,7 +3005,7 @@ fn retired_windows(
         .collect();
     (
         format!("ra/{}", pubky_dispatch_core::enc::b64(sender)).into_bytes(),
-        json!({"v":9,"d":{"unidentified_from":null,"originals":[],"retired":retired}}),
+        json!({"v":10,"d":{"unidentified_from":null,"originals":[],"retired":retired}}),
     )
 }
 

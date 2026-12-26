@@ -15,7 +15,8 @@ use paykit_sdk::{
     RequestDraft, RequestRef, RequestStatus, Resolution, SentMessage, Stage,
 };
 use pubky_dispatch_client::app::{
-    AppError, ClaimAttempt, KeptBatchStatus, LocalWrite, UserConfirmed, KEPT_BATCH_ANSWER_MS,
+    AppError, AppEvent, ClaimAttempt, KeptBatchStatus, LocalWrite, UserConfirmed,
+    KEPT_BATCH_ANSWER_MS,
 };
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::StateStore;
@@ -425,6 +426,8 @@ async fn test_rejection_refused_over_an_automatic_acceptance_holds_every_period(
         for reload in [false, true] {
             if reload {
                 s = s.reload().await;
+                // An automatic payment waits for a read of this load (Paykit spec 8.1).
+                s.receive().await;
             }
             let paid = s.wallet.pay_period_under_allowance(&s.request, &period);
             let error = Box::pin(paid).await.outcome.unwrap_err();
@@ -1216,39 +1219,79 @@ async fn test_answer_kept_outlasts_an_absent_record_after_a_provider_loss() {
 
 #[tokio::test]
 async fn test_answer_kept_is_not_settled_by_a_rejection_that_ended_a_divergence() {
+    duty_scans_over_answers(1).await;
+}
+
+#[tokio::test]
+async fn test_answers_not_recorded_list_duty_events_a_fixed_number_of_times() {
+    let scans = duty_scans_over_answers(3).await;
+    assert!(scans > 0);
+    assert_eq!(duty_scans_over_answers(6).await, scans);
+}
+
+async fn duty_scans_over_answers(count: usize) -> usize {
     // After a provider loss, another read shows the request's record divergent, and the
     // phone's rejection ends that before the next receive. The upload may hold the request
     // still open, so the answer stays until the user has confirmed the record (Paykit spec 6).
     let mut s = Setup::new().await;
+    let mut requests = vec![s.request];
+    for _ in 1..count {
+        // Refuse the kept batch before the next answer, leaving its request open.
+        Stop::Rejection.kept(&mut s).await;
+        s.phone_writes().await;
+        let asked = draft("5", s.w.clock.now_ms());
+        s.request = Box::pin(request_from(&mut s.shop, s.w.alice_id(), asked)).await;
+        requests.push(s.request);
+        s.receive().await;
+        Box::pin(s.phone.receive(None)).await.unwrap();
+    }
     Stop::Rejection.kept(&mut s).await;
     let service = declare_loss(&s.w);
     follow_loss(&mut s.wallet).await;
     follow_loss(&mut s.phone).await;
     s.receive().await;
     Box::pin(s.phone.receive(None)).await.unwrap();
-    assert_eq!(s.kept_answers().await, 1);
+    assert_eq!(s.kept_answers().await, count);
 
-    let natural = natural_key::request_record(&s.request.payee, &s.request.request_hash);
-    let target = natural_target(&natural);
-    let record = s.wallet.app().record_key(&target).unwrap();
-    service.make_divergent([0x5a; 16], record, [7; 32]).unwrap();
-    for divergent in [true, false] {
-        if !divergent {
-            Box::pin(s.phone.reject_request(&s.request, None))
-                .await
-                .unwrap();
+    let mut records = Vec::new();
+    for request in requests {
+        let natural = natural_key::request_record(&request.payee, &request.request_hash);
+        let target = natural_target(&natural);
+        let record = s.wallet.app().record_key(&target).unwrap();
+        service.make_divergent([0x5a; 16], record, [7; 32]).unwrap();
+        for divergent in [true, false] {
+            if !divergent {
+                Box::pin(s.phone.reject_request(&request, None))
+                    .await
+                    .unwrap();
+            }
+            let read = s.wallet.app_mut().read_record_fresh(&target);
+            Box::pin(read).await.unwrap();
+            let held = s.wallet.app().shared_record(&record).await.unwrap();
+            assert_eq!(held.unwrap().divergent, divergent);
         }
-        let read = s.wallet.app_mut().read_record_fresh(&target);
-        Box::pin(read).await.unwrap();
-        let held = s.wallet.app().shared_record(&record).await.unwrap();
-        assert_eq!(held.unwrap().divergent, divergent);
+        records.push(record);
     }
+    // The views are clear. Only the reports still waiting can pause these records.
+    let waiting = s.wallet.app_mut().pending_duty_events().await.unwrap();
+    for record in &records {
+        assert!(waiting.iter().any(|duty| {
+            matches!(&duty.event, AppEvent::RecordDivergent { key, .. } if key == record)
+        }));
+    }
+    s.store.take_duty_scans();
     Box::pin(s.wallet.resume_payments()).await.unwrap();
-    assert_eq!(s.kept_answers().await, 1);
-    assert!(shown_paused(&s.wallet, &record).await);
+    let scans = s.store.take_duty_scans();
+    assert_eq!(s.kept_answers().await, count);
+    for record in &records {
+        assert!(shown_paused(&s.wallet, record).await);
+    }
     s.receive().await;
-    assert_eq!(s.kept_answers().await, 1);
-    confirm(&mut s.wallet, &record).await.unwrap();
+    assert_eq!(s.kept_answers().await, count);
+    for record in records {
+        confirm(&mut s.wallet, &record).await.unwrap();
+    }
     s.receive().await;
     assert_eq!(s.kept_answers().await, 0);
+    scans
 }

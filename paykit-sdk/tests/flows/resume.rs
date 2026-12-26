@@ -2298,6 +2298,114 @@ async fn test_resume_own_pending_then_own_failed_answer_fails_the_attempt() {
     assert_eq!(w.rail.all_pay_calls().len(), 1);
 }
 
+/// What a payment that the method refuses, at once or `late`, leaves in the journal, once the
+/// request was paid again.
+async fn refused_first_handoff(late: bool) -> serde_json::Value {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    w.rail.during_next_lookup({
+        let asked = Arc::clone(&asked);
+        move || asked.store(true, std::sync::atomic::Ordering::SeqCst)
+    });
+    w.rail.next(if late {
+        Behaviour::LoseAnswer
+    } else {
+        Behaviour::Refuse
+    });
+    let mut outcome = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    let attempt_id = outcome.attempt_id();
+    if late {
+        assert!(matches!(outcome, PayOutcome::Pending { .. }), "{outcome:?}");
+        w.rail.forget_history(&attempt_id);
+        w.rail.keep_handoff_refusal(&attempt_id);
+        outcome = wallet.resume_payments().await.unwrap().remove(0);
+    }
+    assert!(matches!(outcome, PayOutcome::Failed { .. }), "{outcome:?}");
+    // Nor does a later resume ask the history.
+    wallet.resume_payments().await.unwrap();
+    assert!(!asked.load(std::sync::atomic::Ordering::SeqCst));
+
+    let view = wallet.payments().await.unwrap().remove(0);
+    assert!(view.never_started && !view.paid_by_method, "{view:?}");
+    let id = attempt_id.to_text();
+    let facts = crate::local_state::held(&wallet, &format!("jf/{id}")).await;
+    assert!(facts.is_none());
+    let entry = crate::local_state::held_json(&wallet, &format!("j/{id}")).await;
+    let again = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    assert!(matches!(again, PayOutcome::Paid { .. }), "{again:?}");
+    let member = |name: &str| (name.to_owned(), entry["d"][name].clone());
+    serde_json::Value::Object(
+        [
+            "stage",
+            "failed_before_call",
+            "failed_by_method",
+            "ask_method",
+            "ended_unfunded",
+            "never_dispatched",
+        ]
+        .map(member)
+        .into_iter()
+        .collect(),
+    )
+}
+
+/// A refusal of the first handoff says that no payment started, whenever it comes: a late one
+/// is journaled as one the call itself answered, the history isn't asked, and the request can
+/// be paid again (Paykit spec 7.2).
+#[tokio::test]
+async fn test_resume_late_refusal_recorded_as_an_immediate_one() {
+    let late = refused_first_handoff(true).await;
+    assert_eq!(late["failed_before_call"], true, "{late}");
+    assert_eq!(late, refused_first_handoff(false).await);
+}
+
+/// The history showed the payment running before the method's late refusal: the refusal stands
+/// over that no more than the method's `Failed` would, so the attempt stays open, and is paid
+/// once the history shows it (Paykit spec 7.1, 7.2).
+#[tokio::test]
+async fn test_resume_late_refusal_of_a_payment_seen_running_leaves_it_open() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let attempt_id = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+        .attempt_id();
+    wallet.resume_payments().await.unwrap();
+    w.rail.forget_history(&attempt_id);
+    w.rail.keep_handoff_refusal(&attempt_id);
+    let outcomes = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(outcomes.as_slice(), [PayOutcome::Uncertain { attempt_id: id, .. }] if *id == attempt_id),
+        "{outcomes:?}"
+    );
+    assert_eq!(stage(&wallet, &attempt_id).await, Stage::Paying);
+    w.rail.remember_history(&attempt_id);
+    w.rail.settle(&attempt_id, true);
+    let outcomes = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(outcomes.as_slice(), [PayOutcome::Paid { attempt_id: id, .. }] if *id == attempt_id),
+        "{outcomes:?}"
+    );
+}
+
 /// An idempotent method with a history showed the payment running, then no longer lists it
 /// while both its retentions are still open: the payment may have been made, so it is never
 /// handed to the method again (Paykit spec 7.2, No second execution).
@@ -2334,6 +2442,129 @@ async fn test_resume_running_then_silent_history_makes_no_repeat() {
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     let (outcome, _) = claim_attempt(&mut wallet, &obligation, attempt_id).await;
     assert_eq!(outcome, pubky_dispatch_core::claims::Outcome::Open);
+}
+
+/// How the method comes to say nothing of a handoff it carried out.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Silent {
+    /// It keeps no history.
+    NoHistory,
+    /// Its history's retention is over.
+    HistoryOver,
+    /// Its history showed the payment running and lists it no more.
+    NoLongerListed,
+}
+
+/// A payment of a request whose answer was lost, by a method `silent` about it since, which
+/// can't be asked to pay again: uncertain at every resume of the wallet that made it. The
+/// user then resolves it from another of their wallets, as `resolution` says.
+async fn uncertain_and_resolved_from_the_phone(
+    silent: Silent,
+    resolution: Resolution,
+) -> (World, Paykit, RequestRef, AttemptId) {
+    let w = World::new();
+    let declared = paykit_sdk::RailDeclaration::new(
+        paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+        paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+    );
+    w.rail.set_declaration(match silent {
+        Silent::NoHistory => declared,
+        Silent::HistoryOver => declared
+            .with_history(true)
+            .with_history_retention_ms(crate::common::HOUR_MS),
+        Silent::NoLongerListed => declared.with_history(true),
+    });
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(match silent {
+        Silent::NoLongerListed => Behaviour::Hang,
+        _ => Behaviour::LoseAnswer,
+    });
+    let attempt = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+        .attempt_id();
+    if silent == Silent::NoLongerListed {
+        let running = wallet.resume_payments().await.unwrap();
+        assert!(
+            matches!(running.as_slice(), [PayOutcome::Pending { .. }]),
+            "{running:?}"
+        );
+    }
+    w.rail.forget_history(&attempt);
+    // Past the attempt's orphan window another own app may resolve it (Dispatch wire 6.8).
+    w.clock.advance_ms(4_201 * 1_000);
+    still_uncertain(&mut wallet, attempt, silent).await;
+
+    let mut phone = w.wallet("phone").await;
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    phone
+        .resolve_attempt(
+            &obligation,
+            attempt,
+            resolution,
+            pubky_dispatch_client::app::UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+    (w, wallet, request, attempt)
+}
+
+/// A resume of `wallet` leaves `attempt` uncertain and open.
+async fn still_uncertain(wallet: &mut Paykit, attempt: AttemptId, silent: Silent) {
+    let resumed = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(resumed.as_slice(), [PayOutcome::Uncertain { attempt_id, .. }] if *attempt_id == attempt),
+        "{silent:?}: {resumed:?}"
+    );
+    assert_eq!(stage(wallet, &attempt).await, Stage::Paying, "{silent:?}");
+}
+
+/// The claim shows the payment made, by the user's word in another wallet, and the method has
+/// nothing more to say of it: the wallet that made it ends it by the claim, and pays nothing
+/// again (Paykit spec 7.2, 7.3).
+#[tokio::test]
+async fn test_resume_uncertain_payment_ends_once_settled_from_another_wallet() {
+    for silent in [
+        Silent::NoHistory,
+        Silent::HistoryOver,
+        Silent::NoLongerListed,
+    ] {
+        let (w, mut wallet, request, attempt) =
+            uncertain_and_resolved_from_the_phone(silent, Resolution::Done).await;
+        wallet.receive(None).await.unwrap();
+        let resumed = wallet.resume_payments().await.unwrap();
+        assert!(
+            matches!(resumed.as_slice(), [PayOutcome::Resolved { attempt_id, .. }] if *attempt_id == attempt),
+            "{silent:?}: {resumed:?}"
+        );
+        assert_eq!(
+            stage(&wallet, &attempt).await,
+            Stage::Finished,
+            "{silent:?}"
+        );
+        let again = wallet.pay_request(&request, PayOptions::default()).await;
+        let again = again.outcome.unwrap_err();
+        assert_eq!(again.refusal(), Some(&Refusal::AlreadyPaid), "{again:?}");
+        assert_eq!(w.rail.all_pay_calls().len(), 1, "{silent:?}");
+        assert_eq!(w.rail.pay_calls(&attempt), 1, "{silent:?}");
+    }
+}
+
+/// The user leaves it `unknown` from another wallet, which settles nothing: the payment stays
+/// uncertain where it was made (Paykit spec 7.3).
+#[tokio::test]
+async fn test_resume_uncertain_payment_stays_so_while_the_claim_shows_it_unknown() {
+    for silent in [Silent::NoHistory, Silent::NoLongerListed] {
+        let (w, mut wallet, _request, attempt) =
+            uncertain_and_resolved_from_the_phone(silent, Resolution::Unknown).await;
+        still_uncertain(&mut wallet, attempt, silent).await;
+        assert_eq!(w.rail.pay_calls(&attempt), 1, "{silent:?}");
+    }
 }
 
 #[tokio::test]
@@ -3089,6 +3320,34 @@ async fn test_resume_reports_a_method_refusal_whose_write_was_lost_as_failed() {
 }
 
 #[tokio::test]
+async fn test_payment_outcome_reads_one_attempt_also_once_acknowledged() {
+    // A host may acknowledge the outcome before the call that paid reads it (Paykit spec 7.2).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let [paid, pending] = two_in_flight(&w, &mut wallet).await;
+    w.rail.settle(&paid, true);
+    let outcomes = wallet.resume_payments().await.unwrap();
+    let recorded = outcomes
+        .iter()
+        .find(
+            |outcome| matches!(outcome, PayOutcome::Paid { attempt_id, .. } if *attempt_id == paid),
+        )
+        .expect("the payment is reported paid");
+    wallet.acknowledge_payment_outcome(recorded).await.unwrap();
+    let unread = wallet.payment_outcomes().await.unwrap();
+    assert!(!unread.contains(recorded), "{unread:?}");
+    assert_eq!(
+        wallet.payment_outcome(&paid).await.unwrap().as_ref(),
+        Some(recorded)
+    );
+    // The other one is never read as paid, and an attempt never made has no outcome.
+    let other = wallet.payment_outcome(&pending).await.unwrap();
+    assert!(!matches!(other, Some(PayOutcome::Paid { .. })), "{other:?}");
+    let unknown = AttemptId::from_bytes([9; 16]);
+    assert_eq!(wallet.payment_outcome(&unknown).await.unwrap(), None);
+}
+
+#[tokio::test]
 async fn test_resume_keeps_the_methods_proof_over_a_replayed_resolution() {
     // The user's resolution of the second payment as failed timed out and is kept, and the
     // resume's first try can't send it either. The method's history then shows both
@@ -3777,7 +4036,12 @@ async fn test_resume_keeps_the_message_a_proof_was_sent_under() {
         facts["d"]["attempt_id"],
         serde_json::json!(attempt_id.to_text())
     );
-    // The copy from while it was in flight, written back as a kept batch would.
+    // The copy from while it was in flight, written back with its row as a kept batch would.
+    let entry: serde_json::Value = serde_json::from_slice(&older).unwrap();
+    let obligation = entry["d"]["obligation"].as_str().unwrap();
+    let row_key = format!("jo/{obligation}/{}", attempt_id.to_text());
+    let open = crate::local_state::versioned(&wallet, serde_json::json!("open")).await;
+    crate::local_state::put(&mut wallet, &row_key, &open).await;
     wallet
         .app_mut()
         .protocol_commit(
@@ -4815,7 +5079,7 @@ async fn test_resume_finished_handoff_keeps_asking_after_method_failed_and_stops
             &self,
             idempotency_key: paykit_lib::AttemptId,
             maker: [u8; 16],
-        ) -> Option<paykit_sdk::RailOutcome> {
+        ) -> Option<Result<paykit_sdk::RailOutcome, paykit_sdk::RailError>> {
             if self.hide.load(std::sync::atomic::Ordering::SeqCst) {
                 None
             } else {

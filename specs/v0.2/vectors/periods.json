@@ -1111,5 +1111,166 @@
     "created_at": "2026-02-28T00:00:00.999Z",
     "description": "The rates of period details apply to a payment whose independently verified payment time, from the payment method's evidence, is at or after their start, the details' created_at cut to whole seconds (v0.1's valid_from), and at or before expires_at, all read at millisecond precision with further digits truncated (Dispatch wire 1.6, wire 4.9; spec 8.2). An evidence time in whole seconds reads as .000. The payee credits a payment at the rates only then; the payer pays by them only while its device clock and its highest verified service time are both at or after their start and before expires_at.",
     "expires_at": "2026-03-01T00:00:00.500Z"
+  },
+  "history_dates": {
+    "billing_periods": [
+      {
+        "billing_period": {
+          "ends_at": "2026-03-01T00:00:00.000Z",
+          "starts_at": "2026-02-01T00:00:00.000Z"
+        },
+        "date": "2026-03-01T00:00:00.000Z",
+        "name": "no_payment_deadline",
+        "request": {
+          "amount": {
+            "asset": "btc",
+            "value": "0.0001"
+          },
+          "payment_reference": "history-dates",
+          "proposal_expires_at": null,
+          "recurrence": {
+            "anchor": "2026-01-01T00:00:00.000Z",
+            "ends_at": null,
+            "every": 1,
+            "starts_at": "2026-01-01T00:00:00.000Z",
+            "unit": "month"
+          }
+        }
+      },
+      {
+        "billing_period": {
+          "ends_at": "2026-03-01T00:00:00.000Z",
+          "starts_at": "2026-02-01T00:00:00.000Z"
+        },
+        "date": "2026-02-11T00:00:00.001Z",
+        "name": "payment_deadline_in_the_period",
+        "request": {
+          "amount": {
+            "asset": "btc",
+            "value": "0.0001"
+          },
+          "payment_deadline": {
+            "seconds": 864000,
+            "type": "period_start"
+          },
+          "payment_reference": "history-dates",
+          "proposal_expires_at": null,
+          "recurrence": {
+            "anchor": "2026-01-01T00:00:00.000Z",
+            "ends_at": null,
+            "every": 1,
+            "starts_at": "2026-01-01T00:00:00.000Z",
+            "unit": "month"
+          }
+        }
+      },
+      {
+        "billing_period": {
+          "ends_at": "2026-03-01T00:00:00.000Z",
+          "starts_at": "2026-02-01T00:00:00.000Z"
+        },
+        "date": "2026-03-01T00:00:00.000Z",
+        "name": "payment_deadline_at_the_period_end",
+        "request": {
+          "amount": {
+            "asset": "btc",
+            "value": "0.0001"
+          },
+          "payment_deadline": {
+            "seconds": 2419200,
+            "type": "period_start"
+          },
+          "payment_reference": "history-dates",
+          "proposal_expires_at": null,
+          "recurrence": {
+            "anchor": "2026-01-01T00:00:00.000Z",
+            "ends_at": null,
+            "every": 1,
+            "starts_at": "2026-01-01T00:00:00.000Z",
+            "unit": "month"
+          }
+        }
+      },
+      {
+        "billing_period": {
+          "ends_at": "2026-03-01T00:00:00.000Z",
+          "starts_at": "2026-02-01T00:00:00.000Z"
+        },
+        "date": "2026-03-01T00:00:00.000Z",
+        "name": "payment_deadline_after_the_period_end",
+        "request": {
+          "amount": {
+            "asset": "btc",
+            "value": "0.0001"
+          },
+          "payment_deadline": {
+            "seconds": 3456000,
+            "type": "period_start"
+          },
+          "payment_reference": "history-dates",
+          "proposal_expires_at": null,
+          "recurrence": {
+            "anchor": "2026-01-01T00:00:00.000Z",
+            "ends_at": null,
+            "every": 1,
+            "starts_at": "2026-01-01T00:00:00.000Z",
+            "unit": "month"
+          }
+        }
+      }
+    ],
+    "date": "2026-03-01T00:00:00.500Z",
+    "description": "Dates of records that may have been moved to the Homeserver (spec 6.1, wire 5.11). old: a subject dated date is old once old_after_ms milliseconds have passed since date on the later of the reader's device clock and the highest service time it has verified for its own account, compared at millisecond precision. A null service_time is a reader that has verified none, which judges by its device clock alone. billing_periods: the date of billing_period of the recurring request whose body is request, the end of the time in which the period can be paid automatically: the period's end or, if it is earlier, the deadline of its attempts, the millisecond after the request's payment_deadline for the period.",
+    "old": [
+      {
+        "device_time": "2026-03-31T00:00:00.500Z",
+        "name": "device_at_30_days_no_service_time",
+        "old": true,
+        "service_time": null
+      },
+      {
+        "device_time": "2026-03-31T00:00:00.499Z",
+        "name": "device_before_30_days_no_service_time",
+        "old": false,
+        "service_time": null
+      },
+      {
+        "device_time": "2026-03-01T00:00:00.000Z",
+        "name": "device_behind_service_at_30_days",
+        "old": true,
+        "service_time": "2026-03-31T00:00:00.500Z"
+      },
+      {
+        "device_time": "2026-03-01T00:00:00.000Z",
+        "name": "device_behind_service_before_30_days",
+        "old": false,
+        "service_time": "2026-03-31T00:00:00.499Z"
+      },
+      {
+        "device_time": "2026-03-31T00:00:00.500Z",
+        "name": "service_behind_device_at_30_days",
+        "old": true,
+        "service_time": "2026-03-01T00:00:00.000Z"
+      },
+      {
+        "device_time": "2026-03-31T00:00:00.499Z",
+        "name": "service_behind_device_before_30_days",
+        "old": false,
+        "service_time": "2026-03-01T00:00:00.000Z"
+      },
+      {
+        "device_time": "2026-03-31T00:00:00.499Z",
+        "name": "both_clocks_before_30_days",
+        "old": false,
+        "service_time": "2026-03-31T00:00:00.499Z"
+      },
+      {
+        "device_time": "2026-03-01T00:00:00.000Z",
+        "name": "both_clocks_before_the_date",
+        "old": false,
+        "service_time": "2026-03-01T00:00:00.000Z"
+      }
+    ],
+    "old_after_ms": 2592000000
   }
 }

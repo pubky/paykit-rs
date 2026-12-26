@@ -10,22 +10,6 @@ use paykit_lib::{
 use pubky_dispatch_client::app::Publication;
 use pubky_dispatch_signer::UserConfirmed;
 
-/// The request of a payee's Dispatch for its copy of their `identity.json`.
-fn copy_of(payee: &[u8; 32]) -> String {
-    format!("/{}/identity", pubky_id(payee))
-}
-
-/// Wait until `count` requests are held back on their way.
-async fn held_back(world: &World, count: usize) {
-    soon(async {
-        while world.held_back_now() < count {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await;
-    assert_eq!(world.held_back_now(), count);
-}
-
 /// `seller` offers a public endpoint.
 async fn offers_publicly(seller: &mut Paykit) -> TestResult {
     let identifier = PaymentEndpointIdentifier::new("btc-lightning-bolt11")?;
@@ -96,7 +80,8 @@ async fn subscribed(
         .with_recurrence(schedule);
     let request = Box::pin(received_request(seller, wallet, draft)).await?;
     let accepted = wallet.accept_subscription(request.clone(), Some(AcceptOptions::default()));
-    soon(Box::pin(accepted)).await?;
+    let accepted = soon(Box::pin(accepted)).await?;
+    soon(delivered(wallet, accepted.msg_id)).await?;
     Ok((request, PeriodRef::from(first).into()))
 }
 
@@ -263,6 +248,8 @@ async fn automatic_payments_wait_apart(world: &World) -> TestResult {
     let (mut other, _) = Box::pin(shop_of(world, &host, &wallet, "other-shop")).await?;
     let silent = Box::pin(subscribed(world, &mut seller, &wallet)).await?;
     let free = Box::pin(subscribed(world, &mut other, &wallet)).await?;
+    // An automatic payment waits until the feed is read to its end (Paykit spec 8.1).
+    while soon(wallet.receive()).await?.more {}
     homes.silence(world, seller.identity());
     let automatic = |(request, period): (RequestId, BillingPeriod)| {
         let wallet = wallet.clone();

@@ -124,16 +124,16 @@ pub enum Refusal {
     /// refuses it, and [`crate::Paykit::pay_period`] pays it.
     #[error("Paykit spec 8.2: a recurring request is paid per Billing Period")]
     Recurring,
-    /// Whether this payment is credited already to another occurrence of the payer's can't
-    /// be told now: a record of the payee's the app holds can't be opened, or its copy of
-    /// them may lack records; or the settlement's bucket, as the Dispatch shows it, doesn't
-    /// say. One payment credits one occurrence, so nothing is credited or receipted. Tried
-    /// again once that clears; or credited when the user, shown that it may be credited
-    /// already, confirms ([`crate::ReceiptDetails::with_maybe_credited_confirmed`]). Never
-    /// for a bucket the app couldn't read for now, which is [`Refusal::DispatchUnavailable`].
-    #[error(
-        "Paykit spec 8.4: whether this payment is credited to another occurrence can't be told now"
-    )]
+    /// Whether this payment is credited already can't be told now. It may be credited to
+    /// another occurrence of the payer's: a record of the payee's the app holds can't be
+    /// opened, or its copy of them may lack records; or the settlement's bucket, as the
+    /// Dispatch shows it, doesn't say. Or its own record may have been moved to the Homeserver,
+    /// credited (Paykit spec 6.1, "A late message or payment"). One payment is credited once, so
+    /// nothing is credited or receipted. Tried again once that clears; or credited when the
+    /// user, shown that it may be credited already, confirms
+    /// ([`crate::ReceiptDetails::with_maybe_credited_confirmed`]). Never for a bucket the app
+    /// couldn't read for now, which is [`Refusal::DispatchUnavailable`].
+    #[error("Paykit spec 8.4: whether this payment is credited already can't be told now")]
     MaybeCredited,
     /// The payment method verified the payment, but its verified payment time, `paid_at_ms`,
     /// lies outside what the occurrence allows: before the request's time less the method's
@@ -233,6 +233,9 @@ pub enum Refusal {
     /// pay. A payment naming a destination a preview showed is refused with
     /// [`crate::HeldForUserReason::DestinationChanged`] instead. Nothing was written. Another list or request from the payee, or another payment
     /// method, may serve.
+    ///
+    /// Under an Allowance, also where a rate prices every endpoint the payment may use: the
+    /// user can pay by hand (Paykit spec 7.2 step 1).
     #[error("no endpoint the payment method pays: {0}")]
     UnsupportedEndpoint(String),
     /// No usable Private Payment List from the payee: none held, or each one expired, of a
@@ -244,7 +247,8 @@ pub enum Refusal {
     /// beside one used up, or, for the first two, beside one expired, whose newer list may
     /// serve ([`crate::Rail::select_endpoints`]). The app asked the payee for its current list with a
     /// `paykit.private_payment_list_request`; the payee can't be forced to answer, so the
-    /// user is told the app is waiting for the payee's list. The user may choose to pay to
+    /// user is told the app is waiting for the payee's list. For a while after a provider loss
+    /// that request stays queued ([`crate::Paykit::flush`]). The user may choose to pay to
     /// the payee's public endpoints instead ([`crate::PaymentMode::Public`]); the app never
     /// switches on its own. A list in [`crate::Paykit::held_lists`] waits too, because its
     /// record was deleted, doesn't read, or is absent: no held list's record is created over
@@ -316,8 +320,10 @@ pub enum Refusal {
     /// The own `identity.json` doesn't authorize the payment: it doesn't list this app with
     /// the certificate it holds, or names another service or generation than the one the
     /// attempt was written at, after a provider change (Paykit spec 4, Dispatch spec 12.5,
-    /// 12.6). Nothing is paid; the attempt is resolved by the move rules: the claim at the
-    /// service followed, or else "may be paid".
+    /// 12.6). Nothing is paid. A payment refused at its start wrote no attempt. One already
+    /// written that never reached the payment method ends `failed` where the signer closed the
+    /// certificate, this refusal inside [`Refusal::AttemptFailed`]. After a provider change it
+    /// is resolved by the move rules: the claim at the service followed, or else "may be paid".
     #[error("not current here: {0}")]
     NotCurrent(String),
     /// The identity's signer removed this app: the identity's newest `identity.json`, verified,
@@ -370,12 +376,6 @@ pub enum Refusal {
     /// trusts, or is gone with nothing to rebuild it from. Nothing was written.
     #[error("the payer's activity record can't be updated now: {0}")]
     RecordHeld(String),
-    /// The app's certificate fails Paykit's checks (Paykit wire 3.1), though the Dispatch took
-    /// it: at a join, before anything is written, or after a renewal the client adopted. The
-    /// app takes no Paykit action under it until a certificate that passes replaces it.
-    /// Nothing was written.
-    #[error("Paykit wire 3.1: the app's certificate fails Paykit's checks: {0}")]
-    CertificateRefused(String),
     /// The app's own Dispatch doesn't answer: the network, a `503`, a `5xx` its key didn't sign,
     /// or, while the account may have been erased, the wait before the app takes it as gone
     /// (`AppError::NotAnsweringAsAccount`, Dispatch spec 12.7). Paykit spec 8.4 lets a payment

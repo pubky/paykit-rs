@@ -57,9 +57,8 @@ pub enum NotNowReason {
     /// Dispatch keeps the later `updated_at` (Dispatch spec 4.2, Paykit spec 4). The edit
     /// makes the reads itself: the host receives and makes the edit again later. This lasts
     /// while the feed has entries not read yet, a read stops, or a listing of the app's
-    /// shared records is still owed or waits for a scope key. A read that stops under a
-    /// certificate Paykit refuses returns [`crate::Refusal::CertificateRefused`] instead, and
-    /// one stopped for good, such as by the app's removal, the client's refusal.
+    /// shared records is still owed or waits for a scope key. A read stopped for good, such as
+    /// by the app's removal, returns the client's refusal instead.
     ///
     /// Later edits wait too while the client signs no record: after a restore, until a read
     /// settles the record the next one builds on (Dispatch spec 4.2, 12.4).
@@ -85,8 +84,9 @@ pub enum NotNowReason {
     /// (Dispatch spec 10.1). The text names the call's rule.
     #[error("{0}")]
     NoServiceTime(&'static str),
-    /// What the call relies on isn't verified, isn't current or changed during the read; a
-    /// later read clears this. The text names what.
+    /// What the call relies on isn't verified, isn't current or changed during the read, or an
+    /// automatic payment waits for the rest of the feed; a later read clears this. The text
+    /// names what.
     #[error("{0}")]
     ReadAgain(&'static str),
     /// An earlier write of this app is unresolved; its answer clears this. The text names it.
@@ -188,10 +188,12 @@ pub enum HeldForUserReason {
     /// "Executor").
     #[error("{0}")]
     AllowanceExecutionHeld(&'static str),
-    /// A check before money moved failed, so the attempt was written `failed` and nothing was
-    /// paid. It comes only inside [`crate::Refusal::AttemptFailed`]. A new payment is the
-    /// user's decision, made once the check can pass: for a certificate expiring within the
-    /// budget, after the signer renews it (Paykit spec 7.2 step 1). The text names the check.
+    /// A check before money moved failed, so nothing was paid. It comes inside
+    /// [`crate::Refusal::AttemptFailed`], the attempt written `failed`, or by itself from a
+    /// payment made without the own Dispatch, which has no attempt yet (Paykit spec 8.4,
+    /// "Without the dispatch"). A new payment is the user's decision, made once the check can
+    /// pass: for a certificate expiring too soon, after the signer renews it (Paykit spec 7.2
+    /// step 1). The text names the check.
     #[error("{0}")]
     AttemptCheck(&'static str),
     /// The store couldn't tell whether the last write of the app's record was applied; the

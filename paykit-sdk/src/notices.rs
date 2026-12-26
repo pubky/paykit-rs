@@ -124,6 +124,15 @@ pub enum NoticeKind {
     /// method checks this proof, so it doesn't say the proof is valid. Raised once per record
     /// and proof; an acknowledged one stays acknowledged.
     SettlementCreditedElsewhere,
+    /// The payer sent a proof of another payment for a one-time request or a Billing Period
+    /// whose record holds a proof already: a duplicate payment (Paykit spec 6, "One message per
+    /// role"). [`SettlementSubject::DuplicateProof`] names the record, and `counterparty` is the
+    /// payer. The record keeps the proof it holds, the only one it can be credited by, and the
+    /// second one isn't stored. It says only that the payer sent both: the app doesn't check
+    /// the second proof, so the payee's payment method shows whether that money arrived. While
+    /// the record isn't credited, the second payment may be the one that was right. Raised once
+    /// per record; an acknowledged one stays acknowledged.
+    DuplicatePaymentProof,
     /// A bounded recovery family discarded a window before a request covering it was
     /// delivered. Recovery of those messages is no longer tracked (Paykit spec 9).
     DroppedMessagesLost,
@@ -187,6 +196,7 @@ impl NoticeKind {
             Self::SettlementMarksChanged => "settlement_marks_changed",
             Self::SettlementCreditedTwice => "settlement_credited_twice",
             Self::SettlementCreditedElsewhere => "settlement_credited_elsewhere",
+            Self::DuplicatePaymentProof => "duplicate_payment_proof",
             Self::DroppedMessagesLost => "dropped_lost",
             Self::FloorRaiseWaiting => "raise_waiting",
             Self::PublicEndpointChangeNotPublished => "endpoint_change_not_published",
@@ -252,9 +262,20 @@ pub enum SettlementSubject {
         /// The signed proof's hash.
         proof: [u8; 32],
     },
+    /// The occurrence a second payment's proof came for
+    /// ([`NoticeKind::DuplicatePaymentProof`]).
+    DuplicateProof {
+        /// The payee's activity record key of the occurrence.
+        record: [u8; 32],
+    },
 }
 
 impl SettlementSubject {
+    /// The state key of its notice.
+    pub(crate) fn key(self) -> String {
+        format!("{}{}", key::SETTLEMENT_NOTICES, self.path())
+    }
+
     pub(crate) fn path(self) -> String {
         match self {
             Self::Bucket(number) => format!("bucket/{number}"),
@@ -279,6 +300,7 @@ impl SettlementSubject {
             Self::CreditedElsewhere { record, proof } => {
                 format!("elsewhere/{}/{}", b64(&record), b64(&proof))
             }
+            Self::DuplicateProof { record } => format!("duplicate/{}", b64(&record)),
         }
     }
 
@@ -324,6 +346,9 @@ impl SettlementSubject {
                 }
             }
             "tag" => Self::Tag(unb64_array(data).ok()?),
+            "duplicate" => Self::DuplicateProof {
+                record: unb64_array(data).ok()?,
+            },
             "proof" | "elsewhere" => {
                 let (record, proof) = data.split_once('/')?;
                 let record = unb64_array(record).ok()?;
@@ -345,6 +370,7 @@ impl SettlementSubject {
             Self::Conflicting { .. } => NoticeKind::SettlementCreditedTwice,
             Self::Tag(_) | Self::RequestedProof { .. } => NoticeKind::CreditNeedsUser,
             Self::CreditedElsewhere { .. } => NoticeKind::SettlementCreditedElsewhere,
+            Self::DuplicateProof { .. } => NoticeKind::DuplicatePaymentProof,
         }
     }
 }
@@ -1226,8 +1252,7 @@ impl Paykit {
         subject: SettlementSubject,
         payer: [u8; 32],
     ) -> Result<()> {
-        let path = subject.path();
-        let key = format!("{}{path}", key::SETTLEMENT_NOTICES);
+        let key = subject.key();
         if self.kept_notice(&key).await?.is_none() {
             let notice =
                 KeptNotice::settlement(subject, Some(payer), self.service_time().unwrap_or(0));
@@ -1522,17 +1547,30 @@ impl Paykit {
         Ok(())
     }
 
-    /// The IDs of the notices kept, read once for a step that asks about many payments. Each
-    /// counts whether or not it reads: whoever acts on one reads it whole.
+    /// The attempts whose [`NoticeKind::HeldWithoutPay`] notice is kept, acknowledged or not,
+    /// from one read of the notices. Each counts whether or not it reads: whoever acts on one
+    /// reads it whole.
     ///
     /// # Errors
     ///
-    /// A store failure.
-    pub(crate) async fn notice_ids(&self) -> Result<std::collections::HashSet<String>> {
+    /// A store failure, including a corrupt store if a key names nothing.
+    pub(crate) async fn held_without_pay_notices(&self) -> Result<Vec<AttemptId>> {
         let kept = self
             .local_scan_or_damaged::<KeptNotice>(key::NOTICES)
             .await?;
-        Ok(kept.into_iter().map(|(id, _)| id).collect())
+        Ok(kept
+            .into_iter()
+            .filter_map(|(id, _)| {
+                let key = format!("{}{id}", key::NOTICES);
+                match StateKey::parse(key.as_bytes()) {
+                    Some(StateKey::Notice {
+                        attempt,
+                        kind: NoticeKind::HeldWithoutPay,
+                    }) => Some(attempt),
+                    _ => None,
+                }
+            })
+            .collect())
     }
 }
 
@@ -1782,6 +1820,7 @@ mod tests {
                 record: [6; 32],
                 proof: [7; 32],
             },
+            SettlementSubject::DuplicateProof { record: [6; 32] },
         ];
         for subject in subjects {
             let path = subject.path();
@@ -1852,6 +1891,11 @@ mod tests {
                 true,
                 false,
             ),
+            (
+                SettlementSubject::DuplicateProof { record: [3; 32] },
+                true,
+                false,
+            ),
         ] {
             let key = format!("{}{}", key::SETTLEMENT_NOTICES, subject.path());
             for (peer, valid) in [(Some([9; 32]), with_peer), (None, without_peer)] {
@@ -1863,7 +1907,14 @@ mod tests {
                 );
             }
         }
-        for bad in ["bucket/1024", "bucket/00", "tag/2", "proof/1", "proof/2/3"] {
+        for bad in [
+            "bucket/1024",
+            "bucket/00",
+            "tag/2",
+            "proof/1",
+            "proof/2/3",
+            "duplicate/2",
+        ] {
             assert!(SettlementSubject::parse(bad).is_none());
         }
         let elsewhere = SettlementSubject::CreditedElsewhere {

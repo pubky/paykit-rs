@@ -1158,6 +1158,23 @@ async fn test_offline_public_restored_kept_failed_answer_reads_pending_history()
     restored_kept_failed_answer(false).await;
 }
 
+/// The method's late refusal of an offline handoff ends it, with no payment started and no
+/// look at its history (Paykit spec 7.2).
+#[tokio::test]
+async fn test_offline_public_late_refusal_ends_the_handoff() {
+    let (world, mut restored, id) = restored_open_attempt_with_history(true).await;
+    world.rail.set_lookup_unavailable(&id, true);
+    world.rail.keep_handoff_refusal(&id);
+    let outcomes = restored.resume_payments().await.unwrap();
+    assert!(
+        matches!(outcomes.as_slice(), [PayOutcome::Failed { attempt_id, .. }] if *attempt_id == id),
+        "{outcomes:?}"
+    );
+    let payment = restored.payments().await.unwrap().remove(0);
+    assert_eq!(payment.stage, Stage::Finished, "{payment:?}");
+    assert!(payment.never_started, "{payment:?}");
+}
+
 /// The method's own `Failed` for a restored offline handoff whose history showed it running,
 /// then no longer lists it: the own answer the running payment already stood over is no
 /// evidence it wasn't made, nor is the history's silence, so the entry stays open and "may be
@@ -1216,4 +1233,138 @@ async fn test_offline_public_retention_ending_during_the_lookup_stays_open() {
     assert_eq!(payments.len(), 1, "{payments:?}");
     assert_eq!(payments[0].stage, Stage::Paying, "{payments:?}");
     assert_eq!(world.rail.pay_calls(&id), 1);
+}
+
+/// An offline payment whose answer was lost, by a method that keeps no history: uncertain at
+/// every resume, connected again or not, with no claim that shows it.
+pub(crate) async fn uncertain_with_no_claim() -> (World, paykit_sdk::Paykit, paykit_sdk::PaymentView)
+{
+    let world = World::new();
+    world.rail.set_declaration(paykit_sdk::RailDeclaration::new(
+        paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+        paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+    ));
+    let mut wallet = world.wallet("wallet").await;
+    let _shop = shop_with_endpoint(&world).await;
+    wallet.receive(None).await.unwrap();
+    world.router.remove(world.alice.origin());
+    world.rail.next(paykit_sdk::rail::Behaviour::LoseAnswer);
+    let paid = wallet.pay_without_request(payment(&world)).await;
+    let id = paid.outcome.unwrap().attempt_id();
+    world
+        .router
+        .add_dispatch(world.alice.origin(), world.alice.dispatch());
+    let resumed = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(resumed.as_slice(), [PayOutcome::Uncertain { attempt_id, .. }] if *attempt_id == id),
+        "{resumed:?}"
+    );
+    let entry = wallet.payments().await.unwrap().remove(0);
+    assert_eq!(entry.stage, Stage::Paying);
+    assert!(!entry.restored);
+    let claim = wallet.app_mut().read_claim(&entry.obligation).await;
+    assert!(claim.unwrap().is_none());
+    (world, wallet, entry)
+}
+
+/// Nothing but the user can tell how an interrupted offline payment ended once the method
+/// can't: their word ends it, and it is never handed to the method again (Paykit spec 7.2,
+/// 8.4). It writes no record: the payment is recorded once its proof is there.
+#[tokio::test]
+async fn test_offline_public_uncertain_payment_ends_by_the_users_word() {
+    use paykit_sdk::Resolution;
+    for resolution in [Resolution::Failed, Resolution::Done] {
+        let (world, mut wallet, entry) = uncertain_with_no_claim().await;
+        wallet
+            .resolve_attempt(
+                &entry.obligation,
+                entry.attempt_id,
+                resolution,
+                UserConfirmed::new(),
+            )
+            .await
+            .unwrap();
+        let ended = wallet.payments().await.unwrap().remove(0);
+        assert_eq!(ended.stage, Stage::Finished, "{resolution:?}");
+        let records = wallet.app().records_of("paykit.payer_activity").await;
+        assert!(records.unwrap().is_empty(), "{resolution:?}");
+        let resumed = wallet.resume_payments().await.unwrap();
+        assert!(resumed.is_empty(), "{resolution:?}: {resumed:?}");
+        assert_eq!(world.rail.all_pay_calls().len(), 1, "{resolution:?}");
+        assert_eq!(world.rail.pay_calls(&entry.attempt_id), 1, "{resolution:?}");
+    }
+}
+
+/// The user says an offline payment was made while the method still runs it. Once the method
+/// proves it, it is recorded on its claim and the payee is sent its proof, once, as if the user
+/// had said nothing (Paykit spec 8.4, "Late recording").
+#[tokio::test]
+async fn test_offline_public_proof_found_after_the_users_done_is_recorded_and_sent() {
+    let world = World::new();
+    let mut wallet = world.wallet("wallet").await;
+    let mut shop = shop_with_endpoint(&world).await;
+    wallet.receive(None).await.unwrap();
+    world.router.remove(world.alice.origin());
+    world.rail.next(paykit_sdk::rail::Behaviour::Hang);
+    let paid = wallet.pay_without_request(payment(&world)).await;
+    let id = paid.outcome.unwrap().attempt_id();
+    world
+        .router
+        .add_dispatch(world.alice.origin(), world.alice.dispatch());
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    let claim = wallet.app_mut().read_claim(&obligation).await.unwrap();
+    assert!(claim.is_none());
+    let done = paykit_sdk::Resolution::Done;
+    wallet
+        .resolve_attempt(&obligation, id, done, UserConfirmed::new())
+        .await
+        .unwrap();
+    assert_eq!(wallet.payments().await.unwrap()[0].stage, Stage::Finished);
+
+    world.rail.settle(&id, true);
+    for _ in 0..2 {
+        wallet.resume_payments().await.unwrap();
+    }
+    wallet.flush().await.unwrap();
+    let claim = wallet.app_mut().read_claim(&obligation).await.unwrap();
+    let claim = claim.unwrap().view;
+    assert_eq!(claim.attempts.len(), 1);
+    let recorded = claim.attempt(&id.to_bytes()).unwrap();
+    assert_eq!(recorded.outcome, Outcome::Done);
+    let records = wallet.app().records_of("paykit.payer_activity").await;
+    let records = records.unwrap();
+    assert_eq!(records.len(), 1);
+    let record: serde_json::Value =
+        serde_json::from_slice(records[0].content.value().unwrap()).unwrap();
+    assert!(record["proof"].is_object(), "{record}");
+    shop.receive(None).await.unwrap();
+    shop.receive(None).await.unwrap();
+    let sales = shop.payee_activity().await.unwrap();
+    assert_eq!(sales.len(), 1);
+    let sale = sales[0].record;
+    assert!(shop.confirm_payment(&sale).await.unwrap().is_some());
+    assert_eq!(world.rail.pay_calls(&id), 1);
+}
+
+/// Leaving it `unknown` says nothing the entry doesn't, and there is no claim to write it on:
+/// refused, and the payment stays as it was (Paykit spec 7.3).
+#[tokio::test]
+async fn test_offline_public_uncertain_payment_not_left_unknown_without_a_claim() {
+    let (_world, mut wallet, entry) = uncertain_with_no_claim().await;
+    let unknown = wallet
+        .resolve_attempt(
+            &entry.obligation,
+            entry.attempt_id,
+            paykit_sdk::Resolution::Unknown,
+            UserConfirmed::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        unknown.refusal(),
+        Some(&paykit_sdk::Refusal::NotFound),
+        "{unknown:?}"
+    );
+    let left = wallet.payments().await.unwrap().remove(0);
+    assert_eq!(left.stage, Stage::Paying);
 }
