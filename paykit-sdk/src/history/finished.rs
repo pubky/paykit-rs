@@ -218,8 +218,12 @@ impl Paykit {
         if !self.side_unlisted(RecordSide::Payee).await? {
             collections.push(Collection::PayeeActivity.name());
         }
-        // Until its check has run after a restore, the journal may lack an attempt of this app.
-        if !self.side_unlisted(RecordSide::Payer).await? && !self.payer_pass_owed().await? {
+        // Until its check has run after a restore, also over a record that opened since, the
+        // journal may lack an attempt of this app.
+        if !self.side_unlisted(RecordSide::Payer).await?
+            && !self.payer_pass_owed().await?
+            && !self.payer_pass_due_again().await?
+        {
             collections.push(Collection::PayerActivity.name());
         }
         Ok(collections)
@@ -694,7 +698,8 @@ mod tests {
     }
 
     /// Nothing moves while the app hasn't listed all of its records, and nothing of the payer's
-    /// while the check of its own attempts is owed since a restore.
+    /// while the check of its own attempts is owed since a restore, or again since it couldn't
+    /// open a record that is open or gone now.
     #[tokio::test]
     async fn test_history_nothing_moves_before_the_records_are_listed() {
         let (_w, _shop, mut wallet, _request) = asked().await;
@@ -702,13 +707,14 @@ mod tests {
         assert_eq!(wallet.collections_to_move().await.unwrap(), both);
         for (pass, collections) in [
             (PayerPass::Owed, &both[..1]),
-            // It ran, and couldn't open another record.
-            (PayerPass::Sealed(vec![[9; 32]]), &both),
+            (PayerPass::Sealed(vec![[9; 32]]), &both[..1]),
         ] {
             wallet.local_put(key::PAYER_PASS_OWED, &pass).await.unwrap();
             let found = wallet.collections_to_move().await.unwrap();
             assert_eq!(found, collections, "{pass:?}");
         }
+        wallet.local_delete(key::PAYER_PASS_OWED).await.unwrap();
+        assert_eq!(wallet.collections_to_move().await.unwrap(), both);
         let unlisted = wallet.local_put(key::RECORDS_UNLISTED, &true);
         unlisted.await.unwrap();
         assert!(wallet.collections_to_move().await.unwrap().is_empty());
