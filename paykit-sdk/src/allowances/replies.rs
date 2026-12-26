@@ -1174,7 +1174,11 @@ impl Paykit {
             };
             (Some(value.as_slice()) == held.content.value()).then_some(put.expected_version)
         };
-        Ok(app.shared_evidence().await?.ops.iter().find_map(expected))
+        Ok(app
+            .kept_record_op(&held.key)
+            .await?
+            .as_ref()
+            .and_then(expected))
     }
 
     /// An end stays effective while its matching acceptance cannot open the permanent record.

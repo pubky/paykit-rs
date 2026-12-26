@@ -107,10 +107,9 @@ impl Paykit {
             return Ok(());
         }
         let doc = self.app.own_identity().signed();
-        for write in self.app.shared_evidence().await?.ops {
-            if !self.current_receipt_batch(&write, &current, batch) {
-                continue;
-            }
+        let kept = self.app.kept_record_op(&current.key).await?;
+        if let Some(write) = kept.filter(|write| self.current_receipt_batch(write, &current, batch))
+        {
             let applied = ReceiptApplication {
                 batch,
                 identity: doc.clone(),
@@ -122,7 +121,6 @@ impl Paykit {
                 .is_some_and(|old| same_receipt(&old, &stored))
             {
                 self.local_put(marker, &applied).await?;
-                break;
             }
         }
         Ok(())
@@ -140,7 +138,6 @@ impl Paykit {
         let markers = self
             .local_scan::<ReceiptBatch>(key::IMPORTED_RECEIPT_BATCHES)
             .await?;
-        let mut evidence = None;
         for (suffix, state) in markers {
             let marker = format!("{}{suffix}", key::IMPORTED_RECEIPT_BATCHES);
             let Some(StateKey::ReceiptBatch {
@@ -167,15 +164,10 @@ impl Paykit {
                     .await?
                     .is_some_and(|old| same_receipt(&old, &stored)),
                 ReceiptBatch::Awaiting(batch) => {
-                    if evidence.is_none() {
-                        evidence = Some(self.app.shared_evidence().await?);
-                    }
+                    let kept = self.app.kept_record_op(&record).await?;
                     current.writer == self.app_id()
-                        && evidence.as_ref().is_some_and(|held| {
-                            held.ops
-                                .iter()
-                                .any(|kept| self.current_receipt_batch(kept, &current, batch))
-                        })
+                        && kept
+                            .is_some_and(|kept| self.current_receipt_batch(&kept, &current, batch))
                 }
             };
             if matches {

@@ -925,8 +925,9 @@ impl Paykit {
             return Ok(());
         };
         if let Err(error) = self.app.continue_identity_lookup(answer).await {
-            // Refused for good, as an equivocation is: every later look-up of it is too. An
-            // answer the store didn't take stays, for the next call that needs the payee.
+            // A refused answer, as an equivocation is, tells nothing more: later look-ups are
+            // refused too, until the payee publishes a newer version. An answer the store
+            // didn't take stays, for the next call that needs the payee.
             crate::pay::unless_local_stop(error)?;
         }
         self.payees.running.retain(|kept| kept.ask != look_up.ask);

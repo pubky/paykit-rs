@@ -493,7 +493,7 @@ impl Paykit {
 /// The refusal of a Dispatch answer the client wouldn't take, such as two documents at one
 /// version, equivocation (Dispatch wire 3.3), for which the client also raises
 /// `AppEvent::PeerEquivocation` for the host to alert the user, and refuses every later
-/// lookup of that identity.
+/// lookup of that identity until it has a newer version of the document (Dispatch spec 11).
 pub(crate) fn not_taken(error: &pubky_dispatch_client::app::AppError) -> Refusal {
     Refusal::IdentityUnavailable(format!(
         "Dispatch spec 4.3: the payee's identity.json can't be taken: {error}"

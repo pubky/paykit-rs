@@ -60,7 +60,6 @@ use pubky_dispatch_core::http::ErrorCode;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{PaykitError, Refusal, Result};
-use crate::executor::HeldWrites;
 use crate::heap::on_heap;
 use crate::hold::{Listing, RecordSide};
 use crate::paykit::Paykit;
@@ -3166,10 +3165,9 @@ impl Paykit {
     /// record.
     pub async fn allowances(&self) -> Result<AllowanceList> {
         let mut views = Box::pin(self.allowances_inner()).await?;
-        let mut writes = None;
         for view in &mut views.entries {
             view.resume_needed = Box::pin(self.resume_needed(view)).await?;
-            view.totals = Box::pin(self.allowance_totals(view, &mut writes)).await?;
+            view.totals = Box::pin(self.allowance_totals(view)).await?;
         }
         Ok(views)
     }
@@ -3227,28 +3225,19 @@ impl Paykit {
     pub async fn allowance(&self, record: &[u8; 32]) -> Result<AllowanceView> {
         let mut view = Box::pin(self.allowance_inner(record)).await?;
         view.resume_needed = Box::pin(self.resume_needed(&view)).await?;
-        view.totals = Box::pin(self.allowance_totals(&view, &mut None)).await?;
+        view.totals = Box::pin(self.allowance_totals(&view)).await?;
         Ok(view)
     }
 
     /// The amounts of the ledger of `view`'s Allowance ([`AllowanceView::totals`]), where this
-    /// app's copy of it may be believed ([`Paykit::believed_copy`]). `writes` keeps the writes
-    /// this app holds from one view of a list to the next.
-    async fn allowance_totals(
-        &self,
-        view: &AllowanceView,
-        writes: &mut Option<HeldWrites>,
-    ) -> Result<Option<AllowanceTotals>> {
+    /// app's copy of it may be believed ([`Paykit::believed_copy`]).
+    async fn allowance_totals(&self, view: &AllowanceView) -> Result<Option<AllowanceTotals>> {
         let (Some(AllowanceRole::Allower), Some(terms), Some(_)) =
             (view.role, &view.terms, view.acceptance_created_at_ms)
         else {
             return Ok(None);
         };
-        let writes = match writes {
-            Some(writes) => writes,
-            None => writes.insert(HeldWrites::of(self.app.shared_evidence().await?.ops)),
-        };
-        let ledger = self.believed_copy(&view.counterparty, &view.allowance_id, writes);
+        let ledger = self.believed_copy(&view.counterparty, &view.allowance_id);
         let amount = |value| PaymentAmount {
             value,
             asset: terms.asset.clone(),
