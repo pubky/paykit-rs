@@ -1,0 +1,35 @@
+# Request counts of one action, as Paykit spec 14 measures its targets: written by
+# `cargo test -p paykit-sdk --test request_counts` (see request_counts.rs). Update it
+# only for an intended change, with PAYKIT_WRITE_REQUEST_COUNTS=1, and explain the
+# change in the pull request.
+
+action: add_contact_admitted
+what: the wallet adds a contact it keeps already, and asks nobody
+latency: 80 ms per request
+
+totals
+  requests: 1
+  requests by callee: own-dispatch 1, peer-dispatch 0, own-homeserver 0, peer-homeserver 0
+  requests still open at the end: 0
+  virtual time: 80 ms
+  rounds: 1
+  wire bytes: up 471, down 1063
+  store calls: get 13, scan 4, commit 3, commit_if 0, acquire 0
+  store bytes: read 279, scanned 860, written 3872
+  timers armed: none
+  rail calls: none
+
+marks
+  start: 0 ms, rounds 0, requests 0
+  user_sees_result: 80 ms, rounds 1, requests 1
+  background_done: 80 ms, rounds 1, requests 1
+
+store bytes scanned by key family
+  chain/: 102
+  opq/: 758
+
+calls in order
+  0 ms | mark start
+  round 1, 0 ms | wallet -> own-dispatch POST /v1/{payer}/ops [ops] -> 200, up 471, down 1063
+  80 ms | mark user_sees_result
+  80 ms | mark background_done

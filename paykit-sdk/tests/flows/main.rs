@@ -52,6 +52,7 @@ mod message_size;
 mod method_facts;
 mod mixed_protocols;
 mod mixed_versions;
+mod new_contact;
 mod not_here;
 mod notices;
 mod offline_public;
