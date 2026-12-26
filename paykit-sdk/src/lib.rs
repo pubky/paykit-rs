@@ -58,6 +58,7 @@ mod activity;
 mod allowances;
 pub mod app_records;
 mod approval;
+mod contact_asks;
 mod conversion;
 mod deletions;
 mod destination;
@@ -152,7 +153,7 @@ pub use periods::{PeriodDetailsView, PeriodPrice, PeriodView};
 pub use protocol::{PaykitProtocol, HANDLED_KINDS};
 pub use pubky_dispatch_client::app::{
     App, AppConfig, AppEnv, JoinRequest, Pause, PeerWork, ProtocolSet, StepAnswer, StepAsk,
-    UserConfirmed,
+    UserConfirmed, WaitingCall, WaitingCalls,
 };
 pub use publish::history::PublicationConflict;
 pub use publish::waiting::{ListWaitReason, ListWaitingForEndpoints};

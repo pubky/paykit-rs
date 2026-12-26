@@ -68,7 +68,7 @@ use crate::notices::{KeptNotice, NoticeKind, SettlementSubject};
 use crate::paykit::Paykit;
 use crate::protocol::writes_payee_label;
 use crate::records::{list_target, KeptMessage};
-use crate::requests::OwnCancellation;
+use crate::requests::{CancellationAgain, OwnCancellation};
 use crate::state::{self, key, OwnBlockMark, Tx};
 
 /// Why an effect wasn't built.
@@ -405,6 +405,15 @@ pub(crate) fn effect(
                 return keep_cancellation(cx, &payer_target, stored, position, true);
             }
             if reply {
+                // A record of this sale the app holds sealed under a scope key it doesn't hold
+                // yet is no new state: counted for the sender's block or flag, its payer's
+                // cancellation would be lost, so the entry waits for the key, as at an app
+                // that only sells (Paykit spec 8.1, "Stored entries"). The stop of a request
+                // to pay waits for no key: owed, it is kept below, and of a request not held
+                // it is new state, which a sender not admitted adds none of.
+                if !owed && sender_admitted(cx, &sender, &scopes)? == Some(false) {
+                    wait_for_key(cx, &payee_target)?;
+                }
                 hold_while_unlisted(cx, RecordSide::Payee)?;
             }
             let admitted = admits_new_state(cx, &sender, &scopes, stored)?;
@@ -1895,17 +1904,21 @@ fn keeps_stored_of(
 /// pay too. A one-time request's come with its one payment, which leaves nothing to stop.
 /// Only the app that signed the cancellation knows its delivery, so it alone sends it again
 /// ([`crate::Paykit::send_cancellations_again`]; Paykit spec 8.1, "Messages that cross").
-fn shows_cancellation_missed(
-    cx: &ReceiveContext<'_>,
+pub(crate) fn shows_cancellation_missed(
+    own: &[u8; 32],
+    app_id: &[u8; 16],
     bound: &paykit_lib::records::ActivityRecord,
     stored: &StoredMessage,
 ) -> bool {
     matches!(
         stored.body(),
         Body::PaymentRequestAcceptance(_) | Body::PaymentProof(_)
-    ) && bound.cancellation.as_ref().is_some_and(|cancellation| {
-        crate::hold::own_signed(cancellation, &cx.identity(), &cx.app_id())
-    }) && crate::requests::request_of(bound).is_some_and(|(_, sent)| sent.recurrence.is_some())
+    ) && bound.counterparty == stored.sender()
+        && bound
+            .cancellation
+            .as_ref()
+            .is_some_and(|cancellation| crate::hold::own_signed(cancellation, own, app_id))
+        && crate::requests::request_of(bound).is_some_and(|(_, sent)| sent.recurrence.is_some())
 }
 
 /// A payer's acceptance, rejection, cancellation or proof, at the payee (Paykit spec 3.4,
@@ -1980,11 +1993,6 @@ fn payer_reply(
                     "Paykit spec 8.1: a reply from someone other than the request's payer".into(),
                 ));
             }
-            if shows_cancellation_missed(cx, &bound, stored) {
-                let again =
-                    key::cancellation_again(&cx.record_key(&request_target.record_target())?);
-                keep_local(cx, local(&again, &true)?);
-            }
             // A request can be paid from this app's list too (Paykit spec 8.4). As for a
             // payment without a request, only a sender admitted now gives evidence.
             if let Body::PaymentProof(proof) = stored.body() {
@@ -2043,6 +2051,13 @@ fn payer_reply(
                     keep_reply(cx, &request_target, stored, position)?;
                     return Ok(true);
                 }
+            }
+            // One kept above counts later in this receive ([`Paykit::count_later_reply`]).
+            if shows_cancellation_missed(&own, &cx.app_id(), &bound, stored) {
+                let again =
+                    key::cancellation_again(&cx.record_key(&request_target.record_target())?);
+                let row = CancellationAgain::owed_beside(state::cx_get(cx, &again)?);
+                keep_local(cx, local(&again, &row)?);
             }
             // A period record is of the request record's side, whose hold was judged above,
             // and `place` holds the entry while its value waits for its key.
@@ -2296,7 +2311,9 @@ fn receipt_effect(
             return keep_reply(cx, &target, stored, position);
         };
         match period_receipt(stored, &record, &parent) {
-            PeriodReceipt::Missing => return keep_reply(cx, &target, stored, position),
+            PeriodReceipt::Missing | PeriodReceipt::AnotherProof => {
+                return keep_reply(cx, &target, stored, position)
+            }
             PeriodReceipt::Different => return Ok(()),
             PeriodReceipt::Matched => {}
         }
@@ -2366,7 +2383,7 @@ fn receipt_effect(
         None => None,
     };
     if let Some(DispatchClaim::Read(Some(view))) = &read {
-        keep_settled_mark(cx, view, position.generation)?;
+        keep_settled_mark(cx, view)?;
     }
     match placement {
         Some(ReceiptPlacement::Period(updated)) => {
@@ -2501,13 +2518,11 @@ fn is_receipt_of(receipt: &StoredMessage, entry: &JournalEntry, claim: &[u8; 32]
 }
 
 /// Keep the SETTLED mark of a claim the client read for the step, where `view` shows it SETTLED,
-/// as [`Paykit::read_claim`] does of its own reads: the client tells no change of it.
-fn keep_settled_mark(
-    cx: &mut ReceiveContext<'_>,
-    view: &ClaimView,
-    generation: u64,
-) -> Result<(), Fail> {
-    let Some(seen) = state::SettledObligation::from_view(view, generation) else {
+/// as [`Paykit::read_claim`] does of its own reads: the client tells no change of it. The mark
+/// names the generation followed now, whose service answered the read: a receipt stored before
+/// a provider loss keeps the position it had at the lost one (Dispatch spec 12.6).
+fn keep_settled_mark(cx: &mut ReceiveContext<'_>, view: &ClaimView) -> Result<(), Fail> {
+    let Some(seen) = state::SettledObligation::from_view(view, cx.generation()) else {
         return Ok(());
     };
     let slot = key::settled_obligation(&view.claim_key);
@@ -2793,6 +2808,9 @@ pub(crate) fn waits_for_requested_record(
 /// The signed evidence for a receipt naming a Billing Period (Paykit wire 4.11).
 pub(crate) enum PeriodReceipt {
     Matched,
+    /// The period record holds another proof than the one the receipt names
+    /// ([`ReceiptOnRecord::beside_another_proof`]).
+    AnotherProof,
     Missing,
     Different,
 }
@@ -2815,7 +2833,7 @@ pub(crate) fn period_receipt(
         return PeriodReceipt::Missing;
     };
     if receipt.message().refs.first() != Some(&proof.hash()) {
-        return PeriodReceipt::Missing;
+        return PeriodReceipt::AnotherProof;
     }
     let (Body::PaymentProof(paid), Body::PaymentReceipt(confirmed)) =
         (proof.body(), receipt.body())
@@ -2841,8 +2859,9 @@ pub(crate) struct ReceiptOnRecord {
     pub(crate) waits_for_proof: bool,
     /// The record holds the proof the receipt names, so the receipt goes beside it.
     pub(crate) names_held_proof: bool,
-    /// The record holds the receipt's one-time request and another proof than the one the
-    /// receipt names: only the app that sent that proof can check the receipt.
+    /// The record holds the receipt's one-time request, or is of its Billing Period, and holds
+    /// another proof than the one the receipt names: only the app that sent that proof can
+    /// check the receipt.
     pub(crate) beside_another_proof: bool,
     /// The record holds the proof the receipt names and no receipt yet: this receipt is the
     /// first of that payment.
@@ -2894,8 +2913,8 @@ pub(crate) fn receipt_on_record(
     Some(ReceiptOnRecord {
         waits_for_proof,
         names_held_proof,
-        beside_another_proof: waits_for_proof
-            && terms.is_some()
+        beside_another_proof: requested.is_some()
+            && (terms.is_some() || receipt.billing_period.is_some())
             && record.proof.is_some()
             && named.is_none(),
         first_receipt: names_held_proof && record.receipt.is_none(),
@@ -3756,16 +3775,22 @@ pub(crate) fn mark_dropped(
     cx: &mut ReceiveContext<'_>,
     dropped: impl IntoIterator<Item = ([u8; 32], (u64, u64))>,
 ) -> Result<(), Fail> {
-    let mut dropped = dropped.into_iter().peekable();
-    if dropped.peek().is_none() {
+    let dropped: Vec<_> = dropped.into_iter().collect();
+    if dropped.is_empty() {
         return Ok(());
     }
-    let held = state::cx_scan::<crate::marks::DropMark>(cx, MarkFamily::Replies.prefix())?
+    let held: Vec<_> = state::cx_scan::<crate::marks::DropMark>(cx, MarkFamily::Replies.prefix())?
         .into_iter()
         .map(|(_, mark)| mark)
         .collect();
-    let (writes, retired) = drop_marks(held, dropped)?;
-    crate::reply_asks::retire_in_receive(cx, &retired)?;
+    let asks: std::collections::BTreeMap<String, crate::reply_asks::ReplyAsks> =
+        if marks_fit(&held, &dropped) {
+            Default::default()
+        } else {
+            state::cx_scan(cx, key::REPLY_ASKS)?.into_iter().collect()
+        };
+    let (writes, retired) = drop_marks(held, &asks, dropped)?;
+    crate::reply_asks::retire_in_receive(cx, asks, &retired)?;
     for write in writes {
         keep_local(cx, write);
     }
@@ -3776,14 +3801,31 @@ pub(crate) fn mark_dropped(
 /// acceptance time.
 pub(crate) type RetiredWindow = ([u8; 32], u64, u64);
 
+/// Whether the marks `held` and those of `dropped`'s senders stay within the bound on marks,
+/// so that none goes and [`drop_marks`] needs no asks read.
+pub(crate) fn marks_fit(
+    held: &[crate::marks::DropMark],
+    dropped: &[([u8; 32], (u64, u64))],
+) -> bool {
+    let senders: std::collections::BTreeSet<_> = held
+        .iter()
+        .map(|mark| mark.sender)
+        .chain(dropped.iter().map(|(sender, _)| *sender))
+        .collect();
+    senders.len() <= crate::marks::MAX_DROPPED_MARKS
+}
+
 /// The one count of replies dropped for the bounds on kept replies, in their marks
 /// (`pd/<sender>`, Paykit spec 9), from the marks `held`: the writes of the marks that
 /// change, and the windows the bound on marks retires, each of which ends the recovery its
 /// re-send would have made and is told to the host (`DroppedMessagesLost`,
-/// `reply_asks::retire_in_receive`, `Paykit::retire_windows`). Used by a receive step
-/// ([`mark_dropped`]) and by the app after a read (`Paykit::keep_replies_in_bounds`).
+/// `reply_asks::retire_in_receive`, `Paykit::retire_windows`). A mark whose window one of its
+/// sender's `asks`, by their keys, was delivered for goes first, and has nothing to tell.
+/// Used by a receive step ([`mark_dropped`]) and by the app after a read
+/// (`Paykit::keep_replies_in_bounds`).
 pub(crate) fn drop_marks(
     held: Vec<crate::marks::DropMark>,
+    asks: &std::collections::BTreeMap<String, crate::reply_asks::ReplyAsks>,
     dropped: impl IntoIterator<Item = ([u8; 32], (u64, u64))>,
 ) -> Result<(Vec<LocalWrite>, Vec<RetiredWindow>), Fail> {
     let family = MarkFamily::Replies;
@@ -3794,7 +3836,15 @@ pub(crate) fn drop_marks(
     for (sender, (earliest, latest)) in dropped {
         let prior = held.remove(&sender);
         let others = if prior.is_none() {
-            held.values().map(|m| (m.sender, m.latest_ms)).collect()
+            held.values()
+                .map(|m| crate::marks::Standing {
+                    owed: asks
+                        .get(&key::reply_asks(&m.sender))
+                        .is_none_or(|asks| !asks.delivered_in_time(m.earliest_ms, m.latest_ms)),
+                    latest_ms: m.latest_ms,
+                    sender: m.sender,
+                })
+                .collect()
         } else {
             Vec::new()
         };
@@ -4276,7 +4326,8 @@ impl Paykit {
             held.push((kept.order()?, rest, kept));
         }
         held.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-        for (order, rest, kept) in held {
+        let mut asks_read = false;
+        for (order, rest, mut kept) in held {
             // Read bound to its key, as a restore reads it: a message that fails it is a
             // corrupt store, so the receive fails rather than drop, give up or place it.
             let reply = kept.stored(&own)?;
@@ -4290,6 +4341,14 @@ impl Paykit {
             else {
                 return Err(crate::error::PaykitError::corrupt());
             };
+            let mut tx = Tx::default();
+            if !kept.cancellation_counted
+                && Box::pin(self.count_later_reply(&reply, &mut tx)).await?
+            {
+                kept.cancellation_counted = true;
+                tx.put(&kept_key, &kept)?;
+                self.local_commit(tx).await?;
+            }
             let request = reply.message().refs.first().copied();
             let unrequested = matches!(reply.body(), Body::PaymentProof(_)) && request.is_none();
             // A receipt kept for the payer's record it names, which didn't read
@@ -4434,7 +4493,14 @@ impl Paykit {
                         .shared_record(&record_key)
                         .await?
                         .ok_or_else(crate::error::PaykitError::corrupt)?;
-                    Box::pin(self.keep_over_paused(&held, &reply, order, &kept_key)).await?;
+                    Box::pin(self.keep_over_paused(
+                        &held,
+                        &reply,
+                        order,
+                        &kept_key,
+                        &mut asks_read,
+                    ))
+                    .await?;
                     continue;
                 }
                 // A receipt goes into the payer's record it names, which now reads, and a
@@ -4697,6 +4763,7 @@ impl Paykit {
         let mut behind = Tx::default();
         behind.put(key::FLAGGED_BEHIND, &true)?;
         self.local_commit(behind).await?;
+        self.lists_asked_at = self.now();
         Ok(self.allow_list_with_owed_denies().await)
     }
 
@@ -4917,7 +4984,8 @@ impl Paykit {
     /// adds its counterparty, an unblock whose batch the client still keeps takes it out.
     /// The marks the list shows landed go, in the returned commit, and so does an unblock
     /// that counts no more ([`Paykit::own_change`]), so a block another own app made since
-    /// isn't overridden by it.
+    /// isn't overridden by it. So does a block applied before the list was asked for that
+    /// the list doesn't show: another own app lifted it since, and the list decides.
     pub(crate) async fn judged_deny(
         &self,
         mut deny: Vec<[u8; 32]>,
@@ -4934,11 +5002,27 @@ impl Paykit {
                 Some(blocked) if listed == blocked => {
                     tx.delete(&key::own_block(&pubky));
                 }
+                Some(true) if self.block_landed(&mark).await? => {
+                    tx.delete(&key::own_block(&pubky));
+                }
                 Some(true) => deny.push(pubky),
                 Some(false) => deny.retain(|other| *other != pubky),
             }
         }
         Ok((deny, tx))
+    }
+
+    /// Whether the client applied the batch `mark`, a block, rides on before the newest read
+    /// of the lists was asked. Applied later, or at that very time, it may be missing from that
+    /// read's list though it stands.
+    async fn block_landed(&self, mark: &OwnBlockMark) -> crate::error::Result<bool> {
+        let Some(batch) = mark.batch() else {
+            return Ok(false);
+        };
+        Ok(matches!(
+            self.app.kept_batch(batch).await?,
+            Some(KeptBatchStatus::Applied { applied_at_ms }) if applied_at_ms < self.lists_asked_at
+        ))
     }
 
     /// What this app's own mark of a block or unblock counts as now
@@ -5028,7 +5112,8 @@ impl Paykit {
     /// payments by holds it at once, whatever its age (Paykit spec 8.1). A `deny.put` the
     /// client keeps unanswered ([`AppError::Kept`]) counts at once all the same: the copy
     /// holds it, and so does every fresh read of the list before an automatic payment until
-    /// the list shows it (`bk/`). A block made through the client directly is seen at the
+    /// the list shows it, or a list asked for once the block was applied doesn't, another own
+    /// app having lifted it (`bk/`). A block made through the client directly is seen at the
     /// next read of the lists.
     ///
     /// # Errors
@@ -5037,10 +5122,11 @@ impl Paykit {
     /// restore's first read, with nothing sent and the copy as it was (Paykit spec 3.1). The
     /// block counts from the call on, during that read too, only under a certificate that holds
     /// the scope already; without it the read comes first, and its failure is the call's, with
-    /// nothing marked. The client's errors but a kept batch. On an answer that shows the
-    /// block was neither applied nor kept, such as the Dispatch's refusal for good, the copy
-    /// is then as it was; on any other, such as a store failure or an alarm,
-    /// whose fate is unknown, the block stays counted and is written again at a later
+    /// nothing marked. A read that fails once it took a renewal without the scope is the call's
+    /// failure too, with the copy as it was. The client's errors but a kept batch. On an
+    /// answer that shows the block was neither applied nor kept, such as the Dispatch's
+    /// refusal for good, the copy is then as it was; on any other, such as a store failure or
+    /// an alarm, whose fate is unknown, the block stays counted and is written again at a later
     /// receive. If this call makes a restore's first read, its deferred processing runs
     /// even when the block fails. A failure of that processing takes precedence over the
     /// block's error; otherwise the original error is returned and the completed read's
@@ -5055,8 +5141,8 @@ impl Paykit {
         let _delivery = self.delivery_operation();
         self.refresh_own()?;
         // Without the scope nothing may count before a restore's first read, which may bring
-        // the scope: a mark would have that read drop the messages of a sender the user may
-        // not block here, and would stay if the read fails.
+        // the scope: a mark would stay if that read fails, and the next ones would drop the
+        // messages of a sender the user may not block here.
         if self.require_manage_contacts().is_err() {
             Box::pin(self.first_read_before_writing()).await?;
             self.refresh_own()?;
@@ -5255,7 +5341,17 @@ impl Paykit {
         // as in a receive.
         let _answers = self.begin_read_answers();
         let first_read = if self.first_read_pending() {
-            Some(Box::pin(self.read_before_effects(None)).await?)
+            match Box::pin(self.read_before_effects(None, None)).await {
+                Ok(read) => Some(read),
+                Err(error) => {
+                    // One that fails may have taken such a renewal before it did. With the
+                    // scope still held the block stays counted, to be written again.
+                    if self.require_manage_contacts().is_err() {
+                        self.take_back_block(pubky, held, copy).await?;
+                    }
+                    return Err(error);
+                }
+            }
         } else {
             None
         };
@@ -5265,7 +5361,12 @@ impl Paykit {
         let blocked = async {
             if first_read.is_some() {
                 self.refresh_own()?;
-                self.require_first_read()?;
+                // While the first read is still owed, the block waits and stays counted, but not
+                // without the scope: this app could no longer lift it, so that refusal takes
+                // it back below.
+                if self.require_manage_contacts().is_ok() {
+                    self.require_first_read()?;
+                }
             }
             let mut tx = Tx::default();
             match self.deny_at_dispatch(pubky).await {
@@ -5303,35 +5404,17 @@ impl Paykit {
                 }
                 Err(error) => {
                     if first_read.is_some() {
-                        // The read may have taken a newer deny list. Restore only this call's
-                        // unchanged provisional mark and its counterparty; never overwrite
-                        // unrelated new blocks or a mark the authenticated list settled.
-                        let current = self.local_get::<OwnBlockMark>(&mark).await?;
-                        if current
-                            .as_ref()
-                            .is_some_and(|m| m.blocked() && m.batch().is_none())
-                        {
-                            match held {
-                                Some(held) => tx.put(&mark, &held)?,
-                                None => tx.delete(&mark),
-                            };
-                            self.copy_denied(
-                                &mut tx,
-                                pubky,
-                                copy.is_some_and(|d| d.contains(pubky)),
-                            )
-                            .await?;
-                        }
-                    } else {
-                        match held {
-                            Some(held) => tx.put(&mark, &held)?,
-                            None => tx.delete(&mark),
-                        };
-                        match copy {
-                            Some(copy) => tx.put(key::DENIED, &copy)?,
-                            None => tx.delete(key::DENIED),
-                        };
+                        self.take_back_block(pubky, held, copy).await?;
+                        return Err(error);
                     }
+                    match held {
+                        Some(held) => tx.put(&mark, &held)?,
+                        None => tx.delete(&mark),
+                    };
+                    match copy {
+                        Some(copy) => tx.put(key::DENIED, &copy)?,
+                        None => tx.delete(key::DENIED),
+                    };
                     self.local_commit(tx).await?;
                     return Err(error);
                 }
@@ -5345,6 +5428,32 @@ impl Paykit {
         blocked
     }
 
+    /// Take back the block of `pubky` that [`Paykit::block_own`] counted before a restore's
+    /// first read, to the mark and the copy it found, `held` and `copy`. The read may have
+    /// taken a newer deny list: this restores only that call's unchanged provisional mark and
+    /// its counterparty, and never overwrites unrelated new blocks or a mark the authenticated
+    /// list settled.
+    async fn take_back_block(
+        &mut self,
+        pubky: &[u8; 32],
+        held: Option<OwnBlockMark>,
+        copy: Option<Vec<[u8; 32]>>,
+    ) -> crate::error::Result<()> {
+        let mark = key::own_block(pubky);
+        let current = self.local_get::<OwnBlockMark>(&mark).await?;
+        if !current.is_some_and(|m| m.blocked() && m.batch().is_none()) {
+            return Ok(());
+        }
+        let mut tx = Tx::default();
+        match held {
+            Some(held) => tx.put(&mark, &held)?,
+            None => tx.delete(&mark),
+        };
+        self.copy_denied(&mut tx, pubky, copy.is_some_and(|d| d.contains(pubky)))
+            .await?;
+        self.local_commit(tx).await
+    }
+
     /// Write again, at a receive, each block this app counts (`bk/`) that may not reach the
     /// Dispatch otherwise: one whose batch the client neither keeps nor applied (Paykit spec
     /// 8.1). Such a block counts here, but until the identity's list holds it the other own
@@ -5353,10 +5462,10 @@ impl Paykit {
     /// or one a restore brought back: the client's kept batch that would have sent it
     /// belongs to the device that kept it. An unblock isn't written again: it counts only
     /// while its batch is kept ([`Paykit::own_change`]). Each is one call per receive until
-    /// the client keeps or applies it, or a read of the lists shows it and its mark goes.
-    /// One the Dispatch refuses, or that can't be sent now, such as while the app doesn't hold
-    /// `paykit_manage_contacts`, keeps its mark, so it still counts. Only a store failure or an
-    /// alarm is an error.
+    /// the client keeps or applies it, or a read of the lists settles it and its mark goes
+    /// ([`Paykit::judged_deny`]). One the Dispatch refuses, or that can't be sent now, such as
+    /// while the app doesn't hold `paykit_manage_contacts`, keeps its mark, so it still counts.
+    /// Only a store failure or an alarm is an error.
     pub(crate) async fn send_own_blocks_again(&mut self) -> crate::error::Result<()> {
         for (rest, mark) in self.local_scan::<OwnBlockMark>(key::OWN_BLOCKS).await? {
             if !mark.blocked() {

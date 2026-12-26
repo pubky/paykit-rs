@@ -43,7 +43,7 @@ use tokio::sync::oneshot;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
-fn draft() -> TestResult<RequestDraft> {
+pub(super) fn draft() -> TestResult<RequestDraft> {
     let amount = PaymentAmount {
         asset: Asset::new("btc")?,
         value: Decimal::new("1")?,
@@ -69,7 +69,7 @@ async fn requested(
 }
 
 /// [`requested`], with the shop that sent it.
-async fn requested_by_shop(
+pub(super) async fn requested_by_shop(
     world: &World,
     wallet: &NativeWallet,
     draft: RequestDraft,
@@ -125,12 +125,12 @@ async fn settled(wallet: &NativeWallet, app: &AppId) -> TestResult<bool> {
 fn keeps_paid(account: &Account, attempt: &str) -> bool {
     matches!(
         account.flights.late(attempt),
-        Some(MethodOutcome::Paid { .. })
+        Some(Ok(MethodOutcome::Paid { .. }))
     )
 }
 
 /// The proofs of `attempt` the wallet reports as sent, one for each paid outcome.
-async fn proofs(wallet: &NativeWallet, attempt: &str) -> TestResult<Vec<String>> {
+pub(super) async fn proofs(wallet: &NativeWallet, attempt: &str) -> TestResult<Vec<String>> {
     let outcomes = wallet.payment_outcomes().await?;
     Ok(outcomes
         .into_iter()
@@ -482,7 +482,14 @@ async fn late_paid_while_the_payer_side_waits(world: &World) -> TestResult {
         let _ = answer.await;
         Ok(paid)
     };
-    let waited = flights.handoff(attempt.clone(), Some(app), [4; 32], pay, Duration::ZERO);
+    let waited = flights.handoff(
+        attempt.clone(),
+        Some(app),
+        [4; 32],
+        pay,
+        Duration::ZERO,
+        false,
+    );
     assert!(matches!(waited.await, Waited::StillRunning));
     answered.send(()).map_err(|()| "the payment is gone")?;
     for _ in 0..1000 {
@@ -748,7 +755,7 @@ async fn late_failed_by_stage(world: &World) -> TestResult {
     ] {
         let mut entry = entry.clone();
         entry.stage = stage;
-        let recorded = journaled(&MethodOutcome::Failed, &entry);
+        let recorded = journaled(&Ok(MethodOutcome::Failed), &entry);
         assert_eq!(recorded, over, "{stage:?}");
     }
     answer(&account, &attempt).await?;
@@ -902,7 +909,14 @@ async fn leave_with_a_late_answer(world: &World) -> TestResult {
         })
     };
     let flights = &account.flights;
-    let waited = flights.handoff(attempt.clone(), Some(app), [4; 32], pay, Duration::ZERO);
+    let waited = flights.handoff(
+        attempt.clone(),
+        Some(app),
+        [4; 32],
+        pay,
+        Duration::ZERO,
+        false,
+    );
     assert!(matches!(waited.await, Waited::StillRunning));
     assert!(answered.send(account.paid(&attempt)).is_ok());
     for _ in 0..1000 {

@@ -74,53 +74,51 @@ pub(super) fn seals(operations: &[RecordWrite]) -> Result<Vec<SealedValue>> {
         .collect()
 }
 
-/// Rebuild the checked write with its original random sealing. Every visible input and
-/// the opened value must still match, including the selected pending application.
+/// Rebuild the checked write with its original random sealing, and say whether it could be.
+/// Every visible input and the opened value must still match, including the selected pending
+/// application. Under a changed epoch, value or condition the saved seals never match again,
+/// and `operations` stay as they are.
 pub(super) fn restore_seals(
     app: &App,
     operations: &mut [RecordWrite],
     saved: &[SealedValue],
     commitment: [u8; 32],
-) -> Result<()> {
-    let held = || {
-        // A changed epoch, plaintext or commitment never matches the saved seals again.
-        crate::error::Refusal::HeldForUser(crate::HeldForUserReason::Unresolved(
-            "the original Allowance write is not current",
-        ))
-    };
+) -> Result<bool> {
     if operations.len() != saved.len() {
-        return Err(held().into());
+        return Ok(false);
     }
-    for ((_, op), seal) in operations.iter_mut().zip(saved) {
+    let mut restored = operations.to_vec();
+    for ((_, op), seal) in restored.iter_mut().zip(saved) {
         let OpKind::RecordPut(put) = op else {
             return Err(PaykitError::corrupt());
         };
         if seal.data_epoch != put.value_sealed.data_epoch || seal.scope != put.policy.read_scope {
-            return Err(held().into());
+            return Ok(false);
         }
-        let scope = app
-            .scope_key(seal.data_epoch, &seal.scope)
-            .ok_or_else(held)?;
+        let Some(scope) = app.scope_key(seal.data_epoch, &seal.scope) else {
+            return Ok(false);
+        };
         let open = |value: &SealedValue| {
             value
                 .open(&scope, &app.identity(), &put.key)
                 .map_err(|_| PaykitError::corrupt())
         };
         if open(seal)? != open(&put.value_sealed)? {
-            return Err(held().into());
+            return Ok(false);
         }
         put.value_sealed = seal.clone();
     }
-    if prepared_application(
+    let application = prepared_application(
         app.identity(),
         app.app_id(),
         app.own_identity().generation(),
-        operations,
-    )? != commitment
-    {
-        return Err(held().into());
+        &restored,
+    )?;
+    if application != commitment {
+        return Ok(false);
     }
-    Ok(())
+    operations.clone_from_slice(&restored);
+    Ok(true)
 }
 
 /// Keep the original operations, certificates and signed service proofs of complete,
@@ -139,6 +137,79 @@ pub(super) struct AppliedApplications {
     /// Signed original creates whose service key is presently missing. These can
     /// preserve an obligation across a deletion, but cannot authorize its delivery.
     pub(super) undated_creates: BTreeMap<([u8; 32], [u8; 32]), KeptOp>,
+}
+
+impl AppliedApplications {
+    /// The applied batch of the writes `signer` prepared with `seals` and committed to in
+    /// `commitment`. When the Dispatch refuses a batch over a newer data epoch, the client
+    /// seals the same values again and sends it once more (Pubky Dispatch spec, Sections 3.5
+    /// and 6.4), so what applied can hold other seals than the commitment: it is the batch
+    /// prepared where it matches in everything else, and each write holds the same value
+    /// sealed at a newer epoch.
+    pub(super) fn reply(
+        &self,
+        app: &App,
+        signer: [u8; 32],
+        commitment: [u8; 32],
+        seals: &[SealedValue],
+    ) -> Option<&ConfirmedReply> {
+        self.replies.get(&(signer, commitment)).or_else(|| {
+            self.replies
+                .iter()
+                .filter(|((by, _), _)| *by == signer)
+                .map(|(_, batch)| batch)
+                .find(|batch| sealed_again(app, &batch.members, seals, commitment))
+        })
+    }
+}
+
+/// Whether `members`, a verified applied batch of this app, are the writes `commitment` was
+/// made for with `seals`, sealed again ([`AppliedApplications::reply`]).
+fn sealed_again(
+    app: &App,
+    members: &[KeptOp],
+    seals: &[SealedValue],
+    commitment: [u8; 32],
+) -> bool {
+    if members.len() != seals.len() {
+        return false;
+    }
+    let own = app.identity();
+    let open = |key: &[u8; 32], sealed: &SealedValue| {
+        let scope = app.scope_key(sealed.data_epoch, &sealed.scope)?;
+        sealed.open(&scope, &own, key).ok()
+    };
+    let mut bytes = Vec::with_capacity(32 * members.len());
+    for (member, seal) in members.iter().zip(seals) {
+        let Ok(op) = SignedOp::peek(&member.op) else {
+            return false;
+        };
+        let body = op.body();
+        let OpKind::RecordPut(put) = &body.kind else {
+            return false;
+        };
+        let applied = open(&put.key, &put.value_sealed);
+        if put.value_sealed.data_epoch <= seal.data_epoch
+            || applied.is_none()
+            || applied != open(&put.key, seal)
+        {
+            return false;
+        }
+        let mut prepared = put.clone();
+        prepared.value_sealed = seal.clone();
+        let Ok(digest) = prepared_member(
+            own,
+            app.app_id(),
+            body.generation,
+            body.batch.count,
+            &body.conditions,
+            &OpKind::RecordPut(prepared),
+        ) else {
+            return false;
+        };
+        bytes.extend(digest);
+    }
+    hash(&bytes) == commitment
 }
 
 pub(super) fn applied_applications(

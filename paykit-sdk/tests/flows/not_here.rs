@@ -404,6 +404,7 @@ async fn test_not_here_own_payment_found_paid_without_its_claim_stays_kept() {
 
 #[tokio::test]
 async fn test_not_here_old_subscription_is_never_paid_automatically() {
+    // Where nothing was moved its user pays with no doubt.
     for moved in [true, false] {
         let w = World::new();
         // Accepted on day 32, in February.

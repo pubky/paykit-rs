@@ -26,9 +26,9 @@ const DAY_MS: u64 = 86_400_000;
 
 /// A store that records the key of every write it commits.
 #[derive(Default)]
-struct Recording {
+pub(crate) struct Recording {
     inner: pubky_dispatch_client::store::MemoryStore,
-    keys: std::sync::Mutex<Vec<String>>,
+    pub(crate) keys: std::sync::Mutex<Vec<String>>,
 }
 
 impl StateStore for Recording {

@@ -13,8 +13,9 @@ use std::{
 /// Linux x86_64; 4 MiB leaves room for either.
 pub(crate) const THREAD_STACK_BYTES: usize = 4 * 1024 * 1024;
 
-/// How long a wallet command waits for the host's `pay` before it records the payment as
-/// possibly sent. The host's call goes on to its end and its answer is recorded then.
+/// How long a call that pays waits for the host's `pay` before it answers that the payment is
+/// pending, possibly sent. The wallet itself stops waiting sooner, once another call waits for
+/// it. The host's `pay` goes on to its end and its answer is recorded then.
 pub(crate) const PAY_LIMIT: Duration = Duration::from_secs(30);
 
 /// How long a command waits for any other asynchronous host call: a payment lookup, the

@@ -56,7 +56,7 @@ async fn apart(w: &World) -> (Paykit, Paykit) {
 }
 
 /// Queue a request from the shop to `to`. Returns its message ID.
-async fn queue(w: &World, shop: &mut Paykit, to: [u8; 32], value: &str) -> String {
+pub(crate) async fn queue(w: &World, shop: &mut Paykit, to: [u8; 32], value: &str) -> String {
     let sent = shop.send_request(to, draft(value, w.clock.now_ms())).await;
     let sent = sent.unwrap();
     let untried = matches!(sent.delivery, MessageDelivery::Queued { tries: 0, .. });
@@ -66,7 +66,7 @@ async fn queue(w: &World, shop: &mut Paykit, to: [u8; 32], value: &str) -> Strin
 }
 
 /// The requests that reached `wallet` since it last read, in their order.
-async fn received(wallet: &mut Paykit) -> Vec<String> {
+pub(crate) async fn received(wallet: &mut Paykit) -> Vec<String> {
     let read = wallet.receive(None).await.unwrap().report;
     let requests = read.events.into_iter().filter_map(|event| match event {
         AppEvent::MessageReceived { kind, msg_id, .. } => {
@@ -78,7 +78,7 @@ async fn received(wallet: &mut Paykit) -> Vec<String> {
 }
 
 /// How often `part` was asked for since the log had `from` entries.
-fn asked(w: &World, from: usize, part: &str) -> usize {
+pub(crate) fn asked(w: &World, from: usize, part: &str) -> usize {
     let log = w.router.log();
     log[from..]
         .iter()
@@ -87,7 +87,7 @@ fn asked(w: &World, from: usize, part: &str) -> usize {
 }
 
 /// A contact that published no `identity.json`.
-fn nobody(w: &World, name: &str) -> [u8; 32] {
+pub(crate) fn nobody(w: &World, name: &str) -> [u8; 32] {
     let signer = w.signer(name, &format!("https://{name}.example"));
     signer.identity().public()
 }
