@@ -190,20 +190,20 @@ impl Paykit {
 
     /// Whether the app would know of a payment, made after what it keeps, of the request in a
     /// record of `side`: the history at the record's key is otherwise continuous (Paykit spec 6,
-    /// "Continuous history"). It isn't while the side isn't listed or a stretch of the chain isn't
-    /// verified, nor for a request from before the end of a provider loss's window. Every request
-    /// that nobody paid passes here before a list shows it by a history file or by a copy over a
-    /// delete.
+    /// "Continuous history"). It isn't under an alarm, while the side isn't listed or while a
+    /// stretch of the chain isn't verified, nor for a request from before the end of a provider
+    /// loss's window. Every request that nobody paid passes here before a list shows it by a
+    /// history file or by a copy over a delete.
     async fn nothing_since(&self, side: ActivitySide) -> Result<impl Fn(&ActivityRecord) -> bool> {
         let listed_by = match side {
             ActivitySide::Payer => RecordSide::Payer,
             ActivitySide::Payee => RecordSide::Payee,
         };
-        let is_listed = !self.side_unlisted(listed_by).await?;
+        let is_whole = self.app.alarm().is_none() && !self.side_unlisted(listed_by).await?;
         let loss = self.loss_state().await?;
         Ok(move |record: &ActivityRecord| {
             let request = request_of(record).map(|(stored, _)| stored);
-            is_listed
+            is_whole
                 && match &loss {
                     LossState::None => true,
                     LossState::Unverified { .. } => false,

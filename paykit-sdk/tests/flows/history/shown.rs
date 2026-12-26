@@ -1029,16 +1029,43 @@ async fn test_history_shown_expired_request_is_in_doubt_while_records_are_unlist
         let later = Sent::new(&w, "later", None);
         later.comes_to(&w, &mut elsewhere).await;
         pauses_unlisted(&mut wallet).await;
-        let requests = wallet.requests().await.unwrap();
-        let shown = requests.iter().find(|one| one.request == sent.request);
-        let one = wallet.request(&sent.request).await;
-        if by_its_file {
-            assert!(shown.is_none() && requests.not_loaded > 0);
-            assert_eq!(one.unwrap_err().refusal(), Some(&Refusal::NotFound));
-        } else {
-            assert_eq!(shown.unwrap().status, RequestStatus::MayBePaid);
-            assert_eq!(one.unwrap().status, RequestStatus::MayBePaid);
-        }
+        is_in_doubt(&wallet, &sent.request, by_its_file).await;
+    }
+}
+
+/// The request that `wallet` showed as expired may be paid by its copy, and is only counted by its
+/// file.
+async fn is_in_doubt(wallet: &Paykit, request: &RequestRef, by_its_file: bool) {
+    let requests = wallet.requests().await.unwrap();
+    let shown = requests.iter().find(|one| one.request == *request);
+    let one = wallet.request(request).await;
+    if by_its_file {
+        assert!(shown.is_none() && requests.not_loaded > 0);
+        assert_eq!(one.unwrap_err().refusal(), Some(&Refusal::NotFound));
+    } else {
+        assert_eq!(shown.unwrap().status, RequestStatus::MayBePaid);
+        assert_eq!(one.unwrap().status, RequestStatus::MayBePaid);
+    }
+}
+
+/// The same once an alarm stopped the wallet: the Dispatch may lack what happened to the request.
+#[tokio::test]
+async fn test_history_shown_expired_request_is_in_doubt_under_an_alarm() {
+    for by_its_file in [true, false] {
+        let (w, _shop, mut wallet) = day_0().await;
+        let sent = Sent::new(&w, "expired", Some(w.clock.now_ms() + DAY_MS));
+        sent.comes_to(&w, &mut wallet).await;
+        let mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
+        w.clock.advance_ms(MONTH_MS);
+        let record = sent.payer_record(&mover);
+        mover.run(&[record]);
+        reads_the_move(&w, &mut wallet, &record.0, by_its_file).await;
+        let one = wallet.request(&sent.request).await.unwrap();
+        assert_eq!(one.status, RequestStatus::Expired);
+
+        let app = wallet.app_mut();
+        app.raise_rollback("paykit", "test rollback").await.unwrap();
+        is_in_doubt(&wallet, &sent.request, by_its_file).await;
     }
 }
 
