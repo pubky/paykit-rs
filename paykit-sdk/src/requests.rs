@@ -1319,9 +1319,7 @@ impl Paykit {
         }
         // The request is recorded and queued: whatever keeps it from being sent now leaves it
         // queued for the next flush, and the call still reports it sent, so the caller
-        // doesn't send a second request. A deny list due for a read is read only now, when the
-        // Dispatch has just answered, since the message waits for a fresh copy.
-        let _ = Box::pin(self.refresh_lists_when_due()).await;
+        // doesn't send a second request.
         Ok(SentRequest {
             delivery: self.delivered(&msg_id).await,
             msg_id,
