@@ -1610,16 +1610,8 @@ impl Paykit {
                         } else {
                             creates
                         };
-                        let mut tx = Tx::default();
-                        if self.count_later_reply(&stored, &mut tx).await? {
-                            // The note is done with in the same commit, so a write that is
-                            // answered late, or a crash after it, doesn't count it again.
-                            let placed = StoredNote {
-                                placed: true,
-                                ..note.clone()
-                            };
-                            tx.put(&note_key, &placed)?;
-                        }
+                        let tx = self.count_stored_reply(&note_key, &note, &stored).await?;
+                        let tx = tx.unwrap_or_default();
                         self.place_note(&target, role, creates, stored.clone(), order, tx)
                             .await?
                     }
@@ -1652,7 +1644,15 @@ impl Paykit {
                     }
                     Some(Place::AwaitsWrite) => Placed::Not,
                     Some(Place::Credited(period)) => {
-                        on_heap(|| self.take_proof_of_noted(&period, &stored)).await?
+                        let taken = self.take_proof_of_noted(&period, &stored);
+                        let taken = Box::pin(taken).await?;
+                        if taken == Placed::Done {
+                            let counted = self.count_stored_reply(&note_key, &note, &stored);
+                            if let Some(tx) = counted.await? {
+                                self.local_commit(tx).await?;
+                            }
+                        }
+                        taken
                     }
                     // Not decided yet: it waits, never given up meanwhile.
                     Some(Place::Undecided) => Placed::Waits,
@@ -1672,6 +1672,28 @@ impl Paykit {
             self.end_stored_note(&note_key, note).await?;
         }
         Ok(())
+    }
+
+    /// What counts `stored`, the reply of the stored entry whose `note` is at `note_key`, where it
+    /// shows that the payer may have lost a cancellation ([`Paykit::count_later_reply`]). The
+    /// note is done with in the same commit, so a write that is answered late, or a crash after
+    /// it, doesn't count it again. `None` where it shows no such thing.
+    async fn count_stored_reply(
+        &self,
+        note_key: &str,
+        note: &StoredNote,
+        stored: &StoredMessage,
+    ) -> Result<Option<Tx>> {
+        let mut tx = Tx::default();
+        if !self.count_later_reply(stored, &mut tx).await? {
+            return Ok(None);
+        }
+        let placed = StoredNote {
+            placed: true,
+            ..note.clone()
+        };
+        tx.put(note_key, &placed)?;
+        Ok(Some(tx))
     }
 
     /// End the note at `note_key` of an entry that is done: placed, taken with no effect,
