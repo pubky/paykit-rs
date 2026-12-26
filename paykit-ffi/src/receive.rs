@@ -78,7 +78,10 @@ pub struct WalletReceiveReport {
     pub sequence: u64,
     /// Whether processing stopped at an input that still needs attention.
     pub stopped: bool,
-    /// Whether more feed or inventory work remains.
+    /// Whether more feed or inventory work remains, or Private Payment Lists still to publish,
+    /// also where the receive ended for a call that waited: receive again at once. With this or
+    /// `stopped` set, a cancellation may still lie unread. While one may, an automatic payment
+    /// answers `read_again`. With only lists left, automatic payments go on.
     pub more: bool,
     /// The authenticated status of the restored cursor, when being reconciled.
     pub held_cursor: Option<CursorStatus>,
@@ -123,8 +126,9 @@ pub struct WalletReceiveReport {
 /// What a wait for the feed ended in (`FeedWait::wait`).
 #[derive(Clone, Copy, uniffi::Enum)]
 pub enum FeedWake {
-    /// The feed shows something past the position waited from, or a message whose sender was
-    /// looked up can be processed now: the host calls `App::receive` with no wait.
+    /// The last receive said `more`, the feed shows something past the position waited from, or
+    /// a message whose sender was looked up can be processed now: the host calls `App::receive`
+    /// with no wait.
     Ready,
     /// The wait passed with nothing to show: the host takes a fresh handle and waits again.
     Quiet,
@@ -151,9 +155,15 @@ impl NativeWallet {
     /// `app_removed`, as `receive` does: the host ends its feed loop.
     /// [`NativeWallet::leave_dispatch`] ends it with [`WalletError::Closed`].
     pub async fn feed_wait(&self, seconds: u32) -> Result<FeedWake, WalletError> {
-        let wait = self
-            .with_wallet(move |app| Box::pin(async move { Ok(app.app().feed_wait(seconds)) }))
-            .await?;
+        let wait = self.with_wallet(move |app| {
+            Box::pin(async move { Ok((app.app().feed_wait(seconds), app.reads_on())) })
+        });
+        let (wait, reads_on) = wait.await?;
+        // A wait that would ask the Dispatch nothing says itself what the host does next: a call
+        // made since the read may have paused or stopped the app.
+        if reads_on && wait.seconds() > 0 {
+            return Ok(FeedWake::Ready);
+        }
         let pace = self.pace.clone();
         // A host that stops waiting (a cancelled Kotlin coroutine) ends the long poll and the
         // pause, so a restarted feed loop never holds two reads at once. A cancelled Swift task
@@ -194,12 +204,18 @@ impl NativeWallet {
         self.pace.lock().await.after_failed_read().as_millis() as u64
     }
     /// Process one bounded receive. Persist the handled effects before acknowledging their prefix.
+    /// While another call of this wallet waits, it ends after the message in hand, so that call
+    /// waits for one message and not for all that came while the wallet was away. The report then
+    /// says `more`, and the next `receive` goes on from there: nothing is lost, reordered or
+    /// handled twice, and each one handles at least one message more. The call goes in the same
+    /// way between two contacts whose Private Payment Lists the receive brings up to date.
+    ///
     /// It waits for no contact's Homeserver: a message whose sender has to be looked up first
     /// comes with a later receive (`WalletReceiveReport::senders_awaited`).
     pub async fn receive(&self) -> Result<WalletReceiveReport, WalletError> {
-        self.with_wallet(move |app| {
+        self.read_feed(|app, calls| {
             Box::pin(async move {
-                let s = app.receive(None).await?;
+                let s = app.receive_until_called(&calls).await?;
                 Ok(receive_report(s, |e| event(app, e)))
             })
         })
@@ -237,6 +253,9 @@ impl NativeWallet {
     /// A wallet that runs `swap` acknowledges that protocol's duties through the same event,
     /// in one commit: its receive reports and `unacknowledged_events` list them beside
     /// Paykit's, and an unacknowledged duty stays kept in the store and its backups.
+    /// A `StoredEntryDropped` for admission that is still unacknowledged after that receive
+    /// isn't counted yet: acknowledge the `DroppedMessagesLost` notices and receive again
+    /// first, since once its duty is acknowledged the message is never counted.
     pub async fn acknowledge_events(&self, through: Vec<u8>) -> Result<(), WalletError> {
         let id = EventId::from_bytes(&through).map_err(|_| WalletError::invalid("event id"))?;
         self.read_wallet(move |app| {

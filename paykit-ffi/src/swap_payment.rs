@@ -351,7 +351,7 @@ impl NativeWallet {
     ) -> Result<SwapFunding, WalletError> {
         let attempt =
             AttemptId::parse(&attempt_id).map_err(|_| WalletError::invalid("attempt_id"))?;
-        self.with_wallet(move |app| {
+        let funding = self.with_payment(move |app| {
             Box::pin(async move {
                 let link = ready(app, &attempt)
                     .await?
@@ -507,8 +507,14 @@ impl NativeWallet {
                     },
                 }
             })
-        })
-        .await
+        });
+        match funding.await? {
+            (SwapFunding::Funded { .. }, Some(outcome @ PaymentOutcome::Failed { .. })) => {
+                self.failed_late(attempt, outcome).await
+            }
+            (SwapFunding::Funded { .. }, Some(outcome)) => Ok(SwapFunding::Funded { outcome }),
+            (funding, _) => Ok(funding),
+        }
     }
 
     /// End the wait of `attempt_id` with nothing funded, on proof read from the Dispatch
@@ -596,6 +602,28 @@ impl NativeWallet {
                         .await;
                 }
                 Err(later("the provider may still answer the commit"))
+            })
+        })
+        .await
+    }
+}
+
+impl NativeWallet {
+    /// The answer for `attempt`, handed to the payment method and recorded `failed` once the
+    /// wallet had gone on: as [`Self::swap_fund_payment`] answers the same said at once.
+    async fn failed_late(
+        &self,
+        attempt: AttemptId,
+        outcome: PaymentOutcome,
+    ) -> Result<SwapFunding, WalletError> {
+        self.with_wallet(move |app| {
+            Box::pin(async move {
+                let link = ready(app, &attempt).await?;
+                let view = payment(app, &attempt).await?;
+                if !view.never_started {
+                    return Ok(SwapFunding::Funded { outcome });
+                }
+                ended(app, &attempt, link.as_ref(), told(&view, outcome)).await
             })
         })
         .await
@@ -829,6 +857,17 @@ async fn already_ended(
         "Paykit spec 7.2: the attempt doesn't wait for its swap".into(),
     ))
     .into())
+}
+
+/// Record the swap that `attempt` funds as unfunded, once the wallet recorded by itself that
+/// nothing was started: as its funding call would, which may be gone. Nothing for an attempt
+/// that funds no swap.
+pub(crate) async fn end_unfunded(app: &mut Paykit, attempt: &AttemptId) -> Result<(), WalletError> {
+    if link_of(app, attempt).await?.is_some() {
+        let link = ready(app, attempt).await?;
+        already_ended(app, attempt, link.as_ref()).await?;
+    }
+    Ok(())
 }
 
 /// A swap's record, read from the Dispatch now.

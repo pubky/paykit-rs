@@ -219,6 +219,13 @@ impl AfterLoss {
         Self { wallet, ..self }
     }
 
+    /// The read of this load that an automatic payment waits for (Paykit spec 8.1), after which
+    /// the view of `record` shows no divergence.
+    async fn read_since_the_load(&mut self, record: &[u8; 32]) {
+        Box::pin(self.wallet.receive(None)).await.unwrap();
+        set_divergent(&self.disk, &self.wallet, record, false);
+    }
+
     /// The payments made by now, and the attempts the wallet knows of.
     async fn made(&self) -> (usize, usize) {
         let calls = self.w.rail.all_pay_calls().len();
@@ -246,6 +253,9 @@ async fn stops_before_the_attempt(period: bool, by: By) {
 
         set_divergent(&after.disk, &after.wallet, &record, false);
         let mut after = after.started_again().await;
+        if !matches!(by, By::User) {
+            after.read_since_the_load(&record).await;
+        }
         assert!(shown_paused(&after.wallet, &record).await, "record {nth}");
         let refused = after.pay(by).await.expect_err("still paused");
         assert_eq!(
@@ -401,6 +411,7 @@ async fn test_unseen_divergence_holds_a_request_paid_by_the_apps_policy() {
     assert!(matches!(held, Ok(PayOutcome::Pending { .. })), "{held:?}");
     set_divergent(&after.disk, &after.wallet, &record, false);
     let mut after = after.started_again().await;
+    after.read_since_the_load(&record).await;
     assert!(shown_paused(&after.wallet, &record).await);
     after.wallet.resume_payments().await.unwrap();
     let refused = after.pay(By::Policy).await.expect_err("still paused");
@@ -1208,6 +1219,43 @@ async fn test_unseen_divergence_of_a_deleted_request_stops_the_credit_of_a_delet
 #[tokio::test]
 async fn test_unseen_divergence_of_a_deleted_request_stops_the_credit_of_an_old_period_not_here() {
     stops_the_credit_that_writes_a_request_back(false).await;
+}
+
+#[tokio::test]
+async fn test_provider_loss_one_time_done_returns_the_record_conflict_without_another_read() {
+    use pubky_dispatch_core::http::ErrorCode;
+
+    let mut after = Box::pin(AfterLoss::one_time()).await;
+    after.w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending { attempt_id, .. } = after.pay(By::User).await.unwrap() else {
+        panic!("in flight");
+    };
+    let obligation = after.wallet.payments().await.unwrap()[0].obligation;
+    after.service.fail_next(Fault::Error {
+        path: "/ops".into(),
+        code: ErrorCode::Conflict,
+        current: serde_json::Value::Null,
+    });
+    let from = after.w.router.log().len();
+    let error = after
+        .wallet
+        .resolve_attempt(
+            &obligation,
+            attempt_id,
+            paykit_sdk::Resolution::Done,
+            UserConfirmed::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::Conflict), "{error:?}");
+    // The request is read before the write for divergence (Paykit spec 6).
+    // Only a Billing Period calls for reading records again after a conflict.
+    let log = after.w.router.log().split_off(from);
+    let reads = log
+        .iter()
+        .filter(|line| line.starts_with("GET") && line.contains("/records/"))
+        .count();
+    assert_eq!(reads, 1, "{log:?}");
 }
 
 #[tokio::test]

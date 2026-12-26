@@ -45,6 +45,7 @@ mod payee;
 mod resume;
 mod silent;
 mod swaps;
+mod waiting;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -144,7 +145,7 @@ fn copy_of(payee: &[u8; 32]) -> String {
 /// Await `call`, failing the test instead of hanging when it doesn't end. The failure names the
 /// line that waited.
 #[track_caller]
-fn soon<T>(call: impl Future<Output = T>) -> impl Future<Output = T> {
+pub(super) fn soon<T>(call: impl Future<Output = T>) -> impl Future<Output = T> {
     let step = Location::caller();
     async move {
         let ended = tokio::time::timeout(Duration::from_secs(60), call).await;
@@ -450,14 +451,23 @@ async fn renewals_wait_for_no_contact(world: &World) -> TestResult {
     }
     let queued = || {
         wallet.with_wallet(|app| {
-            Box::pin(async move { Ok(app.app().queued_messages("paykit").await?.len()) })
+            Box::pin(async move {
+                let queued = app.app().queued_messages("paykit").await?;
+                Ok(queued
+                    .into_iter()
+                    .map(|list| list.msg_id)
+                    .collect::<Vec<_>>())
+            })
         })
     };
-    assert_eq!(queued().await?, 3);
-    // Half of the lists' 30 days has passed. A newer version is queued beside each.
+    let shared = queued().await?;
+    assert_eq!(shared.len(), 3);
+    // Half of the lists' 30 days has passed. A newer version is queued in the place of each.
     world.advance_ms(15 * DAY_MS + 1);
     while soon(wallet.receive()).await?.more {}
-    assert_eq!(queued().await?, 6);
+    let renewed = queued().await?;
+    assert_eq!(renewed.len(), 3);
+    assert!(renewed.iter().all(|list| !shared.contains(list)));
     homes.asked(0).await;
     wallet.shutdown().await?;
     Ok(())
@@ -1162,7 +1172,8 @@ fn test_lookups_of_senders_end_before_a_flush_does() {
     run(Backend::Service, flush_waits_for_the_senders);
 }
 
-/// `count` shops that sell to the wallet, whose Homeservers are silent from now on.
+/// `count` contacts that sell to the wallet and can pay it, whose Homeservers are silent from
+/// now on.
 async fn silent_sellers(
     world: &World,
     host: &crate::WalletHost,
@@ -1173,7 +1184,7 @@ async fn silent_sellers(
     let own = crate::fixed(wallet.identity().await?, "identity")?;
     let mut sellers = Vec::new();
     for n in 0..count {
-        let (name, scopes) = (format!("seller-{n}"), AppScopes::new().request());
+        let (name, scopes) = (format!("seller-{n}"), AppScopes::new().pay().request());
         let seller = joined(world, host, &name, scopes, Default::default());
         let (seller, mut app) = Box::pin(seller).await?;
         Box::pin(app.allow_connect(&own)).await?;
@@ -1235,6 +1246,42 @@ async fn flush_waits_for_no_later_send(world: &World) -> TestResult {
 fn test_lookups_flush_waits_for_no_message_that_begins_later() {
     run(Backend::Scripted, flush_waits_for_no_later_send);
     run(Backend::Service, flush_waits_for_no_later_send);
+}
+
+/// The user writes to the very contact a received message has looked up. The call answers while
+/// the look-up is still open, the message goes in a task of its own beside the look-up's, and
+/// both take the answer of one request.
+async fn send_goes_beside_the_look_up(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let (wallet, homes, host, _) = Box::pin(opened(world, root.path(), account)).await?;
+    let mut sellers = Box::pin(silent_sellers(world, &host, &homes, &wallet, 1)).await?;
+    Box::pin(looked_up(&mut sellers[0], &wallet, &homes, 1)).await?;
+    let look_up = wallet.senders.under_way();
+    assert_eq!(look_up.len(), 2, "the look-up's task and its request's");
+    let sent = soon(ask(&wallet, sellers[0].identity(), "beside")).await??;
+    assert_eq!(sent.delivery, super::QUEUED);
+    soon(async {
+        while wallet.senders.under_way().len() < 4 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    homes.asked(1).await;
+    let mut told = Box::pin(delivered(&wallet, sent.msg_id));
+    assert!(!ended(&mut told).await);
+    homes.gate.add_permits(1);
+    all_ended(look_up).await;
+    soon(told).await?;
+    homes.asked(1).await;
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_lookups_send_to_a_sender_looked_up_has_its_own_task() {
+    run(Backend::Scripted, send_goes_beside_the_look_up);
+    run(Backend::Service, send_goes_beside_the_look_up);
 }
 
 /// A sender is looked up while a wait for another's look-up goes on. Once the time of the wait
