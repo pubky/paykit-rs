@@ -868,6 +868,13 @@ pub trait Rail: Send + Sync {
     ///
     /// An `Err` never falls back to those lookups.
     ///
+    /// **Records that move:** the executor tells whose payment an entry is from the payer's
+    /// records at the Dispatch, for every payment here, those made by hand included. So an app
+    /// that executes Allowances leaves its paid records there while this answers `Some`
+    /// ([`crate::HistoryWork::idle`]). Another own app whose method answers `None` can still move
+    /// one to the Homeserver: the executor then can't account for that payment, and pays nothing
+    /// automatically. Nothing is paid twice.
+    ///
     /// It is asked only of a method whose declaration has both [`RailDeclaration::history`]
     /// and [`RailDeclaration::history_survives_restore`]; any other method supplies no complete
     /// history without being asked, which reads as `None` here.

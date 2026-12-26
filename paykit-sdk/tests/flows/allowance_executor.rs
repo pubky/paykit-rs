@@ -83,7 +83,7 @@ pub(crate) async fn first_grant_on(
     Box::pin(first_grant_configured(store, terms(), scopes, config)).await
 }
 
-async fn first_grant_in(
+pub(crate) async fn first_grant_in(
     store: std::sync::Arc<dyn pubky_dispatch_client::store::StateStore>,
     terms: AllowanceTerms,
 ) -> (World, paykit_sdk::Paykit, paykit_sdk::Paykit, [u8; 32]) {
