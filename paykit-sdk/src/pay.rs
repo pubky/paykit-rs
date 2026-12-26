@@ -2819,7 +2819,6 @@ fn shown_running(entry: Option<&state::StoredEntry>, obligation: &[u8; 32]) -> b
 /// |---|---|---|
 /// | journal step, own step, offline step, `failed` over `unknown`, recheck | `restored_for_history()` | `handoff_journaled_at()`: the entry's, none for a rebuilt entry |
 /// | check before a new payment | the entry's `restored_for_history()`, else the restore hold; `false` for another own app | the entry's `handoff_journaled_at()`, else none |
-/// | an Allowance's own lookups, check before a paid record moves | the entry's `restored_for_history()`, else the restore hold | the entry's `handoff_journaled_at()`, else none |
 /// | reconcile | the entry's `restored_for_history()`, else whether a restore may have lost it | none |
 ///
 /// `now_ms` is never a caller's: [`Paykit::verdict_on`] reads it once the method's answer and
@@ -11088,11 +11087,10 @@ impl Paykit {
     }
 
     /// The [`Verdict`] on this app's attempt `attempt_id` on the claim `obligation`, for a
-    /// reader with no journal step of its own, such as the Allowance executor's own lookups
+    /// reader with no journal step of its own, the Allowance executor's own lookups
     /// ([`Paykit::verdict`]), and the outcome the method gave beside it: its entry's restore
-    /// and journaling marks where this installation journaled it. Without an entry a restore
-    /// may have lost it, if there was one. `Err` inside is the method's error, when its history
-    /// was to be read and couldn't be.
+    /// and journaling marks where this installation journaled it, none otherwise. `Err` inside
+    /// is the method's error, when its history was to be read and couldn't be.
     ///
     /// # Errors
     ///
@@ -11103,10 +11101,9 @@ impl Paykit {
         obligation: &[u8; 32],
     ) -> Result<std::result::Result<(Verdict, Option<RailOutcome>), RailError>> {
         let entry = self.journal_entry_on(&attempt_id, obligation).await?;
-        let restored = match &entry {
-            Some(entry) => entry.restored_for_history(),
-            None => self.local_holds(key::RESTORE_HOLD).await?,
-        };
+        let restored = entry
+            .as_ref()
+            .is_some_and(JournalEntry::restored_for_history);
         let journaled_at = entry.as_ref().and_then(JournalEntry::handoff_journaled_at);
         let own = self.own_answer(attempt_id, self.app_id());
         if let Some(why) = self.refusal_stands(&attempt_id, &own).await? {
