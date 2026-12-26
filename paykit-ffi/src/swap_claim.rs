@@ -3,7 +3,7 @@
 //! the spend. The host knows the chain; which attempt is whose, what a restore or a provider
 //! loss leaves in doubt, and when an attempt is orphaned come from here.
 
-use crate::swap::{disputed, is_conflict, later, other_identity, runs_swap};
+use crate::swap::{disputed, is_conflict, later, other_identity, runs_swap, settle_kept};
 use crate::swap_requests::{read_now, ReadNow};
 use crate::{fixed, NativeWallet, WalletError};
 use paykit_lib::AttemptId;
@@ -156,7 +156,8 @@ impl NativeWallet {
     /// `user_confirmed` is the answer to [`SwapClaimTaken::NeedsUser`], asked for this swap.
     ///
     /// Refused with `RetryLater` while the record can't be read and trusted, holds no lockup, or
-    /// the wallet's own `identity.json` can't be confirmed, and while the wallet reconciles.
+    /// the wallet's own `identity.json` can't be confirmed, while the wallet reconciles, and while
+    /// a write of an earlier call still waits to be sent, which may be the claim's end.
     /// Without `user_confirmed` the attempt is an automatic one, so the call is refused as well,
     /// also for a claim held already, while the device clock is off the service's by more than
     /// the tolerance (Dispatch spec 10.1). The claim stays held: call again once the clock is
@@ -325,9 +326,9 @@ async fn ready(
     app.read_first_after_restore().await?;
     // That read may have paused this copy, or taken a renewal without `swap`.
     may_act(app)?;
-    // A claim write whose answer was lost is settled first, so the claim read next shows it with
-    // what this app keeps of it.
-    app.app_mut().send_kept_batches().await?;
+    // A claim write not answered yet is settled first, so the claim read next shows it with what
+    // this app keeps of it. A claim given back by a write still to be sent isn't held.
+    settle_kept(app).await?;
     let provider = other_identity(app, provider)?;
     let quote = uuid_bytes(quote_id).ok_or_else(|| WalletError::invalid("quote_id"))?;
     let key = app.app().blind(&collection::claim_input(&provider, &quote));

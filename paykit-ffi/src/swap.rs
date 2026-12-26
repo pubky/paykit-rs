@@ -10,8 +10,8 @@ use crate::swap_requests::{deleted, may_lack};
 use crate::{NativeWallet, WalletError};
 use paykit_sdk::Paykit;
 use pubky_dispatch_client::app::{
-    server_time_in, AppError, KeptReason, LocalWrite, OpBatch, OutgoingMessage, RecordContent,
-    RecordRead, RecordTarget, RecoveryStep, ReplyGrantOnRelease, SharedRecord,
+    server_time_in, AppError, KeptBatchesLeft, KeptReason, LocalWrite, OpBatch, OutgoingMessage,
+    RecordContent, RecordRead, RecordTarget, RecoveryStep, ReplyGrantOnRelease, SharedRecord,
 };
 use pubky_dispatch_client::error::ClientError;
 use pubky_dispatch_core::admission::PeerReason;
@@ -338,13 +338,13 @@ impl NativeWallet {
                 let now_ms = crate::swap_payment::service_time(app)?;
                 if !takes_quote(&quote.body, created_at, now_ms) {
                     // One that pays no attempt has no mark here while its batch is kept, so
-                    // the batch goes first and the record tells.
-                    app.app_mut().send_kept_batches().await?;
-                    return Err(if has_record(app, &target).await? {
-                        own_failure(SWAP_QUOTE_USED)
-                    } else {
-                        WalletError::invalid("quote")
-                    });
+                    // the batch goes first and the record tells, once no write is left to send.
+                    let settled = settle_kept(app).await;
+                    if has_record(app, &target).await? {
+                        return Err(own_failure(SWAP_QUOTE_USED));
+                    }
+                    settled?;
+                    return Err(WalletError::invalid("quote"));
                 }
                 if let Some(attempt) = &marker {
                     crate::swap_payment::free_marker(app, attempt).await?;
@@ -1420,6 +1420,16 @@ pub(crate) fn reconciling() -> WalletError {
 /// A wait: the same call made again later can succeed, with nothing for the user to do.
 pub(crate) fn later(reason: &'static str) -> WalletError {
     refused_now(paykit_sdk::NotNowReason::CallAgain(reason))
+}
+
+/// Send what earlier calls wrote and the Dispatch hasn't answered. While some of it is left, what
+/// a read shows isn't what this app wrote last, so a call that goes by the read waits
+/// (`RetryLater`): that write may still land after it.
+pub(crate) async fn settle_kept(app: &mut Paykit) -> Result<(), WalletError> {
+    match app.app_mut().send_kept_batches().await? {
+        KeptBatchesLeft::Nothing => Ok(()),
+        KeptBatchesLeft::More | KeptBatchesLeft::Unsent => Err(later("an earlier write waits")),
+    }
 }
 
 /// A wait for `reason`.

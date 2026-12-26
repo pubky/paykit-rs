@@ -1585,6 +1585,8 @@ Two devices of one user can both see a lockup, so one of them holds the swap's c
 
 While the Dispatch can't be reached, only the device that funded the swap goes on without the claim (Section 9.2).
 
+A call that failed with a `keptBatch` may still take or give back the claim later. Until that write went out, all three calls answer `RetryLater`: broadcast nothing on an earlier `Held`, and call again.
+
 ### Selling with a request
 
 `Paykit::send_request` (`sendRequest` in the bindings) signs a request under the app's selling label, writes its `payee_activity` record in the batch that queues it, and sends it (Paykit spec 8.1 step 1). An app that holds only labelled selling scopes, and more than one label, sets the label it sends under in its configuration (`sellingLabel` in the bindings' `WalletConfig`); otherwise the call is refused with `Refusal::Label`. The whole request message, metadata included, is at most 16 KiB of JSON (Paykit wire 4.1); a longer one is refused with `Refusal::MessageTooLarge` (code `message_too_large`) before anything is written or sent.

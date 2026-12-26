@@ -12,7 +12,7 @@ use super::{
 };
 use crate::{
     NativeWallet, SwapClaimClosed, SwapClaimEnd, SwapClaimState, SwapClaimTaken, SwapWrite,
-    WalletHost, WalletScopes,
+    WalletError, WalletHost, WalletScopes,
 };
 use paykit_sdk::RequestedScopes;
 use pubky_dispatch_client::app::{ClaimOp, ObligationDeadline, OpBatch};
@@ -292,6 +292,32 @@ fn test_swap_claim_taken_without_an_answer_is_held() {
         let never = SwapClaimEnd::NeverBroadcast;
         let closed = SwapClaimClosed::Closed;
         assert_eq!(wallet.close(never, false).await?, closed);
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_claim_given_back_by_a_write_still_to_be_sent_is_not_held() {
+    run(Backend::Scripted, async |world: &World| {
+        let [wallet, _] = devices(world).await?;
+        assert_eq!(wallet.take(900, false, false).await?, SwapClaimTaken::Held);
+        world.unreachable("POST", "/ops");
+        let never = SwapClaimEnd::NeverBroadcast;
+        assert!(wallet.close(never, false).await.is_err());
+        // The Dispatch still shows the claim held, but its end goes out with a later call.
+        world.unreachable("POST", "/ops");
+        let provider = pubky_id(&wallet.provider);
+        let taken = wallet
+            .wallet
+            .swap_take_claim(provider, QID.into(), 900, false, false)
+            .await;
+        assert!(
+            matches!(taken, Err(WalletError::RetryLater { .. })),
+            "{taken:?}"
+        );
+        assert_eq!(world.faults_left(), 0);
+        assert_eq!(wallet.read().await?.0, SwapClaimState::Free);
+        assert_eq!(wallet.entries().await?.0, [Outcome::Failed]);
         Ok(())
     });
 }
