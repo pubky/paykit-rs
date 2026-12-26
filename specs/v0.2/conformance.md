@@ -653,9 +653,11 @@ The payer's app pays, records the payment with its proof and is removed before t
 - The payee has the first proof already: the new one opens no record, credits nothing, sends no receipt and shows no duplicate payment.
 - Two current apps each send one, in either order: one credit and one receipt.
 - An app approved after the removal sends it, once its records are listed and not before.
-- None goes while the app that signed the proof is current, also with its certificate renewed; once the signer has purged that app from `removed`; while the record is paused as divergent or doesn't read; while the deny list holds the payee or the app's copy isn't known; once the record holds a receipt for the attempt; or past 30 days from the first proof's `created_at`, less the clock tolerance. After an unblock within that time it goes.
+- None goes while the app that signed the proof is current, also with its certificate renewed; once the signer has purged that app from `removed`; once that app's `distrust_from` lies more than 30 days and twice the clock tolerance back; while the record is paused as divergent or doesn't read; while the deny list holds the payee or the app's copy isn't known; once the record holds a receipt for the attempt; or past 30 days from the first proof's `created_at`, less the clock tolerance. The block and that time hold it also once it is queued, as a retry, and as a copy carried by a restore. After an unblock within that time it goes.
+- The clock of the app that signed the proof ran ahead, so its `created_at` is after `distrust_from`: a new one goes until the first one's own time ends. The clock of the sending app runs ahead and is corrected, both within the clock tolerance: no second one goes.
+- The user has removed the payee's reply grant: the proof goes and adds none.
 - The app stops after it signed the proof and before it sent it, or is restored from a backup made in between: the proof goes once.
-- The receipt names the new proof: the payer's apps take it, the record keeps the first proof and the host is told of no message given up.
+- The receipt names the new proof: the payer's apps take it, the record keeps the first proof, the claim stays as it was and the host is told of no message given up.
 
 ### Replies before a record
 
