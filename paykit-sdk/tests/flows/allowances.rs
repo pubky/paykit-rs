@@ -3654,16 +3654,26 @@ struct OpenedElsewhere {
     backups: [paykit_sdk::PaykitBackup; 2],
 }
 
-/// The wallet keeps the shop's rejection beside the proposal it contradicts, whose acceptance
-/// it couldn't place. Another own app, which got the acceptance alone, opens the Allowance and
-/// then writes its record again for its grant, so the feed shows the first write no more: the
-/// wallet, on `store`, learns that the proposal ended before it can read the Allowance. With
-/// `sealed`, the other app writes it under a data key the wallet doesn't hold.
-async fn rejection_kept_beside_the_proposal(
+/// A wallet that keeps two answers to its proposal, neither of them placed, and another own
+/// app, which got the first one alone: the shop's `acceptance`.
+struct TwoAnswers {
+    wallet: Paykit,
+    exec: Paykit,
+    offer: paykit_sdk::SentAllowance,
+    acceptance: StoredMessage,
+    /// The `msg_id` of the second answer.
+    second: String,
+    /// The wallet's backup from before the shop answered.
+    before: paykit_sdk::PaykitBackup,
+}
+
+/// The shop accepts the proposal of the wallet, on `store`, and then answers it with a message
+/// of `kind` too. The wallet can write neither.
+async fn two_answers_kept(
     w: &World,
     store: std::sync::Arc<dyn pubky_dispatch_client::store::StateStore>,
-    sealed: bool,
-) -> OpenedElsewhere {
+    kind: &str,
+) -> TwoAnswers {
     let mut shop = Box::pin(shop(w)).await;
     let scopes = || AppScopes::new().allowance_execute().build().unwrap();
     let mut wallet = Box::pin(alice_on(w, "wallet", scopes(), store)).await;
@@ -3688,12 +3698,12 @@ async fn rejection_kept_beside_the_proposal(
     };
     unreachable();
     let _ = wallet.receive(None).await;
-    let rejection = w.inject(
+    let second = w.inject(
         &w.bob,
         "shop",
         &w.alice,
         &[wallet.app_id()],
-        "paykit.allowance_rejection",
+        kind,
         vec![proposal],
         json!({ "allowance_id": offer.allowance_id.as_str() })
             .as_object()
@@ -3702,12 +3712,38 @@ async fn rejection_kept_beside_the_proposal(
     );
     unreachable();
     let _ = wallet.receive(None).await;
+    assert_eq!(w.record_writes(&w.alice, &offer.record), 0);
+    let theirs = AllowanceRecord::read(&raw(&shop, &theirs).await, &w.bob_id()).unwrap();
+    TwoAnswers {
+        wallet,
+        exec,
+        offer,
+        acceptance: theirs.response.unwrap(),
+        second,
+        before,
+    }
+}
+
+/// The wallet keeps the shop's rejection beside the proposal it contradicts, whose acceptance
+/// it couldn't place. Another own app, which got the acceptance alone, opens the Allowance and
+/// then writes its record again for its grant, so the feed shows the first write no more: the
+/// wallet, on `store`, learns that the proposal ended before it can read the Allowance. With
+/// `sealed`, the other app writes it under a data key the wallet doesn't hold.
+async fn rejection_kept_beside_the_proposal(
+    w: &World,
+    store: std::sync::Arc<dyn pubky_dispatch_client::store::StateStore>,
+    sealed: bool,
+) -> OpenedElsewhere {
+    let TwoAnswers {
+        mut wallet,
+        mut exec,
+        offer,
+        acceptance,
+        second,
+        before,
+    } = Box::pin(two_answers_kept(w, store, "paykit.allowance_rejection")).await;
     assert_eq!(Box::pin(kept_under(&wallet, b"pc/")).await, 1);
     let kept = wallet.backup().await.unwrap();
-    assert_eq!(w.record_writes(&w.alice, &offer.record), 0);
-
-    let theirs = AllowanceRecord::read(&raw(&shop, &theirs).await, &w.bob_id()).unwrap();
-    let acceptance = theirs.response.unwrap();
     if sealed {
         w.alice.next_doc(|body| body.data_epoch += 1).unwrap();
         crate::unrequested::store_bundle(w, exec.app_id(), &exec.app().cert().clone());
@@ -3723,14 +3759,14 @@ async fn rejection_kept_beside_the_proposal(
         wallet,
         record: offer.record,
         targets: [allowances_target(&peer, id), pending_target(&peer, id)],
-        rejection,
+        rejection: second,
         backups: [before, kept],
     }
 }
 
-/// `wallet` finds the Allowance at `record` conflicted by the message `rejection`, in its next
+/// `wallet` finds the Allowance at `record` conflicted by the answer `second`, in its next
 /// read, and writes that to the record.
-async fn finds_the_rejection(wallet: &mut Paykit, record: &[u8; 32], rejection: &str) {
+async fn finds_the_second_answer(wallet: &mut Paykit, record: &[u8; 32], second: &str) {
     wallet.receive(None).await.unwrap();
     let view = wallet.allowance(record).await.unwrap();
     assert_eq!(view.status, AllowanceStatus::Conflicted);
@@ -3738,7 +3774,7 @@ async fn finds_the_rejection(wallet: &mut Paykit, record: &[u8; 32], rejection: 
     let view = wallet.allowance(record).await.unwrap();
     assert_eq!(view.executor_app_id, None);
     let held = AllowanceRecord::read(&raw(wallet, record).await, &wallet.identity()).unwrap();
-    assert_eq!(held.conflicted.unwrap().message().msg_id, rejection);
+    assert_eq!(held.conflicted.unwrap().message().msg_id, second);
     assert_eq!(Box::pin(kept_under(wallet, b"ax/")).await, 0);
 }
 
@@ -3805,7 +3841,7 @@ async fn rejection_kept_while_another_app_opens(between: Between) {
             wallet.receive(None).await.unwrap();
         }
     }
-    Box::pin(finds_the_rejection(&mut wallet, &record, &rejection)).await;
+    Box::pin(finds_the_second_answer(&mut wallet, &record, &rejection)).await;
 }
 
 #[tokio::test]
@@ -3843,7 +3879,62 @@ async fn test_allowances_kept_rejection_in_a_backup_outlasts_the_end_seen_before
     drop(wallet);
     let mut wallet = Box::pin(restore_pending_wallet(&w, store, &kept)).await;
     Box::pin(read_restored_records(&mut wallet)).await;
-    Box::pin(finds_the_rejection(&mut wallet, &record, &rejection)).await;
+    Box::pin(finds_the_second_answer(&mut wallet, &record, &rejection)).await;
+}
+
+#[tokio::test]
+async fn test_allowances_second_acceptance_conflicts_when_a_read_ends_before_the_record() {
+    // The wallet keeps two different acceptances of its proposal. Another own app, which got
+    // the first alone, opens the Allowance and writes its record again for its grant. The
+    // wallet's next read ends between the two: it shows that the proposal is over, and not
+    // the Allowance. The second acceptance is still checked against the record (Paykit spec
+    // 8.3, "Conflicted"; 8.3.1).
+    use pubky_dispatch_client::app::{AppConfig, FEED_PAGES_PER_READ};
+    let w = World::new();
+    let base = crate::common::store();
+    let kept = two_answers_kept(
+        &w,
+        std::sync::Arc::clone(&base),
+        "paykit.allowance_acceptance",
+    );
+    let TwoAnswers {
+        wallet,
+        mut exec,
+        offer,
+        acceptance,
+        second,
+        ..
+    } = Box::pin(kept).await;
+    assert_ne!(acceptance.message().msg_id, second);
+    assert_eq!(Box::pin(kept_under(&wallet, b"pr/")).await, 2);
+    Box::pin(place_elsewhere(&w, &mut exec, &offer.record, &acceptance)).await;
+    // Each entry fills one page.
+    for _ in 0..FEED_PAGES_PER_READ {
+        w.inject(
+            &w.bob,
+            "shop",
+            &w.alice,
+            &[wallet.app_id()],
+            "chat.item",
+            Vec::new(),
+            Default::default(),
+        );
+    }
+    Box::pin(grant(&w, &mut exec, &offer.record)).await;
+
+    let app_id = wallet.app_id();
+    drop(wallet);
+    let config = paykit_sdk::PaykitConfig::default().with_app(AppConfig {
+        page_size: 1,
+        ..AppConfig::default()
+    });
+    let clock = std::sync::Arc::clone(&w.clock);
+    let mut wallet = Box::pin(w.load_with(&w.alice, base, app_id, clock, config)).await;
+    assert!(wallet.receive(None).await.unwrap().report.more);
+    assert_eq!(Box::pin(kept_under(&wallet, b"pce/")).await, 1);
+    assert_eq!(Box::pin(kept_under(&wallet, b"pr/")).await, 0);
+    while wallet.receive(None).await.unwrap().report.more {}
+    Box::pin(finds_the_second_answer(&mut wallet, &offer.record, &second)).await;
 }
 
 /// The wallet keeps the shop's second proposal beside the first, which it can't write as
