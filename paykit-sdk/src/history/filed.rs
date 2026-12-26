@@ -19,8 +19,11 @@ use super::join::join;
 use super::{over_a_delete, read_deleted};
 use crate::activity::ActivityTarget;
 use crate::error::Result;
+use crate::hold::RecordSide;
+use crate::loss::LossState;
 use crate::paykit::Paykit;
 use crate::requests::{cancelled, expiry_deadline, rejected, request_of};
+use crate::settlements::taken;
 
 /// An activity record as the app shows it.
 pub(crate) struct ShownRecord {
@@ -44,15 +47,21 @@ pub(crate) struct FiledRecords {
 }
 
 impl FiledRecords {
-    /// The record at `key` as the app shows it: `held`, the one it holds, if that reads, together
-    /// with what the history files have of it.
+    /// The record at `key` as the app shows it: `record`, what it reads of `held`, the one it
+    /// holds, together with what the history files have of it. One at the Dispatch that it can't
+    /// read may hold a payment, so a request that nobody paid by its files isn't shown then.
     pub(crate) fn shown(
         &mut self,
         key: &[u8; 32],
-        held: Option<ActivityRecord>,
+        held: Option<&SharedRecord>,
+        record: Option<ActivityRecord>,
     ) -> Option<ActivityRecord> {
         let filed = self.records.remove(key).flatten();
-        both(held, filed.map(|(_, record)| record))
+        let is_unread = record.is_none() && held.is_some_and(|held| !read_deleted(held));
+        if is_unread && self.unpaid.remove(key) {
+            return None;
+        }
+        both(record, filed.map(|(_, record)| record))
     }
 
     /// Whether the history files show that the payment at `key` was made or stopped.
@@ -149,8 +158,8 @@ impl Paykit {
 
     /// `copies`, of records of `side`, each record by all of its own. One that shows neither a
     /// payment nor a stop is shown only as an expired request that nobody paid, and only where the
-    /// device has every file that lists it: another one may hold the payment. A provider loss since
-    /// may have taken one too. Any other can't be shown ("Not here").
+    /// device has every file that lists it: another one may hold the payment. Nor may the app lack
+    /// one that came since ([`Paykit::nothing_since`]). Any other can't be shown ("Not here").
     async fn read_filed(&self, copies: Vec<FiledCopy>, side: ActivitySide) -> Result<FiledRecords> {
         let mut records = BTreeMap::new();
         let mut unread = BTreeSet::new();
@@ -172,18 +181,20 @@ impl Paykit {
                 continue;
             };
             if let Some(dated_ms) = self.expired_request(record) {
-                wanted.push(Wanted {
+                let to_find = Wanted {
                     collection: side.collection().name().into(),
                     policy: side.collection().policy(label.as_ref()),
                     key: *key,
                     dated_ms,
-                });
+                };
+                wanted.push((to_find, record));
             }
         }
         let mut unpaid = BTreeSet::new();
         if !wanted.is_empty() {
-            let before_a_loss = self.before_a_loss().await?;
-            wanted.retain(|one| !before_a_loss(one.dated_ms));
+            let nothing_since = self.nothing_since(side).await?;
+            wanted.retain(|(_, record)| nothing_since(record));
+            let wanted: Vec<_> = wanted.into_iter().map(|(wanted, _)| wanted).collect();
             unpaid = self.app.filed_in_full(&wanted).await?;
         }
         for (key, filed) in &mut records {
@@ -195,6 +206,37 @@ impl Paykit {
             side: Some(side),
             records,
             unpaid,
+        })
+    }
+
+    /// Whether the app would know of a payment, made after what it keeps, of the request in a
+    /// record of `side`: the history at the record's key is otherwise continuous (Paykit spec 6,
+    /// "Continuous history"). It isn't under an alarm, while the side isn't listed or while a
+    /// stretch of the chain isn't verified, nor for a request from before the end of a provider
+    /// loss's window. Every request that nobody paid passes here before a list shows it by a
+    /// history file or by a copy over a delete.
+    async fn nothing_since(&self, side: ActivitySide) -> Result<impl Fn(&ActivityRecord) -> bool> {
+        let listed_by = match side {
+            ActivitySide::Payer => RecordSide::Payer,
+            ActivitySide::Payee => RecordSide::Payee,
+        };
+        let is_whole = self.app.alarm().is_none() && !self.side_unlisted(listed_by).await?;
+        let loss = self.loss_state().await?;
+        Ok(move |record: &ActivityRecord| {
+            let request = request_of(record).map(|(stored, _)| stored);
+            is_whole
+                && match &loss {
+                    LossState::None => true,
+                    LossState::Unverified { .. } => false,
+                    LossState::Decisive(loss) => !match side {
+                        ActivitySide::Payer => loss.boundary.uncertain(request),
+                        // No inbox accepted the payee's own request.
+                        ActivitySide::Payee => {
+                            let created_at = request.map(|stored| stored.message().created_at_ms);
+                            loss.boundary.occurrence_uncertain(created_at)
+                        }
+                    },
+                }
         })
     }
 
@@ -271,9 +313,10 @@ impl Paykit {
 
     /// Have the lists show the records of `held`, of `side`, as before a move of requests that
     /// nobody paid: a copy over a delete made of that very copy counts as a record still here, if
-    /// it has a one-time request past its deadline and no provider was lost since the request's
-    /// date (Paykit spec 6.1, "A copy over a delete"). Nothing was written in between. For display
-    /// alone: what is paid and credited goes by the record as the app holds it.
+    /// it has a one-time request past its deadline (Paykit spec 6.1, "A copy over a delete").
+    /// Nothing was written in between. Not so where the app may lack a write made since: one that
+    /// it read and didn't take, or any ([`Paykit::nothing_since`]). For display alone: what is paid
+    /// and credited goes by the record as the app holds it.
     ///
     /// # Errors
     ///
@@ -284,21 +327,24 @@ impl Paykit {
         side: ActivitySide,
     ) -> Result<()> {
         let mut expired = Vec::new();
-        for one in held.iter_mut().filter(|one| one.deleted_as_held) {
+        for one in held
+            .iter_mut()
+            .filter(|one| one.deleted_as_held && taken(one))
+        {
             let label = side.collection().policy_label(&one.policy);
             let record = label
                 .zip(one.content.value())
                 .and_then(|(label, value)| self.bind_value(value, side, label.as_ref(), &one.key));
-            if let Some(dated_ms) = record.and_then(|record| self.expired_request(&record)) {
-                expired.push((one, dated_ms));
+            if let Some(record) = record.filter(|record| self.expired_request(record).is_some()) {
+                expired.push((one, record));
             }
         }
         if expired.is_empty() {
             return Ok(());
         }
-        let before_a_loss = self.before_a_loss().await?;
-        for (one, dated_ms) in expired {
-            one.deleted = before_a_loss(dated_ms);
+        let nothing_since = self.nothing_since(side).await?;
+        for (one, record) in expired {
+            one.deleted = !nothing_since(&record);
         }
         Ok(())
     }
@@ -334,8 +380,8 @@ impl Paykit {
         let key = self.activity_key(target)?;
         let copies = self.app.filed_record(side.collection().name(), &key);
         let mut filed = self.read_filed(copies.await?, side).await?;
-        let held = held.and_then(|held| self.bind_shown(held, side, target.label().as_ref()));
-        let shown = filed.shown(&key, held);
+        let record = held.and_then(|held| self.bind_shown(held, side, target.label().as_ref()));
+        let shown = filed.shown(&key, held, record);
         Ok(shown.map(|record| (record, filed.unpaid.contains(&key))))
     }
 }
@@ -344,9 +390,68 @@ impl Paykit {
 mod tests {
     use super::*;
     use crate::activity::{empty, place, Role};
+    use crate::history::finished::tests::{a_month_passes, asked};
+    use crate::loss::LossBoundary;
+    use crate::state::key;
     use crate::testkit::{object, Party};
     use paykit_lib::bodies::Body;
     use paykit_lib::AttemptId;
+    use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
+    use pubky_dispatch_core::time::rfc3339;
+
+    /// A copy over the delete made of it is shown as a request still here only where the app takes
+    /// what the Dispatch has now.
+    #[tokio::test]
+    async fn test_history_copy_over_a_delete_counts_only_with_the_current_write_taken() {
+        let (w, mut shop, mut wallet, _) = asked().await;
+        a_month_passes(&w, [&mut shop, &mut wallet]).await;
+        let held = wallet.app.records_of(Collection::PayerActivity.name());
+        let held = held.await.unwrap().pop().unwrap();
+        for not_taken in [false, true] {
+            let mut copy = [SharedRecord {
+                deleted: true,
+                deleted_as_held: true,
+                not_taken,
+                ..held.clone()
+            }];
+            let shown = wallet.show_expired(&mut copy, ActivitySide::Payer);
+            shown.await.unwrap();
+            assert_eq!(copy[0].deleted, not_taken);
+        }
+    }
+
+    /// A request that the payer's inbox accepted before the end of a provider loss's window may
+    /// have been paid at the lost service, also where the payee's clock dates it after the window.
+    #[tokio::test]
+    async fn test_history_copy_over_a_delete_goes_by_when_the_request_was_accepted() {
+        let (w, mut shop, mut wallet, _) = asked().await;
+        a_month_passes(&w, [&mut shop, &mut wallet]).await;
+        let held = wallet.app.records_of(Collection::PayerActivity.name());
+        let held = held.await.unwrap().pop().unwrap();
+        let value = held.content.value().unwrap();
+        let record = wallet.bind_value(value, ActivitySide::Payer, None, &held.key);
+        let created_ms = record.unwrap().request.unwrap().message().created_at_ms;
+        let until_ms = created_ms - CLOCK_TOLERANCE_MS;
+        let loss = LossBoundary {
+            generation: 2,
+            declared_at_ms: 1,
+            uncertain_until_ms: until_ms,
+        };
+        wallet.local_put(key::LOSS_BOUNDARY, &loss).await.unwrap();
+        for (accepted_ms, is_shown) in [(until_ms, true), (until_ms - 1, false)] {
+            let mut value: serde_json::Value = serde_json::from_slice(value).unwrap();
+            value["request"]["accepted_at"] = rfc3339(accepted_ms).into();
+            let mut copy = [SharedRecord {
+                content: RecordContent::Value(serde_json::to_vec(&value).unwrap()),
+                deleted: true,
+                deleted_as_held: true,
+                ..held.clone()
+            }];
+            let shown = wallet.show_expired(&mut copy, ActivitySide::Payer);
+            shown.await.unwrap();
+            assert_eq!(copy[0].deleted, !is_shown);
+        }
+    }
 
     /// Alice's record of a request bob sent her, with the proof and the receipt of the attempts
     /// named, if any.
