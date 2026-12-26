@@ -181,11 +181,15 @@ pub(crate) fn forget(hash: &[u8; 32]) -> Vec<LocalWrite> {
 }
 
 /// What a restore changes for the requests it brought back: each is marked for
-/// [`settle_requests`], and the user's choices to ask for a listing end, to be made again.
+/// [`settle_requests`], and the user's choices to ask for a listing end, to be made again. This
+/// app may have broadcast after the backup, so it vouches for none of its claim attempts.
 pub(crate) async fn restored_writes(app: &Paykit) -> Result<Vec<LocalWrite>, AppError> {
     let mut writes = vec![
         LocalWrite::DeletePrefix {
             prefix: ASKED_PREFIX.to_vec(),
+        },
+        LocalWrite::DeletePrefix {
+            prefix: crate::swap_claim::OWN_PREFIX.to_vec(),
         },
         LocalWrite::Put {
             key: RESTORING_KEY.to_vec(),
@@ -811,19 +815,19 @@ async fn claim_now(
 }
 
 /// A swap's record as the Dispatch holds it now.
-struct ReadNow {
-    record: SwapRecord,
+pub(crate) struct ReadNow {
+    pub(crate) record: SwapRecord,
     /// Its missing members prove nothing: its current write is an upload after a provider
     /// loss, or uploads conflict with it.
-    upload: bool,
+    pub(crate) upload: bool,
     /// Uploads conflict with it, and stand until a newer write.
-    conflicting: bool,
+    pub(crate) conflicting: bool,
 }
 
 /// The record of the swap of `quote_id`, read now: `None` when there is none, or when the
 /// Dispatch's current write isn't one the wallet can read and trust, which is no evidence.
 /// With it comes the service time to judge it at, as [`crate::swap::fresh_at`] answers.
-async fn read_now(
+pub(crate) async fn read_now(
     app: &mut Paykit,
     provider: &[u8; 32],
     quote_id: &str,
@@ -934,7 +938,7 @@ impl ReadNow {
 
     /// Whether the swap is final. A write over conflicting copies takes `final_at` back, so it
     /// dates no end while they stand.
-    fn is_final(&self) -> bool {
+    pub(crate) fn is_final(&self) -> bool {
         let taken_back = self.conflicting && self.record.compacted.is_none();
         self.record.final_at.is_some() && !self.pair_undone() && !taken_back
     }

@@ -53,6 +53,7 @@ mod senders;
 mod statement;
 mod store;
 mod swap;
+mod swap_claim;
 mod swap_outcome;
 mod swap_payment;
 mod swap_quotes;
@@ -108,6 +109,9 @@ pub use self_enroll::*;
 pub use statement::*;
 pub use store::*;
 pub use swap::*;
+pub use swap_claim::{
+    SwapClaimClosed, SwapClaimEnd, SwapClaimRead, SwapClaimState, SwapClaimTaken,
+};
 pub use swap_outcome::*;
 pub use swap_payment::*;
 pub use swap_quotes::*;

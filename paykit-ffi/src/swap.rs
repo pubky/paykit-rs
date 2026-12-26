@@ -10,8 +10,8 @@ use crate::swap_requests::{deleted, may_lack};
 use crate::{NativeWallet, WalletError};
 use paykit_sdk::Paykit;
 use pubky_dispatch_client::app::{
-    server_time_in, AppError, KeptReason, LocalWrite, OpBatch, OutgoingMessage, RecordContent,
-    RecordRead, RecordTarget, RecoveryStep, ReplyGrantOnRelease, SharedRecord,
+    server_time_in, AppError, KeptBatchesLeft, KeptReason, LocalWrite, OpBatch, OutgoingMessage,
+    RecordContent, RecordRead, RecordTarget, RecoveryStep, ReplyGrantOnRelease, SharedRecord,
 };
 use pubky_dispatch_client::error::ClientError;
 use pubky_dispatch_core::admission::PeerReason;
@@ -229,9 +229,8 @@ impl NativeWallet {
     ///
     /// A commit repeated after its answer was lost isn't refused because its quote has ended
     /// since: it is `swap_quote_used` once the record holds the commit, and `RetryLater` while
-    /// the write of an attempt's commit may still land. The write of one that pays no attempt
-    /// is sent again first. Only where that can't be sent now is the ended quote refused: the
-    /// commit may still land, and then shows in [`Self::swap_records`].
+    /// its write may still land. The write of one that pays no attempt is sent again first, and
+    /// `RetryLater` comes while a write of any earlier call can't be sent now.
     ///
     /// A record whose `paykit.attempt_id` names the Paykit attempt the swap pays is refused as
     /// invalid input unless [`Self::swap_open_payment`] opened that attempt for this quote and
@@ -338,10 +337,13 @@ impl NativeWallet {
                 let now_ms = crate::swap_payment::service_time(app)?;
                 if !takes_quote(&quote.body, created_at, now_ms) {
                     // One that pays no attempt has no mark here while its batch is kept, so
-                    // the batch goes first and the record tells.
-                    app.app_mut().send_kept_batches().await?;
-                    return Err(if has_record(app, &target).await? {
-                        own_failure(SWAP_QUOTE_USED)
+                    // the batch goes first and the record tells, once no write is left to send.
+                    let waits = writes_wait(app).await?;
+                    if has_record(app, &target).await? {
+                        return Err(own_failure(SWAP_QUOTE_USED));
+                    }
+                    return Err(if waits {
+                        later(EARLIER_WRITE_WAITS)
                     } else {
                         WalletError::invalid("quote")
                     });
@@ -1422,6 +1424,15 @@ pub(crate) fn later(reason: &'static str) -> WalletError {
     refused_now(paykit_sdk::NotNowReason::CallAgain(reason))
 }
 
+/// Send what earlier calls wrote and the Dispatch hasn't answered, and say whether some of it is
+/// left. What a read shows isn't what this app wrote last then, so a call that goes by the read
+/// waits ([`EARLIER_WRITE_WAITS`]): that write may still land after it.
+pub(crate) async fn writes_wait(app: &mut Paykit) -> Result<bool, WalletError> {
+    Ok(app.app_mut().send_kept_batches().await? != KeptBatchesLeft::Nothing)
+}
+
+pub(crate) const EARLIER_WRITE_WAITS: &str = "an earlier write waits to be sent";
+
 /// A wait for `reason`.
 pub(crate) fn refused_now(reason: paykit_sdk::NotNowReason) -> WalletError {
     paykit_sdk::PaykitError::from(paykit_sdk::Refusal::NotNow(reason)).into()
@@ -1437,7 +1448,7 @@ fn fence_closed(error: &AppError) -> bool {
     )
 }
 
-fn is_conflict(error: &AppError) -> bool {
+pub(crate) fn is_conflict(error: &AppError) -> bool {
     error.code() == Some(ErrorCode::Conflict)
 }
 

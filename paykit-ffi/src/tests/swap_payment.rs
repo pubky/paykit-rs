@@ -1442,6 +1442,9 @@ fn test_swap_payment_commit_repeated_after_its_quote_ended_keeps_its_answer() {
         world.unreachable("POST", "/ops");
         assert!(buyer.commit_with(Value::Null).await.is_err());
         world.advance_ms(VALID_MS);
+        // While it can't be sent, the repeat waits too.
+        world.unreachable("POST", "/ops");
+        assert!(waits(buyer.commit_with(Value::Null).await));
         assert!(quote_used(buyer.commit_with(Value::Null).await));
         assert!(buyer.read().await?.commit.is_some());
         Ok(())

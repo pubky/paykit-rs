@@ -35,6 +35,7 @@ use crate::fixture_signer as signer;
 mod statement;
 mod storage;
 mod swap;
+mod swap_claim;
 mod swap_payment;
 mod swap_quotes;
 mod turns;
