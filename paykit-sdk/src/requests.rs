@@ -472,9 +472,10 @@ impl MessageDelivery {
                 (Some(since_ms), Some(UndeliverableReason::NotCurrent)) => {
                     Self::CertificateNotCurrent { since_ms, tries }
                 }
-                // A refusal with a code the client doesn't know (`UnknownCode`) names no wait:
-                // the message stays queued for a time, `last_error` naming the code and its
-                // status (Dispatch wire 7.6).
+                // A refusal with a code the client doesn't know (`UnknownCode`), and a service
+                // that no longer hosts the recipient (`NotHosted`), name no wait: the message
+                // stays queued for a time, `last_error` naming the code and its status
+                // (Dispatch spec 11, Dispatch wire 7.6).
                 _ => Self::Queued { tries, last_error },
             },
             Delivery::Accepted { accepted_at_ms, .. } => Self::Accepted { accepted_at_ms },
@@ -5687,15 +5688,20 @@ mod tests {
     }
 
     #[test]
-    fn test_message_delivery_refused_with_an_unknown_code_stays_queued() {
+    fn test_message_delivery_refused_without_a_wait_to_name_stays_queued() {
         // The last failure's text names the code and its status (Dispatch wire 7.6).
-        assert_eq!(
-            MessageDelivery::of(queued(Some(7), Some(UndeliverableReason::UnknownCode))),
-            MessageDelivery::Queued {
-                tries: 2,
-                last_error: Some("403".into())
-            }
-        );
+        for reason in [
+            UndeliverableReason::UnknownCode,
+            UndeliverableReason::NotHosted,
+        ] {
+            assert_eq!(
+                MessageDelivery::of(queued(Some(7), Some(reason))),
+                MessageDelivery::Queued {
+                    tries: 2,
+                    last_error: Some("403".into())
+                }
+            );
+        }
     }
 
     fn view(state: &str, outcome: &str) -> ClaimView {
