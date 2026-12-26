@@ -16,7 +16,7 @@ use paykit_lib::records::PendingAllowanceRecord;
 use paykit_lib::{allowances::Ledger, bodies::ProposerRole};
 use pubky_dispatch_client::app::{
     AppError, Initiator, KeptReason, LocalWrite, OpBatch, RecordContent, RecordRead, RecordTarget,
-    SharedRecord,
+    ReplyGrantOnRelease, SharedRecord,
 };
 use pubky_dispatch_core::enc::serde_b64;
 use pubky_dispatch_core::ops::{Condition, OpKind, RecordVersion};
@@ -683,7 +683,8 @@ impl Paykit {
                 }
                 // Queue first. A stop before the local release still leaves the identical
                 // signed original recoverable from the applied delete.
-                match self.app.queue_stored(msg.plaintext()).await {
+                let queued = (self.app).queue_stored(msg.plaintext(), ReplyGrantOnRelease::IfOwed);
+                match queued.await {
                     Ok(id) => Some((id, batch.retirement)),
                     Err(pubky_dispatch_client::app::AppError::Refused(
                         pubky_dispatch_client::app::Refusal::WontDeliver(_),

@@ -1639,7 +1639,8 @@ impl Paykit {
                         )
                         .await?;
                     }
-                    match self.app.queue_stored(stored.plaintext()).await {
+                    let (plaintext, grant) = (stored.plaintext(), ReplyGrantOnRelease::IfOwed);
+                    match self.app.queue_stored(plaintext, grant).await {
                         Ok(msg_id) => {
                             if let Err(error) =
                                 self.send_message(&msg_id, Initiator::Automatic).await
@@ -1864,13 +1865,9 @@ impl Paykit {
         stored: &paykit_lib::records::StoredMessage,
         reply_grant: ReplyGrantOnRelease,
     ) -> Result<()> {
-        match self.app.queue_stored(stored.plaintext()).await {
+        let queued = (self.app).queue_stored(stored.plaintext(), reply_grant);
+        match queued.await {
             Ok(msg_id) => {
-                if reply_grant == ReplyGrantOnRelease::Withheld {
-                    self.app
-                        .release_message(crate::protocol::BACKUP_NAME, &msg_id, reply_grant)
-                        .await?;
-                }
                 if let Err(error) = self.send_message(&msg_id, Initiator::Automatic).await {
                     crate::pay::unless_stop(error)?;
                 }
