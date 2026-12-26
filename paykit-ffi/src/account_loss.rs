@@ -56,8 +56,10 @@ pub struct AccountLoss {
 pub struct AccountStart {
     /// What `WalletHost::start_account_again` takes, unchanged, once the user confirmed.
     pub loss: AccountLoss,
-    /// The IDs of the identity's apps that have to connect again, as in `LocalSigner::cut_off`:
-    /// no copy of their newest certificate was found, or the copies disagree about it.
+    /// The IDs of the identity's apps that would have to connect again, as things stand now: no
+    /// copy of their newest certificate was found, or the copies disagree about it. The start
+    /// reads the copies anew, so the `LocalSigner::cut_off` it answers counts, and is what the
+    /// host shows in the end.
     pub cut_off: Vec<Vec<u8>>,
 }
 
@@ -117,10 +119,11 @@ impl WalletHost {
     /// With no `signer_id`, this device signs from now on, whichever installation signed before,
     /// and the account starts again in the same call: the way on where that installation is gone,
     /// as with a lost phone. Pass none only on the user's own tap to manage the pubky on this
-    /// device, and no `loss` then. While the Dispatch serves the account this does what
-    /// `WalletHost::take_over_signing` does, which can't take over an account that is lost. The
-    /// installation that signed before no longer signs: with its own saved ID this returns
-    /// `WalletError::NotSigner` there.
+    /// device, and no `loss` then, but for one that `WalletHost::survey_account_start` answered
+    /// when it was called with none too. With no `loss`, while the Dispatch serves the account,
+    /// this does what `WalletHost::take_over_signing` does, which can't take over an account
+    /// that is lost. The installation that signed before no longer signs: with its own saved ID
+    /// this returns `WalletError::NotSigner` there.
     ///
     /// Without a wallet to answer `NativeWallet::account_loss`, as on a new phone, or while it
     /// answers none, `loss` is none. This then asks the identity's Dispatch, and starts the

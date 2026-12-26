@@ -45,9 +45,9 @@ pub struct SelfEnrollmentApproval {
 pub struct LocalSigner {
     /// This installation's signer ID, to save as `SelfEnrollmentApproval::signer_id`.
     pub signer_id: Vec<u8>,
-    /// The 16-byte App IDs of the apps that were disconnected, since no copy of their
-    /// certificate was left. The host shows that each must connect again, at once: only this
-    /// answer names them.
+    /// The 16-byte App IDs of the apps that were disconnected, since no copy of their newest
+    /// certificate was found, or the copies disagree about it. The host shows that each must
+    /// connect again, at once: only this answer names them.
     pub cut_off: Vec<Vec<u8>>,
     /// Whether this device's signer records no longer read or verified and were replaced, by
     /// this call or by an earlier one that failed; a later answer can say it once more. The host
