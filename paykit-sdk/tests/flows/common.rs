@@ -892,6 +892,11 @@ impl FailingRecordReads {
         *self.failing_get.lock().unwrap() = Some((key.to_vec(), skip));
     }
 
+    /// Whether the read [`FailingRecordReads::fail_get_after`] armed failed. It fails no more.
+    pub fn get_failed(&self) -> bool {
+        self.failing_get.lock().unwrap().take().is_none()
+    }
+
     /// Fail only the `n`th read of a held record from now on, once.
     pub fn fail_nth(&self, n: u64) {
         self.countdown.store(n, std::sync::atomic::Ordering::SeqCst);

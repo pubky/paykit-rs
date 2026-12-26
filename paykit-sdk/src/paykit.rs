@@ -2173,10 +2173,6 @@ impl Paykit {
                 Err(error) => return Err(error.into()),
             }
         }
-        // This app's unblocks whose batch the client no longer keeps count no more: they go
-        // first, so the lists are read again below, before the copy this app judges by is
-        // used. The steps never count an unblock: the client's copy decides there.
-        on_heap(|| self.drop_unblocks_not_kept()).await?;
         // The record accepts the kinds this app handles now, extension kinds included
         // (`crate::extensions`), before the feed is read; in a read the first edit of the
         // record makes while its read is owed, or before a restore's first read completes,
@@ -2188,7 +2184,8 @@ impl Paykit {
             on_heap(|| self.align_accepts()).await?;
         }
         // An app holding `paykit_contacts` reads the flagged senders again first, at most every 10
-        // minutes, for the spam rule (Paykit wire 4.1).
+        // minutes, for the spam rule (Paykit wire 4.1), and at once after an own unblock that
+        // counts no more. The steps never count an unblock: the client's copy decides there.
         on_heap(|| self.refresh_lists_when_due()).await?;
         // This app's blocks that may not reach the Dispatch otherwise are written again: one
         // whose batch the client neither keeps nor applied, a restored one among them.

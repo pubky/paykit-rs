@@ -478,6 +478,58 @@ async fn test_saved_sends_that_cannot_go_yet_stay_saved() {
     );
 }
 
+/// A receive sends what was saved, and the next `send_kept` the messages that waited for it.
+#[tokio::test]
+async fn test_saved_sends_that_a_receive_sent_have_their_messages_sent_after_it() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = Box::pin(shop(&w)).await;
+    let stall = Stall::before(&w, &w.bob, BOB_ORIGIN);
+    stall.set(ALL);
+    let mut batches = Vec::new();
+    for value in ["1", "2"] {
+        let draft = draft(value, w.clock.now_ms());
+        let sent = shop.send_request(w.alice_id(), draft).await.unwrap();
+        batches.push(saved(&w, &shop, &sent.msg_id, &sent.delivery).await);
+    }
+    stall.set(None);
+    shop.receive(None).await.unwrap();
+    assert_batches(&shop, &batches, true).await;
+    assert!(received(&mut wallet).await.is_empty());
+    assert!(shop.kept_to_send());
+    shop.send_kept().await.unwrap();
+    assert!(!shop.kept_to_send());
+    assert_eq!(
+        received(&mut wallet).await,
+        ["paykit.payment_request", "paykit.payment_request"]
+    );
+}
+
+/// A payee unblocks a payer and sends them a request in one stall: once it ends, the request
+/// goes with the unblock.
+#[tokio::test]
+async fn test_saved_sends_request_behind_a_saved_unblock_goes_with_it() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let scopes = AppScopes::new()
+        .request()
+        .manage_contacts()
+        .build()
+        .unwrap();
+    let mut seller = w.join(&w.bob, "seller", scopes).await;
+    seller.block(&w.alice_id()).await.unwrap();
+    seller.receive(None).await.unwrap();
+    let stall = Stall::before(&w, &w.bob, BOB_ORIGIN);
+    stall.set(ALL);
+    seller.unblock(&w.alice_id()).await.unwrap();
+    let draft = draft("1", w.clock.now_ms());
+    let sent = seller.send_request(w.alice_id(), draft).await.unwrap();
+    let batch = saved(&w, &seller, &sent.msg_id, &sent.delivery).await;
+    stall.set(None);
+    send_saved(&mut seller, &[batch], &[sent.msg_id]).await;
+    assert_eq!(received(&mut wallet).await, ["paykit.payment_request"]);
+}
+
 /// A subscription's acceptance is saved while the Dispatch doesn't answer, and then the wallet is
 /// restored in place from a backup from before it read the request, which holds the request (Paykit
 /// spec 7.2). The acceptance doesn't go behind that hold: nothing of it is left to send, and the
