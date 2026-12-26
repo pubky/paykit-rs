@@ -1403,7 +1403,7 @@ the backup came from may have delivered it.
 
 ### Sending queued messages
 
-The outbox is the host's to drive. `Paykit::flush` (`NativeWallet::flush` in the wallet bindings) has every queued message tried once, those of all contacts at the same time, and a contact's in their order. In the wallet bindings it sends the swap requests too, the least tried first. `receive` signs and queues what it owes, such as the renewal of a Private Payment List, and retries the batches it keeps, but `flush` sends the queued lists: a `receive` doesn't wait for contacts that can't be reached.
+The outbox is the host's to drive. `Paykit::flush` (`NativeWallet::flush` in the wallet bindings) has every queued message tried once, those of all contacts at the same time, and a contact's in their order. The exception is messages that wait until the flush has read the service time or the deny list: they can go in another order, and after a later message that needs neither, such as a payment's proof (Paykit spec 8.1). In the wallet bindings it sends the swap requests too, the least tried first. `receive` signs and queues what it owes, such as the renewal of a Private Payment List, and retries the batches it keeps, but `flush` sends the queued lists: a `receive` doesn't wait for contacts that can't be reached.
 
 Call it (Dispatch spec 11):
 

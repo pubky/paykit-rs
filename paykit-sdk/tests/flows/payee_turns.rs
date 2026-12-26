@@ -9,8 +9,9 @@ use futures_util::FutureExt;
 use paykit_lib::bodies::{PrivatePaymentList, RequestDestination};
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
-    AppScopes, AttemptId, CommitOutcome, PayOptions, PayOutcome, PayResult, PayeeAsk, PayeeLookUp,
-    PayeeTurn, Paykit, PaykitConfig, PaymentMode, PeriodPrice, Refusal, RequestRef, Stage, Timer,
+    AllowanceRole, AllowanceStatus, AppScopes, AttemptId, CommitOutcome, HeldForUserReason,
+    NotNowReason, PayOptions, PayOutcome, PayResult, PayeeAsk, PayeeLookUp, PayeeTurn, Paykit,
+    PaykitConfig, PaymentMode, PeriodPrice, Refusal, RequestRef, SentAllowance, Stage, Timer,
     IDENTITY_GRACE_MS,
 };
 use pubky_dispatch_client::app::{AppEvent, HomeserverReader, UserConfirmed, DOC_CACHE_MS};
@@ -19,7 +20,7 @@ use pubky_dispatch_client::error::TransportError;
 use pubky_dispatch_client::store::{Fault, FaultStore, StateStore};
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport};
 use pubky_dispatch_core::enc::b64;
-use pubky_dispatch_core::records::IDENTITY_PATH;
+use pubky_dispatch_core::records::{IdentityDoc, IDENTITY_PATH};
 use tokio::sync::Semaphore;
 
 use crate::common::{
@@ -32,6 +33,7 @@ use crate::final_check::{
 use crate::local_state::{lists_of, put, shop_list_at};
 use crate::period_payments::{february, january, monthly, subscribed_to};
 use crate::public::{one_endpoint, public_to_bob, publish};
+use crate::removed_app::remove;
 
 /// Bob's Homeserver and Dispatch as alice's wallet reaches them, noting what they are asked
 /// for, and whether a turn of the wallet asked.
@@ -266,6 +268,16 @@ impl Payer {
         let turn = paying.await;
         self.servers.in_turn.store(false, Ordering::SeqCst);
         turn
+    }
+
+    /// A payment to bob's public endpoint, in turns or with the wallet held.
+    async fn pays_in_public(&mut self, in_turns: bool) -> PayResult {
+        let w = Arc::clone(&self.w);
+        let paying = calling(&mut self.wallet, in_turns, |app| {
+            let payment = public_to_bob(&w);
+            Box::pin(async move { app.pay_without_request(payment).await })
+        });
+        paying.await
     }
 
     /// What the first turn of the payment of the request asks for.
@@ -522,6 +534,230 @@ async fn test_payee_turns_confirmation_is_for_the_copy_of_the_last_turn() {
     paid_once(&p.w, &done(turn));
     let held = p.wallet.app_mut().identity_of(&bob, false).await.unwrap();
     assert_eq!(held.doc.hash(), newer.doc.hash());
+}
+
+/// The next turn of a proposal of `wallet` that bob pays under an Allowance: it needs his newest
+/// `identity.json`, whatever the copy held.
+async fn proposing(
+    w: &World,
+    wallet: &mut Paykit,
+    look_up: PayeeLookUp,
+) -> PayeeTurn<paykit_sdk::Result<SentAllowance>> {
+    let bob = w.bob_id();
+    let turn = wallet.payee_turn(look_up, move |app| {
+        let terms = crate::allowances::terms();
+        Box::pin(async move {
+            app.propose_allowance(bob, AllowanceRole::Allowee, terms)
+                .await
+        })
+    });
+    turn.await
+}
+
+/// An app of bob's that takes proposals joins.
+async fn takes_proposals(w: &World) {
+    let takes = AppScopes::new().request().allowance().build().unwrap();
+    drop(w.join(&w.bob, "shop", takes).await);
+}
+
+/// Alice's wallet with `scopes` on `store`, which holds a fresh copy of bob's `identity.json`. An
+/// app of bob's takes the proposals.
+async fn proposer(w: &World, scopes: AppScopes, store: Arc<dyn StateStore>) -> Paykit {
+    takes_proposals(w).await;
+    let scopes = scopes.build().unwrap();
+    let config = PaykitConfig::default();
+    let mut wallet = w.join_with(&w.alice, "wallet", scopes, config, store).await;
+    let bob = w.bob_id();
+    wallet.app_mut().invite(&bob).await.unwrap();
+    wallet.app_mut().identity_of(&bob, true).await.unwrap();
+    wallet
+}
+
+/// Whether `turn` ended with the refusal of an app without `paykit_allowance`.
+fn lacks_allowance(turn: PayeeTurn<paykit_sdk::Result<SentAllowance>>) -> bool {
+    let PayeeTurn::Done(refused) = turn else {
+        return false;
+    };
+    let refused = refused.unwrap_err();
+    matches!(refused.refusal(), Some(Refusal::ScopeMissing(scope)) if scope == "paykit_allowance")
+}
+
+/// `turn` asks for bob, and the proposal goes on from there to its end: the only one `wallet`
+/// holds.
+async fn proposes_once(
+    w: &World,
+    wallet: &mut Paykit,
+    turn: PayeeTurn<paykit_sdk::Result<SentAllowance>>,
+) {
+    let PayeeTurn::Ask(ask) = turn else {
+        panic!("the turn asks for bob");
+    };
+    let sent = proposed(w, wallet, ask.ask().await).await.unwrap();
+    let held = wallet.allowances().await.unwrap();
+    let [view] = held.entries.as_slice() else {
+        panic!("{held:?}");
+    };
+    assert_eq!(view.record, sent.record);
+    assert_eq!(view.status, AllowanceStatus::Proposed);
+}
+
+/// A proposal goes by the certificate its own read takes (Dispatch spec 3.2). With a renewal
+/// that brings the scope, a wallet restored from an earlier backup looks bob up in that call.
+/// One that only hasn't read since has the new scope's records to list first, and looks him up
+/// in the next call. With a renewal that takes the scope away, nobody is asked.
+#[tokio::test]
+async fn test_payee_turns_proposal_goes_by_the_certificate_its_read_takes() {
+    use crate::restore_first_read::{renewed_for, restored_wallet};
+    let without = || AppScopes::new().pay();
+    let with = || AppScopes::new().pay().allowance();
+
+    let w = World::new();
+    takes_proposals(&w).await;
+    let (mut wallet, _) = restored_wallet(&w, without(), Some(with())).await;
+    let turn = proposing(&w, &mut wallet, PayeeLookUp::default()).await;
+    proposes_once(&w, &mut wallet, turn).await;
+
+    let w = World::new();
+    let mut wallet = proposer(&w, without(), store()).await;
+    let turn = proposing(&w, &mut wallet, PayeeLookUp::default()).await;
+    assert!(lacks_allowance(turn));
+    let held = wallet.app().cert().clone();
+    renewed_for(&w, wallet.app_id(), &held, with());
+    let turn = proposing(&w, &mut wallet, PayeeLookUp::default()).await;
+    let PayeeTurn::Done(Err(waits)) = turn else {
+        panic!("the turn ends before the records are listed");
+    };
+    let unlisted = Some(&Refusal::NotNow(NotNowReason::RecordsNotListed));
+    assert_eq!(waits.refusal(), unlisted);
+    let turn = proposing(&w, &mut wallet, PayeeLookUp::default()).await;
+    proposes_once(&w, &mut wallet, turn).await;
+
+    let w = World::new();
+    let (mut wallet, _) = restored_wallet(&w, with(), Some(without())).await;
+    let turn = proposing(&w, &mut wallet, PayeeLookUp::default()).await;
+    assert!(lacks_allowance(turn));
+}
+
+/// Bob is looked up only for a proposal the app may send him, and only after its first read.
+#[tokio::test]
+async fn test_payee_turns_proposal_looks_up_only_for_an_app_that_may_send_it() {
+    let w = World::new();
+    let mut wallet = proposer(&w, AppScopes::new().pay(), store()).await;
+    let turn = proposing(&w, &mut wallet, PayeeLookUp::default()).await;
+    assert!(lacks_allowance(turn));
+
+    let w = World::new();
+    let scopes = AppScopes::new().pay().allowance().manage_contacts();
+    let mut wallet = proposer(&w, scopes, store()).await;
+    wallet.receive(None).await.unwrap();
+    wallet.block(&w.bob_id()).await.unwrap();
+    let PayeeTurn::Done(refused) = proposing(&w, &mut wallet, PayeeLookUp::default()).await else {
+        panic!("the turn asks");
+    };
+    let refused = refused.unwrap_err();
+    let blocked = matches!(
+        refused.refusal(),
+        Some(Refusal::HeldForUser(
+            HeldForUserReason::CounterpartyBlocked(_)
+        ))
+    );
+    assert!(blocked, "{refused:?}");
+
+    // Restored, it asks after its first read, and not while its own Dispatch doesn't answer.
+    let w = World::new();
+    let mut wallet = proposer(&w, AppScopes::new().pay().allowance(), store()).await;
+    let backup = wallet.backup().await.unwrap();
+    drop(wallet);
+    let rail = Arc::clone(&w.rail) as Arc<dyn paykit_sdk::Rail>;
+    let env = w.env(&w.alice, store());
+    let mut wallet = Paykit::restore(env, PaykitConfig::default(), &backup, rail, w.timer())
+        .await
+        .unwrap();
+    let feed = || {
+        w.router
+            .log()
+            .iter()
+            .filter(|m| m.contains("/feed"))
+            .count()
+    };
+    w.router.remove(ALICE_ORIGIN);
+    let turn = proposing(&w, &mut wallet, PayeeLookUp::default()).await;
+    assert!(matches!(turn, PayeeTurn::Done(Err(_))));
+    w.router.add(ALICE_ORIGIN, w.alice.dispatch().transport());
+    let read = feed();
+    let turn = proposing(&w, &mut wallet, PayeeLookUp::default()).await;
+    assert!(matches!(turn, PayeeTurn::Ask(_)));
+    assert!(feed() > read);
+}
+
+/// The proposal made to its end from `look_up` on, by a host that makes the requests between the
+/// turns.
+async fn proposed(
+    w: &World,
+    wallet: &mut Paykit,
+    mut look_up: PayeeLookUp,
+) -> paykit_sdk::Result<SentAllowance> {
+    loop {
+        look_up = match proposing(w, wallet, look_up).await {
+            PayeeTurn::Ask(ask) => ask.ask().await,
+            PayeeTurn::Done(sent) => return sent,
+        };
+    }
+}
+
+/// The store fails as the wallet takes bob's newer `identity.json` between two turns. The call
+/// takes the same answer again and asks for it no second time: it goes by the newer document,
+/// ends with the failure of a store that goes on failing, and is refused where the answer shows
+/// an equivocation. The copy held, though read just before, never covers the answer.
+#[tokio::test]
+async fn test_payee_turns_call_meets_the_answer_the_store_did_not_take() {
+    for (goes_on, equivocates) in [(false, false), (true, false), (false, true)] {
+        let case = format!("goes on: {goes_on}, equivocates: {equivocates}");
+        let (w, faults) = (World::new(), FaultStore::new(store(), Fault::None));
+        let faults = Arc::new(faults);
+        let scopes = AppScopes::new().pay().allowance();
+        let mut wallet = proposer(&w, scopes, faults.clone()).await;
+        let bob = w.bob_id();
+        if equivocates {
+            let mut other = w.homeserver.identity_doc(&bob).unwrap().body().clone();
+            other.record_max_age = Some(30 * 86_400);
+            let other = IdentityDoc::sign(w.bob.identity().key(), other).unwrap();
+            w.homeserver.publish(&other).unwrap();
+        } else {
+            publish_newer(&w, |body| body.record_max_age = Some(30 * 86_400));
+        }
+        let reads = w.homeserver.identity_reads(&bob);
+        let PayeeTurn::Ask(ask) = proposing(&w, &mut wallet, PayeeLookUp::default()).await else {
+            panic!("the turn asks for nothing, {case}");
+        };
+        let look_up = ask.ask().await;
+        if goes_on {
+            faults.refuse_puts_as_too_large(Some(b"ident/"));
+        } else {
+            faults.fail_put_once(b"ident/");
+        }
+        let mut told = proposed(&w, &mut wallet, look_up).await;
+        assert_eq!(w.homeserver.identity_reads(&bob), reads + 1, "{case}");
+        if equivocates {
+            let refused = told.unwrap_err();
+            let why = refused.refusal();
+            assert!(
+                matches!(why, Some(Refusal::IdentityUnavailable(_))),
+                "{refused:?}"
+            );
+            continue;
+        }
+        if goes_on {
+            let failed = told.unwrap_err();
+            assert!(failed.refusal().is_none(), "{failed:?}");
+            faults.refuse_puts_as_too_large(None);
+            told = proposed(&w, &mut wallet, PayeeLookUp::default()).await;
+        }
+        told.unwrap();
+        let held = wallet.app_mut().identity_of(&bob, false).await.unwrap();
+        let newest = w.homeserver.identity_doc(&bob).unwrap();
+        assert_eq!(held.doc.hash(), newest.hash(), "{case}");
+    }
 }
 
 /// What the wallet asks for in a call: `run` with a copy of bob's `identity.json` just read, or
@@ -1282,11 +1518,78 @@ async fn test_payee_turns_answer_the_store_did_not_take_stops_the_next_payment()
     }
 }
 
-/// A look-up that nobody makes, as the host dropped its task or leaves the requests to the calls,
-/// doesn't use its grace up: the next payment asks anew, and bob's Dispatch confirms the copy.
+/// The user's signer removed the wallet while a look-up of bob ran. The wallet refuses the
+/// answer and keeps nothing of it.
+#[tokio::test]
+async fn test_payee_turns_removed_app_takes_no_late_answer() {
+    for removed in [false, true] {
+        let mut p = Payer::new().await;
+        p.previewed().await;
+        let late = p.wallet.take_look_ups().remove(0);
+        late.ask().await;
+        if removed {
+            remove(&p.w, p.wallet.app_id());
+            p.wallet.receive(None).await.unwrap_err();
+            assert!(p.wallet.app_removed());
+        }
+        let commits = p.store.commits();
+        let taken = p.wallet.look_up_answered(late).await;
+        let refused = taken.as_ref().err().and_then(|error| error.refusal());
+        assert_eq!(refused, removed.then_some(&Refusal::AppRemoved));
+        assert_eq!(p.store.commits() == commits, removed);
+    }
+}
+
+/// The user's signer removed the wallet before the host took a look-up of bob: the host gets none.
+#[tokio::test]
+async fn test_payee_turns_removed_app_gives_no_look_up_out() {
+    for removed in [false, true] {
+        let mut p = Payer::new().await;
+        p.previewed().await;
+        if removed {
+            remove(&p.w, p.wallet.app_id());
+            p.wallet.receive(None).await.unwrap_err();
+            assert!(p.wallet.app_removed());
+        }
+        assert_eq!(p.wallet.take_look_ups().len(), usize::from(!removed));
+    }
+}
+
+/// The user's signer removed the wallet between two turns of a payment. The next turn takes no
+/// answer and asks bob for nothing more: the payment answers the removal. So does a look-up
+/// that begins after it.
+#[tokio::test]
+async fn test_payee_turns_removed_app_goes_on_with_no_look_up() {
+    let mut p = Payer::new().await;
+    let first = asking(p.public_turn(PayeeLookUp::default()).await);
+    let look_up = first.ask().await;
+    remove(&p.w, p.wallet.app_id());
+    p.wallet.receive(None).await.unwrap_err();
+    assert!(p.wallet.app_removed());
+    p.servers.asked();
+    let refused = done(p.public_turn(look_up).await).unwrap_err();
+    assert_eq!(refused.refusal(), Some(&Refusal::AppRemoved));
+    let (bob, request) = (p.w.bob_id(), p.request);
+    let looking = p.wallet.payee_turn(PayeeLookUp::default(), move |app| {
+        Box::pin(async move {
+            let options = PayOptions::default();
+            app.look_payee_up(&bob, Some(&request), None, &options)
+                .await
+        })
+    });
+    let PayeeTurn::Done(told) = looking.await else {
+        panic!("the turn asks");
+    };
+    assert_eq!(told.unwrap_err().refusal(), Some(&Refusal::AppRemoved));
+    assert!(p.servers.asked().is_empty());
+}
+
+/// A look-up that nobody makes, as the host dropped its task, never took it or leaves the
+/// requests to the calls, doesn't use its grace up: the next payment asks anew, and bob's
+/// Dispatch confirms the copy.
 #[tokio::test]
 async fn test_payee_turns_look_up_nobody_makes_is_asked_anew() {
-    for apart in [true, false] {
+    for (apart, takes) in [(true, true), (true, false), (false, true)] {
         let mut p = if apart {
             Payer::new().await
         } else {
@@ -1294,15 +1597,110 @@ async fn test_payee_turns_look_up_nobody_makes_is_asked_anew() {
         };
         p.servers.dispatch_polls.store(24, Ordering::SeqCst);
         p.previewed().await;
-        let late = p.wallet.take_look_ups();
-        assert_eq!(late.len(), usize::from(apart));
-        for late in late {
-            assert!(late.ask().now_or_never().is_none());
+        if takes {
+            let late = p.wallet.take_look_ups();
+            assert_eq!(late.len(), usize::from(apart));
+            for late in late {
+                assert!(late.ask().now_or_never().is_none());
+            }
         }
         p.w.clock.advance_ms(IDENTITY_GRACE_MS);
         let paid = p.wallet.pay_without_request(public_to_bob(&p.w)).await;
         paid_once(&p.w, &paid.outcome);
     }
+}
+
+/// Bob's Dispatch is silent, and the host takes no look-up. The user pays, and tries again: each
+/// payment asks anew and waits its own grace out, once. The one after the Dispatch is back goes.
+#[tokio::test]
+async fn test_payee_turns_payment_tried_again_waits_for_a_look_up_of_its_own() {
+    for in_turns in [true, false] {
+        let mut p = Payer::new().await;
+        let w = Arc::clone(&p.w);
+        let permits = p.servers.dispatch_gate.available_permits();
+        p.servers.dispatch_gate.forget_permits(permits);
+        for _ in 0..2 {
+            let began = w.clock.now_ms();
+            let refused = p.pays_in_public(in_turns).await.outcome.unwrap_err();
+            assert_eq!(refused.refusal(), Some(&Refusal::IdentityUnconfirmed));
+            assert_eq!(w.clock.now_ms(), began + IDENTITY_GRACE_MS, "{in_turns}");
+        }
+        p.servers.dispatch_gate.add_permits(permits);
+        let paid = p.pays_in_public(in_turns).await;
+        paid_once(&w, &paid.outcome);
+    }
+}
+
+/// The user pays half a grace after a call left a look-up of bob's silent Dispatch. One the host
+/// made then has only the rest of its grace left, and the payment waits no longer. One nobody
+/// made yet begins with the payment, which waits the grace out once.
+#[tokio::test]
+async fn test_payee_turns_payment_waits_only_for_what_is_left_of_the_grace() {
+    for (in_turns, made) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut p = Payer::new().await;
+        let permits = p.servers.dispatch_gate.available_permits();
+        p.servers.dispatch_gate.forget_permits(permits);
+        p.previewed().await;
+        if made {
+            let late = p.wallet.take_look_ups();
+            assert_eq!(late.len(), 1);
+            for late in late {
+                assert!(late.ask().now_or_never().is_none());
+            }
+        }
+        p.w.clock.advance_ms(IDENTITY_GRACE_MS / 2);
+        let began = p.w.clock.now_ms();
+        let refused = p.pays_in_public(in_turns).await.outcome.unwrap_err();
+        assert_eq!(refused.refusal(), Some(&Refusal::IdentityUnconfirmed));
+        let left = if made {
+            IDENTITY_GRACE_MS / 2
+        } else {
+            IDENTITY_GRACE_MS
+        };
+        let waited = p.w.clock.now_ms() - began;
+        assert_eq!(waited, left, "in turns: {in_turns}, made: {made}");
+    }
+}
+
+/// A look-up of carol leaves the one of bob to the host, which takes both once the call is over.
+#[tokio::test]
+async fn test_payee_turns_look_up_of_another_payee_leaves_the_one_the_host_is_to_get() {
+    let mut p = Payer::new().await;
+    p.previewed().await;
+    p.w.clock.advance_ms(IDENTITY_GRACE_MS);
+    let carol = p.w.carol_id();
+    let options = PayOptions::default().with_mode(PaymentMode::Public(UserConfirmed::new()));
+    let looking = p.wallet.payee_turn(PayeeLookUp::default(), move |app| {
+        Box::pin(async move { app.look_payee_up(&carol, None, None, &options).await })
+    });
+    assert!(matches!(looking.await, PayeeTurn::Ask(_)));
+    assert_eq!(p.wallet.take_look_ups().len(), 1);
+}
+
+/// A Billing Period named for a one-time request is the caller's mistake. The look-up before the
+/// payment leaves the answer to it and asks bob for nothing.
+#[tokio::test]
+async fn test_payee_turns_period_of_a_one_time_request_is_the_payments_to_refuse() {
+    let mut p = Payer::new().await;
+    let (bob, request) = (p.w.bob_id(), p.request);
+    let paying = p.wallet.payee_turn(PayeeLookUp::default(), move |app| {
+        Box::pin(async move {
+            let (period, options) = (january(), PayOptions::default());
+            app.look_payee_up(&bob, Some(&request), Some(&period), &options)
+                .await?;
+            app.pay_period(&request, &period, options).await.outcome
+        })
+    });
+    let PayeeTurn::Done(told) = paying.await else {
+        panic!("the turn asks");
+    };
+    let refused = told.unwrap_err();
+    assert!(
+        matches!(refused.refusal(), Some(Refusal::Usage(_))),
+        "{refused:?}"
+    );
+    assert!(p.servers.asked().is_empty());
+    p.unpaid().await;
 }
 
 /// Bob's Dispatch answers an earlier look-up while a later one still runs: the later began under

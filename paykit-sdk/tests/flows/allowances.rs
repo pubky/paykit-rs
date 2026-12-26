@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use crate::certificate::{is_not_now, list, renew, store_bundle};
 use crate::common::{list_version, FinishRestore, World, HOUR_MS};
 
-fn terms() -> AllowanceTerms {
+pub(crate) fn terms() -> AllowanceTerms {
     AllowanceTerms::from_json(&json!({
         "asset": "btc",
         "per_payment_amount": { "minimum": "0.0001", "maximum": "0.01" },
