@@ -789,9 +789,47 @@ async fn test_sends_flush_reads_the_outbox_once() {
     }
     // Each contact's two steps read 33 values by key, one in each of them to see that the reply
     // grant is still held (Dispatch spec 7). The rest is one read of the lists, for the service
-    // time that a message is judged by: 31 reads, 3 scans and 4 commits.
-    let sent = |contacts: u64| (31 + 33 * contacts, 3, 4);
-    assert_eq!(costs, [((8, 8, 0), sent(1)), ((8, 8, 0), sent(47))]);
+    // time that a message is judged by: 31 reads, 4 scans and 4 commits. One scan of the flush
+    // and one of the sends look for an unblock of this app's that settled.
+    let sent = |contacts: u64| (31 + 33 * contacts, 4, 4);
+    assert_eq!(costs, [((8, 9, 0), sent(1)), ((8, 9, 0), sent(47))]);
+}
+
+/// The lists can't be read after a saved unblock settled. That read is made and noted once: each
+/// contact that waits for it scans and writes nothing more.
+#[tokio::test]
+async fn test_sends_lists_not_read_after_a_saved_unblock_cost_nothing_for_each_contact() {
+    let mut costs = Vec::new();
+    for contacts in [1, 47] {
+        let w = World::new();
+        let store = Arc::new(FaultStore::new(store(), StoreFault::None));
+        let mut shop = contacts_shop(&w, store.clone()).await;
+        shop.send_apart(true);
+        for n in 0..contacts {
+            let away = nobody(&w, &format!("away {n}"));
+            queue(&w, &mut shop, away, "1").await;
+        }
+        shop.send_now().await.unwrap();
+        let unblocked = nobody(&w, "unblocked");
+        shop.block(&unblocked).await.unwrap();
+        shop.receive(None).await.unwrap();
+        let unanswered = |path: &str| {
+            let path = path.into();
+            let fault = Fault::Unanswered { path, after: 0 };
+            w.bob.dispatch().fail_next(fault);
+        };
+        unanswered("/ops");
+        shop.unblock(&unblocked).await.unwrap();
+        shop.send_kept().await.unwrap();
+        unanswered("/allow");
+        let (from, before) = (w.router.log().len(), (store.scans(), store.commits()));
+        shop.flush().await.unwrap();
+        assert_eq!(shop.messages_to_send().len(), contacts);
+        shop.send_now().await.unwrap();
+        assert_eq!(asked(&w, from, "/allow"), 1);
+        costs.push((store.scans() - before.0, store.commits() - before.1));
+    }
+    assert_eq!(costs[0], costs[1]);
 }
 
 /// Alice's wallet, which sends apart and just paid a request of the shop, whose
