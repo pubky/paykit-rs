@@ -941,17 +941,11 @@ impl Paykit {
             {
                 true
             }
-            _ if self.ends_untold(event).await? => {
+            _ if self.ended_untold(event).await? => {
                 shown = false;
                 true
             }
-            // A `resend_request` given up settles its delivery evidence in the same commit,
-            // so an overlapping recovery request may go (Paykit spec 7.2).
-            _ if self.take_expired_stop(&mut tx, event).await? => {
-                self.take_reply_ask_duty(&mut tx, event).await?;
-                true
-            }
-            _ => self.take_reply_ask_duty(&mut tx, event).await?,
+            _ => self.take_expired_stop(&mut tx, event).await?,
         };
         if taken {
             tx.put(mark, &shown)?;

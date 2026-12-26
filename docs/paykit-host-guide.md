@@ -2141,7 +2141,8 @@ After a restore, Paykit decides the held messages of its own kinds that the rest
 | Receipt | Withdrawn. The payer may ask for the receipt retained in the payee record by re-send request. |
 | Acceptance reporting a payment | Withdrawn and told as every withdrawal is, and never signed again: the payee gets the payment's proof, which carries what it needs, and credits by it (Paykit spec 7.2). The payment finishes on its proof. |
 | Subscription acceptance | Withdrawn. The user may accept again if the payer record still has no response. |
-| Private Payment List request or re-send request | Withdrawn. The payer asks for a list at its next need. Restore and ordinary re-send rules handle further re-send requests. |
+| Private Payment List request | Withdrawn. The payer asks for a list at its next need. |
+| Re-send request | Released at a restore in place where the replaced store still owed it. Any other is taken out of the outbox and told nowhere: no event, no notice, and not in `held_messages`. The wallet asks the contact again itself for messages it dropped. |
 | Allowance proposal | Withdrawn. Show the possibly delivered original before the user authorizes a new proposal. |
 | Allowance acceptance or rejection | Withdrawn. The user may answer a still-pending proposal again. A rejected proposal can remain pending at the proposer until withdrawn or the retained rejection arrives. |
 | Proposer's withdrawal | Withdrawn. The late-withdrawal duty still applies, and the user may withdraw again (Paykit spec 8.3.1). |

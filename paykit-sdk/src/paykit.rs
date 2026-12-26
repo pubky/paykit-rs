@@ -583,7 +583,7 @@ pub struct HeldMessages {
     /// Held messages and carried lists withdrawn in this receive, each told to the host as
     /// `DeliveryUnknown`, or as `MessageUndelivered` for one never tried or for a re-send of
     /// a message the counterparty already accepted, except one a cancellation of its
-    /// request gave up, which is told of nowhere (Paykit spec 8.1).
+    /// request gave up and a re-send request, which are told of nowhere (Paykit spec 8.1, 9).
     pub withdrawn: u32,
     /// Messages still held after this receive, to decide at a later one; `None` when the
     /// client couldn't list them now. Then the host does nothing: the next receive reports.
@@ -1990,7 +1990,8 @@ impl Paykit {
     /// The duty events kept and not acknowledged yet, as [`App::unacknowledged_events`] lists
     /// and hands them over, without those a receive leaves out of its report: the ends of
     /// deliveries the cancellation of their request gave up (Paykit spec 8.1, "Cancelled
-    /// before delivery"), and of asks to newly added contacts (Paykit spec 9).
+    /// before delivery"), and those of re-send requests (Paykit spec 9, "Deliveries of unknown
+    /// outcome").
     ///
     /// # Errors
     ///
