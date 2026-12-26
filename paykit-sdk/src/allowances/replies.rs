@@ -1490,7 +1490,10 @@ impl Paykit {
             match end.compare(evidence.pending_source, evidence.position(), |a, b| {
                 self.app.received_order(a, b)
             }) {
-                Some(Ordering::Less) => return Ok(PendingReply::Stopped),
+                Some(Ordering::Less) => {
+                    Box::pin(self.keep_second_acceptance(record, message, evidence, end)).await?;
+                    return Ok(PendingReply::Stopped);
+                }
                 Some(Ordering::Greater) => {
                     if matches!(message.body(), Body::AllowanceAcceptance(_)) {
                         Box::pin(self.request_late_withdrawal(record, message)).await?;
@@ -1580,6 +1583,48 @@ impl Paykit {
         } else {
             PendingReply::Unrelated
         })
+    }
+
+    /// Before `message`, an acceptance of a proposal that ended with `end`, is dropped: of two
+    /// different acceptances of that proposal, the later one contradicts an Allowance the
+    /// first one opened (Paykit spec 8.3, "Conflicted"). As its record at `record` isn't held
+    /// yet, the later one stays to be checked against it, as a message that contradicts the
+    /// proposal does ([`lifetime_ended`]). A copy sent again has the same hash.
+    async fn keep_second_acceptance(
+        &mut self,
+        record: &[u8; 32],
+        message: &StoredMessage,
+        evidence: &KeptMessage,
+        end: &PendingRetirement,
+    ) -> Result<()> {
+        if !matches!(message.body(), Body::AllowanceAcceptance(_)) {
+            return Ok(());
+        }
+        let mut kept = Box::pin(self.answers_kept(record, message)).await?;
+        kept.push(HeldAnswer::new(message.clone(), evidence)?);
+        kept.retain(|answer| {
+            matches!(answer.message.body(), Body::AllowanceAcceptance(_))
+                && answer.message.message().refs == message.message().refs
+                && end.compare(answer.source, answer.position, |a, b| {
+                    self.app.received_order(a, b)
+                }) == Some(Ordering::Less)
+        });
+        kept.sort_by_key(|answer| answer.order);
+        let first = kept.first().map(|answer| answer.message.hash());
+        let mut later = kept.iter();
+        let second = later.find(|answer| Some(answer.message.hash()) != first);
+        let Some((second, position)) = second.and_then(|a| Some((&a.message, a.position?))) else {
+            return Ok(());
+        };
+        let at = key::allowance_evidence(record);
+        let held = self.local_get::<super::ConflictEvidence>(&at).await?;
+        let checked = super::ConflictEvidence::past_proposal(
+            &KeptMessage::taken_at(second, position),
+            Some(end.version),
+            held,
+            &self.identity(),
+        )?;
+        self.local_put(&at, &checked).await
     }
 }
 
