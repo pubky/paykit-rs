@@ -157,10 +157,15 @@ pub(crate) fn shown_for_a_credit(refused: &paykit_sdk::PaykitError) -> bool {
 /// Push every pause mark of `app` past the record it names: each then names a later write
 /// than the one held, so it doesn't point to its record.
 async fn mark_past_its_record(app: &mut Paykit) {
+    marks_seen_at(app, u64::MAX).await;
+}
+
+/// Have every pause mark of `app` name a write of `generation`.
+async fn marks_seen_at(app: &mut Paykit, generation: u64) {
     let mut writes = Vec::new();
     for (key, value) in app.app().protocol_scan("paykit", b"dv/").await.unwrap() {
         let mut mark: serde_json::Value = serde_json::from_slice(&value).unwrap();
-        mark["d"]["seen"]["generation"] = serde_json::json!(u64::MAX);
+        mark["d"]["seen"]["generation"] = serde_json::json!(generation);
         writes.push(pubky_dispatch_client::app::LocalWrite::Put {
             key,
             value: serde_json::to_vec(&mark).unwrap(),
@@ -1588,6 +1593,46 @@ async fn test_divergent_restore_in_place_keeps_the_pause_and_the_messages_kept_o
             sale(&restored, &request).await.status,
             PayeeStatus::ProofReceived
         );
+    }
+}
+
+#[tokio::test]
+async fn test_divergent_restore_in_place_keeps_the_mark_of_the_later_write() {
+    // The backup and the installation it replaces each saw another write of the record
+    // divergent. The restored app keeps the mark of the later one, whichever had it, and the
+    // record is paused.
+    for (in_backup, installed) in [(1, 2), (2, 1)] {
+        let case = format!("in the backup: {in_backup}, installed: {installed}");
+        let w = World::new();
+        let base = store();
+        let mut wallet = w.wallet_on("wallet", Arc::clone(&base)).await;
+        let mut shop = w.shop().await;
+        let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+        wallet.receive(None).await.unwrap();
+        let record = wallet.request(&request).await.unwrap().record;
+        set_divergent(&base, &wallet, &record, true);
+        let refused = wallet.pay_request(&request, PayOptions::default()).await;
+        assert!(refused.outcome.is_err(), "{case}");
+        marks_seen_at(&mut wallet, in_backup).await;
+        let backup = wallet.backup().await.unwrap();
+        marks_seen_at(&mut wallet, installed).await;
+        drop(wallet);
+        let restored = Paykit::restore(
+            w.env(&w.alice, base),
+            PaykitConfig::default(),
+            &backup,
+            Arc::clone(&w.rail) as Arc<dyn Rail>,
+            w.timer(),
+        )
+        .await
+        .unwrap();
+        let marks = restored.app().protocol_scan("paykit", b"dv/").await;
+        let marks = marks.unwrap();
+        assert_eq!(marks.len(), 1, "{case}");
+        let mark: serde_json::Value = serde_json::from_slice(&marks[0].1).unwrap();
+        assert_eq!(mark["d"]["seen"]["generation"], 2, "{case}");
+        assert!(mark["d"]["confirmed"].is_null(), "{case}");
+        assert!(shown_paused(&restored, &record).await, "{case}");
     }
 }
 

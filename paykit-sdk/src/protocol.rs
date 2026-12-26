@@ -2709,10 +2709,10 @@ fn installed_receipt_batches(
 ///   "Blocked counterparties");
 /// - every block of its own the list doesn't show yet, which the restored app writes
 ///   again (Paykit spec 8.1);
-/// - every pause of a record it saw divergent, unconfirmed as the backup's come back, and
-///   the messages it keeps over one, which wait for the user's confirmation (Paykit spec 6,
-///   "Divergent records"): a newer write may have cleared the view since, and the entries
-///   those messages came in may be gone;
+/// - every pause of a record it saw divergent, unconfirmed as the backup's come back, at the
+///   later write where both saw one, and the messages it keeps over one, which wait for the
+///   user's confirmation (Paykit spec 6, "Divergent records"): a newer write may have cleared
+///   the view since, and the entries those messages came in may be gone;
 /// - the payee app records it has seen, merged with the backup's as one set, so a record
 ///   older than one seen, or one side of a conflict either saw, is never used again (Dispatch
 ///   spec 4.2);
@@ -2738,6 +2738,11 @@ fn keep_installation_stops(
             _ => None,
         })
         .collect();
+    let slot = |writes: &[LocalWrite], at: &[u8]| {
+        writes
+            .iter()
+            .position(|w| matches!(w, LocalWrite::Put { key, .. } if key.as_slice() == at))
+    };
     for prefix in [
         key::KEPT_CANCELLATIONS,
         key::ALLOWANCE_ENDS,
@@ -2795,10 +2800,19 @@ fn keep_installation_stops(
     {
         let mark = state::restored::<crate::divergent::DivergentMark>(&at, &value, binder)
             .map_err(|_| "the installation holds a divergent record's mark that doesn't verify")?;
-        if !written.contains(&at) {
-            let value = state::encode(&mark.restored())
-                .map_err(|_| "a divergent record's mark cannot be retained")?;
-            writes.push(LocalWrite::Put { key: at, value });
+        let mut mark = mark.restored();
+        let place = slot(writes, &at);
+        if let Some(LocalWrite::Put { value: held, .. }) = place.map(|i| &writes[i]) {
+            let backup = state::restored::<crate::divergent::DivergentMark>(&at, held, binder)
+                .map_err(|_| "the backup's mark of a divergent record doesn't verify")?;
+            mark = backup.later(mark);
+        }
+        let value =
+            state::encode(&mark).map_err(|_| "a divergent record's mark cannot be retained")?;
+        let kept = LocalWrite::Put { key: at, value };
+        match place {
+            Some(i) => writes[i] = kept,
+            None => writes.push(kept),
         }
     }
     for (at, value) in restoring
@@ -2834,11 +2848,6 @@ fn keep_installation_stops(
             writes.push(LocalWrite::Put { key: at, value });
         }
     }
-    let slot = |writes: &[LocalWrite], at: &[u8]| {
-        writes
-            .iter()
-            .position(|w| matches!(w, LocalWrite::Put { key, .. } if key.as_slice() == at))
-    };
     for (at, value) in restoring
         .previous_local_scan(b"ar/")
         .map_err(|_| "the installation's seen app records cannot be read")?
