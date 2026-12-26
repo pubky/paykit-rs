@@ -8,8 +8,10 @@
 //!   payer's replies at a payee app, and receipts and period details at a payer app. The
 //!   app asks the sender to re-send from the mark's earliest acceptance time as soon as
 //!   sending is allowed, including while the record is missing. A payee's cancellation
-//!   dropped for the bound on stops counts in the same mark. The step that drops a kept
-//!   reply forgets its processed pair so that a re-sent copy can be taken again.
+//!   dropped for the bound on stops counts in the same mark, and so does a message the
+//!   client dropped while it waited for admission (`stored.rs`; Paykit spec 8.1, "Waiting for
+//!   admission"). The step that drops a kept reply forgets its processed pair so that a
+//!   re-sent copy can be taken again; a message waiting for admission has none.
 //! - **Entries dropped unverified** (`ud/<sender>`, `stored.rs`). The app asks that sender
 //!   at once to re-send what its inbox accepted from the mark's earliest time to its latest
 //!   (`accepted_from` and `accepted_until`).
@@ -62,8 +64,9 @@
 //! **Expiry and bounds.** A mark goes [`crate::KEPT_MESSAGE_MS`] after its latest time, on the
 //! highest service time verified, once its sender keeps none of the messages it covers.
 //! Past [`MAX_DROPPED_MARKS`] marks in a family, the mark whose latest time is earliest goes,
-//! on a tie the one of the lower sender identity. A mark that goes leaves nothing to ask
-//! for.
+//! on a tie the one of the lower sender identity. Among a block's marks and among those of
+//! dropped replies, one whose window an ask was delivered for goes before one still to ask
+//! for (Paykit spec 8.1, 9). A mark that goes leaves nothing to ask for.
 //!
 //! **Backups** carry the marks whole, their times and when they were last asked, so a
 //! restore neither loses nor resets them; a restore takes each mark bound to its key's
@@ -88,8 +91,9 @@ use crate::state::key;
 /// How many marks of each family the app keeps (module docs: replies dropped for the bounds,
 /// entries dropped unverified, entries dropped while they waited for a scope key, messages
 /// dropped for the user's block): past it, the mark whose latest time is earliest goes, a tie
-/// going to the lower sender identity. For a block's mark, a speculative one goes first, and
-/// one with pairs still to forget never goes.
+/// going to the lower sender identity. A mark of dropped replies already asked for goes before
+/// the others. For a block's mark, a speculative one goes first, then one already asked for,
+/// and one with pairs still to forget never goes.
 pub const MAX_DROPPED_MARKS: usize = 128;
 
 /// The most flagged senders the app keeps a copy of (`fg`): past it, the copy isn't kept,
@@ -346,13 +350,23 @@ pub(crate) struct Counted {
     pub(crate) evicted: Option<[u8; 32]>,
 }
 
+/// A mark as the bound on its family judges it, in the order in which marks go for it
+/// ([`mark_evicted`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Standing {
+    /// No ask covering its window was delivered, as far as the family tells.
+    pub(crate) owed: bool,
+    pub(crate) latest_ms: u64,
+    pub(crate) sender: [u8; 32],
+}
+
 /// Count a message from `sender` accepted at `at`, dropped: `held` is the sender's mark if
-/// it holds one, `others` every mark of the family as (sender, latest time), read only when
-/// it holds none. A new mark is `due` as given. Past [`MAX_DROPPED_MARKS`], the mark whose
-/// latest time is earliest goes ([`mark_evicted`]), which may be the new one.
+/// it holds one, `others` every mark of the family, read only when it holds none. A new mark
+/// is `due` as given. Past [`MAX_DROPPED_MARKS`], one mark goes ([`mark_evicted`]), which may
+/// be the new one.
 pub(crate) fn count_dropped(
     held: Option<DropMark>,
-    others: &[([u8; 32], u64)],
+    others: &[Standing],
     sender: [u8; 32],
     at: u64,
     due: bool,
@@ -376,8 +390,12 @@ pub(crate) fn count_dropped(
         speculative: false,
         late_told: false,
     };
-    let mut all: Vec<([u8; 32], u64)> = others.to_vec();
-    all.push((sender, at));
+    let mut all = others.to_vec();
+    all.push(Standing {
+        owed: true,
+        latest_ms: at,
+        sender,
+    });
     match mark_evicted(&all) {
         None => Counted {
             put: Some(mark),
@@ -389,7 +407,7 @@ pub(crate) fn count_dropped(
         },
         Some(gone) => Counted {
             put: Some(mark),
-            evicted: Some(all[gone].0),
+            evicted: Some(all[gone].sender),
         },
     }
 }
@@ -420,8 +438,9 @@ pub(crate) enum BlockedCount {
 ///   window widens. A request queued for it and not yet seen delivered is forgotten: the
 ///   next ask covers the whole window.
 /// - A new mark past [`MAX_DROPPED_MARKS`] takes the place of another. Only a mark with no
-///   pair left to forget may go; a speculative one goes before a real one, then the one
-///   whose latest time is earliest, a tie going to the lower sender identity. A real
+///   pair left to forget may go; a speculative one goes before a real one, then one whose
+///   window an ask was delivered for before one still to ask for (Paykit spec 9), then the
+///   one whose latest time is earliest, a tie going to the lower sender identity. A real
 ///   message's new mark is never the one dropped: it waits instead ([`BlockedCount::Held`])
 ///   while no other may go. A speculative new mark may be the one dropped.
 pub(crate) fn count_blocked(
@@ -469,7 +488,14 @@ pub(crate) fn count_blocked(
             evicted: None,
         };
     }
-    let rank = |m: &DropMark| (!m.speculative, m.latest_ms, m.sender);
+    let rank = |m: &DropMark| {
+        (
+            !m.speculative,
+            m.asked_at_ms.is_none(),
+            m.latest_ms,
+            m.sender,
+        )
+    };
     let mut candidates: Vec<&DropMark> = others
         .iter()
         .filter(|m| m.pending_forget.is_empty())
@@ -490,17 +516,18 @@ pub(crate) fn count_blocked(
     }
 }
 
-/// Which of `marks`, as (sender, latest time), goes for the bound: `None` within
-/// [`MAX_DROPPED_MARKS`]; past it, the one whose latest time is earliest, a tie going to the
-/// lower sender identity.
-pub(crate) fn mark_evicted(marks: &[([u8; 32], u64)]) -> Option<usize> {
+/// Which of `marks` goes for the bound: `None` within [`MAX_DROPPED_MARKS`]; past it, one a
+/// delivered ask covers before one still owed its ask, then the one whose latest time is
+/// earliest, a tie going to the lower sender identity (Paykit spec 8.1, "Replies before their
+/// record").
+pub(crate) fn mark_evicted(marks: &[Standing]) -> Option<usize> {
     if marks.len() <= MAX_DROPPED_MARKS {
         return None;
     }
     marks
         .iter()
         .enumerate()
-        .min_by_key(|(_, (sender, latest))| (*latest, *sender))
+        .min_by_key(|(_, mark)| **mark)
         .map(|(index, _)| index)
 }
 
@@ -562,22 +589,31 @@ impl Paykit {
         Ok(())
     }
 
-    /// Every mark of `family`, as (sender, latest time).
-    async fn marks_of(&self, family: MarkFamily) -> Result<Vec<([u8; 32], u64)>> {
-        let mut out = Vec::new();
-        match family {
-            MarkFamily::KeyWaits => {
-                for (_, held) in self.local_scan::<KeyWaitMark>(family.prefix()).await? {
-                    out.push((held.mark.sender, held.mark.latest_ms));
-                }
-            }
-            MarkFamily::Replies | MarkFamily::Unverified | MarkFamily::Blocked => {
-                for (_, mark) in self.local_scan::<DropMark>(family.prefix()).await? {
-                    out.push((mark.sender, mark.latest_ms));
-                }
-            }
-        }
-        Ok(out)
+    /// Every mark of `family`, entries dropped unverified or key waits, each as still owed
+    /// its ask: these marks don't keep which window a delivered ask covered.
+    async fn marks_of(&self, family: MarkFamily) -> Result<Vec<Standing>> {
+        let marks: Vec<DropMark> = match family {
+            MarkFamily::KeyWaits => self
+                .local_scan::<KeyWaitMark>(family.prefix())
+                .await?
+                .into_iter()
+                .map(|(_, held)| held.mark)
+                .collect(),
+            MarkFamily::Replies | MarkFamily::Unverified | MarkFamily::Blocked => self
+                .local_scan::<DropMark>(family.prefix())
+                .await?
+                .into_iter()
+                .map(|(_, mark)| mark)
+                .collect(),
+        };
+        Ok(marks
+            .iter()
+            .map(|mark| Standing {
+                owed: true,
+                latest_ms: mark.latest_ms,
+                sender: mark.sender,
+            })
+            .collect())
     }
 
     /// Whether the app holds every scope key of `epoch` its certificate is given, of the
@@ -1238,14 +1274,11 @@ impl Paykit {
         sender: &[u8; 32],
         queued: &QueuedRequest,
     ) -> Result<()> {
-        let sent = self.app.sent_to(sender, 0, u64::MAX).await?;
-        if sent
-            .iter()
-            .find(|message| message.msg_id == queued.msg_id)
-            .is_some_and(|message| {
-                queued.matches_signed_request(&message.kind, message.plaintext.hash())
-            })
-        {
+        let sent = self.app.sent_message(&queued.msg_id).await?;
+        if sent.is_some_and(|message| {
+            message.to == *sender
+                && queued.matches_signed_request(&message.kind, message.plaintext.hash())
+        }) {
             Ok(())
         } else {
             Err(PaykitError::corrupt())
@@ -1542,6 +1575,39 @@ mod tests {
     }
 
     #[test]
+    fn test_count_blocked_marks_already_asked_go_before_those_still_to_ask() {
+        // An ask for the newest mark's window was delivered: that mark goes for the bound,
+        // though every other one is older, since theirs still have to be asked for.
+        let mut others = block_marks(MAX_DROPPED_MARKS, 10, false);
+        others[MAX_DROPPED_MARKS - 1].asked_at_ms = Some(3);
+        let BlockedCount::Put { evicted, .. } =
+            count_blocked(None, &others, [1; 32], (2_000, 2_000), true)
+        else {
+            panic!("counted");
+        };
+        assert_eq!(
+            evicted.map(|m| m.sender),
+            Some(others[MAX_DROPPED_MARKS - 1].sender)
+        );
+        // Of two asked for, and of none asked for, the one whose latest time is earliest.
+        others[5].asked_at_ms = Some(4);
+        let earliest_asked = others[5].sender;
+        let mut unasked = others.clone();
+        for mark in &mut unasked {
+            mark.asked_at_ms = None;
+        }
+        let earliest = unasked[0].sender;
+        for (marks, gone) in [(others, earliest_asked), (unasked, earliest)] {
+            let BlockedCount::Put { evicted, .. } =
+                count_blocked(None, &marks, [1; 32], (2_000, 2_000), true)
+            else {
+                panic!("counted");
+            };
+            assert_eq!(evicted.map(|m| m.sender), Some(gone));
+        }
+    }
+
+    #[test]
     fn test_count_blocked_mark_with_pairs_to_forget_never_goes() {
         let mut others = block_marks(MAX_DROPPED_MARKS, 10, false);
         for mark in &mut others {
@@ -1583,7 +1649,7 @@ mod tests {
 
     #[test]
     fn test_marks_count_a_new_mark_at_its_one_time() {
-        let counted = count_dropped(None, &[([2; 32], 9)], [1; 32], 70, true);
+        let counted = count_dropped(None, &[standing([2; 32], 9)], [1; 32], 70, true);
         let put = counted.put.unwrap();
         assert_eq!((put.earliest_ms, put.latest_ms, put.due), (70, 70, true));
         assert_eq!((put.asked_at_ms, put.queued), (None, None));
@@ -1598,19 +1664,28 @@ mod tests {
         assert!(held.expired(Some(200 + crate::KEPT_MESSAGE_MS)));
     }
 
+    /// A mark of `sender` still owed its ask.
+    fn standing(sender: [u8; 32], latest_ms: u64) -> Standing {
+        Standing {
+            owed: true,
+            latest_ms,
+            sender,
+        }
+    }
+
     #[test]
     fn test_marks_evicted_none_within_the_bound() {
-        let marks: Vec<([u8; 32], u64)> = (0..MAX_DROPPED_MARKS)
-            .map(|i| ([u8::try_from(i).unwrap(); 32], 10))
+        let marks: Vec<_> = (0..MAX_DROPPED_MARKS)
+            .map(|i| standing([u8::try_from(i).unwrap(); 32], 10))
             .collect();
         assert_eq!(mark_evicted(&marks), None);
     }
 
     #[test]
     fn test_marks_evicted_the_earliest_latest_past_the_bound() {
-        let mut marks: Vec<([u8; 32], u64)> = (0..=MAX_DROPPED_MARKS)
+        let mut marks: Vec<_> = (0..=MAX_DROPPED_MARKS)
             .map(|i| {
-                (
+                standing(
                     [u8::try_from(i % 250).unwrap(); 32],
                     100 + u64::try_from(i).unwrap(),
                 )
@@ -1621,17 +1696,36 @@ mod tests {
     }
 
     #[test]
+    fn test_marks_evicted_one_already_asked_for_before_an_older_one() {
+        let mut marks: Vec<_> = (0..=MAX_DROPPED_MARKS)
+            .map(|i| {
+                standing(
+                    [u8::try_from(i).unwrap(); 32],
+                    100 + u64::try_from(i).unwrap(),
+                )
+            })
+            .collect();
+        for asked in [MAX_DROPPED_MARKS, 70] {
+            marks[asked].owed = false;
+            // Among those asked for, the one whose latest time is earliest.
+            assert_eq!(mark_evicted(&marks), Some(asked));
+        }
+        marks.pop();
+        assert_eq!(mark_evicted(&marks), None);
+    }
+
+    #[test]
     fn test_marks_evicted_tie_goes_to_the_lower_identity() {
-        let mut marks = vec![([9; 32], 5), ([3; 32], 5)];
-        marks.extend((0..MAX_DROPPED_MARKS - 1).map(|_| ([200; 32], 50)));
+        let mut marks = vec![standing([9; 32], 5), standing([3; 32], 5)];
+        marks.extend((0..MAX_DROPPED_MARKS - 1).map(|_| standing([200; 32], 50)));
         assert_eq!(mark_evicted(&marks), Some(1));
     }
 
     #[test]
     fn test_marks_count_past_the_bound_drops_the_earliest_or_the_new() {
-        let full: Vec<([u8; 32], u64)> = (0..MAX_DROPPED_MARKS)
+        let full: Vec<_> = (0..MAX_DROPPED_MARKS)
             .map(|i| {
-                (
+                standing(
                     [u8::try_from(i + 10).unwrap(); 32],
                     100 + u64::try_from(i).unwrap(),
                 )

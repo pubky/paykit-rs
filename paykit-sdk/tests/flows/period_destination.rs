@@ -618,6 +618,8 @@ async fn test_period_destination_past_the_payment_deadline_by_the_device_clock_r
     let mut early = w
         .load_on_clock(&w.alice, Arc::clone(&base), app_id, ahead)
         .await;
+    // An automatic payment waits for a read of this load (Paykit spec 8.1).
+    early.receive(None).await.unwrap();
     let applied = w.alice.dispatch().applied().len();
     for divergent in [false, true] {
         for key in [&parent, &record] {

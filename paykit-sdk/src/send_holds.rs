@@ -302,7 +302,7 @@ impl DeliveryClock {
         true
     }
 
-    /// The operation under way: a whole call of the host's.
+    /// The operation under way, by its number.
     pub(crate) fn current(&self) -> Option<u64> {
         self.state.lock().ok().and_then(|state| state.current)
     }

@@ -720,11 +720,13 @@ async fn test_paid_after_failure_own_entry_settled_goes_with_its_record() {
     assert_eq!(held, [false, false, false]);
 }
 
-/// A store that keeps, for each batch committed, the keys it puts and deletes.
+/// A store that keeps, for each batch committed, the keys it puts and deletes, and the keys
+/// read one by one.
 #[derive(Default)]
 pub(crate) struct RecordingStore {
     inner: pubky_dispatch_client::store::MemoryStore,
     puts: std::sync::Mutex<Vec<Recorded>>,
+    reads: std::sync::Mutex<Keys>,
 }
 
 /// Store keys, in the order a batch writes them.
@@ -735,12 +737,30 @@ type Keys = Vec<Vec<u8>>;
 struct Recorded {
     puts: Vec<(Vec<u8>, Vec<u8>)>,
     deletes: Keys,
+    /// How many keys were read before it.
+    reads: usize,
 }
 
 impl RecordingStore {
+    /// The keys read one by one between the first batches that put Paykit's keys `keys`.
+    pub(crate) fn read_between(&self, keys: [&str; 2]) -> Keys {
+        let batches = self.puts.lock().unwrap();
+        let mut at = keys.map(|key| {
+            let key = format!("p/paykit/{key}").into_bytes();
+            let mut puts = batches.iter();
+            let first = puts.find(|batch| batch.puts.iter().any(|(put, _)| *put == key));
+            first.unwrap().reads
+        });
+        at.sort_unstable();
+        self.reads.lock().unwrap()[at[0]..at[1]].to_vec()
+    }
+
     fn record(&self, batch: &pubky_dispatch_client::store::WriteBatch) {
         use pubky_dispatch_client::store::Write;
-        let mut recorded = Recorded::default();
+        let mut recorded = Recorded {
+            reads: self.reads.lock().unwrap().len(),
+            ..Recorded::default()
+        };
         for write in batch.writes() {
             match write {
                 Write::Put { key, value, .. } => recorded.puts.push((key.clone(), value.clone())),
@@ -805,6 +825,7 @@ impl pubky_dispatch_client::store::StateStore for RecordingStore {
         ns: &str,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, pubky_dispatch_client::error::StoreError> {
+        self.reads.lock().unwrap().push(key.to_vec());
         self.inner.get(ns, key)
     }
     fn scan(

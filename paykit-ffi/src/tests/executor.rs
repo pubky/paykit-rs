@@ -444,7 +444,17 @@ async fn stopped_after_paying(world: &World) -> TestResult {
         let (made, journaled) = match told {
             PaymentOutcome::PaidUnreported { attempt_id } => (attempt_id, true),
             PaymentOutcome::Pending { attempt_id } => (attempt_id, false),
-            _ => return Err(format!("{stop:?}: neither paid nor pending").into()),
+            other => {
+                let told = match other {
+                    PaymentOutcome::Paid { .. } => "paid",
+                    PaymentOutcome::PaidOutcomeUnwritten { .. } => "paid, outcome unwritten",
+                    PaymentOutcome::Failed { .. } => "failed",
+                    PaymentOutcome::Uncertain { .. } => "uncertain",
+                    PaymentOutcome::RecordHeld { .. } => "record held",
+                    _ => "another outcome",
+                };
+                return Err(format!("stopped by {stop:?}, the payment told {told}").into());
+            }
         };
         assert_eq!(
             journaled,
