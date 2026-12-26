@@ -3397,11 +3397,12 @@ impl Paykit {
             };
             let reason = written.reason.clone();
             let options = AcceptOptions::default();
-            let again = Some(&written);
+            let (by, again) = (Initiator::Automatic, Some(&written));
             // The write reads from the Dispatch, which can bring another report.
             reports = crate::divergent::WaitingReports::default();
             let Err(error) =
-                on_heap(|| self.record_answer(&request, kind, reason, options, None, again)).await
+                on_heap(|| self.record_answer(&request, kind, reason, options, None, by, again))
+                    .await
             else {
                 continue;
             };
@@ -3580,8 +3581,13 @@ impl Paykit {
     /// decides, whatever became of the batch: a request still running is cancelled again,
     /// with nothing told to the user. One that fails now stays for the next run. Only a
     /// request found cancelled or rejected ends it, and until then it refuses every new
-    /// attempt ([`Paykit::kept_stop`]). With `only`, that request's alone.
-    async fn finish_cancellations(&mut self, only: Option<&RequestRef>) -> Result<()> {
+    /// attempt ([`Paykit::kept_stop`]). With `only`, that request's alone. `by` started the call
+    /// that finishes them.
+    async fn finish_cancellations(
+        &mut self,
+        only: Option<&RequestRef>,
+        by: Initiator,
+    ) -> Result<()> {
         for (_, own) in self
             .local_scan::<OwnCancellation>(key::OWN_CANCELLATIONS)
             .await?
@@ -3600,7 +3606,7 @@ impl Paykit {
             {
                 continue;
             }
-            if let Err(error) = on_heap(|| self.cancel_recorded(&request, own.reason)).await {
+            if let Err(error) = on_heap(|| self.cancel_recorded(&request, own.reason, by)).await {
                 crate::pay::unless_stop(error)?;
             }
         }
@@ -3709,7 +3715,8 @@ impl Paykit {
     /// may be one, waiting for a write that failed or for a listing, and written without
     /// the stop the request would be payable.
     pub(crate) async fn place_kept_cancellations(&mut self) -> Result<()> {
-        self.finish_cancellations(None).await?;
+        self.finish_cancellations(None, Initiator::Automatic)
+            .await?;
         on_heap(|| self.finish_unrecorded_answers()).await?;
         let mut placed = std::collections::BTreeSet::new();
         let own = self.identity();
@@ -4686,6 +4693,7 @@ impl Paykit {
                 reason,
                 AcceptOptions::default(),
                 None,
+                Initiator::User,
             )
         })
         .await?;
@@ -4743,7 +4751,7 @@ impl Paykit {
         on_heap(|| self.finish_earlier_cancellation(request)).await?;
         self.refresh_own()?;
         self.records_known().await?;
-        on_heap(|| self.cancel_recorded(request, reason)).await
+        on_heap(|| self.cancel_recorded(request, reason, Initiator::User)).await
     }
 
     /// Before a cancellation of `request`: while the client keeps the batch of an earlier
@@ -4783,7 +4791,9 @@ impl Paykit {
             if let Err(error) = on_heap(|| self.fresh_request(&target)).await {
                 crate::pay::unless_stop(error)?;
             }
-            met = self.finish_cancellations(Some(request)).await;
+            met = self
+                .finish_cancellations(Some(request), Initiator::User)
+                .await;
         }
         let error = met.err().map(PaykitError::of_an_earlier_step);
         let Some(batch_id) = self.cancellation_batch(&record_key).await? else {
@@ -4816,6 +4826,7 @@ impl Paykit {
         &mut self,
         request: &RequestRef,
         reason: Option<String>,
+        by: Initiator,
     ) -> Result<String> {
         let target = request.record();
         let record_key = self.activity_key(&target)?;
@@ -4832,6 +4843,7 @@ impl Paykit {
                     reason.clone(),
                     AcceptOptions::default(),
                     None,
+                    by,
                 )
             })
             .await;
@@ -4935,7 +4947,8 @@ impl Paykit {
     ) -> Result<SentMessage> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
-        self.accept_subscription_as(request, options, None).await
+        self.accept_subscription_as(request, options, None, Initiator::User)
+            .await
     }
 
     /// Accept a recurring request under this wallet's approved Allowance (Paykit spec
@@ -4960,7 +4973,8 @@ impl Paykit {
     ) -> Result<SentMessage> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
-        self.accept_subscription_as(request, AcceptOptions::default(), Some(allowance))
+        let (options, by) = (AcceptOptions::default(), Initiator::Automatic);
+        self.accept_subscription_as(request, options, Some(allowance), by)
             .await
     }
 
@@ -4969,6 +4983,7 @@ impl Paykit {
         request: &RequestRef,
         options: AcceptOptions,
         allowance: Option<&[u8; 32]>,
+        by: Initiator,
     ) -> Result<SentMessage> {
         self.refresh_own()?;
         on_heap(|| self.first_read_before_writing()).await?;
@@ -4976,7 +4991,7 @@ impl Paykit {
         self.records_known().await?;
         // The answer's future goes on the heap, as `receive`'s does: it nests deep.
         let (msg_id, delivery) =
-            on_heap(|| self.answer_request(request, Answer::Accept, None, options, allowance))
+            on_heap(|| self.answer_request(request, Answer::Accept, None, options, allowance, by))
                 .await?;
         // An acceptance is never held: it is recorded and queued, or refused.
         let delivery = delivery.ok_or_else(PaykitError::corrupt)?;
@@ -4985,7 +5000,8 @@ impl Paykit {
 
     /// Answer `request` ([`Paykit::record_answer`]). A rejection, or a one-time request's
     /// cancellation, refused for what an automatic write of this app's own left on the request
-    /// is kept, before its batch was built too ([`Paykit::automatic_write_went_first`]).
+    /// is kept, before its batch was built too ([`Paykit::automatic_write_went_first`]). `by`
+    /// started the call that answers now, whoever decided the answer.
     async fn answer_request(
         &mut self,
         request: &RequestRef,
@@ -4993,9 +5009,10 @@ impl Paykit {
         reason: Option<String>,
         options: AcceptOptions,
         allowance: Option<&[u8; 32]>,
+        by: Initiator,
     ) -> Result<(String, Option<MessageDelivery>)> {
         let answered =
-            on_heap(|| self.record_answer(request, answer, reason, options, allowance, None))
+            on_heap(|| self.record_answer(request, answer, reason, options, allowance, by, None))
                 .await
                 .map_err(conflict);
         if let Err(PaykitError::Refused(
@@ -5045,9 +5062,12 @@ impl Paykit {
     }
 
     /// Record the answer in the request record and queue its message, in one batch: the ID of
-    /// the message, with its delivery unless it is held. `again` is what an earlier call of the
-    /// user's left, for the later write of its answer. A `409 conflict` is given as the client
-    /// gives it, once the record was read again.
+    /// the message, with its delivery unless it is held. What the user's call answers is sent at
+    /// once, and what the wallet answers `by` itself takes its turn. `again` is what an earlier
+    /// call of the user's left, for the later write of its answer. A `409 conflict` is given as
+    /// the client gives it, once the record was read again.
+    // Each is a value of its own that the callers set.
+    #[allow(clippy::too_many_arguments)]
     async fn record_answer(
         &mut self,
         request: &RequestRef,
@@ -5055,6 +5075,7 @@ impl Paykit {
         reason: Option<String>,
         options: AcceptOptions,
         allowance: Option<&[u8; 32]>,
+        by: Initiator,
         again: Option<&WrittenAnswer>,
     ) -> Result<(String, Option<MessageDelivery>)> {
         self.require_pay()?;
@@ -5415,11 +5436,6 @@ impl Paykit {
         // delivery is judged on a fresh copy of the deny list, which the time spent recording
         // it may have aged (Paykit spec 8.1, "Messages already queued"); without one it waits.
         let fresh = answer == Answer::Accept || self.refresh_lists_when_due().await.is_ok();
-        let by = if allowance.is_some() {
-            Initiator::Automatic
-        } else {
-            Initiator::User
-        };
         let delivery = if fresh {
             self.delivered(&msg_id, by).await
         } else {
