@@ -2,7 +2,7 @@
 
 A wallet owns one `Paykit` handle for each approved App ID. Supply the same
 durable Dispatch store, transport, clock and Homeserver access when reopening it.
-Use the [Dispatch app host guide](https://github.com/pubky/pubky-dispatch/blob/d4f19aa73085156821d6f5e25e9fe7ecefb686c6/docs/app-host-guide.md)
+Use the [Dispatch app host guide](https://github.com/pubky/pubky-dispatch/blob/d09172101faa14072723bb724345760666328c83/docs/app-host-guide.md)
 for store guarantees, approval and client outcomes. Keep app keys and backups in
 host-protected storage and serialize operations on the handle. A memory store
 cannot preserve unanswered writes or payments across a restart.
@@ -991,7 +991,7 @@ current store.
 | `Resolution::Unknown` | The user leaves the attempt unresolved. A later attempt carries possible-duplicate risk. |
 | `Resolution::Failed` | The user or the wallet confirms the attempt definitively did not pay: the money did not move and can't settle later. Under an Allowance it gives the attempt's reservation back, unless the wallet's payment-method history still reports the payment pending. A timeout, a missing receipt or an unreadable history is no such confirmation. Refused with `Refusal::AlreadyPaid` once the wallet has seen the payment made by the method's proof or paid history, a signed `done` on the claim, or a payer proof on a dated write of the record; a claim read showing `done` without a signature, or a copy of a proof held without a dated write, doesn't refuse it. |
 | `MessageDelivery::Kept` | Track the existing batch. Let a read or write retry its signed bytes. |
-| `MessageDelivery::Queued` | Keep the same message ID while the outbox retries. A refusal with a code this version doesn't know also keeps the message queued, for a time (Dispatch spec 11). |
+| `MessageDelivery::Queued` | Keep the same message ID while the outbox retries. A refusal with a code this version doesn't know also keeps the message queued, for a time, and so does a recipient's service that no longer hosts them (Dispatch spec 11). |
 | `MessageDelivery::WaitingForAdmission` | Tell the user the recipient needs to admit this identity. |
 | `MessageDelivery::CertificateNotCurrent` | Obtain renewal from the signer. The message can wait in the outbox. |
 | `MessageDelivery::Accepted` | The recipient's inbox accepted the message. Payment and credit have their own outcomes. |
@@ -2280,7 +2280,7 @@ Two codes are provisional: `usage` and `not_automatic`. The SDK gives these refu
 
 Every reason of `NotNow` is `RetryLater`, of `HeldForUser` `NeedsUser`, and of `RecoveryNeeded` `Recovery`. `attempt_failed` takes its cause's case, whatever it is: read `attemptedFailure()` for the cause. `waiting_for_list` is `NeedsUser` when the device clock is behind.
 
-Three rules override a code's case. A failure with a `keptBatch` comes as `OutcomeUnknown`, unless its case is `Recovery`: the wallet sends that batch again by itself, and the outcome shows once it is answered. The one exception is `settlement_warning_unsaved`, which comes as `NeedsUser` with its `keptBatch`: the user is shown the bucket's warning while the kept batch may still apply. A pay that may have been sent never comes as an error, whatever stops the wallet after the method's call: it comes as `PaidUnreported` once the journal holds the method's word that it paid, and as a pending or uncertain outcome otherwise. The journal keeps the payment, and the resume after the recovery settles it. The next call that meets the stop returns it, such as `receive`.
+Three rules override a code's case. A failure with a `keptBatch` comes as `OutcomeUnknown`, unless its case is `Recovery`: the wallet sends that batch again by itself, and the outcome shows once it is answered. A pay that may have been sent never comes as an error, whatever stops the wallet after the method's call: it comes as `PaidUnreported` once the journal holds the method's word that it paid, and as a pending or uncertain outcome otherwise. The journal keeps the payment, and the resume after the recovery settles it. The next call that meets the stop returns it, such as `receive`.
 
 A failure whose `dispatchRefusal` is `KeptBatchesAhead` and that has no `keptBatch` comes as `NotSent`, unless its case is `Recovery`. In Rust it is `AppError::Ahead`: a batch kept from an earlier call had to be sent again first, and that resend failed, so the Dispatch client kept and sent nothing of this call. Its `code` and `serviceCode()` are those of the failed resend, such as `transport_no_answer` or `dispatch_unavailable`, and the case governs where that code's row gives another: a `transport_no_answer` here comes as `NotSent`. Call `receive`, which sends the earlier batch again first, then make the call again if it is still needed. A payment call that failed this way can leave its attempt open in the journal: after `receive`, call `resumePayments` (`resume_payments` in Rust), which finds the attempt never reached the Dispatch and closes it, then pay again. Until then, a pay of the same request or Billing Period is refused with `payment_in_progress`. A payment without a request is not refused: it starts a new attempt. With a `keptBatch`, the same refusal is the `kept_batches_ahead` row: this call's own batch was kept, so don't make the call again.
 
