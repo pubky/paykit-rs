@@ -2,9 +2,15 @@
 
 use pubky_dispatch_client::app::{App, AppError, Delivery, KeptBatchesLeft, OpBatch, Refusal};
 use pubky_dispatch_client::client::Submitted;
+use pubky_dispatch_client::error::TransportError;
 
 use crate::error::{PaykitError, Result};
 use crate::paykit::Paykit;
+
+/// Whether the first try of a call's own batch gave way to another call, which got no answer.
+pub(crate) fn gave_way(error: &AppError) -> bool {
+    *error.unkept() == AppError::from(TransportError::GaveWay)
+}
 
 impl Paykit {
     /// The complete queued inventory, under uninterrupted host namespace ownership and
@@ -219,7 +225,8 @@ impl Paykit {
     }
 
     /// Whether a call since the last [`Paykit::send_kept`] saved its write behind earlier ones
-    /// without a try of any, or that call left some: call [`Paykit::send_kept`] now, and again
+    /// without a try of any, or its try gave way ([`Paykit::requests_give_way_to`]), or that
+    /// call left some: call [`Paykit::send_kept`] now, and again
     /// while this is `true`, so that they go without waiting for the next receive.
     pub fn kept_to_send(&self) -> bool {
         self.kept_to_send
@@ -265,7 +272,8 @@ impl Paykit {
             Ok(_) => self.observe_service_time(),
             Err(AppError::Kept { error, .. }) => {
                 self.kept_to_send |=
-                    matches!(**error, AppError::Refused(Refusal::KeptBatchesAhead(_)));
+                    matches!(**error, AppError::Refused(Refusal::KeptBatchesAhead(_)))
+                        || gave_way(error);
             }
             Err(_) => {}
         }

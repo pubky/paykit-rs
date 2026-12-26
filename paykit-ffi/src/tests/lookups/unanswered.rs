@@ -371,6 +371,34 @@ fn test_second_request_in_a_stall_ends_the_first_ones_wait() {
     run(Backend::Service, second_request_ends_the_first_wait);
 }
 
+/// A request the Dispatch answers with a `503` is saved too, but it was an answer: the next
+/// receive reads at once.
+async fn refused_request_was_answered(world: &World) -> TestResult {
+    let open = Box::pin(open(world, LIMIT)).await?;
+    let (wallet, way) = (&open.wallet, &open.way);
+    let (peer, _payer) = Box::pin(contact(world, &open.host, wallet)).await?;
+    while soon(wallet.receive()).await?.more {}
+    way.line.send_replace(Line::Refuses(503));
+    let sent = soon(ask(wallet, peer, "refused")).await??;
+    let delivery = &sent.delivery;
+    assert!(
+        matches!(delivery, crate::MessageDelivery::Kept { .. }),
+        "{delivery:?}"
+    );
+    way.line.send_replace(Line::Answers);
+    way.taken();
+    soon(wallet.receive()).await?;
+    assert_eq!(way.questions(), [0; 0]);
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_receive_after_a_refused_request_asks_nothing_first() {
+    run(Backend::Scripted, refused_request_was_answered);
+    run(Backend::Service, refused_request_was_answered);
+}
+
 /// The wallet sends what it saved, gets no answer, and a receive asks beside it whether there is
 /// one: a further request is saved at once all the same. After the stall each goes once, with no
 /// call of the host for it.

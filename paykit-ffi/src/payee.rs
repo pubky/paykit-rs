@@ -818,8 +818,7 @@ impl NativeWallet {
         self.save_with_wallet(move |app| {
             Box::pin(async move {
                 let sent = app.send_request(to, draft).await?;
-                if matches!(sent.delivery, paykit_sdk::MessageDelivery::Kept { .. }) {
-                    // A try that gave way to another call got no answer either.
+                if sent.gave_way {
                     transport.no_answer();
                 }
                 Ok(sent.into())

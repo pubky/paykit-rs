@@ -117,6 +117,47 @@ async fn held_back(world: &World) {
     .await;
 }
 
+/// The record of the one request the wallet made.
+async fn only_record(wallet: &NativeWallet) -> TestResult<Vec<u8>> {
+    let sent = soon(wallet.payee_activity()).await?.entries;
+    Ok(sent.first().ok_or("no request")?.record.clone())
+}
+
+/// A request whose first try gave way to a call that then writes nothing goes by itself, with
+/// no further call of the host.
+async fn goes_after_a_refused_call(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let (wallet, _, host, _) = Box::pin(opened(world, root.path(), account)).await?;
+    let (peer, mut payer) = Box::pin(contact(world, &host, &wallet)).await?;
+    soon(ask(&wallet, peer, "cancelled")).await??;
+    received(&mut payer, REQUEST, 1).await?;
+    let record = only_record(&wallet).await?;
+    soon(wallet.cancel_sent_request(record.clone(), None)).await?;
+
+    world.hold_back("POST", "/ops");
+    let sent = ask(&wallet, peer, "in the stall");
+    held_back(world).await;
+    let refused = soon(wallet.cancel_sent_request(record, None)).await;
+    assert!(refused.is_err(), "{refused:?}");
+    let sent = soon(sent).await??;
+    let delivery = &sent.delivery;
+    assert!(
+        matches!(delivery, MessageDelivery::Kept { .. }),
+        "{delivery:?}"
+    );
+    world.let_go();
+    received(&mut payer, REQUEST, 1).await?;
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_lookups_request_that_gave_way_to_a_refused_call_goes_by_itself() {
+    run(Backend::Scripted, goes_after_a_refused_call);
+    run(Backend::Service, goes_after_a_refused_call);
+}
+
 /// A cancellation and a payment under way keep their answer: a request made behind them waits
 /// for it.
 async fn others_keep_their_answer(world: &World) -> TestResult {
@@ -128,8 +169,7 @@ async fn others_keep_their_answer(world: &World) -> TestResult {
     let to_pay = Box::pin(requested(&mut seller, &wallet, "to pay")).await?;
     soon(ask(&wallet, peer, "cancelled")).await??;
     received(&mut payer, REQUEST, 1).await?;
-    let sent = soon(wallet.payee_activity()).await?.entries;
-    let record = sent.first().ok_or("no request")?.record.clone();
+    let record = only_record(&wallet).await?;
 
     world.hold_back("POST", "/ops");
     let cancels = wallet.clone();
