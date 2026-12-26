@@ -396,9 +396,9 @@ impl RequestDraft {
 #[non_exhaustive]
 pub enum MessageDelivery {
     /// The batch that records and queues it was signed and kept, the Dispatch not answering
-    /// now: it is sent again, the same bytes, at the app's next write or read, and the
-    /// message is queued once it is answered (Dispatch wire 6.4 step 5). Calling again would
-    /// send a second message.
+    /// now: it is sent, the same bytes, by [`Paykit::send_kept`] or at the app's next write or
+    /// read, and the message is queued once it is answered (Dispatch wire 6.4 step 5). Calling
+    /// again would send a second message.
     Kept {
         /// The kept batch's ID.
         batch_id: [u8; 16],
@@ -1165,10 +1165,11 @@ impl Paykit {
     /// this identity, for example with [`RequestDraft::invite_code`] (Paykit spec 1).
     /// The request is signed, and
     /// its record written in the batch that queues it, then it is sent. Nothing is signed,
-    /// written or queued while sends to `to` are held: at an app holding `paykit_contacts`, while
-    /// the copy of the deny list holds it, or while that copy isn't known, which a read of
-    /// the lists is tried for first (Paykit spec 8.1, "Blocked counterparties"). An app
-    /// without `paykit_contacts` reads no lists, and holds nothing.
+    /// written or queued at an app holding `paykit_contacts` while its copy of the deny list
+    /// shows `to` blocked. While that copy isn't known, or is 10 minutes old or more, the
+    /// request is recorded and queued all the same, and only its message waits, until a read
+    /// of the lists shows `to` not blocked (Paykit spec 8.1, "Blocked counterparties"). An
+    /// app without `paykit_contacts` reads no lists, and holds nothing.
     ///
     /// A host that stopped during the call finds the request by its Payment Reference, so it
     /// gives each order a reference of its own. It loads the app again and calls
@@ -1187,7 +1188,7 @@ impl Paykit {
     /// # Errors
     ///
     /// [`Refusal::HeldForUser`] while the deny list holds `to`, and [`Refusal::NotNow`] while
-    /// its copy isn't known, with nothing recorded or queued;
+    /// an old copy that holds it can't be read again, with nothing recorded or queued;
     /// [`Refusal::ScopeMissing`] without `paykit_request` or a label; [`Refusal::Label`];
     /// [`PaykitError::Lib`] with `Validation` for a draft that breaks Paykit wire 4.5, such
     /// as a payment deadline of the other kind of request, or both kinds;
@@ -1220,9 +1221,9 @@ impl Paykit {
         on_heap(|| self.first_read_before_writing()).await?;
         self.refresh_own()?;
         self.require_payee()?;
-        // Nothing new starts with a counterparty whose sends are held (Paykit spec 8.1,
-        // "Blocked counterparties"), refused before anything is signed, written or queued.
-        self.refuse_while_sends_held(&to).await?;
+        // Nothing new starts with a blocked counterparty (Paykit spec 8.1, "Blocked
+        // counterparties"), refused before anything is signed, written or queued.
+        self.refuse_request_while_blocked(&to).await?;
         let label = self.selling_label()?;
         // A one-time request's deadline is a time, a recurring one's a delay after each
         // period's start (Paykit wire 4.4); the writer refuses the one that doesn't match.
@@ -1287,7 +1288,8 @@ impl Paykit {
         let batch = OpBatch::for_protocol(crate::protocol::BACKUP_NAME)
             .entry(write)
             .queue(signed)
-            .locals(tx.into_writes());
+            .locals(tx.into_writes())
+            .may_wait();
         let request = Some(RequestRef {
             payee: own,
             request_hash: hash,
@@ -1320,7 +1322,10 @@ impl Paykit {
         }
         // The request is recorded and queued: whatever keeps it from being sent now leaves it
         // queued for the next flush, and the call still reports it sent, so the caller
-        // doesn't send a second request.
+        // doesn't send a second request. A deny list due for a read is read now that the
+        // Dispatch has just answered. Left to the step that sends the message, which holds it
+        // back for that read, a request made right after this one would go before it.
+        let _ = Box::pin(self.refresh_lists_when_due()).await;
         Ok(SentRequest {
             delivery: self.delivered(&msg_id).await,
             msg_id,
@@ -2818,6 +2823,7 @@ impl Paykit {
                     Role::Cancellation,
                     WrittenWith {
                         local: tx.into_writes(),
+                        may_wait: true,
                         ..WrittenWith::default()
                     },
                 )
@@ -4536,6 +4542,10 @@ impl Paykit {
     /// tell whether it kept the batch, and when a batch kept earlier has to go first and
     /// can't, so that this one never went: make that call again.
     ///
+    /// Whether a payment of a one-time request is under way is read first. When the Dispatch
+    /// doesn't answer that, the claim as last seen decides, and a payment started meanwhile
+    /// refuses the batch later.
+    ///
     /// A full limit at the Dispatch ([`ErrorCode::QuotaExceeded`]) leaves the request so too, and
     /// [`Paykit::receive`] and [`Paykit::resume_payments`] record and send the rejection once
     /// there is room, unless a payment of the request was attempted since or the identity lost
@@ -4659,7 +4669,7 @@ impl Paykit {
         if self.cancellation_batch(&record_key).await?.is_none() {
             return Ok(());
         }
-        let mut met = on_heap(|| self.send_kept_batches()).await;
+        let mut met = on_heap(|| self.send_kept_batches()).await.map(|_| ());
         if self.cancellation_batch(&record_key).await?.is_none() {
             if let Err(error) = met {
                 crate::pay::unless_stop(error.of_an_earlier_step())?;
@@ -4910,6 +4920,27 @@ impl Paykit {
         answered
     }
 
+    /// The claim at `obligation` as a rejection or cancellation is judged by it: read now, or
+    /// as last seen while the Dispatch doesn't answer, so that the stop is saved then too. Its
+    /// batch is conditioned on the step seen, so a payment started meanwhile refuses it (Paykit
+    /// spec 8.1). A view a provider loss made worthless decides nothing: the read's failure is
+    /// the error.
+    async fn claim_for_a_stop(
+        &mut self,
+        obligation: &[u8; 32],
+    ) -> Result<Option<pubky_dispatch_core::claims::ClaimView>> {
+        match self.read_claim(obligation).await {
+            Ok(read) => Ok(read.map(|read| read.view)),
+            Err(error) if crate::hold::unanswered(&error) => {
+                match self.app.claim_evidence(obligation).await? {
+                    Some(seen) if seen.view_lost => Err(error),
+                    seen => Ok(seen.map(|seen| seen.view)),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Read the request record at `target` from the Dispatch: whether it is there now and
     /// reads. An earlier copy the app keeps, as nothing read now replaced it, isn't it now.
     async fn read_anew(&mut self, target: &ActivityTarget) -> bool {
@@ -5055,8 +5086,8 @@ impl Paykit {
         };
         let obligation = self.obligation(&request.payee, &request.request_hash, 0);
         if !recurring {
-            if let Some(read) = self.read_claim(&obligation).await? {
-                refuse_on_claim(&read.view)?;
+            if let Some(view) = self.claim_for_a_stop(&obligation).await? {
+                refuse_on_claim(&view)?;
             }
         }
         // What the later write of a rejection or a one-time request's cancellation takes.
@@ -5157,7 +5188,7 @@ impl Paykit {
             let at = key::own_cancellation(&record_key);
             tx.delete(&at);
             id_kept_at = Some(key::cancellation_batch(&record_key));
-            let (periods, claims) = self.finished_periods(&record, request).await?;
+            let (periods, claims) = self.finished_periods(&record, request, true).await?;
             finished = periods;
             self.local_put(&at, &own).await?;
             claims
@@ -5219,7 +5250,7 @@ impl Paykit {
                     conditions,
                 )
                 .await?;
-            self.queue_activity_write(signed, &target, Some(write), tx.into_writes(), None)
+            self.queue_activity_write(signed, &target, Some(write), tx.into_writes(), None, false)
                 .await
         } else {
             let with = WrittenWith {
@@ -5227,6 +5258,7 @@ impl Paykit {
                 finished,
                 local: tx.into_writes(),
                 id_kept_at,
+                may_wait: true,
             };
             if held {
                 on_heap(|| self.record_held(signed, &target, role, with, request.request_hash))

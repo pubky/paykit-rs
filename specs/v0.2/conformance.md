@@ -331,6 +331,12 @@ A payee app keeps in its own state each receipt it issued or verified, with its 
 
 Once the record has moved and the app has read it in its file (Section 6.1), the receipt may stay with the app's copy of the record alone, also in an own app that didn't move the record and again after a restore from a backup that holds it. The app shows it as before. A proof of its settlement for another occurrence is still refused by the mark. The receipt of a moved record stays, and refuses that credit itself, where the payment was credited by hand without a mark or the app hasn't seen the mark. It also stays where the app's own payment method named no settlement, or another than the record does; in the latter case neither settlement is credited again.
 
+An app holding plain `paykit_request` keeps the receipts of the requests another own app sent under a label. Its backup may leave them out, and does so only where the marks it has seen credit each of their settlements to the same occurrence. Required cases, at a wallet beside a labelled app:
+
+- *Left out:* a one-time request and a recurring one with a Billing Period, sent and credited with marks by the labelled app, are in the wallet's own state and may be missing in its backup; the marks are in both, and so is a mark of a divergent record. The wallet's own requests stay in the backup, also one it sent under a label itself, and so do payments without a request.
+- *Kept:* a receipt credited by hand without a mark, also where a mark credits its settlement to another occurrence, or one whose settlement the wallet's payment method never named or named otherwise than the record, stays in the backup, a Billing Period's with its signed request. So does every receipt under a label that the wallet's certificate names, from the first backup that holds that certificate.
+- *Restore:* on an empty installation the wallet reads the labelled app's records again and shows them as before. After a provider loss it credits none of these settlements to another occurrence, whether marked or not, whatever its user confirms.
+
 ### Settlement named in the record
 
 A payee's record names the settlement its receipt is for, or, for a payment without a request, the one received (Section 8.1 step 4; wire 1.5 and 5.3, Settlement credited).

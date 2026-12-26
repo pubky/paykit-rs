@@ -499,8 +499,15 @@ async fn test_history_proof_for_a_moved_credited_payment_changes_nothing() {
     assert!(told.iter().all(Vec::is_empty), "{told:?}");
 }
 
-/// A proof of another payment for the same request shows that it was paid twice. The host is told
-/// so, as it is while the record is at the Dispatch (Paykit spec 6, "One message per role").
+/// Nor does the proof of another payment for the same request: it neither brings the record back
+/// nor is credited.
+#[tokio::test]
+async fn test_history_second_payment_of_a_moved_request_is_not_credited() {
+    comes_after_the_credit(false).await;
+}
+
+/// Such a proof shows that the request was paid twice. The host is told so, as it is while the
+/// record is at the Dispatch (Paykit spec 6, "One message per role").
 #[tokio::test]
 #[ignore = "a late message or payment doesn't bring its moved record back yet"]
 async fn test_history_second_payment_of_a_moved_request_is_told() {

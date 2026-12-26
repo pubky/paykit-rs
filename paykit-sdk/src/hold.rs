@@ -2349,7 +2349,7 @@ pub(crate) fn value_awaits_key() -> crate::error::PaykitError {
 /// counts it ([`crate::pay::dispatch_unavailable`]), or a `429` asking for a later try, one
 /// with a code the client doesn't know included (Dispatch wire 7.6): a record's absence then
 /// decides nothing.
-fn unanswered(error: &PaykitError) -> bool {
+pub(crate) fn unanswered(error: &PaykitError) -> bool {
     let PaykitError::Client(client) = error else {
         return false;
     };

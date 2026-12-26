@@ -2498,7 +2498,8 @@ impl Paykit {
         let batch = OpBatch::for_protocol(crate::protocol::BACKUP_NAME)
             .entry(write)
             .queue(signed)
-            .locals(tx.into_writes());
+            .locals(tx.into_writes())
+            .may_wait();
         let delivery = match Box::pin(self.submit(batch)).await {
             Ok(submitted) => {
                 if role == AllowanceRole::Allower {
@@ -2927,7 +2928,11 @@ impl Paykit {
                 .skip(1)
                 .map(|m| m.msg_id().to_owned())
                 .collect();
-            match on_heap(|| self.submit_with_record(&target, &next, queue, locals, None)).await {
+            match on_heap(|| {
+                self.submit_record_write(&target, &next, queue, locals, None, Origin::User)
+            })
+            .await
+            {
                 Ok(()) => return Ok(RecordedEnd { msg_id, notices }),
                 Err(error) if error.code() == Some(ErrorCode::Conflict) => {
                     tries += 1;
@@ -3035,13 +3040,10 @@ impl Paykit {
         locals: Vec<LocalWrite>,
         owed: Option<&OwedEnd>,
     ) -> Result<()> {
-        Box::pin(self.submit_record_write(target, next, queue, locals, owed, None)).await
+        Box::pin(self.submit_record_write(target, next, queue, locals, owed, Origin::Wallet)).await
     }
 
-    /// [`Paykit::submit_with_record`], for the later write of the kept message `held`, when
-    /// given: the client saves the ID of the batch it keeps of it
-    /// ([`crate::stored::holding`]), and a batch kept is the error, for the later write's rule
-    /// to judge ([`crate::stored::submitted`]), never a write made.
+    /// [`Paykit::submit_with_record`], made as `origin` says ([`Origin`]).
     async fn submit_record_write(
         &mut self,
         target: &RecordTarget,
@@ -3049,7 +3051,7 @@ impl Paykit {
         queue: Vec<SignedMessage>,
         mut locals: Vec<LocalWrite>,
         owed: Option<&OwedEnd>,
-        held: Option<&StoredMessage>,
+        origin: Origin<'_>,
     ) -> Result<()> {
         let before = Box::pin(self.held_allowance(&self.app.record_key(target)?)).await?;
         let mut queued: Vec<String> = queue.iter().map(|m| m.msg_id().to_owned()).collect();
@@ -3090,13 +3092,14 @@ impl Paykit {
         for message in queue {
             batch = batch.queue(message);
         }
-        let submitted = match held {
-            Some(stored) => Box::pin(self.submit_holding(batch, stored)).await,
-            None => Box::pin(self.submit(batch)).await,
+        let submitted = match origin {
+            Origin::Held(stored) => Box::pin(self.submit_holding(batch, stored)).await,
+            Origin::User => Box::pin(self.submit(batch.may_wait())).await,
+            Origin::Wallet => Box::pin(self.submit(batch)).await,
         };
         match submitted {
             Ok(_) => Ok(()),
-            Err(error) if kept_as_written(&error, held.is_some()) => Ok(()),
+            Err(error) if kept_as_written(&error, matches!(origin, Origin::Held(_))) => Ok(()),
             Err(error) => {
                 if error.code() == Some(ErrorCode::Conflict) {
                     Box::pin(self.app.read_record(target)).await?;
@@ -4486,11 +4489,25 @@ impl Paykit {
                 Vec::new(),
                 locals,
                 None,
-                Some(&held),
+                Origin::Held(&held),
             ))
             .await,
         )
     }
+}
+
+/// What makes a write of an Allowance record ([`Paykit::submit_record_write`]).
+#[derive(Clone, Copy)]
+enum Origin<'a> {
+    /// The user, now: it is saved behind earlier batches the Dispatch hasn't answered
+    /// ([`OpBatch::may_wait`]).
+    User,
+    /// The wallet by itself, which makes it again.
+    Wallet,
+    /// The later write of this kept message: the client saves the ID of the batch it keeps of
+    /// it ([`crate::stored::holding`]), and a batch kept is the error, for the later write's
+    /// rule to judge ([`crate::stored::submitted`]), never a write made.
+    Held(&'a StoredMessage),
 }
 
 /// Whether `error`, the answer to an Allowance record write, counts as the write made: a batch

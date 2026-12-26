@@ -5612,6 +5612,30 @@ impl Paykit {
         self.require_sends_allowed(pubky).await
     }
 
+    /// Refuse a new request the user makes to `pubky` while the copy of the deny list shows it
+    /// blocked (Paykit spec 8.1, "Blocked counterparties"). An old copy that shows it is read
+    /// again first ([`Paykit::refuse_while_sends_held`]). A copy that doesn't lets the request
+    /// be recorded and queued with no read, however old it is, and also while it isn't known:
+    /// each delivery judges the message ([`crate::send_holds::may_deliver`]), so it reaches
+    /// no one before a fresh copy shows them not blocked.
+    pub(crate) async fn refuse_request_while_blocked(
+        &mut self,
+        pubky: &[u8; 32],
+    ) -> crate::error::Result<()> {
+        let own = self
+            .local_get::<OwnBlockMark>(&key::own_block(pubky))
+            .await?;
+        let shown = match own {
+            // An own unblock that counts no more shows nothing: the copy can't tell.
+            Some(mark) => self.own_change(&mark).await? == Some(true),
+            None => self.denied_as_last_read(pubky).await?,
+        };
+        if shown {
+            self.refuse_while_sends_held(pubky).await?;
+        }
+        Ok(())
+    }
+
     /// Check the deny list after this operation has already tried its due read (Paykit spec
     /// 8.1, "Blocked counterparties"): [`crate::Refusal::NotNow`] while the copy isn't known,
     /// which a read of the lists clears, or the client's `Paused` in a paused app, which reads
