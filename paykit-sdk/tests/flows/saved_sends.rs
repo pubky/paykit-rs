@@ -475,6 +475,58 @@ async fn test_saved_sends_that_cannot_go_yet_stay_saved() {
     );
 }
 
+/// A subscription's acceptance is saved while the Dispatch doesn't answer, and then the wallet is
+/// restored in place from a backup from before it read the request, which holds the request (Paykit
+/// spec 7.2). The acceptance doesn't go behind that hold: nothing of it is left to send, and the
+/// payee gets one only once the user let the request go on and accepted again.
+#[tokio::test]
+async fn test_saved_sends_before_a_restore_in_place_do_not_pass_its_hold() {
+    let w = World::new();
+    let storage = crate::common::store();
+    let mut wallet = w.wallet_on("wallet", Arc::clone(&storage)).await;
+    let mut shop = w.shop().await;
+    let backup = wallet.backup().await.unwrap();
+    let draft = monthly(w.clock.now_ms(), None);
+    let request = request_from(&mut shop, w.alice_id(), draft).await;
+    received(&mut wallet).await;
+    wallet.app_mut().flush_cursor().await.unwrap();
+    let stall = Stall::before(&w, &w.alice, ALICE_ORIGIN);
+    stall.set(ALL);
+    let sent = wallet.accept_subscription(&request).await.unwrap();
+    let batch = saved(&w, &wallet, &sent.msg_id, &sent.delivery).await;
+    assert_batches(&wallet, &[batch], false).await;
+    stall.set(None);
+    drop(wallet);
+    let mut wallet = Paykit::restore(
+        w.env(&w.alice, storage),
+        Default::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn paykit_sdk::Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    assert!(!wallet.kept_to_send());
+    received(&mut wallet).await;
+    wallet.send_kept().await.unwrap();
+    crate::common::receive_and_send(&mut wallet).await;
+    assert_eq!(wallet.app().kept_batch(batch).await.unwrap(), None);
+    let view = wallet.request(&request).await.unwrap();
+    assert_eq!(view.status, RequestStatus::Held);
+    let acceptance = String::from("paykit.payment_request_acceptance");
+    assert!(!received(&mut shop).await.contains(&acceptance));
+
+    let held = crate::common::held(&wallet, &request).await;
+    let confirmed = UserConfirmed::new();
+    wallet
+        .confirm_possibly_cancelled(&request, &held, confirmed)
+        .await
+        .unwrap();
+    wallet.accept_subscription(&request).await.unwrap();
+    let got = received(&mut shop).await;
+    assert_eq!(got.iter().filter(|kind| **kind == acceptance).count(), 1);
+}
+
 /// The signer removes the app while sends of it are saved: the call that would send them says
 /// so, sends nothing and isn't asked for again. An app opened again does the same.
 #[tokio::test]
