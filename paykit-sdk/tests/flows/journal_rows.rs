@@ -21,6 +21,7 @@ use pubky_dispatch_core::records::DAY_MS;
 use serde_json::{json, Value};
 
 use crate::common::{draft, request_from, store, FinishRestore, World};
+use crate::finish_reconcile::LeftOpen;
 use crate::list_reads::{of_family, ReadStore};
 use crate::local_state::{corrupt, delete, held, held_json, journal, put, versioned};
 use crate::period_payments::{
@@ -406,6 +407,81 @@ async fn test_journal_rows_restore_into_a_fresh_store_lists_every_entry() {
 #[tokio::test]
 async fn test_journal_rows_restore_in_place_lists_every_entry() {
     restore_lists_every_entry(true).await;
+}
+
+/// What the wallet starts from once a reconcile rebuilt the entry of a payment.
+#[derive(Clone, Copy, Debug)]
+enum Next {
+    /// Its own store, loaded again.
+    Load,
+    /// A restore in place from the backup taken before the payment.
+    RestoreOlder,
+    /// A restore in place from a backup that holds the rebuilt entry.
+    RestoreNewer,
+}
+
+#[tokio::test]
+async fn test_journal_rows_a_rebuilt_entry_has_its_row_over_a_load_and_a_restore() {
+    // A payment made after the backup, which the method shows running, gets its entry back
+    // from the reconcile, with its row. A reconcile, which refuses a row without an entry and
+    // an entry without a row, accepts the store whatever the wallet starts from next, before
+    // and after the payment ends.
+    for next in [Next::Load, Next::RestoreOlder, Next::RestoreNewer] {
+        Box::pin(rebuilt_entry_has_its_row(next)).await;
+    }
+}
+
+async fn rebuilt_entry_has_its_row(next: Next) {
+    let w = LeftOpen::of(false, true).world();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    paid(&w, &mut wallet, &mut shop, Behaviour::Succeed).await;
+    let older = wallet.backup().await.unwrap();
+    let (_, open) = paid(&w, &mut wallet, &mut shop, Behaviour::Hang).await;
+    let id = wallet.app_id();
+    drop(wallet);
+
+    let storage = store();
+    let mut wallet = restored_on(&w, Arc::clone(&storage), &older).await;
+    assert_eq!(keys(&wallet, "j/").await.len(), 1, "{next:?}");
+    wallet.receive(None).await.unwrap();
+    wallet.finish_restore().await.unwrap();
+    assert_eq!(row(&wallet, &open).await.1, "open", "{next:?}");
+    let newer = wallet.backup().await.unwrap();
+    drop(wallet);
+
+    let load = async || {
+        let storage = Arc::clone(&storage) as Arc<dyn StateStore>;
+        let clock = Arc::clone(&w.clock);
+        w.load_on_clock(&w.alice, storage, id, clock).await
+    };
+    let mut wallet = match next {
+        Next::Load => load().await,
+        Next::RestoreOlder => restored_on(&w, Arc::clone(&storage), &older).await,
+        Next::RestoreNewer => restored_on(&w, Arc::clone(&storage), &newer).await,
+    };
+    wallet.receive(None).await.unwrap();
+    wallet.finish_restore().await.unwrap();
+    accepted_by_a_reconcile(&mut wallet, next).await;
+    assert_eq!(row(&wallet, &open).await.1, "open", "{next:?}");
+    w.rail.settle(&open, true);
+    wallet.resume_payments().await.unwrap();
+    assert_ne!(row(&wallet, &open).await.1, "open", "{next:?}");
+    accepted_by_a_reconcile(&mut wallet, next).await;
+    drop(wallet);
+
+    let mut wallet = load().await;
+    wallet.receive(None).await.unwrap();
+    accepted_by_a_reconcile(&mut wallet, next).await;
+    assert_eq!(w.rail.pay_calls(&open), 1, "{next:?}");
+}
+
+/// The journal of `wallet` holds its two payments, each with its row, and a reconcile goes.
+async fn accepted_by_a_reconcile(wallet: &mut Paykit, next: Next) {
+    assert_eq!(keys(wallet, "j/").await.len(), 2, "{next:?}");
+    assert_eq!(keys(wallet, "jo/").await.len(), 2, "{next:?}");
+    let report = wallet.reconcile().await;
+    assert!(report.is_ok(), "{next:?}: {report:?}");
 }
 
 #[tokio::test]

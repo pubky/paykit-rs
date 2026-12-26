@@ -127,7 +127,7 @@ impl LeftOpen {
         Self::of(true, true),
     ];
 
-    const fn of(journaled: bool, running: bool) -> Self {
+    pub(crate) const fn of(journaled: bool, running: bool) -> Self {
         Self { journaled, running }
     }
 
