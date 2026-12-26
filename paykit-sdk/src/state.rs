@@ -3291,9 +3291,12 @@ pub(crate) mod key {
     pub(crate) fn kept_request(record: &[u8; 32]) -> String {
         format!("{KEPT_REQUESTS}{}", b64(record))
     }
+    /// The prefix of [`receipts_of_settlement`].
+    pub(crate) const RECEIPTS_OF_SETTLEMENTS: &str = "rcs/";
     /// The receipts kept of the settlement `id` ([`crate::deletions::ReceiptsOf`]).
     pub(crate) fn receipts_of_settlement(id: &[u8]) -> String {
-        format!("rcs/{}", b64(&pubky_dispatch_core::enc::hash(id)))
+        let id = b64(&pubky_dispatch_core::enc::hash(id));
+        format!("{RECEIPTS_OF_SETTLEMENTS}{id}")
     }
     /// The receipts kept that `record` was credited with ([`crate::deletions::ReceiptsOf`]).
     pub(crate) fn receipts_of_record(record: &[u8; 32]) -> String {

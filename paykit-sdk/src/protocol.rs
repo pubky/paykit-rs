@@ -1024,16 +1024,25 @@ pub(crate) fn restore_paykit_layer(
         delivery_notices.insert(key, notice);
     }
     let mut history = crate::deletions::RestoredReceipts::default();
-    for prefix in [key::RETAINED_RECEIPTS, key::KEPT_REQUESTS] {
-        let previous = restoring
-            .previous_local_scan(prefix.as_bytes())
-            .map_err(|_| "the installation's payee history cannot be read")?;
-        for (key, value) in previous {
-            let family = StateKey::parse(&key).ok_or("invalid retained payee history key")?;
-            history
-                .local(&key, &value, &family, &binder)
-                .map_err(|_| "invalid retained payee history")?;
-        }
+    // Its members alone, not their number.
+    let shared = format!("{}/", ShortList::SharedReceipts.name());
+    let mut previous = Vec::new();
+    for prefix in [
+        key::RETAINED_RECEIPTS,
+        key::KEPT_REQUESTS,
+        &shared,
+        key::RECEIPTS_OF_SETTLEMENTS,
+    ] {
+        let rows = restoring.previous_local_scan(prefix.as_bytes());
+        previous.extend(rows.map_err(|_| "the installation's payee history cannot be read")?);
+    }
+    // Of what finds the receipts, only what they don't say themselves, as in a backup.
+    backup_layer::leave_out(&mut previous);
+    for (key, value) in previous {
+        let family = StateKey::parse(&key).ok_or("invalid retained payee history key")?;
+        history
+            .local(&key, &value, &family, &binder)
+            .map_err(|_| "invalid retained payee history")?;
     }
     history
         .previous_activity(restoring, &binder)

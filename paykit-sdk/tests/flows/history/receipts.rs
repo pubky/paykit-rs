@@ -298,18 +298,20 @@ async fn test_history_receipt_that_no_file_has_stays() {
 
 /// Another record has the same receipt under another settlement, so a credit of that one finds the
 /// receipt too. It stays when its own record moves, and the other settlement credits nothing. So it
-/// does in an app restored after the other record moved, in place or on a new device: on the first
-/// only the device still has a copy of that record, and on the other nothing but the backup says
-/// that this settlement finds the receipt.
+/// does in an app restored after the other record moved. Where the device still has a copy of that
+/// record, only that says that this settlement finds the receipt. On a new device only the backup
+/// does, and on one that let the copy go and takes an earlier backup, only what the device keeps.
 #[tokio::test]
 async fn test_history_receipt_that_another_settlement_finds_stays() {
-    for restored_on in [None, Some("the same device"), Some("a new device")] {
+    let [with_copy, new, earlier] = ["the same device", "a new device", "an earlier backup"];
+    for restored_on in [None, Some(with_copy), Some(new), Some(earlier)] {
         let TwoRecords {
             w,
             mut wallet,
             shop,
             mut till,
             device,
+            early,
             genuine,
             copied,
         } = receipt_in_two_records().await;
@@ -318,13 +320,13 @@ async fn test_history_receipt_that_another_settlement_finds_stays() {
             w.clock.advance_ms(MONTH_MS);
             mover.run(&[(copied, 0)]);
             read(&mut till).await;
-            let is_new = on == "a new device";
-            if is_new {
+            if on != with_copy {
                 lets_go(&w, &mut till, &copied).await;
             }
             let backup = till.backup().await.unwrap();
             drop(till);
-            let device = if is_new { store() } else { device };
+            let device = if on == new { store() } else { device };
+            let backup = if on == earlier { early } else { backup };
             till = lookup::restored(&w, &device, &backup).await;
         }
         assert_eq!(rows(&till).await, [1, 2, 1, 0], "{restored_on:?}");

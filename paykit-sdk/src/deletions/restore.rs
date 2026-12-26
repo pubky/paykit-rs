@@ -24,7 +24,8 @@ pub(crate) struct RestoredReceipts {
     found_by: BTreeMap<String, ReceiptsOf>,
     /// The receipts that another settlement finds ([`ShortList::SharedReceipts`]).
     shared: BTreeSet<[u8; 32]>,
-    /// The backup's rows of the settlements that find those ([`index_shared`]).
+    /// The rows of the settlements that find those ([`index_shared`]), of the previous installation
+    /// and of the backup.
     finds_shared: Vec<ReceiptsOf>,
 }
 

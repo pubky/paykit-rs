@@ -149,8 +149,9 @@ pub(super) fn index_restored(
     }
 }
 
-/// Add to `rows`, those of a restore, that the settlement of `row`, one of the backup's, finds
-/// those of its receipts that are among `shared` ([`ShortList::SharedReceipts`]).
+/// Add to `rows`, those of a restore, that the settlement of `row`, one of the previous
+/// installation's or the backup's, finds those of its receipts that are among `shared`
+/// ([`ShortList::SharedReceipts`]).
 pub(super) fn index_shared(
     rows: &mut BTreeMap<String, ReceiptsOf>,
     row: &ReceiptsOf,

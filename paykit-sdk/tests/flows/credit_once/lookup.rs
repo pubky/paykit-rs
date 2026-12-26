@@ -910,6 +910,8 @@ pub(crate) struct TwoRecords {
     pub(crate) till: Paykit,
     /// The till's store.
     pub(crate) device: Arc<dyn StateStore>,
+    /// The till's backup of before it read either.
+    pub(crate) early: paykit_sdk::PaykitBackup,
     pub(crate) genuine: [u8; 32],
     pub(crate) copied: [u8; 32],
 }
@@ -929,6 +931,7 @@ pub(crate) async fn receipt_in_two_records() -> TwoRecords {
     let mut till = w
         .join_with(&w.bob, "till", scopes, config, Arc::clone(&device))
         .await;
+    let early = till.backup().await.unwrap();
     till.receive(None).await.unwrap();
     let false_id = named(&w, OTHER);
     let mut value = value_of(&shop, &genuine).await;
@@ -947,6 +950,7 @@ pub(crate) async fn receipt_in_two_records() -> TwoRecords {
         shop,
         till,
         device,
+        early,
         genuine,
         copied,
     }
