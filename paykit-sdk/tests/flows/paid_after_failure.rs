@@ -1403,7 +1403,12 @@ async fn pending_over(
 
 /// Move the clock past the time `attempt` is open on its claim without being orphaned, so
 /// any app may resolve it.
-async fn orphan(w: &World, wallet: &mut Paykit, obligation: &[u8; 32], attempt: AttemptId) {
+pub(crate) async fn orphan(
+    w: &World,
+    wallet: &mut Paykit,
+    obligation: &[u8; 32],
+    attempt: AttemptId,
+) {
     let orphan_after_s = wallet
         .app_mut()
         .read_claim(obligation)

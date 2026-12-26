@@ -4322,7 +4322,7 @@ async fn test_allowances_kept_answer_over_a_record_that_doesnt_read_given_up_wit
 
 /// A `missed` item, and Paykit's listing at the end of the next receive fails: the copy of
 /// the records counts as not listed until a listing of Paykit's own.
-fn missed_and_listing_fails(w: &World, wallet: &Paykit) {
+pub(super) fn missed_and_listing_fails(w: &World, wallet: &Paykit) {
     missed(w);
     fail_paykit_listing(
         &w.alice,
