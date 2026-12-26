@@ -17,6 +17,7 @@ use crate::common::{draft, inject_raw_value, inject_value_sealed_at, store, Fini
 use crate::credit_once::selling;
 use crate::divergent::{confirm, set_divergent};
 use crate::history::format::Side;
+use crate::history::losses::follows_unlisted;
 use crate::history::mover::{json, Mover, MOVES_AFTER_MS};
 use crate::history::payee::credits;
 use crate::history::payer::restored;
@@ -24,7 +25,7 @@ use crate::history::{day_0, idle, read, works};
 use crate::period_payments::{
     by_policy, details, february, january, monthly, period_natural, periods, subscribed_to,
 };
-use crate::periods::payee_request_at;
+use crate::periods::{payee_request_at, writes_value};
 use crate::provider_loss::{declare_loss, follow_loss};
 
 /// The record of `side` of `period` of `request`, at one of the side's apps.
@@ -350,6 +351,61 @@ async fn test_history_loss_note_ends_no_conflict_unseen() {
     }
 }
 
+/// Alice's Dispatch was lost, and her phone brought her Billing Period to the new one, but not the
+/// request's record, which notes it as paid and which the wallet still holds. The period stays, as
+/// the record that another own app brings back may not have the note. It moves once the note is
+/// there.
+#[tokio::test]
+async fn test_history_loss_period_waits_until_its_request_is_back() {
+    let (w, mut shop, mut wallet) = day_0().await;
+    let mut phone = w.wallet("phone").await;
+    let mut tablet = w.wallet("tablet").await;
+    let (request, _) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
+    pays_period(&w, &mut shop, &mut wallet, &request, january()).await;
+    let period = period_key(&wallet, Side::Payer, &request, january());
+    let noting = record_of(&wallet, &request);
+    w.clock.set_ms(january().ends_at);
+    fill(&w, &mut shop, &mut wallet).await;
+    let natural = natural_key::request_record(&request.payee, &request.request_hash);
+    let mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
+    mover.note(&natural, &[january()]);
+    let listed = wallet.requests().await.unwrap().entries;
+    let others = listed.iter().filter(|one| !one.recurring);
+    let others: Vec<_> = others.map(|one| one.record).collect();
+    for app in [&mut wallet, &mut phone, &mut tablet] {
+        read(app).await;
+    }
+
+    let next = declare_loss(&w);
+    follow_loss(&mut phone).await;
+    next.drop_record(&noting).unwrap();
+    w.clock.advance_ms(3 * MOVES_AFTER_MS);
+    follows_unlisted(&next, &mut wallet).await;
+    // It has read the payments there, but doesn't know yet that the request's record is missing.
+    let paid = listed.iter().filter(|one| !one.recurring);
+    let paid =
+        paid.map(|one| natural_key::request_record(&one.request.payee, &one.request.request_hash));
+    for natural in paid.chain([period_natural(&request, january())]) {
+        let target = Side::Payer.record(&natural);
+        wallet.app_mut().read_record(&target).await.unwrap();
+    }
+    works(&*w.homeserver, &mut wallet, HistoryWork::idle()).await;
+    assert!(live(&next, &period));
+    follow_loss(&mut wallet).await;
+    moves_all_it_can(&w, &mut wallet).await;
+    let copy = wallet.app().shared_record(&noting).await.unwrap().unwrap();
+    assert!(!json(copy.content.value().unwrap())["paid_periods"].is_null());
+    assert!(!live(&next, &noting) && live(&next, &period));
+    assert!(live_each(&next, &others).contains(&false));
+
+    follow_loss(&mut tablet).await;
+    assert!(live(&next, &noting));
+    fill(&w, &mut shop, &mut wallet).await;
+    w.clock.advance_ms(3 * MOVES_AFTER_MS);
+    moves_all_it_can(&w, &mut wallet).await;
+    assert!(!live(&next, &period));
+}
+
 /// The shop is stopped after any number of the steps of a move and restored from a backup of that
 /// moment, while the till moves too, both at once from then on. Each Billing Period is at the
 /// Dispatch, or whole in a file and noted.
@@ -478,6 +534,51 @@ async fn test_history_period_noted_stays_while_its_request_is_in_doubt() {
         idle(&w, &mut wallet).await;
         assert!(!live(w.alice.dispatch(), &period), "deleted {is_deleted}");
     }
+}
+
+/// Alice's Dispatch was lost, and her phone brought a write of the subscription's record to the new
+/// one that the wallet never held. Nothing proves when it was made, so the wallet pays the
+/// subscription's periods by hand alone. No note ends that: a period paid long ago stays, until a
+/// later write has a date.
+#[tokio::test]
+async fn test_history_loss_note_ends_no_doubt_about_its_request() {
+    let (w, mut shop, mut wallet) = day_0().await;
+    let mut phone = w.wallet("phone").await;
+    let (request, _) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
+    pays_period(&w, &mut shop, &mut wallet, &request, january()).await;
+    let period = period_key(&wallet, Side::Payer, &request, january());
+    let noting = record_of(&wallet, &request);
+    w.clock.set_ms(january().ends_at);
+    fill(&w, &mut shop, &mut wallet).await;
+    read(&mut phone).await;
+    let natural = natural_key::request_record(&request.payee, &request.request_hash);
+    let at = Side::Payer.record(&natural);
+    let held = phone.app().shared_record(&noting).await.unwrap().unwrap();
+    let value = held.content.value().unwrap();
+    writes_value(&mut phone, &at, value).await;
+
+    let next = declare_loss(&w);
+    follow_loss(&mut phone).await;
+    follow_loss(&mut wallet).await;
+    let held = wallet.app().shared_record(&noting).await.unwrap().unwrap();
+    assert!(!held.authenticated && !held.doubtful);
+    let listed = wallet.requests().await.unwrap().entries;
+    let others = listed.iter().filter(|one| !one.recurring);
+    let others: Vec<_> = others.map(|one| one.record).collect();
+    w.clock.advance_ms(3 * MOVES_AFTER_MS);
+    moves_all_it_can(&w, &mut wallet).await;
+    assert!(live_each(&next, &others).contains(&false));
+    let held = wallet.app().shared_record(&noting).await.unwrap().unwrap();
+    let kept = json(held.content.value().unwrap());
+    assert!(!held.authenticated && kept["paid_periods"].is_null());
+    assert!(live(&next, &period));
+
+    read(&mut phone).await;
+    writes_value(&mut phone, &at, value).await;
+    fill(&w, &mut shop, &mut wallet).await;
+    w.clock.advance_ms(3 * MOVES_AFTER_MS);
+    moves_all_it_can(&w, &mut wallet).await;
+    assert!(!live(&next, &period));
 }
 
 /// While the wallet's user hasn't confirmed what its subscription's record holds, seen divergent,

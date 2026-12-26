@@ -483,6 +483,24 @@ impl Paykit {
         Ok(self.app.record_condition(key).await? == gone)
     }
 
+    /// Whether the Dispatch the app uses now has a record at `key`, not deleted, by what the app
+    /// last read of it. A copy from before a provider loss doesn't say so until the new service
+    /// showed the record: it may never have got it.
+    pub(crate) async fn is_at_the_dispatch(&self, key: &[u8; 32]) -> Result<bool> {
+        Ok(match self.app.record_condition(key).await? {
+            Condition::RecordVersion { version, .. } => version != RecordVersion::NONE,
+            // Over a write last seen at a service lost since, the condition names its place there;
+            // over an upload, its place at the service that took it.
+            Condition::RecordCurrent {
+                revision, deleted, ..
+            } => {
+                let lost = self.app.own_identity().body().recovery_from;
+                !deleted && lost.is_none_or(|lost| revision.generation > lost)
+            }
+            _ => false,
+        })
+    }
+
     /// The activity record the app holds at `target`, bound to its key (Paykit wire 5.3);
     /// `None` when it holds none, or one that doesn't bind.
     pub(crate) async fn held_activity(

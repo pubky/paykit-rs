@@ -151,8 +151,8 @@ impl Paykit {
 
     /// Whether the settlement `id` is marked as credited to the occurrence of `kind` at `activity`
     /// in its bucket at the Dispatch, in the write this app holds and trusts. A mark the app only
-    /// remembers doesn't count: after a provider loss the service may lack it, and then no other
-    /// own app finds it.
+    /// remembers doesn't count, nor one in a copy of the bucket from before a provider loss: the
+    /// service may lack it, and then no other own app finds it.
     pub(crate) async fn marked_at_the_dispatch(
         &self,
         id: &[u8],
@@ -164,6 +164,9 @@ impl Paykit {
         let number = settlement_bucket(&tag);
         let target = crate::settlement_marks::target(number);
         let key = self.app.record_key(&target)?;
+        if !self.is_at_the_dispatch(&key).await? {
+            return Ok(false);
+        }
         let held = self.app.shared_record(&key).await?;
         let bucket = held
             .as_ref()

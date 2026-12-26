@@ -14,8 +14,9 @@ use super::{Judgement, Past, Unplaced};
 use crate::error::{PaykitError, Result};
 use crate::journal::{JournalEntry, Stage};
 use crate::loss::LossState;
-use crate::pay::Verdict;
+use crate::pay::{history_vouches, Verdict};
 use crate::paykit::Paykit;
+use crate::state::key;
 
 /// What judging the payer's records takes, read once for all of them.
 #[derive(Default)]
@@ -36,8 +37,8 @@ struct Attempts {
 /// An Allowance's ledger in the write this app holds.
 struct HeldLedger {
     ledger: Ledger,
-    /// Whether the executor of the Allowance wrote it and nothing about it is in doubt. What
-    /// another one lists is an attempt all the same.
+    /// Whether the executor of the Allowance wrote it, at the service the app follows now, and
+    /// nothing about it is in doubt. What another one lists is an attempt all the same.
     believed: bool,
     written_at_ms: Option<u64>,
 }
@@ -227,7 +228,9 @@ impl Paykit {
     /// none open or `unknown`, as a divergent one always does. For each other attempt that the
     /// claim, the journal or a ledger names, this app's payment method answers that the money
     /// didn't move: only the app that made an attempt can ask, so one of another own app keeps
-    /// the record here.
+    /// the record here. So does one that a restore may have lost from the journal, unless the
+    /// method's history survives a restore ([`history_vouches`]): what another method answers may
+    /// be from before it.
     async fn no_other_can_pay(&mut self, payment: &Past, attempts: &Attempts) -> Result<bool> {
         let record = &payment.record;
         let obligation = self.obligation_of(record)?;
@@ -252,9 +255,17 @@ impl Paykit {
         if others.values().any(|own| !own) {
             return Ok(false);
         }
+        let is_restored = self.local_holds(key::RESTORE_HOLD).await?;
         for attempt in others.into_keys() {
+            let entry = self.journal_entry_on(&attempt, &obligation).await?;
+            let is_lost = is_restored && entry.is_none();
+            let vouches = |app: &Self| history_vouches(&app.rail.declaration(), is_lost);
+            if !vouches(self) {
+                return Ok(false);
+            }
             let answer = Box::pin(self.own_verdict(attempt, &obligation)).await?;
-            if !matches!(answer, Ok((Verdict::NotMade, _))) {
+            // The method may declare something else by the time it answers.
+            if !matches!(answer, Ok((Verdict::NotMade, _))) || !vouches(self) {
                 return Ok(false);
             }
         }
@@ -274,10 +285,13 @@ impl Paykit {
 }
 
 /// Whether the claim is as `kept` shows it for as long as it is there: settled, with no attempt
-/// open, and shown by the service the app follows now.
+/// open, and shown by the service the app follows now. One that was brought there after a loss
+/// can still take attempts from another own app's copy.
 fn stays_settled(kept: &ClaimEvidence) -> bool {
     !kept.view_lost
         && !kept.gone
+        && !kept.view.rebuilt
+        && !kept.view.divergent
         && kept.view.status == ClaimStatus::Settled
         && !has_open_attempt(&kept.view)
 }
@@ -361,7 +375,6 @@ mod tests {
     use crate::hold::HeldAnswer;
     use crate::loss::LossBoundary;
     use crate::rail::{Behaviour, FakeRail};
-    use crate::state::key;
     use crate::testkit::{object, Party};
     use crate::PayOptions;
 
@@ -561,8 +574,16 @@ mod tests {
         let kept = wallet.app.claim_evidence(&obligation).await.unwrap();
         let mut kept = kept.unwrap();
         assert!(stays_settled(&kept));
-        kept.view_lost = true;
-        assert!(!stays_settled(&kept));
+        let doubts: [fn(&mut ClaimEvidence, bool); 3] = [
+            |kept, so| kept.view_lost = so,
+            |kept, so| kept.view.rebuilt = so,
+            |kept, so| kept.view.divergent = so,
+        ];
+        for doubt in doubts {
+            doubt(&mut kept, true);
+            assert!(!stays_settled(&kept));
+            doubt(&mut kept, false);
+        }
         for _ in 0..3 {
             a_month_passes(&w, [&mut wallet, &mut shop]).await;
         }

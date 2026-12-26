@@ -16,7 +16,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use paykit_lib::records::{ActivityRecord, ActivitySide, StoredMessage, UnknownMembers};
 use paykit_lib::Label;
-use pubky_dispatch_client::app::{FiledCopy, LocalWrite, ReceiveContext, StoreFailure};
+use pubky_dispatch_client::app::{
+    FiledCopy, LocalWrite, ReceiveContext, SharedRecord, StoreFailure,
+};
 use pubky_dispatch_core::enc::serde_text;
 use serde::{Deserialize, Serialize};
 
@@ -284,8 +286,8 @@ impl Paykit {
         })
     }
 
-    /// The record at `key` as a list shows it: `held`, the one the app holds, if that reads, with
-    /// what `filed` has of it, and its copy.
+    /// The record at the key of `held`, the one the app holds, as a list shows it: `record`, what
+    /// the app reads of it, with what `filed` has of it, and its copy.
     ///
     /// # Errors
     ///
@@ -293,11 +295,11 @@ impl Paykit {
     pub(crate) async fn list_shown(
         &self,
         filed: &mut FiledRecords,
-        key: &[u8; 32],
-        held: Option<ActivityRecord>,
+        held: &SharedRecord,
+        record: Option<ActivityRecord>,
     ) -> Result<Option<ActivityRecord>> {
-        let is_held = held.is_some();
-        let shown = filed.shown(key, held);
+        let (key, is_held) = (&held.key, record.is_some());
+        let shown = filed.shown(key, Some(held), record);
         match filed.side.filter(|_| filed.copied.remove(key).is_some()) {
             Some(side) => self.beside_copy(side, key, is_held, shown).await,
             None => Ok(shown),
