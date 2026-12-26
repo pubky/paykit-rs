@@ -9,7 +9,6 @@ use pubky_dispatch_client::{
     transport::{FirstSend, Request, Response, TimeoutClass, Transport},
 };
 use pubky_dispatch_core::records::{IdentityDoc, IDENTITY_PATH};
-use std::pin::pin;
 
 const FEED: &str = "GET feed";
 const OPS: &str = "POST ops";
@@ -175,24 +174,6 @@ async fn open(world: &World, limit: Duration) -> TestResult<Open> {
         app_id,
         root,
     })
-}
-
-/// Await `call` while the test's clock goes on, by which the scripted Dispatch holds a wait.
-#[track_caller]
-fn as_time_passes<'a, T: 'a>(
-    world: &'a World,
-    call: impl Future<Output = T> + 'a,
-) -> impl Future<Output = T> + 'a {
-    let call = soon(call);
-    async move {
-        let mut call = pin!(call);
-        loop {
-            tokio::select! {
-                ended = &mut call => return ended,
-                () = tokio::time::sleep(Duration::from_millis(20)) => world.advance_ms(1_000),
-            }
-        }
-    }
 }
 
 fn receive_beside(wallet: &Arc<NativeWallet>) -> Reading {

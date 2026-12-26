@@ -2,6 +2,7 @@
 //! (Dispatch spec 7; Paykit spec 8.1).
 
 use super::{
+    lookups::as_time_passes,
     method::Account,
     refusal::categorized,
     storage::DeviceStore,
@@ -442,7 +443,8 @@ async fn provider_loss_lists_step_includes_owed_denies(world: &World) -> TestRes
     fault.fail_on_body("/recovery/upload", "\"deny\"");
     let wallet = fault_host.load(app_id).await?;
     for _ in 0..8 {
-        let _ = Box::pin(wallet.receive_and_look_up()).await;
+        // After the upload that fails it asks for an answer first, with a wait for the feed.
+        let _ = as_time_passes(world, Box::pin(wallet.receive_and_look_up())).await;
     }
 
     // Confirm we are parked in `RecoveryStep::Lists` with `blocked` still owed and absent
