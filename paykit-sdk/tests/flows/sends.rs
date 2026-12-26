@@ -369,6 +369,22 @@ async fn test_sends_two_messages_to_a_contact_go_in_order_past_a_flush() {
     assert_eq!(received(&mut wallet).await, [first, second]);
 }
 
+/// Two requests in a row to one contact arrive in their order also when the copy of the deny list
+/// is old by the first step, which then reads the list before it goes on (Paykit spec 8.1).
+#[tokio::test]
+async fn test_sends_two_requests_go_in_order_past_an_old_deny_copy() {
+    let w = World::new();
+    let (mut shop, mut wallet) = apart(&w).await;
+    let to = wallet.identity();
+    let first = queue(&w, &mut shop, to, "1").await;
+    let second = queue(&w, &mut shop, to, "2").await;
+    w.clock.advance_ms(LISTS_REFRESH_MS);
+    let from = w.router.log().len();
+    shop.send_now().await.unwrap();
+    assert_eq!(asked(&w, from, "/allow"), 1);
+    assert_eq!(received(&mut wallet).await, [first, second]);
+}
+
 /// An app opened again knows no service time yet, so its first flush holds the queued messages
 /// until it read one. They go in the order they were queued all the same.
 #[tokio::test]
