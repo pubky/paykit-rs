@@ -42,7 +42,7 @@
 //! | `side/<msg_id>` | the side a cancellation is sent from, kept with the batch that queues it | |
 //! | `ex/<msg_id>` | why an acceptance this app sent may go while sends to its payee are held: a payment handed off, or the user's confirmation of that blocked subscription, bound to its payee and request; kept before or with the batch that queues it (`send_holds.rs`) | |
 //! | `qs/<msg_id>` | a held message this app queued (a rejection or payer's cancellation, a payment request, period details, a list request or a subscription acceptance): its kind, counterparty, request, signed hash, `created_at` and the activity record that holds it, written in the commit that queues it, so the receive step ends its outbox copy past 30 days, telling the host as its request record decides, with that decision; gone once neither the outbox nor a report of its end the host hasn't acknowledged names it (`send_holds.rs`); restored whole, since a restored outbox can hold the copy and a restored client an unacknowledged report of its end | |
-//! | `cg/<record key>` | a mark: a payer's proof or acceptance came for this request, which this app cancelled, so the cancellation goes again if the payer may not have it; written with the cursor move, gone at the end of that receive or the next (`requests.rs`, Paykit spec 8.1); restored | |
+//! | `cg/<record key>` | a request this app cancelled whose cancellation the payer may have lost (`CancellationAgain`): whether a proof or an acceptance of the payer's came since, written in the commit that places it or marks it counted while it waits, so that receive or the next looks whether it is to go again, and the last one sent again, kept while the payer may still get it (`requests.rs`, Paykit spec 8.1); restored | |
 //! | `cr/<request hash>` | a mark: this request of the identity's is cancelled, so no first delivery of it or of its period details goes, and the host is told of none; written in the commit that takes the cancelled record, whichever own app cancelled it and whatever waits then, and gone once no `qs/` entry names the request and no kept batch can still queue a message of it (`send_holds.rs`, Paykit spec 8.1); restored | |
 //! | `ar/<payee>/<app_id>` | a payee app's records that took part in its comparison, for its public endpoints | |
 //! | `ct` | the acceptance time of the last Paykit entry the receive step passed | |
@@ -1286,7 +1286,6 @@ impl Stored for bool {
             | StateKey::FlaggedBehind
             | StateKey::PeriodRecorded { .. }
             | StateKey::CancelledRequest(_)
-            | StateKey::CancellationAgain(_)
             | StateKey::ShortListed(..)
                 if *self =>
             {
@@ -1678,6 +1677,18 @@ impl Stored for crate::send_holds::QueuedStop {
     }
 }
 
+impl sealed::Sealed for crate::requests::CancellationAgain {}
+
+/// A cancellation sent again or to go again: kept only while it is one of them.
+impl Stored for crate::requests::CancellationAgain {
+    fn bind(&self, _: &str, family: &StateKey, _: &Binder<'_>) -> Result<()> {
+        match family {
+            StateKey::CancellationAgain(_) if self.owed || self.sent.is_some() => Ok(()),
+            _ => corrupt(),
+        }
+    }
+}
+
 impl sealed::Sealed for crate::send_holds::SendExemption {}
 
 /// Why an acceptance may go while sends are held: of the message its key names.
@@ -1806,6 +1817,9 @@ impl KeptMessage {
             return corrupt();
         }
         if self.missing_history && !matches!(family, StateKey::HeldList(_)) {
+            return corrupt();
+        }
+        if self.cancellation_counted && !matches!(family, StateKey::KeptReply { .. }) {
             return corrupt();
         }
         Ok(())
@@ -3329,7 +3343,8 @@ pub(crate) mod key {
     pub(crate) const QUEUED_STOPS: &str = "qs/";
     /// `cr/<request hash>`: the own requests a cancellation gives up.
     pub(crate) const CANCELLED_REQUESTS: &str = "cr/";
-    /// `cg/<record key>`: the own cancelled requests a payer still acts on.
+    /// `cg/<record key>`: the own cancellations sent again, or to go again
+    /// (`crate::requests::CancellationAgain`).
     pub(crate) const CANCELLATIONS_AGAIN: &str = "cg/";
     /// `ex/<msg_id>`: why an outgoing acceptance may go while sends are held.
     pub(crate) const SEND_EXEMPTIONS: &str = "ex/";
@@ -4164,7 +4179,7 @@ pub(crate) enum StateKey {
     QueuedStop(String),
     /// `cr/<request hash>`: a request of this identity's whose record holds a cancellation.
     CancelledRequest([u8; 32]),
-    /// `cg/<record key>`: a request this app cancelled that its payer still acts on.
+    /// `cg/<record key>`: a request whose cancellation this app sent again, or is to.
     CancellationAgain([u8; 32]),
     /// `ar/<payee>/<app>`: a payee app's records a reader has seen.
     SeenRecords {
@@ -5533,6 +5548,29 @@ mod tests {
                 assert!(runtime.is_err() && restore.is_err(), "{key}");
             }
         }
+    }
+
+    #[test]
+    fn test_state_cancellation_again_is_owed_or_names_the_last_one_sent() {
+        use crate::requests::CancellationAgain;
+        let (key, id) = (
+            key::cancellation_again(&[3; 32]),
+            "123e4567-e89b-42d3-a456-426614174000",
+        );
+        for (owed, sent, reads_as) in [
+            (true, None, true),
+            (true, Some(id), true),
+            (false, Some(id), true),
+            (false, None, false),
+        ] {
+            let row = serde_json::json!({ "owed": owed, "sent": sent });
+            assert_eq!(reads::<CancellationAgain>(&key, row.clone()), reads_as);
+            assert!(!reads::<CancellationAgain>(&key::side(id), row));
+        }
+        assert!(!reads::<CancellationAgain>(
+            &key,
+            serde_json::json!({ "owed": true })
+        ));
     }
 
     #[test]

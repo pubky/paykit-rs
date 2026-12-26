@@ -407,8 +407,11 @@ pub(crate) fn shows_duplicate_payment(
 
 /// Whether the proof `stored` names period details `record` doesn't hold: placed now, the
 /// record wouldn't bind (Paykit wire 5.3), so it waits for them as a reply before its record.
+/// Never beside a proof the record holds: a later one isn't stored there, so it needs none
+/// (Paykit spec 6, "One message per role").
 pub(crate) fn names_details_not_held(record: &ActivityRecord, stored: &StoredMessage) -> bool {
-    matches!(stored.body(), Body::PaymentProof(_))
+    record.proof.is_none()
+        && matches!(stored.body(), Body::PaymentProof(_))
         && stored
             .message()
             .refs
