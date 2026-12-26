@@ -26,7 +26,7 @@ use paykit_lib::{Kind, ListVersion, PaymentEndpointIdentifier, PaymentEndpointPa
 use pubky_dispatch_client::app::{
     Collection, Delivery, DeliveryView, KeptBatchStatus, KeptReason, LocalWrite, OpBatch,
     OutgoingMessage, ReceiveReport, RecordContent, RecordRead, RecordTarget, SharedRecord,
-    StoreFailure, UserConfirmed,
+    StoreFailure, UserConfirmed, WaitingCalls,
 };
 use pubky_dispatch_core::ident::Policy;
 use pubky_dispatch_core::ops::Condition;
@@ -78,6 +78,21 @@ struct DueRenewal {
     expires: u64,
     generation: u64,
     recipient: [u8; 32],
+}
+
+/// What a look at a counterparty's list came to ([`Paykit::publish_recipient`]).
+enum Visit {
+    /// Nothing to do now, told from the store.
+    Nothing,
+    /// The list is unchanged and due for renewal, which a renewal does.
+    RenewalDue(DueRenewal),
+    /// It asked the own Dispatch.
+    Asked,
+}
+
+/// Whether a call waits in `calls` that a receive lets go first.
+fn call_waits(calls: Option<&WaitingCalls>) -> bool {
+    calls.is_some_and(WaitingCalls::any)
 }
 
 pub(crate) fn collection() -> Collection {
@@ -303,16 +318,9 @@ impl ListRecipient {
     /// A version for this choice is reserved: the withdrawal it may have been is owed no more,
     /// and nor is what a restore owes. Not before: the app can stop in between, and must still
     /// know then that it was restored. Whether anything changed.
-    fn settle_reserved(&mut self, now: Option<u64>) -> bool {
+    fn settle_reserved(&mut self) -> bool {
         let withdrew = std::mem::take(&mut self.withdraw);
-        let Some(now) = now.filter(|_| self.await_repeat_time) else {
-            return withdrew;
-        };
-        // A repeat after the backup advances no permanent counter. A time read since supplies
-        // the upper bound on the missing hour independently of fresh issues.
-        self.answers.bound_repeat(now);
-        self.await_repeat_time = false;
-        true
+        std::mem::take(&mut self.await_repeat_time) || withdrew
     }
 
     fn restored(recipient: [u8; 32]) -> Result<Self> {
@@ -1091,8 +1099,8 @@ impl Paykit {
     }
 
     /// Stop sharing with this counterparty. A fresh, empty list supersedes what it may hold.
-    /// Lists still queued are taken back, and when none has ever left the app nothing is sent
-    /// (Paykit spec 8.4, "Withdrawing a list").
+    /// Lists still queued are taken back, and nothing is sent when the app can tell that none has
+    /// ever left it (Paykit spec 8.4, "Withdrawing a list").
     /// If the client confirms first non-delivery, later receives can reserve a replacement
     /// after an hour, then hourly for the first day and daily while an earlier offer may be paid.
     /// Choosing the counterparty again ends this withdrawal.
@@ -1250,12 +1258,19 @@ impl Paykit {
     /// A receive's pass over the lists: bring each counterparty whose list is due
     /// ([`due::ListDue`]) what it is owed, then renew those due for it. A list with nothing
     /// due costs no store call of its own.
+    ///
+    /// A call that waits in `calls` goes before the next counterparty, once a visit asked the
+    /// own Dispatch and one renewal due among those visited was tried: the others stay due, as
+    /// the store shows them, and the next pass goes on after the last one visited. So lists that
+    /// can't be brought now keep no renewal from its turn, however many calls keep coming.
+    /// Returns whether it left some so.
     pub(crate) async fn tend_private_lists(
         &mut self,
         report: Option<&ReceiveReport>,
-    ) -> Result<()> {
+        calls: Option<&WaitingCalls>,
+    ) -> Result<bool> {
         if !self.holds(SCOPE) {
-            return Ok(());
+            return Ok(false);
         }
         if self
             .local_get::<bool>(key::LIST_DISCOVERY)
@@ -1282,17 +1297,32 @@ impl Paykit {
                 self.local_delete(key::LIST_DISCOVERY).await?;
             }
         }
-        let mut due = Vec::new();
-        for recipient in self.due_lists().await? {
+        let mut due = self.due_lists().await?;
+        due.sort_unstable_by_key(|due| {
+            let visited = Some(due.recipient) <= self.last_list_visited;
+            (visited, due.recipient)
+        });
+        let mut renewals = Vec::new();
+        let mut asked = false;
+        let mut left = false;
+        for recipient in due {
+            left = asked && call_waits(calls);
+            if left {
+                break;
+            }
+            self.last_list_visited = Some(recipient.recipient);
             match Box::pin(self.publish_recipient(recipient, report, PublishedBy::Pass)).await {
-                Ok(Some(renewal)) => due.push(renewal),
+                Ok(Visit::Nothing) => {}
+                Ok(Visit::RenewalDue(renewal)) => renewals.push(renewal),
                 Err(error) if crate::hold::local_failure(&error) => return Err(error),
-                Ok(None) | Err(_) => {}
+                // One that failed may have asked too.
+                Ok(Visit::Asked) | Err(_) => asked = true,
             }
         }
-        self.renew_lists(due, report).await?;
+        left |= self.renew_lists(renewals, report, calls).await?;
         self.prune_list_offers().await?;
-        self.prune_list_notices().await
+        self.prune_list_notices().await?;
+        Ok(left)
     }
 
     /// Renew the lists `due` names, each with its expiry and generation, the earliest first
@@ -1302,13 +1332,17 @@ impl Paykit {
     /// counterparty that sends are held for takes no place: its renewal is owed until they
     /// aren't (Paykit spec 8.4, "Blocked counterparties"). Neither does one that another copy
     /// of the app sent a list or withdrawal in a later generation.
+    ///
+    /// A call that waits in `calls` goes before the next renewal, once one was tried. Returns
+    /// whether it left some so.
     async fn renew_lists(
         &mut self,
         mut due: Vec<DueRenewal>,
         report: Option<&ReceiveReport>,
-    ) -> Result<()> {
+        calls: Option<&WaitingCalls>,
+    ) -> Result<bool> {
         if due.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let newest = self.newest_list_generations().await?;
         due.retain(|due| {
@@ -1326,6 +1360,9 @@ impl Paykit {
         for DueRenewal { recipient: to, .. } in due {
             if tried == RENEWALS_PER_RECEIVE {
                 break;
+            }
+            if tried > 0 && call_waits(calls) {
+                return Ok(true);
             }
             if let Err(error) = self.require_sends_allowed(&to).await {
                 if crate::hold::local_failure(&error) {
@@ -1351,7 +1388,7 @@ impl Paykit {
                 }
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     /// The latest generation in which this app or another copy of it published each
@@ -1397,7 +1434,7 @@ impl Paykit {
         mut recipient: ListRecipient,
         report: Option<&ReceiveReport>,
         by: PublishedBy,
-    ) -> Result<Option<DueRenewal>> {
+    ) -> Result<Visit> {
         let renew = by == PublishedBy::Renewal;
         let revision = recipient.revision();
         let at = key::list_reservation(&recipient.recipient);
@@ -1422,7 +1459,7 @@ impl Paykit {
                 && by == PublishedBy::Host
                 && !self.try_open_list(&prior.id).await?
             {
-                return Ok(None);
+                return Ok(Visit::Asked);
             }
             let accepted = self.observe_list_acceptance(&mut recipient, prior).await?;
             if same_list && prior.confirmed && accepted.is_none() {
@@ -1438,7 +1475,7 @@ impl Paykit {
                         self.local_put(&at, held).await?;
                     }
                 }
-                if recipient.settle_reserved(self.service_time()) {
+                if recipient.settle_reserved() {
                     self.local_put(&key::list_recipient(&recipient.recipient), &recipient)
                         .await?;
                 }
@@ -1448,12 +1485,12 @@ impl Paykit {
                             .service_time()
                             .is_some_and(|now| prior.withdrawal_due(now))
                     {
-                        return Ok(None);
+                        return Ok(Visit::Nothing);
                     }
                     reason = IssueFor::RetryWithdrawal;
                 } else {
                     let Some(now) = self.service_time() else {
-                        return Ok(None);
+                        return Ok(Visit::Nothing);
                     };
                     // No request gets a newer version of a set with a single-use endpoint, so
                     // only one that the signed version answers is looked at (Paykit spec 8.4,
@@ -1470,14 +1507,9 @@ impl Paykit {
                     let unanswered = accepted.is_none() && (!requests || !given_up);
                     // A set with a single-use endpoint isn't renewed, and takes no place
                     // among a receive's renewals: the host sets its next one.
-                    let renewal = (newer
+                    let renewal_due = newer
                         && prior.renewal_due(accepted, now)
-                        && !self.renewal_ruled_out(prior).await?)
-                        .then_some(DueRenewal {
-                            expires: prior.expires,
-                            generation: prior.generation,
-                            recipient: prior.recipient,
-                        });
+                        && !self.renewal_ruled_out(prior).await?;
                     let reply = if unanswered {
                         answers::Reply::Wait
                     } else {
@@ -1487,16 +1519,19 @@ impl Paykit {
                         answers::Reply::Newer => reason = IssueFor::Answer,
                         // The renewed list answers a request that the list held would answer
                         // sent again, so a renewal due goes first.
-                        _ if renewal.is_some() => {
+                        _ if renewal_due => {
                             if !renew {
-                                return Ok(renewal);
+                                return Ok(Visit::RenewalDue(DueRenewal {
+                                    expires: prior.expires,
+                                    generation: prior.generation,
+                                    recipient: prior.recipient,
+                                }));
                             }
                             reason = IssueFor::Renewal;
                         }
-                        answers::Reply::Wait => return Ok(None),
+                        answers::Reply::Wait => return Ok(Visit::Nothing),
                         answers::Reply::Repeat => {
-                            self.repeat_list(&mut recipient, prior, report).await?;
-                            return Ok(None);
+                            return self.repeat_list(&mut recipient, prior, report).await;
                         }
                     }
                 }
@@ -1509,14 +1544,14 @@ impl Paykit {
                 IssueFor::RetryWithdrawal | IssueFor::Confirmed | IssueFor::Unsent(_)
             )
         {
-            return Ok(None);
+            return Ok(Visit::Nothing);
         }
         // A single-use endpoint is offered in one signed version. The counterparty may have
         // paid it, so nothing but another set from the host signs a newer version: no list
         // request, renewal or confirmation (Paykit spec 8.4, "Reusable and single-use
         // endpoints").
         if same_list && revision.is_some() && recipient.single_use() {
-            return Ok(None);
+            return Ok(Visit::Nothing);
         }
         // The endpoints and the addressee come from this one record (Paykit spec 8.4).
         let endpoints = match revision {
@@ -1527,7 +1562,7 @@ impl Paykit {
             // After a restore the empty version always goes, and what the backup carried is
             // decided with the other messages it did (Paykit spec 7.2).
             if recipient.withdraw && !recipient.await_repeat_time {
-                self.take_back_lists(issue).await?;
+                self.take_back_lists(issue, None).await?;
             }
             if issue.delivery == FirstDelivery::Open
                 && recipient.answers.first(issue).is_none()
@@ -1538,12 +1573,12 @@ impl Paykit {
                 }
                 // The client gave it up meanwhile: another version waits for the user.
                 if reason == IssueFor::Renewal && issue.delivery == FirstDelivery::Unknown {
-                    return Ok(None);
+                    return Ok(Visit::Nothing);
                 }
             }
         }
         let Some(issue) = Box::pin(self.reserve_private_list(
-            &recipient,
+            &mut recipient,
             &endpoints,
             reason,
             prior.as_ref(),
@@ -1563,28 +1598,32 @@ impl Paykit {
             if recipient.withdraw {
                 self.local_delete(&key::list_recipient(&recipient.recipient))
                     .await?;
-                return Ok(None);
+                return Ok(Visit::Asked);
             }
             // Another copy of the app reserved a newer version since.
             if reason == IssueFor::Answer {
                 self.leave_requests(&mut recipient).await?;
-                return Ok(None);
+                return Ok(Visit::Asked);
             }
             if let Some(prior) = prior.filter(|_| reason == IssueFor::RetryWithdrawal) {
                 self.retire_obsolete_withdrawal(&prior).await?;
             }
             return Err(counter_unavailable().into());
         };
-        if recipient.settle_reserved(self.service_time()) {
+        if recipient.settle_reserved() {
             self.local_put(&key::list_recipient(&recipient.recipient), &recipient)
                 .await?;
         }
-        // The list is recorded and queued: a try that failed is no failure of the host's call.
-        // The next flush makes it, and the next look at the list sees its acceptance.
+        // The list is recorded and queued: what fails from here on is no failure of the host's
+        // call. A replaced version that stays queued is never sent, the next flush makes the
+        // try, and the next look at the list sees its acceptance.
+        if let Some(prior) = prior.as_ref() {
+            let _ = self.take_back_replaced(prior, &issue).await;
+        }
         if by == PublishedBy::Host {
             let _ = self.try_new_list(&mut recipient, &issue).await;
         }
-        Ok(None)
+        Ok(Visit::Asked)
     }
 
     /// Try now to deliver `msg_id`, an earlier list or withdrawal whose delivery isn't known
@@ -1767,7 +1806,7 @@ impl Paykit {
     /// an original this app never queued ([`Paykit::resolve_publications`]).
     async fn reserve_private_list(
         &mut self,
-        choice: &ListRecipient,
+        choice: &mut ListRecipient,
         endpoints: &BTreeMap<PaymentEndpointIdentifier, ListEndpoint>,
         reason: IssueFor,
         previous: Option<&ListReservation>,
@@ -1820,6 +1859,14 @@ impl Paykit {
         };
         if revision.is_none() && predecessors == Payable::NeverSent && !choice.await_repeat_time {
             return Ok(None);
+        }
+        if choice.await_repeat_time {
+            // A repeat after the backup advances no permanent counter. This covering read
+            // supplies the upper bound on the missing hour independently of fresh issues. It is
+            // kept before the version is recorded: the app can stop then and start hours later.
+            choice.answers.bound_repeat(now);
+            self.local_put(&key::list_recipient(&recipient), choice)
+                .await?;
         }
         let version = ListVersion::new(generation, counter + 1)?;
         let list = PrivatePaymentList {
@@ -1984,7 +2031,6 @@ mod tests {
 
     fn record(publication: &ListPublicationRecord, writer: [u8; 16]) -> SharedRecord {
         SharedRecord {
-            may_be_deleted: false,
             deleted: false,
             key: [4; 32],
             collection: COLLECTION.into(),
@@ -2003,6 +2049,7 @@ mod tests {
             doubtful: false,
             flagged: false,
             not_taken: false,
+            may_be_deleted: false,
             different_write_at_held_version: false,
             divergent: false,
         }

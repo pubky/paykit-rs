@@ -359,10 +359,10 @@ pub struct MethodProof {
 /// The host's payment method. Paykit calls it from its own threads, never the main thread,
 /// and a callback never calls the wallet it serves. `pay` runs as a task of its own: Paykit
 /// waits for it at most 30 seconds, then records the payment as possibly sent, and records
-/// `pay`'s answer by itself when it comes. A lookup is waited for at most 10 seconds, and an
-/// answer that comes later is thrown away. Paykit never cancels a call: it goes on after Paykit
-/// stopped waiting, and after the wallet closed. Answer only when its request is really over,
-/// and give every request some limit of its own. A
+/// `pay`'s answer by itself when it comes. Other wallet calls go on while `pay` runs. A lookup
+/// is waited for at most 10 seconds, and an answer that comes later is thrown away. Paykit never
+/// cancels a call: it goes on after Paykit stopped waiting, and after the wallet closed. Answer
+/// only when its request is really over, and give every request some limit of its own. A
 /// timeout or unknown submission returns `Unknown`. `NotSubmitted` means no submission took
 /// place or can follow. The synchronous calls answer at local speed, with no network. The
 /// method's declaration and the endpoints it pays are given to `WalletHost`, not asked here.
@@ -673,19 +673,24 @@ impl Rail for HostRail {
             let method = self.method.clone();
             let pay = async move { method.pay(payment).await };
             let app = crate::wallet::current_app();
+            // A call that pays makes a new attempt or funds one that waits; only a resume
+            // repeats a handoff.
+            let first = crate::wallet::in_payment();
             match self
                 .flights
-                .handoff(attempt, app, p.payer, pay, self.pay_limit)
+                .handoff(attempt, app, p.payer, pay, self.pay_limit, first)
                 .await
             {
-                Waited::Answered(answer) => answer?.into_rail(),
-                // The SDK keeps the attempt open: nothing yet, possibly sent (Paykit spec 7.2).
-                Waited::StillRunning => Err(RailError::Unavailable(
-                    "payment method still paying; its answer is recorded when it comes".into(),
-                )),
+                Waited::Answered(answer) => return answer?.into_rail(),
                 // The same attempt's call is in flight at the host: pending, not a second payment.
-                Waited::AlreadyRunning => Ok(RailOutcome::Pending),
+                Waited::AlreadyRunning => return Ok(RailOutcome::Pending),
+                Waited::Called(paying) => crate::wallet::left_paying(paying),
+                Waited::StillRunning => {}
             }
+            // The SDK keeps the attempt open: nothing yet, possibly sent (Paykit spec 7.2).
+            Err(RailError::Unavailable(
+                "payment method still paying; its answer is recorded when it comes".into(),
+            ))
         })
     }
 
@@ -707,8 +712,7 @@ impl Rail for HostRail {
             // The host's lookup answers, never the late answer of its own `pay`: that one is
             // the method's answer to the handoff, given only by `handoff_answer`, and is no
             // word of its history (Paykit spec 7.2).
-            let running = self.flights.running(&attempt);
-            let paid = self.flights.kept_paid(&attempt);
+            let before = self.flights.standing(&attempt);
             let method = self.method.clone();
             let asked = attempt.clone();
             let lookup = async move { method.payment(asked).await };
@@ -720,12 +724,11 @@ impl Rail for HostRail {
             // the SDK keeps from it that the history listed the attempt, which is then never
             // handed off again (Paykit spec 7.2). The wallet that paid can record the answer,
             // or leave, before the read is in, and nothing is kept then: a `Paid` kept as the
-            // read began counts too, and so does a call that ended since.
-            if matches!(listed, None | Some(MethodOutcome::Failed))
-                && (paid
-                    || self.flights.kept_paid(&attempt)
-                    || (running && !self.flights.running(&attempt)))
-            {
+            // read began counts too, and so does a call that ended since, whatever it answered:
+            // a refusal kept meanwhile is newer than the read as well.
+            let after = self.flights.standing(&attempt);
+            let answered = before.paid || after.paid || (before.running && !after.running);
+            if answered && matches!(listed, None | Some(MethodOutcome::Failed)) {
                 return Err(RailError::Unavailable(
                     "the host's pay answered while its history was read".into(),
                 ));
@@ -734,7 +737,7 @@ impl Rail for HostRail {
                 // A call that hasn't returned may have been frozen with the app before the host
                 // saved the attempt, and may still submit it: an empty lookup is no word that
                 // the payment was never made.
-                if running || self.flights.running(&attempt) {
+                if after.running {
                     return Err(RailError::Unavailable(
                         "the host's pay for this attempt hasn't returned, and its lookup \
                          doesn't know the attempt"
@@ -754,19 +757,28 @@ impl Rail for HostRail {
     /// and another own wallet in this process checking the attempt before a new payment of
     /// its obligation, which a late `Paid` stops (Paykit spec 7.1, No new attempt once paid).
     /// Reading it never removes it: only the maker's settle lets it go, once the maker's
-    /// journal records the attempt (`wallet::settle`, `Flights::recorded`), or, for a kept
-    /// `Failed`, a new handoff of the attempt by the maker, whose own answer replaces it; a new
+    /// journal records the attempt (`wallet::settle`, `Flights::recorded`), or, for any but a
+    /// kept `Paid`, a new handoff of the attempt by the maker, whose own answer replaces it; a new
     /// handoff by the maker is answered with a kept `Paid` instead of a second `pay`. One kept
     /// for another maker, or one whose `pay` runs again, is not given here. While the host's
     /// `pay` runs, its own answer is `Pending`.
-    fn handoff_answer(&self, id: AttemptId, maker: [u8; 16]) -> Option<RailOutcome> {
+    fn handoff_answer(
+        &self,
+        id: AttemptId,
+        maker: [u8; 16],
+    ) -> Option<Result<RailOutcome, RailError>> {
         let attempt = id.to_text();
         // The host's `pay` still running is the handoff's own answer: pending, which its late
         // answer ends.
         if self.flights.in_flight(&attempt) {
-            return Some(RailOutcome::Pending);
+            return Some(Ok(RailOutcome::Pending));
         }
-        self.flights.own_late(&attempt, &maker)?.into_rail().ok()
+        let answer = self.flights.own_late(&attempt, &maker)?;
+        Some(
+            answer
+                .map_err(Into::into)
+                .and_then(MethodOutcome::into_rail),
+        )
     }
 
     /// The host's `pay` for this attempt still running is the handoff being made: its history

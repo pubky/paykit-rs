@@ -46,6 +46,8 @@ impl Paykit {
             )
             .await??;
         self.end_look_up()?;
+        self.own_certificate_current()?;
+        self.own_certificate_lasts(self.now())?;
         entry.offline = Some(OfflineRecording::AwaitingRecording);
         entry.keep_carrier(&carrier);
         self.save(&entry).await?;
@@ -78,6 +80,19 @@ impl Paykit {
             Err(_) => Ok(PayOutcome::Uncertain { attempt_id }),
         };
         self.told_after_the_call(&entry, told).await
+    }
+
+    /// The own certificate hasn't expired by the latest service time known without a read, as
+    /// at every handoff (Paykit spec 7.2 step 1, "Handoff window"): the payee takes no proof
+    /// signed under an expired one, and the Dispatch records no payment under it (Dispatch
+    /// spec 3.2).
+    fn own_certificate_lasts(&self, now: u64) -> std::result::Result<(), Refusal> {
+        if self.cert_expires_at_handoff(now, None) {
+            return Err(Refusal::HeldForUser(
+                crate::HeldForUserReason::AttemptCheck(CERT_EXPIRES_BEFORE_HANDOFF),
+            ));
+        }
+        Ok(())
     }
 
     async fn offline_handoff_check(
@@ -143,8 +158,8 @@ impl Paykit {
             )
             .into());
         }
-        self.own_identity_lists_app(now)
-            .map_err(Refusal::NotCurrent)?;
+        self.own_certificate_current()?;
+        self.own_certificate_lasts(now)?;
         self.destination_valid(
             &entry.payee,
             &entry.destination,
@@ -193,6 +208,7 @@ impl Paykit {
             Verdict::Paid(paid) => RailOutcome::Paid(paid),
             Verdict::Running => RailOutcome::Pending,
             Verdict::NotMade => RailOutcome::Failed,
+            Verdict::Refused(why) => return self.report_refused(entry, &why).await,
             Verdict::Doubt | Verdict::NoWord => return Ok(PayOutcome::Uncertain { attempt_id }),
         };
         self.take_outcome(entry, outcome, None).await

@@ -17,6 +17,7 @@ use crate::notices::{GivenUpOrigin, KeptNotice, StopSubject};
 use crate::protocol::BACKUP_NAME;
 use crate::records::KeptMessage;
 use crate::requests::{expiry_deadline, payment_ended, request_of, Fresh};
+use crate::send_holds::QueuedStop;
 use crate::state::key;
 use crate::{Paykit, Result};
 
@@ -262,7 +263,6 @@ impl Paykit {
     /// measure, such as an upload over its record marks, so `more` covers that one.
     pub(crate) fn held_decisions_open(&self, report: &ReceiveReport, listing: &Listing) -> bool {
         !report.stopped
-            && self.certificate_refused().is_none()
             && self.app.recovery_required().is_none()
             && self.app.alarm().is_none()
             && !report.more
@@ -310,6 +310,14 @@ impl Paykit {
             .iter()
             .filter(|q| q.restore_held && paykit_kind(&q.kind))
         {
+            // An ask to a newly added contact never goes after a restore, and is no message
+            // the host is told of (Paykit spec 9).
+            let at = key::queued_stop(&q.msg_id);
+            let stop = self.local_get::<QueuedStop>(&at).await?;
+            if stop.is_some_and(|stop| stop.is_contact_ask()) {
+                self.withdraw_contact_ask(&q.msg_id).await?;
+                continue;
+            }
             // A held acceptance only ever ends withdrawn or given up, never released: its
             // payment is marked first, here, before every pass and flush that can end it,
             // so it is never replaced (`Paykit::acceptance_withdrawn_at_restore`).

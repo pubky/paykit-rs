@@ -100,6 +100,30 @@ pub const MAX_OWN_PUBLIC_ENDPOINTS: usize = crate::app_records::MAX_PUBLIC_ENDPO
 /// feed ([`Paykit::read_before_record_edit`]).
 const READS_BEFORE_RECORD_EDIT: usize = 4;
 
+/// Whether the client's read `report` took the feed to its end, as far as the client's public
+/// report and its listing mark show: it neither stopped nor left more for the next read, it read
+/// at least one feed page, and no listing of the collections is still owed (Dispatch spec 8.2,
+/// 8.3). A listing that waits for a scope key keeps the read from reading the feed, or ends its
+/// page walk at the item that owes it. When one protocol's listing waits while the others can go
+/// on, the read walks the feed on for them, Paykit included, yet reports the same
+/// `AppEvent::ListingWaitsForKey` and leaves the listing owed: the client's report names neither
+/// the protocol that waits nor where the walk ended, so no such read counts. While another
+/// protocol of the app waits for a key, the first edit of the record and every automatic payment
+/// wait for it too.
+///
+/// It can't see the client's own proof that a read reached the feed's head under a clean held
+/// cursor (Dispatch spec 8.3), which the client doesn't make public. So a read whose held cursor
+/// is unknown or ahead, or one in which a protocol stays held at an earlier call it failed while
+/// the read goes on for the others, counts as read to its end.
+pub(crate) fn read_to_feed_end(report: &ReceiveReport, listing_owed: bool) -> bool {
+    let waits_for_key = |event: &AppEvent| matches!(event, AppEvent::ListingWaitsForKey);
+    !listing_owed
+        && !report.stopped
+        && !report.more
+        && report.held_cursor.is_some()
+        && !report.events.iter().any(waits_for_key)
+}
+
 impl Paykit {
     /// The public endpoints the app's record holds now, by Payment Endpoint Identifier: the
     /// latest record the app signed, which the Dispatch may not have accepted yet.
@@ -277,8 +301,8 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// A read's error; a stopped read's own cause, as the edit meets it without the read: a
-    /// certificate Paykit refuses, then the client's refusal of an app stopped, left or gone;
+    /// A read's error; a stopped read's own cause, as the edit meets it without the read: the
+    /// client's refusal of an app stopped, left or gone;
     /// the record's wait ([`Paykit::record_wait`]) for any other stop, or when the reads don't
     /// reach the end of the feed; [`Refusal::HeldForUser`] when a read left the record held
     /// unknown.
@@ -317,39 +341,6 @@ impl Paykit {
             return Err(self.record_wait());
         }
         Ok(())
-    }
-
-    /// Whether the client's read `report` took the feed to its end, as far as the client's
-    /// public report and its listing mark show: it neither stopped nor left more for the next
-    /// read, it read at least one feed page, and no listing of the collections is still owed
-    /// (Dispatch spec 8.2, 8.3). A listing that waits for a scope key keeps the read from
-    /// reading the feed, or ends its page walk at the item that owes it. When one protocol's
-    /// listing waits while the others can go on, the read walks the feed on for them, Paykit
-    /// included, yet reports the same `AppEvent::ListingWaitsForKey` and leaves the listing
-    /// owed: the client's report names neither the protocol that waits nor where the walk
-    /// ended, so no such read counts. While another protocol of the app waits for a key, the
-    /// first edit of the record waits for it too.
-    ///
-    /// It can't see the client's own proof that a read reached the feed's head under a clean
-    /// held cursor (Dispatch spec 8.3), which the client doesn't make public. So a read whose
-    /// held cursor is unknown or ahead, or one in which a protocol stays held at an earlier
-    /// call it failed while the read goes on for the others, counts as read to its end.
-    ///
-    /// # Errors
-    ///
-    /// A store failure.
-    pub(crate) async fn read_to_feed_end(&self, report: &ReceiveReport) -> Result<bool> {
-        if report.stopped
-            || report.more
-            || report.held_cursor.is_none()
-            || report
-                .events
-                .iter()
-                .any(|event| matches!(event, AppEvent::ListingWaitsForKey))
-        {
-            return Ok(false);
-        }
-        Ok(!self.app.listing_owed().await?)
     }
 
     async fn desired_record(&mut self) -> Result<ProtocolRecord> {
@@ -407,7 +398,7 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// [`Refusal::CertificateRefused`]; [`Refusal::IdentityUnavailable`] while a restore's
+    /// [`Refusal::IdentityUnavailable`] while a restore's
     /// first read cannot confirm the own identity; the client's refusal, store failure,
     /// alarm, first-read or delivery error; the record's wait, as
     /// [`Paykit::set_public_endpoints`] says; [`Refusal::NotNow`] after an unknown store
@@ -830,7 +821,7 @@ impl Paykit {
             .filter_map(|duty| duty.event.id())
             .collect();
         for id in ids {
-            on_heap(|| self.ack_taken(id)).await?;
+            on_heap(|| self.ack_taken(id, &[])).await?;
         }
         Ok(())
     }

@@ -210,10 +210,18 @@ impl Requested {
 }
 
 pub(super) async fn requested(w: &World, apps: [&mut Paykit; 2]) -> Requested {
-    let mut shop = w.shop().await;
+    requested_by(w, &mut w.shop().await, apps).await
+}
+
+/// [`requested`], from `shop`.
+pub(super) async fn requested_by(
+    w: &World,
+    shop: &mut Paykit,
+    apps: [&mut Paykit; 2],
+) -> Requested {
     let deadline = w.clock.now_ms() + 90 * 24 * crate::common::HOUR_MS;
     let request = request_from(
-        &mut shop,
+        shop,
         w.alice_id(),
         draft("1", w.clock.now_ms()).with_proposal_expires_at_ms(deadline),
     )

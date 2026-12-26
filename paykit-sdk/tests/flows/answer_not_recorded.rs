@@ -437,6 +437,8 @@ async fn test_rejection_refused_over_an_automatic_acceptance_holds_every_period(
         for reload in [false, true] {
             if reload {
                 s = s.reload().await;
+                // An automatic payment waits for a read of this load (Paykit spec 8.1).
+                s.receive().await;
             }
             let paid = s.wallet.pay_period_under_allowance(&s.request, &period);
             let error = Box::pin(paid).await.outcome.unwrap_err();

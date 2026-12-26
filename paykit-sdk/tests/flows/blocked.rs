@@ -372,6 +372,105 @@ async fn test_blocked_own_block_mark_goes_once_the_list_shows_it() {
         .is_empty());
 }
 
+/// How many of its own blocks and unblocks `app` still counts beside the list (`bk/`).
+async fn own_marks(app: &Paykit) -> usize {
+    app.app()
+        .protocol_scan("paykit", b"bk/")
+        .await
+        .unwrap()
+        .len()
+}
+
+/// Whether the deny list at the Dispatch, as `app`'s client reads it, holds `pubky`.
+async fn denied_at_dispatch(app: &mut Paykit, pubky: &[u8; 32]) -> bool {
+    app.app_mut()
+        .allow_list()
+        .await
+        .unwrap()
+        .deny
+        .contains(pubky)
+}
+
+/// Alice's phone, which blocks and unblocks as her wallet does.
+async fn blocking_phone(w: &World) -> Paykit {
+    let scopes = AppScopes::new().pay().manage_contacts().build().unwrap();
+    w.join(&w.alice, "phone", scopes).await
+}
+
+#[tokio::test]
+async fn test_blocked_own_block_another_own_app_lifted_is_not_written_again() {
+    // The Dispatch applies the wallet's block and its answer is lost. Alice unblocks bob on
+    // her phone before the wallet learns that. Once the client reports the block applied, a
+    // list without bob shows the later unblock, and the wallet takes it (Paykit spec 8.1).
+    let w = World::new();
+    let bob = w.bob_id();
+    let (mut wallet, _, _) = received(&w, PaykitConfig::default()).await;
+    let mut phone = blocking_phone(&w).await;
+    w.alice.dispatch().fail_next(Fault::LoseAnswer {
+        path: "/ops".into(),
+    });
+    wallet.block(&bob).await.unwrap();
+    assert!(denied_at_dispatch(&mut phone, &bob).await);
+    phone.unblock(&bob).await.unwrap();
+    assert!(!denied_at_dispatch(&mut phone, &bob).await);
+    // While the wallet can't tell whether its block was applied, it counts.
+    assert!(wallet.allow_list().await.unwrap().deny.contains(&bob));
+    assert_eq!(own_marks(&wallet).await, 1);
+    for _ in 0..2 {
+        wallet.receive(None).await.unwrap();
+        w.clock.advance_ms(paykit_sdk::LISTS_REFRESH_MS);
+    }
+    assert_eq!(own_marks(&wallet).await, 0);
+    assert!(!wallet.allow_list().await.unwrap().deny.contains(&bob));
+    // Nor does it come back past the client's own record of the batch.
+    w.clock
+        .advance_ms(31 * pubky_dispatch_core::records::DAY_MS);
+    wallet.receive(None).await.unwrap();
+    assert!(!denied_at_dispatch(&mut phone, &bob).await);
+}
+
+#[tokio::test]
+async fn test_blocked_own_block_not_applied_yet_counts_and_is_sent_again() {
+    // The wallet's block never reached the Dispatch: a list without bob says nothing about
+    // it. It counts, goes again, and its mark goes once the list shows it.
+    let w = World::new();
+    let bob = w.bob_id();
+    let (mut wallet, _, _) = received(&w, PaykitConfig::default()).await;
+    let mut phone = blocking_phone(&w).await;
+    keep_ops(&w, 1);
+    wallet.block(&bob).await.unwrap();
+    assert!(!denied_at_dispatch(&mut phone, &bob).await);
+    assert!(wallet.allow_list().await.unwrap().deny.contains(&bob));
+    w.clock.advance_ms(paykit_sdk::LISTS_REFRESH_MS);
+    wallet.receive(None).await.unwrap();
+    assert!(denied_at_dispatch(&mut phone, &bob).await);
+    assert!(wallet.allow_list().await.unwrap().deny.contains(&bob));
+    assert_eq!(own_marks(&wallet).await, 0);
+}
+
+#[tokio::test]
+async fn test_blocked_own_block_applied_after_the_list_was_read_still_counts() {
+    // Alice unblocked carol on her phone, so the wallet's read of the lists raises the block
+    // floor, and that write first sends the wallet's kept block of bob again. The list read
+    // before it doesn't show bob, though his block stands.
+    let w = World::new();
+    let (bob, carol) = (w.bob_id(), w.carol_id());
+    let (mut wallet, _, _) = received(&w, PaykitConfig::default()).await;
+    let mut phone = blocking_phone(&w).await;
+    wallet.block(&carol).await.unwrap();
+    phone.unblock(&carol).await.unwrap();
+    // Later than the floor the phone's unblock wrote, so the wallet's read raises it.
+    w.clock.advance_ms(1_000);
+    keep_ops(&w, 1);
+    wallet.block(&bob).await.unwrap();
+    assert!(!denied_at_dispatch(&mut phone, &bob).await);
+    let deny = wallet.allow_list().await.unwrap().deny;
+    assert!(denied_at_dispatch(&mut phone, &bob).await);
+    assert!(deny.contains(&bob) && !deny.contains(&carol), "{deny:?}");
+    wallet.receive(None).await.unwrap();
+    assert!(wallet.allow_list().await.unwrap().deny.contains(&bob));
+}
+
 #[tokio::test]
 async fn test_blocked_restore_reads_the_deny_list_again_before_a_payment() {
     // The backup holds the deny list read a moment before it, without bob; bob is blocked
@@ -886,14 +985,33 @@ async fn test_blocked_mark_queued_request_naming_another_message_refused_as_corr
         .iter()
         .find(|m| m.kind == "paykit.payment_request")
         .unwrap();
-    point_reply_mark_at(&mut shop, &request.msg_id).await;
+    point_reply_mark_at(&mut shop, &request.msg_id, [0; 32]).await;
     let failed = shop.receive(None).await.unwrap_err();
     assert!(crate::common::is_corrupt(&failed), "{failed:?}");
     assert!(crate::common::asked(&shop, &w.alice_id()).await.is_empty());
 }
 
-/// A corrupted dropped-reply mark points at another message in the same wallet.
-async fn point_reply_mark_at(shop: &mut Paykit, msg_id: &str) {
+#[tokio::test]
+async fn test_blocked_mark_queued_request_sent_to_another_contact_refused_as_corrupt() {
+    // Alice's mark names, by its `msg_id` and hash, the request to re-send the outbox delivered
+    // to carol: it doesn't show alice asked, so the receive fails as corrupt.
+    let w = World::new();
+    let mut shop = shop_with_a_due_mark(&w).await;
+    let scopes = AppScopes::new().pay().build().unwrap();
+    let mut carol = w.join(&w.carol, "wallet", scopes).await;
+    carol.app_mut().invite(&w.bob_id()).await.unwrap();
+    let selection = paykit_sdk::ResendSelection::default().with_accepted_from_ms(0);
+    let asked = shop.request_resend(w.carol_id(), selection).await.unwrap();
+    let sent = shop.app().sent_message(&asked).await.unwrap().unwrap();
+    assert_eq!(sent.to, w.carol_id());
+    point_reply_mark_at(&mut shop, &asked, sent.plaintext.hash()).await;
+    let failed = shop.receive(None).await.unwrap_err();
+    assert!(crate::common::is_corrupt(&failed), "{failed:?}");
+}
+
+/// A corrupted dropped-reply mark points at another message in the same wallet, as one of
+/// `hash`.
+async fn point_reply_mark_at(shop: &mut Paykit, msg_id: &str, hash: [u8; 32]) {
     let (key, value) = shop
         .app()
         .protocol_scan("paykit", b"pd/")
@@ -903,7 +1021,7 @@ async fn point_reply_mark_at(shop: &mut Paykit, msg_id: &str) {
     let mut mark: serde_json::Value = serde_json::from_slice(&value).unwrap();
     mark["d"]["queued"] = serde_json::json!({
         "msg_id": msg_id,
-        "hash": pubky_dispatch_core::enc::b64(&[0; 32]),
+        "hash": pubky_dispatch_core::enc::b64(&hash),
     });
     shop.app_mut()
         .protocol_commit(
@@ -934,7 +1052,7 @@ async fn test_blocked_mark_cannot_flush_another_queued_message() {
         request.delivery,
         paykit_sdk::MessageDelivery::Queued { .. }
     ));
-    point_reply_mark_at(&mut shop, &request.msg_id).await;
+    point_reply_mark_at(&mut shop, &request.msg_id, [0; 32]).await;
     let before = w.alice.dispatch().entries_from(&w.bob_id());
     let result = shop.receive(None).await;
     assert_eq!(w.alice.dispatch().entries_from(&w.bob_id()), before);
@@ -5927,44 +6045,80 @@ async fn test_blocked_flush_reports_a_store_failure_raising_the_floor() {
 }
 
 #[tokio::test]
-async fn test_blocked_list_waits_under_a_renewal_paykit_refuses() {
+async fn test_blocked_changes_need_the_manage_contacts_scope() {
+    // The wallet's certificate holds `lists.manage`, as beside another protocol's scope, and no
+    // `paykit_manage_contacts`: the permission alone changes no list in Paykit (Paykit spec
+    // 3.1, 3.2).
     let w = World::new();
-    let mut shop = w.shop().await;
-    shop.app_mut().invite(&w.alice_id()).await.unwrap();
-    let _wallet = w.wallet("wallet").await;
-    shop.app_mut().hold_queued(&w.alice_id()).await.unwrap();
-    shop.publish_list_to(w.alice_id(), crate::publishing::offered("lno1first"))
-        .await
-        .unwrap();
-    let list = verdicts(&shop)
-        .await
-        .into_iter()
-        .find(|(kind, ..)| kind == "paykit.private_payment_list")
-        .unwrap()
-        .1;
-    assert_eq!(verdict(&shop, &list).await, Some(true));
-    // Renewed without a permission its scopes need, which its app refuses: the list
-    // doesn't go (Paykit spec 3.1 to 3.3, 7.2).
-    let scopes = AppScopes::new().request().build().unwrap();
-    let app_id = shop.app_id();
-    let old = shop.app().cert().clone();
-    let refused = crate::certificate::renew_for(
-        &w,
-        &w.bob,
-        "shop",
-        app_id,
-        &crate::certificate::refused(scopes.clone()),
-        1_000,
-    );
-    crate::certificate::list_for(&w.bob, app_id, &old, &refused);
-    shop.receive(None).await.unwrap();
-    assert!(shop.certificate_refused().is_some());
-    assert_eq!(verdict(&shop, &list).await, Some(false));
-    // Renewed again with one that passes, it goes.
-    let passing = crate::certificate::renew_for(&w, &w.bob, "shop", app_id, &scopes, 2_000);
-    crate::certificate::list_for(&w.bob, app_id, &refused, &passing);
-    shop.receive(None).await.unwrap();
-    assert_eq!(verdict(&shop, &list).await, Some(true));
+    let scopes = with_every_permission(AppScopes::new().pay());
+    let mut wallet = w.join(&w.alice, "wallet", scopes).await;
+    wallet.receive(None).await.unwrap();
+    let tip = w.alice.dispatch().tip_seq();
+    for refused in [
+        wallet.block(&w.bob_id()).await,
+        wallet.unblock(&w.bob_id()).await,
+        wallet.keep_peer(&w.bob_id()).await,
+    ] {
+        assert!(
+            matches!(
+                &refused,
+                Err(paykit_sdk::PaykitError::Refused(Refusal::ScopeMissing(scope)))
+                    if scope == "paykit_manage_contacts"
+            ),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(w.alice.dispatch().tip_seq(), tip);
+    assert!(wallet.blocked_counterparties().await.unwrap().is_empty());
+}
+
+/// `scopes` with every Dispatch permission, `lists.manage` among them, as a certificate that
+/// holds another protocol's scope beside Paykit's may have.
+pub(crate) fn with_every_permission(scopes: AppScopes) -> paykit_sdk::RequestedScopes {
+    let mut scopes = scopes.build().unwrap();
+    scopes.permissions = pubky_dispatch_core::scopes::Permission::ALL.to_vec();
+    scopes
+}
+
+#[tokio::test]
+async fn test_blocked_own_block_waits_while_a_renewal_leaves_out_the_manage_contacts_scope() {
+    // The wallet's block is kept unanswered when the backup is taken, and its certificate is
+    // renewed without `paykit_manage_contacts`, while `lists.manage` stays. The restored app
+    // still counts the block and doesn't write it, as the permission alone changes no list in
+    // Paykit; it writes it once a renewal brings the scope back (Paykit spec 3.1, 8.1).
+    let w = World::new();
+    let full = || with_every_permission(AppScopes::new().pay().manage_contacts());
+    let mut wallet = w.join(&w.alice, "wallet", full()).await;
+    wallet.receive(None).await.unwrap();
+    keep_ops(&w, 1);
+    wallet.block(&w.bob_id()).await.unwrap();
+    let (app_id, held) = (wallet.app_id(), wallet.app().cert().clone());
+    let backup = wallet.backup().await.unwrap();
+    drop(wallet);
+    let paying = with_every_permission(AppScopes::new().pay());
+    let renewed = crate::certificate::renew(&w, app_id, &paying, 1_000);
+    crate::certificate::list(&w, app_id, &held, &renewed);
+    crate::certificate::store_bundle_for(&w.alice, app_id, &renewed);
+    let mut wallet = Paykit::restore(
+        w.env(&w.alice, store()),
+        PaykitConfig::default(),
+        &backup,
+        std::sync::Arc::clone(&w.rail) as std::sync::Arc<dyn paykit_sdk::Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    for _ in 0..3 {
+        wallet.receive(None).await.unwrap();
+        assert_eq!(wallet.app().cert().hash(), renewed.hash());
+        let lists = wallet.app_mut().allow_list().await.unwrap();
+        assert!(lists.deny.is_empty());
+        let counted = wallet.blocked_counterparties().await.unwrap();
+        assert_eq!(counted, [w.bob_id()]);
+    }
+    renew_with_keys(&w, &w.alice, "wallet", &mut wallet, full(), 1_000).await;
+    let lists = wallet.app_mut().allow_list().await.unwrap();
+    assert_eq!(lists.deny, [w.bob_id()]);
 }
 
 /// Renew `signer`'s app `name`, `app`, to `scopes`, `after_ms` from now, and take it, then
@@ -6759,7 +6913,7 @@ async fn test_blocked_held_answer_send_failing_locally_fails_the_receive() {
 }
 
 /// `backup` restored in place over the installation on `storage`.
-async fn restored_in_place(
+pub(crate) async fn restored_in_place(
     w: &World,
     storage: std::sync::Arc<dyn pubky_dispatch_client::store::StateStore>,
     backup: &paykit_sdk::PaykitBackup,

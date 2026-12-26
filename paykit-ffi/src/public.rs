@@ -298,7 +298,8 @@ impl NativeWallet {
     /// grant can't be written now, or that isn't delivered, waits for the next flush, which
     /// checks it again. The requests to one provider go one after the other: beside another
     /// flush this one waits until that one's were tried. Where a request to the provider was
-    /// waiting when this flush began, it then tries those that still wait.
+    /// waiting when this flush began, it then tries those that still wait, but after one that
+    /// isn't delivered no other of its kind.
     ///
     /// A message that isn't delivered, as when its recipient can't be reached, is no error: it
     /// stays queued, and [`NativeWallet::message_delivery`] says so.
@@ -308,8 +309,9 @@ impl NativeWallet {
     /// when it returns, every message queued before it was tried, every send of the wallet under
     /// way by then has ended, those of earlier calls such as a payment's proof included, and so
     /// has every look-up a received message waits for, those that had to wait for a place
-    /// included unless 20 seconds went by. So call it before the app goes to the background or
-    /// shuts the wallet down. The sends go on for a host that stops waiting.
+    /// included unless 20 seconds went by. The message that asks a newly added contact to send
+    /// again ([`NativeWallet::keep_peer`]) isn't waited for. So call it before the app goes to
+    /// the background or shuts the wallet down. The sends go on for a host that stops waiting.
     pub async fn flush(&self) -> Result<(), WalletError> {
         let senders = self.senders.clone();
         let turn = self.with_wallet(move |app| {

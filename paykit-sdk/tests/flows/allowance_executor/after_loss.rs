@@ -146,7 +146,7 @@ async fn requested(w: &World, payer: &mut Paykit, shop: &mut Paykit, amount: &st
 }
 
 /// An hourly subscription from the shop, received.
-async fn subscription(
+pub(super) async fn subscription(
     w: &World,
     shop: &mut Paykit,
     payer: &mut Paykit,
@@ -316,6 +316,39 @@ async fn test_allowance_after_loss_older_subscription_stays_by_hand() {
             "{result:?}"
         );
     }
+    assert!(w.rail.all_executions().is_empty());
+    Box::pin(assert_pays_under(&w, &mut shop, &mut payer, &key, "1")).await;
+}
+
+#[tokio::test]
+async fn test_allowance_after_loss_old_subscription_sent_again_stays_by_hand() {
+    // The payer may have rejected or cancelled it on another device, and the record of that have
+    // moved before the loss: nothing at the new service says so (Paykit spec 6.1, "Histories").
+    // The Allowance is approved again, and pays a new request, but neither accepts the
+    // subscription nor pays a period of it.
+    let (w, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), terms())).await;
+    w.rail.set_history_payer(payer.identity());
+    let start = w.clock.now_ms() / 1_000 * 1_000;
+    let rule = AnchoredRule::new(start, 1, Unit::Hour).unwrap();
+    let schedule = Recurrence::new(rule, start, None).unwrap();
+    let sent = crate::paid_after_failure::undated().with_recurrence(schedule);
+    let (plaintext, request) = crate::not_here::signed(&w, sent);
+    w.clock.advance_ms(paykit_lib::history::MOVED_AFTER_MS);
+    let service = Box::pin(lost(&w, &mut payer, &mut shop)).await;
+    Box::pin(past_the_loss(&w, &payer)).await;
+    Box::pin(resumed(&mut payer, &key)).await;
+    crate::not_here::comes(&w, &service, &mut payer, &plaintext).await;
+    assert!(crate::common::as_listed(&payer, &request).await.manual_only);
+    let accepted = Box::pin(payer.accept_subscription_under_allowance(&request, &key)).await;
+    assert_eq!(refusal_of(accepted), Refusal::ManualOnly);
+    // Nor once its user accepted it.
+    Box::pin(payer.accept_subscription(&request)).await.unwrap();
+    let now = w.clock.now_ms();
+    let periods = schedule.periods(1_000).unwrap().into_iter();
+    let mut current = periods.filter(|period| (period.starts_at..period.ends_at).contains(&now));
+    let period = PeriodRef::from(current.next().unwrap());
+    let paid = Box::pin(payer.pay_period_under_allowance(&request, &period)).await;
+    assert!(paid.outcome.is_err(), "{paid:?}");
     assert!(w.rail.all_executions().is_empty());
     Box::pin(assert_pays_under(&w, &mut shop, &mut payer, &key, "1")).await;
 }
@@ -659,6 +692,9 @@ async fn test_allowance_after_loss_divergence_first_shown_by_the_plan_stops_the_
             drop(payer);
             let loaded = w.load_on_clock(&w.alice, disk.clone(), app_id, Arc::clone(&w.clock));
             payer = Box::pin(loaded).await;
+            // An automatic payment waits for a read of this load (Paykit spec 8.1).
+            Box::pin(payer.receive(None)).await.unwrap();
+            crate::divergent::set_divergent(&disk, &payer, &record, false);
         }
         let paid = Box::pin(payer.pay_under_allowance(&request, &key)).await;
         assert_eq!(
@@ -1189,6 +1225,8 @@ async fn test_allowance_after_loss_second_copy_is_refused() {
     let copied = copy_of(&installed, app_id);
     let mut first = load(&w, installed, app_id).await;
     let mut second = load(&w, copied, app_id).await;
+    // An automatic payment waits for a read of this load (Paykit spec 8.1).
+    Box::pin(second.receive(None)).await.unwrap();
     let late = Box::pin(offered(&mut second, &key)).await;
     Box::pin(resumed(&mut first, &key)).await;
     Box::pin(assert_pays_under(&w, &mut shop, &mut first, &key, "2")).await;

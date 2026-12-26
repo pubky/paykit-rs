@@ -32,6 +32,7 @@ pub mod derive;
 pub mod error;
 mod folders;
 pub mod grant;
+pub mod history;
 pub mod identifiers;
 mod json;
 pub mod kinds;
