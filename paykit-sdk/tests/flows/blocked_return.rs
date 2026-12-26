@@ -757,8 +757,8 @@ async fn test_blocked_return_asked_window_not_told_lost_at_expiry() {
 
 /// Write bob's mark back as it stands when its request was delivered and the delivery isn't
 /// written into it yet, as after a crash, or a flush by the host between two mark passes:
-/// `queued` names the delivered request, and `asked_at_ms` is null. `speculative` as a
-/// widening's mark.
+/// `queued` names the delivered request, `asked_at_ms` is null and `delivered` isn't set.
+/// `speculative` as a widening's mark.
 async fn delivery_not_written_into_the_mark(w: &World, wallet: &mut Paykit, speculative: bool) {
     let sent = wallet
         .app()
@@ -777,6 +777,8 @@ async fn delivery_not_written_into_the_mark(w: &World, wallet: &mut Paykit, spec
     let mut mark: serde_json::Value = serde_json::from_slice(&marks[0].1).unwrap();
     assert!(mark["d"]["asked_at_ms"].is_u64(), "{mark}");
     mark["d"]["asked_at_ms"] = serde_json::Value::Null;
+    let delivered = mark["d"].as_object_mut().unwrap().remove("delivered");
+    assert_eq!(delivered, Some(serde_json::Value::Bool(true)));
     mark["d"]["queued"] = serde_json::json!({
         "msg_id": sent.msg_id,
         "hash": pubky_dispatch_core::enc::b64(&sent.plaintext.hash()),
@@ -1407,6 +1409,7 @@ async fn test_blocked_return_entry_held_while_no_mark_may_go() {
                 "latest_ms": now - 1_000 - i as u64,
                 "due": true,
                 "asked_at_ms": now,
+                "delivered": true,
                 "queued": null,
                 "pending_forget": ["123e4567-e89b-42d3-a456-426614174000"],
             }
@@ -1741,6 +1744,7 @@ async fn test_blocked_return_request_after_its_mark_went_for_the_bound_paid_only
                 "latest_ms": now - 1_000 + i as u64,
                 "due": true,
                 "asked_at_ms": now,
+                "delivered": true,
                 "queued": null,
             }
         });
