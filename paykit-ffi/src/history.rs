@@ -1,5 +1,6 @@
-//! Records of finished payments at the user's Homeserver (Paykit spec 6.1): keeping what the
-//! wallet knows of them current, and reading one before the user makes the payment.
+//! Records of finished payments at the user's Homeserver (Paykit spec 6.1): moving them there,
+//! keeping what the wallet knows of them current, and reading one before the user makes the
+//! payment.
 
 use crate::runtime::{self, HOST_CALL_LIMIT};
 use crate::{NativeWallet, WalletError};
@@ -10,16 +11,17 @@ use tokio::time::{timeout_at, Instant};
 
 #[uniffi::export]
 impl NativeWallet {
-    /// Do the next part of the wallet's work on its records at the user's Homeserver, and say
-    /// whether to call it again: true until nothing is left for now (Paykit spec 6.1). Call it
-    /// in a loop once after the wallet was opened, and whenever the app is idle, such as after a
-    /// `receive` with nothing left to read. One call reads or writes a few files and lets every
-    /// other call of the wallet go on meanwhile. It may be cut off at any moment, by a cancelled
-    /// wait or the end of the app: later calls go on from what the wallet holds.
+    /// Do the next part of the wallet's work on its records at the user's Homeserver, where those
+    /// of finished payments move, and say whether to call it again: true until nothing is left
+    /// for now (Paykit spec 6.1). Call it in a loop once after the wallet was opened, and whenever
+    /// the app is idle, such as after a `receive` with nothing left to read. One call reads or
+    /// writes a few files and lets every other call of the wallet go on meanwhile. It may be cut
+    /// off at any moment, by a cancelled wait or the end of the app: later calls go on from what
+    /// the wallet holds.
     ///
-    /// Without history records, as before any record was moved, it makes no request. A
-    /// Homeserver that doesn't answer or refuses is no error: it returns false, and the next
-    /// idle time tries again. Nothing needs to be shown for it.
+    /// With no record moved or ready to move, it asks the Homeserver nothing. A Homeserver that
+    /// doesn't answer or refuses is no error: it returns false, and the next idle time tries
+    /// again. Nothing needs to be shown for it.
     pub async fn update_history(&self) -> Result<bool, WalletError> {
         let kept = self.history().take();
         let mut work = kept.unwrap_or_else(HistoryWork::idle);

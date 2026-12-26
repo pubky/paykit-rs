@@ -59,6 +59,15 @@ pub(crate) enum SettlementCredit {
     Uncredited,
 }
 
+/// The kind of occurrence a payment of the record bound as `binding` is credited to.
+pub(crate) fn occurrence_kind(binding: &RecordBinding) -> OccurrenceKind {
+    match binding {
+        RecordBinding::Request { .. } => OccurrenceKind::OneTimeRequest,
+        RecordBinding::Period { .. } => OccurrenceKind::BillingPeriod,
+        RecordBinding::Unrequested => OccurrenceKind::PaymentWithoutRequest,
+    }
+}
+
 /// A record accepted as the current value of a settlement bucket.
 pub(crate) fn readable(record: &SharedRecord) -> bool {
     taken(record) && !record.divergent
@@ -140,6 +149,39 @@ impl Paykit {
         Ok((credited || shown).then_some(credited))
     }
 
+    /// Whether the settlement `id` is marked as credited to the occurrence of `kind` at `activity`
+    /// in its bucket at the Dispatch, in the write this app holds and trusts. A mark the app only
+    /// remembers doesn't count, nor one in a copy of the bucket from before a provider loss: the
+    /// service may lack it, and then no other own app finds it.
+    pub(crate) async fn marked_at_the_dispatch(
+        &self,
+        id: &[u8],
+        kind: OccurrenceKind,
+        activity: &ActivityTarget,
+    ) -> Result<bool> {
+        let naming = self.app.naming_key();
+        let tag = settlement_tag(naming, id);
+        let number = settlement_bucket(&tag);
+        let target = crate::settlement_marks::target(number);
+        let key = self.app.record_key(&target)?;
+        if !self.is_at_the_dispatch(&key).await? {
+            return Ok(false);
+        }
+        let held = self.app.shared_record(&key).await?;
+        let bucket = held
+            .as_ref()
+            .filter(|held| readable(held) && held.policy == target.collection.policy)
+            .and_then(|held| held.content.value())
+            .and_then(|json| {
+                SettlementBucket::bind(json, number, &self.identity(), naming, &key).ok()
+            });
+        let occurrence = occurrence_tag(naming, &activity.natural_key);
+        Ok(bucket
+            .as_ref()
+            .and_then(|bucket| bucket.find(&mark_settlement_tag(&tag)))
+            .is_some_and(|mark| mark.names(kind, &occurrence)))
+    }
+
     /// Decide the credit of the settlement `id`, paid at the verified time `paid_at`, to the
     /// occurrence of `activity`, from a fresh read of its bucket.
     pub(crate) async fn settlement_credit(
@@ -190,11 +232,7 @@ impl Paykit {
             // Retained marks still apply when the service cannot supply the current write.
             _ => CurrentBucket::Unopened,
         };
-        let kind = match binding {
-            RecordBinding::Request { .. } => OccurrenceKind::OneTimeRequest,
-            RecordBinding::Period { .. } => OccurrenceKind::BillingPeriod,
-            RecordBinding::Unrequested => OccurrenceKind::PaymentWithoutRequest,
-        };
+        let kind = occurrence_kind(&binding);
         let occurrence = occurrence_tag(self.app.naming_key(), &activity.natural_key);
         // The mark's day is that of the credit, or of the payment where the method dates it
         // later, so it is never before either (Paykit wire 5.7).

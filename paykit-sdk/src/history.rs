@@ -26,11 +26,13 @@
 //! no sign of a move ([`note_decides`]). Neither asks the Homeserver for anything.
 
 mod filed;
+mod finished;
 mod join;
 mod look_up;
 mod put_back;
 
 pub(crate) use filed::{FiledRecords, ShownRecord};
+pub(crate) use finished::Judged;
 pub(crate) use look_up::Filed;
 pub use look_up::{HistoryStep, HistoryStepAnswer, HistoryWork};
 pub(crate) use put_back::late_target;

@@ -1,5 +1,7 @@
 //! An imported receipt batch can establish original delivery intent (Paykit spec 7.2).
 
+use std::collections::BTreeSet;
+
 use paykit_lib::collections::Collection;
 use paykit_lib::records::{ActivityRecord, ActivitySide, StoredMessage};
 use pubky_dispatch_client::app::{KeptOp, RecordRead, RecordTarget, SharedRecord};
@@ -178,6 +180,24 @@ impl Paykit {
         Ok(())
     }
 
+    /// The hashes of the receipts that a restore brought back and that this app still has to tell
+    /// the host of ([`Paykit::note_imported_receipt_batches`]). That takes the record with the
+    /// receipt.
+    pub(crate) async fn imported_receipts(&self) -> Result<BTreeSet<[u8; 32]>> {
+        let prefix = key::IMPORTED_RECEIPT_BATCHES;
+        let markers = self
+            .local_scan_or_damaged::<ReceiptBatch>(prefix)
+            .await?
+            .into_iter()
+            .map(|(suffix, _)| StateKey::parse(format!("{prefix}{suffix}").as_bytes()));
+        Ok(markers
+            .filter_map(|marker| match marker {
+                Some(StateKey::ReceiptBatch { hash, .. }) => Some(hash),
+                _ => None,
+            })
+            .collect())
+    }
+
     fn current_receipt_batch(&self, kept: &KeptOp, record: &SharedRecord, batch: [u8; 16]) -> bool {
         let Ok(op) = SignedOp::verify_with_cert(&kept.op, self.app.cert(), &self.identity()) else {
             return false;
@@ -230,7 +250,7 @@ impl Paykit {
     /// check is refused, as for a Billing Period whose request record is held flagged, not
     /// taken or disputed, it says nothing: its marker waits, and the others go on
     /// ([`says_nothing`]).
-    async fn receipt_verified(
+    pub(crate) async fn receipt_verified(
         &self,
         target: &ActivityTarget,
         activity: &ActivityRecord,
