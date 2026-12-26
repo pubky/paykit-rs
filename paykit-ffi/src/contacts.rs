@@ -198,16 +198,16 @@ impl NativeWallet {
             .await
     }
 
-    /// Explicitly keep `peer` on the allow list (`allow.put` with reason `kept`; Dispatch spec
-    /// 7). Fails with `NeedsUser` and the code `scope_missing` without `paykit_manage_contacts`
-    /// (Paykit spec 3.1). A restored wallet completes its required first read before writing
-    /// (Dispatch spec 12.4).
+    /// Add `peer` as a contact: explicitly keep it on the allow list (`allow.put` with reason
+    /// `kept`; Dispatch spec 7). The wallet then asks a contact that wasn't admitted before once,
+    /// in the background, to send what was refused; nothing waits for that, and the call doesn't
+    /// fail because of it (Paykit spec 9). Fails with `NeedsUser` and the code `scope_missing`
+    /// without `paykit_manage_contacts` (Paykit spec 3.1). A restored wallet completes its
+    /// required first read before writing (Dispatch spec 12.4).
     pub async fn keep_peer(&self, peer: Vec<u8>) -> Result<(), WalletError> {
         let identity = fixed(peer, "peer identity")?;
-        self.with_wallet(move |app| {
-            Box::pin(async move { Ok(app.manage_contacts().await?.keep_peer(&identity).await?) })
-        })
-        .await
+        self.with_wallet(move |app| Box::pin(async move { Ok(app.keep_peer(&identity).await?) }))
+            .await
     }
 
     /// Remove the explicit `kept` admission reason for `peer` (`allow.delete` with reason
