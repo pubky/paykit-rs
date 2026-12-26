@@ -14,7 +14,7 @@ mod payer;
 mod periods;
 mod random;
 mod receipts;
-mod shown;
+pub(crate) mod shown;
 
 use std::sync::{Arc, Mutex};
 

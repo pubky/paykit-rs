@@ -36,9 +36,9 @@
 //! | `jf/<attempt_id>` | what the payment method said of that payment (`AttemptFacts`): its proof and the message it was sent under, its failure, the claim's failure the proof was learned with, and the recheck's flag, and where the payment was first seen made, whether the method's history listed the attempt (`history_listed`) and the doubt a payment it showed running left, settled by the method's history since or not (`running_seen`); of the attempt its key names; written only by local commits that read it first, beside the entry by `Paykit::learn`, with or without one by `Paykit::saw_paid`, and by `Paykit::ledger_dropped` in the commit that accepts an Allowance ledger read no longer listing the attempt; no batch carries it; it only grows, and it is laid over every read of the entry; deleted with the entry, except a strong sighting of an attempt under an Allowance, which outlives it until that ledger read, facts a `ps/` record names, which go no sooner than it, and facts keeping `running_seen`, which go once `Paykit::retire_doubts` ends that doubt; an in-place restore merges both copies | yes |
 //! | `po/<attempt_id>` | a payment outcome kept per attempt until acknowledged by the host, and kept acknowledged while its journal entry stays (`outcomes.rs`, Paykit spec 7.2) | |
 //! | `rq/<request record key>` | the signed request of a recurring request, which the receipts kept (`rc/`) of its Billing Periods are checked against (`deletions.rs`, Paykit spec 6, "Verified receipts"); written in the commit that takes its request record, whichever of the records comes first, and never changed or deleted; a restore takes it from both copies | |
-//! | `rcs/<settlement hash>`, `rcr/<record key>` | the receipts kept (`rc/`) of a settlement, and those of a record, by receipt hash: what a credit reads instead of every receipt or record (`deletions/lookup.rs`, Paykit spec 8.1 step 4); written in the commit that keeps the receipt, and built again by a restore. A row naming a receipt that isn't kept is a corrupt store | |
+//! | `rcs/<settlement hash>`, `rcr/<record key>` | the receipts kept (`rc/`) of a settlement, and those of a record, by receipt hash: what a credit reads instead of every receipt or record (`deletions/lookup.rs`, Paykit spec 8.1 step 4); written in the commit that keeps the receipt, and built again by a restore, but for the rows of a settlement that finds a shared receipt (`rco/`), which a backup holds (`backup_layer.rs`). A row naming a receipt that isn't kept is a corrupt store | |
 //! | `rcu/<receipt hash>`, `rcu` | the receipts kept whose settlement the payment method couldn't name yet, asked about again at each credit, and their number (`short_list.rs`) | |
-//! | `rco/<receipt hash>`, `rco` | the receipts kept that a settlement finds which the copy kept doesn't name, and their number (`short_list.rs`): such a receipt stays when its record moves (`deletions/lookup.rs`); built again by a restore | |
+//! | `rco/<receipt hash>`, `rco` | the receipts kept that a settlement finds which the copy kept doesn't name, and their number (`short_list.rs`): such a receipt stays when its record moves (`deletions/lookup.rs`); a restore takes it from the backup, and from the differing copies of both | |
 //! | `ur/<record key>`, `ur` | the `payee_activity` records held whose value opens but doesn't read, whose credit can't be told, and their number (`short_list.rs`); noted as the client takes the record, never restored, a restore's listing taking every record again | |
 //! | `side/<msg_id>` | the side a cancellation is sent from, kept with the batch that queues it | |
 //! | `ex/<msg_id>` | why an acceptance this app sent may go while sends to its payee are held: a payment handed off, or the user's confirmation of that blocked subscription, bound to its payee and request; kept before or with the batch that queues it (`send_holds.rs`) | |
@@ -199,7 +199,12 @@ pub(crate) fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     .map_err(|_| PaykitError::corrupt())
 }
 
-/// Read a local record's bytes. Private: every read binds the value to its key, through
+/// Read a value of a backup being made, not bound to its key: the backup's own check binds it.
+pub(crate) fn unbound<T: Stored + DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    decode(bytes)
+}
+
+/// Read a local record's bytes. Private: every other read binds the value to its key, through
 /// [`bound`].
 fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     let read: In<T> = serde_json::from_slice(bytes).map_err(|_| PaykitError::corrupt())?;

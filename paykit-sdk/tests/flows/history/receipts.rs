@@ -22,7 +22,7 @@ use super::payee::{credits, credits_no_more};
 use super::payer::restored;
 use super::shown::{all, difference};
 use super::{day_0, idle, idle_at, read, Folder, NoFolder, MONTH_MS};
-use crate::common::{FinishRestore, World};
+use crate::common::{store, FinishRestore, World};
 use crate::credit_once::lookup::{self, receipt_in_two_records, TwoRecords};
 use crate::credit_once::{
     self, bucket_target, credited_without_a_mark, named, paid_request,
@@ -298,11 +298,12 @@ async fn test_history_receipt_that_no_file_has_stays() {
 
 /// Another record has the same receipt under another settlement, so a credit of that one finds the
 /// receipt too. It stays when its own record moves, and the other settlement credits nothing. So it
-/// does in an app restored in place after the other record moved, of which only the device still has
-/// a copy then.
+/// does in an app restored after the other record moved, in place or on a new device: on the first
+/// only the device still has a copy of that record, and on the other nothing but the backup says
+/// that this settlement finds the receipt.
 #[tokio::test]
 async fn test_history_receipt_that_another_settlement_finds_stays() {
-    for is_restored in [false, true] {
+    for restored_on in [None, Some("the same device"), Some("a new device")] {
         let TwoRecords {
             w,
             mut wallet,
@@ -313,19 +314,24 @@ async fn test_history_receipt_that_another_settlement_finds_stays() {
             copied,
         } = receipt_in_two_records().await;
         let mover = Mover::join(&w, &w.bob, "mover", Side::Payee(None), &shop);
-        if is_restored {
+        if let Some(on) = restored_on {
             w.clock.advance_ms(MONTH_MS);
             mover.run(&[(copied, 0)]);
             read(&mut till).await;
+            let is_new = on == "a new device";
+            if is_new {
+                lets_go(&w, &mut till, &copied).await;
+            }
             let backup = till.backup().await.unwrap();
             drop(till);
+            let device = if is_new { store() } else { device };
             till = lookup::restored(&w, &device, &backup).await;
         }
-        assert_eq!(rows(&till).await, [1, 2, 1, 0]);
+        assert_eq!(rows(&till).await, [1, 2, 1, 0], "{restored_on:?}");
         w.clock.advance_ms(MONTH_MS);
         mover.run(&[(genuine, 0)]);
         lets_go(&w, &mut till, &genuine).await;
-        assert_eq!(rows(&till).await, [1, 2, 1, 0], "{is_restored}");
+        assert_eq!(rows(&till).await, [1, 2, 1, 0], "{restored_on:?}");
         let second = paid(&w, &mut till, &mut wallet, credit_once::OTHER).await;
         refused_as_credited_elsewhere(&mut till, &second.0).await;
         let kept = till.retained_payee_receipts().await.unwrap();

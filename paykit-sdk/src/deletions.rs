@@ -1,7 +1,7 @@
 //! Retain a payee's verified receipts, each until the record it was credited in has moved and the
 //! device keeps it from its history file (Paykit spec 6, "Verified receipts", 6.1).
 
-mod lookup;
+pub(crate) mod lookup;
 mod restore;
 
 pub(crate) use lookup::{let_receipt_go, ReceiptsOf};

@@ -2,7 +2,7 @@
 use std::collections::btree_map::{BTreeMap, Entry};
 use std::collections::BTreeSet;
 
-use super::lookup::{index_restored, recorded, ReceiptsOf};
+use super::lookup::{index_restored, index_shared, recorded, ReceiptsOf};
 use super::{KeptRequest, ReceiptEvidence, RequestEvidence, RetainedEntry};
 use crate::error::{PaykitError, Result};
 use crate::short_list::ShortList;
@@ -24,6 +24,8 @@ pub(crate) struct RestoredReceipts {
     found_by: BTreeMap<String, ReceiptsOf>,
     /// The receipts that another settlement finds ([`ShortList::SharedReceipts`]).
     shared: BTreeSet<[u8; 32]>,
+    /// The backup's rows of the settlements that find those ([`index_shared`]).
+    finds_shared: Vec<ReceiptsOf>,
 }
 
 impl RestoredReceipts {
@@ -42,6 +44,14 @@ impl RestoredReceipts {
             state::StateKey::KeptRequest(record) => {
                 let kept = state::restored::<KeptRequest>(key, value, binder)?;
                 self.request(record, kept.evidence);
+            }
+            state::StateKey::ShortListed(ShortList::SharedReceipts, receipt) => {
+                state::restored::<bool>(key, value, binder)?;
+                self.shared.insert(*receipt);
+            }
+            state::StateKey::ReceiptsOfSettlement(_) => {
+                let row = state::restored(key, value, binder)?;
+                self.finds_shared.push(row);
             }
             _ => return Err(PaykitError::corrupt()),
         }
@@ -114,8 +124,14 @@ impl RestoredReceipts {
         Ok(())
     }
 
-    pub(crate) fn writes(self) -> Result<Vec<LocalWrite>> {
+    pub(crate) fn writes(mut self) -> Result<Vec<LocalWrite>> {
         let mut tx = Tx::default();
+        // Only a receipt that is restored too can stay.
+        let kept = |hash: &[u8; 32]| self.receipts.contains_key(&key::retained_receipt(hash));
+        self.shared.retain(kept);
+        for row in &self.finds_shared {
+            index_shared(&mut self.found_by, row, &self.shared);
+        }
         let receipts = self.receipts.values().map(|(kept, _)| kept);
         let unnamed = receipts.filter(|kept| kept.named.is_none());
         let unnamed: Vec<_> = unnamed.map(|kept| kept.hash).collect();

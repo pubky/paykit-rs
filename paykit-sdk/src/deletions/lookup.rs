@@ -7,7 +7,8 @@
 //! is listed (`rcu/`) and asked about again at each credit, until the method names it. So a
 //! credit reads by key only the receipts of its settlement and of its record. The rows only
 //! find what the receipts themselves keep, so a restore builds them again. A receipt that a third
-//! settlement finds too is listed (`rco/`), so that it stays as long as that one names it.
+//! settlement finds too is listed (`rco/`), so that it stays as long as that one names it. A
+//! backup holds that list and the rows of such a settlement, which the receipt doesn't name.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -144,10 +145,38 @@ pub(super) fn index_restored(
     activity: &ActivityRecord,
 ) {
     for (key, of) in found_by(evidence, activity) {
-        if let Some(row) = ReceiptsOf::with(rows.get(&key).cloned(), of, &evidence.hash) {
-            rows.insert(key, row);
-        }
+        add_restored(rows, key, of, &evidence.hash);
     }
+}
+
+/// Add to `rows`, those of a restore, that the settlement of `row`, one of the backup's, finds
+/// those of its receipts that are among `shared` ([`ShortList::SharedReceipts`]).
+pub(super) fn index_shared(
+    rows: &mut BTreeMap<String, ReceiptsOf>,
+    row: &ReceiptsOf,
+    shared: &BTreeSet<[u8; HASH]>,
+) {
+    for hash in row.hashes().iter().filter(|hash| shared.contains(*hash)) {
+        add_restored(rows, key::receipts_of_settlement(&row.of), &row.of, hash);
+    }
+}
+
+fn add_restored(
+    rows: &mut BTreeMap<String, ReceiptsOf>,
+    key: String,
+    of: &[u8],
+    hash: &[u8; HASH],
+) {
+    if let Some(row) = ReceiptsOf::with(rows.get(&key).cloned(), of, hash) {
+        rows.insert(key, row);
+    }
+}
+
+/// Whether `row`, the stored bytes of a [`ReceiptsOf`], holds one of `receipts`. One that doesn't
+/// read holds none.
+pub(crate) fn finds_any(row: &[u8], receipts: &BTreeSet<[u8; HASH]>) -> bool {
+    state::unbound::<ReceiptsOf>(row)
+        .is_ok_and(|row| row.hashes().iter().any(|hash| receipts.contains(hash)))
 }
 
 /// The writes that let the receipt kept of the payee's `record` go in the commit that lets the
