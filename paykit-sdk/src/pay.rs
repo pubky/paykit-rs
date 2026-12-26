@@ -2669,6 +2669,10 @@ pub(crate) fn history_covers(
         && history_vouches(declaration, entry.restored_for_history())
 }
 
+/// Whether the call of a handoff still runs, and the method's own answer to it
+/// ([`Paykit::own_answer`]).
+pub(crate) type OwnAnswer = (bool, Option<std::result::Result<RailOutcome, RailError>>);
+
 /// The method's answer about a handoff ([`Paykit::method_answer`]): the outcome
 /// the method gave, and whether it was its own answer to the handoff
 /// ([`crate::Rail::handoff_answer`]) or one read from its history ([`crate::Rail::payment_by`]).
@@ -2727,6 +2731,10 @@ pub(crate) enum Verdict {
     Doubt,
     /// Authoritative evidence that the payment wasn't made.
     NotMade,
+    /// The method refused the attempt's first handoff, for the reason it gave, and nothing
+    /// showed the payment made or running: no payment started
+    /// ([`Paykit::refusal_stands`]). The only verdict [`judge`] doesn't give.
+    Refused(String),
     /// No word that decides, and no doubt kept: the attempt's own step decides, a repeat
     /// included where it may go.
     NoWord,
@@ -5931,7 +5939,7 @@ impl Paykit {
                 // Only the maker's history answers for a failed attempt.
                 _ if other_app => other_apps.push(attempt),
                 Verdict::Running | Verdict::Doubt => pending.push(attempt),
-                Verdict::NotMade | Verdict::NoWord => {}
+                Verdict::NotMade | Verdict::Refused(_) | Verdict::NoWord => {}
             }
         }
         // This app's own finished attempts of the obligation that still ask the method, or
@@ -5987,7 +5995,7 @@ impl Paykit {
                     return Err(Refusal::AlreadyPaid.into());
                 }
                 Verdict::Running | Verdict::Doubt => pending.push(id),
-                Verdict::NotMade | Verdict::NoWord => {}
+                Verdict::NotMade | Verdict::Refused(_) | Verdict::NoWord => {}
             }
         }
         pending.sort();
@@ -6874,7 +6882,7 @@ impl Paykit {
         let own = paying == Some(&entry.obligation);
         let stops = own && !confirmed.is_some_and(|d| d.pending_at_method.contains(&attempt));
         match verdict {
-            Ok(Verdict::NotMade | Verdict::NoWord) => Ok(true),
+            Ok(Verdict::NotMade | Verdict::Refused(_) | Verdict::NoWord) => Ok(true),
             Ok(Verdict::Running | Verdict::Doubt) if stops => Err(Refusal::MayBePaid {
                 reason: "Paykit spec 7.1: a failed attempt's payment became doubtful after its claim was read".into(),
                 doubt: None,
@@ -9082,17 +9090,23 @@ impl Paykit {
         }
     }
 
-    /// Report the first call for `entry` refused by the payment method. No payment started,
-    /// kept with the stage: a restart before the outcome is written reports it failed. Not the
-    /// method's failure, whose history the recheck would ask again: nothing was submitted to
-    /// ask about (Paykit spec 7.2).
+    /// Journal that the payment method refused the first call for `entry`, at once or late. No
+    /// payment started, kept with the stage: a restart before the outcome is written reports it
+    /// failed. Not the method's failure, whose history the recheck would ask again: nothing was
+    /// submitted to ask about (Paykit spec 7.2).
+    pub(crate) async fn learn_refused(&mut self, entry: &mut JournalEntry) -> Result<()> {
+        entry.failed_before_call = true;
+        self.set_stage(entry, Stage::RailFailed).await
+    }
+
+    /// Report the first call for `entry` refused by the payment method
+    /// ([`Paykit::learn_refused`]).
     pub(super) async fn report_refused(
         &mut self,
         entry: &mut JournalEntry,
         why: &str,
     ) -> Result<PayOutcome> {
-        entry.failed_before_call = true;
-        self.set_stage(entry, Stage::RailFailed).await?;
+        self.learn_refused(entry).await?;
         self.report(entry).await.map(|outcome| match outcome {
             PayOutcome::Failed { attempt_id, .. } => PayOutcome::Failed {
                 attempt_id,
@@ -9659,9 +9673,9 @@ impl Paykit {
     /// Whether a failure may go over `entry`'s attempt, which the claim shows `unknown`
     /// ([`Paykit::write_outcome`]). An attempt known never handed to the method, of which
     /// nothing was submitted, fails as it is: no answer about it can exist. Otherwise the
-    /// method's answer is judged ([`Paykit::verdict`]): `failed` goes only on `NotMade`; a
-    /// payment made goes the paid way, journaled with its proof; anything else holds, and a
-    /// lookup that fails is returned, nothing written (Paykit spec 7.2, 7.3).
+    /// method's answer is judged ([`Paykit::verdict`]): `failed` goes only on `NotMade` or
+    /// `Refused`; a payment made goes the paid way, journaled with its proof; anything else
+    /// holds, and a lookup that fails is returned, nothing written (Paykit spec 7.2, 7.3).
     async fn failed_over_unknown(&mut self, entry: &mut JournalEntry) -> Result<OverUnknown> {
         // Known never handed to the method: refused before the call, never dispatched, ended
         // in its wait before the handoff ([`JournalEntry::ended_unfunded`]), or an entry no
@@ -9688,7 +9702,7 @@ impl Paykit {
                 Lookup::Fresh,
             )
             .await;
-        if !matches!(verdict, Ok(Verdict::NotMade)) {
+        if !matches!(verdict, Ok(Verdict::NotMade | Verdict::Refused(_))) {
             // The failure no longer stands by itself, also where the answer or its proof can't
             // be kept: a call that fails from here on is never told "not paid"
             // ([`Paykit::told_after_the_call`]).
@@ -9699,7 +9713,7 @@ impl Paykit {
                 self.learn_paid(entry, paid.proof, paid.paid_at_ms).await?;
                 Ok(OverUnknown::Paid)
             }
-            Verdict::NotMade => Ok(OverUnknown::Fail),
+            Verdict::NotMade | Verdict::Refused(_) => Ok(OverUnknown::Fail),
             Verdict::Running | Verdict::Doubt | Verdict::NoWord => Ok(OverUnknown::Hold),
         }
     }
@@ -10727,8 +10741,8 @@ impl Paykit {
 
     /// Ask the method about `entry`'s handoff and journal what its verdict says
     /// ([`Paykit::verdict`]), writing nothing else: a payment made with its proof (`RailPaid`),
-    /// and one not made as such (`RailFailed`), each for the entry's report to write; any
-    /// other verdict leaves the entry as it is. `RailPaid` is the state the proof's journal
+    /// and one not made or never started as such (`RailFailed`), each for the entry's report to
+    /// write; any other verdict leaves the entry as it is. `RailPaid` is the state the proof's journal
     /// write leaves before anything else of the outcome, which a crash may leave too (Paykit
     /// spec 7.2). The answer is judged with the entry's journaling time and this step's own
     /// time, as every step judges it, so a vouching history silent within its retention
@@ -10749,26 +10763,50 @@ impl Paykit {
         match verdict {
             Verdict::Paid(paid) => self.learn_paid(entry, paid.proof, paid.paid_at_ms).await,
             Verdict::NotMade => self.learn_failed(entry, true).await,
+            Verdict::Refused(_) => self.learn_refused(entry).await,
             Verdict::Running | Verdict::Doubt | Verdict::NoWord => Ok(()),
         }
     }
 
     /// Whether the call of the handoff of `attempt_id`, which the own app `maker` made, still
     /// runs, and the method's own answer to it. Asked in that order, so a call that ends in
-    /// between shows either running or with its answer, never as over with none.
-    pub(crate) fn own_answer(
-        &self,
-        attempt_id: AttemptId,
-        maker: [u8; 16],
-    ) -> (bool, Option<RailOutcome>) {
+    /// between shows either running or with its answer, never as over with none. An error that
+    /// is no refusal is no answer ([`crate::Rail::handoff_answer`]).
+    pub(crate) fn own_answer(&self, attempt_id: AttemptId, maker: [u8; 16]) -> OwnAnswer {
         let runs = self.rail.handoff_running(attempt_id);
-        (runs, self.rail.handoff_answer(attempt_id, maker))
+        let answer = self.rail.handoff_answer(attempt_id, maker);
+        let answer = answer.filter(|own| matches!(own, Ok(_) | Err(RailError::Refused(_))));
+        (runs, answer)
+    }
+
+    /// Why the method refused the first handoff of `attempt_id`, where `own`, its own answer,
+    /// says so and it stands: as with the method's `Failed`, not once this installation saw the
+    /// payment made ([`Paykit::paid_seen`]) or running ([`AttemptFacts::running_doubt`]), such
+    /// as in the history an Allowance's reconciliation reads. The refusal is then judged as a
+    /// `Failed` ([`Paykit::method_answer`]), beside the history (Paykit spec 7.2).
+    async fn refusal_stands(
+        &self,
+        attempt_id: &AttemptId,
+        own: &OwnAnswer,
+    ) -> Result<Option<String>> {
+        let (_, Some(Err(RailError::Refused(why)))) = own else {
+            return Ok(None);
+        };
+        let running = self
+            .attempt_facts(attempt_id)
+            .await?
+            .is_some_and(|facts| facts.running_doubt().is_some());
+        if running || self.paid_seen(attempt_id).await?.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(why.clone()))
     }
 
     /// The method's answer about the handoff of `attempt_id`, which the own app `maker` made,
     /// and whether it is the method's own answer to that handoff, for [`Paykit::verdict`]
     /// alone: every lookup of a handoff's outcome goes through there, whatever it is for. The method's
-    /// own answer ([`crate::Rail::handoff_answer`]) comes first, with no lookup; its history
+    /// own answer (`own`, [`Paykit::own_answer`]) comes first, with no lookup, a refusal that
+    /// doesn't stand ([`Paykit::refusal_stands`]) as `Failed`; its history
     /// ([`crate::Rail::payment_by`]) is read where the method declares one, unless the own
     /// answer is `Paid` ([`reads_history`]). The answer is
     /// the stronger of the two, `Paid` over `Pending` over `Failed` over none, the own answer
@@ -10784,9 +10822,10 @@ impl Paykit {
         &self,
         attempt_id: AttemptId,
         maker: [u8; 16],
+        (call_runs, own): OwnAnswer,
         lookup: Lookup,
     ) -> std::result::Result<MethodAnswer, RailError> {
-        let (call_runs, own) = self.own_answer(attempt_id, maker);
+        let own = own.map(|own| own.unwrap_or(RailOutcome::Failed));
         let history = if !reads_history(own.as_ref(), self.rail.declaration().history) {
             History::Unread
         } else if call_runs {
@@ -10825,8 +10864,9 @@ impl Paykit {
     }
 
     /// The [`Verdict`] on the handoff of `attempt_id`, which the own app `maker` made on the
-    /// claim `obligation`: the method is asked ([`Paykit::method_answer`]) and its answer
-    /// judged ([`Paykit::verdict_on`]), for an attempt a restore left in doubt for the method's
+    /// claim `obligation`: [`Verdict::Refused`] where the method's refusal of it stands
+    /// ([`Paykit::refusal_stands`]), with nothing looked up; otherwise the method is asked
+    /// ([`Paykit::method_answer`]) and its answer judged ([`Paykit::verdict_on`]), for an attempt a restore left in doubt for the method's
     /// history or not (`restored`: [`JournalEntry::restored_for_history`] where an entry is
     /// held), journaled at `journaled_at_ms` (`None` for one this installation never
     /// journaled). The time it is judged at is read after the lookup returns
@@ -10865,7 +10905,11 @@ impl Paykit {
         journaled_at_ms: Option<u64>,
         lookup: Lookup,
     ) -> Result<Verdict> {
-        let answer = self.method_answer(attempt_id, maker, lookup).await;
+        let own = self.own_answer(attempt_id, maker);
+        if let Some(why) = self.refusal_stands(&attempt_id, &own).await? {
+            return Ok(Verdict::Refused(why));
+        }
+        let answer = self.method_answer(attempt_id, maker, own, lookup).await;
         let own = maker == self.app_id();
         self.verdict_on(
             attempt_id,
@@ -10924,8 +10968,12 @@ impl Paykit {
             .as_ref()
             .is_some_and(JournalEntry::restored_for_history);
         let journaled_at = entry.as_ref().and_then(JournalEntry::handoff_journaled_at);
+        let own = self.own_answer(attempt_id, self.app_id());
+        if let Some(why) = self.refusal_stands(&attempt_id, &own).await? {
+            return Ok(Ok((Verdict::Refused(why), Some(RailOutcome::Failed))));
+        }
         let answer = match self
-            .method_answer(attempt_id, self.app_id(), Lookup::Once)
+            .method_answer(attempt_id, self.app_id(), own, Lookup::Once)
             .await
         {
             Ok(answer) => answer,
@@ -11295,7 +11343,7 @@ impl Paykit {
                 || !over.proof
                     && matches!(
                         self.own_answer(over.attempt_id, self.app_id()),
-                        (_, Some(RailOutcome::Paid(_)))
+                        (_, Some(Ok(RailOutcome::Paid(_))))
                     ))
     }
 
@@ -11349,7 +11397,7 @@ impl Paykit {
                 continue;
             }
             let (call_runs, own) = self.own_answer(attempt_id, self.app_id());
-            let own_paid = matches!(own, Some(RailOutcome::Paid(_)));
+            let own_paid = matches!(own, Some(Ok(RailOutcome::Paid(_))));
             // Not asked about any more, and without a proof: only the method's own `Paid` is
             // still taken, which needs no history, whenever it comes.
             if !asks && !own_paid {
@@ -11364,7 +11412,7 @@ impl Paykit {
             // sends its proof"). The question also stays while the call itself is still
             // running, whose answer may yet be `Paid`. Any other own answer lets it go, as the
             // window does.
-            let running = call_runs || matches!(own, Some(RailOutcome::Pending));
+            let running = call_runs || matches!(own, Some(Ok(RailOutcome::Pending)));
             if !kept && !own_paid && !running {
                 // The recheck's own flag, which only it clears; the method's word stays.
                 entry.failed_by_method = false;
@@ -11421,7 +11469,11 @@ impl Paykit {
                 // window is open (Paykit spec 7.2, "What a payment method declares"); leaving
                 // an `ask_method` entry unconverted ensures a later proof still checks the
                 // claim's actual resolution before setting `failed_on_claim`.
-                Verdict::Running | Verdict::Doubt | Verdict::NotMade | Verdict::NoWord => {}
+                Verdict::Running
+                | Verdict::Doubt
+                | Verdict::NotMade
+                | Verdict::Refused(_)
+                | Verdict::NoWord => {}
             }
         }
         Ok((out, failures))
@@ -11429,12 +11481,12 @@ impl Paykit {
 
     /// Resolve an attempt whose payment may have been handed off (Paykit spec 7.2, "What a
     /// payment method declares"), on the method's verdict ([`Paykit::verdict`]): a payment
-    /// made or not made resolves it, and one still running is reported so. Otherwise the claim
-    /// resolves it where it shows the attempt resolved already, by the user or by evidence:
-    /// the entry is finished, with no outcome of its own, and this is `None`. Only with no word
-    /// and no doubt is an idempotent method asked again, within its retention, for an entry no
-    /// restore left in doubt, while the claim still shows this app's attempt open; anything
-    /// else stays "may be paid" (Paykit spec 7.2, No second execution; 7.3).
+    /// made, not made or never started resolves it, and one still running is reported so.
+    /// Otherwise the claim resolves it where it shows the attempt resolved already, by the user
+    /// or by evidence: the entry is finished, with no outcome of its own, and this is `None`.
+    /// Only with no word and no doubt is an idempotent method asked again, within its retention,
+    /// for an entry no restore left in doubt, while the claim still shows this app's attempt
+    /// open; anything else stays "may be paid" (Paykit spec 7.2, No second execution; 7.3).
     pub(crate) async fn resolve_handed_off(
         &mut self,
         mut entry: JournalEntry,
@@ -11459,6 +11511,8 @@ impl Paykit {
                 entry.enter_stage(Stage::Paying);
                 RailOutcome::Failed
             }
+            // As the same answer to the call itself is recorded.
+            Verdict::Refused(why) => return self.report_refused(&mut entry, &why).await.map(Some),
             // No second execution of a payment that may have been made (Paykit spec 7.2).
             Verdict::Doubt => return self.end_repeat_or_wait(entry, &declaration, false).await,
             Verdict::NoWord => return self.end_repeat_or_wait(entry, &declaration, true).await,
@@ -15176,6 +15230,7 @@ mod method_answer_table {
             Verdict::Running => "Running",
             Verdict::Doubt => "Doubt",
             Verdict::NotMade => "NotMade",
+            Verdict::Refused(_) => "Refused",
             Verdict::NoWord => "NoWord",
         }
     }
