@@ -16933,7 +16933,6 @@ async fn proposal_beside_a_withdrawal(proposal_first: bool) {
         competing_proposal(&w, &shop, &wallet, &id);
     }
     wallet.receive(None).await.unwrap();
-    wallet.receive(None).await.unwrap();
     let listed = wallet.allowances().await.unwrap();
     let new = listed.iter().any(|view| view.allowance_id == id);
     let notices = wallet.notices().await.unwrap().len();
@@ -16949,6 +16948,67 @@ async fn test_allowances_proposal_after_a_withdrawal_in_the_same_read_is_recorde
 #[tokio::test]
 async fn test_allowances_proposal_before_a_withdrawal_in_the_same_read_is_recorded() {
     Box::pin(proposal_beside_a_withdrawal(true)).await;
+}
+
+#[tokio::test]
+async fn test_allowances_withdrawal_that_cant_be_placed_holds_no_new_proposal() {
+    // The shop's withdrawal of its eighth proposal arrives between the wallet's read and the
+    // write that records the proposal. The wallet can't tell which of the two it answers, and
+    // keeps it. The eight stand, and a ninth proposal is reported and dropped.
+    use std::sync::Arc;
+    let w = Arc::new(World::new());
+    let mut shop = Box::pin(shop(&w)).await;
+    let reads = Arc::new(crate::common::ReadHook::new(Arc::clone(&w.router)));
+    let mut wallet = Box::pin(w.join_through(
+        &w.alice,
+        "wallet",
+        AppScopes::new().allowance_execute().build().unwrap(),
+        paykit_sdk::PaykitConfig::default(),
+        crate::common::store(),
+        Arc::clone(&reads) as Arc<dyn pubky_dispatch_client::transport::Transport>,
+    ))
+    .await;
+    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+    let mut sent = Vec::new();
+    for read_after in [7, 1] {
+        wallet.receive(None).await.unwrap();
+        for _ in 0..read_after {
+            sent.push(
+                shop.propose_allowance(w.alice_id(), AllowanceRole::Allowee, terms())
+                    .await
+                    .unwrap(),
+            );
+        }
+    }
+    let eighth = Box::pin(pending_at(&shop, &sent[7].record)).await;
+    let (world, wallet_id) = (Arc::clone(&w), wallet.app_id());
+    reads.after_read("/records/", move || {
+        world.inject(
+            &world.bob,
+            "shop",
+            &world.alice,
+            &[wallet_id],
+            "paykit.allowance_end",
+            vec![eighth.proposal().hash()],
+            json!({ "allowance_id": eighth.allowance_id().as_str() })
+                .as_object()
+                .cloned()
+                .unwrap(),
+        );
+    });
+    for _ in 0..2 {
+        wallet.receive(None).await.unwrap();
+        assert_eq!(wallet.allowances().await.unwrap().len(), 8);
+    }
+    assert!(reads.fired());
+    assert_eq!(Box::pin(kept_under(&wallet, b"ae/")).await, 1);
+
+    let ninth = paykit_lib::AllowanceId::generate().unwrap();
+    competing_proposal(&w, &shop, &wallet, &ninth);
+    wallet.receive(None).await.unwrap();
+    let kept = Box::pin(kept_under(&wallet, b"pr/")).await;
+    assert_eq!((wallet.notices().await.unwrap().len(), kept), (1, 0));
+    assert_eq!(wallet.allowances().await.unwrap().len(), 8);
 }
 
 #[tokio::test]

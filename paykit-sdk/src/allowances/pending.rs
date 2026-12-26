@@ -256,24 +256,21 @@ impl Paykit {
         }))
     }
 
-    /// Whether a withdrawal received from `peer` is still to be placed over the pending proposal
-    /// it names, which [`Paykit::pending_count`] counts until then (Paykit spec 8.3.1).
-    async fn withdrawal_makes_room(&self, peer: &[u8; 32]) -> Result<bool> {
-        for (_, end) in self.local_scan::<KeptMessage>(key::ALLOWANCE_ENDS).await? {
-            let end = end.stored(&self.identity())?;
+    /// Place the withdrawals received from `peer` over the pending proposals the app holds. One
+    /// that can't be placed now stays kept (Paykit spec 8.3.1).
+    async fn place_withdrawals(&mut self, peer: &[u8; 32]) -> Result<()> {
+        for (rest, kept) in self.local_scan::<KeptMessage>(key::ALLOWANCE_ENDS).await? {
+            let end = kept.stored(&self.identity())?;
             let id = super::named_allowance(end.body()).ok_or_else(PaykitError::corrupt)?;
-            let target = allowance_record_target(Collection::AllowanceProposals, &end.sender(), id);
+            let target = allowance_record_target(Collection::AllowanceProposals, peer, id);
             let key = self.app.record_key(&target)?;
-            if self.app.shared_record(&key).await?.is_some_and(|held| {
-                self.selected_pending(&held).is_ok_and(|(pending, _)| {
-                    let p = pending.proposal();
-                    p.sender() == *peer && end.message().refs[..] == [p.hash()]
-                })
-            }) {
-                return Ok(true);
+            let held = self.app.shared_record(&key).await?;
+            if end.sender() == *peer && held.is_some_and(|held| held.content.value().is_some()) {
+                let stop = format!("{}{rest}", key::ALLOWANCE_ENDS);
+                Box::pin(self.remove_withdrawn_proposal(&end, &kept, &stop)).await?;
             }
         }
-        Ok(false)
+        Ok(())
     }
 
     pub(super) async fn absent_record(&mut self, target: &RecordTarget) -> Result<()> {
@@ -1451,13 +1448,15 @@ impl Paykit {
         if held.pending_source.is_some() {
             return Ok(Some(Placed::Waits));
         }
-        let Ok(count) = self.pending_count(report, &peer, false).await? else {
+        let mut counted = self.pending_count(report, &peer, false).await?;
+        if counted.as_ref().is_ok_and(|count| *count >= LIMIT) {
+            self.place_withdrawals(&peer).await?;
+            counted = self.pending_count(report, &peer, false).await?;
+        }
+        let Ok(count) = counted else {
             return Ok(Some(Placed::Waits));
         };
         if count >= LIMIT {
-            if self.withdrawal_makes_room(&peer).await? {
-                return Ok(Some(Placed::Waits));
-            }
             let at = key::message_notice(&peer, original);
             if self.kept_notice(&at).await?.is_none() {
                 let notice = crate::stored::given_up_notice(
