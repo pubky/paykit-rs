@@ -764,9 +764,9 @@ fn transport_category(
         T::Refused(_) => (NotSent, "transport_refused"),
         // The transport couldn't build the request.
         T::InvalidRequest(_) => (NotSent, "transport_invalid_request"),
-        // The call took longer than its timeout, or failed otherwise, once the request may
-        // have gone out.
-        T::Timeout | T::Other(_) => NO_ANSWER,
+        // The call took longer than its timeout, made room for another, or failed otherwise,
+        // once the request may have gone out.
+        T::Timeout | T::GaveWay | T::Other(_) => NO_ANSWER,
         // The request went out and its answer was larger than the transport takes.
         T::TooLarge(_) => (OutcomeUnknown, "transport_answer_too_large"),
         T::UnreadableSignedHeader { .. } => SENT_UNVERIFIED,

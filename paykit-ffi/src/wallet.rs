@@ -59,6 +59,12 @@ pub(crate) struct Calls {
     /// The reads of the feed. As the others, one that waits ends the wait for a payment method
     /// ([`called`]).
     reads: WaitingCalls,
+    /// Those of the calls that save their own write at once, without an answer of the Dispatch:
+    /// the first try of a new request gives way to one ([`Paykit::requests_give_way_to`]).
+    pub(crate) saving: WaitingCalls,
+    /// Told when the host no longer waits for a new request's first try
+    /// ([`NativeWallet::stop_waiting_for_first_try`]).
+    first_try: Arc<Notify>,
     /// Told of each new count.
     added: Arc<Notify>,
 }
@@ -148,7 +154,7 @@ pub struct NativeWallet {
 
 impl NativeWallet {
     pub(crate) fn opened(
-        app: Paykit,
+        mut app: Paykit,
         rail: Arc<crate::HostRail>,
         transport: Arc<OwnDispatch>,
         home: Arc<dyn HistoryHomeserver>,
@@ -157,6 +163,7 @@ impl NativeWallet {
     ) -> Result<Arc<Self>, WalletError> {
         let (commands, queue) = mpsc::unbounded_channel();
         let calls = Calls::default();
+        app.requests_give_way_to(&calls.saving);
         let (leave_by, cut) = watch::channel(None);
         let (outcome, left) = watch::channel(None);
         let flights = rail.flights().clone();
@@ -215,6 +222,21 @@ impl NativeWallet {
         F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
     {
         self.run(call, true).await
+    }
+
+    /// [`Self::with_wallet`] for a call that saves its own write at once: it doesn't wait for the
+    /// answer to a new request's first try.
+    pub(crate) async fn save_with_wallet<T, F>(&self, call: F) -> Result<T, WalletError>
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
+    {
+        let waiting = self.commands.calls.saving.add();
+        self.with_wallet(move |app| {
+            drop(waiting);
+            call(app)
+        })
+        .await
     }
 
     /// [`Self::with_wallet`] for a call that may need something of a payee: the call runs anew
@@ -464,6 +486,23 @@ struct Current {
 /// Inside a wallet command: the App ID the command's payments belong to.
 pub(crate) fn current_app() -> Option<AppId> {
     CURRENT.try_with(|current| current.app).ok()
+}
+
+/// Inside a wallet command: send the new request `request`, whose first try gives way also when
+/// the host asks for it ([`NativeWallet::stop_waiting_for_first_try`]). That counts as a call that
+/// waits until this request ends, so the next one has its own try again.
+pub(crate) async fn first_try<T>(request: impl Future<Output = T>) -> T {
+    let Ok(calls) = CURRENT.try_with(|current| current.calls.clone()) else {
+        return request.await;
+    };
+    tokio::pin!(request);
+    tokio::select! {
+        ended = &mut request => ended,
+        () = calls.first_try.notified() => {
+            let _asked = calls.saving.add();
+            request.await
+        }
+    }
 }
 
 /// Inside a wallet command: wait until something else waits for the wallet, or the wallet is
@@ -801,6 +840,15 @@ async fn serve(
 
 #[uniffi::export]
 impl NativeWallet {
+    /// Have the `sendRequest` under way answer without the Dispatch's answer to its first try: it
+    /// then returns `Kept`, saved, and goes again by itself, once. It returns at once and doesn't
+    /// wait for the wallet. With no `sendRequest` under way, also when one still waits for
+    /// another call, it does nothing, and it says nothing about a later request. When to call it
+    /// is the host's choice, such as when its user has waited long enough.
+    pub fn stop_waiting_for_first_try(&self) {
+        self.commands.calls.first_try.notify_waiters();
+    }
+
     /// Finish the call in progress, refuse later calls ([`NativeWallet::app_id`] and
     /// [`NativeWallet::identity`] still answer) and release writer ownership so another handle
     /// can load. The messages still to be sent stay queued, those of the calls just made

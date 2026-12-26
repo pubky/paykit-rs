@@ -28,6 +28,16 @@ impl OwnDispatch {
         })
     }
 
+    /// Note that a request to that account ended without an answer, keeping the reason of one
+    /// noted already.
+    pub(crate) fn no_answer(&self) {
+        self.unanswered.send_if_modified(|noted| {
+            let answered = noted.is_none();
+            noted.get_or_insert(Error::Timeout);
+            answered
+        });
+    }
+
     /// Note what became of a request with this path (Dispatch wire 7.4).
     fn note(&self, path: &str, answer: Result<Response, Error>) -> Result<Response, Error> {
         let own = self.own.get().map(|own| format!("/v1/{}/", pubky_id(own)));

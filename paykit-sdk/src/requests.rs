@@ -509,6 +509,9 @@ pub struct SentRequest {
     /// The request: its record is written in the batch that queues it, so it is known once
     /// the call returns, and written once that batch is answered.
     pub request: Option<RequestRef>,
+    /// Whether the first try gave way to another call, without an answer of the Dispatch
+    /// ([`Paykit::requests_give_way_to`]).
+    pub gave_way: bool,
 }
 
 /// A message this app sent that its record holds, such as an acceptance or period details:
@@ -1291,16 +1294,20 @@ impl Paykit {
                 Some(&target),
             )?,
         )?;
-        let batch = OpBatch::for_protocol(crate::protocol::BACKUP_NAME)
+        let mut batch = OpBatch::for_protocol(crate::protocol::BACKUP_NAME)
             .entry(write)
             .queue(signed)
             .locals(tx.into_writes())
             .may_wait();
+        if let Some(calls) = &self.requests_give_way_to {
+            batch = batch.gives_way_to(calls);
+        }
         let request = Some(RequestRef {
             payee: own,
             request_hash: hash,
         });
         if let Err(error) = self.submit(batch).await {
+            let gave_way = crate::outbound::gave_way(&error);
             let delivery = match (error.kept_batch(), error) {
                 // The client indexes the request by its `msg_id` in the commit that keeps the
                 // batch, so `Paykit::message_delivery` answers it from there, after a reload
@@ -1324,6 +1331,7 @@ impl Paykit {
                 msg_id,
                 delivery,
                 request,
+                gave_way,
             });
         }
         // The request is recorded and queued: whatever keeps it from being sent now leaves it
@@ -1336,6 +1344,7 @@ impl Paykit {
             delivery: self.delivered(&msg_id).await,
             msg_id,
             request,
+            gave_way: false,
         })
     }
 
