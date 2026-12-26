@@ -66,14 +66,11 @@ pub(crate) fn set_divergent_for(
 pub(crate) fn needs_care(store: &Arc<dyn StateStore>, app_id: &[u8; 16], record: &[u8; 32]) {
     let ns = pubky_dispatch_client::store::client_namespace(app_id);
     let name = pubky_dispatch_core::enc::b64(record);
-    let index = store.scan(&ns, b"recc/", None, u32::MAX).unwrap();
-    let Some(listed_at) = index.iter().find_map(|(key, _)| {
-        let key = std::str::from_utf8(key).unwrap();
-        let collection = key.strip_suffix(name.as_str())?;
-        collection.strip_prefix("recc/")
-    }) else {
+    let Some((indexed, _)) = index_row(store, &ns, &name) else {
         return;
     };
+    let listed_at = indexed.strip_prefix("recc/").unwrap();
+    let listed_at = listed_at.strip_suffix(name.as_str()).unwrap();
     let list = format!("rcare/{}", listed_at.trim_end_matches('/'));
     let row = format!("{list}/{name}").into_bytes();
     if store.get(&ns, &row).unwrap().is_some() {
@@ -92,8 +89,23 @@ pub(crate) fn needs_care(store: &Arc<dyn StateStore>, app_id: &[u8; 16], record:
     store.commit(batch).unwrap();
 }
 
+/// The client's index row (`recc/<collection>/<key>`) of the record `name` in `ns` on `store`,
+/// with its key, `None` for one the app doesn't hold.
+fn index_row(
+    store: &Arc<dyn StateStore>,
+    ns: &str,
+    name: &str,
+) -> Option<(String, serde_json::Value)> {
+    let index = store.scan(ns, b"recc/", None, u32::MAX).unwrap();
+    index.into_iter().find_map(|(key, row)| {
+        let key = String::from_utf8(key).unwrap();
+        key.ends_with(name)
+            .then(|| (key, serde_json::from_slice(&row).unwrap()))
+    })
+}
+
 /// Change the row the client of the app `app_id` keeps of `record` on `store` to one that
-/// needs care.
+/// needs care, and with it what the client's index says of the record.
 pub(crate) fn edit_held(
     store: &Arc<dyn StateStore>,
     app_id: &[u8; 16],
@@ -105,12 +117,37 @@ pub(crate) fn edit_held(
     let held = store.get(&ns, &key).unwrap().expect("the record is held");
     let mut row: serde_json::Value = serde_json::from_slice(&held).unwrap();
     edit(&mut row["d"]);
+    let name = pubky_dispatch_core::enc::b64(record);
+    let (indexed, mut says) = index_row(store, &ns, &name).expect("a record held is indexed");
+    let held = &row["d"];
+    says["d"]["live"] = (held["content"] != "Deleted").into();
+    says["d"]["version"] = held["version"].clone();
+    says["d"]["value_len"] = value_len(&held["content"]).into();
     let mut batch = WriteBatch::new();
     batch
         .put(&ns, key, serde_json::to_vec(&row).unwrap())
         .unwrap();
+    batch
+        .put(
+            &ns,
+            indexed.into_bytes(),
+            serde_json::to_vec(&says).unwrap(),
+        )
+        .unwrap();
     store.commit(batch).unwrap();
     needs_care(store, app_id, record);
+}
+
+/// The length of the value in a held record's `content`, 0 for one without: kept as text after
+/// a colon, or as base64.
+fn value_len(content: &serde_json::Value) -> usize {
+    let Some(value) = content["Value"].as_str() else {
+        return 0;
+    };
+    match value.strip_prefix(':') {
+        Some(text) => text.len(),
+        None => pubky_dispatch_core::enc::unb64(value).unwrap().len(),
+    }
 }
 
 /// Confirm `record` as the app shows it now ([`Paykit::divergent_records`]), as a host does
