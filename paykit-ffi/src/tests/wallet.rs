@@ -1,5 +1,6 @@
 use super::{
     finish_sends,
+    lookups::draft,
     method::{Account, HELD_PAY_LIMIT},
     signer,
     storage::DeviceStore,
@@ -1430,6 +1431,52 @@ async fn wallet_config(world: &World) -> TestResult {
 fn test_wallet_config_applies_sdk_defaults_and_host_choices() {
     run(Backend::Scripted, wallet_config);
     run(Backend::Service, wallet_config);
+}
+
+/// A backup is UTF-8 text, so a host may keep it as a string of its own JSON document: the wallet
+/// restored from what it reads there holds the same request, whatever its text.
+async fn backup_kept_as_text(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let scopes = WalletScopes {
+        request: true,
+        ..Default::default()
+    };
+    let (_host, wallet, id, _signer) = Box::pin(enrolled_wallet(
+        world,
+        root.path(),
+        account.clone(),
+        scopes,
+        None,
+    ))
+    .await?;
+    let peer = world.identity("asked-peer")?.public();
+    let reference = "\"Caf\u{e9}\" \u{1f375} \\ \u{2028}\u{65e5}\u{672c}";
+    wallet.send_request(peer.into(), draft(reference)).await?;
+    let backup = wallet.backup().await?;
+    wallet.shutdown().await?;
+
+    let document = serde_json::to_string(std::str::from_utf8(&backup)?)?;
+    let read: String = serde_json::from_str(&document)?;
+    let kept = read.into_bytes();
+    assert!(kept == backup);
+    let device = tempfile::tempdir()?;
+    let restoring = host(world, device.path(), account);
+    let _ = DeviceStore::open(device.path());
+    let restored = Box::pin(restoring.restore(id, kept)).await?;
+    while restored.receive().await?.more {}
+    let sold = restored.payee_activity().await?;
+    assert_eq!(
+        sold.entries[0].payment_reference.as_deref(),
+        Some(reference)
+    );
+    restored.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_wallet_backup_kept_as_text_restores() {
+    run(Backend::Scripted, backup_kept_as_text);
 }
 
 /// Payment outcomes reach the host exactly once across background settles, cancelled host
