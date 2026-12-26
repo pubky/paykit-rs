@@ -189,9 +189,12 @@ impl NativeWallet {
 
     /// Finish Paykit's reconciliation by itself (Paykit spec 7.3; Dispatch spec 12.4). It
     /// reconciles, as [`Self::reconcile`] does, and ends Paykit's part of reconcile mode with
-    /// no confirmation. Call it after each `receive`
-    /// while a restore is unfinished, and once after each load and restore: a payment record
-    /// sealed under a scope key this wallet didn't hold may open since, and is reconciled then.
+    /// no confirmation. Call it after each `receive`, always, also once it has answered `Done`:
+    /// the host keeps no state of its own about a restore. A payment record sealed under a
+    /// scope key this wallet didn't hold can open at any later `receive`, and a payment made
+    /// after the backup that only that record names is reported, and its proof sent, by the
+    /// call after it, not by the `receive` or a resume. With nothing due a call sends no
+    /// request and writes nothing: it reads a few local entries.
     ///
     /// - `Done`: Paykit's part is over; ask nothing. Payments resume once every protocol the
     ///   wallet runs has finished (a wallet that runs `swap` also calls

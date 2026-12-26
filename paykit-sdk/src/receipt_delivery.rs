@@ -13,7 +13,7 @@ use crate::activity::ActivityTarget;
 use crate::error::{PaykitError, Result};
 use crate::paykit::Paykit;
 use crate::receipts::ReceiptBinding;
-use crate::state::StateKey;
+use crate::state::{key, StateKey};
 use crate::waiting::says_nothing;
 
 /// The client first writes the sixteen-byte ID. A verified answer for this exact write
@@ -97,7 +97,7 @@ impl Paykit {
         let Some((target, stored)) = self.current_receipt(&current).await? else {
             return Ok(());
         };
-        if crate::state::key::receipt_batch(
+        if key::receipt_batch(
             &current.key,
             &stored.hash(),
             &stored.message().msg_id,
@@ -130,14 +130,19 @@ impl Paykit {
 
     /// Bind the restored intent to its exact applied receipt and the current shared record.
     pub(crate) async fn note_imported_receipt_batches(&mut self) -> Result<()> {
-        for (suffix, _) in self.local_scan::<ReceiptBatch>("ri/").await? {
-            self.retire_refused_receipt_batch(Some(&format!("ri/{suffix}")))
+        for (suffix, _) in self
+            .local_scan::<ReceiptBatch>(key::RECEIPT_BATCHES)
+            .await?
+        {
+            self.retire_refused_receipt_batch(Some(&format!("{}{suffix}", key::RECEIPT_BATCHES)))
                 .await?;
         }
-        let markers = self.local_scan::<ReceiptBatch>("ir/").await?;
+        let markers = self
+            .local_scan::<ReceiptBatch>(key::IMPORTED_RECEIPT_BATCHES)
+            .await?;
         let mut evidence = None;
         for (suffix, state) in markers {
-            let marker = format!("ir/{suffix}");
+            let marker = format!("{}{suffix}", key::IMPORTED_RECEIPT_BATCHES);
             let Some(StateKey::ReceiptBatch {
                 record,
                 hash,

@@ -2618,7 +2618,9 @@ impl Paykit {
     /// # Errors
     ///
     /// A stale, stopped or conflicted proposal or an uncertain current record cannot be
-    /// accepted. A seller accepts using this method. The payer uses [`Self::accept_executable_allowance`].
+    /// accepted. [`Refusal::DispatchUnavailable`] while the Dispatch gives no answer about the
+    /// proposal, with nothing kept or sent: call again later.
+    /// A seller accepts using this method. The payer uses [`Self::accept_executable_allowance`].
     /// [`Refusal::AlreadyAccepted`] or [`Refusal::Rejected`] for one answered already, by this
     /// app or another own app.
     /// Both approval and contacts scopes are required to send the signed reply.

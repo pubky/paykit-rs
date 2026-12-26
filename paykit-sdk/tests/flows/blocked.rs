@@ -1010,7 +1010,7 @@ async fn test_blocked_mark_queued_request_sent_to_another_contact_refused_as_cor
 }
 
 /// A corrupted dropped-reply mark points at another message in the same wallet, as one of
-/// `hash`.
+/// `hash`, and so does its sender's row of requests: only the message itself shows it.
 async fn point_reply_mark_at(shop: &mut Paykit, msg_id: &str, hash: [u8; 32]) {
     let (key, value) = shop
         .app()
@@ -1019,18 +1019,29 @@ async fn point_reply_mark_at(shop: &mut Paykit, msg_id: &str, hash: [u8; 32]) {
         .unwrap()
         .remove(0);
     let mut mark: serde_json::Value = serde_json::from_slice(&value).unwrap();
-    mark["d"]["queued"] = serde_json::json!({
+    let request = serde_json::json!({
         "msg_id": msg_id,
         "hash": pubky_dispatch_core::enc::b64(&hash),
     });
+    let asks = serde_json::json!({"v": 10, "d": {
+        "asks": [{
+            "request": request,
+            "from_ms": mark["d"]["earliest_ms"],
+            "latest_ms": mark["d"]["latest_ms"],
+            "accepted": null,
+        }],
+        "retired": [],
+    }});
+    mark["d"]["queued"] = request;
+    let asks_key = [&b"ra/"[..], key.strip_prefix(b"pd/").unwrap()].concat();
+    let writes = [(key, mark), (asks_key, asks)].map(|(key, value)| {
+        pubky_dispatch_client::app::LocalWrite::Put {
+            key,
+            value: serde_json::to_vec(&value).unwrap(),
+        }
+    });
     shop.app_mut()
-        .protocol_commit(
-            "paykit",
-            &[pubky_dispatch_client::app::LocalWrite::Put {
-                key,
-                value: serde_json::to_vec(&mark).unwrap(),
-            }],
-        )
+        .protocol_commit("paykit", &writes)
         .await
         .unwrap();
 }

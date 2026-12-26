@@ -1,6 +1,6 @@
-//! After a provider loss the history record may be gone with the service: what is dated before
-//! the end of the loss's window is judged as if records of its side were moved, and what is
-//! dated later as ever (Paykit spec 6.1, "Histories").
+//! After a provider loss the history record may be gone with the service: what is old is judged
+//! as if records of its side were moved, until the app has found no history file in the folder
+//! (Paykit spec 6.1, "Histories").
 
 use std::sync::Arc;
 
@@ -18,8 +18,10 @@ use pubky_dispatch_core::records::{CLOCK_TOLERANCE_MS, DAY_MS};
 use super::{as_listed, is_paid, moved_some, one_time, pay, signed};
 use crate::common::{finish_listing, request_from, store, World};
 use crate::credit_once::selling;
+use crate::history::idle;
 use crate::over_a_delete::credited_by_hand;
 use crate::paid_after_failure::{handed_off_with, undated};
+use crate::paid_periods::{notes, Side};
 use crate::period_payments::{by_policy, by_user, february, january, march, monthly};
 use crate::provider_loss::{declare_loss, doubt_of, executions, follow_loss, kept_loss, restored};
 use crate::stored::kept;
@@ -102,37 +104,63 @@ async fn test_not_here_after_loss_ended_subscription_sent_again_stays_by_hand() 
 }
 
 #[tokio::test]
-async fn test_not_here_after_loss_later_requests_are_paid_as_ever() {
-    // Dated after the loss's window, and read in time. The days pass afterwards.
-    let w = World::new();
-    drop(w.wallet("phone").await);
-    let mut shop = w.shop().await;
-    shop.app_mut().invite(&w.alice_id()).await.unwrap();
-    let next = declare_loss(&w);
-    let mut wallet = joins(&w, &next).await;
-    past_the_loss(&w, &wallet).await;
-    let (once, request) = signed(&w, one_time(&w));
-    let (monthly, subscription) = signed(&w, monthly());
-    comes(&w, &next, &mut wallet, &once).await;
-    comes(&w, &next, &mut wallet, &monthly).await;
-    w.clock.advance_ms(MOVED_AFTER_MS);
-    let shown = as_listed(&wallet, &request).await;
-    assert_eq!(shown.status, RequestStatus::Open);
-    assert!(!shown.manual_only);
-    let paid = pay(&mut wallet, &request, PayOptions::default()).await;
-    assert!(is_paid(&paid), "{paid:?}");
-    assert!(!as_listed(&wallet, &subscription).await.manual_only);
-    wallet.accept_subscription(&subscription).await.unwrap();
-    w.clock.set_ms(w.clock.now_ms().max(february().starts_at));
-    wallet.receive(None).await.unwrap();
-    let paid = by_policy(&mut wallet, &subscription, february()).await;
-    assert!(is_paid(&paid), "{paid:?}");
+async fn test_not_here_after_loss_later_requests_are_in_no_doubt() {
+    // Dated after the loss's window. The host was idle before, and the wallet found no history at
+    // the Homeserver. Read in time they are paid as ever, and sent again once old for their user
+    // to pay.
+    for late in [false, true] {
+        let w = World::new();
+        drop(w.wallet("phone").await);
+        let mut shop = w.shop().await;
+        shop.app_mut().invite(&w.alice_id()).await.unwrap();
+        let next = declare_loss(&w);
+        let mut wallet = joins(&w, &next).await;
+        past_the_loss(&w, &wallet).await;
+        idle(&w, &mut wallet).await;
+        let (once, request) = signed(&w, one_time(&w));
+        let (monthly, subscription) = signed(&w, monthly());
+        let old = w.clock.now_ms() + MOVED_AFTER_MS;
+        if late {
+            w.clock.set_ms(old);
+        }
+        comes(&w, &next, &mut wallet, &once).await;
+        comes(&w, &next, &mut wallet, &monthly).await;
+        w.clock.set_ms(old.max(w.clock.now_ms()));
+        let shown = as_listed(&wallet, &request).await;
+        assert_eq!(shown.status, RequestStatus::Open);
+        assert_eq!(shown.manual_only, late);
+        let paid = pay(&mut wallet, &request, PayOptions::default()).await;
+        assert!(is_paid(&paid), "{late}: {paid:?}");
+        let shown = as_listed(&wallet, &subscription).await;
+        assert_eq!(shown.manual_only, late);
+        wallet.accept_subscription(&subscription).await.unwrap();
+        w.clock.set_ms(w.clock.now_ms().max(february().starts_at));
+        wallet.receive(None).await.unwrap();
+        let mut paid = by_policy(&mut wallet, &subscription, february()).await;
+        if late {
+            assert!(paid.is_err(), "{paid:?}");
+            paid = by_user(
+                &mut wallet,
+                &subscription,
+                february(),
+                PayOptions::default(),
+            )
+            .await;
+        }
+        assert!(is_paid(&paid), "{late}: {paid:?}");
+    }
 }
 
 #[tokio::test]
 async fn test_not_here_after_loss_payee_keeps_the_proof_of_an_old_period() {
-    // The shop is alice's here, and hers is the loss. January is old, February isn't.
-    for (period, by_hand) in [(january(), true), (february(), false)] {
+    // The shop is alice's here, and hers is the loss. January is old, February isn't. Its request's
+    // record may be an older copy at the new service, so one without a note says nothing, and one
+    // with it that January was credited.
+    for (period, noted, by_hand) in [
+        (january(), false, true),
+        (january(), true, false),
+        (february(), false, false),
+    ] {
         let w = World::new();
         let mut shop = w.join(&w.alice, "shop", selling()).await;
         let pays = AppScopes::new().pay().build().unwrap();
@@ -143,6 +171,9 @@ async fn test_not_here_after_loss_payee_keeps_the_proof_of_an_old_period() {
         wallet.receive(None).await.unwrap();
         wallet.accept_subscription(&request).await.unwrap();
         shop.receive(None).await.unwrap();
+        if noted {
+            notes(&mut shop, Side::Payee, &request, &[period]).await;
+        }
         w.clock.set_ms(period.ends_at + 60_000);
         declare_loss(&w);
         follow_loss(&mut shop).await;
@@ -156,12 +187,15 @@ async fn test_not_here_after_loss_payee_keeps_the_proof_of_an_old_period() {
             shop.receive(None).await.unwrap();
             assert_eq!(kept(&shop, "pr/").await.len(), usize::from(by_hand));
         }
-        let record = shop.payee_activity().await.unwrap()[0].periods[0].record;
+        let shown = shop.payee_activity().await.unwrap()[0].periods[0].clone();
+        assert!(shown.paid);
+        assert_eq!((shown.credited, shown.record_unread), (noted, noted));
         if by_hand {
-            credited_by_hand(&mut shop, &record).await;
+            credited_by_hand(&mut shop, &shown.record).await;
             assert!(kept(&shop, "pr/").await.is_empty());
-        } else {
-            let held = shop.app().shared_record(&record).await.unwrap().unwrap();
+        } else if !noted {
+            let held = shop.app().shared_record(&shown.record).await.unwrap();
+            let held = held.unwrap();
             let value = held.content.value().unwrap();
             let period = ActivityRecord::read(value, &w.alice_id(), ActivitySide::Payee).unwrap();
             assert!(period.proof.is_some());

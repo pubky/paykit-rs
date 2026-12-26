@@ -59,7 +59,6 @@ use crate::activity::{self, KeptSide, SideTag};
 use crate::allowances::ConsentEntry;
 use crate::allowances::UsersEnd;
 use crate::backup_layer;
-use crate::hold::RestoreHold;
 use crate::marks::{DropMark, KeyWaitMark, QueuedRequest};
 use crate::notices::KeptNotice;
 use crate::pay::ListAsk;
@@ -115,6 +114,29 @@ pub(crate) struct QueuedAsk {
     pub(crate) queued: Option<QueuedRequest>,
 }
 
+impl QueuedAsk {
+    /// One ask covering `self` and `other`, of one sender from one time: up to the later end,
+    /// with none where either has none. It names a request either was made with only where
+    /// that one asks for as much, so nothing is left out for it.
+    pub(crate) fn covering(self, other: Self) -> Self {
+        let until_ms = self
+            .until_ms
+            .zip(other.until_ms)
+            .map(|(one, more)| one.max(more));
+        let (sender, from_ms) = (self.sender, self.from_ms);
+        let queued = [other, self]
+            .into_iter()
+            .filter(|ask| ask.until_ms == until_ms)
+            .find_map(|ask| ask.queued);
+        Self {
+            sender,
+            from_ms,
+            until_ms,
+            queued,
+        }
+    }
+}
+
 /// A `missed` item's mark (`p/mi/<from>`): the time its re-sends ask from, and the
 /// counterparties asked already for it, kept while a record whose counterparty it may still
 /// have to ask is sealed under a scope key the app doesn't hold yet (`resend.rs`).
@@ -124,6 +146,15 @@ pub(crate) struct MissedItemMark {
     pub(crate) from_ms: u64,
     /// In increasing order, each once.
     pub(crate) asked: Vec<[u8; 32]>,
+}
+
+impl MissedItemMark {
+    /// One mark covering `self` and `other`, the same item's on two sides of a restore: only
+    /// a counterparty both asked counts as asked.
+    pub(crate) fn covering(mut self, other: Self) -> Self {
+        self.asked.retain(|sender| other.asked.contains(sender));
+        self
+    }
 }
 
 /// The own app, as the protocol's callbacks need it.
@@ -819,11 +850,12 @@ pub(crate) const OTHER_VERSION_INSTALLED: &str =
 /// its entries marked restored (Paykit spec 7.2). The journal's checks are
 /// [`JournalEntry::check_restored`]'s, as every runtime read checks an entry, its claim
 /// keys blinded under the backup's naming key, each entry at its own attempt's key, and at
-/// most one active payment entry holding no proof not restored before for one obligation,
-/// since a payment in progress blocks any other; a definitive failure remains open only for
-/// outcome follow-up, and an entry an earlier restore left open beside an active payment is
-/// that payment's doubt, never handed off again. `Err` names the rule,
-/// without content: nothing is written. Pure: it is called at backup time too.
+/// most one active payment entry holding no proof, neither restored before nor ended in the
+/// installation, for one obligation, since a payment in progress blocks any other; a
+/// definitive failure remains open only for outcome follow-up, and an entry an earlier
+/// restore left open beside an active payment is that payment's doubt, never handed off
+/// again. `Err` names the rule, without content: nothing is written. Pure: it is called at
+/// backup time too.
 ///
 /// The layer's schema is closed (`state::StateKey`): a key no builder of the SDK writes is
 /// refused, every key occurs once and is parsed whole, and every value is read as its
@@ -1010,23 +1042,8 @@ pub(crate) fn restore_paykit_layer(
     if keys.len() != state.len() {
         return Err("Paykit's local state in the backup repeats a key".into());
     }
-    let before = state
-        .iter()
-        .find(|(key, _)| key.as_slice() == key::RESTORE_HOLD.as_bytes())
-        .map(|(key, value)| state::restored::<RestoreHold>(key, value, &binder))
-        .transpose()
-        .map_err(|_| String::from("the backup's restore hold cannot be read"))?;
-    // The hold identifier the backup's confirmations and approvals for execution are
-    // matched to: one given under an older identifier counted for nothing there, and carries
-    // nothing here.
-    let backup_epoch = state
-        .iter()
-        .find(|(key, _)| key.as_slice() == key::HOLD_EPOCH.as_bytes())
-        .map(|(key, value)| state::restored::<crate::hold::HoldEpoch>(key, value, &binder))
-        .transpose()
-        .map_err(|_| String::from("the backup's hold identifier cannot be read"))?;
-    let mut approvals = std::collections::BTreeMap::new();
-    let mut confirmed_before = std::collections::BTreeSet::new();
+    // The holds of both sides, with the answers the backup's user gave to its own.
+    let holds = crate::hold::RestoredHolds::read(restoring, &binder, &state)?;
     let mut executor_history = std::collections::BTreeMap::new();
     for (key, value) in restoring
         .previous_local_scan(key::EXECUTOR_CHECKPOINTS.as_bytes())
@@ -1068,12 +1085,35 @@ pub(crate) fn restore_paykit_layer(
         compactions.insert(key, receipt);
     }
     let mut open = std::collections::BTreeSet::new();
-    let mut recordings = std::collections::BTreeSet::new();
+    let mut recordings = std::collections::BTreeMap::new();
     let mut receipt_batches = std::collections::BTreeMap::new();
     let mut awaiting_recording = std::collections::BTreeSet::new();
+    // The attempts whose entry is the installation's copy in place of the backup's.
+    let mut kept_here = std::collections::BTreeSet::new();
     let mut journaled = std::collections::BTreeSet::new();
     let mut acknowledged = Vec::new();
-    let mut writes = crate::reply_asks::restore(restoring, &binder, &state)?;
+    // The installation's stops: a restore in place keeps the store's unacknowledged
+    // reports under their IDs, so the decision taken on them stays with them (Paykit spec
+    // 8.1, 9).
+    let mut previous_stops = std::collections::BTreeMap::new();
+    for (k, value) in restoring
+        .previous_local_scan(key::QUEUED_STOPS.as_bytes())
+        .map_err(|_| "the installation's queued stops cannot be read")?
+    {
+        let stop = state::restored::<crate::send_holds::QueuedStop>(&k, &value, &binder)
+            .map_err(|_| "the installation holds an invalid queued stop")?;
+        previous_stops.insert(k, stop);
+    }
+    // The re-send requests that store still owes go on, and what named one names it still. Any
+    // other is taken out of the restored outbox, and what it asked for is asked anew (Paykit
+    // spec 7.2, "What a restore loses").
+    let asks_owed: std::collections::BTreeSet<String> = previous_stops
+        .values()
+        .filter(|stop| stop.owes_an_ask())
+        .map(|stop| stop.msg_id.clone())
+        .collect();
+    let still_owed = |ask: &QueuedRequest| asks_owed.contains(&ask.msg_id);
+    let mut writes = crate::reply_asks::restore(restoring, &binder, &state, &still_owed)?;
     // An in-place restore from an earlier backup keeps the installation's divergence seen and
     // highest floor seen, its held floor record's included (Paykit wire 5.6).
     let mut floor_kept = previous_floor_kept(restoring, &binder)?;
@@ -1087,19 +1127,8 @@ pub(crate) fn restore_paykit_layer(
     let previous_loss = previous_loss_boundary(restoring, &binder)?;
     let mut backup_loss = None;
     let mut statements = Vec::new();
-    // The installation's stops: a restore in place keeps the store's unacknowledged
-    // reports under their IDs, so the decision taken on them stays with them (Paykit spec
-    // 8.1, 9).
-    let mut previous_stops = std::collections::BTreeMap::new();
-    for (k, value) in restoring
-        .previous_local_scan(key::QUEUED_STOPS.as_bytes())
-        .map_err(|_| "the installation's queued stops cannot be read")?
-    {
-        let stop = state::restored::<crate::send_holds::QueuedStop>(&k, &value, &binder)
-            .map_err(|_| "the installation holds an invalid queued stop")?;
-        previous_stops.insert(k, stop);
-    }
-    // With the marks of its cancelled requests, by which those reports aren't shown.
+    // The marks of the installation's cancelled requests, by which the reports of their
+    // deliveries aren't shown.
     let mut cancelled = std::collections::BTreeSet::new();
     for (key, value) in restoring
         .previous_local_scan(key::CANCELLED_REQUESTS.as_bytes())
@@ -1421,44 +1450,23 @@ pub(crate) fn restore_paykit_layer(
         bounded.count(&family)?;
         let attempt = match family {
             StateKey::ReplyAsks { .. } | StateKey::DroppedLost { .. } => continue, // Merged and bounded together above.
-            StateKey::RestoreHold => continue, // Validated above before reading its confirmations.
-            StateKey::MissedHold => {
-                state::restored::<crate::hold::MissedHold>(&key, &value, &binder)
-                    .map_err(|_| unread())?;
-                writes.push(LocalWrite::Put { key, value });
-                continue;
-            }
-            StateKey::MissedEndUnknown | StateKey::MissedConsents => {
-                state::restored::<bool>(&key, &value, &binder).map_err(|_| unread())?;
-                writes.push(LocalWrite::Put { key, value });
-                continue;
-            }
-            // A confirmation of an earlier hold cannot also confirm a later restore.
-            StateKey::HoldConfirmed { record, epoch }
-            | StateKey::HoldConfirmedBefore { record, epoch } => {
-                state::restored::<bool>(&key, &value, &binder).map_err(|_| unread())?;
-                if backup_epoch.as_ref().map(crate::hold::HoldEpoch::as_bytes) == Some(&epoch)
-                    && (matches!(family, StateKey::HoldConfirmed { .. })
-                        || !before.as_ref().is_some_and(RestoreHold::in_force))
-                {
-                    confirmed_before.insert(record);
-                }
-                continue;
-            }
-            StateKey::RestoreConsent(_) | StateKey::RestoreApproval(_) => {
-                state::restored::<bool>(&key, &value, &binder).map_err(|_| unread())?;
-                continue;
-            }
-            StateKey::ExecutionApproval { record, hold } => {
-                let approved =
-                    state::restored::<bool>(&key, &value, &binder).map_err(|_| unread())?;
-                if hold.as_ref() == backup_epoch.as_ref().map(crate::hold::HoldEpoch::as_bytes) {
-                    approvals.insert(record, approved);
-                }
-                continue;
-            }
-            // So do the marks of records not yet listed and of the payer pass owed: this
-            // restore sets its own.
+            // The holds, what they owe and the answers to them were read above, on both sides,
+            // and are written together below.
+            StateKey::RestoreHold
+            | StateKey::HoldEpoch
+            | StateKey::MissedHold
+            | StateKey::MissedEndUnknown
+            | StateKey::MissedConsents
+            | StateKey::MissedItem { .. }
+            | StateKey::Ask { .. }
+            | StateKey::BlockedWidening(_)
+            | StateKey::HoldConfirmed { .. }
+            | StateKey::HoldConfirmedBefore { .. }
+            | StateKey::RestoreConsent(_)
+            | StateKey::RestoreApproval(_)
+            | StateKey::ExecutionApproval { .. } => continue,
+            // The marks of records not yet listed and of the payer pass owed aren't the
+            // backup's to give: this restore sets its own.
             // The certificate last listed under is the backup's own: this restore sets it to
             // the restored one, which its listing covers.
             // A stored entry's note is the client's entry's: the client tells of the entries it
@@ -1467,8 +1475,7 @@ pub(crate) fn restore_paykit_layer(
             // carries, under the same IDs in place or new ones elsewhere, and taking an event
             // again changes nothing: a dropped entry's time is already in its sender's mark,
             // which asks on its own cadence (`marks.rs`).
-            StateKey::HoldEpoch
-            | StateKey::RecordsUnlisted
+            StateKey::RecordsUnlisted
             | StateKey::MissedUnlisted
             | StateKey::PayerPassOwed
             | StateKey::AppRemoved
@@ -1590,8 +1597,7 @@ pub(crate) fn restore_paykit_layer(
             }
             StateKey::OfflineBatch(attempt) => {
                 state::restored::<[u8; 16]>(&key, &value, &binder).map_err(|_| unread())?;
-                recordings.insert(attempt);
-                writes.push(LocalWrite::Put { key, value });
+                recordings.insert(attempt, LocalWrite::Put { key, value });
                 continue;
             }
             StateKey::ReceiptBatch {
@@ -1604,15 +1610,11 @@ pub(crate) fn restore_paykit_layer(
                     .map_err(|_| unread())?;
                 // The original batch may have finished after this snapshot.
                 let imported = key::receipt_batch(&record, &hash, &msg_id, true).into_bytes();
-                if let Some(previous) = receipt_batches.insert(imported.clone(), value.clone()) {
-                    if previous != value {
-                        return Err(unread());
-                    }
-                } else {
-                    writes.push(LocalWrite::Put {
-                        key: imported,
-                        value,
-                    });
+                if receipt_batches
+                    .insert(imported, value.clone())
+                    .is_some_and(|previous| previous != value)
+                {
+                    return Err(unread());
                 }
                 continue;
             }
@@ -1673,11 +1675,6 @@ pub(crate) fn restore_paykit_layer(
                 }
                 continue;
             }
-            StateKey::Ask { .. } => {
-                state::restored::<QueuedAsk>(&key, &value, &binder).map_err(|_| unread())?;
-                writes.push(LocalWrite::Put { key, value });
-                continue;
-            }
             StateKey::Answer { .. } => {
                 state::restored::<QueuedAnswer>(&key, &value, &binder).map_err(|_| {
                     String::from(
@@ -1687,23 +1684,25 @@ pub(crate) fn restore_paykit_layer(
                 writes.push(LocalWrite::Put { key, value });
                 continue;
             }
-            StateKey::MissedItem { .. } => {
-                state::restored::<MissedItemMark>(&key, &value, &binder).map_err(|_| unread())?;
-                writes.push(LocalWrite::Put { key, value });
-                continue;
-            }
             StateKey::DroppedReplies { .. }
             | StateKey::DroppedUnverified { .. }
             | StateKey::DroppedBlocked { .. } => {
-                // A mark is restored whole, its times and when it was last asked, so a restore
-                // neither loses nor resets it (Paykit spec 8.1), bound to its key's sender.
-                state::restored::<DropMark>(&key, &value, &binder).map_err(|_| unread())?;
+                // A mark is restored with its times and when it was last asked, so a restore
+                // neither loses nor resets it (Paykit spec 8.1), bound to its key's sender. By
+                // those times it asks anew for a request taken out.
+                let mut mark =
+                    state::restored::<DropMark>(&key, &value, &binder).map_err(|_| unread())?;
+                mark.queued = mark.queued.filter(still_owed);
+                let value = state::encode(&mark).map_err(|_| unread())?;
                 writes.push(LocalWrite::Put { key, value });
                 continue;
             }
             StateKey::KeyWaits { .. } => {
                 // So is a mark of key waits, with the epochs it waits for.
-                state::restored::<KeyWaitMark>(&key, &value, &binder).map_err(|_| unread())?;
+                let mut held =
+                    state::restored::<KeyWaitMark>(&key, &value, &binder).map_err(|_| unread())?;
+                held.mark.queued = held.mark.queued.filter(still_owed);
+                let value = state::encode(&held).map_err(|_| unread())?;
                 writes.push(LocalWrite::Put { key, value });
                 continue;
             }
@@ -1729,7 +1728,7 @@ pub(crate) fn restore_paykit_layer(
                 // is further on.
                 let stop = match previous_stops.remove(&key) {
                     Some(previous) if previous.progress() >= carried.progress() => previous,
-                    _ => carried,
+                    _ => carried.at_restore(),
                 };
                 let value = state::encode(&stop).map_err(|_| unread())?;
                 writes.push(LocalWrite::Put { key, value });
@@ -1863,11 +1862,13 @@ pub(crate) fn restore_paykit_layer(
             StateKey::Consent(record_key) => {
                 // The backup may predate an end: every Allowance on the consent list is
                 // confirmed by the user again before the executor pays under it (Paykit spec
-                // 8.3, "After a restore"). A removal stays for good.
+                // 8.3, "After a restore"), but for a clean restore, which gives back what the
+                // backup's user had confirmed, where that answer stands. A removal stays for
+                // good.
                 let entry =
                     state::restored::<ConsentEntry>(&key, &value, &binder).map_err(|_| unread())?;
                 let again = entry.consent.confirm_again();
-                if again != entry.consent {
+                if again != entry.consent && holds.answers_stand() {
                     writes.push(
                         state::local_put(&key::restore_consent(&record_key), &true)
                             .map_err(|_| unread())?,
@@ -2090,18 +2091,11 @@ pub(crate) fn restore_paykit_layer(
             }
             // A notice of lost messages owed is carried as the marks and the notices are: the
             // mark it stands for is gone, so a backup without it would lose the notice. The
-            // restore writes back the outbox's records the backup carries, under the same
-            // `msg_id`s, and no sent messages: the pass after the read settles the notice from
-            // the restored outbox's answer on its request (`Paykit::settle_lost_owed`). Its
+            // pass after the read settles it from the restored outbox's answer on its request,
+            // which a restore in place may show delivered (`Paykit::settle_lost_owed`). Its
             // times identify the original window. The number of notices remains bounded.
             StateKey::LostOwed { .. } => {
                 state::restored::<crate::marks::LostOwed>(&key, &value, &binder)
-                    .map_err(|_| unread())?;
-                writes.push(LocalWrite::Put { key, value });
-                continue;
-            }
-            StateKey::BlockedWidening(_) => {
-                state::restored::<crate::marks::MissedWidening>(&key, &value, &binder)
                     .map_err(|_| unread())?;
                 writes.push(LocalWrite::Put { key, value });
                 continue;
@@ -2184,14 +2178,11 @@ pub(crate) fn restore_paykit_layer(
         let stored =
             state::restored::<state::StoredEntry>(&key, &value, &binder).map_err(|_| bad())?;
         // An in-place restore where the installation holds this attempt too keeps what only
-        // the installation's journal entry holds, which no facts record carries:
-        // - that the payment was made with no claim to show it (`user_paid`), told by the user
-        //   or the payee's receipt after the backup was taken: the installation's copy is that
-        //   later state of the same attempt, and the restore keeps it in place of the backup's
-        //   (Paykit spec 7.2, 8.4);
-        // - an offline payment this installation never submitted a recording batch for,
-        //   whose uninterrupted history still lets it record its first attempt (Paykit spec
-        //   8.4, "Without the dispatch").
+        // the installation's journal entry holds, which no facts record carries: an end that
+        // stands over the backup's copy ([`JournalEntry::stands_over`]), such as that the
+        // payment was made with no claim to show it, and an offline payment this installation
+        // never submitted a recording batch for, whose uninterrupted history still lets it
+        // record its first attempt (Paykit spec 8.4, "Without the dispatch").
         if installed_journal
             .get(&attempt)
             .is_some_and(|copy| copy.obligation() != stored.obligation())
@@ -2218,21 +2209,19 @@ pub(crate) fn restore_paykit_layer(
         let backup = stored
             .with_facts(facts.get(&attempt))
             .map_err(|_| disagree())?;
-        // The installation's copy with the user's `done` the backup's lacks is kept, unless
-        // the backup's alone records that the attempt's proof was sent (`proof_msg_id`), each
-        // read through the method's word: the method's proof alone doesn't show it sent, so
-        // the copy that records the send is the one kept, and no second proof is signed. The
-        // user's `done` adds nothing to a payment whose proof went (Paykit spec 7.2).
+        let mut ended_here = false;
         let (mut entry, installed) = match installed {
-            Some(copy) if copy.user_paid() && !backup.user_paid => {
+            Some(copy) if copy.user_paid() && !backup.user_paid || backup.payment_in_progress() => {
                 let kept = copy
                     .clone()
                     .with_facts(facts.get(&attempt))
                     .map_err(|_| disagree())?;
-                if backup.proof_msg_id.is_some() && kept.proof_msg_id.is_none() {
-                    (backup, Some(copy))
-                } else {
+                ended_here = !kept.payment_in_progress();
+                if kept.stands_over(&backup) {
+                    kept_here.insert(attempt);
                     (kept, None)
+                } else {
+                    (backup, Some(copy))
                 }
             }
             other => (backup, other),
@@ -2264,9 +2253,10 @@ pub(crate) fn restore_paykit_layer(
         // method facts over each entry, counting only unresolved entries still open and holding
         // no proof: a definitive failure waits only for outcome follow-up, and a paid attempt,
         // even if a replayed batch left raw `j/` at `Paying` while `jf/` holds its proof, is no
-        // second payment in progress.
+        // second payment in progress. Nor is one that ended in the installation, whatever its
+        // copy here: the installation could go on to pay again.
         if entry.payment_in_progress()
-            && !(entry.restored || installed_restored)
+            && !(entry.restored || installed_restored || ended_here)
             && !open.insert(entry.obligation)
         {
             return Err("Paykit spec 7.2: two payments in progress for one obligation".into());
@@ -2535,47 +2525,29 @@ pub(crate) fn restore_paykit_layer(
         let value = state::encode(&outcome).map_err(|_| "a payment outcome cannot be written")?;
         writes.push(LocalWrite::Put { key, value });
     }
-    if !recordings.is_subset(&awaiting_recording) {
-        return Err("an offline recording has no matching payment journal entry".into());
+    // The marker of a recording sent goes with an entry that still awaits it. The
+    // installation's copy of an entry, where it stands over the backup's, may have it applied
+    // since, and then there is none.
+    for (attempt, marker) in recordings {
+        if awaiting_recording.contains(&attempt) {
+            writes.push(marker);
+        } else if !kept_here.contains(&attempt) {
+            return Err("an offline recording has no matching payment journal entry".into());
+        }
     }
+    receipt_batches.extend(installed_receipt_batches(restoring, &binder)?);
+    writes.extend(
+        receipt_batches
+            .into_iter()
+            .map(|(key, value)| LocalWrite::Put { key, value }),
+    );
     if acknowledged
         .iter()
         .any(|attempt| !journaled.contains(attempt))
     {
         return Err("Paykit's local state in the backup doesn't read".into());
     }
-    let restore_hold = RestoreHold::of(cursor_time_ms, before.as_ref());
-    let epoch = crate::hold::HoldEpoch::new()
-        .map_err(|_| String::from("the restore's hold identifier can't be created"))?;
-    // A carried confirmation holds this restore's identifier, so a later hold ends it.
-    for record in confirmed_before {
-        writes.push(
-            state::local_put(&key::hold_confirmed_before(&record, &epoch), &true)
-                .map_err(|_| String::from("the restored request confirmation cannot be written"))?,
-        );
-    }
-    writes.push(
-        state::local_put(key::HOLD_EPOCH, &epoch)
-            .map_err(|_| String::from("the restore's hold identifier can't be written"))?,
-    );
-    // A carried approval waits for the restore's verdict: a clean one makes it the current
-    // hold's approval, and one that isn't clean drops it, so its Allowance is held until the
-    // user confirms again, as every first grant needs the current hold's approval. One the
-    // user took back stays so under this restore's hold.
-    for (record, approved) in approvals {
-        let at = if approved {
-            key::restore_approval(&record)
-        } else {
-            key::execution_approval(&record, Some(&epoch))
-        };
-        writes.push(
-            state::local_put(&at, &approved)
-                .map_err(|_| String::from("the restored approval cannot be written"))?,
-        );
-    }
-    let hold = state::local_put(key::RESTORE_HOLD, &restore_hold)
-        .map_err(|_| String::from("the restore's hold can't be written"))?;
-    writes.push(hold);
+    writes.extend(holds.writes(cursor_time_ms, &still_owed)?);
     // The client's copy of the shared records is empty until they are listed again: until
     // then a record's absence means nothing (`Paykit::records_known`).
     let unlisted = state::local_put(key::RECORDS_UNLISTED, &true)
@@ -2675,8 +2647,42 @@ pub(crate) fn restore_paykit_layer(
     // A previous publication can outlive both the backup and a narrowed certificate.
     // Discovery waits until this app holds plain paykit_request (Paykit spec 8.4.1).
     writes.push(state::local_put(key::LIST_DISCOVERY, &true).map_err(|e| e.to_string())?);
-    keep_installation_stops(restoring, &binder, &epoch, &mut writes)?;
+    keep_installation_stops(restoring, &binder, &mut writes)?;
     Ok(writes)
+}
+
+/// The markers of the receipts the installation a restore in place replaces sent in a batch,
+/// each under the key and with the meaning the backup's own come back with. That batch goes
+/// with the installation, so its receipt may have been delivered or not, which the host is
+/// told (Paykit spec 7.2, "What a restore loses";
+/// [`crate::Paykit::note_imported_receipt_batches`]). A marker is later than the backup's of
+/// the same receipt: a batch only learns that it applied.
+fn installed_receipt_batches(
+    restoring: &Restoring<'_, '_>,
+    binder: &state::Binder<'_>,
+) -> Result<std::collections::BTreeMap<Vec<u8>, Vec<u8>>, String> {
+    let mut batches = std::collections::BTreeMap::new();
+    for prefix in [key::IMPORTED_RECEIPT_BATCHES, key::RECEIPT_BATCHES] {
+        for (at, value) in restoring
+            .previous_local_scan(prefix.as_bytes())
+            .map_err(|_| "the installation's receipt batches cannot be read")?
+        {
+            let Some(StateKey::ReceiptBatch {
+                record,
+                hash,
+                msg_id,
+                ..
+            }) = StateKey::parse(&at)
+            else {
+                return Err("the installation holds an invalid receipt batch key".into());
+            };
+            state::restored::<crate::receipt_delivery::ReceiptBatch>(&at, &value, binder)
+                .map_err(|_| "the installation holds a receipt batch that doesn't verify")?;
+            let imported = key::receipt_batch(&record, &hash, &msg_id, true);
+            batches.insert(imported.into_bytes(), value);
+        }
+    }
+    Ok(batches)
 }
 
 /// The installation's protective state, which an older backup restored in place can
@@ -2690,13 +2696,15 @@ pub(crate) fn restore_paykit_layer(
 ///   (Paykit spec 8.1);
 /// - every Allowance it removed from its consent list, which stays removed for good (the
 ///   consent list, Paykit spec 8.3);
-/// - every approval of automatic payments its user took back by rejecting or withdrawing the
-///   proposal, which stays so over the backup's (Paykit spec 8.3.1);
 /// - every answer it holds back, a rejection or a cancellation, marked restored as the
 ///   backup's are, so it is reported, never sent on this restore's word (Paykit spec 8.1,
 ///   "Blocked counterparties");
 /// - every block of its own the list doesn't show yet, which the restored app writes
 ///   again (Paykit spec 8.1);
+/// - every pause of a record it saw divergent, unconfirmed as the backup's come back, and
+///   the messages it keeps over one, which wait for the user's confirmation (Paykit spec 6,
+///   "Divergent records"): a newer write may have cleared the view since, and the entries
+///   those messages came in may be gone;
 /// - the payee app records it has seen, merged with the backup's as one set, so a record
 ///   older than one seen, or one side of a conflict either saw, is never used again (Dispatch
 ///   spec 4.2);
@@ -2712,14 +2720,16 @@ pub(crate) fn restore_paykit_layer(
 fn keep_installation_stops(
     restoring: &Restoring<'_, '_>,
     binder: &state::Binder<'_>,
-    epoch: &crate::hold::HoldEpoch,
     writes: &mut Vec<LocalWrite>,
 ) -> Result<(), String> {
-    let written = |writes: &[LocalWrite], at: &[u8]| {
-        writes
-            .iter()
-            .any(|w| matches!(w, LocalWrite::Put { key, .. } if key.as_slice() == at))
-    };
+    // The keys written before this call, which adds each key it scans at most once.
+    let written: std::collections::BTreeSet<Vec<u8>> = writes
+        .iter()
+        .filter_map(|write| match write {
+            LocalWrite::Put { key, .. } => Some(key.clone()),
+            _ => None,
+        })
+        .collect();
     for prefix in [
         key::KEPT_CANCELLATIONS,
         key::ALLOWANCE_ENDS,
@@ -2742,7 +2752,7 @@ fn keep_installation_stops(
                 _ => state::restored::<KeptMessage>(&at, &value, binder).map(drop),
             }
             .map_err(|_| "the installation holds a kept stop that doesn't verify")?;
-            if !written(writes, &at) {
+            if !written.contains(&at) {
                 writes.push(LocalWrite::Put { key: at, value });
             }
         }
@@ -2771,40 +2781,28 @@ fn keep_installation_stops(
         });
         writes.push(LocalWrite::Put { key: at, value });
     }
-    let hold = restoring
-        .previous_local_scan(key::HOLD_EPOCH.as_bytes())
-        .map_err(|_| "the installation's hold identifier cannot be read")?
-        .into_iter()
-        .find(|(at, _)| at == key::HOLD_EPOCH.as_bytes())
-        .map(|(at, value)| state::restored::<crate::hold::HoldEpoch>(&at, &value, binder))
-        .transpose()
-        .map_err(|_| "the installation's hold identifier doesn't verify")?;
     for (at, value) in restoring
-        .previous_local_scan(key::EXECUTION_APPROVALS.as_bytes())
-        .map_err(|_| "the installation's approvals cannot be read")?
+        .previous_local_scan(key::DIVERGENT.as_bytes())
+        .map_err(|_| "the installation's marks of divergent records cannot be read")?
     {
-        let approved = state::restored::<bool>(&at, &value, binder)
-            .map_err(|_| "the installation holds an approval that doesn't verify")?;
-        let Some(StateKey::ExecutionApproval {
-            record,
-            hold: under,
-        }) = StateKey::parse(&at)
-        else {
-            return Err("the installation holds an invalid approval key".into());
-        };
-        if approved || under.as_ref() != hold.as_ref().map(crate::hold::HoldEpoch::as_bytes) {
-            continue;
+        let mark = state::restored::<crate::divergent::DivergentMark>(&at, &value, binder)
+            .map_err(|_| "the installation holds a divergent record's mark that doesn't verify")?;
+        if !written.contains(&at) {
+            let value = state::encode(&mark.restored())
+                .map_err(|_| "a divergent record's mark cannot be retained")?;
+            writes.push(LocalWrite::Put { key: at, value });
         }
-        let refused = key::execution_approval(&record, Some(epoch));
-        let approval = key::restore_approval(&record);
-        writes.retain(|w| {
-            !matches!(w, LocalWrite::Put { key, .. }
-                if key.as_slice() == refused.as_bytes() || key.as_slice() == approval.as_bytes())
-        });
-        writes.push(
-            state::local_put(&refused, &false)
-                .map_err(|_| "an approval taken back cannot be retained")?,
-        );
+    }
+    for (at, value) in restoring
+        .previous_local_scan(key::DIVERGENT_WRITES.as_bytes())
+        .map_err(|_| "the installation's messages over divergent records cannot be read")?
+    {
+        state::restored::<crate::divergent::DivergentWrite>(&at, &value, binder).map_err(|_| {
+            "the installation holds a message over a divergent record that doesn't verify"
+        })?;
+        if !written.contains(&at) {
+            writes.push(LocalWrite::Put { key: at, value });
+        }
     }
     for (at, value) in restoring
         .previous_local_scan(key::HELD_ANSWERS.as_bytes())
@@ -2812,7 +2810,7 @@ fn keep_installation_stops(
     {
         let mut answer = state::restored::<crate::hold::HeldAnswer>(&at, &value, binder)
             .map_err(|_| "the installation holds a held answer that doesn't verify")?;
-        if !written(writes, &at) {
+        if !written.contains(&at) {
             answer.restored = true;
             let value = state::encode(&answer).map_err(|_| "a held answer cannot be retained")?;
             writes.push(LocalWrite::Put { key: at, value });
@@ -2824,7 +2822,7 @@ fn keep_installation_stops(
     {
         let mark = state::restored::<state::OwnBlockMark>(&at, &value, binder)
             .map_err(|_| "the installation holds an own block that doesn't verify")?;
-        if mark.blocked() && !written(writes, &at) {
+        if mark.blocked() && !written.contains(&at) {
             writes.push(LocalWrite::Put { key: at, value });
         }
     }
@@ -2955,14 +2953,9 @@ impl PaykitProtocol {
             {
                 Ok(false)
             }
-            Ok(MessageKind::Paykit(Kind::ResendRequest)) => {
-                if !may_deliver_to_contact(delivery).map_err(view_failure)?
-                    || crate::floor::delivery_raise_holds(delivery).map_err(view_failure)?
-                {
-                    return Ok(false);
-                }
-                crate::reply_asks::may_deliver_request(delivery).map_err(view_failure)
-            }
+            Ok(MessageKind::Paykit(Kind::ResendRequest)) => Ok(may_deliver_to_contact(delivery)
+                .map_err(view_failure)?
+                && !crate::floor::delivery_raise_holds(delivery).map_err(view_failure)?),
             Ok(
                 MessageKind::Paykit(
                     Kind::AllowanceProposal | Kind::AllowanceAcceptance | Kind::AllowanceRejection,

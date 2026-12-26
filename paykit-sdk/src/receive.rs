@@ -52,6 +52,7 @@ use pubky_dispatch_client::app::{
 use pubky_dispatch_client::error::StoreError;
 use pubky_dispatch_core::claims::{Basis, ClaimStatus, ClaimView, Outcome, RECONCILIATION_MS};
 use pubky_dispatch_core::enc::serde_b64;
+use pubky_dispatch_core::ops::Condition;
 use pubky_dispatch_core::records::AppCert;
 use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_core::sig::SignedDoc;
@@ -59,9 +60,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::activity::{self, ActivityTarget, Role};
-use crate::history::{step_may_be_moved, step_receipt_may_be_moved};
+use crate::history::{step_opens_by_hand, step_period_may_be_moved, step_receipt_may_be_moved};
 use crate::hold::RecordSide;
 use crate::journal::JournalEntry;
+use crate::loss::ListHistory;
 use crate::marks::{count_dropped, MarkFamily};
 use crate::notices::{KeptNotice, NoticeKind, SettlementSubject};
 use crate::paykit::Paykit;
@@ -258,9 +260,11 @@ pub(crate) fn effect(
                 return note_peer(cx, &sender, stored);
             }
             // Only the creation of a request record is limited (Paykit spec 8.1, "Requests
-            // not yet accepted"): never a write over a record the app holds.
-            let opens = !holds_activity(held.as_ref());
-            let here = activity_bytes(held.as_ref()).is_some();
+            // not yet accepted"): never a write over a record the app holds. One of which it
+            // keeps a copy over the delete isn't at the Dispatch: the write creates it again.
+            let again = held.as_ref().is_some_and(|held| held.deleted);
+            let opens = again || !holds_activity(held.as_ref());
+            let here = !again && activity_bytes(held.as_ref()).is_some();
             if here || admits_new_state(cx, &sender, &scopes, stored)? {
                 let record_key = cx.record_key(&target.record_target())?;
                 if opens && !crate::open_requests::step_admits(cx, stored, &record_key)? {
@@ -268,21 +272,13 @@ pub(crate) fn effect(
                 }
                 let ops = cx.len();
                 // A one-time request that came back after a block opens its record held for
-                // the user's confirmation (`manual_only`), and so does any request whose
-                // record isn't here and may have been moved (Paykit spec 6.1, "Not here").
+                // the user's confirmation (`manual_only`), and so does an old request that
+                // nothing shows to be new (Paykit spec 6.1, "A request that arrives").
                 let one_time =
                     matches!(stored.body(), Body::PaymentRequest(r) if !r.is_recurring());
                 if !here
                     && (one_time && came_back_from_block(cx, &sender, stored, continuity)?
-                        || step_may_be_moved(
-                            cx,
-                            &target.record_target(),
-                            held.as_ref(),
-                            stored,
-                            seq,
-                            None,
-                            continuity.recovery_from,
-                        )?)
+                        || step_opens_by_hand(cx, held.as_ref(), stored, seq, None)?)
                 {
                     place_manual_only(
                         cx,
@@ -729,12 +725,12 @@ fn mark_blocked(
         crate::marks::BlockedCount::Put { mut mark, evicted } => {
             if let Some(gone) = evicted {
                 let mut tx = Tx::default();
-                match (&gone.asked_at_ms, &gone.queued) {
+                match (gone.delivered, &gone.queued) {
                     // Whether the request it names was delivered is the outbox's to answer,
                     // which this step can't read: the notice is owed, in this commit, so the
                     // mark goes now and the bounds hold. Nothing is written before the bound
                     // on notices owed is checked: an entry held there changes nothing.
-                    (None, Some(queued)) => {
+                    (false, Some(queued)) => {
                         let owed = state::cx_scan::<crate::marks::LostOwed>(cx, key::LOST_OWED)?;
                         if owed.len() >= crate::marks::MAX_LOST_OWED {
                             return Err(held_entry());
@@ -816,14 +812,11 @@ fn came_back_from_block(
         .and_then(|seen| paykit_lib::records::BlockFloorRecord::read(seen).ok())
         .map(|record| record.floor_ms);
     let refused_now = match (&condition, held.as_ref(), continuity.floor_verdict) {
-        (
-            Some(pubky_dispatch_core::ops::Condition::RecordVersion { version, .. }),
-            Some(record),
-            Some(verdict),
-        ) if record.flagged
-            && verdict.refused_lower
-            && verdict.built_on == record.version
-            && seen_floor == Some(verdict.over) =>
+        (Some(Condition::RecordVersion { version, .. }), Some(record), Some(verdict))
+            if record.flagged
+                && verdict.refused_lower
+                && verdict.built_on == record.version
+                && seen_floor == Some(verdict.over) =>
         {
             Some(*version)
         }
@@ -1233,10 +1226,12 @@ fn place(
         position,
         recovery_from,
         false,
+        Vec::new(),
     )
 }
 
-/// [`place`], setting `manual_only` on a record it opens when `manual_only`.
+/// [`place`], setting `manual_only` on a record it opens when `manual_only`, its write only under
+/// `conditions`.
 #[allow(clippy::too_many_arguments)] // the step's context, the message and its feed position
 fn place_with(
     cx: &mut ReceiveContext<'_>,
@@ -1247,6 +1242,7 @@ fn place_with(
     position: FeedPosition,
     recovery_from: Option<u64>,
     manual_only: bool,
+    conditions: Vec<Condition>,
 ) -> Result<(), Fail> {
     let seq = position.seq;
     wait_for_key(cx, target)?;
@@ -1306,8 +1302,17 @@ fn place_with(
     if activity::shows_duplicate_payment(target, &record, stored) {
         tell_duplicate_payment(cx, &record_target, counterparty)?;
     }
-    if !placed {
+    // One sent again that the copy over a delete has opens its record again all the same, from
+    // that copy: the copy goes once a file accounts for it, and the request with it (Paykit spec
+    // 6.1, "A request that arrives").
+    let opens_again = role == Role::Request && held.as_ref().is_some_and(|held| held.deleted);
+    if !placed && !opens_again {
         return Ok(());
+    }
+    if opens_again {
+        // The bound on open requests counts it by when it came this time (Paykit spec 8.1,
+        // "Requests not yet accepted").
+        record.request = Some(stored.clone());
     }
     if manual_only && !reads {
         record.manual_only = true;
@@ -1331,7 +1336,7 @@ fn place_with(
             );
         }
     }
-    cx.put_record(&target.record_target(), &record.to_json()?, Vec::new())?;
+    cx.put_record(&target.record_target(), &record.to_json()?, conditions)?;
     Ok(())
 }
 
@@ -1401,6 +1406,7 @@ fn place_manual_only(
         position,
         recovery_from,
         true,
+        Vec::new(),
     )
 }
 
@@ -1801,6 +1807,10 @@ fn period_details_effect(
     // value waits for its key holds the entry; one held that doesn't open, read or bind
     // decides nothing and is never written over here: the details are kept until placed.
     wait_for_key(cx, &target)?;
+    // Paid by the note in the request's record, wherever the period's own is (Paykit spec 6.1,
+    // "Paid periods"): what is held of that one changes nothing.
+    let named = stored.body().billing_period();
+    let noted = named.is_some_and(|named| record.paid_periods.notes(named.start_secs()));
     // Over the request record or the period record seen divergent and not confirmed, whose
     // upload may hold a stop or other details, nothing is decided on the writes held, the
     // period's window included: the details wait for the user's confirmation, as every
@@ -1814,7 +1824,10 @@ fn period_details_effect(
     }
     let held = cx.record(&target.record_target())?;
     let period = match activity_bytes(held.as_ref()) {
-        _ if held.as_ref().is_some_and(crate::history::is_over_a_delete) => {
+        _ if noted => None,
+        // Only the request's record read after this delete shows whether the period was paid
+        // ([`crate::Paykit::read_note_after_delete`]).
+        _ if held.as_ref().is_some_and(crate::history::read_deleted) => {
             return keep_until_placed(cx, stored, position, scopes, &request_target);
         }
         None if holds_activity(held.as_ref()) => {
@@ -1849,18 +1862,10 @@ fn period_details_effect(
             return Err(Fail::wait_for("service time unknown"));
         }
     }
-    // Over the place of a period record that may have been moved, the period is paid only by
-    // hand (Paykit spec 6.1, "Not here").
+    // An old period that nothing shows to be new is paid only by hand (Paykit spec 6.1, "A
+    // request that arrives").
     let manual_only = period.is_none()
-        && step_may_be_moved(
-            cx,
-            &target.record_target(),
-            held.as_ref(),
-            stored,
-            seq,
-            record.request.as_ref(),
-            recovery_from,
-        )?;
+        && step_opens_by_hand(cx, held.as_ref(), stored, seq, record.request.as_ref())?;
     // The period record is of the request record's side, whose hold was judged above, and
     // `place_with` holds the entry while its value waits for its key.
     place_with(
@@ -1872,6 +1877,7 @@ fn period_details_effect(
         position,
         recovery_from,
         manual_only,
+        Vec::new(),
     )
 }
 
@@ -2015,12 +2021,15 @@ fn payer_reply(
                 keep_reply(cx, &request_target, stored, position)?;
                 return Ok(true);
             }
+            let mut conditions = Vec::new();
             if !of_the_request {
                 // From the counterparty, a proof the period record can't take now updates
                 // activity the app holds: kept outside the spam rule ([`keep_reply`]).
                 let kept = intake_activity(cx, &target, RecordSide::Payee)?;
+                let named = stored.body().billing_period();
+                let noted = named.is_some_and(|named| bound.paid_periods.notes(named.start_secs()));
                 let held = match activity_bytes(kept.as_ref()) {
-                    _ if kept.as_ref().is_some_and(crate::history::is_over_a_delete) => {
+                    _ if kept.as_ref().is_some_and(crate::history::read_deleted) => {
                         keep_reply(cx, &request_target, stored, position)?;
                         return Ok(true);
                     }
@@ -2028,17 +2037,20 @@ fn payer_reply(
                         keep_reply(cx, &request_target, stored, position)?;
                         return Ok(true);
                     }
-                    // The period may have been credited under a record that was moved: the
-                    // proof is kept, and never opens another (Paykit spec 6.1, "Not here").
-                    None if step_may_be_moved(
-                        cx,
-                        &target.record_target(),
-                        kept.as_ref(),
-                        stored,
-                        position.seq,
-                        bound.request.as_ref(),
-                        recovery_from,
-                    )? =>
+                    // The period was credited under a record that was moved, or may have been: the
+                    // proof is kept, and never opens another (Paykit spec 6.1, "Not here"). One
+                    // the request's record notes is taken with no effect once it is known whether
+                    // it is a second payment ([`crate::Paykit::take_proof_of_noted`]).
+                    None if noted
+                        || step_period_may_be_moved(
+                            cx,
+                            &target.record_target(),
+                            kept.as_ref(),
+                            stored,
+                            held.as_ref(),
+                            bound.request.as_ref(),
+                            recovery_from,
+                        )? =>
                     {
                         keep_reply(cx, &request_target, stored, position)?;
                         return Ok(true);
@@ -2056,6 +2068,12 @@ fn payer_reply(
                     keep_reply(cx, &request_target, stored, position)?;
                     return Ok(true);
                 }
+                // Opened only over the request's record judged here: one written since may note
+                // the period.
+                if held.is_none() {
+                    let parent = cx.record_key(&request_target.record_target())?;
+                    conditions.push(cx.record_condition(&parent)?);
+                }
             }
             // One kept above counts later in this receive ([`Paykit::count_later_reply`]).
             if shows_cancellation_missed(&own, &cx.app_id(), &bound, stored) {
@@ -2065,8 +2083,18 @@ fn payer_reply(
                 keep_local(cx, local(&again, &row)?);
             }
             // A period record is of the request record's side, whose hold was judged above,
-            // and `place` holds the entry while its value waits for its key.
-            place(cx, &target, sender, role, stored, position, recovery_from)?;
+            // and `place_with` holds the entry while its value waits for its key.
+            place_with(
+                cx,
+                &target,
+                sender,
+                role,
+                stored,
+                position,
+                recovery_from,
+                false,
+                conditions,
+            )?;
             Ok(true)
         }
         None => {
@@ -3151,10 +3179,10 @@ pub(crate) fn obligation(
 /// history is a payee's first list's, which is written afresh.
 /// Whether the Dispatch client's write condition for a held record shows the service reported
 /// the key absent (`gone`, base version `{0, 0}`; Dispatch spec 10.3.1).
-fn record_gone(condition: &pubky_dispatch_core::ops::Condition) -> bool {
+fn record_gone(condition: &Condition) -> bool {
     matches!(
         condition,
-        pubky_dispatch_core::ops::Condition::RecordVersion { version, .. }
+        Condition::RecordVersion { version, .. }
             if *version == pubky_dispatch_core::ops::RecordVersion::NONE
     )
 }
@@ -3165,7 +3193,7 @@ fn record_gone(condition: &pubky_dispatch_core::ops::Condition) -> bool {
 /// back (Paykit spec 6.1, "A copy over a delete").
 pub(crate) fn record_disappeared_without_loss(
     held: &pubky_dispatch_client::app::SharedRecord,
-    condition: &pubky_dispatch_core::ops::Condition,
+    condition: &Condition,
     recovery_from: Option<u64>,
 ) -> bool {
     record_gone(condition)
@@ -3208,12 +3236,14 @@ fn list_effect(
         ListPlace::Disappeared => return hold_list(cx, &target, stored, true),
         // Rather than a fresh record with empty single-use marks (Paykit spec 6, "Missing
         // history").
-        ListPlace::NotHere(_)
-            if !crate::loss::continuous_history_for_list_in_cx(cx, continuity, stored)? =>
-        {
-            return hold_list(cx, &target, stored, true)
+        ListPlace::NotHere(next) => {
+            match crate::loss::history_for_list_in_cx(cx, continuity, stored)? {
+                ListHistory::Continuous => next,
+                ListHistory::Untold => return hold_list(cx, &target, stored, false),
+                ListHistory::Missing => return hold_list(cx, &target, stored, true),
+            }
         }
-        ListPlace::NotHere(next) | ListPlace::Here(next) => next,
+        ListPlace::Here(next) => next,
     };
     cx.put_record(&target, &next.to_json()?, Vec::new())?;
     Ok(())
@@ -3243,7 +3273,7 @@ enum ListPlace {
 fn list_place(
     held: Option<&SharedRecord>,
     bound: Option<PaymentListRecord>,
-    condition: &pubky_dispatch_core::ops::Condition,
+    condition: &Condition,
     recovery_from: Option<u64>,
     list: &StoredMessage,
 ) -> ListPlace {
@@ -4521,6 +4551,10 @@ impl Paykit {
                         return Err(crate::error::PaykitError::corrupt());
                     };
                     // The decision goes on the heap, as `receive`'s steps do: it nests deep.
+                    let judged = self.request_to_judge_by(&target, record, &reply, &request);
+                    let Some(record) = Box::pin(judged).await? else {
+                        continue;
+                    };
                     match Box::pin(self.period_destination(&target, &record, &reply, &request))
                         .await?
                     {
@@ -4546,6 +4580,19 @@ impl Paykit {
                             self.end_kept_copy(&kept_key, &reply, crate::stored::KeptEnd::Retired)
                                 .await?;
                             continue;
+                        }
+                        // Credited already: taken with no effect, the user told of a second
+                        // payment.
+                        PeriodPlace::Credited(period) => {
+                            Box::pin(self.note_kept_proof(&reply)).await?;
+                            let taken = self.take_proof_of_noted(&period, &reply);
+                            let taken = Box::pin(taken).await?;
+                            if taken == Placed::Done {
+                                let end = crate::stored::KeptEnd::Retired;
+                                self.end_kept_copy(&kept_key, &reply, end).await?;
+                                continue;
+                            }
+                            taken
                         }
                         // A proof naming details the period record doesn't hold waits for
                         // them, within its window.

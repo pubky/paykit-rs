@@ -207,6 +207,23 @@ pub fn taken_again(backup: &paykit_sdk::PaykitBackup) -> paykit_sdk::PaykitBacku
     paykit_sdk::PaykitBackup::from_bytes(&serde_json::to_vec(&later).unwrap()).unwrap()
 }
 
+/// `backup` as another copy of the app takes it, which read as far as the app `at` is a backup
+/// of and noted nothing on the way: Paykit's state is `backup`'s, the client's is `at`'s.
+/// Restored, over that app or into a fresh store, it is clean: the service's cursor isn't past
+/// its position (Dispatch spec 12.4, "The held cursor").
+pub fn read_as_far(
+    backup: &paykit_sdk::PaykitBackup,
+    at: &paykit_sdk::PaykitBackup,
+) -> paykit_sdk::PaykitBackup {
+    let value = |backup: &paykit_sdk::PaykitBackup| -> serde_json::Value {
+        serde_json::from_slice(&backup.to_bytes().unwrap()).unwrap()
+    };
+    let mut later = value(at);
+    later["layers"] = value(backup)["layers"].take();
+    later["taken_ms"] = (later["taken_ms"].as_u64().unwrap() + 1).into();
+    paykit_sdk::PaykitBackup::from_bytes(&serde_json::to_vec(&later).unwrap()).unwrap()
+}
+
 /// How many reads a call may make for the first read a restore owes: as many as list every
 /// collection of Paykit's once.
 pub fn first_call_reads() -> usize {
@@ -1294,6 +1311,20 @@ pub fn draft(value: &str, now: u64) -> RequestDraft {
         RequestDestination::Endpoints(endpoints),
     )
     .with_proposal_expires_at_ms(now + 24 * HOUR_MS)
+}
+
+/// `draft`, offering a second endpoint: the records then don't tell which of the two a
+/// payment went to, so a restore rebuilds no journal entry for one made after its backup
+/// (Paykit spec 7.2).
+pub fn with_two_endpoints(mut draft: RequestDraft) -> RequestDraft {
+    let RequestDestination::Endpoints(endpoints) = &mut draft.destination else {
+        panic!("expected endpoint destinations");
+    };
+    endpoints.insert(
+        endpoint("btc-lightning-bolt12"),
+        PaymentEndpointPayload::new("lno1second").unwrap(),
+    );
+    draft
 }
 
 /// The settlement a payee's record names beside the receipt of `proof`, by what the fake rail
