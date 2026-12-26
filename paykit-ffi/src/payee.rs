@@ -353,7 +353,7 @@ pub enum PayeeStatus {
     Cancelled,
     /// The payee holds the proof and has yet to credit it (Paykit spec 8.1, 8.4).
     ProofReceived,
-    /// The payee holds both the receipt and the proof it confirms (Paykit spec 8.1).
+    /// The payee credited the payment (Paykit spec 8.1).
     Receipted,
     /// A status introduced by a later SDK (Paykit wire 5.3).
     Other,
@@ -905,7 +905,8 @@ impl NativeWallet {
     ) -> Result<Option<String>, WalletError> {
         let record = fixed(record, "record")?;
         let details = details.map(sdk::ReceiptDetails::try_from).transpose()?;
-        self.with_wallet(move |app| {
+        let work = sdk::HistoryWork::before_credit(&record);
+        self.once_looked_up(work, move |app| {
             Box::pin(async move {
                 Ok(match details {
                     Some(details) => app.confirm_payment_with(&record, details).await?,

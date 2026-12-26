@@ -504,8 +504,8 @@ enum Went {
     Forgotten,
 }
 
-/// What a receipt whose record isn't here leaves as it was: the claim, the app's own entry of
-/// the payment, the notices, the record, and the money.
+/// What a receipt that doesn't confirm the proof sent leaves as it was, with its record not
+/// here: the claim, the app's own entry of the payment, the notices, the record, and the money.
 #[derive(Debug, PartialEq)]
 struct Unsettled {
     claim: ClaimView,
@@ -550,6 +550,31 @@ impl Unsettled {
             executions: executions(w),
         }
     }
+
+    /// The receipt of the proof sent came: the claim is settled, and so is the entry, with nothing
+    /// written into the record, told or paid.
+    async fn settled(
+        &self,
+        w: &World,
+        wallet: &mut Paykit,
+        attempt: &AttemptId,
+        target: &RecordTarget,
+    ) {
+        let obligation = wallet.payments().await.unwrap()[0].obligation;
+        let claim = wallet.app_mut().read_claim(&obligation).await.unwrap();
+        let claim = claim.unwrap().view;
+        assert_eq!(claim.status, ClaimStatus::Settled);
+        let outcome = claim.attempt(&attempt.to_bytes()).unwrap().outcome;
+        assert_eq!(outcome, Outcome::Done);
+        let entry = crate::local_state::journal(attempt);
+        let entry = crate::local_state::held_json(wallet, &entry).await;
+        assert_ne!(entry["d"]["failed_on_claim"], true);
+        assert_eq!(wallet.notices().await.unwrap(), self.notices);
+        let key = wallet.app().record_key(target).unwrap();
+        let record = wallet.app().shared_record(&key).await.unwrap();
+        assert_eq!(record.map(|held| held.content), self.record);
+        assert_eq!(executions(w), self.executions);
+    }
 }
 
 /// The hash of the last message `wallet` sent bob: the proof of its payment.
@@ -559,10 +584,10 @@ async fn proof_sent(w: &World, wallet: &Paykit) -> [u8; 32] {
 }
 
 /// The method said that a payment failed, and made it after its record had moved. The payee's
-/// receipt is kept for the record and settles nothing, since nothing here checks that it
-/// confirms the proof that was sent (Paykit spec 7.3).
+/// receipt settles the claim, which still says `failed`, by the app's own entry, and is kept for
+/// the record. One that doesn't confirm the proof sent settles nothing (Paykit spec 7.3).
 #[tokio::test]
-async fn test_over_a_delete_receipt_of_a_payment_marked_failed_is_only_kept() {
+async fn test_over_a_delete_receipt_settles_the_claim_of_a_payment_marked_failed() {
     for went in [
         Went::CopyKept,
         Went::Unopened,
@@ -570,7 +595,9 @@ async fn test_over_a_delete_receipt_of_a_payment_marked_failed_is_only_kept() {
         Went::Forgotten,
     ] {
         let w = World::new();
-        let mut wallet = w.wallet("wallet").await;
+        let scopes = paykit_sdk::AppScopes::new().pay().manage_contacts();
+        let mut wallet = w.join(&w.alice, "wallet", scopes.build().unwrap()).await;
+        wallet.app_mut().invite(&w.bob_id()).await.unwrap();
         let mut shop = w.shop().await;
         let draft = paid_after_failure::undated();
         let (request, attempt) = handed_off_with(&w, &mut wallet, &mut shop, draft).await;
@@ -618,10 +645,13 @@ async fn test_over_a_delete_receipt_of_a_payment_marked_failed_is_only_kept() {
         // The shop's own, which names the proof that was sent.
         let sale = shop.payee_activity().await.unwrap()[0].record;
         assert!(shop.confirm_payment(&sale).await.unwrap().is_some());
+        // A block holds up no receipt of a payment the wallet made.
+        if went == Went::NoCopy {
+            wallet.block(&w.bob_id()).await.unwrap();
+        }
         for _ in 0..2 {
             wallet.receive(None).await.unwrap();
-            let after = Unsettled::of(&w, &mut wallet, &attempt, &target).await;
-            assert_eq!(after, before, "{went:?}");
+            before.settled(&w, &mut wallet, &attempt, &target).await;
             let kept = kept(&wallet, "pr/").await.len();
             assert_eq!(kept, waiting + 2, "{went:?}");
         }
@@ -655,8 +685,9 @@ pub(crate) fn receipt_naming(
     );
 }
 
-/// A receipt of a payment without a request names the attempt alone. Without the record it is
-/// kept and settles nothing, whoever it is from and whatever proof it names (Paykit spec 7.3).
+/// A receipt of a payment without a request names the attempt alone. Without the record, the
+/// app's own journal says whose it is: one from someone else, or for another proof than the one
+/// sent, settles nothing (Paykit spec 7.3).
 #[tokio::test]
 async fn test_over_a_delete_receipt_from_someone_else_settles_nothing() {
     let w = World::new();
@@ -687,7 +718,7 @@ async fn test_over_a_delete_receipt_from_someone_else_settles_nothing() {
     wallet.receive(None).await.unwrap();
     let before = Unsettled::of(&w, &mut wallet, &attempt, &target).await;
     let sent = proof_sent(&w, &wallet).await;
-    for (at, (payee, proof)) in [(&w.carol, sent), (&w.bob, [8; 32]), (&w.bob, sent)]
+    for (at, (payee, proof)) in [(&w.carol, sent), (&w.bob, [8; 32])]
         .into_iter()
         .enumerate()
     {
@@ -697,6 +728,10 @@ async fn test_over_a_delete_receipt_from_someone_else_settles_nothing() {
         assert_eq!(after, before);
         assert_eq!(kept(&wallet, "pr/").await.len(), at + 1);
     }
+    receipt_naming(&w, &w.bob, &wallet, attempt, vec![sent]);
+    wallet.receive(None).await.unwrap();
+    before.settled(&w, &mut wallet, &attempt, &target).await;
+    assert_eq!(kept(&wallet, "pr/").await.len(), 3);
 }
 
 /// A receipt for a payment that the app has no record of is kept once records were moved, and
@@ -1397,7 +1432,7 @@ pub(crate) fn write_then_delete(
 }
 
 /// `signer` gives `app` the keys of its data epochs from `first` on.
-fn keys_from(signer: &TestSigner, app: &Paykit, first: u64) {
+pub(crate) fn keys_from(signer: &TestSigner, app: &Paykit, first: u64) {
     let cert = app.app().cert().clone();
     crate::unrequested::store_bundle_at(signer, signer.dispatch(), app.app_id(), &cert, first);
 }
@@ -1546,7 +1581,7 @@ async fn test_over_a_delete_unopened_in_an_app_without_a_copy_waits_for_the_key(
 /// What the app receives behind a delete it can't open is kept, and nothing written. Once the key
 /// comes the delete is one as any other, and the message goes into the record once that is back.
 /// Where the key never comes it is given up after its 30 days, the host told, but a cancellation
-/// still refuses each payment.
+/// still refuses each payment, and nobody is told of a receipt that confirmed the app's own payment.
 #[tokio::test]
 async fn test_over_a_delete_unopened_messages_wait_for_the_record_or_their_30_days() {
     for (message, key_comes) in [
@@ -1617,7 +1652,8 @@ async fn test_over_a_delete_unopened_messages_wait_for_the_record_or_their_30_da
             let notices = app.notices().await.unwrap();
             let given_up = |n: &&paykit_sdk::Notice| n.kind == NoticeKind::MessageGivenUp;
             let given_up = notices.iter().filter(given_up).count();
-            assert_eq!(given_up, waiting, "{told}: {notices:?}");
+            let of_no_use = if message == "receipt" { 0 } else { waiting };
+            assert_eq!(given_up, of_no_use, "{told}: {notices:?}");
             continue;
         }
         keys_from(signer, app, 1);

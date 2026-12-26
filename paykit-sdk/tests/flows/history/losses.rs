@@ -5,27 +5,34 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use paykit_lib::bodies::PaymentReceipt;
+use paykit_lib::records::{ActivityRecord, ActivitySide};
 use paykit_sdk::{
-    AppScopes, PayOptions, PayeeStatus, Paykit, PaykitConfig, Rail, ReceiptDetails, Refusal,
-    RequestedScopes,
+    AppScopes, HistoryWork, PayOptions, PayeeStatus, Paykit, PaykitConfig, Rail, ReceiptDetails,
+    Refusal, RequestRef, RequestedScopes,
 };
 use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_client::clock::Clock;
-use pubky_dispatch_client::testing::ScriptedDispatch;
+use pubky_dispatch_client::testing::{Fault, ScriptedDispatch};
+use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::message::MessagePlaintext;
 use pubky_dispatch_core::records::{RemovedApp, DAY_MS};
 
 use super::format::{Kind, Name, Side};
-use super::mover::{Mover, MOVES_AFTER_MS};
+use super::mover::{json, Mover, MOVES_AFTER_MS};
 use super::payee::{credits, credits_no_more, shown, Sale};
+use super::periods::record;
 use super::{
     by_hand, by_hand_over, day_0, doubt, idle, idle_at, payments, pays_by_itself, read, wallet_at,
-    Folder, NoFolder, Sent, MONTH_MS, OLD_MS,
+    works, Folder, NoFolder, Sent, MONTH_MS, OLD_MS,
 };
 use crate::common::{store, World};
 use crate::credit_once::selling;
+use crate::divergent::confirm_refused;
 use crate::period_payments::{details, february, january, monthly};
+use crate::periods::period_proof;
 use crate::provider_loss::{declare_loss, follow_loss};
+use crate::stored::kept;
 
 pub(super) fn paying() -> RequestedScopes {
     AppScopes::new().pay().build().unwrap()
@@ -370,8 +377,44 @@ async fn test_history_loss_old_period_waits_for_the_folder_and_a_new_one_doesnt(
     }
 }
 
-/// Bob's `wallet` accepts a subscription at alice's `shop`.
-async fn subscribes(w: &World, shop: &mut Paykit, wallet: &mut Paykit) {
+/// The note of a paid period may be gone with the provider, so the index decides then. It lists no
+/// record of January, for which alice's shop never had one: bob's late proof opens the period as
+/// usual (Paykit spec 6.1, "A late message or payment"). The mark may be gone too, so she credits it
+/// having seen that it may already be credited, and once.
+#[tokio::test]
+async fn test_history_loss_late_proof_opens_a_period_that_never_had_a_record() {
+    let w = World::new();
+    let mut shop = w.join(&w.alice, "shop", selling()).await;
+    let mut wallet = w.join(&w.bob, "wallet", paying()).await;
+    let mover = Mover::join(&w, &w.alice, "mover", Side::Payee(None), &shop);
+    let request = subscribes(&w, &mut shop, &mut wallet).await;
+    let sale = Sale::new(&w, &mut shop).await;
+    let paid = sale.paid(&w, &shop, 1).await;
+    w.deliver(&w.bob, "wallet", &w.alice, &[shop.app_id()], &paid);
+    read(&mut shop).await;
+    let moved = sale.record(&mover);
+    credits(&mut shop, &moved.0).await;
+    w.clock.advance_ms(MONTH_MS);
+    mover.run(&[moved]);
+    let next = declare_loss(&w);
+    follow_loss(&mut shop).await;
+    w.clock.set_ms(january().ends_at + OLD_MS);
+    idle(&w, &mut shop).await;
+    let body = period_proof(&w, shop.app_id(), january()).await;
+    let (kind, refs) = ("paykit.payment_proof", vec![request.request_hash]);
+    let late = w.sign_as(&w.bob, "wallet", &w.alice, kind, refs, body);
+    comes_after_the_loss(&w, &next, "wallet", &mut shop, &late).await;
+    let opened = record(&mover, &request, january()).0;
+    assert!(next.record(&opened).is_some());
+    let refused = shop.confirm_payment(&opened).await.unwrap_err();
+    assert_eq!(refused.refusal(), Some(&Refusal::MaybeCredited));
+    let seen = ReceiptDetails::new().with_maybe_credited_confirmed(UserConfirmed::new());
+    let receipt = shop.confirm_payment_with(&opened, seen).await.unwrap();
+    credits_no_more(&mut shop, &opened, &receipt.unwrap()).await;
+}
+
+/// Bob's `wallet` accepts a subscription at alice's `shop`: its request.
+async fn subscribes(w: &World, shop: &mut Paykit, wallet: &mut Paykit) -> RequestRef {
     shop.app_mut().invite(&w.bob_id()).await.unwrap();
     wallet.app_mut().invite(&w.alice_id()).await.unwrap();
     let plan = monthly().with_proposal_expires_at_ms(w.clock.now_ms() + DAY_MS);
@@ -380,6 +423,7 @@ async fn subscribes(w: &World, shop: &mut Paykit, wallet: &mut Paykit) {
     let request = sent.request.unwrap();
     wallet.accept_subscription(&request).await.unwrap();
     read(shop).await;
+    request
 }
 
 /// The user replaced the phone that moved the payments. After the loss nothing dates its history
@@ -420,7 +464,6 @@ async fn test_history_loss_history_record_of_a_replaced_app_still_counts() {
 /// file says that it was credited: another proof of the same payment credits nothing, and the
 /// user sees it as credited.
 #[tokio::test]
-#[ignore = "a late message or payment doesn't bring its moved record back yet"]
 async fn test_history_loss_older_copy_of_a_credited_request_is_credited_once() {
     let w = World::new();
     let mut shop = w.join(&w.alice, "shop", selling()).await;
@@ -447,10 +490,54 @@ async fn test_history_loss_older_copy_of_a_credited_request_is_credited_once() {
     assert_eq!(shown(&tablet).await[&record], PayeeStatus::Receipted);
 }
 
+/// The same before a credit, where the write that joins the file's receipt fails: the record at the
+/// new service goes on lacking it, and what the tablet read of the file alone keeps the payment from
+/// a second credit, also by hand.
+#[tokio::test]
+async fn test_history_loss_payment_credited_in_its_file_alone_is_credited_once() {
+    let w = World::new();
+    let mut shop = w.join(&w.alice, "shop", selling()).await;
+    let mut tablet = w.join(&w.alice, "tablet", selling()).await;
+    let _wallet = w.join(&w.bob, "wallet", paying()).await;
+    let mover = Mover::join(&w, &w.alice, "mover", Side::Payee(None), &shop);
+    let sale = Sale::new(&w, &mut shop).await;
+    read(&mut tablet).await;
+    let (record, over_ms) = sale.record(&mover);
+    let proof = sale.paid(&w, &shop, 1).await;
+    w.deliver(&w.bob, "wallet", &w.alice, &[shop.app_id()], &proof);
+    read(&mut shop).await;
+    let receipt = credits(&mut shop, &record).await;
+    w.clock.advance_ms(MONTH_MS);
+    mover.run(&[(record, over_ms)]);
+    drop(shop);
+    let next = declare_loss(&w);
+    follow_loss(&mut tablet).await;
+    // What the new service lacks of the index is written before, so only the join fails.
+    idle(&w, &mut tablet).await;
+    comes_after_the_loss(&w, &next, "wallet", &mut tablet, &proof).await;
+    next.fail_next(Fault::Error {
+        path: "/ops".into(),
+        code: ErrorCode::TooLarge,
+        current: serde_json::Value::Null,
+    });
+    // What the host has the app read before each credit.
+    let work = HistoryWork::before_credit(&record);
+    works(&*w.homeserver, &mut tablet, work).await;
+    let held = tablet.app().shared_record(&record).await.unwrap().unwrap();
+    let held = json(held.content.value().unwrap());
+    assert!(!held["proof"].is_null() && held["receipt"].is_null());
+    credits_no_more(&mut tablet, &record, &receipt).await;
+    // The second time nothing is left of the scripted refusal, which could hide a credit.
+    for _ in 0..2 {
+        let by_alice = ReceiptDetails::new().with_maybe_credited_confirmed(UserConfirmed::new());
+        let again = tablet.confirm_payment_with(&record, by_alice).await;
+        assert!(!matches!(again, Ok(Some(_))), "{again:?}");
+    }
+}
+
 /// Alice's tablet alone has bob's proof, and was off through the loss. Her shop's unpaid copy
 /// expired and moved. The tablet brings the proof back over that, and it is credited once.
 #[tokio::test]
-#[ignore = "a late message or payment doesn't bring its moved record back yet"]
 async fn test_history_loss_proof_of_an_offline_app_survives_the_move() {
     let w = World::new();
     let mut shop = w.join(&w.alice, "shop", selling()).await;
@@ -477,6 +564,10 @@ async fn test_history_loss_proof_of_an_offline_app_survives_the_move() {
     let refused = tablet.confirm_payment(&record.0).await.unwrap_err();
     assert_eq!(refused.refusal(), Some(&Refusal::MaybeCredited));
     let mut receipts = BTreeSet::new();
+    // What the tablet wrote at the old service isn't what the new one has: she confirms that too.
+    let seen = ReceiptDetails::new().with_maybe_credited_confirmed(UserConfirmed::new());
+    let refused = tablet.confirm_payment_with(&record.0, seen).await;
+    confirm_refused(&mut tablet, &refused.unwrap_err()).await;
     for app in [&mut tablet, &mut shop] {
         read(app).await;
         idle(&w, app).await;
@@ -485,6 +576,63 @@ async fn test_history_loss_proof_of_an_offline_app_survives_the_move() {
         receipts.extend(receipt.ok().flatten());
     }
     assert_eq!(receipts.len(), 1);
+}
+
+/// Alice paid bob, and her tablet, which was off through the loss, has his receipt. The receipt comes
+/// to an app of hers that is on once her payment moved: her wallet, or one that joined since. The
+/// tablet's upload conflicts with the delete, which only a read of the record shows: the app writes
+/// nothing over it before the user confirmed it, and brings the payment back then (Paykit spec 6,
+/// "Divergent records").
+#[tokio::test]
+async fn test_history_loss_late_receipt_ends_no_conflict_unseen() {
+    for joined_since in [false, true] {
+        let (w, _shop, mut wallet) = day_0().await;
+        let mut tablet = w.wallet("tablet").await;
+        let mut mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
+        let sent = Sent::new(&w, "paid", None);
+        sent.comes_to(&w, &mut wallet).await;
+        by_hand(&w, &mut wallet, &sent.request).await.unwrap();
+        read(&mut tablet).await;
+        let record = sent.payer_record(&mover);
+        let paid = mover.value(&record.0).unwrap();
+        let paid = ActivityRecord::read(&paid, &w.alice_id(), ActivitySide::Payer).unwrap();
+        let receipt = PaymentReceipt {
+            attempt_id: wallet.payments().await.unwrap()[0].attempt_id,
+            billing_period: None,
+            metadata: None,
+            payment_reference: None,
+        };
+        let refs = vec![paid.proof.unwrap().hash(), sent.request.request_hash];
+        let (kind, body) = ("paykit.payment_receipt", receipt.to_body(2).unwrap());
+        let receipt = w.sign_as(&w.bob, "shop", &w.alice, kind, refs, body);
+        w.deliver(&w.bob, "shop", &w.alice, &[tablet.app_id()], &receipt);
+        read(&mut tablet).await;
+        let next = declare_loss(&w);
+        follow_loss(&mut wallet).await;
+        mover.goes_on_at(Arc::clone(&next), w.clock.now_ms());
+        w.clock.advance_ms(2 * MOVES_AFTER_MS);
+        mover.run(&[record]);
+        if joined_since {
+            wallet = joins(&w, &next, "later", paying()).await;
+        }
+        comes_after_the_loss(&w, &next, "shop", &mut wallet, &receipt).await;
+        follow_loss(&mut tablet).await;
+        let version = mover.version(&record.0);
+        works(&*w.homeserver, &mut wallet, HistoryWork::idle()).await;
+        // Nor does the conflict stop the app from reading on.
+        read(&mut wallet).await;
+        let case = format!("joined since: {joined_since}");
+        assert_eq!(mover.version(&record.0), version, "{case}");
+        assert_eq!(kept(&wallet, "pr/").await.len(), 1, "{case}");
+        let shown = wallet.divergent_records().await.unwrap();
+        assert_eq!(shown.len(), 1, "{case}");
+        let confirmed = wallet.confirm_divergent(&shown[0], UserConfirmed::new());
+        confirmed.await.unwrap();
+        idle(&w, &mut wallet).await;
+        let held = json(&mover.value(&record.0).unwrap());
+        assert!(!held["receipt"].is_null(), "{case}: {held}");
+        assert!(kept(&wallet, "pr/").await.is_empty(), "{case}");
+    }
 }
 
 /// The loss comes in the middle of a move: the file and the index are written, and the new

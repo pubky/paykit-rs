@@ -449,6 +449,45 @@ async fn test_paid_periods_proof_of_a_noted_one_credits_nothing_again() {
     }
 }
 
+/// The note says that January is credited, and its record, opened by an app that hadn't read the
+/// note, holds the proof of another payment. That payment is valid and credited to nothing else:
+/// only the note stops a second credit, also one that the user confirmed. The app read the note
+/// before, or learns of it as the service refuses its credit. The record is here, or deleted again.
+#[tokio::test]
+async fn test_paid_periods_another_payment_of_a_noted_one_is_never_credited() {
+    for (late, deleted) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut s = ahead(Side::Payee).await;
+        let request = s.request;
+        let other = AttemptId::from_bytes([8; 16]);
+        let body = period_proof_for_attempt(&s.w, s.mover.app_id(), january(), other).await;
+        let (kind, to) = ("paykit.payment_proof", [s.app.app_id()]);
+        let refs = vec![request.request_hash];
+        let w = &s.w;
+        w.inject(&w.alice, "wallet", &w.bob, &to, kind, refs, body);
+        s.app.receive(None).await.unwrap();
+        let record = s.app.payee_activity().await.unwrap()[0].periods[0].record;
+        // Without the note, the app would credit it.
+        assert!(s.app.verify_payment(&record).await.unwrap().is_some());
+        s.mover.receive(None).await.unwrap();
+        notes(&mut s.mover, Side::Payee, &request, &[january()]).await;
+        if deleted {
+            let natural = period_natural(&request, january());
+            let target = Side::Payee.target(&natural);
+            inject_proved_delete(&s.w.bob, &s.mover, &target, &natural, "mover").await;
+        }
+        if !late {
+            s.app.receive(None).await.unwrap();
+        }
+        let case = format!("{late} {deleted}");
+        let seen = ReceiptDetails::new().with_maybe_credited_confirmed(UserConfirmed::new());
+        let receipt = s.app.confirm_payment_with(&record, seen).await.unwrap();
+        assert!(receipt.is_none(), "{case}: {receipt:?}");
+        assert_eq!(paid_twice(&s.app).await, [record], "{case}");
+        let shown = s.app.payee_activity().await.unwrap();
+        assert!(shown[0].periods[0].receipt.is_none(), "{case}: {shown:?}");
+    }
+}
+
 /// The Dispatch refused the app's write of details or a proof of January, so the client stored the
 /// message. Another own app noted January since and moved its record. The app read that delete ahead
 /// of its feed, whose next read ends before the note. It reads the request's record again before it

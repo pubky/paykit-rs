@@ -1543,6 +1543,10 @@ A Rust host does the same with `HistoryWork::idle`: `Paykit::next_history_step` 
 - Nothing about it was moved: the call goes on as for any request. An automatic payment of a request that old is refused all the same, so its user pays it.
 - The wallet can't tell, as when the Homeserver doesn't answer or the user didn't approve Paykit's folder: a payment is refused `may_be_paid`, with the doubt to show, and a payment made with that doubt confirmed goes on.
 
+**Before a payee credits a payment from before a provider loss**, its app looks up in the same way whether a file shows it credited already, since the record at the new service may be an older copy. The wallet bindings do it in `confirmPayment`, and a Rust host with `HistoryWork::before_credit` before each. A payment that a file shows credited isn't credited again.
+
+**Late messages** about a payment whose record moved are taken by `updateHistory`. A payee's app credits nothing for the proof of a second payment, and tells its user of it as of any. A payer's app puts the record back at the Dispatch with a receipt that comes late. While the wallet can't tell what the files hold, it keeps the message for 30 days.
+
 ### Paying with a swap
 
 A swap that pays a Paykit payment is one attempt, opened before the commit and funded only on the swap's own record (`specs/v0.2/capabilities-and-routing.md` Section 4.2). The bindings keep which swap an attempt pays, compute its horizon and set every deadline:
@@ -2141,8 +2145,8 @@ Use the app-wide `App::ack_events` only after the
 other responsible protocols have handled their duties too.
 
 The wallet deletes no activity record and no Private Payment List (Paykit spec 6). It
-writes one that is deleted again only for a request that comes again, a newer list, or
-what its user does by hand (Paykit spec 6.1). A
+writes one that is deleted again only for a request that comes again, a newer list,
+what its user does by hand, or a receipt that comes late (Paykit spec 6.1). A
 payee's wallet also keeps its own copy of each receipt it issued or verified:
 `Paykit::retained_payee_receipts` lists them for the payment history. A payer's
 wallet lists the receipts it received with `Paykit::receipts(ReceiptsOf::All)`

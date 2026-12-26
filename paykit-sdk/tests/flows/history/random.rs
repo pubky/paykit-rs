@@ -339,7 +339,6 @@ struct Sold {
 /// Bob's apps get the proofs in any order, once or often, before and after the requests moved:
 /// each payment is credited once, and none is lost.
 #[tokio::test]
-#[ignore = "a late message or payment doesn't bring its moved record back yet"]
 async fn test_history_no_order_loses_a_payment_or_credits_it_twice() {
     for seed in 1..=10 {
         let mut order = Order::new(seed);
@@ -408,13 +407,12 @@ async fn credits(w: &World, app: &mut Paykit, one: &mut Sold, seed: u64) {
     }
 }
 
-/// The mover takes every sale that is over: credited, or past its deadline without a proof.
+/// The mover takes every sale that is credited and over.
 fn moves_sales(w: &World, mover: &Mover, sold: &[Sold]) {
     let now = w.clock.now_ms();
-    for one in sold {
+    for one in sold.iter().filter(|one| one.receipt.is_some()) {
         let record = one.sale.record(mover);
-        let due = mover.due_ms(&record).is_some_and(|due| due <= now);
-        if due && (one.receipt.is_some() || !mover.has_proof(&one.record)) {
+        if mover.due_ms(&record).is_some_and(|due| due <= now) {
             mover.run(&[record]);
         }
     }

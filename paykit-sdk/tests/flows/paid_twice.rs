@@ -49,7 +49,7 @@ async fn finished(wallet: &mut Paykit, attempt: AttemptId) {
 }
 
 /// The records `shop` tells its host were paid twice by alice, and nothing else it tells.
-async fn told(w: &World, shop: &Paykit) -> Vec<[u8; 32]> {
+pub(crate) async fn told(w: &World, shop: &Paykit) -> Vec<[u8; 32]> {
     let notices = shop.notices().await.unwrap();
     notices
         .iter()

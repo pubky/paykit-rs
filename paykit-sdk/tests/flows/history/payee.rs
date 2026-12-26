@@ -1,7 +1,7 @@
 //! The payee's side: what bob's shop does with a payer's proof whose request isn't here any
 //! more, or is a copy whose record is deleted (Paykit spec 6.1, 8.1).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use paykit_lib::bodies::PaymentProof;
@@ -10,21 +10,24 @@ use paykit_lib::records::{ActivityRecord, ActivitySide};
 use paykit_lib::{AttemptId, Body, Label, PaymentEndpointPayload, SettlementId};
 use paykit_sdk::rail::RailOutcome;
 use paykit_sdk::{
-    Notice, NoticeKind, PayOptions, PayeeStatus, Paykit, PaykitConfig, ReceiptDetails, Refusal,
-    RequestRef, SettlementSubject,
+    HistoryWork, Notice, NoticeKind, PayOptions, PayeeStatus, Paykit, PaykitConfig, ReceiptDetails,
+    Refusal, RequestRef, SettlementSubject,
 };
 use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_client::clock::Clock;
-use pubky_dispatch_core::message::MessagePlaintext;
+use pubky_dispatch_core::message::{Message, MessagePlaintext};
 use pubky_dispatch_core::records::DAY_MS;
 
 use super::format::{Kind, Side};
 use super::mover::{Dated, Mover};
 use super::payer::restored;
-use super::{day_0, idle, idle_at, read, NoFolder, MONTH_MS};
+use super::{day_0, idle, idle_at, read, works, NoFolder, MONTH_MS};
 use crate::common::{
     btc, draft, endpoint, list_version, request_from, store, FinishRestore, World,
 };
+use crate::credit_once::selling;
+use crate::paid_twice::told;
+use crate::stored::kept;
 
 /// A request of bob's to alice, or, in [`super::losses`], of alice's to bob, payable for a day.
 pub(super) struct Sale {
@@ -135,8 +138,8 @@ pub(super) async fn shown(app: &Paykit) -> BTreeMap<[u8; 32], PayeeStatus> {
         .collect()
 }
 
-/// A payment that came in time and was read late: the request moved unpaid a month on, and the
-/// proof is delivered then.
+/// A request that alice paid and bob credited, and whose record moved a month on. She had paid it
+/// twice, and `proof`, that of the second payment, is delivered then.
 struct Late {
     w: World,
     shop: Paykit,
@@ -146,23 +149,14 @@ struct Late {
 }
 
 async fn late() -> Late {
-    late_after(|_| ()).await
-}
-
-/// [`late`], where an own app wrote the unpaid record again as `changed` leaves it.
-async fn late_after(changed: impl FnOnce(&mut ActivityRecord)) -> Late {
     let (w, mut shop, _wallet) = day_0().await;
     let mover = Mover::join(&w, &w.bob, "mover", Side::Payee(None), &shop);
     let sale = Sale::new(&w, &mut shop).await;
-    let proof = sale.paid(&w, &shop, 1).await;
-    let natural = natural_key::request_record(&sale.request.payee, &sale.request.request_hash);
-    let held = mover.value(&mover.key(&natural)).unwrap();
-    let mut record = ActivityRecord::read(&held, &w.bob_id(), ActivitySide::Payee).unwrap();
-    changed(&mut record);
-    let target = Side::Payee(None).record(&natural);
-    mover.overwrite(&target, &record.to_json().unwrap());
-    w.clock.advance_ms(MONTH_MS);
+    let [first, proof] = [sale.paid(&w, &shop, 1).await, sale.paid(&w, &shop, 2).await];
+    comes_to(&w, &mut shop, &first).await;
     let record = sale.record(&mover);
+    credits(&mut shop, &record.0).await;
+    w.clock.advance_ms(MONTH_MS);
     mover.run(&[record]);
     Late {
         w,
@@ -173,31 +167,9 @@ async fn late_after(changed: impl FnOnce(&mut ActivityRecord)) -> Late {
     }
 }
 
-/// A shop that holds nothing of the request looks it up, puts it back with the proof, and
-/// credits the payment once.
-#[tokio::test]
-#[ignore = "a late message or payment doesn't bring its moved record back yet"]
-async fn test_history_late_proof_brings_its_moved_request_back() {
-    let Late {
-        w,
-        shop: _shop,
-        mover,
-        record,
-        proof,
-    } = late().await;
-    let mut till = w.join(&w.bob, "till", crate::credit_once::selling()).await;
-    comes_to(&w, &mut till, &proof).await;
-    assert!(mover.holds(&record));
-    assert_eq!(shown(&till).await[&record], PayeeStatus::ProofReceived);
-    let receipt = credits(&mut till, &record).await;
-    assert_eq!(shown(&till).await[&record], PayeeStatus::Receipted);
-    credits_no_more(&mut till, &record, &receipt).await;
-}
-
 /// A shop restored from a backup of before the credit has the request unpaid, whose record moved
-/// since. The proof it reads again credits nothing, and the user sees the payment as credited.
+/// since. The proof it reads again credits nothing, and the user sees nothing to credit.
 #[tokio::test]
-#[ignore = "a late message or payment doesn't bring its moved record back yet"]
 async fn test_history_restore_from_before_the_credit_credits_nothing_again() {
     let (w, mut shop, _wallet) = day_0().await;
     let mover = Mover::join(&w, &w.bob, "mover", Side::Payee(None), &shop);
@@ -215,7 +187,167 @@ async fn test_history_restore_from_before_the_credit_credits_nothing_again() {
     shop.finish_restore().await.unwrap();
     comes_to(&w, &mut shop, &proof).await;
     credits_no_more(&mut shop, &record.0, &receipt).await;
-    assert_eq!(shown(&shop).await[&record.0], PayeeStatus::Receipted);
+    assert!(!shown(&shop).await.contains_key(&record.0));
+}
+
+/// The same without its Homeserver: the settlement's mark says that this proof is credited. The
+/// tablet, whose copy has the proof, shows the payment credited. A restored shop has no copy and
+/// shows nothing to credit. Nobody is told that the proof was given up.
+#[tokio::test]
+async fn test_history_proof_credited_by_its_mark_is_never_shown_as_open() {
+    let (w, mut shop, _wallet) = day_0().await;
+    let mover = Mover::join(&w, &w.bob, "mover", Side::Payee(None), &shop);
+    let sale = Sale::new(&w, &mut shop).await;
+    let asked = shop.backup().await.unwrap();
+    let proof = sale.paid(&w, &shop, 1).await;
+    comes_to(&w, &mut shop, &proof).await;
+    // Bob credits it by an app of his after this shop read the proof, before its next backup.
+    let proven = shop.backup().await.unwrap();
+    let mut tablet = w.join(&w.bob, "tablet", selling()).await;
+    read(&mut tablet).await;
+    let record = sale.record(&mover);
+    let receipt = credits(&mut shop, &record.0).await;
+    w.clock.advance_ms(MONTH_MS);
+    mover.run(&[record]);
+    drop(shop);
+    // The tablet, off since before the credit, keeps its copy with the proof over the delete.
+    let before = shown(&tablet).await;
+    assert_eq!(before[&record.0], PayeeStatus::ProofReceived);
+    w.homeserver.set_down(true);
+    read(&mut tablet).await;
+    assert_eq!(shown(&tablet).await[&record.0], PayeeStatus::Receipted);
+    for backup in [&asked, &proven] {
+        w.homeserver.set_down(false);
+        let mut shop = restored(&w, &w.bob, backup).await;
+        read(&mut shop).await;
+        shop.finish_restore().await.unwrap();
+        w.deliver(&w.alice, "wallet", &w.bob, &[shop.app_id()], &proof);
+        read(&mut shop).await;
+        w.homeserver.set_down(true);
+        idle(&w, &mut shop).await;
+        assert!(kept(&shop, "pr/").await.is_empty());
+        assert!(!shown(&shop).await.contains_key(&record.0));
+        credits_no_more(&mut shop, &record.0, &receipt).await;
+        // Nor by hand, over the doubt.
+        let seen = ReceiptDetails::new().with_maybe_credited_confirmed(UserConfirmed::new());
+        let again = shop.confirm_payment_with(&record.0, seen).await;
+        assert!(!matches!(again, Ok(Some(_))), "{again:?}");
+        w.clock.advance_ms(MONTH_MS);
+        read(&mut shop).await;
+        assert!(!shown(&shop).await.contains_key(&record.0));
+        let told = shop.notices().await.unwrap();
+        assert!(told.is_empty(), "{told:?}");
+    }
+    assert!(!mover.holds(&record.0));
+}
+
+/// The tablet, off since before the payment, keeps its unpaid copy over the delete, and the proof
+/// while neither the file nor the payment method answers. Once the method names the settlement, its
+/// mark refuses the credit by hand, also over the doubt, and the next read gives the proof up.
+#[tokio::test]
+async fn test_history_proof_credited_by_its_mark_is_never_credited_by_hand() {
+    let (w, mut shop, _wallet) = day_0().await;
+    let mut tablet = w.join(&w.bob, "tablet", selling()).await;
+    let mover = Mover::join(&w, &w.bob, "mover", Side::Payee(None), &shop);
+    let sale = Sale::new(&w, &mut shop).await;
+    read(&mut tablet).await;
+    let proof = sale.paid(&w, &shop, 1).await;
+    comes_to(&w, &mut shop, &proof).await;
+    let record = sale.record(&mover);
+    let receipt = credits(&mut shop, &record.0).await;
+    w.clock.advance_ms(MONTH_MS);
+    mover.run(&[record]);
+    w.rail.settlement_not_now(true);
+    w.deliver(&w.alice, "wallet", &w.bob, &[tablet.app_id()], &proof);
+    read(&mut tablet).await;
+    w.homeserver.set_down(true);
+    idle(&w, &mut tablet).await;
+    let before = shown(&tablet).await;
+    assert_eq!(before[&record.0], PayeeStatus::ProofReceived);
+    w.rail.settlement_not_now(false);
+    assert!(!shown(&tablet).await.contains_key(&record.0));
+    credits_no_more(&mut tablet, &record.0, &receipt).await;
+    let seen = ReceiptDetails::new().with_maybe_credited_confirmed(UserConfirmed::new());
+    let again = tablet.confirm_payment_with(&record.0, seen).await;
+    assert!(!matches!(again, Ok(Some(_))), "{again:?}");
+    read(&mut tablet).await;
+    assert!(!shown(&tablet).await.contains_key(&record.0));
+}
+
+/// Alice paid the request twice, and the proof of the second payment comes to the tablet, which has
+/// an unpaid copy over the delete, while the Homeserver is away. Before its user credits that by
+/// hand, the file is read, which says that the request is credited: she isn't asked to confirm the
+/// doubt, and nothing is credited (Paykit spec 6.1, "Here counts").
+#[tokio::test]
+async fn test_history_kept_proof_is_looked_up_before_a_credit_by_hand() {
+    let (w, mut shop, _wallet) = day_0().await;
+    let mut tablet = w.join(&w.bob, "tablet", selling()).await;
+    let mover = Mover::join(&w, &w.bob, "mover", Side::Payee(None), &shop);
+    let sale = Sale::new(&w, &mut shop).await;
+    read(&mut tablet).await;
+    let [first, second] = [sale.paid(&w, &shop, 1).await, sale.paid(&w, &shop, 2).await];
+    comes_to(&w, &mut shop, &first).await;
+    let record = sale.record(&mover);
+    credits(&mut shop, &record.0).await;
+    w.clock.advance_ms(MONTH_MS);
+    mover.run(&[record]);
+    w.deliver(&w.alice, "wallet", &w.bob, &[tablet.app_id()], &second);
+    read(&mut tablet).await;
+    w.homeserver.set_down(true);
+    idle(&w, &mut tablet).await;
+    let before = shown(&tablet).await;
+    assert_eq!(before[&record.0], PayeeStatus::ProofReceived);
+    w.homeserver.set_down(false);
+    let work = HistoryWork::before_credit(&record.0);
+    works(&*w.homeserver, &mut tablet, work).await;
+    let seen = ReceiptDetails::new().with_maybe_credited_confirmed(UserConfirmed::new());
+    let again = tablet.confirm_payment_with(&record.0, seen).await;
+    assert!(!matches!(again, Ok(Some(_))), "{again:?}");
+    assert_eq!(told(&w, &tablet).await, [record.0]);
+    assert!(!mover.holds(&record.0));
+}
+
+/// The tablet keeps the proofs of three requests that moved, over its copies of them, when bob
+/// credits a payment whose record is here. What it reads before that doesn't grow with them.
+#[tokio::test]
+async fn test_history_credit_of_a_record_here_reads_no_kept_proof() {
+    let (w, mut shop, _wallet) = day_0().await;
+    let mut tablet = w.join(&w.bob, "tablet", selling()).await;
+    let mover = Mover::join(&w, &w.bob, "mover", Side::Payee(None), &shop);
+    let mut sales = Vec::new();
+    for attempt in [1, 3, 5] {
+        sales.push((attempt, Sale::new(&w, &mut shop).await));
+    }
+    read(&mut tablet).await;
+    let (mut moved, mut late) = (Vec::new(), Vec::new());
+    for (attempt, sale) in sales {
+        let first = sale.paid(&w, &shop, attempt).await;
+        late.push(sale.paid(&w, &shop, attempt + 1).await);
+        comes_to(&w, &mut shop, &first).await;
+        let record = sale.record(&mover);
+        credits(&mut shop, &record.0).await;
+        moved.push(record);
+    }
+    let here = Sale::new(&w, &mut shop).await;
+    let proof = here.paid(&w, &shop, 7).await;
+    comes_to(&w, &mut shop, &proof).await;
+    w.clock.advance_ms(MONTH_MS);
+    mover.run(&moved);
+    let here = here.record(&mover).0;
+    let mut reads = Vec::new();
+    for proofs in [&late[..0], &late[..]] {
+        for proof in proofs {
+            w.deliver(&w.alice, "wallet", &w.bob, &[tablet.app_id()], proof);
+        }
+        read(&mut tablet).await;
+        assert_eq!(kept(&tablet, "pr/").await.len(), proofs.len());
+        let before = tablet.activity_reads();
+        let work = HistoryWork::before_credit(&here);
+        works(&*w.homeserver, &mut tablet, work).await;
+        reads.push(tablet.activity_reads() - before);
+    }
+    assert_eq!(reads[1], reads[0]);
+    credits(&mut tablet, &here).await;
 }
 
 /// A record that opens but doesn't read is counted among those in doubt while the till has it.
@@ -242,85 +374,44 @@ async fn test_history_moved_record_that_doesnt_read_is_in_doubt_no_more() {
     assert!(unread.is_empty(), "{unread:?}");
 }
 
-/// The shop that kept its copy over the delete keeps the proof with it. While its Homeserver is
-/// away the payment may be credited already, and the shop writes nothing: its user credits it by
-/// hand, having seen that.
+/// The tablet's copy is from before any payment, and the proof of a second one comes while bob's
+/// Homeserver is away. The payment may be credited already, so the tablet writes nothing: its user
+/// credits it by hand, having seen that.
 #[tokio::test]
-#[ignore = "needs the credit by hand of a proof kept with a copy"]
 async fn test_history_late_proof_of_a_deleted_record_is_credited_only_by_hand() {
-    let mut late = proof_kept().await;
-    let shop = &mut late.shop;
-    assert!(!late.mover.holds(&late.record));
-    let plain = shop.confirm_payment(&late.record).await;
+    let (w, mut shop, _wallet) = day_0().await;
+    let mut tablet = w.join(&w.bob, "tablet", selling()).await;
+    let mover = Mover::join(&w, &w.bob, "mover", Side::Payee(None), &shop);
+    let sale = Sale::new(&w, &mut shop).await;
+    read(&mut tablet).await;
+    let [first, second] = [sale.paid(&w, &shop, 1).await, sale.paid(&w, &shop, 2).await];
+    comes_to(&w, &mut shop, &first).await;
+    let record = sale.record(&mover);
+    credits(&mut shop, &record.0).await;
+    w.clock.advance_ms(MONTH_MS);
+    mover.run(&[record]);
+    read(&mut tablet).await;
+    // Its record isn't unpaid business any more, and nobody is warned of the delete.
+    assert!(!shown(&tablet).await.contains_key(&record.0));
+    assert!(tablet.app().flagged_writes().await.unwrap().is_empty());
+    w.deliver(&w.alice, "wallet", &w.bob, &[tablet.app_id()], &second);
+    read(&mut tablet).await;
+    w.homeserver.set_down(true);
+    idle(&w, &mut tablet).await;
+    assert!(!mover.holds(&record.0));
+    let plain = tablet.confirm_payment(&record.0).await;
     let refused = plain.as_ref().err().and_then(|error| error.refusal());
     assert_eq!(refused, Some(&Refusal::MaybeCredited), "{plain:?}");
     let seen = ReceiptDetails::new().with_maybe_credited_confirmed(UserConfirmed::new());
-    let credit = shop.confirm_payment_with(&late.record, seen).await.unwrap();
+    let credit = tablet.confirm_payment_with(&record.0, seen).await.unwrap();
     assert!(credit.is_some());
-    assert_eq!(shown(shop).await[&late.record], PayeeStatus::Receipted);
+    assert_eq!(shown(&tablet).await[&record.0], PayeeStatus::Receipted);
 }
 
-/// Once the file can be read the record comes back with the proof, and is credited as any other.
+/// A till that holds nothing of the request can't tell while the Homeserver is away, or the file is
+/// gone: it keeps the proof and says nothing. Once it can read the file it tells bob of the second
+/// payment, and is done with the proof.
 #[tokio::test]
-#[ignore = "a late message or payment doesn't bring its moved record back yet"]
-async fn test_history_late_proof_kept_with_a_copy_comes_back_with_its_record() {
-    let mut late = proof_kept().await;
-    let shop = &mut late.shop;
-    late.w.homeserver.set_down(false);
-    idle(&late.w, shop).await;
-    assert!(late.mover.holds(&late.record));
-    credits(shop, &late.record).await;
-    assert_eq!(shown(shop).await[&late.record], PayeeStatus::Receipted);
-}
-
-/// The late proof came to the shop, which knows of the delete and has a copy, while its
-/// Homeserver is away.
-async fn proof_kept() -> Late {
-    let mut late = late().await;
-    let shop = &mut late.shop;
-    read(shop).await;
-    // Its record isn't unpaid business any more, and nobody is warned of the delete.
-    assert_ne!(
-        shown(shop).await.get(&late.record),
-        Some(&PayeeStatus::Requested)
-    );
-    assert!(shop.app().flagged_writes().await.unwrap().is_empty());
-    late.w.homeserver.set_down(true);
-    comes_to(&late.w, shop, &late.proof).await;
-    late
-}
-
-/// A request moved unpaid, came back with its proof, and moved again once it was credited. It is
-/// in two files, and the one with the receipt counts, though the other comes first: no app
-/// credits the payment again.
-#[tokio::test]
-#[ignore = "a late message or payment doesn't bring its moved record back yet"]
-async fn test_history_record_in_two_files_counts_with_all_they_hold() {
-    let Late {
-        w,
-        shop: _shop,
-        mover,
-        record,
-        proof,
-    } = late().await;
-    let mut till = w.join(&w.bob, "till", crate::credit_once::selling()).await;
-    comes_to(&w, &mut till, &proof).await;
-    let receipt = credits(&mut till, &record).await;
-    w.clock.advance_ms(MONTH_MS);
-    mover.run(&[(record, 0)]);
-    assert_eq!(mover.moved(&record).len(), 2);
-    let mut later = w.join(&w.bob, "later", crate::credit_once::selling()).await;
-    for app in [&mut till, &mut later] {
-        comes_to(&w, app, &proof).await;
-        assert!(!mover.holds(&record));
-        credits_no_more(app, &record, &receipt).await;
-    }
-}
-
-/// While the Homeserver is away, or one of the files, nobody knows the request: the proof waits,
-/// and is taken once the file is there again.
-#[tokio::test]
-#[ignore = "a late message or payment doesn't bring its moved record back yet"]
 async fn test_history_late_proof_waits_while_its_file_cant_be_read() {
     for away in [true, false] {
         let Late {
@@ -330,100 +421,40 @@ async fn test_history_late_proof_waits_while_its_file_cant_be_read() {
             record,
             proof,
         } = late().await;
-        let mut till = w.join(&w.bob, "till", crate::credit_once::selling()).await;
+        let on = store();
+        let config = PaykitConfig::default();
+        let till = w.join_with(&w.bob, "till", selling(), config, Arc::clone(&on));
+        let mut till = till.await;
         let file = mover.files_of(&mover.root().unwrap(), &record)[0];
-        let kept = mover.stored(Kind::Records, &file);
+        let bytes = mover.stored(Kind::Records, &file);
+        w.deliver(&w.alice, "wallet", &w.bob, &[till.app_id()], &proof);
+        read(&mut till).await;
         match away {
             true => w.homeserver.set_down(true),
             false => mover.lose(Kind::Records, &file),
         }
-        comes_to(&w, &mut till, &proof).await;
-        assert!(!mover.holds(&record));
+        idle(&w, &mut till).await;
         // For less than the 30 days a message is kept.
         w.clock.advance_ms(29 * DAY_MS);
         read(&mut till).await;
         idle(&w, &mut till).await;
-        assert!(!mover.holds(&record));
-        match away {
-            true => w.homeserver.set_down(false),
-            false => mover.keep(Kind::Records, &file, kept),
+        assert_eq!(kept(&till, "pr/").await.len(), 1, "away: {away}");
+        assert!(told(&w, &till).await.is_empty());
+        if away {
+            w.homeserver.set_down(false);
+        } else {
+            // A lost file is asked for once each time the app is opened.
+            mover.keep(Kind::Records, &file, bytes);
+            let app_id = till.app_id();
+            drop(till);
+            let folder = Arc::clone(&w.homeserver);
+            till = w.load_with_homeserver(&w.bob, on, app_id, folder).await;
         }
-        read(&mut till).await;
         idle(&w, &mut till).await;
-        assert!(mover.holds(&record), "{away}");
-        credits(&mut till, &record).await;
+        assert!(kept(&till, "pr/").await.is_empty(), "away: {away}");
+        assert_eq!(told(&w, &till).await, [record]);
+        assert!(!mover.holds(&record));
     }
-}
-
-/// An own app's word that a request is credited is no receipt: the payment that comes then is
-/// taken and credited.
-#[tokio::test]
-#[ignore = "a late message or payment doesn't bring its moved record back yet"]
-async fn test_history_own_word_in_a_file_credits_nothing() {
-    let late = late_after(|record| record.status = Some("receipted".into()));
-    let Late {
-        w,
-        shop: _shop,
-        mover,
-        record,
-        proof,
-    } = late.await;
-    let mut till = w.join(&w.bob, "till", crate::credit_once::selling()).await;
-    comes_to(&w, &mut till, &proof).await;
-    assert!(mover.holds(&record));
-    credits(&mut till, &record).await;
-}
-
-/// Once the service has forgotten the delete, the record comes back as a new one.
-#[tokio::test]
-#[ignore = "a late message or payment doesn't bring its moved record back yet"]
-async fn test_history_late_proof_comes_back_over_a_forgotten_delete() {
-    let Late {
-        w,
-        shop,
-        mover,
-        record,
-        proof,
-    } = late().await;
-    w.bob.dispatch().drop_record(&record).unwrap();
-    let till = w.join(&w.bob, "till", crate::credit_once::selling()).await;
-    // The shop still has its copy, and the till has nothing. The first of them brings it back.
-    let mut receipts = BTreeSet::new();
-    for mut app in [shop, till] {
-        comes_to(&w, &mut app, &proof).await;
-        assert!(mover.holds(&record));
-        receipts.extend(app.confirm_payment(&record).await.ok().flatten());
-        assert!(app.app().alarm().is_none());
-    }
-    assert_eq!(receipts.len(), 1);
-}
-
-/// Two requests moved in two files, and one of the files is gone. The payment of the other is
-/// taken as if nothing were wrong.
-#[tokio::test]
-#[ignore = "a late message or payment doesn't bring its moved record back yet"]
-async fn test_history_unreadable_file_holds_back_no_other_payment() {
-    let (w, mut shop, _wallet) = day_0().await;
-    let mover = Mover::join(&w, &w.bob, "mover", Side::Payee(None), &shop);
-    let mut sold = Vec::new();
-    for attempt in [1, 2] {
-        let sale = Sale::new(&w, &mut shop).await;
-        let proof = sale.paid(&w, &shop, attempt).await;
-        sold.push((sale.record(&mover), proof));
-    }
-    w.clock.advance_ms(MONTH_MS);
-    for (record, _) in &sold {
-        mover.run(&[*record]);
-    }
-    let lost = mover.files_of(&mover.root().unwrap(), &sold[0].0 .0)[0];
-    mover.lose(Kind::Records, &lost);
-    let mut till = w.join(&w.bob, "till", crate::credit_once::selling()).await;
-    for (_, proof) in &sold {
-        comes_to(&w, &mut till, proof).await;
-    }
-    assert!(!mover.holds(&sold[0].0 .0));
-    let good = &sold[1].0 .0;
-    credits(&mut till, good).await;
 }
 
 /// What moved under a label says nothing of a payment that names none: a shop that can't read
@@ -499,18 +530,10 @@ async fn test_history_proof_for_a_moved_credited_payment_changes_nothing() {
     assert!(told.iter().all(Vec::is_empty), "{told:?}");
 }
 
-/// Nor does the proof of another payment for the same request: it neither brings the record back
-/// nor is credited.
+/// A proof of another payment for the same request shows that it was paid twice. The host is told
+/// so, as it is while the record is at the Dispatch (Paykit spec 6, "One message per role").
 #[tokio::test]
-async fn test_history_second_payment_of_a_moved_request_is_not_credited() {
-    comes_after_the_credit(false).await;
-}
-
-/// Such a proof shows that the request was paid twice. The host is told so, as it is while the
-/// record is at the Dispatch (Paykit spec 6, "One message per role").
-#[tokio::test]
-#[ignore = "a late message or payment doesn't bring its moved record back yet"]
-async fn test_history_second_payment_of_a_moved_request_is_told() {
+async fn test_history_proof_of_another_payment_of_a_moved_request_is_told() {
     let (told, record) = comes_after_the_credit(false).await;
     for told in told {
         let [notice] = &told[..] else {
@@ -520,6 +543,44 @@ async fn test_history_second_payment_of_a_moved_request_is_told() {
         let twice = SettlementSubject::DuplicateProof { record };
         assert_eq!(notice.settlement, Some(twice));
     }
+}
+
+/// The tablet's copy has the first payment's proof, and no receipt yet. The second one's tells bob
+/// at once, before his Homeserver is read (Paykit spec 6, "One message per role"). The first proof
+/// again is no second payment, and neither is one that carol sends for alice's request.
+#[tokio::test]
+async fn test_history_second_payment_of_a_moved_request_is_told() {
+    let (w, mut shop, _wallet) = day_0().await;
+    let mut tablet = w.join(&w.bob, "tablet", selling()).await;
+    let _hers = w.join(&w.carol, "wallet", super::losses::paying()).await;
+    let mover = Mover::join(&w, &w.bob, "mover", Side::Payee(None), &shop);
+    let sale = Sale::new(&w, &mut shop).await;
+    let [first, second] = [sale.paid(&w, &shop, 1).await, sale.paid(&w, &shop, 2).await];
+    comes_to(&w, &mut shop, &first).await;
+    read(&mut tablet).await;
+    let record = sale.record(&mover);
+    credits(&mut shop, &record.0).await;
+    w.clock.advance_ms(MONTH_MS);
+    mover.run(&[record]);
+    let message = Message::parse(second.json(), paykit_lib::kinds::OPAQUE_MEMBERS).unwrap();
+    let (kind, refs) = ("paykit.payment_proof", message.refs);
+    let hers = w.sign_as(&w.carol, "wallet", &w.bob, kind, refs, message.body);
+    w.deliver(&w.carol, "wallet", &w.bob, &[tablet.app_id()], &hers);
+    w.deliver(&w.alice, "wallet", &w.bob, &[tablet.app_id()], &first);
+    read(&mut tablet).await;
+    assert!(told(&w, &tablet).await.is_empty());
+    w.deliver(&w.alice, "wallet", &w.bob, &[tablet.app_id()], &second);
+    read(&mut tablet).await;
+    assert_eq!(told(&w, &tablet).await, [record.0]);
+    idle(&w, &mut tablet).await;
+    assert!(kept(&tablet, "pr/").await.is_empty());
+    // An app that joins now learns only from the file who was asked to pay.
+    let mut later = w.join(&w.bob, "later", selling()).await;
+    w.deliver(&w.carol, "wallet", &w.bob, &[later.app_id()], &hers);
+    idle(&w, &mut later).await;
+    assert!(told(&w, &later).await.is_empty());
+    assert_eq!(kept(&later, "pr/").await.len(), 1);
+    assert!(!mover.holds(&record.0));
 }
 
 /// A proof for a request nobody of bob's ever sent is handled as it always was, whether or not
@@ -543,7 +604,7 @@ async fn test_history_proof_for_an_unknown_request_is_as_before() {
             at_ms: w.clock.now_ms(),
         };
         let proof = unknown.paid(&w, &shop, 3).await;
-        read(&mut shop).await;
+        idle(&w, &mut shop).await;
         let before = shown(&shop).await;
         comes_to(&w, &mut shop, &proof).await;
         assert_eq!(shown(&shop).await, before);
@@ -598,10 +659,9 @@ async fn test_history_moved_payment_without_a_request_is_credited_once() {
     }
 }
 
-/// An app that sells under one label neither finds nor brings back what moved under another: its
-/// proof is one for a request it doesn't know.
+/// An app that sells under one label doesn't find what moved under another: its proof is one for a
+/// request it doesn't know.
 #[tokio::test]
-#[ignore = "a late message or payment doesn't bring its moved record back yet"]
 async fn test_history_proof_is_looked_up_under_its_own_label_alone() {
     let (w, _shop, _wallet) = day_0().await;
     let [ours, theirs] = ["shop1", "shop2"].map(|label| Label::parse(label).unwrap());
@@ -610,25 +670,26 @@ async fn test_history_proof_is_looked_up_under_its_own_label_alone() {
     let mover = Mover::join(&w, &w.bob, "mover", side, &selling);
     let sale = Sale::new(&w, &mut selling).await;
     let record = sale.record(&mover);
-    // One proof as the request says, and one that names another label.
-    let right = sale.paid_under(&w, &selling, 1, Some(&ours)).await;
-    let wrong = sale.paid_under(&w, &selling, 2, Some(&theirs)).await;
+    let first = sale.paid_under(&w, &selling, 1, Some(&ours)).await;
+    comes_to(&w, &mut selling, &first).await;
+    credits(&mut selling, &record.0).await;
+    // Of two more, one as the request says, and one that names another label.
+    let right = sale.paid_under(&w, &selling, 2, Some(&ours)).await;
+    let wrong = sale.paid_under(&w, &selling, 3, Some(&theirs)).await;
     w.clock.advance_ms(MONTH_MS);
     mover.run(&[record]);
     let mut other = w.labelled_shop("other", theirs.as_str()).await;
     comes_to(&w, &mut other, &wrong).await;
-    assert!(!mover.holds(&record.0));
+    assert!(told(&w, &other).await.is_empty());
     assert!(shown(&other).await.is_empty());
     let mut till = w.labelled_shop("till", ours.as_str()).await;
     comes_to(&w, &mut till, &right).await;
-    assert!(mover.holds(&record.0));
-    credits(&mut till, &record.0).await;
+    assert_eq!(told(&w, &till).await, [record.0]);
 }
 
 /// An app whose approval has no Homeserver folder can't tell where the request went: it keeps the
-/// proof, puts nothing back, and tells its user no error.
+/// proof, and tells its user nothing.
 #[tokio::test]
-#[ignore = "a late message or payment doesn't bring its moved record back yet"]
 async fn test_history_app_without_the_folder_keeps_the_proof_and_reports_nothing() {
     let Late {
         w,
@@ -637,15 +698,15 @@ async fn test_history_app_without_the_folder_keeps_the_proof_and_reports_nothing
         record,
         proof,
     } = late().await;
-    let kept = store();
+    let on = store();
     let scopes = crate::credit_once::selling();
     let config = PaykitConfig::default();
-    let till = w.join_with(&w.bob, "till", scopes, config, Arc::clone(&kept));
+    let till = w.join_with(&w.bob, "till", scopes, config, Arc::clone(&on));
     let app_id = till.await.app_id();
     let folder = NoFolder::of(&w);
     let reader = Arc::clone(&folder);
     let mut till = w
-        .load_with_homeserver(&w.bob, Arc::clone(&kept), app_id, reader)
+        .load_with_homeserver(&w.bob, Arc::clone(&on), app_id, reader)
         .await;
     w.deliver(&w.alice, "wallet", &w.bob, &[app_id], &proof);
     idle_at(&*folder, &mut till).await;
@@ -655,8 +716,7 @@ async fn test_history_app_without_the_folder_keeps_the_proof_and_reports_nothing
     // With the folder the same app finds it: the proof was kept.
     drop(till);
     let whole = Arc::clone(&w.homeserver);
-    let mut till = w.load_with_homeserver(&w.bob, kept, app_id, whole).await;
-    read(&mut till).await;
+    let mut till = w.load_with_homeserver(&w.bob, on, app_id, whole).await;
     idle(&w, &mut till).await;
-    assert!(mover.holds(&record));
+    assert_eq!(told(&w, &till).await, [record]);
 }

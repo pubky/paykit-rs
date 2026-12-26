@@ -78,23 +78,27 @@
 use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
 use paykit_lib::records::{ActivityRecord, StoredMessage};
-use paykit_lib::{Body, Kind};
+use paykit_lib::{AttemptId, Body, Kind};
 use pubky_dispatch_client::app::{
-    AppError, AppEvent, LocalWrite, OpBatch, ParkReason, RecordContent, Refusal as ClientRefusal,
+    AppError, AppEvent, LocalWrite, ObligationDeadline, OpBatch, ParkReason, RecordContent,
+    Refusal as ClientRefusal,
 };
 use pubky_dispatch_core::enc::serde_b64;
+use pubky_dispatch_core::ops::Condition;
 use pubky_dispatch_core::scopes::Permission;
 use serde::{Deserialize, Serialize};
 
 use crate::activity::{ActivityTarget, Role};
 use crate::error::{PaykitError, Refusal, Result};
 use crate::heap::on_heap;
+use crate::history::late_target;
+use crate::journal::JournalEntry;
 use crate::notices::{KeptNotice, NoticeKind, StoredHandle};
 use crate::paykit::Paykit;
 use crate::publish::FirstDelivery;
 use crate::receive::{
     failure_view, receipt_claim, receipt_deadline, receipt_on_record, receipt_repeats,
-    receipt_settles, DispatchClaim, FailureView, ReceiptClaim, ReceiptSettles,
+    receipt_settles, DispatchClaim, FailureView, ReceiptClaim, ReceiptOnRecord, ReceiptSettles,
 };
 use crate::records::{list_target, KeptMessage};
 use crate::requests::{RequestRef, RequestStatus, RequestView};
@@ -192,6 +196,16 @@ pub(crate) fn refused_alone<T>(result: Result<T>, waiting: T) -> Result<T> {
         ) => Ok(waiting),
         result => result,
     }
+}
+
+/// What a receipt written later settles ([`Paykit::settle_by_receipt`]).
+struct Settling {
+    attempt_id: AttemptId,
+    obligation: [u8; 32],
+    deadline: ObligationDeadline,
+    /// The attempt's journal entry, if this app holds it.
+    journaled: Option<JournalEntry>,
+    found: ReceiptOnRecord,
 }
 
 /// What a stored receipt's later read of its claim gives its write: the claim to decide on,
@@ -1546,9 +1560,23 @@ impl Paykit {
                 if self.undeclared(&note_key, &stored).await? {
                     continue;
                 }
-                let place = match on_heap(|| self.judges_by_the_note(&stored)).await? {
-                    true => self.place_of(&stored).await?,
-                    false => Some(Place::Undecided),
+                // The files say what one about a record that moved does (Paykit spec 6.1, "A late
+                // message or payment"), where the note of its request's record doesn't.
+                let own = self.identity();
+                let done = match late_target(&own, &stored) {
+                    Some(into) => on_heap(|| self.take_late(&stored, &into)).await?,
+                    None => false,
+                };
+                let place = if done {
+                    // It counts as one whose record is here does ([`Place::Credited`], below).
+                    if let Some(tx) = self.count_stored_reply(&note_key, &note, &stored).await? {
+                        self.local_commit(tx).await?;
+                    }
+                    Some(Place::Taken)
+                } else if on_heap(|| self.judges_by_the_note(&stored)).await? {
+                    self.place_of(&stored).await?
+                } else {
+                    Some(Place::Undecided)
                 };
                 // The entry's step was refused with all its effects, what a proof says of a
                 // list included: told now, also while the proof waits. A proof that names no
@@ -2699,12 +2727,7 @@ impl Paykit {
             return Ok(Placed::Done);
         };
         let sender = stored.sender();
-        let obligation = receipt_claim(
-            &stored,
-            &attempt_id,
-            |request, start| self.obligation(&sender, request, start),
-            |attempt| self.payment_obligation(attempt),
-        );
+        let obligation = self.claim_of_receipt(&stored, &attempt_id);
         // The record holds the proof of another attempt, as where the request, or one of its
         // Billing Periods, was paid twice:
         // this app checks the receipt against the proof it sent of its own attempt. The record
@@ -2746,67 +2769,28 @@ impl Paykit {
         }
         // Read bound to its key and to the claim the receipt settles, as at the first read.
         let journaled = self.journal_entry_on(&attempt_id, &obligation).await?;
-        let evidence = self.app.claim_evidence(&obligation).await?;
-        let gone = evidence.as_ref().is_some_and(|kept| kept.gone);
-        let kept = evidence.map(|kept| kept.view);
-        if self.app.cert().has_permission(Permission::ClaimsWrite)
-            && !receipt_repeats(&found, journaled.as_ref(), kept.as_ref(), &attempt_id)
-        {
-            let deadline = receipt_deadline(
-                &stored,
-                terms.as_ref().unwrap_or(record),
-                journaled.as_ref(),
-            );
-            // The claim views as the first read takes them, by the same rule
-            // (`receive::failure_view`): the view the app keeps, or the Dispatch's read where
-            // it asks for it, with no view kept, past the window or where the kept view can't
-            // decide. A read the Dispatch refuses for good writes nothing on the claim.
-            let service_time = self.service_time();
-            let mut view = failure_view(kept.clone(), gone, None, service_time, &attempt_id);
-            if matches!(view, FailureView::ReadDispatch) {
-                let read = self
-                    .read_claim(&obligation)
-                    .await
-                    .map(|read| read.map(|read| read.view));
-                let read = match claim_read_for_write(read)? {
-                    Ok(read) => read,
-                    Err(placed) => return Ok(placed),
-                };
-                view = failure_view(kept, gone, Some(read), service_time, &attempt_id);
+        let deadline = receipt_deadline(
+            &stored,
+            terms.as_ref().unwrap_or(record),
+            journaled.as_ref(),
+        );
+        let settling = Settling {
+            attempt_id,
+            obligation,
+            deadline,
+            journaled,
+            found,
+        };
+        let settled =
+            on_heap(|| self.settle_by_receipt(&stored, settling, conditions, batch, &mut tx))
+                .await?;
+        let batch = match settled {
+            Ok((batch, settles)) => {
+                writes |= settles;
+                batch
             }
-            // The notice is raised at the service time the read verified, not before it.
-            let service_time = self.service_time();
-            let settles = match view {
-                FailureView::View(views) => receipt_settles(&ReceiptClaim {
-                    stored: &stored,
-                    attempt_id,
-                    obligation,
-                    deadline,
-                    view: views.current.as_ref(),
-                    kept: views.kept.as_ref(),
-                    service_time,
-                    journaled,
-                    first_receipt: found.first_receipt,
-                })?,
-                FailureView::ReadDispatch => ReceiptSettles::default(),
-            };
-            if let Some((op, deadline)) = settles.claim {
-                batch = batch
-                    .op_if(op.kind(), conditions)
-                    .obligation_deadline(obligation, deadline);
-                writes = true;
-            }
-            if let Some(late) = settles.notice {
-                let notice = key::notice(&attempt_id, NoticeKind::PaidAfterFailed);
-                if self.kept_notice(&notice).await?.is_none() {
-                    tx.put(&notice, &late)?;
-                }
-            }
-            if let Some(entry) = settles.received {
-                entry.check_bound(|input| self.app.blind(input))?;
-                tx.journal(&entry)?;
-            }
-        }
+            Err(placed) => return Ok(placed),
+        };
         if !writes {
             self.local_commit(tx).await?;
             return Ok(Placed::Done);
@@ -2815,6 +2799,174 @@ impl Paykit {
             self.submit_holding(batch.locals(tx.into_writes()), &stored)
                 .await,
         )
+    }
+
+    /// The claim that the receipt `stored` of the attempt `attempt_id` settles
+    /// ([`receipt_claim`]).
+    fn claim_of_receipt(&self, stored: &StoredMessage, attempt_id: &AttemptId) -> [u8; 32] {
+        let sender = stored.sender();
+        receipt_claim(
+            stored,
+            attempt_id,
+            |request, start| self.obligation(&sender, request, start),
+            |attempt| self.payment_obligation(attempt),
+        )
+    }
+
+    /// Add to `batch` and `tx` what the receipt `stored` does on its claim and in the journal
+    /// ([`receipt_settles`]), and whether the batch writes the claim; or the outcome the
+    /// receipt's write ends in now, its claim unread.
+    async fn settle_by_receipt(
+        &mut self,
+        stored: &StoredMessage,
+        settling: Settling,
+        conditions: Vec<Condition>,
+        mut batch: OpBatch,
+        tx: &mut Tx,
+    ) -> Result<std::result::Result<(OpBatch, bool), Placed>> {
+        let Settling {
+            attempt_id,
+            obligation,
+            deadline,
+            journaled,
+            found,
+        } = settling;
+        let evidence = self.app.claim_evidence(&obligation).await?;
+        let gone = evidence.as_ref().is_some_and(|kept| kept.gone);
+        let kept = evidence.map(|kept| kept.view);
+        if !self.app.cert().has_permission(Permission::ClaimsWrite)
+            || receipt_repeats(&found, journaled.as_ref(), kept.as_ref(), &attempt_id)
+        {
+            return Ok(Ok((batch, false)));
+        }
+        // The claim views as the first read takes them, by the same rule
+        // (`receive::failure_view`): the view the app keeps, or the Dispatch's read where
+        // it asks for it, with no view kept, past the window or where the kept view can't
+        // decide. A read the Dispatch refuses for good writes nothing on the claim.
+        let service_time = self.service_time();
+        let mut view = failure_view(kept.clone(), gone, None, service_time, &attempt_id);
+        if matches!(view, FailureView::ReadDispatch) {
+            let read = self
+                .read_claim(&obligation)
+                .await
+                .map(|read| read.map(|read| read.view));
+            let read = match claim_read_for_write(read)? {
+                Ok(read) => read,
+                Err(placed) => return Ok(Err(placed)),
+            };
+            view = failure_view(kept, gone, Some(read), service_time, &attempt_id);
+        }
+        // The notice is raised at the service time the read verified, not before it.
+        let service_time = self.service_time();
+        let settles = match view {
+            FailureView::View(views) => receipt_settles(&ReceiptClaim {
+                stored,
+                attempt_id,
+                obligation,
+                deadline,
+                view: views.current.as_ref(),
+                kept: views.kept.as_ref(),
+                service_time,
+                journaled,
+                first_receipt: found.first_receipt,
+            })?,
+            FailureView::ReadDispatch => ReceiptSettles::default(),
+        };
+        let mut writes = false;
+        if let Some((op, deadline)) = settles.claim {
+            batch = batch
+                .op_if(op.kind(), conditions)
+                .obligation_deadline(obligation, deadline);
+            writes = true;
+        }
+        if let Some(late) = settles.notice {
+            let notice = key::notice(&attempt_id, NoticeKind::PaidAfterFailed);
+            if self.kept_notice(&notice).await?.is_none() {
+                tx.put(&notice, &late)?;
+            }
+        }
+        if let Some(entry) = settles.received {
+            entry.check_bound(|input| self.app.blind(input))?;
+            tx.journal(&entry)?;
+        }
+        Ok(Ok((batch, writes)))
+    }
+
+    /// Settle the payment this app made that the receipt `stored` confirms by its journal entry
+    /// alone, while the payer's record at `into` isn't at the Dispatch: none is written (Paykit
+    /// spec 7.3; 6.1, "A late message or payment"). `None` where the journal
+    /// can't show that the receipt confirms the proof sent, past a pause the user hasn't
+    /// confirmed (Paykit spec 6), and while the records aren't listed.
+    ///
+    /// # Errors
+    ///
+    /// A store failure, or a Dispatch that doesn't answer.
+    pub(crate) async fn settle_own_payment(
+        &mut self,
+        stored: &StoredMessage,
+        into: &ActivityTarget,
+    ) -> Result<Option<Placed>> {
+        let Body::PaymentReceipt(receipt) = stored.body() else {
+            return Ok(None);
+        };
+        let attempt_id = receipt.attempt_id;
+        let obligation = self.claim_of_receipt(stored, &attempt_id);
+        if !self
+            .confirms_sent_proof(&attempt_id, &obligation, stored)
+            .await?
+        {
+            return Ok(None);
+        }
+        let Some(entry) = self.journal_entry(&attempt_id).await? else {
+            return Ok(None);
+        };
+        let key = self.activity_key(into)?;
+        let held = self.app.shared_record(&key).await?;
+        if held.as_ref().is_some_and(crate::records::content_disputed)
+            || Box::pin(self.pause_at(&key)).await?.kept_writes_wait()
+        {
+            return Ok(None);
+        }
+        if self.side_unlisted(crate::hold::RecordSide::Payer).await? {
+            return Ok(None);
+        }
+        // Only a payment made after `failed` was written leaves a receipt something to settle, and
+        // that once (Paykit spec 7.2, "What a payment method declares").
+        if !entry.failed_on_claim {
+            return Ok(Some(Placed::Done));
+        }
+        if self.held_write_kept(stored).await? {
+            return Ok(Some(Placed::Waits));
+        }
+        let settling = Settling {
+            attempt_id,
+            obligation,
+            deadline: crate::pay::own_deadline(entry.deadline),
+            journaled: Some(entry),
+            // The entry alone tells whether `failed` stands on its claim: the record that would
+            // show a first receipt isn't here, and the receipt is judged at every receive.
+            found: ReceiptOnRecord {
+                waits_for_proof: false,
+                beside_another_proof: false,
+                names_held_proof: true,
+                first_receipt: false,
+            },
+        };
+        let batch = OpBatch::for_protocol(crate::protocol::BACKUP_NAME);
+        let mut tx = Tx::default();
+        let settled = self
+            .settle_by_receipt(stored, settling, Vec::new(), batch, &mut tx)
+            .await?;
+        let (batch, writes) = match settled {
+            Ok(settled) => settled,
+            Err(placed) => return Ok(Some(placed)),
+        };
+        if !writes {
+            self.local_commit(tx).await?;
+            return Ok(Some(Placed::Done));
+        }
+        let batch = batch.locals(tx.into_writes());
+        submitted(self.submit_holding(batch, stored).await).map(Some)
     }
 
     /// Whether `receipt` confirms the proof this app sent of its own `attempt` at
