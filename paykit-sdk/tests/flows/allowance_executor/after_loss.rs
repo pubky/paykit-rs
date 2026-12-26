@@ -85,7 +85,7 @@ async fn followed(w: &World, payer: &mut Paykit, shop: &mut Paykit) {
 /// Move the clock past the loss's window and the floor rewritten to its bound, so a request
 /// dated now is one from after the loss (Paykit spec 7.3; Paykit wire 5.6, Rewriting the
 /// floor).
-async fn past_the_loss(w: &World, payer: &Paykit) {
+pub(super) async fn past_the_loss(w: &World, payer: &Paykit) {
     let bound = crate::provider_loss::kept_loss(payer)
         .await
         .uncertain_until_ms()
