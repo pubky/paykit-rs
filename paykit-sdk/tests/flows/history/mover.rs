@@ -137,6 +137,11 @@ impl Mover {
         self.own
     }
 
+    /// The side whose records it moves.
+    pub(super) fn side(&self) -> &Side {
+        &self.side
+    }
+
     /// Its App ID.
     pub(super) fn app_id(&self) -> [u8; 16] {
         self.keys.app_id_bytes()

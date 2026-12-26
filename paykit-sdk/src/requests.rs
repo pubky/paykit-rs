@@ -1636,7 +1636,7 @@ impl Paykit {
             self.show_expired(&mut held, side).await?;
         }
         filed.leave_deleted(&held);
-        let not_loaded = self.not_loaded(&filed, &held).await?;
+        let here = filed.here(&held);
         for record in by_hand.keys() {
             filed.leave(record);
         }
@@ -1678,6 +1678,7 @@ impl Paykit {
                 .map(|one| ShownRecord::by_hand(one, None)),
         );
         bound.extend(self.list_rest(&mut filed).await?);
+        let not_loaded = self.not_loaded(here, &bound).await?;
         credited.extend(self.marked_without_a_record(&bound).await?);
         bound.sort_by_cached_key(|one| pubky_dispatch_core::enc::b64(&one.key));
         Ok(PayeeRecords {
@@ -3911,7 +3912,7 @@ impl Paykit {
         if let Some(side) = filed.side {
             self.show_expired(&mut held, side).await?;
         }
-        let not_loaded = self.not_loaded(&filed, &held).await?;
+        let here = filed.here(&held);
         for held in held {
             let record = self.bind_shown(&held, ActivitySide::Payer, None);
             match self.list_shown(&mut filed, &held, record).await? {
@@ -3926,6 +3927,7 @@ impl Paykit {
             }
         }
         bound.extend(self.list_rest(&mut filed).await?);
+        let not_loaded = self.not_loaded(here, &bound).await?;
         bound.sort_by_cached_key(|one| pubky_dispatch_core::enc::b64(&one.key));
         Ok(PayerRecords {
             bound,

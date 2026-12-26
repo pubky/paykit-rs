@@ -8,11 +8,15 @@ use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
 use paykit_lib::records::{ActivityRecord, ActivitySide};
 use paykit_sdk::{
-    NotNowReason, PayOptions, PayOutcome, PayeeStatus, Paykit, PaykitBackup, PaykitConfig, Rail,
-    ReceiptsOf, Refusal, RequestRef, RequestStatus, UnrequestedPayment,
+    AllowanceStatus, NotNowReason, PayOptions, PayOutcome, PayeeStatus, Paykit, PaykitBackup,
+    PaykitConfig, PaykitError, Rail, ReceiptsOf, ReceivedReceipt, Refusal, RequestRef,
+    RequestStatus, UnrequestedPayment,
 };
-use pubky_dispatch_client::app::{Collection as DispatchCollection, LocalWrite, RecordTarget};
+use pubky_dispatch_client::app::{
+    AppError, Collection as DispatchCollection, LocalWrite, RecordTarget,
+};
 use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_client::error::StoreError;
 use pubky_dispatch_client::store::StateStore;
 use pubky_dispatch_client::testing::TestSigner;
 use pubky_dispatch_core::records::DAY_MS;
@@ -28,7 +32,10 @@ use crate::common::{
     btc, draft, endpoint, list_version, request_from, store, FinishRestore, World,
 };
 use crate::credit_once::{paid_request, refused_as_credited_elsewhere, selling};
-use crate::period_payments::{by_policy, january, monthly, period_natural, subscribed_to};
+use crate::hold_confirmation::reload;
+use crate::period_payments::{
+    by_policy, february, january, monthly, period_natural, subscribed_to,
+};
 use crate::provider_loss::{declare_loss, follow_loss};
 
 const ON: &str = "btc-lightning-bolt11";
@@ -376,8 +383,55 @@ async fn test_after_restore_copies_go_once_their_records_moved() {
     assert_eq!(payments(&w), 2);
 }
 
+/// The payer's record of `request` that `app` holds, as `by` reads it.
+async fn held_record(app: &Paykit, by: &Mover, request: &RequestRef) -> ActivityRecord {
+    let natural = natural_key::request_record(&request.payee, &request.request_hash);
+    let held = app.app().shared_record(&by.key(&natural)).await.unwrap();
+    let value = held.unwrap().content.value().unwrap().to_vec();
+    ActivityRecord::read(&value, &by.own(), ActivitySide::Payer).unwrap()
+}
+
+/// `app` shows the payment of `request` once, with `receipt`, in each list and by itself, and
+/// counts `not_loaded` more as moved. It paid nothing for that.
+async fn shows_receipt(
+    w: &World,
+    app: &Paykit,
+    request: &RequestRef,
+    receipt: &ReceivedReceipt,
+    not_loaded: usize,
+    when: &str,
+) {
+    for of in [ReceiptsOf::All, ReceiptsOf::Request(*request)] {
+        let receipts = app.receipts(of).await.unwrap();
+        assert_eq!(receipts.entries, std::slice::from_ref(receipt), "{when}");
+        let counts = (receipts.left_out, receipts.not_loaded);
+        assert_eq!(
+            (counts, receipts.complete),
+            ((0, not_loaded), true),
+            "{when}"
+        );
+    }
+    let requests = app.requests().await.unwrap();
+    let counts = (requests.left_out, requests.not_loaded);
+    assert_eq!(
+        (counts, requests.complete),
+        ((0, not_loaded), true),
+        "{when}"
+    );
+    let [listed] = &requests.entries[..] else {
+        panic!("{when}: {:?}", requests.entries);
+    };
+    assert_eq!(listed.status, RequestStatus::Paid, "{when}");
+    assert_eq!(listed.receipt.as_ref(), Some(receipt), "{when}");
+    let alone = app.request(request).await.unwrap();
+    assert_eq!(alone.status, RequestStatus::Paid, "{when}");
+    assert_eq!(alone.receipt.as_ref(), Some(receipt), "{when}");
+    assert_eq!(payments(w), 1, "{when}");
+}
+
 /// The payer's receipt is in the copy that a backup brought, and neither in the record at the
-/// Dispatch nor in its only file: the copy keeps it and stays, as the only one that has it.
+/// Dispatch nor in its only file: the lists show it from the copy, which stays, as the only one
+/// that has it.
 #[tokio::test]
 async fn test_after_restore_copy_with_a_receipt_that_no_file_has_stays() {
     let w = World::new();
@@ -399,11 +453,17 @@ async fn test_after_restore_copy_with_a_receipt_that_no_file_has_stays() {
     let natural = natural_key::request_record(&once.payee, &once.request_hash);
     let record = payer.key(&natural);
     change(&payer, &Side::Payer, &natural, |value| value.receipt = None);
-    let mut later = w.wallet("later").await;
+    let device = store();
+    let mut later = w.wallet_on("later", Arc::clone(&device)).await;
     let app = later.app_mut();
     app.protocol_commit("paykit", &kept).await.unwrap();
     payer.write_again(&record);
     read(&mut later).await;
+    let held = held_record(&later, &payer, &once).await;
+    assert!(held.proof.is_some() && held.receipt.is_none());
+    shows_receipt(&w, &later, &once, &before[0], 0, "read").await;
+    let mut later = reload(&w, later, device).await;
+    shows_receipt(&w, &later, &once, &before[0], 0, "loaded again").await;
     w.clock.advance_ms(MONTH_MS);
     payer.run(&[(record, over_ms)]);
     read(&mut later).await;
@@ -411,9 +471,61 @@ async fn test_after_restore_copy_with_a_receipt_that_no_file_has_stays() {
     let app = later.app();
     let filed = app.filed_record("paykit.payer_activity", &record);
     assert_eq!(filed.await.unwrap().len(), 1);
-    assert_eq!(copies(&later).await, 1);
-    let now = later.receipts(ReceiptsOf::All).await.unwrap();
-    assert_eq!(now.entries, before);
+    let now = app.protocol_scan("paykit", b"cp/").await.unwrap();
+    let now = now
+        .into_iter()
+        .map(|(key, value)| LocalWrite::Put { key, value });
+    assert!(now.eq(kept), "the signed messages as they were");
+    shows_receipt(&w, &later, &once, &before[0], 0, "moved").await;
+}
+
+/// The wallet is lost after its provider was, and its user's other wallet brings the record that
+/// it holds to the new service: one from before the receipt. The wallet restored from its backup
+/// shows the receipt from its copy at once, and once the record moved.
+#[tokio::test]
+async fn test_after_restore_older_record_after_a_loss_hides_no_receipt() {
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let mut tablet = w.wallet("tablet").await;
+    let over_ms = w.clock.now_ms() + DAY_MS;
+    let (once, record) = Box::pin(paid_request(&w, &mut shop, &mut wallet, ON, [0x61; 32])).await;
+    read(&mut tablet).await;
+    shop.confirm_payment(&record).await.unwrap().unwrap();
+    read(&mut wallet).await;
+    let mut payer = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
+    let kept = wallet.app().protocol_scan("paykit", b"cp/").await.unwrap();
+    let before = wallet.receipts(ReceiptsOf::All).await.unwrap().entries;
+    let backup = wallet.backup().await.unwrap();
+    drop(wallet);
+
+    let next = declare_loss(&w);
+    follow_loss(&mut tablet).await;
+    let device = store();
+    let mut restored = put_back(&w, &w.alice, &device, &backup).await;
+    follow_loss(&mut restored).await;
+    let held = held_record(&restored, &payer, &once).await;
+    assert!(held.proof.is_some() && held.receipt.is_none());
+    // It has read no index at the new service yet, which may list a move.
+    shows_receipt(&w, &restored, &once, &before[0], 1, "read").await;
+    let mut restored = reload(&w, restored, device).await;
+    shows_receipt(&w, &restored, &once, &before[0], 1, "loaded again").await;
+    let journal = restored.payments().await.unwrap();
+    assert_eq!(journal.len(), 1);
+    assert_eq!(journal[0].receipt.as_ref(), Some(&before[0]));
+
+    payer.goes_on_at(next, w.clock.now_ms());
+    w.clock.advance_ms(2 * MOVES_AFTER_MS);
+    let natural = natural_key::request_record(&once.payee, &once.request_hash);
+    payer.run(&[(payer.key(&natural), over_ms)]);
+    read(&mut restored).await;
+    idle(&w, &mut restored).await;
+    shows_receipt(&w, &restored, &once, &before[0], 0, "moved").await;
+    let now = restored.app().protocol_scan("paykit", b"cp/");
+    assert!(
+        now.await.unwrap() == kept,
+        "the signed messages as they were"
+    );
 }
 
 /// A backup made on the user's new phone, which has the receipt, is restored over the older
@@ -636,4 +748,205 @@ async fn test_after_restore_older_record_after_a_loss_hides_no_paid_period() {
     let noted = |period: &&paykit_sdk::PeriodView| period.billing_period == january();
     let shown = subscription.periods.iter().find(noted);
     assert!(shown.is_some_and(|period| period.paid), "{shown:?}");
+}
+
+/// Alice's wallet can't make its newest backup and its phone is lost, so a new phone restores the
+/// one before. What was paid and ended since isn't in it: while the new phone's Dispatch and
+/// Homeserver give no answer it pays nothing and says that its lists aren't complete, and once
+/// they answer it shows each payment made once, with the original receipts, and the Allowance
+/// ended, and its own backups work again (Paykit spec 7.2, "What a restore loses").
+#[tokio::test]
+async fn test_after_restore_previous_backup_pays_nothing_a_second_time() {
+    let (w, mut wallet, mut shop, grant) = Box::pin(first_grant()).await;
+    let subscribed = subscribed_to(&w, &mut shop, &mut wallet, monthly());
+    let (monthly, _) = Box::pin(subscribed).await;
+    let january = january();
+    let paid = Box::pin(wallet.pay_period(&monthly, &january, PayOptions::default())).await;
+    assert!(matches!(paid.outcome, Ok(PayOutcome::Paid { .. })));
+    let first = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    read(&mut wallet).await;
+    let paid = Box::pin(wallet.pay_under_allowance(&first, &grant)).await;
+    assert!(matches!(paid.outcome, Ok(PayOutcome::Paid { .. })));
+    let open = request_from(&mut shop, w.alice_id(), draft("2", w.clock.now_ms())).await;
+    read(&mut wallet).await;
+    credit_all(&mut shop).await;
+    read(&mut wallet).await;
+    let b1 = wallet.backup().await.unwrap();
+
+    // Paid and ended after that backup.
+    let paid = Box::pin(wallet.pay_request(&open, PayOptions::default())).await;
+    assert!(matches!(paid.outcome, Ok(PayOutcome::Paid { .. })));
+    w.clock.set_ms(february().starts_at);
+    let february = february();
+    read(&mut wallet).await;
+    let paid = Box::pin(wallet.pay_period(&monthly, &february, PayOptions::default())).await;
+    assert!(matches!(paid.outcome, Ok(PayOutcome::Paid { .. })));
+    wallet.end_allowance(&grant).await.unwrap();
+    read(&mut shop).await;
+    credit_all(&mut shop).await;
+    read(&mut wallet).await;
+    let ended = wallet.allowance(&grant).await.unwrap();
+    assert_eq!(ended.status, AllowanceStatus::Ended);
+    assert!(!ended.end_not_recorded);
+    let receipts = wallet.receipts(ReceiptsOf::All).await.unwrap().entries;
+    assert_eq!(receipts.len(), 4);
+
+    // The next backup doesn't fit a restore's one commit: it is refused and the wallet goes on.
+    for row in 0..3 {
+        let write = LocalWrite::Put {
+            key: format!("zz/{row}").into_bytes(),
+            value: vec![b'0'; 12 << 20],
+        };
+        let app = wallet.app_mut();
+        app.protocol_commit("paykit", &[write]).await.unwrap();
+    }
+    let refused = wallet.backup().await.unwrap_err();
+    assert!(
+        matches!(
+            &refused,
+            PaykitError::Client(AppError::Store(StoreError::TooLarge { .. }))
+        ),
+        "{refused:?}"
+    );
+    read(&mut wallet).await;
+    assert!(wallet.requests().await.unwrap().complete);
+    let calls = w.rail.all_pay_calls();
+    assert_eq!(payments(&w), 4);
+    drop(wallet);
+
+    // A new phone restores the backup before, with its Dispatch and the Homeserver silent.
+    w.router.remove(w.alice.origin());
+    w.homeserver.set_down(true);
+    let mut wallet = put_back(&w, &w.alice, &store(), &b1).await;
+    assert!(wallet.receive(None).await.is_err());
+    for request in [&first, &open] {
+        let by_hand = Box::pin(wallet.pay_request(request, PayOptions::default())).await;
+        let by_hand = by_hand.outcome.unwrap_err();
+        assert!(
+            matches!(by_hand.refusal(), Some(Refusal::IdentityUnavailable(_))),
+            "{by_hand:?}"
+        );
+        let automatic = Box::pin(wallet.pay_under_allowance(request, &grant)).await;
+        assert!(automatic.outcome.is_err());
+    }
+    for period in [&january, &february] {
+        let by_hand = Box::pin(wallet.pay_period(&monthly, period, PayOptions::default())).await;
+        assert!(by_hand.outcome.is_err());
+        assert!(by_policy(&mut wallet, &monthly, *period).await.is_err());
+    }
+    assert!(wallet.resume_payments().await.is_err());
+    assert_eq!(w.rail.all_pay_calls(), calls);
+
+    let shown = wallet.requests().await.unwrap();
+    assert!(!shown.complete);
+    let listed: Vec<_> = shown.iter().map(|one| one.request).collect();
+    assert!(!listed.contains(&open), "shown as due, paid since");
+    assert_eq!(listed.len(), 2);
+    for one in shown.iter() {
+        let expected = if one.recurring {
+            RequestStatus::Held
+        } else {
+            RequestStatus::Paid
+        };
+        assert_eq!(one.status, expected);
+        let periods: Vec<_> = one.periods.iter().collect();
+        assert!(periods.iter().all(|period| period.paid));
+        assert_eq!(periods.len(), usize::from(one.recurring));
+    }
+    assert!(!wallet.receipts(ReceiptsOf::All).await.unwrap().complete);
+    let allowances = wallet.allowances().await.unwrap();
+    assert!(allowances.is_empty() && !allowances.complete);
+
+    // Both answer again.
+    w.router.add_dispatch(w.alice.origin(), w.alice.dispatch());
+    w.homeserver.set_down(false);
+    read(&mut wallet).await;
+    wallet.finish_restore().await.unwrap();
+    recovered(
+        &w,
+        &mut wallet,
+        [&first, &open],
+        &monthly,
+        &grant,
+        &receipts,
+    )
+    .await;
+    assert_eq!(w.rail.all_pay_calls(), calls);
+
+    // Its own backup is made, and restores again.
+    let b2 = wallet.backup().await.unwrap();
+    drop(wallet);
+    let mut wallet = put_back(&w, &w.alice, &store(), &b2).await;
+    read(&mut wallet).await;
+    wallet.finish_restore().await.unwrap();
+    recovered(
+        &w,
+        &mut wallet,
+        [&first, &open],
+        &monthly,
+        &grant,
+        &receipts,
+    )
+    .await;
+    assert_eq!(w.rail.all_pay_calls(), calls);
+}
+
+/// `shop` credits every payment it holds a proof of.
+async fn credit_all(shop: &mut Paykit) {
+    read(shop).await;
+    for one in shop.payee_activity().await.unwrap().iter() {
+        let periods = one.periods.iter().filter(|period| !period.credited);
+        let periods = periods.map(|period| period.record);
+        let request = (one.status == PayeeStatus::ProofReceived).then_some(one.record);
+        for record in periods.chain(request) {
+            shop.confirm_payment(&record).await.unwrap().unwrap();
+        }
+    }
+}
+
+/// `wallet` shows both requests and both Billing Periods paid once with `receipts`, the Allowance
+/// ended, and pays none of them or anything under it again.
+async fn recovered(
+    w: &World,
+    wallet: &mut Paykit,
+    requests: [&RequestRef; 2],
+    monthly: &RequestRef,
+    grant: &[u8; 32],
+    receipts: &[paykit_sdk::ReceivedReceipt],
+) {
+    let shown = wallet.requests().await.unwrap();
+    assert!(shown.complete);
+    assert_eq!(shown.len(), 3);
+    for request in requests {
+        let one: Vec<_> = shown.iter().filter(|one| one.request == *request).collect();
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].status, RequestStatus::Paid);
+    }
+    let subscription = shown.iter().find(|one| one.request == *monthly).unwrap();
+    let periods: Vec<_> = subscription
+        .periods
+        .iter()
+        .map(|period| (period.billing_period, period.paid))
+        .collect();
+    assert_eq!(periods, [(january(), true), (february(), true)]);
+    let now = wallet.receipts(ReceiptsOf::All).await.unwrap();
+    assert!(now.complete);
+    assert_eq!(now.entries, receipts);
+    let allowance = wallet.allowance(grant).await.unwrap();
+    assert_eq!(allowance.status, AllowanceStatus::Ended);
+    for request in requests {
+        let again = Box::pin(wallet.pay_request(request, PayOptions::default())).await;
+        assert_eq!(
+            again.outcome.unwrap_err().refusal(),
+            Some(&Refusal::AlreadyPaid)
+        );
+        let automatic = Box::pin(wallet.pay_under_allowance(request, grant)).await;
+        assert!(automatic.outcome.is_err());
+    }
+    for period in [january(), february()] {
+        let again = Box::pin(wallet.pay_period(monthly, &period, PayOptions::default())).await;
+        assert!(again.outcome.is_err());
+        assert!(by_policy(wallet, monthly, period).await.is_err());
+    }
+    assert_eq!(payments(w), 4);
 }
