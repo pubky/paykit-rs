@@ -101,6 +101,7 @@ mod restore_unjudged;
 mod resume;
 mod retained_receipts;
 mod routed_seams;
+mod saved_sends;
 mod sends;
 mod single_use_lists;
 mod spam;

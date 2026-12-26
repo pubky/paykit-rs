@@ -306,6 +306,62 @@ fn test_receive_after_a_stall_reads_everything() {
     run(Backend::Service, stall_ends);
 }
 
+/// The wallet sends what it saved, gets no answer, and a receive asks beside it whether there is
+/// one: a further request is saved at once all the same. After the stall each goes once, with no
+/// call of the host for it.
+async fn saved_requests_wait_for_no_question(world: &World) -> TestResult {
+    let Open {
+        wallet,
+        way,
+        host,
+        root: _root,
+        ..
+    } = Box::pin(open(world, LIMIT)).await?;
+    let (peer, mut payer) = Box::pin(contact(world, &host, &wallet)).await?;
+    let tries = tries_to_any(world, &[peer]);
+    way.line.send_replace(Line::TimesOut);
+    let first = soon(ask(&wallet, peer, "first")).await??;
+    way.line.send_replace(Line::Silent);
+    way.taken();
+    let second = soon(ask(&wallet, peer, "second")).await??;
+    // Before it sends a batch again that may have arrived, the wallet reads the service's time.
+    way.asked_for(FEED).await;
+    way.taken();
+    let reading = receive_beside(&wallet);
+    // The question's first step ends the send, which begins again beside the question.
+    way.asked_for(WAIT).await;
+    way.asked_for(FEED).await;
+    let third = soon(ask(&wallet, peer, "third")).await??;
+    assert!(!reading.is_finished());
+    for sent in [&first, &second, &third] {
+        let delivery = &sent.delivery;
+        assert!(
+            matches!(delivery, crate::MessageDelivery::Kept { .. }),
+            "{delivery:?}"
+        );
+    }
+
+    way.line.send_replace(Line::Answers);
+    as_time_passes(world, reading).await??;
+    received(&mut payer, "paykit.payment_request", 3).await?;
+    for sent in [first, second, third] {
+        let told = soon(wallet.message_delivery_after_try(sent.msg_id)).await?;
+        assert!(
+            matches!(told, Some(crate::MessageDelivery::Accepted { .. })),
+            "{told:?}"
+        );
+    }
+    assert_eq!(tries.load(Ordering::SeqCst), 3, "one try for each");
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_receive_in_a_stall_holds_up_no_saved_request() {
+    run(Backend::Scripted, saved_requests_wait_for_no_question);
+    run(Backend::Service, saved_requests_wait_for_no_question);
+}
+
 /// While the Dispatch answers, a receive makes the one request it needs, also after a wait that
 /// says to read though nothing came.
 async fn answered_reads_ask_nothing_more(world: &World) -> TestResult {

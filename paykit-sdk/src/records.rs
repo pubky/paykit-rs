@@ -863,12 +863,20 @@ impl Paykit {
                 false,
             )
             .await?;
-        self.queue_activity_write(signed, target, write, with.local, with.id_kept_at)
-            .await
+        self.queue_activity_write(
+            signed,
+            target,
+            write,
+            with.local,
+            with.id_kept_at,
+            with.may_wait,
+        )
+        .await
     }
 
     /// Queue the original message and the record write that makes it deliverable together, the
     /// client saving the ID of the batch it keeps at `marker`, when given ([`id_kept_at`]).
+    /// With `may_wait` the batch is saved behind earlier ones at once ([`WrittenWith::may_wait`]).
     pub(crate) async fn queue_activity_write(
         &mut self,
         signed: SignedMessage,
@@ -876,6 +884,7 @@ impl Paykit {
         write: Option<(Vec<Condition>, OpKind)>,
         local: Vec<LocalWrite>,
         marker: Option<String>,
+        may_wait: bool,
     ) -> Result<String> {
         let msg_id = signed.msg_id().to_owned();
         let mut batch = OpBatch::for_protocol(crate::protocol::BACKUP_NAME)
@@ -895,6 +904,9 @@ impl Paykit {
         }
         if let Some(marker) = marker {
             batch = id_kept_at(batch, marker);
+        }
+        if may_wait {
+            batch = batch.may_wait();
         }
         match self.submit(batch).await {
             Ok(_) => Ok(msg_id),
@@ -963,6 +975,9 @@ impl Paykit {
         if let Some(marker) = with.id_kept_at {
             batch = id_kept_at(batch, marker);
         }
+        if with.may_wait {
+            batch = batch.may_wait();
+        }
         match self.submit(batch).await {
             Ok(_) => Ok(msg_id),
             Err(error) => {
@@ -988,6 +1003,10 @@ pub(crate) struct WrittenWith {
     /// The local key at which the client saves the batch's ID ([`id_kept_at`]), for a caller
     /// that has to find the batch again without the call's answer.
     pub(crate) id_kept_at: Option<String>,
+    /// Whether the user made the write, so it is saved behind earlier batches the Dispatch
+    /// hasn't answered ([`OpBatch::may_wait`]). `false` for what the wallet writes by itself:
+    /// it comes again, and each try would save one more.
+    pub(crate) may_wait: bool,
 }
 
 /// `batch`, with the client saving its ID at the local key `marker` in the commit that keeps
@@ -1419,6 +1438,38 @@ mod own_message_tests {
     }
 
     #[test]
+    fn test_records_only_the_users_own_sends_are_saved_in_a_stall() {
+        // What the wallet writes by itself comes again at each pass, so saved behind a batch
+        // the Dispatch doesn't answer it would fill the store. An attempt's proof is what a
+        // payment waits for, so it isn't saved either. A new place that saves its write here
+        // must be a call the user makes once.
+        let places = |needle: &str| -> Vec<(String, usize)> {
+            let count = |text: &str| {
+                text.lines()
+                    .filter(|line| !line.trim_start().starts_with("//"))
+                    .filter(|line| line.contains(needle))
+                    .count()
+            };
+            sources()
+                .iter()
+                .map(|(name, text)| (name.clone(), count(text)))
+                .filter(|(_, n)| *n > 0)
+                .collect()
+        };
+        let named = |pairs: &[(&str, usize)]| -> Vec<(String, usize)> {
+            pairs.iter().map(|(n, c)| ((*n).to_owned(), *c)).collect()
+        };
+        // A proposal, the user's end of an Allowance, the two writes with a flag, a request.
+        assert_eq!(
+            places(".may_wait()"),
+            named(&[("allowances.rs", 2), ("records.rs", 2), ("requests.rs", 1)])
+        );
+        assert_eq!(places("Origin::User)"), named(&[("allowances.rs", 1)]));
+        // The cancellation of a sent request, and an answer made by hand.
+        assert_eq!(places("may_wait: true"), named(&[("requests.rs", 2)]));
+    }
+
+    #[test]
     fn test_records_own_message_written_only_where_it_is_queued() {
         // Each stored copy of a message this app signed goes in the batch that queues or
         // owes it. A receipt's batch also checks the revisions its verification used,
@@ -1492,7 +1543,7 @@ mod own_message_tests {
         // Each requested delivery is queued with the write of the signed message.
         let send = body(text("records.rs"), "send_with_record");
         assert!(send.contains("self.own_copy(&signed)"));
-        assert!(send.contains("self.queue_activity_write(signed, target, write, with.local"));
+        assert!(send.contains("self.queue_activity_write("));
         let queue = body(text("records.rs"), "queue_activity_write");
         assert!(queue.contains(".queue(signed.clone())"));
         // A message queued alone goes into the outbox in the commit of its local writes, such
@@ -1519,7 +1570,7 @@ mod own_message_tests {
         assert!(request.contains(".queue(signed)"));
         let answer = body(text("requests.rs"), "record_answer");
         assert!(answer.contains("self.own_copy(&signed)"));
-        assert!(answer.contains("self.queue_activity_write(signed, &target, Some(write),"));
+        assert!(answer.contains("self.queue_activity_write("));
         let receipt = body(text("requests.rs"), "confirm_payment_with_inner");
         assert!(receipt.contains("self.own_copy(&signed)"));
         let receipt = receipt.split_whitespace().collect::<String>();
@@ -1568,7 +1619,8 @@ mod own_message_tests {
         let answer = body(allowances, "record_users_end");
         assert!(answer.contains("self.own_copy(&signed)"));
         assert!(answer.contains("let mut queue = vec![signed];"));
-        assert!(answer.contains(".submit_with_record(&target, &next, queue, locals, None)"));
+        assert!(answer
+            .contains(".submit_record_write(&target, &next, queue, locals, None, Origin::User)"));
         let crossing = body(allowances, "record_end");
         assert!(crossing.contains("self.own_copy(&own_end)"));
         assert!(crossing.contains("queue.push(own_end);"));
