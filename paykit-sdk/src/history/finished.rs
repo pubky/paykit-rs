@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
-use paykit_lib::records::{ActivityRecord, ActivitySide, RecordBinding};
+use paykit_lib::records::{ActivityRecord, ActivitySide, RecordBinding, StoredMessage};
 use pubky_dispatch_client::app::{App, FileFill, Finished, Movable, SharedRecord, ToJudge};
 use pubky_dispatch_core::ops::RecordVersion;
 use serde::de::IgnoredAny;
@@ -146,6 +146,8 @@ impl Judged {
 /// for a claim, and the wallet's other calls go on in between ([`crate::HistoryWork`]).
 #[derive(Default)]
 pub(super) struct Finishing {
+    /// The Dispatch's generation that the records are judged at ([`Paykit::is_outdated`]).
+    generation: u64,
     /// The records of each history not judged yet, the oldest first.
     histories: Vec<VecDeque<ToJudge>>,
     /// The finished ones of the last of these.
@@ -180,9 +182,11 @@ struct Unplaced {
     /// The messages of stored entries not written into their records yet.
     notes: Vec<BoundNote>,
     /// The keys of the records with a message that still waits to be sent, as to a blocked
-    /// counterparty, or with a receipt of before a restore that the host isn't told of yet. Once
-    /// one can't be sent any more, the record says what the host is told.
+    /// counterparty. Once it can't be sent any more, the record says what the host is told.
     unsent: BTreeSet<[u8; 32]>,
+    /// The hashes of the receipts from before a restore that the host isn't told of yet: a record
+    /// with one says that it may have been delivered.
+    untold: BTreeSet<[u8; 32]>,
 }
 
 impl Paykit {
@@ -194,13 +198,15 @@ impl Paykit {
     ///
     /// A store failure.
     pub(super) async fn begin_finishing(&mut self) -> Result<Finishing> {
-        self.judged.at(self.app.own_identity().generation());
+        let generation = self.app.own_identity().generation();
+        self.judged.at(generation);
         let collections = self.collections_to_move().await?;
         let staying = self.judged.staying(&self.app);
         let histories = self.app.movable(&collections, &staying).await?;
         let is_left = |of: &Vec<ToJudge>| of.iter().all(|one| self.judged.left.contains(one));
         let (left, histories): (Vec<_>, Vec<_>) = histories.into_iter().partition(is_left);
         let mut finishing = Finishing {
+            generation,
             histories: histories.into_iter().map(VecDeque::from).collect(),
             left: left.concat(),
             ..Finishing::default()
@@ -209,6 +215,13 @@ impl Paykit {
             finishing.unplaced = self.unplaced_messages().await?;
         }
         Ok(finishing)
+    }
+
+    /// Whether the records of `finishing` were judged at another Dispatch than the one the app
+    /// follows now, which may lack what they were judged by, such as a mark after a provider loss.
+    /// They are judged again then.
+    pub(super) fn is_outdated(&self, finishing: &Finishing) -> bool {
+        finishing.generation != self.app.own_identity().generation()
     }
 
     /// The collections whose records may move: none that the app hasn't listed in full, since what
@@ -362,10 +375,10 @@ impl Paykit {
             let request = natural_key::request_record(&answer.payee, &answer.request_hash);
             unsent.insert(self.activity_key(&ActivityTarget::payer(request))?);
         }
-        unsent.extend(self.records_with_imported_receipts().await?);
         Ok(Unplaced {
             notes: notes.filter(|kept| !kept.note.placed).collect(),
             unsent,
+            untold: self.imported_receipts().await?,
         })
     }
 
@@ -373,7 +386,10 @@ impl Paykit {
     /// stop, or a message kept for it (Paykit spec 6.1, "Which records move").
     async fn something_waits(&self, about: &Past, unplaced: &Unplaced) -> Result<bool> {
         let Past { held, record, .. } = about;
-        if unplaced.unsent.contains(&held.key) {
+        let receipt = record.receipt.as_ref().map(StoredMessage::hash);
+        if unplaced.unsent.contains(&held.key)
+            || receipt.is_some_and(|receipt| unplaced.untold.contains(&receipt))
+        {
             return Ok(true);
         }
         let pause = self.pause_seen_held(held).await?;
@@ -449,18 +465,16 @@ mod tests {
     use std::sync::Arc;
 
     use paykit_lib::bodies::RequestDestination;
-    use paykit_lib::records::StoredMessage;
     use paykit_lib::{
         Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
         PaymentReference,
     };
-    use pubky_dispatch_client::app::{LocalWrite, OpBatch};
+    use pubky_dispatch_client::app::OpBatch;
     use pubky_dispatch_client::clock::Clock;
     use pubky_dispatch_core::records::DAY_MS;
 
     use super::*;
     use crate::hold::PayerPass;
-    use crate::protocol::BACKUP_NAME;
     use crate::send_holds::{HeldKind, HeldRecord, QueuedStop};
     use crate::stored::StoredNote;
     use crate::testkit::{object, Dispatches, Party};
@@ -675,26 +689,6 @@ mod tests {
             shop.local_put(&at, &unsent).await.unwrap();
             assert_eq!(finished(&mut shop).await.len(), ready);
         }
-    }
-
-    /// A credited record stays while the host isn't told that its receipt, sent before a restore,
-    /// may not have been delivered: the app finds the receipt in the record.
-    #[tokio::test]
-    async fn test_history_record_waits_for_its_restored_receipt() {
-        let (_w, mut shop, _wallet, _request) = a_month_after().await;
-        let past = past_records(&mut shop, ActivitySide::Payee).await;
-        let receipt = past[0].record.receipt.as_ref().unwrap();
-        let (record, id) = (past[0].held.key, &receipt.message().msg_id);
-        let marker = key::receipt_batch(&record, &receipt.hash(), id, true);
-        let kept = [LocalWrite::Put {
-            key: marker.clone().into_bytes(),
-            value: vec![7; 16],
-        }];
-        let app = shop.app_mut();
-        app.protocol_commit(BACKUP_NAME, &kept).await.unwrap();
-        assert!(finished(&mut shop).await.is_empty());
-        shop.local_delete(&marker).await.unwrap();
-        assert_eq!(finished(&mut shop).await.len(), 1);
     }
 
     /// Nothing moves while the app hasn't listed all of its records, and nothing of the payer's

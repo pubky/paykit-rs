@@ -34,7 +34,9 @@ use pubky_dispatch_core::records::DAY_MS;
 use serde_json::Value;
 
 use super::format::Side;
-use super::losses::{comes_after_the_loss, follows_with_its_upload_refused, joins, paying};
+use super::losses::{
+    comes_after_the_loss, follows_with_its_upload_refused, joins, paying, refuse_the_next_upload,
+};
 use super::mover::{json, Mover, MOVES_AFTER_MS};
 use super::payee::{credits, credits_no_more};
 use super::payer::restored;
@@ -45,6 +47,7 @@ use crate::common::{
 use crate::credit_once::{paid_request, payee_target, selling};
 use crate::divergent::{confirm_refused, edit_held, set_divergent};
 use crate::period_payments::monthly;
+use crate::periods::writes_value;
 use crate::provider_loss::{declare_loss, follow_loss};
 
 /// More requests than one file holds, each as long as [`long`] makes it.
@@ -683,6 +686,31 @@ async fn test_history_payment_waits_for_its_mark_at_the_dispatch() {
     }
 }
 
+/// The keys of the settlement buckets with the marks of `records`.
+async fn buckets_of(shop: &Paykit, records: &[Credited]) -> BTreeSet<[u8; 32]> {
+    let mut buckets = BTreeSet::new();
+    for one in records {
+        let payment = activity_at(shop, &one.record).await;
+        let bucket = bucket_of(shop, payment.settlement.as_ref().unwrap().id().unwrap());
+        buckets.insert(shop.app().record_key(&bucket).unwrap());
+    }
+    buckets
+}
+
+/// Alice's Dispatch is lost, and her `till` brings what it holds to the new one, but for `buckets`.
+async fn lost_with_the_buckets(
+    w: &World,
+    till: &mut Paykit,
+    buckets: &BTreeSet<[u8; 32]>,
+) -> Arc<ScriptedDispatch> {
+    let next = declare_loss(w);
+    follow_loss(till).await;
+    for bucket in buckets {
+        next.drop_record(bucket).unwrap();
+    }
+    next
+}
+
 /// Alice's Dispatch was lost, and her till brought her payments to the new one, but not the buckets
 /// with their marks. The shop still holds a copy of each bucket, and yet its payments stay. They
 /// move once another own app brought the buckets back, and an app that joins then finds the marks
@@ -700,20 +728,17 @@ async fn test_history_loss_payment_waits_until_its_mark_is_back() {
     let records = all_credited(&w, &mut shop, &mut wallet).await;
     read(&mut till).await;
     read(&mut phone).await;
-    let mut buckets = BTreeSet::new();
-    for one in &records {
-        let payment = activity_at(&shop, &one.record).await;
-        let bucket = bucket_of(&shop, payment.settlement.as_ref().unwrap().id().unwrap());
-        buckets.insert(shop.app().record_key(&bucket).unwrap());
-    }
-
-    let next = declare_loss(&w);
-    follow_loss(&mut till).await;
-    for bucket in &buckets {
-        next.drop_record(bucket).unwrap();
-    }
-    follows_with_its_upload_refused(&next, &mut shop).await;
+    let buckets = buckets_of(&shop, &records).await;
+    let next = lost_with_the_buckets(&w, &mut till, &buckets).await;
     w.clock.advance_ms(MOVES_AFTER_MS + DAY_MS);
+    // The shop is at the new service, and hasn't listed what that has.
+    refuse_the_next_upload(&next);
+    shop.app_mut().refresh_identity().await.unwrap();
+    shop.receive(None).await.unwrap();
+    assert!(shop.app().listing_owed().await.unwrap());
+    works(&*w.homeserver, &mut shop, HistoryWork::idle()).await;
+    assert!(records.iter().all(|one| live(&next, &one.record)));
+    follow_loss(&mut shop).await;
     idle(&w, &mut shop).await;
     for bucket in &buckets {
         let copy = shop.app().shared_record(bucket).await.unwrap().unwrap();
@@ -740,6 +765,75 @@ async fn test_history_loss_payment_waits_until_its_mark_is_back() {
     .await;
     let credit = later.confirm_payment(&again).await;
     assert!(matches!(credit, Ok(None)), "{credit:?}");
+}
+
+/// The shop had found a full file of credited payments when alice's Dispatch was lost, and her till
+/// brought them to the new one without the buckets with their marks. The shop goes on with the same
+/// idle work, and moves none of them: they are judged again.
+#[tokio::test]
+async fn test_history_loss_payments_are_judged_again() {
+    let w = World::new();
+    let mut shop = w.join(&w.alice, "shop", selling()).await;
+    let mut till = w.join(&w.alice, "till", selling()).await;
+    let mut wallet = w.join(&w.bob, "wallet", paying()).await;
+    wallet.app_mut().invite(&w.alice_id()).await.unwrap();
+    let records = all_credited(&w, &mut shop, &mut wallet).await;
+    read(&mut till).await;
+    let buckets = buckets_of(&shop, &records).await;
+    w.clock.advance_ms(MOVES_AFTER_MS + DAY_MS);
+    read(&mut shop).await;
+    let mut work = HistoryWork::idle();
+    for _ in &records {
+        assert!(step(&w, &mut shop, &mut work).await);
+    }
+
+    let next = lost_with_the_buckets(&w, &mut till, &buckets).await;
+    follows_with_its_upload_refused(&next, &mut shop).await;
+    works(&*w.homeserver, &mut shop, work).await;
+    assert!(records.iter().all(|one| live(&next, &one.record)));
+}
+
+/// The shop's answer to the batch with a receipt is lost, and it is restored from a backup of then.
+/// Whether that receipt was delivered is for its host to know, so a record with it stays until the
+/// host is told, here for good, as the till wrote the record since. Where the receipt never
+/// arrived, the shop credits the payment with another one, and that record moves.
+#[tokio::test]
+async fn test_history_payment_waits_for_its_receipt_of_before_a_restore() {
+    for arrived in [true, false] {
+        let (w, mut shop, mut wallet) = day_0().await;
+        let mut till = w.join(&w.bob, "till", selling()).await;
+        let sent = draft("1", w.clock.now_ms());
+        let (request, record) = requested(&w, &mut shop, &mut wallet, sent).await;
+        pays(&mut shop, &mut wallet, &request).await;
+        let path = "/ops".into();
+        w.bob.dispatch().fail_next(match arrived {
+            true => Fault::LoseAnswer { path },
+            false => Fault::Unanswered { path, after: 0 },
+        });
+        let unanswered = shop.confirm_payment(&record).await.unwrap_err();
+        assert!(unanswered.kept_batch().is_some());
+        let backup = shop.backup().await.unwrap();
+        drop(shop);
+        read(&mut till).await;
+        if arrived {
+            let natural = natural_key::request_record(&request.payee, &request.request_hash);
+            let held = till.app().shared_record(&record).await.unwrap().unwrap();
+            let value = held.content.value().unwrap();
+            writes_value(&mut till, &Side::Payee(None).record(&natural), value).await;
+        }
+        let others = fill(&w, &mut till, &mut wallet).await;
+        let mut shop = restored(&w, &w.bob, &backup).await;
+        read(&mut shop).await;
+        if !arrived {
+            credits(&mut shop, &record).await;
+        }
+        w.clock.advance_ms(MOVES_AFTER_MS + DAY_MS);
+        idle(&w, &mut shop).await;
+        let untold = shop.app().protocol_scan("paykit", b"ir/").await.unwrap();
+        assert_eq!(untold.len(), 1, "{arrived}");
+        assert_eq!(live(w.bob.dispatch(), &record), arrived);
+        assert!(live_each(w.bob.dispatch(), &others).contains(&false));
+    }
 }
 
 /// Bob's till on a store that a test can change.
