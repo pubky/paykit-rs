@@ -436,6 +436,34 @@ impl RailPaid {
     }
 }
 
+/// The proof of a payment, as its payment method gave it (Paykit wire 4.10 `proof`), for a list
+/// to show. It is opaque payment data: `Debug` shows only how many members it has.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ShownProof(Map<String, Value>);
+
+impl ShownProof {
+    pub(crate) fn new(proof: Map<String, Value>) -> Self {
+        Self(proof)
+    }
+
+    /// The members of the proof.
+    pub fn members(&self) -> &Map<String, Value> {
+        &self.0
+    }
+
+    /// The members of the proof, taken out of it.
+    pub fn into_members(self) -> Map<String, Value> {
+        self.0
+    }
+}
+
+impl std::fmt::Debug for ShownProof {
+    // The proof stays out of logs.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "<{} members>", self.0.len())
+    }
+}
+
 /// What a payment is for: one to make ([`PaymentEndpointCandidate`]), or the one a proof
 /// reports, as the proof message says (Paykit wire 4.10). These are all the kinds there are,
 /// so a method can match each of them.

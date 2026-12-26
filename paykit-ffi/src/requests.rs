@@ -97,6 +97,12 @@ pub struct OneTimeRequest {
     /// the proof its record holds names it (Paykit wire 4.10), so it is known after a restore
     /// too. Absent while the record holds no proof, and for a payment by hand.
     pub allowance: Option<Vec<u8>>,
+    /// The proof the payment method gave of the payment, encoded as a JSON object, as the proof
+    /// its record holds has it (Paykit wire 4.10): the same in every own wallet, after a restore
+    /// and once the record moved to the user's Homeserver. Only the method can read it, and it
+    /// stays out of logs. Absent while the record holds no proof, also where the user said that
+    /// the payment was made.
+    pub proof_json: Option<Vec<u8>>,
 }
 /// What the payer sees for a request (Paykit spec 8.5).
 #[derive(uniffi::Enum)]
@@ -490,6 +496,7 @@ impl OneTimeRequest {
             divergent: request.divergent,
             receipt: request.receipt.map(TryInto::try_into).transpose()?,
             allowance: request.allowance.map(Vec::from),
+            proof_json: request.proof.map(crate::opaque::proof),
         })
     }
 }

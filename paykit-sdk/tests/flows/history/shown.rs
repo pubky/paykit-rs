@@ -111,7 +111,7 @@ fn of_a_request(a: &RequestView, b: &RequestView) -> String {
         created_at_ms recurring recurrence destination per_period_endpoints
         acceptance_created_at_ms stop_reason stopped_by payment_deadline
         accepted_endpoint_identifiers conversion metadata status held divergent receipt allowance
-        manual_only periods)
+        proof manual_only periods)
 }
 
 /// Where `now` shows anything else than `before`, if it does.
@@ -143,8 +143,8 @@ pub(crate) fn difference(before: &Shown, now: &Shown) -> Option<String> {
         .or_else(|| {
             entry("payments", &before.payments, &now.payments, |a, b| {
                 differing!(a, b; attempt_id obligation payee request_hash billing_period allowance
-                    amount endpoint_id stage commit_pending restored paid_by_method never_started
-                    record_held paid receipt)
+                    amount endpoint_id stage commit_pending restored paid_by_method proof
+                    never_started record_held paid receipt)
             })
         })
         .or_else(|| {

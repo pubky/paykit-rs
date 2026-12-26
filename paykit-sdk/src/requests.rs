@@ -51,7 +51,7 @@ use crate::pay::{claim_deleted_by_age, counted_view, BlockedPayment};
 use crate::paykit::Paykit;
 use crate::periods::PeriodView;
 use crate::publish::offers::OfferNamed;
-use crate::rail::ProofCheck;
+use crate::rail::{ProofCheck, ShownProof};
 use crate::receipts::{displayed_receipt, received_receipt, ReceiptDetails, ReceivedReceipt};
 use crate::receive::KEPT_MESSAGE_MS;
 use crate::records::{
@@ -709,6 +709,12 @@ pub struct RequestView {
     /// holds no proof, for a payment by hand, and for a recurring request, whose payments are
     /// in [`RequestView::periods`].
     pub allowance: Option<[u8; 32]>,
+    /// The proof the payment method gave of the payment, as the proof message its record holds
+    /// has it (Paykit wire 4.10), so it is the same at every own app, after a restore and once the
+    /// record moved to the user's Homeserver. Only the method can read it. `None` while the record
+    /// holds no proof, also where the user said that the payment was made, and for a recurring
+    /// request, whose payments are in [`RequestView::periods`].
+    pub proof: Option<ShownProof>,
     /// The request is paid only by hand: its record holds `manual_only` (Paykit wire 5.3),
     /// which is never lifted (Paykit spec 8.3, "Manual only"). A one-time request that came
     /// back after the user's block is opened so (Paykit spec 8.1, "Blocked counterparties"):
@@ -762,6 +768,7 @@ impl std::fmt::Debug for RequestView {
             .field("divergent", &self.divergent)
             .field("receipt", &self.receipt)
             .field("allowance", &self.allowance)
+            .field("proof", &self.proof)
             .field("manual_only", &self.manual_only)
             .field("periods", &self.periods)
             .finish()
@@ -1064,6 +1071,19 @@ pub(crate) fn request_of(record: &ActivityRecord) -> Option<(&StoredMessage, &Pa
         Body::PaymentRequest(request) => Some((stored, request)),
         _ => None,
     }
+}
+
+/// The payer's proof in `record`.
+pub(crate) fn proof_of(record: &ActivityRecord) -> Option<&PaymentProof> {
+    match record.proof.as_ref().map(StoredMessage::body) {
+        Some(Body::PaymentProof(proof)) => Some(proof),
+        _ => None,
+    }
+}
+
+/// What the lists show of the proof in `record`.
+fn shown_proof(record: &ActivityRecord) -> Option<ShownProof> {
+    proof_of(record).map(|proof| ShownProof::new(proof.proof.clone()))
 }
 
 /// The period details of `record`, valid against `request`, that the proof `stored` names
@@ -3992,15 +4012,14 @@ impl Paykit {
         };
         let payee = record.counterparty;
         let hash = stored.hash();
-        let mut paid_under = std::collections::HashMap::new();
-        let mut period_records = std::collections::HashMap::new();
-        for (key, period) in &periods {
-            paid_under.insert(*key, self.paid_under(period)?);
-            period_records.insert(*key, period);
-        }
+        let period_records = periods.iter().map(|(key, period)| (*key, period));
+        let period_records: std::collections::HashMap<_, _> = period_records.collect();
         let mut periods = crate::periods::period_views(&periods, record);
         for period in &mut periods {
-            period.allowance = paid_under.get(&period.record).copied().flatten();
+            if let Some(own) = period_records.get(&period.record) {
+                period.allowance = self.paid_under(own)?;
+                period.proof = shown_proof(own);
+            }
         }
         let period_target =
             |start: u64| ActivityTarget::payer(natural_key::period_record(&payee, &hash, start));
@@ -4194,6 +4213,7 @@ impl Paykit {
             divergent,
             receipt: received_receipt(record_key, record, Some(request)),
             allowance: self.paid_under(record)?,
+            proof: shown_proof(record),
             manual_only,
             periods,
         }))
@@ -4202,12 +4222,8 @@ impl Paykit {
     /// The key of the Allowance the proof `record` holds names, `None` for no proof or one of
     /// a payment by hand (Paykit wire 4.10).
     fn paid_under(&self, record: &ActivityRecord) -> Result<Option<[u8; 32]>> {
-        let Some(Body::PaymentProof(proof)) = record.proof.as_ref().map(StoredMessage::body) else {
-            return Ok(None);
-        };
-        proof
-            .allowance_id
-            .as_ref()
+        let named = proof_of(record).and_then(|proof| proof.allowance_id.as_ref());
+        named
             .map(|id| self.allowance_key(&record.counterparty, id))
             .transpose()
     }

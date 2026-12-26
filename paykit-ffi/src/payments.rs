@@ -331,6 +331,10 @@ pub struct PaymentEntry {
     /// After a resume returned a wallet-wide stop, it is how the host learns of a payment made
     /// in that call, as the call's error carries no outcome (Paykit spec 7.2).
     pub paid_by_method: bool,
+    /// The proof the payment method gave of this payment, encoded as a JSON object, for one it
+    /// reported made: an entry a restore brought back has it too. Only the method can read it, and
+    /// it stays out of logs.
+    pub proof_json: Option<Vec<u8>>,
     /// Paid by the method, its outcome waits: the payer's activity record holds a value that
     /// doesn't read, so `done` and the proof aren't written, and the attempt stays open (Paykit
     /// spec 7.2 step 3).
@@ -369,6 +373,7 @@ impl NativeWallet {
                             commit_pending: p.commit_pending,
                             restored: p.restored,
                             paid_by_method: p.paid_by_method,
+                            proof_json: p.proof.map(crate::opaque::proof),
                             record_held: p.record_held,
                             paid: p.paid.as_ref().map(Into::into),
                             rate: p.rate.map(|r| Amount {
