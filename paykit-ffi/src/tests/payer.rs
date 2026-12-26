@@ -980,7 +980,7 @@ async fn reads_the_receipt_of_an_unrequested_payment(world: &World) -> TestResul
         .pay_without_request(shop_id.clone(), btc("0.001"), PaymentOptions::default())
         .await?;
     let attempt = paid(result)?;
-    assert!(payer.receipts().await?.is_empty());
+    assert!(payer.receipts().await?.entries.is_empty());
     super::finish_sends(&payer).await?;
     Box::pin(receive(&mut seller)).await?;
     let sales = seller.payee_activity().await?;
@@ -993,8 +993,9 @@ async fn reads_the_receipt_of_an_unrequested_payment(world: &World) -> TestResul
     Box::pin(seller.flush()).await?;
     Box::pin(received(&payer)).await?;
 
-    let shown = |receipts: Vec<crate::Receipt>| -> TestResult {
-        let [receipt] = receipts.as_slice() else {
+    let shown = |receipts: crate::ReceiptList| -> TestResult {
+        assert!(receipts.complete);
+        let [receipt] = receipts.entries.as_slice() else {
             return Err("expected one receipt".into());
         };
         assert_eq!(receipt.message_id, message);
@@ -1008,7 +1009,8 @@ async fn reads_the_receipt_of_an_unrequested_payment(world: &World) -> TestResul
         payee: shop_id.clone(),
         request_hash: vec![0; 32],
     };
-    assert!(payer.request_receipts(other_request).await?.is_empty());
+    let others = payer.request_receipts(other_request).await?;
+    assert!(others.entries.is_empty());
 
     let scopes = AppScopes::new().pay().build()?;
     let names = scopes.scopes.iter().map(String::as_str).collect::<Vec<_>>();
@@ -1032,7 +1034,8 @@ async fn reads_the_receipt_of_an_unrequested_payment(world: &World) -> TestResul
         crate::relay::Relays::Loopback,
         None,
     )?;
-    refused(laptop.receipts().await, "retry_later", "records_not_listed")?;
+    let unlisted = laptop.receipts().await?;
+    assert!(unlisted.entries.is_empty() && !unlisted.complete);
     super::periods::receive(&laptop).await?;
     assert!(laptop.payments().await?.is_empty());
     shown(laptop.receipts().await?)?;

@@ -710,8 +710,12 @@ async fn two_transactions(world: &World) -> TestResult {
         assert_eq!(about_loser(credited_elsewhere(loser).await?), raced);
         wallets.buyer.receive(None).await?;
         wallets.other.receive(None).await?;
-        let receipt_ids = |receipts: Vec<paykit_sdk::ReceivedReceipt>| {
-            receipts.into_iter().map(|r| r.msg_id).collect::<Vec<_>>()
+        let receipt_ids = |receipts: paykit_sdk::ActivityList<paykit_sdk::ReceivedReceipt>| {
+            receipts
+                .entries
+                .into_iter()
+                .map(|r| r.msg_id)
+                .collect::<Vec<_>>()
         };
         let observed = wallets.buyer.receipts(ReceiptsOf::Request(plain)).await?;
         assert_eq!(receipt_ids(observed), a.iter().cloned().collect::<Vec<_>>());

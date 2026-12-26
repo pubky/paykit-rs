@@ -1399,9 +1399,10 @@ impl Paykit {
         Ok((failed, self.listing().await?))
     }
 
-    /// For a call that only reads: refused as not now while the records aren't listed since
-    /// a restore, or under the certificate held now, rather than showing a copy that may
-    /// lack them as the records.
+    /// For a call that decides something, or answers for one record: refused as not now while
+    /// the records aren't listed since a restore, or under the certificate held now, rather than
+    /// taking a copy that may lack them as the records. The lists answer from what the app has
+    /// and say so ([`Paykit::all_listed`]).
     ///
     /// A paused app lists nothing more. It shows what it held when a `missed` item alone
     /// leaves its records unlisted, as the read that pauses it can leave behind: it held them
@@ -1419,6 +1420,16 @@ impl Paykit {
             Some(_) => Err(self.wait_unless_paused(unlisted())),
             None => Ok(()),
         }
+    }
+
+    /// Whether the lists have every record ([`crate::ActivityList::complete`]): not while
+    /// [`Paykit::refuse_while_unlisted`] refuses, and not in an app that paused after a `missed`
+    /// item either. That one still answers for each record it holds, and may lack the item's. Nor
+    /// while the client owes a listing of its own, as after a provider loss: until then the app
+    /// lacks what the user's other apps brought to the new service. While a certificate's scope
+    /// keys are awaited, its records aren't listed.
+    pub(crate) async fn all_listed(&self) -> Result<bool> {
+        Ok(self.unlisted().await?.is_none() && !self.app.listing_owed().await?)
     }
 
     /// Whether a reconcile still owes the payer pass since a restore: the restore sets the

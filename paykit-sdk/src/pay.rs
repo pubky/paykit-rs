@@ -10619,7 +10619,7 @@ impl Paykit {
             return Ok(None);
         };
         let key = self.activity_key(&target)?;
-        let receipt = self.received_receipt_of(key, &record).await?;
+        let receipt = self.recorded_receipt_of(key, &record).await?;
         Ok(receipt.filter(|receipt| receipt.attempt_id == *attempt))
     }
 

@@ -87,7 +87,7 @@ final class WalletOnDeviceTests: XCTestCase {
         try await wallet.flush()
         let receipt = try await fixture.confirmPayment(request: sent)
         try await wallet.finishReceive()
-        let receipts = try await wallet.requestReceipts(id: sent)
+        let receipts = try await wallet.requestReceipts(id: sent).entries
         XCTAssertEqual(receipts.map(\.messageId), [receipt])
         XCTAssertEqual(receipts.map(\.attemptId), [attempt])
         XCTAssertEqual(method.calls, 1)

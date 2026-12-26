@@ -29,6 +29,14 @@ pub struct RecurringRequestList {
     /// never be zero again, as with a file that can't be read. `requests` and
     /// `recurring_requests` give the same count.
     pub not_loaded: u64,
+    /// Whether the wallet has listed the identity's records. While `false`, as right after a
+    /// restore or a provider loss, once its approval reads more than before, or after a feed item
+    /// that it missed, the entries are what the device has: others may be missing, and one may be
+    /// behind. Then nothing here says that something wasn't paid or doesn't exist: show no Billing
+    /// Period as due or unpaid. The `receive` that finishes the listing ends it, and no event says
+    /// so: read the list again after each. A paused wallet lists nothing more, so there it stays as
+    /// it is.
+    pub complete: bool,
 }
 
 /// A recurring request as of the payer's last read (Paykit spec 8.2, 8.5).
@@ -429,6 +437,7 @@ impl NativeWallet {
                 Ok(RecurringRequestList {
                     left_out: crate::payee::count(requests.left_out),
                     not_loaded: crate::payee::count(requests.not_loaded),
+                    complete: requests.complete,
                     entries: requests
                         .into_iter()
                         .filter_map(|request| {

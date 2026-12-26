@@ -132,6 +132,11 @@ impl Mover {
         self.dispatch = next;
     }
 
+    /// The user's identity.
+    pub(super) fn own(&self) -> [u8; 32] {
+        self.own
+    }
+
     /// Its App ID.
     pub(super) fn app_id(&self) -> [u8; 16] {
         self.keys.app_id_bytes()

@@ -12,8 +12,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use paykit_lib::bodies::Body;
 use paykit_lib::records::{ActivityRecord, ActivitySide, OccurrenceKind, StoredMessage};
+use paykit_lib::SettlementId;
 use pubky_dispatch_client::app::{Moved, OpBatch, SharedRecord};
 
+use super::filed::ShownRecord;
 use super::join::join;
 use super::{
     history_of, is_over_a_delete, occurrence_date, read_deleted, request_decides, shows_none,
@@ -219,21 +221,57 @@ impl Paykit {
         proof: &StoredMessage,
         into: &ActivityTarget,
     ) -> Result<bool> {
-        let Body::PaymentProof(paid) = proof.body() else {
+        let Some((settlement, kind)) = self.settled_by(proof) else {
             return Ok(false);
+        };
+        self.credited_then_moved(settlement.as_bytes(), kind, into)
+            .await
+    }
+
+    /// The settlement that `proof` is of, as the method names it, and what it pays.
+    fn settled_by(&self, proof: &StoredMessage) -> Option<(SettlementId, OccurrenceKind)> {
+        let Body::PaymentProof(paid) = proof.body() else {
+            return None;
         };
         let endpoint = &paid.payment_endpoint_identifier;
         let settled = self.settlement_answer_of(proof, endpoint, &paid.proof);
         let Settled::Named(settlement) = settled else {
-            return Ok(false);
+            return None;
         };
         let kind = match (paid.billing_period, proof.message().refs.first()) {
             (Some(_), _) => OccurrenceKind::BillingPeriod,
             (None, Some(_)) => OccurrenceKind::OneTimeRequest,
             (None, None) => OccurrenceKind::PaymentWithoutRequest,
         };
-        self.credited_then_moved(settlement.as_bytes(), kind, into)
-            .await
+        Some((settlement, kind))
+    }
+
+    /// The keys of those of `shown`, payments of the payee that no record here holds, whose
+    /// settlement's mark says that they are credited: the app may have kept the copy that shows
+    /// one ([`super::copies`]) before that. For display alone.
+    pub(crate) async fn marked_without_a_record(
+        &self,
+        shown: &[ShownRecord],
+    ) -> Result<Vec<[u8; 32]>> {
+        let holds = |held: &SharedRecord| held.content.value().is_some();
+        let mut marked = Vec::new();
+        for one in shown {
+            if one.held.as_ref().is_some_and(holds) || one.record.receipt.is_some() {
+                continue;
+            }
+            let Some((settlement, kind)) =
+                one.record.proof.as_ref().and_then(|p| self.settled_by(p))
+            else {
+                continue;
+            };
+            let natural_key = one.record.natural_key(&self.identity())?;
+            let target = ActivityTarget::payee(natural_key, one.label.as_ref());
+            let id = settlement.as_bytes();
+            if self.marked_as_credited(id, kind, &target).await? {
+                marked.push(one.key);
+            }
+        }
+        Ok(marked)
     }
 
     /// Whether a file read holds the receipt of the payment that `record`, what the app holds of

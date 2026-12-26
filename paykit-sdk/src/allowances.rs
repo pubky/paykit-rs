@@ -145,6 +145,11 @@ pub struct AllowanceList {
     /// later read, or once the user confirms its divergent record. This app pays nothing under
     /// any of them.
     pub never_open: usize,
+    /// Whether this app has listed the identity's records ([`crate::ActivityList::complete`]).
+    /// While `false`, others may be missing: right after a restore the list is empty, as no backup
+    /// holds an Allowance's record. Then nothing here says that an Allowance doesn't exist or has
+    /// ended.
+    pub complete: bool,
 }
 
 impl std::ops::Deref for AllowanceList {
@@ -3157,14 +3162,16 @@ impl Paykit {
     /// verified as current; [`AllowanceList::left_out`] counts both. A record held as deleted
     /// over which this app keeps a conflicting proposal shows as conflicted, from that
     /// proposal, with no record behind the view, so the host can show it (Paykit spec 8.3,
-    /// "Ending").
+    /// "Ending"). While [`AllowanceList::complete`] is `false`, others may be missing: right after
+    /// a restore the list is empty, as no backup holds an Allowance's record. An entry is then for
+    /// display alone, and may have ended or changed since: accept, end or judge none by it.
+    /// [`Paykit::allowance`], and every call that accepts one or pays under one, refuses until
+    /// the records are listed.
     ///
     /// # Errors
     ///
-    /// [`Refusal::NotNow`] while the records aren't listed since a restore, a `missed` item
-    /// or another certificate, or while one of them waits for its scope key; as
-    /// [`Paykit::requests`] in a paused app; a store failure, also one reading a single
-    /// record.
+    /// [`Refusal::NotNow`] while one of the records listed waits for its scope key, or the
+    /// client's `Paused` in a paused app; a store failure, also one reading a single record.
     pub async fn allowances(&self) -> Result<AllowanceList> {
         let mut views = Box::pin(self.allowances_inner()).await?;
         for view in &mut views.entries {
@@ -3175,7 +3182,7 @@ impl Paykit {
     }
 
     async fn allowances_inner(&self) -> Result<AllowanceList> {
-        Box::pin(self.refuse_while_unlisted()).await?;
+        let complete = Box::pin(self.all_listed()).await?;
         let stops = AllowanceStops {
             ends: Box::pin(self.local_by_record(key::ALLOWANCE_ENDS)).await?,
             users_ends: Box::pin(self.local_by_record(key::USERS_ENDS)).await?,
@@ -3185,9 +3192,9 @@ impl Paykit {
         let mut out = Vec::new();
         let (mut left_out, mut never_open) = (0, 0);
         for held in Box::pin(self.app.records_of(Collection::Allowances.name())).await? {
-            // A record waiting for its scope key would be left out: the list would be
-            // partial, so it is refused for now instead.
-            if waits_for_key(&held) {
+            // A record waiting for its scope key would be left out: a list that says it is
+            // complete is refused for now instead.
+            if complete && waits_for_key(&held) {
                 return Err(self.wait_unless_paused(crate::hold::value_awaits_key()));
             }
             if let Some(record) = Box::pin(self.held_allowance(&held.key)).await? {
@@ -3204,7 +3211,7 @@ impl Paykit {
             }
         }
         let pending = Box::pin(self.pending_views(None, stops)).await?;
-        if pending.awaits_key {
+        if complete && pending.awaits_key {
             return Err(self.wait_unless_paused(crate::hold::value_awaits_key()));
         }
         out.extend(pending.views);
@@ -3212,6 +3219,7 @@ impl Paykit {
             entries: out,
             left_out: left_out + pending.left_out,
             never_open: never_open + pending.never_open,
+            complete,
         })
     }
 

@@ -32,8 +32,8 @@ use paykit_lib::kinds::{
     OPAQUE_MEMBERS,
 };
 use paykit_lib::records::{
-    ActivitySide, AllowanceRecord, BlockFloorRecord, PaymentListRecord, PendingAllowanceRecord,
-    SeenActivity, StoredMessage,
+    ActivityRecord, ActivitySide, AllowanceRecord, BlockFloorRecord, PaymentListRecord,
+    PendingAllowanceRecord, SeenActivity, StoredMessage,
 };
 use paykit_lib::scopes::{acts_as_payee, check_own_certificate, PaykitScope, ScopeName};
 use paykit_lib::{Label, PaykitKindRules};
@@ -1024,25 +1024,28 @@ pub(crate) fn restore_paykit_layer(
         delivery_notices.insert(key, notice);
     }
     let mut history = crate::deletions::RestoredReceipts::default();
+    let [payers, payees] = [ActivitySide::Payer, ActivitySide::Payee].map(key::record_copies);
     // Its members alone, not their number.
     let shared = format!("{}/", ShortList::SharedReceipts.name());
     let mut previous = Vec::new();
     for prefix in [
         key::RETAINED_RECEIPTS,
         key::KEPT_REQUESTS,
+        payers,
+        payees,
         &shared,
         key::RECEIPTS_OF_SETTLEMENTS,
     ] {
         let rows = restoring.previous_local_scan(prefix.as_bytes());
-        previous.extend(rows.map_err(|_| "the installation's payee history cannot be read")?);
+        previous.extend(rows.map_err(|_| "the installation's payment history cannot be read")?);
     }
     // Of what finds the receipts, only what they don't say themselves, as in a backup.
     backup_layer::leave_out(&mut previous);
     for (key, value) in previous {
-        let family = StateKey::parse(&key).ok_or("invalid retained payee history key")?;
+        let family = StateKey::parse(&key).ok_or("invalid retained payment history key")?;
         history
             .local(&key, &value, &family, &binder)
-            .map_err(|_| "invalid retained payee history")?;
+            .map_err(|_| "invalid retained payment history")?;
     }
     history
         .previous_activity(restoring, &binder)
@@ -2003,12 +2006,13 @@ pub(crate) fn restore_paykit_layer(
             }
             family @ (StateKey::RetainedReceipt(..)
             | StateKey::KeptRequest(_)
+            | StateKey::RecordCopy { .. }
             | StateKey::ReceiptsOfSettlement(_)
             | StateKey::ShortListed(ShortList::SharedReceipts, _)) => {
                 history
                     .local(&key, &value, &family, &binder)
                     .map_err(|err| {
-                        format!("the backup's payee history cannot be retained: {err}")
+                        format!("the backup's payment history cannot be retained: {err}")
                     })?;
                 continue;
             }
@@ -3462,9 +3466,25 @@ impl Protocol for PaykitProtocol {
         if observation.record.collection == Collection::AllowanceProposals.name() {
             return crate::allowances::observe_reopened(observation, context);
         }
-        if observation.record.collection == Collection::PayerActivity.name()
-            || observation.record.collection == Collection::Allowances.name()
-        {
+        if observation.record.collection == Collection::PayerActivity.name() {
+            let payer = |record: &SharedRecord| {
+                let value = record.content.value()?;
+                ActivityRecord::read(value, &context.identity(), ActivitySide::Payer).ok()
+            };
+            let (record, now) = (observation.record, payer(observation.record));
+            let previous = observation.previous.and_then(payer);
+            let mut writes = crate::open_requests::observe_payer(
+                record,
+                now.as_ref(),
+                previous.as_ref(),
+                context,
+            )?;
+            if let Some(now) = &now {
+                writes.extend(crate::history::observe(&record.key, now, None, context)?);
+            }
+            return Ok(writes);
+        }
+        if observation.record.collection == Collection::Allowances.name() {
             return crate::open_requests::observe(observation, context);
         }
         if observation.record.collection == Collection::PayeeActivity.name() {
@@ -3488,10 +3508,12 @@ impl Protocol for PaykitProtocol {
                 context,
                 || self.settled_by_proof_of(&activity),
             )?);
+            let (key, label) = (&observation.record.key, label.as_ref());
+            writes.extend(crate::history::observe(key, &activity, label, context)?);
             writes.extend(crate::send_holds::observe_cancelled(
                 observation,
                 &activity,
-                label.as_ref(),
+                label,
                 context,
             )?);
             return Ok(writes);
@@ -3539,10 +3561,17 @@ impl Protocol for PaykitProtocol {
         filed: &[FiledCopy],
         context: &ReceiveContext<'_>,
     ) -> Result<Vec<LocalWrite>, StoreFailure> {
-        if record.collection.name != Collection::PayeeActivity.name() {
-            return Ok(Vec::new());
-        }
-        crate::deletions::let_receipt_go(&record.key, filed, context).map_err(step_failure)
+        let (side, mut writes) = match Collection::from_name(&record.collection.name) {
+            Some(Collection::PayerActivity) => (ActivitySide::Payer, Vec::new()),
+            Some(Collection::PayeeActivity) => {
+                let receipt = crate::deletions::let_receipt_go(&record.key, filed, context);
+                (ActivitySide::Payee, receipt.map_err(step_failure)?)
+            }
+            _ => return Ok(Vec::new()),
+        };
+        let copy = crate::history::let_go(side, &record.key, filed, context);
+        writes.extend(copy.map_err(step_failure)?);
+        Ok(writes)
     }
 
     fn qualify_record_mark(

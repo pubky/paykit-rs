@@ -125,13 +125,10 @@ impl Wallets {
             None,
         ))
         .await?;
-        // A newly joined app needs its first listing before it can show requests (Paykit spec 8.1).
-        refusal(
-            payer.recurring_requests().await,
-            "retry_later",
-            "records_not_listed",
-        )?;
+        // A newly joined app needs its first listing before it has every request (Paykit spec 8.1).
+        assert!(!payer.recurring_requests().await?.complete);
         receive(&payer).await?;
+        assert!(payer.recurring_requests().await?.complete);
         let shop = world.identity("shop")?;
         let mut issuer = Box::pin(signer::serving(world, "shop")).await?;
         let mut scopes = AppScopes::new().request().manage_contacts();

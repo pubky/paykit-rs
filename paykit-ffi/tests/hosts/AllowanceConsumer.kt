@@ -21,10 +21,10 @@ private suspend fun allowanceNotFound(call: suspend () -> Unit) {
     }
 }
 
-private suspend fun allowancesNotListed(call: suspend () -> Unit) {
+private suspend fun allowanceNotListed(call: suspend () -> Unit) {
     try {
         call()
-        error("expected the Allowances to be unlisted")
+        error("expected the Allowance to be unlisted")
     } catch (error: WalletException.RetryLater) {
         error.failure.use { check(it.code() == "records_not_listed") }
     }
@@ -55,7 +55,9 @@ internal suspend fun checkAllowances(fixture: CheckoutFixture, wallet: NativeWal
     fixture.hostForStore(EnrollmentStore()).use { host ->
         host.restore(wallet.appId(), wallet.backup()).use { restored ->
             try {
-                allowancesNotListed { restored.allowances() }
+                val unlisted = restored.allowances()
+                check(unlisted.entries.isEmpty() && !unlisted.complete)
+                allowanceNotListed { restored.allowance(ByteArray(32)) }
             } finally {
                 restored.shutdown()
             }

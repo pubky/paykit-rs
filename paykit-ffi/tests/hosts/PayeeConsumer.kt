@@ -61,12 +61,7 @@ internal suspend fun checkPayee(fixture: CheckoutFixture, wallet: NativeWallet) 
         }
         checkout.host().use { host ->
             host.completeEnrollment(reference).use { seller ->
-                try {
-                    seller.payeeActivity()
-                    error("read activity before the first listing")
-                } catch (error: WalletException.RetryLater) {
-                    error.failure.use { check(it.code() == "records_not_listed") }
-                }
+                check(!seller.payeeActivity().complete)
                 seller.finishReceive()
                 checkSentRequest(checkout, seller, draft)
                 checkPayContact(checkout, seller, method)

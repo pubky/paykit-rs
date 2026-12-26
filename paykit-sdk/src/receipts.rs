@@ -4,7 +4,6 @@
 //! ([`Paykit::receipts`]).
 
 use paykit_lib::bodies::{PaymentReceipt, PaymentRequest};
-use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
 use paykit_lib::periods::PeriodRef;
 use paykit_lib::records::{ActivityRecord, ActivitySide, RecordBinding, StoredMessage};
@@ -14,8 +13,9 @@ use serde_json::{Map, Value};
 
 use crate::activity::ActivityTarget;
 use crate::error::Result;
+use crate::history::ShownRecord;
 use crate::paykit::Paykit;
-use crate::requests::RequestRef;
+use crate::requests::{ActivityList, PayerRecords, RequestRef};
 
 /// A signed pair that disagrees with its signed request is invalid. If the
 /// request is unavailable, its Billing Period cannot yet be decided.
@@ -298,6 +298,28 @@ pub(crate) fn received_receipt(
     })
 }
 
+/// The receipt that `record` at `key` stores, with the request it pays: that of `parent`, a
+/// period's request record, or of `record` itself.
+fn receipt_with_request(
+    key: [u8; 32],
+    record: &ActivityRecord,
+    parent: Option<&ActivityRecord>,
+) -> Result<Option<ReceivedReceipt>> {
+    let binding = record.binding()?;
+    let request = match binding {
+        RecordBinding::Unrequested => None,
+        _ => {
+            let parent = parent.unwrap_or(record);
+            let Some((_, request)) = crate::periods::request_for_payment(parent, record, &binding)
+            else {
+                return Ok(None);
+            };
+            Some(request)
+        }
+    };
+    Ok(received_receipt(key, record, request))
+}
+
 impl Paykit {
     /// The receipt `record`, held at `key`, stores, with the request it pays read from the
     /// record, or for a period record from its request record (Paykit wire 5.3).
@@ -313,62 +335,63 @@ impl Paykit {
         if record.receipt.is_none() {
             return Ok(None);
         }
-        let held = match period_request_target(record, &self.identity(), None) {
+        let mut parent = None;
+        if let Some(target) = period_request_target(record, &self.identity(), None) {
+            parent = self.held_activity(&target).await?;
+            if parent.is_none() {
+                let key = self.activity_key(&target)?;
+                let copy = self.copy_of(target.side.side(), &key).await?;
+                parent = copy.map(|(_, request)| request);
+            }
+        }
+        receipt_with_request(key, record, parent.as_ref())
+    }
+
+    /// As [`Paykit::received_receipt_of`], for a call that decides by the receipt: it reads a
+    /// period's request from its record alone, never from the app's copy of it.
+    pub(crate) async fn recorded_receipt_of(
+        &self,
+        key: [u8; 32],
+        record: &ActivityRecord,
+    ) -> Result<Option<ReceivedReceipt>> {
+        if record.receipt.is_none() {
+            return Ok(None);
+        }
+        let parent = match period_request_target(record, &self.identity(), None) {
             Some(target) => self.held_activity(&target).await?,
             None => None,
         };
-        let binding = record.binding()?;
-        let parent = held.as_ref().unwrap_or(record);
-        let request = match binding {
-            RecordBinding::Unrequested => None,
-            _ => {
-                let Some((_, request)) =
-                    crate::periods::request_for_payment(parent, record, &binding)
-                else {
-                    return Ok(None);
-                };
-                Some(request)
-            }
-        };
-        Ok(received_receipt(key, record, request))
+        receipt_with_request(key, record, parent.as_ref())
     }
 
     /// The payees' receipts the payer's records hold, `of` the payee, request or Billing
     /// Period asked for (Paykit wire 4.11, 5.3): one per record, the receipt of the proof it
-    /// holds. A record that doesn't bind is left out (Paykit wire 5.3).
+    /// holds. A record that doesn't bind is left out (Paykit wire 5.3) and counted, whatever `of`
+    /// asks for. While [`ActivityList::complete`] is `false`, others may be missing.
     ///
     /// # Errors
     ///
-    /// Not now while the shared records aren't listed since a restore; a store failure.
-    pub async fn receipts(&self, of: ReceiptsOf) -> Result<Vec<ReceivedReceipt>> {
-        self.refuse_while_unlisted().await?;
-        let mut filed = self.filed_records(ActivitySide::Payer).await?;
-        let mut shown = Vec::new();
-        for held in self
-            .app
-            .records_of(Collection::PayerActivity.name())
-            .await?
-        {
-            let record = self.bind_shown(&held, ActivitySide::Payer, None);
-            shown.extend(
-                filed
-                    .shown(&held.key, Some(&held), record)
-                    .map(|record| (held.key, record)),
-            );
+    /// A store failure.
+    pub async fn receipts(&self, of: ReceiptsOf) -> Result<ActivityList<ReceivedReceipt>> {
+        let filed = self.filed_records(ActivitySide::Payer).await?;
+        let complete = self.all_listed().await?;
+        let PayerRecords {
+            bound,
+            left_out,
+            not_loaded,
+            ..
+        } = self.read_payer_records(filed).await?;
+        let mut entries = Vec::new();
+        for ShownRecord { key, record, .. } in &bound {
+            let receipt = self.received_receipt_of(*key, record).await?;
+            entries.extend(receipt.filter(|receipt| of.takes(receipt)));
         }
-        shown.extend(filed.rest().map(|one| (one.key, one.record)));
-        shown.sort_by_cached_key(|(key, _)| pubky_dispatch_core::enc::b64(key));
-        let mut out = Vec::new();
-        for (key, record) in shown {
-            if let Some(receipt) = self
-                .received_receipt_of(key, &record)
-                .await?
-                .filter(|r| of.takes(r))
-            {
-                out.push(receipt);
-            }
-        }
-        Ok(out)
+        Ok(ActivityList {
+            entries,
+            left_out,
+            not_loaded,
+            complete,
+        })
     }
 }
 

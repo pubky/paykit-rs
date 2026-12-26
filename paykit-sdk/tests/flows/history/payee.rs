@@ -654,8 +654,9 @@ async fn test_history_restore_from_before_the_credit_credits_nothing_again() {
 }
 
 /// The same without its Homeserver: the settlement's mark says that this proof is credited. The
-/// tablet, whose copy has the proof, shows the payment credited. A restored shop has no copy and
-/// shows nothing to credit. Nobody is told that the proof was given up.
+/// tablet, whose copy has the proof, shows the payment credited, and so does a shop restored from a
+/// backup made with the proof. One from before has nothing of it and shows nothing to credit.
+/// Nobody is told that the proof was given up.
 #[tokio::test]
 async fn test_history_proof_credited_by_its_mark_is_never_shown_as_open() {
     let (w, mut shop, _wallet) = day_0().await;
@@ -679,7 +680,8 @@ async fn test_history_proof_credited_by_its_mark_is_never_shown_as_open() {
     w.homeserver.set_down(true);
     read(&mut tablet).await;
     assert_eq!(shown(&tablet).await[&record.0], PayeeStatus::Receipted);
-    for backup in [&asked, &proven] {
+    let credited = Some(PayeeStatus::Receipted);
+    for (backup, shows) in [(&asked, None), (&proven, credited)] {
         w.homeserver.set_down(false);
         let mut shop = restored(&w, &w.bob, backup).await;
         read(&mut shop).await;
@@ -689,7 +691,7 @@ async fn test_history_proof_credited_by_its_mark_is_never_shown_as_open() {
         w.homeserver.set_down(true);
         idle(&w, &mut shop).await;
         assert!(kept(&shop, "pr/").await.is_empty());
-        assert!(!shown(&shop).await.contains_key(&record.0));
+        assert_eq!(shown(&shop).await.remove(&record.0), shows);
         credits_no_more(&mut shop, &record.0, &receipt).await;
         // Nor by hand, over the doubt.
         let seen = ReceiptDetails::new().with_maybe_credited_confirmed(UserConfirmed::new());
@@ -697,7 +699,7 @@ async fn test_history_proof_credited_by_its_mark_is_never_shown_as_open() {
         assert!(!matches!(again, Ok(Some(_))), "{again:?}");
         w.clock.advance_ms(MONTH_MS);
         read(&mut shop).await;
-        assert!(!shown(&shop).await.contains_key(&record.0));
+        assert_eq!(shown(&shop).await.remove(&record.0), shows);
         let told = shop.notices().await.unwrap();
         assert!(told.is_empty(), "{told:?}");
     }
