@@ -154,12 +154,12 @@ fn replace(backup: &PaykitBackup, changes: &[(Vec<u8>, Vec<u8>)]) -> PaykitBacku
     let mut value: Value = serde_json::from_slice(&backup.to_bytes().unwrap()).unwrap();
     let data =
         pubky_dispatch_core::enc::unb64(value["layers"][0]["data"].as_str().unwrap()).unwrap();
-    let mut layer = pubky_dispatch_client::app::decode_local_state(&data).unwrap();
+    let mut layer = paykit_sdk::read_backup_layer(&data).unwrap();
     for (key, bytes) in changes {
         layer.iter_mut().find(|(k, _)| k == key).unwrap().1 = bytes.clone();
     }
     value["layers"][0]["data"] = Value::String(pubky_dispatch_core::enc::b64(
-        &pubky_dispatch_client::app::encode_local_state(&layer),
+        &paykit_sdk::write_backup_layer(&layer),
     ));
     PaykitBackup::from_bytes(&serde_json::to_vec(&value).unwrap()).unwrap()
 }
@@ -1116,7 +1116,7 @@ async fn test_recovery_checkpoint_malformed_live_transients_remain_backable() {
     let value: Value = serde_json::from_slice(&backup.to_bytes().unwrap()).unwrap();
     let data =
         pubky_dispatch_core::enc::unb64(value["layers"][0]["data"].as_str().unwrap()).unwrap();
-    let layer = pubky_dispatch_client::app::decode_local_state(&data).unwrap();
+    let layer = paykit_sdk::read_backup_layer(&data).unwrap();
     assert_eq!(layer.iter().find(|(key, _)| key == b"ro").unwrap().1, ro);
     Box::pin(checkpoint_regenerated(&w, &backup)).await;
 }

@@ -11,6 +11,12 @@ extension AccountLoss: CustomStringConvertible, CustomDebugStringConvertible, Cu
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
 
+extension AccountStart: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "AccountStart(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
 extension AllowList: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "AllowList(<redacted>)" }
     public var debugDescription: String { description }

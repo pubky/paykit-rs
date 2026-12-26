@@ -72,10 +72,19 @@ async fn introduced(world: &World, storage: Arc<dyn StateStore>) -> (Paykit, Pay
 
 /// The Dispatch refuses the next batch for good.
 fn refuse_next_batch(world: &World) {
+    refuse_next_batch_with(world, ErrorCode::BadRequest);
+}
+
+/// The Dispatch refuses the next batch with `code`.
+fn refuse_next_batch_with(world: &World, code: ErrorCode) {
+    let current = match code {
+        ErrorCode::QuotaExceeded => serde_json::json!({ "limit": "storage" }),
+        _ => serde_json::Value::Null,
+    };
     world.alice.dispatch().fail_next(Fault::Error {
         path: "/ops".into(),
-        code: ErrorCode::BadRequest,
-        current: serde_json::Value::Null,
+        code,
+        current,
     });
 }
 
@@ -646,6 +655,60 @@ async fn test_restore_in_place_between_two_tries_of_an_opening() {
 }
 
 #[tokio::test]
+async fn test_restore_in_place_that_keeps_a_hold_lets_the_proposal_be_answered_anew() {
+    // The wallet missed messages, which holds back its open requests, and the Dispatch then
+    // refused its acceptance. It is restored in place from a backup made before both, clean or
+    // not: the hold stays (Paykit spec 7.2), but it is no hold of the user's answer. The user
+    // accepts anew, and the Allowance pays by itself on that word, or rejects.
+    for answer in [Answer::Accept, Answer::Reject] {
+        for clean in [true, false] {
+            Box::pin(answered_anew_under_a_kept_hold(answer, clean)).await;
+        }
+    }
+}
+
+async fn answered_anew_under_a_kept_hold(answer: Answer, clean: bool) {
+    let case = format!("{answer:?}, clean: {clean}");
+    let world = World::new();
+    let storage = store();
+    let (mut payer, mut shop, key) = Box::pin(proposed_to_alice(&world, storage.clone())).await;
+    let before = payer.backup().await.unwrap();
+    crate::restore_hold::missed(&world);
+    Box::pin(crate::common::finish_listing(&mut payer)).await;
+    assert_eq!(kept(&payer, "mh").await, 1, "{case}");
+    refuse_next_batch(&world);
+    Answer::Accept.give(&mut payer, &key).await.unwrap_err();
+    let backup = if clean {
+        crate::common::read_as_far(&before, &payer.backup().await.unwrap())
+    } else {
+        // The service knows how far the wallet read, which is past this backup.
+        payer.app_mut().flush_cursor().await.unwrap();
+        before
+    };
+    let cert = payer.app().cert().clone();
+    drop(payer);
+
+    let mut payer = Box::pin(restored_on(&world, storage, &backup, &cert)).await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    let verdict = crate::restore_hold::restore_verdict(&payer).await;
+    assert_eq!(verdict == "clean", clean, "{case}: {verdict}");
+    assert_eq!(kept(&payer, "mh").await, 1, "{case}");
+    answer.give(&mut payer, &key).await.unwrap();
+    if answer == Answer::Reject {
+        assert_eq!(shown_at(&mut shop).await, None, "{case}");
+        assert!(payer.allowances().await.unwrap().is_empty(), "{case}");
+        return;
+    }
+    assert_eq!(
+        shown_at(&mut shop).await,
+        Some(AllowanceStatus::Accepted),
+        "{case}"
+    );
+    past_the_floor(&world);
+    Box::pin(grants_and_pays(&world, &mut shop, &mut payer, &key)).await;
+}
+
+#[tokio::test]
 async fn test_rejection_outlasts_a_clean_restore_in_place_from_before_it() {
     // The acceptance applied and its answer was lost, so the client keeps the batch. A backup
     // is made, the user rejects, and the backup is restored over the wallet's own store. The
@@ -805,6 +868,116 @@ async fn test_payer_answers_anew_once_its_kept_acceptance_is_refused() {
                     && notice.msg_id.as_deref() == Some(first.as_str())
             });
             assert_eq!(told.count(), left, "{case}");
+        }
+    }
+}
+
+const REFUSALS: [ErrorCode; 3] = [
+    ErrorCode::QuotaExceeded,
+    ErrorCode::PermissionMissing,
+    ErrorCode::TooLarge,
+];
+
+/// `given` was refused with `code`: in its call, or once the batch the client kept, `kept_first`,
+/// goes again. The proposal at `key` stands, and nothing is paid under it.
+async fn refused_with(
+    world: &World,
+    (payer, shop, key): (&mut Paykit, &mut Paykit, &[u8; 32]),
+    given: paykit_sdk::Result<String>,
+    (code, kept_first): (ErrorCode, bool),
+    case: &str,
+) {
+    if kept_first {
+        let given = given.unwrap();
+        assert!(on_its_way(payer, &given).await, "{case}");
+        refuse_next_batch_with(world, code);
+        Box::pin(payer.receive(None)).await.unwrap();
+        assert!(refused_for_good(payer, &given).await, "{case}");
+    } else {
+        let error = given.unwrap_err();
+        assert_eq!(error.code(), Some(code), "{case}: {error}");
+        assert_eq!(error.kept_batch(), None, "{case}");
+    }
+    let shown = payer.allowance(key).await.unwrap().status;
+    assert_eq!(shown, AllowanceStatus::Proposed, "{case}");
+    let paid = Box::pin(pays_under(world, shop, payer, key, "1")).await;
+    assert!(paid.outcome.is_err(), "{case}: {paid:?}");
+    assert!(world.rail.all_pay_calls().is_empty(), "{case}");
+}
+
+/// The next batch gets the answer that [`refused_with`] then finds.
+fn refuses_with(world: &World, (code, kept_first): (ErrorCode, bool)) {
+    if kept_first {
+        leave_next_batch_unanswered(world);
+    } else {
+        refuse_next_batch_with(world, code);
+    }
+}
+
+#[tokio::test]
+async fn test_payer_answers_freely_after_a_refusal_that_applied_nothing() {
+    // A full limit, a missing permission or a value over the size limit refuses the first
+    // answer: the user gives the same one or the other as soon as the Dispatch takes it.
+    for code in REFUSALS {
+        for kept_first in [false, true] {
+            for first in [Answer::Accept, Answer::Reject] {
+                for second in [Answer::Accept, Answer::Reject] {
+                    let case = format!("{code}, kept: {kept_first}, {first:?}, {second:?}");
+                    let world = World::new();
+                    let set_up = Box::pin(proposed_to_alice(&world, store()));
+                    let (mut payer, mut shop, key) = set_up.await;
+                    let how = (code, kept_first);
+                    refuses_with(&world, how);
+                    let given = first.give(&mut payer, &key).await;
+                    let parties = (&mut payer, &mut shop, &key);
+                    Box::pin(refused_with(&world, parties, given, how, &case)).await;
+
+                    let sent = second.give(&mut payer, &key).await;
+                    let sent = sent.unwrap_or_else(|error| panic!("{case}: {error}"));
+                    let delivery = payer.app().delivery(&sent).await.unwrap();
+                    assert!(
+                        matches!(delivery, Some(Delivery::Accepted { .. })),
+                        "{case}: {delivery:?}"
+                    );
+                    assert_eq!(kept(&payer, "ap/").await, 0, "{case}");
+                    let accepted = second == Answer::Accept;
+                    let shown = accepted.then_some(AllowanceStatus::Accepted);
+                    assert_eq!(shown_at(&mut shop).await, shown, "{case}");
+                    if accepted {
+                        Box::pin(grants_and_pays(&world, &mut shop, &mut payer, &key)).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_payer_withdraws_again_after_a_refusal_that_applied_nothing() {
+    for code in REFUSALS {
+        for kept_first in [false, true] {
+            let case = format!("{code}, kept: {kept_first}");
+            let world = World::new();
+            let (mut payer, mut shop) = Box::pin(introduced(&world, store())).await;
+            let (to, consent) = (shop.identity(), UserConfirmed::new());
+            let offer = Box::pin(payer.propose_executable_allowance(to, terms(), consent));
+            let key = offer.await.unwrap().record;
+            assert_eq!(shown_at(&mut shop).await, Some(AllowanceStatus::Proposed));
+            let how = (code, kept_first);
+            refuses_with(&world, how);
+            let given = Box::pin(payer.end_allowance(&key)).await;
+            let parties = (&mut payer, &mut shop, &key);
+            Box::pin(refused_with(&world, parties, given, how, &case)).await;
+
+            let sent = Box::pin(payer.end_allowance(&key)).await;
+            let sent = sent.unwrap_or_else(|error| panic!("{case}: {error}"));
+            let delivery = payer.app().delivery(&sent).await.unwrap();
+            assert!(
+                matches!(delivery, Some(Delivery::Accepted { .. })),
+                "{case}: {delivery:?}"
+            );
+            assert_eq!(kept(&payer, "ap/").await, 0, "{case}");
+            assert_eq!(shown_at(&mut shop).await, None, "{case}");
         }
     }
 }

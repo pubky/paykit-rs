@@ -58,6 +58,8 @@ mod activity;
 mod allowances;
 pub mod app_records;
 mod approval;
+mod backup_layer;
+mod contact_asks;
 mod conversion;
 mod deletions;
 mod destination;
@@ -126,6 +128,7 @@ pub use destination::IDENTITY_GRACE_MS;
 pub use divergent::DivergentRecord;
 pub use error::{PaykitError, Refusal, Result};
 pub use extensions::{ExtensionMessage, MAX_EXTENSION_MESSAGES, MAX_EXTENSION_MESSAGES_PER_SENDER};
+pub use history::{HistoryStep, HistoryStepAnswer, HistoryWork};
 pub use hold::{AllowanceHold, HeldRequest};
 pub use journal::{PaymentView, Stage};
 pub use loss::{LossBoundary, RecoveryMembers, RecoveryReport};
@@ -149,6 +152,8 @@ pub use paykit_lib::{
     PaymentEndpointPayload, PaymentReference,
 };
 pub use periods::{PeriodDetailsView, PeriodPrice, PeriodView};
+#[cfg(feature = "test-support")]
+pub use protocol::{read_backup_layer, write_backup_layer};
 pub use protocol::{PaykitProtocol, HANDLED_KINDS};
 pub use pubky_dispatch_client::app::{
     App, AppConfig, AppEnv, JoinRequest, Pause, PeerWork, ProtocolSet, StepAnswer, StepAsk,

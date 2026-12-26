@@ -43,12 +43,11 @@ use pubky_dispatch_harness::{Backend, World};
 /// answer: one round. 80 ms is the round trip of the mobile profile in Paykit spec 18.
 pub const LATENCY_MS: u64 = 80;
 
-/// The most virtual time one [`VirtualClock::run`] may take, counted from its start, before
-/// it is taken for a loop that never settles: two hours. The longest scenario takes about
-/// 22 minutes (`stale_peer_identity` in `cache_states.rs`: two 11 minute steps of the world's
-/// clock and the requests around them), and the 10 minute idle window about 11. A future that
-/// keeps arming timers with no request in flight moves the clock in one poll and never
-/// yields, so no wall-time limit can stop it: this one fails it the same way on every run.
+/// The most virtual time one [`VirtualClock::run`] may wait for timers before it is taken for a
+/// loop that never settles: two hours. A scenario's own steps of the world's clock don't count.
+/// The longest wait is the 10 minute idle window, about 11 minutes with the requests around it.
+/// A future that keeps arming timers with no request in flight moves the clock in one poll and
+/// never yields, so no wall-time limit can stop it: this one fails it the same way on every run.
 const MAX_RUN_MS: u64 = 2 * 60 * 60 * 1000;
 
 /// The world's clock, with the timers waiting on it.
@@ -197,10 +196,10 @@ impl VirtualClock {
     /// On the service backend, when a feed read the Dispatch may hold is in flight: the
     /// service holds it on a real timer, which this clock can't move (see the module docs).
     /// And when moving the clock to the next timer would take the run past [`MAX_RUN_MS`]
-    /// of virtual time since it started.
+    /// of virtual time, not counting what `future` moved the clock itself.
     pub async fn run<F: Future>(&self, world: &World, future: F) -> F::Output {
         let mut future = pin!(future);
-        let started_ms = self.now_ms();
+        let mut ran_ms: u64 = 0;
         std::future::poll_fn(|cx| loop {
             let woken = Arc::new(WokenFlag {
                 outer: cx.waker().clone(),
@@ -230,7 +229,7 @@ impl VirtualClock {
                 return Poll::Pending;
             };
             let jump = due_ms.saturating_sub(self.now_ms());
-            let ran_ms = due_ms.max(self.now_ms()).saturating_sub(started_ms);
+            ran_ms = ran_ms.saturating_add(jump);
             assert!(
                 ran_ms <= MAX_RUN_MS,
                 "the run would take {ran_ms} ms of virtual time, over the {MAX_RUN_MS} ms \

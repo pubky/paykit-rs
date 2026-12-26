@@ -1,12 +1,13 @@
 //! The paid Billing Periods a subscription's request record notes, before their own records
 //! move to the user's Homeserver (Paykit spec 6.1 "Paid periods", Paykit wire 5.3).
 
+use pubky_dispatch_core::time::MAX_TIME_MS;
 use serde::Serialize;
 
 use super::{Origin, Origins, ACTIVITY};
 use crate::error::{ensure, Result};
 use crate::json::Obj;
-use crate::periods::Recurrence;
+use crate::periods::{BillingPeriod, Recurrence};
 
 /// The most ranges a writer notes paid periods in (Paykit wire 5.3 "Paid periods"). A reader
 /// takes any number.
@@ -88,6 +89,37 @@ impl PaidPeriods {
         self.0.get(at).is_some_and(|range| range.first <= start)
     }
 
+    /// The noted Billing Periods of `recurrence`, latest first, at most `most` of them. An end of
+    /// a range that starts none changes nothing (Paykit wire 5.3 "Paid periods"), and a range
+    /// whose periods can't be computed shows none.
+    pub fn periods(&self, recurrence: &Recurrence, most: usize) -> Vec<BillingPeriod> {
+        let rule = recurrence.rule();
+        let (Ok(first), Ok(last)) = (recurrence.first(), recurrence.last()) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for range in self.0.iter().rev() {
+            // The last millisecond of the second that names the range's last period.
+            let end = range.last.saturating_mul(1000).saturating_add(999);
+            let mut next = match last {
+                Some(last) if last.starts_at <= end => Some(last.index),
+                _ => rule.index_at(end.min(MAX_TIME_MS)).ok(),
+            };
+            while let Some(k) = next.filter(|k| *k >= first.index) {
+                let period = rule.period(k).ok();
+                let Some(period) = period.filter(|p| p.start_secs() >= range.first) else {
+                    break;
+                };
+                if out.len() >= most {
+                    return out;
+                }
+                out.push(period);
+                next = k.checked_sub(1);
+            }
+        }
+        out
+    }
+
     /// Note the Billing Period of `recurrence` starting at `start`, in Unix seconds. Periods that
     /// follow each other share a range (Paykit wire 5.3 "Paid periods"). A range that grows keeps
     /// its members that this version doesn't know, and of two that become one, the earlier does.
@@ -128,15 +160,22 @@ impl PaidPeriods {
         true
     }
 
-    /// Whether every period `seen` notes is noted here too, as in every later write of the record
-    /// (Paykit wire 5.3 "Paid periods").
-    pub(super) fn keeps(&self, seen: &Self) -> bool {
-        seen.0.iter().all(|seen| {
-            let at = self.0.partition_point(|range| range.last < seen.last);
-            let range = self.0.get(at);
-            range.is_some_and(|range| range.first <= seen.first)
-        })
+    /// The first and the last start of each run of noted periods, ascending.
+    pub(super) fn runs(&self) -> Vec<(u64, u64)> {
+        self.0
+            .iter()
+            .map(|range| (range.first, range.last))
+            .collect()
     }
+}
+
+/// Whether the runs `now` note every period the runs `seen` note, as in every later write of the
+/// record (Paykit wire 5.3 "Paid periods").
+pub(super) fn keep(now: &[(u64, u64)], seen: &[(u64, u64)]) -> bool {
+    seen.iter().all(|(first, last)| {
+        let at = now.partition_point(|(_, end)| end < last);
+        now.get(at).is_some_and(|(start, _)| start <= first)
+    })
 }
 
 /// Where the record holds its range `i`.
@@ -197,6 +236,37 @@ mod tests {
         }
         assert!((0..=5).all(|k| noted.notes(at[k])));
         assert!(!noted.notes(at[6]) && !noted.notes(at[0] - 1));
+    }
+
+    #[test]
+    fn test_paid_periods_lists_the_noted_ones_latest_first() {
+        let (recurrence, at) = monthly();
+        let mut noted = PaidPeriods::default();
+        for k in [0, 1, 2, 5, 7] {
+            assert!(noted.add(&recurrence, at[k]));
+        }
+        let listed = |noted: &PaidPeriods, recurrence: &Recurrence, most| -> Vec<u64> {
+            let periods = noted.periods(recurrence, most);
+            periods.iter().map(BillingPeriod::start_secs).collect()
+        };
+        let latest_first = [7, 5, 2, 1, 0].map(|k| at[k]);
+        assert_eq!(listed(&noted, &recurrence, 100), latest_first);
+        assert_eq!(listed(&noted, &recurrence, 3), latest_first[..3]);
+        assert!(listed(&noted, &recurrence, 0).is_empty());
+        // Ends between two starts name no period of their own.
+        let between = json!([{ "first": at[1] + 1, "last": at[4] - 1 }]);
+        assert_eq!(
+            listed(&read(between).unwrap(), &recurrence, 100),
+            [at[3], at[2]]
+        );
+        // Only periods of the request, whatever a range holds.
+        let all = read(json!([{ "first": 0, "last": at[3] }])).unwrap();
+        assert_eq!(listed(&all, &recurrence, 100), [3, 2, 1, 0].map(|k| at[k]));
+        let end = recurrence.periods(3).unwrap()[2].ends_at;
+        let ended = Recurrence::new(*recurrence.rule(), recurrence.starts_at(), Some(end)).unwrap();
+        let far = read(json!([{ "first": at[1], "last": 1_u64 << 52 }])).unwrap();
+        assert_eq!(listed(&far, &ended, 100), [at[2], at[1]]);
+        assert!(listed(&far, &recurrence, 100).is_empty());
     }
 
     #[test]
@@ -307,14 +377,7 @@ mod tests {
         let mut noted = read_member(record).unwrap();
         let (unknown, origins) = UnknownMembers::read(record, &ACTIVITY_SHAPE);
         noted.set_origins(&origins);
-        assert!(
-            noted.keeps(&noted)
-                && !noted.keeps(&PaidPeriods(vec![PaidRange {
-                    first: 0,
-                    last: 2,
-                    origin: Origin::default(),
-                }]))
-        );
+        assert!(keep(&noted.runs(), &noted.runs()) && !keep(&noted.runs(), &[(0, 2)]));
         // Without the first, each of the others keeps its own.
         noted.0.remove(0);
         let written = serde_json::to_vec(&json!({ "paid_periods": noted })).unwrap();
@@ -334,11 +397,11 @@ mod tests {
         };
         let seen = noting(&[1, 2, 5]);
         for later in [&[1, 2, 5][..], &[0, 1, 2, 5], &[1, 2, 3, 4, 5]] {
-            assert!(noting(later).keeps(&seen), "{later:?}");
+            assert!(keep(&noting(later).runs(), &seen.runs()), "{later:?}");
         }
         for later in [&[][..], &[1, 2], &[2, 5], &[0, 1, 5, 6]] {
-            assert!(!noting(later).keeps(&seen), "{later:?}");
+            assert!(!keep(&noting(later).runs(), &seen.runs()), "{later:?}");
         }
-        assert!(seen.keeps(&PaidPeriods::default()));
+        assert!(keep(&seen.runs(), &[]));
     }
 }

@@ -358,9 +358,12 @@ impl PaymentMethod for Account {
             self.finish.notified().await;
         }
         let refuses = self.refuse_pay.load(Ordering::SeqCst);
+        // Read before the test is told, which may end the wait at once: its `finish` would be left
+        // over then, and the next payment not held.
+        let parked = self.park.load(Ordering::SeqCst);
         if refuses || self.fail_pay.load(Ordering::SeqCst) {
             self.entered.notify_one();
-            if self.park.load(Ordering::SeqCst) {
+            if parked {
                 self.finish.notified().await;
             }
             if refuses {
@@ -384,7 +387,7 @@ impl PaymentMethod for Account {
             )
             .unwrap();
         self.entered.notify_one();
-        if self.park.load(Ordering::SeqCst) {
+        if parked {
             self.finish.notified().await;
         }
         if self.throw_after_charge.load(Ordering::SeqCst) {

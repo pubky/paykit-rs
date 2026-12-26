@@ -10,6 +10,7 @@ mod gone_claims;
 mod held_list;
 mod list_requests;
 mod notice;
+mod restored_unclaimed;
 mod settled_mark;
 mod unclaimed_attempts;
 mod unseen_divergence;
@@ -41,7 +42,7 @@ const LATER_SECRET: [u8; 32] = [0x4f; 32];
 /// service recovering the account at the next generation, routed at [`DISPATCH_ORIGIN`], the
 /// next `identity.json` naming it with `recovery_from`, delivered there and published; then
 /// the old service is unreachable.
-pub(super) fn declare_loss(w: &World) -> Arc<ScriptedDispatch> {
+pub(crate) fn declare_loss(w: &World) -> Arc<ScriptedDispatch> {
     declare_loss_of(w, ALICE_ORIGIN, NEXT_SECRET)
 }
 
@@ -122,7 +123,7 @@ pub(super) async fn follow_generation(app: &mut Paykit) -> u64 {
 /// Recover at the new service and complete payment reconciliation. Returns the end of the
 /// loss's window the app keeps, never before the declaration plus the residual window
 /// (Paykit spec 7.3).
-pub(super) async fn follow_loss(app: &mut Paykit) -> u64 {
+pub(crate) async fn follow_loss(app: &mut Paykit) -> u64 {
     follow_generation(app).await;
     // Reconciliation requests a fresh listing, even when receive finished its own listing.
     let pages = crate::certificate::client_listing_requests(app.app().cert());
@@ -1870,7 +1871,7 @@ pub(crate) fn doubt_of(paid: &paykit_sdk::Result<PayOutcome>) -> PaymentDoubt {
 }
 
 /// The provider loss `app` keeps (`p/pl`).
-pub(super) async fn kept_loss(app: &Paykit) -> LossBoundary {
+pub(crate) async fn kept_loss(app: &Paykit) -> LossBoundary {
     let kept: serde_json::Value = serde_json::from_slice(
         &app.app()
             .protocol_get("paykit", b"pl")

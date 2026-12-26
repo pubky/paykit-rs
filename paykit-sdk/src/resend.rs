@@ -109,10 +109,11 @@ impl Paykit {
     /// # Errors
     ///
     /// [`crate::Refusal::ScopeMissing`] without `paykit_contacts`. Sends wait while the
-    /// recipient is blocked, the deny list is unknown, a floor raise is owed, or a prior
-    /// overlapping request has an unresolved delivery. An empty selection fails validation. Client errors
-    /// from queuing are returned to the caller; once the request is queued, a failed try to
-    /// deliver it is no error, and [`Paykit::message_delivery`] says where it is.
+    /// recipient is blocked, the deny list is unknown or a floor raise is owed. An empty
+    /// selection fails validation. Client errors from queuing are returned to the caller; once
+    /// the request is queued, a failed try to deliver it is no error, and
+    /// [`Paykit::message_delivery`] says where it is. No event and no notice tells that one was
+    /// given up, whether or not it may have arrived: another may follow (Paykit spec 9).
     pub async fn request_resend(
         &mut self,
         counterparty: [u8; 32],
@@ -125,16 +126,6 @@ impl Paykit {
         self.refresh_own()?;
         self.refuse_while_sends_held(&counterparty).await?;
         self.refuse_while_raise_owed_to(&counterparty).await?;
-        if !self
-            .recovery_request_permitted(&counterparty, &selection.request(), None)
-            .await?
-        {
-            // An earlier request whose delivery may never be learned: shown, not waited on.
-            return Err(Refusal::HeldForUser(crate::HeldForUserReason::Unresolved(
-                "the outcome of an overlapping recovery request is unknown",
-            ))
-            .into());
-        }
         let signed = self.resend_request_message(counterparty, selection)?;
         let msg_id = signed.msg_id().to_owned();
         let mut tx = Tx::default();
@@ -210,9 +201,9 @@ impl Paykit {
             // A request signed for this ask before: one the outbox holds or delivered is the
             // ask's, which goes, the request tried now unless sends to its counterparty are
             // held; one still in a batch the client keeps waits for it; one never queued,
-            // refused for good, or one the outbox no longer knows (after a restore, or 30
-            // days after its delivery) leaves the ask to be asked anew: at most a second
-            // request, never an ask dropped.
+            // refused for good, or one the outbox no longer knows, as 30 days after its
+            // delivery, leaves the ask to be asked anew: at most a second request, never an
+            // ask dropped. A restored ask names only one the replaced store still owes.
             // Without contacts, keep the queued association until a receive can act on it
             // or the obligation expires under the usual retention rule.
             let selection = ResendSelection {
@@ -220,15 +211,6 @@ impl Paykit {
                 accepted_until_ms: ask.until_ms,
                 ..ResendSelection::default()
             };
-            if !self
-                .recovery_request_permitted(&ask.sender, &selection.request(), None)
-                .await?
-            {
-                if crate::stored::past_window(ask.until_ms.unwrap_or(ask.from_ms), service) {
-                    self.local_delete(&ask_key).await?;
-                }
-                continue;
-            }
             if let Some(queued) = ask
                 .queued
                 .as_ref()

@@ -1042,22 +1042,28 @@ async fn restored_wallet_with(
     let mut wallet = w.join(&w.alice, "wallet", backed_up).await;
     wallet.app_mut().invite(&w.bob_id()).await.unwrap();
     wallet.receive(None).await.unwrap();
-    restored_from(w, wallet, renewed, keys).await
+    restored_from(w, wallet, renewed, keys, false).await
 }
 
-/// `wallet`, one of alice's, restored from its backup as [`restored_wallet_with`] does.
+/// `wallet`, one of alice's, restored from its backup as [`restored_wallet_with`] does. With
+/// `published`, `wallet` has taken the renewal and put it in the app's record before.
 async fn restored_from(
     w: &World,
     mut wallet: Paykit,
     renewed: Option<paykit_sdk::AppScopes>,
     keys: bool,
+    published: bool,
 ) -> (Paykit, Arc<ScriptedIdentityReads>) {
     let (app_id, held) = (wallet.app_id(), wallet.app().cert().clone());
     let backup = wallet.backup().await.unwrap();
-    drop(wallet);
     if let Some(scopes) = renewed {
         renewed_for(w, app_id, &held, scopes, keys);
     }
+    if published {
+        wallet.receive(None).await.unwrap();
+        assert_ne!(wallet.app().cert().hash(), held.hash());
+    }
+    drop(wallet);
     let reads = Arc::new(ScriptedIdentityReads::new(
         Arc::clone(&w.homeserver),
         Arc::clone(&w.clock),
@@ -1187,10 +1193,11 @@ async fn test_restore_first_read_goes_on_past_a_renewal_while_a_call_waits() {
     // While a call waits, a read lists one page (Dispatch spec 8.2), so the first read takes
     // several receives. Each gets a page further and says that there is more, and the answer
     // the backup holds stays held until the restore is settled (Dispatch spec 12.4). The
-    // receive that takes a renewal reads on past it, so a renewal takes no receive more.
+    // receive that takes a renewal reads on past it, so a renewal takes no receive more. It
+    // lists no second page either, when another copy of the wallet has published the renewal.
     let pay = || paykit_sdk::AppScopes::new().pay();
     let mut receives = Vec::new();
-    for renewed in [None, Some(pay())] {
+    for (renewed, published) in [(None, false), (Some(pay()), false), (Some(pay()), true)] {
         let w = World::new();
         let mut wallet = w.wallet("wallet").await;
         let mut shop = w.shop().await;
@@ -1202,7 +1209,7 @@ async fn test_restore_first_read_goes_on_past_a_renewal_while_a_call_waits() {
             current: serde_json::Value::Null,
         });
         let answer = wallet.reject_request(&request, None).await.unwrap();
-        let (mut wallet, _) = restored_from(&w, wallet, renewed, true).await;
+        let (mut wallet, _) = restored_from(&w, wallet, renewed, true, published).await;
         let calls = WaitingCalls::default();
         let call = calls.add();
         let (mut listed, mut owed) = (Vec::new(), 0);
@@ -1215,6 +1222,8 @@ async fn test_restore_first_read_goes_on_past_a_renewal_while_a_call_waits() {
             owed += 1;
             let mut asked = w.router.log().split_off(before);
             asked.retain(|request| request.contains("records?collection"));
+            asked.dedup();
+            assert_eq!(asked.len(), 1, "published {published}: {asked:?}");
             let further = asked.last().is_some_and(|page| !listed.contains(page));
             assert!(further, "{asked:?} after {listed:?}");
             listed.append(&mut asked);
@@ -1233,7 +1242,7 @@ async fn test_restore_first_read_goes_on_past_a_renewal_while_a_call_waits() {
         assert!(applied.contains(&answer));
     }
     assert!(receives[0] > 1, "{receives:?}");
-    assert_eq!(receives[0], receives[1]);
+    assert!(receives.iter().all(|n| *n == receives[0]), "{receives:?}");
 }
 
 #[tokio::test]

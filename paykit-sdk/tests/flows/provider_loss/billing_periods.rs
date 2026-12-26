@@ -6,15 +6,18 @@
 
 use std::sync::Arc;
 
+use paykit_lib::collections::Collection;
+use paykit_lib::history::MOVED_AFTER_MS;
 use paykit_lib::periods::{AnchoredRule, PeriodRef, Recurrence, Unit};
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
-    CommitOutcome, PayOptions, PayOutcome, Paykit, PaykitBackup, PaykitConfig, PaykitError, Rail,
-    RailDeclaration, Refusal, RequestRef,
+    AppScopes, CommitOutcome, PayOptions, PayOutcome, Paykit, PaykitBackup, PaykitConfig,
+    PaykitError, Rail, RailDeclaration, Refusal, RequestRef,
 };
 use pubky_dispatch_client::app::{LocalWrite, UserConfirmed};
 use pubky_dispatch_client::store::StateStore;
 use pubky_dispatch_client::testing::START_MS;
+use pubky_dispatch_core::records::DAY_MS;
 
 use super::floor_rewrite::allowance;
 use super::{
@@ -22,8 +25,11 @@ use super::{
     shown_generation,
 };
 use crate::common::{request_from, store, FinishRestore, World};
+use crate::credit_once::selling;
+use crate::history::idle;
+use crate::not_here::moved_some;
 use crate::period_payments::{
-    by_policy, by_user, february, january, march, monthly, subscribed_to,
+    by_policy, by_user, details, february, january, march, monthly, subscribed_to,
 };
 
 fn early() -> PayOptions {
@@ -623,6 +629,103 @@ async fn test_billing_periods_confirmed_after_a_loss_wait_for_their_allowance() 
         .unwrap();
     assert!(matches!(by_hand, PayOutcome::Paid { .. }), "{by_hand:?}");
     assert_eq!(executions(&w), 2);
+}
+
+#[tokio::test]
+async fn test_billing_periods_after_a_loss_go_by_their_own_date_where_records_were_moved() {
+    // The subscription is from before the loss and its request is more than 30 days old, in an
+    // account whose finished records were moved. Confirmed after the loss, it is paid
+    // automatically for a later period, which isn't old itself (Paykit spec 6.1, "Here
+    // counts" and "Not here").
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let (request, _) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
+    w.clock.advance_ms(60_000);
+    declare_loss(&w);
+    follow_loss(&mut wallet).await;
+    let paid = pay_over_the_doubt(&mut wallet, &request, january(), PayOptions::default()).await;
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+    moved_some(&mut wallet, Collection::PayerHistory).await;
+    into(&w, march());
+    wallet.receive(None).await.unwrap();
+    let automatic = by_policy(&mut wallet, &request, march()).await;
+    assert!(
+        matches!(automatic, Ok(PayOutcome::Paid { .. })),
+        "{automatic:?}"
+    );
+    assert_eq!(executions(&w), 2);
+}
+
+#[tokio::test]
+async fn test_billing_periods_paid_over_a_loss_and_a_moved_record_confirm_the_subscription() {
+    // January is from before the loss, and old: its record may have been moved as well. The user
+    // pays it over both doubts. The loss alone puts the subscription in doubt, so that payment
+    // confirms it, and March is paid automatically.
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let (request, _) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
+    w.clock.advance_ms(60_000);
+    declare_loss(&w);
+    follow_loss(&mut wallet).await;
+    moved_some(&mut wallet, Collection::PayerHistory).await;
+    // In March, January ended more than 30 days ago.
+    w.clock.set_ms(january().ends_at + MOVED_AFTER_MS);
+    wallet.receive(None).await.unwrap();
+    let shown = doubt(&mut wallet, &request, january(), PayOptions::default()).await;
+    assert!(
+        shown.before_loss.is_some() && shown.may_be_moved,
+        "{shown:?}"
+    );
+    assert!(!shown.unverified_history, "{shown:?}");
+    let automatic = by_policy(&mut wallet, &request, march()).await;
+    assert!(doubt_of(&automatic).before_loss.is_some(), "{automatic:?}");
+    let over = PayOptions::default().with_may_be_paid_confirmed(shown);
+    let paid = by_user(&mut wallet, &request, january(), over).await;
+    assert!(matches!(paid, Ok(PayOutcome::Paid { .. })), "{paid:?}");
+    let automatic = by_policy(&mut wallet, &request, march()).await;
+    assert!(
+        matches!(automatic, Ok(PayOutcome::Paid { .. })),
+        "{automatic:?}"
+    );
+    assert_eq!(executions(&w), 2);
+}
+
+#[tokio::test]
+async fn test_billing_periods_after_a_loss_take_details_of_an_old_one_once_the_folder_was_read() {
+    // January ended 30 days ago and its payee's record isn't here. It may have been moved, and
+    // the history record that says so be lost with the service, whatever the loss's date, until
+    // the shop has found no history file in the folder (Paykit spec 6.1, "Histories").
+    let end = january().ends_at;
+    for lost_at in [end + 60_000, START_MS + DAY_MS] {
+        let w = World::new();
+        let mut shop = w.join(&w.alice, "shop", selling()).await;
+        let pay = AppScopes::new().pay().build().unwrap();
+        let mut wallet = w.join(&w.bob, "wallet", pay).await;
+        wallet.app_mut().invite(&w.alice_id()).await.unwrap();
+        shop.app_mut().invite(&w.bob_id()).await.unwrap();
+        let request = request_from(&mut shop, w.bob_id(), monthly()).await;
+        wallet.receive(None).await.unwrap();
+        wallet.accept_subscription(&request).await.unwrap();
+        shop.receive(None).await.unwrap();
+        let sale = shop.payee_activity().await.unwrap()[0].record;
+        w.clock.set_ms(lost_at);
+        declare_loss(&w);
+        follow_loss(&mut shop).await;
+        w.clock.set_ms(end + MOVED_AFTER_MS);
+        shop.receive(None).await.unwrap();
+        let until = end + MOVED_AFTER_MS + DAY_MS;
+        let sent = details(january(), "lnbc1january", until);
+        let error = shop
+            .send_period_details(&sale, sent.clone())
+            .await
+            .unwrap_err();
+        let held = matches!(error.refusal(), Some(Refusal::HeldForUser(_)));
+        assert!(held, "{lost_at}: {error:?}");
+        idle(&w, &mut shop).await;
+        shop.send_period_details(&sale, sent).await.unwrap();
+    }
 }
 
 /// Record `generation` as the newest provider loss the app knows of.

@@ -868,7 +868,7 @@ pub(crate) async fn period_proof(
     period_proof_for_attempt(w, payee_app, period, AttemptId::from_bytes([9; 16])).await
 }
 
-async fn period_proof_for_attempt(
+pub(crate) async fn period_proof_for_attempt(
     w: &World,
     payee_app: [u8; 16],
     period: PeriodRef,

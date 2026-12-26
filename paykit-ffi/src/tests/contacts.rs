@@ -2,6 +2,7 @@
 //! (Dispatch spec 7; Paykit spec 8.1).
 
 use super::{
+    lookups::as_time_passes,
     method::Account,
     refusal::categorized,
     storage::DeviceStore,
@@ -161,6 +162,44 @@ async fn contacts_require_manage_scope(world: &World) -> TestResult {
     }
     pay_only.shutdown().await?;
     Ok(())
+}
+
+/// Adding a contact has the wallet look the contact up, to ask it for what was refused before
+/// (Paykit spec 9). One that can't be found is added all the same, and looked up once.
+async fn adding_a_contact_asks_it_once(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let scopes = WalletScopes {
+        pay: true,
+        manage_contacts: true,
+        ..Default::default()
+    };
+    let (_host, wallet, _app_id, _signer) =
+        Box::pin(enrolled_wallet(world, root.path(), account, scopes, None)).await?;
+    // Before the wallet knows its deny list it asks nobody.
+    let early = world.identity("early-peer")?.public();
+    wallet.keep_peer(early.into()).await?;
+    assert!(wallet.admits(early.into()).await?);
+    wallet.receive().await?;
+    let peer = world.identity("away-peer")?.public();
+    wallet.keep_peer(peer.into()).await?;
+    assert!(wallet.admits(peer.into()).await?);
+    // No flush waits for it.
+    for mut task in wallet.senders.under_way() {
+        while task.changed().await.is_ok() {}
+    }
+    for _ in 0..2 {
+        wallet.flush().await?;
+        assert_eq!(world.files().identity_reads(&peer), 1);
+        assert_eq!(world.files().identity_reads(&early), 0);
+    }
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_contacts_adding_one_asks_it_once() {
+    run(Backend::Scripted, adding_a_contact_asks_it_once);
 }
 
 async fn contacts_restore_runs_first_read_before_write(world: &World) -> TestResult {
@@ -442,7 +481,8 @@ async fn provider_loss_lists_step_includes_owed_denies(world: &World) -> TestRes
     fault.fail_on_body("/recovery/upload", "\"deny\"");
     let wallet = fault_host.load(app_id).await?;
     for _ in 0..8 {
-        let _ = Box::pin(wallet.receive_and_look_up()).await;
+        // After the upload that fails it asks for an answer first, with a wait for the feed.
+        let _ = as_time_passes(world, Box::pin(wallet.receive_and_look_up())).await;
     }
 
     // Confirm we are parked in `RecoveryStep::Lists` with `blocked` still owed and absent

@@ -271,8 +271,8 @@ impl WalletError {
 
 /// The Dispatch client's chain proof failing: handled as a rollback alarm.
 const CHAIN: (Category, &str) = (Category::Recovery, "chain");
-/// A write kept unsent behind earlier kept batches: the client returns it only with the
-/// call's own batch kept, so it may still apply.
+/// A write kept unsent behind earlier kept batches: the call's own batch is kept, so it may
+/// still apply. Inside `AppError::Ahead` nothing of the call is, and it comes as `NotSent`.
 const KEPT_BATCHES_AHEAD: (Category, &str) = (Category::OutcomeUnknown, "kept_batches_ahead");
 /// A Dispatch client failure these bindings don't know.
 const CLIENT_UNCLASSIFIED: (Category, &str) = (Category::OutcomeUnknown, "client_unclassified");
@@ -742,6 +742,9 @@ fn dispatch_client_category(e: &pubky_dispatch_client::error::ClientError) -> (C
 /// "Response signature"). The request went out and may have taken effect.
 const SENT_UNVERIFIED: (Category, &str) = (Category::OutcomeUnknown, "bad_service_signature");
 
+/// No answer came to a request that may have gone out.
+pub(crate) const NO_ANSWER: (Category, &str) = (Category::OutcomeUnknown, "transport_no_answer");
+
 /// The action and stable code of a failure of the host's transport: one that sent nothing
 /// keeps its cause's code, and one once the request may have gone out is `OutcomeUnknown`.
 fn transport_category(
@@ -762,7 +765,7 @@ fn transport_category(
         T::InvalidRequest(_) => (NotSent, "transport_invalid_request"),
         // The call took longer than its timeout, or failed otherwise, once the request may
         // have gone out.
-        T::Timeout | T::Other(_) => (OutcomeUnknown, "transport_no_answer"),
+        T::Timeout | T::Other(_) => NO_ANSWER,
         // The request went out and its answer was larger than the transport takes.
         T::TooLarge(_) => (OutcomeUnknown, "transport_answer_too_large"),
         T::UnreadableSignedHeader { .. } => SENT_UNVERIFIED,
@@ -997,9 +1000,9 @@ impl From<PaykitError> for WalletError {
             PaykitError::Conflict(_) => failure(NotSent, "conflict"),
             PaykitError::Homeserver(_) => failure(RetryLater, "homeserver"),
             // The Dispatch refused a new settlement bucket for lack of a record slot, and its
-            // warning couldn't be saved or checked. The marked receipt and its delivery are
-            // still kept, and the kept batch may still apply: the user is shown the bucket's
-            // warning, which grants no consent to issue another receipt.
+            // warning couldn't be saved or checked. Nothing was credited and no batch is kept:
+            // the user is shown the bucket's warning, which grants no consent to issue a
+            // receipt without a mark.
             PaykitError::SettlementNoticeUnavailable {
                 bucket,
                 submission,

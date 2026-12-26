@@ -57,8 +57,11 @@ internal suspend fun checkAppApproval(fixture: CheckoutFixture) {
                 val restored = host.restoreOwnSigner(identity, signerId)
                 check(restored.signerId.contentEquals(signerId))
                 check(restored.cutOff.isEmpty() && !restored.recordsReplaced)
-                // The Dispatch serves the account, so there is nothing to start again.
+                // The Dispatch serves the account, so there is nothing to start again. The survey
+                // of a start reads only, and no app would have to connect again.
                 check(wallet.accountLoss() == null)
+                val start = host.surveyAccountStart(identity, signerId, owned.dispatchOrigin())
+                check(start.loss.generation == 1uL && start.cutOff.isEmpty())
                 val elsewhere = "http://not-https.example"
                 val lost = AccountLoss(elsewhere, 1uL, AccountLossReason.DATA_LOST)
                 for ((saved, loss) in listOf(signerId to lost, null to null)) {

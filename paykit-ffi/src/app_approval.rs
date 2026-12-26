@@ -400,21 +400,29 @@ pub(crate) fn refuse_on_alarm(signer: &Signer) -> Result<(), WalletError> {
     }
 }
 
-/// Refuse the wallet's own app, installed by `WalletHost::complete_enrollment`: its client
-/// records are kept under its App ID. Revoking it would cut the wallet off for good. Before
-/// that an enrollment is kept under the host's reference only, which its App ID doesn't lead to.
+/// Refuse the wallet's own app: revoking it would cut the wallet off for good.
 pub(crate) async fn refuse_own_app(
     store: &Arc<SignerStore>,
     app_id: &[u8; 16],
 ) -> Result<(), WalletError> {
+    if is_own_app(store, app_id).await? {
+        Err(WalletError::ApprovalRefused)
+    } else {
+        Ok(())
+    }
+}
+
+/// Whether `app_id` is the wallet's own app, installed by `WalletHost::complete_enrollment`: its
+/// client records are kept under its App ID. Before that an enrollment is kept under the host's
+/// reference only, which its App ID doesn't lead to.
+pub(crate) async fn is_own_app(
+    store: &Arc<SignerStore>,
+    app_id: &[u8; 16],
+) -> Result<bool, WalletError> {
     let records = StoreHandle::new(store.clone())
         .scan(&client_namespace(app_id), &[], None, 1)
         .await?;
-    if records.is_empty() {
-        Ok(())
-    } else {
-        Err(WalletError::ApprovalRefused)
-    }
+    Ok(!records.is_empty())
 }
 
 /// Where the signer's records show the app; `None` for an App ID the identity doesn't have.

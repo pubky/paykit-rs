@@ -5,7 +5,7 @@ use crate::{
     Amount, NativeWallet, PaymentOutcome, PaymentRefusal, Receipt, RequestConversion, RequestId,
     WalletError,
 };
-use paykit_sdk::{PayOptions, PaymentMode, Refusal, UserConfirmed};
+use paykit_sdk::{HistoryWork, PayOptions, PaymentMode, Refusal, UserConfirmed};
 use std::sync::Arc;
 
 /// The one-time requests the payer holds, and how many payer records the wallet leaves out,
@@ -71,7 +71,8 @@ pub struct OneTimeRequest {
     /// A formerly blocked request can be paid only after an explicit user action. So can one
     /// that may be an old request sent again after a restore or a `missed` item (Paykit spec
     /// 7.2): it isn't `held`, and needs no confirmation of a possible cancellation. So can one
-    /// whose rejection or cancellation by the user isn't recorded yet (Paykit spec 8.1).
+    /// that came only 30 days after its date or later (Paykit spec 6.1), and one whose rejection
+    /// or cancellation by the user isn't recorded yet (Paykit spec 8.1).
     pub manual_only: bool,
     /// Its request record is paused after a view showed it divergent, or its latest view shows it
     /// divergent (Paykit spec 6): shown whatever the status (`Paykit::divergent_records`).
@@ -542,6 +543,11 @@ impl NativeWallet {
     /// `rejected`, `cancelled` or `already_paid` once the request is so, with
     /// `payment_in_progress` while a payment of it is being made, and with
     /// `may_be_paid_reconcile` while one's outcome is unknown.
+    ///
+    /// When a limit of the Dispatch is full (`serviceCode` `quota_exceeded`), the rejection is
+    /// kept, the request shows `manualOnly`, and `receive` or `resumePayments` records and sends
+    /// it once there is room, unless a payment of the request was attempted since or the
+    /// identity lost its provider.
     pub async fn reject_request(
         &self,
         id: RequestId,
@@ -566,7 +572,8 @@ impl NativeWallet {
     /// or its outcome is unknown, and no payment of a period starts after it (Paykit spec 8.2,
     /// "Ending"). Show each period whose `may_be_paid` is set as one that may still be paid,
     /// as a status, and ask the user nothing: a payment already handed to the method goes on
-    /// to its outcome, and its proof counts. When the call fails with a kept batch, don't
+    /// to its outcome, and its proof counts. When the call fails with a kept batch, or for a
+    /// full limit of the Dispatch (`serviceCode` `quota_exceeded`), don't
     /// call it again: the subscription shows `Cancelled`, this app starts no payment of it,
     /// and `receive` or `resume_payments` finishes the cancellation. The same holds when the
     /// app ends during the call, or the store can't tell whether it kept the cancellation,
@@ -644,7 +651,7 @@ impl NativeWallet {
         let options = options.for_preview()?;
         let request = id.try_into()?;
         let rail = self.rail();
-        self.with_payee(move |app| {
+        self.once_looked_up(HistoryWork::before(request, None), move |app| {
             Box::pin(async move {
                 // Refused as the payment would be, on Paykit's thread like every callback.
                 if !rail.has_lookup() {
@@ -665,7 +672,7 @@ impl NativeWallet {
         let request = id.try_into()?;
         let options = options.try_into()?;
         let rail = self.rail();
-        self.pay_with_wallet(move |app| {
+        self.pay_by_hand(HistoryWork::before(request, None), move |app| {
             Box::pin(async move {
                 // Before anything is journaled, on Paykit's thread like every callback.
                 if !rail.has_lookup() {

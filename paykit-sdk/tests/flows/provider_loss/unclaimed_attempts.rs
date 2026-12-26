@@ -26,7 +26,9 @@ use super::{
     restored_handoff_without_a_claim, stage_of, status,
 };
 use crate::allowance_executor::ForgetfulStore;
-use crate::common::{draft, over_hold, request_from, ReadHook, World, HOUR_MS};
+use crate::common::{
+    draft, finish_listing, over_hold, request_from, store, FinishRestore, ReadHook, World, HOUR_MS,
+};
 use crate::held_request::meanwhile;
 use crate::journal_rows::row;
 use crate::offline_public::uncertain_with_no_claim;
@@ -34,6 +36,7 @@ use crate::period_payments::{
     by_policy, by_user, early, february, january, monthly, payer_record, period_natural,
     subscribed_to, write_payer_record,
 };
+use crate::restore::restored_over;
 
 /// Alice's wallet hands off its payment of a request, which the method leaves pending, and
 /// keeps no evidence of the claim. Her phone read that claim. The provider is lost, and the
@@ -217,6 +220,65 @@ async fn test_unclaimed_attempt_the_user_closes_as_not_paid_after_the_window() {
     assert_eq!(executions(&w), 2);
 }
 
+/// The user closes the attempt, and a backup that still shows it open is then restored over the
+/// wallet. The attempt stays closed as the user said, with no doubt of its own beside the
+/// loss's: one closed as paid is never paid again, and one closed as not paid leaves the
+/// request to be paid (Paykit spec 7.2, "What a restore loses").
+#[tokio::test]
+async fn test_unclaimed_attempt_the_user_closed_stays_closed_at_a_restore_in_place() {
+    for resolution in [Resolution::Done, Resolution::Failed] {
+        let w = World::new();
+        method_cannot_tell(&w);
+        let kept = Arc::new(ForgetfulStore::default());
+        let storage = Arc::clone(&kept) as Arc<dyn StateStore>;
+        let wallet = w.wallet_on("wallet", Arc::clone(&storage)).await;
+        let (mut wallet, _phone, asked, attempt) =
+            hands_off_and_loses(&w, (wallet, &kept), true).await;
+        refused_until_the_window_is_over(&w, &mut wallet, &asked, attempt).await;
+        let backup = wallet.backup().await.unwrap();
+        let resolved = resolve(&mut wallet, &asked.obligation, attempt, resolution).await;
+        resolved.unwrap();
+        drop(wallet);
+
+        let mut wallet = restored_over(&w, &backup, storage).await.unwrap();
+        assert_eq!(stage_of(&wallet, &attempt).await, Stage::Finished);
+        finish_listing(&mut wallet).await;
+        wallet.reconcile().await.unwrap();
+        wallet.finish_restore().await.unwrap();
+        assert!(!told_uncertain(&mut wallet, attempt).await);
+        assert_eq!(stage_of(&wallet, &attempt).await, Stage::Finished);
+
+        if resolution == Resolution::Done {
+            let loss = kept_loss(&wallet).await;
+            wallet
+                .confirm_not_paid_before_loss(&asked.obligation, &loss, UserConfirmed::new())
+                .await
+                .unwrap();
+        }
+        let options = over_hold(&wallet, &asked.request).await;
+        let refused = wallet
+            .pay_request(&asked.request, options.clone())
+            .await
+            .outcome;
+        if resolution == Resolution::Done {
+            assert_eq!(
+                refused.as_ref().err().and_then(PaykitError::refusal),
+                Some(&Refusal::AlreadyPaid),
+                "{refused:?}"
+            );
+            assert_eq!(executions(&w), 1);
+            continue;
+        }
+        let doubt = doubt_of(&refused);
+        assert!(doubt.before_loss.is_some(), "{doubt:?}");
+        assert!(doubt.restored.is_empty(), "{doubt:?}");
+        let options = options.with_may_be_paid_confirmed(doubt);
+        let paid = wallet.pay_request(&asked.request, options).await.outcome;
+        assert!(matches!(paid, Ok(PayOutcome::Paid { .. })), "{paid:?}");
+        assert_eq!(executions(&w), 2);
+    }
+}
+
 /// Within the window the phone brings the claim: the attempt is resolved on it at once.
 #[tokio::test]
 async fn test_unclaimed_attempt_is_closed_on_the_claim_another_app_brings() {
@@ -251,14 +313,14 @@ enum Other {
 }
 
 /// What the user confirms to pay `request` over the doubt the loss leaves.
-async fn over_the_doubt(app: &mut Paykit, request: &RequestRef) -> PayOptions {
+pub(super) async fn over_the_doubt(app: &mut Paykit, request: &RequestRef) -> PayOptions {
     let options = over_hold(app, request).await;
     let refused = app.pay_request(request, options.clone()).await.outcome;
     options.with_may_be_paid_confirmed(doubt_of(&refused))
 }
 
 /// `app` starts to pay `request` over the doubt the loss leaves, and waits before the handoff.
-async fn waits_before_its_handoff(app: &mut Paykit, request: &RequestRef) -> AttemptId {
+pub(super) async fn waits_before_its_handoff(app: &mut Paykit, request: &RequestRef) -> AttemptId {
     let options = over_the_doubt(app, request).await;
     let staged = app
         .pay_request_staged(request, options, |_| async { CommitOutcome::Pending })
@@ -616,11 +678,22 @@ async fn holds_the_receipt_alone(w: &World, app: &mut Paykit, natural: &[u8]) {
 /// The provider is lost, and the method can't tell what became of any payment. The laptop, on
 /// `kept`, brings its records to the new service and no claim of `obligation`. Alice's wallet
 /// is restored there from `backup`.
-async fn restored_with_no_claim(
+pub(super) async fn restored_with_no_claim(
+    w: &World,
+    laptop: (&mut Paykit, &ForgetfulStore),
+    obligation: &[u8; 32],
+    backup: &PaykitBackup,
+) -> Paykit {
+    restored_with_no_claim_on(w, laptop, obligation, backup, store()).await
+}
+
+/// [`restored_with_no_claim`], where the wallet is restored into `storage`.
+async fn restored_with_no_claim_on(
     w: &World,
     (laptop, kept): (&mut Paykit, &ForgetfulStore),
     obligation: &[u8; 32],
     backup: &PaykitBackup,
+    storage: Arc<dyn StateStore>,
 ) -> Paykit {
     let claim = laptop.app().claim_evidence(obligation).await.unwrap();
     if claim.is_some() {
@@ -630,7 +703,7 @@ async fn restored_with_no_claim(
     w.clock.advance_ms(60_000);
     declare_loss(w);
     follow_loss(laptop).await;
-    let mut wallet = restored(w, backup).await;
+    let mut wallet = restored_over(w, backup, storage).await.unwrap();
     follow_loss(&mut wallet).await;
     wallet.receive(None).await.unwrap();
     assert!(no_claim(&mut wallet, obligation).await);
@@ -736,6 +809,58 @@ async fn test_unclaimed_attempt_finished_by_a_receipt_alone_is_not_paid_again() 
     );
     assert_eq!(executions(&w), 1);
     assert_eq!(status(&wallet, &request).await, RequestStatus::Paid);
+}
+
+/// The same once a backup from just before the receipt finished the attempt, which shows it
+/// open, is restored over the wallet: the installation's entry, all that says the request is
+/// paid, is kept.
+#[tokio::test]
+async fn test_unclaimed_attempt_finished_by_a_receipt_stays_paid_at_a_restore_in_place() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let kept = Arc::new(ForgetfulStore::default());
+    let evidence = Arc::clone(&kept) as Arc<dyn StateStore>;
+    let mut laptop = w.wallet_on("laptop", evidence).await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let attempt = hands_off(&w, &mut wallet, &request).await;
+    let backup = wallet.backup().await.unwrap();
+    w.rail.settle(&attempt, true);
+    wallet.resume_payments().await.unwrap();
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    shop.receive(None).await.unwrap();
+    laptop.receive(None).await.unwrap();
+    receipted(&w, &mut shop, &mut laptop, &request).await;
+    holds_the_receipt_alone(&w, &mut laptop, &request_natural(&request)).await;
+    drop(wallet);
+    let storage = store();
+    let laptop = (&mut laptop, &*kept);
+    let mut wallet =
+        restored_with_no_claim_on(&w, laptop, &obligation, &backup, Arc::clone(&storage)).await;
+    let open = wallet.backup().await.unwrap();
+    assert!(!told_uncertain(&mut wallet, attempt).await);
+    assert_eq!(stage_of(&wallet, &attempt).await, Stage::Finished);
+    drop(wallet);
+
+    let mut wallet = restored_over(&w, &open, storage).await.unwrap();
+    assert_eq!(stage_of(&wallet, &attempt).await, Stage::Finished);
+    finish_listing(&mut wallet).await;
+    wallet.reconcile().await.unwrap();
+    wallet.finish_restore().await.unwrap();
+    let loss = kept_loss(&wallet).await;
+    wallet
+        .confirm_not_paid_before_loss(&obligation, &loss, UserConfirmed::new())
+        .await
+        .unwrap();
+    let options = over_hold(&wallet, &request).await;
+    let again = wallet.pay_request(&request, options).await.outcome;
+    assert_eq!(
+        again.as_ref().err().and_then(PaykitError::refusal),
+        Some(&Refusal::AlreadyPaid),
+        "{again:?}"
+    );
+    assert_eq!(executions(&w), 1);
 }
 
 /// The same for a Billing Period paid early, which starts after the loss's window: once the
