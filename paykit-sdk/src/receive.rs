@@ -2891,7 +2891,11 @@ pub(crate) fn period_receipt(
         return PeriodReceipt::Missing;
     };
     if receipt.message().refs.first() != Some(&proof.hash()) {
-        return PeriodReceipt::AnotherProof;
+        return if names_another_proof_of_attempt(period, receipt) {
+            PeriodReceipt::Different
+        } else {
+            PeriodReceipt::AnotherProof
+        };
     }
     let (Body::PaymentProof(paid), Body::PaymentReceipt(confirmed)) =
         (proof.body(), receipt.body())
@@ -2908,6 +2912,17 @@ pub(crate) fn period_receipt(
         return PeriodReceipt::Different;
     }
     PeriodReceipt::Matched
+}
+
+/// Whether `receipt` names the attempt of the proof the payer's `record` holds, but the hash of
+/// another proof: one an own app sent in place of a removed app's. The record shows that payment
+/// already, so nothing is written for the receipt (Paykit spec 7.3, "A removed app's proof").
+fn names_another_proof_of_attempt(record: &ActivityRecord, receipt: &StoredMessage) -> bool {
+    let (Some(proof), Body::PaymentReceipt(confirmed)) = (&record.proof, receipt.body()) else {
+        return false;
+    };
+    receipt.message().refs.first() != Some(&proof.hash())
+        && matches!(proof.body(), Body::PaymentProof(paid) if paid.attempt_id == confirmed.attempt_id)
 }
 
 /// What a receipt finds in the payer's record it names ([`receipt_on_record`]).
@@ -2948,6 +2963,9 @@ pub(crate) fn receipt_on_record(
         {
             return None;
         }
+    }
+    if names_another_proof_of_attempt(record, stored) {
+        return None;
     }
     let named = record
         .proof

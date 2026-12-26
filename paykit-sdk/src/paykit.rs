@@ -2001,8 +2001,8 @@ impl Paykit {
     /// The duty events kept and not acknowledged yet, as [`App::unacknowledged_events`] lists
     /// and hands them over, without those a receive leaves out of its report: the ends of
     /// deliveries the cancellation of their request gave up (Paykit spec 8.1, "Cancelled
-    /// before delivery"), and those of re-send requests (Paykit spec 9, "Deliveries of unknown
-    /// outcome").
+    /// before delivery"), those of re-send requests (Paykit spec 9, "Deliveries of unknown
+    /// outcome") and those of proofs sent in place of a removed app's (Paykit spec 7.3).
     ///
     /// # Errors
     ///
@@ -2610,6 +2610,11 @@ impl Paykit {
         on_heap(|| self.update_listing(&mut listing)).await?;
         if self.held_decisions_open(&report, &listing) {
             decided = on_heap(|| self.decide_held_messages(&report)).await?;
+            // By then a proof a restore held is sent or withdrawn. One that can't be signed or
+            // queued now waits for the next receive.
+            if let Err(error) = on_heap(|| self.send_removed_apps_proofs()).await {
+                crate::pay::unless_stop(error)?;
+            }
         }
         // Open records resolve re-send requests and locally held answers. After a restore,
         // signed records also identify outgoing messages whose outcome the host must check.

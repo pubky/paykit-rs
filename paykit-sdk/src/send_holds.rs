@@ -454,8 +454,10 @@ impl Drop for DeliveryOperation {
 /// the client's own deadline instead, as the hold doesn't govern it: a payment's proof, a
 /// receipt, a payee's cancellation and the acceptance of a handed off payment, each as its
 /// original delivery only, the user's `allowance_end`, a list's withdrawal and an own app's
-/// `executor_notice`. A copy of one reconstructed from signed plaintext is governed. A re-send keeps
-/// the client's replay deadline from its first acceptance (Dispatch spec 11).
+/// `executor_notice`. A copy of one reconstructed from signed plaintext is governed, a proof
+/// signed in place of a removed app's among them, which has that one's 30 days (Paykit spec
+/// 7.3). A re-send keeps the client's replay deadline from its first acceptance (Dispatch spec
+/// 11).
 ///
 /// Not every window has this rule: the client judges one it queues again from signed
 /// plaintext (`App::queue_stored`), which ends a held answer released from its record
@@ -505,10 +507,15 @@ pub(crate) fn held_past_window(delivery: &DeliveryView<'_>, observed: Option<u64
         return Ok(true);
     };
     let kept = state::delivery_get::<u64>(delivery, key::SERVICE_TIME)?.unwrap_or(0);
-    Ok(past_replay_window(
-        message.created_at_ms,
-        observed.max(kept),
-    ))
+    // A proof signed in place of a removed app's has that one's window (Paykit spec 7.3).
+    let mut signed_ms = message.created_at_ms;
+    if message.kind == Kind::PaymentProof.as_str() {
+        let at = key::queued_stop(&message.msg_id);
+        if let Some(entry) = state::delivery_get::<QueuedStop>(delivery, &at)? {
+            signed_ms = signed_ms.min(entry.created_at_ms);
+        }
+    }
+    Ok(past_replay_window(signed_ms, observed.max(kept)))
 }
 
 /// Whether a message signed at `created_at_ms` is past its 30 days, less the clock
@@ -521,13 +528,13 @@ pub(crate) fn past_replay_window(created_at_ms: u64, now_ms: u64) -> bool {
             .saturating_add(SENT_RETENTION_MS)
 }
 
-/// A held message this app queued, kept at `qs/<msg_id>` in the commit that queues it,
-/// for as long as its outbox copy is owed: a rejection or payer's cancellation, a payment
-/// request, period details, a list request, a subscription acceptance or a
-/// `resend_request`. It holds what
-/// the receive step needs to end that copy past its 30 days and tell the host, which the
-/// outbox doesn't show (Paykit spec 8.1, "Messages already queued"): its counterparty, its
-/// request, its signed hash and time, and the activity record that holds it, if any.
+/// A held message this app queued, kept at `qs/<msg_id>` in the commit that queues it, for as
+/// long as its outbox copy is owed: a rejection or payer's cancellation, a payment request,
+/// period details, a list request, a subscription acceptance, a `resend_request` or a payment
+/// proof in place of a removed app's. It holds what the receive step needs to end that copy
+/// past its 30 days and tell the host, which the outbox doesn't show (Paykit spec 8.1,
+/// "Messages already queued"): its counterparty, its request, its signed hash and time, and
+/// the activity record that holds it, if any.
 /// `given_up` is set before the client ends the copy, with whether the host is told; for a
 /// `resend_request` only a backup carries, by its restore ([`QueuedStop::at_restore`]). The
 /// entry stays, a backup and restore included, until neither the outbox nor an
@@ -590,6 +597,9 @@ pub(crate) enum HeldKind {
     /// A `resend_request`, which no activity record holds and whose end the host is never
     /// told of (Paykit spec 9, "Deliveries of unknown outcome").
     ResendRequest,
+    /// A payment proof signed in place of a removed app's, which no activity record holds: its
+    /// entry's `created_at_ms` is that proof's (Paykit spec 7.3).
+    ProofAnew,
 }
 
 /// The activity record a held message was recorded in, as kept: its side, natural key and
@@ -762,6 +772,23 @@ impl QueuedStop {
         let stop = Self::signed(signed, HeldKind::ResendRequest, None, None)?;
         tx.put(&key::queued_stop(&stop.msg_id), &stop)?;
         Ok(())
+    }
+
+    /// The entry of `stored`, a payment proof signed in place of a removed app's, which was
+    /// signed at `first_ms` (Paykit spec 7.3).
+    pub(crate) fn proof_anew(stored: &paykit_lib::records::StoredMessage, first_ms: u64) -> Self {
+        let message = stored.message();
+        Self {
+            msg_id: message.msg_id.clone(),
+            held: HeldKind::ProofAnew,
+            to: message.to,
+            request_hash: None,
+            record: None,
+            hash: stored.hash(),
+            created_at_ms: first_ms,
+            given_up: None,
+            told: false,
+        }
     }
 
     /// Put in `tx` the entry of `signed`, the `resend_request` to a newly added contact, in the
@@ -1106,9 +1133,12 @@ impl Paykit {
                 }
                 // One given up keeps its entry while a report of its end isn't
                 // acknowledged, which is taken, or taken again after a restore, as it was
-                // decided; a `resend_request` whoever ended it, since the entry is what says
-                // that the host isn't told.
-                if stop.given_up.is_some() || cancelled || stop.held == HeldKind::ResendRequest {
+                // decided; a `resend_request` or a proof in place of a removed app's whoever
+                // ended it, since the entry is what says that the host isn't told.
+                if stop.given_up.is_some()
+                    || cancelled
+                    || matches!(stop.held, HeldKind::ResendRequest | HeldKind::ProofAnew)
+                {
                     if reported.is_none() {
                         reported = Some(self.reported_ends().await?);
                     }
@@ -1313,8 +1343,9 @@ impl Paykit {
 
     /// Whether `event` is the end of a delivery the host is never told of: one given up with
     /// its request, unless the host was told of it before the cancellation (Paykit spec 8.1,
-    /// "Cancelled before delivery"), and a `resend_request`, which changes no request, record
-    /// or claim whether it arrived or not (Paykit spec 9, "Deliveries of unknown outcome").
+    /// "Cancelled before delivery"), a `resend_request`, which changes no request, record or
+    /// claim whether it arrived or not (Paykit spec 9, "Deliveries of unknown outcome"), and a
+    /// proof in place of a removed app's, whose payment the record shows (Paykit spec 7.3).
     pub(crate) async fn ended_untold(&self, event: &AppEvent) -> Result<bool> {
         let Some((msg_id, _)) = first_delivery_end(event) else {
             return Ok(false);
@@ -1323,7 +1354,9 @@ impl Paykit {
             .local_get::<QueuedStop>(&key::queued_stop(msg_id))
             .await?
         {
-            Some(stop) if stop.held == HeldKind::ResendRequest => Ok(true),
+            Some(stop) if matches!(stop.held, HeldKind::ResendRequest | HeldKind::ProofAnew) => {
+                Ok(true)
+            }
             Some(stop) if !stop.told => self.given_up_with_request(&stop).await,
             _ => Ok(false),
         }
