@@ -14,6 +14,7 @@ use super::periods::{moves, proof_of, record};
 use super::{by_hand, day_0, idle, payments, read, works, Folder, NoFolder, Sent, MONTH_MS};
 use crate::common::World;
 use crate::credit_once::selling;
+use crate::over_a_delete::keys_from;
 use crate::period_payments::{details, february, january, monthly, subscribed_to};
 
 /// `wallet` reads the files before its user acts on `request`, and the Dispatch is away when it
@@ -76,6 +77,34 @@ async fn test_history_unwritten_cancellation_refuses_the_payment() {
 #[tokio::test]
 async fn test_history_unwritten_rejection_refuses_the_payment() {
     unwritten_stop_refuses_the_payment(false, "response", Refusal::Rejected).await;
+}
+
+/// A request was paid and moved, and comes again. The wallet has read the proof in the file, and
+/// can't write it into the record before it has the key of a new data epoch. That stops nothing
+/// else it does while idle, and the record takes the proof once the key comes.
+#[tokio::test]
+async fn test_history_unwritten_proof_stops_no_idle_work() {
+    let (w, _shop, mut wallet) = day_0().await;
+    let sent = Sent::new(&w, "paid", None);
+    sent.comes_to(&w, &mut wallet).await;
+    by_hand(&w, &mut wallet, &sent.request).await.unwrap();
+    let mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
+    w.clock.advance_ms(MONTH_MS);
+    let moved = sent.payer_record(&mover);
+    mover.run(&[moved]);
+    let mut later = w.wallet("later").await;
+    sent.comes_to(&w, &mut later).await;
+    looks_up_without_writing(&w, &mut later, &sent.request).await;
+    let epoch = later.app().data_epoch() + 1;
+    w.alice.next_doc(|body| body.data_epoch = epoch).unwrap();
+    later.app_mut().refresh_identity().await.unwrap();
+    works(&*w.homeserver, &mut later, HistoryWork::idle()).await;
+    assert!(!mover.has_proof(&moved.0));
+    keys_from(&w.alice, &later, epoch);
+    idle(&w, &mut later).await;
+    let held = later.app().shared_record(&moved.0).await.unwrap();
+    let held = json(held.unwrap().content.value().unwrap());
+    assert!(!held["proof"].is_null());
 }
 
 /// February was paid and moved, so the shop's side has a history. January never had a record, and

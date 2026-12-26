@@ -7,8 +7,10 @@ use paykit_lib::derive::natural_key;
 use paykit_lib::periods::PeriodRef;
 use paykit_lib::records::{ActivityRecord, ActivitySide};
 use paykit_lib::AttemptId;
-use paykit_sdk::{HistoryWork, PayOptions, PayOutcome, Paykit, Refusal, RequestRef};
-use pubky_dispatch_client::app::HistoryHomeserver;
+use paykit_sdk::{
+    HistoryWork, PayOptions, PayOutcome, Paykit, ReceiptDetails, Refusal, RequestRef,
+};
+use pubky_dispatch_client::app::{HistoryHomeserver, UserConfirmed};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_core::message::MessagePlaintext;
 use pubky_dispatch_core::records::DAY_MS;
@@ -506,6 +508,41 @@ async fn shown(app: &Paykit, record: &[u8; 32]) -> Option<(bool, bool)> {
     let mut periods = sales.iter().flat_map(|sale| &sale.periods);
     let period = periods.find(|one| one.record == *record)?;
     Some((period.paid, period.credited))
+}
+
+/// January was paid twice and credited, and moved without a note. The second proof comes to the
+/// tablet, which read the delete of a record it never had, while the Homeserver is away. Before its
+/// user credits that by hand, the file is read, and nothing is credited (Paykit spec 6.1, "Here
+/// counts").
+#[tokio::test]
+async fn test_history_kept_proof_of_a_period_is_looked_up_before_a_credit_by_hand() {
+    let (w, mut shop, mut wallet) = day_0().await;
+    let (request, sale) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
+    let mover = Mover::join(&w, &w.bob, "mover", Side::Payee(None), &shop);
+    let mut tablet = w.join(&w.bob, "tablet", selling()).await;
+    read(&mut tablet).await;
+    let first = proof_of(&w, &mut shop, &request, &sale, january()).await;
+    let second = second_proof(&w, &shop, &request).await;
+    w.deliver(&w.alice, "wallet", &w.bob, &[shop.app_id()], &first);
+    read(&mut shop).await;
+    let paid = record(&mover, &request, january());
+    credits(&mut shop, &paid.0).await;
+    w.clock.set_ms(february().ends_at + MOVES_AFTER_MS);
+    mover.run(&[paid]);
+    renew_shop(&w);
+    w.deliver(&w.alice, "wallet", &w.bob, &[tablet.app_id()], &second);
+    read(&mut tablet).await;
+    w.homeserver.set_down(true);
+    idle(&w, &mut tablet).await;
+    assert_eq!(shown(&tablet, &paid.0).await, Some((true, false)));
+    w.homeserver.set_down(false);
+    let work = HistoryWork::before_credit(&paid.0);
+    works(&*w.homeserver, &mut tablet, work).await;
+    let seen = ReceiptDetails::new().with_maybe_credited_confirmed(UserConfirmed::new());
+    let again = tablet.confirm_payment_with(&paid.0, seen).await;
+    assert!(!matches!(again, Ok(Some(_))), "{again:?}");
+    assert_eq!(told(&w, &tablet).await, [paid.0]);
+    assert!(!mover.holds(&paid.0));
 }
 
 /// January was paid twice, and the second proof comes once its record has moved with the first

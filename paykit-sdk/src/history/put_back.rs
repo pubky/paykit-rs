@@ -16,7 +16,8 @@ use pubky_dispatch_client::app::{Moved, OpBatch, SharedRecord};
 
 use super::join::join;
 use super::{
-    is_over_a_delete, occurrence_date, read_deleted, request_decides, subject_date, Absent, UNDATED,
+    history_of, is_over_a_delete, occurrence_date, read_deleted, request_decides, shows_none,
+    subject_date, Absent, UNDATED,
 };
 use crate::activity::{self, ActivityTarget};
 use crate::error::{PaykitError, Result};
@@ -241,7 +242,8 @@ impl Paykit {
     /// Write the payer's record at `into` back to the Dispatch, all that is `known` of it joined
     /// (Paykit spec 6.1, "Joining"), if `receipt` confirms its proof: over the version or the delete
     /// the app holds of it, or at version 0 where the service has forgotten that. Nothing while it
-    /// waits for its user (Paykit spec 6), nor where it is there again by now.
+    /// waits for its user (Paykit spec 6), where a read doesn't show that the Dispatch holds none
+    /// now ([`shows_none`]), nor where it moved again, to a file that wasn't read.
     async fn write_back(
         &mut self,
         receipt: &StoredMessage,
@@ -263,12 +265,16 @@ impl Paykit {
             return Ok(());
         };
         let (key, place) = (self.activity_key(into)?, into.record_target());
-        // An app may know of the record from the files alone, and after a provider loss only a read
-        // shows an upload that conflicts with the delete.
-        if let Err(error) = on_heap(|| self.read_before_write(into)).await {
-            return crate::pay::unless_stop(error);
+        // Only a read shows what came since the app last read its feed: another write, one the app
+        // refuses, an upload that conflicts with the delete, or the delete of a later move.
+        match on_heap(|| self.app.read_record_fresh(&place)).await {
+            Ok(read) if shows_none(&read) => {}
+            Ok(_) => return Ok(()),
+            Err(error) => return crate::pay::unless_stop(error),
         }
-        if !self.not_here(into).await? {
+        // Read after that, the history record names the file of such a move.
+        self.read_history_again(&place, UNDATED, None).await?;
+        if !self.all_in_files(into).await? {
             return Ok(());
         }
         if let Some(held) = self.app.shared_record(&key).await? {
@@ -277,7 +283,13 @@ impl Paykit {
                 return Ok(());
             }
         }
-        let written = match self.app.record_op(&place, Some(&value), Vec::new()).await {
+        // The files hold all that moved only while the history record is the one they were judged by.
+        let Some((history, _)) = history_of(&self.identity(), &place) else {
+            return Ok(());
+        };
+        let history = self.app.record_key(&history)?;
+        let judged_by = vec![self.app.record_condition(&history).await?];
+        let written = match self.app.record_op(&place, Some(&value), judged_by).await {
             Ok(write) => {
                 let batch = OpBatch::for_protocol(crate::protocol::BACKUP_NAME).entry(write);
                 self.submit(batch).await.map(drop)
@@ -391,17 +403,24 @@ impl Paykit {
         Ok(unread.then_some((target, date)))
     }
 
-    /// The payee's record at `record`, to look up before its user credits the payment there, if a
-    /// file may show it credited (Paykit spec 6.1, "Here counts").
+    /// The payee's record at `record`, to look up before its user credits the payment there, that of
+    /// a kept proof included ([`Paykit::credits_by_hand`]), if a file may show it credited (Paykit
+    /// spec 6.1, "Here counts").
     pub(super) async fn before_a_credit(
         &self,
         record: &[u8; 32],
     ) -> Result<Vec<(ActivityTarget, u64)>> {
-        let held = self.app.shared_record(record).await?;
-        Ok(match held {
-            Some(held) => self.to_credit(&held).await?.into_iter().collect(),
-            None => Vec::new(),
-        })
+        let one = match on_heap(|| self.credit_by_hand(record)).await? {
+            Some(by_hand) => {
+                let unread = !self.was_read(&by_hand.target, UNDATED).await?;
+                unread.then_some((by_hand.target, UNDATED))
+            }
+            None => match self.app.shared_record(record).await? {
+                Some(held) => self.to_credit(&held).await?,
+                None => None,
+            },
+        };
+        Ok(one.into_iter().collect())
     }
 
     /// Once the files were read: place the late messages the app can judge now.

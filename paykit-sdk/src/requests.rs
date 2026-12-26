@@ -1675,7 +1675,7 @@ impl Paykit {
     }
 
     /// The proof the user may credit by hand to `record` ([`Paykit::credits_by_hand`]).
-    async fn credit_by_hand(&self, record: &[u8; 32]) -> Result<Option<CreditByHand>> {
+    pub(crate) async fn credit_by_hand(&self, record: &[u8; 32]) -> Result<Option<CreditByHand>> {
         let all = self.credits_by_hand().await?;
         Ok(all.into_iter().find(|one| one.record == *record))
     }

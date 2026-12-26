@@ -22,6 +22,7 @@ use super::{occurrence_date, occurrence_target, request_decides, takes_from_file
 use crate::activity::ActivityTarget;
 use crate::error::{Refusal, Result};
 use crate::heap::on_heap;
+use crate::pay::unless_stop;
 use crate::paykit::Paykit;
 use crate::requests::{cancelled, rejected, request_of, RequestRef};
 use crate::short_list::ShortList;
@@ -214,7 +215,11 @@ impl Paykit {
                 _ => read.into_iter().map(|(target, _)| target).collect(),
             };
             for target in &read {
-                self.join_filed(target).await?;
+                match self.join_filed(target).await {
+                    // While idle, one that fails holds up nothing else, and is tried again too.
+                    Err(error) if matches!(work.about, About::Idle) => unless_stop(error)?,
+                    joined => joined?,
+                }
             }
             // A payment by hand needs no late message.
             if !read.is_empty() && !matches!(work.about, About::Pay(..)) {
