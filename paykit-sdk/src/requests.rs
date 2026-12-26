@@ -1283,11 +1283,14 @@ impl Paykit {
                 Some(&target),
             )?,
         )?;
-        let batch = OpBatch::for_protocol(crate::protocol::BACKUP_NAME)
+        let mut batch = OpBatch::for_protocol(crate::protocol::BACKUP_NAME)
             .entry(write)
             .queue(signed)
             .locals(tx.into_writes())
             .may_wait();
+        if let Some(calls) = &self.requests_give_way_to {
+            batch = batch.gives_way_to(calls);
+        }
         let request = Some(RequestRef {
             payee: own,
             request_hash: hash,

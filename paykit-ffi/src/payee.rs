@@ -814,8 +814,16 @@ impl NativeWallet {
     ) -> Result<SentRequest, WalletError> {
         let to = fixed(to, "to")?;
         let draft = draft.try_into()?;
-        self.with_wallet(move |app| {
-            Box::pin(async move { Ok(app.send_request(to, draft).await?.into()) })
+        let transport = self.transport.clone();
+        self.save_with_wallet(move |app| {
+            Box::pin(async move {
+                let sent = app.send_request(to, draft).await?;
+                if matches!(sent.delivery, paykit_sdk::MessageDelivery::Kept { .. }) {
+                    // A try that gave way to another call got no answer either.
+                    transport.no_answer();
+                }
+                Ok(sent.into())
+            })
         })
         .await
     }
@@ -918,7 +926,7 @@ impl NativeWallet {
         reason: Option<String>,
     ) -> Result<String, WalletError> {
         let record = fixed(record, "record")?;
-        self.with_wallet(move |app| {
+        self.save_with_wallet(move |app| {
             Box::pin(async move { Ok(app.cancel_sent_request(&record, reason).await?) })
         })
         .await

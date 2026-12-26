@@ -22,12 +22,7 @@ async fn requests_in_a_stall_go_by_themselves(world: &World) -> TestResult {
     world.hold_back("POST", "/ops");
     let second = soon(ask(&wallet, silent, "second")).await??;
     // The wallet tries the saved ones now, and gets no answer. A call doesn't wait for that.
-    soon(async {
-        while world.held_back_now() == 0 {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await;
+    held_back(world).await;
     let third = soon(ask(&wallet, other, "third")).await??;
     for sent in [&first, &second, &third] {
         let delivery = &sent.delivery;
@@ -110,4 +105,59 @@ async fn failed_resend_waits_for_a_receive(world: &World) -> TestResult {
 #[test]
 fn test_lookups_failed_resend_of_saved_requests_waits_for_a_receive() {
     run(Backend::Scripted, failed_resend_waits_for_a_receive);
+}
+
+/// Ends once the wallet waits for a held answer.
+async fn held_back(world: &World) {
+    soon(async {
+        while world.held_back_now() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+}
+
+/// A cancellation and a payment under way keep their answer: a request made behind them waits
+/// for it.
+async fn others_keep_their_answer(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let (wallet, _, host, _) = Box::pin(opened(world, root.path(), account)).await?;
+    let (peer, mut payer) = Box::pin(contact(world, &host, &wallet)).await?;
+    let mut seller = Box::pin(shop(world, &host, &wallet)).await?;
+    let to_pay = Box::pin(requested(&mut seller, &wallet, "to pay")).await?;
+    soon(ask(&wallet, peer, "cancelled")).await??;
+    received(&mut payer, REQUEST, 1).await?;
+    let sent = soon(wallet.payee_activity()).await?.entries;
+    let record = sent.first().ok_or("no request")?.record.clone();
+
+    world.hold_back("POST", "/ops");
+    let cancels = wallet.clone();
+    let cancelling = tokio::spawn(async move { cancels.cancel_sent_request(record, None).await });
+    held_back(world).await;
+    let behind = ask(&wallet, peer, "behind a cancellation");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!cancelling.is_finished() && !behind.is_finished());
+    world.let_go();
+    soon(cancelling).await??;
+    soon(behind).await??;
+
+    world.hold_back("POST", "/ops");
+    let paying = tokio::spawn(pay(wallet.clone(), to_pay));
+    held_back(world).await;
+    let behind = ask(&wallet, peer, "behind a payment");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!paying.is_finished() && !behind.is_finished());
+    world.let_go();
+    soon(paying).await?;
+    soon(behind).await??;
+    received(&mut payer, REQUEST, 2).await?;
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_lookups_only_a_new_request_gives_way_to_another() {
+    run(Backend::Scripted, others_keep_their_answer);
+    run(Backend::Service, others_keep_their_answer);
 }

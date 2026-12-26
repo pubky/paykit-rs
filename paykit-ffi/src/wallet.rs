@@ -58,6 +58,9 @@ pub(crate) struct Calls {
     /// The reads of the feed. As the others, one that waits ends the wait for a payment method
     /// ([`called`]).
     reads: WaitingCalls,
+    /// Those of the calls that save their own write at once, without an answer of the Dispatch:
+    /// the first try of a new request gives way to one ([`Paykit::requests_give_way_to`]).
+    pub(crate) saving: WaitingCalls,
     /// Told of each new count.
     added: Arc<Notify>,
 }
@@ -143,7 +146,7 @@ pub struct NativeWallet {
 
 impl NativeWallet {
     pub(crate) fn opened(
-        app: Paykit,
+        mut app: Paykit,
         rail: Arc<crate::HostRail>,
         transport: Arc<OwnDispatch>,
         relays: crate::relay::Relays,
@@ -151,6 +154,7 @@ impl NativeWallet {
     ) -> Result<Arc<Self>, WalletError> {
         let (commands, queue) = mpsc::unbounded_channel();
         let calls = Calls::default();
+        app.requests_give_way_to(&calls.saving);
         let (leave_by, cut) = watch::channel(None);
         let (outcome, left) = watch::channel(None);
         let flights = rail.flights().clone();
@@ -207,6 +211,21 @@ impl NativeWallet {
         F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
     {
         self.run(call, true).await
+    }
+
+    /// [`Self::with_wallet`] for a call that saves its own write at once: it doesn't wait for the
+    /// answer to a new request's first try.
+    pub(crate) async fn save_with_wallet<T, F>(&self, call: F) -> Result<T, WalletError>
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
+    {
+        let waiting = self.commands.calls.saving.add();
+        self.with_wallet(move |app| {
+            drop(waiting);
+            call(app)
+        })
+        .await
     }
 
     /// [`Self::with_wallet`] for a call that may need something of a payee: the call runs anew

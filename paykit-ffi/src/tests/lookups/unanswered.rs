@@ -306,6 +306,71 @@ fn test_receive_after_a_stall_reads_everything() {
     run(Backend::Service, stall_ends);
 }
 
+/// A second request ends the wait of the first one, whose time limit is far away: both are saved
+/// then, also for the wallet opened next. A call that only reads ends no wait. The next receive
+/// first asks whether the Dispatch answers, and after the stall each request goes once.
+async fn second_request_ends_the_first_wait(world: &World) -> TestResult {
+    let open = Box::pin(open(world, Duration::from_secs(3_600))).await?;
+    let (wallet, way) = (&open.wallet, &open.way);
+    let (peer, mut payer) = Box::pin(contact(world, &open.host, wallet)).await?;
+    while soon(wallet.receive()).await?.more {}
+    let tries = tries_to_any(world, &[peer]);
+    way.line.send_replace(Line::Silent);
+    way.taken();
+    let first = ask(wallet, peer, "first");
+    way.asked_for(OPS).await;
+    let reads = wallet.clone();
+    let reading = tokio::spawn(async move { reads.payee_activity().await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!first.is_finished() && !reading.is_finished());
+
+    let second = soon(ask(wallet, peer, "second")).await??;
+    let first = soon(first).await??;
+    soon(reading).await??;
+    for sent in [&first, &second] {
+        let delivery = &sent.delivery;
+        assert!(
+            matches!(delivery, crate::MessageDelivery::Kept { .. }),
+            "{delivery:?}"
+        );
+    }
+    let left = tempfile::tempdir()?;
+    let copy = left.path().join("wallet.sqlite");
+    connect(&open.root.path().join("wallet.sqlite"))
+        .execute("VACUUM INTO ?1", [copy.to_str().ok_or("path")?])?;
+    let account = Arc::new(Account::open(left.path(), world.clock().clone()));
+    let host = configured_host(world, left.path(), account, None);
+    let killed = soon(host.load(open.app_id.clone())).await?;
+    for sent in [&first, &second] {
+        let told = soon(killed.message_delivery(sent.msg_id.clone())).await?;
+        assert_eq!(told.as_ref(), Some(&sent.delivery));
+    }
+    soon(killed.shutdown()).await?;
+
+    way.taken();
+    let reading = receive_beside(wallet);
+    way.asked_for(WAIT).await;
+    way.line.send_replace(Line::Answers);
+    as_time_passes(world, reading).await??;
+    received(&mut payer, "paykit.payment_request", 2).await?;
+    for sent in [first, second] {
+        let told = soon(wallet.message_delivery_after_try(sent.msg_id)).await?;
+        assert!(
+            matches!(told, Some(crate::MessageDelivery::Accepted { .. })),
+            "{told:?}"
+        );
+    }
+    assert_eq!(tries.load(Ordering::SeqCst), 2, "one try for each");
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_second_request_in_a_stall_ends_the_first_ones_wait() {
+    run(Backend::Scripted, second_request_ends_the_first_wait);
+    run(Backend::Service, second_request_ends_the_first_wait);
+}
+
 /// The wallet sends what it saved, gets no answer, and a receive asks beside it whether there is
 /// one: a further request is saved at once all the same. After the stall each goes once, with no
 /// call of the host for it.
