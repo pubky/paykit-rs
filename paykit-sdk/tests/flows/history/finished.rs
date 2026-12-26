@@ -36,6 +36,7 @@ use super::format::Side;
 use super::mover::{json, Mover, MOVES_AFTER_MS};
 use super::payee::{credits, credits_no_more};
 use super::payer::restored;
+use super::shown::all;
 use super::{day_0, idle, read, works};
 use crate::common::{
     btc, draft, endpoint, list_version, request_from, store, FinishRestore, World,
@@ -443,6 +444,49 @@ async fn test_history_move_stopped_anywhere_credits_nothing_again() {
         idle(&w, &mut shop).await;
         credits_nothing_again(&w, [shop, till], &records).await;
         steps += 1;
+    }
+}
+
+/// Drop what the device of `app` keeps of the history files, as if it had kept none.
+fn forget_files(device: &Arc<dyn StateStore>, app: &Paykit) {
+    let ns = pubky_dispatch_client::store::client_namespace(&app.app_id());
+    let mut batch = WriteBatch::new();
+    for prefix in ["histr/", "histf/"] {
+        batch.delete_prefix(&ns, prefix).unwrap();
+    }
+    device.commit(batch).unwrap();
+}
+
+/// A till moves records of which its device keeps no file, as after a run that was dropped midway.
+/// Their receipts stay until it has read the file again. They are listed as before all the time.
+#[tokio::test]
+async fn test_history_receipts_stay_while_the_device_keeps_no_file() {
+    let (w, _, mut wallet) = day_0().await;
+    let device = store();
+    let mut till = till_on(&w, &device).await;
+    let records = all_credited(&w, &mut till, &mut wallet).await;
+    w.clock.advance_ms(MOVES_AFTER_MS + DAY_MS);
+    read(&mut till).await;
+    let listed = all(&till, &[]).await.own_receipts;
+    assert_eq!(listed.len(), records.len());
+    let mut work = HistoryWork::idle();
+    loop {
+        forget_files(&device, &till);
+        let step = till.next_history_step(&mut work).await.unwrap().unwrap();
+        // The step that deleted the first records would read their file again.
+        let is_live = |one: &Credited| live(w.bob.dispatch(), &one.record);
+        if !records.iter().all(is_live) {
+            break;
+        }
+        let answer = step.run(&*w.homeserver).await;
+        till.finish_history_step(&mut work, answer).await.unwrap();
+    }
+    drop(work);
+    for stay in [true, false] {
+        let kept = till.app().protocol_scan("paykit", b"rc/").await.unwrap();
+        assert_eq!(kept.len() == records.len(), stay, "{}", kept.len());
+        assert_eq!(all(&till, &[]).await.own_receipts, listed);
+        idle(&w, &mut till).await;
     }
 }
 

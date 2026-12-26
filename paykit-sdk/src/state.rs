@@ -38,6 +38,7 @@
 //! | `rq/<request record key>` | the signed request of a recurring request, which the receipts kept (`rc/`) of its Billing Periods are checked against (`deletions.rs`, Paykit spec 6, "Verified receipts"); written in the commit that takes its request record, whichever of the records comes first, and never changed or deleted; a restore takes it from both copies | |
 //! | `rcs/<settlement hash>`, `rcr/<record key>` | the receipts kept (`rc/`) of a settlement, and those of a record, by receipt hash: what a credit reads instead of every receipt or record (`deletions/lookup.rs`, Paykit spec 8.1 step 4); written in the commit that keeps the receipt, and built again by a restore. A row naming a receipt that isn't kept is a corrupt store | |
 //! | `rcu/<receipt hash>`, `rcu` | the receipts kept whose settlement the payment method couldn't name yet, asked about again at each credit, and their number (`short_list.rs`) | |
+//! | `rco/<receipt hash>`, `rco` | the receipts kept that a settlement finds which the copy kept doesn't name, and their number (`short_list.rs`): such a receipt stays when its record moves (`deletions/lookup.rs`); built again by a restore | |
 //! | `ur/<record key>`, `ur` | the `payee_activity` records held whose value opens but doesn't read, whose credit can't be told, and their number (`short_list.rs`); noted as the client takes the record, never restored, a restore's listing taking every record again | |
 //! | `side/<msg_id>` | the side a cancellation is sent from, kept with the batch that queues it | |
 //! | `ex/<msg_id>` | why an acceptance this app sent may go while sends to its payee are held: a payment handed off, or the user's confirmation of that blocked subscription, bound to its payee and request; kept before or with the batch that queues it (`send_holds.rs`) | |
@@ -6051,6 +6052,10 @@ mod tests {
             (
                 ShortList::UnnamedReceipts.name().into(),
                 StateKey::ShortList(ShortList::UnnamedReceipts),
+            ),
+            (
+                ShortList::SharedReceipts.entry(&pubky),
+                StateKey::ShortListed(ShortList::SharedReceipts, pubky),
             ),
             (
                 ShortList::UnreadRecords.entry(&pubky),

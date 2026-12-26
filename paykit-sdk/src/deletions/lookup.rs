@@ -6,7 +6,8 @@
 //! proof, and under its record (`rcr/`). A receipt whose settlement the method couldn't name
 //! is listed (`rcu/`) and asked about again at each credit, until the method names it. So a
 //! credit reads by key only the receipts of its settlement and of its record. The rows only
-//! find what the receipts themselves keep, so a restore builds them again.
+//! find what the receipts themselves keep, so a restore builds them again. A receipt that a third
+//! settlement finds too is listed (`rco/`), so that it stays as long as that one names it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -77,7 +78,7 @@ impl ReceiptsOf {
 }
 
 /// The settlement `activity`, a payee's record, names itself.
-fn recorded(activity: &ActivityRecord) -> Option<&SettlementId> {
+pub(super) fn recorded(activity: &ActivityRecord) -> Option<&SettlementId> {
     activity.settlement.as_ref().and_then(|named| named.id())
 }
 
@@ -102,12 +103,13 @@ fn found_by<'a>(
         .collect()
 }
 
-/// The writes that make `evidence` findable, in the step that takes `activity`, its record.
-/// While the method has named no settlement for its proof, `answer` asks it, and `evidence`
-/// keeps what it names.
+/// The writes that make `evidence` findable, in the step that takes `activity`, a record with its
+/// receipt. `kept` is the copy of its record that it has. While the method has named no settlement
+/// for its proof, `answer` asks it, and `evidence` keeps what it names.
 pub(super) fn index_in_step(
     cx: &ReceiveContext<'_>,
     evidence: &mut ReceiptEvidence,
+    kept: &ActivityRecord,
     activity: &ActivityRecord,
     answer: impl FnOnce() -> Settled,
 ) -> std::result::Result<Vec<pubky_dispatch_client::app::LocalWrite>, Fail> {
@@ -126,6 +128,9 @@ pub(super) fn index_in_step(
         evidence.named.is_none(),
         &mut tx,
     )?;
+    if recorded(activity).is_some_and(|named| recorded(kept) != Some(named)) {
+        ShortList::SharedReceipts.set_in_step(cx, &evidence.hash, true, &mut tx)?;
+    }
     Ok(tx.into_writes())
 }
 
@@ -157,7 +162,9 @@ pub(super) fn index_restored(
 /// The receipt stays where no file has it with the same request, proof and settlement, where this
 /// app hasn't seen the settlement marked as credited to `record`, and where its own payment method
 /// hasn't named that settlement: then the receipt alone tells of the credit, or of the other
-/// settlement it is for.
+/// settlement it is for. So does one that a credit of another settlement finds
+/// ([`ShortList::SharedReceipts`]), and one beside another receipt for the record, here or in a
+/// file: its user has to look at that.
 pub(crate) fn let_receipt_go(
     record: &[u8; 32],
     filed: &[FiledCopy],
@@ -165,7 +172,6 @@ pub(crate) fn let_receipt_go(
 ) -> std::result::Result<Vec<pubky_dispatch_client::app::LocalWrite>, Fail> {
     let of_record = key::receipts_of_record(record);
     let row: Option<ReceiptsOf> = state::cx_get(cx, &of_record)?;
-    // A record credited with two receipts is one its user has to look at.
     let Some([hash]) = row.as_ref().map(ReceiptsOf::hashes) else {
         return Ok(Vec::new());
     };
@@ -174,17 +180,22 @@ pub(crate) fn let_receipt_go(
     let Some(named) = &entry.evidence.named else {
         return Ok(Vec::new());
     };
-    let is_filed = |copy: &FiledCopy| {
-        let filed = ActivityRecord::read(&copy.value, &cx.identity(), ActivitySide::Payee);
-        let signed = filed
-            .ok()
-            .map(|filed| ReceiptEvidence::signed_roles(&filed));
-        matches!(signed, Some(Ok(signed)) if signed == entry.evidence.value)
-    };
     if recorded(&entry.activity) != Some(named)
+        || ShortList::SharedReceipts.lists_in_step(cx, hash)?
         || !crate::settlement_marks::credited_in_step(cx, named, &entry.activity)?
-        || !filed.iter().any(is_filed)
     {
+        return Ok(Vec::new());
+    }
+    let own = cx.identity();
+    let filed: Vec<_> = filed
+        .iter()
+        .filter_map(|copy| ActivityRecord::read(&copy.value, &own, ActivitySide::Payee).ok())
+        .collect();
+    let is_kept = |filed: &ActivityRecord| {
+        ReceiptEvidence::signed_roles(filed).is_ok_and(|signed| signed == entry.evidence.value)
+    };
+    let mut receipts = filed.iter().filter_map(|filed| filed.receipt.as_ref());
+    if !filed.iter().any(is_kept) || receipts.any(|receipt| receipt.hash() != *hash) {
         return Ok(Vec::new());
     }
     let mut tx = Tx::default();

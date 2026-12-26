@@ -3,7 +3,7 @@
 //! names the settlement its receipt is for (Paykit wire 5.3, Settlement credited), so a
 //! method that can't say now which settlement an earlier proof names hides no credit.
 
-mod lookup;
+pub(crate) mod lookup;
 mod second_till;
 
 use std::collections::BTreeMap;
@@ -46,7 +46,7 @@ const SECOND_ON: &str = "btc-lightning-bolt11";
 /// The settlement both occurrences are paid in.
 const SETTLEMENT: [u8; 32] = [0x51; 32];
 /// Another settlement.
-const OTHER: [u8; 32] = [0x52; 32];
+pub(crate) const OTHER: [u8; 32] = [0x52; 32];
 
 fn cant_name_first(w: &World, cant: bool) {
     w.rail.settlement_not_now_on(FIRST_ON, cant);

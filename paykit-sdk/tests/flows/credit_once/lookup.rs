@@ -54,7 +54,7 @@ fn without(row: &mut serde_json::Value, members: &[&str]) {
 }
 
 /// Bob's app restored from `backup` onto `device`, which has taken in his records.
-async fn restored(
+pub(crate) async fn restored(
     w: &World,
     device: &Arc<dyn StateStore>,
     backup: &paykit_sdk::PaykitBackup,
@@ -901,12 +901,20 @@ async fn test_credit_once_restored_app_finds_the_receipts_kept() {
     }
 }
 
-#[tokio::test]
-async fn test_credit_once_receipt_in_two_records_is_found_at_the_one_kept() {
-    // Another own app wrote the credited record of a payment without a request a second time,
-    // under a settlement its proof isn't of. The till, restored in place, keeps the signed
-    // receipt once, at the record it took first, and finds it there and by both settlements.
-    // The other record, once it shows no receipt, is credited nothing.
+/// Another own app of bob's wrote the credited record of a payment without a request a second time,
+/// under [`OTHER`], a settlement its proof isn't of. The till has read both.
+pub(crate) struct TwoRecords {
+    pub(crate) w: World,
+    pub(crate) wallet: Paykit,
+    pub(crate) shop: Paykit,
+    pub(crate) till: Paykit,
+    /// The till's store.
+    pub(crate) device: Arc<dyn StateStore>,
+    pub(crate) genuine: [u8; 32],
+    pub(crate) copied: [u8; 32],
+}
+
+pub(crate) async fn receipt_in_two_records() -> TwoRecords {
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
@@ -933,6 +941,30 @@ async fn test_credit_once_receipt_in_two_records_is_found_at_the_one_kept() {
     inject_raw_value(&w.bob, "shop", &mut shop, &target, &value).await;
     let copied = shop.app().record_key(&target).unwrap();
     till.receive(None).await.unwrap();
+    TwoRecords {
+        w,
+        wallet,
+        shop,
+        till,
+        device,
+        genuine,
+        copied,
+    }
+}
+
+#[tokio::test]
+async fn test_credit_once_receipt_in_two_records_is_found_at_the_one_kept() {
+    // The till, restored in place, keeps the signed receipt once, at the record it took first, and
+    // finds it there and by both settlements. The other record, once it shows no receipt, is
+    // credited nothing.
+    let TwoRecords {
+        w,
+        mut till,
+        device,
+        genuine,
+        copied,
+        ..
+    } = receipt_in_two_records().await;
     let found_by = |of: Vec<(Vec<u8>, Vec<u8>)>| of.into_iter().map(|(key, _)| key);
     let before: Vec<_> = found_by(rows(&till, "rcr/").await).collect();
     assert_eq!(before, [format!("rcr/{}", b64(&genuine)).into_bytes()]);

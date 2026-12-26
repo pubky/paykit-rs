@@ -126,6 +126,27 @@ impl Paykit {
         self.read_filed(copies, side).await
     }
 
+    /// The moved records of `side` as each history file on the device has them: a record comes once
+    /// for each file. Indexes joined after a provider loss can list two files of one record that
+    /// differ.
+    ///
+    /// # Errors
+    ///
+    /// A store failure.
+    pub(crate) async fn each_filed(&self, side: ActivitySide) -> Result<Vec<ShownRecord>> {
+        let copies = self.app.filed_records(side.collection().name()).await?;
+        let read = copies.iter().filter_map(|copy| {
+            let (label, record) = self.bind_filed(copy, side)?;
+            Some(ShownRecord {
+                key: copy.key,
+                label,
+                held: None,
+                record,
+            })
+        });
+        Ok(read.collect())
+    }
+
     /// `copies`, of records of `side`, each record by all of its own. One that shows neither a
     /// payment nor a stop is shown only as an expired request that nobody paid, and only where the
     /// device has every file that lists it: another one may hold the payment. A provider loss since

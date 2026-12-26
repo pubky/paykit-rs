@@ -23,12 +23,14 @@ use super::payer::restored;
 use super::shown::{all, difference};
 use super::{day_0, idle, idle_at, read, Folder, NoFolder, MONTH_MS};
 use crate::common::{FinishRestore, World};
+use crate::credit_once::lookup::{self, receipt_in_two_records, TwoRecords};
 use crate::credit_once::{
-    bucket_target, credited_without_a_mark, named, paid_request, refused_as_credited_elsewhere,
-    selling,
+    self, bucket_target, credited_without_a_mark, named, paid_request,
+    refused_as_credited_elsewhere, selling,
 };
 use crate::periods::writes_value;
 use crate::provider_loss::{declare_loss, follow_loss};
+use crate::receipts::signed_receipt;
 
 const ON: &str = "btc-lightning-bolt11";
 const SETTLEMENT: [u8; 32] = [0x61; 32];
@@ -75,6 +77,24 @@ async fn rows(app: &Paykit) -> [usize; 4] {
         *count = rows.unwrap().len();
     }
     counts
+}
+
+/// The rows `app` keeps of receipts, to be written to another own app.
+async fn kept(app: &Paykit) -> Vec<LocalWrite> {
+    let mut kept = Vec::new();
+    for prefix in ["rc/", "rcs/", "rcr/"] {
+        let rows = app.app().protocol_scan("paykit", prefix.as_bytes()).await;
+        kept.extend(rows.unwrap());
+    }
+    kept.into_iter()
+        .map(|(key, value)| LocalWrite::Put { key, value })
+        .collect()
+}
+
+/// The hashes of the receipts `app` lists.
+async fn listed(app: &Paykit) -> BTreeSet<[u8; 32]> {
+    let listed = app.retained_payee_receipts().await.unwrap();
+    listed.iter().map(|kept| kept.receipt.hash()).collect()
 }
 
 /// The receipt goes, in every app of the user and in one restored from a backup that has it, and
@@ -251,15 +271,7 @@ async fn test_history_receipt_that_no_file_has_stays() {
         let over_ms = w.clock.now_ms() + DAY_MS;
         let (request, record) = paid_request(&w, &mut shop, &mut wallet, ON, SETTLEMENT).await;
         credits(&mut shop, &record).await;
-        let mut kept = Vec::new();
-        for prefix in ["rc/", "rcs/", "rcr/"] {
-            let rows = shop.app().protocol_scan("paykit", prefix.as_bytes()).await;
-            kept.extend(rows.unwrap());
-        }
-        let kept: Vec<_> = kept
-            .into_iter()
-            .map(|(key, value)| LocalWrite::Put { key, value })
-            .collect();
+        let kept = kept(&shop).await;
         if !is_filed {
             let held = mover.value(&record).unwrap();
             let mut value = ActivityRecord::read(&held, &w.bob_id(), ActivitySide::Payee).unwrap();
@@ -281,6 +293,89 @@ async fn test_history_receipt_that_no_file_has_stays() {
         let expected = if is_filed { [0; 4] } else { [1, 1, 1, 0] };
         assert_eq!(rows(&till).await, expected, "{is_filed}");
         assert_eq!(till.retained_payee_receipts().await.unwrap().len(), 1);
+    }
+}
+
+/// Another record has the same receipt under another settlement, so a credit of that one finds the
+/// receipt too. It stays when its own record moves, and the other settlement credits nothing. So it
+/// does in an app restored in place after the other record moved, of which only the device still has
+/// a copy then.
+#[tokio::test]
+async fn test_history_receipt_that_another_settlement_finds_stays() {
+    for is_restored in [false, true] {
+        let TwoRecords {
+            w,
+            mut wallet,
+            shop,
+            mut till,
+            device,
+            genuine,
+            copied,
+        } = receipt_in_two_records().await;
+        let mover = Mover::join(&w, &w.bob, "mover", Side::Payee(None), &shop);
+        if is_restored {
+            w.clock.advance_ms(MONTH_MS);
+            mover.run(&[(copied, 0)]);
+            read(&mut till).await;
+            let backup = till.backup().await.unwrap();
+            drop(till);
+            till = lookup::restored(&w, &device, &backup).await;
+        }
+        assert_eq!(rows(&till).await, [1, 2, 1, 0]);
+        w.clock.advance_ms(MONTH_MS);
+        mover.run(&[(genuine, 0)]);
+        lets_go(&w, &mut till, &genuine).await;
+        assert_eq!(rows(&till).await, [1, 2, 1, 0], "{is_restored}");
+        let second = paid(&w, &mut till, &mut wallet, credit_once::OTHER).await;
+        refused_as_credited_elsewhere(&mut till, &second.0).await;
+        let kept = till.retained_payee_receipts().await.unwrap();
+        assert!(kept.iter().any(|kept| kept.record == genuine));
+    }
+}
+
+/// Two files have the record, each with a receipt of its own. A till that held the record with the
+/// first receipt keeps that one. One that has only a receipt left, whichever of the two and
+/// whichever file it reads first, lists both.
+#[tokio::test]
+async fn test_history_receipts_of_two_files_are_both_shown() {
+    let (w, mut shop, mut wallet) = day_0().await;
+    let mover = Mover::join(&w, &w.bob, "mover", Side::Payee(None), &shop);
+    let (request, record) = paid_request(&w, &mut shop, &mut wallet, ON, SETTLEMENT).await;
+    credits(&mut shop, &record).await;
+    let mut holds_first = w.join(&w.bob, "first till", selling()).await;
+    read(&mut holds_first).await;
+    let held = mover.value(&record).unwrap();
+    let mut value = ActivityRecord::read(&held, &w.bob_id(), ActivitySide::Payee).unwrap();
+    w.clock.advance_ms(MONTH_MS);
+    mover.run(&[(record, 0)]);
+
+    let first = value.receipt.take().unwrap().hash();
+    let proof = value.proof.clone().unwrap();
+    let receipt = signed_receipt(&w, &shop, &request, &proof);
+    let both = BTreeSet::from([first, receipt.hash()]);
+    assert_eq!(both.len(), 2);
+    value.receipt = Some(receipt);
+    let natural = natural_key::request_record(&request.payee, &request.request_hash);
+    let target = Side::Payee(None).record(&natural);
+    mover.overwrite(&target, &value.to_json().unwrap());
+    let mut holds_second = w.join(&w.bob, "second till", selling()).await;
+    read(&mut holds_second).await;
+    let kept = [kept(&holds_first).await, kept(&holds_second).await];
+    w.clock.advance_ms(MONTH_MS);
+    mover.run(&[(record, 0)]);
+    assert_eq!(mover.moved(&record).len(), 2);
+
+    lets_go(&w, &mut holds_first, &record).await;
+    assert_eq!(rows(&holds_first).await, [1, 1, 1, 0]);
+    assert_eq!(listed(&holds_first).await, both);
+    for (n, kept) in kept.iter().enumerate() {
+        let mut till = w.join(&w.bob, &format!("till {n}"), selling()).await;
+        read(&mut till).await;
+        let app = till.app_mut();
+        app.protocol_commit("paykit", kept).await.unwrap();
+        assert_eq!(listed(&till).await.len(), 1);
+        idle(&w, &mut till).await;
+        assert_eq!(listed(&till).await, both, "{n}");
     }
 }
 
