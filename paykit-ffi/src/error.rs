@@ -249,6 +249,13 @@ impl WalletError {
         })
     }
 
+    /// Whether the failure is an unfinished start of the identity's account
+    /// ([`ACCOUNT_START_UNFINISHED`]).
+    pub(crate) fn is_unfinished_start(&self) -> bool {
+        self.failure()
+            .is_some_and(|failure| failure.code == ACCOUNT_START_UNFINISHED.1)
+    }
+
     /// Whether the failure is that the identity's signer removed this app.
     pub(crate) fn is_app_removed(&self) -> bool {
         self.failure()

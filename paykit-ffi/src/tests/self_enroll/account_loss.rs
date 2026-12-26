@@ -3,8 +3,13 @@
 
 use super::*;
 use crate::{
-    fixed, tests::reconcile, AccountLoss, AccountLossReason, AccountStart, PaymentDecision,
-    PaymentOptions, PaymentOutcome, PaymentRefusal, ReconciliationFinish, RefusalKind, RequestId,
+    fixed,
+    tests::{
+        app_approval::{asking_link, shop},
+        reconcile,
+    },
+    AccountLoss, AccountLossReason, AccountStart, PaymentDecision, PaymentOptions, PaymentOutcome,
+    PaymentRefusal, ReconciliationFinish, RefusalKind, RequestId,
 };
 use paykit_lib::{
     Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
@@ -699,11 +704,17 @@ fn test_start_account_again_finishes_a_start_that_stopped() {
 }
 
 /// While a start stands unfinished, the calls for the identity's other apps name it, and the
-/// same start with no loss given finishes it: after that they go on.
+/// same start with no loss given finishes it: after that they go on. An approval that met it
+/// needs a new review: the user's yes counts for an hour (Dispatch wire 3.10.1), and the start
+/// can take longer.
 async fn named_while_unfinished(world: &World) -> TestResult {
     let [id] = identities(world, ["unfinished"]).await?;
     let (own, wallet, saved) = joined(world, &id).await?;
     wallet.shutdown().await?;
+    let secret = || Vec::from(id.key().secret_bytes());
+    let link = asking_link(&shop(world, &id, "books", 21)?)?;
+    let reviewed = own.host.review_app(secret(), link.clone()).await?;
+    let approve = || reviewed.approve(secret(), Grants::new());
     lose(world, &id, false).await?;
     world.unreachable("PUT", "/identity");
     let stopped = own.start_again(&saved, FIRST).await;
@@ -720,10 +731,18 @@ async fn named_while_unfinished(world: &World) -> TestResult {
             "{refused:?}"
         );
     }
+    let refused = approve().await;
+    assert_eq!(code(&refused).as_deref(), Some("account_start_unfinished"));
     let first = own.start(Some(&saved), ORIGIN, None).await?;
     assert_eq!(first.signer_id, saved);
     started(world, &id, 2, &saved).await?;
     apps().await?;
+    let refused = approve().await;
+    assert!(
+        matches!(&refused, Err(WalletError::InvalidInput { field }) if field == "review"),
+        "{refused:?}"
+    );
+    own.host.review_app(secret(), link).await?;
     Ok(())
 }
 

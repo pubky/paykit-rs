@@ -182,7 +182,9 @@ impl ReviewedApp {
     /// `InvalidInput` and the field `review`, and changes nothing. A call refused before that
     /// leaves the review usable: for its identity secret, from inside a host callback, behind
     /// another call that held the signer for 5 seconds, or for an alarm the signer holds, which
-    /// is `Recovery` with the code `stopped`.
+    /// is `Recovery` with the code `stopped`. The code `account_start_unfinished` uses it up,
+    /// with nothing approved: call `WalletHost::start_account_again` with no `loss`, asking
+    /// nothing, then review the link again and ask the user again.
     ///
     /// Whatever is left after the yes is for `WalletHost::resume_app_approvals`, which keeps to
     /// that hour: an approval that answered `Pending` or was interrupted, and one that ended in a
@@ -219,15 +221,24 @@ impl ReviewedApp {
         crate::runtime::run(move || async move {
             let relay = RelayClient::new(host.relays)?;
             let link_host = LinkHost { relay, grants };
-            host.with_signer(keyring, async |signer, store| {
+            let take = || held.lock().unwrap_or_else(PoisonError::into_inner).take();
+            let approved = host.with_signer(keyring, async |signer, store| {
                 refuse_on_alarm(signer)?;
-                let review = held.lock().unwrap_or_else(PoisonError::into_inner).take();
-                let review = review.ok_or_else(|| WalletError::invalid("review"))?;
+                let review = take().ok_or_else(|| WalletError::invalid("review"))?;
                 refuse_own_app(store, &review.app_id).await?;
                 let outcome = signer.approve_link(review, &link_host).await;
                 Ok(outcome.map_err(call_error)?.into())
-            })
-            .await
+            });
+            let approved = approved.await;
+            // The host finishes that start by itself, however long it takes, and the signer dates
+            // the yes by the call: a later one needs a yes of its own (Dispatch wire 3.10.1).
+            if approved
+                .as_ref()
+                .is_err_and(|error| error.is_unfinished_start())
+            {
+                take();
+            }
+            approved
         })
         .await
     }
