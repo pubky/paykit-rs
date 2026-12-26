@@ -925,8 +925,9 @@ impl Paykit {
 
     /// Make the current delivery operation observe a service time for a message the hook held
     /// back, when it hasn't yet: one read of the lists, which a response answers (Paykit spec
-    /// 8.1). Whether it did, so that such a message may go now. A read that fails observes
-    /// nothing, and such messages wait for the next operation; the operation tries no other.
+    /// 8.1). Whether it did, so that such a message may go now. After a read that fails, or one
+    /// that leaves the copy of the lists not to go by, the operation makes no other: what still
+    /// waits then waits for the next operation.
     pub(crate) async fn observe_for_delivery(&mut self) -> Result<bool> {
         if self.protocol.delivery.has_failed() || !receive::reads_lists(self.app.cert().scopes()) {
             return Ok(false);
@@ -982,6 +983,15 @@ impl Paykit {
                 self.local_delete(key::LISTS_READ).await?;
                 return Ok(false);
             }
+        }
+        // Not every read leaves a copy to go by: not one whose lists a kept floor write leaves out,
+        // nor one before a provider loss's list step. Another read brings no more.
+        let fresh = self
+            .lists_read_at()
+            .await?
+            .is_some_and(|at| receive::lists_read_is_fresh(at, self.now()));
+        if !fresh || self.local_get::<u64>(key::LISTS_TOLD).await?.is_some() {
+            self.protocol.delivery.read_failed();
         }
         Ok(true)
     }
