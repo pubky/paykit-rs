@@ -122,6 +122,7 @@ impl CheckoutFixture {
             }),
             home: world.files().clone(),
             writer: world.files().clone(),
+            history: world.files().clone(),
             store,
             rail: rail.clone(),
             timer: Arc::new(RuntimeTimer),
@@ -271,6 +272,7 @@ impl CheckoutFixture {
             transport: self.host.transport.clone(),
             home: self.host.home.clone(),
             writer: self.host.writer.clone(),
+            history: self.host.history.clone(),
             // Another device: the host's calls in progress on this one are not its own.
             rail: Arc::new(device_rail(&self.method)),
             timer: self.host.timer.clone(),
@@ -872,9 +874,21 @@ pub async fn test_callback_answers(
             "home.put={}",
             served(host_call(until(), call).await)
         ));
-        let call = async move { home.delete(identity, path).await };
+        let (host, id, file) = (home.clone(), identity.clone(), path.clone());
+        let call = async move { host.delete(id, file).await };
         answers.push(format!(
             "home.delete={}",
+            served(host_call(until(), call).await)
+        ));
+        let (host, id) = (home.clone(), identity.clone());
+        let call = async move { host.list(id, path).await };
+        answers.push(format!(
+            "home.list={}",
+            served(host_call(until(), call).await)
+        ));
+        let call = async move { home.session_is_current(identity).await };
+        answers.push(format!(
+            "home.session_is_current={}",
             served(host_call(until(), call).await)
         ));
         let payment = crate::MethodPayment {

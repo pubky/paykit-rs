@@ -20,7 +20,7 @@ use pubky_dispatch_core::claims::{Basis, ClaimStatus, Outcome};
 use pubky_dispatch_core::enc::b64;
 use pubky_dispatch_core::keys::AppKeys;
 
-use crate::common::{draft, request_from, store, FinishRestore, World};
+use crate::common::{draft, request_from, store, with_two_endpoints, FinishRestore, World};
 use crate::local_state::{held, held_json, put};
 use crate::provider_loss::{declare_loss, follow_loss};
 use crate::restore::{put_back, restored};
@@ -198,9 +198,11 @@ async fn every_kind(w: &World, storage: &Arc<dyn StateStore>) -> (Paykit, Vec<Re
     let seen = wallet.app_mut().read_claim(&claim).await.unwrap();
     assert!(seen.unwrap().view.tombstone);
     w.clock.advance_ms(31 * DAY_MS);
-    for _ in NONE..=OWN_OPEN {
+    for _ in NONE..OWN_OPEN {
         requests.push(request_from(&mut shop, w.alice_id(), long_draft(w)).await);
     }
+    let draft = with_two_endpoints(long_draft(w));
+    requests.push(request_from(&mut shop, w.alice_id(), draft).await);
     wallet.receive(None).await.unwrap();
     for (at, behaviour) in [
         (OWN_DONE, Behaviour::Succeed),
@@ -221,7 +223,8 @@ async fn every_kind(w: &World, storage: &Arc<dyn StateStore>) -> (Paykit, Vec<Re
     ] {
         leave(w, &phone, claim_of(&wallet, &requests[at]), left, deadline);
     }
-    // Attempted after the backup, so the restored journal doesn't hold it.
+    // Attempted after the backup, to one of two endpoints, so the restored journal doesn't
+    // hold it and no entry can be rebuilt.
     let backup = wallet.backup().await.unwrap();
     left_running(w, &mut wallet, &requests[OWN_OPEN]).await;
     drop(wallet);
@@ -360,11 +363,20 @@ async fn in_judging_order(wallet: &Paykit, requests: Vec<RequestRef>) -> Vec<Req
 /// A wallet restored from a backup taken before it attempted the first of `count` requests in
 /// the order they are judged, that payment still running, and the requests in that order.
 async fn restored_before_an_attempt(w: &World, count: usize) -> (Paykit, Vec<RequestRef>) {
+    restored_before_an_attempt_on(w, count, long_draft).await
+}
+
+/// [`restored_before_an_attempt`], its requests from `draft`.
+async fn restored_before_an_attempt_on(
+    w: &World,
+    count: usize,
+    draft: fn(&World) -> RequestDraft,
+) -> (Paykit, Vec<RequestRef>) {
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
     let mut requests = Vec::new();
     for _ in 0..count {
-        requests.push(request_from(&mut shop, w.alice_id(), long_draft(w)).await);
+        requests.push(request_from(&mut shop, w.alice_id(), draft(w)).await);
     }
     wallet.receive(None).await.unwrap();
     let requests = in_judging_order(&wallet, requests).await;
@@ -585,7 +597,9 @@ async fn test_reconcile_claims_a_doubt_outside_the_records_ends_with_its_claim()
     for settled_meanwhile in [false, true] {
         let w = World::new();
         let phone = phone(&w).await;
-        let (mut app, _) = restored_before_an_attempt(&w, 1).await;
+        // No entry can be rebuilt for it, so each reconcile asks the method about it again.
+        let draft = |w: &World| with_two_endpoints(long_draft(w));
+        let (mut app, _) = restored_before_an_attempt_on(&w, 1, draft).await;
         app.reconcile().await.unwrap();
         let (running, _) = w.rail.all_pay_calls().pop_first().unwrap();
         let (attempt, claim) = (AttemptId::from_bytes([0x5b; 16]), [0x5a; 32]);

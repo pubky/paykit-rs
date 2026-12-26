@@ -1,77 +1,51 @@
-//! Delivery evidence for requests to recover a sender's dropped replies (Paykit spec 7.2).
-//! The drop mark can expire or be evicted independently of an uncertain delivery.
+//! The requests made for senders' dropped replies (Paykit spec 9, "Messages dropped for a
+//! bound"), kept apart from the marks that made them: a mark can expire or go for the bound on
+//! marks before the outbox shows whether its request was delivered, and only a delivered one
+//! keeps the host from being told of a loss.
 
 use pubky_dispatch_core::enc::b64;
 use std::collections::{BTreeMap, BTreeSet};
 
-use paykit_lib::bodies::{Body, ResendRequest};
-use pubky_dispatch_client::app::{AppEvent, Delivery, LocalWrite};
-use pubky_dispatch_core::enc::serde_b64;
+use pubky_dispatch_client::app::{Delivery, LocalWrite};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{PaykitError, Result};
 use crate::marks::{DropMark, QueuedRequest, MAX_DROPPED_MARKS};
 use crate::notices::{KeptNotice, NoticeKind};
-use crate::records::KeptMessage;
 use crate::state::{self, key, Binder, Tx};
 use crate::Paykit;
 
+/// The delivery of a request: when this app saw it, on the device clock, and when the
+/// sender's inbox accepted it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-enum Outcome {
-    Pending,
-    Restored,
-    Unknown,
-    Accepted {
-        observed_at_ms: u64,
-        accepted_at_ms: u64,
-    },
-    Undelivered,
-}
-
-impl Outcome {
-    /// A former installation can know that its own attempt was never sent while
-    /// another copy of the same original reports potential delivery.
-    fn with(self, other: Self) -> Self {
-        match (self, other) {
-            (at @ Self::Accepted { .. }, _) | (_, at @ Self::Accepted { .. }) => at,
-            (Self::Unknown, _) | (_, Self::Unknown) => Self::Unknown,
-            (Self::Undelivered, _) | (_, Self::Undelivered) => Self::Undelivered,
-            (Self::Restored, _) | (_, Self::Restored) => Self::Restored,
-            (Self::Pending, Self::Pending) => Self::Pending,
-        }
-    }
-
-    fn settled(self) -> bool {
-        matches!(self, Self::Accepted { .. } | Self::Undelivered)
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Original {
-    id: String,
-    #[serde(with = "serde_b64")]
-    hash: [u8; 32],
-    message: KeptMessage,
+struct Accepted {
+    observed_at_ms: u64,
+    accepted_at_ms: u64,
+}
+
+/// A request signed for a mark, and the times the mark held then.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Ask {
+    request: QueuedRequest,
     from_ms: u64,
     latest_ms: u64,
-    generation: u64,
-    outcome: Outcome,
+    /// `None` while the outbox owes it. One given up leaves the row.
+    #[serde(deserialize_with = "Option::deserialize")]
+    accepted: Option<Accepted>,
 }
 
-impl Original {
+impl Ask {
     fn covers_window(&self, from: u64, until: u64) -> bool {
         self.from_ms <= from && until <= self.latest_ms
     }
 
-    fn covers(&self, mark: &DropMark) -> bool {
+    /// Whether this is the request `mark` names as queued, or, when it names none, as after a
+    /// restore in place from an earlier backup, one that covers all it holds.
+    fn is_for(&self, mark: &DropMark) -> bool {
         match &mark.queued {
-            Some(q) => {
-                q.msg_id == self.id
-                    && q.hash == self.hash
-                    && self.from_ms <= mark.latest_ms
-                    && mark.earliest_ms <= self.latest_ms
-            }
+            Some(queued) => *queued == self.request,
             None => self.covers_window(mark.earliest_ms, mark.latest_ms),
         }
     }
@@ -85,65 +59,52 @@ struct RetiredWindow {
     raised_ms: u64,
 }
 
-/// The open-ended asks identified for a sender, with the earliest unresolved window for
-/// which a selected backup could not identify any original.
+/// The requests made for a sender's dropped replies, and the windows retired while the outbox
+/// still owed one.
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReplyAsks {
-    #[serde(deserialize_with = "Option::deserialize")]
-    unidentified_from: Option<u64>,
-    originals: Vec<Original>,
+    asks: Vec<Ask>,
     retired: Vec<RetiredWindow>,
 }
 
 impl ReplyAsks {
     fn is_empty(&self) -> bool {
-        self.unidentified_from.is_none() && self.originals.is_empty() && self.retired.is_empty()
+        self.asks.is_empty() && self.retired.is_empty()
     }
 
-    pub(crate) fn check(&self, sender: &[u8; 32], binder: &Binder<'_>) -> Result<()> {
-        let mut ids = std::collections::BTreeSet::new();
-        if self.originals.len() > MAX_DROPPED_MARKS {
-            return Err(PaykitError::corrupt());
-        }
-        let mut windows = std::collections::BTreeSet::new();
-        if self
-            .retired
-            .iter()
-            .any(|w| w.from_ms > w.until_ms || !windows.insert(w.from_ms))
+    /// Whether the outbox still owes a request, as far as this app has seen
+    /// ([`Paykit::reconcile_reply_asks`]).
+    fn owes_one(&self) -> bool {
+        self.asks.iter().any(|ask| ask.accepted.is_none())
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        let mut windows = BTreeSet::new();
+        let mut ids = BTreeSet::new();
+        if self.asks.len() > MAX_DROPPED_MARKS
+            || self
+                .retired
+                .iter()
+                .any(|w| w.from_ms > w.until_ms || !windows.insert(w.from_ms))
+            || self
+                .asks
+                .iter()
+                .any(|ask| ask.from_ms > ask.latest_ms || !ids.insert(&ask.request.msg_id))
         {
             return Err(PaykitError::corrupt());
-        }
-        for original in &self.originals {
-            let stored = original.message.stored(sender)?;
-            let Body::ResendRequest(body) = stored.body() else {
-                return Err(PaykitError::corrupt());
-            };
-            if original.generation == 0
-                || stored.sender() != *binder.identity()
-                || Some(stored.cert().app_id()) != binder.app_id()
-                || stored.message().msg_id != original.id
-                || stored.hash() != original.hash
-                || original.from_ms > original.latest_ms
-                || body.accepted_from != Some(original.from_ms)
-                || body.accepted_until.is_some()
-                || !body.msg_ids.is_empty()
-                || !body.request_hashes.is_empty()
-                || !ids.insert(&original.id)
-            {
-                return Err(PaykitError::corrupt());
-            }
         }
         Ok(())
     }
 
-    /// A completed ask covers only the dropped times it was prepared for, and only
+    /// A delivered ask covers only the dropped times it was prepared for, and only
     /// when the sender accepted it while that window could still be recovered.
     pub(crate) fn delivered_in_time(&self, from: u64, until: u64) -> bool {
-        self.originals.iter().any(|o| {
-            o.covers_window(from, until)
-                && matches!(o.outcome, Outcome::Accepted {accepted_at_ms, ..}
-                    if accepted_at_ms < until.saturating_add(crate::KEPT_MESSAGE_MS))
+        self.asks.iter().any(|ask| {
+            ask.covers_window(from, until)
+                && ask.accepted.is_some_and(|accepted| {
+                    accepted.accepted_at_ms < until.saturating_add(crate::KEPT_MESSAGE_MS)
+                })
         })
     }
 
@@ -163,27 +124,6 @@ impl ReplyAsks {
         ))
     }
 
-    /// Only a closed time selection wholly before the held window is disjoint. An ID or
-    /// request hash can select a message in the window independently of any time fields.
-    pub(crate) fn permits(&self, body: &ResendRequest, pending: Option<(&str, [u8; 32])>) -> bool {
-        let overlaps = |from| {
-            !body.msg_ids.is_empty()
-                || !body.request_hashes.is_empty()
-                || body.accepted_until.is_none_or(|until| until >= from)
-        };
-        !self.unidentified_from.is_some_and(overlaps)
-            && self.originals.iter().all(|original| {
-                original.outcome.settled()
-                    || !overlaps(original.from_ms)
-                    || (original.outcome == Outcome::Pending
-                        && pending == Some((&original.id, original.hash)))
-            })
-    }
-
-    fn hold_unidentified(&mut self, from: u64) {
-        self.unidentified_from = Some(self.unidentified_from.map_or(from, |prior| prior.min(from)));
-    }
-
     fn retire(&mut self, window: RetiredWindow) {
         if let Some(before) = self
             .retired
@@ -197,27 +137,30 @@ impl ReplyAsks {
         }
     }
 
-    fn import(&mut self, other: Self) -> Result<()> {
-        if let Some(from) = other.unidentified_from {
-            self.hold_unidentified(from);
-        }
+    /// Take what `other`, the row of the installation or of a backup, still says at a restore:
+    /// the windows retired, the requests seen delivered, and those the installation still owes.
+    /// Any other is taken out of the restored outbox (Paykit spec 7.2, "What a restore loses").
+    fn import(&mut self, other: Self, still_owed: &impl Fn(&QueuedRequest) -> bool) -> Result<()> {
         for window in other.retired {
             self.retire(window);
         }
-        for mut incoming in other.originals {
-            if incoming.outcome == Outcome::Pending {
-                incoming.outcome = Outcome::Restored;
+        for ask in other.asks {
+            if ask.accepted.is_none() && !still_owed(&ask.request) {
+                continue;
             }
-            if let Some(existing) = self.originals.iter_mut().find(|v| v.id == incoming.id) {
-                if existing.hash != incoming.hash
-                    || existing.latest_ms != incoming.latest_ms
-                    || existing.generation != incoming.generation
+            let held = self
+                .asks
+                .iter_mut()
+                .find(|held| held.request.msg_id == ask.request.msg_id);
+            match held {
+                None => self.asks.push(ask),
+                Some(held)
+                    if held.request == ask.request
+                        && (held.from_ms, held.latest_ms) == (ask.from_ms, ask.latest_ms) =>
                 {
-                    return Err(PaykitError::corrupt());
+                    held.accepted = held.accepted.or(ask.accepted);
                 }
-                existing.outcome = existing.outcome.with(incoming.outcome);
-            } else {
-                self.originals.push(incoming);
+                Some(_) => return Err(PaykitError::corrupt()),
             }
         }
         Ok(())
@@ -256,8 +199,8 @@ fn joined_loss(mut notice: KeptNotice, previous: Option<&KeptNotice>) -> KeptNot
     notice
 }
 
-/// Retire the recovery obligation in the intake commit. If the native outbox could have
-/// accepted an identified request, the next SDK pass checks it before telling the host.
+/// Retire the recovery obligation in the intake commit. While a request may have been
+/// delivered since the last pass, the next one checks it before telling the host.
 ///
 /// `asks` holds the asks kept for each sender, by their keys.
 pub(crate) fn retire_in_receive(
@@ -326,7 +269,7 @@ fn retired_writes(
         if previous.is_some_and(|n| n.lost >= notice.lost) {
             continue;
         }
-        if held.originals.iter().any(|o| !o.outcome.settled()) {
+        if held.owes_one() {
             held.retire(RetiredWindow {
                 from_ms,
                 until_ms,
@@ -354,10 +297,12 @@ fn retired_writes(
 }
 
 /// Combine the selected history with evidence from this installation before replacing it.
+/// `still_owed` tells the requests this installation's outbox still owes.
 pub(crate) fn restore(
     restoring: &crate::protocol::Restoring<'_, '_>,
     binder: &Binder<'_>,
     state: &[(Vec<u8>, Vec<u8>)],
+    still_owed: &impl Fn(&QueuedRequest) -> bool,
 ) -> std::result::Result<Vec<LocalWrite>, String> {
     let previous = restoring
         .previous_local_scan(key::REPLY_ASKS.as_bytes())
@@ -376,20 +321,8 @@ pub(crate) fn restore(
         requests
             .entry(sender)
             .or_default()
-            .import(source)
+            .import(source, still_owed)
             .map_err(|_| "conflicting recovery request evidence")?;
-    }
-    for (k, v) in state
-        .iter()
-        .filter(|(k, _)| k.starts_with(key::DROPPED_REPLIES.as_bytes()))
-    {
-        let mark =
-            state::restored::<DropMark>(k, v, binder).map_err(|_| "invalid dropped reply mark")?;
-        let held = requests.entry(mark.sender).or_default();
-        let identified = held.originals.iter().any(|original| original.covers(&mark));
-        if !identified {
-            held.hold_unidentified(mark.earliest_ms);
-        }
     }
     let retained = restoring
         .previous_local_scan(key::NOTICES.as_bytes())
@@ -429,7 +362,7 @@ pub(crate) fn restore(
         writes.push(state::local_put(key, &notice).map_err(|_| "invalid loss notice")?);
     }
     for (sender, held) in requests {
-        held.check(&sender, binder)
+        held.check()
             .map_err(|_| "invalid merged recovery request evidence")?;
         if held.is_empty() {
             continue;
@@ -442,40 +375,9 @@ pub(crate) fn restore(
     Ok(writes)
 }
 
-/// A queued re-send request may proceed when the sender has no overlapping uncertainty,
-/// or when the mark still identifies this exact pending original (Paykit spec 7.2).
-pub(crate) fn may_deliver_request(
-    delivery: &pubky_dispatch_client::app::DeliveryView<'_>,
-) -> Result<bool> {
-    let message = delivery.message();
-    let Some(asks) = state::delivery_get::<ReplyAsks>(delivery, &key::reply_asks(&message.to))?
-    else {
-        return Ok(true);
-    };
-    let body = ResendRequest::from_body(&message.body).map_err(|_| PaykitError::corrupt())?;
-    if asks.permits(&body, None) {
-        return Ok(true);
-    }
-    let mark = state::delivery_get::<DropMark>(delivery, &key::dropped_replies(&message.to))?;
-    Ok(mark.and_then(|m| m.queued).is_some_and(|q| {
-        q.msg_id == message.msg_id
-            && q.hash == delivery.hash()
-            && asks.permits(&body, Some((&q.msg_id, q.hash)))
-    }))
-}
-
 impl Paykit {
-    pub(crate) async fn recovery_request_permitted(
-        &self,
-        to: &[u8; 32],
-        body: &ResendRequest,
-        original: Option<(&str, [u8; 32])>,
-    ) -> Result<bool> {
-        let held = self.local_get::<ReplyAsks>(&key::reply_asks(to)).await?;
-        Ok(held.is_none_or(|held| held.permits(body, original)))
-    }
-
-    /// Keep the exact signed request and its mark in the same local outbox commit.
+    /// Keep the signed request, its mark and its row in the same local outbox commit. The caller
+    /// made sure that the outbox owes none to that sender ([`Paykit::senders_owed_an_ask`]).
     pub(crate) async fn queue_reply_ask(
         &mut self,
         mut mark: DropMark,
@@ -483,31 +385,25 @@ impl Paykit {
     ) -> Result<u64> {
         let k = key::reply_asks(&mark.sender);
         let mut held = self.local_get::<ReplyAsks>(&k).await?.unwrap_or_default();
-        if !held.permits(&selection.request(), None) {
-            return Ok(0);
-        }
         let signed = self.resend_request_message(mark.sender, selection)?;
         let id = signed.msg_id().to_owned();
-        let hash = signed.hash();
-        // Retain the last positive coverage if another ask becomes uncertain.
-        let covered = std::mem::take(&mut held.originals).into_iter().rfind(|o| {
-            matches!(o.outcome, Outcome::Accepted { .. })
-                && o.covers_window(mark.earliest_ms, mark.latest_ms)
-        });
-        held.originals.extend(covered);
-        held.originals.push(Original {
-            id: id.clone(),
-            hash,
-            message: KeptMessage::signed(self.identity(), self.app.cert().signed(), &signed),
+        let request = QueuedRequest {
+            msg_id: id.clone(),
+            hash: signed.hash(),
+        };
+        // The last delivered one that covers the mark still speaks for it if this one is
+        // given up.
+        let covered = std::mem::take(&mut held.asks)
+            .into_iter()
+            .rfind(|ask| ask.covers_window(mark.earliest_ms, mark.latest_ms));
+        held.asks.extend(covered);
+        held.asks.push(Ask {
+            request: request.clone(),
             from_ms: mark.earliest_ms,
             latest_ms: mark.latest_ms,
-            generation: self.app.own_identity().generation(),
-            outcome: Outcome::Pending,
+            accepted: None,
         });
-        mark.queued = Some(QueuedRequest {
-            msg_id: id.clone(),
-            hash,
-        });
+        mark.queued = Some(request);
         let mut tx = Tx::default();
         tx.put(&key::dropped_replies(&mark.sender), &mark)?;
         tx.put(&k, &held)?;
@@ -515,11 +411,8 @@ impl Paykit {
         self.app
             .queue_signed_with(crate::protocol::BACKUP_NAME, signed, &tx.into_writes())
             .await?;
-        if matches!(
-            self.send_message(&id).await,
-            Ok(Some(Delivery::Accepted { .. }))
-        ) {
-            self.reconcile_reply_asks().await?;
+        if self.send_message(&id).await.is_ok() {
+            self.settle_reply_asks(&mark.sender, held).await?;
         }
         Ok(1)
     }
@@ -557,114 +450,105 @@ impl Paykit {
         Ok(true)
     }
 
-    /// Bring the mark and its delivery evidence up to date together. An absent sent row
-    /// or a final failure of a later try proves nothing about a previous try.
+    /// Bring every mark of dropped replies and the requests made for it up to date with the
+    /// outbox ([`Paykit::settle_reply_asks`]).
     pub(crate) async fn reconcile_reply_asks(&mut self) -> Result<()> {
-        for (peer, mut held) in self.local_scan::<ReplyAsks>(key::REPLY_ASKS).await? {
-            if held.originals.is_empty() && held.retired.is_empty() {
-                continue;
-            }
+        for (peer, held) in self.local_scan::<ReplyAsks>(key::REPLY_ASKS).await? {
             let sender = pubky_dispatch_core::enc::unb64_array::<32>(&peer)
                 .map_err(|_| PaykitError::corrupt())?;
-            let k = key::reply_asks(&sender);
-            let mark_key = key::dropped_replies(&sender);
-            let mut mark = self.local_get::<DropMark>(&mark_key).await?;
-            let previous_mark = mark.clone();
-            let mut changed = false;
-            let mut tx = Tx::default();
-            for original in &mut held.originals {
-                if !original.outcome.settled() {
-                    if let Some(Delivery::Accepted { accepted_at_ms }) =
-                        self.app.delivery(&original.id).await?
-                    {
-                        let expected = original.message.stored(&sender)?;
-                        let sent = self.app.sent_message(&original.id).await?;
-                        if !sent.is_some_and(|s| {
-                            s.to == sender
-                                && s.kind == expected.message().kind
-                                && &s.plaintext == expected.plaintext()
-                                && s.accepted_at_ms == accepted_at_ms
-                        }) {
-                            return Err(PaykitError::corrupt());
-                        }
-                        original.outcome = Outcome::Accepted {
-                            observed_at_ms: self.now(),
-                            accepted_at_ms,
-                        };
-                        changed = true;
-                    }
-                }
-                if let Some(mark) = mark.as_mut() {
-                    if original.covers(mark) && original.outcome.settled() {
-                        if let Outcome::Accepted {
-                            observed_at_ms: at, ..
-                        } = original.outcome
-                        {
-                            mark.asked_at_ms = Some(mark.asked_at_ms.map_or(at, |old| old.max(at)));
-                        }
-                        mark.queued = None;
-                    }
-                }
-            }
-            for window in std::mem::take(&mut held.retired) {
-                if let Some((key, notice)) =
-                    held.lost_notice(&sender, window.from_ms, window.until_ms, window.raised_ms)
-                {
-                    let previous = self.kept_notice(&key).await?;
-                    tx.put(&key, &joined_loss(notice, previous.as_ref()))?;
-                }
-                changed = true;
-            }
-            if let Some(mark) = &mark {
-                if Some(mark) != previous_mark.as_ref() {
-                    tx.put(&mark_key, mark)?;
-                }
-            } else {
-                let before = held.originals.len();
-                held.originals.retain(|v| !v.outcome.settled());
-                changed |= held.originals.len() != before;
-            }
-            if changed {
-                if held.is_empty() {
-                    tx.delete(&k);
-                } else {
-                    tx.put(&k, &held)?;
-                }
-            }
-            self.local_commit(tx).await?;
+            self.settle_reply_asks(&sender, held).await?;
         }
         Ok(())
     }
 
-    /// Only the owning Paykit request may take a first-delivery duty, with its outcome
-    /// in the very commit used to acknowledge it. Re-send duties remain with their owner.
-    pub(crate) async fn take_reply_ask_duty(&self, tx: &mut Tx, event: &AppEvent) -> Result<bool> {
-        let (id, outcome) = match event {
-            AppEvent::MessageUndelivered {
-                msg_id,
-                resend: false,
-                ..
-            } => (msg_id, Outcome::Undelivered),
-            AppEvent::DeliveryUnknown { msg_id, .. } => (msg_id, Outcome::Unknown),
-            _ => return Ok(false),
-        };
-        for (peer, mut held) in self.local_scan::<ReplyAsks>(key::REPLY_ASKS).await? {
-            if let Some(original) = held.originals.iter_mut().find(|v| &v.id == id) {
-                let observed = original.outcome.with(outcome);
-                if original.outcome != observed {
-                    original.outcome = observed;
-                    tx.put(&format!("{}{peer}", key::REPLY_ASKS), &held)?;
+    /// Record, in `sender`'s mark and its row `held`, what became of each request the outbox
+    /// owed. Once it ended, the 24 hours to the mark's next request count from now, whether it
+    /// was delivered or given up as possibly delivered. Only a delivered one stays, as what
+    /// keeps the host from being told of a loss, and only while the mark lives (Paykit spec 9).
+    ///
+    /// # Errors
+    ///
+    /// A store failure; a corrupt store when the mark names a request that `held` lacks, or the
+    /// message delivered under its `msg_id` is another one.
+    pub(crate) async fn settle_reply_asks(
+        &mut self,
+        sender: &[u8; 32],
+        mut held: ReplyAsks,
+    ) -> Result<()> {
+        let k = key::reply_asks(sender);
+        let mark_key = key::dropped_replies(sender);
+        let mut mark = self.local_get::<DropMark>(&mark_key).await?;
+        let named = mark.as_ref().and_then(|mark| mark.queued.as_ref());
+        if named.is_some_and(|named| held.asks.iter().all(|ask| ask.request != *named)) {
+            return Err(PaykitError::corrupt());
+        }
+        let previous_mark = mark.clone();
+        let now = self.now();
+        let mut changed = !held.retired.is_empty();
+        let mut tx = Tx::default();
+        for mut ask in std::mem::take(&mut held.asks) {
+            if ask.accepted.is_none() {
+                match self.app.delivery(&ask.request.msg_id).await? {
+                    Some(Delivery::Queued { .. } | Delivery::Kept { .. }) => {
+                        held.asks.push(ask);
+                        continue;
+                    }
+                    Some(Delivery::Accepted { accepted_at_ms }) => {
+                        self.delivered_request(sender, &ask.request).await?;
+                        ask.accepted = Some(Accepted {
+                            observed_at_ms: now,
+                            accepted_at_ms,
+                        });
+                    }
+                    // Given up, or no longer known to the outbox.
+                    _ => {}
                 }
-                return Ok(true);
+                changed = true;
+            }
+            if let Some(mark) = mark.as_mut().filter(|mark| ask.is_for(mark)) {
+                // The latest end counts, but none ahead of the clock, as one seen before the
+                // clock was set back: it would hide each later one, and hold nothing back.
+                let ended = ask.accepted.map_or(now, |at| at.observed_at_ms);
+                let later = mark.asked_at_ms.is_none_or(|at| at < ended || at > now);
+                if ended <= now && later {
+                    mark.asked_at_ms = Some(ended);
+                }
+                mark.queued = None;
+            }
+            if ask.accepted.is_some() {
+                held.asks.push(ask);
             }
         }
-        Ok(false)
+        for window in std::mem::take(&mut held.retired) {
+            if let Some((key, notice)) =
+                held.lost_notice(sender, window.from_ms, window.until_ms, window.raised_ms)
+            {
+                let previous = self.kept_notice(&key).await?;
+                tx.put(&key, &joined_loss(notice, previous.as_ref()))?;
+            }
+        }
+        if let Some(mark) = &mark {
+            if Some(mark) != previous_mark.as_ref() {
+                tx.put(&mark_key, mark)?;
+            }
+        } else {
+            let before = held.asks.len();
+            held.asks.retain(|ask| ask.accepted.is_none());
+            changed |= held.asks.len() != before;
+        }
+        if held.is_empty() {
+            tx.delete(&k);
+        } else if changed {
+            tx.put(&k, &held)?;
+        }
+        self.local_commit(tx).await
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{retired_writes, KeptNotice, Outcome};
+    use super::{retired_writes, Accepted, Ask, KeptNotice, ReplyAsks};
+    use crate::marks::QueuedRequest;
     use crate::receive::Fail;
     use crate::state::key;
     use std::collections::BTreeMap;
@@ -693,24 +577,47 @@ mod tests {
     }
 
     #[test]
-    fn test_restore_composes_observations_of_the_same_signed_original() {
-        let accepted = Outcome::Accepted {
-            observed_at_ms: 17,
-            accepted_at_ms: 12,
+    fn test_reply_asks_restored_when_delivered_or_still_owed_by_the_installation() {
+        let ask = |accepted| Ask {
+            request: QueuedRequest {
+                msg_id: "123e4567-e89b-42d3-a456-426614174000".into(),
+                hash: [7; 32],
+            },
+            from_ms: 10,
+            latest_ms: 12,
+            accepted,
         };
-        for (left, right, expected) in [
-            (
-                Outcome::Restored,
-                Outcome::Undelivered,
-                Outcome::Undelivered,
-            ),
-            (Outcome::Unknown, Outcome::Undelivered, Outcome::Unknown),
-            (Outcome::Restored, Outcome::Unknown, Outcome::Unknown),
-            (Outcome::Unknown, accepted, accepted),
-            (Outcome::Undelivered, accepted, accepted),
+        let row = |ask| ReplyAsks {
+            asks: vec![ask],
+            retired: Vec::new(),
+        };
+        let accepted = Some(Accepted {
+            observed_at_ms: 17,
+            accepted_at_ms: 14,
+        });
+        for (installed, backup, owed, restored) in [
+            (None, None, false, vec![]),
+            (None, None, true, vec![ask(None)]),
+            (accepted, None, false, vec![ask(accepted)]),
+            (accepted, None, true, vec![ask(accepted)]),
+            (None, accepted, true, vec![ask(accepted)]),
+            (accepted, accepted, false, vec![ask(accepted)]),
         ] {
-            assert_eq!(left.with(right), expected);
-            assert_eq!(right.with(left), expected);
+            let mut held = ReplyAsks::default();
+            held.import(row(ask(installed)), &|_: &_| owed).unwrap();
+            held.import(row(ask(backup)), &|_: &_| owed).unwrap();
+            assert_eq!(held.asks, restored);
+        }
+        // Another request under the same ID, or one made for other times, isn't the same.
+        let mut hash = ask(accepted);
+        hash.request.hash = [8; 32];
+        let mut from = ask(accepted);
+        from.from_ms = 11;
+        let mut latest = ask(accepted);
+        latest.latest_ms = 13;
+        for other in [hash, from, latest] {
+            let mut held = row(ask(accepted));
+            assert!(held.import(row(other), &|_: &_| true).is_err());
         }
     }
 }

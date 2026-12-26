@@ -677,10 +677,14 @@ async fn test_status_running_doubt_of_an_attempt_no_claim_lists() {
 
 #[tokio::test]
 async fn test_status_running_doubt_of_an_attempt_no_entry_holds() {
-    // The attempt came after the backup, so no entry holds it: the reconciliation found its
-    // payment running, and the user then ended it as failed. It is in doubt while its claim
-    // lists it, and nothing reads the doubt once it doesn't.
+    // The attempt came after the backup, and the method's history doesn't survive a restore, so
+    // no entry holds it: the reconciliation found its payment running, and the user then ended
+    // it as failed. It is in doubt while its claim lists it, and nothing reads the doubt once
+    // it doesn't.
     let w = World::new();
+    let declared = w.rail.declaration();
+    w.rail
+        .set_declaration(declared.with_history_survives_restore(false));
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
     let request = Asked::Once.request(&w, &mut shop, &mut wallet).await;

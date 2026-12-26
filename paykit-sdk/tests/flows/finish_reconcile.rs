@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use paykit_lib::AttemptId;
-use paykit_sdk::rail::Behaviour;
+use paykit_sdk::rail::{Behaviour, RailOutcome};
 use paykit_sdk::{
     AppScopes, PayOptions, PayOutcome, Paykit, PaykitBackup, PaykitConfig, Rail, ReconcileFinish,
     ReconcileReport, Refusal, RequestStatus, Resolution,
@@ -127,7 +127,7 @@ impl LeftOpen {
         Self::of(true, true),
     ];
 
-    const fn of(journaled: bool, running: bool) -> Self {
+    pub(crate) const fn of(journaled: bool, running: bool) -> Self {
         Self { journaled, running }
     }
 
@@ -175,19 +175,11 @@ pub(crate) fn pending(result: paykit_sdk::Result<PayOutcome>) -> AttemptId {
     }
 }
 
-/// Whether `report` names `attempt`, in doubt or with the outcome of a payment still open.
+/// Whether `report` lists `attempt` as in doubt. The outcome of a payment still open doesn't
+/// count: the host may have acknowledged it, and is then told of it no more.
 pub(crate) fn reported(report: &ReconcileReport, attempt: AttemptId) -> bool {
-    report
-        .doubtful
-        .iter()
-        .any(|d| d.attempts.contains(&attempt))
-        || report.resolved.iter().any(|outcome| {
-            matches!(
-                outcome,
-                PayOutcome::Pending { attempt_id, .. } | PayOutcome::Uncertain { attempt_id, .. }
-                    if *attempt_id == attempt
-            )
-        })
+    let mut doubtful = report.doubtful.iter();
+    doubtful.any(|doubt| doubt.attempts.contains(&attempt))
 }
 
 /// The doubt a payment is refused with, for the user to confirm.
@@ -440,6 +432,433 @@ async fn test_finish_reconcile_unresolved_payment_ends_and_stays_held() {
     }
 }
 
+/// What the payment method says of a payment a restore left open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lookup {
+    /// It still runs.
+    Running,
+    /// It can't tell for now, as while its node syncs.
+    Unavailable,
+    /// It refuses to look the payment up.
+    Refused,
+}
+
+#[tokio::test]
+async fn test_finish_reconcile_lists_an_open_payment_as_doubtful_until_it_ends() {
+    // A payment the restore leaves open, made before the backup or after it, with a method
+    // whose history survives a restore. Every report lists it as one that may be paid, also
+    // once the host has acknowledged its open outcome and is told of that no more, until the
+    // payment ends (Paykit spec 7.2, 7.3).
+    for journaled in [true, false] {
+        for lookup in [Lookup::Running, Lookup::Unavailable, Lookup::Refused] {
+            Box::pin(lists_an_open_payment(journaled, lookup)).await;
+        }
+    }
+}
+
+/// `journaled`: the payment was made before the backup, whose journal holds it.
+async fn lists_an_open_payment(journaled: bool, lookup: Lookup) {
+    let case = format!("journaled {journaled}, {lookup:?}");
+    let w = LeftOpen::of(journaled, true).world();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let before = wallet.backup().await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let open = wallet.pay_request(&request, PayOptions::default()).await;
+    let attempt = pending(open.outcome);
+    let after = wallet.backup().await.unwrap();
+    drop(wallet);
+    let silent = |silent: bool| match lookup {
+        Lookup::Running => {}
+        Lookup::Unavailable => w.rail.set_lookup_unavailable(&attempt, silent),
+        Lookup::Refused => w.rail.set_lookup_refused(&attempt, silent),
+    };
+    silent(true);
+    let backup = if journaled { after } else { before };
+    let mut app = restore_on(&w, &backup, store()).await;
+    app.receive(None).await.unwrap();
+    let listed = |report: &ReconcileReport| -> Vec<AttemptId> {
+        let doubtful = report.doubtful.iter();
+        doubtful.flat_map(|doubt| doubt.attempts.clone()).collect()
+    };
+    let report = finished(&mut app).await;
+    assert_eq!(listed(&report), [attempt], "{case}: {report:?}");
+
+    let mut acknowledged = 0;
+    for round in 0..2 {
+        let resumed = app.resume_payments().await;
+        assert_eq!(resumed.is_err(), lookup == Lookup::Refused, "{resumed:?}");
+        for outcome in app.payment_outcomes().await.unwrap() {
+            assert_eq!(outcome.attempt_id(), attempt, "{case}: {outcome:?}");
+            app.acknowledge_payment_outcome(&outcome).await.unwrap();
+            acknowledged += 1;
+        }
+        let report = app.reconcile().await.unwrap();
+        assert!(report.resolved.is_empty(), "{case}, {round}: {report:?}");
+        assert_eq!(listed(&report), [attempt], "{case}, {round}: {report:?}");
+    }
+    // The host is told once that it is open, where the method says so.
+    assert!(acknowledged <= 1, "{case}: {acknowledged}");
+    if lookup == Lookup::Running {
+        assert_eq!(acknowledged, 1, "{case}");
+    }
+
+    silent(false);
+    w.rail.settle(&attempt, true);
+    app.resume_payments().await.unwrap();
+    let report = app.reconcile().await.unwrap();
+    assert!(report.doubtful.is_empty(), "{case}: {report:?}");
+    let paid = app.request(&request).await.unwrap().status;
+    assert_eq!(paid, RequestStatus::Paid, "{case}");
+    assert_eq!(w.rail.pay_calls(&attempt), 1, "{case}");
+}
+
+#[tokio::test]
+async fn test_finish_reconcile_payment_the_method_cannot_answer_for_holds_only_itself() {
+    // Alice pays bob after her backup, and her phone is lost before the outcome is written.
+    // On the new one the method can't yet say what became of that payment, as while its node
+    // syncs. The restore ends all the same: that payment is shown as one that may be paid,
+    // and another request is paid. A resume asks about it again, also after a reload, and
+    // finishes it once the method answers (Paykit spec 7.2, 7.3; Dispatch spec 12.4).
+    for paid in [true, false] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        let now = w.clock.now_ms();
+        let request = request_from(&mut shop, w.alice_id(), draft("1", now)).await;
+        let other = request_from(&mut shop, w.alice_id(), draft("2", now)).await;
+        wallet.receive(None).await.unwrap();
+        let backup = wallet.backup().await.unwrap();
+        w.rail.next(Behaviour::Hang);
+        let open = wallet.pay_request(&request, PayOptions::default()).await;
+        let attempt = pending(open.outcome);
+        let id = wallet.app_id();
+        drop(wallet);
+        w.rail.set_lookup_unavailable(&attempt, true);
+        let storage = store();
+        let mut app = restore_on(&w, &backup, Arc::clone(&storage)).await;
+        app.receive(None).await.unwrap();
+        let report = finished(&mut app).await;
+        assert!(reported(&report, attempt), "{report:?}");
+        assert!(!app.app().reconcile_mode());
+
+        let status = async |app: &Paykit| app.request(&request).await.unwrap().status;
+        assert_eq!(status(&app).await, RequestStatus::MayBePaid);
+        let again = app.pay_request(&request, PayOptions::default()).await;
+        assert!(again.outcome.is_err(), "{again:?}");
+        let paid_other = app.pay_request(&other, PayOptions::default()).await;
+        assert!(
+            matches!(paid_other.outcome, Ok(PayOutcome::Paid { .. })),
+            "{paid_other:?}"
+        );
+
+        // Asked again at each resume, which tells nothing new meanwhile.
+        for reload in [false, true] {
+            if reload {
+                drop(app);
+                app = w
+                    .load_on_clock(&w.alice, Arc::clone(&storage), id, Arc::clone(&w.clock))
+                    .await;
+                app.receive(None).await.unwrap();
+            }
+            let asked = w.rail.lookups_asked(&attempt);
+            app.resume_payments().await.unwrap();
+            assert!(w.rail.lookups_asked(&attempt) > asked, "reload {reload}");
+            assert_eq!(status(&app).await, RequestStatus::MayBePaid);
+        }
+        w.rail.settle(&attempt, paid);
+        w.rail.set_lookup_unavailable(&attempt, false);
+        app.resume_payments().await.unwrap();
+        let told = if paid {
+            RequestStatus::Paid
+        } else {
+            RequestStatus::Open
+        };
+        assert_eq!(status(&app).await, told);
+        assert_eq!(w.rail.all_pay_calls().len(), 2);
+        assert_eq!(w.rail.pay_calls(&attempt), 1);
+    }
+}
+
+/// The resume tells the method's refusal of one payment's lookup, which no later try passes.
+async fn resume_tells_the_refusal(app: &mut Paykit) {
+    let told = app.resume_payments().await;
+    assert!(
+        matches!(
+            told,
+            Err(paykit_sdk::PaykitError::Rail(
+                paykit_sdk::RailError::Refused(_)
+            ))
+        ),
+        "{told:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_finish_reconcile_payment_the_method_refuses_to_look_up_holds_only_itself() {
+    // As above, but the method refuses the lookup, at every try, of a payment the backup shows
+    // open or of one made after it. The restore ends beside it and another request is paid,
+    // while each resume tells the host the reason (Paykit spec 7.2, 7.3).
+    for journaled in [true, false] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        let now = w.clock.now_ms();
+        let request = request_from(&mut shop, w.alice_id(), draft("1", now)).await;
+        let other = request_from(&mut shop, w.alice_id(), draft("2", now)).await;
+        wallet.receive(None).await.unwrap();
+        let before = wallet.backup().await.unwrap();
+        w.rail.next(Behaviour::Hang);
+        let open = wallet.pay_request(&request, PayOptions::default()).await;
+        let attempt = pending(open.outcome);
+        let after = wallet.backup().await.unwrap();
+        drop(wallet);
+        w.rail.set_lookup_refused(&attempt, true);
+        let backup = if journaled { after } else { before };
+        let mut app = restore_on(&w, &backup, store()).await;
+        app.receive(None).await.unwrap();
+        let report = finished(&mut app).await;
+        assert!(
+            reported(&report, attempt),
+            "journaled {journaled}: {report:?}"
+        );
+        assert!(!app.app().reconcile_mode());
+        let paid = app.pay_request(&other, PayOptions::default()).await;
+        assert!(
+            matches!(paid.outcome, Ok(PayOutcome::Paid { .. })),
+            "journaled {journaled}: {paid:?}"
+        );
+        let status = async |app: &Paykit| app.request(&request).await.unwrap().status;
+        assert_eq!(status(&app).await, RequestStatus::MayBePaid);
+        resume_tells_the_refusal(&mut app).await;
+        // An explicit reconcile lists it too, with no error of its own.
+        let again = app.reconcile().await.unwrap();
+        assert!(reported(&again, attempt), "{again:?}");
+
+        w.rail.settle(&attempt, true);
+        w.rail.set_lookup_refused(&attempt, false);
+        app.resume_payments().await.unwrap();
+        assert_eq!(status(&app).await, RequestStatus::Paid);
+        assert_eq!(w.rail.pay_calls(&attempt), 1);
+        assert_eq!(w.rail.all_pay_calls().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn test_finish_reconcile_running_payment_after_the_backup_ends_at_a_later_resume() {
+    // A payment made after the backup, which the method still reports running when the restore
+    // ends. The host reads and resumes as at every start, with no other reconcile: once the payment
+    // completes, its outcome is written and its proof reaches the shop; one that failed frees
+    // its request (Paykit spec 7.2, 7.3).
+    for paid in [true, false] {
+        let w = LeftOpen::of(false, true).world();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        let now = w.clock.now_ms();
+        let request = request_from(&mut shop, w.alice_id(), draft("1", now)).await;
+        wallet.receive(None).await.unwrap();
+        let backup = wallet.backup().await.unwrap();
+        w.rail.next(Behaviour::Hang);
+        let open = wallet.pay_request(&request, PayOptions::default()).await;
+        let attempt = pending(open.outcome);
+        let id = wallet.app_id();
+        drop(wallet);
+        let storage = store();
+        let mut app = restore_on(&w, &backup, Arc::clone(&storage)).await;
+        app.receive(None).await.unwrap();
+        let report = finished(&mut app).await;
+        assert!(reported(&report, attempt), "{report:?}");
+        drop(app);
+
+        let mut app = w
+            .load_on_clock(&w.alice, Arc::clone(&storage), id, Arc::clone(&w.clock))
+            .await;
+        app.receive(None).await.unwrap();
+        app.resume_payments().await.unwrap();
+        let status = async |app: &Paykit| app.request(&request).await.unwrap().status;
+        assert_eq!(status(&app).await, RequestStatus::MayBePaid);
+        w.rail.settle(&attempt, paid);
+        app.resume_payments().await.unwrap();
+        app.flush().await.unwrap();
+        shop.receive(None).await.unwrap();
+        let sales = shop.payee_activity().await.unwrap();
+        let sale = sales.iter().next().unwrap();
+        if paid {
+            assert_eq!(status(&app).await, RequestStatus::Paid);
+            assert_eq!(sale.attempt_id, Some(attempt));
+        } else {
+            assert_eq!(status(&app).await, RequestStatus::Open);
+            assert_eq!(sale.attempt_id, None);
+        }
+        assert_eq!(w.rail.all_pay_calls().len(), 1);
+    }
+}
+
+/// How the call of a handoff ends that still ran when the restore ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CallEnds {
+    Paid,
+    Failed,
+    Refused,
+}
+
+#[tokio::test]
+async fn test_finish_reconcile_running_call_holds_only_itself_until_its_answer() {
+    // The method's call for a payment still runs while the wallet is restored, from a backup
+    // taken before the payment or after it, and the method's history doesn't hold it yet. The
+    // restore ends, every report lists that payment as one that may be paid, and another
+    // request is paid meanwhile. The call's own answer then ends it once, at the next resume
+    // and with no other reconcile, also where the history doesn't survive a restore (Paykit
+    // spec 7.2, 7.3).
+    for case in LeftOpen::ALL {
+        // The method says that the call runs, or that the payment is pending too.
+        for pending_told in [false, true] {
+            for ends in [CallEnds::Paid, CallEnds::Failed, CallEnds::Refused] {
+                Box::pin(call_outlives_a_restore(case, pending_told, ends)).await;
+            }
+        }
+    }
+}
+
+async fn call_outlives_a_restore(case: LeftOpen, pending_told: bool, ends: CallEnds) {
+    let named = format!("{case:?}, {pending_told}, {ends:?}");
+    let w = case.world();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let now = w.clock.now_ms();
+    let request = request_from(&mut shop, w.alice_id(), draft("1", now)).await;
+    let other = request_from(&mut shop, w.alice_id(), draft("2", now)).await;
+    wallet.receive(None).await.unwrap();
+    let before = wallet.backup().await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let open = wallet.pay_request(&request, PayOptions::default()).await;
+    let attempt = pending(open.outcome);
+    let after = wallet.backup().await.unwrap();
+    drop(wallet);
+    w.rail.settle(&attempt, true);
+    let made = w.rail.payment(attempt).await.unwrap().unwrap();
+    w.rail.forget_history(&attempt);
+    w.rail.set_handoff_running(&attempt, true);
+    if pending_told {
+        w.rail.keep_handoff_answer(&attempt, RailOutcome::Pending);
+    }
+
+    let backup = if case.journaled { after } else { before };
+    let mut app = restore_on(&w, &backup, store()).await;
+    app.receive(None).await.unwrap();
+    let report = finished(&mut app).await;
+    assert!(reported(&report, attempt), "{named}: {report:?}");
+    let paid = app.pay_request(&other, PayOptions::default()).await.outcome;
+    assert!(
+        matches!(paid, Ok(PayOutcome::Paid { .. })),
+        "{named}: {paid:?}"
+    );
+    let ended = |outcomes: &[PayOutcome]| {
+        let of_attempt = outcomes.iter().filter(|o| o.attempt_id() == attempt);
+        of_attempt
+            .filter(|o| !matches!(o, PayOutcome::Pending { .. } | PayOutcome::Uncertain { .. }))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    for _ in 0..2 {
+        let resumed = app.resume_payments().await.unwrap();
+        assert!(ended(&resumed).is_empty(), "{named}: {resumed:?}");
+        let again = app.pay_request(&request, PayOptions::default()).await;
+        assert!(again.outcome.is_err(), "{named}: {again:?}");
+        let report = app.reconcile().await.unwrap();
+        assert!(reported(&report, attempt), "{named}: {report:?}");
+    }
+
+    w.rail.set_handoff_running(&attempt, false);
+    match ends {
+        CallEnds::Paid => w.rail.keep_handoff_answer(&attempt, made),
+        CallEnds::Failed => w.rail.keep_handoff_answer(&attempt, RailOutcome::Failed),
+        CallEnds::Refused => w.rail.keep_handoff_refusal(&attempt),
+    }
+    let resumed = app.resume_payments().await.unwrap();
+    let paid = ends == CallEnds::Paid;
+    assert!(
+        matches!(
+            (ended(&resumed).as_slice(), paid),
+            ([PayOutcome::Paid { .. }], true) | ([PayOutcome::Failed { .. }], false)
+        ),
+        "{named}: {resumed:?}"
+    );
+    let told = app.payment_outcomes().await.unwrap();
+    assert_eq!(ended(&told).len(), 1, "{named}: {told:?}");
+    for outcome in &told {
+        app.acknowledge_payment_outcome(outcome).await.unwrap();
+    }
+    let resumed = app.resume_payments().await.unwrap();
+    assert!(ended(&resumed).is_empty(), "{named}: {resumed:?}");
+    let report = app.reconcile().await.unwrap();
+    assert!(report.doubtful.is_empty(), "{named}: {report:?}");
+    assert_eq!(w.rail.pay_calls(&attempt), 1, "{named}");
+    assert_eq!(w.rail.all_pay_calls().len(), 2, "{named}");
+
+    app.flush().await.unwrap();
+    shop.receive(None).await.unwrap();
+    let sales = shop.payee_activity().await.unwrap();
+    let sale = sales
+        .iter()
+        .find(|sale| sale.request_hash == Some(request.request_hash))
+        .unwrap();
+    assert_eq!(sale.attempt_id, paid.then_some(attempt), "{named}");
+    let status = app.request(&request).await.unwrap().status;
+    if paid {
+        assert_eq!(status, RequestStatus::Paid, "{named}");
+    } else {
+        // Nothing was paid, so the request can be paid.
+        assert_eq!(status, RequestStatus::Open, "{named}");
+        let again = app.pay_request(&request, PayOptions::default()).await;
+        assert!(
+            matches!(again.outcome, Ok(PayOutcome::Paid { .. })),
+            "{named}: {again:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_finish_reconcile_payment_with_no_answer_and_no_destination_stays_in_doubt() {
+    // As above for a request with two endpoints: the records can't tell which one was paid, so
+    // no entry can be made for the payment. It is shown as one that may be paid, the restore
+    // ends, and the next reconcile asks about it again.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let mut two = draft("1", w.clock.now_ms());
+    if let paykit_lib::bodies::RequestDestination::Endpoints(endpoints) = &mut two.destination {
+        endpoints.insert(
+            crate::common::endpoint("btc-bitcoin-p2wpkh"),
+            paykit_lib::PaymentEndpointPayload::new("bc1qrequest").unwrap(),
+        );
+    }
+    let request = request_from(&mut shop, w.alice_id(), two).await;
+    wallet.receive(None).await.unwrap();
+    let backup = wallet.backup().await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let open = wallet.pay_request(&request, PayOptions::default()).await;
+    let attempt = pending(open.outcome);
+    drop(wallet);
+    w.rail.set_lookup_unavailable(&attempt, true);
+    let mut app = restore_on(&w, &backup, store()).await;
+    app.receive(None).await.unwrap();
+    let report = finished(&mut app).await;
+    assert!(reported(&report, attempt), "{report:?}");
+    assert!(!app.app().reconcile_mode());
+    assert_eq!(
+        app.request(&request).await.unwrap().status,
+        RequestStatus::MayBePaid
+    );
+    let asked = w.rail.lookups_asked(&attempt);
+    let again = app.reconcile().await.unwrap();
+    assert!(reported(&again, attempt), "{again:?}");
+    assert!(w.rail.lookups_asked(&attempt) > asked);
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
 async fn unresolved_payment_stays_held(case: LeftOpen, resolution: Resolution) {
     let w = case.world();
     let mut wallet = w.wallet("wallet").await;
@@ -578,6 +997,28 @@ async fn test_finish_reconcile_restored_attempt_no_claim_lists_ends_and_stays_he
     );
     assert_eq!(doubt.restored, vec![attempt]);
     assert!(w.rail.all_pay_calls().is_empty());
+
+    // The report lists it with its request, also once the host acknowledged its outcome,
+    // until the user resolves it.
+    for outcome in app.payment_outcomes().await.unwrap() {
+        app.acknowledge_payment_outcome(&outcome).await.unwrap();
+    }
+    let report = app.reconcile().await.unwrap();
+    assert!(report.resolved.is_empty(), "{report:?}");
+    let [doubtful] = report.doubtful.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(doubtful.attempts, [attempt]);
+    assert_eq!(doubtful.payee, Some(request.payee));
+    assert_eq!(doubtful.request_hash, Some(request.request_hash));
+    let (key, confirmed) = (doubtful.obligation, UserConfirmed::new());
+    app.resolve_attempt(&key, attempt, Resolution::Failed, confirmed)
+        .await
+        .unwrap();
+    let report = app.reconcile().await.unwrap();
+    assert!(report.doubtful.is_empty(), "{report:?}");
+    let status = app.request(&request).await.unwrap().status;
+    assert_eq!(status, RequestStatus::Open);
 }
 
 #[tokio::test]
@@ -915,6 +1356,44 @@ async fn test_finish_reconcile_reads_a_record_once_its_key_comes() {
         .find(|sale| sale.request_hash == Some(first.request_hash));
     assert!(sale.is_some_and(|s| s.attempt_id.is_some()), "{sales:?}");
     assert_eq!(done(app.finish_reconcile().await.unwrap()), None);
+}
+
+#[tokio::test]
+async fn test_finish_reconcile_after_each_receive_reports_a_payment_whose_key_comes_later() {
+    // The host calls the finish after each receive, also once it answered `Done`, as the guide
+    // says. While the key is missing such a call sends and writes nothing. The call after the
+    // receive that brings the key reports the payment, and the ones after it do nothing again
+    // (Paykit spec 7.2, 7.3).
+    let w = World::new();
+    let (mut app, mut shop, [first, _]) =
+        restored_beside_a_record_awaiting_its_key(&w, Sealed::PaidAfterBackup, false).await;
+    done(finish_after_receives(&mut app).await);
+    for _ in 0..3 {
+        app.receive(None).await.unwrap();
+        let requests = w.router.log().len();
+        assert_eq!(done(app.finish_reconcile().await.unwrap()), None);
+        assert_eq!(w.router.log().len(), requests);
+    }
+    let cert = app.app().cert().clone();
+    crate::unrequested::store_bundle(&w, app.app_id(), &cert);
+    let mut reports = Vec::new();
+    for _ in 0..4 {
+        app.receive(None).await.unwrap();
+        reports.extend(done(app.finish_reconcile().await.unwrap()));
+        app.flush().await.unwrap();
+    }
+    assert!(
+        matches!(reports.as_slice(), [report]
+            if matches!(report.resolved.as_slice(), [PayOutcome::Paid { .. }])),
+        "{reports:?}"
+    );
+    shop.receive(None).await.unwrap();
+    let sales = shop.payee_activity().await.unwrap();
+    let sale = sales
+        .iter()
+        .find(|sale| sale.request_hash == Some(first.request_hash));
+    assert!(sale.is_some_and(|s| s.attempt_id.is_some()), "{sales:?}");
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
 }
 
 #[tokio::test]

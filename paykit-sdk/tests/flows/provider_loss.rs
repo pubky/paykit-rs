@@ -10,6 +10,7 @@ mod gone_claims;
 mod held_list;
 mod list_requests;
 mod notice;
+mod restored_unclaimed;
 mod settled_mark;
 mod unclaimed_attempts;
 mod unseen_divergence;

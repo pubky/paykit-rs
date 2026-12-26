@@ -7,11 +7,12 @@ use crate::{
 };
 use paykit_lib::AttemptId;
 use paykit_sdk::{
-    AppEnv, PayeeLookUp, PayeeTurn, Paykit, PaykitError, PaykitProtocol, PaymentView, Stage,
-    WaitingCall, WaitingCalls,
+    AppEnv, HistoryWork, PayeeLookUp, PayeeTurn, Paykit, PaykitError, PaykitProtocol, PaymentView,
+    Stage, WaitingCall, WaitingCalls,
 };
 use pubky_dispatch_client::app::{
-    AppError, LeaveMode, LeaveReport, Protocol, ProtocolSet, Refusal, UserConfirmed,
+    AppError, HistoryHomeserver, LeaveMode, LeaveReport, Protocol, ProtocolSet, Refusal,
+    UserConfirmed,
 };
 use pubky_dispatch_client::store::StoreHandle;
 use pubky_dispatch_client::transport::BoxFuture;
@@ -134,6 +135,10 @@ pub struct NativeWallet {
     pub(crate) pace: Arc<Mutex<pubky_dispatch_client::app::WaitPace>>,
     /// The transport of the host this wallet was opened with.
     pub(crate) transport: Arc<OwnDispatch>,
+    /// The Homeserver of that host.
+    pub(crate) home: Arc<dyn HistoryHomeserver>,
+    /// What [`NativeWallet::update_history`] goes on with.
+    pub(crate) history: std::sync::Mutex<Option<HistoryWork>>,
     /// Which addresses that host contacts for another party's URL.
     pub(crate) relays: crate::relay::Relays,
     /// The app records of swap providers read while the wallet is open: one older than those isn't
@@ -146,6 +151,7 @@ impl NativeWallet {
         app: Paykit,
         rail: Arc<crate::HostRail>,
         transport: Arc<OwnDispatch>,
+        home: Arc<dyn HistoryHomeserver>,
         relays: crate::relay::Relays,
         ownership: Option<Arc<crate::LeaseOwner>>,
     ) -> Result<Arc<Self>, WalletError> {
@@ -186,6 +192,8 @@ impl NativeWallet {
             rail,
             pace: Arc::default(),
             transport,
+            home,
+            history: std::sync::Mutex::default(),
             relays,
             swap_records_seen: Default::default(),
         }))
@@ -263,6 +271,26 @@ impl NativeWallet {
                 Ok(told)
             }
             refused => refused,
+        }
+    }
+
+    /// [`Self::pay_with_wallet`] for a payment the user starts, once `work` read what the history
+    /// files hold of it ([`Self::look_up`]).
+    pub(crate) async fn pay_by_hand<F>(
+        &self,
+        work: HistoryWork,
+        call: F,
+    ) -> Result<PaymentResult, WalletError>
+    where
+        F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<PaymentResult, WalletError>>
+            + Clone
+            + Send
+            + 'static,
+    {
+        match self.look_up(work).await {
+            // The payment finds the removal too, and answers it.
+            Err(error) if !error.is_app_removed() => Err(error),
+            _ => self.pay_with_wallet(call).await,
         }
     }
 
@@ -669,7 +697,8 @@ async fn passed(mut cut: watch::Receiver<Option<Instant>>) {
 /// Run the wallet's commands in their order until one ends the wallet, and a turn of its sends
 /// ([`Senders`]) whenever none waits. In between, a late answer from the host's `pay` for its
 /// App ID wakes it to settle, at most one settle queued at a time, and an unrecorded answer is
-/// retried with a growing wait.
+/// retried with a growing wait. After a call whose write was only saved, behind earlier ones the
+/// Dispatch hadn't answered, it sends them while nothing else waits ([`Paykit::send_kept`]).
 async fn serve(
     mut app: Paykit,
     id: AppId,
@@ -693,11 +722,16 @@ async fn serve(
                 None => std::future::pending().await,
             }
         };
+        let resend = app.kept_to_send();
         let command = tokio::select! {
             biased;
             command = queue.recv() => command,
             () = settle_at => Some((Command::Settle, None)),
             Some((turn, waiting)) = turns.recv() => Some((Command::Run(turn), Some(waiting))),
+            // Whatever comes meanwhile ends it where it is, so nothing waits for a Dispatch
+            // that doesn't answer. It begins again after that. A failure is no call's: what
+            // stops the wallet is the next call's answer, and the rest goes with a receive.
+            _ = Box::pin(app.send_kept()), if resend => continue,
         };
         let Some((command, waiting)) = command else {
             return Stopped::Dropped;
@@ -877,9 +911,14 @@ impl WalletHost {
         let transport = OwnDispatch::over(env.transport);
         env.transport = transport.clone();
         match open(env).await {
-            Ok(app) => {
-                NativeWallet::opened(app, self.rail.clone(), transport, self.relays, Some(owner))
-            }
+            Ok(app) => NativeWallet::opened(
+                app,
+                self.rail.clone(),
+                transport,
+                self.history.clone(),
+                self.relays,
+                Some(owner),
+            ),
             Err(error) => {
                 // The failed SDK open has dropped its store. Wait for the physical
                 // writer to release before a host can act on the failure and retry.
