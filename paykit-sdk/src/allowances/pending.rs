@@ -256,6 +256,26 @@ impl Paykit {
         }))
     }
 
+    /// Whether a withdrawal received from `peer` is still to be placed over the pending proposal
+    /// it names, which [`Paykit::pending_count`] counts until then (Paykit spec 8.3.1).
+    async fn withdrawal_makes_room(&self, peer: &[u8; 32]) -> Result<bool> {
+        for (_, end) in self.local_scan::<KeptMessage>(key::ALLOWANCE_ENDS).await? {
+            let end = end.stored(&self.identity())?;
+            let id = super::named_allowance(end.body()).ok_or_else(PaykitError::corrupt)?;
+            let target = allowance_record_target(Collection::AllowanceProposals, &end.sender(), id);
+            let key = self.app.record_key(&target)?;
+            if self.app.shared_record(&key).await?.is_some_and(|held| {
+                self.selected_pending(&held).is_ok_and(|(pending, _)| {
+                    let p = pending.proposal();
+                    p.sender() == *peer && end.message().refs[..] == [p.hash()]
+                })
+            }) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(super) async fn absent_record(&mut self, target: &RecordTarget) -> Result<()> {
         match self.app.read_record_fresh(target).await? {
             RecordRead::Kept {
@@ -1435,6 +1455,9 @@ impl Paykit {
             return Ok(Some(Placed::Waits));
         };
         if count >= LIMIT {
+            if self.withdrawal_makes_room(&peer).await? {
+                return Ok(Some(Placed::Waits));
+            }
             let at = key::message_notice(&peer, original);
             if self.kept_notice(&at).await?.is_none() {
                 let notice = crate::stored::given_up_notice(

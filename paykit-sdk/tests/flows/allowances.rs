@@ -16905,6 +16905,120 @@ async fn test_allowances_unread_records_hold_no_new_allowance_and_pay_nothing() 
     }
 }
 
+/// The shop's eight proposals fill the wallet's limit. The shop withdraws one and sends another,
+/// in this order or, with `proposal_first`, the other way round, and the wallet reads both at
+/// once. The new one is recorded, in the room the withdrawal makes (Paykit spec 8.3.1).
+async fn proposal_beside_a_withdrawal(proposal_first: bool) {
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    let mut wallet = Box::pin(paying_wallet(&w)).await;
+    let mut sent = Vec::new();
+    for _ in 0..8 {
+        sent.push(
+            shop.propose_allowance(w.alice_id(), AllowanceRole::Allowee, terms())
+                .await
+                .unwrap(),
+        );
+    }
+    wallet.receive(None).await.unwrap();
+    assert_eq!(wallet.allowances().await.unwrap().len(), 8);
+
+    let id = paykit_lib::AllowanceId::generate().unwrap();
+    if proposal_first {
+        // Another app of the shop's sends it: this one has eight open.
+        competing_proposal(&w, &shop, &wallet, &id);
+    }
+    shop.end_allowance(&sent[0].record).await.unwrap();
+    if !proposal_first {
+        competing_proposal(&w, &shop, &wallet, &id);
+    }
+    wallet.receive(None).await.unwrap();
+    wallet.receive(None).await.unwrap();
+    let listed = wallet.allowances().await.unwrap();
+    let new = listed.iter().any(|view| view.allowance_id == id);
+    let notices = wallet.notices().await.unwrap().len();
+    let kept = Box::pin(kept_under(&wallet, b"pr/")).await;
+    assert_eq!((listed.len(), new, notices, kept), (8, true, 0, 0));
+}
+
+#[tokio::test]
+async fn test_allowances_proposal_after_a_withdrawal_in_the_same_read_is_recorded() {
+    Box::pin(proposal_beside_a_withdrawal(false)).await;
+}
+
+#[tokio::test]
+async fn test_allowances_proposal_before_a_withdrawal_in_the_same_read_is_recorded() {
+    Box::pin(proposal_beside_a_withdrawal(true)).await;
+}
+
+#[tokio::test]
+async fn test_allowances_withdrawal_of_no_counted_proposal_holds_no_new_one() {
+    // An end that names none of the shop's eight proposals makes no room for a ninth from the
+    // same read: carol's withdrawal of her own, and ends of the shop's for an Allowance the
+    // wallet doesn't know, for the wallet's own proposal, and for one of the eight under
+    // another hash.
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    let scopes = AppScopes::new().request().allowance().build().unwrap();
+    let mut carol = w.join(&w.carol, "shop", scopes).await;
+    carol.app_mut().invite(&w.alice_id()).await.unwrap();
+    let mut wallet = Box::pin(paying_wallet(&w)).await;
+    wallet.app_mut().invite(&w.carol_id()).await.unwrap();
+    let carols = carol
+        .propose_allowance(w.alice_id(), AllowanceRole::Allowee, terms())
+        .await
+        .unwrap();
+    let mut sent = Vec::new();
+    for _ in 0..8 {
+        sent.push(
+            shop.propose_allowance(w.alice_id(), AllowanceRole::Allowee, terms())
+                .await
+                .unwrap(),
+        );
+    }
+    wallet.receive(None).await.unwrap();
+    let own = Box::pin(another_proposal(&mut wallet, w.bob_id()))
+        .await
+        .unwrap();
+    let own_hash = Box::pin(pending_at(&wallet, &own.record))
+        .await
+        .proposal()
+        .hash();
+    assert_eq!(wallet.allowances().await.unwrap().len(), 10);
+
+    let unknown = paykit_lib::AllowanceId::generate().unwrap();
+    for end in [
+        None,
+        Some((&unknown, [7; 32])),
+        Some((&own.allowance_id, own_hash)),
+        Some((&sent[0].allowance_id, [7; 32])),
+    ] {
+        if let Some((id, hash)) = end {
+            w.inject(
+                &w.bob,
+                "shop",
+                &w.alice,
+                &[wallet.app_id()],
+                "paykit.allowance_end",
+                vec![hash],
+                json!({ "allowance_id": id.as_str() })
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+            );
+        } else {
+            carol.end_allowance(&carols.record).await.unwrap();
+        }
+        let ninth = paykit_lib::AllowanceId::generate().unwrap();
+        competing_proposal(&w, &shop, &wallet, &ninth);
+        let notices = wallet.notices().await.unwrap().len();
+        wallet.receive(None).await.unwrap();
+        assert_eq!(wallet.notices().await.unwrap().len(), notices + 1);
+        assert_eq!(Box::pin(kept_under(&wallet, b"pr/")).await, 0);
+        assert_eq!(wallet.allowances().await.unwrap().len(), 9);
+    }
+}
+
 #[tokio::test]
 async fn test_pending_capacity_resumes_from_a_listing_after_a_withdrawal_leaves_the_feed() {
     use pubky_dispatch_client::testing::{Fault, Retention};
