@@ -14,8 +14,8 @@ use paykit_lib::derive::{
 use paykit_lib::identifiers::{PaymentEndpointIdentifier, SettlementId, MAX_SETTLEMENT_ID_LEN};
 use paykit_lib::records::{
     bind_ledger, ActivityRecord, ActivitySide, AllowanceRecord, OccurrenceKind, PaymentListRecord,
-    PendingAllowanceRecord, RecordedSettlement, SeenMerge, SettlementBucket, SettlementMark,
-    StoredMessage, MAX_SETTLEMENT_MARKS,
+    PendingAllowanceRecord, RecordedSettlement, SeenActivity, SeenMerge, SettlementBucket,
+    SettlementMark, StoredMessage, MAX_SETTLEMENT_MARKS,
 };
 use paykit_lib::scopes::{holds, Label, PaykitScope, ScopeName, SETTLEMENTS};
 use pubky_dispatch_core::enc::b64;
@@ -155,16 +155,16 @@ fn check_activity_rules(keys: &Keys) {
         attempted_periods: Vec::new(),
         ..held.clone()
     };
-    assert!(held.check_later_write(&dropped).is_err());
-    held.check_later_write(&held).unwrap();
+    assert!(seen_of(&held).check_later_write(&dropped).is_err());
+    seen_of(&held).check_later_write(&held).unwrap();
     // Seen Allowance: a later write that changes or drops it is ignored.
     let named = ActivityRecord {
         allowance_id: Some(AllowanceId::parse(crate::common::ALLOWANCE_ID).unwrap()),
         ..held.clone()
     };
     let named = read(&named).unwrap();
-    held.check_later_write(&named).unwrap();
-    assert!(named.check_later_write(&held).is_err());
+    seen_of(&held).check_later_write(&named).unwrap();
+    assert!(seen_of(&named).check_later_write(&held).is_err());
     // A message of another request makes the record invalid: binding.
     let other = ActivityRecord {
         response: Some(stored("payment_request_acceptance")),
@@ -1370,18 +1370,33 @@ fn later_write_cases(keys: &Keys) -> (Vec<LaterWriteCase>, Vec<LaterWriteCase>) 
     )
 }
 
+/// What a reader that kept only what it saw of `record` holds, read back from its bytes.
+fn seen_of(record: &ActivityRecord) -> SeenActivity {
+    SeenActivity::read(&record.seen().unwrap().to_json().unwrap()).unwrap()
+}
+
 /// The check of a reader that holds `held`: [`ActivityRecord::check_later_write_built_on`]
-/// when the write builds on it, else [`ActivityRecord::check_later_write`].
+/// when the write builds on it, else [`ActivityRecord::check_later_write`]. One that kept only
+/// what it saw of `held` answers the same.
 fn later_write_check(
     held: &ActivityRecord,
     later: &ActivityRecord,
     built_on_held: bool,
 ) -> paykit_lib::Result<()> {
-    if built_on_held {
-        held.check_later_write_built_on(later)
+    let (whole, seen) = if built_on_held {
+        (
+            held.check_later_write_built_on(later),
+            seen_of(held).check_later_write_built_on(later),
+        )
     } else {
-        held.check_later_write(later)
-    }
+        (
+            held.check_later_write(later),
+            seen_of(held).check_later_write(later),
+        )
+    };
+    let text = |answer: &paykit_lib::Result<()>| answer.as_ref().map_err(ToString::to_string).err();
+    assert_eq!(text(&whole), text(&seen));
+    whole
 }
 
 /// The later writes, as paykit-lib generates them: each record as its writer writes it, and
@@ -2229,7 +2244,7 @@ fn test_activity_record_errors_never_show_the_settlement_id() {
         settlement: named(b"another"),
         ..p.request.clone()
     };
-    let error = other.check_later_write(&p.request).unwrap_err();
+    let error = seen_of(&other).check_later_write(&p.request).unwrap_err();
     assert!(!shown(&format!("{error} {error:?}")));
     for (_, side, value, key) in written_settlement_cases(&keys) {
         let error = bind_activity(&keys, &value, side, &key).unwrap_err();
@@ -4088,7 +4103,8 @@ fn test_activity_record_seen_period_details_again_as_late_is_kept() {
     // took only later details would refuse it.
     let keys = Keys::from_seeds();
     let (held, details) = period_held(&keys);
-    held.check_later_write(&with_details(&held, details))
+    seen_of(&held)
+        .check_later_write(&with_details(&held, details))
         .unwrap();
 }
 
@@ -4105,7 +4121,7 @@ fn test_activity_record_seen_period_details_as_late_with_another_hash_are_refuse
         );
     });
     assert_ne!(equivocation.hash(), details.hash());
-    let error = held
+    let error = seen_of(&held)
         .check_later_write(&with_details(&held, equivocation.clone()))
         .unwrap_err()
         .to_string();
@@ -4114,7 +4130,10 @@ fn test_activity_record_seen_period_details_as_late_with_another_hash_are_refuse
         earlier_details: vec![equivocation],
         ..held.clone()
     };
-    let error = held.check_later_write(&beside).unwrap_err().to_string();
+    let error = seen_of(&held)
+        .check_later_write(&beside)
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("two details as late"), "{error}");
 }
 
@@ -4128,15 +4147,15 @@ fn test_activity_record_seen_period_details_kept_beside_later_ones() {
         earlier_details: vec![details],
         ..with_details(&held, later.clone())
     };
-    held.check_later_write(&kept).unwrap();
-    let error = held
+    seen_of(&held).check_later_write(&kept).unwrap();
+    let error = seen_of(&held)
         .check_later_write(&with_details(&held, later))
         .unwrap_err()
         .to_string();
     assert!(error.contains("drops period details seen"), "{error}");
     // Back to the earlier details alone: they are no longer the latest held, and the later
     // ones are dropped.
-    assert!(kept.check_later_write(&held).is_err());
+    assert!(seen_of(&kept).check_later_write(&held).is_err());
 }
 
 #[test]
@@ -4161,14 +4180,17 @@ fn test_activity_record_seen_period_details_the_proof_write_names_earlier_ones()
         earlier_details: vec![later],
         ..held.clone()
     };
-    latest.check_later_write(&paid).unwrap();
+    seen_of(&latest).check_later_write(&paid).unwrap();
     // The proof's write that drops the later details is refused.
     let dropped = ActivityRecord {
         proof,
         period_details: Some(details),
         ..held
     };
-    let error = latest.check_later_write(&dropped).unwrap_err().to_string();
+    let error = seen_of(&latest)
+        .check_later_write(&dropped)
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("drops period details seen"), "{error}");
 }
 
@@ -4193,28 +4215,34 @@ fn test_activity_record_seen_marks_are_kept() {
         reassociations: vec![entry(&other, 1_772_236_800), entry(&named, 1_774_915_200)],
         ..b.payer_request.clone()
     };
-    b.payer_request.check_later_write(&one).unwrap();
-    one.check_later_write(&two).unwrap();
-    let error = two.check_later_write(&one).unwrap_err().to_string();
+    seen_of(&b.payer_request).check_later_write(&one).unwrap();
+    seen_of(&one).check_later_write(&two).unwrap();
+    let error = seen_of(&two)
+        .check_later_write(&one)
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("reassociation seen"), "{error}");
     let changed = ActivityRecord {
         reassociations: vec![entry(&other, 1_774_915_200)],
         ..b.payer_request.clone()
     };
-    assert!(one.check_later_write(&changed).is_err());
+    assert!(seen_of(&one).check_later_write(&changed).is_err());
     // An entry before the last seen can't be added: the list is strictly ascending.
     let before = ActivityRecord {
         reassociations: vec![entry(&other, 1_772_236_800), entry(&named, 1_769_817_600)],
         ..b.payer_request.clone()
     };
-    assert!(one.check_later_write(&before).is_err());
+    assert!(seen_of(&one).check_later_write(&before).is_err());
     // manual_only stays once seen.
     let marked = ActivityRecord {
         manual_only: true,
         ..b.period.clone()
     };
-    b.period.check_later_write(&marked).unwrap();
-    let error = marked.check_later_write(&b.period).unwrap_err().to_string();
+    seen_of(&b.period).check_later_write(&marked).unwrap();
+    let error = seen_of(&marked)
+        .check_later_write(&b.period)
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("manual_only"), "{error}");
 }
 
@@ -4243,7 +4271,7 @@ fn test_activity_record_allowance_for_follows_reassociations() {
         attempted_periods: vec![1_774_915_200],
         ..moved.clone()
     };
-    moved.check_later_write(&attempted).unwrap();
+    seen_of(&moved).check_later_write(&attempted).unwrap();
     assert_eq!(attempted.allowance_for(1_774_915_200), Some(&other));
 }
 
@@ -4578,8 +4606,10 @@ fn test_record_transitions_hold_records_built_in_code() {
         request_hash: b.period.request_hash,
         ..b.payer_request.clone()
     };
-    b.payer_request.check_later_write(&b.payer_request).unwrap();
-    assert!(b.payer_request.check_later_write(&later).is_err());
+    seen_of(&b.payer_request)
+        .check_later_write(&b.payer_request)
+        .unwrap();
+    assert!(seen_of(&b.payer_request).check_later_write(&later).is_err());
     assert!(b
         .payer_request
         .check_dropped_periods(
@@ -4653,12 +4683,12 @@ fn test_record_transitions_compare_versions_of_one_record() {
         proof: None,
         ..b.unrequested.clone()
     };
-    bare.check_later_write(&bare).unwrap();
+    seen_of(&bare).check_later_write(&bare).unwrap();
     let other_attempt = ActivityRecord {
         attempt_id: Some(paykit_lib::identifiers::AttemptId::from_bytes([9; 16])),
         ..bare.clone()
     };
-    let error = bare
+    let error = seen_of(&bare)
         .check_later_write(&other_attempt)
         .unwrap_err()
         .to_string();
@@ -4909,11 +4939,11 @@ fn test_activity_record_reassociation_on_a_version_the_reader_does_not_hold() {
     };
     // A reader still holding the first version takes the third: it doesn't hold the version
     // the third builds on.
-    first.check_later_write(&third).unwrap();
+    seen_of(&first).check_later_write(&third).unwrap();
     // The holder of the second takes it too: the second lists no period.
-    second.check_later_write_built_on(&third).unwrap();
+    seen_of(&second).check_later_write_built_on(&third).unwrap();
     // But a write built on the first, which lists the period, may not add it.
-    let error = first
+    let error = seen_of(&first)
         .check_later_write_built_on(&third)
         .unwrap_err()
         .to_string();
@@ -4935,7 +4965,7 @@ fn test_activity_record_seen_rules_hold_for_every_member() {
         earlier_details: vec![details],
         ..held.clone()
     };
-    let error = both
+    let error = seen_of(&both)
         .check_later_write(&with_details(&held, later))
         .unwrap_err()
         .to_string();
@@ -4983,7 +5013,9 @@ fn test_activity_record_period_starts_resolve_through_the_recurrence() {
     .to_string();
     assert!(error.contains("isn't a Billing Period start"), "{error}");
     // And a later write that carries it is ignored.
-    assert!(b.payer_request.check_later_write(&between).is_err());
+    assert!(seen_of(&b.payer_request)
+        .check_later_write(&between)
+        .is_err());
     // A request with ends_at: its last period's start is taken, the next refused.
     let ended = ActivityRecord {
         request: Some(resign_with(&keys, "payment_request_recurring", |m| {
