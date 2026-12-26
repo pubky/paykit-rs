@@ -16,7 +16,7 @@ use pubky_dispatch_client::app::LocalWrite;
 
 use super::{HoldEpoch, MissedHold, RestoreHold, RestoreVerdict};
 use crate::error::{PaykitError, Result};
-use crate::marks::MissedWidening;
+use crate::marks::{MissedWidening, QueuedRequest};
 use crate::protocol::{MissedItemMark, QueuedAsk, Restoring};
 use crate::state::{self, key, Binder, StateKey, Tx};
 
@@ -128,9 +128,15 @@ impl Side {
     /// Write the `missed` items' hold both sides keep together, and what their holds owe.
     /// The restore's hold carries its own part ([`RestoreHold::of`]).
     ///
-    /// Every ask goes anew. A `resend_request` signed for one before the restore is held and
-    /// then withdrawn (`restore_held.rs`), so it may go twice and is never dropped.
-    fn write_both(self, other: Self, tx: &mut Tx) -> Result<()> {
+    /// An ask names the `resend_request` made with it only while the replaced store still owes
+    /// that one (`still_owed`), which goes on. Any other goes anew: it may go twice and is
+    /// never dropped.
+    fn write_both(
+        self,
+        other: Self,
+        still_owed: &impl Fn(&QueuedRequest) -> bool,
+        tx: &mut Tx,
+    ) -> Result<()> {
         let bound = |side: &Self| side.missed.map(|hold| hold.bound_ms);
         if let Some(bound) = bound(&self).max(bound(&other)) {
             tx.put(key::MISSED_HOLD, &MissedHold::bounded_by(bound))?;
@@ -147,11 +153,16 @@ impl Side {
         for (from_ms, item) in both(self.items, other.items, MissedItemMark::covering) {
             tx.put(&key::missed_item(from_ms), &item)?;
         }
-        for ((sender, from_ms), ask) in both(self.asks, other.asks, QueuedAsk::covering) {
-            let ask = QueuedAsk {
-                queued: None,
-                ..ask
-            };
+        let named = |asks: BTreeMap<([u8; 32], u64), QueuedAsk>| {
+            asks.into_iter()
+                .map(|(key, mut ask)| {
+                    ask.queued = ask.queued.filter(still_owed);
+                    (key, ask)
+                })
+                .collect()
+        };
+        let asks = both(named(self.asks), named(other.asks), QueuedAsk::covering);
+        for ((sender, from_ms), ask) in asks {
             tx.put(&key::ask(&sender, from_ms), &ask)?;
         }
         Ok(())
@@ -271,20 +282,28 @@ impl RestoredHolds {
     }
 
     /// The writes that install the holds of a restore whose backup's cursor had passed entries
-    /// accepted up to `cursor_time_ms`.
+    /// accepted up to `cursor_time_ms`. `still_owed` tells the re-send requests the replaced
+    /// store still owes.
     pub(crate) fn writes(
         self,
         cursor_time_ms: u64,
+        still_owed: &impl Fn(&QueuedRequest) -> bool,
     ) -> std::result::Result<Vec<LocalWrite>, String> {
         let epoch =
             HoldEpoch::new().map_err(|_| "the restore's hold identifier can't be created")?;
         let mut tx = Tx::default();
-        self.write(cursor_time_ms, &epoch, &mut tx)
+        self.write(cursor_time_ms, &epoch, still_owed, &mut tx)
             .map_err(|_| "the restore's holds can't be written")?;
         Ok(tx.into_writes())
     }
 
-    fn write(self, cursor_time_ms: u64, epoch: &HoldEpoch, tx: &mut Tx) -> Result<()> {
+    fn write(
+        self,
+        cursor_time_ms: u64,
+        epoch: &HoldEpoch,
+        still_owed: &impl Fn(&QueuedRequest) -> bool,
+        tx: &mut Tx,
+    ) -> Result<()> {
         if self.answers_stand() {
             // A carried confirmation holds this restore's identifier, so a later hold ends it.
             for record in &self.confirmed {
@@ -306,7 +325,7 @@ impl RestoredHolds {
         let before = [&self.backup.restore, &self.installed.restore];
         let hold = RestoreHold::of(cursor_time_ms, before.into_iter().flatten());
         tx.put(key::RESTORE_HOLD, &hold)?;
-        self.backup.write_both(self.installed, tx)
+        self.backup.write_both(self.installed, still_owed, tx)
     }
 }
 
@@ -381,6 +400,26 @@ mod tests {
             (None, Some(9), None),
         ] {
             assert_eq!(ask(one).covering(ask(other)).until_ms, until_ms);
+        }
+
+        // It names a request of either only where that one asks for all of it.
+        let request = |id: &str| QueuedRequest {
+            msg_id: id.into(),
+            hash: [0; 32],
+        };
+        let made = |until_ms, id| QueuedAsk {
+            queued: Some(request(id)),
+            ..ask(until_ms)
+        };
+        for (one, other, named) in [
+            (made(None, "a"), ask(None), Some("a")),
+            (ask(None), made(None, "b"), Some("b")),
+            (made(None, "a"), made(None, "b"), Some("b")),
+            (made(None, "a"), made(Some(9), "b"), Some("a")),
+            (made(Some(5), "a"), ask(Some(9)), None),
+            (ask(None), made(Some(9), "b"), None),
+        ] {
+            assert_eq!(one.covering(other).queued, named.map(request));
         }
     }
 }

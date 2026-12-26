@@ -174,7 +174,6 @@ fn decide(role: HeldRole, evidence: StopEvidence) -> Decision {
             | PaymentRequestAcceptance
             | PaymentPeriodDetails
             | PaymentReceipt
-            | ResendRequest
             | PrivatePaymentList
             | PrivatePaymentListRequest
             | AllowanceProposal
@@ -184,6 +183,10 @@ fn decide(role: HeldRole, evidence: StopEvidence) -> Decision {
         | HeldRole::ProposalWithdrawal
         | HeldRole::Extension
         | HeldRole::Unknown => Decision::Withdraw,
+        // One only a backup carried is taken out before any decision
+        // ([`Paykit::end_restored_asks`]): the store restored in place still owes this one, so
+        // it is known to be pending (Paykit spec 7.2).
+        Message(ResendRequest) => Decision::Release,
         // The spec gives an executor notice no exception (Paykit spec 7.2).
         Message(ExecutorNotice) => Decision::Withdraw,
         // A carried proof: released while the payer's record holds it and no receipt for
@@ -274,7 +277,9 @@ impl Paykit {
     /// Give up each held Paykit message past its deadline, telling the host, whatever the
     /// gate: the deadline doesn't wait for Paykit's first read. One past the 30 days from
     /// its `created_at` is withdrawn (`within_window`), and the client gives up one past its
-    /// own replay deadline. Local. A non-stop error makes the step best effort, tried again at
+    /// own replay deadline. The re-send requests only the backup carried go first, whatever
+    /// their age and untold ([`Paykit::end_restored_asks`]), so no path sends one or queues
+    /// another beside it. Local. A non-stop error makes the step best effort, tried again at
     /// the next call; a stop of the wallet is returned, typed.
     pub(crate) async fn give_up_expired_held(&mut self) -> Result<()> {
         let queued = match on_heap(|| self.carried_lists_owed()).await {
@@ -287,6 +292,9 @@ impl Paykit {
                 return Ok(());
             }
         };
+        if let Err(error) = on_heap(|| self.end_restored_asks(&queued)).await {
+            crate::pay::unless_stop(error)?;
+        }
         let held: Vec<String> = queued
             .iter()
             .filter(|q| q.restore_held && paykit_kind(&q.kind))
@@ -1481,6 +1489,7 @@ mod tests {
         use HeldRole::Message;
         use Kind::{
             AllowanceEnd, PaymentProof, PaymentRequestCancellation, PaymentRequestRejection,
+            ResendRequest,
         };
         let roles = Kind::ALL.map(|kind| HeldRole::of(kind, 2));
         for role in roles.into_iter().chain([
@@ -1496,6 +1505,7 @@ mod tests {
                     [Release, StopNotRecorded(subject), Withdraw, Wait]
                 }
                 Message(PaymentProof) => [Release, Withdraw, Withdraw, Wait],
+                Message(ResendRequest) => [Release, Release, Release, Release],
                 _ => [Withdraw, Withdraw, Withdraw, Withdraw],
             };
             let evidence = [

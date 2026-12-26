@@ -156,24 +156,6 @@ impl std::fmt::Debug for KeptMessage {
 }
 
 impl KeptMessage {
-    /// Keep the original signed by this app before it hands it to the outbox.
-    pub(crate) fn signed(sender: [u8; 32], cert: &SignedDoc, message: &SignedMessage) -> Self {
-        Self {
-            sender,
-            cert: cert.clone(),
-            plaintext: message.plaintext().encode(),
-            accepted_at: None,
-            seq: None,
-            generation: None,
-            pending_source: None,
-            pending_create: None,
-            ended_acceptance: None,
-            loss_reported: false,
-            missing_history: false,
-            cancellation_counted: false,
-        }
-    }
-
     /// The authenticated carrier and inbox metadata of a delivered extension.
     pub(crate) fn received(message: &ReceivedMessage) -> Self {
         Self {
