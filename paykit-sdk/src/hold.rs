@@ -1424,10 +1424,12 @@ impl Paykit {
 
     /// Whether the lists have every record ([`crate::ActivityList::complete`]): not while
     /// [`Paykit::refuse_while_unlisted`] refuses, and not in an app that paused after a `missed`
-    /// item either. That one still answers for each record it holds, and may lack the item's. While
-    /// a certificate's scope keys are awaited, its records aren't listed.
+    /// item either. That one still answers for each record it holds, and may lack the item's. Nor
+    /// while the client owes a listing of its own, as after a provider loss: until then the app
+    /// lacks what the user's other apps brought to the new service. While a certificate's scope
+    /// keys are awaited, its records aren't listed.
     pub(crate) async fn all_listed(&self) -> Result<bool> {
-        Ok(self.unlisted().await?.is_none())
+        Ok(self.unlisted().await?.is_none() && !self.app.listing_owed().await?)
     }
 
     /// Whether a reconcile still owes the payer pass since a restore: the restore sets the

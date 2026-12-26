@@ -393,13 +393,13 @@ pub struct PayeeActivityList {
     /// among them.
     pub not_loaded: u64,
     /// Whether the wallet has listed the identity's records. While `false`, as right after a
-    /// restore, once its approval reads more than before, or after a feed item that it missed,
-    /// the entries are what the device has: others may be missing, and one may be behind. Then
-    /// nothing here says that something wasn't paid or doesn't exist: show no request or Billing
-    /// Period as unpaid, and decide nothing by the list, such as whether an order was paid or a
-    /// request ever went out. The `receive` that finishes the listing ends it, and no event says
-    /// so: read the list again after each. A paused wallet lists nothing more, so there it stays
-    /// as it is.
+    /// restore or a provider loss, once its approval reads more than before, or after a feed item
+    /// that it missed, the entries are what the device has: others may be missing, and one may be
+    /// behind. Then nothing here says that something wasn't paid or doesn't exist: show no request
+    /// or Billing Period as unpaid, and decide nothing by the list, such as whether an order was
+    /// paid or a request ever went out. The `receive` that finishes the listing ends it, and no
+    /// event says so: read the list again after each. A paused wallet lists nothing more, so there
+    /// it stays as it is.
     pub complete: bool,
 }
 

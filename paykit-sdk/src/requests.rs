@@ -835,12 +835,13 @@ pub struct ActivityList<T> {
     /// be read. No request that is still open is among them.
     pub not_loaded: usize,
     /// Whether this app has listed the identity's records. While `false`, as right after a
-    /// restore, once its certificate reads more than before, or after a feed item that it missed,
-    /// the entries are what the device has: others may be missing, and one may be behind its
-    /// record. Then nothing here says that something wasn't paid or doesn't exist: show no Billing
-    /// Period as due or unpaid, and decide nothing by the list. The [`Paykit::receive`] that
-    /// finishes the listing ends it, and no event says so: read the list again after each. A paused
-    /// app ([`Paykit::paused`]) lists nothing more, so there it stays as it is.
+    /// restore or a provider loss, once its certificate reads more than before, or after a feed
+    /// item that it missed, the entries are what the device has: others may be missing, and one
+    /// may be behind its record. Then nothing here says that something wasn't paid or doesn't
+    /// exist: show no Billing Period as due or unpaid, and decide nothing by the list. The
+    /// [`Paykit::receive`] that finishes the listing ends it, and no event says so: read the list
+    /// again after each. A paused app ([`Paykit::paused`]) lists nothing more, so there it stays as
+    /// it is.
     pub complete: bool,
 }
 

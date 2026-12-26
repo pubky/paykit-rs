@@ -64,10 +64,10 @@ pub struct ReceiptList {
     /// from there yet, whatever was asked for: `requests` gives the same count.
     pub not_loaded: u64,
     /// Whether the wallet has listed the identity's records. While `false`, as right after a
-    /// restore, once its approval reads more than before, or after a feed item that it missed,
-    /// the entries are what the device has and others may be missing. The `receive` that finishes
-    /// the listing ends it, and no event says so: read the list again after each. A paused wallet
-    /// lists nothing more, so there it stays as it is.
+    /// restore or a provider loss, once its approval reads more than before, or after a feed item
+    /// that it missed, the entries are what the device has and others may be missing. The `receive`
+    /// that finishes the listing ends it, and no event says so: read the list again after each. A
+    /// paused wallet lists nothing more, so there it stays as it is.
     pub complete: bool,
 }
 /// A named Billing Period, `{ "starts_at", "ends_at" }`, as a message carries it, before it
