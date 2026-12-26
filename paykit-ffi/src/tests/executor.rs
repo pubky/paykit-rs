@@ -723,7 +723,7 @@ async fn scopes(world: &World) -> TestResult {
     let wallet = NativeWallet::opened(
         other,
         p.payer.rail(),
-        world.transport(),
+        crate::own_dispatch::OwnDispatch::over(world.transport()),
         crate::relay::Relays::Loopback,
         None,
     )?;

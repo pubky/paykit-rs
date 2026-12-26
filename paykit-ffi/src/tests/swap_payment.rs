@@ -2,7 +2,7 @@
 
 use super::{
     contacts::host_with_fault,
-    lookups::soon,
+    lookups::{as_time_passes, soon},
     method::Account,
     reconcile::{receive, shop},
     storage::DeviceStore,
@@ -3586,7 +3586,8 @@ fn test_swap_records_name_an_attempt_whose_commit_may_land() {
         let listed = buyer.wallet.swap_records().await?;
         assert!(listed.records.is_empty());
         assert_eq!(listed.unrecorded_attempts, [attempt]);
-        receive(&buyer.wallet, 0).await?;
+        // It first asks whether the Dispatch answers again, with a wait for the feed.
+        as_time_passes(world, receive(&buyer.wallet, 0)).await?;
         let listed = buyer.wallet.swap_records().await?;
         assert!(listed.records.len() == 1 && listed.complete);
         assert!(listed.unrecorded_attempts.is_empty());

@@ -1,6 +1,10 @@
 use crate::{Divergence, NativeWallet, PaymentRefusal, WalletError, WalletEventData};
 use paykit_sdk::Paykit;
-use pubky_dispatch_client::app::{AppEvent, EventId, HeldCursor, Woken};
+use pubky_dispatch_client::app::{AppError, AppEvent, EventId, HeldCursor, Woken};
+use pubky_dispatch_core::{
+    json::parse_json,
+    records::{IdentityDoc, IDENTITY_PATH},
+};
 use std::sync::Arc;
 
 /// One event in a receive report, with its durable duty identity when applicable.
@@ -212,7 +216,14 @@ impl NativeWallet {
     ///
     /// It waits for no contact's Homeserver: a message whose sender has to be looked up first
     /// comes with a later receive (`WalletReceiveReport::senders_awaited`).
+    ///
+    /// Once the wallet's Dispatch gave a call or a [`NativeWallet::feed_wait`] no answer, it
+    /// first asks whether the Dispatch answers again, which holds up no other call. While it
+    /// doesn't, this fails as a receive without an answer does.
     pub async fn receive(&self) -> Result<WalletReceiveReport, WalletError> {
+        if self.transport.unanswered.borrow().is_some() {
+            self.dispatch_answers().await?;
+        }
         self.read_feed(|app, calls| {
             Box::pin(async move {
                 let s = app.receive_until_called(&calls).await?;
@@ -303,6 +314,55 @@ fn receive_report(
         account_gone: s.account_gone,
         divergent: s.divergent.into_iter().map(Into::into).collect(),
         app_record_owed: s.app_record_owed,
+    }
+}
+
+impl NativeWallet {
+    /// Ask the wallet's Dispatch for the feed while the wallet is free for other calls: the
+    /// error of the request when no answer came. What the answer says isn't used.
+    ///
+    /// It never keeps a receive from what that does without this answer. An app whose reads
+    /// wait for something else, as a paused one's do, asks nothing, and an account that is at a
+    /// later generation needs no answer of the Dispatch it left (Dispatch spec 12.5, 12.6).
+    async fn dispatch_answers(&self) -> Result<(), WalletError> {
+        let asked = self.with_wallet(|app| {
+            Box::pin(async move {
+                // A failed call left state to load again, without which there is no wait. While
+                // that fails, the receive says why.
+                let _ = app.app_mut().pending_duty_events().await;
+                let app = app.app();
+                let generation = app.own_identity().generation();
+                Ok((app.feed_wait(0), generation, app.homeserver_reader()))
+            })
+        });
+        let (wait, generation, files) = asked.await?;
+        if wait.seconds() == 0 {
+            return Ok(());
+        }
+        let (identity, transport) = (self.identity, self.transport.clone());
+        let mut closing = self.closing.subscribe();
+        crate::runtime::run_while_waited(move || async move {
+            let answered = async {
+                let woken = wait.wait().await;
+                let unanswered = transport.unanswered.borrow().clone();
+                let (Woken::ReadNow, Some(error)) = (woken, unanswered) else {
+                    return Ok(());
+                };
+                let published = files.get(identity, IDENTITY_PATH.into()).await;
+                let newest = published.ok().flatten().and_then(|file| {
+                    let signed = parse_json(&file).ok()?;
+                    IdentityDoc::verify(&signed, &identity).ok()
+                });
+                let left = newest.is_some_and(|doc| doc.generation() > generation);
+                left.then_some(()).ok_or(AppError::Transport(error).into())
+            };
+            tokio::select! {
+                biased;
+                _ = closing.wait_for(|closing| *closing) => Err(WalletError::Closed),
+                answered = answered => answered,
+            }
+        })
+        .await
     }
 }
 

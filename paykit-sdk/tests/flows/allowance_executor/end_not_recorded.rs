@@ -42,12 +42,19 @@ enum Fate {
     Conflict,
     /// The identity's data epoch changed, as when an app is removed: `409 stale_epoch`.
     StaleEpoch,
+    /// The identity's storage is full: `429 quota_exceeded`.
+    FullLimit,
     /// No answer came for 30 days: the client drops it.
     Dropped,
 }
 
 impl Fate {
-    const ALL: [Self; 3] = [Self::Conflict, Self::StaleEpoch, Self::Dropped];
+    const ALL: [Self; 4] = [
+        Self::Conflict,
+        Self::StaleEpoch,
+        Self::FullLimit,
+        Self::Dropped,
+    ];
 }
 
 impl Setup {
@@ -82,6 +89,15 @@ impl Setup {
         });
     }
 
+    /// The next batch to alice's Dispatch is refused, her storage being full.
+    fn refuse_over_a_limit(&self) {
+        self.w.alice.dispatch().fail_next(Fault::Error {
+            path: "/ops".into(),
+            code: ErrorCode::QuotaExceeded,
+            current: serde_json::json!({ "limit": "storage" }),
+        });
+    }
+
     /// The wallet's user ends the Allowance and the batch gets no answer: the client keeps it.
     async fn ends_unanswered(&mut self) -> String {
         self.unanswered();
@@ -101,6 +117,7 @@ impl Setup {
                     crate::unrequested::store_bundle(&self.w, app.app_id(), &cert);
                 }
             }
+            Fate::FullLimit => self.refuse_over_a_limit(),
             Fate::Dropped => self.w.clock.advance_ms(KEPT_BATCH_ANSWER_MS),
         }
         Box::pin(self.wallet.flush()).await.unwrap();
@@ -317,6 +334,26 @@ async fn test_allowance_end_whose_batch_is_lost_can_be_tried_again_by_its_user()
         s.records_once(&case).await;
         let ended = Box::pin(s.wallet.end_allowance(&s.key)).await.unwrap_err();
         assert_eq!(ended.refusal(), Some(&Refusal::AllowanceEnded), "{case}");
+    }
+}
+
+#[tokio::test]
+async fn test_allowance_end_refused_for_a_full_limit_pays_nothing_and_is_recorded() {
+    // The call says that the end isn't recorded; it holds all the same, and the app records
+    // it once there is room.
+    for reload in [false, true] {
+        let case = format!("reload: {reload}");
+        let mut s = Setup::new().await;
+        s.refuse_over_a_limit();
+        let refused = Box::pin(s.wallet.end_allowance(&s.key)).await.unwrap_err();
+        assert_eq!(refused.code(), Some(ErrorCode::QuotaExceeded), "{case}");
+        if reload {
+            s = s.reload().await;
+        }
+        s.pays_nothing(&case).await;
+        assert_eq!(s.recorded(&s.wallet).await, None, "{case}");
+        s.shows(true, &case).await;
+        s.records_once(&case).await;
     }
 }
 

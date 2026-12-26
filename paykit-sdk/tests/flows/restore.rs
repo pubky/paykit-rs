@@ -7374,14 +7374,20 @@ async fn test_backup_layer_holds_none_of_the_apps_keys() {
     // Something every payment holds, so an unread layer doesn't pass.
     assert!(layer.contains("j/"), "no journal entry in the layer");
     let mut checked = 0;
-    for member in ["keys", "receive_keys", "scope_keys", "naming_part"] {
+    for member in [
+        "keys",
+        "receive_keys",
+        "scope_keys",
+        "naming",
+        "naming_part",
+    ] {
         assert!(!backup[member].is_null(), "the client renamed `{member}`");
         for secret in long_strings(&backup[member]) {
             checked += 1;
             assert!(!layer.contains(&secret), "a value of `{member}`");
         }
     }
-    assert!(checked >= 4, "{checked} values checked");
+    assert!(checked >= 5, "{checked} values checked");
 }
 
 /// Every string in `value` long enough for a key.
