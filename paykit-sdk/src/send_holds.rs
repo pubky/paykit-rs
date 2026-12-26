@@ -538,7 +538,8 @@ pub(crate) fn past_replay_window(created_at_ms: u64, now_ms: u64) -> bool {
 /// message as told. `told` is set in the commit that takes the report, or that raises the
 /// notice of a held answer the client won't queue, and restored with the entry, so a
 /// report taken again, after a restore in place included, tells the host nothing twice
-/// (Paykit spec 8.1).
+/// (Paykit spec 8.1). The `resend_request` to a newly added contact is `told` when it is
+/// queued ([`QueuedStop::is_contact_ask`]).
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct QueuedStop {
@@ -761,6 +762,25 @@ impl QueuedStop {
         let stop = Self::signed(signed, HeldKind::ResendRequest, None, None)?;
         tx.put(&key::queued_stop(&stop.msg_id), &stop)?;
         Ok(())
+    }
+
+    /// Put in `tx` the entry of `signed`, the `resend_request` to a newly added contact, in the
+    /// commit that queues it: `told` from the start, which tells it from any other
+    /// ([`QueuedStop::is_contact_ask`]; Paykit spec 9, "A newly added contact").
+    pub(crate) fn put_contact_ask(
+        tx: &mut Tx,
+        signed: &pubky_dispatch_client::app::SignedMessage,
+    ) -> Result<()> {
+        let mut stop = Self::signed(signed, HeldKind::ResendRequest, None, None)?;
+        stop.told = true;
+        tx.put(&key::queued_stop(&stop.msg_id), &stop)?;
+        Ok(())
+    }
+
+    /// Whether this is the `resend_request` to a newly added contact: any other is `told` only
+    /// once it was given up.
+    pub(crate) fn is_contact_ask(&self) -> bool {
+        self.held == HeldKind::ResendRequest && self.told && self.given_up.is_none()
     }
 
     /// The entry of `answer`, a held answer given up with no copy ever queued: its hash and
@@ -1061,6 +1081,7 @@ impl Paykit {
         }
         let mut expired = Vec::new();
         let mut ended = Vec::new();
+        let mut asks = Vec::new();
         for (_, stop) in kept {
             let at = key::queued_stop(&stop.msg_id);
             let cancelled = stop
@@ -1129,6 +1150,13 @@ impl Paykit {
                 ended.push(stop);
                 continue;
             }
+            // One an earlier load queued, or this one couldn't withdraw, never goes.
+            if stop.is_contact_ask() {
+                if !self.has_contact_ask(&stop.msg_id) {
+                    asks.push(stop);
+                }
+                continue;
+            }
             // A copy a restore holds is the restore's to end (`restore_held.rs`), on verified
             // service time: this step judges on the device clock when none is verified, so
             // it could end a held stop early, with none of the restore's notices.
@@ -1145,6 +1173,9 @@ impl Paykit {
         self.local_commit(gone).await?;
         for stop in ended {
             self.end_untold(&stop).await?;
+        }
+        for ask in asks {
+            self.withdraw_contact_ask(&ask.msg_id).await?;
         }
         for mut stop in expired {
             let at = key::queued_stop(&stop.msg_id);
@@ -1297,10 +1328,19 @@ impl Paykit {
     }
 
     /// The events of `events` the host is shown: all but the ends of deliveries it is never
-    /// told of ([`Paykit::ended_untold`]), as taken, or as they will be.
+    /// told of ([`Paykit::ended_untold`]), as taken, or as they will be, and the acceptances of
+    /// asks to new contacts.
     pub(crate) async fn shown_events(&self, events: Vec<AppEvent>) -> Result<Vec<AppEvent>> {
         let mut shown = Vec::with_capacity(events.len());
         for event in events {
+            if let AppEvent::MessageAccepted { msg_id, .. } = &event {
+                // Its entry stands until a later step of the receive that reports this.
+                let at = key::queued_stop(msg_id);
+                let stop = self.local_get::<QueuedStop>(&at).await?;
+                if stop.is_some_and(|stop| stop.is_contact_ask()) {
+                    continue;
+                }
+            }
             let show = match (first_delivery_end(&event), event.id()) {
                 (Some(_), Some(id)) => match self.local_get(&key::taken(&id)).await? {
                     // Also once Paykit acknowledged it, when it has no owner any more.
