@@ -454,6 +454,30 @@ async fn test_history_receipt_brings_its_moved_payment_back() {
     }
 }
 
+/// Another record is written after the wallet last read its feed, so its read of the payment's record
+/// is ahead of that. The wallet reads the history record as well then, and brings the payment back
+/// at once: at a busy identity there is always something newer.
+#[tokio::test]
+async fn test_history_receipt_brings_its_payment_back_ahead_of_the_feed() {
+    let Paid {
+        w,
+        mut shop,
+        wallet: _wallet,
+        mover,
+        record,
+        ..
+    } = paid().await;
+    let value = mover.value(&record).unwrap();
+    mover.run(&[(record, 0)]);
+    let mut later = w.wallet("later").await;
+    confirms(&mut shop).await;
+    read(&mut later).await;
+    mover.overwrite(&Side::Payer.record(b"another"), &value);
+    works(&*w.homeserver, &mut later, HistoryWork::idle()).await;
+    assert!(mover.holds(&record));
+    assert!(kept(&later, "pr/").await.is_empty());
+}
+
 /// While alice's Homeserver is away, or one of the two files of her payment, the wallet can't tell
 /// all that moved: it writes nothing and keeps the receipt, and places it once every file came.
 #[tokio::test]
