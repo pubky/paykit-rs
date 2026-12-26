@@ -911,6 +911,8 @@ pub struct Paykit {
     /// Whether the lists were read since this handle's last receive or flush began: a raise
     /// owed asks for no second read before the next one ([`Paykit::raise_owed`]).
     pub(crate) lists_read_this_pass: bool,
+    /// See [`Paykit::requests_give_way_to`].
+    pub(crate) requests_give_way_to: Option<WaitingCalls>,
     /// When this handle's newest read of the lists was asked, app clock: its list shows every
     /// own block (`bk/`) the client had applied before, unless another own app lifted it since
     /// ([`Paykit::judged_deny`]).
@@ -1035,6 +1037,7 @@ impl Paykit {
             floor_rewrite_due: false,
             floor_seen_unsettled: false,
             lists_read_this_pass: false,
+            requests_give_way_to: None,
             lists_asked_at: 0,
             read_stopped: false,
             removal_seen: false,
@@ -1976,6 +1979,18 @@ impl Paykit {
         let _delivery = self.delivery_operation();
         let read = on_heap(|| self.receive_inner(None, Some(calls))).await;
         self.received(read).await
+    }
+
+    /// Have the first try of each new request ([`Paykit::send_request`]) give way to a call that
+    /// waits in `calls`, so a stall of the own Dispatch doesn't hold that call up for the
+    /// request's time limit. The request is saved already: its call then returns
+    /// [`crate::MessageDelivery::Kept`], and it goes again by itself, once. Count in `calls` only
+    /// calls that save their own write at once: another would wait for the Dispatch all the
+    /// same, and the answer given up helps nobody ([`OpBatch::gives_way_to`]).
+    ///
+    /// [`OpBatch::gives_way_to`]: pubky_dispatch_client::app::OpBatch::gives_way_to
+    pub fn requests_give_way_to(&mut self, calls: &WaitingCalls) {
+        self.requests_give_way_to = Some(calls.clone());
     }
 
     /// Whether the last read left more to do now (`report.more` of its summary): the host reads

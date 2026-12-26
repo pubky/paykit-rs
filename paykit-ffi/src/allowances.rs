@@ -516,8 +516,10 @@ impl NativeWallet {
     /// notify any other own executor and return its message ID (Paykit spec 8.3, Paykit wire 4.16).
     pub async fn end_allowance(&self, record: Vec<u8>) -> Result<String, WalletError> {
         let record = fixed(record, "record")?;
-        self.with_wallet(move |app| Box::pin(async move { Ok(app.end_allowance(&record).await?) }))
-            .await
+        self.save_with_wallet(move |app| {
+            Box::pin(async move { Ok(app.end_allowance(&record).await?) })
+        })
+        .await
     }
 
     /// List pending and permanent Allowances that bind, including kept conflicts over
