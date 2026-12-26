@@ -20,7 +20,7 @@ use pubky_dispatch_core::enc::b64;
 use pubky_dispatch_core::records::DAY_MS;
 use serde_json::{json, Value};
 
-use crate::common::{draft, request_from, store, FinishRestore, World};
+use crate::common::{draft, request_from, store, taken_again, FinishRestore, World};
 use crate::finish_reconcile::LeftOpen;
 use crate::list_reads::{of_family, ReadStore};
 use crate::local_state::{corrupt, delete, held, held_json, journal, put, versioned};
@@ -423,9 +423,10 @@ enum Next {
 #[tokio::test]
 async fn test_journal_rows_a_rebuilt_entry_has_its_row_over_a_load_and_a_restore() {
     // A payment made after the backup, which the method shows running, gets its entry back
-    // from the reconcile, with its row. A reconcile, which refuses a row without an entry and
-    // an entry without a row, accepts the store whatever the wallet starts from next, before
-    // and after the payment ends.
+    // from the reconcile, with its row. A restore in place keeps both before any reconcile
+    // could rebuild them again, also from a backup without them. A reconcile, which refuses a
+    // row without an entry and an entry without a row, accepts the store whatever the wallet
+    // starts from next, before and after the payment ends.
     for next in [Next::Load, Next::RestoreOlder, Next::RestoreNewer] {
         Box::pin(rebuilt_entry_has_its_row(next)).await;
     }
@@ -457,9 +458,16 @@ async fn rebuilt_entry_has_its_row(next: Next) {
     };
     let mut wallet = match next {
         Next::Load => load().await,
-        Next::RestoreOlder => restored_on(&w, Arc::clone(&storage), &older).await,
+        // The store was restored from `older` itself, which would only open it.
+        Next::RestoreOlder => restored_on(&w, Arc::clone(&storage), &taken_again(&older)).await,
         Next::RestoreNewer => restored_on(&w, Arc::clone(&storage), &newer).await,
     };
+    if !matches!(next, Next::Load) {
+        assert!(!wallet.app().already_restored(), "{next:?}");
+    }
+    assert_eq!(keys(&wallet, "j/").await.len(), 2, "{next:?}");
+    assert_eq!(keys(&wallet, "jo/").await.len(), 2, "{next:?}");
+    assert_eq!(row(&wallet, &open).await.1, "open", "{next:?}");
     wallet.receive(None).await.unwrap();
     wallet.finish_restore().await.unwrap();
     accepted_by_a_reconcile(&mut wallet, next).await;

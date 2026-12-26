@@ -672,6 +672,8 @@ async fn answered_anew_under_a_kept_hold(answer: Answer, clean: bool) {
     let backup = if clean {
         crate::common::read_as_far(&before, &payer.backup().await.unwrap())
     } else {
+        // The service knows how far the wallet read, which is past this backup.
+        payer.app_mut().flush_cursor().await.unwrap();
         before
     };
     let cert = payer.app().cert().clone();
