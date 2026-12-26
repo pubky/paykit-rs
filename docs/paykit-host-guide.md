@@ -416,6 +416,10 @@ blocked before or not: it is paid only by hand. One created later opens without 
 unless a higher floor or a hold covers it too, or it may be an old request sent again
 ([Restoring a backup](#restoring-a-backup)).
 
+A request 30 days old or older opens `manual_only` too, unless the Dispatch accepted it
+before that and the wallet only reads it late (Paykit spec 6.1). The user pays it as any
+other. If it is a subscription, its Billing Periods are paid by hand.
+
 When `reject_request`, or `cancel_request` of a one-time request, fails and the error's
 `kept_batch()` names a batch, don't call it again: the wallet sends that batch by itself.
 Until the request record shows the answer, `manual_only` is set, and this wallet neither
@@ -1340,7 +1344,10 @@ every time. `first` returns an error only when the first period is out of range,
 only when the last one is, so a Rust host checks both before using either. The `periods` of
 either view list only the periods that already have a record, and the payer's also one
 attempted with no record the app can read while it is or may be paid (`PeriodView::paid`,
-`PeriodView::may_be_paid`). `may_be_paid` is set while a payment of the period is being made,
+`PeriodView::may_be_paid`). Both also list a paid period whose record moved to the user's
+Homeserver, as long as the app holds nothing of what that record held
+(`PeriodView::record_unread`, `recordUnread` in the bindings): show it as paid, with its
+receipt and details as not readable now, never as a receipt still to come. `may_be_paid` is set while a payment of the period is being made,
 by this wallet or another own one, and while its outcome isn't known.
 `PeriodView::being_paid_here` is set beside it while this wallet is paying the period itself:
 show a payment in progress then, not a doubt.
@@ -1505,6 +1512,20 @@ A wallet enrolled with `swap` asks a provider for a quote over HTTPS, outside th
 5. `swapCommit` before the quote's `valid_until`, with `frame` and `checkedAt` as the record's `quote` and `quote_checked_at`, and `inviteCode` as its invite code. The code is a bearer secret: don't log it.
 
 A quote reserves nothing and the wallet keeps none, so one you don't use needs no call. The provider keeps its own copy.
+
+### Records of finished payments
+
+A record of a finished payment may be moved from the Dispatch to the user's Homeserver, 30 days after its date at the earliest (Paykit spec 6.1). The wallet reads it there, so that it pays nothing twice for a user whose other app has moved it. No automatic payment waits for the Homeserver. Two things of this are the host's to do.
+
+**Call `updateHistory` when the app is idle** (`NativeWallet::update_history` in the wallet bindings): in a loop while it returns true, once after the wallet was opened, and after a `receive` with nothing left to read. It keeps what the wallet knows of the moved records current. Each call reads a few files, and the wallet's other calls go on meanwhile. The host can stop at any moment, and later calls go on from there. It asks the user nothing and needs no screen: a Homeserver that doesn't answer or refuses is no error, it returns false. While nothing was ever moved, it makes no request, but for listing Paykit's folders after a provider loss.
+
+A Rust host does the same with `HistoryWork::idle`: `Paykit::next_history_step` gives the next step, `HistoryStep::run` does it at the Homeserver without the wallet, and `Paykit::finish_history_step` takes what came of it.
+
+**Before the user pays**, the wallet looks up the record of the request or the Billing Period, if it may have been moved. The wallet bindings do it in `requestDestinationPreview`, `payRequest`, `periodDestinationPreview`, `payPeriod` and `swapOpenPayment`, within 10 seconds in all, and the wallet's other calls go on meanwhile. A Rust host runs the steps of `HistoryWork::before` in the same way before each of these calls, for the request or for its Billing Period, and stops them at a limit of its own.
+
+- A file shows it paid, rejected or cancelled: the call is refused `already_paid`, `rejected` or `cancelled`, as with a record at the Dispatch.
+- Nothing about it was moved: the call goes on as for any request. An automatic payment of a request that old is refused all the same, so its user pays it.
+- The wallet can't tell, as when the Homeserver doesn't answer or the user didn't approve Paykit's folder: a payment is refused `may_be_paid`, with the doubt to show, and a payment made with that doubt confirmed goes on.
 
 ### Paying with a swap
 
@@ -2094,8 +2115,9 @@ lists the backup left out) and `AppEvent::ListsDiffer` (Dispatch spec 12.5, 12.6
 Use the app-wide `App::ack_events` only after the
 other responsible protocols have handled their duties too.
 
-No app of this version deletes an activity record or a Private Payment List, so the
-wallet never writes a deleted one back (Paykit spec 6). A
+The wallet deletes no activity record and no Private Payment List (Paykit spec 6). It
+writes one that is deleted again only for a request that comes again, a newer list, or
+what its user does by hand (Paykit spec 6.1). A
 payee's wallet also keeps its own copy of each receipt it issued or verified:
 `Paykit::retained_payee_receipts` lists them for the payment history. A payer's
 wallet lists the receipts it received with `Paykit::receipts(ReceiptsOf::All)`

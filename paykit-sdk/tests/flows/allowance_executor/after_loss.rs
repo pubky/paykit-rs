@@ -348,7 +348,7 @@ async fn test_allowance_after_loss_old_subscription_sent_again_stays_by_hand() {
     let mut current = periods.filter(|period| (period.starts_at..period.ends_at).contains(&now));
     let period = PeriodRef::from(current.next().unwrap());
     let paid = Box::pin(payer.pay_period_under_allowance(&request, &period)).await;
-    assert!(paid.outcome.is_err(), "{paid:?}");
+    assert_eq!(refusal_of(paid.outcome), Refusal::ManualOnly);
     assert!(w.rail.all_executions().is_empty());
     Box::pin(assert_pays_under(&w, &mut shop, &mut payer, &key, "1")).await;
 }

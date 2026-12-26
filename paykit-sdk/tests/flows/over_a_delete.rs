@@ -31,12 +31,13 @@ use pubky_dispatch_core::ops::{IdInputs, OpKind, RecordPut, RecordVersion};
 use pubky_dispatch_core::records::DAY_MS;
 use pubky_dispatch_core::sealed::SealedValue;
 
-use crate::allowance_executor::first_grant;
+use crate::allowance_executor::{executor_payment_failed, first_grant};
 use crate::common::{
-    as_listed, endpoint, finish_listing, list_version, reconcile_listed, refuse_writes,
+    as_listed, draft, endpoint, finish_listing, list_version, reconcile_listed, refuse_writes,
     request_from, store, FinishRestore, World,
 };
 use crate::credit_once::{paid_request, selling};
+use crate::destinations::list_requests_sent;
 use crate::divergent::{confirm_refused, edit_held, refused_records};
 use crate::not_here::{
     is_paid, moved_doubt, moved_some, on_day_75, one_time, pay, sent_again, signed, Paid,
@@ -143,18 +144,34 @@ async fn test_over_a_delete_request_is_paid_by_hand_over_the_doubt() {
 
 #[tokio::test]
 async fn test_over_a_delete_paid_copy_still_says_paid() {
+    // The tablet made no payment itself, and the claim is gone: the proof in its copy alone says
+    // that the request is paid.
     let w = World::new();
-    let (mut wallet, _shop, request) = sent_again(&w, one_time(&w), 0, false).await;
+    let mut tablet = w.wallet("tablet").await;
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let start = w.clock.now_ms();
+    let draft = paid_after_failure::undated();
+    let request = request_from(&mut shop, w.alice_id(), draft).await;
     wallet.receive(None).await.unwrap();
     let paid = pay(&mut wallet, &request, PayOptions::default()).await;
     assert!(is_paid(&paid), "{paid:?}");
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    tablet.receive(None).await.unwrap();
     let natural = natural_key::request_record(&request.payee, &request.request_hash);
-    moved_away(&w.alice, &mut wallet, Collection::PayerActivity, &natural).await;
-    assert_eq!(
-        as_listed(&wallet, &request).await.status,
-        RequestStatus::Paid
-    );
-    let refused = pay(&mut wallet, &request, PayOptions::default()).await;
+    let activity = Collection::PayerActivity;
+    let target = moved_away(&w.alice, &mut tablet, activity, &natural).await;
+    w.clock.set_ms(start + MAX_CLAIM_AGE_MS / 2);
+    let mut wallets = [("wallet", &mut wallet), ("tablet", &mut tablet)];
+    renew_all(&w, &mut wallets, &mut shop).await;
+    w.clock.set_ms(start + MAX_CLAIM_AGE_MS + DAY_MS);
+    finish_listing(&mut tablet).await;
+    let claim = tablet.app_mut().read_claim(&obligation).await.unwrap();
+    assert!(claim.is_none(), "{claim:?}");
+    assert!(held(&tablet, &target).await.deleted);
+    let shown = as_listed(&tablet, &request).await;
+    assert_eq!(shown.status, RequestStatus::Paid);
+    let refused = pay(&mut tablet, &request, PayOptions::default()).await;
     let refused = refused.as_ref().err().and_then(PaykitError::refusal);
     assert_eq!(refused, Some(&Refusal::AlreadyPaid));
     assert_eq!(executions(&w), 1);
@@ -240,6 +257,36 @@ async fn test_over_a_delete_own_payment_found_paid_after_it_failed_is_kept_by_it
 #[tokio::test]
 async fn test_over_a_delete_own_payment_found_paid_is_kept_past_an_older_backup_in_place() {
     own_payment_found_paid(false, true).await;
+}
+
+/// The method said that a payment under an Allowance failed, and once its record moved that it
+/// was made. Its app writes nothing into the record, and the amount stays spent.
+#[tokio::test]
+async fn test_over_a_delete_failed_allowance_payment_found_paid_stays_spent() {
+    let (w, mut wallet, mut shop, allowance) = Box::pin(first_grant()).await;
+    let failing = executor_payment_failed(&w, &mut wallet, &mut shop, &allowance);
+    let (request, attempt) = Box::pin(failing).await;
+    let usage = Box::pin(wallet.reconcile_allowance(&allowance)).await;
+    assert_eq!(usage.unwrap().unwrap().lifetime().as_str(), "0");
+    let natural = natural_key::request_record(&request.payee, &request.request_hash);
+    let activity = Collection::PayerActivity;
+    let target = moved_away(&w.alice, &mut wallet, activity, &natural).await;
+    w.rail.complete_after_failure(&attempt);
+    let paid = Box::pin(wallet.resume_payments()).await.unwrap();
+    assert!(matches!(paid[..], [PayOutcome::Paid { .. }]), "{paid:?}");
+    assert!(held(&wallet, &target).await.deleted);
+    let usage = Box::pin(wallet.reconcile_allowance(&allowance)).await;
+    assert_eq!(usage.unwrap().unwrap().lifetime().as_str(), "7");
+    // 7 of its 100 are gone.
+    let before = executions(&w);
+    for (amount, fits) in [("94", false), ("93", true)] {
+        let next = draft(amount, w.clock.now_ms());
+        let next = Box::pin(request_from(&mut shop, wallet.identity(), next)).await;
+        Box::pin(wallet.receive(None)).await.unwrap();
+        let paid = Box::pin(wallet.pay_under_allowance(&next, &allowance)).await;
+        assert_eq!(is_paid(&paid.outcome), fits, "{amount}: {paid:?}");
+    }
+    assert_eq!(executions(&w), before + 1);
 }
 
 #[tokio::test]
@@ -572,7 +619,7 @@ async fn test_over_a_delete_receipt_of_a_payment_marked_failed_is_only_kept() {
 }
 
 /// The `shop` of `payee` sends `wallet` a receipt with `refs` that names `attempt`.
-fn receipt_naming(
+pub(crate) fn receipt_naming(
     w: &World,
     payee: &TestSigner,
     wallet: &Paykit,
@@ -1115,11 +1162,11 @@ async fn test_over_a_delete_list_is_not_used() {
         if let Some(opens) = deleted {
             list_deleted(&w, &mut wallet, &shop, opens).await;
         }
-        assert_eq!(
-            pays(&w, &mut wallet).await,
-            deleted.is_none(),
-            "{deleted:?}"
-        );
+        let is_used = deleted.is_none();
+        assert_eq!(pays(&w, &mut wallet).await, is_used, "{deleted:?}");
+        // The payer asks for a newer one instead.
+        let asked = list_requests_sent(&w, &wallet).await.len();
+        assert_eq!(asked, usize::from(!is_used), "{deleted:?}");
     }
 }
 
@@ -1298,20 +1345,33 @@ async fn deleted_unopened_by(
 /// reads only the delete.
 pub(crate) async fn written_and_deleted(w: &World, shop: &mut Paykit, natural: &[u8]) {
     let target = target(Collection::PayeeActivity, natural);
-    let key = shop.app().record_key(&target).unwrap();
+    write_then_delete(&w.bob, shop, &target, natural);
+    shop.receive(None).await.unwrap();
+    assert_eq!(held(shop, &target).await.content, RecordContent::Deleted);
+}
+
+/// Another own app of `signer` writes the record `target` at `natural`, and deletes it. `app`,
+/// which names the record, reads neither.
+pub(crate) fn write_then_delete(
+    signer: &TestSigner,
+    app: &Paykit,
+    target: &RecordTarget,
+    natural: &[u8],
+) {
+    let key = app.app().record_key(target).unwrap();
     let read_scope = target.collection.policy.read_scope.as_str();
-    let mover = w.bob.identity().app_keys("mover");
-    w.bob
+    let mover = signer.identity().app_keys("mover");
+    signer
         .register_app(&mover, &AppSpec::new(&[read_scope]))
         .unwrap();
-    let collection = shop.app().collection_id(&target.collection.name);
-    let epoch = shop.app().data_epoch();
-    let scope_key = shop.app().scope_key(epoch, read_scope).unwrap();
-    let blinded_key = shop.app().naming_key().record_blind(&collection, natural);
+    let collection = app.app().collection_id(&target.collection.name);
+    let epoch = app.app().data_epoch();
+    let scope_key = app.app().scope_key(epoch, read_scope).unwrap();
+    let blinded_key = app.app().naming_key().record_blind(&collection, natural);
     for value in [b"{}".as_slice(), &[]] {
-        let own = shop.identity();
+        let own = app.identity();
         let sealed = SealedValue::seal(&scope_key, &own, epoch, read_scope, &key, value);
-        let current = w.bob.dispatch().record(&key);
+        let current = signer.dispatch().record(&key);
         let put = OpKind::RecordPut(RecordPut {
             key,
             collection,
@@ -1320,10 +1380,8 @@ pub(crate) async fn written_and_deleted(w: &World, shop: &mut Paykit, natural: &
             value_sealed: sealed.unwrap(),
             id_inputs: IdInputs { blinded_key },
         });
-        w.bob.dispatch().app_op(&mover, put).unwrap();
+        signer.dispatch().app_op(&mover, put).unwrap();
     }
-    shop.receive(None).await.unwrap();
-    assert_eq!(held(shop, &target).await.content, RecordContent::Deleted);
 }
 
 /// `signer` gives `app` the keys of its data epochs from `first` on.
