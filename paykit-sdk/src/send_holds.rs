@@ -901,6 +901,9 @@ impl Paykit {
     /// 8.1). Whether it did, so that such a message may go now. A read that fails observes
     /// nothing, and such messages wait for the next operation; the operation tries no other.
     pub(crate) async fn observe_for_delivery(&mut self) -> Result<bool> {
+        if self.protocol.delivery.has_failed() || !receive::reads_lists(self.app.cert().scopes()) {
+            return Ok(false);
+        }
         // An own unblock that settled with the batches just sent holds its messages back too.
         self.lists_due_after_unblocks().await?;
         // A time observed spares the read only while the copy of the lists is fresh: a due
@@ -909,10 +912,7 @@ impl Paykit {
             .lists_read_at()
             .await?
             .is_some_and(|at| receive::lists_read_is_fresh(at, self.now()));
-        if (self.protocol.delivery.observed(self.now()).is_some() && fresh)
-            || self.protocol.delivery.has_failed()
-            || !receive::reads_lists(self.app.cert().scopes())
-        {
+        if self.protocol.delivery.observed(self.now()).is_some() && fresh {
             return Ok(false);
         }
         // The lists read is the cheap authenticated read: its answer is observed whatever

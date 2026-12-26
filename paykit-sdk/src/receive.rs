@@ -5105,7 +5105,10 @@ impl Paykit {
     pub(crate) async fn lists_due_after_unblocks(&mut self) -> crate::error::Result<()> {
         for (_, mark) in self.local_scan::<OwnBlockMark>(key::OWN_BLOCKS).await? {
             if self.own_change(&mark).await?.is_none() {
-                return self.local_delete(key::LISTS_READ).await;
+                if self.local_holds(key::LISTS_READ).await? {
+                    self.local_delete(key::LISTS_READ).await?;
+                }
+                break;
             }
         }
         Ok(())
@@ -5613,19 +5616,31 @@ impl Paykit {
 
     /// Refuse a new request the user makes to `pubky` while the copy of the deny list shows it
     /// blocked (Paykit spec 8.1, "Blocked counterparties"). An old copy that shows it is read
-    /// again first ([`Paykit::refuse_while_sends_held`]), and so is one that lacks it for an own
-    /// unblock that settled since, which may not have applied. A copy that doesn't show it lets
-    /// the request be recorded and queued with no read, however old it is or while it isn't known:
-    /// each delivery judges the message ([`crate::send_holds::may_deliver`]), so it reaches
-    /// no one before a fresh copy shows them not blocked.
+    /// again first ([`Paykit::refuse_while_sends_held`]). A copy that can't tell, for an own
+    /// unblock that settled since, is read again too, and refuses only if it then shows the
+    /// block. A copy that doesn't show it lets the request be recorded and queued with no read,
+    /// however old it is, and so does one that isn't known, also after that read failed: each
+    /// delivery judges the message ([`crate::send_holds::may_deliver`]), so it reaches no one
+    /// before a fresh copy shows them not blocked.
     pub(crate) async fn refuse_request_while_blocked(
         &mut self,
         pubky: &[u8; 32],
     ) -> crate::error::Result<()> {
-        if self.denied_as_last_read(pubky).await? {
-            self.refuse_while_sends_held(pubky).await?;
+        if !self.denied_as_last_read(pubky).await? {
+            return Ok(());
         }
-        Ok(())
+        let own = self
+            .local_get::<OwnBlockMark>(&key::own_block(pubky))
+            .await?;
+        if let Some(mark) = own {
+            if self.own_change(&mark).await?.is_none() {
+                self.refresh_lists_when_due().await?;
+                if self.deny_decides(pubky).await? != Some(true) {
+                    return Ok(());
+                }
+            }
+        }
+        self.refuse_while_sends_held(pubky).await
     }
 
     /// Check the deny list after this operation has already tried its due read (Paykit spec

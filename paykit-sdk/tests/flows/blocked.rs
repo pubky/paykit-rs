@@ -3293,7 +3293,8 @@ enum DueRead {
 
 /// Once a saved unblock settled, the counterparty shows as blocked until the lists are read,
 /// whichever call's read of them fails: the Dispatch may have refused the unblock. The next
-/// read decides.
+/// read decides. A request made meanwhile is recorded and queued, and goes only if that read
+/// shows them not blocked.
 #[tokio::test]
 async fn test_blocked_shows_until_a_read_after_a_saved_unblock_settled() {
     for applied in [false, true] {
@@ -3305,8 +3306,10 @@ async fn test_blocked_shows_until_a_read_after_a_saved_unblock_settled() {
         ] {
             let case = format!("{call:?}, applied: {applied}");
             let w = World::new();
+            let _wallet = w.wallet("wallet").await;
             let alice = w.alice_id();
             let mut seller_wallet = unblocked_without_an_answer(&w).await;
+            let mut queued = None;
             assert!(!seller_wallet.counterparty_blocked(&alice).await.unwrap());
             if !applied {
                 refuse_next_write(&w);
@@ -3317,14 +3320,14 @@ async fn test_blocked_shows_until_a_read_after_a_saved_unblock_settled() {
                 DueRead::Receive => drop(seller_wallet.receive(None).await.unwrap()),
                 DueRead::Flush => seller_wallet.flush().await.unwrap(),
                 DueRead::Request => {
+                    // Its read once the request is recorded fails too.
+                    fail_bobs_list_read(&w);
                     let asked = draft("1", w.clock.now_ms());
-                    let refused = seller_wallet.send_request(alice, asked).await.unwrap_err();
-                    let waits = matches!(
-                        refused.refusal(),
-                        Some(Refusal::NotNow(paykit_sdk::NotNowReason::ReadAgain(_)))
-                    );
-                    assert!(waits, "{case}: {refused}");
-                    assert!(seller_wallet.payee_activity().await.unwrap().is_empty());
+                    let sent = seller_wallet.send_request(alice, asked).await.unwrap();
+                    let waits = matches!(sent.delivery, MessageDelivery::Queued { .. });
+                    assert!(waits, "{case}: {:?}", sent.delivery);
+                    assert_eq!(seller_wallet.payee_activity().await.unwrap().len(), 1);
+                    queued = Some(sent.msg_id);
                 }
                 DueRead::Look => {
                     let told = seller_wallet.counterparty_blocked_now(&alice).await;
@@ -3341,6 +3344,12 @@ async fn test_blocked_shows_until_a_read_after_a_saved_unblock_settled() {
             assert_eq!(told.unwrap(), Some(!applied), "{case}");
             let shown = seller_wallet.counterparty_blocked(&alice).await.unwrap();
             assert_eq!(shown, !applied, "{case}");
+            if let Some(msg_id) = queued {
+                seller_wallet.flush().await.unwrap();
+                let told = seller_wallet.message_delivery(&msg_id).await.unwrap();
+                let went = matches!(told, Some(MessageDelivery::Accepted { .. }));
+                assert_eq!(went, applied, "{case}: {told:?}");
+            }
         }
     }
 }
