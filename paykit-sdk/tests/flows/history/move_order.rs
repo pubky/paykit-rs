@@ -39,7 +39,7 @@ fn values(mover: &Mover, records: &[Dated]) -> Vec<(Dated, Value)> {
     records.iter().map(value).collect()
 }
 
-fn refused(result: Result<(), ScriptError>) -> bool {
+pub(super) fn refused(result: Result<(), ScriptError>) -> bool {
     match result {
         Ok(()) => false,
         Err(ScriptError::Refused { .. }) => true,

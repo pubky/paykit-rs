@@ -1,6 +1,6 @@
-//! What the history files say of a paid record that moved, for a message about it that comes late:
-//! one more proof at the payee, or a receipt at the payer (Paykit spec 6.1, "A late message or
-//! payment"). Only a receipt brings its record back.
+//! What the history files say of a record that moved, for a message about it that comes late: a
+//! proof at the payee, or a receipt at the payer (Paykit spec 6.1, "A late message or payment").
+//! One that its record lacks brings the record back, and goes into it as into any.
 //!
 //! The wallet judges by the files the host had read ([`crate::HistoryWork`]) and asks nobody. A
 //! message about a record it can't tell of stays kept, and the record as it is.
@@ -31,7 +31,7 @@ use crate::receive::{
 use crate::records::KeptMessage;
 use crate::requests::request_of;
 use crate::state::key;
-use crate::stored::{past_window, submitted, Placed};
+use crate::stored::{past_window, submitted, BoundNote, Placed};
 use crate::SettlementSubject;
 
 /// The record that the late `message`, a proof or a receipt, is about: a Billing Period's own.
@@ -62,9 +62,13 @@ impl Paykit {
     /// - A proof is, once the record's payment is credited, by its settlement's mark, a file or the
     ///   app's copy. That of another payment tells the user first (Paykit spec 6, "One message per
     ///   role"). Nothing is written.
-    /// - A receipt is, where the record has one. Any other brings the record back, once every file
-    ///   that lists it was read, and is then placed as over any record. One of a payment this app
-    ///   made settles it meanwhile.
+    /// - A receipt is, where the record has one.
+    /// - A proof of a Billing Period that the request's record notes brings nothing back: the note
+    ///   decides ([`Paykit::take_proof_of_noted`]).
+    /// - Any other brings the record back, once every file that lists it was read, and is then
+    ///   placed as over any record: a proof is credited by the checks of any (Paykit spec 8.1). This
+    ///   version moves no payee's record that isn't credited, but a later one may. A receipt of a
+    ///   payment this app made settles it meanwhile.
     ///
     /// # Errors
     ///
@@ -75,6 +79,7 @@ impl Paykit {
         message: &StoredMessage,
         into: &ActivityTarget,
     ) -> Result<bool> {
+        let is_proof = matches!(message.body(), Body::PaymentProof(_));
         if !self.not_here(into).await? {
             return Ok(false);
         }
@@ -84,13 +89,14 @@ impl Paykit {
         let mut known = self.known_of(into).await?;
         known.retain(|record| record.counterparty == message.sender());
         let done = known.iter().find(|record| record.receipt.is_some());
-        if matches!(message.body(), Body::PaymentProof(_)) {
-            if let Some(credited) = done {
-                self.tell_if_paid_twice(message, into, credited).await?;
-            }
-            return Ok(done.is_some());
+        if let Some(credited) = done.filter(|_| is_proof) {
+            self.tell_if_paid_twice(message, into, credited).await?;
+            return Ok(true);
         }
         if done.is_none() && self.all_in_files(into).await? {
+            if is_proof && !self.unnoted_after_delete(message).await? {
+                return Ok(false);
+            }
             on_heap(|| self.write_back(message, into, &known)).await?;
             if !self.not_here(into).await? {
                 return Ok(false);
@@ -136,6 +142,23 @@ impl Paykit {
         let of_period = self.app.shared_record(&self.activity_key(into)?).await?;
         let by_note = request_decides(&record, held.as_ref(), of_period.as_ref());
         Ok((false, by_note))
+    }
+
+    /// Whether the late `proof` may bring a record back as far as the note goes: that of a Billing
+    /// Period only once its request's record, read after the delete, doesn't note the period
+    /// (Paykit spec 6.1, "Not here"). `false` while that read shows nothing.
+    async fn unnoted_after_delete(&mut self, proof: &StoredMessage) -> Result<bool> {
+        let request = proof.message().refs.first().copied();
+        let (Some(period), Some(request)) = (proof.body().billing_period(), request) else {
+            return Ok(true);
+        };
+        let parent = kept_request_target(&self.identity(), proof, &request);
+        let Some(record) = self.held_activity(&parent).await? else {
+            return Ok(false);
+        };
+        let judged = self.request_to_judge_by(&parent, record, proof, &request);
+        let judged = Box::pin(judged).await?;
+        Ok(judged.is_some_and(|record| !record.paid_periods.notes(period.start_secs())))
     }
 
     /// Whether the record at `target` isn't at the Dispatch, for all this app has read.
@@ -238,13 +261,13 @@ impl Paykit {
         .await
     }
 
-    /// Write the payer's record at `into` back to the Dispatch, all that is `known` of it joined
-    /// (Paykit spec 6.1, "Joining"), if `receipt` confirms its proof: over the version or the delete
-    /// the app holds of it, or at version 0 where the service has forgotten that. Nothing while it
-    /// waits for its user (Paykit spec 6), nor where it is there again by now.
+    /// Write the record at `into` back to the Dispatch, all that is `known` of it joined (Paykit
+    /// spec 6.1, "Joining"), if `message` goes into it: over the version or the delete the app holds
+    /// of it, or at version 0 where the service has forgotten that. Nothing while it waits for its
+    /// user (Paykit spec 6), nor where it is there again by now.
     async fn write_back(
         &mut self,
-        receipt: &StoredMessage,
+        message: &StoredMessage,
         into: &ActivityTarget,
         known: &[ActivityRecord],
     ) -> Result<()> {
@@ -255,7 +278,15 @@ impl Paykit {
         for other in others {
             join(&mut record, other);
         }
-        if !self.confirms_payment(receipt, &record).await? {
+        let goes_into = match message.body() {
+            // The request's own record of a recurring request takes no proof, and is joined by
+            // rules of its own ([`join`]).
+            Body::PaymentProof(_) => {
+                !request_of(&record).is_some_and(|(_, request)| request.is_recurring())
+            }
+            _ => self.confirms_payment(message, &record).await?,
+        };
+        if !goes_into {
             return Ok(());
         }
         // Messages that can't be in one record leave it where it is.
@@ -310,12 +341,20 @@ impl Paykit {
     }
 
     /// The records that late messages wait for, and whose files weren't read since the app was
-    /// opened.
+    /// opened: messages kept before their record, and those whose first write didn't go.
     pub(super) async fn late_records(&self) -> Result<Vec<(ActivityTarget, u64)>> {
         let own = self.identity();
-        let mut late = BTreeMap::new();
+        let mut waiting = Vec::new();
         for (_, kept) in self.local_scan::<KeptMessage>(key::KEPT_REPLIES).await? {
-            let message = kept.stored(&own)?;
+            waiting.push(kept.stored(&own)?);
+        }
+        for (_, BoundNote { note, message }) in self.local_scan(key::STORED_NOTES).await? {
+            if !note.placed {
+                waiting.push(message);
+            }
+        }
+        let mut late = BTreeMap::new();
+        for message in waiting {
             let Some(target) = late_target(&own, &message) else {
                 continue;
             };

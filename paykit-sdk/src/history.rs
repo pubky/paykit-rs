@@ -330,16 +330,19 @@ pub(crate) fn step_absent(
             };
             if crate::receive::side_may_lack(cx, side)? {
                 Moved::CantTell { later: true }
-            } else if noted {
-                Moved::NoHistory
             } else {
                 let RecordTarget { collection, .. } = target;
                 let key = cx.record_key(target)?;
                 let moved = cx.moved(&collection.name, &collection.policy, &key, date_ms)?;
-                if left_to_the_date(&moved, recovery_from.is_some())
-                    && cx.record(&history)?.is_none()
-                    && !lost(date_ms)?
-                {
+                // As in [`Paykit::moved`].
+                let never = if noted {
+                    !matches!(moved, Moved::Listed(_))
+                } else {
+                    left_to_the_date(&moved, recovery_from.is_some())
+                        && cx.record(&history)?.is_none()
+                        && !lost(date_ms)?
+                };
+                if never {
                     Moved::NoHistory
                 } else {
                     moved
@@ -499,8 +502,8 @@ impl Paykit {
     /// the side's records that may lack the history record can't tell, nor can one without it
     /// after a provider loss, until the app found the folder empty. Where the Homeserver refuses
     /// it the folder, the date decides ([`left_to_the_date`]; Paykit spec 6.1, "Histories").
-    /// Where the request's record decides (`by_note`, [`note_decides`]) the index isn't asked,
-    /// unless a provider loss may have taken the note.
+    /// Where the request's record decides (`by_note`, [`note_decides`]) the index says only whether
+    /// it lists the record, unless a provider loss may have taken the note.
     async fn moved(
         &self,
         target: &RecordTarget,
@@ -515,11 +518,12 @@ impl Paykit {
         if self.side_unlisted(side).await? {
             return Ok(Moved::CantTell { later: true });
         }
-        if let Some(sent) = by_note {
-            if !self.dated_before_a_loss(date_ms).await? && !self.dated_before_a_loss(sent).await? {
-                return Ok(Moved::NoHistory);
+        let decided = match by_note {
+            Some(sent) => {
+                !self.dated_before_a_loss(date_ms).await? && !self.dated_before_a_loss(sent).await?
             }
-        }
+            None => false,
+        };
         let RecordTarget { collection, .. } = target;
         let key = self.app.record_key(target)?;
         let mut moved = self
@@ -530,6 +534,11 @@ impl Paykit {
             if let Some(told) = self.told.of(self.protocol.delivery.current(), &key) {
                 moved = told.clone();
             }
+        }
+        // The client lets the delete it read go with the file that accounts for it. That the index
+        // lists the record says the same then (Paykit spec 6.1, "Not here").
+        if decided && !matches!(moved, Moved::Listed(_)) {
+            return Ok(Moved::NoHistory);
         }
         if left_to_the_date(&moved, self.lost_a_provider()) {
             let history = self.app.record_key(&history)?;
@@ -696,7 +705,8 @@ impl Paykit {
     /// Read the record of a subscription's request at `parent` again, where the app read a delete
     /// of the record at `period`, of one of its Billing Periods (Paykit spec 6.1, "Not here"). An
     /// app notes a paid period before it moves its record, so this read shows the note of a delete
-    /// the app read ahead of the feed. `Ok(None)` where there is nothing to read again: no
+    /// the app read ahead of the feed. So it does where the client let that delete go and the index
+    /// lists the record ([`Paykit::moved`]). `Ok(None)` where there is nothing to read again: no
     /// delete was read, the record held notes the period already, or the Dispatch holds none.
     ///
     /// # Errors
@@ -709,8 +719,14 @@ impl Paykit {
         period: &ActivityTarget,
         named: PeriodRef,
     ) -> Result<Option<ActivityRecord>> {
-        let held = self.app.shared_record(&self.activity_key(period)?).await?;
-        if !held.as_ref().is_some_and(read_deleted) || self.notes_paid(parent, named).await? {
+        let deleted = match self.app.shared_record(&self.activity_key(period)?).await? {
+            Some(held) => read_deleted(&held),
+            None => {
+                let moved = self.moved(&period.record_target(), UNDATED, None).await?;
+                matches!(moved, Moved::Listed(_))
+            }
+        };
+        if !deleted || self.notes_paid(parent, named).await? {
             return Ok(None);
         }
         Box::pin(self.activity_now(parent)).await
