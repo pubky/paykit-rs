@@ -14,7 +14,7 @@ use super::{Judgement, Past, Unplaced};
 use crate::error::{PaykitError, Result};
 use crate::journal::{JournalEntry, Stage};
 use crate::loss::LossState;
-use crate::pay::Verdict;
+use crate::pay::{history_vouches, Verdict};
 use crate::paykit::Paykit;
 use crate::state::key;
 
@@ -226,8 +226,9 @@ impl Paykit {
     /// none open or `unknown`, as a divergent one always does. For each other attempt that the
     /// claim, the journal or a ledger names, this app's payment method answers that the money
     /// didn't move: only the app that made an attempt can ask, so one of another own app keeps
-    /// the record here. So does one that a restore may have lost from the journal, since what the
-    /// method answers may be from before it.
+    /// the record here. So does one that a restore may have lost from the journal, unless the
+    /// method's history survives a restore ([`history_vouches`]): what another method answers may
+    /// be from before it.
     async fn no_other_can_pay(&mut self, payment: &Past, attempts: &Attempts) -> Result<bool> {
         let record = &payment.record;
         let obligation = self.obligation_of(record)?;
@@ -253,9 +254,10 @@ impl Paykit {
             return Ok(false);
         }
         let is_restored = self.local_holds(key::RESTORE_HOLD).await?;
+        let vouches = history_vouches(&self.rail.declaration(), is_restored);
         for attempt in others.into_keys() {
             let entry = self.journal_entry_on(&attempt, &obligation).await?;
-            if is_restored && entry.is_none() {
+            if !vouches && entry.is_none() {
                 return Ok(false);
             }
             let answer = Box::pin(self.own_verdict(attempt, &obligation)).await?;

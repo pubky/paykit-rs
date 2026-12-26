@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
-use paykit_sdk::rail::Behaviour;
+use paykit_sdk::rail::{Behaviour, Rail};
 use paykit_sdk::{
     AppScopes, HistoryWork, PayOptions, PayOutcome, Paykit, Refusal, RequestRef, UnrequestedPayment,
 };
@@ -134,15 +134,25 @@ async fn test_history_payer_keeps_a_failed_attempt_its_method_isnt_done_with() {
 }
 
 /// A restore can lose what the app knew of its own attempt, made since the backup, which the claim
-/// of a paid request still shows as `failed`. What the payment method says of it may be from
-/// before the restore, so the record stays.
+/// of a paid request still shows as `failed`. The record goes once a payment method whose history
+/// survives a restore says failed when asked. What another method says of it may be from before the
+/// restore, so the record stays.
 #[tokio::test]
 async fn test_history_payer_keeps_a_failed_attempt_lost_in_a_restore() {
+    for survives in [true, false] {
+        failed_attempt_lost_in_a_restore(survives).await;
+    }
+}
+
+async fn failed_attempt_lost_in_a_restore(survives: bool) {
     let (w, mut shop, mut wallet) = day_0().await;
+    let declared = w.rail.declaration();
+    w.rail
+        .set_declaration(declared.with_history_survives_restore(survives));
     let sent = draft("1", w.clock.now_ms());
     let (request, _) = requested(&w, &mut shop, &mut wallet, sent).await;
     let backup = wallet.backup().await.unwrap();
-    attempts(&w, &mut wallet, &request, Behaviour::Fail).await;
+    let failed = attempts(&w, &mut wallet, &request, Behaviour::Fail).await;
     pays(&mut shop, &mut wallet, &request).await;
     let sent = draft("1", w.clock.now_ms());
     let (other, _) = credited(&w, &mut shop, &mut wallet, sent).await;
@@ -152,9 +162,12 @@ async fn test_history_payer_keeps_a_failed_attempt_lost_in_a_restore() {
     reconcile_listed(&mut wallet).await;
     wallet.finish_restore().await.unwrap();
     w.clock.advance_ms(MOVES_AFTER_MS + DAY_MS);
+    let before = w.rail.lookups_asked(&failed.attempt_id());
     idle(&w, &mut wallet).await;
+    let is_asked = w.rail.lookups_asked(&failed.attempt_id()) > before;
+    assert_eq!(is_asked, survives);
     let keys = [request, other].map(|request| record_of(&wallet, &request));
-    assert_eq!(live_each(w.alice.dispatch(), &keys), [true, false]);
+    assert_eq!(live_each(w.alice.dispatch(), &keys), [!survives, false]);
 }
 
 /// An app moves no record whose claim shows another own app's `failed` attempt: only the app that
