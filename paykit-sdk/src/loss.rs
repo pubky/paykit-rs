@@ -862,16 +862,11 @@ impl Paykit {
     /// Whether what is dated `date_ms` is from before the end of the residual window of the
     /// newest provider loss this app knows of ([`before_a_loss`]).
     pub(crate) async fn dated_before_a_loss(&self, date_ms: u64) -> Result<bool> {
-        Ok(self.before_a_loss().await?(date_ms))
-    }
-
-    /// [`Paykit::dated_before_a_loss`] for any number of dates, by one read.
-    pub(crate) async fn before_a_loss(&self) -> Result<impl Fn(u64) -> bool> {
         let known = self.settlement_loss().await?;
         let recorded = self.local_get::<u64>(key::LOSS_RECORDED).await?;
         let recorded = known.as_ref().map(|loss| loss.generation).max(recorded);
         let start = first_generation_after(recorded, self.app.own_identity().body().recovery_from);
-        Ok(move |date_ms| before_a_loss(known.as_ref(), start, date_ms))
+        Ok(before_a_loss(known.as_ref(), start, date_ms))
     }
 
     /// The newest declared loss known to this wallet or its current service.

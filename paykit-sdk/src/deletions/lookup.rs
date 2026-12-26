@@ -12,10 +12,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use paykit_lib::collections::Collection;
 use paykit_lib::identifiers::SettlementId;
 use paykit_lib::records::{ActivityRecord, ActivitySide};
 use paykit_lib::Body;
-use pubky_dispatch_client::app::{FiledCopy, ReceiveContext};
+use pubky_dispatch_client::app::{FiledCopy, ReceiveContext, RecordTarget};
 use pubky_dispatch_core::enc::serde_b64_vec;
 use serde::{Deserialize, Serialize};
 
@@ -24,6 +25,7 @@ use crate::error::{PaykitError, Result};
 use crate::paykit::Paykit;
 use crate::rail::Settled;
 use crate::receive::Fail;
+use crate::records::bind_activity;
 use crate::short_list::ShortList;
 use crate::state::{self, key, Tx};
 
@@ -219,12 +221,12 @@ pub(crate) fn finds_any(row: &[u8], receipts: &BTreeSet<[u8; HASH]>) -> bool {
 /// A mark the app only remembers from before a provider loss is enough: the app keeps it, and it
 /// refuses the credit whatever the bucket shows.
 ///
-/// The receipt stays where no file has it with the same request, proof and settlement, where this
-/// app hasn't seen the settlement marked as credited to `record`, and where its own payment method
-/// hasn't named that settlement: then the receipt alone tells of the credit, or of the other
-/// settlement it is for. So does one that a credit of another settlement finds
-/// ([`ShortList::SharedReceipts`]), and one beside another receipt for the record, here or in a
-/// file: its user has to look at that.
+/// The receipt stays where no file that the app acts on (Paykit wire 5.3) has it with the same
+/// request, proof and settlement, where this app hasn't seen the settlement marked as credited to
+/// `record`, and where its own payment method hasn't named that settlement: then the receipt alone
+/// tells of the credit, or of the other settlement it is for. So does one that a credit of another
+/// settlement finds ([`ShortList::SharedReceipts`]), and one beside another receipt for the record,
+/// here or in a file: its user has to look at that.
 pub(crate) fn let_receipt_go(
     record: &[u8; 32],
     filed: &[FiledCopy],
@@ -248,7 +250,12 @@ pub(crate) fn let_receipt_go(
     let own = cx.identity();
     let filed: Vec<_> = filed
         .iter()
-        .filter_map(|copy| ActivityRecord::read(&copy.value, &own, ActivitySide::Payee).ok())
+        .filter_map(|copy| {
+            let label = Collection::PayeeActivity.policy_label(&copy.policy)?;
+            let (side, label) = (ActivitySide::Payee, label.as_ref());
+            let record_key = |target: &RecordTarget| cx.record_key(target).ok();
+            bind_activity(&copy.value, &own, side, label, record, record_key)
+        })
         .collect();
     let credit = ReceiptEvidence::signed_roles(&entry.activity).map_err(|_| Fail::corrupt())?;
     let is_kept = |filed: &ActivityRecord| {
