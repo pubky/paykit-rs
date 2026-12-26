@@ -99,7 +99,8 @@ async fn failed_resend_waits_for_a_receive(world: &World) -> TestResult {
             "{told:?}"
         );
     }
-    soon(wallet.receive()).await?;
+    // It first asks whether the Dispatch answers again, with a wait for the feed.
+    as_time_passes(world, wallet.receive()).await?;
     soon(wallet.flush()).await?;
     received(&mut payer, REQUEST, 2).await?;
     wallet.shutdown().await?;
