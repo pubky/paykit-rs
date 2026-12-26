@@ -15,16 +15,17 @@ use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
     AppScopes, HeldForUserReason, NoticeKind, PayOptions, PayOutcome, Paykit, PaykitConfig,
     PaykitError, PeriodView, ReceiptDetails, Refusal, RequestRef, SettlementSubject, Stage,
-    UserConfirmed,
+    UserConfirmed, WaitingCalls,
 };
 use pubky_dispatch_client::app::{Collection as DispatchCollection, RecordContent, RecordTarget};
 use pubky_dispatch_client::clock::Clock;
-use pubky_dispatch_client::testing::TestSigner;
+use pubky_dispatch_client::testing::{Fault, TestSigner};
 use pubky_dispatch_core::records::DAY_MS;
 
 use crate::allowances::write_record;
 use crate::common::{
-    as_listed, day_window, finish_listing, reconcile_listed, store, FinishRestore, ReadHook, World,
+    as_listed, day_window, finish_listing, reconcile_listed, refuse_writes, store, FinishRestore,
+    ReadHook, World,
 };
 use crate::credit_once::selling;
 use crate::handoff_reads::{aside, records_path};
@@ -34,7 +35,7 @@ use crate::period_payments::{
     by_policy, by_user, details, february, january, march, period_natural, period_record,
     request_record, subscribed, write_payer_record, StageStore,
 };
-use crate::periods::{period_proof, period_proof_for_attempt};
+use crate::periods::{inject_details, period_proof, period_proof_for_attempt};
 use crate::protected_records::inject_proved_delete;
 use crate::provider_loss::{executions, restored};
 use crate::stored::kept;
@@ -445,6 +446,72 @@ async fn test_paid_periods_proof_of_a_noted_one_credits_nothing_again() {
         assert!(shown[0].periods[0].credited, "{case}: {shown:?}");
         assert_eq!(shown[0].periods.len(), 1, "{case}: {shown:?}");
         assert!(s.w.bob.dispatch().record(&record).unwrap().state.deleted);
+    }
+}
+
+/// The Dispatch refused the app's write of details or a proof of January, so the client stored the
+/// message. Another own app noted January since and moved its record. The app read that delete ahead
+/// of its feed, whose next read ends before the note. It reads the request's record again before it
+/// places the message, and writes no record: the payee is told of a second payment. While that read
+/// fails, the message waits.
+#[tokio::test]
+async fn test_paid_periods_stored_message_of_a_noted_one_reads_the_note_first() {
+    for (side, fails) in [
+        (Side::Payer, false),
+        (Side::Payer, true),
+        (Side::Payee, false),
+        (Side::Payee, true),
+    ] {
+        let case = format!("{side:?} {fails}");
+        let mut s = ahead(side).await;
+        let (w, request, to) = (Arc::clone(&s.w), s.request, [s.app.app_id()]);
+        let proof = period_proof(&w, s.mover.app_id(), january()).await;
+        let sends = |hash| match side {
+            Side::Payer => inject_details(&w, &to, hash, january()),
+            Side::Payee => {
+                let (kind, body) = ("paykit.payment_proof", proof.clone());
+                w.inject(&w.alice, "wallet", &w.bob, &to, kind, vec![hash], body);
+            }
+        };
+        sends(request.request_hash);
+        // Its first write, and the one tried again at the end of the same read.
+        refuse_writes(side.signer(&w), 2);
+        s.app.receive(None).await.unwrap();
+        assert_eq!(kept(&s.app, "se/").await.len(), 1, "{case}");
+
+        // A message of a request nobody knows, for the next read to end at.
+        sends([7; 32]);
+        moves(&w, &mut s.mover, side, &request, january(), true).await;
+        let target = side.target(&period_natural(&request, january()));
+        let record = s.app.app().record_key(&target).unwrap();
+        s.app.app_mut().read_record(&target).await.unwrap();
+        if fails {
+            let parent = side.target(&request_natural(&request));
+            let parent = s.app.app().record_key(&parent).unwrap();
+            side.signer(&w).dispatch().fail_next(Fault::Unreachable {
+                path: records_path(&parent),
+                after: 0,
+            });
+        }
+        let calls = WaitingCalls::default();
+        let call = calls.add();
+        let read = Box::pin(s.app.receive_until_called(&calls)).await.unwrap();
+        assert!(read.report.more, "{case}");
+        assert_eq!(
+            kept(&s.app, "se/").await.len(),
+            usize::from(fails),
+            "{case}"
+        );
+        drop(call);
+        for _ in 0..2 {
+            let held = side.signer(&w).dispatch().record(&record).unwrap();
+            assert!(held.state.deleted, "{case}");
+            s.app.receive(None).await.unwrap();
+        }
+        assert!(kept(&s.app, "se/").await.is_empty(), "{case}");
+        if side == Side::Payee {
+            assert_eq!(paid_twice(&s.app).await, [record], "{case}");
+        }
     }
 }
 
