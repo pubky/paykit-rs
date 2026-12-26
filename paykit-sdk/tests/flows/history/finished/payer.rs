@@ -8,7 +8,8 @@ use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
-    HistoryWork, PayOptions, PayOutcome, Paykit, Refusal, RequestRef, UnrequestedPayment,
+    AppScopes, HistoryWork, PayOptions, PayOutcome, Paykit, Rail, Refusal, RequestRef,
+    UnrequestedPayment,
 };
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::testing::Fault;
@@ -21,10 +22,12 @@ use super::{
 };
 use crate::allowance_executor::{first_grant, first_grant_in, terms};
 use crate::common::{
-    btc, draft, endpoint, list_version, refuse_writes, store, FinishRestore, World,
+    btc, draft, endpoint, list_version, reconcile_listed, refuse_writes, store, FinishRestore,
+    World,
 };
 use crate::divergent::set_divergent;
 use crate::history::format::{Kind, Side};
+use crate::history::losses::follows_with_its_upload_refused;
 use crate::history::mover::{json, Mover, MOVES_AFTER_MS};
 use crate::history::payee::credits;
 use crate::history::payer::restored;
@@ -32,6 +35,7 @@ use crate::history::{
     by_hand, by_hand_over, day_0, doubt, idle, idle_at, payments, pays_by_itself, read, works,
     Folder, NoFolder, Sent,
 };
+use crate::provider_loss::{declare_loss, follow_loss};
 
 const REUSABLE: &str = "btc-lightning-bolt12";
 
@@ -130,6 +134,36 @@ async fn test_history_payer_keeps_a_failed_attempt_its_method_isnt_done_with() {
     assert_eq!(live_each(w.alice.dispatch(), &keys), stays);
 }
 
+/// A restore can lose what the app knew of its own attempt, made since the backup, which the claim
+/// of a paid request still shows as `failed`. A payment method whose history doesn't survive a
+/// restore can't say then that no payment came of it, so the record stays.
+#[tokio::test]
+async fn test_history_payer_keeps_a_failed_attempt_lost_in_a_restore() {
+    for survives in [true, false] {
+        let (w, mut shop, mut wallet) = day_0().await;
+        let declared = w.rail.declaration();
+        w.rail
+            .set_declaration(declared.with_history_survives_restore(survives));
+        let sent = draft("1", w.clock.now_ms());
+        let (request, _) = requested(&w, &mut shop, &mut wallet, sent).await;
+        let backup = wallet.backup().await.unwrap();
+        attempts(&w, &mut wallet, &request, Behaviour::Fail).await;
+        pays(&mut shop, &mut wallet, &request).await;
+        let sent = draft("1", w.clock.now_ms());
+        let (other, _) = credited(&w, &mut shop, &mut wallet, sent).await;
+        fill(&w, &mut shop, &mut wallet).await;
+        drop(wallet);
+        let mut wallet = restored(&w, &w.alice, &backup).await;
+        reconcile_listed(&mut wallet).await;
+        wallet.finish_restore().await.unwrap();
+        w.clock.advance_ms(MOVES_AFTER_MS + DAY_MS);
+        idle(&w, &mut wallet).await;
+        let keys = [request, other].map(|request| record_of(&wallet, &request));
+        let stays = [!survives, false];
+        assert_eq!(live_each(w.alice.dispatch(), &keys), stays);
+    }
+}
+
 /// An app moves no record whose claim shows another own app's `failed` attempt: only the app that
 /// made one can ask its method about it. That app moves the record.
 #[tokio::test]
@@ -224,6 +258,49 @@ async fn test_history_payer_keeps_a_proof_beside_a_ledger_in_doubt() {
         let record = record_of(&wallet, &request);
         assert_eq!(live(w.alice.dispatch(), &record), doubted);
     }
+}
+
+/// Alice's Dispatch was lost, and her phone brought her payments to the new one, but not her
+/// Allowance's ledger, which the wallet still holds. A payment under the Allowance stays, as the
+/// ledger that another own app brings back may not count it. It moves once the ledger that counts
+/// it is there.
+#[tokio::test]
+async fn test_history_loss_payment_waits_until_its_ledger_is_back() {
+    let (w, mut wallet, mut shop, allowance) = Box::pin(first_grant()).await;
+    let executes = || AppScopes::new().allowance_execute().build().unwrap();
+    let mut phone = Box::pin(w.join(&w.alice, "phone", executes())).await;
+    let mut tablet = Box::pin(w.join(&w.alice, "tablet", executes())).await;
+    w.clock.advance_ms(60_001);
+    let sent = draft("1", w.clock.now_ms());
+    let (request, _) = requested(&w, &mut shop, &mut wallet, sent).await;
+    let paid = Box::pin(wallet.pay_under_allowance(&request, &allowance)).await;
+    paid.outcome.unwrap();
+    let record = record_of(&wallet, &request);
+    let ledgers = Collection::AllowanceLedgers.name();
+    let ledger = wallet.app().records_of(ledgers).await.unwrap()[0].key;
+    let sent = draft("1", w.clock.now_ms());
+    let (other, _) = credited(&w, &mut shop, &mut wallet, sent).await;
+    let other = record_of(&wallet, &other);
+    fill(&w, &mut shop, &mut wallet).await;
+    read(&mut phone).await;
+    read(&mut tablet).await;
+
+    let next = declare_loss(&w);
+    Box::pin(follow_loss(&mut phone)).await;
+    next.drop_record(&ledger).unwrap();
+    Box::pin(follows_with_its_upload_refused(&next, &mut wallet)).await;
+    w.clock.advance_ms(MOVES_AFTER_MS + DAY_MS);
+    idle(&w, &mut wallet).await;
+    let copy = wallet.app().shared_record(&ledger).await.unwrap().unwrap();
+    assert!(copy.content.value().is_some() && !live(&next, &ledger));
+    assert_eq!(live_each(&next, &[record, other]), [true, false]);
+
+    Box::pin(follow_loss(&mut tablet)).await;
+    assert!(live(&next, &ledger));
+    fill(&w, &mut shop, &mut wallet).await;
+    w.clock.advance_ms(MOVES_AFTER_MS + DAY_MS);
+    idle(&w, &mut wallet).await;
+    assert!(!live(&next, &record));
 }
 
 /// An app that executes Allowances, whose method gives the payer's complete history, needs every

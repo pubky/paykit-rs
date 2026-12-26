@@ -36,7 +36,8 @@ struct Attempts {
 /// An Allowance's ledger in the write this app holds.
 struct HeldLedger {
     ledger: Ledger,
-    /// Whether the executor of the Allowance wrote it and nothing about it is in doubt. What
+    /// Whether the executor of the Allowance wrote it, nothing about it is in doubt and the
+    /// Dispatch has it: a copy from before a provider loss counts no payment for another app. What
     /// another one lists is an attempt all the same.
     believed: bool,
     written_at_ms: Option<u64>,
@@ -141,7 +142,8 @@ impl Paykit {
             let (counterparty, id) = (&ledger.counterparty, &ledger.allowance_id);
             let believed = Box::pin(self.believed_copy(counterparty, id)).await?;
             ledgers.push(HeldLedger {
-                believed: believed.as_ref() == Some(&ledger),
+                believed: believed.as_ref() == Some(&ledger)
+                    && self.is_at_the_dispatch(&held.key).await?,
                 ledger,
                 written_at_ms: held.written_at_ms,
             });
@@ -274,10 +276,13 @@ impl Paykit {
 }
 
 /// Whether the claim is as `kept` shows it for as long as it is there: settled, with no attempt
-/// open, and shown by the service the app follows now.
+/// open, and shown by the service the app follows now. One that was brought there after a loss
+/// can still take attempts from another own app's copy.
 fn stays_settled(kept: &ClaimEvidence) -> bool {
     !kept.view_lost
         && !kept.gone
+        && !kept.view.rebuilt
+        && !kept.view.divergent
         && kept.view.status == ClaimStatus::Settled
         && !has_open_attempt(&kept.view)
 }
@@ -561,8 +566,16 @@ mod tests {
         let kept = wallet.app.claim_evidence(&obligation).await.unwrap();
         let mut kept = kept.unwrap();
         assert!(stays_settled(&kept));
-        kept.view_lost = true;
-        assert!(!stays_settled(&kept));
+        let doubts: [fn(&mut ClaimEvidence, bool); 3] = [
+            |kept, so| kept.view_lost = so,
+            |kept, so| kept.view.rebuilt = so,
+            |kept, so| kept.view.divergent = so,
+        ];
+        for doubt in doubts {
+            doubt(&mut kept, true);
+            assert!(!stays_settled(&kept));
+            doubt(&mut kept, false);
+        }
         for _ in 0..3 {
             a_month_passes(&w, [&mut wallet, &mut shop]).await;
         }

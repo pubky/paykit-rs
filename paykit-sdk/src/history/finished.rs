@@ -194,7 +194,8 @@ struct Unplaced {
     /// The messages of stored entries not written into their records yet.
     notes: Vec<BoundNote>,
     /// The keys of the records with a message that still waits to be sent, as to a blocked
-    /// counterparty. Once it can't be sent any more, the record says what the host is told.
+    /// counterparty, or with a receipt of before a restore that the host isn't told of yet. Once
+    /// one can't be sent any more, the record says what the host is told.
     unsent: BTreeSet<[u8; 32]>,
 }
 
@@ -243,8 +244,12 @@ impl Paykit {
         if !self.side_unlisted(RecordSide::Payee).await? {
             collections.push(Collection::PayeeActivity.name());
         }
-        // Until its check has run after a restore, the journal may lack an attempt of this app.
-        if !self.side_unlisted(RecordSide::Payer).await? && !self.payer_pass_owed().await? {
+        // Until its check has run after a restore, also over a record that opened since, the
+        // journal may lack an attempt of this app.
+        if !self.side_unlisted(RecordSide::Payer).await?
+            && !self.payer_pass_owed().await?
+            && !self.payer_pass_due_again().await?
+        {
             collections.push(Collection::PayerActivity.name());
         }
         Ok(collections)
@@ -408,6 +413,7 @@ impl Paykit {
             let request = natural_key::request_record(&answer.payee, &answer.request_hash);
             unsent.insert(self.activity_key(&ActivityTarget::payer(request))?);
         }
+        unsent.extend(self.records_with_imported_receipts().await?);
         Ok(Unplaced {
             notes: notes.filter(|kept| !kept.note.placed).collect(),
             unsent,
@@ -509,12 +515,13 @@ mod tests {
         Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
         PaymentReference,
     };
-    use pubky_dispatch_client::app::OpBatch;
+    use pubky_dispatch_client::app::{LocalWrite, OpBatch};
     use pubky_dispatch_client::clock::Clock;
     use pubky_dispatch_core::records::DAY_MS;
 
     use super::*;
     use crate::hold::PayerPass;
+    use crate::protocol::BACKUP_NAME;
     use crate::send_holds::{HeldKind, HeldRecord, QueuedStop};
     use crate::stored::StoredNote;
     use crate::testkit::{object, Dispatches, Party};
@@ -748,8 +755,29 @@ mod tests {
         }
     }
 
+    /// A credited record stays while the host isn't told that its receipt, sent before a restore,
+    /// may not have been delivered: the app finds the receipt in the record.
+    #[tokio::test]
+    async fn test_history_record_waits_for_its_restored_receipt() {
+        let (_w, mut shop, _wallet, _request) = a_month_after().await;
+        let past = past_records(&mut shop, ActivitySide::Payee).await;
+        let receipt = past[0].record.receipt.as_ref().unwrap();
+        let (record, id) = (past[0].held.key, &receipt.message().msg_id);
+        let marker = key::receipt_batch(&record, &receipt.hash(), id, true);
+        let kept = [LocalWrite::Put {
+            key: marker.clone().into_bytes(),
+            value: vec![7; 16],
+        }];
+        let app = shop.app_mut();
+        app.protocol_commit(BACKUP_NAME, &kept).await.unwrap();
+        assert!(finished(&mut shop).await.is_empty());
+        shop.local_delete(&marker).await.unwrap();
+        assert_eq!(finished(&mut shop).await.len(), 1);
+    }
+
     /// Nothing moves while the app hasn't listed all of its records, and nothing of the payer's
-    /// while the check of its own attempts is owed since a restore.
+    /// while the check of its own attempts is owed since a restore, or again since it couldn't
+    /// open a record that is open or gone now.
     #[tokio::test]
     async fn test_history_nothing_moves_before_the_records_are_listed() {
         let (_w, _shop, mut wallet, _request) = asked().await;
@@ -757,13 +785,14 @@ mod tests {
         assert_eq!(wallet.collections_to_move().await.unwrap(), both);
         for (pass, collections) in [
             (PayerPass::Owed, &both[..1]),
-            // It ran, and couldn't open another record.
-            (PayerPass::Sealed(vec![[9; 32]]), &both),
+            (PayerPass::Sealed(vec![[9; 32]]), &both[..1]),
         ] {
             wallet.local_put(key::PAYER_PASS_OWED, &pass).await.unwrap();
             let found = wallet.collections_to_move().await.unwrap();
             assert_eq!(found, collections, "{pass:?}");
         }
+        wallet.local_delete(key::PAYER_PASS_OWED).await.unwrap();
+        assert_eq!(wallet.collections_to_move().await.unwrap(), both);
         let unlisted = wallet.local_put(key::RECORDS_UNLISTED, &true);
         unlisted.await.unwrap();
         assert!(wallet.collections_to_move().await.unwrap().is_empty());
