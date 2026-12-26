@@ -902,7 +902,9 @@ async fn test_not_here_a_history_record_that_does_not_read_counts() {
     w.clock.advance_ms(MOVED_AFTER_MS);
     w.deliver(&w.bob, "shop", &w.alice, &[wallet.app_id()], &plaintext);
     wallet.receive(None).await.unwrap();
-    assert!(as_listed(&wallet, &request).await.manual_only);
+    let shown = as_listed(&wallet, &request).await;
+    assert!(shown.manual_only);
+    assert_eq!(shown.status, RequestStatus::MayBePaid);
     let paid = pay(&mut wallet, &request, PayOptions::default()).await;
     moved_doubt(&paid);
 }
