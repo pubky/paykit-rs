@@ -2,7 +2,7 @@
 //! which re-sends what the request selects, at most once an hour per message.
 
 use paykit_lib::allowances::AllowanceTerms;
-use paykit_sdk::{AllowanceRole, AppScopes, Paykit, ResendSelection};
+use paykit_sdk::{AllowanceRole, AppScopes, MessageDelivery, Paykit, ResendSelection};
 use pubky_dispatch_client::app::AppEvent;
 use pubky_dispatch_client::clock::Clock;
 use serde_json::json;
@@ -226,4 +226,70 @@ async fn test_resend_request_from_an_app_without_contacts_dropped() {
     assert!(summary.applied.contains(&answered), "{summary:?}");
     assert_eq!(kept(&shop, b"rs/").await, 1);
     assert!(reads(&mut phone, &proposal).await);
+}
+
+/// Bob's app sells and pays. It sends alice a request and cancels it, and its signer then
+/// renews its certificate for `renewed`. Alice's wallet asks for both messages again, and the
+/// app answers. Returns how many re-sends the app counted, and how many copies the wallet read.
+async fn answered_after_a_renewal(renewed: AppScopes) -> (usize, usize) {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let scopes = AppScopes::new().request().pay().allowance();
+    let mut shop = w.join(&w.bob, "shop", scopes.build().unwrap()).await;
+    let request = shop
+        .send_request(w.alice_id(), draft("1", w.clock.now_ms()))
+        .await
+        .unwrap();
+    let record = shop.payee_activity().await.unwrap()[0].record;
+    let cancellation = shop.cancel_sent_request(&record, None).await.unwrap();
+    wallet.receive(None).await.unwrap();
+    let sent = vec![request.msg_id, cancellation];
+
+    let (app_id, old) = (shop.app_id(), shop.app().cert().clone());
+    let scopes = renewed.build().unwrap();
+    let renewed = crate::certificate::renew_for(&w, &w.bob, "shop", app_id, &scopes, 1_000);
+    crate::certificate::list_for(&w.bob, app_id, &old, &renewed);
+    shop.receive(None).await.unwrap();
+    assert_eq!(shop.app().cert().hash(), renewed.hash());
+
+    // Alice's wallet reads bob's identity.json again once its copy is older than 10 minutes.
+    w.clock.advance_ms(11 * 60_000);
+    let ask = ResendSelection::default().with_msg_ids(sent.clone());
+    wallet.request_resend(w.bob_id(), ask).await.unwrap();
+    let summary = shop.receive(None).await.unwrap();
+    assert_eq!(summary.resends, 1, "{summary:?}");
+    // Nothing waits in the outbox for a scope the app no longer holds, and each message shows
+    // as delivered, as it was.
+    let waiting = shop.queued_in_delivery().await.unwrap();
+    assert!(waiting.is_empty(), "{waiting:?}");
+    for msg_id in &sent {
+        let delivery = shop.message_delivery(msg_id).await.unwrap();
+        assert!(
+            matches!(delivery, Some(MessageDelivery::Accepted { .. })),
+            "{delivery:?}"
+        );
+    }
+    let copies = wallet.receive(None).await.unwrap().report.events;
+    let copies = copies
+        .iter()
+        .filter(|event| matches!(event, AppEvent::Duplicate { .. }))
+        .count();
+    (kept(&shop, b"rs/").await, copies)
+}
+
+/// An app re-sends only what its certificate still sends (Paykit spec 3.1, 3.3, 9). One renewed
+/// without `paykit_contacts` queues no re-send of its request or of its cancellation of it, nor
+/// does one that keeps `paykit_contacts` and `paykit_pay` but no longer sells: the cancellation
+/// was the payee's.
+#[tokio::test]
+async fn test_resend_not_queued_once_the_certificate_no_longer_sends_the_message() {
+    for renewed in [AppScopes::new().allowance(), AppScopes::new().pay()] {
+        assert_eq!(answered_after_a_renewal(renewed).await, (0, 0));
+    }
+}
+
+#[tokio::test]
+async fn test_resend_goes_while_the_renewed_certificate_still_sends_the_message() {
+    let renewed = AppScopes::new().request();
+    assert_eq!(answered_after_a_renewal(renewed).await, (2, 2));
 }

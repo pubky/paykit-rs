@@ -8,10 +8,10 @@
 
 use crate::{
     runtime, swap_requests,
-    wallet::{job, Job},
-    MessageDelivery, WalletError,
+    wallet::{job, Calls, Job},
+    WalletError,
 };
-use paykit_sdk::{PayeeAsk, PayeeLookUp, Paykit};
+use paykit_sdk::{PayeeAsk, PayeeLookUp, Paykit, WaitingCall};
 use pubky_dispatch_client::{app::PeerWork, transport::BoxFuture};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -25,17 +25,16 @@ use tokio::{
     time::Instant,
 };
 
-/// What a call that sent one message answers.
-pub(crate) trait Sent {
-    /// The message's ID and where it stands.
-    fn message(&mut self) -> (&str, &mut MessageDelivery);
-}
+/// A task's turn on the wallet's worker, and its count among the calls that wait.
+pub(crate) type Turn = (Job, WaitingCall);
 
 /// Starts the tasks of one wallet, and waits for them.
 #[derive(Clone)]
 pub(crate) struct Senders {
     /// The tasks' turns. The worker takes one when no call waits.
-    turns: mpsc::UnboundedSender<Job>,
+    turns: mpsc::UnboundedSender<Turn>,
+    /// Where each turn counts while it waits, so that a read ends for it.
+    calls: Calls,
     /// Set, or left by its sender, once the wallet closes: every task and every wait ends then.
     closing: watch::Receiver<bool>,
     open: Arc<Mutex<Open>>,
@@ -97,10 +96,14 @@ impl SwapRequests {
 
 impl Senders {
     /// The senders of a wallet, and the turns its worker takes for them.
-    pub(crate) fn new(closing: watch::Receiver<bool>) -> (Self, mpsc::UnboundedReceiver<Job>) {
+    pub(crate) fn new(
+        closing: watch::Receiver<bool>,
+        calls: Calls,
+    ) -> (Self, mpsc::UnboundedReceiver<Turn>) {
         let (turns, queue) = mpsc::unbounded_channel();
         let senders = Self {
             turns,
+            calls,
             closing,
             open: Arc::default(),
         };
@@ -236,7 +239,7 @@ impl Senders {
             let Some(tried) = tried else {
                 return now.end();
             };
-            self.wait_for(tried).await;
+            self.wait_for(tried).await?;
             pass = Some(now);
         }
     }
@@ -258,12 +261,13 @@ impl Senders {
         tried
     }
 
-    /// Wait for `tried` ([`Self::tried`]), or until the wallet closes.
-    pub(crate) async fn wait_for(&self, tried: oneshot::Receiver<()>) {
+    /// Wait for `tried` ([`Self::tried`]), or fail with `Closed` once the wallet closes.
+    pub(crate) async fn wait_for(&self, tried: oneshot::Receiver<()>) -> Result<(), WalletError> {
         let mut closing = self.closing.clone();
         tokio::select! {
-            _ = tried => {}
-            _ = closing.wait_for(|closing| *closing) => {}
+            biased;
+            _ = closing.wait_for(|closing| *closing) => Err(WalletError::Closed),
+            _ = tried => Ok(()),
         }
     }
 
@@ -308,7 +312,9 @@ impl Senders {
         F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
     {
         let (turn, answered) = job(self.clone(), call, false);
-        self.turns.send(turn).map_err(|_| WalletError::Closed)?;
+        self.turns
+            .send((turn, self.calls.add()))
+            .map_err(|_| WalletError::Closed)?;
         answered.await.map_err(|_| WalletError::Closed)?
     }
 
@@ -348,5 +354,23 @@ impl Senders {
                 done = work => Some(done),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_senders_wait_for_a_try_fails_once_the_wallet_closes() {
+        let closing = watch::Sender::new(false);
+        let (senders, _turns) = Senders::new(closing.subscribe(), Calls::default());
+        let (told, tried) = oneshot::channel();
+        told.send(()).unwrap();
+        assert!(senders.wait_for(tried).await.is_ok());
+        let tried = senders.tried(["message".to_owned()].into());
+        closing.send_replace(true);
+        let ended = senders.wait_for(tried).await;
+        assert!(matches!(ended, Err(WalletError::Closed)), "{ended:?}");
     }
 }

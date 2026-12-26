@@ -38,7 +38,7 @@ use paykit_lib::records::{
 use paykit_lib::scopes::{acts_as_payee, check_own_certificate, PaykitScope, ScopeName};
 use paykit_lib::{Label, PaykitKindRules};
 use pubky_dispatch_client::app::{
-    decode_local_state, Collection as DispatchCollection, Effect, LocalView, LocalWrite,
+    decode_local_state, Collection as DispatchCollection, Effect, History, LocalView, LocalWrite,
     LossActions, MissedEntries, OpaqueRule, Outcome, Protocol, ProtocolLayer, ProviderLoss,
     PutBack, ReceiveContext, ReceivedMessage, RecordDeletion, RecordExpiry, RecordMarkContext,
     ResendNeeded, RestoreContext, StoreFailure, WriteBase,
@@ -46,6 +46,7 @@ use pubky_dispatch_client::app::{
 use pubky_dispatch_client::app::{AppBackup, AppError, DenyListChange, DenyListGap, SharedRecord};
 use pubky_dispatch_client::error::StoreError;
 use pubky_dispatch_core::enc::{serde_b64, unb64_array};
+use pubky_dispatch_core::ident::Policy;
 use pubky_dispatch_core::message::{Message, MessagePlaintext};
 use pubky_dispatch_core::receive::KindRules;
 use pubky_dispatch_core::records::{AppCert, AppRecord};
@@ -510,8 +511,7 @@ pub(crate) fn may_deliver_to_contact(
     delivery: &pubky_dispatch_client::app::DeliveryView<'_>,
 ) -> crate::error::Result<bool> {
     let cert = delivery.cert();
-    if check_own_certificate(cert).is_err()
-        || !receive::reads_lists(cert.scopes())
+    if !receive::reads_lists(cert.scopes())
         || check_sender_scopes(delivery.message(), cert.scopes()).is_err()
     {
         return Ok(false);
@@ -995,7 +995,7 @@ pub(crate) fn restore_paykit_layer(
         .map(|(key, value)| state::restored::<crate::hold::HoldEpoch>(key, value, &binder))
         .transpose()
         .map_err(|_| String::from("the backup's hold identifier cannot be read"))?;
-    let mut approvals = std::collections::BTreeSet::new();
+    let mut approvals = std::collections::BTreeMap::new();
     let mut confirmed_before = std::collections::BTreeSet::new();
     let mut executor_history = std::collections::BTreeMap::new();
     for (key, value) in restoring
@@ -1420,9 +1420,10 @@ pub(crate) fn restore_paykit_layer(
                 continue;
             }
             StateKey::ExecutionApproval { record, hold } => {
-                state::restored::<bool>(&key, &value, &binder).map_err(|_| unread())?;
+                let approved =
+                    state::restored::<bool>(&key, &value, &binder).map_err(|_| unread())?;
                 if hold.as_ref() == backup_epoch.as_ref().map(crate::hold::HoldEpoch::as_bytes) {
-                    approvals.insert(record);
+                    approvals.insert(record, approved);
                 }
                 continue;
             }
@@ -1848,12 +1849,13 @@ pub(crate) fn restore_paykit_layer(
             StateKey::PendingReply {
                 record,
                 reply: hash,
+                application,
             } => {
                 let reply = state::restored::<crate::allowances::PreparedPendingReply>(
                     &key, &value, &binder,
                 )
                 .map_err(|_| unread())?;
-                prepared_replies.insert((record, hash), reply);
+                prepared_replies.insert((record, hash, application), reply);
                 continue;
             }
             StateKey::OriginalAllowance(record) => {
@@ -2152,10 +2154,10 @@ pub(crate) fn restore_paykit_layer(
             state::restored::<state::StoredEntry>(&key, &value, &binder).map_err(|_| bad())?;
         // An in-place restore where the installation holds this attempt too keeps what only
         // the installation's journal entry holds, which no facts record carries:
-        // - the user's word that the payment was made with no claim to show it (`user_paid`),
-        //   given after the backup was taken: the installation's copy is that later state of
-        //   the same attempt, and the restore keeps it in place of the backup's (Paykit spec
-        //   7.2, 8.4);
+        // - that the payment was made with no claim to show it (`user_paid`), told by the user
+        //   or the payee's receipt after the backup was taken: the installation's copy is that
+        //   later state of the same attempt, and the restore keeps it in place of the backup's
+        //   (Paykit spec 7.2, 8.4);
         // - an offline payment this installation never submitted a recording batch for,
         //   whose uninterrupted history still lets it record its first attempt (Paykit spec
         //   8.4, "Without the dispatch").
@@ -2479,20 +2481,26 @@ pub(crate) fn restore_paykit_layer(
     for (key, value) in installation_stop_notices {
         writes.push(LocalWrite::Put { key, value });
     }
+    // An acknowledged notice or outcome goes with its journal entry (Paykit spec 7.2).
+    // Without that entry, `Paykit::prune_journal` would never reach it.
+    let without_entry = |key: &[u8]| {
+        matches!(
+            StateKey::parse(key),
+            Some(StateKey::Notice { attempt, .. } | StateKey::PaymentOutcome(attempt))
+                if !journaled.contains(&attempt)
+        )
+    };
     for (key, notice) in notices {
-        // An acknowledged one of a payment the restored journal doesn't hold has nothing left
-        // to keep it (`Paykit::acknowledge_notice`).
-        if let (true, Some(StateKey::Notice { attempt, .. })) =
-            (notice.acknowledged, StateKey::parse(&key))
-        {
-            if !journaled.contains(&attempt) {
-                continue;
-            }
+        if notice.acknowledged && without_entry(&key) {
+            continue;
         }
         let value = state::encode(&notice).map_err(|_| "a notice cannot be written")?;
         writes.push(LocalWrite::Put { key, value });
     }
     for (key, outcome) in payment_outcomes {
+        if outcome.acknowledged && without_entry(&key) {
+            continue;
+        }
         let value = state::encode(&outcome).map_err(|_| "a payment outcome cannot be written")?;
         writes.push(LocalWrite::Put { key, value });
     }
@@ -2521,10 +2529,16 @@ pub(crate) fn restore_paykit_layer(
     );
     // A carried approval waits for the restore's verdict: a clean one makes it the current
     // hold's approval, and one that isn't clean drops it, so its Allowance is held until the
-    // user confirms again, as every first grant needs the current hold's approval.
-    for record in approvals {
+    // user confirms again, as every first grant needs the current hold's approval. One the
+    // user took back stays so under this restore's hold.
+    for (record, approved) in approvals {
+        let at = if approved {
+            key::restore_approval(&record)
+        } else {
+            key::execution_approval(&record, Some(&epoch))
+        };
         writes.push(
-            state::local_put(&key::restore_approval(&record), &true)
+            state::local_put(&at, &approved)
                 .map_err(|_| String::from("the restored approval cannot be written"))?,
         );
     }
@@ -2630,7 +2644,7 @@ pub(crate) fn restore_paykit_layer(
     // A previous publication can outlive both the backup and a narrowed certificate.
     // Discovery waits until this app holds plain paykit_request (Paykit spec 8.4.1).
     writes.push(state::local_put(key::LIST_DISCOVERY, &true).map_err(|e| e.to_string())?);
-    keep_installation_stops(restoring, &binder, &mut writes)?;
+    keep_installation_stops(restoring, &binder, &epoch, &mut writes)?;
     Ok(writes)
 }
 
@@ -2645,6 +2659,8 @@ pub(crate) fn restore_paykit_layer(
 ///   (Paykit spec 8.1);
 /// - every Allowance it removed from its consent list, which stays removed for good (the
 ///   consent list, Paykit spec 8.3);
+/// - every approval of automatic payments its user took back by rejecting or withdrawing the
+///   proposal, which stays so over the backup's (Paykit spec 8.3.1);
 /// - every answer it holds back, a rejection or a cancellation, marked restored as the
 ///   backup's are, so it is reported, never sent on this restore's word (Paykit spec 8.1,
 ///   "Blocked counterparties");
@@ -2665,6 +2681,7 @@ pub(crate) fn restore_paykit_layer(
 fn keep_installation_stops(
     restoring: &Restoring<'_, '_>,
     binder: &state::Binder<'_>,
+    epoch: &crate::hold::HoldEpoch,
     writes: &mut Vec<LocalWrite>,
 ) -> Result<(), String> {
     let written = |writes: &[LocalWrite], at: &[u8]| {
@@ -2722,6 +2739,41 @@ fn keep_installation_stops(
                     || key.as_slice() == approval.as_bytes())
         });
         writes.push(LocalWrite::Put { key: at, value });
+    }
+    let hold = restoring
+        .previous_local_scan(key::HOLD_EPOCH.as_bytes())
+        .map_err(|_| "the installation's hold identifier cannot be read")?
+        .into_iter()
+        .find(|(at, _)| at == key::HOLD_EPOCH.as_bytes())
+        .map(|(at, value)| state::restored::<crate::hold::HoldEpoch>(&at, &value, binder))
+        .transpose()
+        .map_err(|_| "the installation's hold identifier doesn't verify")?;
+    for (at, value) in restoring
+        .previous_local_scan(key::EXECUTION_APPROVALS.as_bytes())
+        .map_err(|_| "the installation's approvals cannot be read")?
+    {
+        let approved = state::restored::<bool>(&at, &value, binder)
+            .map_err(|_| "the installation holds an approval that doesn't verify")?;
+        let Some(StateKey::ExecutionApproval {
+            record,
+            hold: under,
+        }) = StateKey::parse(&at)
+        else {
+            return Err("the installation holds an invalid approval key".into());
+        };
+        if approved || under.as_ref() != hold.as_ref().map(crate::hold::HoldEpoch::as_bytes) {
+            continue;
+        }
+        let refused = key::execution_approval(&record, Some(epoch));
+        let approval = key::restore_approval(&record);
+        writes.retain(|w| {
+            !matches!(w, LocalWrite::Put { key, .. }
+                if key.as_slice() == refused.as_bytes() || key.as_slice() == approval.as_bytes())
+        });
+        writes.push(
+            state::local_put(&refused, &false)
+                .map_err(|_| "an approval taken back cannot be retained")?,
+        );
     }
     for (at, value) in restoring
         .previous_local_scan(key::HELD_ANSWERS.as_bytes())
@@ -2840,12 +2892,10 @@ impl PaykitProtocol {
         delivery: &pubky_dispatch_client::app::DeliveryView<'_>,
     ) -> Result<bool, StoreFailure> {
         self.held_inventory.observe(delivery);
-        // Nothing goes under a certificate Paykit refuses, or one that no longer sends the
-        // kind, before any rule of the kind's own (Paykit spec 3.1 to 3.3, 7.2, 9).
-        let cert = delivery.cert();
-        if check_own_certificate(cert).is_err()
-            || paykit_lib::kinds::check_sender_scopes(delivery.message(), cert.scopes()).is_err()
-        {
+        // Nothing goes under a certificate that no longer sends the kind, before any rule of
+        // the kind's own (Paykit spec 3.1 to 3.3, 7.2, 9).
+        let scopes = delivery.cert().scopes();
+        if paykit_lib::kinds::check_sender_scopes(delivery.message(), scopes).is_err() {
             return Ok(false);
         }
         let kind = MessageKind::parse(&delivery.message().kind);
@@ -2911,21 +2961,29 @@ impl Protocol for PaykitProtocol {
         BACKUP_NAME.to_owned()
     }
 
+    /// The app's own certificate by Paykit's rule: no scope or permission its Paykit scopes
+    /// require is missing (Paykit spec 3.2, Paykit wire 3.1). The client asks before a join or
+    /// a restore writes anything, at a load, and before it takes a renewal, whichever way it
+    /// found it: a renewal refused is never taken, and the app goes on under the certificate
+    /// it holds, for as long as that one counts. Only what still waits for the listing of the
+    /// shared records, as after a restore, waits for the next renewal (Dispatch spec 4.2,
+    /// 12.4). So the app's certificate always passes, and no Paykit step asks again.
+    ///
+    /// A load asks too, so a version that required more of a scope (Paykit spec 3.2, "Later
+    /// versions") couldn't open an app whose signer hasn't renewed it yet.
+    fn check_own_certificate(&self, cert: &AppCert) -> Result<(), String> {
+        check_own_certificate(cert).map_err(|error| error.to_string())
+    }
+
     /// Paykit's layer is its whole local state, as the client's default writes it; a
-    /// restore checks the certificate it installs, and checks and marks the journal in the
-    /// layer, before anything is written.
+    /// restore checks and marks the journal in the layer, before anything is written.
     fn restore_layer(
         &self,
         layer: Option<&ProtocolLayer>,
         restoring: &RestoreContext<'_>,
     ) -> Result<Vec<LocalWrite>, String> {
-        // The certificate the restore installs passes Paykit's checks as every other does
-        // (Paykit wire 3.1). Checked here, before the restore's one commit, a backup whose
-        // certificate the Dispatch takes and Paykit refuses writes nothing.
         // Each call leaves its own answer: a store failure only when one refused this call.
         self.take_restore_store_failure();
-        check_own_certificate(restoring.cert())
-            .map_err(|error| format!("the backup's certificate: {error}"))?;
         let restoring = Restoring::new(restoring);
         let restored = restore_paykit_layer(
             layer,
@@ -3002,12 +3060,6 @@ impl Protocol for PaykitProtocol {
         sender: &AppCert,
         own: &AppCert,
     ) -> Result<(), String> {
-        // Under an own certificate Paykit refuses, such as a renewal's the Dispatch took, the
-        // message isn't judged by it: the receive step holds the entry until a certificate
-        // that passes replaces it, and this check runs again then (Paykit wire 3.1).
-        if check_own_certificate(own).is_err() {
-            return Ok(());
-        }
         // The Err is the bare rule: the Dispatch puts the error kind in front of it itself
         // (Dispatch wire 5.1 check 8), so an `Invalid` gives back only its rule.
         PaykitKindRules::for_certificate(own)
@@ -3047,13 +3099,8 @@ impl Protocol for PaykitProtocol {
         crate::own_record::member_under(member, ask, cert, self.publishes_record())
     }
 
-    /// The kinds this SDK handles that the certificate's scopes receive (Dispatch spec 3.4):
-    /// none for an own certificate Paykit refuses (Paykit wire 3.1), such as a
-    /// renewal's that the Dispatch took.
+    /// The kinds this SDK handles that the certificate's scopes receive (Dispatch spec 3.4).
     fn accepts(&self, cert: &AppCert) -> Vec<String> {
-        if check_own_certificate(cert).is_err() {
-            return Vec::new();
-        }
         let mut kinds: Vec<String> = HANDLED_KINDS
             .iter()
             .filter(|kind| holds_role(cert.scopes(), kind.recipients()))
@@ -3520,6 +3567,9 @@ impl Protocol for PaykitProtocol {
                     "Paykit wire 5.3: an activity record that belongs at another key"
                 }
                 Collection::BlockFloor => "Paykit wire 5.6: a block floor at another key",
+                Collection::PayerHistory | Collection::PayeeHistory => {
+                    "Paykit wire 5.11: a history record at another key"
+                }
                 _ => "Paykit wire 5.4: a record that belongs at another key",
             }
             .into())
@@ -3573,11 +3623,10 @@ impl Protocol for PaykitProtocol {
         }
     }
 
-    fn delete_forbidden(&self, collection: &str) -> bool {
-        matches!(
-            Collection::from_name(collection),
-            Some(Collection::PayerActivity | Collection::PayeeActivity | Collection::PaymentLists)
-        )
+    /// `None` too until the protocol knows its own identity, which the history record's key
+    /// names: the client takes no write of a record before that.
+    fn history_of(&self, collection: &str, policy: &Policy) -> Option<History> {
+        crate::history::history(&self.own()?.identity, collection, policy)
     }
 
     fn record_put_back(
@@ -3587,8 +3636,9 @@ impl Protocol for PaykitProtocol {
     ) -> Result<Option<PutBack>, StoreFailure> {
         // `block_floor` is permanent (Paykit wire 5.1, 5.6): the client refuses a delete of it,
         // so none comes here.
-        // The client takes no delete of an activity or `payment_lists` record
-        // (`delete_forbidden`), so none of these comes here either: nothing is put back.
+        // Over a delete of an activity or `payment_lists` record the client keeps its copy
+        // (`history_of`; Paykit spec 6.1, "A copy over a delete"), so none of these comes here
+        // either: nothing is put back.
         let _ = (deletion, cx);
         Ok(None)
     }
@@ -3600,14 +3650,8 @@ impl Protocol for PaykitProtocol {
     /// doesn't read is refused too. A delete isn't such a write. A write built on the
     /// version this app holds is judged as by a reader holding it, which also refuses a
     /// reassociation at or before a period it attempted (Paykit wire 5.3 "Seen Allowance").
-    /// The version is judged by the mark of what the app saw. The client refuses every
-    /// delete of an activity or `payment_lists` record that it is asked to make or reads now
-    /// (`delete_forbidden`; Paykit spec 6), but a copy written before
-    /// deletes were refused can still hold one deleted. For activity records the client
-    /// counts a create over a record it holds deleted as built on what it holds, so such a
-    /// write is judged against the mark from before the delete: stricter than the wire
-    /// format's reader holding the version built on, which a delete leaves with no attempted
-    /// period.
+    /// The version is judged by the mark of what the app saw, also for a write over a delete:
+    /// it holds everything the app saw before the record was moved.
     fn record_regression(
         &self,
         collection: &str,
@@ -4390,7 +4434,7 @@ mod receive_tests {
         ));
         // A payee app's scopes need `lists.read` and `reply.add` (Paykit wire 3.1). Another
         // app's messages go to it by its scopes alone; as its own certificate, one without
-        // them accepts nothing, and one with `claims.read` beside them is taken.
+        // them is refused, and one with `claims.read` beside them is taken.
         let missing = Party::with_permissions(
             "bob",
             "shop",
@@ -4411,15 +4455,15 @@ mod receive_tests {
             assert!(p.receives("paykit.payment_proof", &app.cert));
             assert!(!p.receives("paykit.payment_request", &app.cert));
         }
-        assert!(p.accepts(&missing.cert).is_empty());
-        assert!(!p.accepts(&extra.cert).is_empty());
+        assert!(p.check_own_certificate(&missing.cert).is_err());
+        assert_eq!(p.check_own_certificate(&extra.cert), Ok(()));
         let valid = Party::new(
             "bob",
             "shop",
             &["paykit_request", "paykit_settlements", "paykit_contacts"],
         );
         assert!(p.receives("paykit.payment_proof", &valid.cert));
-        assert!(!p.accepts(&valid.cert).is_empty());
+        assert_eq!(p.check_own_certificate(&valid.cert), Ok(()));
     }
 
     #[test]
@@ -4437,7 +4481,7 @@ mod receive_tests {
         let pay_only = Party::new("alice", "phone", &["paykit_pay"]);
         let p = protocol_of(&wallet);
         assert!(p.receives("paykit.payment_request", &pay_only.cert));
-        assert!(p.accepts(&pay_only.cert).is_empty());
+        assert!(p.check_own_certificate(&pay_only.cert).is_err());
         let proof = Message::new(
             "paykit.payment_proof",
             pubky_dispatch_core::message::Sender::of_app(pay_only.id(), &pay_only.keys),

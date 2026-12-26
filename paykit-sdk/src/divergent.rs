@@ -260,11 +260,11 @@ impl DivergentMark {
         self.confirmed.is_none()
     }
 
-    /// The mark's collection; a mark is read only bound, so it names one of Paykit's, never
-    /// `block_floor`, whose divergence is kept with no mark and rewritten (`crate::floor`).
+    /// The mark's collection; a mark is read only bound, so it names one of Paykit's whose
+    /// divergence pauses the record ([`pauses`]).
     fn collection(&self) -> Result<Collection> {
         Collection::from_name(&self.collection)
-            .filter(|collection| *collection != Collection::BlockFloor)
+            .filter(|collection| pauses(*collection))
             .ok_or_else(PaykitError::corrupt)
     }
 
@@ -417,11 +417,13 @@ pub(crate) struct View {
 }
 
 impl View {
-    /// The view of `held`; `None` for a record of a collection that isn't Paykit's.
+    /// The view of `held`; `None` for a record of a collection that isn't Paykit's, or whose
+    /// divergence pauses nothing ([`pauses`]).
     pub(crate) fn of(held: &SharedRecord) -> Option<Self> {
+        let collection = Collection::from_name(&held.collection).filter(|c| pauses(*c))?;
         Some(Self {
             record: held.key,
-            collection: Collection::from_name(&held.collection)?,
+            collection,
             divergent: held.divergent,
             version: SeenVersion {
                 generation: held.version.generation,
@@ -638,13 +640,23 @@ impl WaitingReports {
 
 /// The collections whose records the load's sweep and [`Paykit::divergent_records`] look at:
 /// every collection of Paykit's (`Collection::ALL`), `allowance_ledgers` included (Paykit
-/// spec 6), but `block_floor`, whose divergence is kept and rewritten rather than paused for
-/// the user (`crate::floor`, Paykit wire 5.6, Rewriting the floor).
+/// spec 6), whose divergence pauses the record ([`pauses`]).
 fn divergent_collections() -> impl Iterator<Item = &'static str> {
     Collection::ALL
         .into_iter()
-        .filter(|collection| *collection != Collection::BlockFloor)
+        .filter(|collection| pauses(*collection))
         .map(Collection::name)
+}
+
+/// Whether a divergent record of `collection` is paused for the user. `block_floor` isn't: its
+/// divergence is kept and the floor rewritten (`crate::floor`, Paykit wire 5.6, Rewriting the
+/// floor). Nor is a history record: the user has nothing to decide on it, and it counts the
+/// same whatever it holds (`crate::history`).
+fn pauses(collection: Collection) -> bool {
+    !matches!(
+        collection,
+        Collection::BlockFloor | Collection::PayerHistory | Collection::PayeeHistory
+    )
 }
 
 /// Whether `stored` adds a stop to the record it goes into, which goes over a divergent view
@@ -1539,10 +1551,34 @@ impl Paykit {
         Ok(pauses)
     }
 
+    /// [`Paykit::pauses_at`], with what the client holds of each record.
+    pub(crate) async fn pauses_held(
+        &mut self,
+        records: &[([u8; 32], Option<SharedRecord>)],
+    ) -> Result<Vec<Pause>> {
+        let keys: Vec<_> = records.iter().map(|(record, _)| *record).collect();
+        self.take_waiting_reports(&keys).await?;
+        let mut pauses = Vec::with_capacity(records.len());
+        for (record, held) in records {
+            pauses.push(self.pause_with_held(record, held.as_ref()).await?);
+        }
+        Ok(pauses)
+    }
+
     /// [`Paykit::pause_at`] of a record whose waiting reports the caller has taken.
     async fn pause_by_held(&mut self, record: &[u8; 32]) -> Result<Pause> {
-        match self.app.shared_record(record).await? {
-            Some(held) => self.pause_by_view(&held).await,
+        let held = self.app.shared_record(record).await?;
+        self.pause_with_held(record, held.as_ref()).await
+    }
+
+    /// [`Paykit::pause_by_held`], with what the client holds at `record` as `held`.
+    async fn pause_with_held(
+        &mut self,
+        record: &[u8; 32],
+        held: Option<&SharedRecord>,
+    ) -> Result<Pause> {
+        match held {
+            Some(held) => self.pause_by_view(held).await,
             None => {
                 let marked = self.marked(record, None).await?;
                 self.pause_with(record, &marked, None).await
@@ -2141,12 +2177,14 @@ impl Paykit {
     /// in its sender's mark in the commit that drops it, as in the receive step
     /// ([`step_keep`]); one the client won't forget yet stays, over the bound, and so does
     /// this one when the bound would drop it, until a later message of its role drops it so.
+    /// `asks_read` is of the caller's whole pass ([`Paykit::drop_reply`]).
     pub(crate) async fn keep_over_paused(
         &mut self,
         held: &SharedRecord,
         stored: &StoredMessage,
         order: Order,
         kept_key: &str,
+        asks_read: &mut bool,
     ) -> Result<()> {
         let (Some(role), Some(view)) = (WriteRole::of(stored), View::of(held)) else {
             return Ok(());
@@ -2200,7 +2238,8 @@ impl Paykit {
             let delete = pubky_dispatch_client::app::LocalWrite::Delete {
                 key: key::divergent_write(&record, role, sender, dropped_id).into_bytes(),
             };
-            self.drop_reply(*sender, dropped_id, at.0, delete).await?;
+            self.drop_reply(*sender, dropped_id, at.0, delete, asks_read)
+                .await?;
         }
         let mut tx = Tx::default();
         tx.delete(kept_key);
@@ -2337,9 +2376,7 @@ impl Paykit {
     /// shown, is no longer held, or shows divergent now and was shown not to: the host shows
     /// it again. [`Refusal::NotFound`] when the record has no mark and its current view
     /// doesn't show it divergent, even if it was shown divergent. A waiting report then
-    /// pauses the record at its next check.
-    /// [`Refusal::CertificateRefused`] while the app's certificate fails Paykit's checks; a
-    /// store failure, or a mark that doesn't read.
+    /// pauses the record at its next check. A store failure, or a mark that doesn't read.
     pub async fn confirm_divergent(
         &mut self,
         shown: &DivergentRecord,
@@ -2393,12 +2430,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_divergent_collections_cover_every_collection_but_the_floor() {
+    fn test_divergent_collections_cover_every_collection_the_user_decides_on() {
         let looked_at: Vec<&str> = divergent_collections().collect();
         for collection in Collection::ALL {
             assert_eq!(
                 looked_at.contains(&collection.name()),
-                collection != Collection::BlockFloor,
+                !matches!(
+                    collection,
+                    Collection::BlockFloor | Collection::PayerHistory | Collection::PayeeHistory
+                ),
                 "{collection:?}"
             );
         }

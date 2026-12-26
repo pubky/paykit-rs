@@ -70,6 +70,8 @@ async fn test_store_flow_payment_in_flight_asked_again_after_the_store_reopens()
     let store = open_store(&name).await;
     {
         let mut wallet = w.reload_wallet(Arc::clone(&store), app_id, config).await;
+        // A repeat waits until the feed is read (Paykit spec 8.1).
+        wallet.receive(None).await.unwrap();
         let resumed = wallet.resume_payments().await.unwrap();
         assert!(
             matches!(resumed.as_slice(), [PayOutcome::Pending { .. }]),
