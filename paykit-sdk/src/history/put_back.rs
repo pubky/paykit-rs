@@ -25,8 +25,8 @@ use crate::paykit::Paykit;
 use crate::periods::period_key;
 use crate::rail::Settled;
 use crate::receive::{
-    holds_activity, kept_request_target, period_receipt, receipt_on_record, receipt_parent,
-    receipt_target, PeriodReceipt,
+    holds_activity, kept_request_target, period_or_request, period_receipt, receipt_on_record,
+    receipt_parent, receipt_target, PeriodReceipt,
 };
 use crate::records::KeptMessage;
 use crate::requests::request_of;
@@ -146,7 +146,8 @@ impl Paykit {
 
     /// Whether the late `proof` may bring a record back as far as the note goes: that of a Billing
     /// Period only once its request's record, read after the delete, doesn't note the period
-    /// (Paykit spec 6.1, "Not here"). `false` while that read shows nothing.
+    /// (Paykit spec 6.1, "Not here"). `false` while that read shows nothing, and for a period that
+    /// isn't one of the request's (Paykit wire 4.4).
     async fn unnoted_after_delete(&mut self, proof: &StoredMessage) -> Result<bool> {
         let request = proof.message().refs.first().copied();
         let (Some(period), Some(request)) = (proof.body().billing_period(), request) else {
@@ -156,6 +157,9 @@ impl Paykit {
         let Some(record) = self.held_activity(&parent).await? else {
             return Ok(false);
         };
+        if period_or_request(&self.identity(), &parent, &record, proof, &request).is_none() {
+            return Ok(false);
+        }
         let judged = self.request_to_judge_by(&parent, record, proof, &request);
         let judged = Box::pin(judged).await?;
         Ok(judged.is_some_and(|record| !record.paid_periods.notes(period.start_secs())))

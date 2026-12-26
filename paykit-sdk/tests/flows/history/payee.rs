@@ -444,6 +444,36 @@ async fn test_history_late_proof_at_two_apps_is_credited_once() {
     assert_eq!(receipts.len(), 1);
 }
 
+/// Alice paid the request twice. The till has the second proof and has read the first file, where the
+/// request is unpaid, when the shop brings it back with the first proof and credits it, and it moves
+/// again. The till, which goes by what it read, writes the older record over neither, and the
+/// payments have one receipt (Paykit spec 6, "One message per role"; 6.1, "Joining").
+#[tokio::test]
+async fn test_history_late_proof_brings_nothing_back_over_a_later_credit() {
+    let (w, mut shop, _wallet) = day_0().await;
+    let mover = Mover::join(&w, &w.bob, "mover", Side::Payee(None), &shop);
+    let sale = Sale::due(&w, &mut shop, Some(DAY_MS)).await;
+    let [first, second] = [sale.paid(&w, &shop, 1).await, sale.paid(&w, &shop, 2).await];
+    let record = sale.record(&mover);
+    w.clock.advance_ms(MONTH_MS);
+    mover.run(&[record]);
+    let mut till = w.join(&w.bob, "till", selling()).await;
+    w.deliver(&w.alice, "wallet", &w.bob, &[till.app_id()], &second);
+    read(&mut till).await;
+    comes_to(&w, &mut shop, &first).await;
+    let receipt = credits(&mut shop, &record.0).await;
+    w.clock.advance_ms(MONTH_MS);
+    mover.run(&[record]);
+    works(&*w.homeserver, &mut till, HistoryWork::idle()).await;
+    assert!(!mover.holds(&record.0));
+    renew_shop(&w);
+    for _ in 0..2 {
+        credits_no_more(&mut till, &record.0, &receipt).await;
+        idle(&w, &mut till).await;
+    }
+    assert!(!mover.holds(&record.0));
+}
+
 /// The file is written and listed, and the proof comes before the record is deleted. It goes into
 /// the record that is still here, so the delete is refused, and the file's older copy changes
 /// nothing about the credit, before or after the record moves again.
