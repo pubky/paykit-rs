@@ -1775,6 +1775,7 @@ mod tests {
             flagged: false,
             not_taken: false,
             may_be_deleted: false,
+            deleted_as_held: false,
             different_write_at_held_version: false,
             divergent: false,
         }
