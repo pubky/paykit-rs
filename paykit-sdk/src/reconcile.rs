@@ -470,7 +470,7 @@ impl Paykit {
                 let paid_after_failure = attempt.outcome == Outcome::Failed
                     && attempt.owner == me
                     && !entry_restored.contains_key(&attempt.attempt_id)
-                    && matches!(self.own_answer(id, me).1, Some(RailOutcome::Paid(_)));
+                    && matches!(self.own_answer(id, me).1, Some(Ok(RailOutcome::Paid(_))));
                 if !open && !paid_after_failure {
                     continue;
                 }
@@ -548,7 +548,7 @@ impl Paykit {
                                 continue;
                             }
                         }
-                        Verdict::NotMade if open => {
+                        verdict @ (Verdict::NotMade | Verdict::Refused(_)) if open => {
                             // Reported failed by the method, so asked again while its history
                             // keeps the handoff, and a payment that completed after all sends
                             // its proof (Paykit spec 7.2): only with an entry that can do it.
@@ -560,7 +560,11 @@ impl Paykit {
                             {
                                 // Kept first: a report whose write fails leaves it for a
                                 // resume, as [`PayOutcome::PaidOutcomeUnwritten`] says.
-                                self.learn_failed(&mut entry, true).await?;
+                                if let Verdict::Refused(_) = verdict {
+                                    self.learn_refused(&mut entry).await?;
+                                } else {
+                                    self.learn_failed(&mut entry, true).await?;
+                                }
                                 let outcome = self.report(&mut entry).await?;
                                 self.record_payment_outcome(&outcome).await?;
                                 resolved_here = true;
@@ -569,7 +573,11 @@ impl Paykit {
                         }
                         // A payment running or in doubt stays doubtful; the verdict kept
                         // the doubt beside the attempt for every later pass.
-                        Verdict::NotMade | Verdict::Running | Verdict::Doubt | Verdict::NoWord => {}
+                        Verdict::NotMade
+                        | Verdict::Refused(_)
+                        | Verdict::Running
+                        | Verdict::Doubt
+                        | Verdict::NoWord => {}
                     }
                 }
                 if open {

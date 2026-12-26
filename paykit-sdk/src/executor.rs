@@ -417,9 +417,8 @@ impl crate::Paykit {
                 }
                 // Authoritative evidence it wasn't made: failed, or an attempt made here the
                 // method doesn't know (Paykit spec 8.3, Own lookups outside a restore).
-                (crate::pay::Verdict::NotMade, Some(RailOutcome::Failed)) => {
-                    Some(RailOutcome::Failed)
-                }
+                (crate::pay::Verdict::NotMade, Some(RailOutcome::Failed))
+                | (crate::pay::Verdict::Refused(_), _) => Some(RailOutcome::Failed),
                 (crate::pay::Verdict::NotMade, None)
                     if self.made_here(&attempt_id, &obligation).await? =>
                 {

@@ -2371,7 +2371,7 @@ fn receipt_effect(
         None => None,
     };
     if let Some(DispatchClaim::Read(Some(view))) = &read {
-        keep_settled_mark(cx, view, position.generation)?;
+        keep_settled_mark(cx, view)?;
     }
     match placement {
         Some(ReceiptPlacement::Period(updated)) => {
@@ -2506,13 +2506,11 @@ fn is_receipt_of(receipt: &StoredMessage, entry: &JournalEntry, claim: &[u8; 32]
 }
 
 /// Keep the SETTLED mark of a claim the client read for the step, where `view` shows it SETTLED,
-/// as [`Paykit::read_claim`] does of its own reads: the client tells no change of it.
-fn keep_settled_mark(
-    cx: &mut ReceiveContext<'_>,
-    view: &ClaimView,
-    generation: u64,
-) -> Result<(), Fail> {
-    let Some(seen) = state::SettledObligation::from_view(view, generation) else {
+/// as [`Paykit::read_claim`] does of its own reads: the client tells no change of it. The mark
+/// names the generation followed now, whose service answered the read: a receipt stored before
+/// a provider loss keeps the position it had at the lost one (Dispatch spec 12.6).
+fn keep_settled_mark(cx: &mut ReceiveContext<'_>, view: &ClaimView) -> Result<(), Fail> {
+    let Some(seen) = state::SettledObligation::from_view(view, cx.generation()) else {
         return Ok(());
     };
     let slot = key::settled_obligation(&view.claim_key);
@@ -5258,7 +5256,7 @@ impl Paykit {
         // as in a receive.
         let _answers = self.begin_read_answers();
         let first_read = if self.first_read_pending() {
-            Some(Box::pin(self.read_before_effects(None)).await?)
+            Some(Box::pin(self.read_before_effects(None, None)).await?)
         } else {
             None
         };

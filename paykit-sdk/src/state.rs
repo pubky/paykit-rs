@@ -477,11 +477,12 @@ impl Paykit {
 
     /// [`Paykit::local_scan`], with `None` for a value that doesn't read or bind to its key:
     /// for a scan whose reader judges each entry's damage by itself, as
-    /// [`Paykit::local_get_or_damaged`] does for one key.
+    /// [`Paykit::local_get_or_damaged`] does for one key. A key that names nothing says no
+    /// more than that an entry is damaged, not whose, so it is no entry's own damage.
     ///
     /// # Errors
     ///
-    /// A store failure, including a corrupt store if a key doesn't decode.
+    /// A store failure, including a corrupt store if a key names nothing.
     pub(crate) async fn local_scan_or_damaged<T: BoundRead>(
         &self,
         prefix: &str,
@@ -493,8 +494,9 @@ impl Paykit {
         self.binding(|binder| {
             held.iter()
                 .map(|(key, value)| {
+                    let (text, family) = named(key)?;
                     let rest = rest_of(key, prefix.as_bytes()).ok_or_else(PaykitError::corrupt)?;
-                    Ok((rest, bound(key, value, binder).ok()))
+                    Ok((rest, T::read_at(text, &family, value, binder).ok()))
                 })
                 .collect()
         })
@@ -505,7 +507,7 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// A store failure, including a corrupt store if a key doesn't decode.
+    /// A store failure, including a corrupt store if a key names nothing.
     pub(crate) async fn local_by_record<T: BoundRead>(&self, prefix: &str) -> Result<ByRecord<T>> {
         let mut held = HashMap::<_, Vec<_>>::new();
         for (rest, value) in self.local_scan_or_damaged(prefix).await? {
@@ -516,9 +518,9 @@ impl Paykit {
     }
 
     /// The counterparties with an unresolved publication batch, each named as in the rest of
-    /// its other list keys (`lrec/`, `lres/`). A key that names no publication is a corrupt
-    /// store. Every value counts until [`Paykit::publication_batches`] judges it (Paykit
-    /// spec 8.4.1).
+    /// its other list keys (`lrec/`, `lres/`). A key that names no publication to another
+    /// identity is a corrupt store ([`publication_key`]). Every value counts until
+    /// [`Paykit::publication_batches`] judges it (Paykit spec 8.4.1).
     pub(crate) async fn publication_recipients(
         &self,
     ) -> Result<std::collections::BTreeSet<String>> {
@@ -526,12 +528,11 @@ impl Paykit {
             .app
             .protocol_scan(crate::protocol::BACKUP_NAME, key::PUBLICATIONS.as_bytes())
             .await?;
+        let own = self.identity();
         held.iter()
-            .map(|(key, _)| match StateKey::parse(key) {
-                Some(StateKey::Publication(original)) => {
-                    Ok(pubky_dispatch_core::enc::b64(&original.recipient))
-                }
-                _ => Err(PaykitError::corrupt()),
+            .map(|(key, _)| {
+                let original = publication_key(key, &own)?;
+                Ok(pubky_dispatch_core::enc::b64(&original.recipient))
             })
             .collect()
     }
@@ -842,10 +843,17 @@ impl<T: Stored> BoundRead for T {
     }
 }
 
-/// Read and bind a value using the physical key returned by the store.
-pub(crate) fn bound<T: BoundRead>(key: &[u8], bytes: &[u8], binder: &Binder<'_>) -> Result<T> {
+/// A physical key returned by the store, with what it names: a corrupt store for one that
+/// names nothing.
+fn named(key: &[u8]) -> Result<(&str, StateKey)> {
     let text = std::str::from_utf8(key).map_err(|_| PaykitError::corrupt())?;
     let family = StateKey::parse(key).ok_or_else(PaykitError::corrupt)?;
+    Ok((text, family))
+}
+
+/// Read and bind a value using the physical key returned by the store.
+pub(crate) fn bound<T: BoundRead>(key: &[u8], bytes: &[u8], binder: &Binder<'_>) -> Result<T> {
+    let (text, family) = named(key)?;
     T::read_at(text, &family, bytes, binder)
 }
 
@@ -3178,17 +3186,21 @@ impl PublicationKey {
     }
 }
 
+/// The publication the physical key `key` names: a corrupt store for one that names none, or
+/// one to the `own` identity, which publishes no list to itself.
+fn publication_key(key: &[u8], own: &[u8; 32]) -> Result<PublicationKey> {
+    match StateKey::parse(key) {
+        Some(StateKey::Publication(original)) if &original.recipient != own => Ok(original),
+        _ => Err(PaykitError::corrupt()),
+    }
+}
+
 pub(crate) fn publication_entry(
     key: &[u8],
     bytes: &[u8],
     own: &[u8; 32],
 ) -> Result<(PublicationKey, PublicationIds)> {
-    let Some(StateKey::Publication(original)) = StateKey::parse(key) else {
-        return Err(PaykitError::corrupt());
-    };
-    if &original.recipient == own {
-        return Err(PaykitError::corrupt());
-    }
+    let original = publication_key(key, own)?;
     Ok((original, batch_ids(bytes)?.iter().copied().collect()))
 }
 
