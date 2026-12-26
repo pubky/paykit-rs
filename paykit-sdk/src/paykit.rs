@@ -1984,7 +1984,7 @@ impl Paykit {
     /// The duty events kept and not acknowledged yet, as [`App::unacknowledged_events`] lists
     /// and hands them over, without those a receive leaves out of its report: the ends of
     /// deliveries the cancellation of their request gave up (Paykit spec 8.1, "Cancelled
-    /// before delivery").
+    /// before delivery") and of proofs sent in place of a removed app's (Paykit spec 7.3).
     ///
     /// # Errors
     ///

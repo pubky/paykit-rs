@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::Result;
 use crate::paykit::Paykit;
 use crate::records::KeptMessage;
-use crate::send_holds::QueuedStop;
+use crate::send_holds::{past_replay_window, QueuedStop};
 use crate::state::{key, Tx};
 
 /// What this app does for the user's removed apps (`rp`).
@@ -59,7 +59,8 @@ enum RemovedProof {
 impl Paykit {
     /// Send a new proof, once, for each payment whose record holds a proof of an app the user
     /// removed and no receipt for it (Paykit spec 7.3). Called once a read may decide by the
-    /// records ([`Paykit::held_decisions_open`]). With no removed app it reads nothing.
+    /// records ([`Paykit::held_decisions_open`]). With no app removed in the last 30 days it
+    /// reads nothing.
     ///
     /// The payee credits the payment once however many proofs of the attempt come, so another
     /// own app isn't asked whether it sent one.
@@ -68,11 +69,18 @@ impl Paykit {
     ///
     /// The client's errors. What is still to send is tried again at the next read.
     pub(crate) async fn send_removed_apps_proofs(&mut self) -> Result<()> {
+        // An app signed its proofs before it was removed, so 30 days after that none goes any
+        // more, and nothing is looked for or waited for.
+        let now = self.window_now();
         let listed = &self.app.own_identity().body().removed;
-        if listed.is_empty() || !self.holds("paykit_pay") {
+        let removed: BTreeSet<_> = listed
+            .iter()
+            .filter(|app| !past_replay_window(app.distrust_from, now))
+            .map(|app| app.app_id)
+            .collect();
+        if removed.is_empty() || !self.holds("paykit_pay") {
             return Ok(());
         }
-        let removed: BTreeSet<_> = listed.iter().map(|app| app.app_id).collect();
         let mut owed = self
             .local_get::<RemovedAppsProofs>(key::REMOVED_APPS_PROOFS)
             .await?

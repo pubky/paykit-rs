@@ -16,6 +16,7 @@ use crate::common::{
     btc, delay_listing_pages, draft, endpoint, kept_keys, list_version, request_from, store,
     FinishRestore, World, BOB_ORIGIN, HOUR_MS,
 };
+use crate::list_reads::ReadStore;
 use crate::message_size::Recording;
 use crate::period_payments::{by_user, january, subscribed};
 use crate::removed_app::remove;
@@ -288,15 +289,14 @@ async fn test_removed_proofs_with_a_receipt_or_a_current_signer_never_go_again()
             }
             _ => {}
         }
+        if case == "too old" {
+            w.clock.advance_ms(30 * DAY_MS);
+        }
         if !matches!(case, "current" | "renewed") {
             remove(&w, id);
         }
-        match case {
-            "purged" => {
-                w.alice.next_doc(|body| body.removed.clear()).unwrap();
-            }
-            "too old" => w.clock.advance_ms(30 * DAY_MS),
-            _ => {}
+        if case == "purged" {
+            w.alice.next_doc(|body| body.removed.clear()).unwrap();
         }
         let kept = Arc::new(Recording::default());
         let mut phone = w.wallet_on("phone", kept.clone()).await;
@@ -404,6 +404,37 @@ async fn test_removed_proofs_wait_while_the_record_is_paused_as_divergent() {
     reads(&mut phone).await;
     assert_eq!(proofs(&mut shop).await, 1);
     the_payment(&w, &shop).await;
+}
+
+#[tokio::test]
+async fn test_removed_proofs_are_looked_for_until_30_days_after_the_removal() {
+    // A record that never reads, here of an app purged since, waits while a proof of the tablet,
+    // removed after it, could still go. From then on the phone reads nothing for it, and an app
+    // approved later doesn't look for one.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    pays(&w, &mut wallet, &mut shop, For::Request, false).await;
+    let tablet = app(&w, "tablet").await;
+    remove(&w, wallet.app_id());
+    w.alice.next_doc(|body| body.removed.clear()).unwrap();
+    remove(&w, tablet.app_id());
+    let kept = Arc::new(ReadStore::default());
+    let mut phone = w.wallet_on("phone", kept.clone()).await;
+    reads(&mut phone).await;
+    let row = phone.app().protocol_get("paykit", b"rp").await.unwrap();
+    let row: serde_json::Value = serde_json::from_slice(&row.unwrap()).unwrap();
+    assert_eq!(row["d"]["waiting"].as_array().unwrap().len(), 1, "{row}");
+    for (days, looks) in [(29, true), (1, false)] {
+        w.clock.advance_ms(days * DAY_MS);
+        reads(&mut phone).await;
+        kept.take();
+        phone.receive(None).await.unwrap();
+        let read = kept.take();
+        assert_eq!(read.iter().any(|key| key == "p/paykit/rp"), looks, "{days}");
+    }
+    let late = app(&w, "late").await;
+    assert!(kept_keys(&late, "rp").await.is_empty());
 }
 
 #[tokio::test]
@@ -534,13 +565,7 @@ async fn test_removed_proofs_queued_end_with_the_first_ones_30_days() {
     w.router.add_dispatch(BOB_ORIGIN, w.bob.dispatch());
     phone.flush().await.unwrap();
     let shown = phone.receive(None).await.unwrap().report.events;
-    let ends = |event: &AppEvent| {
-        matches!(
-            event,
-            AppEvent::MessageUndelivered { .. } | AppEvent::DeliveryUnknown { .. }
-        )
-    };
-    assert!(!shown.iter().any(ends), "{shown:?}");
+    assert!(!shown.iter().any(ended), "{shown:?}");
     reads(&mut phone).await;
     assert_eq!(proofs(&mut shop).await, 0);
     assert!(proven(&shop).await.is_empty());
@@ -549,6 +574,48 @@ async fn test_removed_proofs_queued_end_with_the_first_ones_30_days() {
     reads(&mut phone).await;
     assert_eq!(proofs(&mut shop).await, 0);
     assert_eq!(phone.notices().await.unwrap(), []);
+}
+
+/// Whether `event` tells that a message ended undelivered or may have been delivered.
+fn ended(event: &AppEvent) -> bool {
+    matches!(
+        event,
+        AppEvent::MessageUndelivered { .. } | AppEvent::DeliveryUnknown { .. }
+    )
+}
+
+#[tokio::test]
+async fn test_removed_proofs_withdrawn_at_a_restore_tell_nothing() {
+    // The backup carries a new proof the phone couldn't send yet. Bob's receipt for the wallet's
+    // own proof comes before the restore decides on it, so the copy is withdrawn. The host never
+    // sent it and isn't told that it ended.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    pays(&w, &mut wallet, &mut shop, For::Request, true).await;
+    let mut phone = app(&w, "phone").await;
+    assert_eq!(proofs(&mut shop).await, 1);
+    let record = the_payment(&w, &shop).await;
+    removes(&w, &wallet, &[&phone]);
+    w.router.remove(BOB_ORIGIN);
+    reads(&mut phone).await;
+    w.router.add_dispatch(BOB_ORIGIN, w.bob.dispatch());
+    assert_eq!(kept_keys(&phone, "qs/").await.len(), 1);
+    let backup = phone.backup().await.unwrap();
+    drop(phone);
+    shop.confirm_payment(&record).await.unwrap().unwrap();
+    let mut phone = crate::restore_held::restore(&w, &w.alice, store(), &backup).await;
+    let mut shown = Vec::new();
+    for _ in 0..4 {
+        shown.extend(phone.receive(None).await.unwrap().report.events);
+        shown.extend(phone.unacknowledged_events().await.unwrap());
+    }
+    phone.finish_restore().await.unwrap();
+    shown.extend(phone.unacknowledged_events().await.unwrap());
+    assert!(!shown.iter().any(ended), "{shown:?}");
+    assert_eq!(phone.notices().await.unwrap(), []);
+    assert!(kept_keys(&phone, "qs/").await.is_empty());
+    assert_eq!(proofs(&mut shop).await, 0);
 }
 
 #[tokio::test]

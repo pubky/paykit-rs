@@ -1093,8 +1093,9 @@ impl Paykit {
                 }
                 // One given up keeps its entry while a report of its end isn't
                 // acknowledged, which is taken, or taken again after a restore, as it was
-                // decided.
-                if stop.given_up.is_some() || cancelled {
+                // decided. So does a proof in place of a removed app's, whose end is never told
+                // ([`Paykit::ends_untold`]).
+                if stop.given_up.is_some() || cancelled || stop.held == HeldKind::ProofAnew {
                     if reported.is_none() {
                         reported = Some(self.reported_ends().await?);
                     }
