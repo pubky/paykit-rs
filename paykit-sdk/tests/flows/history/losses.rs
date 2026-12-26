@@ -490,6 +490,38 @@ async fn test_history_loss_older_copy_of_a_credited_request_is_credited_once() {
     assert_eq!(shown(&tablet).await[&record], PayeeStatus::Receipted);
 }
 
+/// Bob's request moved unpaid, and only then the provider was lost. His late proof brings the
+/// record to the new service. What the lost one had last nobody knows, so alice's user credits it
+/// only having seen that it may already be credited, and once.
+#[tokio::test]
+async fn test_history_loss_late_proof_of_an_unpaid_request_is_credited_only_by_hand() {
+    let w = World::new();
+    let mut shop = w.join(&w.alice, "shop", selling()).await;
+    let _wallet = w.join(&w.bob, "wallet", paying()).await;
+    let mover = Mover::join(&w, &w.alice, "mover", Side::Payee(None), &shop);
+    let sale = Sale::new(&w, &mut shop).await;
+    let (record, over_ms) = sale.record(&mover);
+    let proof = sale.paid(&w, &shop, 1).await;
+    w.clock.advance_ms(MONTH_MS);
+    mover.run(&[(record, over_ms)]);
+    drop(shop);
+    let mut tablet = w.join(&w.alice, "tablet", selling()).await;
+    idle(&w, &mut tablet).await;
+    let next = declare_loss(&w);
+    follow_loss(&mut tablet).await;
+    idle(&w, &mut tablet).await;
+    comes_after_the_loss(&w, &next, "wallet", &mut tablet, &proof).await;
+    idle(&w, &mut tablet).await;
+    assert!(next.record(&record).is_some());
+    let plain = tablet.confirm_payment(&record).await;
+    let refused = plain.as_ref().err().and_then(|error| error.refusal());
+    assert_eq!(refused, Some(&Refusal::MaybeCredited), "{plain:?}");
+    let by_alice = ReceiptDetails::new().with_maybe_credited_confirmed(UserConfirmed::new());
+    let receipt = tablet.confirm_payment_with(&record, by_alice).await;
+    let receipt = receipt.unwrap().unwrap();
+    credits_no_more(&mut tablet, &record, &receipt).await;
+}
+
 /// The same before a credit, where the write that joins the file's receipt fails: the record at the
 /// new service goes on lacking it, and what the tablet read of the file alone keeps the payment from
 /// a second credit, also by hand.
@@ -576,6 +608,58 @@ async fn test_history_loss_proof_of_an_offline_app_survives_the_move() {
         receipts.extend(receipt.ok().flatten());
     }
     assert_eq!(receipts.len(), 1);
+}
+
+/// The same with bob's proof come to an app of alice's that is on: her shop, or one that joined
+/// since. The tablet's upload, which conflicts with the delete, comes while that app reads the file,
+/// and a read of the record shows it: the app writes nothing over it before the user confirmed it,
+/// and brings the request back then (Paykit spec 6, "Divergent records").
+#[tokio::test]
+async fn test_history_loss_late_proof_ends_no_conflict_unseen() {
+    for joined_since in [false, true] {
+        let w = World::new();
+        let mut shop = w.join(&w.alice, "shop", selling()).await;
+        let mut tablet = w.join(&w.alice, "tablet", selling()).await;
+        let _wallet = w.join(&w.bob, "wallet", paying()).await;
+        let mut mover = Mover::join(&w, &w.alice, "mover", Side::Payee(None), &shop);
+        let sale = Sale::new(&w, &mut shop).await;
+        read(&mut tablet).await;
+        let record = sale.record(&mover);
+        let proof = sale.paid(&w, &shop, 1).await;
+        w.deliver(&w.bob, "wallet", &w.alice, &[tablet.app_id()], &proof);
+        read(&mut tablet).await;
+        let next = declare_loss(&w);
+        follow_loss(&mut shop).await;
+        mover.goes_on_at(Arc::clone(&next), w.clock.now_ms());
+        w.clock.advance_ms(2 * MOVES_AFTER_MS);
+        mover.run(&[record]);
+        if joined_since {
+            shop = joins(&w, &next, "till", selling()).await;
+        }
+        comes_after_the_loss(&w, &next, "wallet", &mut shop, &proof).await;
+        follow_loss(&mut tablet).await;
+        let version = mover.version(&record.0);
+        works(&*w.homeserver, &mut shop, HistoryWork::idle()).await;
+        // Nor does the conflict stop the app from reading on.
+        read(&mut shop).await;
+        assert_eq!(
+            mover.version(&record.0),
+            version,
+            "joined since: {joined_since}"
+        );
+        assert_eq!(
+            kept(&shop, "pr/").await.len(),
+            1,
+            "joined since: {joined_since}"
+        );
+        let shown = shop.divergent_records().await.unwrap();
+        assert_eq!(shown.len(), 1, "joined since: {joined_since}");
+        let confirmed = shop.confirm_divergent(&shown[0], UserConfirmed::new());
+        confirmed.await.unwrap();
+        idle(&w, &mut shop).await;
+        assert!(mover.has_proof(&record.0), "joined since: {joined_since}");
+        assert!(kept(&shop, "pr/").await.is_empty());
+    }
 }
 
 /// Alice paid bob, and her tablet, which was off through the loss, has his receipt. The receipt comes

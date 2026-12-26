@@ -1545,7 +1545,7 @@ A Rust host does the same with `HistoryWork::idle`: `Paykit::next_history_step` 
 
 **Before a payee credits a payment from before a provider loss**, its app looks up in the same way whether a file shows it credited already, since the record at the new service may be an older copy. The wallet bindings do it in `confirmPayment`, and a Rust host with `HistoryWork::before_credit` before each. A payment that a file shows credited isn't credited again.
 
-**Late messages** about a payment whose record moved are taken by `updateHistory`. A payee's app credits nothing for the proof of a second payment, and tells its user of it as of any. A payer's app puts the record back at the Dispatch with a receipt that comes late. While the wallet can't tell what the files hold, it keeps the message for 30 days.
+**Late messages** about a payment whose record moved are taken by `updateHistory`. A payee's app credits nothing for the proof of a second payment, and tells its user of it as of any. This version moves no record of a request that wasn't paid, but a later one may: with the late proof of such a request, the app puts the record back at the Dispatch, and the payment is credited as any other. A payer's app puts the record back with a receipt that comes late. While the wallet can't tell what the files hold, it keeps the message for 30 days.
 
 ### Paying with a swap
 
@@ -2146,7 +2146,7 @@ other responsible protocols have handled their duties too.
 
 The wallet deletes no activity record and no Private Payment List (Paykit spec 6). It
 writes one that is deleted again only for a request that comes again, a newer list,
-what its user does by hand, or a receipt that comes late (Paykit spec 6.1). A
+what its user does by hand, or a proof or receipt that comes late (Paykit spec 6.1). A
 payee's wallet also keeps its own copy of each receipt it issued or verified:
 `Paykit::retained_payee_receipts` lists them for the payment history. A payer's
 wallet lists the receipts it received with `Paykit::receipts(ReceiptsOf::All)`

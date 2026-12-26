@@ -1809,10 +1809,10 @@ impl Paykit {
         let parent = self.payee_period_parent(&target, &bound);
         let binding = bound.binding()?;
         if let Some(parent) = &parent {
-            // Over a delete, only the request's record read after it shows whether the period
-            // was credited (Paykit spec 6.1, "Not here"). With a receipt, the copy shows it.
+            // After a delete, only the request's record read since shows whether the period was
+            // credited (Paykit spec 6.1, "Not here"). With a receipt, the copy shows it.
             if let RecordBinding::Period { billing_period, .. } = &binding {
-                if deleted && bound.receipt.is_none() {
+                if bound.receipt.is_none() {
                     on_heap(|| self.read_note_after_delete(parent, &target, *billing_period))
                         .await?;
                 }
