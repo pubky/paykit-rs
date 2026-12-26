@@ -27,7 +27,7 @@ use std::{
     future::{poll_fn, Future},
     panic::Location,
     path::Path,
-    pin::Pin,
+    pin::{pin, Pin},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
@@ -45,6 +45,7 @@ mod payee;
 mod resume;
 mod silent;
 mod swaps;
+mod unanswered;
 mod waiting;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -150,6 +151,24 @@ pub(super) fn soon<T>(call: impl Future<Output = T>) -> impl Future<Output = T> 
     async move {
         let ended = tokio::time::timeout(Duration::from_secs(60), call).await;
         ended.unwrap_or_else(|_| panic!("the wait at {step} didn't end"))
+    }
+}
+
+/// Await `call` while the test's clock goes on, by which the scripted Dispatch holds a wait.
+#[track_caller]
+pub(super) fn as_time_passes<'a, T: 'a>(
+    world: &'a World,
+    call: impl Future<Output = T> + 'a,
+) -> impl Future<Output = T> + 'a {
+    let call = soon(call);
+    async move {
+        let mut call = pin!(call);
+        loop {
+            tokio::select! {
+                ended = &mut call => return ended,
+                () = tokio::time::sleep(Duration::from_millis(20)) => world.advance_ms(1_000),
+            }
+        }
     }
 }
 
