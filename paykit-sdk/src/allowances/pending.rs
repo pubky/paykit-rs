@@ -108,6 +108,7 @@ pub(super) enum Acceptance {
     BeforeLoss,
     MissingExecutionScope,
     Unconfirmed,
+    LedgerUnverified(PaykitError),
 }
 
 /// The pending proposals [`Paykit::pending_views`] shows, and what it holds beside them.
@@ -143,6 +144,18 @@ pub(super) fn not_current() -> PaykitError {
         "the current pending proposal and Allowance could not be verified",
     ))
     .into()
+}
+
+/// The error of a read that doesn't show what an answer to a proposal needs: to try again
+/// later where it says nothing of the record now ([`crate::requests::unread`]), and
+/// otherwise [`not_current`].
+fn unverified(read: &RecordRead) -> PaykitError {
+    match read {
+        RecordRead::Kept { reason, .. } => {
+            crate::requests::unread(reason).unwrap_or_else(not_current)
+        }
+        _ => not_current(),
+    }
 }
 
 pub(super) fn absent(key: [u8; 32]) -> Condition {
@@ -236,7 +249,7 @@ impl Paykit {
                 reason: KeptReason::NotFound,
                 record: None,
             } => Ok(()),
-            _ => Err(not_current()),
+            read => Err(unverified(&read)),
         }
     }
 
@@ -280,17 +293,14 @@ impl Paykit {
             return Ok(Acceptance::Unconfirmed);
         }
         let ledger = allowance_record_target(Collection::AllowanceLedgers, peer, id);
-        if !matches!(
-            self.app.read_record_fresh(&ledger).await?,
+        Ok(match self.app.read_record_fresh(&ledger).await? {
             RecordRead::Kept {
                 reason: KeptReason::NotFound,
-                record: None
-            }
-        ) {
-            return Ok(Acceptance::Unconfirmed);
-        }
-        Ok(Acceptance::Eligible {
-            ledger: Some(ledger),
+                record: None,
+            } => Acceptance::Eligible {
+                ledger: Some(ledger),
+            },
+            read => Acceptance::LedgerUnverified(unverified(&read)),
         })
     }
 
@@ -1036,8 +1046,9 @@ impl Paykit {
         let id = chosen.allowance_id();
         let peer = chosen.counterparty();
         let condition = self.app.record_condition(&selected.key).await?;
-        let RecordRead::Fresh(held) = self.app.read_record_fresh(&target).await? else {
-            return Err(not_current());
+        let held = match self.app.read_record_fresh(&target).await? {
+            RecordRead::Fresh(held) => held,
+            read => return Err(unverified(&read)),
         };
         let (pending, _) = if accepting {
             self.selected_pending(&held)?
@@ -1113,6 +1124,7 @@ impl Paykit {
                     return Err(Refusal::ScopeMissing("paykit_allowance_execute".into()).into());
                 }
                 Acceptance::Unconfirmed => return Err(not_current()),
+                Acceptance::LedgerUnverified(error) => return Err(error),
             };
             operations = self
                 .acceptance_records(p, reply, peer, id, ledger)
@@ -1608,8 +1620,9 @@ impl Paykit {
             .await?
             .ok_or(Refusal::NotFound)?;
         let condition = self.app.record_condition(&selected.key).await?;
-        let RecordRead::Fresh(held) = self.app.read_record_fresh(&target).await? else {
-            return Err(not_current());
+        let held = match self.app.read_record_fresh(&target).await? {
+            RecordRead::Fresh(held) => held,
+            read => return Err(unverified(&read)),
         };
         let (current, _) = self.confirmed_pending(&held).await?;
         if held.content != selected.content
@@ -1618,16 +1631,8 @@ impl Paykit {
             return Err(not_current());
         }
         let peer = current.counterparty();
-        let a = allowance_target(peer, current.allowance_id());
-        if !matches!(
-            self.app.read_record_fresh(&a).await?,
-            RecordRead::Kept {
-                reason: KeptReason::NotFound,
-                record: None
-            }
-        ) {
-            return Err(not_current());
-        }
+        self.absent_record(&allowance_target(peer, current.allowance_id()))
+            .await?;
         let stop = self
             .local_get::<PendingConflict>(&key::pending_conflict(&held.key))
             .await?;

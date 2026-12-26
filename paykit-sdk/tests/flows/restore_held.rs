@@ -10,7 +10,7 @@ use paykit_lib::AttemptId;
 use paykit_sdk::{
     AllowanceStatus, AppScopes, HeldMessages, NoticeKind, PayOptions, PayOutcome, PayeeStatus,
     Paykit, PaykitBackup, PaykitConfig, Rail, RailOutcome, ReceiptsOf, Refusal, RequestRef,
-    RequestStatus, StopSubject,
+    RequestStatus, ResendSelection, StopSubject,
 };
 use pubky_dispatch_client::app::{AppError, AppEvent, OutgoingMessage, SENT_RETENTION_MS};
 use pubky_dispatch_client::clock::Clock;
@@ -19,7 +19,9 @@ use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
 use pubky_dispatch_client::testing::{Fault, Router, ScriptedDispatch, TestSigner};
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport};
 
-use crate::common::{draft, endpoint, receive_message, request_from, store, World};
+use crate::common::{
+    asked, draft, endpoint, receive_message, request_from, store, FailingRecordReads, World,
+};
 use crate::{allowances, outcome_record, periods, publishing};
 
 pub(super) async fn restore(
@@ -44,6 +46,69 @@ fn nothing_held() -> HeldMessages {
     HeldMessages {
         still_held: Some(0),
         ..HeldMessages::default()
+    }
+}
+
+/// Whichever read of what the restore decides by fails, once, in the first receive after it: a
+/// re-send request only the backup carried, and one to a newly added contact, never go. The one
+/// the store restored in place still owes goes, once.
+#[tokio::test]
+async fn test_restore_held_resend_requests_when_the_store_fails_once() {
+    let cases = [(false, false), (false, true), (true, false), (true, true)];
+    for ((contact, in_place), read) in cases.iter().flat_map(|c| [(c, "qs/"), (c, "hm")]) {
+        for skip in 0.. {
+            let w = World::new();
+            let _wallet = w.wallet("wallet").await;
+            let mut storage = Arc::new(FailingRecordReads::default());
+            let mut shop = publishing::contacts_shop(&w, storage.clone()).await;
+            shop.receive(None).await.unwrap();
+            let mut backup = shop.backup().await.unwrap();
+            if *contact {
+                shop.send_apart(true);
+                shop.keep_peer(&w.alice_id()).await.unwrap();
+            } else {
+                w.alice.dispatch().fail_next(Fault::Error {
+                    path: "/inbox".into(),
+                    code: pubky_dispatch_core::http::ErrorCode::Unavailable,
+                    current: serde_json::Value::Null,
+                });
+                let all = ResendSelection::default().with_accepted_from_ms(0);
+                let _ = shop.request_resend(w.alice_id(), all).await;
+            }
+            let queued = shop.app().queued_messages("paykit").await.unwrap();
+            assert_eq!(queued.len(), 1);
+            if !in_place {
+                backup = shop.backup().await.unwrap();
+                storage = Arc::new(FailingRecordReads::default());
+            }
+            drop(shop);
+            let mut shop = restore(&w, &w.bob, storage.clone(), &backup).await;
+            let id = if read == "hm" { "" } else { &queued[0].msg_id };
+            storage.fail_get_after(format!("p/paykit/{read}{id}").as_bytes(), skip);
+            let first = shop.receive(None).await;
+            let failed = storage.get_failed();
+            let goes = *in_place && !contact;
+            let case = format!("contact {contact}, in place {in_place}, {read} {skip}");
+            for received in [first, shop.receive(None).await] {
+                shop.flush().await.unwrap();
+                let Ok(received) = received else { continue };
+                assert_eq!(received.held_messages.withdrawn, 0, "{case}");
+                let mut told = received.report.events;
+                told.extend(shop.unacknowledged_events().await.unwrap());
+                assert!(!told.iter().any(|event| matches!(
+                    event,
+                    AppEvent::MessageUndelivered { .. } | AppEvent::DeliveryUnknown { .. }
+                )));
+            }
+            let sent = asked(&shop, &w.alice_id()).await.len();
+            assert_eq!(sent, usize::from(goes), "{case}");
+            let left = shop.app().queued_messages("paykit").await.unwrap();
+            assert!(left.is_empty(), "{case}");
+            if !failed {
+                assert!(skip > 1, "{case}");
+                break;
+            }
+        }
     }
 }
 

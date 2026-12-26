@@ -728,8 +728,12 @@ A backup restored in place, into the store of the installation it came from, kee
 what that installation still holds that stops a payment or records the payment
 method's answer: a cancellation or an Allowance end not yet recorded, an Allowance
 removed from the consent list, an answer held back, a block not yet in the deny
-list, the newest payee records seen, a list held over an unreadable record, and
-each attempt's payment-method proof or failure (`jf/`). Those method facts are
+list, the newest payee records seen, the pause over a divergent record and the
+messages kept over it, a list held over an unreadable record, and
+each attempt's payment-method proof or failure (`jf/`). An attempt that ended
+there after the backup, since no payment was started, the user resolved it or the
+payee's receipt showed it paid, stays ended; an end that isn't sure stays in doubt.
+Those method facts are
 merged with the backup's and laid over every restored journal entry, so a backup
 entry still `Paying` whose installation already learned the proof is restored as
 paid and the restored app finishes writing `done` and sending the proof; for the
@@ -738,6 +742,17 @@ can act on each as before, by unblocking or consenting to a new Allowance. If th
 installation's store is damaged or its kept proof or payment time for an attempt
 disagrees with the backup's so that `Paykit::restore` refuses it, restore into a
 new, empty store instead: that restore reads nothing of the old installation.
+
+It also keeps the holds that installation was under, from an earlier restore or
+from messages it missed, with the re-send requests they still owe. The restored
+app's hold then reaches as far as the later of the two sides', and no answer given
+before the restore counts: each request it covers and each Allowance on the consent
+list waits until the user lets it go on again, also after a clean restore (Paykit
+spec 7.2).
+
+A receipt that installation sent with no answer yet may have been delivered or not.
+The restored app sends none by itself and tells the host once, with
+`NoticeKind::PossiblyDelivered`.
 
 Every restore, in place or into a new store, installs the seen marks the backup
 carries in place of the store's own (Dispatch spec 12.4 "Seen marks"). When some
@@ -878,15 +893,17 @@ own part, that one's through `App::end_reconcile_for` or
 restore-held messages aren't settled by the finish: a later `receive` decides
 them.
 
-Keep calling `finish_reconcile` after each `receive` until it answers `Done`,
-even if reconcile mode has ended. If the app stopped between the end and the
-call's last write, new payments may still wait for that `Done`
-(`RecoveryReason::PayerPassOwed`).
-After that it does nothing while there is nothing to do: call it at every
-start, after the first `receive`, and once more when the app is given
-`paykit_pay` later. It never reads the feed or lists the records itself:
-`receive` does. Once those reads are done it reconciles as `reconcile` does,
-then answers:
+Call `finish_reconcile` after each `receive`, always: also once it has answered
+`Done`, and in an app that was never restored. The host then keeps no state of
+its own about a restore, and misses none of what a call can still have to do
+after a `Done`: a payment record whose key comes later (below), an app given
+`paykit_pay` later, or an app that stopped between the end of reconcile mode and
+the call's last write, whose new payments wait for the next `Done`
+(`RecoveryReason::PayerPassOwed`). With nothing due a call sends no request and
+writes nothing: it reads the events not acknowledged yet, two marks, and each
+record that still waits for its key, from the app's own store. It never reads
+the feed or lists the records itself: `receive` does. Once those reads are done
+it reconciles as `reconcile` does, then answers:
 
 - `Done`: Paykit's part of reconcile mode is over, or there was nothing to
   finish. Ask nothing. Payments the restore left in doubt don't hold it: from
@@ -899,7 +916,13 @@ then answers:
   still being made too, with `PeriodView::being_paid_here` where this app makes
   it). The user can say that a period was paid also when the wallet that paid it
   is gone. An unrequested payment's is in the report. `Paykit::reconcile` lists
-  the ones in doubt again, after the end too. The finish decides, acknowledges
+  the ones in doubt again, after the end too. One the payment method still reports
+  running, can't answer for now, as while its node syncs, or refuses to look up is
+  among them and holds no other payment. `resume_payments` asks about each again,
+  and returns a reason that lasts. A payment made after the backup is only asked
+  about again by another `reconcile` where the records don't tell which endpoint it
+  went to, or where the method's history doesn't survive a restore.
+  The finish decides, acknowledges
   or clears nothing of them. A restore whose first read gave no verdict counts as not clean, and
   its re-send requests are queued, once. Reconcile mode ends once every protocol
   has ended its part: the finish never ends another protocol's part.
@@ -915,9 +938,11 @@ payment of that request, by hand too, is refused as
 `NotNowReason::ValueAwaitsKey`, since the record may show it paid. Once the
 signer has stored the key, the record opens at the next `receive`. The first
 finish after that reconciles again: a payment made after the backup, which only
-that record names, is reported and its proof sent. That is why the finish is
-called at every start. Until then nothing needs the user, and a key that never
-comes leaves that one request unpaid through Paykit.
+that record names, is reported and its proof sent. No `receive` or resume does
+that, which is why the finish is called after each `receive`, also after `Done`:
+a host that stops calling it leaves the payee without the proof of a payment
+made, until its next finish or `reconcile`. Until the key comes nothing needs the
+user, and a key that never comes leaves that one request unpaid through Paykit.
 
 Each call answers from state only: a `Later` stays the answer until the state
 changes. `Refusal::NotNow` (`RetryLater` in the bindings) means that this app's
@@ -990,7 +1015,7 @@ current store.
 | `Resolution::Done` | The user confirms the attempt was paid. Refused with `Refusal::Usage` for an attempt of this wallet's that never started its payment, such as one still at `Stage::Attempted` without a restore: offer `Failed` for it, or let it go on. A payment made offline and not recorded yet is recorded only with its proof, if the method finds one later. |
 | `Resolution::Unknown` | The user leaves the attempt unresolved. A later attempt carries possible-duplicate risk. |
 | `Resolution::Failed` | The user or the wallet confirms the attempt definitively did not pay: the money did not move and can't settle later. Under an Allowance it gives the attempt's reservation back, unless the wallet's payment-method history still reports the payment pending. A timeout, a missing receipt or an unreadable history is no such confirmation. Refused with `Refusal::AlreadyPaid` once the wallet has seen the payment made by the method's proof or paid history, a signed `done` on the claim, or a payer proof on a dated write of the record; a claim read showing `done` without a signature, or a copy of a proof held without a dated write, doesn't refuse it. |
-| `MessageDelivery::Kept` | Track the existing batch. Let a read or write retry its signed bytes. |
+| `MessageDelivery::Kept` | The batch is saved, and goes by itself with the same signed bytes. Don't make the call again. |
 | `MessageDelivery::Queued` | Keep the same message ID while the outbox retries. A refusal with a code this version doesn't know also keeps the message queued, for a time, and so does a recipient's service that no longer hosts them (Dispatch spec 11). |
 | `MessageDelivery::WaitingForAdmission` | Tell the user the recipient needs to admit this identity. |
 | `MessageDelivery::CertificateNotCurrent` | Obtain renewal from the signer. The message can wait in the outbox. |
@@ -1464,6 +1489,22 @@ A `flush` can take longer than a phone gives an app that goes to the background.
 - **`shutdown()`** doesn't wait for the requests still open but drops them. A `flush` under way fails with `Closed`.
 - **When the system suspends or ends the app** in between, nothing is lost either, as after a `shutdown()`. Each message is stored until its recipient took it, and one that may have arrived is sent again as the same message, which the recipient takes once. What wasn't delivered goes with the next `flush`.
 
+When the user's own Dispatch doesn't answer, a call that writes is saved before its first try and answers after it, which can take up to 40 seconds. A call made meanwhile begins only then. From there on each later one is saved behind the first at once, with nothing sent. If the app ends before a call has begun, nothing of it was saved, so a host that shows a write as queued before the call has answered must have saved it itself. For a request, it looks after a start for the order's own Payment Reference, as "Selling with a request" says. After a whole read (neither `more` nor `stopped`, no kept batch waiting, no record left out) an order without a record is shown as not sent. The host never sends it again by itself.
+
+A `receive` during a stall doesn't hold up the other calls. After a call or a `feedWait` that got no answer from the user's own Dispatch, the next `receive` first asks whether it answers again. Meanwhile the wallet is free, and without an answer the `receive` fails as one that reads does. Only a `receive` that is already reading when the Dispatch stops answering holds the others up, for up to 40 seconds.
+
+A Rust host that runs the calls of its `Paykit` one after the other does the same. Its `Transport` notes whether the last request to the own account, whose path begins with `/v1/<identity>/`, got an answer. After one that didn't, and before the next `receive`, the host calls `App::pending_duty_events`, which loads the state a failed call left, takes `App::feed_wait(0)` and awaits that handle while the `Paykit` is free for other calls. If that got no answer either, it doesn't call `receive`. It does call it when the handle's `seconds()` is 0, since the wait then asked nothing, and when the account's `identity.json` on the Homeserver names a later generation, since the account then uses another Dispatch.
+
+What becomes of a call made behind a saved one:
+
+- **Saved as `Kept`:** a request, one-time or recurring, and the acceptance of a subscription by hand. The acceptance needs a copy of the deny list at most 10 minutes old. With an older one the call reads the list first, and fails after up to 40 seconds if the Dispatch doesn't answer that either. A request needs none: it is saved, and its message waits until a read of the list shows the contact not blocked. If the list then shows them blocked, the request stays queued until the user unblocks them or cancels it, and is given up after 30 days. A copy that shows the contact blocked already refuses the request. The end of an accepted Allowance returns its message ID, and `messageDelivery` answers `Kept` for it.
+- **Saved, with an error that names the `keptBatch`** (`OutcomeUnknown`, code `kept_batches_ahead`): the cancellation of a sent request (`cancelSentRequest`), and the rejection or cancellation of a received one (`rejectRequest`, `cancelRequest`). Don't make the call again. For a one-time request the wallet looks first whether a payment of it is under way. When the Dispatch doesn't answer that, which can take up to 40 seconds, what the wallet last saw decides. If another of the user's apps started a payment meanwhile, the Dispatch refuses the saved answer later, and the wallet no longer pays that request automatically. The cancellation of a subscription can take as long: the wallet first asks about the Billing Periods it began to pay, and once one of these questions gets no answer, it saves the cancellation all the same.
+- **Not saved:** a call that has to read from the Dispatch first fails, and nothing of it goes later. Those are both proposals of an Allowance, the withdrawal and the rejection of one that isn't accepted yet, `sendPeriodDetails` and `acceptSubscriptionUnderAllowance`. A proposal whose reads were answered and whose write isn't is saved as `Kept` all the same. A call that builds on what a saved one writes fails too (`NotSent`), such as the cancellation, or a second acceptance, of a subscription whose acceptance is still `Kept`: `messageDelivery` of the first one's message ID says so. `cancelSentRequest` for a request that is itself still `Kept` fails with `not_found`: its record doesn't exist yet, and the request still goes.
+
+The wallet bindings send what was saved by themselves, in order, while no other call waits. They go on until all of it went or one can't go now, which the next `receive` tries again. A Rust host does the same: after each call, and while `Paykit::kept_to_send` is true, it calls `Paykit::send_kept`. It can drop that future when another call comes.
+
+The Dispatch can still refuse a saved write once it answers, such as a request for a full limit. A later `receive` then reports `DeliveryEvent::BatchRefused` (`AppEvent::BatchRefused` in Rust) with the `batch_id` that `Kept` named: nothing of it was recorded or sent, so show the send as failed. The wallet records an answer to a received request, or the end of an Allowance, again by itself when a full limit refused it, once there is room.
+
 A message that a call sends goes at once, however many contacts are being asked at that moment. The messages of a `flush` share a limited number of requests at the same time, so one of them can wait while many contacts don't answer.
 
 A received message is checked against its sender's `identity.json`, and the wallet looks a sender up again when its copy is more than 10 minutes old. That goes the same way: `receive` waits for no contact, and brings the messages of all others. Its report counts the contacts being looked up in `sendersAwaited`. The host does nothing for it: once a message can be processed, `feedWait` ends as `Ready`, and the next `receive` brings it. An app that a push woke only for a moment, and whose report counts some, calls `flush`, then `receive` once more. A message of a contact that can't be reached waits, and each `receive` has the contact looked up again.
@@ -1558,23 +1599,23 @@ A cancelled request that still waits to be delivered, such as one to a payer who
 
 `PayeeStatus` has no expired state, and a sent request stays `PayeeStatus::Requested` after its proposal expiry. The proposal expiry bounds when the payer may start paying a one-time request, or accept a recurring one (Paykit spec 7.1, Paykit wire 4.5). The payee credits by the payment deadline instead, so a payment started before the proposal expiry can arrive, and be credited, after it. A payment the method dates after the request's payment deadline is refused with `Refusal::PaymentTimeOutside`; without a payment deadline, no deadline limits when a payment is credited. The host may show an order as expired from the times it put in the `RequestDraft`, and may cancel it, but nothing requires either. Never treat the proposal expiry alone as proof that no payment will come. For a cutoff on when the payment may be made, set a payment deadline on the draft: `with_payment_deadline_ms` for a one-time request, `with_period_deadline_s` for each Billing Period of a recurring one. The deadline is checked against the time the method dates the payment, not against when the proof arrives: a proof of a payment dated by the deadline can still arrive, and be credited, later.
 
-Give each order a Payment Reference of its own, used by no other order of the identity's selling apps: it is how the host finds a request again. After a crash between the call and the host's write of the request hash, reopen the wallet and call `receive` before deciding anything. A batch the client kept survives a restart, and a read sends the kept batches again before it reads the feed; a read that can't send one reports `AppEvent::KeptBatchesWaiting` (`DeliveryEvent::KeptBatchesWaiting` in the bindings), and the request may still land later. A read that stops (`report.stopped` set, `stopped` on the bindings' `WalletReceiveReport`) may have sent none and may report nothing about them, and one that leaves some for the next read sets `report.more` (`more`). `PaykitError::MaybeSent` (code `maybe_sent`) from `send_request` leaves the same doubt, so follow the same steps after it. Then look in `payee_activity` for a record with the order's `payment_reference`. If there is one, the request is recorded: store its `request_hash` on the order, and don't send the request again. A replacement for a cancelled request needs a fresh reference: save it on the order before sending the replacement, and keep the first request's hash, since a proof for it can still arrive. With the reference reused, the cancelled request is the only match after a crash, and the host would take the replacement for sent. `payee_activity` also lists payments without a request the identity received, which have neither.
+Give each order a Payment Reference of its own, used by no other order of the identity's selling apps: it is how the host finds a request again. After a crash between the call and the host's write of the request hash, reopen the wallet and call `receive` before deciding anything. A batch the client kept survives a restart, and a read sends the kept batches again before it reads the feed; a read that can't send one reports `AppEvent::KeptBatchesWaiting` (`DeliveryEvent::KeptBatchesWaiting` in the bindings), and the request may still land later. A read that stops (`report.stopped` set, `stopped` on the bindings' `WalletReceiveReport`) may have sent none and may report nothing about them, and one that leaves some for the next read sets `report.more` (`more`). `PaykitError::MaybeSent` (code `maybe_sent`) from `send_request` leaves the same doubt, so follow the same steps after it. Then look in `payee_activity` for a record with the order's `payment_reference`. If there is one, the request is recorded: store its `request_hash` on the order, and don't send the request again. If there is none, the steps after a stop, below, say when the order counts as not sent. Sending again is then the choice of the user or the shop operator, never the host's own. A replacement, also for a cancelled request, needs a fresh reference: save it on the order before sending the replacement, and keep the first request's hash, since a proof for it can still arrive. With the reference reused, the cancelled request is the only match after a crash, and the host would take the replacement for sent. `payee_activity` also lists payments without a request the identity received, which have neither.
 
-In the wallet bindings, a host that stops waiting for `sendRequest`, as when the user leaves the screen, doesn't stop the call: it goes on, and the request is sent unless something refuses it. So never take a wait that ended for a request that wasn't sent. While the wallet stays open, call `payeeActivity`: it has its turn after the calls made before it, `sendRequest` included. The entry with the order's `paymentReference` is the request: store its `requestHash` on the order. With no such entry, the call failed or its batch is still kept: follow the steps after a stop during the call, below, before sending again.
+In the wallet bindings, a host that stops waiting for `sendRequest`, as when the user leaves the screen, doesn't stop the call: it goes on, and the request is sent unless something refuses it. So never take a wait that ended for a request that wasn't sent. While the wallet stays open, call `payeeActivity`: it has its turn after the calls made before it, `sendRequest` included. The entry with the order's `paymentReference` is the request: store its `requestHash` on the order. With no such entry, the call failed or its batch is still kept: follow the steps after a stop during the call, below, before showing the order as not sent.
 
 What a call to `send_request` that returned says about the request, one-time or recurring:
 
 | The call returned | The request |
 | --- | --- |
 | A `SentRequest`, whatever its delivery | Recorded and queued, or kept to be (`MessageDelivery::Kept`). It goes out by itself: never send a second one. |
-| The error `PaykitError::MaybeSent` (`OutcomeUnknown`, code `maybe_sent`) | The store failed and couldn't say whether it is recorded: it may be recorded and may still go out. Follow the steps below before sending again. |
-| Any other error: `Storage`, `RetryLater`, `NotSent`, `NeedsUser`, `Permanent`, `Recovery`, or `OutcomeUnknown` with another code | It doesn't exist and never goes out: a step before it failed. Make the call again once the cause is gone. |
+| The error `PaykitError::MaybeSent` (`OutcomeUnknown`, code `maybe_sent`) | The store failed and couldn't say whether it is recorded: it may be recorded and may still go out. Follow the steps below before showing it as not sent. |
+| Any other error: `Storage`, `RetryLater`, `NotSent`, `NeedsUser`, `Permanent`, `Recovery`, or `OutcomeUnknown` with another code | It doesn't exist and never goes out: a step before it failed. The call can be made again once the cause is gone. |
 
 After a stop during the call, or `maybe_sent`:
 
-- Send the request again only once a `receive` since then has succeeded, read to the end of the feed (`report.more` and `report.stopped` both unset, `more` and `stopped` false in the bindings) and reported no kept batch waiting, and `payee_activity` still shows no record with the order's reference and its `left_out` (`leftOut` in the bindings) is zero. Sent sooner, the second request can reach the payer beside the first, and both can be paid.
+- Show the order as not sent only once a `receive` since then has succeeded, read to the end of the feed (`report.more` and `report.stopped` both unset, `more` and `stopped` false in the bindings) and reported no kept batch waiting, and `payee_activity` still shows no record with the order's reference and its `left_out` (`leftOut` in the bindings) is zero. The host never sends the request again by itself. When the user or the shop operator sends a new one, it gets a fresh Payment Reference. Sent sooner, the second request can reach the payer beside the first, and both can be paid.
 - A record doesn't always mean the payer gets the request. This concerns only a batch whose first send is recorded and whose answer isn't. When the host reopens the wallet about 30 days or more after that first send, the client can no longer tell whether the batch was applied: it drops it, with the message it would have queued, and reports `AppEvent::KeptBatchDropped` (`DeliveryEvent::KeptBatchDropped` in the bindings). The record can still show, at `PayeeStatus::Requested`, for a request that never went out. Cancel it with `cancel_sent_request` before sending another in its place. A batch saved but never sent has no such limit: it can still be delivered later.
-- `payee_activity` leaves out a record this app holds but can't open or bind, and the first request's record can be one of those. The `left_out` of the same answer counts them: while it isn't zero, don't send the request again. The count doesn't tell what a record holds: a request, a Billing Period or a payment without a request. A later `receive` can open a record that waits for its key, but some never open. The count covers the records this app holds: a write the Dispatch client didn't take and keeps no record of is in neither the list nor the count. The client reports some such writes with `AppEvent::WriteFlagged` (`RecordEvent::WriteFlagged` in the bindings), but not all.
+- `payee_activity` leaves out a record this app holds but can't open or bind, and the first request's record can be one of those. The `left_out` of the same answer counts them: while it isn't zero, don't show the order as not sent. The count doesn't tell what a record holds: a request, a Billing Period or a payment without a request. A later `receive` can open a record that waits for its key, but some never open. The count covers the records this app holds: a write the Dispatch client didn't take and keeps no record of is in neither the list nor the count. The client reports some such writes with `AppEvent::WriteFlagged` (`RecordEvent::WriteFlagged` in the bindings), but not all.
 
 ### Crediting a payment exactly once
 
@@ -1835,7 +1876,7 @@ The copy that goes on publishes its Private Payment Lists again, as after any re
 
 This is for Rust hosts, such as a payment server whose database went back to an earlier copy. What the app did after that copy looks to a load like another copy's work, and pauses it. When the host knows that its own store went back, and that no other instance of the app runs, it opens the store once with `Paykit::restore_from_store` (`Paykit::restore_from_store_with_protocols` for an app with other protocols) instead of `Paykit::load`. It takes the same arguments as the load, needs no backup and keeps the App ID (Dispatch spec 12.4). It ends a pause too, so a server that finds itself paused after such a change shuts the app down and opens it this way.
 
-It then goes as any restore: `receive`, and `finish_reconcile` until it answers `Done`, which finds the payments made since that copy on their claims. Nothing is paid before that. On an error the store has lost nothing it held, though the restore itself may be done by then: call it again. Later starts use `Paykit::load`. Never call it at every start, nor while another instance may run: two copies would take over from each other.
+It then goes as any restore: `finish_reconcile` after each `receive`, which finds the payments made since that copy on their claims. Nothing is paid before its first `Done`. On an error the store has lost nothing it held, though the restore itself may be done by then: call it again. Later starts use `Paykit::load`. Never call it at every start, nor while another instance may run: two copies would take over from each other.
 
 ### Stores and backups of another version
 
@@ -1891,7 +1932,7 @@ When the Dispatch loses an account's data for good, or shows data that contradic
 2. While it answers a loss, offer the start: in a pop-up the user can close, and in the app's settings. Remove both once it answers nothing. Meanwhile fund no swap. The device that funded an open one claims or refunds it as while the Dispatch can't be reached, and goes on raising the fee of a claim or refund already sent (swap spec 6, 9.2).
 3. When the user taps it, call `WalletHost.startAccountAgain(identitySecret, signerId, dispatchOrigin, loss)`, with the signer ID saved in the wallet's backup, the Dispatch address the app sets identities up at and the `AccountLoss` as it came. The tap is the confirmation: ask nothing more, and never call it without one.
 4. Save the `signerId` it returns, and show its `cutOff` and `recordsReplaced`, as after a restore of the signer ("Replacing the signer").
-5. Call `receive`, and `finishReconciliation` after each one until it answers `Done`; in a wallet that runs `swap`, `finishSwapReconciliation` too. Then ask `accountLoss()` again.
+5. Call `receive`, and `finishReconciliation` after each one, as always; in a wallet that runs `swap`, `finishSwapReconciliation` too, until it answers `Done`. Then ask `accountLoss()` again.
 
 It works from whatever the device holds, a new phone with only the wallet's backup and the identity key included, and where the public `identity.json` or the signer's backup is missing. On a new phone with the wallet's backup, restore the wallet first, so that `accountLoss()` can answer.
 
@@ -2133,7 +2174,7 @@ service.
 | `PaykitError::Homeserver` | Retry discovery when the Homeserver is available. If the user is waiting, explain that discovery could not finish. |
 | `PaykitError::Refused` | Follow the specific refusal below. |
 | `PaykitError::Conflict` | Read the current state and decide again. |
-| `PaykitError::MaybeSent` | The request may be recorded and may still go out. Look for its Payment Reference before sending again ("Selling with a request"). |
+| `PaykitError::MaybeSent` | The request may be recorded and may still go out. Look for its Payment Reference before showing it as not sent ("Selling with a request"). |
 | `RailError::Unavailable` | Preserve the open attempt. Submission may have happened. |
 | `RailError::Refused` | Use only when the method establishes that this call cannot submit a payment. |
 | `RailError::InvalidSelection` | Correct the rail implementation's endpoint selection. |
@@ -2163,7 +2204,8 @@ After a restore, Paykit decides the held messages of its own kinds that the rest
 | Receipt | Withdrawn. The payer may ask for the receipt retained in the payee record by re-send request. |
 | Acceptance reporting a payment | Withdrawn and told as every withdrawal is, and never signed again: the payee gets the payment's proof, which carries what it needs, and credits by it (Paykit spec 7.2). The payment finishes on its proof. |
 | Subscription acceptance | Withdrawn. The user may accept again if the payer record still has no response. |
-| Private Payment List request or re-send request | Withdrawn. The payer asks for a list at its next need. Restore and ordinary re-send rules handle further re-send requests. |
+| Private Payment List request | Withdrawn. The payer asks for a list at its next need. |
+| Re-send request | Released at a restore in place where the replaced store still owed it. Any other is taken out of the outbox and told nowhere: no event, no notice, and not in `held_messages`. The wallet asks the contact again itself for messages it dropped. |
 | Allowance proposal | Withdrawn. Show the possibly delivered original before the user authorizes a new proposal. |
 | Allowance acceptance or rejection | Withdrawn. The user may answer a still-pending proposal again. A rejected proposal can remain pending at the proposer until withdrawn or the retained rejection arrives. |
 | Proposer's withdrawal | Withdrawn. The late-withdrawal duty still applies, and the user may withdraw again (Paykit spec 8.3.1). |
@@ -2282,7 +2324,7 @@ Every reason of `NotNow` is `RetryLater`, of `HeldForUser` `NeedsUser`, and of `
 
 Three rules override a code's case. A failure with a `keptBatch` comes as `OutcomeUnknown`, unless its case is `Recovery`: the wallet sends that batch again by itself, and the outcome shows once it is answered. A pay that may have been sent never comes as an error, whatever stops the wallet after the method's call: it comes as `PaidUnreported` once the journal holds the method's word that it paid, and as a pending or uncertain outcome otherwise. The journal keeps the payment, and the resume after the recovery settles it. The next call that meets the stop returns it, such as `receive`.
 
-A failure whose `dispatchRefusal` is `KeptBatchesAhead` and that has no `keptBatch` comes as `NotSent`, unless its case is `Recovery`. In Rust it is `AppError::Ahead`: a batch kept from an earlier call had to be sent again first, and that resend failed, so the Dispatch client kept and sent nothing of this call. Its `code` and `serviceCode()` are those of the failed resend, such as `transport_no_answer` or `dispatch_unavailable`, and the case governs where that code's row gives another: a `transport_no_answer` here comes as `NotSent`. Call `receive`, which sends the earlier batch again first, then make the call again if it is still needed. A payment call that failed this way can leave its attempt open in the journal: after `receive`, call `resumePayments` (`resume_payments` in Rust), which finds the attempt never reached the Dispatch and closes it, then pay again. Until then, a pay of the same request or Billing Period is refused with `payment_in_progress`. A payment without a request is not refused: it starts a new attempt. With a `keptBatch`, the same refusal is the `kept_batches_ahead` row: this call's own batch was kept, so don't make the call again.
+A failure whose `dispatchRefusal` is `KeptBatchesAhead` and that has no `keptBatch` comes as `NotSent`, unless its case is `Recovery`. In Rust it is `AppError::Ahead`: a batch kept from an earlier call had to be sent again first, and that resend failed, so the Dispatch client kept and sent nothing of this call. Its `code` and `serviceCode()` are those of the failed resend, such as `transport_no_answer` or `dispatch_unavailable`, or `kept_batches_ahead` when that resend went through, a further batch is still kept, and this call was built on what was there before the resend: make it again at once then. The case governs where that code's row gives another: a `transport_no_answer` here comes as `NotSent`. Call `receive`, which sends the earlier batch again first, then make the call again if it is still needed. A payment call that failed this way can leave its attempt open in the journal: after `receive`, call `resumePayments` (`resume_payments` in Rust), which finds the attempt never reached the Dispatch and closes it, then pay again. Until then, a pay of the same request or Billing Period is refused with `payment_in_progress`. A payment without a request is not refused: it starts a new attempt. With a `keptBatch`, the same refusal is the `kept_batches_ahead` row: this call's own batch was kept, so don't make the call again.
 
 A failure that comes once the request may have left the device comes as `OutcomeUnknown`, also without a `keptBatch`: a timeout, an answer whose signature doesn't verify, an answer too large to take, one the service gave before reading the request, and one that doesn't read or verify. A failure met by the resend of a batch kept from an earlier call is different: with no `keptBatch`, it comes as `NotSent`, as the rules above say, since nothing of this call was sent. The failure doesn't say which request it was, and some requests the Dispatch client sends outside a kept batch are safe to repeat only while the first is outstanding: a message the service no longer holds is appended again, and a late connect request can reopen one that was declined. Only a failure that sent nothing comes as a case that calls again. Push relay registration is the exception: a relay timeout or an answer that doesn't read comes as `RetryLater` (`push_relay_unavailable`), because repeating it is safe, as `reregisterPush` resumes from the saved step under the same push key. A push call's own `OutcomeUnknown` from the service, such as `transport_no_answer`, is resumed the same way, by the same call again or, after a registration or rotation, by `reregisterPush`, since reconcile covers payments and doesn't apply to push. If repeated retries leave handles that fill the relay's quota, the relay answers `push_relay_quota_exceeded`, and `rotatePushKey` clears it. Otherwise a Dispatch client failure comes as `RetryLater` exactly when the same call may pass later with no one acting, by the SDK's table that `resumePayments` applies (`PaykitError::is_wait` in Rust); an error answer that needs another step first, such as a `receive`, a key bundle or a limit that frees, comes as `NotSent`, since it applied nothing.
 
@@ -2395,7 +2437,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `swap_quote_unanswered` | `swapQuote`, or `swapOffers`, when the provider's endpoint or its app records couldn't be reached, its Homeserver served an older app record than before, or it answered no quote | `RetryLater` | Nothing was agreed: ask another provider, or this one again later. |
 | `swap_quote_invalid` | `swapQuote` for an answer that fails a check | `Permanent` | Ask another provider. Nothing was agreed. |
 | `swap_provider_equivocated` | `swapQuote`, or `swapOffers`, for a provider that signed two versions of one `identity.json` | `Permanent` | Ask another provider: the wallet no longer acts on this one. |
-| `kept_batches_ahead` | `AppRefusal::KeptBatchesAhead` | `OutcomeUnknown` | The call's own batch, named by `keptBatch`, was kept unsent behind earlier kept batches, which the wallet sends in order over its next reads: follow `more` on `receive`, then reconcile. Don't make the call again. A restore doesn't carry kept batches, so after one, reconcile decides. A `KeptBatchesAhead` refusal with no `keptBatch` comes under the failed resend's code instead, as the rules above say. |
+| `kept_batches_ahead` | `AppRefusal::KeptBatchesAhead` | `OutcomeUnknown` | The call's own batch, named by `keptBatch`, was kept unsent behind earlier kept batches. The wallet sends them in order right after the call, or over its next reads: follow `more` on `receive`, then reconcile. Don't make the call again. A restore doesn't carry kept batches, so after one, reconcile decides. A `KeptBatchesAhead` refusal with no `keptBatch` comes as `NotSent`, mostly under the failed resend's code, as the rules above say. |
 | `client_usage` | `AppRefusal::Usage`, `ClientError::Usage` | `NotSent` | A value given breaks a Dispatch rule: fix the call. |
 | `carried_too_large` | `AppRefusal::CarriedTooLarge` | `NotSent` | Acknowledge the duty events acted on, then restore again. |
 | `duties_too_large` | `AppRefusal::DutiesTooLarge` | `NotSent` | The backup wouldn't fit beside the duty events it carries: acknowledge the duty events acted on, then back up again. |
@@ -2403,7 +2445,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `wont_deliver` | `AppRefusal::WontDeliver` | `Permanent` | The message can no longer be delivered safely. |
 | `expired_unsent` | `AppError::ExpiredUnsent` | `RetryLater` | The batch was retired before it was sent, and nothing of it applied: call again. |
 | `store_after_kept` | `AppError::Store` behind a kept batch | `OutcomeUnknown` | The commit failed after the call's batch was kept: it may have applied. Reconcile before trying again. |
-| `maybe_sent` | `PaykitError::MaybeSent` from `sendRequest` | `OutcomeUnknown` | The store failed around the write that records the request and still couldn't be read, so the request may be recorded and may still go out. Look for its Payment Reference as after a stop ("Selling with a request") before sending it again. |
+| `maybe_sent` | `PaykitError::MaybeSent` from `sendRequest` | `OutcomeUnknown` | The store failed around the write that records the request and still couldn't be read, so the request may be recorded and may still go out. Look for its Payment Reference as after a stop ("Selling with a request") before showing it as not sent. |
 | `protocol_store` | `AppError::Protocol` behind a kept batch | `OutcomeUnknown` | Paykit's store failed after the call's batch was kept: it may have applied. Reconcile before trying again. |
 | `transport` | `TransportError::Connect` | `RetryLater` | No connection could be made, so nothing was sent: call again later. |
 | `transport_no_answer` | `TransportError::Timeout` or another transport failure | `OutcomeUnknown` | The request may have reached the service and taken effect, and no answer came: reconcile before trying again. |

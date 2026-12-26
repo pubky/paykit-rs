@@ -3,8 +3,8 @@
 
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
-    AppScopes, PayOptions, PayOutcome, Paykit, PaykitConfig, RailDeclaration, Refusal, RequestRef,
-    RequestStatus, UnrequestedPayment,
+    AppScopes, MessageDelivery, PayOptions, PayOutcome, Paykit, PaykitConfig, RailDeclaration,
+    Refusal, RequestRef, RequestStatus, UnrequestedPayment,
 };
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::testing::Fault;
@@ -1010,7 +1010,7 @@ async fn test_blocked_mark_queued_request_sent_to_another_contact_refused_as_cor
 }
 
 /// A corrupted dropped-reply mark points at another message in the same wallet, as one of
-/// `hash`.
+/// `hash`, and so does its sender's row of requests: only the message itself shows it.
 async fn point_reply_mark_at(shop: &mut Paykit, msg_id: &str, hash: [u8; 32]) {
     let (key, value) = shop
         .app()
@@ -1019,18 +1019,29 @@ async fn point_reply_mark_at(shop: &mut Paykit, msg_id: &str, hash: [u8; 32]) {
         .unwrap()
         .remove(0);
     let mut mark: serde_json::Value = serde_json::from_slice(&value).unwrap();
-    mark["d"]["queued"] = serde_json::json!({
+    let request = serde_json::json!({
         "msg_id": msg_id,
         "hash": pubky_dispatch_core::enc::b64(&hash),
     });
+    let asks = serde_json::json!({"v": 10, "d": {
+        "asks": [{
+            "request": request,
+            "from_ms": mark["d"]["earliest_ms"],
+            "latest_ms": mark["d"]["latest_ms"],
+            "accepted": null,
+        }],
+        "retired": [],
+    }});
+    mark["d"]["queued"] = request;
+    let asks_key = [&b"ra/"[..], key.strip_prefix(b"pd/").unwrap()].concat();
+    let writes = [(key, mark), (asks_key, asks)].map(|(key, value)| {
+        pubky_dispatch_client::app::LocalWrite::Put {
+            key,
+            value: serde_json::to_vec(&value).unwrap(),
+        }
+    });
     shop.app_mut()
-        .protocol_commit(
-            "paykit",
-            &[pubky_dispatch_client::app::LocalWrite::Put {
-                key,
-                value: serde_json::to_vec(&mark).unwrap(),
-            }],
-        )
+        .protocol_commit("paykit", &writes)
         .await
         .unwrap();
 }
@@ -3048,10 +3059,11 @@ async fn test_blocked_chosen_list_keeps_its_update_and_can_withdraw_while_held()
     }
 }
 
-/// Bob's wallet holds `paykit_contacts`, and its sends to alice are then `held`: a new request to
-/// her, `recurring` or one-time, is refused, nothing recorded, queued or reaching her (Paykit
-/// spec 8.1, "Blocked counterparties"). Once alice is unblocked, or the lists read, the same
-/// request goes.
+/// Bob's wallet holds `paykit_contacts`, and its sends to alice are then `held`. While she is
+/// blocked, a new request to her, `recurring` or one-time, is refused, nothing recorded, queued
+/// or reaching her, and goes once she is unblocked. While the deny list isn't known, it is
+/// recorded and queued, and reaches her only once the list is read (Paykit spec 8.1, "Blocked
+/// counterparties").
 async fn request_held(held: Held, recurring: bool) {
     let draft = |w: &World| {
         if recurring {
@@ -3072,7 +3084,7 @@ async fn request_held(held: Held, recurring: bool) {
     match held {
         Held::Blocked => seller_wallet.block(&w.alice_id()).await.unwrap(),
         Held::Unknown => {
-            // The receive's due read fails, and so does the read the request tries first.
+            // The receive's due read fails, and so does the read the request tries.
             w.clock.advance_ms(paykit_sdk::LISTS_REFRESH_MS);
             fail_bobs_list_read(&w);
             seller_wallet.receive(None).await.unwrap();
@@ -3082,27 +3094,32 @@ async fn request_held(held: Held, recurring: bool) {
     let queued = counts.queued.load(std::sync::atomic::Ordering::SeqCst);
     let entries = w.alice.dispatch().entries_from(&w.bob_id());
 
-    let refused = seller_wallet
-        .send_request(w.alice_id(), draft(&w))
-        .await
-        .unwrap_err();
-    assert!(held.refused(&refused), "{held:?}: {refused:?}");
-    seller_wallet.flush().await.unwrap();
-    assert_eq!(
-        counts.queued.load(std::sync::atomic::Ordering::SeqCst),
-        queued,
-        "{held:?}"
-    );
-    assert!(
-        seller_wallet.payee_activity().await.unwrap().is_empty(),
-        "{held:?}"
-    );
+    let sent = seller_wallet.send_request(w.alice_id(), draft(&w)).await;
     assert_eq!(w.alice.dispatch().entries_from(&w.bob_id()), entries);
-
-    if let Held::Blocked = held {
-        seller_wallet.unblock(&w.alice_id()).await.unwrap();
-    }
-    let request = request_from(&mut seller_wallet, w.alice_id(), draft(&w)).await;
+    let request = match held {
+        Held::Blocked => {
+            seller_wallet.flush().await.unwrap();
+            assert_eq!(w.alice.dispatch().entries_from(&w.bob_id()), entries);
+            let refused = sent.unwrap_err();
+            assert!(held.refused(&refused), "{refused:?}");
+            assert_eq!(
+                counts.queued.load(std::sync::atomic::Ordering::SeqCst),
+                queued
+            );
+            assert!(seller_wallet.payee_activity().await.unwrap().is_empty());
+            seller_wallet.unblock(&w.alice_id()).await.unwrap();
+            request_from(&mut seller_wallet, w.alice_id(), draft(&w)).await
+        }
+        Held::Unknown => {
+            let sent = sent.unwrap();
+            let told = &sent.delivery;
+            assert!(matches!(told, MessageDelivery::Queued { .. }), "{told:?}");
+            assert_eq!(seller_wallet.payee_activity().await.unwrap().len(), 1);
+            seller_wallet.receive(None).await.unwrap();
+            seller_wallet.flush().await.unwrap();
+            sent.request.unwrap()
+        }
+    };
     assert_eq!(w.alice.dispatch().entries_from(&w.bob_id()), entries + 1);
     wallet.receive(None).await.unwrap();
     let view = wallet.request(&request).await.unwrap();
@@ -3116,7 +3133,7 @@ async fn test_blocked_request_to_a_blocked_payer_refused_with_nothing_sent() {
 }
 
 #[tokio::test]
-async fn test_blocked_request_while_the_deny_list_is_unknown_refused_with_nothing_sent() {
+async fn test_blocked_request_while_the_deny_list_is_unknown_waits_for_a_read() {
     request_held(Held::Unknown, false).await;
 }
 
@@ -3126,8 +3143,226 @@ async fn test_blocked_recurring_request_to_a_blocked_payer_refused_with_nothing_
 }
 
 #[tokio::test]
-async fn test_blocked_recurring_request_while_the_deny_list_is_unknown_refused_with_nothing_sent() {
+async fn test_blocked_recurring_request_while_the_deny_list_is_unknown_waits_for_a_read() {
     request_held(Held::Unknown, true).await;
+}
+
+/// A request made while the deny list isn't known, to alice, whom bob blocked on his other
+/// phone: it is recorded, and the read that shows the block leaves it held. It goes once she
+/// is unblocked, or is cancelled and never goes.
+#[tokio::test]
+async fn test_blocked_request_queued_before_the_list_showed_the_block_is_held() {
+    for cancelled in [false, true] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut seller_wallet = contacts_seller_wallet(&w, crate::common::store()).await;
+        let scopes = AppScopes::new().manage_contacts().build().unwrap();
+        let mut phone = w.join(&w.bob, "phone", scopes).await;
+        w.clock.advance_ms(paykit_sdk::LISTS_REFRESH_MS);
+        phone.block(&w.alice_id()).await.unwrap();
+        fail_bobs_list_read(&w);
+        let entries = w.alice.dispatch().entries_from(&w.bob_id());
+        let asked = draft("1", w.clock.now_ms());
+        let sent = seller_wallet.send_request(w.alice_id(), asked).await;
+        let sent = sent.unwrap();
+        for _ in 0..2 {
+            seller_wallet.receive(None).await.unwrap();
+            seller_wallet.flush().await.unwrap();
+        }
+        let told = seller_wallet.message_delivery(&sent.msg_id).await.unwrap();
+        assert!(
+            matches!(told, Some(MessageDelivery::Queued { .. })),
+            "{told:?}"
+        );
+        assert_eq!(w.alice.dispatch().entries_from(&w.bob_id()), entries);
+        // Another one is refused now.
+        let asked = draft("2", w.clock.now_ms());
+        let refused = seller_wallet.send_request(w.alice_id(), asked).await;
+        assert!(blocked_send(&refused.unwrap_err()));
+
+        if cancelled {
+            let record = seller_wallet.payee_activity().await.unwrap()[0].record;
+            let cancel = seller_wallet.cancel_sent_request(&record, None);
+            Box::pin(cancel).await.unwrap();
+        }
+        seller_wallet.unblock(&w.alice_id()).await.unwrap();
+        seller_wallet.receive(None).await.unwrap();
+        seller_wallet.flush().await.unwrap();
+        wallet.receive(None).await.unwrap();
+        let reached = wallet.requests().await.unwrap();
+        assert_eq!(reached.len(), usize::from(!cancelled), "{cancelled}");
+    }
+}
+
+/// An old copy of the deny list that shows no block is read again with the request, which so
+/// reaches alice in the same call.
+#[tokio::test]
+async fn test_blocked_request_over_an_old_copy_goes_with_its_read() {
+    let w = World::new();
+    let _wallet = w.wallet("wallet").await;
+    let mut seller_wallet = contacts_seller_wallet(&w, crate::common::store()).await;
+    w.clock.advance_ms(paykit_sdk::LISTS_REFRESH_MS);
+    let asked = draft("1", w.clock.now_ms());
+    let sent = seller_wallet.send_request(w.alice_id(), asked).await;
+    let told = sent.unwrap().delivery;
+    assert!(matches!(told, MessageDelivery::Accepted { .. }), "{told:?}");
+}
+
+/// An old copy of the deny list that shows alice blocked is read again before a request to her,
+/// and refuses it while that read fails: nothing is recorded.
+#[tokio::test]
+async fn test_blocked_request_over_an_old_copy_that_shows_the_block_is_refused() {
+    let w = World::new();
+    let mut seller_wallet = contacts_seller_wallet(&w, crate::common::store()).await;
+    seller_wallet.block(&w.alice_id()).await.unwrap();
+    seller_wallet.receive(None).await.unwrap();
+    w.clock.advance_ms(paykit_sdk::LISTS_REFRESH_MS);
+    fail_bobs_list_read(&w);
+    let asked = draft("1", w.clock.now_ms());
+    let refused = seller_wallet.send_request(w.alice_id(), asked).await;
+    assert!(Held::Unknown.refused(&refused.unwrap_err()));
+    let asked = draft("1", w.clock.now_ms());
+    let refused = seller_wallet.send_request(w.alice_id(), asked).await;
+    assert!(blocked_send(&refused.unwrap_err()));
+    assert!(seller_wallet.payee_activity().await.unwrap().is_empty());
+}
+
+/// Bob's wallet with alice blocked and then unblocked, the unblock's batch getting no answer:
+/// the client keeps it, and the copy of the deny list stays fresh.
+async fn unblocked_without_an_answer(w: &World) -> Paykit {
+    let mut seller_wallet = contacts_seller_wallet(w, crate::common::store()).await;
+    seller_wallet.block(&w.alice_id()).await.unwrap();
+    seller_wallet.receive(None).await.unwrap();
+    w.bob.dispatch().fail_next(Fault::Unanswered {
+        path: "/ops".into(),
+        after: 0,
+    });
+    seller_wallet.unblock(&w.alice_id()).await.unwrap();
+    seller_wallet
+}
+
+/// Bob's Dispatch refuses the next write it gets for good.
+fn refuse_next_write(w: &World) {
+    w.bob.dispatch().fail_next(Fault::Error {
+        path: "/ops".into(),
+        code: ErrorCode::Conflict,
+        current: serde_json::Value::Null,
+    });
+}
+
+/// The saved unblock was applied before a request to alice: the request reaches her in the same
+/// call, with one read of the lists.
+#[tokio::test]
+async fn test_blocked_request_after_a_saved_unblock_went_goes_at_once() {
+    let w = World::new();
+    let _wallet = w.wallet("wallet").await;
+    let mut seller_wallet = unblocked_without_an_answer(&w).await;
+    seller_wallet.block(&w.carol_id()).await.unwrap();
+    let from = w.router.log().len();
+    let asked = draft("1", w.clock.now_ms());
+    let sent = seller_wallet.send_request(w.alice_id(), asked).await;
+    let told = sent.unwrap().delivery;
+    assert!(matches!(told, MessageDelivery::Accepted { .. }), "{told:?}");
+    let log = w.router.log();
+    let reads = log[from..].iter().filter(|line| line.contains("/allow"));
+    assert_eq!(reads.count(), 1, "{:?}", &log[from..]);
+}
+
+/// The Dispatch refuses the saved unblock, so alice is still blocked: a request to her is
+/// refused, with nothing recorded or queued.
+#[tokio::test]
+async fn test_blocked_request_after_a_saved_unblock_was_dropped_is_refused() {
+    let w = World::new();
+    let mut seller_wallet = unblocked_without_an_answer(&w).await;
+    refuse_next_write(&w);
+    seller_wallet.block(&w.carol_id()).await.unwrap();
+    let asked = draft("1", w.clock.now_ms());
+    let refused = seller_wallet.send_request(w.alice_id(), asked).await;
+    assert!(blocked_send(&refused.unwrap_err()));
+    assert!(seller_wallet.payee_activity().await.unwrap().is_empty());
+}
+
+/// A call that reads the lists when they are due.
+#[derive(Clone, Copy, Debug)]
+enum DueRead {
+    Receive,
+    Flush,
+    Request,
+    Look,
+}
+
+/// Once a saved unblock settled, the counterparty shows as blocked until the lists are read,
+/// whichever call's read of them fails: the Dispatch may have refused the unblock. The next
+/// read decides. A request made meanwhile is recorded and queued, and goes only if that read
+/// shows them not blocked.
+#[tokio::test]
+async fn test_blocked_shows_until_a_read_after_a_saved_unblock_settled() {
+    for applied in [false, true] {
+        for call in [
+            DueRead::Receive,
+            DueRead::Flush,
+            DueRead::Request,
+            DueRead::Look,
+        ] {
+            let case = format!("{call:?}, applied: {applied}");
+            let w = World::new();
+            let _wallet = w.wallet("wallet").await;
+            let alice = w.alice_id();
+            let mut seller_wallet = unblocked_without_an_answer(&w).await;
+            let mut queued = None;
+            assert!(!seller_wallet.counterparty_blocked(&alice).await.unwrap());
+            if !applied {
+                refuse_next_write(&w);
+            }
+            seller_wallet.block(&w.carol_id()).await.unwrap();
+            fail_bobs_list_read(&w);
+            match call {
+                DueRead::Receive => drop(seller_wallet.receive(None).await.unwrap()),
+                DueRead::Flush => seller_wallet.flush().await.unwrap(),
+                DueRead::Request => {
+                    // Its read once the request is recorded fails too.
+                    fail_bobs_list_read(&w);
+                    let asked = draft("1", w.clock.now_ms());
+                    let sent = seller_wallet.send_request(alice, asked).await.unwrap();
+                    let waits = matches!(sent.delivery, MessageDelivery::Queued { .. });
+                    assert!(waits, "{case}: {:?}", sent.delivery);
+                    assert_eq!(seller_wallet.payee_activity().await.unwrap().len(), 1);
+                    queued = Some(sent.msg_id);
+                }
+                DueRead::Look => {
+                    let told = seller_wallet.counterparty_blocked_now(&alice).await;
+                    assert_eq!(told.unwrap(), None, "{case}");
+                }
+            }
+            assert!(
+                seller_wallet.counterparty_blocked(&alice).await.unwrap(),
+                "{case}"
+            );
+            let blocked = seller_wallet.blocked_counterparties().await.unwrap();
+            assert!(blocked.contains(&alice), "{case}");
+            let told = seller_wallet.counterparty_blocked_now(&alice).await;
+            assert_eq!(told.unwrap(), Some(!applied), "{case}");
+            let shown = seller_wallet.counterparty_blocked(&alice).await.unwrap();
+            assert_eq!(shown, !applied, "{case}");
+            if let Some(msg_id) = queued {
+                seller_wallet.flush().await.unwrap();
+                let told = seller_wallet.message_delivery(&msg_id).await.unwrap();
+                let went = matches!(told, Some(MessageDelivery::Accepted { .. }));
+                assert_eq!(went, applied, "{case}: {told:?}");
+            }
+        }
+    }
+}
+
+/// The receive that sends the saved unblock reads the lists too, so the counterparty doesn't
+/// show as blocked after it.
+#[tokio::test]
+async fn test_blocked_does_not_show_after_the_receive_that_sent_a_saved_unblock() {
+    let w = World::new();
+    let mut seller_wallet = unblocked_without_an_answer(&w).await;
+    seller_wallet.receive(None).await.unwrap();
+    let shown = seller_wallet.counterparty_blocked(&w.alice_id()).await;
+    assert!(!shown.unwrap());
 }
 
 /// Bob's wallet holds `paykit_contacts` and a subscription alice accepted, and its sends to alice
@@ -7035,34 +7270,27 @@ async fn test_blocked_held_rejection_after_the_backup_survives_an_older_in_place
 }
 
 #[tokio::test]
-async fn test_blocked_settled_unblock_waits_for_a_read_rather_than_asks_the_user() {
+async fn test_blocked_settled_unblock_is_read_again_rather_than_asks_the_user() {
     // The wallet's unblock of bob is kept unanswered, then sent again and applied by the
     // next write, a block of carol, while the copy of the deny list is still fresh. The
-    // unblock counts no more, so the copy holds bob, failing closed, until a read of the
-    // lists judges him again: a send to bob waits for that read; it isn't a block the user
-    // has to lift (Paykit spec 8.1).
+    // unblock counts no more, so a send to bob reads the lists again first. While that read
+    // fails, the send waits: it isn't a block the user has to lift (Paykit spec 8.1).
     let w = World::new();
     let (mut wallet, _, _) = received(&w, PaykitConfig::default()).await;
     wallet.block(&w.bob_id()).await.unwrap();
     keep_unblock_ops(&w, 1);
     wallet.unblock(&w.bob_id()).await.unwrap();
     wallet.block(&w.carol_id()).await.unwrap();
+    w.alice.dispatch().fail_next(Fault::Error {
+        path: "/allow".into(),
+        code: ErrorCode::Unavailable,
+        current: serde_json::Value::Null,
+    });
+    let asked = || paykit_sdk::ResendSelection::default().with_accepted_from_ms(0);
     let refused = wallet
-        .request_resend(
-            w.bob_id(),
-            paykit_sdk::ResendSelection::default().with_accepted_from_ms(0),
-        )
+        .request_resend(w.bob_id(), asked())
         .await
         .unwrap_err();
-    assert!(
-        !matches!(
-            refused.refusal(),
-            Some(paykit_sdk::Refusal::HeldForUser(
-                paykit_sdk::HeldForUserReason::CounterpartyBlocked(_)
-            ))
-        ),
-        "{refused}"
-    );
     assert!(
         matches!(
             refused.refusal(),
@@ -7072,6 +7300,7 @@ async fn test_blocked_settled_unblock_waits_for_a_read_rather_than_asks_the_user
         ),
         "{refused}"
     );
+    wallet.request_resend(w.bob_id(), asked()).await.unwrap();
 }
 
 /// An original and a reconstructed copy of a `kind` message from `app` to `to`, each with the

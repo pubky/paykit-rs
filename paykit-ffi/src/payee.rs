@@ -803,17 +803,19 @@ impl std::fmt::Debug for SignedReceipt {
 impl NativeWallet {
     /// Sign a one-time or recurring request under the wallet's selling label, record and queue
     /// it together, and return: the delivery to the admitting payer goes on without the call.
-    /// Held sends create nothing. A kept batch retries automatically (Paykit spec 8.1, 8.2,
-    /// Paykit wire 4.5).
+    /// A request to a blocked payer creates nothing. While the wallet's copy of the deny list
+    /// is old or not known, the request is recorded and its message waits for a read of the
+    /// list. A kept batch retries automatically (Paykit spec 8.1, 8.2, Paykit wire 4.5).
     ///
     /// A call that fails left no request, and none goes out later, whatever its error,
     /// `Storage` included. The one exception is the code `maybe_sent` (`OutcomeUnknown`), for a
     /// store that failed and couldn't be read then either: the request may be recorded and may
     /// still go out. After it, and after a stop during the call, `receive` to the end of the
     /// feed with no `KeptBatchesWaiting` reported, then look for the order's own Payment
-    /// Reference in `payee_activity`: send again only if no record has it and its `left_out` is
-    /// zero. A replacement for a cancelled request needs a fresh reference, saved before this
-    /// call; keep the first request's hash for a late proof.
+    /// Reference in `payee_activity`. Only if no record has it and its `left_out` is zero, show
+    /// the request as not sent. The host never sends it again by itself: that is the choice of
+    /// the user or the shop operator. A replacement, also for a cancelled request, needs a fresh
+    /// reference, saved before this call; keep the first request's hash for a late proof.
     pub async fn send_request(
         &self,
         to: Vec<u8>,
@@ -948,8 +950,8 @@ impl NativeWallet {
     }
 
     /// Ask the counterparty to re-send selected messages and return the request's message ID.
-    /// A reply is best effort. Holds on sends, owed floor raises and unresolved overlapping
-    /// requests can prevent queuing (Paykit spec 8.1, 9, Paykit wire 4.12).
+    /// A reply is best effort. Holds on sends and owed floor raises can prevent queuing
+    /// (Paykit spec 8.1, 9, Paykit wire 4.12).
     pub async fn request_resend(
         &self,
         counterparty: Vec<u8>,

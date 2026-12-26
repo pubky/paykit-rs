@@ -303,7 +303,7 @@ impl Paykit {
     }
 
     /// Withdraw the ask `msg_id`, unless it was accepted. The client's report of it is taken at
-    /// once and not shown to the host ([`Paykit::ends_untold`]).
+    /// once and not shown to the host ([`Paykit::ended_untold`]).
     pub(crate) async fn withdraw_contact_ask(&mut self, msg_id: &str) -> Result<()> {
         if self.app.withdraw_message(BACKUP_NAME, msg_id).await? {
             self.take_delivery_duty(msg_id).await?;
