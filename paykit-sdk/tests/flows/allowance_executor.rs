@@ -4326,7 +4326,7 @@ async fn test_allowance_executor_makes_no_attempt_once_a_failed_one_is_paid() {
 
 /// The executor's payment of a 7-unit request, which its method reports failed, the failure
 /// written; returns the request and the attempt.
-async fn executor_payment_failed(
+pub(crate) async fn executor_payment_failed(
     world: &World,
     payer: &mut paykit_sdk::Paykit,
     shop: &mut paykit_sdk::Paykit,

@@ -26,6 +26,7 @@ use super::{
 };
 use crate::common::{request_from, store, FinishRestore, World};
 use crate::credit_once::selling;
+use crate::history::idle;
 use crate::not_here::moved_some;
 use crate::period_payments::{
     by_policy, by_user, details, february, january, march, monthly, subscribed_to,
@@ -692,12 +693,12 @@ async fn test_billing_periods_paid_over_a_loss_and_a_moved_record_confirm_the_su
 }
 
 #[tokio::test]
-async fn test_billing_periods_from_before_a_loss_take_no_details_once_old() {
-    // January ended 30 days ago and its payee's record isn't here. Where the loss is from
-    // after its end, the record may have been moved and the history record that says so be
-    // lost (Paykit spec 6.1, "Histories").
+async fn test_billing_periods_after_a_loss_take_details_of_an_old_one_once_the_folder_was_read() {
+    // January ended 30 days ago and its payee's record isn't here. It may have been moved, and
+    // the history record that says so be lost with the service, whatever the loss's date, until
+    // the shop has found no history file in the folder (Paykit spec 6.1, "Histories").
     let end = january().ends_at;
-    for (lost_at, refused) in [(end + 60_000, true), (START_MS + DAY_MS, false)] {
+    for lost_at in [end + 60_000, START_MS + DAY_MS] {
         let w = World::new();
         let mut shop = w.join(&w.alice, "shop", selling()).await;
         let pay = AppScopes::new().pay().build().unwrap();
@@ -715,16 +716,15 @@ async fn test_billing_periods_from_before_a_loss_take_no_details_once_old() {
         w.clock.set_ms(end + MOVED_AFTER_MS);
         shop.receive(None).await.unwrap();
         let until = end + MOVED_AFTER_MS + DAY_MS;
-        let sent = shop
-            .send_period_details(&sale, details(january(), "lnbc1january", until))
-            .await;
-        if refused {
-            let error = sent.unwrap_err();
-            let held = matches!(error.refusal(), Some(Refusal::HeldForUser(_)));
-            assert!(held, "{error:?}");
-        } else {
-            sent.unwrap();
-        }
+        let sent = details(january(), "lnbc1january", until);
+        let error = shop
+            .send_period_details(&sale, sent.clone())
+            .await
+            .unwrap_err();
+        let held = matches!(error.refusal(), Some(Refusal::HeldForUser(_)));
+        assert!(held, "{lost_at}: {error:?}");
+        idle(&w, &mut shop).await;
+        shop.send_period_details(&sale, sent).await.unwrap();
     }
 }
 

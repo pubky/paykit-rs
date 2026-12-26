@@ -297,6 +297,8 @@ impl Paykit {
         }
         let paid = match obligation.period {
             None => record.shows_paid(),
+            // By the note in the request's record too (Paykit spec 6.1, "Paid periods").
+            Some(period) if record.paid_periods.notes(period.start_secs()) => true,
             Some(_) => self
                 .held_activity(&ActivityTarget::payer(obligation.natural_key.clone()))
                 .await?

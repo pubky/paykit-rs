@@ -156,6 +156,7 @@ impl Wallets {
             shop_app,
             payer.rail(),
             crate::own_dispatch::OwnDispatch::over(world.transport()),
+            payer.home.clone(),
             crate::relay::Relays::Loopback,
             None,
         )?;
