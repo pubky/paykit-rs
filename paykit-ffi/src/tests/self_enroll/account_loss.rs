@@ -1431,6 +1431,100 @@ fn test_start_account_again_ends_an_alarm_where_nothing_is_lost() {
     run(Backend::Service, ends_an_alarm_where_nothing_is_lost);
 }
 
+/// The Dispatch serves the account, the signer stopped at an alarm, and the app closed while the
+/// user set the account up again. The next tap knows no loss. It finishes that start, wherever it
+/// was cut off, makes no other and names the app that one cut off, and a call after it changes
+/// nothing. Where the Dispatch refused the start for good, it answers that it stopped, and the
+/// survey leads to the next one.
+async fn begun_again_without_its_loss(world: &World) -> TestResult {
+    let names = [
+        "enroll",
+        "enrolled",
+        "deliver",
+        "delivered",
+        "files",
+        "refused",
+        "deliver, none saved",
+        "delivered, none saved",
+        "refused, none saved",
+    ];
+    for (case, id) in names.into_iter().zip(identities(world, names).await?) {
+        let (mut own, wallet, signer) = joined(world, &id).await?;
+        let app = wallet.app_id().await?;
+        wallet.shutdown().await?;
+        let stays = own.approve_unjoined(2).await?;
+        // The Homeserver lists another certificate for the wallet, so no copy settles which one
+        // is the newest, and a new start disconnects it.
+        let mut body = at_dispatch(world, &id).await?.body().clone();
+        let listed = body.apps.iter_mut().find(|listed| app == listed.app_id);
+        listed.ok_or("the wallet isn't listed")?.cert = [7; 32];
+        let another = serde_json::to_vec(IdentityDoc::sign(id.key(), body)?.signed())?;
+        publish(world, &id, IDENTITY_PATH, &another).await?;
+        let saved = (!case.ends_with("none saved")).then(|| signer.clone());
+        let saved = saved.as_deref();
+
+        let stopped = own.start(saved, ORIGIN, None).await;
+        assert_eq!(code(&stopped).as_deref(), Some("stopped"), "{case}");
+        let shown = own.survey(saved).await?;
+        assert_eq!(shown.loss.generation, FIRST, "{case}");
+        assert_eq!(shown.cut_off, std::slice::from_ref(&app), "{case}");
+        let direct = own.host.clone();
+        let refused = case.starts_with("refused");
+        match case.split(',').next() {
+            Some("enroll") => world.unreachable("POST", "/enroll"),
+            Some("enrolled") => world.lose_answer("POST", "/enroll"),
+            Some("deliver") => world.unreachable("PUT", "/identity"),
+            Some("delivered") => world.lose_answer("PUT", "/identity"),
+            // The signer's backup and `identity.json`, both written after the delivery.
+            Some("files") => world.files().fail_writes(2, false),
+            _ => own.through(refuses_each_version),
+        }
+        let closed = own.start(saved, ORIGIN, Some(shown.loss)).await;
+        assert!(
+            closed.is_err() && world.faults_left() == 0,
+            "{case}: {closed:?}"
+        );
+        own.host = direct;
+        world.files().fail_writes(0, false);
+
+        let sent = world.enrollments_sent();
+        let mut first = own.start(saved, ORIGIN, None).await;
+        assert_eq!(world.enrollments_sent(), sent, "{case}: {first:?}");
+        if refused {
+            assert_eq!(code(&first).as_deref(), Some("stopped"), "{case}");
+            assert_eq!(at_dispatch(world, &id).await?.generation(), FIRST, "{case}");
+            let shown = own.survey(saved).await?;
+            assert_eq!(shown.loss.generation, FIRST, "{case}");
+            assert_eq!(shown.cut_off, std::slice::from_ref(&app), "{case}");
+            first = own.start(saved, ORIGIN, Some(shown.loss)).await;
+            assert_eq!(world.enrollments_sent(), sent + 1, "{case}: {first:?}");
+        }
+        let first = first.map_err(|error| format!("{case}: {error:?}"))?;
+        assert_eq!(first.cut_off, std::slice::from_ref(&app), "{case}");
+        assert_eq!(first.signer_id, signer, "{case}");
+        // The generation the Dispatch refused is left behind.
+        started(world, &id, if refused { 3 } else { 2 }, &signer).await?;
+        let held = at_dispatch(world, &id).await?;
+        assert!(held.listed_cert(&stays).is_some(), "{case}");
+        assert!(held.listed_cert(&fixed(app, "app id")?).is_none(), "{case}");
+
+        let (files, sent) = (published(world, &id).await?, world.enrollments_sent());
+        let again = own.start(saved, ORIGIN, None).await;
+        let again = again.map_err(|error| format!("{case}: {error:?}"))?;
+        assert_eq!(again.signer_id, signer, "{case}");
+        assert_eq!(at_dispatch(world, &id).await?.hash(), held.hash(), "{case}");
+        assert!(published(world, &id).await? == files, "{case}");
+        assert_eq!(world.enrollments_sent(), sent, "{case}");
+    }
+    Ok(())
+}
+
+#[test]
+fn test_start_account_again_finishes_a_new_start_without_its_loss() {
+    run(Backend::Scripted, begun_again_without_its_loss);
+    run(Backend::Service, begun_again_without_its_loss);
+}
+
 /// The signer holds an alarm on records that are no longer the newest: another phone took over and
 /// is gone, or this is a copy that was put back of the device that signed on. The account set up
 /// again here ends the alarm. With the ID the wallet saved, a phone that signs now keeps the
