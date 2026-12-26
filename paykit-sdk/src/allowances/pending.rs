@@ -117,6 +117,8 @@ pub(super) struct PendingViews {
     pub(super) views: Vec<AllowanceView>,
     /// How many pending records can't be read or verified as current.
     pub(super) left_out: usize,
+    /// How many of them can't be used until the record is written again ([`never_opens`]).
+    pub(super) never_open: usize,
     /// Whether a pending record waits for its scope key ([`crate::hold::awaits_key`]): the
     /// views are partial until it comes.
     pub(super) awaits_key: bool,
@@ -133,6 +135,7 @@ impl PendingViews {
             self.awaits_key = true;
         } else {
             self.left_out += 1;
+            self.never_open += usize::from(never_opens(held));
         }
     }
 }
@@ -172,6 +175,10 @@ pub(super) fn is_create(op: &OpKind) -> bool {
 pub(super) const LIMIT: usize = 8;
 
 impl Paykit {
+    /// How many proposals pending with `peer` in one direction the identity holds at most, for
+    /// the admission of a new one: a current record this app can't read counts as one with
+    /// every counterparty in each direction (Paykit spec 8.3.1). A refusal while the records
+    /// aren't listed, or while those unread alone bring the count to [`LIMIT`].
     pub(crate) async fn pending_count(
         &mut self,
         report: Option<&pubky_dispatch_client::app::ReceiveReport>,
@@ -189,9 +196,7 @@ impl Paykit {
         };
         // A member that is only divergent counts as its current write says, which the app
         // takes as any other (Paykit spec 6): a conflicting upload is of the same key, so of
-        // the same counterparty and Allowance ID, and changes no count. The view stays
-        // divergent until someone writes the record again, so waiting would hold every
-        // proposal with every counterparty over this one.
+        // the same counterparty and Allowance ID, and changes no count.
         let mut live = current.live;
         let mut unsettled = Vec::new();
         for key in &current.uncertain_keys {
@@ -206,32 +211,16 @@ impl Paykit {
                 held => unsettled.push(held),
             }
         }
-        // Members not verified yet, which a decision on every value waits for. Where the
-        // current value of each of them needs nothing but a scope key the app doesn't hold
-        // yet, the key is what is awaited (Dispatch spec 3.5); any other is read again.
-        if !unsettled.is_empty() {
-            let await_keys = unsettled
-                .iter()
-                .all(|held| held.as_ref().is_some_and(solely_awaits_key));
-            return Ok(Err(Refusal::NotNow(if await_keys {
-                crate::NotNowReason::ValueAwaitsKey
-            } else {
-                crate::NotNowReason::ReadAgain("the current pending proposals have not been read")
-            })));
-        }
-        let mut count = 0;
+        // How many proposals are the counterparty's, and how many can't be read: any of those
+        // may be another one of its (Paykit spec 8.3.1, "Admission of a new pending proposal").
+        let (mut count, mut unread) = (0, unsettled.len());
         for held in live {
             let proposal = match self.pending_where(&held, super::replies::qualified_confirmed) {
                 Ok((proposal, _)) => proposal,
                 Err(error @ PaykitError::Client(_)) => return Err(error),
-                // A proposal that doesn't read keeps the count unknown until it is answered,
-                // withdrawn or discarded: shown, not waited on.
                 Err(_) => {
-                    return Ok(Err(Refusal::HeldForUser(
-                        crate::HeldForUserReason::RecordUnreadable(
-                            "a pending proposal to this counterparty doesn't read",
-                        ),
-                    )))
+                    unread += 1;
+                    continue;
                 }
             };
             if proposal.counterparty() == peer
@@ -240,7 +229,31 @@ impl Paykit {
                 count += 1;
             }
         }
-        Ok(Ok(count))
+        if count >= LIMIT || count + unread < LIMIT {
+            return Ok(Ok(count + unread));
+        }
+        // Only those not read fill it. Where enough of them can't be used until they are written
+        // again, that is the user's to see. Otherwise the others are waited for: where each
+        // needs nothing but a scope key the app doesn't hold yet, for the key (Dispatch spec
+        // 3.5), and else for another read.
+        let later: Vec<_> = unsettled
+            .iter()
+            .filter(|held| !held.as_ref().is_some_and(never_opens))
+            .collect();
+        Ok(Err(if count + unread - later.len() >= LIMIT {
+            Refusal::HeldForUser(crate::HeldForUserReason::RecordUnreadable(
+                "too many pending proposals don't read",
+            ))
+        } else if later
+            .iter()
+            .all(|held| held.as_ref().is_some_and(solely_awaits_key))
+        {
+            Refusal::NotNow(crate::NotNowReason::ValueAwaitsKey)
+        } else {
+            Refusal::NotNow(crate::NotNowReason::ReadAgain(
+                "the current pending proposals have not been read",
+            ))
+        }))
     }
 
     pub(super) async fn absent_record(&mut self, target: &RecordTarget) -> Result<()> {
@@ -1662,6 +1675,16 @@ impl Paykit {
             .await?;
         Ok(())
     }
+}
+
+/// Whether the record can't be used until it is written again: the app read its current write
+/// and refused it, as one whose value doesn't open with its key or isn't of this record. An
+/// older value held under it shows nothing of that write. A write the app didn't take on the
+/// service's word only is read again, but its own one that it refused is marked so too.
+pub(super) fn never_opens(held: &SharedRecord) -> bool {
+    use pubky_dispatch_client::app::Unopened;
+    let sealed_wrong = held.content == RecordContent::Unreadable(Unopened::DoesNotOpen);
+    held.flagged || (sealed_wrong && !held.not_taken)
 }
 
 /// Whether the record's current value needs nothing but its scope key to be read: the app

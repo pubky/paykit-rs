@@ -118,7 +118,7 @@ mod waiting;
 
 pub use activity::Role;
 pub use allowances::{
-    AllowanceRole, AllowanceStatus, AllowanceTotals, AllowanceView, SentAllowance,
+    AllowanceList, AllowanceRole, AllowanceStatus, AllowanceTotals, AllowanceView, SentAllowance,
 };
 pub use approval::{AppScopes, RequestedScopes};
 pub use conversion::{PricedPayment, RateSource};

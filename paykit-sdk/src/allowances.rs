@@ -65,7 +65,7 @@ use crate::hold::{Listing, RecordSide};
 use crate::paykit::Paykit;
 use crate::receive::{self, Fail};
 use crate::records::{conflict, KeptMessage};
-use crate::requests::{ActivityList, MessageDelivery};
+use crate::requests::MessageDelivery;
 use crate::state::{self, key, Tx};
 use crate::stored::{BoundNote, Placed};
 
@@ -126,6 +126,51 @@ pub enum AllowanceStatus {
     /// check may never settle; an accepted Allowance can still be ended (Paykit spec 8.3,
     /// "Conflicted"; 8.3.1, "Two replies").
     AwaitingConflictCheck,
+}
+
+/// The Allowances this app holds, and how many records it leaves out, from one read
+/// ([`Paykit::allowances`]). It reads as the slice of its entries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AllowanceList {
+    /// Every Allowance and pending proposal the app can show.
+    pub entries: Vec<AllowanceView>,
+    /// How many Allowance records and pending proposals the app holds and can't open, bind or
+    /// verify as current (Paykit wire 5.4). Only while this is zero does an Allowance's absence
+    /// from the entries show that the app holds no record of it.
+    pub left_out: usize,
+    /// How many of [`AllowanceList::left_out`] can't be used until the record is written
+    /// again: the app read its current write, and refused it or found no Allowance of its key
+    /// in it, as a faulty own app could write it. Each of the others may still show with a
+    /// later read, or once the user confirms its divergent record. This app pays nothing under
+    /// any of them.
+    pub never_open: usize,
+}
+
+impl std::ops::Deref for AllowanceList {
+    type Target = [AllowanceView];
+
+    fn deref(&self) -> &[AllowanceView] {
+        &self.entries
+    }
+}
+
+impl IntoIterator for AllowanceList {
+    type Item = AllowanceView;
+    type IntoIter = std::vec::IntoIter<AllowanceView>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a AllowanceList {
+    type Item = &'a AllowanceView;
+    type IntoIter = std::slice::Iter<'a, AllowanceView>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.iter()
+    }
 }
 
 /// An Allowance this identity holds a record of, as this app's copy shows it.
@@ -3104,7 +3149,7 @@ impl Paykit {
     /// Every Allowance this identity holds a record of, from the `allowances` records this
     /// app holds (Paykit spec 6, 8.3). A record that doesn't bind is left out, as a reader
     /// doesn't act on it (Paykit wire 5.4), and so is a pending proposal that can't be read or
-    /// verified as current; [`ActivityList::left_out`] counts both. A record held as deleted
+    /// verified as current; [`AllowanceList::left_out`] counts both. A record held as deleted
     /// over which this app keeps a conflicting proposal shows as conflicted, from that
     /// proposal, with no record behind the view, so the host can show it (Paykit spec 8.3,
     /// "Ending").
@@ -3115,7 +3160,7 @@ impl Paykit {
     /// or another certificate, or while one of them waits for its scope key; as
     /// [`Paykit::requests`] in a paused app; a store failure, also one reading a single
     /// record.
-    pub async fn allowances(&self) -> Result<ActivityList<AllowanceView>> {
+    pub async fn allowances(&self) -> Result<AllowanceList> {
         let mut views = Box::pin(self.allowances_inner()).await?;
         let mut writes = None;
         for view in &mut views.entries {
@@ -3125,7 +3170,7 @@ impl Paykit {
         Ok(views)
     }
 
-    async fn allowances_inner(&self) -> Result<ActivityList<AllowanceView>> {
+    async fn allowances_inner(&self) -> Result<AllowanceList> {
         Box::pin(self.refuse_while_unlisted()).await?;
         let stops = AllowanceStops {
             ends: Box::pin(self.local_by_record(key::ALLOWANCE_ENDS)).await?,
@@ -3134,7 +3179,7 @@ impl Paykit {
         };
         let stops = Some(&stops);
         let mut out = Vec::new();
-        let mut left_out = 0;
+        let (mut left_out, mut never_open) = (0, 0);
         for held in Box::pin(self.app.records_of(Collection::Allowances.name())).await? {
             // A record waiting for its scope key would be left out: the list would be
             // partial, so it is refused for now instead.
@@ -3151,6 +3196,9 @@ impl Paykit {
                 && held.policy == Collection::Allowances.fixed_policy()
             {
                 left_out += 1;
+                // A value that opens is one that doesn't bind.
+                let never = pending::never_opens(&held) || held.content.value().is_some();
+                never_open += usize::from(never);
             }
         }
         let pending = Box::pin(self.pending_views(None, stops)).await?;
@@ -3158,9 +3206,10 @@ impl Paykit {
             return Err(self.wait_unless_paused(crate::hold::value_awaits_key()));
         }
         out.extend(pending.views);
-        Ok(ActivityList {
+        Ok(AllowanceList {
             entries: out,
             left_out: left_out + pending.left_out,
+            never_open: never_open + pending.never_open,
         })
     }
 
