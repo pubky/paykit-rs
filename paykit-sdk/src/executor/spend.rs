@@ -835,8 +835,8 @@ impl Paykit {
         let Some(read) = self.read_claim(obligation).await? else {
             return Ok(false);
         };
-        let evidence = self.app.shared_evidence().await?;
-        let Some(named) = evidence.ops.iter().find_map(|op| {
+        let of_claim = self.app.kept_claim_ops(obligation).await?;
+        let Some(named) = of_claim.iter().find_map(|op| {
             super::evidence::named_by_opening(&self.app, op, obligation, attempt, &read)
         }) else {
             return Ok(false);
@@ -881,8 +881,8 @@ impl Paykit {
         ) else {
             return Ok(None);
         };
-        let evidence = self.app.shared_evidence().await?;
-        if !evidence.ops.iter().any(|op| {
+        let of_claim = self.app.kept_claim_ops(obligation).await?;
+        if !of_claim.iter().any(|op| {
             checked
                 .signers
                 .original(entry.attempt_id, op)

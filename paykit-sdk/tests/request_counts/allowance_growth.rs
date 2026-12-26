@@ -7,12 +7,14 @@
 //! reconciliation) (Paykit spec 8.3, Outcomes in the ledger; Paykit spec 14). Counted on the
 //! scripted backend only, with and without the payee's receipts.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use paykit_lib::allowances::AllowanceTerms;
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{AppScopes, PayOutcome, PaykitConfig, RequestRef};
 use pubky_dispatch_client::app::UserConfirmed;
 
-use crate::calls::{Call, CallKind, Callee};
+use crate::calls::{Call, CallKind, Callee, StoreMethod};
 use crate::lab::{on_scripted_backend, Checkout, Lab, Parties};
 use crate::report::{rounds, Action};
 use crate::scenarios::{invoice, read_all};
@@ -236,4 +238,79 @@ async fn repeat(lab: &Lab, receipts: bool) -> TestResult {
         );
     }
     Ok(())
+}
+
+/// What a payment under an Allowance and [`paykit_sdk::Paykit::allowances`] read of the store
+/// doesn't grow with the payments made under it before, but for the wallet's own list of them.
+#[tokio::test]
+async fn test_request_counts_allowance_store_work_does_not_grow_with_payments() -> TestResult {
+    on_scripted_backend(store_work_with_payments).await
+}
+
+/// The entries read by key or scanned in each key family.
+type Entries = BTreeMap<String, u64>;
+
+fn entries(calls: &[Call]) -> Entries {
+    let mut read = Entries::new();
+    for call in calls {
+        if let CallKind::Store(store) = &call.kind {
+            if matches!(store.method, StoreMethod::Get | StoreMethod::Scan) {
+                *read.entry(store.family.clone()).or_default() += store.entries;
+            }
+        }
+    }
+    read
+}
+
+async fn store_work_with_payments(lab: &Lab) -> TestResult {
+    let (mut checkout, key) = Box::pin(granted(lab)).await?;
+    let mut made = 0;
+    let mut paying = Vec::new();
+    let mut listing = Vec::new();
+    for past in [2, 16] {
+        while made < past {
+            let request = Box::pin(requested(lab, &mut checkout, &format!("past-{made}"))).await?;
+            let paid = Box::pin(checkout.wallet.pay_under_allowance(&request, &key)).await;
+            assert!(matches!(paid.outcome?, PayOutcome::Paid { .. }));
+            Box::pin(read_all(&mut checkout.shop)).await?;
+            Box::pin(read_all(&mut checkout.wallet)).await?;
+            made += 1;
+        }
+        let request = Box::pin(requested(lab, &mut checkout, &format!("past-{made}"))).await?;
+        let wallet = &mut checkout.wallet;
+        let (outcome, _, calls) = Box::pin(lab.measure_unfiled(&PAY, async {
+            Ok(Box::pin(wallet.pay_under_allowance(&request, &key))
+                .await
+                .outcome?)
+        }))
+        .await?;
+        assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
+        made += 1;
+        paying.push(entries(&calls));
+        // The first list after a payment can have work left of it.
+        Box::pin(wallet.allowances()).await?;
+        let (_, _, calls) =
+            Box::pin(lab.measure_unfiled(&PAY, async { Ok(Box::pin(wallet.allowances()).await?) }))
+                .await?;
+        listing.push(entries(&calls));
+    }
+    // A payment looks at each payment this wallet made, to find those the ledger doesn't hold
+    // yet (Paykit spec 8.3, Resuming the same executor).
+    assert_eq!(
+        grown(&paying[0], &paying[1]),
+        ["p/paykit/j/", "p/paykit/jf/"],
+        "{paying:?}"
+    );
+    assert_eq!(grown(&listing[0], &listing[1]), [""; 0], "{listing:?}");
+    Ok(())
+}
+
+/// The key families read differently in `few` and in `many`.
+fn grown<'a>(few: &'a Entries, many: &'a Entries) -> Vec<&'a str> {
+    let families: BTreeSet<_> = few.keys().chain(many.keys()).collect();
+    families
+        .into_iter()
+        .filter(|family| few.get(*family) != many.get(*family))
+        .map(String::as_str)
+        .collect()
 }

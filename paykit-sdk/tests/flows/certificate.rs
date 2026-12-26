@@ -86,6 +86,23 @@ pub(crate) fn renew(
     renew_for(w, &w.alice, "wallet", app_id, scopes, after_ms)
 }
 
+/// A certificate for `signer`'s app `name`, issued now and given to nobody.
+pub(crate) fn issue_for(
+    w: &World,
+    signer: &pubky_dispatch_client::testing::TestSigner,
+    name: &str,
+    scopes: &RequestedScopes,
+) -> AppCert {
+    let names: Vec<&str> = scopes.scopes.iter().map(String::as_str).collect();
+    issue_cert(
+        signer.identity().key(),
+        &signer.identity().app_keys(name),
+        &AppSpec::new(&names).with_permissions(&scopes.permissions),
+        w.clock.now_ms(),
+    )
+    .unwrap()
+}
+
 /// [`renew`] for `signer`'s app `name`.
 pub(crate) fn renew_for(
     w: &World,
@@ -96,15 +113,7 @@ pub(crate) fn renew_for(
     after_ms: u64,
 ) -> AppCert {
     w.clock.advance_ms(after_ms);
-    let keys = signer.identity().app_keys(name);
-    let names: Vec<&str> = scopes.scopes.iter().map(String::as_str).collect();
-    let renewed = issue_cert(
-        signer.identity().key(),
-        &keys,
-        &AppSpec::new(&names).with_permissions(&scopes.permissions),
-        w.clock.now_ms(),
-    )
-    .unwrap();
+    let renewed = issue_for(w, signer, name, scopes);
     signer
         .dispatch()
         .signer_op(OpKind::CertPut {
