@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use paykit_lib::records::PaidPeriods;
 use pubky_dispatch_client::app::OpBatch;
 
-use super::{Finishing, Past};
+use super::{takes_note, Finishing, Past};
 use crate::error::Result;
 use crate::paykit::Paykit;
 use crate::records::builds_on_write_at;
@@ -74,9 +74,9 @@ impl Paykit {
 
     /// Note `periods`, finished ones of one request, the earliest first, in the request's record,
     /// by a write of it at the version they were judged with, in a batch of its own. Returns the
-    /// note written: none where that isn't the version the app holds any more, while the record
-    /// waits for the user or for a message kept over it, and where the Dispatch didn't take the
-    /// write.
+    /// note written: none where that isn't the version the app holds any more or takes no note
+    /// ([`takes_note`]), while the record waits for the user or for a message kept over it, and
+    /// where the Dispatch didn't take the write.
     async fn note_paid(&mut self, periods: &[Past]) -> Result<PaidPeriods> {
         let none = PaidPeriods::default();
         let Some(request) = periods.first().and_then(|period| period.request.as_ref()) else {
@@ -97,7 +97,7 @@ impl Paykit {
         }
         let held = self.app.shared_record(&request.held.key).await?;
         let version = request.held.version;
-        let held = held.filter(|held| builds_on_write_at(held, version) && !held.deleted);
+        let held = held.filter(|held| builds_on_write_at(held, version) && takes_note(held));
         let Some(held) = held else {
             return Ok(none);
         };

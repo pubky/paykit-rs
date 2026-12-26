@@ -352,7 +352,7 @@ impl Paykit {
             let record = self.bind_shown(&held, ActivitySide::Payer, None);
             shown.extend(
                 filed
-                    .shown(&held.key, record)
+                    .shown(&held.key, Some(&held), record)
                     .map(|record| (held.key, record)),
             );
         }

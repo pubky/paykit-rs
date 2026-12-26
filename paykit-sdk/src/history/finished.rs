@@ -342,8 +342,9 @@ impl Paykit {
 
     /// The record of the request of `period`, a Billing Period's record at `target`. `None` for a
     /// record of another kind, for a request that isn't here or doesn't read, and for one whose
-    /// current write the app doesn't take: that write has to note the period before the period's
-    /// own record goes (Paykit spec 6.1, "Paid periods").
+    /// current write the app can't go by ([`takes_note`]) or that the Dispatch may lack since a
+    /// provider loss: that write has to note the period before the period's own record goes (Paykit
+    /// spec 6.1, "Paid periods").
     async fn period_request(
         &self,
         target: &ActivityTarget,
@@ -357,8 +358,11 @@ impl Paykit {
         let Some(target) = period_request_target(period, &self.identity(), label.as_ref()) else {
             return Ok(None);
         };
-        let held = self.app.shared_record(&self.activity_key(&target)?).await?;
-        let held = held.filter(|held| taken(held) && !read_deleted(held));
+        let key = self.activity_key(&target)?;
+        if !self.is_at_the_dispatch(&key).await? {
+            return Ok(None);
+        }
+        let held = self.app.shared_record(&key).await?.filter(takes_note);
         let record = self.read_activity(&target, held.as_ref());
         Ok(record.zip(held).map(|(record, held)| RequestHeld {
             target,
@@ -465,6 +469,16 @@ impl Paykit {
     }
 }
 
+/// Whether `held`, a request's record, may take the note of a Billing Period paid: it is the
+/// Dispatch's current write, which the app takes, and something dates it. A note writes the whole
+/// record again under this app's name, with a date. So over a write that nothing dates, or that a
+/// removed app made, it would end the doubt that keeps every period to be paid by hand (Paykit
+/// spec 8.2).
+fn takes_note(held: &SharedRecord) -> bool {
+    let is_dated = held.authenticated && held.written_at_ms.is_some();
+    taken(held) && !read_deleted(held) && is_dated
+}
+
 /// Whether the record in `held` has the payer's proof, for one of the payer's, or a receipt, for
 /// one of the payee's, with nothing checked of it.
 fn names_payment(side: ActivitySide, held: &SharedRecord) -> bool {
@@ -504,7 +518,7 @@ fn date_of(record: &ActivityRecord, request: Option<&ActivityRecord>) -> Option<
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
@@ -530,7 +544,7 @@ mod tests {
     pub(super) const MSG_ID: &str = "223e4567-e89b-42d3-a456-426614174000";
 
     /// Bob's shop, alice's wallet and a request the wallet has read, open for a day.
-    pub(super) async fn asked() -> (Dispatches, Paykit, Paykit, RequestRef) {
+    pub(in crate::history) async fn asked() -> (Dispatches, Paykit, Paykit, RequestRef) {
         asked_for(|_, draft| draft).await
     }
 
@@ -571,7 +585,7 @@ mod tests {
         (w, shop, wallet, request)
     }
 
-    pub(super) async fn a_month_passes(w: &Dispatches, apps: [&mut Paykit; 2]) {
+    pub(in crate::history) async fn a_month_passes(w: &Dispatches, apps: [&mut Paykit; 2]) {
         w.clock.advance_ms(32 * DAY_MS);
         for app in apps {
             app.receive(None).await.unwrap();
@@ -773,6 +787,28 @@ mod tests {
         assert!(finished(&mut shop).await.is_empty());
         shop.local_delete(&marker).await.unwrap();
         assert_eq!(finished(&mut shop).await.len(), 1);
+    }
+
+    /// A request's record takes the note of a period paid only where the app goes by its write and
+    /// something dates it.
+    #[tokio::test]
+    async fn test_history_note_takes_a_dated_write_alone() {
+        let (_w, _shop, wallet, _request) = asked().await;
+        let held = wallet.app.records_of(Collection::PayerActivity.name());
+        let held = held.await.unwrap().pop().unwrap();
+        assert!(takes_note(&held));
+        let doubts: [fn(&mut SharedRecord); 5] = [
+            |held| held.authenticated = false,
+            |held| held.written_at_ms = None,
+            |held| held.doubtful = true,
+            |held| held.not_taken = true,
+            |held| held.deleted = true,
+        ];
+        for doubt in doubts {
+            let mut held = held.clone();
+            doubt(&mut held);
+            assert!(!takes_note(&held), "{held:?}");
+        }
     }
 
     /// Nothing moves while the app hasn't listed all of its records, and nothing of the payer's

@@ -1603,7 +1603,7 @@ impl Paykit {
                         || cancelled(record)
                         || request_of(record).is_some_and(|(_, body)| body.is_recurring())
                 });
-            match filed.shown(&held.key, record) {
+            match filed.shown(&held.key, Some(&held), record) {
                 Some(record) => bound.push(ShownRecord {
                     key: held.key,
                     label: label.flatten(),
@@ -3828,7 +3828,7 @@ impl Paykit {
         let not_loaded = self.not_loaded(&filed, &held).await?;
         for held in held {
             let record = self.bind_shown(&held, ActivitySide::Payer, None);
-            match filed.shown(&held.key, record) {
+            match filed.shown(&held.key, Some(&held), record) {
                 Some(record) => bound.push(ShownRecord {
                     key: held.key,
                     label: None,
