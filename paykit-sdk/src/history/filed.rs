@@ -51,7 +51,33 @@ pub(crate) struct FiledRecords {
     pub(crate) unpaid: BTreeSet<[u8; 32]>,
 }
 
+/// What the device has of the moved records of one side, as [`Paykit::not_loaded`] counts them once
+/// a list has taken them.
+pub(crate) struct FiledHere {
+    side: ActivitySide,
+    /// The keys of the records in the history files it has.
+    keys: BTreeSet<[u8; 32]>,
+    /// Those of them whose value can't be shown and of which the app holds nothing but a delete.
+    unshown: BTreeSet<[u8; 32]>,
+}
+
 impl FiledRecords {
+    /// What the device has of them, `held` being the records the app holds. `None` where nothing
+    /// was read.
+    pub(crate) fn here(&self, held: &[SharedRecord]) -> Option<FiledHere> {
+        // A delete alone shows nothing of the payment.
+        let is_value = |held: &&SharedRecord| held.content != RecordContent::Deleted;
+        let values: BTreeSet<_> = held.iter().filter(is_value).map(|held| held.key).collect();
+        let is_unshown =
+            |(key, filed): &(&[u8; 32], &Option<_>)| filed.is_none() && !values.contains(*key);
+        let unshown = self.records.iter().filter(is_unshown);
+        Some(FiledHere {
+            side: self.side?,
+            keys: self.records.keys().copied().collect(),
+            unshown: unshown.map(|(key, _)| *key).collect(),
+        })
+    }
+
     /// The record at `key` as the app shows it: `record`, what it reads of `held`, the one it
     /// holds, together with what the history files have of it. One at the Dispatch that it can't
     /// read may hold a payment, so a request that nobody paid by its files isn't shown then.
@@ -265,36 +291,32 @@ impl Paykit {
         expired.then(|| stored.message().created_at_ms)
     }
 
-    /// How many moved records of the side of `filed` can't be shown now, `held` being the records
-    /// the app holds of it ([`crate::ActivityList::not_loaded`]): those the device has nothing of
-    /// yet, and those whose value can't be shown.
+    /// How many moved records a list that shows `shown` lacks ([`crate::ActivityList::not_loaded`]),
+    /// `here` being what the device has of them: those in a history file that it has nothing of yet,
+    /// whatever else the app holds of them and leaves out, and those whose value can't be shown.
     ///
     /// # Errors
     ///
     /// A store failure.
     pub(crate) async fn not_loaded(
         &self,
-        filed: &FiledRecords,
-        held: &[SharedRecord],
+        here: Option<FiledHere>,
+        shown: &[ShownRecord],
     ) -> Result<usize> {
-        let Some(side) = filed.side else {
+        let Some(FiledHere {
+            side,
+            mut keys,
+            mut unshown,
+        }) = here
+        else {
             return Ok(0);
         };
-        // A delete alone shows nothing of the payment.
-        let held = held
-            .iter()
-            .filter(|held| held.content != RecordContent::Deleted);
-        let mut here: BTreeSet<_> = held.map(|held| held.key).collect();
-        here.extend(filed.copied.keys());
-        let mut unshown = 0_usize;
-        for (key, filed) in &filed.records {
-            if filed.is_none() && !here.contains(key) {
-                unshown += 1;
-            }
+        for one in shown {
+            keys.insert(one.key);
+            unshown.remove(&one.key);
         }
-        here.extend(filed.records.keys());
-        let left = self.app.filed_left(side.collection().name(), &here).await?;
-        Ok(left.saturating_add(unshown))
+        let left = self.app.filed_left(side.collection().name(), &keys).await?;
+        Ok(left.saturating_add(unshown.len()))
     }
 
     /// Whether the lists leave out what the app holds as `held`, which they can't show
