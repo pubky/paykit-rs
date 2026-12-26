@@ -55,12 +55,23 @@ pub(super) async fn comes_after_the_loss(
 
 /// `next` refuses for good what the next app to follow the loss still holds. That app goes on with
 /// what another own app brought there (Dispatch spec 12.6).
-pub(super) fn refuse_the_next_upload(next: &ScriptedDispatch) {
+fn refuse_the_next_upload(next: &ScriptedDispatch) {
     next.fail_next(Fault::Error {
         path: "/recovery/upload".into(),
         code: ErrorCode::Conflict,
         current: serde_json::Value::Null,
     });
+}
+
+/// `app` begins to follow the loss to `next`, which refuses what the app still holds: it hasn't
+/// listed what `next` has.
+pub(super) async fn follows_unlisted(next: &ScriptedDispatch, app: &mut Paykit) {
+    refuse_the_next_upload(next);
+    app.app_mut().refresh_identity().await.unwrap();
+    app.receive(None).await.unwrap();
+    let followed = app.app().recovery_info().await.unwrap().unwrap();
+    let owed = app.app().listing_owed().await.unwrap();
+    assert!(!followed.steps_done || owed, "{followed:?}");
 }
 
 /// `app` follows the loss to `next`, which refuses what the app still holds.

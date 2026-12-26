@@ -16,6 +16,7 @@ use crate::journal::{JournalEntry, Stage};
 use crate::loss::LossState;
 use crate::pay::Verdict;
 use crate::paykit::Paykit;
+use crate::state::key;
 
 /// What judging the payer's records takes, read once for all of them.
 #[derive(Default)]
@@ -36,9 +37,8 @@ struct Attempts {
 /// An Allowance's ledger in the write this app holds.
 struct HeldLedger {
     ledger: Ledger,
-    /// Whether the executor of the Allowance wrote it, nothing about it is in doubt and the
-    /// Dispatch has it: a copy from before a provider loss counts no payment for another app. What
-    /// another one lists is an attempt all the same.
+    /// Whether the executor of the Allowance wrote it, at the service the app follows now, and
+    /// nothing about it is in doubt. What another one lists is an attempt all the same.
     believed: bool,
     written_at_ms: Option<u64>,
 }
@@ -142,8 +142,7 @@ impl Paykit {
             let (counterparty, id) = (&ledger.counterparty, &ledger.allowance_id);
             let believed = Box::pin(self.believed_copy(counterparty, id)).await?;
             ledgers.push(HeldLedger {
-                believed: believed.as_ref() == Some(&ledger)
-                    && self.is_at_the_dispatch(&held.key).await?,
+                believed: believed.as_ref() == Some(&ledger),
                 ledger,
                 written_at_ms: held.written_at_ms,
             });
@@ -229,7 +228,8 @@ impl Paykit {
     /// none open or `unknown`, as a divergent one always does. For each other attempt that the
     /// claim, the journal or a ledger names, this app's payment method answers that the money
     /// didn't move: only the app that made an attempt can ask, so one of another own app keeps
-    /// the record here.
+    /// the record here. So does one that a restore may have lost from the journal, since what the
+    /// method answers may be from before it.
     async fn no_other_can_pay(&mut self, payment: &Past, attempts: &Attempts) -> Result<bool> {
         let record = &payment.record;
         let obligation = self.obligation_of(record)?;
@@ -254,7 +254,12 @@ impl Paykit {
         if others.values().any(|own| !own) {
             return Ok(false);
         }
+        let is_restored = self.local_holds(key::RESTORE_HOLD).await?;
         for attempt in others.into_keys() {
+            let entry = self.journal_entry_on(&attempt, &obligation).await?;
+            if is_restored && entry.is_none() {
+                return Ok(false);
+            }
             let answer = Box::pin(self.own_verdict(attempt, &obligation)).await?;
             if !matches!(answer, Ok((Verdict::NotMade, _))) {
                 return Ok(false);
@@ -366,7 +371,6 @@ mod tests {
     use crate::hold::HeldAnswer;
     use crate::loss::LossBoundary;
     use crate::rail::{Behaviour, FakeRail};
-    use crate::state::key;
     use crate::testkit::{object, Party};
     use crate::PayOptions;
 
