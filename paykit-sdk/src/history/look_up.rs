@@ -46,6 +46,8 @@ use crate::stored::submitted;
 /// Work dropped at any point loses nothing: later work goes on from what the app holds.
 pub struct HistoryWork {
     about: About,
+    /// The generation of the Dispatch that the app followed when it began.
+    generation: Option<u64>,
     stage: Stage,
     /// The keys of the records the run under way may move.
     moving: Vec<[u8; 32]>,
@@ -149,6 +151,7 @@ impl HistoryWork {
     fn about(about: About) -> Self {
         Self {
             about,
+            generation: None,
             stage: Stage::Begin,
             moving: Vec::new(),
             left: Vec::new(),
@@ -183,6 +186,15 @@ impl Paykit {
     }
 
     async fn next_step(&mut self, work: &mut HistoryWork) -> Result<Option<HistoryStep>> {
+        // The Dispatch that the app follows since a provider loss may lack what the work goes by,
+        // such as the mark of a payment found finished. So all of it begins again.
+        let followed = Some(self.app.own_identity().generation());
+        if work.generation != followed {
+            work.generation = followed;
+            work.stage = Stage::Begin;
+            work.moving.clear();
+            work.left.clear();
+        }
         let mut step = self.step_of_a_round(work).await?;
         // Only one file of each history is filled at a time, so another may be full now.
         while step.is_none() && self.any_is_gone(&std::mem::take(&mut work.moving)).await? {
@@ -204,9 +216,6 @@ impl Paykit {
     }
 
     async fn step_of_a_round(&mut self, work: &mut HistoryWork) -> Result<Option<HistoryStep>> {
-        if matches!(&work.stage, Stage::Finished(finishing) if self.is_outdated(finishing)) {
-            work.stage = Stage::Begin;
-        }
         if matches!(work.stage, Stage::Begin) {
             work.stage = match &work.about {
                 About::Idle => Stage::Finished(Box::new(self.begin_finishing().await?)),

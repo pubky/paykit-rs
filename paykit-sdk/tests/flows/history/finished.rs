@@ -23,7 +23,8 @@ use pubky_dispatch_client::app::{FileFill, OpBatch, RecordTarget, UserConfirmed}
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::error::StoreError;
 use pubky_dispatch_client::store::{
-    AcquireOutcome, CommitOutcome, KeyValue, MemoryStore, StateStore, StoreOwner, WriteBatch,
+    AcquireOutcome, CommitOutcome, Fault as StoreFault, FaultStore, KeyValue, MemoryStore,
+    StateStore, StoreOwner, WriteBatch,
 };
 use pubky_dispatch_client::testing::{Fault, ScriptedDispatch};
 use pubky_dispatch_core::enc::b64;
@@ -33,7 +34,7 @@ use serde_json::Value;
 
 use super::format::Side;
 use super::losses::{
-    comes_after_the_loss, follows_with_its_upload_refused, joins, paying, refuse_the_next_upload,
+    comes_after_the_loss, follows_unlisted, follows_with_its_upload_refused, joins, paying,
 };
 use super::mover::{json, Mover, MOVES_AFTER_MS};
 use super::payee::{credits, credits_no_more};
@@ -697,11 +698,7 @@ async fn test_history_loss_payment_waits_until_its_mark_is_back() {
     let buckets = buckets_of(&shop, &records).await;
     let next = lost_with_the_buckets(&w, &mut till, &buckets).await;
     w.clock.advance_ms(MOVES_AFTER_MS + DAY_MS);
-    // The shop is at the new service, and hasn't listed what that has.
-    refuse_the_next_upload(&next);
-    shop.app_mut().refresh_identity().await.unwrap();
-    shop.receive(None).await.unwrap();
-    assert!(shop.app().listing_owed().await.unwrap());
+    follows_unlisted(&next, &mut shop).await;
     works(&*w.homeserver, &mut shop, HistoryWork::idle()).await;
     assert!(records.iter().all(|one| live(&next, &one.record)));
     follow_loss(&mut shop).await;
@@ -735,11 +732,22 @@ async fn test_history_loss_payment_waits_until_its_mark_is_back() {
 
 /// The shop had found a full file of credited payments when alice's Dispatch was lost, and her till
 /// brought them to the new one without the buckets with their marks. The shop goes on with the same
-/// idle work, and moves none of them: they are judged again.
+/// idle work, and moves none of them: they are judged again. The same where a step ended, as one
+/// does that the host drops, while it handed what was found to the client.
 #[tokio::test]
 async fn test_history_loss_payments_are_judged_again() {
+    for handed_on in [false, true] {
+        payments_judged_before_a_loss_stay(handed_on).await;
+    }
+}
+
+async fn payments_judged_before_a_loss_stay(handed_on: bool) {
     let w = World::new();
-    let mut shop = w.join(&w.alice, "shop", selling()).await;
+    let kept = Arc::new(FaultStore::new(store(), StoreFault::None));
+    let config = PaykitConfig::default();
+    let mut shop = w
+        .join_with(&w.alice, "shop", selling(), config, kept.clone())
+        .await;
     let mut till = w.join(&w.alice, "till", selling()).await;
     let mut wallet = w.join(&w.bob, "wallet", paying()).await;
     wallet.app_mut().invite(&w.alice_id()).await.unwrap();
@@ -751,6 +759,15 @@ async fn test_history_loss_payments_are_judged_again() {
     let mut work = HistoryWork::idle();
     for _ in &records {
         assert!(step(&w, &mut shop, &mut work).await);
+    }
+    if handed_on {
+        // The client reads this first of a run, before it notes which histories that is for.
+        let payees = shop.app().collection_id(Collection::PayeeActivity.name());
+        kept.fail_get(format!("rcare/{}", b64(&payees)).as_bytes(), 0);
+        while let Ok(step) = shop.next_history_step(&mut work).await {
+            assert!(step.is_some());
+        }
+        assert!(!kept.withdraw_failing_get());
     }
 
     let next = lost_with_the_buckets(&w, &mut till, &buckets).await;
@@ -776,6 +793,11 @@ async fn test_history_payment_waits_for_its_receipt_of_before_a_restore() {
             true => Fault::LoseAnswer { path },
             false => Fault::Unanswered { path, after: 0 },
         });
+        // Nor does the shop get to read what came of it.
+        w.bob.dispatch().fail_next(Fault::Unreachable {
+            path: "/records/".into(),
+            after: 1,
+        });
         let unanswered = shop.confirm_payment(&record).await.unwrap_err();
         assert!(unanswered.kept_batch().is_some());
         let backup = shop.backup().await.unwrap();
@@ -787,12 +809,13 @@ async fn test_history_payment_waits_for_its_receipt_of_before_a_restore() {
             let value = held.content.value().unwrap();
             writes_value(&mut till, &Side::Payee(None).record(&natural), value).await;
         }
-        let others = fill(&w, &mut till, &mut wallet).await;
         let mut shop = restored(&w, &w.bob, &backup).await;
         read(&mut shop).await;
         if !arrived {
             credits(&mut shop, &record).await;
         }
+        let others = fill(&w, &mut till, &mut wallet).await;
+        read(&mut shop).await;
         w.clock.advance_ms(MOVES_AFTER_MS + DAY_MS);
         idle(&w, &mut shop).await;
         let untold = shop.app().protocol_scan("paykit", b"ir/").await.unwrap();
