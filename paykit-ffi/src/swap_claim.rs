@@ -3,7 +3,9 @@
 //! the spend. The host knows the chain; which attempt is whose, what a restore or a provider
 //! loss leaves in doubt, and when an attempt is orphaned come from here.
 
-use crate::swap::{disputed, is_conflict, later, other_identity, runs_swap, settle_kept};
+use crate::swap::{
+    disputed, is_conflict, later, other_identity, runs_swap, writes_wait, EARLIER_WRITE_WAITS,
+};
 use crate::swap_requests::{read_now, ReadNow};
 use crate::{fixed, NativeWallet, WalletError};
 use paykit_lib::AttemptId;
@@ -328,7 +330,9 @@ async fn ready(
     may_act(app)?;
     // A claim write not answered yet is settled first, so the claim read next shows it with what
     // this app keeps of it. A claim given back by a write still to be sent isn't held.
-    settle_kept(app).await?;
+    if writes_wait(app).await? {
+        return Err(later(EARLIER_WRITE_WAITS));
+    }
     let provider = other_identity(app, provider)?;
     let quote = uuid_bytes(quote_id).ok_or_else(|| WalletError::invalid("quote_id"))?;
     let key = app.app().blind(&collection::claim_input(&provider, &quote));
