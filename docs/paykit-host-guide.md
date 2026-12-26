@@ -2028,7 +2028,11 @@ receive that failed or whose report was lost, read and retain committed duties f
 `wallet.unacknowledged_events()` before the next acknowledgement, and show them.
 Wait for a later successful `receive` so the SDK can process its duties, then
 acknowledge for `"paykit"` with `App::ack_events_for` up to the last duty in
-that successful report. The SDK acknowledges each duty it takes by itself, so a duty left to the host
+that successful report. One duty waits: an `AppEvent::StoredEntryDropped` for
+`WaitingReason::Admission` that is still unacknowledged after that `receive` isn't
+counted yet, because the 64 losses of dropped messages the app keeps are full.
+Acknowledge the `DroppedMessagesLost` notices and call `receive` again before that duty:
+once it is acknowledged, the message is never counted. The SDK acknowledges each duty it takes by itself, so a duty left to the host
 never holds back one the SDK took. Show the host's duties, and acknowledge each
 once the user has seen it. Two are only logged, with their counts, and
 acknowledged, since the user can't answer them: `AppEvent::ListsUnverified` after
