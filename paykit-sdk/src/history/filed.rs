@@ -95,11 +95,12 @@ impl FiledRecords {
         both(record, filed.map(|(_, record)| record))
     }
 
-    /// Whether the history files show that the payment at `key` was made or stopped, or a receipt
-    /// kept that it was credited.
+    /// Whether the history files show the payment at `key`, or a receipt that the payee keeps: a
+    /// proof that came for it since isn't shown in its place. One that was only stopped decides
+    /// nothing: a valid proof counts all the same (Paykit spec 8.1, "Messages that cross").
     pub(crate) fn decides(&self, key: &[u8; 32]) -> bool {
-        self.copied.get(key) == Some(&true)
-            || self.records.get(key).is_some_and(Option::is_some) && !self.unpaid.contains(key)
+        let filed = self.records.get(key).and_then(Option::as_ref);
+        self.copied.get(key) == Some(&true) || filed.is_some_and(|(_, record)| record.shows_paid())
     }
 
     /// Show nothing of the record at `key`, which the app shows by a proof it keeps.

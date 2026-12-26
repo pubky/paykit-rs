@@ -1380,30 +1380,46 @@ async fn test_history_shown_expired_request_of_a_payee_is_in_doubt_after_a_loss(
     assert!(shown(&till).await.is_empty());
 }
 
-/// A shop has read the file of an expired request, and then its delete. A late proof makes that a
-/// payment to credit by hand, which is shown once: the file has the request without the proof.
+/// A shop has read the file of a request that nobody paid, and then its delete. It is an expired
+/// one, or one that was cancelled or rejected, as an app of a later version may move it. A late
+/// proof makes that a payment to credit by hand, which is shown once: the file has the request
+/// without the proof.
 #[tokio::test]
 async fn test_history_shown_late_proof_counts_over_a_file_without_it() {
-    let (w, mut shop, _wallet) = day_0().await;
-    let mover = Mover::join(&w, &w.bob, "mover", Side::Payee(None), &shop);
-    let sale = Sale::new(&w, &mut shop).await;
-    let proof = sale.paid(&w, &shop, 1).await;
-    w.clock.advance_ms(MONTH_MS);
-    let record = sale.record(&mover);
-    let begun = mover.begin(&[record]);
-    let root = mover.write(&begun);
-    let history = mover.point(&begun, &root).unwrap();
-    read(&mut shop).await;
-    idle(&w, &mut shop).await;
-    mover.delete(&begun, 0, history).unwrap();
-    read(&mut shop).await;
-    assert_eq!(shown(&shop).await[&record.0], PayeeStatus::Requested);
-    w.deliver(&w.alice, "wallet", &w.bob, &[shop.app_id()], &proof);
-    read(&mut shop).await;
-    let sales = shop.payee_activity().await.unwrap();
-    assert_eq!((sales.len(), sales.left_out, sales.not_loaded), (1, 0, 0));
-    assert_eq!(sales[0].record, record.0);
-    assert_eq!(sales[0].status, PayeeStatus::ProofReceived);
+    for was in [
+        PayeeStatus::Requested,
+        PayeeStatus::Cancelled,
+        PayeeStatus::Rejected,
+    ] {
+        let (w, mut shop, mut wallet) = day_0().await;
+        let mover = Mover::join(&w, &w.bob, "mover", Side::Payee(None), &shop);
+        let sale = Sale::new(&w, &mut shop).await;
+        let proof = sale.paid(&w, &shop, 1).await;
+        let record = sale.record(&mover);
+        if was == PayeeStatus::Cancelled {
+            shop.cancel_sent_request(&record.0, None).await.unwrap();
+        } else if was == PayeeStatus::Rejected {
+            read(&mut wallet).await;
+            wallet.reject_request(&sale.request, None).await.unwrap();
+            read(&mut shop).await;
+        }
+        w.clock.advance_ms(MONTH_MS);
+        let begun = mover.begin(&[record]);
+        let root = mover.write(&begun);
+        let history = mover.point(&begun, &root).unwrap();
+        read(&mut shop).await;
+        idle(&w, &mut shop).await;
+        mover.delete(&begun, 0, history).unwrap();
+        read(&mut shop).await;
+        assert_eq!(shown(&shop).await[&record.0], was);
+        w.deliver(&w.alice, "wallet", &w.bob, &[shop.app_id()], &proof);
+        read(&mut shop).await;
+        let sales = shop.payee_activity().await.unwrap();
+        let counts = (sales.len(), sales.left_out, sales.not_loaded);
+        assert_eq!(counts, (1, 0, 0), "{was:?}");
+        assert_eq!(sales[0].record, record.0);
+        assert_eq!(sales[0].status, PayeeStatus::ProofReceived, "{was:?}");
+    }
 }
 
 /// After a `missed` item, and after a restore, the wallet asks for the messages of its open
