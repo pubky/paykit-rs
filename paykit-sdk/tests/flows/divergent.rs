@@ -2403,10 +2403,10 @@ async fn test_divergent_receipt_kept_before_its_record_read_moves_over_it_once_i
 /// 19 receipts of one request reach alice's wallet over her payer record, the second for the
 /// attempt her wallet made, the third for its attempt at another request, and every other for
 /// an attempt it knows nothing of: taken over the record once it is paused, or, when `moved`,
-/// kept before the record read and moved over it.
-async fn receipts_past_the_bound(moved: bool) {
-    let w = World::new();
-    let mut s = over_unread(&w, true).await;
+/// kept before the record read, which now reads divergent, to be moved over it at the next
+/// receive. Returns the receipts' `msg_id`s and acceptance times.
+async fn nineteen_receipts(w: &World, moved: bool) -> (OverUnread, Vec<(String, u64)>) {
+    let mut s = over_unread(w, true).await;
     let other = request_from(&mut s.shop, w.alice_id(), draft("2", w.clock.now_ms())).await;
     s.wallet.receive(None).await.unwrap();
     let paid = s.wallet.pay_request(&other, PayOptions::default()).await;
@@ -2419,11 +2419,20 @@ async fn receipts_past_the_bound(moved: bool) {
         2 => elsewhere,
         _ => paykit_lib::AttemptId::from_bytes([100 + n; 16]),
     });
-    let sent = s.deliver_receipts(&w, attempts);
+    let sent = s.deliver_receipts(w, attempts);
     s.wallet.receive(None).await.unwrap();
     if moved {
         assert_eq!(s.kept("pr/").await, 19);
-        s.phone_writes_back_divergent(&w).await;
+        s.phone_writes_back_divergent(w).await;
+    }
+    (s, sent)
+}
+
+/// [`nineteen_receipts`] reach alice's wallet, and the bound on kept messages drops one.
+async fn receipts_past_the_bound(moved: bool) {
+    let w = World::new();
+    let (mut s, sent) = nineteen_receipts(&w, moved).await;
+    if moved {
         s.wallet.receive(None).await.unwrap();
         assert_eq!(s.kept("pr/").await, 0);
     }
@@ -2451,6 +2460,33 @@ async fn test_divergent_receipts_past_the_bound_keep_an_attempts_first_and_ask_f
     for moved in [false, true] {
         receipts_past_the_bound(moved).await;
     }
+}
+
+#[tokio::test]
+async fn test_divergent_receipt_waits_to_move_while_a_drops_notice_has_no_room() {
+    // Moving the last of 19 receipts over the record drops another, and the drop owes the host
+    // a notice there is no room for. The receipt waits where it is, and the bound holds; once
+    // the host acknowledged a notice, it moves (Paykit spec 8.1, "Stored entries"; 9).
+    let w = World::new();
+    let (mut s, _) = nineteen_receipts(&w, true).await;
+    let before = w.clock.now_ms() - 1_000;
+    let marks = paykit_sdk::MAX_DROPPED_MARKS;
+    crate::common::seed_marks(&mut s.wallet, "pd/", marks, before).await;
+    let peer = w.carol_id();
+    let notices = (1..=64).map(|n| crate::replies::loss_notice(&peer, n, n));
+    crate::replies::keep_loss_fixture(&mut s.wallet, notices.collect()).await;
+    for _ in 0..2 {
+        s.wallet.receive(None).await.unwrap();
+        assert_eq!((s.kept("pr/").await, s.kept("dw/").await), (1, 18));
+    }
+    let notices = s.wallet.notices().await.unwrap();
+    let told = notices.iter().find(|n| n.counterparty == Some(peer));
+    s.wallet
+        .acknowledge_notice(&told.unwrap().id)
+        .await
+        .unwrap();
+    s.wallet.receive(None).await.unwrap();
+    assert_eq!((s.kept("pr/").await, s.kept("dw/").await), (0, 18));
 }
 
 #[tokio::test]

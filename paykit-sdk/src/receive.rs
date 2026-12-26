@@ -68,7 +68,7 @@ use crate::notices::{KeptNotice, NoticeKind, SettlementSubject};
 use crate::paykit::Paykit;
 use crate::protocol::writes_payee_label;
 use crate::records::{list_target, KeptMessage};
-use crate::requests::OwnCancellation;
+use crate::requests::{CancellationAgain, OwnCancellation};
 use crate::state::{self, key, OwnBlockMark, Tx};
 
 /// Why an effect wasn't built.
@@ -1920,17 +1920,21 @@ fn keeps_stored_of(
 /// pay too. A one-time request's come with its one payment, which leaves nothing to stop.
 /// Only the app that signed the cancellation knows its delivery, so it alone sends it again
 /// ([`crate::Paykit::send_cancellations_again`]; Paykit spec 8.1, "Messages that cross").
-fn shows_cancellation_missed(
-    cx: &ReceiveContext<'_>,
+pub(crate) fn shows_cancellation_missed(
+    own: &[u8; 32],
+    app_id: &[u8; 16],
     bound: &paykit_lib::records::ActivityRecord,
     stored: &StoredMessage,
 ) -> bool {
     matches!(
         stored.body(),
         Body::PaymentRequestAcceptance(_) | Body::PaymentProof(_)
-    ) && bound.cancellation.as_ref().is_some_and(|cancellation| {
-        crate::hold::own_signed(cancellation, &cx.identity(), &cx.app_id())
-    }) && crate::requests::request_of(bound).is_some_and(|(_, sent)| sent.recurrence.is_some())
+    ) && bound.counterparty == stored.sender()
+        && bound
+            .cancellation
+            .as_ref()
+            .is_some_and(|cancellation| crate::hold::own_signed(cancellation, own, app_id))
+        && crate::requests::request_of(bound).is_some_and(|(_, sent)| sent.recurrence.is_some())
 }
 
 /// A payer's acceptance, rejection, cancellation or proof, at the payee (Paykit spec 3.4,
@@ -2005,11 +2009,6 @@ fn payer_reply(
                     "Paykit spec 8.1: a reply from someone other than the request's payer".into(),
                 ));
             }
-            if shows_cancellation_missed(cx, &bound, stored) {
-                let again =
-                    key::cancellation_again(&cx.record_key(&request_target.record_target())?);
-                keep_local(cx, local(&again, &true)?);
-            }
             // A request can be paid from this app's list too (Paykit spec 8.4). As for a
             // payment without a request, only a sender admitted now gives evidence.
             if let Body::PaymentProof(proof) = stored.body() {
@@ -2069,6 +2068,13 @@ fn payer_reply(
                     keep_reply(cx, &request_target, stored, position)?;
                     return Ok(true);
                 }
+            }
+            // One kept above counts later in this receive ([`Paykit::count_later_reply`]).
+            if shows_cancellation_missed(&own, &cx.app_id(), &bound, stored) {
+                let again =
+                    key::cancellation_again(&cx.record_key(&request_target.record_target())?);
+                let row = CancellationAgain::owed_beside(state::cx_get(cx, &again)?);
+                keep_local(cx, local(&again, &row)?);
             }
             // A period record is of the request record's side, whose hold was judged above,
             // and `place` holds the entry while its value waits for its key.
@@ -2322,7 +2328,9 @@ fn receipt_effect(
             return keep_reply(cx, &target, stored, position);
         };
         match period_receipt(stored, &record, &parent) {
-            PeriodReceipt::Missing => return keep_reply(cx, &target, stored, position),
+            PeriodReceipt::Missing | PeriodReceipt::AnotherProof => {
+                return keep_reply(cx, &target, stored, position)
+            }
             PeriodReceipt::Different => return Ok(()),
             PeriodReceipt::Matched => {}
         }
@@ -2817,6 +2825,9 @@ pub(crate) fn waits_for_requested_record(
 /// The signed evidence for a receipt naming a Billing Period (Paykit wire 4.11).
 pub(crate) enum PeriodReceipt {
     Matched,
+    /// The period record holds another proof than the one the receipt names
+    /// ([`ReceiptOnRecord::beside_another_proof`]).
+    AnotherProof,
     Missing,
     Different,
 }
@@ -2839,7 +2850,7 @@ pub(crate) fn period_receipt(
         return PeriodReceipt::Missing;
     };
     if receipt.message().refs.first() != Some(&proof.hash()) {
-        return PeriodReceipt::Missing;
+        return PeriodReceipt::AnotherProof;
     }
     let (Body::PaymentProof(paid), Body::PaymentReceipt(confirmed)) =
         (proof.body(), receipt.body())
@@ -2865,8 +2876,9 @@ pub(crate) struct ReceiptOnRecord {
     pub(crate) waits_for_proof: bool,
     /// The record holds the proof the receipt names, so the receipt goes beside it.
     pub(crate) names_held_proof: bool,
-    /// The record holds the receipt's one-time request and another proof than the one the
-    /// receipt names: only the app that sent that proof can check the receipt.
+    /// The record holds the receipt's one-time request, or is of its Billing Period, and holds
+    /// another proof than the one the receipt names: only the app that sent that proof can
+    /// check the receipt.
     pub(crate) beside_another_proof: bool,
     /// The record holds the proof the receipt names and no receipt yet: this receipt is the
     /// first of that payment.
@@ -2918,8 +2930,8 @@ pub(crate) fn receipt_on_record(
     Some(ReceiptOnRecord {
         waits_for_proof,
         names_held_proof,
-        beside_another_proof: waits_for_proof
-            && terms.is_some()
+        beside_another_proof: requested.is_some()
+            && (terms.is_some() || receipt.billing_period.is_some())
             && record.proof.is_some()
             && named.is_none(),
         first_receipt: names_held_proof && record.receipt.is_none(),
@@ -4332,7 +4344,7 @@ impl Paykit {
         }
         held.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
         let mut asks_read = false;
-        for (order, rest, kept) in held {
+        for (order, rest, mut kept) in held {
             // Read bound to its key, as a restore reads it: a message that fails it is a
             // corrupt store, so the receive fails rather than drop, give up or place it.
             let reply = kept.stored(&own)?;
@@ -4346,6 +4358,14 @@ impl Paykit {
             else {
                 return Err(crate::error::PaykitError::corrupt());
             };
+            let mut tx = Tx::default();
+            if !kept.cancellation_counted
+                && Box::pin(self.count_later_reply(&reply, &mut tx)).await?
+            {
+                kept.cancellation_counted = true;
+                tx.put(&kept_key, &kept)?;
+                self.local_commit(tx).await?;
+            }
             let request = reply.message().refs.first().copied();
             let unrequested = matches!(reply.body(), Body::PaymentProof(_)) && request.is_none();
             // A receipt kept for the payer's record it names, which didn't read
