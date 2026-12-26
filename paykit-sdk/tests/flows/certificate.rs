@@ -4042,6 +4042,8 @@ async fn restored_queued_reply_before_wider_keys(listing: RestoreListing) {
     .unwrap();
     assert_eq!(restored.app().restore_held_cursor(), None);
     if listing == RestoreListing::DelayedPage {
+        // The first read takes the renewal, and reads on after it.
+        crate::common::delay_listing_pages(&w.alice, earlier);
         crate::common::delay_listing_pages(&w.alice, earlier);
     }
     let before = w.router.log().len();
