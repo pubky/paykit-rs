@@ -25,9 +25,9 @@ axis: records
     keptn: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 13 at N, 13 at 8N
     lc/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 2 at N, 2 at 8N
     list_due: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    loss: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    loss: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     ocert/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 904 at N, 904 at 8N
-    opq/: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    opq/: 8 at N, 8 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     out/: 9 at N, 9 at 8N; 4 at N, 4 at 8N; 7580 at N, 7586 at 8N
     outgone/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     outheld/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -71,9 +71,9 @@ axis: messages
     keptn: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 13 at N, 14 at 8N
     lc/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 2 at N, 2 at 8N
     list_due: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    loss: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    loss: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     ocert/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 904 at N, 904 at 8N
-    opq/: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    opq/: 8 at N, 8 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     out/: 9 at N, 9 at 8N; 4 at N, 4 at 8N; 7586 at N, 7592 at 8N
     outgone/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     outheld/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -117,9 +117,9 @@ axis: journal
     keptn: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 13 at N, 14 at 8N
     lc/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 2 at N, 2 at 8N
     list_due: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    loss: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    loss: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     ocert/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 904 at N, 904 at 8N
-    opq/: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    opq/: 8 at N, 8 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     out/: 9 at N, 9 at 8N; 4 at N, 4 at 8N; 7580 at N, 7586 at 8N
     outgone/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     outheld/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
