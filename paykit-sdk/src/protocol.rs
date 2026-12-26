@@ -2738,11 +2738,6 @@ fn keep_installation_stops(
             _ => None,
         })
         .collect();
-    let slot = |writes: &[LocalWrite], at: &[u8]| {
-        writes
-            .iter()
-            .position(|w| matches!(w, LocalWrite::Put { key, .. } if key.as_slice() == at))
-    };
     for prefix in [
         key::KEPT_CANCELLATIONS,
         key::ALLOWANCE_ENDS,
@@ -2794,6 +2789,14 @@ fn keep_installation_stops(
         });
         writes.push(LocalWrite::Put { key: at, value });
     }
+    // Where each key stands in `writes`, which nothing leaves from here on. What is added below is
+    // looked up no more.
+    let mut slots = std::collections::BTreeMap::new();
+    for (i, write) in writes.iter().enumerate() {
+        if let LocalWrite::Put { key, .. } = write {
+            slots.entry(key.clone()).or_insert(i);
+        }
+    }
     for (at, value) in restoring
         .previous_local_scan(key::DIVERGENT.as_bytes())
         .map_err(|_| "the installation's marks of divergent records cannot be read")?
@@ -2801,7 +2804,7 @@ fn keep_installation_stops(
         let mark = state::restored::<crate::divergent::DivergentMark>(&at, &value, binder)
             .map_err(|_| "the installation holds a divergent record's mark that doesn't verify")?;
         let mut mark = mark.restored();
-        let place = slot(writes, &at);
+        let place = slots.get(&at).copied();
         if let Some(LocalWrite::Put { value: held, .. }) = place.map(|i| &writes[i]) {
             let backup = state::restored::<crate::divergent::DivergentMark>(&at, held, binder)
                 .map_err(|_| "the backup's mark of a divergent record doesn't verify")?;
@@ -2857,7 +2860,7 @@ fn keep_installation_stops(
         };
         let seen = state::restored::<crate::app_records::SeenRecords>(&at, &value, binder)
             .map_err(|_| "the installation holds seen app records that don't verify")?;
-        match slot(writes, &at) {
+        match slots.get(&at).copied() {
             None => {
                 let kept = seen
                     .canonical(&payee)
@@ -2894,7 +2897,7 @@ fn keep_installation_stops(
                 .as_ref()
                 .and_then(crate::receive::list_version)
         };
-        match slot(writes, &at) {
+        match slots.get(&at).copied() {
             None => writes.push(LocalWrite::Put { key: at, value }),
             Some(i) => {
                 let LocalWrite::Put { value: kept, .. } = &writes[i] else {
