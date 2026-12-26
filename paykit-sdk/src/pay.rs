@@ -9832,7 +9832,7 @@ impl Paykit {
             if let PaidProof::New(proof) = proof {
                 let proof = self.own_copy(proof)?;
                 // Only a proof the record stores needs its details there.
-                if record.proof.is_none() && activity::names_details_not_held(&record, &proof) {
+                if activity::names_details_not_held(&record, &proof) {
                     let details = entry
                         .selected_period_details(&self.identity())?
                         .ok_or_else(PaykitError::corrupt)?;
