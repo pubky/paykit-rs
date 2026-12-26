@@ -416,6 +416,10 @@ blocked before or not: it is paid only by hand. One created later opens without 
 unless a higher floor or a hold covers it too, or it may be an old request sent again
 ([Restoring a backup](#restoring-a-backup)).
 
+A request 30 days old or older opens `manual_only` too, unless the Dispatch accepted it
+before that and the wallet only reads it late (Paykit spec 6.1). The user pays it as any
+other. If it is a subscription, its Billing Periods are paid by hand.
+
 When `reject_request`, or `cancel_request` of a one-time request, fails and the error's
 `kept_batch()` names a batch, don't call it again: the wallet sends that batch by itself.
 Until the request record shows the answer, `manual_only` is set, and this wallet neither
@@ -724,8 +728,12 @@ A backup restored in place, into the store of the installation it came from, kee
 what that installation still holds that stops a payment or records the payment
 method's answer: a cancellation or an Allowance end not yet recorded, an Allowance
 removed from the consent list, an answer held back, a block not yet in the deny
-list, the newest payee records seen, a list held over an unreadable record, and
-each attempt's payment-method proof or failure (`jf/`). Those method facts are
+list, the newest payee records seen, the pause over a divergent record and the
+messages kept over it, a list held over an unreadable record, and
+each attempt's payment-method proof or failure (`jf/`). An attempt that ended
+there after the backup, since no payment was started, the user resolved it or the
+payee's receipt showed it paid, stays ended; an end that isn't sure stays in doubt.
+Those method facts are
 merged with the backup's and laid over every restored journal entry, so a backup
 entry still `Paying` whose installation already learned the proof is restored as
 paid and the restored app finishes writing `done` and sending the proof; for the
@@ -734,6 +742,17 @@ can act on each as before, by unblocking or consenting to a new Allowance. If th
 installation's store is damaged or its kept proof or payment time for an attempt
 disagrees with the backup's so that `Paykit::restore` refuses it, restore into a
 new, empty store instead: that restore reads nothing of the old installation.
+
+It also keeps the holds that installation was under, from an earlier restore or
+from messages it missed, with the re-send requests they still owe. The restored
+app's hold then reaches as far as the later of the two sides', and no answer given
+before the restore counts: each request it covers and each Allowance on the consent
+list waits until the user lets it go on again, also after a clean restore (Paykit
+spec 7.2).
+
+A receipt that installation sent with no answer yet may have been delivered or not.
+The restored app sends none by itself and tells the host once, with
+`NoticeKind::PossiblyDelivered`.
 
 Every restore, in place or into a new store, installs the seen marks the backup
 carries in place of the store's own (Dispatch spec 12.4 "Seen marks"). When some
@@ -874,15 +893,17 @@ own part, that one's through `App::end_reconcile_for` or
 restore-held messages aren't settled by the finish: a later `receive` decides
 them.
 
-Keep calling `finish_reconcile` after each `receive` until it answers `Done`,
-even if reconcile mode has ended. If the app stopped between the end and the
-call's last write, new payments may still wait for that `Done`
-(`RecoveryReason::PayerPassOwed`).
-After that it does nothing while there is nothing to do: call it at every
-start, after the first `receive`, and once more when the app is given
-`paykit_pay` later. It never reads the feed or lists the records itself:
-`receive` does. Once those reads are done it reconciles as `reconcile` does,
-then answers:
+Call `finish_reconcile` after each `receive`, always: also once it has answered
+`Done`, and in an app that was never restored. The host then keeps no state of
+its own about a restore, and misses none of what a call can still have to do
+after a `Done`: a payment record whose key comes later (below), an app given
+`paykit_pay` later, or an app that stopped between the end of reconcile mode and
+the call's last write, whose new payments wait for the next `Done`
+(`RecoveryReason::PayerPassOwed`). With nothing due a call sends no request and
+writes nothing: it reads the events not acknowledged yet, two marks, and each
+record that still waits for its key, from the app's own store. It never reads
+the feed or lists the records itself: `receive` does. Once those reads are done
+it reconciles as `reconcile` does, then answers:
 
 - `Done`: Paykit's part of reconcile mode is over, or there was nothing to
   finish. Ask nothing. Payments the restore left in doubt don't hold it: from
@@ -895,7 +916,13 @@ then answers:
   still being made too, with `PeriodView::being_paid_here` where this app makes
   it). The user can say that a period was paid also when the wallet that paid it
   is gone. An unrequested payment's is in the report. `Paykit::reconcile` lists
-  the ones in doubt again, after the end too. The finish decides, acknowledges
+  the ones in doubt again, after the end too. One the payment method still reports
+  running, can't answer for now, as while its node syncs, or refuses to look up is
+  among them and holds no other payment. `resume_payments` asks about each again,
+  and returns a reason that lasts. A payment made after the backup is only asked
+  about again by another `reconcile` where the records don't tell which endpoint it
+  went to, or where the method's history doesn't survive a restore.
+  The finish decides, acknowledges
   or clears nothing of them. A restore whose first read gave no verdict counts as not clean, and
   its re-send requests are queued, once. Reconcile mode ends once every protocol
   has ended its part: the finish never ends another protocol's part.
@@ -911,9 +938,11 @@ payment of that request, by hand too, is refused as
 `NotNowReason::ValueAwaitsKey`, since the record may show it paid. Once the
 signer has stored the key, the record opens at the next `receive`. The first
 finish after that reconciles again: a payment made after the backup, which only
-that record names, is reported and its proof sent. That is why the finish is
-called at every start. Until then nothing needs the user, and a key that never
-comes leaves that one request unpaid through Paykit.
+that record names, is reported and its proof sent. No `receive` or resume does
+that, which is why the finish is called after each `receive`, also after `Done`:
+a host that stops calling it leaves the payee without the proof of a payment
+made, until its next finish or `reconcile`. Until the key comes nothing needs the
+user, and a key that never comes leaves that one request unpaid through Paykit.
 
 Each call answers from state only: a `Later` stays the answer until the state
 changes. `Refusal::NotNow` (`RetryLater` in the bindings) means that this app's
@@ -1315,7 +1344,10 @@ every time. `first` returns an error only when the first period is out of range,
 only when the last one is, so a Rust host checks both before using either. The `periods` of
 either view list only the periods that already have a record, and the payer's also one
 attempted with no record the app can read while it is or may be paid (`PeriodView::paid`,
-`PeriodView::may_be_paid`). `may_be_paid` is set while a payment of the period is being made,
+`PeriodView::may_be_paid`). Both also list a paid period whose record moved to the user's
+Homeserver, as long as the app holds nothing of what that record held
+(`PeriodView::record_unread`, `recordUnread` in the bindings): show it as paid, with its
+receipt and details as not readable now, never as a receipt still to come. `may_be_paid` is set while a payment of the period is being made,
 by this wallet or another own one, and while its outcome isn't known.
 `PeriodView::being_paid_here` is set beside it while this wallet is paying the period itself:
 show a payment in progress then, not a doubt.
@@ -1496,6 +1528,20 @@ A wallet enrolled with `swap` asks a provider for a quote over HTTPS, outside th
 5. `swapCommit` before the quote's `valid_until`, with `frame` and `checkedAt` as the record's `quote` and `quote_checked_at`, and `inviteCode` as its invite code. The code is a bearer secret: don't log it.
 
 A quote reserves nothing and the wallet keeps none, so one you don't use needs no call. The provider keeps its own copy.
+
+### Records of finished payments
+
+A record of a finished payment may be moved from the Dispatch to the user's Homeserver, 30 days after its date at the earliest (Paykit spec 6.1). The wallet reads it there, so that it pays nothing twice for a user whose other app has moved it. No automatic payment waits for the Homeserver. Two things of this are the host's to do.
+
+**Call `updateHistory` when the app is idle** (`NativeWallet::update_history` in the wallet bindings): in a loop while it returns true, once after the wallet was opened, and after a `receive` with nothing left to read. It keeps what the wallet knows of the moved records current. Each call reads a few files, and the wallet's other calls go on meanwhile. The host can stop at any moment, and later calls go on from there. It asks the user nothing and needs no screen: a Homeserver that doesn't answer or refuses is no error, it returns false. While nothing was ever moved, it makes no request, but for listing Paykit's folders after a provider loss.
+
+A Rust host does the same with `HistoryWork::idle`: `Paykit::next_history_step` gives the next step, `HistoryStep::run` does it at the Homeserver without the wallet, and `Paykit::finish_history_step` takes what came of it.
+
+**Before the user pays**, the wallet looks up the record of the request or the Billing Period, if it may have been moved. The wallet bindings do it in `requestDestinationPreview`, `payRequest`, `periodDestinationPreview`, `payPeriod` and `swapOpenPayment`, within 10 seconds in all, and the wallet's other calls go on meanwhile. A Rust host runs the steps of `HistoryWork::before` in the same way before each of these calls, for the request or for its Billing Period, and stops them at a limit of its own.
+
+- A file shows it paid, rejected or cancelled: the call is refused `already_paid`, `rejected` or `cancelled`, as with a record at the Dispatch.
+- Nothing about it was moved: the call goes on as for any request. An automatic payment of a request that old is refused all the same, so its user pays it.
+- The wallet can't tell, as when the Homeserver doesn't answer or the user didn't approve Paykit's folder: a payment is refused `may_be_paid`, with the doubt to show, and a payment made with that doubt confirmed goes on.
 
 ### Paying with a swap
 
@@ -1830,7 +1876,7 @@ The copy that goes on publishes its Private Payment Lists again, as after any re
 
 This is for Rust hosts, such as a payment server whose database went back to an earlier copy. What the app did after that copy looks to a load like another copy's work, and pauses it. When the host knows that its own store went back, and that no other instance of the app runs, it opens the store once with `Paykit::restore_from_store` (`Paykit::restore_from_store_with_protocols` for an app with other protocols) instead of `Paykit::load`. It takes the same arguments as the load, needs no backup and keeps the App ID (Dispatch spec 12.4). It ends a pause too, so a server that finds itself paused after such a change shuts the app down and opens it this way.
 
-It then goes as any restore: `receive`, and `finish_reconcile` until it answers `Done`, which finds the payments made since that copy on their claims. Nothing is paid before that. On an error the store has lost nothing it held, though the restore itself may be done by then: call it again. Later starts use `Paykit::load`. Never call it at every start, nor while another instance may run: two copies would take over from each other.
+It then goes as any restore: `finish_reconcile` after each `receive`, which finds the payments made since that copy on their claims. Nothing is paid before its first `Done`. On an error the store has lost nothing it held, though the restore itself may be done by then: call it again. Later starts use `Paykit::load`. Never call it at every start, nor while another instance may run: two copies would take over from each other.
 
 ### Stores and backups of another version
 
@@ -1886,7 +1932,7 @@ When the Dispatch loses an account's data for good, or shows data that contradic
 2. While it answers a loss, offer the start: in a pop-up the user can close, and in the app's settings. Remove both once it answers nothing. Meanwhile fund no swap. The device that funded an open one claims or refunds it as while the Dispatch can't be reached, and goes on raising the fee of a claim or refund already sent (swap spec 6, 9.2).
 3. When the user taps it, call `WalletHost.startAccountAgain(identitySecret, signerId, dispatchOrigin, loss)`, with the signer ID saved in the wallet's backup, the Dispatch address the app sets identities up at and the `AccountLoss` as it came. The tap is the confirmation: ask nothing more, and never call it without one.
 4. Save the `signerId` it returns, and show its `cutOff` and `recordsReplaced`, as after a restore of the signer ("Replacing the signer").
-5. Call `receive`, and `finishReconciliation` after each one until it answers `Done`; in a wallet that runs `swap`, `finishSwapReconciliation` too. Then ask `accountLoss()` again.
+5. Call `receive`, and `finishReconciliation` after each one, as always; in a wallet that runs `swap`, `finishSwapReconciliation` too, until it answers `Done`. Then ask `accountLoss()` again.
 
 It works from whatever the device holds, a new phone with only the wallet's backup and the identity key included, and where the public `identity.json` or the signer's backup is missing. On a new phone with the wallet's backup, restore the wallet first, so that `accountLoss()` can answer.
 
@@ -2085,8 +2131,9 @@ lists the backup left out) and `AppEvent::ListsDiffer` (Dispatch spec 12.5, 12.6
 Use the app-wide `App::ack_events` only after the
 other responsible protocols have handled their duties too.
 
-No app of this version deletes an activity record or a Private Payment List, so the
-wallet never writes a deleted one back (Paykit spec 6). A
+The wallet deletes no activity record and no Private Payment List (Paykit spec 6). It
+writes one that is deleted again only for a request that comes again, a newer list, or
+what its user does by hand (Paykit spec 6.1). A
 payee's wallet also keeps its own copy of each receipt it issued or verified:
 `Paykit::retained_payee_receipts` lists them for the payment history. A payer's
 wallet lists the receipts it received with `Paykit::receipts(ReceiptsOf::All)`
@@ -2157,7 +2204,8 @@ After a restore, Paykit decides the held messages of its own kinds that the rest
 | Receipt | Withdrawn. The payer may ask for the receipt retained in the payee record by re-send request. |
 | Acceptance reporting a payment | Withdrawn and told as every withdrawal is, and never signed again: the payee gets the payment's proof, which carries what it needs, and credits by it (Paykit spec 7.2). The payment finishes on its proof. |
 | Subscription acceptance | Withdrawn. The user may accept again if the payer record still has no response. |
-| Private Payment List request or re-send request | Withdrawn. The payer asks for a list at its next need. Restore and ordinary re-send rules handle further re-send requests. |
+| Private Payment List request | Withdrawn. The payer asks for a list at its next need. |
+| Re-send request | Released at a restore in place where the replaced store still owed it. Any other is taken out of the outbox and told nowhere: no event, no notice, and not in `held_messages`. The wallet asks the contact again itself for messages it dropped. |
 | Allowance proposal | Withdrawn. Show the possibly delivered original before the user authorizes a new proposal. |
 | Allowance acceptance or rejection | Withdrawn. The user may answer a still-pending proposal again. A rejected proposal can remain pending at the proposer until withdrawn or the retained rejection arrives. |
 | Proposer's withdrawal | Withdrawn. The late-withdrawal duty still applies, and the user may withdraw again (Paykit spec 8.3.1). |

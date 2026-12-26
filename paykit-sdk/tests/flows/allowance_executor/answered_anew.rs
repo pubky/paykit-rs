@@ -655,6 +655,60 @@ async fn test_restore_in_place_between_two_tries_of_an_opening() {
 }
 
 #[tokio::test]
+async fn test_restore_in_place_that_keeps_a_hold_lets_the_proposal_be_answered_anew() {
+    // The wallet missed messages, which holds back its open requests, and the Dispatch then
+    // refused its acceptance. It is restored in place from a backup made before both, clean or
+    // not: the hold stays (Paykit spec 7.2), but it is no hold of the user's answer. The user
+    // accepts anew, and the Allowance pays by itself on that word, or rejects.
+    for answer in [Answer::Accept, Answer::Reject] {
+        for clean in [true, false] {
+            Box::pin(answered_anew_under_a_kept_hold(answer, clean)).await;
+        }
+    }
+}
+
+async fn answered_anew_under_a_kept_hold(answer: Answer, clean: bool) {
+    let case = format!("{answer:?}, clean: {clean}");
+    let world = World::new();
+    let storage = store();
+    let (mut payer, mut shop, key) = Box::pin(proposed_to_alice(&world, storage.clone())).await;
+    let before = payer.backup().await.unwrap();
+    crate::restore_hold::missed(&world);
+    Box::pin(crate::common::finish_listing(&mut payer)).await;
+    assert_eq!(kept(&payer, "mh").await, 1, "{case}");
+    refuse_next_batch(&world);
+    Answer::Accept.give(&mut payer, &key).await.unwrap_err();
+    let backup = if clean {
+        crate::common::read_as_far(&before, &payer.backup().await.unwrap())
+    } else {
+        // The service knows how far the wallet read, which is past this backup.
+        payer.app_mut().flush_cursor().await.unwrap();
+        before
+    };
+    let cert = payer.app().cert().clone();
+    drop(payer);
+
+    let mut payer = Box::pin(restored_on(&world, storage, &backup, &cert)).await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    let verdict = crate::restore_hold::restore_verdict(&payer).await;
+    assert_eq!(verdict == "clean", clean, "{case}: {verdict}");
+    assert_eq!(kept(&payer, "mh").await, 1, "{case}");
+    answer.give(&mut payer, &key).await.unwrap();
+    if answer == Answer::Reject {
+        assert_eq!(shown_at(&mut shop).await, None, "{case}");
+        assert!(payer.allowances().await.unwrap().is_empty(), "{case}");
+        return;
+    }
+    assert_eq!(
+        shown_at(&mut shop).await,
+        Some(AllowanceStatus::Accepted),
+        "{case}"
+    );
+    past_the_floor(&world);
+    Box::pin(grants_and_pays(&world, &mut shop, &mut payer, &key)).await;
+}
+
+#[tokio::test]
 async fn test_rejection_outlasts_a_clean_restore_in_place_from_before_it() {
     // The acceptance applied and its answer was lost, so the client keeps the batch. A backup
     // is made, the user rejects, and the backup is restored over the wallet's own store. The

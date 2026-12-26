@@ -192,6 +192,8 @@ class ReceiptReader: WalletHomeserver, PaymentMethod, @unchecked Sendable {
     func get(identity: Data, path: String) async throws -> Data? { nil }
     func put(identity: Data, path: String, bytes: Data) async throws { preconditionFailure("unexpected public write") }
     func delete(identity: Data, path: String) async throws { preconditionFailure("unexpected public delete") }
+    func list(identity: Data, folder: String) async throws -> [String] { [] }
+    func sessionIsCurrent(identity: Data) async throws -> Bool { true }
     func selectEndpoints(candidates: [EndpointCandidate], requestedAmount: Amount?) throws -> SelectedEndpoints {
         var payable: [UInt32] = []
         var undecided: [UndecidedEndpoint] = []

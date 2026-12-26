@@ -104,7 +104,7 @@ async fn answer(account: &Account, attempt: &str) -> TestResult {
     account.park.store(false, Ordering::SeqCst);
     account.finish.notify_one();
     for _ in 0..1000 {
-        if !account.flights.in_flight(attempt) {
+        if !account.flights.standing(attempt).running {
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -596,11 +596,13 @@ enum Restored {
 
 /// The wallet is restored in this process, into a new store, from a backup older than a
 /// payment whose `pay` still runs, so its journal doesn't hold the payment. The `pay` then
-/// answers that it was paid. The answer stays, with no resume to try again, and no second
-/// payment goes. The next reconciliation records the payment with its proof, whatever the user
-/// said of it, and lets the answer go (Paykit spec 7.1, No new attempt once paid; 7.2, "What a
-/// restore loses"; 7.3).
-async fn late_paid_without_an_entry(world: &World, at: Restored) -> TestResult {
+/// answers that it was paid. A reconciliation while it counted as in flight (`in_flight`) has
+/// the journal hold the payment, so the wallet records the answer by itself. Otherwise the
+/// answer stays, with no resume to try again, and no second payment goes. The next
+/// reconciliation then records the payment with its proof, whatever the user said of it, and
+/// lets the answer go (Paykit spec 7.1, No new attempt once paid; 7.2, "What a restore loses";
+/// 7.3).
+async fn late_paid_without_an_entry(world: &World, at: Restored, in_flight: bool) -> TestResult {
     let root = tempfile::tempdir()?;
     let account = Arc::new(
         Account::open_held(root.path(), world.clock().clone()).with_history_lost_at_restore(),
@@ -612,6 +614,7 @@ async fn late_paid_without_an_entry(world: &World, at: Restored) -> TestResult {
     let request = Box::pin(requested(world, &wallet, draft()?)).await?;
     let backup = wallet.backup().await?;
     let attempt = Box::pin(pay_held(&wallet, &request)).await?;
+    account.flights.set_in_flight(&attempt, in_flight);
     wallet.shutdown().await?;
     let directory = tempfile::tempdir()?;
     let restored = host(world, directory.path(), account.clone())
@@ -630,15 +633,15 @@ async fn late_paid_without_an_entry(world: &World, at: Restored) -> TestResult {
             restored.resolve_confirmed_attempt(first, failed).await?;
         }
     }
-    assert!(restored.payments().await?.is_empty());
+    let held = at != Restored::Read && in_flight;
+    assert_eq!(restored.payments().await?.len(), usize::from(held));
 
     answer(&account, &attempt).await?;
     assert!(settled(&restored, &app).await?);
-    assert!(
-        keeps_paid(&account, &attempt),
-        "the late answer was dropped"
-    );
-    assert!(restored.payment_outcomes().await?.is_empty());
+    assert_eq!(keeps_paid(&account, &attempt), !held);
+    let told = restored.payment_outcomes().await?;
+    assert_eq!(told.len(), usize::from(held));
+    assert_eq!(proofs(&restored, &attempt).await?.len(), told.len());
     if at != Restored::Read {
         let again =
             Box::pin(restored.pay_request(request.into(), PaymentOptions::default())).await?;
@@ -648,11 +651,11 @@ async fn late_paid_without_an_entry(world: &World, at: Restored) -> TestResult {
         let (_, failure) =
             super::refusal::categorized(error).ok_or("expected a categorized refusal")?;
         let refused = match at {
-            Restored::MarkedFailed => "already_paid",
-            _ => "payment_in_progress",
+            Restored::Reconciled if !held => "payment_in_progress",
+            _ => "already_paid",
         };
         assert_eq!(failure.code(), refused);
-        assert!(keeps_paid(&account, &attempt));
+        assert_eq!(keeps_paid(&account, &attempt), !held);
         assert_eq!(account.calls.load(Ordering::SeqCst), 1);
     }
     reconcile(&restored).await?;
@@ -668,15 +671,23 @@ async fn late_paid_without_an_entry(world: &World, at: Restored) -> TestResult {
 }
 
 async fn late_paid_before_the_reconciliation(world: &World) -> TestResult {
-    late_paid_without_an_entry(world, Restored::Read).await
+    late_paid_without_an_entry(world, Restored::Read, true).await
 }
 
 async fn late_paid_after_the_reconciliation(world: &World) -> TestResult {
-    late_paid_without_an_entry(world, Restored::Reconciled).await
+    late_paid_without_an_entry(world, Restored::Reconciled, false).await
+}
+
+async fn late_paid_in_flight_at_the_reconciliation(world: &World) -> TestResult {
+    late_paid_without_an_entry(world, Restored::Reconciled, true).await
+}
+
+async fn late_paid_in_flight_then_marked_failed(world: &World) -> TestResult {
+    late_paid_without_an_entry(world, Restored::MarkedFailed, true).await
 }
 
 async fn late_paid_after_marked_failed(world: &World) -> TestResult {
-    late_paid_without_an_entry(world, Restored::MarkedFailed).await
+    late_paid_without_an_entry(world, Restored::MarkedFailed, false).await
 }
 
 #[test]
@@ -689,6 +700,14 @@ fn test_late_answer_paid_without_an_entry_recorded_by_the_restores_reconciliatio
 fn test_late_answer_paid_without_an_entry_recorded_by_a_later_reconciliation() {
     run(Backend::Scripted, late_paid_after_the_reconciliation);
     run(Backend::Service, late_paid_after_the_reconciliation);
+}
+
+#[test]
+fn test_late_answer_paid_in_flight_at_the_reconciliation_recorded_by_the_wallet_itself() {
+    run(Backend::Scripted, late_paid_in_flight_at_the_reconciliation);
+    run(Backend::Service, late_paid_in_flight_at_the_reconciliation);
+    run(Backend::Scripted, late_paid_in_flight_then_marked_failed);
+    run(Backend::Service, late_paid_in_flight_then_marked_failed);
 }
 
 #[test]

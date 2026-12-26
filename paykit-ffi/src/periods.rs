@@ -9,7 +9,7 @@ use crate::{
     RequestConversion, RequestDestination, RequestId, ShownDestination, WalletError,
 };
 use paykit_lib::{bodies, periods::PeriodRef, PaymentEndpointIdentifier, Rate};
-use paykit_sdk::{PeriodPrice, Refusal, RequestStatus};
+use paykit_sdk::{HistoryWork, PeriodPrice, Refusal, RequestStatus};
 use pubky_dispatch_core::time::MAX_TIME_MS;
 use std::sync::Arc;
 
@@ -547,7 +547,7 @@ impl NativeWallet {
         let request = id.try_into()?;
         let period = period.try_into()?;
         let rail = self.rail();
-        self.with_payee(move |app| {
+        self.once_looked_up(HistoryWork::before(request, Some(period)), move |app| {
             Box::pin(async move {
                 // Refused as the payment would be, on Paykit's thread like every callback.
                 if !rail.has_lookup() {
@@ -575,7 +575,7 @@ impl NativeWallet {
         let period = period.try_into()?;
         let options = options.try_into()?;
         let rail = self.rail();
-        self.pay_with_wallet(move |app| {
+        self.pay_by_hand(HistoryWork::before(request, Some(period)), move |app| {
             Box::pin(async move {
                 if !rail.has_lookup() {
                     return Err(WalletError::PaymentMethodWithoutLookup);

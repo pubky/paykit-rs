@@ -724,6 +724,7 @@ async fn scopes(world: &World) -> TestResult {
         other,
         p.payer.rail(),
         crate::own_dispatch::OwnDispatch::over(world.transport()),
+        p.payer.home.clone(),
         crate::relay::Relays::Loopback,
         None,
     )?;

@@ -16,14 +16,14 @@ use serde_json::{json, Value};
 use super::*;
 
 /// The restore's hold as `app` keeps it (`p/rh`), its envelope included.
-async fn kept_hold(app: &Paykit) -> Value {
+pub(super) async fn kept_hold(app: &Paykit) -> Value {
     let raw = app.app().protocol_get("paykit", b"rh").await.unwrap();
     serde_json::from_slice(&raw.unwrap()).unwrap()
 }
 
 /// The bounds `app` keeps: of its own restore's hold, and of an earlier one its backup held.
 /// Both members are there, whether set or not.
-async fn bounds(app: &Paykit) -> (Option<u64>, Option<u64>) {
+pub(super) async fn bounds(app: &Paykit) -> (Option<u64>, Option<u64>) {
     let hold = kept_hold(app).await;
     let bound = |name: &str| {
         let value = hold["d"].get(name).expect(name);
@@ -42,7 +42,7 @@ async fn unbound(app: &mut Paykit) {
     put_hold(app, &hold).await;
 }
 
-async fn put_hold(app: &mut Paykit, hold: &Value) {
+pub(super) async fn put_hold(app: &mut Paykit, hold: &Value) {
     app.app_mut()
         .protocol_commit(
             "paykit",
@@ -64,7 +64,11 @@ async fn reloaded(w: &World, app: Paykit, storage: Arc<dyn StateStore>) -> Payki
 }
 
 /// [`restored`], on `storage`.
-async fn restored_into(w: &World, backup: &PaykitBackup, storage: Arc<dyn StateStore>) -> Paykit {
+pub(super) async fn restored_into(
+    w: &World,
+    backup: &PaykitBackup,
+    storage: Arc<dyn StateStore>,
+) -> Paykit {
     let mut app = Paykit::restore(
         w.env(&w.alice, storage),
         PaykitConfig::default(),
@@ -80,7 +84,7 @@ async fn restored_into(w: &World, backup: &PaykitBackup, storage: Arc<dyn StateS
 }
 
 /// Bob's request of `reference`, signed at `created_ms`, whatever the time is now.
-fn signed_at(w: &World, reference: &str, created_ms: u64) -> MessagePlaintext {
+pub(super) fn signed_at(w: &World, reference: &str, created_ms: u64) -> MessagePlaintext {
     let now = w.clock.now_ms();
     w.clock.set_ms(created_ms);
     let request = signed_request(w, reference);
@@ -114,13 +118,13 @@ fn recurring_at(w: &World, reference: &str, created_ms: u64) -> MessagePlaintext
 }
 
 /// `request` accepted by the inbox of `app` now, and read.
-async fn delivered(w: &World, app: &mut Paykit, request: &MessagePlaintext) {
+pub(super) async fn delivered(w: &World, app: &mut Paykit, request: &MessagePlaintext) {
     w.deliver(&w.bob, "shop", &w.alice, &[app.app_id()], request);
     app.receive(None).await.unwrap();
 }
 
 /// A payment of `request`, by hand or automatic, is refused for the hold.
-async fn refused_as_held(app: &mut Paykit, request: &RequestRef) {
+pub(super) async fn refused_as_held(app: &mut Paykit, request: &RequestRef) {
     for automatic in [false, true] {
         let refused = if automatic {
             app.pay_request_automatically(request, PayOptions::default())

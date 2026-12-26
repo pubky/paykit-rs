@@ -426,8 +426,15 @@ pub struct PeriodView {
     pub details: Vec<PeriodDetailsView>,
     /// Whether the record holds a proof of the period's payment, credited or not (Paykit wire
     /// 4.10). The payer's also where the wallet keeps that the period was paid, as a one-time
-    /// request's `Paid` (Paykit spec 7.1).
+    /// request's `Paid` (Paykit spec 7.1). On both sides also where the request's record notes
+    /// that it was paid (Paykit spec 6.1, "Paid periods").
     pub paid: bool,
+    /// The period is shown paid, on the payee's side credited, by the note in its request's
+    /// record alone: its own record moved to the user's Homeserver, and what that held can't be
+    /// read now (Paykit spec 6.1, "Paid periods"). What `details`, `receipt` and `allowance` lack
+    /// then says nothing: show the period as paid and its details as not readable now, never a
+    /// receipt as still to come. There is nothing to do for it.
+    pub record_unread: bool,
     /// The payer's: the period isn't shown paid, but a payment of it may have been made or may
     /// still be: one is being made, by this wallet or another own one, or its outcome isn't
     /// known (Paykit spec 7.2, 7.3). Show it as a status, also on a cancelled subscription,
@@ -439,7 +446,8 @@ pub struct PeriodView {
     /// 7.2). Show it as a payment in progress. `may_be_paid` is set then too. Never set on the
     /// payee's side.
     pub being_paid_here: bool,
-    /// Whether the payee issued a receipt for this period (Paykit wire 4.11).
+    /// Whether the payee issued a receipt for this period (Paykit wire 4.11). The payee's also
+    /// where the request's record notes the period.
     pub credited: bool,
     /// The receipt shown for the credit, when present (Paykit wire 4.11). Its Payment Reference
     /// is unset here: the request's is on the request itself.
@@ -459,6 +467,7 @@ impl TryFrom<sdk::PeriodView> for PeriodView {
             billing_period: period.billing_period.into(),
             details: period.details.into_iter().map(Into::into).collect(),
             paid: period.paid,
+            record_unread: period.record_unread,
             may_be_paid: period.may_be_paid,
             being_paid_here: period.being_paid_here,
             credited: period.credited,
@@ -941,8 +950,8 @@ impl NativeWallet {
     }
 
     /// Ask the counterparty to re-send selected messages and return the request's message ID.
-    /// A reply is best effort. Holds on sends, owed floor raises and unresolved overlapping
-    /// requests can prevent queuing (Paykit spec 8.1, 9, Paykit wire 4.12).
+    /// A reply is best effort. Holds on sends and owed floor raises can prevent queuing
+    /// (Paykit spec 8.1, 9, Paykit wire 4.12).
     pub async fn request_resend(
         &self,
         counterparty: Vec<u8>,

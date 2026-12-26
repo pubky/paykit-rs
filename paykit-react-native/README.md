@@ -172,9 +172,9 @@ a fourth where its wallet approves other apps:
 - `WalletStore`: the protected, device-bound store, with key reads, ordered
   scans, writer acquisition and release, and a conditional commit
   (`commitIf`).
-- `WalletHomeserver`: reads and writes on the user's Pubky Homeserver through
-  the user's authenticated session. Its methods are async and return
-  Promises.
+- `WalletHomeserver`: reads, writes and listings on the user's Pubky Homeserver
+  through the user's authenticated session, and whether that session is at the
+  user's current Homeserver. Its methods are async and return Promises.
 - `PaymentMethod`: the payment method. `pay`, `payment`, `allowanceHistory`,
   `verify` and `paidBy` are async and return Promises; `selectEndpoints`, `transfer`
   and `settlementId` are synchronous.
