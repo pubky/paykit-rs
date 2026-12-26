@@ -11,6 +11,7 @@ use paykit_lib::bodies::PaymentReceipt;
 use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
 use paykit_lib::history::MOVED_AFTER_MS;
+use paykit_lib::periods::PeriodRef;
 use paykit_lib::records::{ActivityRecord, ActivitySide, PaymentListRecord};
 use paykit_lib::{AttemptId, Body, ListVersion};
 use paykit_sdk::rail::Behaviour;
@@ -697,9 +698,20 @@ pub(crate) fn receipt_naming(
     attempt: AttemptId,
     refs: Vec<[u8; 32]>,
 ) {
+    receipt_of_period(w, payee, wallet, (attempt, None), refs);
+}
+
+/// As [`receipt_naming`], for the Billing Period if one is given.
+pub(crate) fn receipt_of_period(
+    w: &World,
+    payee: &TestSigner,
+    wallet: &Paykit,
+    (attempt, billing_period): (AttemptId, Option<PeriodRef>),
+    refs: Vec<[u8; 32]>,
+) {
     let body = PaymentReceipt {
         attempt_id: attempt,
-        billing_period: None,
+        billing_period,
         metadata: None,
         payment_reference: None,
     };
