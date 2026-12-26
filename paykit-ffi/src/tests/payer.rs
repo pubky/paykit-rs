@@ -10,14 +10,17 @@ use super::{
     TestResult,
 };
 use crate::{
-    Amount, NativeWallet, PayeePublicEndpoint, PaymentDecision, PaymentOptions, PaymentOutcome,
-    PaymentResult, PublicFailureKind, RefusalKind, RuntimeTimer, WalletError, WalletHost,
-    WalletScopes,
+    Amount, NativeWallet, OneTimeRequestStatus, PayeePublicEndpoint, PaymentDecision,
+    PaymentOptions, PaymentOutcome, PaymentResult, PublicFailureKind, RefusalKind, RuntimeTimer,
+    WalletError, WalletHost, WalletScopes,
 };
-use paykit_lib::{PaymentEndpointIdentifier, PaymentEndpointPayload};
-use paykit_sdk::{AppScopes, Paykit, PaykitConfig};
+use paykit_lib::{
+    Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
+    PaymentReference,
+};
+use paykit_sdk::{AppScopes, Paykit, PaykitConfig, RequestDestination, RequestDraft};
 use pubky_dispatch_client::{
-    app::{AppConfig, Publication},
+    app::{AppConfig, LocalWrite, Publication},
     store::MemoryStore,
     transport::{BoxFuture, FirstSend, Request, Response, Transport, TransportError},
 };
@@ -949,6 +952,128 @@ async fn pays_the_second_previewed_destination(world: &World) -> TestResult {
     Ok(())
 }
 
+/// Another of the buyer's wallets, which may pay from the account that `payer` pays from.
+async fn another_wallet(
+    world: &World,
+    signer: &mut Signer,
+    payer: &NativeWallet,
+) -> Result<Arc<NativeWallet>, Box<dyn std::error::Error>> {
+    let buyer = world.identity("buyer")?;
+    let scopes = AppScopes::new().pay().build()?;
+    let names = scopes.scopes.iter().map(String::as_str).collect::<Vec<_>>();
+    let asking = Asking::for_scopes(world.app_keys(&buyer, "laptop")?, &names)?;
+    let review = signer.review(asking.request.signed(), &asking.auth)?;
+    let approval = Box::pin(signer.approve(review)).await?;
+    let laptop = Box::pin(Paykit::join(
+        world.app_env(Arc::new(MemoryStore::new())),
+        Default::default(),
+        asking.join_request(buyer.public(), &approval)?,
+        payer.rail(),
+        Arc::new(RuntimeTimer),
+    ))
+    .await?;
+    signer.claim_delivered(&approval.request).await?;
+    Ok(NativeWallet::opened(
+        laptop,
+        payer.rail(),
+        crate::own_dispatch::OwnDispatch::over(world.transport()),
+        payer.home.clone(),
+        crate::relay::Relays::Loopback,
+        None,
+    )?)
+}
+
+/// A wallet holds the record of a payment without its receipt, which only its own copy of the
+/// record has, as one restored after a provider loss may: each list, and the request by itself,
+/// shows the seller's receipt.
+async fn shows_the_receipt_that_only_a_copy_has(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Account::open(root.path(), world.clock().clone());
+    let account = Arc::new(account);
+    let (host, payer, _, mut signer) =
+        Box::pin(enrolled_payer(world, root.path(), account.clone())).await?;
+    let (shop, mut seller) =
+        Box::pin(configured_shop_seller(world, &host, Default::default())).await?;
+    let buyer = world.identity("buyer")?;
+    Box::pin(receive(&mut seller)).await?;
+    seller.app_mut().allow_connect(&buyer.public()).await?;
+    Box::pin(received(&payer)).await?;
+    payer.allow_connect(shop.public().into()).await?;
+    let to = BTreeMap::from([(
+        PaymentEndpointIdentifier::new(IDENTIFIER)?,
+        PaymentEndpointPayload::new("lnbc1requested")?,
+    )]);
+    let amount = PaymentAmount {
+        asset: Asset::new("btc")?,
+        value: Decimal::new("7")?,
+    };
+    let reference = PaymentReference::new("order-1")?;
+    let draft = RequestDraft::new(amount, reference, RequestDestination::Endpoints(to));
+    let sent = Box::pin(seller.send_request(buyer.public(), draft)).await?;
+    let request: crate::RequestId = sent.request.ok_or("no request was sent")?.into();
+    Box::pin(received(&payer)).await?;
+    let paying = payer.pay_request(request.clone(), PaymentOptions::default());
+    paid(Box::pin(paying).await?)?;
+    super::finish_sends(&payer).await?;
+    let laptop = Box::pin(another_wallet(world, &mut signer, &payer)).await?;
+    super::periods::receive(&laptop).await?;
+    assert!(laptop.receipts().await?.entries.is_empty());
+
+    Box::pin(receive(&mut seller)).await?;
+    let sales = seller.payee_activity().await?;
+    let [sale] = &sales[..] else {
+        return Err("expected one sale".into());
+    };
+    let message = Box::pin(seller.confirm_payment(&sale.record))
+        .await?
+        .ok_or("missing receipt")?;
+    Box::pin(seller.flush()).await?;
+    Box::pin(received(&payer)).await?;
+    let copies = payer.lend(async |app| app.app().protocol_scan("paykit", b"cp/").await);
+    let copies: Vec<_> = copies
+        .await??
+        .into_iter()
+        .map(|(key, value)| LocalWrite::Put { key, value })
+        .collect();
+    assert_eq!(copies.len(), 1);
+    laptop
+        .lend(async move |app| app.app_mut().protocol_commit("paykit", &copies).await)
+        .await??;
+
+    let receipts = [
+        laptop.receipts().await?,
+        laptop.request_receipts(request.clone()).await?,
+    ];
+    for receipts in receipts {
+        assert!(receipts.complete);
+        assert_eq!((receipts.left_out, receipts.not_loaded), (0, 0));
+        let [receipt] = receipts.entries.as_slice() else {
+            return Err("expected one receipt".into());
+        };
+        assert_eq!(receipt.message_id, message);
+    }
+    let requests = laptop.requests().await?;
+    assert_eq!((requests.left_out, requests.not_loaded), (0, 0));
+    let [listed] = requests.entries.as_slice() else {
+        return Err("expected one request".into());
+    };
+    let alone = laptop.request(request).await?;
+    for shown in [listed, &alone] {
+        assert!(matches!(shown.status, OneTimeRequestStatus::Paid));
+        let receipt = shown.receipt.as_ref().ok_or("missing receipt")?;
+        assert_eq!(receipt.message_id, message);
+    }
+    assert_eq!(account.count(), 1);
+    laptop.shutdown().await?;
+    payer.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_payer_shows_the_receipt_that_only_a_copy_has() {
+    run(Backend::Scripted, shows_the_receipt_that_only_a_copy_has);
+}
+
 /// The receipt of a payment without a request is read with every other one, in the wallet that
 /// paid and in another of the identity's wallets, which has no such payment of its own and
 /// answers only once it has listed the records (Paykit spec 6, 8.4).
@@ -1012,28 +1137,7 @@ async fn reads_the_receipt_of_an_unrequested_payment(world: &World) -> TestResul
     let others = payer.request_receipts(other_request).await?;
     assert!(others.entries.is_empty());
 
-    let scopes = AppScopes::new().pay().build()?;
-    let names = scopes.scopes.iter().map(String::as_str).collect::<Vec<_>>();
-    let asking = Asking::for_scopes(world.app_keys(&buyer, "laptop")?, &names)?;
-    let review = signer.review(asking.request.signed(), &asking.auth)?;
-    let approval = Box::pin(signer.approve(review)).await?;
-    let laptop = Box::pin(Paykit::join(
-        world.app_env(Arc::new(MemoryStore::new())),
-        Default::default(),
-        asking.join_request(buyer.public(), &approval)?,
-        payer.rail(),
-        Arc::new(RuntimeTimer),
-    ))
-    .await?;
-    signer.claim_delivered(&approval.request).await?;
-    let laptop = NativeWallet::opened(
-        laptop,
-        payer.rail(),
-        crate::own_dispatch::OwnDispatch::over(world.transport()),
-        payer.home.clone(),
-        crate::relay::Relays::Loopback,
-        None,
-    )?;
+    let laptop = Box::pin(another_wallet(world, &mut signer, &payer)).await?;
     let unlisted = laptop.receipts().await?;
     assert!(unlisted.entries.is_empty() && !unlisted.complete);
     super::periods::receive(&laptop).await?;
