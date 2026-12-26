@@ -1025,7 +1025,7 @@ pub(crate) fn restore_paykit_layer(
         .map(|(key, value)| state::restored::<crate::hold::HoldEpoch>(key, value, &binder))
         .transpose()
         .map_err(|_| String::from("the backup's hold identifier cannot be read"))?;
-    let mut approvals = std::collections::BTreeSet::new();
+    let mut approvals = std::collections::BTreeMap::new();
     let mut confirmed_before = std::collections::BTreeSet::new();
     let mut executor_history = std::collections::BTreeMap::new();
     for (key, value) in restoring
@@ -1450,9 +1450,10 @@ pub(crate) fn restore_paykit_layer(
                 continue;
             }
             StateKey::ExecutionApproval { record, hold } => {
-                state::restored::<bool>(&key, &value, &binder).map_err(|_| unread())?;
+                let approved =
+                    state::restored::<bool>(&key, &value, &binder).map_err(|_| unread())?;
                 if hold.as_ref() == backup_epoch.as_ref().map(crate::hold::HoldEpoch::as_bytes) {
-                    approvals.insert(record);
+                    approvals.insert(record, approved);
                 }
                 continue;
             }
@@ -1878,12 +1879,13 @@ pub(crate) fn restore_paykit_layer(
             StateKey::PendingReply {
                 record,
                 reply: hash,
+                application,
             } => {
                 let reply = state::restored::<crate::allowances::PreparedPendingReply>(
                     &key, &value, &binder,
                 )
                 .map_err(|_| unread())?;
-                prepared_replies.insert((record, hash), reply);
+                prepared_replies.insert((record, hash, application), reply);
                 continue;
             }
             StateKey::OriginalAllowance(record) => {
@@ -2556,10 +2558,16 @@ pub(crate) fn restore_paykit_layer(
     );
     // A carried approval waits for the restore's verdict: a clean one makes it the current
     // hold's approval, and one that isn't clean drops it, so its Allowance is held until the
-    // user confirms again, as every first grant needs the current hold's approval.
-    for record in approvals {
+    // user confirms again, as every first grant needs the current hold's approval. One the
+    // user took back stays so under this restore's hold.
+    for (record, approved) in approvals {
+        let at = if approved {
+            key::restore_approval(&record)
+        } else {
+            key::execution_approval(&record, Some(&epoch))
+        };
         writes.push(
-            state::local_put(&key::restore_approval(&record), &true)
+            state::local_put(&at, &approved)
                 .map_err(|_| String::from("the restored approval cannot be written"))?,
         );
     }
@@ -2665,7 +2673,7 @@ pub(crate) fn restore_paykit_layer(
     // A previous publication can outlive both the backup and a narrowed certificate.
     // Discovery waits until this app holds plain paykit_request (Paykit spec 8.4.1).
     writes.push(state::local_put(key::LIST_DISCOVERY, &true).map_err(|e| e.to_string())?);
-    keep_installation_stops(restoring, &binder, &mut writes)?;
+    keep_installation_stops(restoring, &binder, &epoch, &mut writes)?;
     Ok(writes)
 }
 
@@ -2680,6 +2688,8 @@ pub(crate) fn restore_paykit_layer(
 ///   (Paykit spec 8.1);
 /// - every Allowance it removed from its consent list, which stays removed for good (the
 ///   consent list, Paykit spec 8.3);
+/// - every approval of automatic payments its user took back by rejecting or withdrawing the
+///   proposal, which stays so over the backup's (Paykit spec 8.3.1);
 /// - every answer it holds back, a rejection or a cancellation, marked restored as the
 ///   backup's are, so it is reported, never sent on this restore's word (Paykit spec 8.1,
 ///   "Blocked counterparties");
@@ -2700,6 +2710,7 @@ pub(crate) fn restore_paykit_layer(
 fn keep_installation_stops(
     restoring: &Restoring<'_, '_>,
     binder: &state::Binder<'_>,
+    epoch: &crate::hold::HoldEpoch,
     writes: &mut Vec<LocalWrite>,
 ) -> Result<(), String> {
     let written = |writes: &[LocalWrite], at: &[u8]| {
@@ -2757,6 +2768,41 @@ fn keep_installation_stops(
                     || key.as_slice() == approval.as_bytes())
         });
         writes.push(LocalWrite::Put { key: at, value });
+    }
+    let hold = restoring
+        .previous_local_scan(key::HOLD_EPOCH.as_bytes())
+        .map_err(|_| "the installation's hold identifier cannot be read")?
+        .into_iter()
+        .find(|(at, _)| at == key::HOLD_EPOCH.as_bytes())
+        .map(|(at, value)| state::restored::<crate::hold::HoldEpoch>(&at, &value, binder))
+        .transpose()
+        .map_err(|_| "the installation's hold identifier doesn't verify")?;
+    for (at, value) in restoring
+        .previous_local_scan(key::EXECUTION_APPROVALS.as_bytes())
+        .map_err(|_| "the installation's approvals cannot be read")?
+    {
+        let approved = state::restored::<bool>(&at, &value, binder)
+            .map_err(|_| "the installation holds an approval that doesn't verify")?;
+        let Some(StateKey::ExecutionApproval {
+            record,
+            hold: under,
+        }) = StateKey::parse(&at)
+        else {
+            return Err("the installation holds an invalid approval key".into());
+        };
+        if approved || under.as_ref() != hold.as_ref().map(crate::hold::HoldEpoch::as_bytes) {
+            continue;
+        }
+        let refused = key::execution_approval(&record, Some(epoch));
+        let approval = key::restore_approval(&record);
+        writes.retain(|w| {
+            !matches!(w, LocalWrite::Put { key, .. }
+                if key.as_slice() == refused.as_bytes() || key.as_slice() == approval.as_bytes())
+        });
+        writes.push(
+            state::local_put(&refused, &false)
+                .map_err(|_| "an approval taken back cannot be retained")?,
+        );
     }
     for (at, value) in restoring
         .previous_local_scan(key::HELD_ANSWERS.as_bytes())
@@ -3461,9 +3507,7 @@ impl Protocol for PaykitProtocol {
         if observation.record.collection == Collection::PayerActivity.name()
             || observation.record.collection == Collection::Allowances.name()
         {
-            let mut writes = crate::open_requests::observe(observation, context)?;
-            writes.extend(crate::allowances::opened_despite(observation, context)?);
-            return Ok(writes);
+            return crate::open_requests::observe(observation, context);
         }
         if observation.record.collection == Collection::PayeeActivity.name() {
             let read = crate::records::observed_payee(observation.record, &context.identity());
