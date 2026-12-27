@@ -446,11 +446,14 @@ impl PaymentResult {
         }
     }
 
-    /// Whether it was refused for a request without an answer, or the end of the wait for one.
-    pub(crate) fn is_no_answer(&self) -> bool {
+    /// Whether the call, whose wait the host ended, lacks an answer for it: refused, or paid
+    /// with the outcome still to be written.
+    pub(crate) fn is_unanswered(&self) -> bool {
         match &self.decision {
             PaymentDecision::Error { error } => error.is_no_answer(),
-            PaymentDecision::Outcome { .. } => false,
+            PaymentDecision::Outcome { outcome } => {
+                matches!(outcome, PaymentOutcome::PaidOutcomeUnwritten { .. })
+            }
         }
     }
 }

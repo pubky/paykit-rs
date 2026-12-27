@@ -1,20 +1,31 @@
 //! A host ends the wait of a payment by hand while the wallet's Dispatch doesn't answer
-//! ([`NativeWallet::stop_waiting_for_dispatch`]): until the attempt is saved nothing is paid, and
-//! from there the payment runs to its outcome (Paykit spec 7.2).
+//! ([`NativeWallet::stop_waiting_for_dispatch`]): until the attempt is saved nothing is paid. From
+//! there the payment runs until the method has answered, and is told as made at once then, with
+//! the rest left to a resume (Paykit spec 7.2).
 
 use super::{
     lookups::{as_time_passes, soon},
-    periods::{refusal, Wallets, ENDPOINT},
-    wallet::run,
+    method::Account,
+    periods::{receive, refusal, Wallets, ENDPOINT},
+    slow_pay::recorded,
+    wallet::{configured_shop_seller, enrolled_wallet, run},
 };
 use crate::{
     Amount, NativeWallet, PaymentDecision, PaymentOptions, PaymentOutcome, PaymentResult,
-    RequestId, WalletError,
+    RequestId, WalletError, WalletScopes,
 };
 use paykit_lib::{bodies::ListEndpoint, PaymentEndpointIdentifier, PaymentEndpointPayload};
+use paykit_sdk::PaykitConfig;
+use pubky_dispatch_client::app::AppConfig;
 use pubky_dispatch_core::enc::pubky_id;
 use pubky_dispatch_harness::{Backend, World};
-use std::{collections::BTreeMap, error::Error, mem::discriminant, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    error::Error,
+    mem::discriminant,
+    sync::{atomic::Ordering, Arc},
+    time::Duration,
+};
 use tokio::task::JoinHandle;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -243,4 +254,251 @@ async fn automatic_payment_goes_on(world: &World) -> TestResult {
 fn test_payment_under_an_allowance_does_not_end() {
     run(Backend::Scripted, automatic_payment_goes_on);
     run(Backend::Service, automatic_payment_goes_on);
+}
+
+/// Pay while the method holds the payment, and leave the call under way.
+async fn held_at_the_method(account: &Account, call: Call) -> Call {
+    soon(account.entered.notified()).await;
+    account.park.store(false, Ordering::SeqCst);
+    call
+}
+
+/// The payment was made, and the call answered before its outcome was written. Returns its attempt.
+async fn was_made(call: Call) -> TestResult<String> {
+    match decided(soon(call).await??)? {
+        PaymentOutcome::PaidOutcomeUnwritten { attempt_id } => Ok(attempt_id),
+        other => Err(format!("{:?}", discriminant(&other)).into()),
+    }
+}
+
+/// The Dispatch falls silent while the method pays. A stop before the method answers does
+/// nothing. One after it has the call answer at once that the payment was made, and doesn't end
+/// the calls behind it. Once the Dispatch answers again it is recorded, with one proof.
+async fn made_while_the_dispatch_is_silent(world: &World) -> TestResult {
+    let p = Box::pin(Wallets::open(world, false)).await?;
+    let mut paid = 0;
+    for what in BY_HAND {
+        let request = Box::pin(what.target(&p, world)).await?;
+        soon(p.payer.flush()).await?;
+        p.account.park.store(true, Ordering::SeqCst);
+        let call = held_at_the_method(&p.account, what.pay(&p, &request)?).await;
+        p.payer.stop_waiting_for_dispatch();
+        assert!(goes_on(&call).await, "{what:?}: the method still pays");
+        world.hold_back("POST", "/ops");
+        p.account.finish.notify_one();
+        held_back(world).await;
+        assert!(goes_on(&call).await, "{what:?}: that stop is over");
+        // Both wait for the wallet: a payment to the same contact, a preview for another one.
+        let behind = (what == ByHand::Unrequested).then(|| unrequested(&p.payer, &p));
+        let other = world.identity("other-buyer")?.public();
+        let preview = tokio::spawn({
+            let wallet = p.payer.clone();
+            async move {
+                let options = PaymentOptions::default();
+                let preview = wallet.contact_destination_preview(other.into(), btc(), options);
+                preview.await.map(drop)
+            }
+        });
+        assert!(goes_on(&preview).await);
+        p.payer.stop_waiting_for_dispatch();
+        let attempt = was_made(call)
+            .await
+            .map_err(|error| format!("{what:?}: {error}"))?;
+        assert!(p.payer.transport.unanswered.borrow().is_some(), "{what:?}");
+        paid += 1;
+        if let Some(behind) = behind {
+            assert!(goes_on(&behind).await);
+            world.let_go();
+            was_paid(behind).await?;
+            paid += 1;
+        }
+        world.let_go();
+        if let Err(error) = soon(preview).await? {
+            let ended = error.is_wait_ended() || error.is_no_answer();
+            assert!(!ended, "{what:?}: {error:?}");
+        }
+        recorded(&p.payer, &attempt).await?;
+        assert_eq!(p.account.count(), paid, "{what:?}");
+    }
+    p.close().await
+}
+
+#[test]
+fn test_payment_made_is_told_while_the_dispatch_is_silent() {
+    run(Backend::Scripted, made_while_the_dispatch_is_silent);
+    run(Backend::Service, made_while_the_dispatch_is_silent);
+}
+
+/// The method didn't make the payment, and the wait to write that is ended: told as a request
+/// without an answer, not as a payment ended before it began. A resume writes it, and the request
+/// can be paid then.
+async fn not_made_while_the_dispatch_is_silent(world: &World) -> TestResult {
+    let p = Box::pin(Wallets::open(world, false)).await?;
+    let request = Box::pin(ByHand::Request.target(&p, world)).await?;
+    soon(p.payer.flush()).await?;
+    p.account.park.store(true, Ordering::SeqCst);
+    p.account.fail_pay.store(true, Ordering::SeqCst);
+    let call = held_at_the_method(&p.account, ByHand::Request.pay(&p, &request)?).await;
+    world.hold_back("POST", "/ops");
+    p.account.finish.notify_one();
+    held_back(world).await;
+    p.payer.stop_waiting_for_dispatch();
+    refusal(
+        decided(soon(call).await??),
+        "outcome_unknown",
+        "transport_no_answer",
+    )?;
+    // Until a resume wrote it, the request isn't payable again.
+    world.let_go();
+    let again = ByHand::Request.pay(&p, &request)?;
+    refusal(
+        decided(soon(again).await??),
+        "retry_later",
+        "payment_in_progress",
+    )?;
+    assert_eq!(p.account.calls.load(Ordering::SeqCst), 1);
+    soon(p.payer.resume_payments()).await?;
+    assert_eq!(p.account.count(), 0);
+    p.account.fail_pay.store(false, Ordering::SeqCst);
+    was_paid(ByHand::Request.pay(&p, &request)?).await?;
+    assert_eq!(p.account.count(), 1);
+    p.close().await
+}
+
+#[test]
+fn test_payment_not_made_is_told_while_the_dispatch_is_silent() {
+    run(Backend::Scripted, not_made_while_the_dispatch_is_silent);
+    run(Backend::Service, not_made_while_the_dispatch_is_silent);
+}
+
+/// The wallet went on to a second payment while the method still had the first, and that second one
+/// waits for the Dispatch. The method answers: the first waits for its record behind it. A stop has
+/// the first answer, that it was made or, if it wasn't, that this is still open, and doesn't end the
+/// second.
+async fn answered_behind_a_call_that_waits(world: &World, made: bool) -> TestResult {
+    let p = Box::pin(Wallets::open(world, false)).await?;
+    publish_list(&p, world).await?;
+    soon(p.payer.flush()).await?;
+    p.account.park.store(true, Ordering::SeqCst);
+    p.account.fail_pay.store(!made, Ordering::SeqCst);
+    let first = held_at_the_method(&p.account, unrequested(&p.payer, &p)).await;
+    hold_reads(world)?;
+    let second = unrequested(&p.payer, &p);
+    held_back(world).await;
+    p.account.finish.notify_one();
+    assert!(goes_on(&first).await);
+    p.payer.stop_waiting_for_dispatch();
+    let first = decided(soon(first).await??)?;
+    assert!(goes_on(&second).await);
+    p.account.fail_pay.store(false, Ordering::SeqCst);
+    world.let_go();
+    was_paid(second).await?;
+    match first {
+        PaymentOutcome::PaidUnreported { attempt_id } if made => {
+            recorded(&p.payer, &attempt_id).await?;
+        }
+        PaymentOutcome::Pending { attempt_id } if !made => {
+            soon(p.payer.resume_payments()).await?;
+            let payments = soon(p.payer.payments()).await?;
+            let first = payments.iter().find(|entry| entry.attempt_id == attempt_id);
+            assert!(!first.ok_or("the payment is gone")?.paid_by_method);
+        }
+        other => return Err(format!("{:?}", discriminant(&other)).into()),
+    }
+    assert_eq!(p.account.count(), 1 + usize::from(made));
+    p.close().await
+}
+
+async fn made_behind_a_call_that_waits(world: &World) -> TestResult {
+    Box::pin(answered_behind_a_call_that_waits(world, true)).await
+}
+
+async fn not_made_behind_a_call_that_waits(world: &World) -> TestResult {
+    Box::pin(answered_behind_a_call_that_waits(world, false)).await
+}
+
+#[test]
+fn test_payment_made_is_told_behind_a_call_that_waits() {
+    run(Backend::Scripted, made_behind_a_call_that_waits);
+    run(Backend::Service, made_behind_a_call_that_waits);
+}
+
+#[test]
+fn test_payment_not_made_stays_pending_behind_a_call_that_waits() {
+    run(Backend::Scripted, not_made_behind_a_call_that_waits);
+    run(Backend::Service, not_made_behind_a_call_that_waits);
+}
+
+/// The claim's read gets no answer, so the payment to a public endpoint is made offline, and the
+/// Dispatch stays silent. A stop has the call answer at once that it was made. Once the Dispatch
+/// answers again the payment is recorded and its proof sent, once.
+async fn made_offline_while_the_dispatch_is_silent(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let scopes = WalletScopes {
+        pay: true,
+        manage_contacts: true,
+        ..Default::default()
+    };
+    let enrolled = enrolled_wallet(world, root.path(), account.clone(), scopes, None);
+    let (host, payer, ..) = Box::pin(enrolled).await?;
+    let publishing = PaykitConfig::default().with_app(AppConfig {
+        publishes_record: true,
+        ..AppConfig::default()
+    });
+    let (shop, mut seller) = Box::pin(configured_shop_seller(world, &host, publishing)).await?;
+    Box::pin(seller.receive(None)).await?;
+    let buyer = world.identity("buyer")?.public();
+    seller.app_mut().allow_connect(&buyer).await?;
+    payer.allow_connect(shop.public().into()).await?;
+    let offer = PaymentEndpointPayload::new("lnbc1public")?;
+    Box::pin(seller.set_public_endpoint(PaymentEndpointIdentifier::new(ENDPOINT)?, offer)).await?;
+    soon(receive(&payer)).await?;
+    soon(payer.flush()).await?;
+
+    world.lose_answer("GET", "/claims");
+    account.park.store(true, Ordering::SeqCst);
+    let call: Call = tokio::spawn({
+        let (payer, payee) = (payer.clone(), shop.public().into());
+        async move {
+            let options = PaymentOptions {
+                endpoint: Some(ENDPOINT.into()),
+                public_endpoints_confirmed: true,
+                ..PaymentOptions::default()
+            };
+            payer.pay_without_request(payee, btc(), options).await
+        }
+    });
+    let call = held_at_the_method(&account, call).await;
+    hold_reads(world)?;
+    account.finish.notify_one();
+    held_back(world).await;
+    // The payment looked the payee up at their own Dispatch too. That answer takes a turn in the
+    // wallet: did it come while the method paid, the wallet went on, and the payment waits for its
+    // record there. So the host may have to end the wait again, and hears of the payment either way.
+    let call = soon(async {
+        while !call.is_finished() {
+            payer.stop_waiting_for_dispatch();
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        call.await
+    });
+    let attempt = match decided(call.await??)? {
+        PaymentOutcome::PaidOutcomeUnwritten { attempt_id }
+        | PaymentOutcome::PaidUnreported { attempt_id } => attempt_id,
+        other => return Err(format!("{:?}", discriminant(&other)).into()),
+    };
+    world.let_go();
+    soon(payer.resume_payments()).await?;
+    recorded(&payer, &attempt).await?;
+    assert_eq!(account.count(), 1);
+    assert_eq!(account.calls.load(Ordering::SeqCst), 1);
+    payer.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_payment_made_offline_is_told_while_the_dispatch_is_silent() {
+    run(Backend::Scripted, made_offline_while_the_dispatch_is_silent);
+    run(Backend::Service, made_offline_while_the_dispatch_is_silent);
 }

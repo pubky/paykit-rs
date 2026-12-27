@@ -1,15 +1,17 @@
 //! The host ends the wait of a payment by hand while the user's own Dispatch doesn't answer
 //! ([`Paykit::calls_give_way_to`]): until the attempt is journaled the call ends with nothing
-//! paid, then or later, and from there it runs to its outcome (Paykit spec 7.2).
+//! paid, then or later. From there it runs until the method has answered, and what is still to be
+//! written of that answer it leaves to a resume (Paykit spec 7.2).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
     CommitOutcome, NotNowReason, PayOptions, PayOutcome, PayeeLookUp, PayeeTurn, Paykit,
-    PaykitConfig, PaykitError, Refusal, RequestRef, WaitingCall, WaitingCalls,
+    PaykitConfig, PaykitError, Refusal, RequestRef, Stage, WaitingCall, WaitingCalls,
 };
-use pubky_dispatch_client::app::HomeserverReader;
+use pubky_dispatch_client::app::{AppError, AppEvent, HomeserverReader};
 use pubky_dispatch_client::error::TransportError;
 use pubky_dispatch_client::store::StateStore;
 use pubky_dispatch_client::testing::{Fault, TestHomeserver};
@@ -278,6 +280,30 @@ impl Paying {
         }
     }
 
+    /// The own Dispatch answers again: the one payment is recorded, with nothing paid again and
+    /// one proof for the shop.
+    async fn recorded_once(&mut self, case: &str) {
+        self.gone.store(false, Ordering::SeqCst);
+        for _ in 0..2 {
+            Box::pin(self.wallet.resume_payments()).await.unwrap();
+        }
+        self.wallet.flush().await.unwrap();
+        let payments = self.wallet.payments().await.unwrap();
+        assert_eq!(payments.len(), 1, "{case}");
+        assert_eq!(payments[0].stage, Stage::Finished, "{case}");
+        assert_eq!(self.w.rail.all_pay_calls().len(), 1, "{case}");
+        let mut proofs = 0;
+        for _ in 0..2 {
+            let read = Box::pin(self.shop.receive(None)).await.unwrap().report;
+            let kinds = read.events.iter().filter_map(|event| match event {
+                AppEvent::MessageReceived { kind, .. } => Some(kind.as_str()),
+                _ => None,
+            });
+            proofs += kinds.filter(|kind| *kind == "paykit.payment_proof").count();
+        }
+        assert_eq!(proofs, 1, "{case}");
+    }
+
     async fn nothing_paid(&self) -> bool {
         self.w.rail.all_pay_calls().is_empty() && self.wallet.payments().await.unwrap().is_empty()
     }
@@ -290,13 +316,13 @@ fn was_ended(error: &PaykitError) -> bool {
     )
 }
 
-/// Whether the payment went through; `offline` for one the claim shows only later.
-fn paid(outcome: &PayOutcome, offline: bool) -> bool {
-    match outcome {
-        PayOutcome::Paid { .. } => !offline,
-        PayOutcome::PaidOutcomeUnwritten { .. } => offline,
-        _ => false,
-    }
+fn is_paid(outcome: &PayOutcome) -> bool {
+    matches!(outcome, PayOutcome::Paid { .. })
+}
+
+/// Paid, with the outcome still to be written: told at once.
+fn is_unwritten(outcome: &PayOutcome) -> bool {
+    matches!(outcome, PayOutcome::PaidOutcomeUnwritten { .. })
 }
 
 /// Pay `what` with the wait ended at each of its requests in turn. Returns the requests at which
@@ -313,11 +339,16 @@ async fn ended_at_each(what: ByHand) -> (Vec<String>, Vec<String>) {
         let offline = what == ByHand::Offline;
         let error = match told {
             Ok(outcome) => {
-                assert!(paid(&outcome, offline), "{outcome:?}, {case}");
+                let written = is_paid(&outcome);
+                assert!(written || is_unwritten(&outcome), "{outcome:?}, {case}");
                 assert_eq!(p.w.rail.all_executions().len(), 1, "{case}");
                 if at >= log.len() {
+                    assert_eq!(written, !offline, "{case}");
                     break;
                 }
+                // The host ended it before the method answered: nothing of the answer is written.
+                assert!(!after.is_empty() || !written, "{case}");
+                p.recorded_once(&case).await;
                 after.push(log.swap_remove(at));
                 continue;
             }
@@ -342,7 +373,7 @@ async fn ended_at_each(what: ByHand) -> (Vec<String>, Vec<String>) {
             assert!(p.nothing_paid().await, "{case}");
         }
         let outcome = p.pay(what).await.unwrap();
-        assert!(paid(&outcome, offline), "{outcome:?}, {case}");
+        assert_eq!(is_paid(&outcome), !offline, "{outcome:?}, {case}");
         assert_eq!(p.w.rail.all_executions().len(), 1, "{case}");
         before.push(log.swap_remove(at));
     }
@@ -356,7 +387,7 @@ fn asked(log: &[String], method: &str, path: &str) -> bool {
 }
 
 /// Ended before its attempt is journaled, a payment is no payment. Ended at any later answer it is
-/// made, once.
+/// made, once, and told as made. A resume writes what is missing.
 #[tokio::test]
 async fn test_hand_payment_ends_until_its_attempt_is_journaled() {
     for what in [ByHand::Request, ByHand::Period, ByHand::Unrequested] {
@@ -394,7 +425,7 @@ async fn test_hand_payment_ended_at_its_claim_asks_nobody_more() {
     assert!(log.last().unwrap().contains("/claims"), "{log:#?}");
     assert!(p.nothing_paid().await, "{log:#?}");
     let outcome = p.pay(ByHand::Unrequested).await.unwrap();
-    assert!(paid(&outcome, false), "{outcome:?}");
+    assert!(is_paid(&outcome), "{outcome:?}");
 }
 
 /// The seller's cancellation that an earlier read couldn't write is written by the payment, which
@@ -496,7 +527,7 @@ async fn test_only_a_payment_by_hand_ends() {
         s.wallet.calls_give_way_to(&calls);
         let _waiting = calls.add();
         let outcome = pays.pay(&mut s, &request).await.unwrap();
-        assert!(paid(&outcome, false), "{pays:?}: {outcome:?}");
+        assert!(is_paid(&outcome), "{pays:?}: {outcome:?}");
     }
     for what in [ByHand::Request, ByHand::Period, ByHand::Unrequested] {
         let mut p = Box::pin(Paying::new(what)).await;
@@ -520,7 +551,7 @@ async fn test_only_a_payment_by_hand_ends() {
             }
         };
         let outcome = staged.outcome.unwrap();
-        assert!(paid(&outcome, false), "{what:?}: {outcome:?}");
+        assert!(is_paid(&outcome), "{what:?}: {outcome:?}");
     }
 }
 
@@ -528,14 +559,51 @@ async fn test_only_a_payment_by_hand_ends() {
 #[tokio::test]
 async fn test_resume_of_a_payment_does_not_end() {
     let mut p = Box::pin(Paying::new(ByHand::Request)).await;
-    p.w.rail.next(paykit_sdk::rail::Behaviour::Hang);
+    p.w.rail.next(Behaviour::Hang);
     let first = p.pay(ByHand::Request).await.unwrap();
     assert!(matches!(first, PayOutcome::Pending { .. }), "{first:?}");
     p.w.rail.settle(&first.attempt_id(), true);
     let _waiting = p.stop.calls.add();
     let resumed = Box::pin(p.wallet.resume_payments()).await.unwrap();
     assert!(
-        matches!(resumed.as_slice(), [outcome] if paid(outcome, false)),
+        matches!(resumed.as_slice(), [outcome] if is_paid(outcome)),
         "{resumed:?}"
     );
+}
+
+/// A payment the method didn't make is told so once the host ends the wait to write that, never as
+/// one that was ended before it began. It can be made again once a resume wrote it.
+#[tokio::test]
+async fn test_hand_payment_not_made_is_told_without_its_outcome_written() {
+    for what in [ByHand::Request, ByHand::Period, ByHand::Unrequested] {
+        for behaviour in [Behaviour::Fail, Behaviour::Refuse] {
+            for at in 0.. {
+                assert!(at < 200, "{what:?}: the attempt is never written");
+                let mut p = Box::pin(Paying::new(what)).await;
+                p.w.rail.next(behaviour);
+                p.stop.begin(at);
+                let error = p.pay(what).await.unwrap_err();
+                let log = p.stop.end();
+                if was_ended(&error) {
+                    continue;
+                }
+                let case = format!("{what:?}, {behaviour:?}: {error:?}, {log:#?}");
+                assert!(asked(&log[at..=at], "POST", "/ops"), "{case}");
+                let PaykitError::Client(client) = &error else {
+                    panic!("{case}");
+                };
+                let gave_way = AppError::from(TransportError::GaveWay);
+                assert_eq!(client.unkept(), &gave_way, "{case}");
+                assert!(!asked(&log[at + 1..], "POST", "/ops"), "{case}");
+                Box::pin(p.wallet.resume_payments()).await.unwrap();
+                let payments = p.wallet.payments().await.unwrap();
+                assert_eq!(payments[0].stage, Stage::Finished, "{case}");
+                assert!(p.w.rail.all_executions().is_empty(), "{case}");
+                let outcome = p.pay(what).await.unwrap();
+                assert!(is_paid(&outcome), "{outcome:?}, {case}");
+                assert_eq!(p.w.rail.all_executions().len(), 1, "{case}");
+                break;
+            }
+        }
+    }
 }

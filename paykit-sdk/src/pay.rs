@@ -9268,6 +9268,7 @@ impl Paykit {
         why: &str,
     ) -> Result<PayOutcome> {
         self.learn_refused(entry).await?;
+        self.begin_report();
         self.report(entry, by).await.map(|outcome| match outcome {
             PayOutcome::Failed { attempt_id, .. } => PayOutcome::Failed {
                 attempt_id,
@@ -9419,11 +9420,15 @@ impl Paykit {
                 // the acceptance goes, the one signed for this handoff (Paykit spec 7.2
                 // step 2); one that can't be queued now is left to the report.
                 on_heap(|| self.learn_paid(entry, proof, paid_at_ms)).await?;
+                self.begin_report();
                 if let Err(error) = on_heap(|| self.release_acceptance(entry, acceptance)).await {
                     unless_stop(error)?;
                 }
             }
-            RailOutcome::Failed => self.learn_failed(entry, true).await?,
+            RailOutcome::Failed => {
+                self.learn_failed(entry, true).await?;
+                self.begin_report();
+            }
             RailOutcome::Pending => {
                 // The method shows the payment running, so its acceptance may go (Paykit spec
                 // 7.2 step 2); one the handoff couldn't queue is queued now, best effort, at
