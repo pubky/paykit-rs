@@ -684,6 +684,10 @@ impl Transport for SecondRead {
         })
     }
 
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send_before<'a>(
         &'a self,
         request: Request,
