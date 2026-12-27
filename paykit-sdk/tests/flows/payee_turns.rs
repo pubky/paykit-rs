@@ -1102,6 +1102,18 @@ enum ListWaiting {
 /// The destination of the list alice's wallet holds of bob's shop.
 const HELD: &str = "lno1held";
 
+/// Bob's shop withdraws its first list: a newer one that offers nothing.
+fn withdraw_list(w: &World, wallet: [u8; 16]) {
+    let list = PrivatePaymentList {
+        version: list_version(1, 2),
+        payment_endpoints: BTreeMap::new(),
+        expires_at: w.clock.now_ms() + 24 * HOUR_MS,
+    };
+    let kind = "paykit.private_payment_list";
+    let body = list.to_body().unwrap();
+    w.inject(&w.bob, "shop", &w.alice, &[wallet], kind, Vec::new(), body);
+}
+
 /// Alice's wallet, which holds a list of bob's shop, with `waiting` at it as in
 /// [`Waiting::payer`]. With the shop's app ID.
 async fn holding_a_list(waiting: ListWaiting) -> (Payer, [u8; 16]) {
@@ -1117,16 +1129,7 @@ async fn holding_a_list(waiting: ListWaiting) -> (Payer, [u8; 16]) {
             ListWaiting::Newer => {
                 list_from(w, "shop", app_id, list_version(1, 2), id, "lno1newer");
             }
-            ListWaiting::Withdrawal => {
-                let list = PrivatePaymentList {
-                    version: list_version(1, 2),
-                    payment_endpoints: BTreeMap::new(),
-                    expires_at: w.clock.now_ms() + 24 * HOUR_MS,
-                };
-                let kind = "paykit.private_payment_list";
-                let body = list.to_body().unwrap();
-                w.inject(&w.bob, "shop", &w.alice, &[app_id], kind, Vec::new(), body);
-            }
+            ListWaiting::Withdrawal => withdraw_list(w, app_id),
         }
         request
     })
@@ -1306,6 +1309,70 @@ async fn test_payee_turns_waiting_cancellation_ends_an_attempt_before_its_handof
             assert!(!p.wallet.has_unjudged_message_from(&bob).await.unwrap());
             if !cancelled {
                 paid_once(&p.w, &funded);
+                continue;
+            }
+            assert!(
+                !matches!(funded, Ok(PayOutcome::Paid { .. })),
+                "{case}: {funded:?}"
+            );
+            assert!(p.w.rail.all_executions().is_empty(), "{case}");
+            let payment = p.wallet.payments().await.unwrap().remove(0);
+            assert_eq!(payment.stage, Stage::Finished, "{case}: {payment:?}");
+        }
+    }
+}
+
+/// An attempt of a payment without a request, from bob's Private Payment List, waits before its
+/// handoff when his withdrawal of that list comes and waits too: funding it judges the
+/// withdrawal first and has the attempt written `failed`. With his newer list instead, it is
+/// paid as it was started (Paykit spec 7.2, 8.1, "Messages not judged yet"; 8.4).
+#[tokio::test]
+async fn test_payee_turns_waiting_withdrawal_ends_an_attempt_before_its_handoff() {
+    for in_turns in [true, false] {
+        for withdrawn in [true, false] {
+            let case = format!("in turns {in_turns}, withdrawn {withdrawn}");
+            let mut attempt = None;
+            let mut p = Payer::of_request(async |w, shop, wallet| {
+                let (app_id, id) = (wallet.app_id(), "btc-lightning-bolt12");
+                list_from(w, "shop", app_id, list_version(1, 1), id, HELD);
+                let request = request_from(shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+                wallet.receive(None).await.unwrap();
+                // Long enough for the handoff once bob's copy is no longer fresh.
+                let options = PayOptions::default().with_orphan_after_s(24 * HOUR_MS / 1000);
+                let payment = public_to_bob(w).with_options(options);
+                let staged = wallet
+                    .pay_without_request_staged(payment, |_| async { CommitOutcome::Pending })
+                    .await;
+                attempt = Some(staged.outcome.unwrap().attempt_id());
+                if withdrawn {
+                    withdraw_list(w, app_id);
+                } else {
+                    list_from(w, "shop", app_id, list_version(1, 2), id, "lno1newer");
+                }
+                request
+            })
+            .await;
+            let attempt = attempt.unwrap();
+            p.wallet.send_apart(true);
+            p.wallet.receive(None).await.unwrap();
+            let bob = p.w.bob_id();
+            assert!(p.wallet.has_unjudged_message_from(&bob).await.unwrap());
+
+            p.servers.sent();
+            let funded = calling(&mut p.wallet, in_turns, |app| {
+                Box::pin(app.fund_staged_attempt(attempt))
+            });
+            let funded = funded.await;
+            let sent = p.servers.sent();
+            let looked_up = |sent: &&String| sent.as_str() == "bob read identity.json";
+            assert_eq!(sent.iter().filter(looked_up).count(), 1, "{case}: {sent:?}");
+            if !withdrawn {
+                paid_once(&p.w, &funded);
+                assert_eq!(
+                    p.w.rail.paid_payload(&attempt).as_deref(),
+                    Some(HELD),
+                    "{case}"
+                );
                 continue;
             }
             assert!(

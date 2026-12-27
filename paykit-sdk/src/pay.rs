@@ -8352,7 +8352,8 @@ impl Paykit {
             .map_err(may_not_attempt)?;
         // Lives until the pay gate has judged the payee, which then doesn't look them up twice.
         let mut judging = None;
-        if entry.user_started && entry.request_hash.is_some() {
+        let from_a_list = entry.destination.list_version.is_some();
+        if entry.user_started && (entry.request_hash.is_some() || from_a_list) {
             let carrier = entry.kept_carrier(&self.identity())?;
             let confirmed = entry
                 .staged_identity_confirmed()?

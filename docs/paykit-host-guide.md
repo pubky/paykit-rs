@@ -1424,7 +1424,8 @@ payee's Private Payment List, first judges what its own look-up of the payee all
 refused as `Cancelled` if that shows their cancellation, and goes by a newer list or a
 withdrawal it shows: a destination of the older list that the user chose is refused, so show
 the new one. `fund_staged_attempt` judges the same way before it hands off an attempt the user
-started on a request or a Billing Period, and a cancellation has the attempt written `failed`.
+started on a request, a Billing Period or a destination from the payee's Private Payment List,
+and a cancellation, or a withdrawal of that list, has the attempt written `failed`.
 The next `receive` reports what was read. A payment to a public endpoint and an acceptance go
 on as if nothing waited. `resume_payments` likewise repeats no payment to them meanwhile, also none the user
 started, and reports it `Uncertain`. Payments to others go on.
