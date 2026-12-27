@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::FutureExt;
-use paykit_lib::bodies::{PrivatePaymentList, RequestDestination};
+use paykit_lib::bodies::{ListEndpoint, PrivatePaymentList, RequestDestination};
+use paykit_lib::{ListVersion, PaymentEndpointIdentifier, PaymentEndpointPayload};
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
     AllowanceRole, AllowanceStatus, AppScopes, AttemptId, CommitOutcome, HeldForUserReason,
@@ -1104,10 +1105,22 @@ const HELD: &str = "lno1held";
 
 /// Bob's shop withdraws its first list: a newer one that offers nothing.
 fn withdraw_list(w: &World, wallet: [u8; 16]) {
+    let expires_at = w.clock.now_ms() + 24 * HOUR_MS;
+    list_until(w, wallet, list_version(1, 2), BTreeMap::new(), expires_at);
+}
+
+/// Bob's shop sends the wallet a list that runs out at `expires_at`.
+fn list_until(
+    w: &World,
+    wallet: [u8; 16],
+    version: ListVersion,
+    payment_endpoints: BTreeMap<PaymentEndpointIdentifier, ListEndpoint>,
+    expires_at: u64,
+) {
     let list = PrivatePaymentList {
-        version: list_version(1, 2),
-        payment_endpoints: BTreeMap::new(),
-        expires_at: w.clock.now_ms() + 24 * HOUR_MS,
+        version,
+        payment_endpoints,
+        expires_at,
     };
     let kind = "paykit.private_payment_list";
     let body = list.to_body().unwrap();
@@ -1382,6 +1395,72 @@ async fn test_payee_turns_waiting_withdrawal_ends_an_attempt_before_its_handoff(
             assert!(p.w.rail.all_executions().is_empty(), "{case}");
             let payment = p.wallet.payments().await.unwrap().remove(0);
             assert_eq!(payment.stage, Stage::Finished, "{case}: {payment:?}");
+        }
+    }
+}
+
+/// An attempt from bob's Private Payment List that is over by what the wallet holds is written
+/// `failed` with nobody looked up and no message judged first: his withdrawal held already isn't
+/// lost behind a newer list that waits, and neither does an expired list have him asked (Paykit
+/// spec 7.2 step 1, 8.1, "Messages not judged yet").
+#[tokio::test]
+async fn test_payee_turns_attempt_that_is_over_judges_nothing_before_its_handoff() {
+    for in_turns in [true, false] {
+        for expired in [true, false] {
+            let case = format!("in turns {in_turns}, expired {expired}");
+            let mut attempt = None;
+            let mut p = Payer::of_request(async |w, shop, wallet| {
+                let (app_id, id) = (wallet.app_id(), "btc-lightning-bolt12");
+                let offered = ListEndpoint {
+                    payload: PaymentEndpointPayload::new(HELD).unwrap(),
+                    single_use: false,
+                };
+                let offers = BTreeMap::from([(endpoint(id), offered)]);
+                let expires_at = w.clock.now_ms() + 2 * HOUR_MS;
+                list_until(w, app_id, list_version(1, 1), offers, expires_at);
+                let request = request_from(shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+                wallet.receive(None).await.unwrap();
+                let options = PayOptions::default().with_orphan_after_s(24 * HOUR_MS / 1000);
+                let payment = public_to_bob(w).with_options(options);
+                let staged = wallet
+                    .pay_without_request_staged(payment, |_| async { CommitOutcome::Pending })
+                    .await;
+                attempt = Some(staged.outcome.unwrap().attempt_id());
+                if !expired {
+                    withdraw_list(w, app_id);
+                    wallet.receive(None).await.unwrap();
+                }
+                list_from(w, "shop", app_id, list_version(1, 3), id, "lno1newer");
+                request
+            })
+            .await;
+            let attempt = attempt.unwrap();
+            if expired {
+                p.w.clock.advance_ms(2 * HOUR_MS);
+            }
+            p.wallet.send_apart(true);
+            p.wallet.receive(None).await.unwrap();
+            let bob = p.w.bob_id();
+            assert!(p.wallet.has_unjudged_message_from(&bob).await.unwrap());
+
+            p.servers.sent();
+            let funded = calling(&mut p.wallet, in_turns, |app| {
+                Box::pin(app.fund_staged_attempt(attempt))
+            });
+            let funded = funded.await;
+            let sent = p.servers.sent();
+            assert!(
+                !sent.iter().any(|sent| sent == "bob read identity.json"),
+                "{case}: {sent:?}"
+            );
+            assert!(
+                !matches!(funded, Ok(PayOutcome::Paid { .. })),
+                "{case}: {funded:?}"
+            );
+            assert!(p.w.rail.all_executions().is_empty(), "{case}");
+            let payment = p.wallet.payments().await.unwrap().remove(0);
+            assert_eq!(payment.stage, Stage::Finished, "{case}: {payment:?}");
+            assert!(p.wallet.has_unjudged_message_from(&bob).await.unwrap());
         }
     }
 }

@@ -8353,7 +8353,16 @@ impl Paykit {
         // Lives until the pay gate has judged the payee, which then doesn't look them up twice.
         let mut judging = None;
         let from_a_list = entry.destination.list_version.is_some();
-        if entry.user_started && (entry.request_hash.is_some() || from_a_list) {
+        // What ends the wait already is told by what this app holds before it judges any more:
+        // a withdrawal it holds could give way to a newer list, and an attempt that is over is
+        // no reason to look the payee up.
+        if entry.user_started
+            && (entry.request_hash.is_some() || from_a_list)
+            && self.has_message_holding_payments(&entry.payee).await?
+            && on_heap(|| self.wait_over_here(&entry, None))
+                .await?
+                .is_none()
+        {
             let carrier = entry.kept_carrier(&self.identity())?;
             let confirmed = entry
                 .staged_identity_confirmed()?
@@ -12674,6 +12683,17 @@ impl Paykit {
                 crate::HeldForUserReason::AttemptCheck(PAST_HANDOFF_WINDOW),
             ));
         }
+        self.wait_over_here(entry, payee_generation).await
+    }
+
+    /// [`Paykit::wait_over`] without the claim: what this app holds alone.
+    async fn wait_over_here(
+        &self,
+        entry: &JournalEntry,
+        payee_generation: Option<u64>,
+    ) -> Result<Option<Refusal>> {
+        let ended = |refusal| Ok(Some(refusal));
+        let now = self.now();
         if self.payment_deadline_passed(self.payment_deadline(entry)?, now) {
             return ended(Refusal::DeadlinePassed);
         }
