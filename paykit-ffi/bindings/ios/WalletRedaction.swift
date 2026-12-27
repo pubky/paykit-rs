@@ -413,6 +413,12 @@ extension ReceiptDetails: CustomStringConvertible, CustomDebugStringConvertible,
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
 
+extension ReceiptList: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "ReceiptList(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
 extension RecoveryMembers: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "RecoveryMembers(<redacted>)" }
     public var debugDescription: String { description }
@@ -577,6 +583,12 @@ extension SwapAnswer: CustomStringConvertible, CustomDebugStringConvertible, Cus
 
 extension SwapAttempt: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "SwapAttempt(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
+extension SwapClaimRead: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "SwapClaimRead(<redacted>)" }
     public var debugDescription: String { description }
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
@@ -967,6 +979,12 @@ extension StopSubject: CustomStringConvertible, CustomDebugStringConvertible, Cu
 
 extension StoreWrite: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "StoreWrite(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
+extension SwapClaimEnd: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "SwapClaimEnd(<redacted>)" }
     public var debugDescription: String { description }
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }

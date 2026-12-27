@@ -7,6 +7,149 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+## [0.2.0-rc11] - 2026-12-27
+
+Eleventh published build of Paykit v0.2, for integration work. It is not the launch build.
+
+### Records of finished payments
+
+- Records of finished payments now move from the Dispatch to the user's
+  Homeserver, while the app is idle (`updateHistory`, `HistoryWork::idle`). A
+  payment's record moves once it is finished, at least 30 days old and once such
+  records fill a file. Payments that were never made, and those whose outcome
+  could still change, stay. An app without Paykit's folder on the Homeserver
+  keeps its records at the Dispatch (Paykit spec 6.1).
+- A paid Billing Period moves too, after its request's record notes it as paid.
+  The subscription's own record stays (Paykit spec 6.1, "Paid periods").
+- A move changes nothing that the lists and details show. A device that hasn't
+  loaded a moved payment yet, as after a restore, counts it in `not_loaded`
+  (`notLoaded`) until `updateHistory` has loaded it (Paykit spec 6.1).
+- Period details no longer open a new record for a Billing Period that was noted
+  as paid in the meantime (Paykit spec 6.1).
+- A receipt, or the proof of a second payment, that arrives after the payment's
+  record moved is taken. The payee is told of a payment made twice and credits
+  nothing more (Paykit spec 6.1, "A late message or payment"). New for Rust
+  hosts: `HistoryWork::before_credit`.
+- The recovery backup is smaller. The receipt of a moved payment leaves it, and
+  an app holding plain `paykit_request` leaves out what the identity's other
+  apps requested and credited under a label. What refuses a second credit stays
+  in it (Paykit spec 6, "Verified receipts").
+
+### Restore and provider loss
+
+- The lists of requests, payee activity, receipts and Allowances answer right
+  after a restore, with the payments the backup knew, and say with `complete`
+  whether the app has listed its records. Paying and crediting still wait for
+  that. Until a payment's record moves, the backup keeps a copy of what the
+  lists show of it, about 3 KB for each payment made. Breaking: `receipts` and
+  `requestReceipts` return a `ReceiptList` with `entries`, `left_out`,
+  `not_loaded` and `complete`; `Paykit::receipts` returns an `ActivityList`.
+- While a start of the identity's account that was cut off isn't finished, the
+  calls for the identity's other apps answer `Recovery` with the code
+  `account_start_unfinished`, not `ApprovalRefused`.
+  `WalletHost::start_account_again` with the saved `signer_id` and no `loss`
+  finishes the start. `ReviewedApp::approve` then needs a new review and a new
+  yes of the user.
+- A rejection or cancellation that a full limit refused is still recorded by
+  itself after a restore that finds the request's record unreadable, once the
+  record reads again.
+- A restore in place keeps the later of two divergence marks of one record.
+- An unproven payment of a request without `accepted_at` and without a deadline
+  is never repeated automatically, and by hand only as one that may already be
+  paid.
+- In a restored app's first read, a call that waits goes on after one page.
+- After a restore beside another device's older record, the receipt shows at
+  once. A moved payment whose history file is missing counts as not loaded, and
+  a valid proof that arrived for a cancelled or rejected request shows also once
+  its record moved (Paykit spec 8.1, "Messages that cross").
+
+### Money rules
+
+- A payment made by an app the user then removed no longer stays open at the
+  payee because the app's proof never arrived, or was dropped. Another current
+  app of the user that holds `paykit_pay` signs a new proof and sends it once,
+  for 30 days after the first one. Nothing is paid again and the payee credits
+  the payment once (Paykit spec 7.3, "A removed app's proof").
+- A payment or preview to a contact none of whose apps sends Private Payment
+  Lists is refused with `NoPrivateLists` (`no_private_lists`), where it waited
+  for a list for good. The first payment to somebody the wallet never sent
+  anything to still answers `WaitingForList` (Paykit spec 8.4).
+- `resumeAllowanceExecutor` and `confirmAllowanceExecutor` answer
+  `dispatch_unavailable` (`RetryLater`) while a record they need can't be read
+  for now, where they answered `allowance_execution_held` (`NeedsUser`). What
+  the user approved stays. `allowanceResume` and `confirmAllowanceResume` answer
+  so too after a restore. Not covered yet: the ledger's second read, once it
+  moved or after a restore.
+
+### Allowances
+
+- A payment under an Allowance, and the list of Allowances, look up what they
+  need by its key, so they no longer read every write and claim entry the app
+  holds.
+- An Allowance gives back the amount of a payment that another of the user's
+  wallets confirmed as failed, also when that wallet has renewed its certificate
+  since. Before, the amount could stay reserved.
+- A pending Allowance proposal the app can't read no longer holds back every new
+  one. It counts as one of the eight with every counterparty. A received
+  proposal is no longer dropped when the withdrawal that made room for it came
+  in the same read (Paykit spec 8.3.1). `allowances()` returns `AllowanceList`,
+  with `never_open` (`neverOpen`) beside `left_out`.
+
+### Sending and contacts
+
+- One contact whose server doesn't answer no longer holds up the others: what
+  the user sends goes at once, and what the app sends by itself takes turns, so
+  that a silent server gives up its place after 2 seconds while others wait.
+  After a contact's `429 rate_limited` its messages wait as long as it says.
+- While the user's own Dispatch doesn't answer, a new request no longer keeps a
+  further request, the cancellation of a sent request or the end of an Allowance
+  waiting for its time limit. It answers `Kept` and goes again by itself, once.
+  New: `stopWaitingForFirstTry()` in the bindings, and
+  `Paykit::requests_give_way_to` and `SentRequest::gave_way` in the SDK.
+- Two messages to one contact no longer arrive in the wrong order when the app
+  had to read the deny list again before sending the first (Paykit spec 8.1).
+
+### Bindings
+
+- Breaking: `WalletHomeserver.get` has a third parameter, `limitMs`, after which
+  the app ends the request itself. For Rust hosts the Dispatch client's
+  `Transport` needs `sleep`, and `HomeserverReader::get` takes `limit_ms`.
+- New `proofJson` on `OneTimeRequest`, the payer's `PeriodView` and
+  `PaymentEntry` (Rust: `proof` on `RequestView`, `PeriodView` and
+  `PaymentView`): the proof the payment method gave, also after a restore and
+  once the record moved to the user's Homeserver. It is for the app to find the
+  payment in its own wallet, not to be shown or logged.
+- The bytes of `backup()` are UTF-8 text in every version, so a host may store
+  them as a string.
+
+### Spec and vectors
+
+- Dispatch is pinned to `755109b15c714f5849c176344bd854bb411c18e7`. The Dispatch service's own code is the
+  same as at `4ff5bae82e63191e6b926e127fee4a321d9c086c`, so a service that
+  runs that revision, or any from it up to the new pin, needs no update and
+  keeps its database.
+- With the new Dispatch revision, an app whose Dispatch is gone finds the
+  account started again elsewhere by itself, a message to a contact who moved
+  isn't given up too early, two contradicting `identity.json` files of a contact
+  hold up its messages only until a newer one is seen
+  (`swap_provider_equivocated` is `RetryLater` now), and after a provider loss
+  the app lists its records again.
+- Stores and backups written by rc10 and earlier builds are refused: Paykit's
+  local version goes from 10 to 11 and the Dispatch client's from 6 to 7. Make
+  new wallets and approve sellers' apps again.
+- With the new Dispatch revision, one step of the move to the Homeserver reads
+  at most eight history files, a backup right after an interrupted read works
+  the first time, and an upload after a provider loss keeps a rate limit's wait
+  from the moment of the answer.
+- The spec now lets apps move finished records (Paykit spec 6.1), has another
+  own app send a removed app's proof (7.3) and says how a pending proposal that
+  can't be read counts (8.3.1). No vector changed.
+
+### Swaps
+
+- New `swap_take_claim`, `swap_read_claim` and `swap_close_claim` in the bindings: one device of the
+  user at a time claims or refunds a swap (swap spec Section 6).
+
 ## [0.2.0-rc10] - 2026-12-26
 
 Tenth published build of Paykit v0.2, for integration work. It is not the launch build.
@@ -238,8 +381,6 @@ Tenth published build of Paykit v0.2, for integration work. It is not the launch
   whatever else its certificate lists or lacks (swap spec Section 2).
 - `swap_open_payment` and `swap_commit` refuse a quote out of the bounds `swap_quote` holds
   it to (swap spec Section 5).
-- New `swap_take_claim`, `swap_read_claim` and `swap_close_claim` in the bindings: one device of the
-  user at a time claims or refunds a swap (swap spec Section 6).
 
 ## [0.2.0-rc9] - 2026-12-25
 
