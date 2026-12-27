@@ -8352,17 +8352,7 @@ impl Paykit {
             .map_err(may_not_attempt)?;
         // Lives until the pay gate has judged the payee, which then doesn't look them up twice.
         let mut judging = None;
-        let from_a_list = entry.destination.list_version.is_some();
-        // What ends the wait already is told by what this app holds before it judges any more:
-        // a withdrawal it holds could give way to a newer list, and an attempt that is over is
-        // no reason to look the payee up.
-        if entry.user_started
-            && (entry.request_hash.is_some() || from_a_list)
-            && self.has_message_holding_payments(&entry.payee).await?
-            && on_heap(|| self.wait_over_here(&entry, None))
-                .await?
-                .is_none()
-        {
+        if self.judges_before_ending(&entry).await? {
             let carrier = entry.kept_carrier(&self.identity())?;
             let confirmed = entry
                 .staged_identity_confirmed()?
@@ -12763,6 +12753,31 @@ impl Paykit {
             }
         }
         Ok(None)
+    }
+
+    /// Whether what waits of the payee's is judged before the wait of `entry` ends: for an
+    /// attempt the user started on a request, a Billing Period or a destination of the payee's
+    /// Private Payment List (Paykit spec 8.1, "Messages not judged yet").
+    ///
+    /// Not where the attempt is over by what this app holds, which is no reason to look the
+    /// payee up. Nor, on neither a request nor a Billing Period, while this app holds a
+    /// withdrawal of the list: only a withdrawal could stop the attempt, and the one held must
+    /// not give way to a newer list before the handoff's checks, which know the generation the
+    /// payee has reached, say whether it counts. None that waits could count where it doesn't:
+    /// a newer one names no earlier generation.
+    async fn judges_before_ending(&mut self, entry: &JournalEntry) -> Result<bool> {
+        let of_a_request = entry.request_hash.is_some();
+        let from_a_list = entry.destination.list_version.is_some();
+        if !entry.user_started
+            || !(of_a_request || from_a_list)
+            || !self.has_message_holding_payments(&entry.payee).await?
+            || (!of_a_request && !self.withdrawals_held(entry).await?.is_empty())
+        {
+            return Ok(false);
+        }
+        let generation = self.payee_generation_held(entry).await?;
+        let over = on_heap(|| self.wait_over_here(entry, generation)).await?;
+        Ok(over.is_none())
     }
 
     /// Whether the payee withdrew the Private Payment List `entry` pays, as far as this app
