@@ -780,6 +780,50 @@ async fn test_unjudged_messages_a_payment_read_are_told_after_a_later_step_faile
 }
 
 #[tokio::test]
+async fn test_unjudged_messages_a_payment_read_are_told_after_the_store_went_down() {
+    // As above, with a store that answers nothing more from the step that fails until the
+    // payment ended. `accepted`: the read also tells of a rejection bob's Dispatch took, and
+    // the store goes down as the wallet looks whether the host is told of it.
+    for accepted in [false, true] {
+        let mut s = Setup::new().await;
+        let (request, sale) = s.one_time("1").await;
+        let (other, _) = s.one_time("2").await;
+        s.receive().await;
+        s.cancel(&sale).await;
+        s.receive_unjudged().await;
+        if accepted {
+            let rejection = s.wallet.reject_request(&other, None).await.unwrap();
+            let kept = format!("p/paykit/qs/{rejection}");
+            s.store.fail_get_after(kept.as_bytes(), 0);
+        } else {
+            s.store.fail_next_scan(b"se/");
+        }
+        s.store.stay_down();
+        assert!(s.waits().await, "{accepted}");
+        let error = Pays::RequestByHand.pay(&mut s, &request).await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                PaykitError::Client(AppError::Store(StoreError::Unavailable))
+            ),
+            "{accepted}: {error:?}"
+        );
+        s.store.heal();
+        let mut told = 0;
+        for _ in 0..2 {
+            let events = s.wallet.receive(None).await.unwrap().report.events;
+            let cancellation = |event: &&AppEvent| {
+                matches!(event, AppEvent::MessageReceived { kind, .. }
+                    if kind == "paykit.payment_request_cancellation")
+            };
+            told += events.iter().filter(cancellation).count();
+        }
+        assert_eq!(told, 1, "{accepted}");
+        assert!(s.nothing_paid().await, "{accepted}");
+    }
+}
+
+#[tokio::test]
 async fn test_unjudged_message_shows_to_the_host_of_its_sender_only() {
     // The host asks before it starts an Allowance: no request goes for the answer.
     let mut s = Setup::new().await;
