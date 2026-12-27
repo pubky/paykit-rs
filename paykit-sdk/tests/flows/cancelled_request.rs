@@ -843,6 +843,54 @@ async fn lost_cancellation(
 }
 
 #[tokio::test]
+async fn test_cancelled_request_sent_again_still_goes_after_a_restore() {
+    // The cancellation signed anew for alice's proof of February still waits for her service
+    // when the shop is backed up. The record holds the first one, which says the same, so the
+    // restored shop sends the new one as it was signed, once, and tells its host nothing:
+    // March isn't paid.
+    for in_place in [false, true] {
+        let w = World::new();
+        let mut wallet = blocking_wallet(&w).await;
+        let kept = store();
+        let mut shop = seller(&w, "shop", Arc::clone(&kept)).await;
+        let (request, _) = lost_cancellation(&w, &mut shop, &mut wallet).await;
+        shop.receive(None).await.unwrap();
+        w.clock.advance_ms(HOUR_MS);
+        let paid = by_policy(&mut wallet, &request, february()).await.unwrap();
+        assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+        let before = from_bob(&w);
+        w.router.remove(ALICE_ORIGIN);
+        shop.receive(None).await.unwrap();
+        let queued = shop.queued_in_delivery().await.unwrap();
+        assert_eq!(queued.len(), 1, "{queued:?}");
+        let anew = queued[0].msg_id.clone();
+        let backup = shop.backup().await.unwrap();
+        drop(shop);
+        w.router.add_dispatch(ALICE_ORIGIN, w.alice.dispatch());
+
+        let mut shop = restored(&w, if in_place { kept } else { store() }, &backup).await;
+        shop.finish_restore().await.unwrap();
+        for _ in 0..2 {
+            let summary = shop.receive(None).await.unwrap();
+            assert!(untold(&summary.report.events), "{:?}", summary.report);
+            shop.flush().await.unwrap();
+        }
+        assert_eq!((from_bob(&w), to_go_again(&shop).await), (before + 1, 0));
+        assert!(owed(&shop).await.is_empty());
+        let read = wallet.receive(None).await.unwrap();
+        assert!(read.applied.contains(&anew), "{:?}", read.applied);
+        let shown = wallet.request(&request).await.unwrap().status;
+        assert_eq!(shown, RequestStatus::Cancelled);
+
+        let next = march().starts_at + HOUR_MS - w.clock.now_ms();
+        w.clock.advance_ms(next);
+        let refused = by_policy(&mut wallet, &request, march()).await.unwrap_err();
+        assert_eq!(refused.refusal(), Some(&Refusal::Cancelled), "{refused:?}");
+        assert_eq!(w.rail.all_executions().len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn test_cancelled_request_goes_again_for_a_proof_placed_later() {
     // The shop can't place alice's proof when it reads it: its writes are refused, or its
     // record of the request doesn't read for now. Once the proof is placed, the lost
