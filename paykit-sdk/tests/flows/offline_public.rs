@@ -1244,6 +1244,37 @@ async fn test_offline_public_restored_kept_failed_answer_reads_pending_history()
     restored_kept_failed_answer(false).await;
 }
 
+/// The method's own `Paid` for an offline handoff comes while its history, which still shows
+/// the payment failed, is read: the payment is journaled with its proof, never finished failed
+/// (Paykit spec 7.1, No new attempt once paid; 7.2).
+#[tokio::test]
+async fn test_offline_public_paid_answer_during_the_history_read_is_journaled() {
+    use futures_util::FutureExt;
+    use paykit_sdk::{rail::RailOutcome, Rail};
+
+    let (world, mut restored, id) = restored_open_attempt_with_history(true).await;
+    let rail = std::sync::Arc::clone(&world.rail);
+    world.rail.during_next_lookup(move || {
+        rail.settle(&id, true);
+        let paid = rail.payment(id).now_or_never().unwrap();
+        rail.keep_handoff_answer(&id, paid.unwrap().unwrap());
+        rail.next_lookups_answer(vec![Some(RailOutcome::Failed)]);
+    });
+    let outcomes = restored.resume_payments().await.unwrap();
+    // Its claim says nothing of a restored attempt, so the outcome isn't written there yet.
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [PayOutcome::PaidOutcomeUnwritten { attempt_id, .. }] if *attempt_id == id
+        ),
+        "{outcomes:?}"
+    );
+    let payments = restored.payments().await.unwrap();
+    assert_eq!(payments.len(), 1, "{payments:?}");
+    assert!(payments[0].paid_by_method, "{payments:?}");
+    assert_eq!(world.rail.pay_calls(&id), 1);
+}
+
 /// The method's late refusal of an offline handoff ends it, with no payment started and no
 /// look at its history (Paykit spec 7.2).
 #[tokio::test]

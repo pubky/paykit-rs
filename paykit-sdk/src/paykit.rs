@@ -2069,22 +2069,28 @@ impl Paykit {
             Err(error) => error,
         };
         // The events as shown when the step failed: it may have come after what they are judged
-        // by was gone. Before they were judged, all of that still stands.
-        let events = match shown {
-            Some(events) => Ok(events),
-            None => on_heap(|| self.shown_events(std::mem::take(&mut report.events))).await,
+        // by was gone. Before they were judged, all of that still stands. Only an event about a
+        // delivery needs the store for it, and is left out where the store can't tell.
+        report.events = match shown {
+            Some(events) => events,
+            None => {
+                let mut events = Vec::new();
+                for event in std::mem::take(&mut report.events) {
+                    if let Ok(shown) = on_heap(|| self.shown_events(vec![event])).await {
+                        events.extend(shown);
+                    }
+                }
+                events
+            }
         };
-        if let (Ok(events), Ok(divergent)) =
-            (events, on_heap(|| self.newly_paused(&paused_before)).await)
-        {
-            report.events = events;
-            self.remember_read(ReceiveSummary {
-                applied: applied(&report),
-                report,
-                divergent,
-                ..ReceiveSummary::default()
-            });
-        }
+        // Where the store can't tell what paused, the host still gets the rest.
+        let paused = on_heap(|| self.newly_paused(&paused_before)).await;
+        self.remember_read(ReceiveSummary {
+            applied: applied(&report),
+            report,
+            divergent: paused.unwrap_or_default(),
+            ..ReceiveSummary::default()
+        });
         Err(error)
     }
 

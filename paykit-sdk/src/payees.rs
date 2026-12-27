@@ -550,17 +550,21 @@ impl Paykit {
                 mark
             }
         };
-        let now = match look_up {
+        let (now, copy) = match look_up {
             Some((wanted, confirmed)) => {
-                let _ = self.payee_identity_with(wanted, confirmed).await?;
-                Judged::AfterLookUp
+                let copy = self.payee_identity_with(wanted, confirmed).await?;
+                (Judged::AfterLookUp, copy.map(drop))
             }
-            None => Judged::WithoutLookUp,
+            None => (Judged::WithoutLookUp, Ok(())),
         };
         if now == earlier {
             return Ok(None);
         }
         self.note_judged(payee, now);
+        // With no copy to go by, a second judging finds what the first did: it reads nothing.
+        if earlier != Judged::Not && matches!(copy, Err(Refusal::IdentityUnavailable(_))) {
+            return Ok(None);
+        }
         Ok(Some(Judging(mark)))
     }
 

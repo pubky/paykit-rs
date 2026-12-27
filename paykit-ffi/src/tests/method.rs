@@ -61,6 +61,8 @@ pub(super) struct Account {
     /// A payment lookup answers nothing, as a history that doesn't hold the payment, such as
     /// one another app made.
     pub lookup_silent: AtomicBool,
+    /// A payment lookup answers that the payment failed, whatever `pay` comes to.
+    pub lookup_failed: AtomicBool,
     /// `payment` fails: the history can't be read.
     pub lookup_throws: AtomicBool,
     /// `pay` waits for `finish` before it answers. Set from the start on an account opened
@@ -142,6 +144,7 @@ impl Account {
             throw_callbacks: AtomicBool::new(false),
             lookup_pending: AtomicBool::new(false),
             lookup_silent: AtomicBool::new(false),
+            lookup_failed: AtomicBool::new(false),
             lookup_throws: AtomicBool::new(false),
             park: AtomicBool::new(false),
             freeze: AtomicBool::new(false),
@@ -423,6 +426,9 @@ impl PaymentMethod for Account {
         }
         if self.lookup_silent.load(Ordering::SeqCst) {
             return Ok(None);
+        }
+        if self.lookup_failed.load(Ordering::SeqCst) {
+            return Ok(Some(MethodOutcome::Failed));
         }
         let paid = super::storage::connect(&self.file)
             .query_row("SELECT attempt FROM payments WHERE attempt=?1", [id], |r| {

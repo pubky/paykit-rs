@@ -5,10 +5,11 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use futures_util::FutureExt;
 use paykit_lib::AttemptId;
-use paykit_sdk::rail::Behaviour;
+use paykit_sdk::rail::{Behaviour, RailOutcome};
 use paykit_sdk::{
-    MessageDelivery, PayOptions, PayOutcome, PayeeStatus, Paykit, PaykitConfig, Rail,
+    AppScopes, MessageDelivery, PayOptions, PayOutcome, PayeeStatus, Paykit, PaykitConfig, Rail,
     ReconcileFinish, Refusal, RequestRef, Resolution, Stage,
 };
 use pubky_dispatch_client::app::HomeserverReader;
@@ -1805,6 +1806,110 @@ async fn test_resume_own_failed_outcome_then_paid_history_refuses_a_replacement(
         "{looked_up}"
     );
     assert_not_paid_again(&w, &mut wallet, &request).await;
+}
+
+/// A payment whose `pay` outlived the wallet's wait, resumed once the method's history shows
+/// `listed` for it. With `answers_paid` the method then answers that `pay`, paid, after the
+/// resume read the history and the claim, before it writes what it found. Returns what the
+/// resume told, the claim's outcome and what the wallet keeps of the attempt.
+async fn resumed_while_the_method_answers(
+    listed: Option<RailOutcome>,
+    answers_paid: bool,
+) -> (
+    Vec<PayOutcome>,
+    pubky_dispatch_core::claims::Outcome,
+    serde_json::Value,
+) {
+    let w = World::new();
+    let reads = Arc::new(crate::common::ReadHook::new(Arc::clone(&w.router)));
+    let mut wallet = w
+        .join_through(
+            &w.alice,
+            "wallet",
+            AppScopes::new().pay().build().unwrap(),
+            PaykitConfig::default(),
+            store(),
+            Arc::clone(&reads) as Arc<dyn pubky_dispatch_client::transport::Transport>,
+        )
+        .await;
+    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let pending = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    let attempt = pending.attempt_id();
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+
+    w.rail.next_lookups_answer(vec![listed]);
+    let (rail, claim_read) = (Arc::clone(&w.rail), Arc::clone(&reads));
+    w.rail.during_next_lookup(move || {
+        claim_read.after_read("/claims/", move || {
+            if answers_paid {
+                rail.settle(&attempt, true);
+                let paid = rail.payment(attempt).now_or_never().unwrap();
+                rail.keep_handoff_answer(&attempt, paid.unwrap().unwrap());
+            }
+        });
+    });
+    let outcomes = wallet.resume_payments().await.unwrap();
+    assert!(reads.fired(), "the resume read no claim after the history");
+    let (outcome, _) = claim_attempt(&mut wallet, &obligation, attempt).await;
+    let facts = crate::local_state::held_json(&wallet, &format!("jf/{}", attempt.to_text())).await;
+    assert_eq!(stage(&wallet, &attempt).await, Stage::Finished);
+    assert_eq!(w.rail.pay_calls(&attempt), 1);
+    (outcomes, outcome, facts)
+}
+
+/// The method's own `Paid` comes after the resume read a history that lacks the payment, or
+/// shows it failed, and before its `failed` is written: the payment is recorded paid, and no
+/// `failed` is written (Paykit spec 7.1, No new attempt once paid; 7.2).
+#[tokio::test]
+async fn test_resume_paid_answer_after_the_history_read_is_written_paid() {
+    for listed in [None, Some(RailOutcome::Failed)] {
+        let (outcomes, claim, facts) = resumed_while_the_method_answers(listed.clone(), true).await;
+        assert_eq!(
+            claim,
+            pubky_dispatch_core::claims::Outcome::Done,
+            "{listed:?}: {outcomes:?}"
+        );
+        assert!(
+            matches!(
+                outcomes.as_slice(),
+                [PayOutcome::Paid {
+                    proof_msg_id: Some(_),
+                    ..
+                }]
+            ),
+            "{listed:?}: {outcomes:?}"
+        );
+        assert!(facts["d"]["proof"].is_object(), "{listed:?}: {facts}");
+        assert_ne!(facts["d"]["failed_on_claim"], true, "{listed:?}: {facts}");
+    }
+}
+
+/// With no answer of the method's own by then, the same payment is written `failed` (Paykit
+/// spec 7.2).
+#[tokio::test]
+async fn test_resume_history_without_the_payment_is_written_failed() {
+    for listed in [None, Some(RailOutcome::Failed)] {
+        let (outcomes, claim, facts) =
+            resumed_while_the_method_answers(listed.clone(), false).await;
+        assert_eq!(
+            claim,
+            pubky_dispatch_core::claims::Outcome::Failed,
+            "{listed:?}: {outcomes:?}"
+        );
+        assert!(
+            matches!(outcomes.as_slice(), [PayOutcome::Failed { .. }]),
+            "{listed:?}: {outcomes:?}"
+        );
+        assert!(facts["d"]["proof"].is_null(), "{listed:?}: {facts}");
+    }
 }
 
 /// The method's own `Paid` answer to the handoff counts before a replacement even when the

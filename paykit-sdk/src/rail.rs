@@ -823,7 +823,8 @@ pub trait Rail: Send + Sync {
     /// with [`RailError::Unavailable`] where the history lacks the attempt or shows it failed,
     /// and a later step finds the answer here. While the call still runs, a history that lacks
     /// the attempt is `Unavailable` too: the call may still submit it, so the payment stays
-    /// open (Paykit spec 7.2).
+    /// open (Paykit spec 7.2). The SDK asks this once more right before it writes the attempt
+    /// `failed`, and a `Paid` that came meanwhile stands over what the history showed.
     ///
     /// A method's own answer to a handoff is definitive even for an attempt
     /// a restore left in doubt, while its history is not when it doesn't survive a restore of

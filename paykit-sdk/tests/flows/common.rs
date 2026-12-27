@@ -819,6 +819,10 @@ pub struct FailingRecordReads {
     forgets_fail: std::sync::atomic::AtomicBool,
     /// The next listing of local keys under this prefix fails, once.
     failing_scan: std::sync::Mutex<Option<Vec<u8>>>,
+    /// Set, the next listing or read armed to fail leaves the store down.
+    stays_down: std::sync::atomic::AtomicBool,
+    /// While set, every read fails.
+    down: std::sync::atomic::AtomicBool,
     /// The next listing of a collection's held records fails, once: a restore's read of the
     /// installation's records starts with one.
     failing_record_listing: std::sync::atomic::AtomicBool,
@@ -875,6 +879,7 @@ impl FailingRecordReads {
         self.scans_armed
             .store(false, std::sync::atomic::Ordering::SeqCst);
         self.countdown.store(0, std::sync::atomic::Ordering::SeqCst);
+        self.down.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Serve every journal entry as bytes that don't read, or stop.
@@ -910,6 +915,27 @@ impl FailingRecordReads {
         *self.failing_scan.lock().unwrap() = Some(prefix.to_vec());
     }
 
+    /// Once what [`FailingRecordReads::fail_next_scan`] or
+    /// [`FailingRecordReads::fail_get_after`] armed fails, fail every read after it too, until
+    /// [`FailingRecordReads::heal`].
+    pub fn stay_down(&self) {
+        self.stays_down
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The failure of a read that was armed, which may leave the store down.
+    fn fails_as_armed(&self) -> pubky_dispatch_client::error::StoreError {
+        let stays = self
+            .stays_down
+            .swap(false, std::sync::atomic::Ordering::SeqCst);
+        self.down.store(stays, std::sync::atomic::Ordering::SeqCst);
+        pubky_dispatch_client::error::StoreError::Unavailable
+    }
+
+    fn is_down(&self) -> bool {
+        self.down.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Fail one read of the local key `key`, held or not, after `skip` reads of it pass.
     pub fn fail_get_after(&self, key: &[u8], skip: u32) {
         *self.failing_get.lock().unwrap() = Some((key.to_vec(), skip));
@@ -932,7 +958,7 @@ impl StateStore for FailingRecordReads {
         ns: &str,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, pubky_dispatch_client::error::StoreError> {
-        if self.filed_fails(key) {
+        if self.is_down() || self.filed_fails(key) {
             return Err(pubky_dispatch_client::error::StoreError::Unavailable);
         }
         {
@@ -941,7 +967,7 @@ impl StateStore for FailingRecordReads {
                 if armed.as_slice() == key {
                     if *skip == 0 {
                         *failing = None;
-                        return Err(pubky_dispatch_client::error::StoreError::Unavailable);
+                        return Err(self.fails_as_armed());
                     }
                     *skip -= 1;
                 }
@@ -1000,7 +1026,7 @@ impl StateStore for FailingRecordReads {
         limit: u32,
     ) -> Result<Vec<pubky_dispatch_client::store::KeyValue>, pubky_dispatch_client::error::StoreError>
     {
-        if self.filed_fails(prefix) {
+        if self.is_down() || self.filed_fails(prefix) {
             return Err(pubky_dispatch_client::error::StoreError::Unavailable);
         }
         if prefix == b"duty/" && after.is_none() {
@@ -1034,7 +1060,7 @@ impl StateStore for FailingRecordReads {
             .is_some_and(|armed| prefix.ends_with(armed))
         {
             *failing = None;
-            return Err(pubky_dispatch_client::error::StoreError::Unavailable);
+            return Err(self.fails_as_armed());
         }
         drop(failing);
         self.inner.scan(ns, prefix, after, limit)

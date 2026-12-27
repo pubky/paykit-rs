@@ -1046,6 +1046,49 @@ async fn test_payee_turns_list_read_while_judging_has_the_messages_judged_again(
     }
 }
 
+/// As above, with bob's servers silent: the look-up the list calls for has no answer, so
+/// nothing more of what waits could be judged by it, and the feed isn't read a second time.
+#[tokio::test]
+async fn test_payee_turns_list_read_while_judging_with_a_silent_payee_reads_the_feed_once() {
+    for in_turns in [true, false] {
+        let mut p = Payer::of_request(async |w, shop, wallet| {
+            let mut asked = draft("1", w.clock.now_ms());
+            asked.destination = RequestDestination::Any;
+            let request = request_from(shop, w.alice_id(), asked).await;
+            wallet.receive(None).await.unwrap();
+            let sale = shop.payee_activity().await.unwrap()[0].record;
+            shop.cancel_sent_request(&sale, None).await.unwrap();
+            request
+        })
+        .await;
+        p.wallet.send_apart(true);
+        p.wallet.receive(None).await.unwrap();
+        let mut phone = p.w.wallet("phone").await;
+        phone.app_mut().invite(&p.w.bob_id()).await.unwrap();
+        let (list, id) = (list_version(1, 1), "btc-lightning-bolt12");
+        list_from(&p.w, "shop", phone.app_id(), list, id, "lno1phone");
+        phone.receive(None).await.unwrap();
+        p.servers.homeserver_fails.store(true, Ordering::SeqCst);
+        p.servers.dispatch_fails.store(true, Ordering::SeqCst);
+
+        p.servers.sent();
+        let request = p.request;
+        let paid = calling(&mut p.wallet, in_turns, |app| {
+            Box::pin(async move { app.pay_request(&request, PayOptions::default()).await })
+        });
+        let error = paid.await.outcome.unwrap_err();
+        let unavailable = matches!(error.refusal(), Some(Refusal::IdentityUnavailable(_)));
+        assert!(unavailable, "{in_turns}: {error:?}");
+        p.unpaid().await;
+        let sent = p.servers.sent();
+        let asked = |what: &str| sent.iter().filter(|sent| sent.ends_with(what)).count();
+        assert_eq!(asked("GET feed"), 1, "{in_turns}: {sent:?}");
+        assert_eq!(asked("bob read identity.json"), 1, "{in_turns}: {sent:?}");
+        let bob = p.w.bob_id();
+        assert!(p.wallet.has_unjudged_message_from(&bob).await.unwrap());
+    }
+}
+
 /// What waits of bob's Private Payment List when the user pays him without a request.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ListWaiting {
