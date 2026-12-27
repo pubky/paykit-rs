@@ -6,7 +6,8 @@ use paykit_lib::grant::{grant_fields, EXECUTOR_GRANT_LABEL};
 use paykit_lib::records::{AllowanceRecord, GrantEntry, Origin};
 use paykit_lib::{Body, ExecutorGrant};
 use pubky_dispatch_client::app::{
-    KeptBatchStatus, KeptOp, LocalWrite, OpBatch, RecordRead, RecordTarget, UserConfirmed,
+    KeptBatchStatus, KeptOp, LocalWrite, OpBatch, RecordRead, RecordTarget, SharedRecord,
+    UserConfirmed,
 };
 use pubky_dispatch_core::enc::hash;
 use pubky_dispatch_core::ops::Condition;
@@ -28,18 +29,28 @@ pub(super) fn held() -> Refusal {
     ))
 }
 
+/// The record `read` shows now. A read that says nothing of it now decides nothing: it is made
+/// again later ([`crate::requests::unread`]). Any other leaves the executor [`held`].
+fn shown_now(read: RecordRead) -> Result<SharedRecord> {
+    match read {
+        RecordRead::Fresh(record) => Ok(record),
+        read => Err(crate::requests::unread_record(&read).unwrap_or_else(|| held().into())),
+    }
+}
+
 impl Paykit {
+    /// The current write at `target`, an Allowance's record or its ledger, read afresh, with
+    /// what this app keeps of it.
+    ///
+    /// # Errors
+    ///
+    /// [`held`] where the Dispatch shows no record or one this app can't verify; a read that
+    /// says nothing of the record now, to be made again later.
     pub(super) async fn current_executor_record(
         &mut self,
         target: &RecordTarget,
     ) -> Result<(AppliedRecord, KeptOp)> {
-        let record = match self.app.read_record_fresh(target).await? {
-            RecordRead::Fresh(record) => record,
-            RecordRead::Kept { reason, .. } => {
-                return Err(crate::pay::kept_read_stop(&reason).unwrap_or_else(|| held().into()))
-            }
-            _ => return Err(held().into()),
-        };
+        let record = shown_now(self.app.read_record_fresh(target).await?)?;
         self.app
             .kept_record_op(&record.key)
             .await?
@@ -84,15 +95,11 @@ impl Paykit {
         let held_before = self.app.kept_record_op(&key).await?;
         let (read, head) = self.app.read_record_fresh_with_head(target).await?;
         let record = match read {
-            RecordRead::Fresh(record) => record,
             RecordRead::Kept {
                 reason: pubky_dispatch_client::app::KeptReason::NotFound,
                 ..
             } => return Ok(None),
-            RecordRead::Kept { reason, .. } => {
-                return Err(crate::pay::kept_read_stop(&reason).unwrap_or_else(|| held().into()))
-            }
-            _ => return Err(held().into()),
+            read => shown_now(read)?,
         };
         let head = head.ok_or_else(held)?;
         let matched = |op: Option<KeptOp>| {
@@ -120,8 +127,10 @@ impl Paykit {
     /// signer renews this app's certificate with the scope; [`Refusal::AllowanceConfirmationNeeded`]
     /// when the user must confirm it again ([`Paykit::confirm_allowance_executor`]); and
     /// [`Refusal::NotNow`] when the original approval, its complete service application or
-    /// current authority is unavailable, or the ledger cannot be reconciled yet. Accessing the
-    /// store or service can fail too.
+    /// current authority is unavailable, or the ledger cannot be reconciled yet.
+    /// [`Refusal::DispatchUnavailable`] while a record the grant needs can't be read for now:
+    /// the approval stays, and the host calls again later, with no new confirmation. Accessing
+    /// the store or service can fail too.
     pub async fn resume_allowance_executor(&mut self, record: &[u8; 32]) -> Result<()> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
@@ -150,8 +159,9 @@ impl Paykit {
     /// force now, nothing is written, and the host asks the user again. It can still refuse
     /// with [`Refusal::NotNow`] when the original ledger or grant result can't be established
     /// yet, for example while the payment method's history is incomplete after a restore, or
-    /// another app changed either record: the host keeps the user's confirmation with `hold`
-    /// and calls again with it later. The service or store can fail too.
+    /// another app changed either record, and with [`Refusal::DispatchUnavailable`] while a
+    /// record it needs can't be read for now: the host keeps the user's confirmation with
+    /// `hold` and calls again with it later. The service or store can fail too.
     pub async fn confirm_allowance_executor(
         &mut self,
         hold: &crate::AllowanceHold,

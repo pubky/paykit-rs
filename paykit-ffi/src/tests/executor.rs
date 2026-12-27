@@ -2,6 +2,7 @@
 
 use super::{
     method::Account,
+    public::sign_again,
     refusal::categorized,
     signer,
     storage::DeviceStore,
@@ -14,15 +15,18 @@ use crate::{
     WalletHost, WalletScopes,
 };
 use paykit_lib::{
-    allowances::AllowanceTerms, Asset, AttemptId, Decimal, PaymentAmount,
-    PaymentEndpointIdentifier, PaymentEndpointPayload, PaymentReference,
+    allowances::AllowanceTerms, derive::natural_key, AllowanceId, Asset, AttemptId, Collection,
+    Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload, PaymentReference,
 };
 use paykit_sdk::{AppScopes, Paykit, RequestDestination, RequestDraft, UserConfirmed};
 use pubky_dispatch_client::{
     app::AppError,
     store::{Fault, FaultStore, MemoryStore, StoreHandle},
+    testing::Seeds,
+    transport::{BoxFuture, FirstSend, Request, Response, Transport, TransportError},
     StoreError,
 };
+use pubky_dispatch_core::enc::b64;
 use pubky_dispatch_harness::{parties::Asking, Backend, World};
 use pubky_dispatch_signer::{CertChange, Signer};
 use std::{
@@ -175,6 +179,17 @@ impl Parties {
     }
 
     /// An Allowance the payer accepted, before its executor's grant.
+    /// The path of a read of the record of `collection` for the Allowance at `record`.
+    async fn read_path(&self, record: &[u8], collection: Collection) -> TestResult<String> {
+        let view = self.payer.allowance(record.to_vec()).await?;
+        let id = AllowanceId::parse(&view.allowance_id)?;
+        let natural = natural_key::allowance(&self.shop.identity(), &id);
+        let named = self.payer.lend(async |app| {
+            collection.record_key(&app.identity(), app.app().naming_key(), &natural, None)
+        });
+        Ok(format!("/records/{}", b64(&named.await??)))
+    }
+
     async fn accept_ungranted(&mut self) -> TestResult<Vec<u8>> {
         let terms = AllowanceTerms::from_json(&serde_json::json!({
             "asset": "btc", "per_payment_amount": {"minimum": "0.01", "maximum": "2.00"},
@@ -554,6 +569,178 @@ async fn block_waits_for_the_payments_turn(world: &World) -> TestResult {
 #[test]
 fn test_automatic_payment_and_a_block_meanwhile_take_turns() {
     run(Backend::Scripted, block_waits_for_the_payments_turn);
+}
+
+/// [`NativeWallet::resume_allowance_executor`] with `fault` set for one of its own reads. Both
+/// run while the test holds the wallet's app, so no turn of the wallet that sends a message
+/// comes between: it reads the records of the acceptance it sends, and would meet the fault.
+async fn resumes_with(
+    wallet: &NativeWallet,
+    record: &[u8],
+    fault: impl FnOnce(),
+) -> Result<(), WalletError> {
+    let record = crate::fixed(record.to_vec(), "record")?;
+    wallet
+        .lend(async |app| {
+            fault();
+            Ok(app.resume_allowance_executor(&record).await?)
+        })
+        .await?
+}
+
+/// Each read of the first grant in turn gets no answer. The payer accepted the Allowance with
+/// automatic execution, so its user has nothing to decide: every call asks for a later try and
+/// grants nothing, and the next one grants once.
+async fn first_grant_unanswered(world: &World) -> TestResult {
+    let mut p = Box::pin(Parties::open(world)).await?;
+    let record = Box::pin(p.accept_ungranted()).await?;
+    for (read, after) in [
+        (Collection::Allowances, 0),
+        (Collection::AllowanceLedgers, 0),
+        (Collection::AllowanceProposals, 0),
+        (Collection::AllowanceProposals, 1),
+    ] {
+        let path = p.read_path(&record, read).await?;
+        let case = format!("{:?}, {read:?} after {after}", world.backend());
+        let fault = || match after {
+            0 => world.lose_answer("GET", &path),
+            _ => world.unreachable_after("GET", &path, after),
+        };
+        let result = resumes_with(&p.payer, &record, fault).await;
+        assert!(result.is_err(), "{case}");
+        refusal(result, "retry_later", "dispatch_unavailable")?;
+        assert_eq!(world.faults_left(), 0, "{case}");
+        assert_eq!(grant_count(&p.payer, &record).await?, 0, "{case}");
+    }
+    p.payer.resume_allowance_executor(record.clone()).await?;
+    assert_eq!(grant_count(&p.payer, &record).await?, 1);
+    assert!(p.payer.allowance(record).await?.consented);
+    Ok(())
+}
+
+#[test]
+fn test_first_grant_with_an_unanswered_read_asks_for_a_later_try() {
+    run(Backend::Scripted, first_grant_unanswered);
+    run(Backend::Service, first_grant_unanswered);
+}
+
+/// What the second read of a record meets in place of its answer.
+#[derive(Clone, Copy, Debug)]
+enum Met {
+    /// The Dispatch's signed `503` with a code the client doesn't know, to come again after
+    /// 7 seconds (Dispatch wire 7.6).
+    LaterCode,
+    /// The same answer, not signed by the Dispatch.
+    Unsigned,
+    /// An address the client may not connect to.
+    RefusedOrigin,
+}
+
+/// A transport whose second read of a record, once armed with its path, meets [`Met`].
+struct SecondRead {
+    inner: Arc<dyn Transport>,
+    armed: Mutex<Option<(String, usize, Met)>>,
+}
+
+impl SecondRead {
+    fn meets(&self, request: &Request) -> Option<Met> {
+        let mut armed = self.armed.lock().unwrap();
+        let (path, before, met) = armed.as_mut()?;
+        if request.method != "GET" || !request.path_and_query.contains(path.as_str()) {
+            return None;
+        }
+        if *before > 0 {
+            *before -= 1;
+            return None;
+        }
+        let met = *met;
+        *armed = None;
+        Some(met)
+    }
+}
+
+impl Transport for SecondRead {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        let met = self.meets(&request);
+        Box::pin(async move {
+            let secret = match met {
+                None => return self.inner.send(request).await,
+                Some(Met::RefusedOrigin) => {
+                    return Err(TransportError::Refused("a private address".into()))
+                }
+                // Both backends sign every answer of a Dispatch with the key seeded from its
+                // origin.
+                Some(Met::LaterCode) => {
+                    Seeds::default().seed("service/https://buyer.payments.test")
+                }
+                Some(Met::Unsigned) => [9; 32],
+            };
+            let mut response = self.inner.send(request.clone()).await?;
+            response.status = 503;
+            response.body =
+                br#"{"code":"a_later_code","message":"later","retry_after":7}"#.to_vec();
+            sign_again(secret, &request, &mut response);
+            Ok(response)
+        })
+    }
+
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
+    fn send_before<'a>(
+        &'a self,
+        request: Request,
+        first: &'a FirstSend,
+    ) -> BoxFuture<'a, Result<Response, TransportError>> {
+        self.inner.send_before(request, first)
+    }
+}
+
+/// The second read of the proposal, before the first grant, fails: an answer of the Dispatch
+/// keeps the time it asks for, a refused origin says that it comes again, and one the Dispatch
+/// didn't sign is no answer. None grants anything, and the next call does.
+async fn first_grant_second_read(world: &World) -> TestResult {
+    let mut p = Box::pin(Parties::open(world)).await?;
+    let record = Box::pin(p.accept_ungranted()).await?;
+    let path = p.read_path(&record, Collection::AllowanceProposals).await?;
+    let id = p.payer.app_id().await?;
+    p.payer.shutdown().await?;
+    let mut host = Arc::into_inner(p.host).ok_or("unique host handle")?;
+    let reads = Arc::new(SecondRead {
+        inner: host.transport.clone(),
+        armed: Mutex::new(None),
+    });
+    host.transport = reads.clone();
+    let payer = Arc::new(host).load(id).await?;
+    for (met, case, code, retry_after_ms) in [
+        (
+            Met::LaterCode,
+            "retry_later",
+            "dispatch_unknown_wait",
+            Some(7_000),
+        ),
+        (Met::Unsigned, "retry_later", "dispatch_unavailable", None),
+        (Met::RefusedOrigin, "not_sent", "transport_refused", None),
+    ] {
+        let fault = || *reads.armed.lock().unwrap() = Some((path.clone(), 1, met));
+        let result = resumes_with(&payer, &record, fault).await;
+        assert!(result.is_err(), "{:?}, {met:?}", world.backend());
+        let failure = refusal(result, case, code)?;
+        assert_eq!(failure.retry_after_ms(), retry_after_ms, "{met:?}");
+        assert!(reads.armed.lock().unwrap().is_none(), "{met:?}");
+        assert_eq!(grant_count(&payer, &record).await?, 0, "{met:?}");
+    }
+    payer.resume_allowance_executor(record.clone()).await?;
+    assert_eq!(grant_count(&payer, &record).await?, 1);
+    payer.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_first_grant_whose_second_proposal_read_fails_says_what_to_do() {
+    run(Backend::Scripted, first_grant_second_read);
+    run(Backend::Service, first_grant_second_read);
 }
 
 async fn confirmation(world: &World) -> TestResult {
