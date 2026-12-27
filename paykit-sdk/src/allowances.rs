@@ -2903,6 +2903,8 @@ impl Paykit {
     /// here lifts it. Nothing is delivered here.
     async fn record_users_end(&mut self, record: &[u8; 32]) -> Result<RecordedEnd> {
         let mut tries = 0;
+        // What is read for the end's batch, held over all its tries.
+        let mut _reads = None;
         loop {
             let held = Box::pin(self.allowance_not_stopped(record)).await?;
             let accepted = acceptance(&held).ok_or_else(|| {
@@ -2949,7 +2951,7 @@ impl Paykit {
             self.begin_write()?;
             self.local_commit(tx).await?;
             // The end is kept, so what is still read for its batch can be ended again.
-            let _reads = self.may_end().map(|_| self.begin_reads());
+            _reads = self.may_end().map(|_| self.begin_reads());
             let mut locals = vec![LocalWrite::Delete {
                 key: kept_at.into_bytes(),
             }];
@@ -3141,6 +3143,9 @@ impl Paykit {
             Err(error) if kept_as_written(&error, matches!(origin, Origin::Held(_))) => Ok(()),
             Err(error) => {
                 if error.code() == Some(ErrorCode::Conflict) {
+                    if let Origin::User = origin {
+                        self.begin_next_try();
+                    }
                     Box::pin(self.app.read_record(target)).await?;
                 }
                 Err(error.into())

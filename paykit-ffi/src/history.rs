@@ -99,7 +99,13 @@ impl NativeWallet {
                     Ok(step.map(|step| (work, step)))
                 })
             });
-            let Some((kept, step)) = turn.await? else {
+            // Ended while it waits for this turn, it leaves the turn to run without it: that takes in
+            // what was read of the history and starts nothing else.
+            let turn = tokio::select! {
+                turn = turn => turn?,
+                () = told(stop.as_deref_mut()) => return Err(WalletError::wait_ended()),
+            };
+            let Some((kept, step)) = turn else {
                 return Ok(());
             };
             work = kept;

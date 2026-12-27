@@ -104,7 +104,7 @@ fn test_lookups_proposal_ended_while_the_payer_is_asked_leaves_nothing() {
 }
 
 /// The payer's servers answered, and the proposal waits for the wallet, which something else holds.
-/// Ended there it isn't sent once its turn comes.
+/// Ended there it answers while the wallet is still held, and isn't sent once its turn comes.
 async fn ends_while_it_waits_for_its_next_turn(world: &World) -> TestResult {
     let p = Box::pin(proposing(world)).await?;
     let ended = tokio::spawn({
@@ -120,9 +120,25 @@ async fn ends_while_it_waits_for_its_next_turn(world: &World) -> TestResult {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         p.wallet.stop_waiting_for_dispatch();
+        soon(ended).await
     });
-    soon(held).await?;
-    was_ended(soon(ended).await?)?;
+    was_ended(soon(held).await??)?;
+
+    // And so does one that waits for its first turn.
+    let first = {
+        let (wallet, peer) = (p.wallet.clone(), p.peer);
+        let role = AllowanceRole::Allowee;
+        async move { wallet.propose_allowance(peer.into(), role, terms()).await }
+    };
+    let held = p.wallet.lend(async |_| {
+        let ended = tokio::spawn(first);
+        while !p.wallet.call_waits() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        p.wallet.stop_waiting_for_dispatch();
+        soon(ended).await
+    });
+    was_ended(soon(held).await??)?;
     assert!(soon(p.wallet.allowances()).await?.entries.is_empty());
     p.wallet.shutdown().await?;
     Ok(())
@@ -272,7 +288,8 @@ fn test_lookups_payment_ended_in_a_turn_that_asks_pays_nothing() {
 }
 
 /// The payment waits for its turn in the wallet, its first one or the one after the payee's servers
-/// answered, and something else holds that. Ended there it doesn't pay once its turn comes.
+/// answered, and something else holds that. Ended there it answers while the wallet is still held,
+/// and doesn't pay once its turn comes.
 async fn payment_ends_before_its_turn(world: &World, first: bool) -> TestResult {
     let p = Box::pin(Paying::open(world, !first)).await?;
     let mut ended = None;
@@ -290,9 +307,9 @@ async fn payment_ends_before_its_turn(world: &World, first: bool) -> TestResult 
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         p.wallet.stop_waiting_for_dispatch();
+        payment_was_ended(ended.ok_or("no payment was made")?).await
     });
-    soon(held).await?;
-    payment_was_ended(ended.ok_or("no payment was made")?).await?;
+    soon(held).await??;
     p.pays_once().await
 }
 
