@@ -60,10 +60,8 @@ pub(crate) fn check() {
 fn check_activity_rules(keys: &Keys) {
     use paykit_lib::identifiers::AllowanceId;
     use pubky_dispatch_core::message::MessagePlaintext;
-    use pubky_dispatch_core::ops::Condition;
 
     let (alice, bob) = (pubky(ALICE), pubky(BOB));
-    let nk = keys.identity(&alice).naming_key();
     let stored = |name: &str| {
         let m = crate::common::message(name);
         let sender = keys.app_by_id(st(&m, "sender_app"));
@@ -104,29 +102,6 @@ fn check_activity_rules(keys: &Keys) {
     };
     let held = read(&base).unwrap();
     assert_eq!(held.attempted_periods, base.attempted_periods);
-    // Dropping a listed period needs a claim_step condition on its claim.
-    let later = ActivityRecord {
-        attempted_periods: vec![1_772_236_800],
-        ..held.clone()
-    };
-    let claim = paykit_lib::derive::request_obligation(
-        &nk,
-        &bob,
-        &request_hash(&message_json("payment_request_recurring")),
-        1_769_817_600,
-    );
-    let with = [Condition::ClaimStep {
-        claim_key: claim,
-        step: 3,
-    }];
-    assert_eq!(
-        held.check_dropped_periods(&later, &with, &alice, &nk)
-            .unwrap(),
-        [1_769_817_600]
-    );
-    assert!(held
-        .check_dropped_periods(&later, &[], &alice, &nk)
-        .is_err());
     // Out of order, in a one-time request's record, or in a payee's record: invalid.
     let unsorted = ActivityRecord {
         attempted_periods: vec![1_772_236_800, 1_769_817_600],
@@ -4610,15 +4585,6 @@ fn test_record_transitions_hold_records_built_in_code() {
         .check_later_write(&b.payer_request)
         .unwrap();
     assert!(seen_of(&b.payer_request).check_later_write(&later).is_err());
-    assert!(b
-        .payer_request
-        .check_dropped_periods(
-            &later,
-            &[],
-            &pubky(ALICE),
-            &keys.identity(&pubky(ALICE)).naming_key()
-        )
-        .is_err());
     // A payment_lists record whose list is another identity's.
     let (held, _) = list_case(&keys, 0);
     let other_payee = PaymentListRecord {
@@ -4693,14 +4659,6 @@ fn test_record_transitions_compare_versions_of_one_record() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("another record's"), "{error}");
-    // A request record against a period record of the same request.
-    let held = ActivityRecord {
-        attempted_periods: Vec::new(),
-        ..b.payer_request.clone()
-    };
-    assert!(held
-        .check_dropped_periods(&b.period, &[], &alice, &keys.identity(&alice).naming_key())
-        .is_err());
     // A valid payment_lists record of another of bob's apps, with a newer version.
     let (list, _) = list_case(&keys, 0);
     let cap = keys.app("cap").keys.app_id_bytes();
@@ -5361,8 +5319,7 @@ fn test_activity_record_half_second_anchor_names_periods_by_their_second() {
     use pubky_dispatch_core::ops::Condition;
     let keys = Keys::from_seeds();
     let b = bases(&keys);
-    let (alice, bob) = (pubky(ALICE), pubky(BOB));
-    let nk = keys.identity(&alice).naming_key();
+    let alice = pubky(ALICE);
     let request = recurring_with(
         &keys,
         &[
@@ -5407,21 +5364,6 @@ fn test_activity_record_half_second_anchor_names_periods_by_their_second() {
         panic!("server_time_in")
     };
     assert!(end <= periods[1].starts_at && periods[1].starts_at - end < 1000);
-    // A listed period dropped needs the condition on the claim its second names.
-    let dropped = ActivityRecord {
-        attempted_periods: Vec::new(),
-        ..read.clone()
-    };
-    let claim = paykit_lib::derive::request_obligation(&nk, &bob, &request.hash(), starts[0]);
-    let with = [Condition::ClaimStep {
-        claim_key: claim,
-        step: 3,
-    }];
-    assert_eq!(
-        read.check_dropped_periods(&dropped, &with, &alice, &nk)
-            .unwrap(),
-        [starts[0]]
-    );
     // The milliseconds of a period start name no period.
     let millis = ActivityRecord {
         reassociations: vec![Reassociation {
@@ -5499,51 +5441,18 @@ fn test_allowance_record_history_grant_made_current_keeps_its_members() {
 }
 
 #[test]
-fn test_activity_record_attempted_entry_naming_no_period_drops_without_a_claim() {
-    use pubky_dispatch_core::ops::Condition;
+fn test_activity_record_attempted_entry_naming_no_period_reads() {
     let keys = Keys::from_seeds();
     let b = bases(&keys);
-    let (alice, bob) = (pubky(ALICE), pubky(BOB));
-    let nk = keys.identity(&alice).naming_key();
     // 2026-02-10, inside the February period: no period starts there, so it fences nothing.
     let between = 1_770_681_600;
-    let start = 1_772_236_800;
     let held = ActivityRecord {
-        attempted_periods: vec![between, start],
+        attempted_periods: vec![between, 1_772_236_800],
         ..b.payer_request.clone()
     };
-    let read = ActivityRecord::read(&held.to_json().unwrap(), &alice, ActivitySide::Payer).unwrap();
-    // Dropped without a claim_step: taken.
-    let later = ActivityRecord {
-        attempted_periods: vec![start],
-        ..read.clone()
-    };
-    assert_eq!(
-        read.check_dropped_periods(&later, &[], &alice, &nk)
-            .unwrap(),
-        [between]
-    );
-    // A real start dropped without its claim_step is still refused, and taken with it.
-    let both = ActivityRecord {
-        attempted_periods: Vec::new(),
-        ..read.clone()
-    };
-    assert!(read.check_dropped_periods(&both, &[], &alice, &nk).is_err());
-    let claim = paykit_lib::derive::request_obligation(
-        &nk,
-        &bob,
-        &read.request.as_ref().unwrap().hash(),
-        start,
-    );
-    let with = [Condition::ClaimStep {
-        claim_key: claim,
-        step: 2,
-    }];
-    assert_eq!(
-        read.check_dropped_periods(&both, &with, &alice, &nk)
-            .unwrap(),
-        [between, start]
-    );
+    let read =
+        ActivityRecord::read(&held.to_json().unwrap(), &pubky(ALICE), ActivitySide::Payer).unwrap();
+    assert_eq!(read.attempted_periods, held.attempted_periods);
 }
 
 const SETTLEMENT_MARKS_DESCRIPTION: &str = "Wire 1.5, 5.7, spec 6: settlement bucket \

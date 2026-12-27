@@ -43,8 +43,8 @@ use crate::amount::PaymentAmount;
 use crate::bodies::{check_body, Body, PaymentRequest, ProposerRole};
 use crate::collections::Collection;
 use crate::derive::{
-    mark_settlement_tag, natural_key, request_obligation, settlement_bucket, terms_hash,
-    OCCURRENCE_TAG_LEN, SETTLEMENT_BUCKETS, SETTLEMENT_TAG_LEN,
+    mark_settlement_tag, natural_key, settlement_bucket, terms_hash, OCCURRENCE_TAG_LEN,
+    SETTLEMENT_BUCKETS, SETTLEMENT_TAG_LEN,
 };
 use crate::error::{ensure, invalid, Error, Result};
 use crate::grant::{ExecutorGrant, LedgerHandoff};
@@ -2253,54 +2253,6 @@ impl ActivityRecord {
     /// [`Error::Invalid`] naming the rule `later` breaks.
     pub fn check_later_write_built_on(&self, later: &ActivityRecord) -> Result<()> {
         self.seen()?.check_later_write_built_on(later)
-    }
-
-    /// "Attempted periods" (Paykit wire 5.3): a reader that holds the version a write was
-    /// built on (`self`) checks every listed period `later` drops: the write's `conditions`
-    /// carry a `claim_step` condition on that period's claim, the obligation of (payee,
-    /// request hash, start) with the reader's naming key. An entry that names no Billing
-    /// Period start of the request fences nothing, so it is dropped without a condition: no
-    /// claim stands behind it. Returns the entries dropped.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Invalid`] for a dropped period without its condition: the write is ignored
-    /// and flagged, and the reader keeps the period listed.
-    pub fn check_dropped_periods(
-        &self,
-        later: &ActivityRecord,
-        conditions: &[Condition],
-        own: &[u8; 32],
-        naming_key: &NamingKey,
-    ) -> Result<Vec<u64>> {
-        self.seen()?.check_same_record(&later.seen()?)?;
-        let RecordBinding::Request { request_hash } = self.binding()? else {
-            return invalid("Paykit wire 5.3: attempted_periods belong to a request record");
-        };
-        let (_, payee) = self.payer_payee(own);
-        let recurrence = match self.request.as_ref().map(StoredMessage::body) {
-            Some(Body::PaymentRequest(r)) => r.recurrence.as_ref(),
-            _ => None,
-        };
-        let mut dropped = Vec::new();
-        for start in &self.attempted_periods {
-            if later.attempted_periods.contains(start) {
-                continue;
-            }
-            if !recurrence.is_some_and(|r| is_period_start(r, *start)) {
-                dropped.push(*start);
-                continue;
-            }
-            let claim = request_obligation(naming_key, &payee, &request_hash, *start);
-            ensure(
-                conditions.iter().any(|c| {
-                    matches!(c, Condition::ClaimStep { claim_key, .. } if *claim_key == claim)
-                }),
-                "Paykit wire 5.3: a write drops a listed period without a claim_step condition on its claim",
-            )?;
-            dropped.push(*start);
-        }
-        Ok(dropped)
     }
 
     /// Write the record value: every member, `null` for absent, but `allowance_id` and
