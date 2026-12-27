@@ -9,11 +9,13 @@ use paykit_sdk::{
     AppScopes, MessageDelivery, PayOptions, Paykit, PaykitConfig, PaykitError, Refusal, RequestRef,
     RequestStatus,
 };
-use pubky_dispatch_client::app::{AppEvent, DOC_CACHE_MS};
+use pubky_dispatch_client::app::{AppError, AppEvent, DOC_CACHE_MS};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::{Fault, FaultStore, StateStore};
+use pubky_dispatch_client::testing::Fault as DispatchFault;
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport, TransportError};
 use pubky_dispatch_core::enc::pubky_id;
+use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::records::{RemovedApp, IDENTITY_PATH};
 
 /// Alice's wallet, which pays and requests, on `kept`, with bob invited.
@@ -714,6 +716,42 @@ async fn test_removed_app_stays_known_when_the_document_that_proved_it_was_not_k
         let wallet = reload(&w, kept, app_id).await;
         assert!(listed(&wallet) && wallet.app_removed(), "{restoring}");
     }
+}
+
+#[tokio::test]
+async fn test_removed_app_stays_known_from_the_read_beside_a_claim_that_failed() {
+    // A payment reads its claim and the own document at the same time (Paykit spec 4, 14). The
+    // claim's read fails, and the store fails the commit of the version that removes the wallet.
+    // The client goes back to the version it stored, which lists the wallet. The removal stays
+    // known, and nothing is paid.
+    let w = World::new();
+    let fault = Arc::new(FaultStore::new(store(), Fault::None));
+    let kept = Arc::clone(&fault) as Arc<dyn StateStore>;
+    let mut wallet = wallet_on(&w, "wallet", kept).await;
+    let app_id = wallet.app_id();
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    publish_removal(&w, app_id);
+    let document = format!("ident/{}/doc", pubky_id(&w.alice_id()));
+    fault.fail_put_once(document.as_bytes());
+    w.alice.dispatch().fail_next(DispatchFault::Error {
+        path: "/claims".into(),
+        code: ErrorCode::Unavailable,
+        current: serde_json::Value::Null,
+    });
+    let paid = wallet.pay_request(&request, PayOptions::default()).await;
+    let Err(PaykitError::Client(error)) = &paid.outcome else {
+        panic!("{paid:?}");
+    };
+    assert!(matches!(error.unkept(), AppError::Store(_)), "{error:?}");
+    // What a call that only looks at the local state does first.
+    wallet.app_mut().pending_duty_events().await.unwrap();
+    let own = wallet.app().own_identity();
+    assert!(own.listed_cert(&app_id).is_some());
+    assert!(wallet.app_removed());
+    assert_removed(wallet.refuse_removed());
+    assert!(w.rail.all_executions().is_empty());
 }
 
 #[tokio::test]
