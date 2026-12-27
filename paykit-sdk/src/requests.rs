@@ -3236,7 +3236,11 @@ impl Paykit {
         // placement that failed may have sent an earlier one the client kept, which puts the
         // cancellation into the record and drops the kept stop: only the record read again
         // shows it then.
-        match on_heap(|| self.place_kept_cancellation(&target)).await {
+        // It is no write of the call this is for, which only reads so far.
+        let reads = self.reads_apart();
+        let placed = on_heap(|| self.place_kept_cancellation(&target)).await;
+        self.reading = reads;
+        match placed {
             Ok(false) => Ok((target, record)),
             Ok(true) | Err(_) => self.read_payer_request(request).await,
         }

@@ -9,12 +9,12 @@
 //! needs far less, and passes them with room to spare.
 
 use super::{
-    app_approval::by_link::Grants, method::Account, periods::Wallets, signer, storage::DeviceStore,
-    wallet::host, TestResult,
+    allowances::terms, app_approval::by_link::Grants, method::Account, periods::Wallets, signer,
+    storage::DeviceStore, wallet::host, TestResult,
 };
 use crate::{
-    fixture_relay::Relay, PaymentOptions, RecurringRequestStatus, StoppedBy, WalletEnrollment,
-    WalletError,
+    fixture_relay::Relay, AllowanceRole, BillingPeriod, PaymentDecision, PaymentOptions,
+    PaymentResult, RecurringRequestStatus, StoppedBy, WalletEnrollment, WalletError,
 };
 use pubky_dispatch_core::records::AuthRequest;
 use pubky_dispatch_harness::{parties::Asking, Backend, World};
@@ -49,7 +49,7 @@ const CANCELLATION_JOURNEY: &str = "cancellation_journey";
 static MEASURED: Mutex<Vec<&str>> = Mutex::new(Vec::new());
 
 /// Every export the lifecycle calls, in its order.
-const EXPORTS: &[&str; 26] = &[
+const EXPORTS: &[&str; 29] = &[
     "begin_enrollment",
     "prepare_enrollment",
     "accept_approval",
@@ -60,6 +60,9 @@ const EXPORTS: &[&str; 26] = &[
     "feed_wait",
     "allowances",
     "pay_without_request",
+    "pay_request",
+    "pay_period",
+    "propose_allowance",
     "resume_payments",
     "reconcile",
     "shutdown",
@@ -257,6 +260,41 @@ async fn lifecycle(world: &World) -> TestResult {
         }
     })
     .await;
+    // Refused in the wallet, once the call has gone all its way there.
+    let unknown = crate::RequestId {
+        payee: world.identity("shop")?.public().into(),
+        request_hash: vec![7; 32],
+    };
+    let code = |error: Option<WalletError>| {
+        let failure = error.as_ref().and_then(WalletError::failure);
+        failure.map(|failure| failure.code.clone())
+    };
+    let refused = move |paid: Result<PaymentResult, WalletError>| match paid.unwrap().decision {
+        PaymentDecision::Error { error } => code(Some(error)),
+        PaymentDecision::Outcome { .. } => None,
+    };
+    let (using, request) = (wallet.clone(), unknown.clone());
+    let paid = call("pay_request", move || {
+        block_on(using.pay_request(request, PaymentOptions::default()))
+    })
+    .await;
+    assert_eq!(refused(paid).as_deref(), Some("not_found"));
+    let using = wallet.clone();
+    let paid = call("pay_period", move || {
+        let period = BillingPeriod {
+            starts_at: 0,
+            ends_at: 1,
+        };
+        block_on(using.pay_period(unknown, period, PaymentOptions::default()))
+    })
+    .await;
+    assert_eq!(refused(paid).as_deref(), Some("not_found"));
+    let (using, to) = (wallet.clone(), world.identity("shop")?.public());
+    let proposed = call("propose_allowance", move || {
+        block_on(using.propose_allowance(to.into(), AllowanceRole::Allower, terms()))
+    })
+    .await;
+    assert_eq!(code(proposed.err()).as_deref(), Some("scope_missing"));
     let using = wallet.clone();
     call("resume_payments", move || block_on(using.resume_payments())).await?;
     let using = wallet.clone();

@@ -676,11 +676,12 @@ impl Rail for HostRail {
             // A call that pays makes a new attempt or funds one that waits; only a resume
             // repeats a handoff.
             let first = crate::wallet::in_payment();
-            match self
+            let waited = self
                 .flights
                 .handoff(attempt, app, p.payer, pay, self.pay_limit, first)
-                .await
-            {
+                .await;
+            crate::wallet::method_answered();
+            match waited {
                 Waited::Answered(answer) => return answer?.into_rail(),
                 // The same attempt's call is in flight at the host: pending, not a second payment.
                 Waited::AlreadyRunning => return Ok(RailOutcome::Pending),

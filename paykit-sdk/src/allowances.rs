@@ -2366,7 +2366,8 @@ impl Paykit {
     ) -> Result<SentAllowance> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
-        Box::pin(self.propose_allowance_with_consent(to, role, terms, None)).await
+        let reads = self.begin_reads();
+        reads.told(Box::pin(self.propose_allowance_with_consent(to, role, terms, None)).await)
     }
 
     /// Propose these terms as payer and authorize this wallet as their first executor.
@@ -2387,13 +2388,14 @@ impl Paykit {
     ) -> Result<SentAllowance> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
-        Box::pin(self.propose_allowance_with_consent(
+        let reads = self.begin_reads();
+        let proposed = Box::pin(self.propose_allowance_with_consent(
             to,
             AllowanceRole::Allower,
             terms,
             Some(confirmed),
-        ))
-        .await
+        ));
+        reads.told(proposed.await)
     }
 
     fn require_payer_choice(&self, choice: Option<&crate::UserConfirmed>) -> Result<()> {
@@ -2513,11 +2515,14 @@ impl Paykit {
             )
             .with_pending_create(self.identity(), self.app_id(), &write)?,
         )?;
-        let batch = OpBatch::for_protocol(crate::protocol::BACKUP_NAME)
+        let mut batch = OpBatch::for_protocol(crate::protocol::BACKUP_NAME)
             .entry(write)
             .queue(signed)
             .locals(tx.into_writes())
             .may_wait();
+        if let Some(calls) = self.may_end() {
+            batch = batch.gives_way_to(&calls);
+        }
         let delivery = match Box::pin(self.submit(batch)).await {
             Ok(submitted) => {
                 if role == AllowanceRole::Allower {
@@ -2715,7 +2720,9 @@ impl Paykit {
         record: &[u8; 32],
         execution: Option<crate::UserConfirmed>,
     ) -> Result<String> {
-        on_heap(|| self.answer_allowance(record, Kind::AllowanceAcceptance, execution)).await
+        let reads = self.begin_reads();
+        let kind = Kind::AllowanceAcceptance;
+        reads.told(on_heap(|| self.answer_allowance(record, kind, execution)).await)
     }
 
     /// Reject the Allowance proposed to this identity at `record` (Paykit spec 8.3, Paykit
@@ -2738,7 +2745,9 @@ impl Paykit {
     pub async fn reject_allowance(&mut self, record: &[u8; 32]) -> Result<String> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
-        Box::pin(self.answer_allowance(record, Kind::AllowanceRejection, None)).await
+        let reads = self.begin_reads();
+        let kind = Kind::AllowanceRejection;
+        reads.told(Box::pin(self.answer_allowance(record, kind, None)).await)
     }
 
     /// End the Allowance at `record` (Paykit spec 8.3 "Ending", Paykit wire 4.16): an
@@ -2772,7 +2781,8 @@ impl Paykit {
     pub async fn end_allowance(&mut self, record: &[u8; 32]) -> Result<String> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
-        Box::pin(self.answer_allowance(record, Kind::AllowanceEnd, None)).await
+        let reads = self.begin_reads();
+        reads.told(Box::pin(self.answer_allowance(record, Kind::AllowanceEnd, None)).await)
     }
 
     /// Answer the current pending proposal, or record an end of the accepted Allowance
@@ -2893,6 +2903,8 @@ impl Paykit {
     /// here lifts it. Nothing is delivered here.
     async fn record_users_end(&mut self, record: &[u8; 32]) -> Result<RecordedEnd> {
         let mut tries = 0;
+        // What is read for the end's batch, held over all its tries.
+        let mut _reads = None;
         loop {
             let held = Box::pin(self.allowance_not_stopped(record)).await?;
             let accepted = acceptance(&held).ok_or_else(|| {
@@ -2936,7 +2948,10 @@ impl Paykit {
             let mut tx = state::Tx::default();
             tx.put(&key::end_origin(&msg_id), &origin)?;
             tx.put(&kept_at, &kept)?;
+            self.begin_write()?;
             self.local_commit(tx).await?;
+            // The end is kept, so what is still read for its batch can be ended again.
+            _reads = self.may_end().map(|_| self.begin_reads());
             let mut locals = vec![LocalWrite::Delete {
                 key: kept_at.into_bytes(),
             }];
@@ -3114,7 +3129,13 @@ impl Paykit {
         }
         let submitted = match origin {
             Origin::Held(stored) => Box::pin(self.submit_holding(batch, stored)).await,
-            Origin::User => Box::pin(self.submit(batch.may_wait())).await,
+            Origin::User => {
+                let mut batch = batch.may_wait();
+                if let Some(calls) = self.may_end() {
+                    batch = batch.gives_way_to(&calls);
+                }
+                Box::pin(self.submit(batch)).await
+            }
             Origin::Wallet => Box::pin(self.submit(batch)).await,
         };
         match submitted {
@@ -3122,6 +3143,9 @@ impl Paykit {
             Err(error) if kept_as_written(&error, matches!(origin, Origin::Held(_))) => Ok(()),
             Err(error) => {
                 if error.code() == Some(ErrorCode::Conflict) {
+                    if let Origin::User = origin {
+                        self.begin_next_try();
+                    }
                     Box::pin(self.app.read_record(target)).await?;
                 }
                 Err(error.into())

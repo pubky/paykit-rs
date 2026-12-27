@@ -120,10 +120,10 @@ pub enum PaymentOutcome {
     },
     /// Paid by the method, but the wallet as a whole stopped before the outcome was recorded:
     /// the app isn't current any more, its certificate expired, the account awaits a recovery,
-    /// the store failed, another copy of the app took over, or an alarm. Show it as paid, still being
-    /// recorded, never as refused, and ask the user nothing. A stop that still stands comes
-    /// with the next call that meets it, such as `receive`, and a resume after it records the
-    /// payment.
+    /// the store failed, another copy of the app took over, or an alarm. Or the host ended the
+    /// wait for the record (`stop_waiting_for_dispatch`). Show it as paid, still being recorded,
+    /// never as refused, and ask the user nothing. A stop that still stands comes with the next
+    /// call that meets it, such as `receive`, and a resume after it records the payment.
     PaidUnreported {
         /// The attempt.
         attempt_id: String,

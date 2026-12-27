@@ -22,6 +22,8 @@ use pubky_dispatch_core::json::check_uuid_v4;
 use pubky_dispatch_harness::{parties::Asking, Backend, World};
 use std::{error::Error, path::Path, sync::Arc};
 
+pub(super) mod ended;
+
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 fn amount(value: &str) -> Amount {
@@ -31,7 +33,7 @@ fn amount(value: &str) -> Amount {
     }
 }
 
-fn terms() -> AllowanceTerms {
+pub(super) fn terms() -> AllowanceTerms {
     AllowanceTerms {
         asset: "btc".into(),
         per_payment_amount: Some(PerPaymentRange {
@@ -518,7 +520,7 @@ async fn refusals(world: &World) -> TestResult {
 }
 
 #[test]
-fn test_allowance_calls_distinguish_scope_missing_unlisted_and_absent() {
+fn test_calls_give_way_to_distinguish_scope_missing_unlisted_and_absent() {
     run(Backend::Scripted, refusals);
     run(Backend::Service, refusals);
 }

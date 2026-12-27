@@ -256,6 +256,23 @@ impl WalletError {
             .is_some_and(|failure| failure.code == ACCOUNT_START_UNFINISHED.1)
     }
 
+    /// The answer of a call the host ended while it only read.
+    pub(crate) fn wait_ended() -> Self {
+        PaykitError::from(Refusal::NotNow(paykit_sdk::NotNowReason::WaitEnded)).into()
+    }
+
+    pub(crate) fn is_wait_ended(&self) -> bool {
+        self.failure()
+            .is_some_and(|failure| failure.code == WAIT_ENDED)
+    }
+
+    /// Whether the failure is a request without an answer, or the end of the wait for one.
+    pub(crate) fn is_no_answer(&self) -> bool {
+        let codes = [WAIT_ENDED, NO_ANSWER.1, DISPATCH_UNAVAILABLE];
+        self.failure()
+            .is_some_and(|failure| codes.contains(&failure.code.as_str()))
+    }
+
     /// Whether the failure is that the identity's signer removed this app.
     pub(crate) fn is_app_removed(&self) -> bool {
         self.failure()
@@ -516,7 +533,7 @@ pub(crate) fn refusal_category(kind: &crate::RefusalKind) -> (Category, &'static
         K::WaitingForList {
             device_clock_behind: true,
         } => (NeedsUser, "waiting_for_list_clock_behind"),
-        K::DispatchUnavailable => (RetryLater, "dispatch_unavailable"),
+        K::DispatchUnavailable => (RetryLater, DISPATCH_UNAVAILABLE),
         K::PaymentInProgress => (RetryLater, "payment_in_progress"),
         K::BeingHandledByOtherWallet => (RetryLater, "being_handled_by_other_wallet"),
         K::IdentityUnavailable => (RetryLater, "identity_unavailable"),
@@ -559,6 +576,12 @@ pub(crate) fn refusal_category(kind: &crate::RefusalKind) -> (Category, &'static
     }
 }
 
+/// The code of a call the host ended ([`crate::NotNowKind::WaitEnded`]).
+const WAIT_ENDED: &str = "wait_ended";
+
+/// The code of a call for which the own Dispatch can't be read for now.
+const DISPATCH_UNAVAILABLE: &str = "dispatch_unavailable";
+
 /// The stable code of each wait.
 fn not_now_code(reason: &crate::NotNowKind) -> &'static str {
     use crate::NotNowKind as R;
@@ -576,6 +599,7 @@ fn not_now_code(reason: &crate::NotNowKind) -> &'static str {
         R::ReadAgain => "read_again",
         R::EarlierWriteUnresolved => "earlier_write_unresolved",
         R::CallAgain => "call_again",
+        R::WaitEnded => WAIT_ENDED,
         R::AllowanceLimit { .. } => "allowance_limit",
         R::Unknown => "not_now",
     }

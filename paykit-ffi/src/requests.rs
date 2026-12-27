@@ -437,6 +437,27 @@ pub enum PublicFailureKind {
     /// A native case that this binding does not recognize.
     Other,
 }
+impl PaymentResult {
+    /// The answer of a payment refused with `error` before the wallet made it.
+    pub(crate) fn refused(error: WalletError) -> Self {
+        Self {
+            decision: PaymentDecision::Error { error },
+            public_failures: Vec::new(),
+        }
+    }
+
+    /// Whether the call, whose wait the host ended, lacks an answer for it: refused, or paid
+    /// with the outcome still to be written.
+    pub(crate) fn is_unanswered(&self) -> bool {
+        match &self.decision {
+            PaymentDecision::Error { error } => error.is_no_answer(),
+            PaymentDecision::Outcome { outcome } => {
+                matches!(outcome, PaymentOutcome::PaidOutcomeUnwritten { .. })
+            }
+        }
+    }
+}
+
 impl From<paykit_sdk::PayResult> for PaymentResult {
     fn from(r: paykit_sdk::PayResult) -> Self {
         Self {
