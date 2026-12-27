@@ -74,7 +74,7 @@ Pay one request through a generated binding and check the original attempt ID, e
 
 ### Pruning a listed period
 
-A reader that holds the version a write was built on ignores and flags a write that drops a listed period without a `claim_step` condition on that period's claim among the conditions its operation signed (wire 5.3).
+A write that drops a listed period carries a `claim_step` condition on that period's claim, which the service enforces; a reader takes a write that drops one without it as any other (wire 5.3).
 
 ### Cancellation routing
 
