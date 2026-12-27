@@ -804,6 +804,8 @@ impl Paykit {
             return Ok(None);
         };
         same.retain(|answer| answer.signed.hash() == previous.hash());
+        // It is saved already and may go out now.
+        self.begin_write()?;
         if execution.is_some() {
             on_heap(|| self.approve_opening_again(key)).await?;
         }
@@ -1304,6 +1306,7 @@ impl Paykit {
                 )?,
             )?;
         }
+        self.begin_write()?;
         self.local_commit(prepare).await?;
         let batch = if is_fenced { batch } else { batch.queue(reply) };
         match on_heap(|| self.submit(batch)).await {

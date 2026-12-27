@@ -36,6 +36,8 @@ use std::{
     sync::{atomic::Ordering, Arc, Mutex},
 };
 
+mod ended;
+
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 fn refusal<T>(

@@ -234,7 +234,8 @@ impl Paykit {
     }
 
     /// Whether a call since the last [`Paykit::send_kept`] saved its write behind earlier ones
-    /// without a try of any, or its try gave way ([`Paykit::requests_give_way_to`]), or that
+    /// without a try of any, or its try gave way ([`Paykit::requests_give_way_to`],
+    /// [`Paykit::calls_give_way_to`]), or that
     /// call left some: call [`Paykit::send_kept`] now, and again while this is `true`, so that
     /// they go without waiting for the next receive. It stays `true` after a receive that sent
     /// them itself, since the messages that waited for them go only with [`Paykit::send_kept`],
@@ -278,6 +279,7 @@ impl Paykit {
         batch: OpBatch,
     ) -> std::result::Result<Submitted, AppError> {
         self.require_first_read()?;
+        self.begin_write()?;
         let submitted = Box::pin(self.app.submit_batch(batch)).await;
         match &submitted {
             Ok(_) => self.observe_service_time(),

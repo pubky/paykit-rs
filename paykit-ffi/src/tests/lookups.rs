@@ -42,6 +42,7 @@ use tokio::{
 };
 
 mod after_try;
+mod ended;
 mod payee;
 mod resume;
 mod silent;

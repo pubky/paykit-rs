@@ -1109,6 +1109,7 @@ fn every_not_now_kind() -> Vec<NotNowKind> {
         R::ReadAgain,
         R::EarlierWriteUnresolved,
         R::CallAgain,
+        R::WaitEnded,
         R::AllowanceLimit {
             limit: "lifetime".into(),
         },
@@ -1129,6 +1130,7 @@ fn every_not_now_kind() -> Vec<NotNowKind> {
             | R::ReadAgain
             | R::EarlierWriteUnresolved
             | R::CallAgain
+            | R::WaitEnded
             | R::AllowanceLimit { .. }
             | R::Unknown => {}
         }

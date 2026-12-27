@@ -1,5 +1,6 @@
 //! Allowance proposals, answers, ends and records (Paykit spec 8.3).
 
+use crate::wallet::endable;
 use crate::{fixed, Amount, MessageDelivery, NativeWallet, WalletError};
 use paykit_lib::{allowances as rules, periods::Unit, Asset, Decimal, PaymentEndpointIdentifier};
 use paykit_sdk::{self as sdk, UserConfirmed};
@@ -250,6 +251,12 @@ pub struct SentAllowance {
     pub delivery: MessageDelivery,
 }
 
+impl SentAllowance {
+    fn is_kept(&self) -> bool {
+        matches!(self.delivery, MessageDelivery::Kept { .. })
+    }
+}
+
 impl From<sdk::SentAllowance> for SentAllowance {
     fn from(sent: sdk::SentAllowance) -> Self {
         Self {
@@ -451,7 +458,7 @@ impl NativeWallet {
         let to = fixed(to, "to")?;
         let role = role.try_into()?;
         let terms = terms.try_into()?;
-        self.with_payee(move |app| {
+        self.endable_with_payee(SentAllowance::is_kept, move |app| {
             Box::pin(async move { Ok(app.propose_allowance(to, role, terms).await?.into()) })
         })
         .await
@@ -470,12 +477,12 @@ impl NativeWallet {
         let consent = confirmed(user_confirmed)?;
         let to = fixed(to, "to")?;
         let terms = terms.try_into()?;
+        let own = self.transport.clone();
         self.with_wallet(move |app| {
             Box::pin(async move {
-                Ok(app
-                    .propose_executable_allowance(to, terms, consent)
-                    .await?
-                    .into())
+                let call = app.propose_executable_allowance(to, terms, consent);
+                let call = async { Ok(call.await?.into()) };
+                endable(&own, call, SentAllowance::is_kept).await
             })
         })
         .await
@@ -488,8 +495,12 @@ impl NativeWallet {
     /// 8.3.1).
     pub async fn accept_allowance(&self, record: Vec<u8>) -> Result<String, WalletError> {
         let record = fixed(record, "record")?;
+        let own = self.transport.clone();
         self.with_wallet(move |app| {
-            Box::pin(async move { Ok(app.accept_allowance(&record).await?) })
+            Box::pin(async move {
+                let call = async { Ok(app.accept_allowance(&record).await?) };
+                endable(&own, call, |_| false).await
+            })
         })
         .await
     }
@@ -505,8 +516,12 @@ impl NativeWallet {
     ) -> Result<String, WalletError> {
         let consent = confirmed(user_confirmed)?;
         let record = fixed(record, "record")?;
+        let own = self.transport.clone();
         self.with_wallet(move |app| {
-            Box::pin(async move { Ok(app.accept_executable_allowance(&record, consent).await?) })
+            Box::pin(async move {
+                let call = async { Ok(app.accept_executable_allowance(&record, consent).await?) };
+                endable(&own, call, |_| false).await
+            })
         })
         .await
     }
@@ -517,8 +532,12 @@ impl NativeWallet {
     /// `already_accepted`: `end_allowance` ends it.
     pub async fn reject_allowance(&self, record: Vec<u8>) -> Result<String, WalletError> {
         let record = fixed(record, "record")?;
+        let own = self.transport.clone();
         self.with_wallet(move |app| {
-            Box::pin(async move { Ok(app.reject_allowance(&record).await?) })
+            Box::pin(async move {
+                let call = async { Ok(app.reject_allowance(&record).await?) };
+                endable(&own, call, |_| false).await
+            })
         })
         .await
     }
@@ -528,8 +547,19 @@ impl NativeWallet {
     /// notify any other own executor and return its message ID (Paykit spec 8.3, Paykit wire 4.16).
     pub async fn end_allowance(&self, record: Vec<u8>) -> Result<String, WalletError> {
         let record = fixed(record, "record")?;
+        let own = self.transport.clone();
         self.save_with_wallet(move |app| {
-            Box::pin(async move { Ok(app.end_allowance(&record).await?) })
+            Box::pin(async move {
+                let call = async {
+                    let msg_id = app.end_allowance(&record).await?;
+                    let delivery = app.message_delivery(&msg_id).await.ok().flatten();
+                    Ok((msg_id, delivery))
+                };
+                let kept = |told: &(_, Option<_>)| {
+                    matches!(told.1, Some(sdk::MessageDelivery::Kept { .. }))
+                };
+                Ok(endable(&own, call, kept).await?.0)
+            })
         })
         .await
     }

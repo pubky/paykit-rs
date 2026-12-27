@@ -1750,7 +1750,11 @@ impl Paykit {
     /// floor it reads still needs rewriting or a raise is still owed (Paykit wire 5.6,
     /// Rewriting the floor).
     pub(crate) async fn submit_floor(&mut self, batch: OpBatch) -> Result<()> {
-        match self.submit(batch).await {
+        // Never the write of the call that reads the lists.
+        let reads = self.reads_apart();
+        let submitted = self.submit(batch).await;
+        self.reading = reads;
+        match submitted {
             // The write taken is kept as any view read: it ends a divergence kept for an
             // earlier write.
             Ok(_) => self.keep_held_floor().await,
