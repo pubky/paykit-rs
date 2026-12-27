@@ -48,8 +48,9 @@ Twelfth published build of Paykit v0.2, for integration work. It is not the laun
   (`NeedsUser`), and `reconcileAllowance` answered null. With this error nothing
   was opened or paid: make the same call again after the next `receive`. Where
   only the last check before the payment starts can't read them, the answer is
-  `Pending` instead: don't call again, `resumePayments` settles it. `allowanceResume`
-  answers so too where the wallet has its complete payment history. This covers
+  `Pending` instead: don't call again, `resumePayments` settles it.
+  `allowanceResume` answers with the same `RetryLater` error where the wallet has
+  its complete payment history. This covers
   the ledger reads that rc11 left out. A record that contradicts what the wallet
   accepted is held for the user as before.
 - A payment whose method answers paid just before the wallet records it as
@@ -81,8 +82,8 @@ Twelfth published build of Paykit v0.2, for integration work. It is not the laun
   a peer, by this device's copy of the lists: `Kept`, `Blocked`, `NotKept` or
   `Unknown`. It asks no service. `admits` doesn't tell this: it can stay true
   after a contact was removed.
-- When the device's store fails during the read a payment makes first, what that
-  read brought still reaches the host with the next `receive`. Only an event about
+- When the device's store fails while a payment works through what its first read
+  brought, the host still gets those events with the next `receive`. An event about
   a delivery that the store is needed to judge can be missing.
 
 ### Speed
