@@ -29,8 +29,14 @@ Twelfth published build of Paykit v0.2, for integration work. It is not the laun
   `wait_ended`: nothing was paid and nothing is paid later. While the payment
   method runs, it isn't ended. Once the method has answered, a payment that was
   made answers at once as paid (`PaidOutcomeUnwritten` or `PaidUnreported`), and
-  `resumePayments` records it, once. A payment that was made never answers
-  `wait_ended`.
+  `resumePayments` records it, once. Only the record of a payment made offline
+  goes on once it is being sent, and the call answers after it. A payment that
+  was made never answers `wait_ended`. Don't start another payment to the same
+  payee while one hasn't answered: each `payWithoutRequest` is a new payment.
+- For Swift and Kotlin hosts: a `switch` or `when` over `NotNowKind` needs the new
+  case `waitEnded` (Kotlin `WaitEnded`), and an own implementation of
+  `NativeWalletProtocol` or `NativeWalletInterface`, such as a fake, needs
+  `stopWaitingForDispatch` and `keptPeer`.
 
 ### Money rules
 
@@ -39,8 +45,10 @@ Twelfth published build of Paykit v0.2, for integration work. It is not the laun
   error, mostly `dispatch_unavailable`, while the Allowance or its ledger can't
   be read for now (another refusal of the Dispatch is passed on). The first
   three answered `allowance_execution_held`
-  (`NeedsUser`), and `reconcileAllowance` answered null. Nothing was opened or
-  paid: make the same call again after the next `receive`. `allowanceResume`
+  (`NeedsUser`), and `reconcileAllowance` answered null. With this error nothing
+  was opened or paid: make the same call again after the next `receive`. Where
+  only the last check before the payment starts can't read them, the answer is
+  `Pending` instead: don't call again, `resumePayments` settles it. `allowanceResume`
   answers so too where the wallet has its complete payment history. This covers
   the ledger reads that rc11 left out. A record that contradicts what the wallet
   accepted is held for the user as before.
@@ -74,11 +82,13 @@ Twelfth published build of Paykit v0.2, for integration work. It is not the laun
   `Unknown`. It asks no service. `admits` doesn't tell this: it can stay true
   after a contact was removed.
 - When the device's store fails during the read a payment makes first, what that
-  read brought still reaches the host with the next `receive`.
+  read brought still reaches the host with the next `receive`. Only an event about
+  a delivery that the store is needed to judge can be missing.
 
 ### Speed
 
-- A stored message's signature is checked once for each `Paykit` handle, and the
+- A stored message's signature is checked once for each `Paykit` handle, and again
+  after the app's certificate is renewed or the handle's memory of them is full. The
   lists of requests and payee activity look up pauses once for each list. Reading
   a list again is faster; the first read after a start is mostly not. For Rust
   users of `paykit-lib`: `StoredMessage::read_with` and `ActivityRecord::read_with`
