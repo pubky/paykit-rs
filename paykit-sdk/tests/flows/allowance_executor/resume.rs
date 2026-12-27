@@ -614,7 +614,7 @@ pub(super) async fn restored_with_offer(
 
 /// `app` writes the record of `collection` for the Allowance at `key` again with the same
 /// value and no condition on the grant, as a faulty or foreign writer could.
-async fn rewrite(app: &mut Paykit, key: &[u8; 32], collection: paykit_lib::Collection) {
+pub(super) async fn rewrite(app: &mut Paykit, key: &[u8; 32], collection: paykit_lib::Collection) {
     use pubky_dispatch_client::app::{Collection, OpBatch, RecordTarget};
 
     let view = app.allowance(key).await.unwrap();

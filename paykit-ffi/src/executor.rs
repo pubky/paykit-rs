@@ -168,7 +168,9 @@ impl NativeWallet {
     /// payment lookup fails before journaling. The result carries the payment outcome or
     /// refusal. The opening claim, reservation and request association share one batch
     /// (Paykit spec 8.3). An endpoint restricts this payment to that identifier within the
-    /// request and Allowance terms. If none matches, no other endpoint is used.
+    /// request and Allowance terms. If none matches, no other endpoint is used. While the
+    /// Allowance or its ledger can't be read for now, it fails with nothing opened or paid
+    /// (`RetryLater`, mostly `dispatch_unavailable`): make the same call after the next receive.
     pub async fn pay_under_allowance(
         &self,
         id: RequestId,

@@ -1191,6 +1191,8 @@ lookups are used only when all of these hold:
 Otherwise `None` holds automatic payment, and the complete history is what lets
 it pay. When reconciliation
 returns `None`, show usage as unknown and keep automatic payment on hold.
+While the Allowance or its ledger can't be read for now, it fails with a
+`RetryLater` error instead: call it again later, and hold nothing for the user.
 An older backup can predate the proof of the original grant. When the
 installed wallet still has that proof and its later ledger, reconciliation
 counts the outstanding reservations. Show the existing consent prompt if the
@@ -1267,6 +1269,13 @@ usage left unknown (no complete history and no own lookups it may use, or a
 lookup that fails), leaves the request unpaid. Use the request and
 receipt views to show a completed payment. The user can still choose to pay
 a request by hand with `Paykit::pay_request`.
+
+While the Allowance or its ledger can't be read for now, the call fails with a
+`RetryLater` error, mostly `Refusal::DispatchUnavailable` ([Refusals](#refusals)):
+no attempt was opened and nothing was paid. The user has nothing to decide, and
+the wallet doesn't pay the request by itself: make the same call again after the
+next `receive`. `Paykit::accept_subscription_under_allowance` and
+`Paykit::pay_period_under_allowance` answer the same way.
 
 Paykit adds no rule on when a request was created relative to the
 Allowance. A host that pays automatically only requests created after the
