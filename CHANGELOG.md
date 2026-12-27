@@ -7,6 +7,117 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+## [0.2.0-rc12] - 2026-12-27
+
+Twelfth published build of Paykit v0.2, for integration work. It is not the launch build.
+
+### Waiting for the Dispatch
+
+- The host can end the wait of an Allowance call while the user's Dispatch
+  doesn't answer it. New `stopWaitingForDispatch()` for `proposeAllowance`,
+  `proposeExecutableAllowance`, `acceptAllowance`, `acceptExecutableAllowance`,
+  `rejectAllowance`, `endAllowance` and `confirmAllowanceResume`; for Rust hosts
+  `Paykit::calls_give_way_to`. A call that only read fails at once with the new
+  code `wait_ended` (`RetryLater`, `NotNowReason::WaitEnded`): it wasn't made,
+  and it can be made again. A proposal that is saved already answers `Kept`, and
+  an end that is kept already shows as `Ended` with `end_not_recorded` until it
+  is recorded. A write of an answer that is under way isn't ended. A rejection
+  or withdrawal that was ended may still have taken back an approval of
+  automatic payments.
+- `stopWaitingForDispatch()` also ends the wait of `payRequest`, `payPeriod` and
+  `payWithoutRequest`. Before the attempt is saved the payment answers
+  `wait_ended`: nothing was paid and nothing is paid later. While the payment
+  method runs, it isn't ended. Once the method has answered, a payment that was
+  made answers at once as paid (`PaidOutcomeUnwritten` or `PaidUnreported`), and
+  `resumePayments` records it, once. Only the record of a payment made offline
+  goes on once it is being sent, and the call answers after it. A payment that
+  was made never answers `wait_ended`. Don't start another payment to the same
+  payee while one hasn't answered: each `payWithoutRequest` is a new payment.
+- For Swift and Kotlin hosts: a `switch` or `when` over `NotNowKind` needs the new
+  case `waitEnded` (Kotlin `WaitEnded`), and an own implementation of
+  `NativeWalletProtocol` or `NativeWalletInterface`, such as a fake, needs
+  `stopWaitingForDispatch` and `keptPeer`.
+
+### Money rules
+
+- `payUnderAllowance`, `acceptSubscriptionUnderAllowance`,
+  `payPeriodUnderAllowance` and `reconcileAllowance` answer a `RetryLater`
+  error, mostly `dispatch_unavailable`, while the Allowance or its ledger can't
+  be read for now (another refusal of the Dispatch is passed on). The first
+  three answered `allowance_execution_held`
+  (`NeedsUser`), and `reconcileAllowance` answered null. With this error nothing
+  was opened or paid: make the same call again after the next `receive`. Where
+  only the last check before the payment starts can't read them, the answer is
+  `Pending` instead: don't call again, `resumePayments` settles it.
+  `allowanceResume` answers with the same `RetryLater` error where the wallet has
+  its complete payment history. This covers
+  the ledger reads that rc11 left out. A record that contradicts what the wallet
+  accepted is held for the user as before.
+- A payment whose method answers paid just before the wallet records it as
+  failed is recorded paid, with its proof. Before, `resumePayments` could report
+  it `Failed` when the answer came after the method's history was read, and only
+  a later resume corrected it (Paykit spec 7.1, 7.2).
+- A payment without a request to a destination from the payee's Private Payment
+  List, which waits before its handoff (a swap), now takes the payee's
+  withdrawal of that list into account also where it was read but not yet
+  applied: `swapFundPayment` then answers `Unfunded` (Rust:
+  `Paykit::fund_staged_attempt` ends the attempt). Before, it was funded. Where
+  the payee's servers don't answer, the payment can still go on as before
+  (Paykit spec 8.1).
+
+### Restore and provider loss
+
+- A shop restored from a backup sends the cancellation of a subscription that it
+  had signed again for a payer who missed the first one, where that one still
+  waited to go. Before, the restore withdrew it and told `DeliveryUnknown` or
+  `MessageUndelivered`, and the payer could pay one more Billing Period (Paykit
+  spec 7.2).
+- A removal or a provider loss that the identity's own `identity.json` showed
+  during a payment is kept also where the claim read beside it failed in the
+  store.
+
+### Sending and contacts
+
+- New `keptPeer` (Rust: `Paykit::kept_peer`, `KeptPeer`) says how the user keeps
+  a peer, by this device's copy of the lists: `Kept`, `Blocked`, `NotKept` or
+  `Unknown`. It asks no service. `admits` doesn't tell this: it can stay true
+  after a contact was removed.
+- When the device's store fails while a payment works through what its first read
+  brought, the host still gets those events with the next `receive`. An event about
+  a delivery that the store is needed to judge can be missing.
+
+### Speed
+
+- A stored message's signature is checked once for each `Paykit` handle, and again
+  after the app's certificate is renewed or the handle's memory of them is full. The
+  lists of requests and payee activity look up pauses once for each list. Reading
+  a list again is faster; the first read after a start is mostly not. For Rust
+  users of `paykit-lib`: `StoredMessage::read_with` and `ActivityRecord::read_with`
+  take the new `records::MessageMemo` in place of `scopes::CertificateMemo`.
+
+### Spec and vectors
+
+- Dispatch is pinned to `74d9c24ade015d239ad3ac4b9bd1e5b16b66f922`, and
+  `pubky-swap` to `084cc6c5c9bd0e092a0d1bd98f47657060a4a17a`. A service that runs
+  rc11's pin, `755109b15c714f5849c176344bd854bb411c18e7`, needs no update and
+  keeps its database.
+- With the new Dispatch revision, a restored app sends no message to anyone until
+  it knows that its certificate is still the one listed, from its first `receive`
+  or a `refresh_identity`; what is sent before that stays queued. A device no
+  longer writes over the only signer backup that recovers its identity when a
+  lost service comes back with the earlier account. An answer about the own
+  `identity.json` is no longer dropped when the claim read beside it fails.
+  Reads of the records an app holds, and of the lists after a provider loss, are
+  faster.
+- Stores and backups keep their versions: Paykit's local version stays 11 and the
+  Dispatch client's 7.
+- The spec now lets a restore send a cancellation that was sent again (Paykit
+  spec 7.2), no longer has a reader check which listed periods a write drops
+  (Paykit wire 5.3), and has a waiting withdrawal judged before a handoff (Paykit
+  spec 8.1). No vector changed.
+- Removed from `paykit-lib`: `ActivityRecord::check_dropped_periods`, which only
+  tests called.
+
 ## [0.2.0-rc11] - 2026-12-27
 
 Eleventh published build of Paykit v0.2, for integration work. It is not the launch build.

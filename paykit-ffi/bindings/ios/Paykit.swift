@@ -2076,6 +2076,16 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
     func keepPeer(peer: Data) async throws 
     
     /**
+     * Whether the user keeps `peer` as a contact (`keep_peer`), as this device knows it
+     * (Dispatch spec 7; Paykit spec 8.1). It asks no service, so what another of the user's
+     * devices changed counts from the `receive` that reads it.
+     *
+     * `admits` doesn't tell this. It can stay `true` after `remove_kept_peer`, since a message to
+     * the peer adds a reply grant.
+     */
+    func keptPeer(peer: Data) async throws  -> KeptPeer
+    
+    /**
      * Leave the identity, when the user signs out: the Dispatch stops serving this app, and
      * its keys and state on this device are deleted (Dispatch spec 12.3). The user's tap on
      * sign-out is the confirmation: ask nothing more.
@@ -2206,7 +2216,11 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
      * payment lookup fails before journaling. The result carries the payment outcome or
      * refusal. The opening claim, reservation and request association share one batch
      * (Paykit spec 8.3). An endpoint restricts this payment to that identifier within the
-     * request and Allowance terms. If none matches, no other endpoint is used.
+     * request and Allowance terms. If none matches, no other endpoint is used. While the
+     * Allowance or its ledger can't be read for now, it fails with nothing opened or paid
+     * (`RetryLater`, mostly `dispatch_unavailable`): make the same call after the next receive.
+     * Where only the last check before the payment starts can't read them, the attempt stays
+     * `Pending` instead, for `resume_payments` to settle.
      */
     func payUnderAllowance(id: RequestId, allowance: Data, endpoint: String?) async throws  -> PaymentResult
     
@@ -2250,7 +2264,12 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
      * carries the outcome or refusal as `pay_request`'s does.
      *
      * Every call is a new payment with a fresh attempt ID: an earlier one to the same payee that
-     * is still open doesn't stop it. A call whose Kotlin wait is cancelled, or whose Rust future
+     * is still open doesn't stop it. So while an earlier call to this payee hasn't answered, start
+     * no other one, and close a payment review for the payee that was opened meanwhile. Show the
+     * payment as sent as soon as the host's own payment method has a success for it, without
+     * waiting for the call's answer.
+     *
+     * A call whose Kotlin wait is cancelled, or whose Rust future
      * is dropped, while the payee's servers are asked for the first time, before the payment is in
      * `payments`, has written and paid nothing. Later it goes on: once the payment is recorded,
      * the payee may be looked up once more, and the call runs to its end with nobody to hear the
@@ -2410,7 +2429,8 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
      * Reconcile an existing grant against the original wallet's current ledger and the
      * method's complete account-wide history, or, for an executor never restored that may
      * use them, the method's lookups of the ledger's attempts (`allowance_history`). Null
-     * leaves usage unknown and spending held.
+     * leaves usage unknown and spending held. While the Allowance or its ledger can't be read
+     * for now, it fails to be called again later (`RetryLater`, mostly `dispatch_unavailable`).
      */
     func reconcileAllowance(record: Data) async throws  -> AllowanceUsage?
     
@@ -2778,6 +2798,50 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
      * Read the number of messages suppressed by the spam rule for this sender (Paykit wire 4.1).
      */
     func spamCount(sender: Data) async throws  -> UInt64
+    
+    /**
+     * End the wait of the call under way while the Dispatch doesn't answer it, for the payments
+     * by hand and the Allowance calls: `payRequest`, `payPeriod`, `payWithoutRequest`,
+     * `proposeAllowance`, `proposeExecutableAllowance`, `acceptAllowance`,
+     * `acceptExecutableAllowance`, `rejectAllowance`, `endAllowance` or `confirmAllowanceResume`.
+     * It returns at once and doesn't wait for the wallet; the call then answers by how far it got:
+     *
+     * - While it only reads, it fails at once with `wait_ended` (`RetryLater`): nothing was
+     * saved, nothing goes out later, and the same call can be made again right away. A
+     * rejection or a withdrawal may have taken back an approval of automatic payments given for
+     * that Allowance earlier even so; it surely has only once the call succeeds.
+     * - A payment ends so, as the `error` of its result, only until its attempt is saved, before
+     * any money moves: nothing is paid then, not later either. From there on until
+     * the payment method has answered this does nothing: a stop made while the host's own `pay`
+     * runs is dropped, so count how long the user waits from the return of `pay`.
+     * - A payment the method has answered returns at once with what is known, and never as
+     * `wait_ended`: one that was made as `PaidOutcomeUnwritten` or `PaidUnreported`, one that
+     * wasn't with the error of a request without an answer, or as `Pending` if it waits for
+     * its record behind another call, `Uncertain` if it was made offline. The wallet writes the
+     * rest at a later `resumePayments`.
+     * The recording of a payment made offline is the one request that goes on once it is being
+     * sent. So the host always goes by the call's answer.
+     * - A proposal that is saved already returns `Kept` and goes by itself, once.
+     * - The end of an accepted Allowance counts on this device from when it is kept, before it is
+     * written. `endAllowance` then returns its message ID, or fails as where a read after that
+     * gets no answer, and the view shows `Ended` with `end_not_recorded` until the end, which goes
+     * by itself, is recorded.
+     * - An acceptance, a rejection, a withdrawal or a resume after a provider loss that writes
+     * already goes on and returns its own answer.
+     * - A resume that is kept already stays kept: `confirmAllowanceResume` then fails with
+     * `dispatch_unavailable`, as where the reads after it get no answer, never with
+     * `wait_ended`, and the Allowance's view shows what is missing.
+     *
+     * It means a payment that waits for its record, if there is one, and otherwise the call under
+     * way. With neither it ends every payment by hand and every
+     * `proposeAllowance` that waits for the other side's servers or for its turn in the wallet:
+     * those end together and at once, whatever holds the wallet, with nothing paid or sent.
+     * Otherwise it does nothing: it says nothing about a later call, nor about another Allowance
+     * call that still waits for its turn. No automatic payment ends. It doesn't end a
+     * `sendRequest` either, which has [`NativeWallet::stop_waiting_for_first_try`]. When to call
+     * it is the host's choice.
+     */
+    func stopWaitingForDispatch() 
     
     /**
      * Have the `sendRequest` under way answer without the Dispatch's answer to its first try: it
@@ -4346,6 +4410,31 @@ open func keepPeer(peer: Data)async throws   {
 }
     
     /**
+     * Whether the user keeps `peer` as a contact (`keep_peer`), as this device knows it
+     * (Dispatch spec 7; Paykit spec 8.1). It asks no service, so what another of the user's
+     * devices changed counts from the `receive` that reads it.
+     *
+     * `admits` doesn't tell this. It can stay `true` after `remove_kept_peer`, since a message to
+     * the peer adds a reply grant.
+     */
+open func keptPeer(peer: Data)async throws  -> KeptPeer  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_paykit_fn_method_nativewallet_kept_peer(
+                    self.uniffiClonePointer(),
+                    FfiConverterData.lower(peer)
+                )
+            },
+            pollFunc: ffi_paykit_rust_future_poll_rust_buffer,
+            completeFunc: ffi_paykit_rust_future_complete_rust_buffer,
+            freeFunc: ffi_paykit_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeKeptPeer_lift,
+            errorHandler: FfiConverterTypeWalletError_lift
+        )
+}
+    
+    /**
      * Leave the identity, when the user signs out: the Dispatch stops serving this app, and
      * its keys and state on this device are deleted (Dispatch spec 12.3). The user's tap on
      * sign-out is the confirmation: ask nothing more.
@@ -4656,7 +4745,11 @@ open func payRequest(id: RequestId, options: PaymentOptions)async throws  -> Pay
      * payment lookup fails before journaling. The result carries the payment outcome or
      * refusal. The opening claim, reservation and request association share one batch
      * (Paykit spec 8.3). An endpoint restricts this payment to that identifier within the
-     * request and Allowance terms. If none matches, no other endpoint is used.
+     * request and Allowance terms. If none matches, no other endpoint is used. While the
+     * Allowance or its ledger can't be read for now, it fails with nothing opened or paid
+     * (`RetryLater`, mostly `dispatch_unavailable`): make the same call after the next receive.
+     * Where only the last check before the payment starts can't read them, the attempt stays
+     * `Pending` instead, for `resume_payments` to settle.
      */
 open func payUnderAllowance(id: RequestId, allowance: Data, endpoint: String?)async throws  -> PaymentResult  {
     return
@@ -4715,7 +4808,12 @@ open func payUnderAllowance(id: RequestId, allowance: Data, endpoint: String?)as
      * carries the outcome or refusal as `pay_request`'s does.
      *
      * Every call is a new payment with a fresh attempt ID: an earlier one to the same payee that
-     * is still open doesn't stop it. A call whose Kotlin wait is cancelled, or whose Rust future
+     * is still open doesn't stop it. So while an earlier call to this payee hasn't answered, start
+     * no other one, and close a payment review for the payee that was opened meanwhile. Show the
+     * payment as sent as soon as the host's own payment method has a success for it, without
+     * waiting for the call's answer.
+     *
+     * A call whose Kotlin wait is cancelled, or whose Rust future
      * is dropped, while the payee's servers are asked for the first time, before the payment is in
      * `payments`, has written and paid nothing. Later it goes on: once the payment is recorded,
      * the payee may be looked up once more, and the call runs to its end with nobody to hear the
@@ -5070,7 +5168,8 @@ open func reconcile()async throws  -> WalletReconciliation  {
      * Reconcile an existing grant against the original wallet's current ledger and the
      * method's complete account-wide history, or, for an executor never restored that may
      * use them, the method's lookups of the ledger's attempts (`allowance_history`). Null
-     * leaves usage unknown and spending held.
+     * leaves usage unknown and spending held. While the Allowance or its ledger can't be read
+     * for now, it fails to be called again later (`RetryLater`, mostly `dispatch_unavailable`).
      */
 open func reconcileAllowance(record: Data)async throws  -> AllowanceUsage?  {
     return
@@ -5917,6 +6016,54 @@ open func spamCount(sender: Data)async throws  -> UInt64  {
             liftFunc: FfiConverterUInt64.lift,
             errorHandler: FfiConverterTypeWalletError_lift
         )
+}
+    
+    /**
+     * End the wait of the call under way while the Dispatch doesn't answer it, for the payments
+     * by hand and the Allowance calls: `payRequest`, `payPeriod`, `payWithoutRequest`,
+     * `proposeAllowance`, `proposeExecutableAllowance`, `acceptAllowance`,
+     * `acceptExecutableAllowance`, `rejectAllowance`, `endAllowance` or `confirmAllowanceResume`.
+     * It returns at once and doesn't wait for the wallet; the call then answers by how far it got:
+     *
+     * - While it only reads, it fails at once with `wait_ended` (`RetryLater`): nothing was
+     * saved, nothing goes out later, and the same call can be made again right away. A
+     * rejection or a withdrawal may have taken back an approval of automatic payments given for
+     * that Allowance earlier even so; it surely has only once the call succeeds.
+     * - A payment ends so, as the `error` of its result, only until its attempt is saved, before
+     * any money moves: nothing is paid then, not later either. From there on until
+     * the payment method has answered this does nothing: a stop made while the host's own `pay`
+     * runs is dropped, so count how long the user waits from the return of `pay`.
+     * - A payment the method has answered returns at once with what is known, and never as
+     * `wait_ended`: one that was made as `PaidOutcomeUnwritten` or `PaidUnreported`, one that
+     * wasn't with the error of a request without an answer, or as `Pending` if it waits for
+     * its record behind another call, `Uncertain` if it was made offline. The wallet writes the
+     * rest at a later `resumePayments`.
+     * The recording of a payment made offline is the one request that goes on once it is being
+     * sent. So the host always goes by the call's answer.
+     * - A proposal that is saved already returns `Kept` and goes by itself, once.
+     * - The end of an accepted Allowance counts on this device from when it is kept, before it is
+     * written. `endAllowance` then returns its message ID, or fails as where a read after that
+     * gets no answer, and the view shows `Ended` with `end_not_recorded` until the end, which goes
+     * by itself, is recorded.
+     * - An acceptance, a rejection, a withdrawal or a resume after a provider loss that writes
+     * already goes on and returns its own answer.
+     * - A resume that is kept already stays kept: `confirmAllowanceResume` then fails with
+     * `dispatch_unavailable`, as where the reads after it get no answer, never with
+     * `wait_ended`, and the Allowance's view shows what is missing.
+     *
+     * It means a payment that waits for its record, if there is one, and otherwise the call under
+     * way. With neither it ends every payment by hand and every
+     * `proposeAllowance` that waits for the other side's servers or for its turn in the wallet:
+     * those end together and at once, whatever holds the wallet, with nothing paid or sent.
+     * Otherwise it does nothing: it says nothing about a later call, nor about another Allowance
+     * call that still waits for its turn. No automatic payment ends. It doesn't end a
+     * `sendRequest` either, which has [`NativeWallet::stop_waiting_for_first_try`]. When to call
+     * it is the host's choice.
+     */
+open func stopWaitingForDispatch()  {try! rustCall() {
+    uniffi_paykit_fn_method_nativewallet_stop_waiting_for_dispatch(self.uniffiClonePointer(),$0
+    )
+}
 }
     
     /**
@@ -30623,6 +30770,113 @@ public func FfiConverterTypeInboxEvent_lower(_ value: InboxEvent) -> RustBuffer 
 // Note that we don't yet support `indirect` for enums.
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 /**
+ * Whether the user keeps an identity as a contact, as this device knows it
+ * ([`NativeWallet::kept_peer`]).
+ */
+
+public enum KeptPeer {
+    
+    /**
+     * The user keeps it (`keep_peer`) and doesn't block it.
+     */
+    case kept
+    /**
+     * The user blocks it (`blocked_counterparties`), whether kept or not.
+     */
+    case blocked
+    /**
+     * The user doesn't keep it: it was never added, or it was removed, here or on another of the
+     * user's devices. One that another device has added since can still be told so until a
+     * `receive` has read that. Also one whose addition here didn't go through (`keep_peer`
+     * failed).
+     */
+    case notKept
+    /**
+     * Not kept as far as this device knows, but it can't tell until it has read the lists again,
+     * which a `receive` does, such as after a restore or a provider loss, once the last read is
+     * ten minutes old, after a read that was due failed, or until an unblock of the user's arrived.
+     * Leave the contact as it was. A wallet without `paykit_contacts` never reads the lists, and
+     * knows only the contacts it added itself.
+     */
+    case unknown
+}
+
+
+#if compiler(>=6)
+extension KeptPeer: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeKeptPeer: FfiConverterRustBuffer {
+    typealias SwiftType = KeptPeer
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> KeptPeer {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .kept
+        
+        case 2: return .blocked
+        
+        case 3: return .notKept
+        
+        case 4: return .unknown
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: KeptPeer, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .kept:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .blocked:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .notKept:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .unknown:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeKeptPeer_lift(_ buf: RustBuffer) throws -> KeptPeer {
+    return try FfiConverterTypeKeptPeer.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeKeptPeer_lower(_ value: KeptPeer) -> RustBuffer {
+    return FfiConverterTypeKeptPeer.lower(value)
+}
+
+
+extension KeptPeer: Equatable, Hashable {}
+
+
+
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
  * Receive keys, shared data keys, key bundles, and device sync.
  */
 
@@ -31859,6 +32113,12 @@ public enum NotNowKind {
      */
     case callAgain
     /**
+     * The host ended the call with `stop_waiting_for_dispatch` while it only read: it wasn't
+     * made, nothing of it goes out later, and it can be made again at once. A rejection or a
+     * withdrawal may have taken back an approval of automatic payments all the same.
+     */
+    case waitEnded
+    /**
      * An Allowance limit has no room now; its window rolling, or an earlier payment's
      * release, makes room.
      */
@@ -31915,10 +32175,12 @@ public struct FfiConverterTypeNotNowKind: FfiConverterRustBuffer {
         
         case 13: return .callAgain
         
-        case 14: return .allowanceLimit(limit: try FfiConverterString.read(from: &buf)
+        case 14: return .waitEnded
+        
+        case 15: return .allowanceLimit(limit: try FfiConverterString.read(from: &buf)
         )
         
-        case 15: return .unknown
+        case 16: return .unknown
         
         default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -31981,13 +32243,17 @@ public struct FfiConverterTypeNotNowKind: FfiConverterRustBuffer {
             writeInt(&buf, Int32(13))
         
         
-        case let .allowanceLimit(limit):
+        case .waitEnded:
             writeInt(&buf, Int32(14))
+        
+        
+        case let .allowanceLimit(limit):
+            writeInt(&buf, Int32(15))
             FfiConverterString.write(limit, into: &buf)
             
         
         case .unknown:
-            writeInt(&buf, Int32(15))
+            writeInt(&buf, Int32(16))
         
         }
     }
@@ -33072,10 +33338,10 @@ public enum PaymentOutcome {
     /**
      * Paid by the method, but the wallet as a whole stopped before the outcome was recorded:
      * the app isn't current any more, its certificate expired, the account awaits a recovery,
-     * the store failed, another copy of the app took over, or an alarm. Show it as paid, still being
-     * recorded, never as refused, and ask the user nothing. A stop that still stands comes
-     * with the next call that meets it, such as `receive`, and a resume after it records the
-     * payment.
+     * the store failed, another copy of the app took over, or an alarm. Or the host ended the
+     * wait for the record (`stop_waiting_for_dispatch`). Show it as paid, still being recorded,
+     * never as refused, and ask the user nothing. A stop that still stands comes with the next
+     * call that meets it, such as `receive`, and a resume after it records the payment.
      */
     case paidUnreported(
         /**
@@ -42800,6 +43066,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_paykit_checksum_method_nativewallet_keep_peer() != 52945) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_paykit_checksum_method_nativewallet_kept_peer() != 44280) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_paykit_checksum_method_nativewallet_leave_dispatch() != 20640) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -42836,10 +43105,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_paykit_checksum_method_nativewallet_pay_request() != 13779) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_pay_under_allowance() != 21917) {
+    if (uniffi_paykit_checksum_method_nativewallet_pay_under_allowance() != 35761) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_pay_without_request() != 12278) {
+    if (uniffi_paykit_checksum_method_nativewallet_pay_without_request() != 2997) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_payee_activity() != 40817) {
@@ -42878,7 +43147,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_paykit_checksum_method_nativewallet_reconcile() != 20336) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_reconcile_allowance() != 64249) {
+    if (uniffi_paykit_checksum_method_nativewallet_reconcile_allowance() != 48837) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_recovery_members() != 51280) {
@@ -42972,6 +43241,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_spam_count() != 17952) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_paykit_checksum_method_nativewallet_stop_waiting_for_dispatch() != 9728) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_stop_waiting_for_first_try() != 43983) {
