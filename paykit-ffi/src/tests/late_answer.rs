@@ -23,9 +23,10 @@ use paykit_sdk::{
 };
 use pubky_dispatch_client::{
     app::UserConfirmed,
+    error::TransportError,
     store::MemoryStore,
     testing::{issue_cert, AppSpec, ProtocolSpec, Router, TestSigner},
-    transport::Transport,
+    transport::{BoxFuture, Request, Response, Transport},
 };
 use pubky_dispatch_core::{
     ops::{KeyBundlePut, OpKind},
@@ -36,7 +37,7 @@ use pubky_dispatch_signer::{CertChange, Signer};
 use std::{
     collections::BTreeMap,
     error::Error,
-    sync::{atomic::Ordering, Arc},
+    sync::{atomic::Ordering, Arc, Mutex},
     time::Duration,
 };
 use tokio::sync::oneshot;
@@ -852,6 +853,84 @@ fn test_late_answer_paid_stands_over_a_history_read_before_it() {
         run(backend, late_paid_over_a_failure_listed);
         run(backend, late_paid_over_a_payment_listed_running);
     }
+}
+
+/// A way to the Dispatch that has the held `pay` answer, paid, at the first claim read after
+/// the history was asked: once that read has its answer, and before the wallet gets it.
+struct AnswersAtTheClaim {
+    inner: Arc<dyn Transport>,
+    account: Arc<Account>,
+    /// The attempt whose `pay` is held, until it answers.
+    held: Mutex<Option<String>>,
+}
+
+impl Transport for AnswersAtTheClaim {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        let of_a_claim = request.method == "GET" && request.path_and_query.contains("/claims/");
+        Box::pin(async move {
+            let read = self.inner.send(request).await;
+            if of_a_claim && self.account.lookups.load(Ordering::SeqCst) > 0 {
+                let held = self.held.lock().unwrap().take();
+                if let Some(attempt) = held {
+                    let answered = answer(&self.account, &attempt).await.is_ok();
+                    assert!(answered && keeps_paid(&self.account, &attempt));
+                }
+            }
+            read
+        })
+    }
+}
+
+/// The history shows the payment failed while its `pay` still runs, and the `pay` answers,
+/// paid, after the resume read that history and before it writes the failure: the payment is
+/// recorded paid, never failed (Paykit spec 7.1, No new attempt once paid; 7.2).
+async fn late_paid_before_the_failure_is_written(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open_held(root.path(), world.clock().clone()));
+    account.lookup_failed.store(true, Ordering::SeqCst);
+    let (enrolled, wallet, id, _signer) =
+        Box::pin(enrolled_payer(world, root.path(), account.clone())).await?;
+    wallet.shutdown().await?;
+    drop(wallet);
+    let mut enrolled = Arc::into_inner(enrolled).ok_or("unique host handle")?;
+    let claims = Arc::new(AnswersAtTheClaim {
+        inner: enrolled.transport.clone(),
+        account: account.clone(),
+        held: Mutex::default(),
+    });
+    enrolled.transport = claims.clone();
+    let wallet = Arc::new(enrolled).load(id.clone()).await?;
+    let app: AppId = crate::fixed(id, "app id")?;
+    let request = Box::pin(requested(world, &wallet, draft()?)).await?;
+    let attempt = Box::pin(pay_held(&wallet, &request)).await?;
+
+    // The call outlives its in-flight window, so a resume asks the history.
+    account.flights.set_in_flight(&attempt, false);
+    account.lookups.store(0, Ordering::SeqCst);
+    *claims.held.lock().unwrap() = Some(attempt.clone());
+    let outcomes = Box::pin(wallet.resume_payments()).await?;
+    assert!(claims.held.lock().unwrap().is_none(), "no claim was read");
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [PaymentOutcome::Paid { attempt_id, .. }] if *attempt_id == attempt
+        ),
+        "the resume didn't report the payment made"
+    );
+    assert!(DeviceStore::values_with(root.path(), r#""failed_on_claim":true"#).is_empty());
+    recorded_once(&wallet, &app, &account, &attempt).await?;
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_late_answer_paid_stands_over_a_failure_not_written_yet() {
+    run(Backend::Scripted, late_paid_before_the_failure_is_written);
+    run(Backend::Service, late_paid_before_the_failure_is_written);
 }
 
 /// The held `pay` answers, paid, while a resume reads the history, which holds nothing: the

@@ -9452,7 +9452,8 @@ impl Paykit {
         strict: bool,
     ) -> Result<PayOutcome> {
         let attempt_id = entry.attempt()?;
-        let paid = entry.rail_proof.is_some();
+        let paid = entry.rail_proof.is_some()
+            || entry.offline.is_some() && self.answered_paid(entry).await?;
         if entry.offline.is_some() {
             if !paid {
                 let failed = PayOutcome::Failed {
@@ -9783,6 +9784,10 @@ impl Paykit {
             if let Some(write) = outcome_write.clone() {
                 batch = batch.local(write);
             }
+            // The last look before a `failed` goes, after every read above.
+            if !paid && self.answered_paid(entry).await? {
+                return on_heap(|| self.write_outcome(entry, true, overwrite)).await;
+            }
             if batch.is_empty() {
                 if let Some(PaidProof::New(proof)) = proof {
                     self.app.queue_signed(*proof).await?;
@@ -9826,6 +9831,25 @@ impl Paykit {
         Err(PaykitError::Conflict(
             "the claim or the activity record kept changing".into(),
         ))
+    }
+
+    /// Whether the method has since answered, itself, that the payment of `entry` was made,
+    /// though its history lacked it or showed it failed: the entry is then journaled paid, with
+    /// that proof. Asked right before a failure is written, since a [`crate::Rail::pay`] that
+    /// outlived the wallet's wait may answer at any time, and the history read before says
+    /// nothing of that answer (Paykit spec 7.1, No new attempt once paid; 7.2). Nothing is
+    /// looked up. An attempt known never handed to the method has no such answer.
+    async fn answered_paid(&mut self, entry: &mut JournalEntry) -> Result<bool> {
+        if entry.never_started() {
+            return Ok(false);
+        }
+        let (_, Some(Ok(RailOutcome::Paid(paid)))) =
+            self.own_answer(entry.attempt()?, self.app_id())
+        else {
+            return Ok(false);
+        };
+        self.learn_paid(entry, paid.proof, paid.paid_at_ms).await?;
+        Ok(true)
     }
 
     /// Whether a failure may go over `entry`'s attempt, which the claim shows `unknown`
