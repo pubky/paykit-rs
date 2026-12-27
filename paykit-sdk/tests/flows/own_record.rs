@@ -551,6 +551,48 @@ impl pubky_dispatch_client::store::StateStore for UnknownOnce {
 }
 
 #[tokio::test]
+async fn test_own_record_stays_editable_after_an_unknown_store_result_of_a_claim() {
+    use paykit_sdk::rail::Behaviour;
+    use pubky_dispatch_client::app::AppError;
+    use pubky_dispatch_client::error::StoreError;
+    use pubky_dispatch_client::store::{Fault, FaultStore, StateStore};
+    // A payment reads its claim and the own document at the same time (Paykit spec 4, 14). The
+    // store can't tell whether it kept the claim, which says nothing of the own record.
+    let w = World::new();
+    let faulty = Arc::new(FaultStore::new(store(), Fault::None));
+    let kept = Arc::clone(&faulty) as Arc<dyn StateStore>;
+    let scopes = AppScopes::new().pay().request().contacts().build().unwrap();
+    let mut wallet = w
+        .join_with(&w.alice, "wallet", scopes, publishing(), kept)
+        .await;
+    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+    let mut shop = w.shop().await;
+    let draft = crate::common::draft("1", w.clock.now_ms());
+    let request = crate::common::request_from(&mut shop, w.alice_id(), draft).await;
+    wallet.receive(None).await.unwrap();
+    // A first attempt that fails leaves the claim that the next one reads.
+    w.rail.next(Behaviour::Fail);
+    let options = paykit_sdk::PayOptions::default;
+    wallet
+        .pay_request(&request, options())
+        .await
+        .outcome
+        .unwrap();
+    faulty.apply_put_once_as_unknown(b"claim/");
+    let paid = wallet.pay_request(&request, options()).await;
+    let Err(PaykitError::Client(error)) = &paid.outcome else {
+        panic!("{paid:?}");
+    };
+    let unknown = AppError::Store(StoreError::Unknown);
+    assert_eq!(format!("{:?}", error.unkept()), format!("{unknown:?}"));
+    wallet
+        .set_public_endpoint(endpoint("btc-lightning-bolt12"), payload("lno1tips"))
+        .await
+        .unwrap();
+    assert_eq!(wallet.own_public_endpoints().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn test_own_record_edit_after_an_unknown_store_result_waits_for_a_load() {
     let w = World::new();
     let base = store();

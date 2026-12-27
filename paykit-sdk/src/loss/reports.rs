@@ -77,16 +77,17 @@ impl Paykit {
         &mut self,
     ) -> std::result::Result<IdentityRefresh, AppError> {
         let refreshed = self.app.refresh_identity().await;
-        self.note_own_identity(&refreshed);
+        self.note_own_identity();
+        self.note_own_record_write(&refreshed);
         refreshed
     }
 
     /// The claim at `claim_key` and the own `identity.json`, read at the same time before an
     /// attempt (`App::read_claim_and_identity`; Paykit spec 4, 14). The claim's answer is taken
     /// first, and a claim that can't be read is the error. An answer of the Homeserver that had
-    /// come by then is taken all the same: an alarm it raises, or a failure to store it, is the
-    /// error instead, so nothing is paid offline over it. The caller judges the claim before the
-    /// result of the other read. A claim shown SETTLED keeps its mark, as one
+    /// come by then is taken and noted all the same: an alarm it raises, or a failure to store it,
+    /// is the error instead, so nothing is paid offline over it. The caller judges the claim before
+    /// the result of the other read. A claim shown SETTLED keeps its mark, as one
     /// [`Paykit::read_claim`] reads does.
     pub(crate) async fn claim_and_own_identity(
         &mut self,
@@ -95,8 +96,12 @@ impl Paykit {
         Option<ClaimRead>,
         std::result::Result<IdentityRefresh, AppError>,
     )> {
-        let (claim, refreshed) = self.app.read_claim_and_identity(claim_key).await?;
-        self.note_own_identity(&refreshed);
+        let read = self.app.read_claim_and_identity(claim_key).await;
+        self.note_own_identity();
+        // Without a claim, a store failure can be that of the claim: it holds no edit of the own
+        // record.
+        let (claim, refreshed) = read?;
+        self.note_own_record_write(&refreshed);
         if let Some(read) = &claim {
             self.keep_mark_of_read(claim_key, read).await?;
         }
@@ -105,9 +110,8 @@ impl Paykit {
 
     /// After a read of the own `identity.json`: a removal or a renewal it took is noted, and
     /// the loss it names is told to the continuity copy before anything judges a write with it.
-    fn note_own_identity(&mut self, refreshed: &std::result::Result<IdentityRefresh, AppError>) {
+    fn note_own_identity(&mut self) {
         self.keep_removal_known();
-        self.note_own_record_write(refreshed);
         self.sync_continuity();
     }
 

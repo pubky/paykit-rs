@@ -1578,8 +1578,8 @@ To learn whether the user still keeps somebody as a contact, ask `keptPeer` (`Pa
 
 - `Kept`: a contact.
 - `Blocked`: blocked by the user, whether kept or not. After an `unblock` it can stay so until the next `receive` has read the lists.
-- `NotKept`: never added, or removed on any of the user's devices. Also one whose `keepPeer` failed here, so call that again before you act on it.
-- `Unknown`: not kept as far as this device knows, but it can't tell yet: after a restore or a provider loss, once its last read of the lists is ten minutes old or failed, or until an `unblock` has reached the Dispatch. Leave the contact as it was and ask again after the next `receive`.
+- `NotKept`: never added, or removed on any of the user's devices. One that another device has added since can still show so until a `receive` has read that, so ask again after a whole read (neither `more` nor `stopped`) before you act on it. Also one whose `keepPeer` failed here, so call that again before you act on it.
+- `Unknown`: not kept as far as this device knows, but it can't tell yet, such as after a restore or a provider loss, once its last read of the lists is ten minutes old, after a read that was due failed, or until an `unblock` has reached the Dispatch. Leave the contact as it was and ask again after the next `receive`.
 
 ### Asking for a swap quote
 
