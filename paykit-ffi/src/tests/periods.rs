@@ -38,9 +38,9 @@ use std::{
 };
 
 type TestResult<T = ()> = std::result::Result<T, Box<dyn Error>>;
-const ENDPOINT: &str = "btc-lightning-bolt11";
+pub(super) const ENDPOINT: &str = "btc-lightning-bolt11";
 
-fn refusal<T>(
+pub(super) fn refusal<T>(
     result: Result<T, WalletError>,
     case: &str,
     code: &str,

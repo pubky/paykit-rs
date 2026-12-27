@@ -3,10 +3,12 @@
 //! payment.
 
 use crate::runtime::{self, HOST_CALL_LIMIT};
+use crate::wallet::told;
 use crate::{NativeWallet, WalletError};
 use paykit_sdk::{HistoryStep, HistoryStepAnswer, HistoryWork, Paykit};
 use pubky_dispatch_client::transport::BoxFuture;
 use std::sync::PoisonError;
+use tokio::sync::watch;
 use tokio::time::{timeout_at, Instant};
 
 #[uniffi::export]
@@ -73,7 +75,7 @@ impl NativeWallet {
             + 'static,
     {
         if let Some(work) = work.into() {
-            self.look_up(work).await?;
+            self.look_up(work, None).await?;
         }
         self.with_payee(call).await
     }
@@ -81,8 +83,13 @@ impl NativeWallet {
     /// Have `work` read the history files that may hold the payment the user is about to make
     /// (Paykit spec 6.1, "Not here"). They are read without the wallet, for at
     /// most [`HOST_CALL_LIMIT`] in all: what wasn't read by then the wallet can't tell of, and
-    /// the call that follows judges it so.
-    pub(crate) async fn look_up(&self, mut work: HistoryWork) -> Result<(), WalletError> {
+    /// the call that follows judges it so. Told at `stop`, the host no longer waits for them: the
+    /// call it is for isn't made then.
+    pub(crate) async fn look_up(
+        &self,
+        mut work: HistoryWork,
+        mut stop: Option<&mut watch::Receiver<()>>,
+    ) -> Result<(), WalletError> {
         let until = Instant::now() + HOST_CALL_LIMIT;
         let mut answer = None;
         loop {
@@ -92,15 +99,24 @@ impl NativeWallet {
                     Ok(step.map(|step| (work, step)))
                 })
             });
-            let Some((kept, step)) = turn.await? else {
+            // Ended while it waits for this turn, it leaves the turn to run without it: that takes in
+            // what was read of the history and starts nothing else.
+            let turn = tokio::select! {
+                turn = turn => turn?,
+                () = told(stop.as_deref_mut()) => return Err(WalletError::wait_ended()),
+            };
+            let Some((kept, step)) = turn else {
                 return Ok(());
             };
             work = kept;
             let home = self.home.clone();
-            answer = runtime::run_while_waited(move || async move {
+            let read = runtime::run_while_waited(move || async move {
                 Ok(timeout_at(until, step.run(home.as_ref())).await.ok())
-            })
-            .await?;
+            });
+            answer = tokio::select! {
+                read = read => read?,
+                () = told(stop.as_deref_mut()) => return Err(WalletError::wait_ended()),
+            };
             if answer.is_none() {
                 return Ok(());
             }

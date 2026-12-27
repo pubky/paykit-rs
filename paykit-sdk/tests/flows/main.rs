@@ -32,6 +32,7 @@ mod erasure;
 mod extensions;
 mod final_check;
 mod finish_reconcile;
+mod hand_payments_ended;
 mod handoff_reads;
 mod held_back;
 mod held_request;

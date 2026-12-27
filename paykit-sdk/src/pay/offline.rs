@@ -50,6 +50,8 @@ impl Paykit {
         self.own_certificate_lasts(self.now())?;
         entry.offline = Some(OfflineRecording::AwaitingRecording);
         entry.keep_carrier(&carrier);
+        // From here on the host can't end the call, as online: the method may pay.
+        self.begin_write()?;
         self.save(&entry).await?;
         self.set_stage(&mut entry, Stage::Paying).await?;
         if let Err(error) = self

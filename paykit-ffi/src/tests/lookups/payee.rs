@@ -39,7 +39,7 @@ fn preview(
     })
 }
 
-fn paying(
+pub(super) fn paying(
     wallet: &Arc<NativeWallet>,
     request: RequestId,
 ) -> JoinHandle<Result<PaymentResult, WalletError>> {

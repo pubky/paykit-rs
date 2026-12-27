@@ -276,10 +276,17 @@ impl Paykit {
 
     pub(crate) async fn submit(
         &mut self,
-        batch: OpBatch,
+        mut batch: OpBatch,
     ) -> std::result::Result<Submitted, AppError> {
         self.require_first_read()?;
         self.begin_write()?;
+        if let Some(calls) = self.may_end_report() {
+            // Only a batch that may wait gives way. With none kept ahead of it that changes
+            // nothing else: it would be kept behind one instead of sent after it.
+            if Box::pin(self.app.send_kept_batches()).await? == KeptBatchesLeft::Nothing {
+                batch = batch.may_wait().gives_way_to(&calls);
+            }
+        }
         let submitted = Box::pin(self.app.submit_batch(batch)).await;
         match &submitted {
             Ok(_) => self.observe_service_time(),

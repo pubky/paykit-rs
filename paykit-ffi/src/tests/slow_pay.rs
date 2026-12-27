@@ -100,7 +100,7 @@ fn is_paid(outcome: &PaymentOutcome, attempt: &str) -> bool {
 }
 
 /// Wait until the wallet recorded that the payment `attempt` was made, with one proof.
-async fn recorded(wallet: &NativeWallet, attempt: &str) -> TestResult {
+pub(super) async fn recorded(wallet: &NativeWallet, attempt: &str) -> TestResult {
     let recorded = async {
         loop {
             let payments = wallet.payments().await?;

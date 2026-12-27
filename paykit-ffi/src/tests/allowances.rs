@@ -33,7 +33,7 @@ fn amount(value: &str) -> Amount {
     }
 }
 
-fn terms() -> AllowanceTerms {
+pub(super) fn terms() -> AllowanceTerms {
     AllowanceTerms {
         asset: "btc".into(),
         per_payment_amount: Some(PerPaymentRange {

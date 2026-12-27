@@ -1531,10 +1531,16 @@ mod own_message_tests {
         let named = |pairs: &[(&str, usize)]| -> Vec<(String, usize)> {
             pairs.iter().map(|(n, c)| ((*n).to_owned(), *c)).collect()
         };
-        // A proposal, the user's end of an Allowance, the two writes with a flag, a request.
+        // A proposal, the user's end of an Allowance, the two writes with a flag, a request,
+        // and the outcome of a payment by hand, for which nothing may be kept ahead.
         assert_eq!(
             places(".may_wait()"),
-            named(&[("allowances.rs", 2), ("records.rs", 2), ("requests.rs", 1)])
+            named(&[
+                ("allowances.rs", 2),
+                ("outbound.rs", 1),
+                ("records.rs", 2),
+                ("requests.rs", 1)
+            ])
         );
         assert_eq!(places("Origin::User)"), named(&[("allowances.rs", 1)]));
         // The cancellation of a sent request, and an answer made by hand.

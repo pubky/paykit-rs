@@ -1,8 +1,8 @@
 //! A call that reads for long before it writes, which the host can end while it only reads: the
-//! proposals, answers and end of an Allowance, and the confirmation of its resume
-//! ([`Paykit::calls_give_way_to`]).
+//! proposals, answers and end of an Allowance, the confirmation of its resume, and a payment by
+//! hand ([`Paykit::calls_give_way_to`]).
 
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use pubky_dispatch_client::app::{AppError, ReadsGiveWay, WaitingCalls};
 use pubky_dispatch_client::error::TransportError;
@@ -14,9 +14,25 @@ use crate::paykit::Paykit;
 /// at any point leaves nothing for the next one.
 pub(crate) struct Reading {
     calls: WaitingCalls,
-    /// Gone once the call writes: from then on it was made. Of what it writes, only the batch of
-    /// a proposal or of an end gives way, and it is kept then ([`Paykit::may_end`]).
-    reads: Mutex<Option<ReadsGiveWay>>,
+    stretch: Mutex<Stretch>,
+}
+
+/// How far a call that the host can end has got. Its reads give way while the value is held.
+enum Stretch {
+    /// It has saved nothing: ended here, it was never made.
+    Reading { _give_way: ReadsGiveWay },
+    /// It saves or sends something of its own, or its payment runs. Only the batch of a proposal or
+    /// of an end gives way then, and it is kept ([`Paykit::may_end`]).
+    Writing,
+    /// The payment method's answer is journaled (Paykit spec 7.2). What is still to be written
+    /// of it goes at a resume too, so the host can end the wait for that.
+    Reporting { _give_way: ReadsGiveWay },
+}
+
+impl Reading {
+    fn stretch(&self) -> MutexGuard<'_, Stretch> {
+        self.stretch.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// What a call holds from [`Paykit::begin_reads`] on; nothing for a host that ends no call.
@@ -30,8 +46,7 @@ impl Reads {
     /// that wrote.
     pub(crate) fn told<T>(self, told: Result<T>) -> Result<T> {
         let ended = self.0.is_some_and(|reading| {
-            let reads = reading.reads.lock().unwrap_or_else(PoisonError::into_inner);
-            reads.is_some() && reading.calls.any()
+            matches!(*reading.stretch(), Stretch::Reading { .. }) && reading.calls.any()
         });
         told.map_err(|error| {
             if ended && error.kept_batch().is_none() && !crate::pay::stops_resume(&error) {
@@ -61,8 +76,8 @@ impl Paykit {
     /// turns: [`Paykit::propose_allowance`],
     /// [`Paykit::propose_executable_allowance`], [`Paykit::accept_allowance`],
     /// [`Paykit::accept_executable_allowance`], [`Paykit::reject_allowance`],
-    /// [`Paykit::end_allowance`] and [`Paykit::confirm_allowance_resume`]. Each reads before it
-    /// writes.
+    /// [`Paykit::end_allowance`], [`Paykit::confirm_allowance_resume`], [`Paykit::pay_request`],
+    /// [`Paykit::pay_period`] and [`Paykit::pay_without_request`]. Each reads before it writes.
     ///
     /// - While it only reads, it ends at once with [`Refusal::NotNow`]
     ///   ([`crate::NotNowReason::WaitEnded`]): nothing is saved, nothing goes out later, and the
@@ -86,9 +101,22 @@ impl Paykit {
     ///   batch wrote. Either fails with [`Refusal::DispatchUnavailable`], as where those reads get
     ///   no answer.
     ///
-    /// Only what the own Dispatch owes is ended: a Homeserver and another identity's Dispatch
-    /// have time limits of their own. No other call counts as one of these, so the host shares
-    /// `calls` with nothing else.
+    /// - A payment ends only until its attempt is journaled: nothing is paid then, not later
+    ///   and not offline either, and the same payment can be made again at once. A request for a
+    ///   newer Private Payment List that it queued goes out all the same. From the journal on the
+    ///   payment runs until the method's answer to it is journaled (Paykit spec 7.2).
+    /// - What is left then is to write that answer, which can be ended again: a payment made is
+    ///   told at once as [`crate::PayOutcome::PaidOutcomeUnwritten`], a failed one with the error
+    ///   of a request without an answer, and [`Paykit::resume_payments`] writes the rest. Only the
+    ///   recording of a payment made offline goes on once it is being sent. A count held since
+    ///   before the method answered ends this stretch at its start, so a host that wants it to
+    ///   mean nothing drops it when its method answers.
+    /// - Staged and automatic payments, those under an Allowance and [`Paykit::resume_payments`]
+    ///   never end.
+    ///
+    /// Only what the own Dispatch owes is ended: a Homeserver, another identity's Dispatch and
+    /// the payment method have time limits of their own. No other call counts as one of these,
+    /// so the host shares `calls` with nothing else.
     pub fn calls_give_way_to(&mut self, calls: &WaitingCalls) {
         self.calls_give_way_to = Some(calls.clone());
     }
@@ -98,7 +126,9 @@ impl Paykit {
         let reading = self.calls_give_way_to.as_ref().map(|calls| {
             Arc::new(Reading {
                 calls: calls.clone(),
-                reads: Mutex::new(Some(self.app.reads_give_way_to(calls))),
+                stretch: Mutex::new(Stretch::Reading {
+                    _give_way: self.app.reads_give_way_to(calls),
+                }),
             })
         });
         self.reading = reading.as_ref().map(Arc::downgrade).unwrap_or_default();
@@ -130,20 +160,46 @@ impl Paykit {
         let Some(reading) = self.reading.upgrade() else {
             return Ok(());
         };
-        let mut reads = reading.reads.lock().unwrap_or_else(PoisonError::into_inner);
-        if reads.is_some() && reading.calls.any() {
-            return Err(TransportError::GaveWay.into());
+        let mut stretch = reading.stretch();
+        if let Stretch::Reading { .. } = *stretch {
+            if reading.calls.any() {
+                return Err(TransportError::GaveWay.into());
+            }
+            *stretch = Stretch::Writing;
         }
-        *reads = None;
         Ok(())
+    }
+
+    /// The payment method's answer to the call's own payment is journaled: the host can end the
+    /// call again, which then answers with what is known. It does nothing in a call that the host
+    /// can't end.
+    pub(crate) fn begin_report(&self) {
+        let Some(reading) = self.reading.upgrade() else {
+            return;
+        };
+        let mut stretch = reading.stretch();
+        if let Stretch::Writing = *stretch {
+            *stretch = Stretch::Reporting {
+                _give_way: self.app.reads_give_way_to(&reading.calls),
+            };
+        }
+    }
+
+    /// The calls that the outcome of the call's own payment gives way to, once it is only to be
+    /// written ([`Self::begin_report`]).
+    pub(crate) fn may_end_report(&self) -> Option<WaitingCalls> {
+        let reading = self.reading.upgrade()?;
+        let reports = matches!(*reading.stretch(), Stretch::Reporting { .. });
+        reports.then(|| reading.calls.clone())
     }
 
     /// The batch of an end was refused, and the end is kept: what is read for its next try can be
     /// ended again. It does nothing in a call that the host can't end.
     pub(crate) fn begin_next_try(&self) {
         if let Some(reading) = self.reading.upgrade() {
-            let mut reads = reading.reads.lock().unwrap_or_else(PoisonError::into_inner);
-            *reads = Some(self.app.reads_give_way_to(&reading.calls));
+            *reading.stretch() = Stretch::Reading {
+                _give_way: self.app.reads_give_way_to(&reading.calls),
+            };
         }
     }
 
@@ -166,6 +222,7 @@ mod tests {
     use crate::testkit::Dispatches;
     use paykit_lib::allowances::AllowanceTerms;
     use pubky_dispatch_client::app::OpBatch;
+    use pubky_dispatch_client::testing::Fault;
     use pubky_dispatch_core::ops::OpKind;
 
     /// Whether the host can still end the call under way as one that only reads.
@@ -217,5 +274,39 @@ mod tests {
 
         wallet.submit(batch(9)).await.unwrap();
         assert!(!only_reads(&wallet, &calls), "after the call's own batch");
+    }
+
+    /// Once the payment method has answered, a stop ends the call again. Without one the outcome
+    /// is still written after a batch kept ahead of it, not kept behind that one.
+    #[tokio::test]
+    async fn test_reading_report_goes_after_a_batch_kept_ahead() {
+        let w = Dispatches::new();
+        let scopes = crate::AppScopes::new().pay().manage_contacts();
+        let scopes = scopes.build().unwrap();
+        let mut wallet = Box::pin(w.join(&w.alice, "wallet", scopes)).await;
+        let calls = WaitingCalls::default();
+        wallet.calls_give_way_to(&calls);
+        let batch = |byte| OpBatch::new().op(OpKind::DenyPut { pubky: [byte; 32] });
+
+        let _reads = wallet.begin_reads();
+        wallet.begin_report();
+        assert!(only_reads(&wallet, &calls), "nothing is written yet");
+        wallet.begin_write().unwrap();
+        assert!(wallet.may_end_report().is_none());
+        wallet.begin_report();
+        assert!(!only_reads(&wallet, &calls));
+        assert!(wallet.may_end_report().is_some());
+
+        w.alice.dispatch().fail_next(Fault::Unreachable {
+            path: "/ops".into(),
+            after: 0,
+        });
+        let kept = wallet.submit(batch(8)).await.unwrap_err();
+        assert!(kept.kept_batch().is_some(), "{kept:?}");
+        wallet.submit(batch(9)).await.unwrap();
+
+        let _ended = calls.add();
+        let ended = wallet.submit(batch(10)).await.unwrap_err();
+        assert!(crate::outbound::gave_way(ended.unkept()), "{ended:?}");
     }
 }
