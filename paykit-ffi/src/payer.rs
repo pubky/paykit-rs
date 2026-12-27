@@ -98,7 +98,12 @@ impl NativeWallet {
     /// carries the outcome or refusal as `pay_request`'s does.
     ///
     /// Every call is a new payment with a fresh attempt ID: an earlier one to the same payee that
-    /// is still open doesn't stop it. A call whose Kotlin wait is cancelled, or whose Rust future
+    /// is still open doesn't stop it. So while an earlier call to this payee hasn't answered, start
+    /// no other one, and close a payment review for the payee that was opened meanwhile. Show the
+    /// payment as sent as soon as the host's own payment method has a success for it, without
+    /// waiting for the call's answer.
+    ///
+    /// A call whose Kotlin wait is cancelled, or whose Rust future
     /// is dropped, while the payee's servers are asked for the first time, before the payment is in
     /// `payments`, has written and paid nothing. Later it goes on: once the payment is recorded,
     /// the payee may be looked up once more, and the call runs to its end with nobody to hear the

@@ -364,7 +364,11 @@ asked for a list, or `NoPrivateLists` when none of the contact's apps sends any.
 found after the attempt was recorded refuses it with `AttemptFailed`: nothing was paid either.
 
 Every call of `pay_without_request` (`payWithoutRequest`) starts a new payment.
-An earlier one to the same contact that is still open doesn't stop it. After
+An earlier one to the same contact that is still open doesn't stop it. So while
+an earlier call to the same contact hasn't answered, start no other one, and
+close a payment review for that contact that was opened meanwhile. Show the
+payment as sent as soon as the host's own payment method has a success for it,
+without waiting for the call's answer. After
 `Pending`, a time limit of the host's own or no answer, the host reads `payments`
 and `payment_outcomes` (`paymentOutcomes`) first, and doesn't call again by
 itself. The user may pay the same contact again on purpose.
@@ -1920,7 +1924,7 @@ A payment refused with `Refusal::HeldAfterRestore` is for a request the payee ma
 
 ### Lists that aren't complete yet
 
-`requests`, `recurringRequests`, `payee_activity`, `receipts` and `allowances` answer at once from what the device has, also before the wallet has reached the Dispatch. Their `complete` says whether that is every record. It is false after a restore and in a newly added wallet until a `receive` has listed the shared records, and again for a while when a renewed certificate reads more, when its keys aren't there yet, or when a feed item was missed. In a paused app it stays as it was, since that one lists nothing more.
+`requests`, `recurringRequests`, `payee_activity`, `receipts` and `allowances` answer at once from what the device has, also before the wallet has reached the Dispatch. Their `complete` says whether that is every record. It is false after a restore and in a newly added wallet until a `receive` has listed the shared records, and again for a while when a renewed certificate reads more, when its keys aren't there yet, or when a feed item was missed. It is false too after a loss of the Dispatch, until the records are listed at the new one. In a paused app it stays as it was, since that one lists nothing more.
 
 A restored wallet shows from its backup each payment that it knew, made or received, with its receipt and details, and each subscription accepted, but no payment that had moved to the Homeserver by then, nor one for a Billing Period of a subscription whose acceptance hadn't reached it yet. It lacks what came after the backup, every request that nobody has paid, and those that another app sent under a label, such as the orders a shop's server manages. While `complete` is false:
 
@@ -1929,7 +1933,7 @@ A restored wallet shows from its backup each payment that it knew, made or recei
 - Decide nothing by a list. Accept, end or judge no Allowance by its entry. A program that acts on a list, such as a payment server that goes by `payee_activity`, looks at `complete` first and waits for a `receive` that makes it true. No call refuses the list for it.
 - Read the lists again after each `receive`.
 
-The calls that pay, accept, decline, cancel or credit never go by a list: each decides by the records, and is refused while it can't. `request`, `recurringRequest` and `allowance` answer for one record and are refused `records_not_listed` until then, so a detail screen shows the entry of the list. `payments` is complete at any time as far as this device's own payments go.
+The calls that pay, accept, decline, cancel or credit never go by a list: each decides by the records, and is refused while it can't. `request`, `recurringRequest` and `allowance` answer for one record and are refused `records_not_listed` until then, so a detail screen shows the entry of the list. After a loss of the Dispatch they can already answer for a record that is there while the list isn't complete, and a `not_found` from them says nothing yet. `payments` is complete at any time as far as this device's own payments go.
 
 Payments that moved to the Homeserver come last. The wallet learns from the Dispatch where they are, so until it has reached that once since the restore they are missing, and `not_loaded` (`notLoaded`) says no more than that there may be some: it is 1. The first complete `receive` makes `complete` true and the count exact, and the `updateHistory` calls load them ([Records of finished payments](#records-of-finished-payments)).
 
@@ -1960,7 +1964,7 @@ It then goes as any restore: `finish_reconcile` after each `receive`, which find
 
 Paykit's local state carries a schema version, 11 in this release. State of another version, such as an earlier development build or release candidate wrote, is never read or converted. Stores and backups made by the earlier release candidate are refused as follows.
 
-- `Paykit::load` and `Paykit::attach` refuse a store holding such state as a corrupt store (`StoreError::Corrupt`, a `Storage` failure with `Corrupt` in the wallet bindings). They refuse before Paykit interprets any record's contents or writes any of its own state, and before anything is sent. The Dispatch client's own load runs first, and its own load housekeeping may already have written to the client's own state, such as checking stored deletions or settling saved record edits. The store holds state of another version: discard it and start from an empty store, or restore a backup this version made into an empty store. Ordinary corruption gives the same answer, so a host can restore into a separate empty store first and remove the unreadable store only once that restore has succeeded.
+- `Paykit::load` and `Paykit::attach` refuse a store holding such state as a corrupt store (`StoreError::Corrupt`, a `Storage` failure with `Corrupt` in the wallet bindings). They refuse before Paykit interprets any record's contents or writes any of its own state, and before anything is sent. The Dispatch client's own load runs first, and its own load housekeeping may already have written to the client's own state, such as checking stored deletions or settling saved record edits. The answer doesn't tell a newer version's state from a damaged store, or from an older version's. Don't delete the store on it: it can hold the only copy of the evidence of a payment. A host that meets this first makes sure that it runs the newest version of itself, and keeps the store as it is. It starts anew only when the user chose that, or in a development build: from a separate empty store, with a backup this version made restored into it where there is one.
 - `Paykit::restore` refuses a backup holding such state, or a restore in place over an installation holding it, with `AppError::InvalidData` (`backup_unusable` in the wallet bindings). It refuses before anything at all is written, and before anything is sent: a backup's Paykit layer is checked before the Dispatch client's restore starts. Nothing was written, so keep the installation and open it as before; if the installation is itself of another version, its load says so. If recovery is what is needed, use a backup this version made, into a separate empty store if the existing store can't be opened. Discarding an installation that still opens can lose payment journal entries and proofs held only on this device (Paykit spec 7.2). The wallet bindings don't tell which side a restore refused, so on a refused restore a host tries loading the existing store first.
 
 A store failure while the restore reads the installation comes as that store failure (a `Storage` failure in the wallet bindings), and the same restore may be retried. Neither answer tells state of another version from damaged state.
