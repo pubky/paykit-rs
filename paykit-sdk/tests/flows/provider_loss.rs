@@ -4637,6 +4637,9 @@ async fn test_provider_loss_list_read_at_the_list_step_is_fresh_and_holds_the_ow
     let (copy, fresh) = deny_copy(&wallet).await;
     assert!(copy.contains(&w.bob_id()), "{copy:?}");
     assert!(fresh);
+    // The new service still lacks contacts of the upload, so none counts as removed.
+    let missing = wallet.kept_peer(&w.carol_id()).await.unwrap();
+    assert_eq!(missing, paykit_sdk::KeptPeer::Unknown);
 }
 
 #[tokio::test]

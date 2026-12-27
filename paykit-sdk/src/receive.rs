@@ -4051,6 +4051,26 @@ pub(crate) fn lists_read_is_fresh(read: u64, now: u64) -> bool {
         .is_some_and(|age| age < LISTS_REFRESH_MS)
 }
 
+/// Whether the user keeps an identity as a contact, as this device knows it
+/// ([`Paykit::kept_peer`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeptPeer {
+    /// The user keeps it ([`Paykit::keep_peer`]) and doesn't block it.
+    Kept,
+    /// The user blocks it ([`Paykit::counterparty_blocked`]), whether kept or not.
+    Blocked,
+    /// The user doesn't keep it: it was never added, or it was removed, here or by another of
+    /// the identity's apps. Also one whose addition here didn't go through
+    /// ([`Paykit::keep_peer`] failed).
+    NotKept,
+    /// Not kept as far as this device knows, but it can't tell until it has read the lists
+    /// again, which a [`Paykit::receive`] does: after a restore or a provider loss, once the last
+    /// read is [`LISTS_REFRESH_MS`] old or failed, or until an unblock of the user's arrived. A
+    /// host leaves the contact as it was. An app without `paykit_contacts` never reads the lists,
+    /// and knows only the contacts it added itself.
+    Unknown,
+}
+
 /// A Private Payment List held because its `payment_lists` record doesn't read, is
 /// deleted or is absent ([`Paykit::held_lists`]): never written over it, which could drop
 /// the single-use marks it holds or held. One held over a record that doesn't read is
@@ -4981,6 +5001,41 @@ impl Paykit {
             }
         }
         Ok(self.app.admits(pubky).await?)
+    }
+
+    /// Whether the user keeps `pubky` as a contact ([`Paykit::keep_peer`]), as this device knows
+    /// it: it asks no service, so what another of the identity's apps changed counts from the
+    /// [`Paykit::receive`] that reads it.
+    ///
+    /// [`Paykit::admits`] doesn't tell this. It can stay true after the user removed the contact,
+    /// since a message to it adds a reply grant.
+    ///
+    /// Block and unblock with [`Paykit::block`] and [`Paykit::unblock`]. A block made through the
+    /// client directly ([`Paykit::manage_contacts`]) isn't known here until the lists are read
+    /// again, and a contact blocked so is [`KeptPeer::NotKept`] until then.
+    ///
+    /// # Errors
+    ///
+    /// A store failure.
+    pub async fn kept_peer(&self, pubky: &[u8; 32]) -> crate::error::Result<KeptPeer> {
+        if self.counterparty_blocked(pubky).await? {
+            return Ok(KeptPeer::Blocked);
+        }
+        if self.app.is_kept_peer(pubky).await? {
+            return Ok(KeptPeer::Kept);
+        }
+        // A missing row says that the contact was removed only in a copy of the lists that is
+        // known and current. An unblock still on its way leaves the client's copy denying it, and
+        // while a provider loss's list upload is owed, the new service lacks contacts of it.
+        let current = reads_lists(self.app.cert().scopes())
+            && self.loss_lists().await? == LossLists::Settled
+            && self.counterparty_blocked_as_read(pubky).await? == Some(false)
+            && !self.local_holds(&key::own_block(pubky)).await?;
+        Ok(if current {
+            KeptPeer::NotKept
+        } else {
+            KeptPeer::Unknown
+        })
     }
 
     /// Record a payer's observed unblock together with the shared floor it requires. A raise

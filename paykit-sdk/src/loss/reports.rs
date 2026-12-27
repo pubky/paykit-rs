@@ -83,9 +83,11 @@ impl Paykit {
 
     /// The claim at `claim_key` and the own `identity.json`, read at the same time before an
     /// attempt (`App::read_claim_and_identity`; Paykit spec 4, 14). The claim's answer is taken
-    /// first, and a claim that can't be read is the error, whatever the Homeserver answers. The
-    /// caller judges the claim before the result of the other read. A claim shown SETTLED keeps
-    /// its mark, as one [`Paykit::read_claim`] reads does.
+    /// first, and a claim that can't be read is the error. An answer of the Homeserver that had
+    /// come by then is taken all the same: an alarm it raises, or a failure to store it, is the
+    /// error instead, so nothing is paid offline over it. The caller judges the claim before the
+    /// result of the other read. A claim shown SETTLED keeps its mark, as one
+    /// [`Paykit::read_claim`] reads does.
     pub(crate) async fn claim_and_own_identity(
         &mut self,
         claim_key: &[u8; 32],
