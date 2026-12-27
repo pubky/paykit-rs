@@ -3278,7 +3278,9 @@ impl Paykit {
     /// confirm a resume, or to end the Allowance where none is offered
     /// ([`Paykit::allowance_resume`]); [`Refusal::NotNow`] waits for a later read or answer,
     /// such as the receive that judges a message of the payee waiting until then (Paykit spec
-    /// 8.1) or an unblock of the counterparty.
+    /// 8.1) or an unblock of the counterparty. [`Refusal::DispatchUnavailable`], or the
+    /// Dispatch's own answer, while the Allowance or its ledger can't be read for now: nothing
+    /// was opened or paid, and the host makes the same call again after its next receive.
     pub async fn pay_under_allowance(
         &mut self,
         request: &RequestRef,

@@ -1,6 +1,7 @@
 //! Payments, consent and reservations under an Allowance (Paykit spec 8.3).
 
 use super::{
+    lookups::{as_time_passes, soon},
     method::Account,
     public::sign_again,
     refusal::categorized,
@@ -178,7 +179,6 @@ impl Parties {
         Ok(record)
     }
 
-    /// An Allowance the payer accepted, before its executor's grant.
     /// The path of a read of the record of `collection` for the Allowance at `record`.
     async fn read_path(&self, record: &[u8], collection: Collection) -> TestResult<String> {
         let view = self.payer.allowance(record.to_vec()).await?;
@@ -190,6 +190,7 @@ impl Parties {
         Ok(format!("/records/{}", b64(&named.await??)))
     }
 
+    /// An Allowance the payer accepted, before its executor's grant.
     async fn accept_ungranted(&mut self) -> TestResult<Vec<u8>> {
         let terms = AllowanceTerms::from_json(&serde_json::json!({
             "asset": "btc", "per_payment_amount": {"minimum": "0.01", "maximum": "2.00"},
@@ -622,6 +623,55 @@ async fn first_grant_unanswered(world: &World) -> TestResult {
 fn test_first_grant_with_an_unanswered_read_asks_for_a_later_try() {
     run(Backend::Scripted, first_grant_unanswered);
     run(Backend::Service, first_grant_unanswered);
+}
+
+/// The Allowance and its ledger in turn give no answer to an automatic payment and to the
+/// reconciliation. The host learns to call again and that its user has nothing to decide; the
+/// next call pays, once. Each call runs while the test holds the wallet's app, as in
+/// [`resumes_with`].
+async fn payment_unanswered(world: &World) -> TestResult {
+    let mut p = soon(Box::pin(Parties::open(world))).await?;
+    let record = soon(Box::pin(p.accept())).await?;
+    let request = soon(Box::pin(p.checkout("1"))).await?;
+    let key = crate::fixed(record.clone(), "record")?;
+    let to_pay = request.clone().try_into()?;
+    for read in [Collection::Allowances, Collection::AllowanceLedgers] {
+        let path = soon(p.read_path(&record, read)).await?;
+        let case = format!("{:?}, {read:?}", world.backend());
+        let paid = p.payer.lend(async |app| {
+            world.lose_answer("GET", &path);
+            PaymentResult::from(Box::pin(app.pay_under_allowance(&to_pay, &key)).await)
+        });
+        let paid = decision(soon(paid).await?);
+        assert!(paid.is_err(), "{case}");
+        refusal(paid, "retry_later", "dispatch_unavailable")?;
+        assert_eq!(world.faults_left(), 0, "{case}");
+        let usage = p.payer.lend(async |app| {
+            world.lose_answer("GET", &path);
+            Box::pin(app.reconcile_allowance(&key)).await
+        });
+        let usage = soon(usage).await?.map_err(WalletError::from);
+        assert!(usage.is_err(), "{case}: {usage:?}");
+        refusal(usage, "retry_later", "dispatch_unavailable")?;
+        assert_eq!(world.faults_left(), 0, "{case}");
+        // A receive after a call with no answer first asks whether the Dispatch answers again.
+        as_time_passes(world, receive(&p.payer)).await?;
+        soon(p.payer.resume_payments()).await?;
+        assert_eq!(p.account.count(), 0, "{case}");
+    }
+    let paid = p.payer.pay_under_allowance(request, record.clone(), None);
+    let paid = decision(soon(paid).await?)?;
+    assert!(matches!(paid, PaymentOutcome::Paid { .. }));
+    assert_eq!(p.account.count(), 1);
+    assert!(soon(p.payer.reconcile_allowance(record)).await?.is_some());
+    soon(p.payer.shutdown()).await?;
+    Ok(())
+}
+
+#[test]
+fn test_automatic_payment_with_an_unanswered_read_asks_for_a_later_try() {
+    run(Backend::Scripted, payment_unanswered);
+    run(Backend::Service, payment_unanswered);
 }
 
 /// What the second read of a record meets in place of its answer.

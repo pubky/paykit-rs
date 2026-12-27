@@ -523,7 +523,8 @@ impl NativeWallet {
     /// Reconcile an existing grant against the original wallet's current ledger and the
     /// method's complete account-wide history, or, for an executor never restored that may
     /// use them, the method's lookups of the ledger's attempts (`allowance_history`). Null
-    /// leaves usage unknown and spending held.
+    /// leaves usage unknown and spending held. While the Allowance or its ledger can't be read
+    /// for now, it fails to be called again later (`RetryLater`, mostly `dispatch_unavailable`).
     pub async fn reconcile_allowance(
         &self,
         record: Vec<u8>,

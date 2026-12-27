@@ -495,23 +495,65 @@ pub(super) enum HistoryBase {
     /// step by step ([`restored_behind`]): its user's confirmation takes it on.
     Behind,
     /// Usage can't be established: the history and the ledger don't reconcile, a preparation
-    /// is left unmatched, or a read can't be answered now. A confirmation would leave usage
+    /// is left unmatched, or a payer record can't be read now. A confirmation would leave usage
     /// unknown.
     NotEstablished,
 }
 
-/// `read` with a restored executor's refusal for being behind its own ledger read as no base.
-fn not_resumed_as_none(read: Result<Option<ReconciledLedger>>) -> Result<Option<ReconciledLedger>> {
-    match read {
-        Err(error)
-            if error.refusal()
-                == Some(&crate::Refusal::HeldForUser(
-                    crate::HeldForUserReason::AllowanceNotResumedAfterRestore,
-                )) =>
-        {
-            Ok(None)
+/// Why a read of the executor's ledger fails. The two are told apart because only a caller
+/// that needs the base waits for a record not shown now ([`no_base_as_none`]).
+pub(super) enum LedgerError {
+    /// The read of the Allowance or of its ledger says nothing of the record now: it is made
+    /// again later ([`crate::requests::unread`]).
+    Unread(crate::PaykitError),
+    /// Every other failure, a stop of the whole wallet among them.
+    Failed(crate::PaykitError),
+}
+
+impl<E: Into<crate::PaykitError>> From<E> for LedgerError {
+    fn from(error: E) -> Self {
+        Self::Failed(error.into())
+    }
+}
+
+impl LedgerError {
+    /// The error as a caller that needs the base returns it.
+    pub(super) fn into_error(self) -> crate::PaykitError {
+        match self {
+            Self::Unread(error) | Self::Failed(error) => error,
         }
-        other => other,
+    }
+
+    /// Whether the executor is restored and not resumed since, such as behind its own ledger.
+    fn not_resumed(&self) -> bool {
+        matches!(self, Self::Failed(error) if error.refusal()
+        == Some(&crate::Refusal::HeldForUser(
+            crate::HeldForUserReason::AllowanceNotResumedAfterRestore,
+        )))
+    }
+}
+
+/// What a read of the ledger ([`Paykit::restore_executor_ledger`]) establishes.
+type LedgerBase = std::result::Result<Option<ReconciledLedger>, LedgerError>;
+
+/// What `read`, which doesn't show the Allowance or its ledger now, leaves of the base: none
+/// where the Dispatch shows no record, or a write this app doesn't take, which contradicts what
+/// this executor accepted; else the error of a read that says nothing now.
+fn not_shown(read: &RecordRead) -> LedgerBase {
+    match crate::requests::unread_record(read) {
+        None => Ok(None),
+        Some(stop) if crate::pay::stops_resume(&stop) => Err(LedgerError::Failed(stop)),
+        Some(unread) => Err(LedgerError::Unread(unread)),
+    }
+}
+
+/// `read` for a caller that goes on without the ledger: no base also for an executor restored
+/// behind its own ledger, and for a record not shown now.
+fn no_base_as_none(read: LedgerBase) -> Result<Option<ReconciledLedger>> {
+    match read {
+        Err(error) if error.not_resumed() => Ok(None),
+        Err(LedgerError::Unread(_)) => Ok(None),
+        other => other.map_err(LedgerError::into_error),
     }
 }
 
@@ -799,7 +841,9 @@ impl Paykit {
     ///
     /// [`crate::HeldForUserReason::AllowanceNotResumedAfterRestore`] for an executor restored
     /// without a complete history, or after a provider loss, until its user confirms a resume
-    /// ([`Paykit::allowance_resume`]), or restored behind its own ledger. The stored or
+    /// ([`Paykit::allowance_resume`]), or restored behind its own ledger.
+    /// [`crate::Refusal::DispatchUnavailable`], or the Dispatch's own answer, while the
+    /// Allowance or its ledger can't be read for now: the same call later. The stored or
     /// signed evidence cannot be read, the client raises a rollback alarm, or the service or
     /// storage operation fails. A successful reconciliation durably accepts the complete
     /// current ledger before reporting its usage. [`crate::Refusal::AppRemoved`] in a removed
@@ -816,7 +860,8 @@ impl Paykit {
     /// The executor's base for deciding a payment: as [`Self::executor_base`], but an
     /// executor restored behind its own ledger refuses with
     /// [`crate::HeldForUserReason::AllowanceNotResumedAfterRestore`] instead of reading as
-    /// no base, so the user is told the ways forward.
+    /// no base, so the user is told the ways forward, and a read of the Allowance or its ledger
+    /// that says nothing of it now is an error to try again later, not a hold for the user.
     pub(super) async fn paying_base(
         &mut self,
         record: &[u8; 32],
@@ -826,7 +871,9 @@ impl Paykit {
         let Some(history) = self.local_get::<ExecutorHistory>(&local).await? else {
             return Ok(None);
         };
-        Box::pin(self.executor_ledger(record, source_kind, history, None)).await
+        Box::pin(self.executor_ledger(record, source_kind, history, None))
+            .await
+            .map_err(LedgerError::into_error)
     }
 
     /// What a full read on the wallet's complete history the caller already read,
@@ -852,28 +899,26 @@ impl Paykit {
             // this refusal comes only from the ledger having moved past the version kept
             // ([`restored_behind`]): the other refusals of this kind need a confirmation held
             // or no complete history.
-            Err(error)
-                if error.refusal()
-                    == Some(&crate::Refusal::HeldForUser(
-                        crate::HeldForUserReason::AllowanceNotResumedAfterRestore,
-                    )) =>
-            {
-                Ok(HistoryBase::Behind)
-            }
-            Err(error) => Err(error),
+            Err(error) if error.not_resumed() => Ok(HistoryBase::Behind),
+            Err(error) => Err(error.into_error()),
         }
     }
 
     /// The executor's verified base for the Allowance at `record`, or none. An executor
-    /// restored behind its own ledger reads as none here too: writing an attempt's outcome,
-    /// a reply or a payment's proof goes on without the ledger, as for any base it can't
-    /// establish; only [`Self::paying_base`] refuses on it.
+    /// restored behind its own ledger reads as none here too, and so does an Allowance or a
+    /// ledger that can't be read for now: writing an attempt's outcome, a reply or a payment's
+    /// proof goes on without the ledger, as for any base it can't establish; only
+    /// [`Self::paying_base`] refuses on them.
     pub(super) async fn executor_base(
         &mut self,
         record: &[u8; 32],
         source_kind: LedgerRead,
     ) -> Result<Option<ReconciledLedger>> {
-        not_resumed_as_none(Box::pin(self.paying_base(record, source_kind)).await)
+        let local = key::executor_checkpoint(record);
+        let Some(history) = self.local_get::<ExecutorHistory>(&local).await? else {
+            return Ok(None);
+        };
+        Box::pin(self.executor_from_history(record, source_kind, history)).await
     }
 
     /// [`Self::executor_base`] from a history already read.
@@ -883,9 +928,7 @@ impl Paykit {
         source_kind: LedgerRead,
         history: ExecutorHistory,
     ) -> Result<Option<ReconciledLedger>> {
-        not_resumed_as_none(
-            Box::pin(self.executor_ledger(record, source_kind, history, None)).await,
-        )
+        no_base_as_none(Box::pin(self.executor_ledger(record, source_kind, history, None)).await)
     }
 
     async fn executor_ledger(
@@ -894,7 +937,7 @@ impl Paykit {
         source_kind: LedgerRead,
         history: ExecutorHistory,
         complete: Option<Vec<crate::rail::AllowanceHandoff>>,
-    ) -> Result<Option<ReconciledLedger>> {
+    ) -> LedgerBase {
         let Some(opening) = Box::pin(self.approved_opening(record)).await? else {
             return Ok(None);
         };
@@ -939,14 +982,12 @@ impl Paykit {
             ))
             .await;
         }
-        let not_resumed = matches!(&read, Err(error) if error.refusal()
-        == Some(&crate::Refusal::HeldForUser(
-            crate::HeldForUserReason::AllowanceNotResumedAfterRestore,
-        )));
+        let not_resumed = matches!(&read, Err(error) if error.not_resumed());
         let held_back = not_resumed || matches!(read, Ok(None));
         // Resuming the same executor, once kept, holds only while a read still verifies it,
         // and a resume confirmed since the restore only while a read doesn't refuse it for
-        // being behind the ledger ([`Self::end_continuation`]).
+        // being behind the ledger ([`Self::end_continuation`]). A read that says nothing of the
+        // records now ends neither: the next one that does decides.
         if held_back {
             Box::pin(self.end_continuation(record, &history, not_resumed)).await?;
         }
@@ -1063,7 +1104,7 @@ impl Paykit {
         source: LedgerRead,
         complete: Option<Vec<crate::rail::AllowanceHandoff>>,
         from: ReadFrom<'_>,
-    ) -> Result<Option<ReconciledLedger>> {
+    ) -> LedgerBase {
         // A trial keeps no judgement: what it sees is what the read after the confirmation sees
         // and keeps, judged by the same rules ([`Paykit::resume_read`]).
         let (recording, resolved) = match from {
@@ -1098,10 +1139,7 @@ impl Paykit {
         } else {
             let grant = match Box::pin(self.app.read_record_fresh(&allowance)).await? {
                 RecordRead::Fresh(grant) => grant,
-                RecordRead::Kept { reason, .. } => {
-                    return crate::pay::kept_read_stop(&reason).map_or(Ok(None), Err)
-                }
-                _ => return Ok(None),
+                read => return not_shown(&read),
             };
             let ledger = match Box::pin(self.app.read_record_fresh(&ledger_target)).await? {
                 RecordRead::Fresh(value) => value,
@@ -1111,12 +1149,9 @@ impl Paykit {
                 } => {
                     let reason = ledger_behind_kept(None, accepted.application.revision)
                         .ok_or_else(crate::PaykitError::corrupt)?;
-                    return Err(self.ledger_rollback(reason).await);
+                    return Err(self.ledger_rollback(reason).await.into());
                 }
-                RecordRead::Kept { reason, .. } => {
-                    return crate::pay::kept_read_stop(&reason).map_or(Ok(None), Err)
-                }
-                _ => return Ok(None),
+                read => return not_shown(&read),
             };
             (grant, ledger)
         };
@@ -1150,7 +1185,7 @@ impl Paykit {
         ) {
             Ok(ledger) => ledger,
             Err(_) if held => return Ok(None),
-            Err(Doubt::Behind(reason)) => return Err(self.ledger_rollback(reason).await),
+            Err(Doubt::Behind(reason)) => return Err(self.ledger_rollback(reason).await.into()),
             Err(Doubt::NotAccepted) => return Ok(None),
         };
         let Body::AllowanceProposal(proposed) = accepted.record.proposal.body() else {
@@ -2066,7 +2101,7 @@ impl Paykit {
                 let read = payer_history.read(self, &target, expected).await?;
                 if let RecordRead::Kept { reason, .. } = read.as_ref() {
                     if let Some(stop) = crate::pay::kept_read_stop(reason) {
-                        return Err(stop);
+                        return Err(stop.into());
                     }
                 }
                 let dated = self.app.kept_record_op(&expected).await?.is_some_and(|op| {

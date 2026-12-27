@@ -816,7 +816,7 @@ impl Paykit {
                 // An error of the trial is returned as itself, never retried as a read that
                 // moved: only its answers, usage established or not, depend on what the
                 // reads below may find changed.
-                let established = match trial {
+                let established = match trial.map_err(super::restore::LedgerError::into_error) {
                     Ok(checked) => checked,
                     Err(error)
                         if matches!(error.refusal(), Some(crate::Refusal::HeldForUser(_))) =>

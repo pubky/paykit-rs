@@ -44,6 +44,8 @@ pub(crate) struct ExecutorCheckpoint {
     /// confirmed since the restore, only that later reads may skip settled entries
     /// ([`Self::read_in_full`]). It holds only while a read still verifies that: every restore
     /// clears it, and so does a read that no longer establishes the ledger, in its own commit.
+    /// A read that says nothing of the records now verifies nothing and clears nothing, and
+    /// this alone never lets a payment go: each verifies the ledger by a read of its own.
     /// Absent means not.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) same_executor: bool,

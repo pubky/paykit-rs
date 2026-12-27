@@ -25,7 +25,7 @@ use crate::common::{put_sealed_at, store, ReadHook, World};
 
 /// A record the grant of an Allowance reads.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Record {
+pub(super) enum Record {
     /// The Allowance's own.
     Allowance,
     /// Its ledger.
@@ -36,7 +36,7 @@ enum Record {
 
 /// How a read says nothing of its record now.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Silent {
+pub(super) enum Silent {
     /// No answer comes to the request.
     Unanswered,
     /// The Dispatch can't be reached.
@@ -45,8 +45,26 @@ enum Silent {
     Overtaken,
 }
 
+impl Silent {
+    /// The fault that the read of `path` after `after` others meets.
+    pub(super) fn fault(self, path: String, after: usize) -> Fault {
+        match self {
+            Self::Unanswered => Fault::Unanswered { path, after },
+            Self::Unreachable => Fault::Unreachable { path, after },
+            Self::Overtaken => {
+                assert_eq!(after, 0, "an earlier head takes the next read");
+                Fault::Head {
+                    path,
+                    at: Some(1),
+                    forked: false,
+                }
+            }
+        }
+    }
+}
+
 impl Record {
-    async fn target(self, payer: &Paykit, key: &[u8; 32]) -> RecordTarget {
+    pub(super) async fn target(self, payer: &Paykit, key: &[u8; 32]) -> RecordTarget {
         match self {
             Self::Allowance => allowance_target(payer, key).await,
             Self::Ledger => ledger_target(payer, key).await,
@@ -64,7 +82,7 @@ impl Record {
     }
 
     /// The path of a read of it alone.
-    async fn path(self, payer: &Paykit, key: &[u8; 32]) -> String {
+    pub(super) async fn path(self, payer: &Paykit, key: &[u8; 32]) -> String {
         let target = self.target(payer, key).await;
         format!(
             "/records/{}",
@@ -88,7 +106,7 @@ async fn grant(
 
 /// `error` asks for the same call later and for nothing of the user (the bindings'
 /// `RetryLater`, `dispatch_unavailable`).
-fn assert_to_try_again(error: &PaykitError, case: &str) {
+pub(super) fn assert_to_try_again(error: &PaykitError, case: &str) {
     assert!(
         matches!(error.refusal(), Some(Refusal::DispatchUnavailable(_))) && error.is_wait(),
         "{case}: {error:?}"
@@ -97,7 +115,11 @@ fn assert_to_try_again(error: &PaykitError, case: &str) {
 
 /// `result` leaves the grant to the user.
 fn assert_held(result: paykit_sdk::Result<()>, case: &str) {
-    let error = result.expect_err(case);
+    assert_execution_held(&result.expect_err(case), case);
+}
+
+/// `error` leaves the executor's use of the Allowance to the user.
+pub(super) fn assert_execution_held(error: &PaykitError, case: &str) {
     assert!(
         matches!(
             error.refusal(),
@@ -133,18 +155,7 @@ async fn passes_once_answered(
     let case = format!("{record:?} after {after}, {silent:?}, {confirmed:?}");
     let service = world.alice.dispatch().clone();
     let path = record.path(payer, key).await;
-    service.fail_next(match silent {
-        Silent::Unanswered => Fault::Unanswered { path, after },
-        Silent::Unreachable => Fault::Unreachable { path, after },
-        Silent::Overtaken => {
-            assert_eq!(after, 0, "an earlier head takes the next read");
-            Fault::Head {
-                path,
-                at: Some(1),
-                forked: false,
-            }
-        }
-    });
+    service.fail_next(silent.fault(path, after));
     let before = (
         service.tip_seq(),
         grants(payer, key).await,
@@ -380,11 +391,36 @@ async fn test_allowance_resume_with_an_unanswered_read_passes_when_made_again() 
 
 /// What a record shows that contradicts the grant the user approved.
 #[derive(Clone, Copy, Debug)]
-enum Against {
+pub(super) enum Against {
     /// Another own app wrote it again.
     WrittenAgain,
     /// Another own app's write stands there that no app takes.
     NotTaken,
+}
+
+/// Another own app of `payer`'s joins and, once the write returned is called, writes `value` at
+/// `target` as `against` says, with the position the write takes.
+pub(super) async fn write_against(
+    world: &World,
+    payer: &Paykit,
+    target: &RecordTarget,
+    value: &[u8],
+    against: Against,
+) -> (impl FnOnce() + Send + 'static, u64) {
+    let scopes = AppScopes::new().allowance_execute().build().unwrap();
+    let mut phone = Box::pin(world.join(&world.alice, "phone", scopes)).await;
+    Box::pin(phone.receive(None)).await.unwrap();
+    // Sealed for another record, its write is one no app takes.
+    let sealed_at = match against {
+        Against::WrittenAgain => payer.app().record_key(target).unwrap(),
+        Against::NotTaken => [0; 32],
+    };
+    let put = put_sealed_at(&world.alice, &phone, target, value, &sealed_at);
+    let keys = world.alice.identity().app_keys("phone");
+    let service = world.alice.dispatch().clone();
+    let written = service.tip_seq() + 1;
+    let writes = move || assert_eq!(service.app_op(&keys, put).unwrap(), written);
+    (writes, written)
 }
 
 #[tokio::test]
@@ -412,19 +448,8 @@ async fn test_first_grant_over_a_contradicting_record_stays_held_for_the_user() 
             let again = PendingAllowanceRecord::new(&payer.identity(), accepted.proposal);
             again.unwrap().to_json().unwrap()
         };
-        let scopes = AppScopes::new().allowance_execute().build().unwrap();
-        let mut phone = Box::pin(world.join(&world.alice, "phone", scopes)).await;
-        Box::pin(phone.receive(None)).await.unwrap();
-        // Sealed for another record, its write is one no app takes.
-        let sealed_at = match against {
-            Against::WrittenAgain => payer.app().record_key(&target).unwrap(),
-            Against::NotTaken => [0; 32],
-        };
-        let put = put_sealed_at(&world.alice, &phone, &target, &value, &sealed_at);
-        let keys = world.alice.identity().app_keys("phone");
-        let service = world.alice.dispatch().clone();
-        let written = service.tip_seq() + 1;
-        let writes = move || assert_eq!(service.app_op(&keys, put).unwrap(), written);
+        let (writes, written) =
+            Box::pin(write_against(&world, &payer, &target, &value, against)).await;
         let path = record.path(&payer, &key).await;
         if between_reads {
             reads.after_read(&path, writes);
