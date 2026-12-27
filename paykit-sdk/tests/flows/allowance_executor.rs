@@ -7,6 +7,7 @@ mod end_not_recorded;
 mod ending;
 mod enrolled;
 mod held_copies;
+mod lost_cancellation;
 mod own_lookups;
 mod pending;
 mod receive_read;
