@@ -255,16 +255,26 @@ async fn leave_stops_at_its_limit(world: &World, asked: u64, limit: Duration) ->
     let (host, wallet, app, mut signer) = wallet.await?;
     let store = Arc::downgrade(&host.store);
     world.hold_back("POST", LEAVE);
-    let started = Instant::now();
-    let answer = wallet.clone().leave_dispatch(asked).await?;
-    let waited = started.elapsed();
-    assert_eq!(answer, LeaveOutcome::Pending);
-    assert_eq!(world.held_back_now(), 1);
+    let leaving = async {
+        let started = Instant::now();
+        let answer = wallet.clone().leave_dispatch(asked).await;
+        (answer, started.elapsed())
+    };
+    // The user waits for the leave's own request, which is held back meanwhile.
+    let held_back = async {
+        while world.held_back_now() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let held_back = tokio::time::timeout(Duration::from_secs(30), held_back);
+    let ((answer, waited), held_back) = tokio::join!(leaving, held_back);
+    assert!(held_back.is_ok(), "the leave sent no request");
+    assert_eq!(answer?, LeaveOutcome::Pending);
     let expected = limit / 2..limit + Duration::from_secs(2);
     assert!(expected.contains(&waited), "{waited:?}");
     assert_closed(wallet.payments()).await;
 
-    // The request is still held back, and the store is free already.
+    // The Dispatch still answers nothing, and the store is free already.
     drop((wallet, host));
     unused(&store).await;
     let path = root.path().to_owned();
