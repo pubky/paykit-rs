@@ -16,9 +16,11 @@
 //! app can file a counterparty's message under another obligation, label or Allowance.
 //! Writers may write every member, with `null` for absent; readers read `null` as absent.
 
+mod message_memo;
 mod paid_periods;
 mod pending;
 mod seen;
+pub use message_memo::MessageMemo;
 pub use paid_periods::{PaidPeriods, PaidRange, MAX_PAID_RANGES};
 pub use pending::PendingAllowanceRecord;
 pub use seen::SeenActivity;
@@ -789,10 +791,10 @@ impl StoredMessage {
         plaintext: MessagePlaintext,
         accepted_at: Option<u64>,
         recipient: &[u8; 32],
-        certs: Option<&mut scopes::CertificateMemo>,
+        mut memo: Option<&mut MessageMemo>,
     ) -> Result<Self> {
-        let cert = match certs {
-            Some(certs) => certs.verify(cert, &sender)?,
+        let cert = match &mut memo {
+            Some(memo) => memo.certs.verify(cert, &sender)?,
             None => scopes::verify_certificate(cert, &sender)?,
         };
         if let Some(at) = accepted_at {
@@ -805,12 +807,11 @@ impl StoredMessage {
             cert.app_id() == plaintext.sender_app_id(),
             "Paykit wire 5.2: the plaintext's App ID isn't the certificate's (Dispatch wire 5.1 check 6)",
         )?;
-        let message = plaintext.check(
-            recipient,
-            &sender,
-            &VerifiedSender::from_cert(&cert),
-            OPAQUE_MEMBERS,
-        )?;
+        let verified = VerifiedSender::from_cert(&cert);
+        let message = match memo {
+            Some(memo) => memo.check(&plaintext, recipient, &sender, &verified)?,
+            None => plaintext.check(recipient, &sender, &verified, OPAQUE_MEMBERS)?,
+        };
         let own_kind = Kind::from_kind(&message.kind).is_some_and(Kind::sent_between_own_apps);
         ensure(
             message.is_from_own_app() == own_kind,
@@ -870,24 +871,21 @@ impl StoredMessage {
         Self::read_checked(value, recipient, None)
     }
 
-    /// [`StoredMessage::read`], with the certificate verified through `certs`: every other
+    /// [`StoredMessage::read`], through `memo`: what it checked before for the same inputs, the
+    /// certificate or the signed message, isn't checked again ([`MessageMemo`]), and every other
     /// check runs in full.
     ///
     /// # Errors
     ///
     /// As [`StoredMessage::read`].
-    pub fn read_with(
-        value: &Value,
-        recipient: &[u8; 32],
-        certs: &mut scopes::CertificateMemo,
-    ) -> Result<Self> {
-        Self::read_checked(value, recipient, Some(certs))
+    pub fn read_with(value: &Value, recipient: &[u8; 32], memo: &mut MessageMemo) -> Result<Self> {
+        Self::read_checked(value, recipient, Some(memo))
     }
 
     fn read_checked(
         value: &Value,
         recipient: &[u8; 32],
-        certs: Option<&mut scopes::CertificateMemo>,
+        memo: Option<&mut MessageMemo>,
     ) -> Result<Self> {
         const CTX: &str = "Paykit wire 5.2: stored message";
         let obj = Obj::of(value, CTX, "stored message")?;
@@ -909,7 +907,7 @@ impl StoredMessage {
             plaintext,
             obj.opt_time("accepted_at")?,
             recipient,
-            certs,
+            memo,
         )
     }
 
@@ -1500,8 +1498,8 @@ impl ActivityRecord {
         Self::read_checked(json, own, side, None)
     }
 
-    /// [`ActivityRecord::read`], with each stored message's certificate verified through
-    /// `certs` ([`scopes::CertificateMemo`]): every other check runs in full.
+    /// [`ActivityRecord::read`], with each stored message read through `memo`
+    /// ([`MessageMemo`]): every other check runs in full.
     ///
     /// # Errors
     ///
@@ -1510,16 +1508,16 @@ impl ActivityRecord {
         json: &[u8],
         own: &[u8; 32],
         side: ActivitySide,
-        certs: &mut scopes::CertificateMemo,
+        memo: &mut MessageMemo,
     ) -> Result<Self> {
-        Self::read_checked(json, own, side, Some(certs))
+        Self::read_checked(json, own, side, Some(memo))
     }
 
     fn read_checked(
         json: &[u8],
         own: &[u8; 32],
         side: ActivitySide,
-        mut certs: Option<&mut scopes::CertificateMemo>,
+        mut memo: Option<&mut MessageMemo>,
     ) -> Result<Self> {
         let map = parse_object(json, ACTIVITY)?;
         let obj = Obj::new(&map, ACTIVITY);
@@ -1550,7 +1548,7 @@ impl ActivityRecord {
                 "Paykit wire 5.3: a stored message from the wrong side",
             )?;
             let recipient = if sender == payer { payee } else { payer };
-            let stored = StoredMessage::read_checked(value, &recipient, certs.as_deref_mut())?;
+            let stored = StoredMessage::read_checked(value, &recipient, memo.as_deref_mut())?;
             ensure(
                 kinds.contains(&stored.body.kind()),
                 "Paykit wire 5.3: a member holds another kind",
@@ -1572,7 +1570,7 @@ impl ActivityRecord {
                 sender == payee,
                 "Paykit wire 5.3: a stored message from the wrong side",
             )?;
-            let stored = StoredMessage::read_checked(value, &payer, certs.as_deref_mut())?;
+            let stored = StoredMessage::read_checked(value, &payer, memo.as_deref_mut())?;
             ensure(
                 EARLIER_DETAILS.1.contains(&stored.body.kind()),
                 "Paykit wire 5.3: a member holds another kind",

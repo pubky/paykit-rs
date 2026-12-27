@@ -1044,6 +1044,8 @@ pub(crate) struct ListReads {
     payments: Option<OwnPayments>,
     /// Given by a list of every request; one request alone is looked up by itself.
     stops: Option<KeptStops>,
+    /// As the stops.
+    pauses: Option<crate::divergent::KeptPauses>,
     /// The record keys of the moved requests that nobody paid ([`FiledRecords::unpaid`]).
     unpaid: std::collections::BTreeSet<[u8; 32]>,
 }
@@ -1559,11 +1561,9 @@ impl Paykit {
                 .iter()
                 .map(|one| (one.key, one.label.as_ref(), &one.record)),
         )?;
-        let shared: std::collections::HashMap<[u8; 32], &pubky_dispatch_client::app::SharedRecord> =
-            bound
-                .iter()
-                .filter_map(|one| Some((one.key, one.held.as_ref()?)))
-                .collect();
+        let shared = bound.iter().map(|one| (one.key, one.held.as_ref()));
+        let shared: std::collections::HashMap<_, _> = shared.collect();
+        let pauses = self.kept_pauses().await?;
         let mut out = Vec::new();
         for ShownRecord {
             key, label, record, ..
@@ -1596,10 +1596,16 @@ impl Paykit {
             // its latest view divergent (Paykit spec 6).
             let mut divergent = false;
             for key in std::iter::once(*key).chain(view.periods.iter().map(|p| p.record)) {
-                let pause = match shared.get(&key) {
-                    Some(shared) => on_heap(|| self.pause_seen_held(shared)).await?,
-                    None => on_heap(|| self.pause_seen(&key)).await?,
+                let read;
+                let held = match shared.get(&key) {
+                    Some(held) => *held,
+                    // The app may hold one there that it can't show.
+                    None => {
+                        read = self.app.shared_record(&key).await?;
+                        read.as_ref()
+                    }
                 };
+                let pause = on_heap(|| self.pause_in_list(&pauses, &key, held)).await?;
                 divergent |= pause.paused || pause.divergent;
             }
             view.divergent = divergent;
@@ -1630,6 +1636,7 @@ impl Paykit {
             .app
             .records_of(Collection::PayeeActivity.name())
             .await?;
+        self.make_room(held.len());
         // Before a copy over a delete may count as a record still here, for display.
         let mut credited = self.credited_copies(&held).await?;
         if let Some(side) = filed.side {
@@ -3909,6 +3916,7 @@ impl Paykit {
         let mut bound = Vec::new();
         let mut left_out = 0;
         let mut held = self.app.records_of(collection.name()).await?;
+        self.make_room(held.len());
         if let Some(side) = filed.side {
             self.show_expired(&mut held, side).await?;
         }
@@ -3962,6 +3970,7 @@ impl Paykit {
         let mut reads = ListReads {
             stops: Some(self.kept_stops().await?),
             answers_not_recorded: Some(self.answers_not_recorded().await?),
+            pauses: Some(self.kept_pauses().await?),
             unpaid,
             ..ListReads::default()
         };
@@ -4217,9 +4226,10 @@ impl Paykit {
         // Divergent shows on its own field whatever the status, so a request held after a
         // restore or blocked shows that too; the status says so only when nothing else holds
         // the request.
-        let pause = match shared {
-            Some(shared) => on_heap(|| self.pause_seen_held(shared)).await?,
-            None => on_heap(|| self.pause_seen(&record_key)).await?,
+        let pause = match (&reads.pauses, shared) {
+            (Some(kept), held) => on_heap(|| self.pause_in_list(kept, &record_key, held)).await?,
+            (None, Some(held)) => on_heap(|| self.pause_seen_held(held)).await?,
+            (None, None) => on_heap(|| self.pause_seen(&record_key)).await?,
         };
         let divergent = pause.paused || pause.divergent;
         if status == RequestStatus::Open && pause.paused {

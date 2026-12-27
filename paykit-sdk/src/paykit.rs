@@ -952,12 +952,12 @@ pub struct Paykit {
     /// Whether a reconciliation reads each claim by itself ([`Paykit::read_claims_singly`]).
     #[cfg(feature = "test-support")]
     pub(crate) claims_read_singly: bool,
-    /// The certificates this handle verified (`crate::records::Certificates`): empty when it
-    /// is built, at a load, a join or a restore, so each certificate is verified in full the
-    /// first time this handle reads it.
-    pub(crate) certificates: std::sync::Mutex<crate::records::Certificates>,
+    /// The stored messages this handle checked and the certificates it verified
+    /// (`crate::records::Checked`): empty when it is built, at a load, a join or a restore, so
+    /// each is checked in full the first time this handle reads it.
+    pub(crate) checked: std::sync::Mutex<crate::records::Checked>,
     /// The journal entries this handle verified to show them ([`crate::state::ShownEntries`]):
-    /// empty when it is built, as the certificates are.
+    /// empty when it is built, as the checked messages are.
     pub(crate) shown_entries: std::sync::Mutex<crate::state::ShownEntries>,
 }
 
@@ -1057,7 +1057,7 @@ impl Paykit {
             journal_checks: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "test-support")]
             claims_read_singly: false,
-            certificates: std::sync::Mutex::default(),
+            checked: std::sync::Mutex::default(),
             shown_entries: std::sync::Mutex::default(),
         };
         paykit.sync_continuity();
