@@ -4060,14 +4060,15 @@ pub enum KeptPeer {
     /// The user blocks it ([`Paykit::counterparty_blocked`]), whether kept or not.
     Blocked,
     /// The user doesn't keep it: it was never added, or it was removed, here or by another of
-    /// the identity's apps. Also one whose addition here didn't go through
+    /// the identity's apps. One that another app has added since can still be told so until a
+    /// [`Paykit::receive`] has read that. Also one whose addition here didn't go through
     /// ([`Paykit::keep_peer`] failed).
     NotKept,
     /// Not kept as far as this device knows, but it can't tell until it has read the lists
-    /// again, which a [`Paykit::receive`] does: after a restore or a provider loss, once the last
-    /// read is [`LISTS_REFRESH_MS`] old or failed, or until an unblock of the user's arrived. A
-    /// host leaves the contact as it was. An app without `paykit_contacts` never reads the lists,
-    /// and knows only the contacts it added itself.
+    /// again, which a [`Paykit::receive`] does, such as after a restore or a provider loss, once
+    /// the last read is [`LISTS_REFRESH_MS`] old, after a read that was due failed, or until an
+    /// unblock of the user's arrived. A host leaves the contact as it was. An app without
+    /// `paykit_contacts` never reads the lists, and knows only the contacts it added itself.
     Unknown,
 }
 

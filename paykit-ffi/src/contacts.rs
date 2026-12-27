@@ -18,13 +18,15 @@ pub enum KeptPeer {
     /// The user blocks it (`blocked_counterparties`), whether kept or not.
     Blocked,
     /// The user doesn't keep it: it was never added, or it was removed, here or on another of the
-    /// user's devices. Also one whose addition here didn't go through (`keep_peer` failed).
+    /// user's devices. One that another device has added since can still be told so until a
+    /// `receive` has read that. Also one whose addition here didn't go through (`keep_peer`
+    /// failed).
     NotKept,
     /// Not kept as far as this device knows, but it can't tell until it has read the lists again,
-    /// which a `receive` does: after a restore or a provider loss, once the last read is ten
-    /// minutes old or failed, or until an unblock of the user's arrived. Leave the contact as it
-    /// was. A wallet without `paykit_contacts` never reads the lists, and knows only the contacts
-    /// it added itself.
+    /// which a `receive` does, such as after a restore or a provider loss, once the last read is
+    /// ten minutes old, after a read that was due failed, or until an unblock of the user's arrived.
+    /// Leave the contact as it was. A wallet without `paykit_contacts` never reads the lists, and
+    /// knows only the contacts it added itself.
     Unknown,
 }
 
