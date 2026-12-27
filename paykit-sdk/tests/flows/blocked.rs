@@ -3,8 +3,8 @@
 
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
-    AppScopes, MessageDelivery, PayOptions, PayOutcome, Paykit, PaykitConfig, RailDeclaration,
-    Refusal, RequestRef, RequestStatus, UnrequestedPayment,
+    AppScopes, KeptPeer, MessageDelivery, PayOptions, PayOutcome, Paykit, PaykitConfig,
+    RailDeclaration, Refusal, RequestRef, RequestStatus, UnrequestedPayment,
 };
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::testing::Fault;
@@ -7304,6 +7304,100 @@ async fn test_blocked_settled_unblock_is_read_again_rather_than_asks_the_user() 
         "{refused}"
     );
     wallet.request_resend(w.bob_id(), asked()).await.unwrap();
+}
+
+#[tokio::test]
+async fn test_blocked_contact_is_kept_again_once_the_unblock_is_read() {
+    // The user unblocks a contact while the Dispatch doesn't answer. Until the lists show it,
+    // nobody is told that the contact was removed. The next receive settles the unblock, also
+    // where another write did before it (Paykit spec 8.1).
+    for another_write in [false, true] {
+        let w = World::new();
+        let (mut wallet, _, _) = received(&w, PaykitConfig::default()).await;
+        let bob = w.bob_id();
+        assert_eq!(wallet.kept_peer(&bob).await.unwrap(), KeptPeer::NotKept);
+        wallet.keep_peer(&bob).await.unwrap();
+        assert_eq!(wallet.kept_peer(&bob).await.unwrap(), KeptPeer::Kept);
+        wallet.block(&bob).await.unwrap();
+        assert_eq!(wallet.kept_peer(&bob).await.unwrap(), KeptPeer::Blocked);
+
+        keep_unblock_ops(&w, 1);
+        wallet.unblock(&bob).await.unwrap();
+        assert_eq!(wallet.kept_peer(&bob).await.unwrap(), KeptPeer::Unknown);
+        if another_write {
+            // It applies the unblock, which leaves the views as they are until the next read.
+            wallet.block(&w.carol_id()).await.unwrap();
+            assert!(wallet.counterparty_blocked(&bob).await.unwrap());
+            assert_eq!(wallet.kept_peer(&bob).await.unwrap(), KeptPeer::Blocked);
+        }
+        wallet.receive(None).await.unwrap();
+        assert_eq!(wallet.kept_peer(&bob).await.unwrap(), KeptPeer::Kept);
+    }
+}
+
+#[tokio::test]
+async fn test_blocked_restored_contact_is_unknown_while_the_lists_are_unread() {
+    // The lists can't be read after a restore. A contact of the backup isn't told as removed
+    // then, nor one the user removed since as kept.
+    let w = World::new();
+    let (mut wallet, _, _) = received(&w, PaykitConfig::default()).await;
+    let (kept, removed) = (w.bob_id(), w.carol_id());
+    wallet.keep_peer(&kept).await.unwrap();
+    wallet.keep_peer(&removed).await.unwrap();
+    let backup = wallet.backup().await.unwrap();
+    wallet.app_mut().remove_kept_peer(&removed).await.unwrap();
+    drop(wallet);
+    let mut wallet = Paykit::restore(
+        w.env(&w.alice, store()),
+        PaykitConfig::default(),
+        &backup,
+        std::sync::Arc::clone(&w.rail) as std::sync::Arc<dyn paykit_sdk::Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    let unknown = async |wallet: &Paykit| {
+        for peer in [&kept, &removed] {
+            assert_eq!(wallet.kept_peer(peer).await.unwrap(), KeptPeer::Unknown);
+        }
+    };
+    unknown(&wallet).await;
+    for _ in 0..4 {
+        fail_list_read(&w);
+    }
+    let read = wallet.receive(None).await.unwrap();
+    assert!(read.report.stopped, "{read:?}");
+    unknown(&wallet).await;
+    // The failures left are used up, then a receive reads the lists.
+    for _ in 0..4 {
+        wallet.receive(None).await.unwrap();
+    }
+    assert_eq!(wallet.kept_peer(&kept).await.unwrap(), KeptPeer::Kept);
+    assert_eq!(wallet.kept_peer(&removed).await.unwrap(), KeptPeer::NotKept);
+}
+
+#[tokio::test]
+async fn test_blocked_contact_another_own_app_removed_is_not_kept_from_the_receive() {
+    let w = World::new();
+    let (mut wallet, _, _) = received(&w, PaykitConfig::default()).await;
+    let bob = w.bob_id();
+    wallet.keep_peer(&bob).await.unwrap();
+    let mut phone = blocking_phone(&w).await;
+    phone.app_mut().remove_kept_peer(&bob).await.unwrap();
+
+    // Not read yet, so the wallet knows nothing of it.
+    assert_eq!(wallet.kept_peer(&bob).await.unwrap(), KeptPeer::Kept);
+    wallet.receive(None).await.unwrap();
+    assert_eq!(wallet.kept_peer(&bob).await.unwrap(), KeptPeer::NotKept);
+
+    // The due read of the lists fails, and the receive goes on without it.
+    w.clock.advance_ms(paykit_sdk::LISTS_REFRESH_MS);
+    fail_list_read(&w);
+    let read = wallet.receive(None).await.unwrap();
+    assert!(!read.report.stopped && !read.report.more, "{read:?}");
+    assert_eq!(wallet.kept_peer(&bob).await.unwrap(), KeptPeer::Unknown);
+    wallet.receive(None).await.unwrap();
+    assert_eq!(wallet.kept_peer(&bob).await.unwrap(), KeptPeer::NotKept);
 }
 
 /// An original and a reconstructed copy of a `kind` message from `app` to `to`, each with the

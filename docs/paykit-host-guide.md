@@ -1574,6 +1574,13 @@ A request the recipient's Dispatch refused because the sender isn't admitted yet
 
 When the user adds a contact, call `keepPeer` (`Paykit::keep_peer`). If the contact wasn't admitted before, the wallet then sends it one message by itself in the background, which has the contact's app try again what was refused; the call doesn't wait for it, and there is nothing to show if the contact can't be reached.
 
+To learn whether the user still keeps somebody as a contact, ask `keptPeer` (`Paykit::kept_peer`). It reads this device's copy of the lists and asks no service, so a contact that another of the user's devices removed counts as removed from the `receive` that reads it. `admits` doesn't tell this: it can stay `true` after `removeKeptPeer`, since a message to the contact lets it answer.
+
+- `Kept`: a contact.
+- `Blocked`: blocked by the user, whether kept or not. After an `unblock` it can stay so until the next `receive` has read the lists.
+- `NotKept`: never added, or removed on any of the user's devices. Also one whose `keepPeer` failed here, so call that again before you act on it.
+- `Unknown`: not kept as far as this device knows, but it can't tell yet: after a restore or a provider loss, once its last read of the lists is ten minutes old or failed, or until an `unblock` has reached the Dispatch. Leave the contact as it was and ask again after the next `receive`.
+
 ### Asking for a swap quote
 
 A wallet enrolled with `swap` asks a provider for a quote over HTTPS, outside the Dispatch (`specs/swap/spec.md` Sections 3 and 4). It needs only the provider's public key: the wallet reads the provider's quote endpoint from its public app record and never takes a URL from the host.

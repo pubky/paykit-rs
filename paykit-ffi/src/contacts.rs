@@ -9,6 +9,36 @@ use pubky_dispatch_core::admission::{
     PeerEntry, ReplyGrant as CoreReplyGrant, ReplyOrigin as CoreReplyOrigin,
 };
 
+/// Whether the user keeps an identity as a contact, as this device knows it
+/// ([`NativeWallet::kept_peer`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum KeptPeer {
+    /// The user keeps it (`keep_peer`) and doesn't block it.
+    Kept,
+    /// The user blocks it (`blocked_counterparties`), whether kept or not.
+    Blocked,
+    /// The user doesn't keep it: it was never added, or it was removed, here or on another of the
+    /// user's devices. Also one whose addition here didn't go through (`keep_peer` failed).
+    NotKept,
+    /// Not kept as far as this device knows, but it can't tell until it has read the lists again,
+    /// which a `receive` does: after a restore or a provider loss, once the last read is ten
+    /// minutes old or failed, or until an unblock of the user's arrived. Leave the contact as it
+    /// was. A wallet without `paykit_contacts` never reads the lists, and knows only the contacts
+    /// it added itself.
+    Unknown,
+}
+
+impl From<paykit_sdk::KeptPeer> for KeptPeer {
+    fn from(kept: paykit_sdk::KeptPeer) -> Self {
+        match kept {
+            paykit_sdk::KeptPeer::Kept => Self::Kept,
+            paykit_sdk::KeptPeer::Blocked => Self::Blocked,
+            paykit_sdk::KeptPeer::NotKept => Self::NotKept,
+            paykit_sdk::KeptPeer::Unknown => Self::Unknown,
+        }
+    }
+}
+
 /// Who first granted a peer's current reply admission (Dispatch wire 7.4.6).
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum ReplyOrigin {
@@ -196,6 +226,20 @@ impl NativeWallet {
         let identity = fixed(peer, "peer identity")?;
         self.read_wallet(move |app| Box::pin(async move { Ok(app.admits(&identity).await?) }))
             .await
+    }
+
+    /// Whether the user keeps `peer` as a contact (`keep_peer`), as this device knows it
+    /// (Dispatch spec 7; Paykit spec 8.1). It asks no service, so what another of the user's
+    /// devices changed counts from the `receive` that reads it.
+    ///
+    /// `admits` doesn't tell this. It can stay `true` after `remove_kept_peer`, since a message to
+    /// the peer adds a reply grant.
+    pub async fn kept_peer(&self, peer: Vec<u8>) -> Result<KeptPeer, WalletError> {
+        let identity = fixed(peer, "peer identity")?;
+        self.read_wallet(move |app| {
+            Box::pin(async move { Ok(app.kept_peer(&identity).await?.into()) })
+        })
+        .await
     }
 
     /// Add `peer` as a contact: explicitly keep it on the allow list (`allow.put` with reason

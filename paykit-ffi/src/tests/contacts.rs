@@ -9,7 +9,7 @@ use super::{
     wallet::{enrolled_payer, enrolled_wallet, host, run},
     TestResult,
 };
-use crate::{ReplyOrigin, WalletError, WalletHost, WalletScopes};
+use crate::{KeptPeer, ReplyOrigin, WalletError, WalletHost, WalletScopes};
 use paykit_sdk::AppScopes;
 use pubky_dispatch_client::transport::{
     BoxFuture, FirstSend, Request, Response, Transport, TransportError,
@@ -44,6 +44,10 @@ async fn manage_contacts_roundtrip(world: &World) -> TestResult {
             Err(WalletError::InvalidInput { field }) if field == "peer identity"
         ));
         assert!(matches!(
+            wallet.kept_peer(bad.clone()).await,
+            Err(WalletError::InvalidInput { field }) if field == "peer identity"
+        ));
+        assert!(matches!(
             wallet.keep_peer(bad.clone()).await,
             Err(WalletError::InvalidInput { field }) if field == "peer identity"
         ));
@@ -73,8 +77,10 @@ async fn manage_contacts_roundtrip(world: &World) -> TestResult {
 
     // `allow_connect` grants reply admission; `keep_peer` adds the explicit kept reason.
     wallet.allow_connect(peer.into()).await?;
+    assert_ne!(wallet.kept_peer(peer.into()).await?, KeptPeer::Kept);
     wallet.keep_peer(peer.into()).await?;
     assert!(wallet.admits(peer.into()).await?);
+    assert_eq!(wallet.kept_peer(peer.into()).await?, KeptPeer::Kept);
 
     let list = wallet.allow_list().await?;
     assert_eq!(list.peers.len(), 1);
@@ -89,8 +95,9 @@ async fn manage_contacts_roundtrip(world: &World) -> TestResult {
         }
     );
 
-    // Removing the kept reason leaves the reply grant in place.
+    // Removing the kept reason leaves the reply grant in place: admitted, but no contact any more.
     wallet.remove_kept_peer(peer.into()).await?;
+    assert_eq!(wallet.kept_peer(peer.into()).await?, KeptPeer::NotKept);
     let after_unkeep = wallet.allow_list().await?;
     assert_eq!(after_unkeep.peers.len(), 1);
     assert!(!after_unkeep.peers[0].kept);
@@ -111,6 +118,7 @@ async fn manage_contacts_roundtrip(world: &World) -> TestResult {
     wallet.block(other.into()).await?;
     assert_eq!(wallet.blocked_counterparties().await?, vec![other.to_vec()]);
     assert!(!wallet.admits(other.into()).await?);
+    assert_eq!(wallet.kept_peer(other.into()).await?, KeptPeer::Blocked);
     let blocked_list = wallet.allow_list().await?;
     assert_eq!(blocked_list.deny, vec![other.to_vec()]);
 
@@ -119,6 +127,7 @@ async fn manage_contacts_roundtrip(world: &World) -> TestResult {
     let unblocked_list = wallet.allow_list().await?;
     assert!(unblocked_list.deny.is_empty());
     assert!(wallet.admits(other.into()).await?);
+    assert_eq!(wallet.kept_peer(other.into()).await?, KeptPeer::Kept);
 
     Ok(())
 }
@@ -229,6 +238,52 @@ async fn contacts_restore_runs_first_read_before_write(world: &World) -> TestRes
     assert!(restored.admits(peer.into()).await?);
     restored.shutdown().await?;
     Ok(())
+}
+
+/// A wallet is restored from a backup with two contacts, one of which the user removed after it.
+/// Until its first `receive` it can't tell of either; from then on it knows which one is kept.
+async fn contacts_of_a_backup_count_from_the_first_receive(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let kept = world.identity("kept-peer")?.public();
+    let removed = world.identity("removed-peer")?.public();
+    let scopes = WalletScopes {
+        pay: true,
+        manage_contacts: true,
+        ..Default::default()
+    };
+    let enrolled = enrolled_wallet(world, root.path(), account.clone(), scopes, None);
+    let (_host, wallet, app_id, _signer) = Box::pin(enrolled).await?;
+    wallet.keep_peer(kept.into()).await?;
+    wallet.keep_peer(removed.into()).await?;
+    let backup = wallet.backup().await?;
+    wallet.remove_kept_peer(removed.into()).await?;
+    wallet.shutdown().await?;
+
+    let restored_dir = tempfile::tempdir()?;
+    let restored_host = host(world, restored_dir.path(), account);
+    let _ = DeviceStore::open(restored_dir.path());
+    let restored = restored_host.restore(app_id, backup).await?;
+    for peer in [kept, removed] {
+        assert_eq!(restored.kept_peer(peer.into()).await?, KeptPeer::Unknown);
+    }
+    restored.receive().await?;
+    assert_eq!(restored.kept_peer(kept.into()).await?, KeptPeer::Kept);
+    assert_eq!(restored.kept_peer(removed.into()).await?, KeptPeer::NotKept);
+    restored.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_contacts_of_a_backup_count_from_the_first_receive() {
+    run(
+        Backend::Scripted,
+        contacts_of_a_backup_count_from_the_first_receive,
+    );
+    run(
+        Backend::Service,
+        contacts_of_a_backup_count_from_the_first_receive,
+    );
 }
 
 /// A wallet restored from a backup whose certificate its signer renewed since, with or without
@@ -426,8 +481,9 @@ async fn pending_local_block_reflected_in_reads(world: &World) -> TestResult {
     wallet.block(peer.into()).await?;
 
     // Paykit's effective block state must immediately reflect the pending local block in
-    // both `admits()` and `allow_list().deny`.
+    // `admits()`, `kept_peer()` and `allow_list().deny`.
     assert!(!wallet.admits(peer.into()).await?);
+    assert_eq!(wallet.kept_peer(peer.into()).await?, KeptPeer::Blocked);
     let list = wallet.allow_list().await?;
     assert!(
         list.deny.contains(&peer.to_vec()),
