@@ -3130,6 +3130,53 @@ async fn test_restore_held_stored_payer_rejection_holds_the_payee_cancellation()
     assert_eq!(record.response.unwrap().message().msg_id, rejection);
 }
 
+/// A carried cancellation that the sale doesn't hold itself counts as the one the sale holds
+/// only where that is this app's own and says the same, as one sent again does: it is
+/// released. One with another reason, and one that says what another own app's recorded one
+/// does, are withdrawn, and the user isn't asked to stop a cancelled request again (Paykit
+/// spec 7.2, 8.1).
+#[tokio::test]
+async fn test_restore_held_cancellation_counts_as_the_recorded_one_that_says_the_same() {
+    let cases = [
+        ("closed", true, true),
+        ("sold out", true, false),
+        ("closed", false, false),
+    ];
+    for (reason, own, goes) in cases {
+        let w = World::new();
+        let _wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        let scopes = AppScopes::new().request().build().unwrap();
+        let mut till = w.join(&w.bob, "till", scopes).await;
+        let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+        let sale = shop.payee_activity().await.unwrap()[0].record;
+        till.receive(None).await.unwrap();
+        let recorder = if own { &mut shop } else { &mut till };
+        let recorded = recorder
+            .cancel_sent_request(&sale, Some("closed".into()))
+            .await
+            .unwrap();
+        shop.receive(None).await.unwrap();
+        let record = activity_record(&shop, &sale, &w.bob_id(), ActivitySide::Payee).await;
+        assert_eq!(record.cancellation.unwrap().message().msg_id, recorded);
+
+        let kind = paykit_lib::Kind::PaymentRequestCancellation.as_str();
+        let mut stop = OutgoingMessage::new(w.alice_id(), kind, Default::default());
+        stop.body.insert("reason".into(), reason.into());
+        stop.refs.push(request.request_hash);
+        let stop = shop.app_mut().queue(stop).await.unwrap();
+        let backup = shop.backup().await.unwrap();
+        drop(shop);
+        let mut shop = Box::pin(restore(&w, &w.bob, store(), &backup)).await;
+        if goes {
+            Box::pin(released(&mut shop, &stop)).await;
+        } else {
+            Box::pin(assert_stop_withdrawn_silently(&mut shop, &stop)).await;
+        }
+        assert!(stop_notice_ids(&shop, &stop).await.is_empty());
+    }
+}
+
 /// A carried cancellation whose side was not kept, under a certificate that reads the
 /// payee's records: the sale holds it, so it is released and its side is kept again
 /// (Paykit spec 7.2, 8.1).

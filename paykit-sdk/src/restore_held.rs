@@ -207,6 +207,15 @@ pub(crate) fn exact_stop(s: &StoredMessage, q: &QueuedMessage, app: &Paykit) -> 
         && s.cert().app_id() == app.app_id()
 }
 
+/// Whether `s`, the cancellation a record holds, is this app's own and says what the carried
+/// `msg` does, which then counts as the recorded one. The record keeps the first one when the
+/// app sends it again ([`Paykit::send_cancellations_again`]; Paykit spec 7.2, 8.1).
+fn says_the_same(s: &StoredMessage, msg: &Message, app: &Paykit) -> bool {
+    crate::hold::own_signed(s, &app.identity(), &app.app_id())
+        && s.message().refs == msg.refs
+        && s.message().body == msg.body
+}
+
 /// What one held message came to in this pass.
 enum Outcome {
     Released,
@@ -711,7 +720,10 @@ impl Paykit {
         if theirs {
             return Ok(Absent);
         }
-        if stop.as_ref().is_some_and(|s| exact_stop(s, q, self)) {
+        let recorded = stop.as_ref().is_some_and(|s| {
+            exact_stop(s, q, self) || (cancellation && says_the_same(s, msg, self))
+        });
+        if recorded {
             if find_side {
                 // The send gate needs the side even if this restore lacked it (Paykit spec 8.1).
                 self.local_put(
