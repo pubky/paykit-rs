@@ -171,6 +171,8 @@ impl NativeWallet {
     /// request and Allowance terms. If none matches, no other endpoint is used. While the
     /// Allowance or its ledger can't be read for now, it fails with nothing opened or paid
     /// (`RetryLater`, mostly `dispatch_unavailable`): make the same call after the next receive.
+    /// Where only the last check before the payment starts can't read them, the attempt stays
+    /// `Pending` instead, for `resume_payments` to settle.
     pub async fn pay_under_allowance(
         &self,
         id: RequestId,
