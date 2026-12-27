@@ -358,7 +358,9 @@ impl NativeWallet {
         loop {
             let (call, stopped) = (call.clone(), stop.clone());
             let own = self.transport.clone();
-            let turn = on_heap(|| {
+            let begun = Arc::new(AtomicBool::new(false));
+            let begins = begun.clone();
+            let mut turn = on_heap(|| {
                 self.with_wallet(move |app| {
                     Box::pin(async move {
                         let turn = async {
@@ -366,6 +368,7 @@ impl NativeWallet {
                             if stopped.is_some_and(|stop| was_told(&stop)) {
                                 return Err(WalletError::wait_ended());
                             }
+                            begins.store(true, Ordering::Release);
                             match app.payee_turn(look_up, call).await {
                                 PayeeTurn::Ask(ask) => Ok(PayeeTurn::Ask(ask)),
                                 PayeeTurn::Done(told) => told.map(PayeeTurn::Done),
@@ -383,7 +386,20 @@ impl NativeWallet {
                     })
                 })
             });
-            look_up = match turn.await? {
+            let mut stopping = stop.clone();
+            let turn = tokio::select! {
+                biased;
+                turn = &mut turn => turn,
+                // This is told only while no call can be ended. So the turn ended and its answer
+                // is on its way, or it hasn't begun, and then it never does.
+                () = told(stopping.as_mut()) => {
+                    if !begun.load(Ordering::Acquire) {
+                        return Err(WalletError::wait_ended());
+                    }
+                    turn.await
+                }
+            };
+            look_up = match turn? {
                 PayeeTurn::Ask(ask) => tokio::select! {
                     // Ended before this, it asks nobody.
                     biased;
@@ -1046,8 +1062,8 @@ impl NativeWallet {
     ///   that Allowance earlier even so; it surely has only once the call succeeds.
     /// - A proposal that is saved already returns `Kept` and goes by itself, once.
     /// - The end of an accepted Allowance counts on this device from when it is kept, before it is
-    ///   written. `endAllowance` then returns its message ID, or fails as where its last read gets
-    ///   no answer, and the view shows `Ended` with `end_not_recorded` until the end, which goes
+    ///   written. `endAllowance` then returns its message ID, or fails as where a read after that
+    ///   gets no answer, and the view shows `Ended` with `end_not_recorded` until the end, which goes
     ///   by itself, is recorded.
     /// - An acceptance, a rejection, a withdrawal or a resume after a provider loss that writes
     ///   already goes on and returns its own answer.
@@ -1056,7 +1072,8 @@ impl NativeWallet {
     ///   `wait_ended`, and the Allowance's view shows what is missing.
     ///
     /// It means the call under way. With none under way it ends every `proposeAllowance` that
-    /// waits for the payer's servers or for its turn in the wallet, and otherwise does nothing: it
+    /// waits for the payer's servers or for its turn in the wallet, which answers at once whatever
+    /// holds the wallet, and otherwise does nothing: it
     /// says nothing about a later call, nor about another of these that still waits for its turn.
     /// It doesn't end a `sendRequest`, which has [`NativeWallet::stop_waiting_for_first_try`].
     /// When to call it is the host's choice.

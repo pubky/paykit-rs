@@ -2,26 +2,30 @@
 //! refused or dropped later, or the app stops first. The Allowance stays ended for the app,
 //! nothing is paid under it, and the app records the end by itself (Paykit spec 8.3, "Ending").
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use paykit_lib::records::AllowanceRecord;
 use paykit_lib::Collection;
 use paykit_sdk::{
     AllowanceRole, AllowanceStatus, AppScopes, CommitOutcome, ExecutorDecision, ExecutorPayOptions,
-    PayOutcome, Paykit, PaykitBackup, PaykitConfig, Rail, ReceiveSummary, Refusal, RequestRef,
-    RequestStatus,
+    PayOutcome, Paykit, PaykitBackup, PaykitConfig, PaykitError, Rail, ReceiveSummary, Refusal,
+    RequestRef, RequestStatus,
 };
 use pubky_dispatch_client::app::{
-    AppEvent, Delivery, HeldCursor, RecordTarget, ReplyGrantOnRelease, UserConfirmed,
-    KEPT_BATCH_ANSWER_MS,
+    AppEvent, Delivery, HeldCursor, RecordTarget, ReplyGrantOnRelease, UserConfirmed, WaitingCall,
+    WaitingCalls, KEPT_BATCH_ANSWER_MS,
 };
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
 use pubky_dispatch_client::testing::Fault;
+use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport, TransportError};
 use pubky_dispatch_core::http::ErrorCode;
 
 use super::{finish_restored_reconciliation, first_grant_in, pays_under, terms};
-use crate::common::{draft, finish_listing, held, read_as_far, request_from, store, World};
+use crate::common::{
+    draft, finish_listing, held, read_as_far, request_from, store, World, ALICE_ORIGIN,
+};
 
 /// Alice's wallet with an Allowance bob's shop accepted, which it executes, her phone, and an
 /// open request of bob's the wallet could pay under it.
@@ -334,6 +338,80 @@ async fn test_allowance_end_whose_batch_is_lost_can_be_tried_again_by_its_user()
         s.records_once(&case).await;
         let ended = Box::pin(s.wallet.end_allowance(&s.key)).await.unwrap_err();
         assert_eq!(ended.refusal(), Some(&Refusal::AllowanceEnded), "{case}");
+    }
+}
+
+/// Ends the wait of the call under way at one of its batches: at the refusal of the first, or
+/// while the second has no answer. Nothing asked after that is answered.
+struct EndsAtABatch {
+    inner: Arc<dyn Transport>,
+    calls: WaitingCalls,
+    second: bool,
+    batches: AtomicUsize,
+    ended: Mutex<Option<WaitingCall>>,
+}
+
+impl Transport for EndsAtABatch {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        Box::pin(async move {
+            if self.ended.lock().unwrap().is_some() {
+                return std::future::pending().await;
+            }
+            if !request.path_and_query.ends_with("/ops") {
+                return self.inner.send(request).await;
+            }
+            let ends = self.batches.fetch_add(1, Ordering::SeqCst) == usize::from(self.second);
+            let end = || *self.ended.lock().unwrap() = Some(self.calls.add());
+            if ends && self.second {
+                end();
+                return std::future::pending().await;
+            }
+            let answer = self.inner.send(request).await;
+            if ends {
+                end();
+            }
+            answer
+        })
+    }
+
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+}
+
+#[tokio::test]
+async fn test_allowance_end_met_by_a_conflict_can_still_be_ended_by_the_host() {
+    // The phone wrote the record, so the first batch of the end is refused. The end is kept
+    // here. The host ends the read for the next try, or that try's own batch.
+    for second in [false, true] {
+        let case = format!("second: {second}");
+        let mut s = Setup::new().await;
+        writes_again(&mut s.phone, &s.key).await;
+        let dispatch = s.w.alice.dispatch().transport();
+        let ends = Arc::new(EndsAtABatch {
+            inner: dispatch.clone(),
+            calls: WaitingCalls::default(),
+            second,
+            batches: AtomicUsize::new(0),
+            ended: Mutex::default(),
+        });
+        s.wallet.calls_give_way_to(&ends.calls);
+        s.w.router.add(ALICE_ORIGIN, ends.clone());
+        let ending = Box::pin(s.wallet.end_allowance(&s.key));
+        let told = tokio::time::timeout(std::time::Duration::from_secs(20), ending)
+            .await
+            .unwrap_or_else(|_| panic!("{case}: it wasn't ended"));
+        assert!(ends.ended.lock().unwrap().take().is_some(), "{case}");
+        let batches = ends.batches.load(Ordering::SeqCst);
+        assert_eq!(batches, 1 + usize::from(second), "{case}");
+        match told {
+            Ok(_) if second => {}
+            Err(PaykitError::Client(error)) if !second => assert_eq!(error.code(), None, "{case}"),
+            told => panic!("{case}: {told:?}"),
+        }
+        s.shows(true, &case).await;
+        s.w.router.add(ALICE_ORIGIN, dispatch);
+        s.records_once(&case).await;
     }
 }
 

@@ -75,8 +75,8 @@ impl Paykit {
     ///   itself, once.
     /// - The end of an accepted Allowance is kept before it is written, and then counts here
     ///   whatever becomes of the call, as [`Paykit::end_allowance`] says. Its batch is saved: the
-    ///   call returns, and the end goes by itself, once. Ended at the read before that batch, the
-    ///   call fails as where this gets no answer, and a later receive writes the end.
+    ///   call returns, and the end goes by itself, once. Ended at a read between the two, the call
+    ///   fails as where this gets no answer, and a later receive writes the end.
     /// - An acceptance, a rejection, a withdrawal or a resume after a provider loss that writes
     ///   already isn't ended: it returns its own answer, which for a resume refused there is what
     ///   stands now ([`crate::ResumeOutcome::Changed`]). The same answer made again after it
@@ -136,6 +136,15 @@ impl Paykit {
         }
         *reads = None;
         Ok(())
+    }
+
+    /// The batch of an end was refused, and the end is kept: what is read for its next try can be
+    /// ended again. It does nothing in a call that the host can't end.
+    pub(crate) fn begin_next_try(&self) {
+        if let Some(reading) = self.reading.upgrade() {
+            let mut reads = reading.reads.lock().unwrap_or_else(PoisonError::into_inner);
+            *reads = Some(self.app.reads_give_way_to(&reading.calls));
+        }
     }
 
     /// The calls that the first try of the call's own batch gives way to, if the host can end it.
