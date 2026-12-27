@@ -458,7 +458,7 @@ async fn withdrawn_while_waiting(aside: bool, by_resume: bool) {
 }
 
 /// Bob's identity moves to its next generation, his Dispatch the same.
-fn next_generation(w: &World) {
+pub(crate) fn next_generation(w: &World) {
     let old = w.homeserver.identity_doc(&w.bob_id()).unwrap();
     w.bob
         .sign_next(|body| {
