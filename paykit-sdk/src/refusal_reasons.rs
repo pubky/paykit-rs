@@ -96,6 +96,12 @@ pub enum NotNowReason {
     /// text names why.
     #[error("{0}")]
     CallAgain(&'static str),
+    /// The host ended the call while it only read: it wasn't made, nothing of it goes out
+    /// later, and it can be made again at once. What stands all the same, such as an approval
+    /// of automatic payments that a rejection or a withdrawal has taken back by then, is named
+    /// at [`crate::Paykit::calls_give_way_to`].
+    #[error("the host ended the call before it was made")]
+    WaitEnded,
     /// An Allowance limit has no room for the payment now; its window rolling, or an
     /// earlier payment's release, makes room (Paykit spec 8.3).
     #[error("the {limit} limit has no room")]

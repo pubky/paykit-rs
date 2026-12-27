@@ -337,7 +337,10 @@ impl Paykit {
     /// host reads the Allowance's view again before offering anything. Where the Allowance
     /// is unchanged, the view shows `confirmation_needed` and no resume needed, and
     /// [`Paykit::confirm_allowance_executor`] takes it; where an end landed meanwhile, the
-    /// Allowance is no longer active, which no confirmation lifts.
+    /// Allowance is no longer active, which no confirmation lifts. A host that ends the call
+    /// ([`Paykit::calls_give_way_to`]) gets [`Refusal::NotNow`] with
+    /// [`crate::NotNowReason::WaitEnded`] before the resume is kept, and after that
+    /// [`Refusal::DispatchUnavailable`], as where that read gets no answer.
     pub async fn confirm_allowance_resume(
         &mut self,
         offer: &AllowanceResumeOffer,
@@ -345,17 +348,45 @@ impl Paykit {
     ) -> Result<ResumeOutcome> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
+        let reads = self.begin_reads();
+        let kept = Box::pin(self.take_resume(offer)).await;
+        if let Some(now) = reads.told(kept)? {
+            return Ok(ResumeOutcome::Changed(now));
+        }
+        // The Allowance's own hold after a restore that isn't clean, or a `missed` item:
+        // lifted on the same confirmation, with every check of the executor's confirmation,
+        // once the resume is kept, since those checks read the usage it gives.
+        if offer.confirms_allowance {
+            // The host can end these reads too.
+            let reads = self.begin_reads_after_write();
+            let confirming = self.apply_executor_grant(&offer.record, Some(&offer.hold));
+            reads.told_after_write(Box::pin(confirming).await)?;
+        }
+        Ok(ResumeOutcome::Resumed)
+    }
+
+    /// Keep the resume the user confirmed with `offer`: `None` once it is kept, or what stands
+    /// now where that isn't what `offer` shows, with nothing kept.
+    async fn take_resume(
+        &mut self,
+        offer: &AllowanceResumeOffer,
+    ) -> Result<Option<AllowanceResume>> {
         let (now, prepared) = Box::pin(self.settled_resume_read(&offer.record)).await?;
         match (&now, prepared) {
             // The user confirmed the figures shown, for their periods: any difference, the
             // figures included, refuses it with what stands now, read at one head.
             (AllowanceResume::Offered(shown), Some(prepared)) if **shown == *offer => {
                 match prepared {
-                    Prepared::Local(kept) => self.keep_resume(offer, *kept).await?,
+                    Prepared::Local(kept) => {
+                        self.begin_write()?;
+                        self.keep_resume(offer, *kept).await?;
+                    }
                     Prepared::AfterLoss(resume) => {
                         if !Box::pin(self.write_loss_resume(offer, *resume)).await? {
-                            let now = Box::pin(self.settled_resume_read(&offer.record)).await?.0;
-                            return Ok(ResumeOutcome::Changed(now));
+                            // What stands now is the write's own answer: the host can't end this.
+                            let (now, _) =
+                                Box::pin(self.settled_resume_read(&offer.record)).await?;
+                            return Ok(Some(now));
                         }
                     }
                 }
@@ -363,15 +394,13 @@ impl Paykit {
             // This very confirmation applied before, its answer lost: the read landed it.
             (AllowanceResume::NotOffered(ResumeUnavailable::NotHeld), _)
                 if Box::pin(self.loss_resume_applied(offer)).await? => {}
-            _ => return Ok(ResumeOutcome::Changed(now)),
+            _ => {
+                // What was read once the host ended the call isn't what stands now.
+                self.begin_write()?;
+                return Ok(Some(now));
+            }
         }
-        // The Allowance's own hold after a restore that isn't clean, or a `missed` item:
-        // lifted on the same confirmation, with every check of the executor's confirmation,
-        // once the resume is kept, since those checks read the usage it gives.
-        if offer.confirms_allowance {
-            Box::pin(self.apply_executor_grant(&offer.record, Some(&offer.hold))).await?;
-        }
-        Ok(ResumeOutcome::Resumed)
+        Ok(None)
     }
 
     /// Keep what the confirmation of `offer` after a restore keeps, in one local commit.

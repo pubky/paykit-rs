@@ -917,6 +917,10 @@ pub struct Paykit {
     pub(crate) lists_read_this_pass: bool,
     /// See [`Paykit::requests_give_way_to`].
     pub(crate) requests_give_way_to: Option<WaitingCalls>,
+    /// See [`Paykit::calls_give_way_to`].
+    pub(crate) calls_give_way_to: Option<WaitingCalls>,
+    /// The reads of the call under way, while the host can end it.
+    pub(crate) reading: std::sync::Weak<crate::reading::Reading>,
     /// When this handle's newest read of the lists was asked, app clock: its list shows every
     /// own block (`bk/`) the client had applied before, unless another own app lifted it since
     /// ([`Paykit::judged_deny`]).
@@ -1043,6 +1047,8 @@ impl Paykit {
             floor_seen_unsettled: false,
             lists_read_this_pass: false,
             requests_give_way_to: None,
+            calls_give_way_to: None,
+            reading: std::sync::Weak::new(),
             lists_asked_at: 0,
             read_stopped: false,
             removal_seen: false,
@@ -1962,8 +1968,11 @@ impl Paykit {
         let _delivery = self.delivery_operation();
         // The read's future goes on the heap: the client's read nests deep, and a host
         // polling it on a small stack, such as a test thread's 2 MiB, keeps room for it.
+        let reads = self.reads_apart();
         let read = on_heap(|| self.receive_inner(wait, None)).await;
-        self.received(read).await
+        let read = self.received(read).await;
+        self.reading = reads;
+        read
     }
 
     /// [`Paykit::receive`] with no wait, which ends early while a call waits in `calls`: that
@@ -2344,8 +2353,14 @@ impl Paykit {
         // The read and the passes after it share one answer of the method per proof, as in
         // a receive.
         let _answers = self.begin_read_answers();
-        let read = Box::pin(self.read_before_effects(None, None)).await?;
-        let summary = Box::pin(self.after_read(read, None, None)).await?;
+        let reads = self.reads_apart();
+        let read = Box::pin(async {
+            let read = Box::pin(self.read_before_effects(None, None)).await?;
+            Box::pin(self.after_read(read, None, None)).await
+        })
+        .await;
+        self.reading = reads;
+        let summary = read?;
         let report = summary
             .records_unlisted
             .is_none()

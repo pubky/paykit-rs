@@ -570,6 +570,10 @@ pub enum NotNowKind {
     EarlierWriteUnresolved,
     /// The same call made again clears this.
     CallAgain,
+    /// The host ended the call with `stop_waiting_for_dispatch` while it only read: it wasn't
+    /// made, nothing of it goes out later, and it can be made again at once. A rejection or a
+    /// withdrawal may have taken back an approval of automatic payments all the same.
+    WaitEnded,
     /// An Allowance limit has no room now; its window rolling, or an earlier payment's
     /// release, makes room.
     AllowanceLimit {
@@ -688,6 +692,7 @@ impl From<&paykit_sdk::NotNowReason> for NotNowKind {
             R::ReadAgain(_) => Self::ReadAgain,
             R::EarlierWriteUnresolved(_) => Self::EarlierWriteUnresolved,
             R::CallAgain(_) => Self::CallAgain,
+            R::WaitEnded => Self::WaitEnded,
             R::AllowanceLimit { limit } => Self::AllowanceLimit {
                 limit: limit.clone(),
             },

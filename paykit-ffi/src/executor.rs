@@ -267,23 +267,25 @@ impl NativeWallet {
         user_confirmed: bool,
     ) -> Result<ResumeOutcome, WalletError> {
         let consent = confirmed(user_confirmed)?;
+        let own = self.transport.clone();
         self.with_wallet(move |app| {
             Box::pin(async move {
-                Ok(
-                    match app.confirm_allowance_resume(&token.0, consent).await? {
-                        paykit_sdk::ResumeOutcome::Resumed => ResumeOutcome::Resumed,
-                        paykit_sdk::ResumeOutcome::Changed(now) => {
-                            ResumeOutcome::Changed { now: now.into() }
-                        }
-                        // An outcome these bindings don't know is never reported as a
-                        // resume: the host reads what stands now and asks again.
-                        _ => ResumeOutcome::Changed {
-                            now: AllowanceResume::NotOffered {
-                                reason: ResumeUnavailable::Other,
-                            },
+                let call = app.confirm_allowance_resume(&token.0, consent);
+                let call = async { Ok(call.await?) };
+                let outcome = crate::wallet::endable(&own, call, |_| false).await?;
+                Ok(match outcome {
+                    paykit_sdk::ResumeOutcome::Resumed => ResumeOutcome::Resumed,
+                    paykit_sdk::ResumeOutcome::Changed(now) => {
+                        ResumeOutcome::Changed { now: now.into() }
+                    }
+                    // An outcome these bindings don't know is never reported as a
+                    // resume: the host reads what stands now and asks again.
+                    _ => ResumeOutcome::Changed {
+                        now: AllowanceResume::NotOffered {
+                            reason: ResumeUnavailable::Other,
                         },
                     },
-                )
+                })
             })
         })
         .await

@@ -452,6 +452,7 @@ impl Paykit {
             )?)
             .keep_id_at(marker.clone())
             .local(LocalWrite::Delete { key: marker });
+        self.begin_write()?;
         if let Err(error) = self
             .app
             .submit_batch(batch)
@@ -463,10 +464,15 @@ impl Paykit {
             }
             return Err(error);
         }
-        let opening = Box::pin(self.approved_opening(&offer.record))
-            .await?
-            .ok_or_else(held)?;
-        Box::pin(self.finish_executor_grant(&offer.record, checkpoint, &opening)).await?;
+        // The resume is kept: the host can end what is only read from here on.
+        let reads = self.begin_reads_after_write();
+        let read = Box::pin(async {
+            let opening = Box::pin(self.approved_opening(&offer.record))
+                .await?
+                .ok_or_else(held)?;
+            Box::pin(self.finish_executor_grant(&offer.record, checkpoint, &opening)).await
+        });
+        reads.told_after_write(read.await)?;
         Ok(true)
     }
 

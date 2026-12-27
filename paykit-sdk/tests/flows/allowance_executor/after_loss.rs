@@ -13,16 +13,18 @@ use paykit_lib::records::AllowanceRecord;
 use paykit_sdk::{
     AllowanceResume, AllowanceResumeOffer, AllowanceStatus, AppScopes, HeldForUserReason,
     PayOptions, PayOutcome, Paykit, PaykitError, Refusal, RequestRef, RequestStatus, ResumeOutcome,
-    ResumeUnavailable,
+    ResumeUnavailable, WaitingCall, WaitingCalls,
 };
 use pubky_dispatch_client::app::{AppError, UserConfirmed, PROTOCOL_PREFIX};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::{
     client_namespace, Fault as StoreFault, FaultStore, KeyValue, StateStore, WriteBatch,
 };
-use pubky_dispatch_client::testing::Fault;
+use pubky_dispatch_client::testing::{Fault, DISPATCH_ORIGIN};
+use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport, TransportError};
 use pubky_dispatch_core::claims::Outcome;
 use pubky_dispatch_core::enc::b64;
+use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ops::{Condition, SignedOp};
 use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
 use serde_json::json;
@@ -2165,5 +2167,63 @@ async fn test_allowance_ordinary_end_reads_nothing_first() {
     assert_eq!(
         payer.allowance(&key).await.unwrap().status,
         AllowanceStatus::Ended
+    );
+}
+
+/// Ends the wait of the call under way at the answer to a batch.
+struct EndsAtTheBatch {
+    inner: Arc<dyn Transport>,
+    calls: WaitingCalls,
+    ended: std::sync::Mutex<Option<WaitingCall>>,
+}
+
+impl Transport for EndsAtTheBatch {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        Box::pin(async move {
+            let batch = request.path_and_query.ends_with("/ops");
+            let answer = self.inner.send(request).await;
+            if batch {
+                *self.ended.lock().unwrap() = Some(self.calls.add());
+            }
+            answer
+        })
+    }
+
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+}
+
+#[tokio::test]
+async fn test_allowance_after_loss_refused_write_tells_what_stands_though_ended() {
+    // The record changed before the write arrived, and the host ended the wait for it: the
+    // call began to write, so it tells what stands now, not that it was never made.
+    let (w, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), terms())).await;
+    let service = Box::pin(lost(&w, &mut payer, &mut shop)).await;
+    let before = Box::pin(confirmed(&payer, &key)).await;
+    let offer = Box::pin(offered(&mut payer, &key)).await;
+    let ends = Arc::new(EndsAtTheBatch {
+        inner: service.transport(),
+        calls: WaitingCalls::default(),
+        ended: std::sync::Mutex::default(),
+    });
+    payer.calls_give_way_to(&ends.calls);
+    w.router.add(DISPATCH_ORIGIN, Arc::clone(&ends) as _);
+    service.fail_next(Fault::Error {
+        path: "/ops".into(),
+        code: ErrorCode::Conflict,
+        current: serde_json::Value::Null,
+    });
+    let told = confirm(&mut payer, &offer).await;
+    assert!(ends.ended.lock().unwrap().take().is_some());
+    let outcome = told.unwrap();
+    assert_eq!(
+        outcome,
+        ResumeOutcome::Changed(AllowanceResume::Offered(Box::new(offer.clone())))
+    );
+    assert_eq!(Box::pin(confirmed(&payer, &key)).await, before);
+    assert_eq!(
+        confirm(&mut payer, &offer).await.unwrap(),
+        ResumeOutcome::Resumed
     );
 }

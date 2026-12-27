@@ -4,6 +4,7 @@ use crate::WalletError;
 use std::{
     cell::Cell,
     future::Future,
+    pin::Pin,
     sync::{Mutex, OnceLock},
     time::Duration,
 };
@@ -52,6 +53,16 @@ fn runtime() -> Result<&'static tokio::runtime::Runtime, WalletError> {
         .build()
         .map_err(|_| WalletError::RuntimeUnavailable)?;
     Ok(RUNTIME.get_or_init(|| built))
+}
+
+/// Build `make`'s future on the heap, in a frame that has returned before the future is polled.
+/// A host's thread polls an export, on a stack as small as its own runtime gives it, and a debug
+/// build keeps a stack slot of the full size of every future that a poll builds, `Box::pin` of it
+/// included. So the longer steps of an export are built here: the caller's frame then holds only
+/// the box.
+#[inline(never)]
+pub(crate) fn on_heap<F: Future>(make: impl FnOnce() -> F) -> Pin<Box<F>> {
+    Box::pin(make())
 }
 
 /// Start `work` on the wallet runtime. It runs to its end even when nobody waits for it.
