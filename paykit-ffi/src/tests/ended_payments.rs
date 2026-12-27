@@ -226,6 +226,41 @@ fn test_payment_by_hand_ended_leaves_the_one_behind_it() {
     run(Backend::Service, stop_means_the_call_under_way);
 }
 
+/// A host that goes on calling the stop, as for the sheet of the second payment, has both of them
+/// answered while the Dispatch stays silent, with nothing paid. Each can be made again.
+async fn repeated_stops_end_both(world: &World) -> TestResult {
+    let p = Box::pin(Wallets::open(world, false)).await?;
+    publish_list(&p, world).await?;
+    soon(p.payer.flush()).await?;
+    hold_reads(world)?;
+    let first = unrequested(&p.payer, &p);
+    held_back(world).await;
+    let second = unrequested(&p.payer, &p);
+    assert!(goes_on(&second).await);
+    soon(async {
+        while !(first.is_finished() && second.is_finished()) {
+            p.payer.stop_waiting_for_dispatch();
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    was_ended(first).await?;
+    was_ended(second).await?;
+    assert!(soon(p.payer.payments()).await?.is_empty());
+    world.let_go();
+    for paid in 1..=2 {
+        was_paid(unrequested(&p.payer, &p)).await?;
+        assert_eq!(p.account.count(), paid);
+    }
+    p.close().await
+}
+
+#[test]
+fn test_payment_by_hand_repeated_stops_end_each_that_waits() {
+    run(Backend::Scripted, repeated_stops_end_both);
+    run(Backend::Service, repeated_stops_end_both);
+}
+
 /// An automatic payment under an Allowance isn't one the user waits for: a stop doesn't end it.
 async fn automatic_payment_goes_on(world: &World) -> TestResult {
     let p = Box::pin(Wallets::open(world, true)).await?;
