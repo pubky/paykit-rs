@@ -3281,6 +3281,8 @@ impl Paykit {
     /// 8.1) or an unblock of the counterparty. [`Refusal::DispatchUnavailable`], or the
     /// Dispatch's own answer, while the Allowance or its ledger can't be read for now: nothing
     /// was opened or paid, and the host makes the same call again after its next receive.
+    /// Where only the last check before the payment starts can't read them, the attempt stays
+    /// [`PayOutcome::Pending`] instead, for [`Paykit::resume_payments`] to settle.
     pub async fn pay_under_allowance(
         &mut self,
         request: &RequestRef,
