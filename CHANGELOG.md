@@ -30,15 +30,17 @@ Eleventh published build of Paykit v0.2, for integration work. It is not the lau
   record moved is taken. The payee is told of a payment made twice and credits
   nothing more (Paykit spec 6.1, "A late message or payment"). New for Rust
   hosts: `HistoryWork::before_credit`.
-- The recovery backup is smaller. The receipt of a moved payment leaves it, and
-  an app holding plain `paykit_request` leaves out what the identity's other
-  apps requested and credited under a label. What refuses a second credit stays
-  in it (Paykit spec 6, "Verified receipts").
+- The recovery backup is smaller. The receipt of a moved payment leaves it once
+  the payment method has named the settlement, and an app holding plain
+  `paykit_request` leaves out what the identity's other apps requested and
+  credited under a label. What refuses a second credit stays in it (Paykit spec
+  6, "Verified receipts").
 
 ### Restore and provider loss
 
 - The lists of requests, payee activity, receipts and Allowances answer right
-  after a restore, with the payments the backup knew, and say with `complete`
+  after a restore, with the payments the backup knew. The list of Allowances is
+  empty until they are listed, as no backup holds one. Each says with `complete`
   whether the app has listed its records. Paying and crediting still wait for
   that. Until a payment's record moves, the backup keeps a copy of what the
   lists show of it, about 3 KB for each payment made. Breaking: `receipts` and
@@ -59,23 +61,26 @@ Eleventh published build of Paykit v0.2, for integration work. It is not the lau
   paid.
 - In a restored app's first read, a call that waits goes on after one page.
 - After a restore beside another device's older record, the receipt shows at
-  once. A moved payment whose history file is missing counts as not loaded, and
-  a valid proof that arrived for a cancelled or rejected request shows also once
-  its record moved (Paykit spec 8.1, "Messages that cross").
+  once. A moved payment whose history file is missing counts as not loaded
+  unless the app still has its own copy to show, and a valid proof that arrived
+  for a cancelled or rejected request shows also once its record moved (Paykit
+  spec 8.1, "Messages that cross").
 
 ### Money rules
 
 - A payment made by an app the user then removed no longer stays open at the
-  payee because the app's proof never arrived, or was dropped. Another current
-  app of the user that holds `paykit_pay` signs a new proof and sends it once,
-  for 30 days after the first one. Nothing is paid again and the payee credits
-  the payment once (Paykit spec 7.3, "A removed app's proof").
-- A payment or preview to a contact none of whose apps sends Private Payment
-  Lists is refused with `NoPrivateLists` (`no_private_lists`), where it waited
-  for a list for good. The first payment to somebody the wallet never sent
-  anything to still answers `WaitingForList` (Paykit spec 8.4).
-- `resumeAllowanceExecutor` and `confirmAllowanceExecutor` answer
-  `dispatch_unavailable` (`RetryLater`) while a record they need can't be read
+  payee because the app's proof never arrived, or was dropped. While the payment
+  has no receipt, the user's other current apps that hold `paykit_pay` each sign
+  a new proof and send it once, within 30 days of the first one. Nothing is paid
+  again and the payee credits the payment once (Paykit spec 7.3, "A removed
+  app's proof").
+- A payment or preview to a contact whose apps are all known, by their verified
+  certificates, to send no Private Payment Lists is refused with
+  `NoPrivateLists` (`no_private_lists`), where it waited for a list for good.
+  The first payment to somebody the wallet never sent anything to still answers
+  `WaitingForList` (Paykit spec 8.4).
+- `resumeAllowanceExecutor` and `confirmAllowanceExecutor` answer a `RetryLater`
+  error, mostly `dispatch_unavailable`, while a record they need can't be read
   for now, where they answered `allowance_execution_held` (`NeedsUser`). What
   the user approved stays. `allowanceResume` and `confirmAllowanceResume` answer
   so too after a restore. Not covered yet: the ledger's second read, once it
@@ -88,7 +93,9 @@ Eleventh published build of Paykit v0.2, for integration work. It is not the lau
   holds.
 - An Allowance gives back the amount of a payment that another of the user's
   wallets confirmed as failed, also when that wallet has renewed its certificate
-  since. Before, the amount could stay reserved.
+  since. Before, the amount could stay reserved. While the executor's own
+  payment method still reports the payment as pending, it stays reserved as
+  before.
 - A pending Allowance proposal the app can't read no longer holds back every new
   one. It counts as one of the eight with every counterparty. A received
   proposal is no longer dropped when the withdrawal that made room for it came
