@@ -3164,6 +3164,7 @@ impl Paykit {
     pub async fn pay_request(&mut self, request: &RequestRef, options: PayOptions) -> PayResult {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
+        let reads = self.begin_reads();
         let mut public_failures = Vec::new();
         // The call's future goes on the heap, as `receive`'s does: it nests deep.
         let outcome = on_heap(|| {
@@ -3178,7 +3179,8 @@ impl Paykit {
             )
         })
         .await;
-        self.finish_pay_result(outcome, public_failures).await
+        self.finish_pay_result(reads.told(outcome), public_failures)
+            .await
     }
 
     /// Pay a one-time request with a staged provider commit between step 1 (writing and
@@ -4305,11 +4307,13 @@ impl Paykit {
     pub async fn pay_without_request(&mut self, payment: UnrequestedPayment) -> PayResult {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
+        let reads = self.begin_reads();
         let mut public_failures = Vec::new();
         // The call's future goes on the heap, as `receive`'s does: it nests deep.
         let outcome =
             on_heap(|| self.pay_without_request_inner(payment, None, &mut public_failures)).await;
-        self.finish_pay_result(outcome, public_failures).await
+        self.finish_pay_result(reads.told(outcome), public_failures)
+            .await
     }
 
     /// Pay without a request with a staged provider commit between attempt verification and
@@ -4449,7 +4453,11 @@ impl Paykit {
                     .await?
                     .saturating_add(UNREQUESTED_DEADLINE_MS),
             ),
-            Err(PaykitError::Client(error)) if dispatch_unavailable(&error) => {
+            // A read the host ended says nothing about the Dispatch, so it is no reason to pay
+            // offline.
+            Err(PaykitError::Client(error))
+                if dispatch_unavailable(&error) && !crate::outbound::gave_way(&error) =>
+            {
                 if commit.is_some()
                     || !matches!(options.mode, PaymentMode::Public(_))
                     || options.endpoint.as_ref() != Some(&destination.endpoint_id()?)
@@ -8067,7 +8075,9 @@ impl Paykit {
             .into());
         }
         // The attempt ID is journaled before the write (Paykit spec 7.2), once the batch is
-        // built: a batch that can't be built leaves no open entry behind it.
+        // built: a batch that can't be built leaves no open entry behind it. From here on the
+        // host can't end the call: money may move, and the attempt runs to its outcome.
+        self.begin_write()?;
         self.save(&entry).await?;
         // The attempt's age before its handoff (the pre-handoff budget,
         // [`crate::PRE_HANDOFF_BUDGET_MS`]) counts from before it is sent, on both device

@@ -575,7 +575,10 @@ impl Paykit {
     pub(crate) async fn judge_before_payment(&mut self) -> Result<()> {
         // The read is no part of the turn: nothing in it may stop to ask.
         let (turn, judging) = (self.payees.turn.take(), self.payees.judging.take());
+        // Nor is what it writes a write of the payment, which the host can still end after it.
+        let reads = self.reads_apart();
         let read = on_heap(|| self.receive_for_payment()).await;
+        self.reading = reads;
         (self.payees.turn, self.payees.judging) = (turn, judging);
         match read {
             Err(error) if stops_resume(&error) => Err(error),

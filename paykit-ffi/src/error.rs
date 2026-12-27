@@ -261,6 +261,11 @@ impl WalletError {
         PaykitError::from(Refusal::NotNow(paykit_sdk::NotNowReason::WaitEnded)).into()
     }
 
+    pub(crate) fn is_wait_ended(&self) -> bool {
+        self.failure()
+            .is_some_and(|failure| failure.code == WAIT_ENDED)
+    }
+
     /// Whether the failure is a request without an answer, or the end of the wait for one.
     pub(crate) fn is_no_answer(&self) -> bool {
         let codes = [WAIT_ENDED, NO_ANSWER.1, DISPATCH_UNAVAILABLE];

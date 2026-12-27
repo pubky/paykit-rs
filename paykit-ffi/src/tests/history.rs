@@ -1,6 +1,7 @@
 //! Records of finished payments at the user's Homeserver, read by the host's calls (Paykit spec
 //! 6.1).
 
+use super::lookups::soon;
 use super::method::Account;
 use super::wallet::{configured_shop_seller, enrolled_payer, host_at, receive, run, Home};
 use crate::runtime::HOST_CALL_LIMIT;
@@ -310,6 +311,43 @@ async fn payment_by_hand_waits_no_longer(world: &World) -> TestResult {
     assert_eq!(old.account.count(), 0);
     old.wallet.shutdown().await?;
     Ok(())
+}
+
+/// The host ends a payment by hand also while the wallet reads the index for it: nothing is paid,
+/// and the wallet doesn't go on to pay without what it would have read.
+async fn payment_by_hand_ends_at_the_index(world: &World) -> TestResult {
+    let old = Box::pin(old_request(world)).await?;
+    records_moved(&old.wallet, &old.request).await?;
+    old.home.takes(Duration::MAX);
+    let paying = tokio::spawn({
+        let (wallet, request) = (old.wallet.clone(), old.request.clone());
+        async move { wallet.pay_request(request, PaymentOptions::default()).await }
+    });
+    soon(async {
+        while old.home.asked() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    old.wallet.stop_waiting_for_dispatch();
+    let PaymentDecision::Error { error } = soon(paying).await??.decision else {
+        return Err("the payment wasn't ended".into());
+    };
+    assert!(error.is_wait_ended());
+    assert_eq!(old.account.count(), 0);
+    old.home.takes(Duration::ZERO);
+    let again = old
+        .wallet
+        .pay_request(old.request.clone(), PaymentOptions::default());
+    assert!(may_be_paid(soon(again).await?));
+    old.wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_history_payment_by_hand_ends_while_the_index_is_read() {
+    run(Backend::Scripted, payment_by_hand_ends_at_the_index);
+    run(Backend::Service, payment_by_hand_ends_at_the_index);
 }
 
 #[test]

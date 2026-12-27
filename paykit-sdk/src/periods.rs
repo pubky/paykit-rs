@@ -1527,6 +1527,9 @@ impl Paykit {
         mut authorize: Option<ExecutorAuthorizer<'_>>,
         commit: Option<StagedCommit<'_>>,
     ) -> PayResult {
+        // The host can end only a payment made by hand in one call ([`Paykit::pay_period`]).
+        let by_hand = payer == PeriodPayer::User && commit.is_none();
+        let reads = by_hand.then(|| self.begin_reads());
         let mut public_failures = Vec::new();
         // Lives as long as the payment, which then doesn't look the payee up twice.
         let mut _judging = None;
@@ -1558,6 +1561,10 @@ impl Paykit {
         let outcome = match plan {
             Ok(plan) => on_heap(|| self.execute_with_commit(*plan, commit)).await,
             Err(error) => Err(error),
+        };
+        let outcome = match reads {
+            Some(reads) => reads.told(outcome),
+            None => outcome,
         };
         self.finish_pay_result(outcome, public_failures).await
     }

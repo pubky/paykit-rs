@@ -139,6 +139,10 @@ impl Drop for Endable<'_> {
     }
 }
 
+/// What ends a call between its turns, held over all of them, and whether an answer of it lacks one
+/// of the Dispatch's ([`endable`]).
+type Stop<T> = (watch::Receiver<()>, fn(&T) -> bool);
+
 impl Calls {
     pub(crate) fn add(&self) -> WaitingCall {
         self.count(&self.waiting)
@@ -338,14 +342,12 @@ impl NativeWallet {
             + Send
             + 'static,
     {
-        self.with_payee_until(Some(unanswered), call).await
+        let ends = &self.commands.calls.ends;
+        let stop = ends.between.subscribe();
+        self.with_payee_until(Some((stop, unanswered)), call).await
     }
 
-    async fn with_payee_until<T, F>(
-        &self,
-        unanswered: Option<fn(&T) -> bool>,
-        call: F,
-    ) -> Result<T, WalletError>
+    async fn with_payee_until<T, F>(&self, stop: Option<Stop<T>>, call: F) -> Result<T, WalletError>
     where
         T: Send + 'static,
         F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<T, WalletError>>
@@ -353,7 +355,7 @@ impl NativeWallet {
             + Send
             + 'static,
     {
-        let mut stop = unanswered.map(|_| self.commands.calls.ends.between.subscribe());
+        let (mut stop, unanswered) = stop.unzip();
         let mut look_up = PayeeLookUp::default();
         loop {
             let (call, stopped) = (call.clone(), stop.clone());
@@ -405,16 +407,33 @@ impl NativeWallet {
             + Send
             + 'static,
     {
+        self.pay_until(None, call).await
+    }
+
+    async fn pay_until<F>(
+        &self,
+        stop: Option<Stop<PaymentResult>>,
+        call: F,
+    ) -> Result<PaymentResult, WalletError>
+    where
+        F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<PaymentResult, WalletError>>
+            + Clone
+            + Send
+            + 'static,
+    {
         let left = LeftPaying::default();
         let slot = left.clone();
-        let told = self.with_payee(move |app| Box::pin(LEFT_PAYING.scope(slot, call(app))));
+        let told = on_heap(|| {
+            self.with_payee_until(stop, move |app| {
+                Box::pin(LEFT_PAYING.scope(slot, call(app)))
+            })
+        });
         match told.await {
-            Err(error) if error.is_app_removed() => Ok(PaymentResult {
-                decision: PaymentDecision::Error { error },
-                public_failures: Vec::new(),
-            }),
+            Err(error) if error.is_app_removed() || error.is_wait_ended() => {
+                Ok(PaymentResult::refused(error))
+            }
             Ok(mut told) => {
-                if let Some(outcome) = self.later_outcome(&left).await {
+                if let Some(outcome) = on_heap(|| self.later_outcome(&left)).await {
                     told.decision = PaymentDecision::Outcome { outcome };
                 }
                 Ok(told)
@@ -424,10 +443,11 @@ impl NativeWallet {
     }
 
     /// [`Self::pay_with_wallet`] for a payment the user starts, once `work` read what the history
-    /// files hold of it ([`Self::look_up`]).
+    /// files hold of it ([`Self::look_up`]). The host can end it, there too, until its attempt is
+    /// saved ([`NativeWallet::stop_waiting_for_dispatch`]).
     pub(crate) async fn pay_by_hand<F>(
         &self,
-        work: HistoryWork,
+        work: impl Into<Option<HistoryWork>>,
         call: F,
     ) -> Result<PaymentResult, WalletError>
     where
@@ -436,11 +456,19 @@ impl NativeWallet {
             + Send
             + 'static,
     {
-        match self.look_up(work).await {
-            // The payment finds the removal too, and answers it.
-            Err(error) if !error.is_app_removed() => Err(error),
-            _ => self.pay_with_wallet(call).await,
+        // Held from here on, so that what ends the payment counts until it answers.
+        let ends = &self.commands.calls.ends;
+        let mut stop = ends.between.subscribe();
+        if let Some(work) = work.into() {
+            match on_heap(|| self.look_up(work, Some(&mut stop))).await {
+                Err(error) if error.is_wait_ended() => return Ok(PaymentResult::refused(error)),
+                // The payment finds the removal too, and answers it.
+                Err(error) if !error.is_app_removed() => return Err(error),
+                _ => {}
+            }
         }
+        let stop: Stop<_> = (stop, PaymentResult::is_no_answer);
+        on_heap(|| self.pay_until(Some(stop), call)).await
     }
 
     /// [`Self::with_wallet`] for a call that has the payment method pay. The wallet waits for
@@ -672,7 +700,7 @@ async fn until_told<T>(told: &Notify, counted: &WaitingCalls, call: impl Future<
 }
 
 /// Ends once `stop` is told, never without one.
-async fn told(stop: Option<&mut watch::Receiver<()>>) {
+pub(crate) async fn told(stop: Option<&mut watch::Receiver<()>>) {
     let told = match stop {
         Some(stop) => stop.changed().await.is_ok(),
         None => false,
@@ -1035,7 +1063,8 @@ impl NativeWallet {
         self.commands.calls.first_try.notify_waiters();
     }
 
-    /// End the wait of the Allowance call under way while the Dispatch doesn't answer it:
+    /// End the wait of the call under way while the Dispatch doesn't answer it, for the payments
+    /// by hand and the Allowance calls: `payRequest`, `payPeriod`, `payWithoutRequest`,
     /// `proposeAllowance`, `proposeExecutableAllowance`, `acceptAllowance`,
     /// `acceptExecutableAllowance`, `rejectAllowance`, `endAllowance` or `confirmAllowanceResume`.
     /// It returns at once and doesn't wait for the wallet; the call then answers by how far it got:
@@ -1044,6 +1073,9 @@ impl NativeWallet {
     ///   saved, nothing goes out later, and the same call can be made again right away. A
     ///   rejection or a withdrawal may have taken back an approval of automatic payments given for
     ///   that Allowance earlier even so; it surely has only once the call succeeds.
+    /// - A payment ends so, as the `error` of its result, only until its attempt is saved, before
+    ///   any money moves: nothing is paid then, not later either. From there on it goes on and
+    ///   returns its own outcome, so the host always goes by the call's answer.
     /// - A proposal that is saved already returns `Kept` and goes by itself, once.
     /// - The end of an accepted Allowance counts on this device from when it is kept, before it is
     ///   written. `endAllowance` then returns its message ID, or fails as where its last read gets
@@ -1055,11 +1087,12 @@ impl NativeWallet {
     ///   `dispatch_unavailable`, as where the reads after it get no answer, never with
     ///   `wait_ended`, and the Allowance's view shows what is missing.
     ///
-    /// It means the call under way. With none under way it ends every `proposeAllowance` that
-    /// waits for the payer's servers or for its turn in the wallet, and otherwise does nothing: it
-    /// says nothing about a later call, nor about another of these that still waits for its turn.
-    /// It doesn't end a `sendRequest`, which has [`NativeWallet::stop_waiting_for_first_try`].
-    /// When to call it is the host's choice.
+    /// It means the call under way. With none under way it ends every payment by hand and every
+    /// `proposeAllowance` that waits for the other side's servers or for its turn in the wallet:
+    /// those end together, with nothing paid or sent. Otherwise it does nothing: it says nothing
+    /// about a later call, nor about another Allowance call that still waits for its turn. No
+    /// automatic payment ends. It doesn't end a `sendRequest` either, which has
+    /// [`NativeWallet::stop_waiting_for_first_try`]. When to call it is the host's choice.
     pub fn stop_waiting_for_dispatch(&self) {
         self.commands.calls.ends.tell();
     }

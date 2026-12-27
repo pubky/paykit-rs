@@ -9,6 +9,7 @@ mod approval;
 mod bindings_script;
 mod caller_stack;
 mod contacts;
+mod ended_payments;
 mod executor;
 mod extensions;
 mod first_setup;

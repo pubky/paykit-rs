@@ -266,7 +266,7 @@ impl Setup {
     }
 
     /// A one-time request of bob's that never expires.
-    async fn one_time(&mut self, amount: &str) -> (RequestRef, [u8; 32]) {
+    pub(crate) async fn one_time(&mut self, amount: &str) -> (RequestRef, [u8; 32]) {
         let mut draft = draft(amount, self.w.clock.now_ms());
         draft.proposal_expires_at_ms = None;
         self.requested(draft).await

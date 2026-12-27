@@ -1,6 +1,6 @@
 //! A call that reads for long before it writes, which the host can end while it only reads: the
-//! proposals, answers and end of an Allowance, and the confirmation of its resume
-//! ([`Paykit::calls_give_way_to`]).
+//! proposals, answers and end of an Allowance, the confirmation of its resume, and a payment by
+//! hand ([`Paykit::calls_give_way_to`]).
 
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
@@ -61,8 +61,8 @@ impl Paykit {
     /// turns: [`Paykit::propose_allowance`],
     /// [`Paykit::propose_executable_allowance`], [`Paykit::accept_allowance`],
     /// [`Paykit::accept_executable_allowance`], [`Paykit::reject_allowance`],
-    /// [`Paykit::end_allowance`] and [`Paykit::confirm_allowance_resume`]. Each reads before it
-    /// writes.
+    /// [`Paykit::end_allowance`], [`Paykit::confirm_allowance_resume`], [`Paykit::pay_request`],
+    /// [`Paykit::pay_period`] and [`Paykit::pay_without_request`]. Each reads before it writes.
     ///
     /// - While it only reads, it ends at once with [`Refusal::NotNow`]
     ///   ([`crate::NotNowReason::WaitEnded`]): nothing is saved, nothing goes out later, and the
@@ -86,9 +86,15 @@ impl Paykit {
     ///   batch wrote. Either fails with [`Refusal::DispatchUnavailable`], as where those reads get
     ///   no answer.
     ///
-    /// Only what the own Dispatch owes is ended: a Homeserver and another identity's Dispatch
-    /// have time limits of their own. No other call counts as one of these, so the host shares
-    /// `calls` with nothing else.
+    /// - A payment ends only until its attempt is journaled: nothing is paid then, not later
+    ///   and not offline either, and the same payment can be made again at once. A request for a
+    ///   newer Private Payment List that it queued goes out all the same. From the journal on it
+    ///   runs to its outcome (Paykit spec 7.2). Staged and automatic payments, those under an
+    ///   Allowance and [`Paykit::resume_payments`] never end.
+    ///
+    /// Only what the own Dispatch owes is ended: a Homeserver, another identity's Dispatch and
+    /// the payment method have time limits of their own. No other call counts as one of these,
+    /// so the host shares `calls` with nothing else.
     pub fn calls_give_way_to(&mut self, calls: &WaitingCalls) {
         self.calls_give_way_to = Some(calls.clone());
     }
