@@ -113,6 +113,7 @@ mod spam;
 mod status_after_restore;
 mod steps_before_a_restore;
 mod stored;
+mod stored_v020;
 mod subscription_cancelled;
 mod unjudged;
 mod unrequested;
