@@ -22,7 +22,7 @@ use pubky_dispatch_client::app::{
     Collection as DispatchCollection, OpBatch, RecordTarget, UserConfirmed,
 };
 use pubky_dispatch_client::clock::Clock;
-use pubky_dispatch_client::store::{KeyValue, MemoryStore, StateStore, Write, WriteBatch};
+use pubky_dispatch_client::store::{MemoryStore, StateStore, Write, WriteBatch};
 use pubky_dispatch_client::testing::START_MS;
 use pubky_dispatch_core::claims::{ClaimStatus, ClaimType};
 use pubky_dispatch_core::ops::{Condition, OpKind};
@@ -3071,55 +3071,7 @@ impl StageStore {
     }
 }
 
-impl StateStore for StageStore {
-    fn get(
-        &self,
-        ns: &str,
-        key: &[u8],
-    ) -> Result<Option<Vec<u8>>, pubky_dispatch_client::error::StoreError> {
-        self.inner.get(ns, key)
-    }
-
-    fn scan(
-        &self,
-        ns: &str,
-        prefix: &[u8],
-        after: Option<&[u8]>,
-        limit: u32,
-    ) -> Result<Vec<KeyValue>, pubky_dispatch_client::error::StoreError> {
-        self.inner.scan(ns, prefix, after, limit)
-    }
-
-    fn commit(&self, batch: WriteBatch) -> Result<(), pubky_dispatch_client::error::StoreError> {
-        self.commit_with(batch, |batch| {
-            self.inner
-                .commit(batch)
-                .map(|()| pubky_dispatch_client::store::CommitOutcome::Applied)
-        })
-        .map(|_| ())
-    }
-
-    fn acquire(
-        &self,
-        ns: &str,
-        owner: pubky_dispatch_client::store::StoreOwner,
-    ) -> Result<
-        pubky_dispatch_client::store::AcquireOutcome,
-        pubky_dispatch_client::error::StoreError,
-    > {
-        self.inner.acquire(ns, owner)
-    }
-
-    fn commit_if(
-        &self,
-        ns: &str,
-        owner: pubky_dispatch_client::store::StoreOwner,
-        batch: WriteBatch,
-    ) -> Result<pubky_dispatch_client::store::CommitOutcome, pubky_dispatch_client::error::StoreError>
-    {
-        self.commit_with(batch, |batch| self.inner.commit_if(ns, owner, batch))
-    }
-}
+crate::common::store_over_inner!(StageStore);
 
 impl StageStore {
     /// Apply `batch` with `apply`, then run the hook armed for a journal write at its stage,

@@ -35,7 +35,12 @@ async fn test_resend_request_answered_once_an_hour() {
     // Asked again within the hour, the sender re-sends nothing; after it, it does.
     phone.request_resend(w.bob_id(), ask.clone()).await.unwrap();
     shop.receive(None).await.unwrap();
-    assert!(phone.receive(None).await.unwrap().applied.is_empty());
+    let within = phone.receive(None).await.unwrap();
+    assert!(within.applied.is_empty(), "{within:?}");
+    // The phone already has the message: another copy of it would arrive as a duplicate.
+    let events = &within.report.events;
+    let copied = |event: &AppEvent| matches!(event, AppEvent::Duplicate { .. });
+    assert!(!events.iter().any(copied), "{events:?}");
     w.clock.advance_ms(HOUR_MS + 1);
     phone.request_resend(w.bob_id(), ask).await.unwrap();
     shop.receive(None).await.unwrap();

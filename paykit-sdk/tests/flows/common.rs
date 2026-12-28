@@ -34,6 +34,72 @@ use pubky_dispatch_core::ops::{IdInputs, OpKind, RecordPut, RecordVersion};
 use pubky_dispatch_core::sealed::SealedValue;
 use serde_json::Value;
 
+/// Implements the store trait for a test store that wraps another one in `inner` and steps in
+/// where a batch is written: reads and `acquire` go to `inner`, and every write goes through the
+/// store's own `commit_with`, which decides what happens before and after it.
+macro_rules! store_over_inner {
+    ($store:ty) => {
+        impl pubky_dispatch_client::store::StateStore for $store {
+            fn get(
+                &self,
+                ns: &str,
+                key: &[u8],
+            ) -> Result<Option<Vec<u8>>, pubky_dispatch_client::error::StoreError> {
+                self.inner.get(ns, key)
+            }
+
+            fn scan(
+                &self,
+                ns: &str,
+                prefix: &[u8],
+                after: Option<&[u8]>,
+                limit: u32,
+            ) -> Result<
+                Vec<pubky_dispatch_client::store::KeyValue>,
+                pubky_dispatch_client::error::StoreError,
+            > {
+                self.inner.scan(ns, prefix, after, limit)
+            }
+
+            fn commit(
+                &self,
+                batch: pubky_dispatch_client::store::WriteBatch,
+            ) -> Result<(), pubky_dispatch_client::error::StoreError> {
+                self.commit_with(batch, |batch| {
+                    self.inner
+                        .commit(batch)
+                        .map(|()| pubky_dispatch_client::store::CommitOutcome::Applied)
+                })
+                .map(|_| ())
+            }
+
+            fn acquire(
+                &self,
+                ns: &str,
+                owner: pubky_dispatch_client::store::StoreOwner,
+            ) -> Result<
+                pubky_dispatch_client::store::AcquireOutcome,
+                pubky_dispatch_client::error::StoreError,
+            > {
+                self.inner.acquire(ns, owner)
+            }
+
+            fn commit_if(
+                &self,
+                ns: &str,
+                owner: pubky_dispatch_client::store::StoreOwner,
+                batch: pubky_dispatch_client::store::WriteBatch,
+            ) -> Result<
+                pubky_dispatch_client::store::CommitOutcome,
+                pubky_dispatch_client::error::StoreError,
+            > {
+                self.commit_with(batch, |batch| self.inner.commit_if(ns, owner, batch))
+            }
+        }
+    };
+}
+pub(crate) use store_over_inner;
+
 /// Put a floor check note for `request`'s payer record into `app`'s own state, as the app
 /// keeps one: `fo/`, a record waiting for its check against the block floor, or `fh/`, one an
 /// own write of the floor settled as dated before it.
