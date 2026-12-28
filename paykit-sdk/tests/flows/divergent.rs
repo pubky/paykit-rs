@@ -3818,63 +3818,7 @@ mod durable_event {
         armed: std::sync::atomic::AtomicBool,
     }
 
-    impl StateStore for FailsTaken {
-        fn get(
-            &self,
-            ns: &str,
-            key: &[u8],
-        ) -> Result<Option<Vec<u8>>, pubky_dispatch_client::error::StoreError> {
-            self.inner.get(ns, key)
-        }
-
-        fn scan(
-            &self,
-            ns: &str,
-            prefix: &[u8],
-            after: Option<&[u8]>,
-            limit: u32,
-        ) -> Result<
-            Vec<pubky_dispatch_client::store::KeyValue>,
-            pubky_dispatch_client::error::StoreError,
-        > {
-            self.inner.scan(ns, prefix, after, limit)
-        }
-
-        fn commit(
-            &self,
-            batch: pubky_dispatch_client::store::WriteBatch,
-        ) -> Result<(), pubky_dispatch_client::error::StoreError> {
-            self.commit_with(batch, |batch| {
-                self.inner
-                    .commit(batch)
-                    .map(|()| pubky_dispatch_client::store::CommitOutcome::Applied)
-            })
-            .map(|_| ())
-        }
-
-        fn acquire(
-            &self,
-            ns: &str,
-            owner: pubky_dispatch_client::store::StoreOwner,
-        ) -> Result<
-            pubky_dispatch_client::store::AcquireOutcome,
-            pubky_dispatch_client::error::StoreError,
-        > {
-            self.inner.acquire(ns, owner)
-        }
-
-        fn commit_if(
-            &self,
-            ns: &str,
-            owner: pubky_dispatch_client::store::StoreOwner,
-            batch: pubky_dispatch_client::store::WriteBatch,
-        ) -> Result<
-            pubky_dispatch_client::store::CommitOutcome,
-            pubky_dispatch_client::error::StoreError,
-        > {
-            self.commit_with(batch, |batch| self.inner.commit_if(ns, owner, batch))
-        }
-    }
+    crate::common::store_over_inner!(FailsTaken);
     impl FailsTaken {
         fn commit_with(
             &self,

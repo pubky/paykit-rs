@@ -11,7 +11,7 @@ use paykit_sdk::{AppScopes, Paykit, PaykitBackup, PaykitConfig, Rail};
 use pubky_dispatch_client::app::{AppError, LocalWrite};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::error::StoreError;
-use pubky_dispatch_client::store::{Fault, FaultStore, KeyValue, MemoryStore, StateStore, Write};
+use pubky_dispatch_client::store::{Fault, FaultStore, MemoryStore, StateStore, Write};
 use pubky_dispatch_client::testing::{Seeds, TestIdentity, TestSigner};
 use serde_json::{json, Value};
 
@@ -500,54 +500,7 @@ struct RestoreStampStore {
     stopped: AtomicBool,
 }
 
-impl StateStore for RestoreStampStore {
-    fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
-        self.inner.get(ns, key)
-    }
-
-    fn scan(
-        &self,
-        ns: &str,
-        prefix: &[u8],
-        after: Option<&[u8]>,
-        limit: u32,
-    ) -> Result<Vec<KeyValue>, StoreError> {
-        self.inner.scan(ns, prefix, after, limit)
-    }
-
-    fn commit(
-        &self,
-        batch: pubky_dispatch_client::store::WriteBatch,
-    ) -> Result<(), pubky_dispatch_client::error::StoreError> {
-        self.commit_with(batch, |batch| {
-            self.inner
-                .commit(batch)
-                .map(|()| pubky_dispatch_client::store::CommitOutcome::Applied)
-        })
-        .map(|_| ())
-    }
-
-    fn acquire(
-        &self,
-        ns: &str,
-        owner: pubky_dispatch_client::store::StoreOwner,
-    ) -> Result<
-        pubky_dispatch_client::store::AcquireOutcome,
-        pubky_dispatch_client::error::StoreError,
-    > {
-        self.inner.acquire(ns, owner)
-    }
-
-    fn commit_if(
-        &self,
-        ns: &str,
-        owner: pubky_dispatch_client::store::StoreOwner,
-        batch: pubky_dispatch_client::store::WriteBatch,
-    ) -> Result<pubky_dispatch_client::store::CommitOutcome, pubky_dispatch_client::error::StoreError>
-    {
-        self.commit_with(batch, |batch| self.inner.commit_if(ns, owner, batch))
-    }
-}
+crate::common::store_over_inner!(RestoreStampStore);
 impl RestoreStampStore {
     fn commit_with(
         &self,
