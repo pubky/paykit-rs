@@ -160,6 +160,39 @@ async fn test_provider_loss_lists_incomplete_until_the_new_service_is_listed() {
     assert_eq!(complete(&wallet).await, [true; 4]);
 }
 
+/// Until the listing a provider loss owes is made, a request the app holds is still answered for
+/// alone, as the app held it, though the lists aren't complete. However open it reads, nothing is
+/// paid then, by hand or automatically (Paykit spec 7.3).
+#[tokio::test]
+async fn test_provider_loss_request_shown_before_the_new_service_is_listed_is_not_paid() {
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let order = draft("1", w.clock.now_ms());
+    let request = request_from(&mut shop, w.alice_id(), order).await;
+    wallet.receive(None).await.unwrap();
+    declare_loss(&w);
+    w.clock.advance_ms(DOC_CACHE_MS);
+    wallet.receive(None).await.unwrap();
+    assert!(wallet.app().listing_owed().await.unwrap());
+    assert!(!wallet.requests().await.unwrap().complete);
+    assert!(wallet.request(&request).await.is_ok());
+
+    let by_hand = wallet.pay_request(&request, PayOptions::default()).await;
+    let automatic = wallet
+        .pay_request_automatically(&request, PayOptions::default())
+        .await;
+    for refused in [by_hand.outcome, automatic.outcome] {
+        let error = refused.unwrap_err();
+        let Some(Refusal::HeldForUser(HeldForUserReason::DispatchClient(why))) = error.refusal()
+        else {
+            panic!("{error:?}");
+        };
+        assert!(why.contains("reconcile mode"), "{why}");
+    }
+    assert_eq!(executions(&w), 0);
+}
+
 /// Follow the new identity and finish the native recovery reads.
 pub(super) async fn follow_generation(app: &mut Paykit) -> u64 {
     app.app_mut().refresh_identity().await.unwrap();
