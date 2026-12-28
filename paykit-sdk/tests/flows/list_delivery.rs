@@ -154,7 +154,9 @@ async fn test_list_delivery_flush_tries_each_message_once() {
     assert_eq!(accepted(&shop, &to).await, 1);
     // The others stay queued for a later flush. A try that finds them still out of reach isn't
     // counted.
-    for queued in shop.app().queued_messages("paykit").await.unwrap() {
+    let queued = shop.app().queued_messages("paykit").await.unwrap();
+    assert_eq!(queued.len(), contacts.len());
+    for queued in queued {
         assert!(contacts.contains(&queued.to));
         assert!(matches!(
             shop.app().delivery(&queued.msg_id).await.unwrap(),
