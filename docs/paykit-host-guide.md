@@ -7,6 +7,21 @@ for store guarantees, approval and client outcomes. Keep app keys and backups in
 host-protected storage and serialize operations on the handle. A memory store
 cannot preserve unanswered writes or payments across a restart.
 
+**Common tasks**
+
+- [Open a wallet and pay a one-time request](#open-a-wallet-and-pay-a-one-time-request).
+- [Send queued messages and check delivery](#sending-queued-messages).
+  `Queued` and `Kept` mean the wallet saved work. Neither confirms delivery.
+- [Check a payment before retrying it](#payment-and-delivery-progress).
+  Neither a `Pending` result nor a decision to stop waiting means the
+  payment failed.
+- [Cancel a subscription](#cancelling-a-subscription) or
+  [handle a cancellation as the seller](#selling-with-a-request).
+- [Restore a backup](#after-a-restore-or-a-provider-loss) and
+  [review messages held during restore](#messages-held-at-restore).
+- [Handle notices and errors](#notices-and-errors), [refusals](#refusals)
+  and [wallet errors](#wallet-errors).
+
 A search of the store by prefix (`StateStore::scan`, `WalletStore.scan` in the bindings)
 must cost by what it returns, not by what the store holds. Paykit searches by prefix
 several times in most calls, and the store grows with every payment, so a search that goes
@@ -1956,7 +1971,53 @@ The restore asks nothing about the previous device; when the user says that devi
 
 If your app was closed before it noted that a restore was done, call `restore` again with the same backup. Where that restore is in the store and the app there still runs, nothing is restored again: the wallet opens as `load` opens it, with what it did since, and nothing is held anew.
 
-After `Paykit::restore`, call `receive`, or `Paykit::read_first_after_restore`, before using the Dispatch App directly, as for a push registration; Paykit's own outgoing calls make that first read themselves. `App::restore_held_cursor` gives the first read's verdict once a page settles it: `Clean` releases this restore's hold, though the hold of an earlier restore that wasn't clean, or of a missed feed item, can remain, and a later page found `Ahead` ends the verdict; `Ahead` and `Unknown` keep on hold every request open at the restore, and one the payee created before it and sends only now, until the user confirms each, or evidence shows it ended. A request accepted after the restore's first completed read, and created at least 5 minutes after it, isn't held and needs no confirmation (Paykit spec 7.2). Until a read completes with the own `identity.json` confirmed, every open request is held. A request that isn't held can be paid or accepted automatically if the inbox accepted it within 5 minutes of its `created_at`. If not, it may be an old request that its payee dated ahead and sent again: it shows `manual_only`, an automatic payment or acceptance of it is refused with `Refusal::NotAutomatic`, and the user pays or accepts it by hand. The same holds after a missed feed item. Every Allowance the wallet had waits for its user's confirmation; one accepted after the restore doesn't. Call `finish_reconcile` (`finishReconciliation` in the wallet bindings) after each `receive`, until it answers `Done`; the user decides nothing. Check the report for resolved outcomes, obligations in doubt and whether the certificate lacks `paykit_pay`. When payer obligations were skipped, payments still wait for a reconcile by an app holding `paykit_pay`.
+After `Paykit::restore`, call `receive` or `Paykit::read_first_after_restore`
+before using the Dispatch App directly, including for push registration.
+Paykit's own outgoing calls make that first read themselves.
+
+Until a read completes with the wallet's own `identity.json` confirmed, every
+open request is held. Once a page settles the first read,
+`App::restore_held_cursor` reports the result.
+
+- `Clean` releases this restore's hold on requests and Allowances. A previous
+  hold can still apply, for example after a missed feed item. A later page
+  marked `Ahead` overrides a clean result.
+- `Ahead` and `Unknown` keep every open request covered by the hold until
+  the user confirms it or evidence shows it ended. The app also holds
+  every Allowance it had at restore. If a later `Ahead` overrides `Clean`,
+  it holds every Allowance it has at that point. The hold does not cover
+  Allowances the user accepts or confirms after that.
+
+Even after a clean restore, an app that executes an Allowance must
+[check whether it can resume](#resuming-an-allowance-after-a-restore-or-a-provider-loss)
+before paying automatically.
+
+For `Ahead` or `Unknown`, Paykit sets a time bound when the first feed
+read with a page from the current service completes. This can be the read
+that revealed the problem. Paykit checks `identity.json` again to confirm
+the page's generation. If it cannot confirm it, every open request stays
+held and the next read tries again.
+
+The bound is the highest service time verified by then (Paykit spec 7.2).
+A request stays on hold if its acceptance time is unknown. To fall outside
+the hold, the inbox must have accepted it after the bound and its
+`created_at` must be at least five minutes past the bound.
+
+A request past the bound can still be an old one sent again. For such
+requests, the wallet can automatically pay a one-time request or accept
+a recurring one only if the inbox accepted it within five minutes of its
+`created_at` in either direction. Outside that window the request shows
+`manual_only` and an automatic attempt returns `Refusal::NotAutomatic`.
+The user can still pay or accept it manually. The same rule applies after a
+missed feed item.
+
+Call `finish_reconcile` (`finishReconciliation` in the wallet bindings) after
+**every** `receive`, even after an earlier call returned `Done`. A missing
+record key can arrive later. See [Payment and delivery progress](#payment-and-delivery-progress).
+Reconciliation requires no user input. Check the report for resolved outcomes,
+obligations in doubt and whether the certificate lacks `paykit_pay`. If the
+call skipped payer obligations, payments still wait for an app with
+`paykit_pay` to reconcile them.
 
 The restore takes the receive keys this app registered since the backup as its own, and asks the user nothing about them (Dispatch spec 12.4). `AppEvent::RegisteredElsewhere` tells of them once: tell the user that another device used this app, and that they can remove the app in their signer if that wasn't them. The copy left on that device pauses, as the next section says.
 

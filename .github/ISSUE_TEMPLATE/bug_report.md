@@ -27,7 +27,7 @@ assignees: ''
 ## Environment
 
 - Paykit version / commit:
-- Crate(s) affected (`paykit-lib`, `paykit-sdk`):
+- Crate(s) or package affected (`paykit-lib`, `paykit-sdk`, `paykit-ffi`, `paykit-browser`, `paykit-react-native` (`@synonymdev/react-native-paykit`), `paykit-router`):
 - Rust version (`rustc --version`):
 - OS / platform:
 
