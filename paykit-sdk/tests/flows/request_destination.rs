@@ -21,6 +21,7 @@ use crate::common::{
     single_use_payload, store, World,
 };
 use crate::final_check::{change_shop_on_the_dispatch_only, held_dispatch, shop_removed};
+use crate::paid_after_failure::orphan;
 
 pub(crate) const LIGHTNING: &str = "btc-lightning-bolt12";
 pub(crate) const ONCHAIN: &str = "btc-bitcoin-p2wpkh";
@@ -1454,17 +1455,7 @@ async fn test_request_destination_preview_holds_for_a_known_doubt() {
     let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
-    let orphan_after_s = wallet
-        .app_mut()
-        .read_claim(&obligation)
-        .await
-        .unwrap()
-        .unwrap()
-        .view
-        .attempt(&attempt_id.to_bytes())
-        .unwrap()
-        .orphan_after;
-    w.clock.advance_ms((orphan_after_s + 1) * 1000);
+    orphan(&w, &mut wallet, &obligation, attempt_id).await;
     wallet
         .resolve_attempt(
             &obligation,

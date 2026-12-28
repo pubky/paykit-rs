@@ -19,6 +19,7 @@ use crate::common::{
     draft, finish_listing, list_version, pay_hanging, received_request, request_from, store,
     FinishRestore, World,
 };
+use crate::paid_after_failure::orphan;
 
 pub(crate) async fn restored(w: &World, backup: &paykit_sdk::PaykitBackup) -> Paykit {
     let mut app = Paykit::restore(
@@ -6931,17 +6932,7 @@ async fn claim_failure_after_the_backup(
     let open = wallet.backup().await.unwrap();
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     // `unknown` is for an attempt orphaned on its claim.
-    let orphan_after_s = wallet
-        .app_mut()
-        .read_claim(&obligation)
-        .await
-        .unwrap()
-        .unwrap()
-        .view
-        .attempt(&attempt_id.to_bytes())
-        .unwrap()
-        .orphan_after;
-    w.clock.advance_ms((orphan_after_s + 1) * 1000);
+    orphan(w, &mut wallet, &obligation, attempt_id).await;
     wallet
         .resolve_attempt(
             &obligation,

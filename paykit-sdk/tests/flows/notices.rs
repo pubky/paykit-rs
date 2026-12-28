@@ -15,6 +15,7 @@ use pubky_dispatch_core::records::DAY_MS;
 use crate::common::{
     draft, pay_hanging, received_request, request_from, store, FinishRestore, World,
 };
+use crate::paid_after_failure::orphan;
 
 /// Past a request's deadline, a day after it was sent, and the 30 days its claim is kept.
 const PAST_THE_CLAIM_MS: u64 = 32 * DAY_MS;
@@ -120,17 +121,7 @@ async fn test_notices_paid_after_the_user_resolved_unknown_then_failed_raises_on
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     // `unknown` is for an attempt orphaned on its claim.
-    let orphan_after_s = wallet
-        .app_mut()
-        .read_claim(&obligation)
-        .await
-        .unwrap()
-        .unwrap()
-        .view
-        .attempt(&attempt_id.to_bytes())
-        .unwrap()
-        .orphan_after;
-    w.clock.advance_ms((orphan_after_s + 1) * 1000);
+    orphan(&w, &mut wallet, &obligation, attempt_id).await;
     for resolution in [Resolution::Unknown, Resolution::Failed] {
         wallet
             .resolve_attempt(
@@ -193,17 +184,7 @@ async fn test_notices_claim_failure_read_by_an_unwritten_outcome_outlives_the_cl
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     // `unknown` is for an attempt orphaned on its claim.
-    let orphan_after_s = wallet
-        .app_mut()
-        .read_claim(&obligation)
-        .await
-        .unwrap()
-        .unwrap()
-        .view
-        .attempt(&attempt_id.to_bytes())
-        .unwrap()
-        .orphan_after;
-    w.clock.advance_ms((orphan_after_s + 1) * 1000);
+    orphan(&w, &mut wallet, &obligation, attempt_id).await;
     let confirmed = pubky_dispatch_client::app::UserConfirmed::new;
     wallet
         .resolve_attempt(&obligation, attempt_id, Resolution::Unknown, confirmed())

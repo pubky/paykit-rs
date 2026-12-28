@@ -21,6 +21,7 @@ use pubky_dispatch_client::transport::BoxFuture;
 use crate::common::{
     draft, pay_hanging, received_request, request_from, store, FinishRestore, World,
 };
+use crate::paid_after_failure::orphan;
 
 /// Two payments left in flight, in the order a resume visits them.
 async fn two_in_flight(w: &World, wallet: &mut Paykit) -> [AttemptId; 2] {
@@ -492,17 +493,7 @@ async fn restored_resolved_handoff(
     restored.reconcile().await.unwrap();
     restored.finish_restore().await.unwrap();
     let obligation = wallet.payments().await.unwrap()[0].obligation;
-    let orphan_after_s = wallet
-        .app_mut()
-        .read_claim(&obligation)
-        .await
-        .unwrap()
-        .unwrap()
-        .view
-        .attempt(&attempt_id.to_bytes())
-        .unwrap()
-        .orphan_after;
-    w.clock.advance_ms((orphan_after_s + 1) * 1000);
+    orphan(&w, &mut wallet, &obligation, attempt_id).await;
     wallet
         .resolve_attempt(
             &obligation,
@@ -644,17 +635,7 @@ async fn current_failure_uses_paid_history(after_restore: bool) {
     }
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
-    let orphan_after_s = wallet
-        .app_mut()
-        .read_claim(&obligation)
-        .await
-        .unwrap()
-        .unwrap()
-        .view
-        .attempt(&attempt_id.to_bytes())
-        .unwrap()
-        .orphan_after;
-    w.clock.advance_ms((orphan_after_s + 1) * 1000);
+    orphan(&w, &mut wallet, &obligation, attempt_id).await;
     wallet
         .resolve_attempt(
             &obligation,
@@ -723,17 +704,7 @@ async fn test_resume_other_app_current_failure_uses_paid_history_after_restore()
 
     let attempt_id = pay_hanging(&w, &mut other, &request).await;
     let obligation = other.payments().await.unwrap()[0].obligation;
-    let orphan_after_s = other
-        .app_mut()
-        .read_claim(&obligation)
-        .await
-        .unwrap()
-        .unwrap()
-        .view
-        .attempt(&attempt_id.to_bytes())
-        .unwrap()
-        .orphan_after;
-    w.clock.advance_ms((orphan_after_s + 1) * 1000);
+    orphan(&w, &mut other, &obligation, attempt_id).await;
     other
         .resolve_attempt(
             &obligation,
