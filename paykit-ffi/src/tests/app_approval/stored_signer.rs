@@ -324,6 +324,8 @@ async fn test_stored_signer_v020_backup_restores_into_an_empty_store() -> TestRe
     let apps = rig.apps().await?;
     assert!(apps.contains(&(rig.app_id("books")?, AppStandingView::Listed)));
     assert!(apps.contains(&(rig.app_id("films")?, AppStandingView::Removed)));
+    // Its version is the one that wasn't delivered.
+    assert!(apps.contains(&(rig.app_id("music")?, AppStandingView::Listed)));
     let version = device["version"].as_u64().ok_or("no stored version")?;
     rig.signs(version).await
 }
@@ -345,31 +347,41 @@ fn members(value: &Value, path: &str, out: &mut BTreeSet<String>) {
     }
 }
 
-/// The version each signer row of `device` names, and the row's members.
-fn row_members(device: &Value) -> TestResult<BTreeMap<String, (Value, BTreeSet<String>)>> {
+/// The version of the signer's records, which the state row names for all of them, and each
+/// row's members.
+fn row_members(device: &Value) -> TestResult<(u64, BTreeMap<String, BTreeSet<String>>)> {
+    let mut version = None;
     let mut rows = BTreeMap::new();
     for row in list(&device["rows"])? {
         let key = text(&row["key"])?;
         let value: Value = serde_json::from_str(text(&row["value"])?)?;
+        if key == "state" {
+            version = value["v"].as_u64();
+        }
         let mut names = BTreeSet::new();
         members(&value, key, &mut names);
-        rows.insert(key.into(), (value["v"].clone(), names));
+        rows.insert(key.into(), names);
     }
-    Ok(rows)
+    Ok((version.ok_or("the state names no version")?, rows))
 }
 
 /// An optional member that a later signer renames or drops reads from the stored rows as
-/// nothing, and no call fails. So each member stored is still written while the row's version
-/// stays the same. Whether rows of an earlier version, or without a new member, still read is
-/// what opening the stored ones shows.
+/// nothing, and no call fails. So each member stored is still written while the version stays
+/// the same. Whether rows of an earlier version, or without a new member, still read is what
+/// opening the stored ones shows.
 #[tokio::test]
 async fn test_stored_signer_v020_rows_keep_their_members() -> TestResult {
-    let written = row_members(&scene(&Rig::new()?).await?.0)?;
-    for (key, (version, kept)) in row_members(&stored("store.json")?)? {
-        let (now, names) = written.get(&key).ok_or("a stored row is gone")?;
+    let (stored_version, kept) = row_members(&stored("store.json")?)?;
+    let (version, written) = row_members(&scene(&Rig::new()?).await?.0)?;
+    assert!(version >= stored_version);
+    if version > stored_version {
+        return Ok(());
+    }
+    for (key, kept) in kept {
+        let names = written.get(&key).ok_or("a stored row is gone")?;
         let gone: Vec<_> = kept.difference(names).collect();
         assert!(
-            *now != version || gone.is_empty(),
+            gone.is_empty(),
             "the signer's row {key} lost members since v0.2.0 with the same version: it must \
              raise the version or keep reading the old form. No longer written: {gone:?}"
         );
