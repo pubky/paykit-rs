@@ -15,7 +15,6 @@ use paykit_sdk::{
 };
 use pubky_dispatch_client::app::RecordTarget;
 use pubky_dispatch_client::clock::Clock;
-use pubky_dispatch_client::store::StateStore;
 use serde_json::json;
 
 use crate::common::{draft, endpoint, request_from, World};
