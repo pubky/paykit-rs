@@ -175,7 +175,7 @@ before. To see it locally, point the variable at a copy of another branch's fold
 
 ```text
 mkdir -p /tmp/base
-git archive origin/v0.2:paykit-sdk/tests/request_counts/observed | tar -x -f - -C /tmp/base
+git archive origin/master:paykit-sdk/tests/request_counts/observed | tar -x -f - -C /tmp/base
 PAYKIT_REQUEST_COUNTS_BASE=/tmp/base PAYKIT_REQUEST_COUNTS_SUMMARY=/tmp/request-counts.md \
     PAYKIT_REQUEST_COUNTS_ANNOTATIONS=/tmp/annotations.txt \
     cargo test -p paykit-sdk --test request_counts summary

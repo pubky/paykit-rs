@@ -15,6 +15,10 @@ and shared records. The Pubky Homeserver keeps the identity's long-term public
 data. Paykit adds its scopes, message kinds, collections and payment flows on
 top. The design is a review candidate, not yet frozen.
 
+> Paykit v0.2 is available as release candidates for integration testing.
+> `master` may include changes beyond the latest candidate.
+> See the [changelog](CHANGELOG.md) for what each candidate includes.
+
 ## Specification
 
 - **The Paykit spec**, in [`specs/v0.2/`](specs/v0.2/): what Paykit adds on the

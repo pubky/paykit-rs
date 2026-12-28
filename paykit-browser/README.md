@@ -1004,8 +1004,8 @@ database, on every exit, including a failure and Ctrl-C.
 You need what [Run the tests in a browser](#run-the-tests-in-a-browser) lists, and:
 
 - PostgreSQL 14 or later, with `fsync` on (the service refuses to run with it off), and a
-  user that may create databases. For example, a throwaway container; replace
-  `<test password>` with a password for it:
+  user that may create databases. To use a disposable container, replace
+  `<test password>` with a password for that container in the command below.
 
   ```sh
   docker run --rm -d --name paykit-browser-pg -e POSTGRES_PASSWORD=<test password> \
