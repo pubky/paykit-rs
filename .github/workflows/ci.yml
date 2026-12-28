@@ -408,7 +408,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # v1
         with:
           toolchain: stable
-          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+          targets: aarch64-apple-ios-sim
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build the host libraries and generate the bindings
         run: |
@@ -455,10 +455,10 @@ jobs:
           done
       - name: Build the test wallet for iOS
         run: |
-          for target in aarch64-apple-ios aarch64-apple-ios-sim; do
-            cargo build --locked --release -p paykit-ffi --features test-wallet --lib --target "$target"
-          done
-          paykit-ffi/package-apple.sh "$OUT/checkout" target/aarch64-apple-ios/release/libpaykit.a \
+          # The Wallet packages workflow builds the device library, which nothing runs here.
+          cargo build --locked --release -p paykit-ffi --features test-wallet --lib \
+            --target aarch64-apple-ios-sim
+          paykit-ffi/package-apple.sh "$OUT/checkout" - \
             target/aarch64-apple-ios-sim/release/libpaykit.a "$OUT/apple"
       # A checkout from the main actor, on the runtime's 4 MiB threads.
       - name: Run the wallet on an iOS simulator

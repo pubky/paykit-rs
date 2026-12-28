@@ -1,0 +1,34 @@
+name: Browser test setup
+description: >-
+  The Rust toolchain with the wasm32 target, the build cache, and wasm-bindgen-cli at the
+  version in Cargo.lock. Run it after the checkout.
+
+runs:
+  using: composite
+  steps:
+    - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # v1
+      with:
+        toolchain: stable
+        targets: wasm32-unknown-unknown
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+    # The CLI must be the exact wasm-bindgen version in Cargo.lock, so the lock sets both the
+    # version that is installed and the cache key.
+    - name: Read the wasm-bindgen version from Cargo.lock
+      id: wasm-bindgen
+      shell: bash
+      run: |
+        version=$(paykit-browser/rig/wasm-bindgen-version.sh)
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+    - id: wasm-bindgen-cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/wasm-bindgen-cli
+        key: wasm-bindgen-cli-${{ runner.os }}-${{ steps.wasm-bindgen.outputs.version }}
+    - name: Install wasm-bindgen-cli
+      if: steps.wasm-bindgen-cache.outputs.cache-hit != 'true'
+      env:
+        VERSION: ${{ steps.wasm-bindgen.outputs.version }}
+      shell: bash
+      run: cargo install --locked --root ~/wasm-bindgen-cli wasm-bindgen-cli --version "$VERSION"
+    - shell: bash
+      run: echo "$HOME/wasm-bindgen-cli/bin" >> "$GITHUB_PATH"
