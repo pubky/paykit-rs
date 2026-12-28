@@ -3053,9 +3053,9 @@ impl Paykit {
     /// - While the last one is still queued, it goes by itself: the payer's message makes the
     ///   client try it again. The row stays until that delivery settles, since an earlier try
     ///   may have arrived before that app came, with its answer lost.
-    /// - The row names the last one sent again, and is kept with its side (`side/`) while the
-    ///   client keeps a copy the payer can ask for. The next one takes its place, so however
-    ///   often the payer replies, the rows of a request don't grow.
+    /// - The row names the last one sent again. It goes with that one's side (`side/`) once the
+    ///   client keeps no copy the payer can still ask for (Paykit spec 9). One followed by
+    ///   another before that leaves its side, as the payer's proof leaves its period's record.
     /// - The row changes in the commit that queues the cancellation, so a message of the
     ///   payer's sends at most one. It waits until the record is held and reads, as after a
     ///   restore. A record this app's scopes no longer cover sends none.
@@ -3071,14 +3071,17 @@ impl Paykit {
             let at = key::cancellation_again(&record);
             let mut done = Tx::default();
             done.delete(&at);
+            let mut gone = None;
             if let Some(last) = &sent {
                 match self.app.delivery(last).await? {
-                    // The payer can still ask for it again (Paykit spec 9).
-                    Some(Delivery::Accepted { .. }) if !owed => continue,
-                    None | Some(Delivery::Accepted { .. } | Delivery::Failed { .. }) => {}
+                    None | Some(Delivery::Failed { .. }) => {
+                        let side = key::side(last);
+                        done.delete(&side);
+                        gone = Some(side);
+                    }
+                    Some(Delivery::Accepted { .. }) if owed => {}
                     Some(_) => continue,
                 }
-                done.delete(&key::side(last));
             }
             if !owed {
                 self.local_commit(done).await?;
@@ -3100,8 +3103,8 @@ impl Paykit {
                     continue;
                 }
             };
-            if let Some(last) = &sent {
-                tx.delete(&key::side(last));
+            if let Some(side) = &gone {
+                tx.delete(side);
             }
             let sent = Some(signed.msg_id().to_owned());
             tx.put(&at, &CancellationAgain { owed: false, sent })?;

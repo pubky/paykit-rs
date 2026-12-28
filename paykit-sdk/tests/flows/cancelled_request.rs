@@ -32,7 +32,7 @@ use crate::outcome_record::NoSeenMarks;
 use crate::over_a_delete::moved_away;
 use crate::paid_periods::{notes, Side};
 use crate::period_payments::{
-    by_policy, february, january, march, monthly, period_natural, periods, requested,
+    by_policy, february, january, march, monthly, period_natural, requested,
 };
 use crate::periods::{payee_period_at, payee_request_at, period_proof};
 use crate::protected_records::inject_proved_delete;
@@ -982,28 +982,11 @@ async fn test_cancelled_request_sent_again_waits_until_the_last_one_is_settled()
     shop.receive(None).await.unwrap();
     shop.flush().await.unwrap();
     assert_eq!((from_bob(&w), to_go_again(&shop).await), (before + 2, 0));
-    // Each further proof brings one, and what the shop keeps doesn't grow: the row of the last
-    // one and its side, beside the first one's, until the payer can't ask for it any more.
-    for (sent, period) in [(3, march()), (4, periods(4)[3])] {
-        paid_unread(&w, &shop, &request, period).await;
-        for _ in 0..2 {
-            shop.receive(None).await.unwrap();
-            assert_eq!((from_bob(&w), to_go_again(&shop).await), (before + sent, 0));
-        }
-        let rows = (
-            kept(&shop, "side/").await.len(),
-            kept(&shop, "cg/").await.len(),
-        );
-        assert_eq!(rows, (2, 1));
+    paid_unread(&w, &shop, &request, march()).await;
+    for _ in 0..2 {
+        shop.receive(None).await.unwrap();
+        assert_eq!((from_bob(&w), to_go_again(&shop).await), (before + 3, 0));
     }
-    w.clock.advance_ms(31 * 24 * HOUR_MS);
-    shop.flush().await.unwrap();
-    shop.receive(None).await.unwrap();
-    let rows = (
-        kept(&shop, "side/").await.len(),
-        kept(&shop, "cg/").await.len(),
-    );
-    assert_eq!(rows, (1, 0));
 }
 
 /// A subscription alice accepted, whose cancellation bob's `shop` gave up while she had him
@@ -1634,6 +1617,15 @@ async fn test_cancelled_request_crossed_by_a_proof_goes_again_once() {
     }
     let after = wallet.request(&request).await.unwrap();
     assert_eq!(format!("{after:?}"), format!("{shown:?}"));
+
+    // What the shop keeps for the second one goes once alice can't ask for it any more.
+    for (days, rows) in [(29, (2, 1)), (2, (1, 0))] {
+        w.clock.advance_ms(days * 24 * HOUR_MS);
+        shop.flush().await.unwrap();
+        shop.receive(None).await.unwrap();
+        let sides = kept(&shop, "side/").await.len();
+        assert_eq!((sides, kept(&shop, "cg/").await.len()), rows);
+    }
 }
 
 #[tokio::test]
