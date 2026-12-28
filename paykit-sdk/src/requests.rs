@@ -39,6 +39,7 @@ use pubky_dispatch_core::claims::{ClaimStatus, Outcome};
 use pubky_dispatch_core::enc::serde_b64;
 use pubky_dispatch_core::http::{ErrorCode, Retry};
 use pubky_dispatch_core::ops::Condition;
+use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -188,6 +189,26 @@ impl CancellationAgain {
             sent: Some(sent),
         }
     }
+}
+
+/// Whether a cancellation reaches the payer's app that replied ([`Paykit::reach_of`]).
+enum Reach {
+    /// Its delivery isn't settled yet: it still goes, or an earlier try of it arrived.
+    Open,
+    /// The payer's inbox accepted it in the last 30 days, with that app there to read it.
+    Reaches,
+    /// Gone from the client, refused for good, or accepted before that app came.
+    Missed,
+}
+
+/// What [`Paykit::cancellation_anew`] makes of a cancellation owed again.
+enum Anew {
+    /// It goes, signed anew.
+    Signed(Box<(SignedMessage, Tx)>),
+    /// Not known yet: the delivery of the recorded one isn't settled.
+    Later,
+    /// It doesn't go.
+    Never,
 }
 
 /// The user's rejection of a request, or cancellation of a one-time one, not recorded yet
@@ -3054,7 +3075,9 @@ impl Paykit {
     /// - A message given up is never queued again (Paykit spec 9), so this signs a new
     ///   cancellation, with the same reason. The payer can't act on it twice: a request is
     ///   cancelled or it isn't. The record keeps the first.
-    /// - One still queued goes by itself: the payer's message makes the client try it again.
+    /// - One still queued goes by itself: the payer's message makes the client try it again. The
+    ///   row stays until that delivery settles, and is judged then: an earlier try may have
+    ///   arrived before the payer's app came, with its answer lost.
     ///   One the payer's inbox accepted in the last 30 days, with the payer's app approved
     ///   before, is there to be read, and the payer asks for what it lost (Paykit spec 9). So
     ///   the row names the last one sent again, and no further one goes, however often the payer
@@ -3075,12 +3098,16 @@ impl Paykit {
                 .map_err(|_| PaykitError::corrupt())?;
             let at = key::cancellation_again(&record);
             if let Some(last) = row.sent {
-                if self.on_its_way(&last, since).await? {
-                    if owed {
-                        let read = CancellationAgain::sent_again(last);
-                        self.local_put(&at, &read).await?;
+                match self.reach_of(&last, since).await? {
+                    Reach::Open => continue,
+                    Reach::Reaches => {
+                        if owed {
+                            let read = CancellationAgain::sent_again(last);
+                            self.local_put(&at, &read).await?;
+                        }
+                        continue;
                     }
-                    continue;
+                    Reach::Missed => {}
                 }
             }
             if !owed {
@@ -3095,9 +3122,13 @@ impl Paykit {
                 Err(PaykitError::Refused(Refusal::NotFound) | PaykitError::Lib(_)) => continue,
                 Err(error) => return Err(error),
             };
-            let Some((signed, mut tx)) = anew else {
-                self.local_delete(&at).await?;
-                continue;
+            let (signed, mut tx) = match anew {
+                Anew::Signed(signed) => *signed,
+                Anew::Later => continue,
+                Anew::Never => {
+                    self.local_delete(&at).await?;
+                    continue;
+                }
             };
             let sent = signed.msg_id().to_owned();
             tx.put(&at, &CancellationAgain::sent_again(sent))?;
@@ -3110,16 +3141,22 @@ impl Paykit {
         Ok(())
     }
 
-    /// Whether the message `msg_id` still goes, or its recipient's inbox accepted it in the
-    /// last 30 days, and not before `since_ms`, when the recipient's app came: neither gone from
-    /// the client, nor refused for good, nor sealed before that app was there to read it.
-    async fn on_its_way(&self, msg_id: &str, since_ms: Option<u64>) -> Result<bool> {
+    /// Whether the message `msg_id` reaches the recipient's app whose certificate was issued at
+    /// `since_ms`. The signer's clock dates the certificate and the service's the acceptance, so
+    /// one accepted within the clock tolerance after it counts as missed: the app may have come
+    /// later than its certificate says.
+    async fn reach_of(&self, msg_id: &str, since_ms: Option<u64>) -> Result<Reach> {
         Ok(match self.app.delivery(msg_id).await? {
-            None | Some(Delivery::Failed { .. }) => false,
+            None | Some(Delivery::Failed { .. }) => Reach::Missed,
             Some(Delivery::Accepted { accepted_at_ms, .. }) => {
-                since_ms.is_none_or(|since| since <= accepted_at_ms)
+                let seen = |since: u64| since.saturating_add(CLOCK_TOLERANCE_MS) <= accepted_at_ms;
+                if since_ms.is_none_or(seen) {
+                    Reach::Reaches
+                } else {
+                    Reach::Missed
+                }
             }
-            Some(_) => true,
+            Some(_) => Reach::Open,
         })
     }
 
@@ -3169,19 +3206,21 @@ impl Paykit {
         target: &ActivityTarget,
         bound: &ActivityRecord,
         since_ms: Option<u64>,
-    ) -> Result<Option<(SignedMessage, Tx)>> {
+    ) -> Result<Anew> {
         let own = |stored: &&StoredMessage| {
             crate::hold::own_signed(stored, &self.identity(), &self.app_id())
         };
         let Some(cancellation) = bound.cancellation.as_ref().filter(own) else {
-            return Ok(None);
+            return Ok(Anew::Never);
         };
         let Some((request, _)) = request_of(bound) else {
-            return Ok(None);
+            return Ok(Anew::Never);
         };
         let message = cancellation.message();
-        if self.on_its_way(&message.msg_id, since_ms).await? {
-            return Ok(None);
+        match self.reach_of(&message.msg_id, since_ms).await? {
+            Reach::Open => return Ok(Anew::Later),
+            Reach::Reaches => return Ok(Anew::Never),
+            Reach::Missed => {}
         }
         match self.sign_payee_cancellation(
             target,
@@ -3189,8 +3228,8 @@ impl Paykit {
             request.hash(),
             message.body.clone(),
         ) {
-            Ok(signed) => Ok(Some(signed)),
-            Err(PaykitError::Refused(Refusal::Label(_))) => Ok(None),
+            Ok(signed) => Ok(Anew::Signed(Box::new(signed))),
+            Err(PaykitError::Refused(Refusal::Label(_))) => Ok(Anew::Never),
             Err(error) => Err(error),
         }
     }
