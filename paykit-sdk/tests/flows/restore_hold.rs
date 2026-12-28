@@ -18,7 +18,8 @@ use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_client::clock::Clock;
 
 use crate::common::{
-    draft, list_version, pay_hanging, request_from, store, FinishRestore, World, HOUR_MS,
+    draft, list_version, pay_hanging, received_request, request_from, store, FinishRestore, World,
+    HOUR_MS,
 };
 use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
 
@@ -55,10 +56,7 @@ async fn cancel(shop: &mut Paykit, request: &RequestRef) {
 #[tokio::test]
 async fn test_restore_hold_cancellation_resent_after_the_restore_stops_for_good() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, mut shop, request) = received_request(&w, "1").await;
     let backup = wallet.backup().await.unwrap();
     let backup = PaykitBackup::from_bytes(&backup.to_bytes().unwrap()).unwrap();
     // The restored copy has read and asked for re-sends before the later cancellation.
@@ -127,10 +125,7 @@ async fn test_restore_hold_asks_sent_once_when_the_finish_ends_reconcile_mode() 
 #[tokio::test]
 async fn test_restore_hold_kept_when_the_confirmed_payment_is_refused() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let backup = wallet.backup().await.unwrap();
     drop(wallet);
     let mut app = restored(&w, &backup).await;
@@ -165,10 +160,7 @@ async fn test_restore_hold_kept_when_the_confirmed_payment_is_refused() {
 #[tokio::test]
 async fn test_restore_hold_payee_silent_held_until_the_user_confirms() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let backup = wallet.backup().await.unwrap();
     drop(wallet);
     // Bob never answers the re-send request.
@@ -370,10 +362,7 @@ async fn test_restore_hold_stop_kept_before_the_backup_stops_after_it() {
     // The payee's cancellation is kept, its placement refused, when the backup is taken:
     // the restore carries the stop, which refuses the request for good, confirmed or not.
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, mut shop, request) = received_request(&w, "1").await;
     cancel(&mut shop, &request).await;
     refuse_writes(&w, 1);
     let _ = wallet.receive(None).await;
@@ -421,10 +410,7 @@ async fn test_restore_hold_stop_placed_before_the_backup_survives_the_request_se
     // The cancellation is placed before the backup. After the restore the payee sends the
     // request again: the record keeps the stop.
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, mut shop, request) = received_request(&w, "1").await;
     cancel(&mut shop, &request).await;
     wallet.receive(None).await.unwrap();
     let mut app = restored_from(&w, wallet).await;
@@ -448,10 +434,7 @@ async fn test_restore_hold_rejected_request_stays_rejected_after_it_is_sent_agai
     // The user rejected the request before the backup; re-sent after the restore, it stays
     // rejected and is never paid.
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, mut shop, request) = received_request(&w, "1").await;
     wallet.reject_request(&request, None).await.unwrap();
     let mut app = restored_from(&w, wallet).await;
     crate::common::send_request_again(&w, &mut shop, &request).await;
@@ -474,10 +457,7 @@ async fn test_restore_hold_resolved_attempt_never_dispatched_again() {
     // The user resolved the attempt `failed` before the backup: a resume after the restore
     // hands off nothing again, and the claim keeps the resolution.
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     wallet
@@ -514,10 +494,7 @@ async fn test_restore_hold_confirmation_is_asked_again_after_another_restore() {
     // never backed up): each restore holds the open requests again until the payee re-sends
     // or the user confirms (Paykit spec 7.2, "What a restore loses").
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (wallet, _shop, request) = received_request(&w, "1").await;
     let mut app = restored_from(&w, wallet).await;
     w.rail.next(paykit_sdk::rail::Behaviour::Refuse);
     let failed = app
@@ -561,10 +538,7 @@ async fn test_restore_hold_missed_item_holds_an_open_request_until_the_user_conf
     // A payee's cancellation may be among the entries a `missed` item tells of: every open
     // request is held as after a restore (Paykit spec 7.2).
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     assert_eq!(
         wallet.request(&request).await.unwrap().status,
         RequestStatus::Open
@@ -600,10 +574,7 @@ async fn test_restore_hold_missed_item_holds_a_repeat_until_the_user_confirms() 
     // that confirmation releases nothing, and the repeat is withheld, the attempt left open,
     // until the user confirms again.
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     missed(&w);
     wallet.receive(None).await.unwrap();
     let earlier = crate::common::held(&wallet, &request).await;
@@ -658,10 +629,7 @@ async fn test_restore_hold_missed_item_holds_a_repeat_until_the_user_confirms() 
 #[tokio::test]
 async fn test_restore_hold_confirming_a_request_not_held_refused_as_not_found() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     missed(&w);
     wallet.receive(None).await.unwrap();
     let held = crate::common::held(&wallet, &request).await;
@@ -996,10 +964,7 @@ async fn test_restore_hold_missed_item_asks_no_counterparty_of_a_closed_request(
     // The wallet rejected bob's only request: nothing of his is open, so a `missed` item asks
     // him nothing, though he has Paykit activity with the wallet.
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     wallet.reject_request(&request, None).await.unwrap();
     assert_eq!(
         wallet
@@ -1023,10 +988,7 @@ async fn test_restore_hold_missed_item_at_the_payee_asks_the_payer_of_an_open_re
     // The wallet paid bob's request; his shop holds its record, the proof received and no
     // receipt sent. A `missed` item at bob's Dispatch asks alice to send again.
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, mut shop, request) = received_request(&w, "1").await;
     wallet
         .pay_request(&request, PayOptions::default())
         .await
@@ -1099,10 +1061,7 @@ async fn test_restore_hold_missed_item_confirmed_is_held_again_by_a_restore() {
     // holds it again, as such a restore holds every request open at it (Paykit spec 7.2): a
     // confirmation belongs to the hold it ended, and a backup carries none.
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     missed(&w);
     wallet.receive(None).await.unwrap();
     wallet
@@ -1839,10 +1798,7 @@ async fn test_restore_hold_missed_item_holds_a_waiting_attempt_until_the_user_co
     // wallet submits nothing and keeps the attempt waiting until its user, shown that the
     // payee may have cancelled, confirms after the item; then the handoff goes once.
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let PayOutcome::Pending { attempt_id, .. } = wallet
         .pay_request_staged(
             &request,
@@ -1882,10 +1838,7 @@ async fn test_restore_hold_missed_item_holds_a_waiting_attempt_until_the_user_co
 /// its orphan age.
 async fn resumed_past_the_window(hold: bool) {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let floor = paykit_sdk::orphan_floor_s(&w.rail.declaration());
     let PayOutcome::Pending { attempt_id, .. } = wallet
         .pay_request_staged(
@@ -1929,10 +1882,7 @@ async fn test_restore_hold_staged_calls_refuse_a_restored_attempt_that_ended_unf
     // the entry came from the backup, so it is refused as a usage error, never answered
     // resolved (Paykit spec 7.2).
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let PayOutcome::Pending { attempt_id, .. } = wallet
         .pay_request_staged(
             &request,
@@ -1976,10 +1926,7 @@ async fn test_restore_hold_restored_wait_stays_on_history_after_a_refused_resolu
         paykit_sdk::Resolution::Done,
     ] {
         let w = World::new();
-        let mut wallet = w.wallet("wallet").await;
-        let mut shop = w.shop().await;
-        let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-        wallet.receive(None).await.unwrap();
+        let (mut wallet, _shop, request) = received_request(&w, "1").await;
         let PayOutcome::Pending { attempt_id, .. } = wallet
             .pay_request_staged(
                 &request,
@@ -2072,10 +2019,7 @@ async fn test_restore_hold_user_resolves_a_restored_wait() {
         paykit_sdk::Resolution::Done,
     ] {
         let w = World::new();
-        let mut wallet = w.wallet("wallet").await;
-        let mut shop = w.shop().await;
-        let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-        wallet.receive(None).await.unwrap();
+        let (mut wallet, _shop, request) = received_request(&w, "1").await;
         let PayOutcome::Pending { attempt_id, .. } = wallet
             .pay_request_staged(
                 &request,
@@ -2145,10 +2089,7 @@ async fn test_restore_hold_in_place_over_a_restored_copy_of_a_wait_another_app_r
     // facts, and the restore goes through (Paykit spec 7.2).
     for waiting_first in [true, false] {
         let w = World::new();
-        let mut wallet = w.wallet("wallet").await;
-        let mut shop = w.shop().await;
-        let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-        wallet.receive(None).await.unwrap();
+        let (mut wallet, _shop, request) = received_request(&w, "1").await;
         let PayOutcome::Pending { attempt_id, .. } = wallet
             .pay_request_staged(
                 &request,

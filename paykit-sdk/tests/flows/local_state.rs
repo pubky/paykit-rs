@@ -23,7 +23,8 @@ use serde_json::{json, Value};
 
 use crate::common::refuse_writes;
 use crate::common::{
-    btc, draft, endpoint, list_version, pay_hanging, request_from, FinishRestore, World,
+    btc, draft, endpoint, list_version, pay_hanging, received_request, request_from, FinishRestore,
+    World,
 };
 use crate::receipts::deliver_proved_receipt;
 use crate::restore::{kept, kept_message};
@@ -560,10 +561,7 @@ async fn test_local_state_entry_holding_the_users_resolution_before_it_finished_
     // the method said: a corrupt store at load, and nothing is decided from it. The same
     // entry finished reads.
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let key = journal(&attempt_id);
     let mut entry = held_json(&wallet, &key).await;
@@ -591,10 +589,7 @@ async fn test_local_state_users_resolution_beside_a_proof_the_recheck_found_read
     // and the payment is reported paid once its outcome is written. The same entry without
     // the proof is a corrupt store.
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     wallet
@@ -680,10 +675,7 @@ async fn test_local_state_refuses_journal_and_facts_disagreement() {
     // and time (from two healthy stores) and compatible missing metadata are accepted (Paykit
     // spec 7.2).
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let PayOutcome::Paid { attempt_id, .. } = wallet
         .pay_request(&request, PayOptions::default())
         .await
@@ -747,10 +739,7 @@ async fn test_local_state_entry_paid_off_the_claim_and_resolved_otherwise_is_cor
     // answer "already paid" and withhold a repeat on a word the user never gave. Each is a
     // corrupt store at load; resolved done, or with no resolution beside it, it reads.
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let key = journal(&attempt_id);
     let mut entry = held_json(&wallet, &key).await;
@@ -1524,10 +1513,7 @@ async fn test_local_state_journal_expiry_without_an_allowance_is_corrupt() {
     // An Allowance's expiry is journaled only with the Allowance it reserved under; an entry
     // carrying one without it is a corrupt store, never read as a payment.
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     w.rail.next(Behaviour::Hang);
     wallet
         .pay_request(&request, PayOptions::default())
@@ -2414,10 +2400,7 @@ async fn test_local_state_ended_unfunded_beside_a_handoff_is_corrupt() {
     // corrupt store, and neither staged call answers from it. The entry as written reads, and
     // a staged call refuses it as not waiting (Paykit spec 7.2, "Waiting before the handoff").
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     wallet
@@ -2460,10 +2443,7 @@ async fn test_local_state_ended_unfunded_on_a_waiting_entry_is_corrupt() {
     // store, which is neither funded nor answered resolved. The entry as written reads, and
     // is funded once (Paykit spec 7.2, "Waiting before the handoff").
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let PayOutcome::Pending { attempt_id, .. } = wallet
         .pay_request_staged(
             &request,

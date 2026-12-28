@@ -17,7 +17,8 @@ use pubky_dispatch_client::store::{Fault, FaultStore, StateStore};
 use serde_json::json;
 
 use crate::common::{
-    btc, draft, endpoint, list_version, pay_hanging, request_from, single_use_payload, store, World,
+    btc, draft, endpoint, list_version, pay_hanging, received_request, request_from,
+    single_use_payload, store, World,
 };
 use crate::final_check::{change_shop_on_the_dispatch_only, held_dispatch, shop_removed};
 
@@ -309,10 +310,7 @@ async fn test_request_destination_preview_equals_what_the_payment_pays() {
 async fn test_request_destination_preview_of_own_endpoints_paid() {
     // A request carrying its own endpoint shows its sender's app and that payload.
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, shop, request) = received_request(&w, "1").await;
     let shown = only_shown(&mut wallet, &request, PayOptions::default()).await;
     assert_eq!(shown.app_id, shop.app_id());
     assert_eq!(shown.endpoint_id.as_str(), "btc-lightning-bolt11");
@@ -1100,10 +1098,7 @@ async fn test_request_destination_preview_after_a_failure_later_paid_asks_no_met
     // answers from what is kept: it asks the method nothing and writes nothing; the payment
     // learns it was paid (Paykit spec 7.2, 8.1).
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("3", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "3").await;
     w.rail.next(Behaviour::Hang);
     let first = wallet
         .pay_request(&request, PayOptions::default())
@@ -1364,10 +1359,7 @@ async fn test_request_destination_preview_drops_a_transfer_the_method_took_back(
     // The method first gives 3 for the 1 btc asked, then 1: the preview shows the 1 with no
     // transfer to confirm, and the payment naming it moves the 1 (Paykit spec 7.2 step 1, 8.1).
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     w.rail
         .next_transfer_amounts(vec![Some(btc("3")), Some(btc("1"))]);
     let shown = only_shown(&mut wallet, &request, PayOptions::default()).await;
@@ -1391,10 +1383,7 @@ async fn test_request_destination_unknown_transfer_never_shown() {
     // changed, also where the user confirms that transfer (Paykit spec 7.2 step 1, 8.1).
     let w = World::new();
     w.rail.set_transfer_amount(None);
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, shop, request) = received_request(&w, "1").await;
     let applied = w.alice.dispatch().applied().len();
     let refused = wallet
         .request_destination_preview(&request, PayOptions::default())
@@ -1422,10 +1411,7 @@ async fn test_request_destination_preview_of_a_removed_app_refused() {
     // Bob removes the shop, whose request carries its own endpoint: the preview refuses the
     // endpoint as the payment does, before any write (Paykit spec 4, 7.2, 8.1).
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, shop, request) = received_request(&w, "1").await;
     let shop_id = shop.app_id();
     let now = w.clock.now_ms();
     w.bob
@@ -1465,10 +1451,7 @@ async fn test_request_destination_preview_holds_for_a_known_doubt() {
     // for the doubt the payment holds for, and both pass once the user confirms it (Paykit
     // spec 7.1, 8.1).
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     let orphan_after_s = wallet
@@ -1518,10 +1501,7 @@ async fn test_request_destination_preview_refuses_a_short_orphan_window() {
     // An orphan window below the method's floor: the preview refuses it as the payment does,
     // before showing anything (Dispatch spec 10.2).
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let floor = paykit_sdk::orphan_floor_s(&paykit_sdk::Rail::declaration(&*w.rail));
     let short = PayOptions::default().with_orphan_after_s(floor - 1);
     let applied = w.alice.dispatch().applied().len();
@@ -1738,10 +1718,7 @@ async fn test_request_destination_own_endpoint_named_under_another_app_held() {
     // with the transfer confirmed (Paykit spec 8.4).
     let w = World::new();
     w.rail.set_transfer_amount(Some(btc("3")));
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let shown = only_shown(&mut wallet, &request, PayOptions::default()).await;
     let quote = quote_of(&confirmation_of(&shown));
     let named = PayOptions::default()
@@ -1837,10 +1814,7 @@ async fn test_request_destination_amount_changed_before_the_handoff_not_paid() {
     // when it is read again before the handoff: the attempt fails and nothing is paid
     // (Paykit spec 7.2 step 1).
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("3", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "3").await;
     w.rail.set_transfer_amount(Some(btc("1")));
     let shown = only_shown(&mut wallet, &request, PayOptions::default()).await;
     w.rail.set_transfer_amount(Some(btc("3")));

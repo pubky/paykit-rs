@@ -18,7 +18,9 @@ use pubky_dispatch_client::error::TransportError;
 use pubky_dispatch_client::testing::{Fault, TestHomeserver};
 use pubky_dispatch_client::transport::BoxFuture;
 
-use crate::common::{draft, pay_hanging, request_from, store, FinishRestore, World};
+use crate::common::{
+    draft, pay_hanging, received_request, request_from, store, FinishRestore, World,
+};
 
 /// Two payments left in flight, in the order a resume visits them.
 async fn two_in_flight(w: &World, wallet: &mut Paykit) -> [AttemptId; 2] {
@@ -145,10 +147,7 @@ async fn restored_attempt_with_history(
         .with_history(true)
         .with_history_survives_restore(history_survives_restore),
     );
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     if resolved_failed {
         let obligation = wallet.payments().await.unwrap()[0].obligation;
@@ -415,10 +414,7 @@ async fn restored_open_handoff_with_backup(
         .with_history(true)
         .with_history_survives_restore(false),
     );
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let backup_before_attempt = if attempt_in_backup {
         None
     } else {
@@ -628,10 +624,7 @@ async fn current_failure_uses_paid_history(after_restore: bool) {
         .with_history(true)
         .with_history_survives_restore(false),
     );
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     if after_restore {
         let backup = wallet.backup().await.unwrap();
         drop(wallet);
@@ -993,10 +986,7 @@ async fn test_resume_reconcile_known_paid_restored_open_entry_is_not_doubtful() 
         .with_history(true)
         .with_history_survives_restore(true),
     );
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let unanswered = |batches: usize| {
         for _ in 0..batches {
@@ -1293,10 +1283,7 @@ async fn test_resume_reconcile_failed_history_after_a_past_restore_resolves_unkn
 #[tokio::test]
 async fn test_resume_reconcile_running_then_silent_history_keeps_unknown() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     let (_, orphan_after_s) = claim_attempt(&mut wallet, &obligation, attempt_id).await;
@@ -1330,10 +1317,7 @@ async fn test_resume_reconcile_running_then_silent_history_keeps_unknown() {
 #[tokio::test]
 async fn test_resume_reconcile_running_then_silent_history_keeps_unjournaled_open() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let backup = wallet.backup().await.unwrap();
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
@@ -1391,10 +1375,7 @@ async fn test_resume_reconcile_running_then_silent_history_keeps_unjournaled_ope
 #[tokio::test]
 async fn test_resume_handoff_still_running_asks_no_history_and_writes_nothing() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     w.rail
@@ -1435,10 +1416,7 @@ async fn test_resume_handoff_still_running_asks_no_history_and_writes_nothing() 
 #[tokio::test]
 async fn test_resume_retired_doubt_keeps_what_its_reconcile_learned() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let backup = wallet.backup().await.unwrap();
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
@@ -1486,10 +1464,7 @@ async fn test_resume_retired_doubt_keeps_what_its_reconcile_learned() {
 #[tokio::test]
 async fn test_resume_unanswered_lookup_kept_for_the_resume_writes_no_failed() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     w.rail.forget_history(&attempt_id);
@@ -1518,10 +1493,7 @@ async fn test_resume_unanswered_lookup_kept_for_the_resume_writes_no_failed() {
 #[tokio::test]
 async fn test_resume_attempt_ended_unfunded_is_not_asked_about() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let PayOutcome::Pending { attempt_id, .. } = wallet
         .pay_request_staged(&request, PayOptions::default(), |_staged| async {
             paykit_sdk::CommitOutcome::Pending
@@ -1564,10 +1536,7 @@ async fn resolved_attempt(
     paykit_sdk::rail::RailOutcome,
 ) {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     if resolution == Resolution::Unknown {
@@ -1659,10 +1628,7 @@ async fn test_resume_reconcile_kept_failed_answer_does_not_hide_later_paid_histo
 #[tokio::test]
 async fn test_resume_own_failed_outcome_then_paid_history_refuses_a_replacement() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     w.rail
         .keep_handoff_answer(&attempt_id, paykit_sdk::rail::RailOutcome::Failed);
@@ -1813,10 +1779,7 @@ async fn test_resume_kept_paid_answer_without_history_refuses_a_replacement_of_u
 /// A request payment left open by a hanging method, then resolved `failed` by its user.
 async fn failed_by_the_user() -> (World, Paykit, RequestRef, AttemptId) {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     wallet
@@ -1918,10 +1881,7 @@ async fn restored_handoff_with(
         .with_history(true)
         .with_history_survives_restore(survives),
     );
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let backup = wallet.backup().await.unwrap();
     let obligation = wallet.payments().await.unwrap()[0].obligation;
@@ -2161,10 +2121,7 @@ async fn test_resume_restored_open_with_kept_failed_and_pending_history_stays_op
 #[tokio::test]
 async fn test_resume_own_failed_answer_with_pending_history_stays_open() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     w.rail
         .keep_handoff_answer(&attempt_id, paykit_sdk::rail::RailOutcome::Failed);
@@ -2187,10 +2144,7 @@ async fn test_resume_own_failed_answer_with_pending_history_stays_open() {
 #[tokio::test]
 async fn test_resume_own_failed_answer_after_running_history_passes_stays_open() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     w.rail
         .keep_handoff_answer(&attempt_id, paykit_sdk::rail::RailOutcome::Failed);
@@ -2219,10 +2173,7 @@ async fn test_resume_own_failed_answer_after_running_history_passes_stays_open()
 #[tokio::test]
 async fn test_resume_own_pending_then_own_failed_answer_fails_the_attempt() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     w.rail.forget_history(&attempt_id);
     w.rail
@@ -2246,10 +2197,7 @@ async fn test_resume_own_pending_then_own_failed_answer_fails_the_attempt() {
 /// request was paid again.
 async fn refused_first_handoff(late: bool) -> serde_json::Value {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
     w.rail.during_next_lookup({
         let asked = Arc::clone(&asked);
@@ -2321,10 +2269,7 @@ async fn test_resume_late_refusal_recorded_as_an_immediate_one() {
 #[tokio::test]
 async fn test_resume_late_refusal_of_a_payment_seen_running_leaves_it_open() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     w.rail.next(Behaviour::Hang);
     let attempt_id = wallet
         .pay_request(&request, PayOptions::default())
@@ -2357,10 +2302,7 @@ async fn test_resume_late_refusal_of_a_payment_seen_running_leaves_it_open() {
 async fn test_resume_running_then_silent_history_makes_no_repeat() {
     let w = World::new();
     w.rail.set_idempotent(true);
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let outcomes = wallet.resume_payments().await.unwrap();
     assert!(
@@ -2410,10 +2352,7 @@ async fn uncertain_and_resolved_from_the_phone(
             .with_history_retention_ms(crate::common::HOUR_MS),
         Silent::NoLongerListed => declared.with_history(true),
     });
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     w.rail.next(match silent {
         Silent::NoLongerListed => Behaviour::Hang,
         _ => Behaviour::LoseAnswer,
@@ -2527,10 +2466,7 @@ async fn test_resume_restored_kept_pending_answer_reads_paid_history() {
         .with_history(true)
         .with_history_survives_restore(true),
     );
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let backup = wallet.backup().await.unwrap();
     drop(wallet);
@@ -2597,10 +2533,7 @@ async fn test_resume_paid_found_over_unknown_with_refused_write_is_unwritten() {
 /// lookups fail first.
 async fn own_failed_with_failing_lookups(history: Option<bool>, failing: u64) {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     if let Some(paid) = history {
         w.rail.settle(&attempt_id, paid);
@@ -3210,10 +3143,7 @@ async fn test_resume_reports_a_method_refusal_whose_write_was_lost_as_failed() {
     // started, not as resolved without a word; nor does it ask the method's history about
     // it, since nothing was submitted.
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     w.rail.next(Behaviour::Refuse);
     // The attempt's write goes through; the outcome's is never answered.
     w.alice.dispatch().fail_next(Fault::Unanswered {
@@ -3902,10 +3832,7 @@ async fn test_resume_keeps_the_message_a_proof_was_sent_under() {
     // entry, from while the payment was in flight, put back is then read finished, and
     // nothing about the payment is done again.
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let entry_key = format!("j/{}", attempt_id.to_text());
     let older = wallet
@@ -4245,10 +4172,7 @@ async fn test_resume_never_repeats_a_retry_once_the_record_shows_the_obligation_
 #[tokio::test]
 async fn test_outcome_reported_by_resume_is_not_reported_again_by_reconcile() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     w.rail.next(Behaviour::Hang);
     let pending = wallet
         .pay_request(&request, PayOptions::default())
@@ -4340,10 +4264,7 @@ async fn test_outcome_survives_restart_before_host_acknowledges() {
 #[tokio::test]
 async fn test_stale_failed_ack_does_not_suppress_later_paid_outcome() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("3", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "3").await;
     w.rail.next(Behaviour::Fail);
     let failed = wallet
         .pay_request(&request, PayOptions::default())
@@ -4509,10 +4430,7 @@ async fn test_resume_float_proof_round_trip_returns_paid() {
     // JSON (`serde_json/float_roundtrip`) so `learn_paid` -> `learn_sent` never trips a
     // corrupt store error on `AttemptFacts` comparison (Paykit spec 7.2).
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let proof = serde_json::json!({ "x": 100.0_f64 * 1.1 })
         .as_object()
         .unwrap()
@@ -4552,10 +4470,7 @@ async fn test_resume_float_proof_multi_round_trip_returns_paid() {
             .clone(),
     ] {
         let w = World::new();
-        let mut wallet = w.wallet("wallet").await;
-        let mut shop = w.shop().await;
-        let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-        wallet.receive(None).await.unwrap();
+        let (mut wallet, _shop, request) = received_request(&w, "1").await;
         w.rail.set_next_proof(proof);
         let outcome = wallet
             .pay_request(&request, PayOptions::default())
@@ -4717,10 +4632,7 @@ async fn test_resume_returns_refused_recheck_lookup_while_asking() {
     // A non-wait lookup failure (`RailError::Refused`) on a failed attempt whose recheck is
     // still asking is returned by `resume_payments` (Paykit spec 7.2).
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     w.rail.next(Behaviour::Fail);
     let PayOutcome::Failed { attempt_id, .. } = wallet
         .pay_request(&request, PayOptions::default())
@@ -4756,10 +4668,7 @@ async fn test_resume_stops_returning_refused_recheck_lookup_once_ask_again_clear
             .with_history(true)
             .with_history_retention_ms(60_000),
     );
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     w.rail.next(Behaviour::Fail);
     let PayOutcome::Failed { attempt_id, .. } = wallet
         .pay_request(&request, PayOptions::default())
@@ -4794,10 +4703,7 @@ async fn test_resume_finished_handoff_without_proof_found_paid_reported_once() {
     // and asks the method's history on resume; once the payment completes, it reports it paid
     // once and delivers its proof to the payee (Paykit spec 7.2).
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, mut shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     // The user resolves the in-flight attempt as failed on the claim without a method answer.
@@ -4844,10 +4750,7 @@ async fn test_resume_finished_handoff_keeps_asking_after_method_failed_and_stops
     // answer, then the method reports it failed; per Paykit spec 7.2 asking continues after a
     // failed answer while the history window is open, so a later completion still sends proof.
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, mut shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     let backup = wallet.backup().await.unwrap();
@@ -5149,10 +5052,7 @@ async fn test_resume_finished_done_handoff_failed_then_paid_does_not_mark_failed
     // `Failed` at one resume and `Paid` at a later one inside its retention, the late proof
     // still checks the claim and must not set `failed_on_claim` (Paykit spec 7.2).
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, mut shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     let backup = wallet.backup().await.unwrap();
@@ -5236,10 +5136,7 @@ async fn test_resume_restored_finished_handoff_not_asked_when_history_does_not_s
         .with_history(true)
         .with_history_survives_restore(false),
     );
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     let backup = wallet.backup().await.unwrap();
@@ -5283,10 +5180,7 @@ async fn test_resume_restored_finished_handoff_not_asked_when_history_does_not_s
 #[tokio::test]
 async fn test_resume_finished_handoff_lookup_that_waits_retried_next_resume() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     wallet
@@ -5861,10 +5755,7 @@ async fn test_resume_rebuilt_entry_silent_history_not_written_over_unknown() {
         .with_history_retention_ms(RETENTION_MS)
         .with_history_survives_restore(true),
     );
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let backup = wallet.backup().await.unwrap();
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;

@@ -17,7 +17,7 @@ use super::{
     declare_loss, declare_second_loss, doubt_of, executions, follow_loss, held_after_loss as held,
     kept_loss,
 };
-use crate::common::{draft, request_from, store, World};
+use crate::common::{draft, received_request, request_from, store, World};
 
 /// The identity's `block_floor` record.
 fn floor_record(w: &World) -> RecordTarget {
@@ -238,10 +238,7 @@ async fn test_floor_rewrite_statement_lifts_no_automatic_payment() {
     // loss wasn't paid ends its doubt for a payment by hand. It is still dated before the
     // rewritten floor, so it is never paid automatically.
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     w.clock.advance_ms(60_000);
     declare_loss(&w);
     follow_loss(&mut wallet).await;
@@ -1594,10 +1591,7 @@ async fn test_floor_rewrite_recorded_loss_alone_holds_automatic_payments() {
     // unverified: an automatic payment of a request is held, and a payment by hand shows the
     // doubt.
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     wallet
         .app_mut()
         .protocol_commit(

@@ -1487,6 +1487,17 @@ pub async fn request_from(shop: &mut Paykit, alice: [u8; 32], draft: RequestDraf
     sent.request.expect("the request is accepted at once")
 }
 
+/// Join alice's `wallet` and bob's `shop`, and have the wallet receive a request from the shop
+/// for `value` btc.
+pub async fn received_request(w: &World, value: &str) -> (Paykit, Paykit, RequestRef) {
+    let mut wallet = Box::pin(w.wallet("wallet")).await;
+    let mut shop = Box::pin(w.shop()).await;
+    let request = draft(value, w.clock.now_ms());
+    let request = Box::pin(request_from(&mut shop, w.alice_id(), request)).await;
+    wallet.receive(None).await.unwrap();
+    (wallet, shop, request)
+}
+
 /// Pay `request` with the default options while the method call hangs, and return the attempt
 /// left in flight.
 pub async fn pay_hanging(w: &World, app: &mut Paykit, request: &RequestRef) -> AttemptId {

@@ -26,7 +26,8 @@ use pubky_dispatch_core::records::{Inbox, CLOCK_TOLERANCE_MS};
 use pubky_dispatch_core::sealed::SealedValue;
 
 use crate::common::{
-    draft, inject_raw_value, receive_two_payer_requests, request_from, store, FinishRestore, World,
+    draft, inject_raw_value, receive_two_payer_requests, received_request, request_from, store,
+    FinishRestore, World,
 };
 
 /// All ten Paykit collection names (Paykit spec 6, Paykit wire 5.1) that must never appear
@@ -369,10 +370,7 @@ async fn test_protected_records_refuse_local_and_authorized_delete_without_alarm
     // 1. `payer_activity`
     {
         let w = World::new();
-        let mut wallet = w.wallet("wallet").await;
-        let mut shop = w.shop().await;
-        let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-        wallet.receive(None).await.unwrap();
+        let (mut wallet, _shop, request) = received_request(&w, "1").await;
         let natural = natural_key::request_record(&w.bob_id(), &request.request_hash);
         let target = RecordTarget::new(
             DispatchCollection::new(

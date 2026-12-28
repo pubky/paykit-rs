@@ -23,8 +23,8 @@ use pubky_dispatch_client::store::{StateStore, WriteBatch};
 use pubky_dispatch_core::claims::ClaimStatus;
 
 use crate::common::{
-    btc, draft, endpoint, list_version, pay_hanging, request_from, store, FinishRestore, World,
-    HOUR_MS,
+    btc, draft, endpoint, list_version, pay_hanging, received_request, request_from, store,
+    FinishRestore, World, HOUR_MS,
 };
 
 /// The row the client writes for `value`, at the version of its store.
@@ -1436,10 +1436,7 @@ async fn test_divergent_stop_written_by_hand_over_a_divergent_view_leaves_it_pau
 #[tokio::test]
 async fn test_divergent_held_request_shows_held_and_divergent() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let backup = wallet.backup().await.unwrap();
     let restored_store = store();
     let mut restored = Paykit::restore(
