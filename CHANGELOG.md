@@ -14,9 +14,10 @@ Thirteenth published build of Paykit v0.2, for integration work. It is not the l
 ### Push notifications
 
 - After a wallet is restored on another device, the older device can no longer
-  replace or remove the push registration of the restored one. On the older
-  device `rotatePushKey` and `unregisterPush` answer `paused` once the other copy
-  has taken over. The host guide says how to sign out then ("Signing out").
+  replace or remove the push registration of the restored one, once both run
+  this build. On the older device `rotatePushKey` and `unregisterPush` answer
+  `paused` when the other copy has taken over. The host guide says how to sign
+  out then ("Signing out").
 
 ### Dispatch
 
@@ -28,10 +29,10 @@ Thirteenth published build of Paykit v0.2, for integration work. It is not the l
   state before the next change, and queued events count as handed over only once
   the report that carries them is complete.
 - The stores keep their versions. One saved value changed its form: a wallet
-  that was cut off while changing its push key or relay on rc12 or earlier can't
-  use push after the update, and after a later change of its Dispatch it can't
-  receive either. It has to be set up again. A finished registration reads as
-  before.
+  that was cut off while it asked its Dispatch to replace its push key, on rc12
+  or earlier, can't use push after the update, and after a later change of its
+  Dispatch it can't receive either. It has to be set up again. A finished
+  registration reads as before, and so does one cut off later, at the push relay.
 
 ## [0.2.0-rc12] - 2026-12-27
 
