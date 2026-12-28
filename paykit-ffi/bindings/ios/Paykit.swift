@@ -2490,7 +2490,7 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
      * with `client_not_now`; either way it registers nothing.
      *
      * The push calls are also refused with `client_not_now` when the registration at the
-     * service kept changing through each of its three starts, such as when another device
+     * service kept changing through each of its four starts, such as when another device
      * of the same App ID registers or a rotation runs at the same time. The same push call
      * made again may pass.
      *
@@ -3167,7 +3167,8 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
      * setting the app keeps (Dispatch spec 9 step 3). Without a setting this changes nothing.
      * The next receive reports `PushRemoved` when a registration was removed, and
      * `reregister_push` then answers `None`. When a first read is owed, the call makes it
-     * first, as `register_push` does.
+     * first, as `register_push` does. Refused as `paused` when another copy of the app took
+     * over: the registration is that copy's, and stays (Dispatch spec 3.6, 9).
      */
     func unregisterPush() async throws 
     
@@ -5304,7 +5305,7 @@ open func recurringRequests()async throws  -> RecurringRequestList  {
      * with `client_not_now`; either way it registers nothing.
      *
      * The push calls are also refused with `client_not_now` when the registration at the
-     * service kept changing through each of its three starts, such as when another device
+     * service kept changing through each of its four starts, such as when another device
      * of the same App ID registers or a rotation runs at the same time. The same push call
      * made again may pass.
      *
@@ -6679,7 +6680,8 @@ open func unblock(peer: Data)async throws   {
      * setting the app keeps (Dispatch spec 9 step 3). Without a setting this changes nothing.
      * The next receive reports `PushRemoved` when a registration was removed, and
      * `reregister_push` then answers `None`. When a first read is owed, the call makes it
-     * first, as `register_push` does.
+     * first, as `register_push` does. Refused as `paused` when another copy of the app took
+     * over: the registration is that copy's, and stays (Dispatch spec 3.6, 9).
      */
 open func unregisterPush()async throws   {
     return
@@ -43162,7 +43164,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_paykit_checksum_method_nativewallet_recurring_requests() != 31272) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_register_push() != 60535) {
+    if (uniffi_paykit_checksum_method_nativewallet_register_push() != 43185) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_reject_allowance() != 31707) {
@@ -43306,7 +43308,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_paykit_checksum_method_nativewallet_unblock() != 54766) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_unregister_push() != 42604) {
+    if (uniffi_paykit_checksum_method_nativewallet_unregister_push() != 26265) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_update_history() != 54954) {

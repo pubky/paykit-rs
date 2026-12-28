@@ -7,6 +7,32 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+## [0.2.0-rc13] - 2026-12-28
+
+Thirteenth published build of Paykit v0.2, for integration work. It is not the launch build.
+
+### Push notifications
+
+- After a wallet is restored on another device, the older device can no longer
+  replace or remove the push registration of the restored one. On the older
+  device `rotatePushKey` and `unregisterPush` answer `paused` once the other copy
+  has taken over. The host guide says how to sign out then ("Signing out").
+
+### Dispatch
+
+- Dispatch is pinned to `6c61810e0f1379d5c3ad99a39a169e1ed83886a9`, and
+  `pubky-swap` to `97841c93cdc63075ddb3f94a79ff2dd9fbb6c702`. A service that runs
+  the revision of rc11 or rc12 needs no update. Most of the changes are
+  clean-up inside the Dispatch client, signer and service.
+- A step of the Dispatch client that failed or was cut off reloads the saved
+  state before the next change, and queued events count as handed over only once
+  the report that carries them is complete.
+- The stores keep their versions. One saved value changed its form: a wallet
+  that was cut off while changing its push key or relay on rc12 or earlier can't
+  use push after the update, and after a later change of its Dispatch it can't
+  receive either. It has to be set up again. A finished registration reads as
+  before.
+
 ## [0.2.0-rc12] - 2026-12-27
 
 Twelfth published build of Paykit v0.2, for integration work. It is not the launch build.
