@@ -39,7 +39,6 @@ use pubky_dispatch_core::claims::{ClaimStatus, Outcome};
 use pubky_dispatch_core::enc::serde_b64;
 use pubky_dispatch_core::http::{ErrorCode, Retry};
 use pubky_dispatch_core::ops::Condition;
-use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -153,59 +152,34 @@ pub(crate) struct OwnCancellation {
     pub(crate) reason: Option<String>,
 }
 
-/// A request this app cancelled whose cancellation the payer may have lost (`cg/<record key>`;
+/// A request this app cancelled whose cancellation the payer may not have (`cg/<record key>`;
 /// [`Paykit::send_cancellations_again`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CancellationAgain {
-    /// The payer accepted or paid since: the cancellation goes again if the last one is gone,
-    /// or came before the payer's app did.
+    /// The payer accepted or paid since: the cancellation goes again once the last one is
+    /// settled.
     pub(crate) owed: bool,
-    /// When the certificate of the app the payer did so with was issued, the newest of them.
-    /// Held only while `owed`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) app_since_ms: Option<u64>,
     /// The last one sent again, by its message ID; `None` while only the recorded one went.
     #[serde(deserialize_with = "Option::deserialize")]
     pub(crate) sent: Option<String>,
 }
 
 impl CancellationAgain {
-    /// The row once the payer accepted or paid again with `reply`, `held` before it.
-    pub(crate) fn owed_beside(held: Option<Self>, reply: &StoredMessage) -> Self {
-        let (since, sent) = held.map_or((None, None), |held| (held.app_since_ms, held.sent));
+    /// The row once the payer accepted or paid again, `held` before it.
+    pub(crate) fn owed_beside(held: Option<Self>) -> Self {
         Self {
             owed: true,
-            app_since_ms: since.max(Some(reply.cert().issued_at())),
-            sent,
+            sent: held.and_then(|held| held.sent),
         }
     }
-
-    /// The row once nothing is owed, while the cancellation `sent` may still be read.
-    fn sent_again(sent: String) -> Self {
-        Self {
-            owed: false,
-            app_since_ms: None,
-            sent: Some(sent),
-        }
-    }
-}
-
-/// Whether a cancellation reaches the payer's app that replied ([`Paykit::reach_of`]).
-enum Reach {
-    /// Its delivery isn't settled yet: it still goes, or an earlier try of it arrived.
-    Open,
-    /// The payer's inbox accepted it in the last 30 days, with that app there to read it.
-    Reaches,
-    /// Gone from the client, refused for good, or accepted before that app came.
-    Missed,
 }
 
 /// What [`Paykit::cancellation_anew`] makes of a cancellation owed again.
 enum Anew {
     /// It goes, signed anew.
     Signed(Box<(SignedMessage, Tx)>),
-    /// Not known yet: the delivery of the recorded one isn't settled.
+    /// Not yet: the delivery of the recorded one isn't settled.
     Later,
     /// It doesn't go.
     Never,
@@ -3065,24 +3039,20 @@ impl Paykit {
     }
 
     /// Send the cancellations again whose payer still accepts or pays, as the receive step
-    /// marked them (`cg/`), when the client keeps no copy of the last one: it gave it up, as
-    /// after 30 days in which the payer had the payee blocked, or it was accepted longer ago
-    /// than that. One refused for good goes again too, and so does one accepted before the app
-    /// the payer replies with was approved: if the payer's apps of that time were removed before
-    /// they read it, nothing brings it to the new one. Otherwise a subscription would go on, and
-    /// the payee can't cancel it a second time (Paykit spec 8.1, "Messages that cross").
+    /// marked them (`cg/`): the app the payer does so with may not have the last one. The payer
+    /// had the payee blocked until the client gave it up, or an app approved since replaced the
+    /// one it reached, which was removed before it read it. Otherwise a subscription would go
+    /// on, and the payee can't cancel it a second time (Paykit spec 8.1, "Messages that cross").
     ///
-    /// - A message given up is never queued again (Paykit spec 9), so this signs a new
-    ///   cancellation, with the same reason. The payer can't act on it twice: a request is
-    ///   cancelled or it isn't. The record keeps the first.
-    /// - One still queued goes by itself: the payer's message makes the client try it again. The
-    ///   row stays until that delivery settles, and is judged then: an earlier try may have
-    ///   arrived before the payer's app came, with its answer lost.
-    ///   One the payer's inbox accepted in the last 30 days, with the payer's app approved
-    ///   before, is there to be read, and the payer asks for what it lost (Paykit spec 9). So
-    ///   the row names the last one sent again, and no further one goes, however often the payer
-    ///   pays with that app, until that one is gone too. A renewed certificate counts as a new
-    ///   app's: one more goes, which changes nothing.
+    /// - A message given up is never queued again (Paykit spec 9), and one accepted reaches no
+    ///   app that came later, so this signs a new cancellation, with the same reason. Signed
+    ///   after the payer's reply came, it reaches the app that sent the reply. The payer can't
+    ///   act on it twice: a request is cancelled or it isn't. The record keeps the first.
+    /// - Nothing tells whether that app has the last one, only that it replied after the payee
+    ///   cancelled. So one goes for a reply that merely crossed it too, which changes nothing.
+    /// - While the last one is still queued, it goes by itself: the payer's message makes the
+    ///   client try it again. The row stays until that delivery settles, since an earlier try
+    ///   may have arrived before that app came, with its answer lost.
     /// - The row changes in the commit that queues the cancellation, so a message of the
     ///   payer's sends at most one. It waits until the record is held and reads, as after a
     ///   restore. A record this app's scopes no longer cover sends none.
@@ -3092,22 +3062,13 @@ impl Paykit {
     /// The client's errors. A failed try leaves the cancellation for the next flush.
     pub(crate) async fn send_cancellations_again(&mut self) -> Result<()> {
         let rows = self.local_scan::<CancellationAgain>(key::CANCELLATIONS_AGAIN);
-        for (rest, row) in rows.await? {
-            let (owed, since) = (row.owed, row.app_since_ms);
+        for (rest, CancellationAgain { owed, sent }) in rows.await? {
             let record = pubky_dispatch_core::enc::unb64_array::<32>(&rest)
                 .map_err(|_| PaykitError::corrupt())?;
             let at = key::cancellation_again(&record);
-            if let Some(last) = row.sent {
-                match self.reach_of(&last, since).await? {
-                    Reach::Open => continue,
-                    Reach::Reaches => {
-                        if owed {
-                            let read = CancellationAgain::sent_again(last);
-                            self.local_put(&at, &read).await?;
-                        }
-                        continue;
-                    }
-                    Reach::Missed => {}
+            if let Some(last) = &sent {
+                if self.still_queued(last).await? {
+                    continue;
                 }
             }
             if !owed {
@@ -3118,7 +3079,7 @@ impl Paykit {
                 continue;
             };
             let anew = match self.bound_payee_record(&held) {
-                Ok((target, bound)) => self.cancellation_anew(&target, &bound, since).await?,
+                Ok((target, bound)) => self.cancellation_anew(&target, &bound).await?,
                 Err(PaykitError::Refused(Refusal::NotFound) | PaykitError::Lib(_)) => continue,
                 Err(error) => return Err(error),
             };
@@ -3130,8 +3091,8 @@ impl Paykit {
                     continue;
                 }
             };
-            let sent = signed.msg_id().to_owned();
-            tx.put(&at, &CancellationAgain::sent_again(sent))?;
+            let sent = Some(signed.msg_id().to_owned());
+            tx.put(&at, &CancellationAgain { owed: false, sent })?;
             let msg_id = self
                 .app
                 .queue_signed_with(crate::protocol::BACKUP_NAME, signed, &tx.into_writes())
@@ -3141,23 +3102,13 @@ impl Paykit {
         Ok(())
     }
 
-    /// Whether the message `msg_id` reaches the recipient's app whose certificate was issued at
-    /// `since_ms`. The signer's clock dates the certificate and the service's the acceptance, so
-    /// one accepted within the clock tolerance after it counts as missed: the app may have come
-    /// later than its certificate says.
-    async fn reach_of(&self, msg_id: &str, since_ms: Option<u64>) -> Result<Reach> {
-        Ok(match self.app.delivery(msg_id).await? {
-            None | Some(Delivery::Failed { .. }) => Reach::Missed,
-            Some(Delivery::Accepted { accepted_at_ms, .. }) => {
-                let seen = |since: u64| since.saturating_add(CLOCK_TOLERANCE_MS) <= accepted_at_ms;
-                if since_ms.is_none_or(seen) {
-                    Reach::Reaches
-                } else {
-                    Reach::Missed
-                }
-            }
-            Some(_) => Reach::Open,
-        })
+    /// Whether the client still tries the message `msg_id`: neither accepted nor refused for
+    /// good, nor gone from the client.
+    async fn still_queued(&self, msg_id: &str) -> Result<bool> {
+        Ok(!matches!(
+            self.app.delivery(msg_id).await?,
+            None | Some(Delivery::Accepted { .. } | Delivery::Failed { .. })
+        ))
     }
 
     /// Make a lost cancellation owed again in `tx`, where `stored`, a payer's reply the receive
@@ -3193,19 +3144,17 @@ impl Paykit {
             return Ok(false);
         }
         let at = key::cancellation_again(&self.activity_key(&target)?);
-        let row = CancellationAgain::owed_beside(self.local_get(&at).await?, stored);
+        let row = CancellationAgain::owed_beside(self.local_get(&at).await?);
         tx.put(&at, &row)?;
         Ok(true)
     }
 
     /// The cancellation this app recorded in `bound`, the payee's record at `target`, signed
-    /// anew, when it is to go again ([`Paykit::send_cancellations_again`]) to an app of the
-    /// payer's that came at `since_ms`.
+    /// anew, when it is to go again ([`Paykit::send_cancellations_again`]).
     async fn cancellation_anew(
         &self,
         target: &ActivityTarget,
         bound: &ActivityRecord,
-        since_ms: Option<u64>,
     ) -> Result<Anew> {
         let own = |stored: &&StoredMessage| {
             crate::hold::own_signed(stored, &self.identity(), &self.app_id())
@@ -3217,10 +3166,8 @@ impl Paykit {
             return Ok(Anew::Never);
         };
         let message = cancellation.message();
-        match self.reach_of(&message.msg_id, since_ms).await? {
-            Reach::Open => return Ok(Anew::Later),
-            Reach::Reaches => return Ok(Anew::Never),
-            Reach::Missed => {}
+        if self.still_queued(&message.msg_id).await? {
+            return Ok(Anew::Later);
         }
         match self.sign_payee_cancellation(
             target,

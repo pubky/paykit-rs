@@ -2092,7 +2092,7 @@ fn payer_reply(
             if shows_cancellation_missed(&own, &cx.app_id(), &bound, stored) {
                 let again =
                     key::cancellation_again(&cx.record_key(&request_target.record_target())?);
-                let row = CancellationAgain::owed_beside(state::cx_get(cx, &again)?, stored);
+                let row = CancellationAgain::owed_beside(state::cx_get(cx, &again)?);
                 keep_local(cx, local(&again, &row)?);
             }
             // A period record is of the request record's side, whose hold was judged above,
