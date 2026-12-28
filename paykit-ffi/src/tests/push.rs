@@ -265,7 +265,7 @@ fn test_push_platform_maps_to_the_dispatch_platform() {
 
 /// A push call's contention comes as the Dispatch client's other waits do, as
 /// `client_not_now` under `RetryLater`. This checks the
-/// mapping of the client's refusal only, built here; the three starts that end in it are the
+/// mapping of the client's refusal only, built here; the four starts that end in it are the
 /// client's own, and aren't driven here.
 #[test]
 fn test_push_contention_comes_as_the_client_refusal() {
