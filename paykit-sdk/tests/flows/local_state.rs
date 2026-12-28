@@ -22,7 +22,9 @@ use pubky_dispatch_core::enc::b64;
 use serde_json::{json, Value};
 
 use crate::common::refuse_writes;
-use crate::common::{btc, draft, endpoint, list_version, request_from, FinishRestore, World};
+use crate::common::{
+    btc, draft, endpoint, list_version, pay_hanging, request_from, FinishRestore, World,
+};
 use crate::receipts::deliver_proved_receipt;
 use crate::restore::{kept, kept_message};
 
@@ -562,15 +564,7 @@ async fn test_local_state_entry_holding_the_users_resolution_before_it_finished_
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("the payment is in flight");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let key = journal(&attempt_id);
     let mut entry = held_json(&wallet, &key).await;
     entry["d"]["failed_by_method"] = json!(true);
@@ -601,15 +595,7 @@ async fn test_local_state_users_resolution_beside_a_proof_the_recheck_found_read
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("the payment is in flight");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     wallet
         .resolve_attempt(
@@ -765,15 +751,7 @@ async fn test_local_state_entry_paid_off_the_claim_and_resolved_otherwise_is_cor
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("the payment is in flight");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let key = journal(&attempt_id);
     let mut entry = held_json(&wallet, &key).await;
     entry["d"]["stage"] = json!("finished");
@@ -2440,15 +2418,7 @@ async fn test_local_state_ended_unfunded_beside_a_handoff_is_corrupt() {
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("the payment is in flight");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     wallet
         .resolve_attempt(

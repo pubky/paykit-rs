@@ -12,7 +12,6 @@
 
 use std::sync::Arc;
 
-use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
     AppScopes, PayOptions, PayOutcome, PayeeActivity, PayeeStatus, Paykit, PaykitConfig,
     PaymentReference, Rail, RequestStatus,
@@ -25,7 +24,7 @@ use pubky_dispatch_core::claims::{Basis, ClaimStatus, EntryKind, Outcome};
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ops::OpKind;
 
-use crate::common::{draft, request_from, store, World};
+use crate::common::{draft, pay_hanging, request_from, store, World};
 
 /// Load app `app_id` of `signer` from `store`.
 async fn load(
@@ -230,15 +229,7 @@ async fn crash_receiving_a_receipt(fault: Fault) -> bool {
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     crate::receipts::deliver_proved_receipt(&w, &mut wallet, &shop, &request, attempt_id).await;
     drop(wallet);

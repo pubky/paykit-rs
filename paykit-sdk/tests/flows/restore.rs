@@ -16,7 +16,7 @@ use pubky_dispatch_client::store::{client_namespace, KeyValue, StateStore, Write
 use pubky_dispatch_client::testing::Fault;
 
 use crate::common::{
-    draft, finish_listing, list_version, request_from, store, FinishRestore, World,
+    draft, finish_listing, list_version, pay_hanging, request_from, store, FinishRestore, World,
 };
 
 pub(crate) async fn restored(w: &World, backup: &paykit_sdk::PaykitBackup) -> Paykit {
@@ -116,15 +116,7 @@ async fn test_restore_elsewhere_pauses_the_old_copy_until_the_user_takes_it_back
     let open = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     old.receive(None).await.unwrap();
     let backup = old.backup().await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = old
-        .pay_request(&open, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("the payment isn't open");
-    };
+    let attempt_id = pay_hanging(&w, &mut old, &open).await;
     // The old copy registered a new receive key since the backup, so the restored one
     // registers its own above it.
     w.clock.advance_ms(25 * crate::common::HOUR_MS);
@@ -606,15 +598,7 @@ async fn test_restore_reconciles_a_payment_made_after_the_backup() {
     let backup = wallet.backup().await.unwrap();
 
     // Paid after the backup, then the device is lost before the outcome is written.
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     w.rail.settle(&attempt_id, true);
     drop(wallet);
 
@@ -664,15 +648,7 @@ async fn test_restore_resolves_a_restored_journal_entry_and_sends_its_proof() {
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     // The backup holds the journal with the payment in flight.
     let backup = wallet.backup().await.unwrap();
     w.rail.settle(&attempt_id, true);
@@ -706,15 +682,7 @@ async fn test_restore_restored_entry_found_paid_stays_paid_once_the_history_forg
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let backup = wallet.backup().await.unwrap();
     // The device is restored from the backup while the payment is still pending at the
     // method: the restored entry stays open as a doubt.
@@ -771,15 +739,7 @@ async fn test_restore_restored_failure_found_paid_stays_paid_once_the_history_fo
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let backup = wallet.backup().await.unwrap();
     let mut app = restored(&w, &backup).await;
     app.reconcile().await.unwrap();
@@ -844,15 +804,7 @@ async fn test_restore_restored_failure_found_paid_keeps_its_claim_failure_throug
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let backup = wallet.backup().await.unwrap();
     drop(wallet);
     let mut app = restored(&w, &backup).await;
@@ -917,15 +869,7 @@ async fn test_restore_unresolvable_attempt_stays_doubtful() {
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
     let backup = wallet.backup().await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     drop(wallet);
     // The method's history lost the handoff: nothing can tell whether it paid.
     w.rail.forget_history(&attempt_id);
@@ -1250,15 +1194,7 @@ async fn test_restore_reconcile_keeps_the_settled_mark_it_reads() {
     .await;
     wallet.receive(None).await.unwrap();
     let backup = wallet.backup().await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     wallet
         .resolve_attempt(
@@ -2728,15 +2664,7 @@ async fn test_restore_failure_rebuilt_that_completed_after_all_sends_its_proof()
     let backup = wallet.backup().await.unwrap();
     // Paid after the backup; the method reports a failure, and the device is lost before
     // the outcome is written.
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     w.rail.settle(&attempt_id, false);
     drop(wallet);
 
@@ -3034,15 +2962,7 @@ async fn test_restore_unrebuildable_failure_stays_doubtful_then_paid_is_not_lost
     let request = request_from(&mut shop, w.alice_id(), two).await;
     wallet.receive(None).await.unwrap();
     let backup = wallet.backup().await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     // The method reports a failure, and the device is lost.
     w.rail.settle(&attempt_id, false);
     drop(wallet);
@@ -3799,15 +3719,7 @@ async fn test_restore_bare_then_resume_sends_no_acceptance_the_record_holds() {
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(paykit_sdk::rail::Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("in flight");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     assert_eq!(acceptances_taken(&mut shop).await, 1);
     let backup = wallet.backup().await.unwrap();
     w.rail.settle(&attempt_id, true);
@@ -4621,15 +4533,7 @@ async fn test_journal_entry_with_no_carrier_holds_its_payment() {
     let mut shop = w.labelled_shop("shop1", "shop1").await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("in flight");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let held = wallet.app().protocol_scan("paykit", b"j/").await.unwrap();
     assert_eq!(held.len(), 1);
     let mut value: serde_json::Value = serde_json::from_slice(&held[0].1).unwrap();
@@ -6816,15 +6720,7 @@ async fn test_restore_in_place_of_an_older_backup_keeps_the_installations_sent_p
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("the payment is in flight");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let open = wallet.backup().await.unwrap();
     w.rail.settle(&attempt_id, true);
     let sent = wallet
@@ -7093,15 +6989,7 @@ async fn claim_failure_after_the_backup(
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("the payment is in flight");
-    };
+    let attempt_id = pay_hanging(w, &mut wallet, &request).await;
     let open = wallet.backup().await.unwrap();
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     // `unknown` is for an attempt orphaned on its claim.

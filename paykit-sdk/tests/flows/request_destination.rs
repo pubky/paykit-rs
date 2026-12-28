@@ -17,7 +17,7 @@ use pubky_dispatch_client::store::{Fault, FaultStore, StateStore};
 use serde_json::json;
 
 use crate::common::{
-    btc, draft, endpoint, list_version, request_from, single_use_payload, store, World,
+    btc, draft, endpoint, list_version, pay_hanging, request_from, single_use_payload, store, World,
 };
 use crate::final_check::{change_shop_on_the_dispatch_only, held_dispatch, shop_removed};
 
@@ -1469,15 +1469,7 @@ async fn test_request_destination_preview_holds_for_a_known_doubt() {
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("the payment is in flight");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     let orphan_after_s = wallet
         .app_mut()

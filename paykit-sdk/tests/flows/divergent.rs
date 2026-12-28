@@ -23,7 +23,8 @@ use pubky_dispatch_client::store::{StateStore, WriteBatch};
 use pubky_dispatch_core::claims::ClaimStatus;
 
 use crate::common::{
-    btc, draft, endpoint, list_version, request_from, store, FinishRestore, World, HOUR_MS,
+    btc, draft, endpoint, list_version, pay_hanging, request_from, store, FinishRestore, World,
+    HOUR_MS,
 };
 
 /// The row the client writes for `value`, at the version of its store.
@@ -957,15 +958,7 @@ async fn test_divergent_repeat_withheld_while_divergent_and_made_once_clear_and_
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     w.rail.set_declaration(idempotent_without_history());
     let record = wallet.request(&request).await.unwrap().record;
     set_divergent(&base, &wallet, &record, true);
@@ -999,15 +992,7 @@ async fn test_divergent_repeat_withheld_after_the_view_clears_until_confirmed() 
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     w.rail.set_declaration(idempotent_without_history());
     let record = wallet.request(&request).await.unwrap().record;
     set_divergent(&base, &wallet, &record, true);
@@ -1030,15 +1015,7 @@ async fn test_divergent_outcome_waits_for_the_confirmation() {
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let record = wallet.request(&request).await.unwrap().record;
     set_divergent(&base, &wallet, &record, true);
     w.rail.settle(&attempt_id, true);
@@ -1310,15 +1287,7 @@ async fn test_divergent_users_done_waits_for_the_confirmation_once_the_view_clea
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     let record = wallet.request(&request).await.unwrap().record;
     let done = async |wallet: &mut Paykit| {
@@ -2123,15 +2092,7 @@ async fn test_divergent_outcome_waits_after_the_view_clears_until_confirmed() {
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let record = wallet.request(&request).await.unwrap().record;
     set_divergent(&base, &wallet, &record, true);
     w.rail.settle(&attempt_id, true);
@@ -3713,15 +3674,7 @@ mod durable_event {
         let mut shop = w.shop().await;
         let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
         wallet.receive(None).await.unwrap();
-        w.rail.next(Behaviour::Hang);
-        let PayOutcome::Pending { attempt_id, .. } = wallet
-            .pay_request(&request, PayOptions::default())
-            .await
-            .outcome
-            .unwrap()
-        else {
-            panic!("pending");
-        };
+        let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
         w.rail.set_declaration(idempotent_without_history());
         let record = wallet.request(&request).await.unwrap().record;
         w.alice
@@ -3898,15 +3851,7 @@ mod durable_event {
         let mut shop = w.shop().await;
         let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
         wallet.receive(None).await.unwrap();
-        w.rail.next(Behaviour::Hang);
-        let PayOutcome::Pending { attempt_id, .. } = wallet
-            .pay_request(&request, PayOptions::default())
-            .await
-            .outcome
-            .unwrap()
-        else {
-            panic!("pending");
-        };
+        let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
         w.rail.set_declaration(idempotent_without_history());
         let record = wallet.request(&request).await.unwrap().record;
         w.alice
@@ -4678,15 +4623,7 @@ async fn test_divergent_failure_goes_on_the_claim_alone_while_divergent() {
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let record = wallet.request(&request).await.unwrap().record;
     set_divergent(&base, &wallet, &record, true);
     let before = wallet.app().shared_record(&record).await.unwrap().unwrap();

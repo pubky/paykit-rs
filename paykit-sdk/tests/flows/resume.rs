@@ -18,7 +18,7 @@ use pubky_dispatch_client::error::TransportError;
 use pubky_dispatch_client::testing::{Fault, TestHomeserver};
 use pubky_dispatch_client::transport::BoxFuture;
 
-use crate::common::{draft, request_from, store, FinishRestore, World};
+use crate::common::{draft, pay_hanging, request_from, store, FinishRestore, World};
 
 /// Two payments left in flight, in the order a resume visits them.
 async fn two_in_flight(w: &World, wallet: &mut Paykit) -> [AttemptId; 2] {
@@ -149,15 +149,7 @@ async fn restored_attempt_with_history(
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("expected an open attempt");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     if resolved_failed {
         let obligation = wallet.payments().await.unwrap()[0].obligation;
         wallet
@@ -318,15 +310,7 @@ async fn restored_handoff_with_paid_history(
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
     laptop.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("expected an open attempt");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let backup = wallet.backup().await.unwrap();
     drop(wallet);
     w.rail.settle(&attempt_id, true);
@@ -440,15 +424,7 @@ async fn restored_open_handoff_with_backup(
     } else {
         Some(wallet.backup().await.unwrap())
     };
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("expected an open attempt");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let backup = match backup_before_attempt {
         Some(backup) => backup,
         None => wallet.backup().await.unwrap(),
@@ -673,15 +649,7 @@ async fn current_failure_uses_paid_history(after_restore: bool) {
         restored.finish_restore().await.unwrap();
         wallet = restored;
     }
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("expected an open attempt");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     let orphan_after_s = wallet
         .app_mut()
@@ -760,15 +728,7 @@ async fn test_resume_other_app_current_failure_uses_paid_history_after_restore()
     restored.reconcile().await.unwrap();
     restored.finish_restore().await.unwrap();
 
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = other
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("expected an open attempt");
-    };
+    let attempt_id = pay_hanging(&w, &mut other, &request).await;
     let obligation = other.payments().await.unwrap()[0].obligation;
     let orphan_after_s = other
         .app_mut()
@@ -899,15 +859,7 @@ async fn restored_attempt_after_backup(
     let request = request_from(&mut shop, w.alice_id(), draft).await;
     wallet.receive(None).await.unwrap();
     let backup = wallet.backup().await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("expected an open attempt");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     if let Some(paid) = paid {
         w.rail.settle(&attempt_id, paid);
     }
@@ -1045,15 +997,7 @@ async fn test_resume_reconcile_known_paid_restored_open_entry_is_not_doubtful() 
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("expected an open attempt");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let unanswered = |batches: usize| {
         for _ in 0..batches {
             w.alice.dispatch().fail_next(Fault::Unanswered {
@@ -1318,15 +1262,7 @@ async fn test_resume_reconcile_failed_history_after_a_past_restore_resolves_unkn
 
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     restored.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = restored
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("expected an open attempt");
-    };
+    let attempt_id = pay_hanging(&w, &mut restored, &request).await;
     let entry = restored.payments().await.unwrap();
     assert!(!entry[0].restored, "{entry:?}");
     let obligation = entry[0].obligation;
@@ -1361,15 +1297,7 @@ async fn test_resume_reconcile_running_then_silent_history_keeps_unknown() {
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("expected an open attempt");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     let (_, orphan_after_s) = claim_attempt(&mut wallet, &obligation, attempt_id).await;
     w.clock.advance_ms((orphan_after_s + 1) * 1000);
@@ -1407,15 +1335,7 @@ async fn test_resume_reconcile_running_then_silent_history_keeps_unjournaled_ope
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
     let backup = wallet.backup().await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("expected an open attempt");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     drop(wallet);
     let mut restored = Paykit::restore(
@@ -1475,15 +1395,7 @@ async fn test_resume_handoff_still_running_asks_no_history_and_writes_nothing() 
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("expected an open attempt");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     w.rail
         .keep_handoff_answer(&attempt_id, paykit_sdk::rail::RailOutcome::Pending);
@@ -1528,15 +1440,7 @@ async fn test_resume_retired_doubt_keeps_what_its_reconcile_learned() {
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
     let backup = wallet.backup().await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("expected an open attempt");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     drop(wallet);
     let mut restored = Paykit::restore(
@@ -1586,15 +1490,7 @@ async fn test_resume_unanswered_lookup_kept_for_the_resume_writes_no_failed() {
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("expected an open attempt");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     w.rail.forget_history(&attempt_id);
     w.rail
@@ -1672,15 +1568,7 @@ async fn resolved_attempt(
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("expected an open attempt");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     if resolution == Resolution::Unknown {
         let (_, orphan_after_s) = claim_attempt(&mut wallet, &obligation, attempt_id).await;
@@ -1775,15 +1663,7 @@ async fn test_resume_own_failed_outcome_then_paid_history_refuses_a_replacement(
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("expected an open attempt");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     w.rail
         .keep_handoff_answer(&attempt_id, paykit_sdk::rail::RailOutcome::Failed);
     w.rail.settle(&attempt_id, true);
@@ -1937,15 +1817,7 @@ async fn failed_by_the_user() -> (World, Paykit, RequestRef, AttemptId) {
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("expected an open attempt");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     wallet
         .resolve_attempt(
@@ -2050,15 +1922,7 @@ async fn restored_handoff_with(
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("expected an open attempt");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let backup = wallet.backup().await.unwrap();
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     if unknown {
@@ -2301,15 +2165,7 @@ async fn test_resume_own_failed_answer_with_pending_history_stays_open() {
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("expected an open attempt");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     w.rail
         .keep_handoff_answer(&attempt_id, paykit_sdk::rail::RailOutcome::Failed);
     let outcomes = wallet.resume_payments().await.unwrap();
@@ -2335,15 +2191,7 @@ async fn test_resume_own_failed_answer_after_running_history_passes_stays_open()
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("expected an open attempt");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     w.rail
         .keep_handoff_answer(&attempt_id, paykit_sdk::rail::RailOutcome::Failed);
     let outcomes = wallet.resume_payments().await.unwrap();
@@ -2375,15 +2223,7 @@ async fn test_resume_own_pending_then_own_failed_answer_fails_the_attempt() {
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("expected an open attempt");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     w.rail.forget_history(&attempt_id);
     w.rail
         .keep_handoff_answer(&attempt_id, paykit_sdk::rail::RailOutcome::Pending);
@@ -2521,15 +2361,7 @@ async fn test_resume_running_then_silent_history_makes_no_repeat() {
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("expected an open attempt");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let outcomes = wallet.resume_payments().await.unwrap();
     assert!(
         matches!(outcomes.as_slice(), [PayOutcome::Pending { attempt_id: id, .. }] if *id == attempt_id),
@@ -2699,15 +2531,7 @@ async fn test_resume_restored_kept_pending_answer_reads_paid_history() {
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("expected an open attempt");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let backup = wallet.backup().await.unwrap();
     drop(wallet);
     w.rail
@@ -2777,15 +2601,7 @@ async fn own_failed_with_failing_lookups(history: Option<bool>, failing: u64) {
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("expected an open attempt");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     if let Some(paid) = history {
         w.rail.settle(&attempt_id, paid);
     }
@@ -4090,15 +3906,7 @@ async fn test_resume_keeps_the_message_a_proof_was_sent_under() {
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("the payment is in flight");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let entry_key = format!("j/{}", attempt_id.to_text());
     let older = wallet
         .app()
@@ -4990,15 +4798,7 @@ async fn test_resume_finished_handoff_without_proof_found_paid_reported_once() {
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     // The user resolves the in-flight attempt as failed on the claim without a method answer.
     wallet
@@ -5048,15 +4848,7 @@ async fn test_resume_finished_handoff_keeps_asking_after_method_failed_and_stops
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     let backup = wallet.backup().await.unwrap();
     // After the backup, the owner resolves the attempt as failed on the claim without a proof.
@@ -5361,15 +5153,7 @@ async fn test_resume_finished_done_handoff_failed_then_paid_does_not_mark_failed
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     let backup = wallet.backup().await.unwrap();
     // Resolve the orphaned attempt as `done` on the claim (so `restored` has no `user_resolved`
@@ -5456,15 +5240,7 @@ async fn test_resume_restored_finished_handoff_not_asked_when_history_does_not_s
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     let backup = wallet.backup().await.unwrap();
     wallet
@@ -5511,15 +5287,7 @@ async fn test_resume_finished_handoff_lookup_that_waits_retried_next_resume() {
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     wallet
         .resolve_attempt(
@@ -5602,15 +5370,7 @@ async fn own_and_history_pending(w: &World, wallet: &mut Paykit) -> AttemptId {
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("expected an open attempt");
-    };
+    let attempt_id = pay_hanging(w, wallet, &request).await;
     w.rail
         .keep_handoff_answer(&attempt_id, paykit_sdk::rail::RailOutcome::Pending);
     let outcomes = wallet.resume_payments().await.unwrap();
@@ -5651,15 +5411,7 @@ async fn test_resume_own_pending_over_history_failed_then_lost_makes_no_repeat()
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("expected an open attempt");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     w.rail.settle(&attempt_id, false);
     w.rail
         .keep_handoff_answer(&attempt_id, paykit_sdk::rail::RailOutcome::Pending);
@@ -5770,15 +5522,7 @@ async fn entry_less_doubt(
     };
     wallet.receive(None).await.unwrap();
     let backup = wallet.backup().await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("expected an open attempt");
-    };
+    let attempt_id = pay_hanging(w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     drop(wallet);
     let storage = store();
@@ -5963,15 +5707,7 @@ async fn test_resume_failed_attempt_doubt_outlives_its_entry_past_the_claim_age(
     unexpiring.proposal_expires_at_ms = None;
     let request = request_from(&mut shop, w.alice_id(), unexpiring).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("expected an open attempt");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     w.clock.advance_ms(DAY_MS);
     wallet
@@ -6069,15 +5805,7 @@ async fn test_resume_unknown_doubt_outlives_its_pruned_entry() {
     )
     .await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("expected an open attempt");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     // The history shows the payment running: the doubt is kept.
     let outcomes = wallet.resume_payments().await.unwrap();
     assert!(
@@ -6138,15 +5866,7 @@ async fn test_resume_rebuilt_entry_silent_history_not_written_over_unknown() {
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
     let backup = wallet.backup().await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("expected an open attempt");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     let (_, orphan_after_s) = claim_attempt(&mut wallet, &obligation, attempt_id).await;
     w.clock.advance_ms((orphan_after_s + 1) * 1000);
@@ -6396,15 +6116,7 @@ async fn failed_payment_and_a_kept_rejection(w: &World, wallet: &mut Paykit) -> 
     let paid = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     let rejected = request_from(&mut shop, w.alice_id(), draft("2", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&paid, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("expected an open attempt");
-    };
+    let attempt_id = pay_hanging(w, wallet, &paid).await;
     w.alice.dispatch().fail_next(Fault::LoseAnswer {
         path: "/ops".into(),
     });

@@ -6,7 +6,7 @@ use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{PayOptions, PayOutcome, Refusal, RequestStatus};
 use pubky_dispatch_client::clock::Clock;
 
-use crate::common::{draft, inject_raw_value, request_from, World};
+use crate::common::{draft, inject_raw_value, pay_hanging, request_from, World};
 
 #[tokio::test]
 async fn test_wallets_race_and_exactly_one_pays() {
@@ -23,15 +23,7 @@ async fn test_wallets_race_and_exactly_one_pays() {
     );
 
     // The wallet's payment is in flight.
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
 
     // The phone sees the claim and makes no attempt.
     let refused = phone
@@ -676,15 +668,7 @@ async fn test_wallets_receipt_waits_for_its_proof_before_reading_an_unseen_claim
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
 
     // The payer record does not yet hold the named proof. The receipt waits even

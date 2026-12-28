@@ -17,7 +17,9 @@ use paykit_sdk::{
 use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_client::clock::Clock;
 
-use crate::common::{draft, list_version, request_from, store, FinishRestore, World, HOUR_MS};
+use crate::common::{
+    draft, list_version, pay_hanging, request_from, store, FinishRestore, World, HOUR_MS,
+};
 use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
 
 /// Restore with an unknown held cursor to exercise the confirmation paths.
@@ -476,15 +478,7 @@ async fn test_restore_hold_resolved_attempt_never_dispatched_again() {
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(paykit_sdk::rail::Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     wallet
         .resolve_attempt(

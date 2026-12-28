@@ -16,7 +16,7 @@ use pubky_dispatch_core::claims::Outcome;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use crate::common::{draft, request_from, World};
+use crate::common::{draft, pay_hanging, request_from, World};
 
 /// A value of the record that doesn't read as an activity record.
 pub(crate) const INVALID: &[u8] = b"{\"not\":\"an activity record\"}";
@@ -128,15 +128,7 @@ async fn in_flight_on(
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
+    let attempt_id = pay_hanging(w, &mut wallet, &request).await;
     phone.receive(None).await.unwrap();
     (wallet, phone, request, attempt_id)
 }

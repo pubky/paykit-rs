@@ -29,7 +29,7 @@ use pubky_dispatch_client::testing::{ScriptedDispatch, DISPATCH_ORIGIN};
 use pubky_dispatch_core::claims::ClaimStatus;
 use pubky_dispatch_core::records::{Inbox, CLOCK_TOLERANCE_MS};
 
-use crate::common::{draft, request_from, store, FinishRestore, World, ALICE_ORIGIN};
+use crate::common::{draft, pay_hanging, request_from, store, FinishRestore, World, ALICE_ORIGIN};
 use crate::restore::{is_refused, layer_of, nothing_restored, refused_restore, with_layer};
 
 /// The new service's key secret.
@@ -1453,15 +1453,7 @@ async fn test_provider_loss_restore_reconciles_history_after_an_activity_success
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
     let backup = wallet.backup().await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("payment is in flight")
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap().remove(0).obligation;
     w.rail.settle(&attempt_id, true);
     drop(wallet);
@@ -2680,15 +2672,7 @@ async fn test_provider_loss_resume_never_repeats_a_handoff_from_before_the_loss(
     wallet.receive(None).await.unwrap();
     // Handed off at the old service, its answer never coming: a resume on this idempotent
     // method without a history would repeat it.
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("in flight");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap().remove(0).obligation;
     w.clock.advance_ms(60_000);
     declare_loss(&w);
@@ -3425,15 +3409,7 @@ async fn journaled_orphan_report(after_loss: bool) {
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap().remove(0).obligation;
     w.clock.advance_ms(2 * 3_600_000);
     if after_loss {
@@ -3837,15 +3813,7 @@ async fn test_provider_loss_restored_handoff_paid_whose_outcome_isnt_written_is_
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
     laptop.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let backup = wallet.backup().await.unwrap();
     w.rail.settle(&attempt_id, true);
     drop(wallet);
