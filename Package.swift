@@ -3,8 +3,8 @@ import PackageDescription
 
 // paykit-ffi/build.sh renders this at a release, with the release tag and the checksum of the
 // archive attached to it, as the Package.swift at the repository root.
-let tag = "v0.2.0-rc12"
-let checksum = "426c2802f9b0662c37f576e56b9d6d8c76be32536f9824251ffae365af802fd9"
+let tag = "v0.2.0-rc13"
+let checksum = "343a971b9b29504450539a9e67491651d4986bea5c2d91fb403f0af6b12adde6"
 let url = "https://github.com/pubky/paykit-rs/releases/download/\(tag)/Paykit.xcframework.zip"
 
 let package = Package(
