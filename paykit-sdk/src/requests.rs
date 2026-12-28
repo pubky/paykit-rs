@@ -3053,6 +3053,9 @@ impl Paykit {
     /// - While the last one is still queued, it goes by itself: the payer's message makes the
     ///   client try it again. The row stays until that delivery settles, since an earlier try
     ///   may have arrived before that app came, with its answer lost.
+    /// - The row names the last one sent again, and is kept with its side (`side/`) while the
+    ///   client keeps a copy the payer can ask for. The next one takes its place, so however
+    ///   often the payer replies, the rows of a request don't grow.
     /// - The row changes in the commit that queues the cancellation, so a message of the
     ///   payer's sends at most one. It waits until the record is held and reads, as after a
     ///   restore. A record this app's scopes no longer cover sends none.
@@ -3066,13 +3069,19 @@ impl Paykit {
             let record = pubky_dispatch_core::enc::unb64_array::<32>(&rest)
                 .map_err(|_| PaykitError::corrupt())?;
             let at = key::cancellation_again(&record);
+            let mut done = Tx::default();
+            done.delete(&at);
             if let Some(last) = &sent {
-                if self.still_queued(last).await? {
-                    continue;
+                match self.app.delivery(last).await? {
+                    // The payer can still ask for it again (Paykit spec 9).
+                    Some(Delivery::Accepted { .. }) if !owed => continue,
+                    None | Some(Delivery::Accepted { .. } | Delivery::Failed { .. }) => {}
+                    Some(_) => continue,
                 }
+                done.delete(&key::side(last));
             }
             if !owed {
-                self.local_delete(&at).await?;
+                self.local_commit(done).await?;
                 continue;
             }
             let Some(held) = self.app.shared_record(&record).await? else {
@@ -3087,10 +3096,13 @@ impl Paykit {
                 Anew::Signed(signed) => *signed,
                 Anew::Later => continue,
                 Anew::Never => {
-                    self.local_delete(&at).await?;
+                    self.local_commit(done).await?;
                     continue;
                 }
             };
+            if let Some(last) = &sent {
+                tx.delete(&key::side(last));
+            }
             let sent = Some(signed.msg_id().to_owned());
             tx.put(&at, &CancellationAgain { owed: false, sent })?;
             let msg_id = self
@@ -3100,15 +3112,6 @@ impl Paykit {
             self.delivered(&msg_id, Initiator::Automatic).await;
         }
         Ok(())
-    }
-
-    /// Whether the client still tries the message `msg_id`: neither accepted nor refused for
-    /// good, nor gone from the client.
-    async fn still_queued(&self, msg_id: &str) -> Result<bool> {
-        Ok(!matches!(
-            self.app.delivery(msg_id).await?,
-            None | Some(Delivery::Accepted { .. } | Delivery::Failed { .. })
-        ))
     }
 
     /// Make a lost cancellation owed again in `tx`, where `stored`, a payer's reply the receive
@@ -3166,8 +3169,9 @@ impl Paykit {
             return Ok(Anew::Never);
         };
         let message = cancellation.message();
-        if self.still_queued(&message.msg_id).await? {
-            return Ok(Anew::Later);
+        match self.app.delivery(&message.msg_id).await? {
+            None | Some(Delivery::Accepted { .. } | Delivery::Failed { .. }) => {}
+            Some(_) => return Ok(Anew::Later),
         }
         match self.sign_payee_cancellation(
             target,
