@@ -39,6 +39,7 @@ use std::{
 };
 
 pub(super) mod by_link;
+mod stored_signer;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
