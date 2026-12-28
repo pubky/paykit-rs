@@ -15,7 +15,11 @@ use pubky_dispatch_core::{
     sig::SignedDoc,
 };
 use serde_json::{json, Value};
-use std::{collections::BTreeSet, path::PathBuf, sync::Mutex};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    sync::Mutex,
+};
 
 /// Where the stored files are written, only when the ignored test below is run on purpose.
 const WRITE_TO: &str = "PAYKIT_STORED_DIR";
@@ -341,33 +345,35 @@ fn members(value: &Value, path: &str, out: &mut BTreeSet<String>) {
     }
 }
 
-/// The members of each stored signer row, and the version of the records' layout.
-fn row_members(device: &Value) -> TestResult<BTreeSet<String>> {
-    let mut out = BTreeSet::new();
+/// The version each signer row of `device` names, and the row's members.
+fn row_members(device: &Value) -> TestResult<BTreeMap<String, (Value, BTreeSet<String>)>> {
+    let mut rows = BTreeMap::new();
     for row in list(&device["rows"])? {
         let key = text(&row["key"])?;
         let value: Value = serde_json::from_str(text(&row["value"])?)?;
-        if let Some(version) = value.get("v") {
-            out.insert(format!("{key}.v={version}"));
-        }
-        members(&value, key, &mut out);
+        let mut names = BTreeSet::new();
+        members(&value, key, &mut names);
+        rows.insert(key.into(), (value["v"].clone(), names));
     }
-    Ok(out)
+    Ok(rows)
 }
 
-/// A member a later signer renames, adds or drops can still read, as nothing, from the stored
-/// rows: what it writes itself is compared with them.
+/// An optional member that a later signer renames or drops reads from the stored rows as
+/// nothing, and no call fails. So each member stored is still written while the row's version
+/// stays the same. Whether rows of an earlier version, or without a new member, still read is
+/// what opening the stored ones shows.
 #[tokio::test]
 async fn test_stored_signer_v020_rows_keep_their_members() -> TestResult {
     let written = row_members(&scene(&Rig::new()?).await?.0)?;
-    let kept = row_members(&stored("store.json")?)?;
-    let gone: Vec<_> = kept.difference(&written).collect();
-    let new: Vec<_> = written.difference(&kept).collect();
-    assert!(
-        gone.is_empty() && new.is_empty(),
-        "the signer's rows changed their shape since v0.2.0: the signer must raise its \
-         layout version or keep reading the old form. No longer written: {gone:?}; new: {new:?}"
-    );
+    for (key, (version, kept)) in row_members(&stored("store.json")?)? {
+        let (now, names) = written.get(&key).ok_or("a stored row is gone")?;
+        let gone: Vec<_> = kept.difference(names).collect();
+        assert!(
+            *now != version || gone.is_empty(),
+            "the signer's row {key} lost members since v0.2.0 with the same version: it must \
+             raise the version or keep reading the old form. No longer written: {gone:?}"
+        );
+    }
     Ok(())
 }
 
