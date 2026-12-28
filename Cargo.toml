@@ -23,16 +23,16 @@ thiserror = "2"
 
 # The Pubky Dispatch crates, as git dependencies pinned to one commit of pubky/pubky-dispatch.
 # Moving the pin is its own change, which says what changed in the crates Paykit uses.
-pubky-dispatch-core = { git = "https://github.com/pubky/pubky-dispatch", rev = "74d9c24ade015d239ad3ac4b9bd1e5b16b66f922" }
-pubky-dispatch-client = { git = "https://github.com/pubky/pubky-dispatch", rev = "74d9c24ade015d239ad3ac4b9bd1e5b16b66f922", default-features = false }
-pubky-dispatch-signer = { git = "https://github.com/pubky/pubky-dispatch", rev = "74d9c24ade015d239ad3ac4b9bd1e5b16b66f922" }
-pubky-dispatch-harness = { git = "https://github.com/pubky/pubky-dispatch", rev = "74d9c24ade015d239ad3ac4b9bd1e5b16b66f922" }
+pubky-dispatch-core = { git = "https://github.com/pubky/pubky-dispatch", rev = "6c61810e0f1379d5c3ad99a39a169e1ed83886a9" }
+pubky-dispatch-client = { git = "https://github.com/pubky/pubky-dispatch", rev = "6c61810e0f1379d5c3ad99a39a169e1ed83886a9", default-features = false }
+pubky-dispatch-signer = { git = "https://github.com/pubky/pubky-dispatch", rev = "6c61810e0f1379d5c3ad99a39a169e1ed83886a9" }
+pubky-dispatch-harness = { git = "https://github.com/pubky/pubky-dispatch", rev = "6c61810e0f1379d5c3ad99a39a169e1ed83886a9" }
 # The service, for tests only: the limits a test Dispatch runs with.
-pubky-dispatch = { git = "https://github.com/pubky/pubky-dispatch", rev = "74d9c24ade015d239ad3ac4b9bd1e5b16b66f922" }
+pubky-dispatch = { git = "https://github.com/pubky/pubky-dispatch", rev = "6c61810e0f1379d5c3ad99a39a169e1ed83886a9" }
 # The `swap` protocol, a sibling of Paykit on the Dispatch (`specs/swap/spec.md`), pinned to a
 # commit of coreyphillips/pubky-swap that pins the same Dispatch revision, so there is one copy of
 # the Dispatch crates. Move both together.
-swap-protocol = { git = "https://github.com/coreyphillips/pubky-swap", rev = "084cc6c5c9bd0e092a0d1bd98f47657060a4a17a" }
+swap-protocol = { git = "https://github.com/coreyphillips/pubky-swap", rev = "97841c93cdc63075ddb3f94a79ff2dd9fbb6c702" }
 
 [patch.crates-io]
 rustls-platform-verifier-android = { path = "vendor/rustls-platform-verifier-android" }

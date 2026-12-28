@@ -425,7 +425,7 @@ fn test_push_rotate_waits_for_a_display_read_on_scripted() {
     run(Backend::Scripted, rotation_during_a_display_read);
 }
 
-async fn contended_rotation(world: &World) -> TestResult {
+async fn contended_rotation(world: &World, shared: bool) -> TestResult {
     let (root, other) = (tempfile::tempdir()?, tempfile::tempdir()?);
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
     let (host, wallet, app_id, _) =
@@ -442,6 +442,16 @@ async fn contended_rotation(world: &World) -> TestResult {
     let wallet = host.load(app_id.clone()).await?;
     let (rival_host, _) = on(&super::wallet::host(world, other.path(), account));
     let rival = rival_host.restore(app_id, backup).await?;
+    // Only copies sharing the app should contend. A restore on its own takes over.
+    if shared {
+        for device in [&wallet, &rival] {
+            device
+                .with_wallet(|app| {
+                    Box::pin(async move { Ok(app.app_mut().set_multi_device(true).await?) })
+                })
+                .await?;
+        }
+    }
 
     // The service minted the push key, and the relay had no room under it.
     scripted.answer(Answer::QuotaExceeded);
@@ -457,7 +467,17 @@ async fn contended_rotation(world: &World) -> TestResult {
         .register_push(relay(), RELAY_URL.into(), "rival-token".into())
         .await?;
 
-    // The rotation reaches the service and the relay, and loses each of its three starts to
+    if !shared {
+        let calls = scripted.calls();
+        refused(wallet.rotate_push_key(relay()).await, "recovery", "paused")?;
+        assert!(wallet.paused().await?.is_some());
+        assert_eq!(scripted.calls(), calls);
+        rival.shutdown().await?;
+        wallet.shutdown().await?;
+        return Ok(());
+    }
+
+    // The rotation reaches the service and the relay, and loses each of its four starts to
     // the other device: a wait, never one that says nothing was sent.
     *scripted.rival.lock().unwrap() = Some(rival.clone());
     scripted.forget_sent();
@@ -468,7 +488,7 @@ async fn contended_rotation(world: &World) -> TestResult {
         "client_not_now",
     )?;
     assert!(scripted.first_sent("PUT", "/push").is_some());
-    assert_eq!(scripted.calls(), calls + 3);
+    assert_eq!(scripted.calls(), calls + 4);
     *scripted.rival.lock().unwrap() = None;
     rival.shutdown().await?;
     wallet.shutdown().await?;
@@ -477,11 +497,29 @@ async fn contended_rotation(world: &World) -> TestResult {
 
 #[test]
 fn test_push_rotate_contended_after_an_interruption_waits_on_scripted() {
-    run(Backend::Scripted, contended_rotation);
+    run(Backend::Scripted, async |world| {
+        contended_rotation(world, true).await
+    });
 }
 #[test]
 fn test_push_rotate_contended_after_an_interruption_waits_on_postgresql() {
-    run(Backend::Service, contended_rotation);
+    run(Backend::Service, async |world| {
+        contended_rotation(world, true).await
+    });
+}
+
+#[test]
+fn test_push_rotation_stops_after_a_restore_on_scripted() {
+    run(Backend::Scripted, async |world| {
+        contended_rotation(world, false).await
+    });
+}
+
+#[test]
+fn test_push_rotation_stops_after_a_restore_on_postgresql() {
+    run(Backend::Service, async |world| {
+        contended_rotation(world, false).await
+    });
 }
 
 async fn relay_refusal_keeps_setting(world: &World) -> TestResult {
