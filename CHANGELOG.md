@@ -7,6 +7,29 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+## [0.2.0-rc14] - 2026-12-28
+
+Fourteenth published build of Paykit v0.2, for integration work. It is not the launch build.
+
+### Subscriptions
+
+- A cancelled subscription no longer goes on after the payer's app was removed
+  before it read the cancellation. When the payer accepts or pays with an app
+  approved since, the app that cancelled sends the cancellation again. A payment
+  made until then still counts. The host does nothing for it.
+
+### Known limits
+
+- A request the payer's app hadn't read when it was removed doesn't show by
+  itself in an app the payer approves later, and the payee isn't told. The host
+  guide says what to mind before sending a replacement. A one-time request whose
+  cancellation the removed app hadn't read can still be paid once.
+
+### Stores and Dispatch
+
+- Dispatch and `pubky-swap` stay at the revisions of rc13, and the stores keep
+  their versions. State written by rc13 is read as before.
+
 ## [0.2.0-rc13] - 2026-12-28
 
 Thirteenth published build of Paykit v0.2, for integration work. It is not the launch build.
