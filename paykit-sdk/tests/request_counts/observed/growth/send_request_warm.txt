@@ -12,8 +12,8 @@ axis: records
   history: records held: another seller sends the wallet and the shop each the items in requests, which they receive and leave open
   requests: 2 at N, 2 at 8N
   rounds: 2 at N, 2 at 8N
-  store calls: 92 at N, 92 at 8N
-  entries read or scanned: 28 at N, 28 at 8N
+  store calls: 89 at N, 89 at 8N
+  entries read or scanned: 27 at N, 27 at 8N
   store bytes scanned: 904 at N, 904 at 8N
   reads by key family (calls; entries; bytes):
     chain/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -28,7 +28,7 @@ axis: records
     loss: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     ocert/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 904 at N, 904 at 8N
     opq/: 8 at N, 8 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    out/: 9 at N, 9 at 8N; 4 at N, 4 at 8N; 7580 at N, 7586 at 8N
+    out/: 8 at N, 8 at 8N; 4 at N, 4 at 8N; 7580 at N, 7586 at 8N
     outgone/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     outheld/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     outhold/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -51,15 +51,15 @@ axis: records
     rcread/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rec/: 5 at N, 5 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rkn/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    sent/: 10 at N, 10 at 8N; 2 at N, 2 at 8N; 1916 at N, 1916 at 8N
+    sent/: 8 at N, 8 at 8N; 1 at N, 1 at 8N; 958 at N, 958 at 8N
   verdict: flat
 
 axis: messages
   history: messages sent in the last 30 days: another seller sends the wallet and the shop each the items in requests, which they receive and reject
   requests: 2 at N, 2 at 8N
   rounds: 2 at N, 2 at 8N
-  store calls: 92 at N, 92 at 8N
-  entries read or scanned: 28 at N, 28 at 8N
+  store calls: 89 at N, 89 at 8N
+  entries read or scanned: 27 at N, 27 at 8N
   store bytes scanned: 904 at N, 904 at 8N
   reads by key family (calls; entries; bytes):
     chain/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -74,7 +74,7 @@ axis: messages
     loss: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     ocert/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 904 at N, 904 at 8N
     opq/: 8 at N, 8 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    out/: 9 at N, 9 at 8N; 4 at N, 4 at 8N; 7586 at N, 7592 at 8N
+    out/: 8 at N, 8 at 8N; 4 at N, 4 at 8N; 7586 at N, 7592 at 8N
     outgone/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     outheld/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     outhold/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -97,15 +97,15 @@ axis: messages
     rcread/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rec/: 5 at N, 5 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rkn/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    sent/: 10 at N, 10 at 8N; 2 at N, 2 at 8N; 1916 at N, 1916 at 8N
+    sent/: 8 at N, 8 at 8N; 1 at N, 1 at 8N; 958 at N, 958 at 8N
   verdict: flat
 
 axis: journal
   history: payment journal entries: the wallet and the shop each pay the items in requests of another seller
   requests: 2 at N, 2 at 8N
   rounds: 2 at N, 2 at 8N
-  store calls: 92 at N, 92 at 8N
-  entries read or scanned: 28 at N, 28 at 8N
+  store calls: 89 at N, 89 at 8N
+  entries read or scanned: 27 at N, 27 at 8N
   store bytes scanned: 904 at N, 904 at 8N
   reads by key family (calls; entries; bytes):
     chain/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -120,7 +120,7 @@ axis: journal
     loss: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     ocert/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 904 at N, 904 at 8N
     opq/: 8 at N, 8 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    out/: 9 at N, 9 at 8N; 4 at N, 4 at 8N; 7580 at N, 7586 at 8N
+    out/: 8 at N, 8 at 8N; 4 at N, 4 at 8N; 7580 at N, 7586 at 8N
     outgone/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     outheld/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     outhold/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -143,5 +143,5 @@ axis: journal
     rcread/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rec/: 5 at N, 5 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rkn/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    sent/: 10 at N, 10 at 8N; 2 at N, 2 at 8N; 1916 at N, 1916 at 8N
+    sent/: 8 at N, 8 at 8N; 1 at N, 1 at 8N; 958 at N, 958 at 8N
   verdict: flat
