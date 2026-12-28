@@ -5908,6 +5908,88 @@ mod tests {
         assert!(decode::<u64>(b"not json").is_err());
     }
 
+    /// Read the row `bytes` as `T` and check that it writes back as the same JSON value.
+    fn writes_back<T: DeserializeOwned + Serialize>(key: &str, bytes: &[u8]) {
+        let why = "a row v0.2.0 stored no longer reads and writes back as it was: raise \
+                   LOCAL_VERSION, or keep reading the old form";
+        let read = decode::<T>(bytes).unwrap_or_else(|_| panic!("{key}: {why}"));
+        let value = |bytes: &[u8]| serde_json::from_slice::<serde_json::Value>(bytes).unwrap();
+        assert_eq!(value(&encode(&read).unwrap()), value(bytes), "{key}: {why}");
+    }
+
+    #[test]
+    fn test_local_version_stored_v020_rows_read_and_write_back_the_same() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/stored/v0.2.0/store.json");
+        let file: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let mut rows = 0;
+        for row in file["rows"].as_array().unwrap() {
+            let key = row["key"].as_str().unwrap_or_default();
+            let Some(key) = key.strip_prefix("p/paykit/") else {
+                continue;
+            };
+            let bytes = row["value"].as_str().unwrap().as_bytes();
+            rows += 1;
+            match StateKey::parse(key.as_bytes()).unwrap() {
+                StateKey::Journal(_) => writes_back::<JournalEntry>(key, bytes),
+                StateKey::JournalRow { .. } => writes_back::<JournalRow>(key, bytes),
+                StateKey::AttemptFacts(_) => {
+                    writes_back::<crate::journal::AttemptFacts>(key, bytes)
+                }
+                StateKey::PaymentOutcome(_) => {
+                    writes_back::<crate::outcomes::KeptPaymentOutcome>(key, bytes)
+                }
+                StateKey::OriginalAllowance(_) => {
+                    writes_back::<crate::allowances::OriginalAllowance>(key, bytes)
+                }
+                StateKey::ExecutorCheckpoint(_) => {
+                    writes_back::<crate::executor::ExecutorHistory>(key, bytes)
+                }
+                StateKey::PendingRetirement(_) => {
+                    writes_back::<crate::allowances::PendingRetirement>(key, bytes)
+                }
+                StateKey::Consent(_) => writes_back::<ConsentEntry>(key, bytes),
+                StateKey::SettledObligation(_) => writes_back::<SettledObligation>(key, bytes),
+                StateKey::RecordCopy { .. } => {
+                    writes_back::<crate::history::RecordCopy>(key, bytes)
+                }
+                StateKey::OpenRequest { .. } => {
+                    writes_back::<crate::open_requests::Counted>(key, bytes)
+                }
+                StateKey::AllowerOf(_) => {
+                    writes_back::<crate::open_requests::AllowerOf>(key, bytes)
+                }
+                StateKey::Side(_) => writes_back::<KeptSide>(key, bytes),
+                StateKey::ListedCert => writes_back::<SignedDoc>(key, bytes),
+                StateKey::ListRecipient(_) => {
+                    writes_back::<crate::publish::ListRecipient>(key, bytes)
+                }
+                StateKey::ListReservation(_) => {
+                    writes_back::<crate::publish::ListReservation>(key, bytes)
+                }
+                StateKey::ListOffer { .. } => {
+                    writes_back::<crate::publish::offers::ListOffer>(key, bytes)
+                }
+                StateKey::PublicationHistory(_) => {
+                    writes_back::<crate::publish::history::PublicationHistory>(key, bytes)
+                }
+                StateKey::Denied | StateKey::Flagged => writes_back::<Vec<[u8; 32]>>(key, bytes),
+                StateKey::PeriodRecorded { .. } | StateKey::ExecutionApproval { .. } => {
+                    writes_back::<bool>(key, bytes)
+                }
+                StateKey::CursorTime
+                | StateKey::Peer(_)
+                | StateKey::PaidSender(_)
+                | StateKey::ListsRead
+                | StateKey::ListsReadUnder
+                | StateKey::ServiceTime => writes_back::<u64>(key, bytes),
+                _ => panic!("{key}: name the type of this family's rows in this test"),
+            }
+        }
+        assert!(rows > 0, "the stored store holds Paykit rows");
+    }
+
     #[test]
     fn test_local_version_finds_records_of_another_version() {
         let current = encode(&7u64).unwrap();
