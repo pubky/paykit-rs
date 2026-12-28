@@ -1,5 +1,6 @@
 #!/bin/sh
 # Assemble a local Swift package from the same revision's generated sources and native archives.
+# A package that only runs on a simulator needs no device library: give `-` in its place.
 set -eu
 if [ "$#" -ne 4 ]; then
     echo "Usage: $0 GENERATED_BINDINGS IOS_ARM64_LIBRARY SIMULATOR_LIBRARY PACKAGE_DIRECTORY" >&2
@@ -12,6 +13,7 @@ package=$4
 for input in "$generated/Paykit.swift" \
     "$generated/WalletRedaction.swift" "$generated/PaykitFFI.h" \
     "$generated/PaykitFFI.modulemap" "$device" "$simulator"; do
+    [ "$input" != - ] || continue
     test -s "$input" || { echo "Missing package input $input" >&2; exit 1; }
 done
 # Only bindings that went through prepare-bindings.py are packaged: it patches the generated
@@ -32,8 +34,11 @@ trap 'rm -rf "$headers"' EXIT
 mkdir "$headers/PaykitFFI"
 cp "$generated/PaykitFFI.h" "$headers/PaykitFFI/"
 cp "$generated/PaykitFFI.modulemap" "$headers/PaykitFFI/module.modulemap"
-xcodebuild -create-xcframework -library "$device" -headers "$headers" \
-    -library "$simulator" -headers "$headers" -output "$package/PaykitFFI.xcframework"
+set -- -library "$simulator" -headers "$headers"
+if [ "$device" != - ]; then
+    set -- -library "$device" -headers "$headers" "$@"
+fi
+xcodebuild -create-xcframework "$@" -output "$package/PaykitFFI.xcframework"
 mkdir -p "$package/Sources/Paykit"
 cp "$generated/Paykit.swift" "$generated/WalletRedaction.swift" \
     "$package/Sources/Paykit/"
