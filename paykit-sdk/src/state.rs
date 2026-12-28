@@ -44,7 +44,7 @@
 //! | `side/<msg_id>` | the side a cancellation is sent from, kept with the batch that queues it | |
 //! | `ex/<msg_id>` | why an acceptance this app sent may go while sends to its payee are held: a payment handed off, or the user's confirmation of that blocked subscription, bound to its payee and request; kept before or with the batch that queues it (`send_holds.rs`) | |
 //! | `qs/<msg_id>` | a held message this app queued (a rejection or payer's cancellation, a payment request, period details, a list request, a subscription acceptance or a proof in place of a removed app's): its kind, counterparty, request, signed hash, `created_at` (the removed app's proof's for the last) and the activity record that holds it, written in the commit that queues it, so the receive step ends its outbox copy past 30 days, telling the host as its request record decides, with that decision; gone once neither the outbox nor a report of its end the host hasn't acknowledged names it (`send_holds.rs`); restored whole, since a restored outbox can hold the copy and a restored client an unacknowledged report of its end | |
-//! | `cg/<record key>` | a request this app cancelled whose cancellation the payer may have lost (`CancellationAgain`): whether a proof or an acceptance of the payer's came since, written in the commit that places it or marks it counted while it waits, so that receive or the next looks whether it is to go again, and the last one sent again, kept while the payer may still get it (`requests.rs`, Paykit spec 8.1); restored | |
+//! | `cg/<record key>` | a request this app cancelled whose cancellation the payer may have lost (`CancellationAgain`): whether a proof or an acceptance of the payer's came since, and how new the app it came from is, written in the commit that places it or marks it counted while it waits, so that receive or the next looks whether it is to go again, and the last one sent again, kept while the payer may still get it (`requests.rs`, Paykit spec 8.1); restored | |
 //! | `cr/<request hash>` | a mark: this request of the identity's is cancelled, so no first delivery of it or of its period details goes, and the host is told of none; written in the commit that takes the cancelled record, whichever own app cancelled it and whatever waits then, and gone once no `qs/` entry names the request and no kept batch can still queue a message of it (`send_holds.rs`, Paykit spec 8.1); restored | |
 //! | `ar/<payee>/<app_id>` | a payee app's records that took part in its comparison, for its public endpoints | |
 //! | `ct` | the acceptance time of the last Paykit entry the receive step passed | |
@@ -1762,7 +1762,11 @@ impl sealed::Sealed for crate::requests::CancellationAgain {}
 impl Stored for crate::requests::CancellationAgain {
     fn bind(&self, _: &str, family: &StateKey, _: &Binder<'_>) -> Result<()> {
         match family {
-            StateKey::CancellationAgain(_) if self.owed || self.sent.is_some() => Ok(()),
+            StateKey::CancellationAgain(_)
+                if self.owed || (self.sent.is_some() && self.app_since_ms.is_none()) =>
+            {
+                Ok(())
+            }
             _ => corrupt(),
         }
     }
@@ -5724,6 +5728,11 @@ mod tests {
             &key,
             serde_json::json!({ "owed": true })
         ));
+        // When the payer's app came is told only of one owed.
+        for owed in [true, false] {
+            let row = serde_json::json!({ "owed": owed, "app_since_ms": 1, "sent": id });
+            assert_eq!(reads::<CancellationAgain>(&key, row), owed);
+        }
     }
 
     #[test]
