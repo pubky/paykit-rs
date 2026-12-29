@@ -44,7 +44,8 @@ impl Watched {
         self.asked.load(Ordering::SeqCst)
     }
 
-    /// Each answer about the history folders, and about the session, takes `time` from now on.
+    /// Each answer about the history folders, and about the session, takes `time` from now on, also
+    /// one under way.
     fn takes(&self, time: Duration) {
         *self.takes.lock().unwrap() = time;
     }
@@ -57,8 +58,10 @@ impl Watched {
     }
 
     async fn waits(&self) {
-        let time = *self.takes.lock().unwrap();
-        tokio::time::sleep(time).await;
+        let from = Instant::now();
+        while from.elapsed() < *self.takes.lock().unwrap() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
     }
 }
 
@@ -354,6 +357,40 @@ async fn payment_ends_at_the_index(world: &World, held: bool) -> TestResult {
     Ok(())
 }
 
+/// The host ends the payment once the Homeserver's answer is there, before the payment took it, and
+/// while a call only reads what the wallet holds. The payment ends every time.
+async fn payment_ends_as_the_index_comes(world: &World) -> TestResult {
+    let old = Box::pin(old_request(world)).await?;
+    records_moved(&old.wallet, &old.request).await?;
+    for _ in 0..12 {
+        old.home.takes(Duration::MAX);
+        let asked = old.home.asked();
+        let paying = tokio::spawn({
+            let (wallet, request) = (old.wallet.clone(), old.request.clone());
+            async move { wallet.pay_request(request, PaymentOptions::default()).await }
+        });
+        soon(async {
+            while old.home.asked() == asked {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        let read = LocalRead::hold(&old.wallet).await;
+        old.home.takes(Duration::ZERO);
+        // The payment runs on this thread alone, so it takes nothing in before the stop.
+        std::thread::sleep(Duration::from_millis(50));
+        old.wallet.stop_waiting_for_dispatch();
+        let PaymentDecision::Error { error } = soon(paying).await??.decision else {
+            return Err("the payment wasn't ended".into());
+        };
+        assert!(error.is_wait_ended());
+        read.end().await?;
+    }
+    assert_eq!(old.account.count(), 0);
+    old.wallet.shutdown().await?;
+    Ok(())
+}
+
 async fn payment_by_hand_ends_at_the_index(world: &World) -> TestResult {
     Box::pin(payment_ends_at_the_index(world, false)).await
 }
@@ -368,6 +405,12 @@ fn test_history_payment_by_hand_ends_while_the_index_is_read() {
         run(backend, payment_by_hand_ends_at_the_index);
         run(backend, ends_at_the_index_beside_a_local_read);
     }
+}
+
+#[test]
+fn test_history_payment_by_hand_ends_as_the_index_comes() {
+    run(Backend::Scripted, payment_ends_as_the_index_comes);
+    run(Backend::Service, payment_ends_as_the_index_comes);
 }
 
 #[test]

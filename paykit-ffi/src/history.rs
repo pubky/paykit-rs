@@ -113,10 +113,7 @@ impl NativeWallet {
             let read = runtime::run_while_waited(move || async move {
                 Ok(timeout_at(until, step.run(home.as_ref())).await.ok())
             });
-            answer = tokio::select! {
-                read = read => read?,
-                () = self.told_outside(stop.as_deref_mut()) => return Err(WalletError::wait_ended()),
-            };
+            answer = self.ends().unless_ended(stop.as_deref_mut(), read).await?;
             if answer.is_none() {
                 return Ok(());
             }
