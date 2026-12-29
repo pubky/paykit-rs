@@ -3252,6 +3252,7 @@ async fn test_resume_rechecks_every_failed_payment_past_a_lookup_it_cant_read() 
         w.rail.settle(&attempt, false);
     }
     let outcomes = wallet.resume_payments().await.unwrap();
+    assert_eq!(outcomes.len(), 2, "{outcomes:?}");
     assert!(
         outcomes
             .iter()

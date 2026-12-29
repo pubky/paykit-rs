@@ -6246,5 +6246,5 @@ async fn test_periods_period_with_a_refused_request_leaves_another_settlement_ju
         .unwrap()
         .into_iter()
         .any(|sale| sale.request_hash.is_none() && sale.payer == w.alice_id());
-    assert!(opened || waiting.len() == 1, "{waiting:?}");
+    assert!(opened && waiting.is_empty(), "{waiting:?}");
 }
