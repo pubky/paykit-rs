@@ -3463,6 +3463,11 @@ async fn test_periods_restore_cancellation_closes_earlier_details() {
     assert!(crate::common::possibly_delivered(&shop, &cancellation).await);
     for msg_id in &sent {
         assert!(!queued(&shop, msg_id).await, "{msg_id}");
+        // Nothing was queued that may have gone.
+        assert!(
+            !crate::common::possibly_delivered(&shop, msg_id).await,
+            "{msg_id}"
+        );
     }
     assert_eq!(w.alice.dispatch().entries_from(&w.bob_id()), before);
 }
@@ -3503,6 +3508,11 @@ async fn test_periods_restore_after_the_period_is_credited_queues_no_details() {
     assert!(!queued(&shop, &receipt).await);
     for msg_id in &sent {
         assert!(!queued(&shop, msg_id).await, "{msg_id}");
+        // Nothing was queued that may have gone.
+        assert!(
+            !crate::common::possibly_delivered(&shop, msg_id).await,
+            "{msg_id}"
+        );
     }
     assert_eq!(w.alice.dispatch().entries_from(&w.bob_id()), before);
 }
@@ -3762,6 +3772,11 @@ async fn test_periods_restore_after_the_payers_cancellation_queues_no_details() 
         .is_none());
     for msg_id in &sent {
         assert!(!queued(&shop, msg_id).await, "{msg_id}");
+        // Nothing was queued that may have gone.
+        assert!(
+            !crate::common::possibly_delivered(&shop, msg_id).await,
+            "{msg_id}"
+        );
     }
 }
 
@@ -4754,23 +4769,10 @@ pub(crate) fn payer_request_at(request: &RequestRef) -> RecordTarget {
     )
 }
 
-/// How alice's wallet holds her record of bob's subscription while his details come.
-#[derive(Clone, Copy, Debug)]
-enum RecordWhile {
-    /// Written by her phone as a value that doesn't read, which her wallet, restored from
-    /// a backup, holds as the Dispatch does.
-    Unreadable,
-}
-
 /// The wallet asks for January's dropped details before their request record reads.
 /// When the payee is blocked before that ask, it waits until the unblock. Once the
 /// request record reads, the wallet can place the re-sent details.
-async fn details_dropped_for_the_bounds(
-    record_while: RecordWhile,
-    more: usize,
-    blocked: bool,
-    february: bool,
-) {
+async fn details_dropped_for_the_bounds(more: usize, blocked: bool, february: bool) {
     let w = World::new();
     let mut wallet = w
         .join_with(
@@ -4802,27 +4804,23 @@ async fn details_dropped_for_the_bounds(
     let target = payer_request_at(&request);
     let held = phone.app_mut().read_record(&target).await.unwrap().unwrap();
     let good = held.content.value().unwrap().to_vec();
-    match record_while {
-        RecordWhile::Unreadable => {
-            // A value that doesn't read, which the wallet's copy, holding the record's
-            // value, refuses as a write over it: the wallet is restored from a backup
-            // onto a new store, whose copy holds the record as the Dispatch does.
-            let backup = wallet.backup().await.unwrap();
-            let mut value: serde_json::Value = serde_json::from_slice(&good).unwrap();
-            value["v"] = json!(99);
-            writes_value(&mut phone, &target, &serde_json::to_vec(&value).unwrap()).await;
-            drop(wallet);
-            wallet = Paykit::restore(
-                w.env(&w.alice, store()),
-                PaykitConfig::default(),
-                &backup,
-                Arc::clone(&w.rail) as Arc<dyn Rail>,
-                w.timer(),
-            )
-            .await
-            .unwrap();
-        }
-    }
+    // A value that doesn't read, which the wallet's copy, holding the record's
+    // value, refuses as a write over it: the wallet is restored from a backup
+    // onto a new store, whose copy holds the record as the Dispatch does.
+    let backup = wallet.backup().await.unwrap();
+    let mut value: serde_json::Value = serde_json::from_slice(&good).unwrap();
+    value["v"] = json!(99);
+    writes_value(&mut phone, &target, &serde_json::to_vec(&value).unwrap()).await;
+    drop(wallet);
+    wallet = Paykit::restore(
+        w.env(&w.alice, store()),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
     wallet.receive(None).await.unwrap();
     let first_at = w.clock.now_ms();
     let first = shop
@@ -4852,37 +4850,25 @@ async fn details_dropped_for_the_bounds(
         .into_iter()
         .map(|(_, value)| serde_json::from_slice::<serde_json::Value>(&value).unwrap()["d"].clone())
         .collect();
-    assert_eq!(
-        marks.len(),
-        usize::from(dropped),
-        "{record_while:?}: {marks:?}"
-    );
+    assert_eq!(marks.len(), usize::from(dropped), "{marks:?}");
     if dropped {
-        assert_eq!(marks[0]["due"], json!(true), "{record_while:?}");
-        assert_eq!(marks[0]["earliest_ms"], json!(first_at), "{record_while:?}");
+        assert_eq!(marks[0]["due"], json!(true));
+        assert_eq!(marks[0]["earliest_ms"], json!(first_at));
     }
     assert_eq!(wallet.receive(None).await.unwrap().resends, 0);
-    match record_while {
-        RecordWhile::Unreadable => {
-            phone.receive(None).await.unwrap();
-            writes_value(&mut phone, &target, &good).await;
-        }
-    }
+    phone.receive(None).await.unwrap();
+    writes_value(&mut phone, &target, &good).await;
     let entries = w.bob.dispatch().entries_from(&w.alice_id());
     let mut summary = wallet.receive(None).await.unwrap();
     if blocked {
-        assert_eq!(summary.resends, 0, "{record_while:?}");
+        assert_eq!(summary.resends, 0);
         summary = wallet.receive(None).await.unwrap();
-        assert_eq!(summary.resends, 0, "{record_while:?}");
+        assert_eq!(summary.resends, 0);
         assert_eq!(w.bob.dispatch().entries_from(&w.alice_id()), entries);
         wallet.unblock(&w.bob_id()).await.unwrap();
         summary = wallet.receive(None).await.unwrap();
     }
-    assert_eq!(
-        summary.resends,
-        u64::from(dropped && blocked),
-        "{record_while:?}"
-    );
+    assert_eq!(summary.resends, u64::from(dropped && blocked));
     shop.receive(None).await.unwrap();
     wallet.receive(None).await.unwrap();
     // Once: a later receive asks nothing more.
@@ -4898,52 +4884,28 @@ async fn details_dropped_for_the_bounds(
         .chain(february_details.as_deref())
         .collect();
     expected.sort_unstable();
-    assert_eq!(stored, expected, "{record_while:?}: {view:?}");
+    assert_eq!(stored, expected, "{view:?}");
 }
 
 #[tokio::test]
 async fn test_periods_details_dropped_for_the_bounds_over_an_unreadable_record_asked_again() {
-    Box::pin(details_dropped_for_the_bounds(
-        RecordWhile::Unreadable,
-        64,
-        false,
-        false,
-    ))
-    .await;
+    Box::pin(details_dropped_for_the_bounds(64, false, false)).await;
 }
 
 #[tokio::test]
 async fn test_periods_details_within_the_bounds_over_an_unreadable_record_none_dropped() {
-    Box::pin(details_dropped_for_the_bounds(
-        RecordWhile::Unreadable,
-        63,
-        false,
-        false,
-    ))
-    .await;
+    Box::pin(details_dropped_for_the_bounds(63, false, false)).await;
 }
 
 #[tokio::test]
 async fn test_periods_details_dropped_for_the_bounds_of_a_blocked_payee_asked_once_unblocked() {
-    Box::pin(details_dropped_for_the_bounds(
-        RecordWhile::Unreadable,
-        64,
-        true,
-        false,
-    ))
-    .await;
+    Box::pin(details_dropped_for_the_bounds(64, true, false)).await;
 }
 
 #[tokio::test]
 async fn test_periods_details_dropped_for_the_bounds_asked_with_only_a_period_record() {
     // February's record reads while the request record for the dropped details does not.
-    Box::pin(details_dropped_for_the_bounds(
-        RecordWhile::Unreadable,
-        64,
-        false,
-        true,
-    ))
-    .await;
+    Box::pin(details_dropped_for_the_bounds(64, false, true)).await;
 }
 
 // A record paused as divergent beside subscriptions and their Billing Periods (Paykit spec
