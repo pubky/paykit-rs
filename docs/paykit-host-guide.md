@@ -1644,6 +1644,19 @@ A request the recipient's Dispatch refused because the sender isn't admitted yet
 
 When the user adds a contact, call `keepPeer` (`Paykit::keep_peer`). If the contact wasn't admitted before, the wallet then sends it one message by itself in the background, which has the contact's app try again what was refused; the call doesn't wait for it, and there is nothing to show if the contact can't be reached.
 
+To add several contacts, such as after an import, call `keepPeers` once with all of them. The wallet writes up to eight in one request, so 200 contacts take 25 requests. `removePeers` takes contacts back in the same way, four in a request: it does what `removeKeptPeer` and `removeReply` do together, and a blocked contact stays blocked. Both return an answer for each contact, in the order given. A Rust host makes one `PeersCall` and calls `Paykit::peers_turn` until it is done.
+
+A contact without an `error` is done. One with an `error` keeps no other from it, and its error tells whether it may be done all the same:
+
+| Error of a contact | Was it added or removed? |
+|---|---|
+| `OutcomeUnknown`, `Storage`, `Recovery`, `Closed` | It may have been: the answer is missing, or the wallet stopped before it could tell. |
+| Any other | No. |
+
+After either, call again with the same contacts: nothing is repeated wrongly. The next `receive` settles what the wallet shows for them. If the error names a `keptBatch`, the change goes by itself, unless the Dispatch applied it already. The Dispatch can still refuse it then, such as for a full limit of contacts. The host hears that as `BatchRefused` with that `batch_id`, and it holds for all the contacts of that request, also for those there was room for: call again with the ones whose error named it.
+
+The wallet's other calls, such as a payment or a `receive`, go between two of the requests, so they wait for one of them at most. If the wallet is closed meanwhile, those already added or removed keep their answers, and each of the others has the error `Closed`. Cancelling the call stops it only in Kotlin, after the request under way; a cancelled Swift task doesn't, and the rest goes on until the wallet is closed.
+
 To learn whether the user still keeps somebody as a contact, ask `keptPeer` (`Paykit::kept_peer`). It reads this device's copy of the lists and asks no service, so a contact that another of the user's devices removed counts as removed from the `receive` that reads it. `admits` doesn't tell this: it can stay `true` after `removeKeptPeer`, since a message to the contact lets it answer.
 
 - `Kept`: a contact.
