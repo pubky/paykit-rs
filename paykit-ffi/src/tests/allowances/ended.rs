@@ -2,7 +2,13 @@
 //! ([`NativeWallet::stop_waiting_for_dispatch`]).
 
 use super::*;
-use crate::{tests::lookups::soon, MessageDelivery};
+use crate::{
+    tests::{
+        ended_payments::{queued, LocalRead},
+        lookups::soon,
+    },
+    MessageDelivery,
+};
 use pubky_dispatch_client::app::{WaitingCall, WaitingCalls};
 use pubky_dispatch_core::enc::pubky_id;
 use std::{
@@ -195,6 +201,32 @@ async fn ends_while_it_reads(world: &World) -> TestResult {
 fn test_allowance_call_ended_while_it_reads_leaves_nothing() {
     run(Backend::Scripted, ends_while_it_reads);
     run(Backend::Service, ends_while_it_reads);
+}
+
+/// A proposal waits for its turn behind a call that only reads what the wallet holds. A stop doesn't
+/// end it: it is sent once that call has ended.
+async fn proposal_goes_on_behind_a_local_read(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (wallet, mut shop) = Box::pin(parties(world, root.path())).await?;
+    let target = Box::pin(Call::Propose.target(&wallet, &mut shop)).await?;
+    soon(wallet.flush()).await?;
+    let before = shown(&wallet).await?.len();
+    let read = LocalRead::hold(&wallet).await;
+    let proposing = Call::Propose.make(&wallet, target);
+    queued(&wallet).await;
+    wallet.stop_waiting_for_dispatch();
+    read.end().await?;
+    let (msg_id, _) = soon(proposing).await??;
+    delivered(&wallet, msg_id).await?;
+    assert_eq!(shown(&wallet).await?.len(), before + 1);
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_allowance_proposal_behind_a_local_read_is_sent() {
+    run(Backend::Scripted, proposal_goes_on_behind_a_local_read);
+    run(Backend::Service, proposal_goes_on_behind_a_local_read);
 }
 
 /// A withdrawal ended once it knew the records has taken back the approval of automatic payments. The
