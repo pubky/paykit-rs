@@ -2009,11 +2009,16 @@ async fn test_allowance_after_loss_a_known_wait_comes_before_the_approval() {
         )
         .await
         .unwrap();
+    let waits = Refusal::NotNow(paykit_sdk::NotNowReason::ReadAgain(
+        "a missed item holds every Allowance until the next receive marks it for confirmation",
+    ));
+    assert_eq!(
+        refusal_of(Box::pin(payer.allowance_resume(&key)).await),
+        waits
+    );
     assert_eq!(
         refusal_of(Box::pin(payer.resume_allowance_executor(&key)).await),
-        Refusal::NotNow(paykit_sdk::NotNowReason::ReadAgain(
-            "a missed item holds every Allowance until the next receive marks it for confirmation"
-        ))
+        waits
     );
 }
 

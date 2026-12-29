@@ -383,6 +383,8 @@ async fn test_conversion_payee_credits_no_priced_payment_of_another_amount() {
 
     shop.receive(None).await.unwrap();
     let sales = shop.payee_activity().await.unwrap();
+    // The proof arrived, so what is refused is its amount.
+    assert_eq!(sales[0].status, paykit_sdk::PayeeStatus::ProofReceived);
     assert_eq!(shop.verify_payment(&sales[0].record).await.unwrap(), None);
     assert_eq!(shop.confirm_payment(&sales[0].record).await.unwrap(), None);
 }
