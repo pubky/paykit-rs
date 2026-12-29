@@ -349,6 +349,34 @@ pub struct PaymentEntry {
     /// 4.11), as this app's copy shows it: for display.
     pub receipt: Option<Receipt>,
 }
+impl TryFrom<paykit_sdk::PaymentView> for PaymentEntry {
+    type Error = WalletError;
+    fn try_from(p: paykit_sdk::PaymentView) -> Result<Self, Self::Error> {
+        Ok(Self {
+            attempt_id: p.attempt_id.to_text(),
+            attempt: crate::DoubtfulAttempt::new(p.obligation, p.attempt_id),
+            obligation: p.obligation.into(),
+            payee: p.payee.into(),
+            request_hash: p.request_hash.map(Vec::from),
+            period: p.billing_period.map(Into::into),
+            allowance: p.allowance.map(Vec::from),
+            amount: (&p.amount).into(),
+            endpoint: p.endpoint_id.as_str().into(),
+            stage: p.stage.into(),
+            commit_pending: p.commit_pending,
+            restored: p.restored,
+            paid_by_method: p.paid_by_method,
+            proof_json: p.proof.map(crate::opaque::proof),
+            record_held: p.record_held,
+            paid: p.paid.as_ref().map(Into::into),
+            rate: p.rate.map(|r| Amount {
+                asset: r.asset().as_str().into(),
+                value: r.value().as_str().into(),
+            }),
+            receipt: p.receipt.map(TryInto::try_into).transpose()?,
+        })
+    }
+}
 #[uniffi::export]
 impl NativeWallet {
     /// Read attempts and receipts from the wallet's durable payment journal.
@@ -358,32 +386,27 @@ impl NativeWallet {
                 app.payments()
                     .await?
                     .into_iter()
-                    .map(|p| {
-                        Ok(PaymentEntry {
-                            attempt_id: p.attempt_id.to_text(),
-                            attempt: crate::DoubtfulAttempt::new(p.obligation, p.attempt_id),
-                            obligation: p.obligation.into(),
-                            payee: p.payee.into(),
-                            request_hash: p.request_hash.map(Vec::from),
-                            period: p.billing_period.map(Into::into),
-                            allowance: p.allowance.map(Vec::from),
-                            amount: (&p.amount).into(),
-                            endpoint: p.endpoint_id.as_str().into(),
-                            stage: p.stage.into(),
-                            commit_pending: p.commit_pending,
-                            restored: p.restored,
-                            paid_by_method: p.paid_by_method,
-                            proof_json: p.proof.map(crate::opaque::proof),
-                            record_held: p.record_held,
-                            paid: p.paid.as_ref().map(Into::into),
-                            rate: p.rate.map(|r| Amount {
-                                asset: r.asset().as_str().into(),
-                                value: r.value().as_str().into(),
-                            }),
-                            receipt: p.receipt.map(TryInto::try_into).transpose()?,
-                        })
-                    })
+                    .map(PaymentEntry::try_from)
                     .collect()
+            })
+        })
+        .await
+    }
+    /// The payment of `attempt_id`, as `payments` shows it; `None` when the journal doesn't
+    /// hold it. No other payment is read, so use it to read the payment of an outcome.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for an `attempt_id` that doesn't read; a store failure.
+    pub async fn payment(&self, attempt_id: String) -> Result<Option<PaymentEntry>, WalletError> {
+        let attempt = paykit_lib::AttemptId::parse(&attempt_id)
+            .map_err(|_| WalletError::invalid("attempt_id"))?;
+        self.read_wallet(move |app| {
+            Box::pin(async move {
+                app.payment(&attempt)
+                    .await?
+                    .map(PaymentEntry::try_from)
+                    .transpose()
             })
         })
         .await

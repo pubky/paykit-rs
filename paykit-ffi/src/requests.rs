@@ -2,10 +2,12 @@
 use crate::{
     fixed,
     payee::{deadlines, identifiers},
-    Amount, NativeWallet, PaymentOutcome, PaymentRefusal, Receipt, RequestConversion, RequestId,
-    WalletError,
+    Amount, NativeWallet, PaymentOutcome, PaymentRefusal, Receipt, RecurringRequestList,
+    RequestConversion, RequestId, WalletError,
 };
-use paykit_sdk::{HistoryWork, PayOptions, PaymentMode, Refusal, UserConfirmed};
+use paykit_sdk::{
+    ActivityList, HistoryWork, PayOptions, PaymentMode, Refusal, RequestView, UserConfirmed,
+};
 use std::sync::Arc;
 
 /// The one-time requests the payer holds, and how many payer records the wallet leaves out,
@@ -31,6 +33,52 @@ pub struct OneTimeRequestList {
     /// that finishes the listing ends it, and no event says so: read the list again after each. A
     /// paused wallet lists nothing more, so there it stays as it is.
     pub complete: bool,
+}
+
+/// Both lists of the requests the payer holds, from one read of the wallet.
+#[derive(uniffi::Record)]
+pub struct RequestLists {
+    /// What `requests` answers.
+    pub one_time: OneTimeRequestList,
+    /// What `recurring_requests` answers.
+    pub recurring: RecurringRequestList,
+}
+
+/// What a read of the requests counts, the same for both lists made of it.
+#[derive(Clone, Copy)]
+pub(crate) struct ReadCounts {
+    pub(crate) left_out: u64,
+    pub(crate) not_loaded: u64,
+    pub(crate) complete: bool,
+}
+
+impl ReadCounts {
+    pub(crate) fn of(requests: &ActivityList<RequestView>) -> Self {
+        Self {
+            left_out: crate::payee::count(requests.left_out),
+            not_loaded: crate::payee::count(requests.not_loaded),
+            complete: requests.complete,
+        }
+    }
+}
+
+impl OneTimeRequestList {
+    /// The one-time requests among `views`, with the counts of their read.
+    fn of(
+        counts: ReadCounts,
+        views: impl IntoIterator<Item = RequestView>,
+    ) -> Result<Self, WalletError> {
+        Ok(Self {
+            entries: views
+                .into_iter()
+                .filter(|r| !r.recurring)
+                .map(OneTimeRequest::from_view)
+                .collect::<Result<_, WalletError>>()?,
+            left_out: counts.left_out,
+            not_loaded: counts.not_loaded,
+            complete: counts.complete,
+        })
+    }
 }
 
 /// A request the payer holds.
@@ -539,19 +587,24 @@ impl NativeWallet {
         self.read_wallet(|app| {
             Box::pin(async move {
                 let requests = app.requests().await?;
-                let left_out = crate::payee::count(requests.left_out);
-                let not_loaded = crate::payee::count(requests.not_loaded);
-                let complete = requests.complete;
-                let entries = requests
-                    .into_iter()
-                    .filter(|r| !r.recurring)
-                    .map(OneTimeRequest::from_view)
-                    .collect::<Result<_, WalletError>>()?;
-                Ok(OneTimeRequestList {
-                    entries,
-                    left_out,
-                    not_loaded,
-                    complete,
+                OneTimeRequestList::of(ReadCounts::of(&requests), requests)
+            })
+        })
+        .await
+    }
+
+    /// What `requests` and `recurring_requests` answer, from one read of the wallet. Use it
+    /// wherever both lists are wanted: two calls read every request record twice.
+    pub async fn request_lists(&self) -> Result<RequestLists, WalletError> {
+        self.read_wallet(|app| {
+            Box::pin(async move {
+                let requests = app.requests().await?;
+                let counts = ReadCounts::of(&requests);
+                let (recurring, one_time): (Vec<_>, Vec<_>) =
+                    requests.into_iter().partition(|r| r.recurring);
+                Ok(RequestLists {
+                    one_time: OneTimeRequestList::of(counts, one_time)?,
+                    recurring: RecurringRequestList::of(counts, recurring)?,
                 })
             })
         })

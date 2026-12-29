@@ -30,6 +30,7 @@ mod reconcile;
 mod refusal;
 mod reject;
 mod removed_app;
+mod request_lists;
 mod self_enroll;
 mod slow_pay;
 use crate::fixture_signer as signer;

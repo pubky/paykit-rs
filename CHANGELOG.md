@@ -7,6 +7,14 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+### Wallet bindings
+
+- `request_lists` (`requestLists` in Kotlin and Swift) answers both lists,
+  `requests` and `recurring_requests`, from one read. A wallet that asked for one
+  after the other read every request record twice.
+- `payment` reads one payment by its attempt, as `payments` shows it, without
+  reading the others.
+
 ## [0.2.0-rc16] - 2026-12-29
 
 Sixteenth published build of Paykit v0.2, for integration work. It is not the launch build.

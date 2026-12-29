@@ -1140,6 +1140,7 @@ async fn reads_the_receipt_of_an_unrequested_payment(world: &World) -> TestResul
     let laptop = Box::pin(another_wallet(world, &mut signer, &payer)).await?;
     let unlisted = laptop.receipts().await?;
     assert!(unlisted.entries.is_empty() && !unlisted.complete);
+    assert!(!super::request_lists::same_lists(&laptop).await?.complete);
     super::periods::receive(&laptop).await?;
     assert!(laptop.payments().await?.is_empty());
     shown(laptop.receipts().await?)?;
