@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
-    AttemptId, PayOptions, PayOutcome, Paykit, PaymentDoubt, Rail, Refusal, RequestRef,
-    RequestStatus, ShownDestination, UserConfirmed,
+    AttemptId, HeldForUserReason, PayOptions, PayOutcome, Paykit, PaymentDoubt, Rail, Refusal,
+    RequestRef, RequestStatus, ShownDestination, UserConfirmed,
 };
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::StateStore;
@@ -717,9 +717,10 @@ async fn test_status_running_doubt_of_an_attempt_no_entry_holds() {
         Asked::Once.listed(&wallet, &request).await,
         RequestStatus::Open
     );
+    // The preview asks the user nothing.
     let options = PayOptions::default();
     let shown = Asked::Once.preview(&mut wallet, &request, options).await;
-    assert!(shown.is_ok(), "{shown:?}");
+    assert!(shown.unwrap()[0].confirmations.is_empty());
 }
 
 /// A wallet restored from a backup that holds an automatic payment whose batch never reached
@@ -821,10 +822,19 @@ async fn test_status_period_in_doubt_whose_record_does_not_read_shown() {
         asked.listed(&wallet, &request).await,
         RequestStatus::MayBePaid
     );
+    // The record that doesn't read holds both (Paykit wire 5.3).
     let options = PayOptions::default;
     let preview = asked.preview(&mut wallet, &request, options()).await;
     let again = asked.pay(&mut wallet, &request, options()).await;
-    assert!(preview.is_err() && again.is_err(), "{preview:?}, {again:?}");
+    for refused in [preview.unwrap_err(), again.unwrap_err()] {
+        assert!(
+            matches!(
+                refused.refusal(),
+                Some(Refusal::HeldForUser(HeldForUserReason::RecordUnreadable(_)))
+            ),
+            "{refused:?}"
+        );
+    }
     assert_eq!(w.rail.all_pay_calls().len(), 2);
 }
 
