@@ -8,7 +8,9 @@ use paykit_sdk::{
 };
 use pubky_dispatch_client::clock::Clock;
 
-use crate::common::{draft, request_from, FailingRecordReads, FinishRestore, World, HOUR_MS};
+use crate::common::{
+    draft, pay_hanging, request_from, FailingRecordReads, FinishRestore, World, HOUR_MS,
+};
 
 #[tokio::test]
 async fn test_one_time_credit_requires_the_requested_endpoint() {
@@ -945,15 +947,7 @@ async fn test_one_time_receipt_naming_another_proof_leaves_the_proof_recordable(
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     // This receipt names a different proof. The attempt stays open for the method's report.
     let body = paykit_lib::bodies::PaymentReceipt {
         attempt_id,
@@ -2756,15 +2750,7 @@ async fn failed_after_acceptance(
     app: &mut paykit_sdk::Paykit,
     request: &paykit_sdk::RequestRef,
 ) {
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = app
-        .pay_request(request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
+    let attempt_id = pay_hanging(w, app, request).await;
     w.rail.settle(&attempt_id, false);
     app.resume_payments().await.unwrap();
 }

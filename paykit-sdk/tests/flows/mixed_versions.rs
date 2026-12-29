@@ -1,13 +1,12 @@
 //! Records written by apps of other versions (Paykit wire 5, 5.3): a writer keeps every member
 //! it doesn't know as it read it.
 
-use paykit_sdk::rail::Behaviour;
-use paykit_sdk::{PayOptions, PayOutcome, Paykit, RequestRef};
+use paykit_sdk::{PayOutcome, Paykit, RequestRef};
 use pubky_dispatch_client::app::{OpBatch, RecordTarget};
 use pubky_dispatch_client::clock::Clock;
 use serde_json::{json, Value};
 
-use crate::common::{draft, request_from, World};
+use crate::common::{draft, pay_hanging, request_from, World};
 use crate::outcome_record::payer_record;
 
 /// The value at `target`, read again from the Dispatch by `app`.
@@ -53,15 +52,7 @@ async fn requested(w: &World) -> (Paykit, Paykit, RequestRef) {
 async fn test_mixed_versions_payment_keeps_members_its_writer_does_not_know() {
     let w = World::new();
     let (mut wallet, mut phone, request) = requested(&w).await;
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     // A later version's app adds members this one doesn't know, and a manual-only mark.
     let target = payer_record(&request);
     let note = json!({ "by": "a later version", "n": 2 });

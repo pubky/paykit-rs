@@ -20,7 +20,8 @@ use pubky_dispatch_client::testing::{Fault, Router, ScriptedDispatch, TestSigner
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport};
 
 use crate::common::{
-    asked, draft, endpoint, receive_message, request_from, store, FailingRecordReads, World,
+    asked, draft, endpoint, pay_hanging, receive_message, request_from, store, FailingRecordReads,
+    World,
 };
 use crate::{allowances, outcome_record, periods, publishing};
 
@@ -1029,15 +1030,7 @@ async fn test_restore_held_paid_proof_withdrawn_then_credited_once() {
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(paykit_sdk::rail::Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("expected an open attempt")
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     w.rail.settle(&attempt_id, true);
     let Some(RailOutcome::Paid(paid)) = w.rail.payment(attempt_id).await.unwrap() else {
         panic!("expected payment")

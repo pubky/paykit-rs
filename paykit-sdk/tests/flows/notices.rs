@@ -12,7 +12,7 @@ use pubky_dispatch_core::claims::{Basis, ClaimStatus, ClaimView, EntryKind};
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::records::DAY_MS;
 
-use crate::common::{draft, request_from, store, FinishRestore, World};
+use crate::common::{draft, pay_hanging, request_from, store, FinishRestore, World};
 
 /// Past a request's deadline, a day after it was sent, and the 30 days its claim is kept.
 const PAST_THE_CLAIM_MS: u64 = 32 * DAY_MS;
@@ -118,15 +118,7 @@ async fn test_notices_paid_after_the_user_resolved_unknown_then_failed_raises_on
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("the payment is in flight");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     // `unknown` is for an attempt orphaned on its claim.
     let orphan_after_s = wallet
@@ -202,15 +194,7 @@ async fn test_notices_claim_failure_read_by_an_unwritten_outcome_outlives_the_cl
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("the payment is in flight");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     // `unknown` is for an attempt orphaned on its claim.
     let orphan_after_s = wallet
@@ -1379,15 +1363,7 @@ async fn test_notices_held_payment_raised_again_after_the_backup_listed_after_an
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("in flight");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let first = wallet.app().cert().clone();
     let reduced = renew(&w, me, &AppScopes::new().contacts().build().unwrap(), 1_000);
     let _ = wallet.receive(None).await;

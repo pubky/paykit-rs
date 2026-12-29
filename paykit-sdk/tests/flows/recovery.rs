@@ -9,7 +9,9 @@ use paykit_sdk::{PayOptions, PayOutcome, RailDeclaration, Stage};
 use pubky_dispatch_client::clock::{Clock, TestClock};
 use pubky_dispatch_core::claims::{ClaimStatus, Outcome};
 
-use crate::common::{draft, keep_sighting, list_version, request_from, store, World, HOUR_MS};
+use crate::common::{
+    draft, keep_sighting, list_version, pay_hanging, request_from, store, World, HOUR_MS,
+};
 
 const DAY_MS: u64 = 24 * HOUR_MS;
 
@@ -32,15 +34,7 @@ async fn in_flight_with(
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
+    let attempt_id = pay_hanging(w, &mut wallet, &request).await;
     (attempt_id, wallet.app_id())
 }
 
@@ -208,15 +202,7 @@ async fn test_recovery_attempt_resolved_failed_may_be_paid_again() {
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     // The user resolves the attempt as failed: the journal follows, so the request is
     // payable again, here as on the claim.
     let obligation = wallet.payments().await.unwrap()[0].obligation;
@@ -267,15 +253,7 @@ async fn test_recovery_attempt_resolved_done_never_dispatched_again() {
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     wallet
         .resolve_attempt(
@@ -971,15 +949,7 @@ async fn test_recovery_repeat_of_a_request_cancelled_since_withheld_and_paid_onc
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     w.rail.set_declaration(idempotent_without_history());
     shop.receive(None).await.unwrap();
     let record = shop.payee_activity().await.unwrap()[0].record;
@@ -1045,15 +1015,7 @@ async fn test_recovery_repeat_withheld_by_a_kept_stop_it_couldnt_place() {
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     w.rail.set_declaration(idempotent_without_history());
     shop.receive(None).await.unwrap();
     let record = shop.payee_activity().await.unwrap()[0].record;
@@ -1094,15 +1056,7 @@ async fn in_flight_without_history(
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
+    let attempt_id = pay_hanging(w, &mut wallet, &request).await;
     w.rail.set_declaration(idempotent_without_history());
     (wallet, request, attempt_id)
 }
@@ -1229,15 +1183,7 @@ async fn failed_over_a_kept_sighting(
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     keep_sighting(
         &mut wallet,

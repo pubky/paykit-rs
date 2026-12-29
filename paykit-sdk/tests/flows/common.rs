@@ -16,9 +16,12 @@ use paykit_lib::bodies::RequestDestination;
 use paykit_lib::{
     Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
 };
-use paykit_lib::{Label, PaymentReference};
-use paykit_sdk::rail::FakeRail;
-use paykit_sdk::{AppScopes, Paykit, PaykitConfig, RequestDraft, RequestRef, RequestedScopes};
+use paykit_lib::{AttemptId, Label, PaymentReference};
+use paykit_sdk::rail::{Behaviour, FakeRail};
+use paykit_sdk::{
+    AppScopes, PayOptions, PayOutcome, Paykit, PaykitConfig, RequestDraft, RequestRef,
+    RequestedScopes,
+};
 use pubky_dispatch_client::app::{PeerIdentity, RecordTarget};
 use pubky_dispatch_client::clock::{Clock, TestClock};
 use pubky_dispatch_client::store::{MemoryStore, StateStore};
@@ -1482,6 +1485,17 @@ pub async fn homeserver_copy(app: &mut Paykit, peer: &[u8; 32], refresh: bool) -
 pub async fn request_from(shop: &mut Paykit, alice: [u8; 32], draft: RequestDraft) -> RequestRef {
     let sent = shop.send_request(alice, draft).await.unwrap();
     sent.request.expect("the request is accepted at once")
+}
+
+/// Pay `request` with the default options while the method call hangs, and return the attempt
+/// left in flight.
+pub async fn pay_hanging(w: &World, app: &mut Paykit, request: &RequestRef) -> AttemptId {
+    w.rail.next(Behaviour::Hang);
+    let paid = app.pay_request(request, PayOptions::default()).await;
+    match paid.outcome.unwrap() {
+        PayOutcome::Pending { attempt_id, .. } => attempt_id,
+        outcome => panic!("the payment isn't in flight: {outcome:?}"),
+    }
 }
 
 impl World {

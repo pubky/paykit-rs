@@ -3,12 +3,12 @@
 //! a wait, from a payment and from a resume (Paykit spec 7.2). The pay gate's own handling
 //! of each refusal is tested beside it in `pay.rs`.
 
-use paykit_sdk::rail::{Behaviour, RailDeclaration};
-use paykit_sdk::{PayOptions, PayOutcome, Paykit, PaykitError, Refusal};
+use paykit_sdk::rail::RailDeclaration;
+use paykit_sdk::{PayOptions, Paykit, PaykitError, Refusal};
 use pubky_dispatch_client::app::{AppError, LeaveMode, Refusal as ClientRefusal, UserConfirmed};
 use pubky_dispatch_client::clock::Clock;
 
-use crate::common::{draft, request_from, World};
+use crate::common::{draft, pay_hanging, request_from, World};
 
 /// An idempotent rail, so a resume repeats the handoff through the pay gate.
 fn repeatable(w: &World) {
@@ -32,15 +32,7 @@ async fn with_a_payment_in_flight(
     let paid = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     let later = request_from(&mut shop, w.alice_id(), draft("2", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&paid, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
+    let attempt_id = pay_hanging(w, &mut wallet, &paid).await;
     (wallet, attempt_id, later)
 }
 

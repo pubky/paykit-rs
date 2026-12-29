@@ -1,7 +1,6 @@
 //! A blocked payee's requests are paused at a payer app holding `paykit_contacts`, and paid only
 //! once the user confirms what it was shown (Paykit spec 8.1, "Blocked counterparties").
 
-use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
     AppScopes, KeptPeer, MessageDelivery, PayOptions, PayOutcome, Paykit, PaykitConfig,
     RailDeclaration, Refusal, RequestRef, RequestStatus, UnrequestedPayment,
@@ -11,8 +10,8 @@ use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_core::http::ErrorCode;
 
 use crate::common::{
-    btc, day_window, draft, endpoint, list_version, request_from, store, FinishRestore, World,
-    HOUR_MS,
+    btc, day_window, draft, endpoint, list_version, pay_hanging, request_from, store,
+    FinishRestore, World, HOUR_MS,
 };
 
 /// Alice's wallet holding `paykit_pay` and `paykit_manage_contacts`, with bob's request received,
@@ -63,15 +62,7 @@ async fn resumed_repeat(w: &World, between: impl AsyncFnOnce(&mut Paykit)) -> u6
         .with_idempotent(true),
     );
     let (mut wallet, _, request) = received(w, day_window()).await;
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("in flight");
-    };
+    let attempt_id = pay_hanging(w, &mut wallet, &request).await;
     between(&mut wallet).await;
     w.clock.advance_ms(60_000);
     wallet.resume_payments().await.unwrap();

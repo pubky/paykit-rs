@@ -18,8 +18,8 @@ use pubky_dispatch_client::transport::{BoxFuture, Transport};
 use pubky_dispatch_core::records::{IdentityBody, RemovedApp, IDENTITY_PATH};
 
 use crate::common::{
-    day_window, draft, homeserver_copy, request_from, ScriptedIdentityReads, SlowDispatch, World,
-    BOB_ORIGIN,
+    day_window, draft, homeserver_copy, pay_hanging, request_from, ScriptedIdentityReads,
+    SlowDispatch, World, BOB_ORIGIN,
 };
 
 type Hook = Box<dyn FnOnce() + Send>;
@@ -747,15 +747,7 @@ async fn in_flight(w: &World) -> (Arc<HookedStore>, [u8; 16], paykit_lib::Attemp
             crate::common::day_window(),
         )
         .await;
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
+    let attempt_id = pay_hanging(w, &mut wallet, &request).await;
     (store, app_id, attempt_id)
 }
 
@@ -1442,15 +1434,7 @@ async fn test_final_check_repeat_retention_ending_during_the_lookup_not_paid() {
             Arc::clone(&w.clock),
         )
         .await;
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = first
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
+    let attempt_id = pay_hanging(&w, &mut first, &request).await;
     drop(first);
     // Resumed 30 s before the retention ends: every check passes, and the kept lookup of
     // bob's Dispatch answers in the final check, 31 s later, past the retention's end. The
@@ -2884,15 +2868,7 @@ async fn test_acceptance_sent_earlier_is_placed_when_another_app_resolves_the_pa
         )
         .await;
     // In flight: the call is made and the acceptance is queued.
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("in flight");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     assert_eq!(queued_acceptances(&store, &wallet).await, 1);
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     w.rail.forget_history(&attempt_id);
@@ -4439,15 +4415,7 @@ async fn paid_after_unknown_then_failed_cut_off(stopped: bool) {
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("the payment is in flight");
-    };
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     // `unknown` is for an attempt orphaned on its claim.
     let orphan_after_s = wallet
