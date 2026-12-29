@@ -1755,7 +1755,8 @@ impl Paykit {
                 self.local_delete(key::LIST_DISCOVERY).await?;
             }
         }
-        let mut due = self.due_lists().await?;
+        let reads_on = report.is_some_and(|report| report.more && !report.stopped);
+        let mut due = self.due_lists(reads_on).await?;
         due.sort_unstable_by_key(|due| {
             let visited = Some(due.recipient) <= self.last_list_visited;
             (visited, due.recipient)

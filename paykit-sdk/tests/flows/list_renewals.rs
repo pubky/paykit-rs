@@ -18,7 +18,7 @@ use paykit_sdk::{
     AppScopes, PayOptions, PayOutcome, Paykit, PaykitBackup, PaykitConfig, PaykitError,
     WaitingCalls,
 };
-use pubky_dispatch_client::app::{AppError, RecordApplication};
+use pubky_dispatch_client::app::{AppError, AppEvent, RecordApplication};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::error::{StoreError, TransportError};
 use pubky_dispatch_client::testing::{Fault, Router, ScriptedDispatch};
@@ -784,6 +784,38 @@ async fn test_list_renewals_let_a_waiting_call_go_after_one_counterparty() {
         assert!(!read.report.more);
         assert_eq!(renewed(), [true; 4]);
     }
+}
+
+#[tokio::test]
+async fn test_list_renewals_go_while_calls_keep_a_read_from_the_feeds_end() {
+    // One list arrived. The other is still on its way: its counterparty's server is away.
+    let w = World::new();
+    let _buyer = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    let arrived = shared_with_new_contact(&w, &mut shop, "arrived", 1).await;
+    let away = contact(&w, &mut shop, "away").await;
+    w.router.remove("https://away.example");
+    shop.publish_list_to(away, offered("lno1away"))
+        .await
+        .unwrap();
+    let away = shop.app().record_key(&target(&shop, &away, 1)).unwrap();
+    shop.receive(None).await.unwrap();
+    w.clock.advance_ms(HALF_LIFETIME_MS + 1);
+    for _ in 0..3 {
+        ask_shop(&w, &shop, None);
+    }
+    let renewed = || [&arrived, &away].map(|key| w.record_writes(&w.bob, key) == 2);
+    // One renewal goes at each read before the call that waits.
+    for count in 1..=2 {
+        assert!(receive_while_called(&mut shop).await);
+        let gone = renewed().into_iter().filter(|gone| *gone).count();
+        assert_eq!(gone, count);
+    }
+    // Neither read got to the feed's end.
+    let rest = shop.receive(None).await.unwrap();
+    let message = |event: &AppEvent| matches!(event, AppEvent::MessageReceived { .. });
+    assert!(rest.report.events.iter().any(message), "{rest:?}");
 }
 
 #[tokio::test]

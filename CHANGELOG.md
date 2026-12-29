@@ -26,6 +26,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   instead of 400.
 - Sending to many contacts right after they were added takes about 180 store calls
   for each of them. It took more for each, the more there were.
+- While other calls keep cutting a `receive` short, a list that is still on its way
+  takes no store call of its own. Right after lists to many contacts were queued, each
+  of those reads looked at every one of them.
 
 ### Wallet bindings
 
