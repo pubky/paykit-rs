@@ -1936,10 +1936,12 @@ mod tests {
         let mut fixed = request();
         fixed["conversion"] =
             json!({ "type": "fixed", "rates": [{ "asset": "usd", "value": "1" }] });
-        fixed["payment_endpoints"] = json!({ "LN": "lnbc1" });
+        fixed["payment_endpoints"] = json!({ "btc-lightning-bolt11": "lnbc1", "LN": "lnbc1" });
+        fixed["conversion"]["rates"][0]["asset"] = json!("btc");
+        let error = PaymentRequest::from_body(&body(fixed)).unwrap_err();
         assert!(
-            PaymentRequest::from_body(&body(fixed)).is_err(),
-            "recommended form"
+            error.to_string().contains("<asset>-<rail>-<format>"),
+            "{error}"
         );
     }
 
@@ -2022,7 +2024,9 @@ mod tests {
                 "conversion with an identifier outside the convention",
                 PaymentRequest {
                     destination: RequestDestination::Endpoints(
-                        [(id("LN"), PaymentEndpointPayload::parse("lnbc1").unwrap())].into(),
+                        ["btc-lightning-bolt11", "LN"]
+                            .map(|i| (id(i), PaymentEndpointPayload::parse("lnbc1").unwrap()))
+                            .into(),
                     ),
                     conversion: Some(Conversion::Fixed(vec![rate("btc")])),
                     ..good.clone()
@@ -2064,6 +2068,10 @@ mod tests {
         for (name, invalid) in cases {
             let error = invalid.to_body().expect_err(name);
             assert!(matches!(error, Error::Validation(_)), "{name}: {error}");
+            if name.ends_with("outside the convention") {
+                let rule = "<asset>-<rail>-<format>";
+                assert!(error.to_string().contains(rule), "{name}: {error}");
+            }
         }
     }
 

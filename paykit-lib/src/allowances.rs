@@ -2841,7 +2841,10 @@ mod tests {
         // The writer refuses what the reader refuses: an attempt listed twice.
         assert!(matches!(twice.to_json(), Err(Error::Validation(_))));
         assert!(Ledger::from_json(&twice.json_unchecked().unwrap()).is_err());
-        assert!(Ledger::from_json(br#"{"v":2,"counterparty":"x","allowance_id":"y"}"#).is_err());
+        // A later version of an otherwise valid ledger isn't read.
+        let mut later: Value = serde_json::from_slice(&json).unwrap();
+        later["v"] = json!(2);
+        assert!(Ledger::from_json(&serde_json::to_vec(&later).unwrap()).is_err());
     }
 
     #[test]
@@ -3064,8 +3067,12 @@ mod tests {
         };
         let mut over = full.clone();
         over.entries.remove(0);
-        assert!(check_successor(&terms, &full, now, &over, now).is_err());
-        assert!(compact(&terms, &full, now).is_err());
+        for error in [
+            check_successor(&terms, &full, now, &over, now).unwrap_err(),
+            compact(&terms, &full, now).unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("overflows"), "{error}");
+        }
     }
 
     #[test]
@@ -3555,14 +3562,6 @@ mod tests {
         shown["totals"]["failed"][1]["note"] = json!("failed");
         let out = repair_unknown(kept, shown, &[]).unwrap();
         assert_eq!(out["entries"][1]["note"], "entry");
-        assert_eq!(out["totals"]["failed"][1]["note"], "failed");
-    }
-
-    #[test]
-    fn test_merge_for_repair_preserves_imported_failed_unknown_members() {
-        let (kept, mut shown) = repair_unknown_inputs();
-        shown["totals"]["failed"][1]["note"] = json!("failed");
-        let out = repair_unknown(kept, shown, &[]).unwrap();
         assert_eq!(out["totals"]["failed"][1]["note"], "failed");
     }
 

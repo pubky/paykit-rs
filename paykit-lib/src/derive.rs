@@ -318,9 +318,9 @@ mod tests {
     }
 
     #[test]
-    fn test_settlement_tag_is_one_across_endpoints() {
-        // One settlement paid to two endpoints names two payee records but one settlement,
-        // so its mark is one (Paykit wire 1.5).
+    fn test_payee_payment_record_keys_differ_by_endpoint() {
+        // One settlement paid to two endpoints names two payee records; its mark takes no
+        // endpoint (Paykit wire 1.5).
         let id = SETTLEMENT.to_vec();
         let (a, b) = (
             PaymentEndpointIdentifier::parse("btc-bitcoin-p2wpkh").unwrap(),
