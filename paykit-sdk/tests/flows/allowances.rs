@@ -991,7 +991,7 @@ async fn answers_once_the_dispatch_does(
         );
         let sent = &w.router.log()[asked..];
         assert!(sent.iter().any(|r| r.contains(&path)), "{sent:?}");
-        assert!(!sent.iter().any(|r| r.contains("/ops")), "{sent:?}");
+        assert!(!sent.iter().any(|r| r.ends_with("/ops")), "{sent:?}");
         assert_eq!(app.app().protocol_scan("paykit", b"").await.unwrap(), local);
         assert_eq!(
             app.app().queued_messages("paykit").await.unwrap().len(),

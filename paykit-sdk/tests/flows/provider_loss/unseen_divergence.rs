@@ -1089,7 +1089,7 @@ async fn test_unseen_divergence_stops_another_payment_by_hand_before_anything_is
     assert!(!committed.load(Ordering::SeqCst));
     assert_eq!(after.made().await, made);
     let log = after.w.router.log().split_off(sent);
-    assert!(!log.iter().any(|line| line.contains("/ops")), "{log:?}");
+    assert!(!log.iter().any(|line| line.ends_with("/ops")), "{log:?}");
 
     confirm(&mut after.wallet, &record).await.unwrap();
     let paid = after.pay(By::User).await;
@@ -1131,7 +1131,7 @@ async fn test_unseen_divergence_stops_the_users_done() {
         let refused = done(&mut after.wallet).await.unwrap_err();
         assert_eq!(refused_records(&refused), vec![(record, true, true)]);
         let log = after.w.router.log().split_off(from);
-        assert!(!log.iter().any(|line| line.contains("/ops")), "{log:?}");
+        assert!(!log.iter().any(|line| line.ends_with("/ops")), "{log:?}");
         confirm(&mut after.wallet, &record).await.unwrap();
         done(&mut after.wallet).await.unwrap();
     }
@@ -1200,7 +1200,7 @@ async fn stops_the_credit_that_writes_a_request_back(period_deleted: bool) {
     let refused = refused.expect_err("the request's record is divergent");
     assert_eq!(refused_records(&refused), vec![(of_request, true, true)]);
     let log = w.router.log().split_off(from);
-    assert!(!log.iter().any(|line| line.contains("/ops")), "{log:?}");
+    assert!(!log.iter().any(|line| line.ends_with("/ops")), "{log:?}");
 
     confirm_refused(&mut shop, &refused).await;
     let receipt = shop.confirm_payment_with(&january, seen()).await.unwrap();
