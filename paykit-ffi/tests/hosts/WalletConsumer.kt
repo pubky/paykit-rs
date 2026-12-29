@@ -196,6 +196,10 @@ private suspend fun recoverReceipt(issuer: String): RequestId {
             } catch (error: WalletException.RetryLater) { check(error.failure.code() == "transport") }
             val receipt = wallet.requestReceipts(request).entries.single()
             val entry = wallet.payments().single()
+            check(wallet.payment(entry.attemptId)?.attemptId == entry.attemptId)
+            val lists = wallet.requestLists()
+            check(lists.oneTime.entries.size == wallet.requests().entries.size)
+            check(lists.recurring.entries.size == wallet.recurringRequests().entries.size)
             val periodUsage = AllowancePeriodUsage(entry.amount.value, 1uL)
             val selection = method.selectEndpoints(listOf(
                 EndpointCandidate(6u, "btc-onchain", "address", EndpointSource.PRIVATE_PAYMENT_LIST, PaidFor.REQUEST),

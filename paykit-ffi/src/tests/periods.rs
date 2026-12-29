@@ -5,6 +5,7 @@ use super::{
     lookups::as_time_passes,
     method::Account,
     refusal::categorized,
+    request_lists::same_lists,
     signer,
     wallet::{enrolled_payer, enrolled_wallet, run},
     QUEUED,
@@ -101,13 +102,19 @@ type OpenAccount = fn(&std::path::Path, Arc<dyn pubky_dispatch_client::clock::Cl
 
 impl Wallets {
     pub(super) async fn open(world: &World, allowance: bool) -> TestResult<Self> {
-        Box::pin(Self::open_with(world, allowance, Account::open)).await
+        Box::pin(Self::open_with(world, allowance, false, Account::open)).await
+    }
+
+    /// The wallets, the payer's one allowed to block a contact.
+    pub(super) async fn open_managing_contacts(world: &World) -> TestResult<Self> {
+        Box::pin(Self::open_with(world, false, true, Account::open)).await
     }
 
     /// The wallets, paying through the account `open_account` opens.
     async fn open_with(
         world: &World,
         allowance: bool,
+        manage_contacts: bool,
         open_account: OpenAccount,
     ) -> TestResult<Self> {
         let directory = tempfile::tempdir()?;
@@ -120,6 +127,7 @@ impl Wallets {
                 pay: true,
                 allowance,
                 allowance_execute: allowance,
+                manage_contacts,
                 ..Default::default()
             },
             None,
@@ -293,6 +301,11 @@ impl Wallets {
         assert_eq!(view.id.payee, id.payee);
         assert_eq!(view.id.request_hash, id.request_hash);
         Ok(view)
+    }
+
+    /// Where the payer's store is.
+    pub(super) fn root(&self) -> std::path::PathBuf {
+        self._directory.path().to_owned()
     }
 
     pub(super) async fn close(self) -> TestResult {
@@ -910,7 +923,7 @@ fn test_period_payments_validate_bounds_and_require_lookup() {
 }
 
 async fn running_pay(world: &World) -> TestResult {
-    let w = Box::pin(Wallets::open_with(world, false, Account::open_held)).await?;
+    let w = Box::pin(Wallets::open_with(world, false, false, Account::open_held)).await?;
     let id = w.send_request("btc", false).await?;
     w.read(&w.payer).await?;
     // The host's `pay` is entered and keeps running after the wallet stops waiting for it.
@@ -1473,6 +1486,7 @@ async fn payer_left_out(world: &World) -> TestResult {
     let recurring = w.payer.recurring_requests().await?;
     assert_eq!((one_time.entries.len(), one_time.left_out), (1, 1));
     assert_eq!((recurring.entries.len(), recurring.left_out), (0, 1));
+    assert_eq!(same_lists(&w.payer).await?.left_out, 1);
     not_found(w.payer.recurring_request(damaged.into()).await)?;
     w.close().await
 }
