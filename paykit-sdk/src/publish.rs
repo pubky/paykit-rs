@@ -78,11 +78,12 @@ enum IssueFor {
 }
 
 /// What the versions one call prepares have in common, so that a call for many counterparties
-/// reads it once ([`Paykit::lists_turn`]). A call for one starts with nothing read.
+/// reads it once ([`Paykit::lists_turn`]). A call for one starts with nothing read. Each turn
+/// drops what the calls before it can have changed ([`Paykit::begin_lists_turn`]).
 #[derive(Default)]
 struct ListRun {
-    /// The deny list was read again in this call if that was due
-    /// ([`Paykit::refuse_list_while_held`]).
+    /// The deny list was read again in this turn if that was due
+    /// ([`Paykit::refuse_list_while_held`]), or in an earlier one that got no copy.
     deny_list_read: bool,
     /// The endpoints of each list this app holds, by its counterparty, once one was compared
     /// with them in this turn ([`Paykit::refuse_reused_endpoint`]).
@@ -99,20 +100,27 @@ struct ListRun {
     /// `identity.json` or the Dispatch can't be read now, or the Dispatch takes no write. The
     /// first counterparty waited for it, and no other does.
     failed: Option<crate::PaykitError>,
-    /// Why a batch of this call is kept without an answer. The later ones are kept behind it at
-    /// once ([`OpBatch::may_wait`]), and no counter is read for them.
-    unanswered: Option<crate::PaykitError>,
+    /// Why a batch of this call is kept without an answer, with the newest one kept, until that
+    /// one is settled. The later ones are kept behind it at once ([`OpBatch::may_wait`]), and no
+    /// counter is read for them.
+    unanswered: Option<([u8; 16], crate::PaykitError)>,
 }
 
 impl ListRun {
     /// Note what the `error` of a batch says of the rest of the call.
     fn note(&mut self, error: &AppError) {
         let stopped = || crate::PaykitError::from(error.clone()).of_an_earlier_step();
-        if error.kept_batch().is_some() {
-            self.unanswered.get_or_insert_with(stopped);
+        if let Some(batch) = error.kept_batch() {
+            self.unanswered.get_or_insert_with(|| (batch, stopped())).0 = batch;
         } else if none_goes_now(error) {
             self.failed.get_or_insert_with(stopped);
         }
+    }
+
+    /// Why the call asks the Dispatch nothing more, if so: it would wait for the same again.
+    fn stopped(&self) -> Option<&crate::PaykitError> {
+        let unanswered = self.unanswered.as_ref().map(|(_, error)| error);
+        self.failed.as_ref().or(unanswered)
     }
 }
 
@@ -1195,8 +1203,7 @@ impl Paykit {
             .cloned()
             .collect();
         let count = turn.len();
-        // Another call may have changed them since the last turn.
-        (call.run.offers, call.run.queued) = (None, None);
+        self.begin_lists_turn(&mut call.run).await?;
         let Some(mut answers) = Box::pin(self.queue_turn(turn, alone, &mut call.run)).await else {
             call.alone = count;
             return Ok(Vec::new());
@@ -1213,6 +1220,25 @@ impl Paykit {
             call.run.failed = Some(told);
         }
         Ok(answers)
+    }
+
+    /// Drop from `run` what other calls or the time since the last turn can have changed: the
+    /// lists and messages this app holds, and whether the deny list is due for a read (Paykit
+    /// spec 8.4, "Blocked counterparties"). What stopped the call stays, so a Dispatch that
+    /// doesn't answer is waited for once.
+    async fn begin_lists_turn(&mut self, run: &mut ListRun) -> Result<()> {
+        (run.offers, run.queued) = (None, None);
+        // With no copy known, the read that was due failed: it isn't waited for again, and no
+        // counterparty is chosen before another call has read the list.
+        run.deny_list_read &= !self.deny_copy_known().await?;
+        if let Some((batch, _)) = run.unanswered {
+            let status = self.app.kept_batch(batch).await?;
+            // The Dispatch answered since.
+            if !matches!(status, Some(KeptBatchStatus::Kept { .. })) {
+                run.unanswered = None;
+            }
+        }
+        Ok(())
     }
 
     /// [`Paykit::lists_turn`] for `calls`, each for another counterparty. `None` when their batch
@@ -1245,8 +1271,13 @@ impl Paykit {
                     .map(|choice| Some((choice, true))),
                 ListCall::Withdraw { recipient } => self.leave_recipient(recipient, run).await,
                 ListCall::SendAgain { shown, .. } => {
+                    // It has a batch of its own, whose refusal is its answer. So its counter is
+                    // read now, as in its own method: a listed one can have moved since.
+                    let counters = run.listed.take();
                     let confirmed = self.confirm_list(&shown, PublishedBy::Pass, run);
-                    Box::pin(confirmed).await.map(|()| None)
+                    let confirmed = Box::pin(confirmed).await;
+                    run.listed = counters;
+                    confirmed.map(|()| None)
                 }
             };
             let outcome = chosen.map(|chosen| match chosen {
@@ -1328,9 +1359,8 @@ impl Paykit {
     /// turn's listing goes on. One that fails ends the call's reads, whatever the error: a read
     /// for each counterparty would get the same answer.
     async fn list_counters_for(&mut self, owed: &[(usize, ListRecipient)], run: &mut ListRun) {
-        let stopped = run.failed.is_some() || run.unanswered.is_some();
         let generation = self.app.own_identity().generation();
-        if stopped || run.listed == Some(generation) || !self.holds(SCOPE) {
+        if run.stopped().is_some() || run.listed == Some(generation) || !self.holds(SCOPE) {
             return;
         }
         let mut needed = 0;
@@ -2285,7 +2315,7 @@ impl Paykit {
         target: &RecordTarget,
         run: &mut ListRun,
     ) -> Result<RecordRead> {
-        if let Some(error) = run.failed.as_ref().or(run.unanswered.as_ref()) {
+        if let Some(error) = run.stopped() {
             return Err(error.clone());
         }
         let read = self.app.read_record_fresh(target).await?;
@@ -2321,7 +2351,7 @@ impl Paykit {
             _ => None,
         };
         if let Some(newest) = newest {
-            if let Some(error) = &run.unanswered {
+            if let Some(error) = run.stopped() {
                 return Err(error.clone());
             }
             let base = self.repeated_base(recipient, newest, generation, report);

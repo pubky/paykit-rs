@@ -1,19 +1,20 @@
 //! Many Private Payment Lists shared or taken back in one call (Paykit spec 8.4, 8.4.1): each
 //! with an answer of its own, by the rules of a call for one.
 
-use crate::common::{inject_raw_value, put_sealed_at, store, ReadHook, World, BOB_ORIGIN};
+use crate::common::{inject_raw_value, put_sealed_at, store, ReadHook, World, BOB_ORIGIN, HOUR_MS};
 use crate::crash::{every_commit, load};
 use crate::list_delivery::share;
 use crate::list_renewals::break_counter;
 use crate::many_contacts::send_kept;
 use crate::publishing::{
-    contacts_shop, lists_signed_to, offered, target, unknown_list, unknown_shown, version,
+    contacts_shop, give_up_withdrawal, lists_signed_to, offered, target, unknown_list,
+    unknown_shown, version,
 };
 use crate::sends::{asked, nobody};
 use paykit_lib::records::ListPublicationRecord;
 use paykit_sdk::{
     AppScopes, HeldForUserReason, ListAnswer, ListCall, ListsCall, MessageDelivery, Paykit,
-    PaykitConfig, PaykitError, Refusal, UserConfirmed,
+    PaykitConfig, PaykitError, Refusal, UserConfirmed, LISTS_REFRESH_MS,
 };
 use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
 use pubky_dispatch_client::testing::Fault;
@@ -630,42 +631,170 @@ async fn test_many_lists_that_go_alone_wait_for_no_dispatch_twice() {
     assert_eq!((refused, w.router.log().len()), (8, from));
 }
 
-/// A list the user has sent again waits with the others once a batch got no answer: it asks
-/// nothing, its confirmation is kept, and a later receive sends it.
-#[tokio::test]
-async fn test_many_lists_sent_again_asks_nothing_after_an_unanswered_batch() {
-    let w = World::new();
-    let _buyer = w.wallet("wallet").await;
-    let mut shop = contacts_shop(&w, store()).await;
+/// Alice's list ended with its delivery unknown: the call that sends it again.
+async fn send_again_to_alice(w: &World, shop: &mut Paykit) -> ListCall {
     let alice = w.alice_id();
     shop.app_mut().invite(&alice).await.unwrap();
-    unknown_list(&w, &mut shop, alice, async |shop| {
+    unknown_list(w, shop, alice, async |shop| {
         let first = shop.publish_list_to(alice, offered("lno1first"));
         first.await.unwrap();
     })
     .await;
     let again = shop.publish_list_to(alice, offered("lno1first")).await;
-    let shown = unknown_shown(again.unwrap_err());
-    let mut calls = share_all(&payers(&w, 8));
-    calls.push(ListCall::SendAgain {
-        shown,
+    ListCall::SendAgain {
+        shown: unknown_shown(again.unwrap_err()),
         confirmed: UserConfirmed::new(),
-    });
+    }
+}
+
+/// A list the user has sent again, and a withdrawal that never arrived and is due again, wait
+/// with the others once a batch got no answer: neither asks anything, and a later receive sends
+/// it.
+#[tokio::test]
+async fn test_many_lists_sent_again_ask_nothing_after_an_unanswered_batch() {
+    for withdrawn in [false, true] {
+        let w = World::new();
+        let _buyer = w.wallet("wallet").await;
+        let mut shop = contacts_shop(&w, store()).await;
+        let alice = w.alice_id();
+        let again = if withdrawn {
+            shop.app_mut().invite(&alice).await.unwrap();
+            let first = shop.publish_list_to(alice, offered("lno1first"));
+            first.await.unwrap();
+            give_up_withdrawal(&mut shop, alice).await;
+            shop.receive(None).await.unwrap();
+            w.clock.advance_ms(HOUR_MS);
+            ListCall::Withdraw { recipient: alice }
+        } else {
+            send_again_to_alice(&w, &mut shop).await
+        };
+        let mut calls = share_all(&payers(&w, 8));
+        calls.push(again);
+        let path = "/ops".to_owned();
+        w.bob
+            .dispatch()
+            .fail_next(Fault::Unanswered { path, after: 0 });
+        let mut call = ListsCall::new(calls);
+        assert_eq!(errors(shop.lists_turn(&mut call).await.unwrap()).len(), 8);
+        let from = w.router.log().len();
+        assert_eq!(errors(shop.lists_turn(&mut call).await.unwrap()).len(), 1);
+        assert_eq!((call.is_done(), w.router.log().len()), (true, from));
+        let waiting = shop.lists_waiting_to_send_again().await.unwrap();
+        assert_eq!(waiting.contains(&alice), !withdrawn);
+        shop.send_kept().await.unwrap();
+        shop.receive(None).await.unwrap();
+        assert!(shop.lists_waiting_to_send_again().await.unwrap().is_empty());
+        let above = if withdrawn { 3 } else { 2 };
+        assert_eq!(counter(&w, &shop, &alice).await, above);
+    }
+}
+
+/// Another copy of the shop publishes to a counterparty between two turns: the list the user has
+/// sent again to it goes above that version, as in a call of its own.
+#[tokio::test]
+async fn test_many_lists_sent_again_go_above_a_version_made_between_two_turns() {
+    let w = World::new();
+    let _buyer = w.wallet("wallet").await;
+    let mut shop = contacts_shop(&w, store()).await;
+    let alice = w.alice_id();
+    let again = send_again_to_alice(&w, &mut shop).await;
+    let mut calls = share_all(&payers(&w, 8));
+    calls.push(again);
+    let mut call = ListsCall::new(calls);
+    let from = w.router.log().len();
+    assert_eq!(messages(shop.lists_turn(&mut call).await.unwrap()).len(), 8);
+    assert_eq!(asked(&w, from, "records?collection"), 1);
+    let moves = overtake(&w, &shop, &alice).await;
+    moves();
+    messages(shop.lists_turn(&mut call).await.unwrap());
+    assert!(call.is_done());
+    assert_eq!(counter(&w, &shop, &alice).await, 3);
+}
+
+/// Another of the user's apps blocks a counterparty between two turns. The turn after the deny
+/// list is due reads it, once for the rest of the call, and refuses that one. Nothing is stored
+/// for it, so no list goes after the unblock before the host asks again (Paykit spec 8.4,
+/// "Blocked counterparties").
+#[tokio::test]
+async fn test_many_lists_refuse_one_blocked_between_two_turns() {
+    let w = World::new();
+    let mut shop = contacts_shop(&w, store()).await;
+    let scopes = AppScopes::new().manage_contacts().build().unwrap();
+    let mut other = w.join(&w.bob, "other", scopes).await;
+    let to = payers(&w, 20);
+    let mut call = ListsCall::new(share_all(&to));
+    let first = shop.lists_turn(&mut call).await.unwrap();
+    assert_eq!(messages(first).len(), 8);
+
+    other.block(&to[9]).await.unwrap();
+    w.clock.advance_ms(LISTS_REFRESH_MS);
+    let from = w.router.log().len();
+    let mut answers = Vec::new();
+    while !call.is_done() {
+        answers.extend(shop.lists_turn(&mut call).await.unwrap());
+    }
+    assert_eq!(asked(&w, from, "/allow"), 1);
+    let refused = answers.remove(1);
+    assert_eq!(refused.recipient, to[9]);
+    assert!(matches!(
+        refused.answer.unwrap_err().refusal(),
+        Some(Refusal::HeldForUser(
+            HeldForUserReason::CounterpartyBlocked(_)
+        ))
+    ));
+    assert_eq!(messages(answers).len(), 11);
+
+    other.unblock(&to[9]).await.unwrap();
+    w.clock.advance_ms(LISTS_REFRESH_MS);
+    shop.receive(None).await.unwrap();
+    let at = shop.app().record_key(&target(&shop, &to[9], 1)).unwrap();
+    assert!(w.bob.dispatch().record(&at).is_none());
+}
+
+/// The Dispatch goes away between two turns, and the deny list is due. The call waits for it
+/// once, and refuses every new list without a copy to judge by.
+#[tokio::test]
+async fn test_many_lists_wait_once_for_a_deny_list_that_is_due() {
+    let w = World::new();
+    let mut shop = contacts_shop(&w, store()).await;
+    let mut call = ListsCall::new(share_all(&payers(&w, 24)));
+    let first = shop.lists_turn(&mut call).await.unwrap();
+    assert_eq!(messages(first).len(), 8);
+    w.clock.advance_ms(LISTS_REFRESH_MS);
+    w.router.remove(BOB_ORIGIN);
+    let from = w.router.log().len();
+    for _ in 0..2 {
+        let refused = errors(shop.lists_turn(&mut call).await.unwrap());
+        assert_eq!(refused.len(), 8);
+        for (_, error) in refused {
+            assert!(matches!(error.refusal(), Some(Refusal::NotNow(_))));
+        }
+        assert_eq!(w.router.log().len(), from + 1);
+    }
+    assert!(call.is_done());
+}
+
+/// The batch kept without an answer goes between two turns, so the Dispatch answers again: the
+/// rest of the call reads its counters and is made.
+#[tokio::test]
+async fn test_many_lists_go_on_once_the_kept_batch_went() {
+    let w = World::new();
+    let (mut shop, hook, payers) = hooked(&w, 20).await;
+    // No listing shows the counters: a write of another copy ends it early.
+    hook.after_read("records?collection", overtake(&w, &shop, &payers[5]).await);
     let path = "/ops".to_owned();
     w.bob
         .dispatch()
         .fail_next(Fault::Unanswered { path, after: 0 });
-    let mut call = ListsCall::new(calls);
+    let mut call = ListsCall::new(change_all(&payers));
     assert_eq!(errors(shop.lists_turn(&mut call).await.unwrap()).len(), 8);
-    let from = w.router.log().len();
-    assert_eq!(errors(shop.lists_turn(&mut call).await.unwrap()).len(), 1);
-    assert_eq!((call.is_done(), w.router.log().len()), (true, from));
-    let waiting = shop.lists_waiting_to_send_again().await.unwrap();
-    assert_eq!(waiting, [alice]);
-    send_kept(&mut shop).await;
-    shop.receive(None).await.unwrap();
-    assert!(shop.lists_waiting_to_send_again().await.unwrap().is_empty());
-    assert_eq!(counter(&w, &shop, &alice).await, 2);
+    assert!(hook.fired());
+    shop.send_kept().await.unwrap();
+    while !call.is_done() {
+        messages(shop.lists_turn(&mut call).await.unwrap());
+    }
+    let answers = queue(&mut shop, &payers, change_all(&payers)).await;
+    each_reserved_once(&w, &shop, &payers, Some(5), answers).await;
 }
 
 /// Eight lists are a turn, so whatever waits for the wallet goes after those under way. What it
