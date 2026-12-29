@@ -4093,6 +4093,17 @@ async fn loss_with_an_owed_deny_entry_for(
     interrupted: bool,
     phone: paykit_sdk::RequestedScopes,
 ) -> (Paykit, Paykit, RequestRef) {
+    let (_next, wallet, phone, request) =
+        loss_at_with_an_owed_deny_entry(w, interrupted, phone).await;
+    (wallet, phone, request)
+}
+
+/// [`loss_with_an_owed_deny_entry_for`], with the new service first.
+async fn loss_at_with_an_owed_deny_entry(
+    w: &World,
+    interrupted: bool,
+    phone: paykit_sdk::RequestedScopes,
+) -> (Arc<ScriptedDispatch>, Paykit, Paykit, RequestRef) {
     let mut wallet = w
         .join(
             &w.alice,
@@ -4147,7 +4158,7 @@ async fn loss_with_an_owed_deny_entry_for(
         }
         assert_lists_step_owes_bob(w, app).await;
     }
-    (wallet, phone, request)
+    (next, wallet, phone, request)
 }
 
 /// The recovery waits at its list step, its upload still carrying bob's deny entry.
@@ -4259,9 +4270,12 @@ async fn test_provider_loss_unblock_leaves_an_owed_deny_entry_out_of_the_upload(
 async fn test_provider_loss_unblock_with_lists_read_alone_raises_the_floor_first() {
     // An app holding `paykit_pay` without `paykit_manage_contacts` may still leave an owed
     // deny entry out of the upload, which unblocks its peer: it raises the shared floor
-    // first, as every payer's unblock does.
+    // first, as every payer's unblock does. While that raise is refused, bob stays in the
+    // upload and the floor stays as it was.
     let w = World::new();
-    let (_wallet, mut phone, _request) = loss_with_an_owed_deny_entry(&w).await;
+    let scopes = paykit_sdk::AppScopes::new().pay().build().unwrap();
+    let (next, _wallet, mut phone, _request) =
+        loss_at_with_an_owed_deny_entry(&w, false, scopes).await;
     assert!(!phone
         .app()
         .cert()
@@ -4272,6 +4286,14 @@ async fn test_provider_loss_unblock_with_lists_read_alone_raises_the_floor_first
     w.clock.advance_ms(3_600_000);
     let _ = phone.receive(None).await;
     let before = block_floor(&phone).await;
+    next.fail_next(pubky_dispatch_client::testing::Fault::Error {
+        path: "/ops".into(),
+        code: pubky_dispatch_core::http::ErrorCode::PermissionMissing,
+        current: serde_json::Value::Null,
+    });
+    assert!(phone.unblock(&w.bob_id()).await.is_err());
+    assert_lists_step_owes_bob(&w, &phone).await;
+    assert_eq!(block_floor(&phone).await, before);
     phone.unblock(&w.bob_id()).await.unwrap();
     let owed = phone.app().recovery_deny_entries().await.unwrap();
     assert!(
