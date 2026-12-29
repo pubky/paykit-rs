@@ -60,16 +60,16 @@ totals
   requests still open at the end: 0
   virtual time: 160 ms
   rounds: 2
-  wire bytes: up 5640, down 1327
-  store calls: get 94, scan 39, commit 9, commit_if 0, acquire 0
-  store bytes: read 12525, scanned 44578, written 45472
+  wire bytes: up 5600, down 1327
+  store calls: get 70, scan 13, commit 5, commit_if 0, acquire 0
+  store bytes: read 16370, scanned 9136, written 34715
   timers armed: none
   rail calls: none
 ```
 
 Two requests: one to the shop's own Dispatch, one to the payer's. Both finished before the
 action ended. They took 160 ms of virtual time, which is 2 rounds. Request and answer bodies
-together were 5640 bytes sent and 1327 received. Then the calls to the app's local state
+together were 5600 bytes sent and 1327 received. Then the calls to the app's local state
 store, by method, and the bytes they read, scanned and wrote. The action armed no timer and
 made no payment rail call.
 
@@ -89,7 +89,7 @@ Next, `store bytes scanned by key family` splits the scanned bytes by key prefix
 ```text
 calls in order
   0 ms | mark start
-  round 1, 0 ms | shop -> own-dispatch POST /v1/{seller}/ops [ops] -> 200, up 4616, down 1209
+  round 1, 0 ms | shop -> own-dispatch POST /v1/{seller}/ops [ops] -> 200, up 4576, down 1209
   round 2, 80 ms | shop -> peer-dispatch POST /v1/{payer}/inbox?apps_version [append] -> 200, up 1024, down 118
   160 ms | mark user_sees_result
   160 ms | mark background_done

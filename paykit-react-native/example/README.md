@@ -97,7 +97,7 @@ The autorun starts once per app process.
 
 ## Smoke steps
 
-Each step logs `SMOKE_STEP <name> pass|fail|skip <reason>`, and the run ends
+Each step logs `SMOKE_STEP <name> pass|fail <reason>`, and the run ends
 with `SMOKE_RESULT pass|fail`. A run passes when no step fails. The log never
 contains secrets, payloads, proofs or store bytes.
 

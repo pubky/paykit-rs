@@ -8,6 +8,8 @@ Depending on this crate selects the browser random number backends (`crypto.getR
 for every getrandom version in a `wasm32-unknown-unknown` build of Paykit. On any other target
 it builds as an empty crate, so workspace-wide commands keep working.
 
+**Contents:** [Host pieces](#host-pieces), [Durable store](#durable-store), [Target](#target), [What this covers](#what-this-covers-and-what-it-does-not-yet), [Stack](#stack), [Hosting](#hosting), [Tests](#tests) (with [running them natively](#run-the-tests-natively), [in a browser](#run-the-tests-in-a-browser), [against the service](#run-the-network-tests) and [the hosted harness](#run-the-hosted-harness)), [When the network misbehaves](#when-the-network-misbehaves), [Continuous integration](#continuous-integration).
+
 ## Host pieces
 
 On `wasm32-unknown-unknown` the crate holds these Rust items for a host written in Rust. Each
