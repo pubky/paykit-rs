@@ -7,6 +7,24 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+## [0.2.0-rc16] - 2026-12-29
+
+Sixteenth published build of Paykit v0.2, for integration work. It is not the launch build.
+
+### Payments
+
+- Recording a payment whose method answered after the wallet had gone on no longer
+  loads the whole list of payments twice, only that payment. With many past
+  payments each one took longer and held up the next. The same goes for a swap
+  whose funding the method refused: it is recorded unfunded also while the list
+  of payments can't be read for a moment.
+- The Rust SDK reads one payment by its attempt with `Paykit::payment`.
+
+### Stores and Dispatch
+
+- Dispatch and `pubky-swap` stay at the revisions of rc15, and the stores keep
+  their versions. State written by rc15 is read as before.
+
 ## [0.2.0-rc15] - 2026-12-29
 
 Fifteenth published build of Paykit v0.2, for integration work. It is not the launch build.
