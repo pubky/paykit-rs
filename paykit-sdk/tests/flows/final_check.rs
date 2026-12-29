@@ -4003,9 +4003,11 @@ async fn test_resume_returns_a_service_answer_no_retry_passes_after_the_later_pa
 #[tokio::test]
 async fn test_pay_reports_paid_when_a_stop_follows_its_written_outcome() {
     // The store stops after some commit of the payment. Wherever that falls after the outcome
-    // batch committed, which finishes the entry, the payment is reported `Paid`: nothing
-    // later reports a finished entry, and the proof's delivery is the outbox's.
+    // batch committed, which finishes the entry, the payment is told as paid: as `Paid`, or
+    // as `PaidUnreported` where the stopped store can't be read for the outcome either.
+    // Nothing later reports a finished entry, and the proof's delivery is the outbox's.
     use pubky_dispatch_client::store::{Fault, FaultStore};
+    let mut told_paid = 0;
     for after in 1..64 {
         let w = World::new();
         let (store, app_id, request) = with_a_request(&w).await;
@@ -4025,18 +4027,30 @@ async fn test_pay_reports_paid_when_a_stop_follows_its_written_outcome() {
             .pay_request(&request, PayOptions::default())
             .await
             .outcome;
-        if faulty.stopped() && matches!(outcome, Ok(PayOutcome::Paid { .. })) {
-            let journal = reload(&w, &store, app_id).await.payments().await.unwrap();
-            assert_eq!(journal[0].stage, paykit_sdk::Stage::Finished);
-            assert!(journal[0].paid_by_method);
+        if !faulty.stopped() {
+            assert!(
+                matches!(outcome, Ok(PayOutcome::Paid { .. })),
+                "{outcome:?}"
+            );
+            assert!(told_paid > 0, "no stop fell after the written outcome");
             return;
         }
-        assert!(
-            faulty.stopped(),
-            "the payment finished within {after} commits without meeting the stop"
-        );
+        let journal = reload(&w, &store, app_id).await.payments().await.unwrap();
+        let written = journal.first().is_some_and(|payment| {
+            payment.stage == paykit_sdk::Stage::Finished && payment.paid_by_method
+        });
+        if written {
+            assert!(
+                matches!(
+                    outcome,
+                    Ok(PayOutcome::Paid { .. } | PayOutcome::PaidUnreported { .. })
+                ),
+                "after {after} commits: {outcome:?}"
+            );
+            told_paid += usize::from(matches!(outcome, Ok(PayOutcome::Paid { .. })));
+        }
     }
-    panic!("no stop fell after the written outcome");
+    panic!("the payment never finished without meeting the stop");
 }
 
 #[tokio::test]
